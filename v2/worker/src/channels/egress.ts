@@ -30,16 +30,12 @@ export interface EgressOptions {
   deadlineMs?: number;
 }
 
-function hostAllowed(host: string, allowed: string[]): boolean {
-  return allowed.some(entry => entry === host);
-}
-
 function substitute(value: string, secrets: Record<string, string>, host: string, manifest: AdapterManifest, extraHosts: string[]): string {
   return value.replace(PLACEHOLDER, (_match, name: string) => {
     const declared = manifest.secrets.find(entry => entry.name === name);
     if (!declared) throw new EgressBlockedError(`Adapter ${manifest.id} used undeclared secret '${name}'`);
     const hosts = [...(declared.hosts ?? manifest.egressHosts), ...extraHosts];
-    if (!hostAllowed(host, hosts)) throw new EgressBlockedError(`Secret '${name}' may not be sent to ${host}`);
+    if (!hosts.includes(host)) throw new EgressBlockedError(`Secret '${name}' may not be sent to ${host}`);
     const secret = secrets[name];
     if (secret === undefined) throw new EgressBlockedError(`Secret '${name}' is not configured on this channel`);
     return secret;
@@ -57,7 +53,7 @@ function outgoingRequest(options: EgressOptions, request: Request) {
   } catch {
     throw new EgressBlockedError("Adapter request URL is invalid");
   }
-  if (!hostAllowed(url.host, allowed)) {
+  if (!allowed.includes(url.host)) {
     throw new EgressBlockedError(`Adapter ${options.manifest.id} may not reach ${url.host}`);
   }
   const loopbackTest = extraHosts.includes(url.host) && (url.hostname === "127.0.0.1" || url.hostname === "localhost");
@@ -128,14 +124,4 @@ export function createEgressFetch(options: EgressOptions): typeof fetch {
       throw error;
     }
   };
-}
-
-/** Scrub a URL for logs: no path segment that could carry a token (Telegram puts the token in the path). */
-export function safeUrlForLog(url: string): string {
-  try {
-    const parsed = new URL(url);
-    return `${parsed.protocol}//${parsed.host}`;
-  } catch {
-    return "(invalid url)";
-  }
 }

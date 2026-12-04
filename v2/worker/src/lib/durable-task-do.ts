@@ -33,6 +33,7 @@ import { NonRetryableError } from "cloudflare:workflows";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import { DoSqlite } from "../effect/do-sqlite.ts";
 import { durableWorkflowClass, isValidDurableTaskId, type DurableTaskState, type DurableTaskStatus } from "./durable-task.ts";
 import { durableObjectEngineContext, runDurableWorkflow } from "./durable-workflow.ts";
@@ -112,10 +113,12 @@ const UNIT_MS: Record<string, number> = {
   millisecond: 1, second: 1_000, minute: 60_000, hour: 3_600_000, day: 86_400_000, week: 604_800_000,
   month: 2_592_000_000, year: 31_536_000_000,
 };
+const isMilliseconds = Schema.is(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)));
+const isBackoff = Schema.is(Schema.Literals(["constant", "linear", "exponential"]));
 
 /** A Workflows duration (`"10 seconds"`, `"1 minute"`, or milliseconds) in milliseconds. */
 export function durationMs(value: unknown): number {
-  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+  if (isMilliseconds(value)) return value;
   if (typeof value === "string") {
     const m = /^\s*(\d+(?:\.\d+)?)\s*(millisecond|second|minute|hour|day|week|month|year)s?\s*$/i.exec(value);
     if (m) return Number(m[1]) * UNIT_MS[m[2]!.toLowerCase()]!;
@@ -138,7 +141,7 @@ export function resolveStepConfig(config: WorkflowStepConfig | undefined): Resol
   const limit = Number(retries.limit);
   if (!Number.isInteger(limit) || limit < 0) throw new NonRetryableError(`step retries.limit ${String(retries.limit)} is not a whole number >= 0`);
   const backoff = retries.backoff ?? "exponential";
-  if (backoff !== "constant" && backoff !== "linear" && backoff !== "exponential") {
+  if (!isBackoff(backoff)) {
     throw new NonRetryableError(`step retries.backoff "${String(backoff)}" is not constant, linear or exponential`);
   }
   if (typeof retries.delay === "function") throw new NonRetryableError("a delay function is not supported by the durable_object engine");
@@ -281,14 +284,14 @@ class Replay {
 
   private async do(name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> {
     if (this.closed) return never();
-    const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as
-      | ((ctx: unknown) => unknown)
-      | undefined;
-    const rawConfig = (typeof configOrCallback === "function" ? undefined : configOrCallback) as WorkflowStepConfig | undefined;
+    const hasConfig = typeof configOrCallback !== "function";
+    const callback = hasConfig ? maybeCallback : configOrCallback;
+    const rawConfig = (hasConfig ? configOrCallback : undefined) as WorkflowStepConfig | undefined;
     if (typeof name !== "string" || name.length === 0 || name.length > MAX_STEP_NAME) {
       return this.halt({ kind: "fatal", error: fatal(`step name "${String(name).slice(0, 60)}" is empty or longer than ${MAX_STEP_NAME} characters`) });
     }
     if (typeof callback !== "function") return this.halt({ kind: "fatal", error: fatal(`step "${name}" requires a callback function`) });
+    const runStep = callback as (ctx: unknown) => unknown;
     let config: ResolvedStepConfig;
     try {
       config = resolveStepConfig(rawConfig);
@@ -333,7 +336,7 @@ class Replay {
       const run = (async () => {
         await this.beforeAttempt({ task: this.instance.task, instanceId: this.instance.id, step: name, count, attempt });
         return await Effect.runPromise(withTimeout(
-          () => Promise.resolve().then(() => callback({ attempt, step: { name, count }, config: rawConfig ?? {} })),
+          () => Promise.resolve().then(() => runStep({ attempt, step: { name, count }, config: rawConfig ?? {} })),
           config.timeoutMs,
           name,
         ));

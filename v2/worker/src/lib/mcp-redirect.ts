@@ -21,7 +21,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { ProviderError, toApiError } from "../effect/errors.ts";
-import { assertUrlHostAllowedEffect, type NetworkPolicy } from "./network-policy.ts";
+import { urlHostPolicyError, type NetworkPolicy } from "./network-policy.ts";
 import { discardRedirectBody, fetchManual, hasRedirectLocation, REDIRECT_STATUSES, RedirectFetchError, type Fetcher } from "./no-redirect.ts";
 import { assertSafeWebhookUrlEffect, type WebhookUrlEnv } from "./webhook-url.ts";
 
@@ -63,8 +63,11 @@ const validateHop = Effect.fn("McpRedirect.validateHop")(function*(raw: string, 
     hop === 0 ? error : new McpRedirectError("mcp_redirect_refused",
       `MCP server '${opts.server.name}' redirected to a URL the outbound guard refuses: ${error.message}`)));
   if (hop > 0 && opts.network && url.hostname !== serverHost) {
-    yield* assertUrlHostAllowedEffect(url, opts.network).pipe(Effect.mapError((error) =>
-      new McpRedirectError("mcp_redirect_refused", `MCP server '${opts.server.name}' redirected off its host: ${error.message}`)));
+    const error = urlHostPolicyError(url, opts.network);
+    if (error) {
+      return yield* Effect.fail(new McpRedirectError("mcp_redirect_refused",
+        `MCP server '${opts.server.name}' redirected off its host: ${error.message}`));
+    }
   }
   return url;
 });

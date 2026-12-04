@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import { createHash, randomBytes } from "node:crypto";
 import { testOverrideUrl } from "../lib/runtime-env.ts";
 import { elevenlabsLanguage } from "../lib/language.ts";
@@ -49,6 +50,25 @@ const VOICE_FOR: Readonly<Record<string, string>> = Object.freeze(
 );
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+
+const isNumber = Schema.is(Schema.Number);
+const isBoolean = Schema.is(Schema.Boolean);
+const isString = Schema.is(Schema.String);
+const isNullableString = Schema.is(Schema.NullOr(Schema.String));
+const numberField = (value: unknown) => isNumber(value) ? value : undefined;
+const booleanField = (value: unknown) => isBoolean(value) ? value : undefined;
+const stringField = (value: unknown) => isString(value) ? value : undefined;
+const nullableTextField = (value: unknown) => isNullableString(value) ? value : undefined;
+
+async function captureDiagnostic<T extends object>(read: () => Promise<T>): Promise<
+  ({ ok: true } & T) | { ok: false; error: string }
+> {
+  try {
+    return { ok: true, ...await read() };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
 
 export function terminationReasonToEnd(text: string): "max_duration" | "client" | "agent" | "provider" {
   if (/max call duration/i.test(text)) return "max_duration";
@@ -303,157 +323,118 @@ export function elevenlabsCalls(env: Env, origin: string) {
         }
       };
 
+      const withKey = <T extends object>(read: (key: string) => Promise<T>) =>
+        apiKey ? captureDiagnostic(() => read(apiKey)) : { ok: false as const, error: "ELEVENLABS_API_KEY is not configured" };
       const [subscriptionResult, agentsListResult, conversationsResult, cacheResult] = await Promise.all([
-        (async () => {
-          if (!apiKey) return { ok: false as const, error: "ELEVENLABS_API_KEY is not configured" };
-          try {
-            const sub = await api<Record<string, unknown>>(apiKey, "get subscription", "/v1/user/subscription");
-            const characterCount = typeof sub?.character_count === "number" ? sub.character_count : undefined;
-            const characterLimit = typeof sub?.character_limit === "number" ? sub.character_limit : undefined;
-            const canExtendCharacterLimit =
-              typeof sub?.can_extend_character_limit === "boolean" ? sub.can_extend_character_limit : undefined;
-            const nextResetUnix =
-              typeof sub?.next_character_count_reset_unix === "number"
-                ? sub.next_character_count_reset_unix
-                : undefined;
-            const charactersRemaining =
-              characterCount !== undefined && characterLimit !== undefined
-                ? Math.max(0, characterLimit - characterCount)
-                : undefined;
-            const percentUsed =
-              characterCount !== undefined && characterLimit !== undefined && characterLimit > 0
-                ? Math.round((characterCount / characterLimit) * 10000) / 100
-                : undefined;
-            const quotaExhausted =
-              characterCount !== undefined &&
-              characterLimit !== undefined &&
-              characterCount >= characterLimit &&
-              canExtendCharacterLimit === false;
-            return {
-              ok: true as const,
-              tier: typeof sub?.tier === "string" ? sub.tier : undefined,
-              status: typeof sub?.status === "string" ? sub.status : undefined,
-              characterCount,
-              characterLimit,
-              charactersRemaining,
-              percentUsed,
-              quotaExhausted,
-              nextCharacterCountResetUnix: nextResetUnix,
-              nextCharacterCountResetAt:
-                nextResetUnix !== undefined ? new Date(nextResetUnix * 1000).toISOString() : undefined,
-              canExtendCharacterLimit,
-              allowedToExtendCharacterLimit:
-                typeof sub?.allowed_to_extend_character_limit === "boolean"
-                  ? sub.allowed_to_extend_character_limit
-                  : undefined,
-              currency: typeof sub?.currency === "string" || sub?.currency === null ? sub.currency : undefined,
-              billingPeriod:
-                typeof sub?.billing_period === "string" || sub?.billing_period === null ? sub.billing_period : undefined,
-              characterRefreshPeriod:
-                typeof sub?.character_refresh_period === "string" || sub?.character_refresh_period === null
-                  ? sub.character_refresh_period
-                  : undefined,
-              nextInvoice: sub?.next_invoice ?? undefined,
-            };
-          } catch (err) {
-            return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
-          }
-        })(),
-        (async () => {
-          if (!apiKey) return { ok: false as const, error: "ELEVENLABS_API_KEY is not configured" };
-          try {
-            const list = await api<{
-              agents?: Array<{
-                agent_id?: string;
-                name?: string;
-                archived?: boolean;
-                created_at_unix_secs?: number;
-                last_call_time_unix_secs?: number;
-              }>;
-              has_more?: boolean;
-            }>(apiKey, "list agents", "/v1/convai/agents?page_size=20");
-            return { ok: true as const, agents: list?.agents ?? [], hasMore: Boolean(list?.has_more) };
-          } catch (err) {
-            return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
-          }
-        })(),
-        (async () => {
-          if (!apiKey) return { ok: false as const, error: "ELEVENLABS_API_KEY is not configured" };
-          try {
-            const query = new URLSearchParams({ page_size: String(conversationsPageSize) });
-            if (cursor) query.set("cursor", cursor);
-            const list = await api<{
-              conversations?: Array<{
-                conversation_id?: string;
-                agent_id?: string;
-                agent_name?: string;
-                status?: string;
-                call_successful?: string;
-                start_time_unix_secs?: number;
-                call_duration_secs?: number;
-                message_count?: number;
-              }>;
-              has_more?: boolean;
-              next_cursor?: string | null;
-            }>(apiKey, "list conversations", `/v1/convai/conversations?${query}`);
-            const convs = list?.conversations ?? [];
-            const detailMap = new Map<string, Record<string, unknown>>();
-            await Promise.all(
-              convs.slice(0, 3).map(async (conv) => {
-                if (!conv.conversation_id) return;
-                try {
-                  const detail = await api<Record<string, unknown>>(
-                    apiKey,
-                    `get conversation ${conv.conversation_id}`,
-                    `/v1/convai/conversations/${encodeURIComponent(conv.conversation_id)}`,
-                  );
-                  if (detail) detailMap.set(conv.conversation_id, detail);
-                } catch {
-                  // Best-effort detail lookup
-                }
-              }),
-            );
-            return {
-              ok: true as const,
-              count: convs.length,
-              hasMore: Boolean(list?.has_more),
-              nextCursor: typeof list?.next_cursor === "string" ? list.next_cursor : null,
-              items: convs.map((c) => {
-                const detail = c.conversation_id ? detailMap.get(c.conversation_id) : undefined;
-                const meta = (detail?.metadata ?? undefined) as Record<string, unknown> | undefined;
-                return {
-                  conversationId: c.conversation_id ?? "",
-                  agentId: c.agent_id,
-                  agentName: c.agent_name,
-                  status: (typeof detail?.status === "string" ? detail.status : c.status) ?? undefined,
-                  callSuccessful: c.call_successful,
-                  startTimeUnixSecs: c.start_time_unix_secs,
-                  callDurationSecs: c.call_duration_secs,
-                  messageCount: c.message_count,
-                  terminationReason:
-                    typeof meta?.termination_reason === "string" ? meta.termination_reason : undefined,
-                  failureReason:
-                    typeof detail?.failure_reason === "string"
-                      ? detail.failure_reason
-                      : typeof meta?.error === "string"
-                        ? meta.error
-                        : undefined,
-                  error: meta?.error ?? undefined,
-                };
-              }),
-            };
-          } catch (err) {
-            return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
-          }
-        })(),
-        (async () => {
-          try {
-            const cached = await indexStub.listElevenLabsCache();
-            return { ok: true as const, ...cached };
-          } catch (err) {
-            return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
-          }
-        })(),
+        withKey(async (apiKey) => {
+          const sub = await api<Record<string, unknown>>(apiKey, "get subscription", "/v1/user/subscription");
+          const characterCount = numberField(sub?.character_count);
+          const characterLimit = numberField(sub?.character_limit);
+          const canExtendCharacterLimit = booleanField(sub?.can_extend_character_limit);
+          const nextResetUnix = numberField(sub?.next_character_count_reset_unix);
+          const charactersRemaining =
+            characterCount !== undefined && characterLimit !== undefined
+              ? Math.max(0, characterLimit - characterCount)
+              : undefined;
+          const percentUsed =
+            characterCount !== undefined && characterLimit !== undefined && characterLimit > 0
+              ? Math.round((characterCount / characterLimit) * 10000) / 100
+              : undefined;
+          const quotaExhausted =
+            characterCount !== undefined &&
+            characterLimit !== undefined &&
+            characterCount >= characterLimit &&
+            canExtendCharacterLimit === false;
+          return {
+            tier: stringField(sub?.tier),
+            status: stringField(sub?.status),
+            characterCount,
+            characterLimit,
+            charactersRemaining,
+            percentUsed,
+            quotaExhausted,
+            nextCharacterCountResetUnix: nextResetUnix,
+            nextCharacterCountResetAt:
+              nextResetUnix !== undefined ? new Date(nextResetUnix * 1000).toISOString() : undefined,
+            canExtendCharacterLimit,
+            allowedToExtendCharacterLimit: booleanField(sub?.allowed_to_extend_character_limit),
+            currency: nullableTextField(sub?.currency),
+            billingPeriod: nullableTextField(sub?.billing_period),
+            characterRefreshPeriod: nullableTextField(sub?.character_refresh_period),
+            nextInvoice: sub?.next_invoice ?? undefined,
+          };
+        }),
+        withKey(async (apiKey) => {
+          const list = await api<{
+            agents?: Array<{
+              agent_id?: string;
+              name?: string;
+              archived?: boolean;
+              created_at_unix_secs?: number;
+              last_call_time_unix_secs?: number;
+            }>;
+            has_more?: boolean;
+          }>(apiKey, "list agents", "/v1/convai/agents?page_size=20");
+          return { agents: list?.agents ?? [], hasMore: Boolean(list?.has_more) };
+        }),
+        withKey(async (apiKey) => {
+          const query = new URLSearchParams({ page_size: String(conversationsPageSize) });
+          if (cursor) query.set("cursor", cursor);
+          const list = await api<{
+            conversations?: Array<{
+              conversation_id?: string;
+              agent_id?: string;
+              agent_name?: string;
+              status?: string;
+              call_successful?: string;
+              start_time_unix_secs?: number;
+              call_duration_secs?: number;
+              message_count?: number;
+            }>;
+            has_more?: boolean;
+            next_cursor?: string | null;
+          }>(apiKey, "list conversations", `/v1/convai/conversations?${query}`);
+          const convs = list?.conversations ?? [];
+          const detailMap = new Map<string, Record<string, unknown>>();
+          await Promise.all(
+            convs.slice(0, 3).map(async (conv) => {
+              if (!conv.conversation_id) return;
+              try {
+                const detail = await api<Record<string, unknown>>(
+                  apiKey,
+                  `get conversation ${conv.conversation_id}`,
+                  `/v1/convai/conversations/${encodeURIComponent(conv.conversation_id)}`,
+                );
+                if (detail) detailMap.set(conv.conversation_id, detail);
+              } catch {
+                // Best-effort detail lookup
+              }
+            }),
+          );
+          return {
+            count: convs.length,
+            hasMore: Boolean(list?.has_more),
+            nextCursor: stringField(list?.next_cursor) ?? null,
+            items: convs.map((c) => {
+              const detail = c.conversation_id ? detailMap.get(c.conversation_id) : undefined;
+              const meta = (detail?.metadata ?? undefined) as Record<string, unknown> | undefined;
+              return {
+                conversationId: c.conversation_id ?? "",
+                agentId: c.agent_id,
+                agentName: c.agent_name,
+                status: stringField(detail?.status) ?? c.status ?? undefined,
+                callSuccessful: c.call_successful,
+                startTimeUnixSecs: c.start_time_unix_secs,
+                callDurationSecs: c.call_duration_secs,
+                messageCount: c.message_count,
+                terminationReason: stringField(meta?.termination_reason),
+                failureReason: stringField(detail?.failure_reason) ?? stringField(meta?.error),
+                error: meta?.error ?? undefined,
+              };
+            }),
+          };
+        }),
+        captureDiagnostic(() => indexStub.listElevenLabsCache()),
       ]);
 
       // Fetch details for up to 10 agents (prioritizing cached agents, then remote listed agents)

@@ -6,7 +6,7 @@ import { recordCriticalSignal } from "./critical-signal.ts";
 import { randomId, sha256Hex } from "./crypto.ts";
 import { disposableEmailDomains } from "./data/disposable-email-domains.ts";
 import { localDisposableEmailDomains } from "./data/disposable-email-domains.local.ts";
-import { BadRequestError, ForbiddenError, RateLimitError, ServiceUnavailableError, toApiError, type DomainError } from "./effect/errors.ts";
+import { BadRequestError, ForbiddenError, RateLimitError, runApiEffect, ServiceUnavailableError, toApiError } from "./effect/errors.ts";
 import type { Env } from "./types.ts";
 
 export type SignupMode = "open" | "oauth_only" | "invite";
@@ -54,12 +54,14 @@ const SiteverifyResponse = Schema.Struct({
   "error-codes": Schema.optionalKey(Schema.Unknown),
 });
 const serviceErrors = new Set(["missing-input-secret", "invalid-input-secret", "bad-request", "internal-error"]);
+const validTurnstileToken = Schema.is(Schema.String.check(Schema.isBetweenLength(1, 2048)));
+const isString = Schema.is(Schema.String);
 
 const verifyTurnstileEffect = Effect.fn("SignupGuard.verifyTurnstile")(function*(env: TurnstileEnv, input: TurnstileInput) {
   warnAbuseConfiguration(env);
   const secret = env.TURNSTILE_SECRET;
   if (!env.TURNSTILE_SITE_KEY || !secret) return;
-  if (typeof input.token !== "string" || !input.token || input.token.length > 2048 || !input.hostname) {
+  if (!validTurnstileToken(input.token) || !input.hostname) {
     return yield* new ForbiddenError({ code: "turnstile_required", message: "Complete the security check and try again." });
   }
   const token = input.token;
@@ -85,7 +87,7 @@ const verifyTurnstileEffect = Effect.fn("SignupGuard.verifyTurnstile")(function*
   // Siteverify reports a bad secret as HTTP 200 with success:false. These
   // backend configuration failures cannot be repaired by another user challenge.
   const errors = Array.isArray(result["error-codes"])
-    ? result["error-codes"].filter((code): code is string => typeof code === "string" && serviceErrors.has(code))
+    ? result["error-codes"].filter((code): code is string => isString(code) && serviceErrors.has(code))
     : [];
   if (result.success === false && errors.length) {
     console.error({ message: "Turnstile server configuration or service failure; request allowed", code: "turnstile_configuration_error", errors });
@@ -100,7 +102,7 @@ const verifyTurnstileEffect = Effect.fn("SignupGuard.verifyTurnstile")(function*
 });
 
 export function verifyTurnstile(env: TurnstileEnv, input: TurnstileInput): Promise<void> {
-  return runSignup(verifyTurnstileEffect(env, input));
+  return runApiEffect(verifyTurnstileEffect(env, input));
 }
 
 export interface SignupInvite {
@@ -163,18 +165,18 @@ const enforceAuthRateLimitEffect = Effect.fn("SignupGuard.enforceAuthRateLimit")
 });
 
 export function enforceAuthRateLimit(env: Env, input: RateLimitInput): Promise<void> {
-  return runSignup(enforceAuthRateLimitEffect(env, input));
+  return runApiEffect(enforceAuthRateLimitEffect(env, input));
 }
 
-const inviteDirectory = Effect.fn("SignupGuard.inviteDirectory")(function*(env: Env) {
+function inviteDirectory(env: Env) {
   if (!env.SIGNUP_GUARD_DO) {
-    return yield* new ServiceUnavailableError({
+    throw toApiError(new ServiceUnavailableError({
       code: "invite_unavailable",
       message: "Invite signup is temporarily unavailable. Please try again later.",
-    });
+    }));
   }
   return env.SIGNUP_GUARD_DO.getByName("invites");
-});
+}
 
 type InviteInput = { expiresInHours?: number; uses?: number; note?: string };
 const mintSignupInviteEffect = Effect.fn("SignupGuard.mintInvite")(function*(env: Env, input: InviteInput, actor: string) {
@@ -186,7 +188,7 @@ const mintSignupInviteEffect = Effect.fn("SignupGuard.mintInvite")(function*(env
     return yield* new BadRequestError({ code: "invalid_invite", message: "Invite lifetime and use count must be positive numbers." });
   }
   const code = randomId("invite", 24);
-  const directory = yield* inviteDirectory(env);
+  const directory = inviteDirectory(env);
   const id = randomId("inv", 12);
   const codeHash = yield* Effect.promise(() => sha256Hex(code));
   const row = yield* Effect.promise(() => directory.mint({ id, codeHash, expiresAt: expiresAt(), uses, note: input.note ?? null, actor }));
@@ -194,39 +196,30 @@ const mintSignupInviteEffect = Effect.fn("SignupGuard.mintInvite")(function*(env
 });
 
 export function mintSignupInvite(env: Env, input: InviteInput, actor: string): Promise<SignupInvite & { code: string }> {
-  return runSignup(mintSignupInviteEffect(env, input, actor));
+  return runApiEffect(mintSignupInviteEffect(env, input, actor));
 }
 
-const revokeSignupInviteEffect = Effect.fn("SignupGuard.revokeInvite")(function*(env: Env, codeOrId: string, actor: string) {
-  const directory = yield* inviteDirectory(env);
-  const idOrHash = codeOrId.startsWith("inv_") ? codeOrId : yield* Effect.promise(() => sha256Hex(codeOrId));
-  const revoked = yield* Effect.promise(() => directory.revoke(idOrHash, actor));
+export async function revokeSignupInvite(env: Env, codeOrId: string, actor: string): Promise<{ revoked: boolean }> {
+  const directory = inviteDirectory(env);
+  const idOrHash = codeOrId.startsWith("inv_") ? codeOrId : await sha256Hex(codeOrId);
+  const revoked = await directory.revoke(idOrHash, actor);
   return { revoked };
-});
-
-export function revokeSignupInvite(env: Env, codeOrId: string, actor: string): Promise<{ revoked: boolean }> {
-  return runSignup(revokeSignupInviteEffect(env, codeOrId, actor));
 }
 
 export function listSignupInvites(env: Env): Promise<SignupInvite[]> {
-  const directory = Effect.runSync(inviteDirectory(env).pipe(Effect.mapError(toApiError)));
-  return directory.list();
+  return inviteDirectory(env).list();
 }
 
 const inviteRequired = () => new ForbiddenError({
   code: "invite_required",
   message: "A valid, unused operator invite code is required to create an account.",
 });
-const consumeSignupInviteEffect = Effect.fn("SignupGuard.consumeInvite")(function*(env: Env, code: unknown, claimId: string) {
-  if (typeof code !== "string" || !code) return yield* inviteRequired();
-  const directory = yield* inviteDirectory(env);
-  const codeHash = yield* Effect.promise(() => sha256Hex(code.trim()));
-  const claimHash = yield* Effect.promise(() => sha256Hex(claimId));
-  if (!(yield* Effect.promise(() => directory.consume(codeHash, claimHash)))) return yield* inviteRequired();
-});
-
-export function consumeSignupInvite(env: Env, code: unknown, claimId: string): Promise<void> {
-  return runSignup(consumeSignupInviteEffect(env, code, claimId));
+export async function consumeSignupInvite(env: Env, code: unknown, claimId: string): Promise<void> {
+  if (!isString(code) || !code) throw toApiError(inviteRequired());
+  const directory = inviteDirectory(env);
+  const codeHash = await sha256Hex(code.trim());
+  const claimHash = await sha256Hex(claimId);
+  if (!(await directory.consume(codeHash, claimHash))) throw toApiError(inviteRequired());
 }
 
 export type SignupReservationIdentity =
@@ -238,24 +231,16 @@ export type SignupReservationIdentity =
  * The fresh directory intentionally does not adopt ambiguous legacy reservations;
  * existing accounts resolve through the console account directory first. */
 export async function claimSignupTenant(env: Env, identity: SignupReservationIdentity, proposedTenantId: string): Promise<string> {
-  return runSignup(claimSignupTenantEffect(env, identity, proposedTenantId));
-}
-
-const claimSignupTenantEffect = Effect.fn("SignupGuard.claimTenant")(function*(env: Env, identity: SignupReservationIdentity, proposedTenantId: string) {
   const namespace = env.SIGNUP_GUARD_DO;
   if (!namespace) {
-    return yield* new ServiceUnavailableError({
+    throw toApiError(new ServiceUnavailableError({
       code: "signup_unavailable",
       message: "Account creation is temporarily unavailable. Please try again later.",
-    });
+    }));
   }
-  const keys = [yield* Effect.promise(() => sha256Hex(JSON.stringify([identity.kind, "email", identity.email.trim().toLowerCase()])))];
+  const keys = [await sha256Hex(JSON.stringify([identity.kind, "email", identity.email.trim().toLowerCase()]))];
   if (identity.kind === "oauth") {
-    keys.push(yield* Effect.promise(() => sha256Hex(JSON.stringify(["oauth", "provider", identity.provider, identity.externalId]))));
+    keys.push(await sha256Hex(JSON.stringify(["oauth", "provider", identity.provider, identity.externalId])));
   }
-  return yield* Effect.promise(() => namespace.getByName("signup-reservations-v2").claimTenantIdentities(keys, proposedTenantId));
-});
-
-function runSignup<A, E extends DomainError>(effect: Effect.Effect<A, E>): Promise<A> {
-  return Effect.runPromise(effect.pipe(Effect.mapError(toApiError)));
+  return namespace.getByName("signup-reservations-v2").claimTenantIdentities(keys, proposedTenantId);
 }

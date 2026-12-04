@@ -422,7 +422,7 @@ function validateSkillPayload(
   return { slug, name, description, tags, markdown, files };
 }
 
-export const normalizeAndValidateSkillEffect = Effect.fn("Skills.normalizeAndValidate")(function*(
+const normalizeAndValidateSkillEffect = Effect.fn("Skills.normalizeAndValidate")(function*(
   slug: string,
   input: SkillUpsertInput,
 ) {
@@ -1049,11 +1049,16 @@ function skillStore(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
     return map;
   }
 
-  const getSkill = Effect.fn("Skills.get")(function*(tenantId: string, slug: string) {
-    const clean = yield* Effect.try({ try: () => validateSkillSlug(slug), catch: skillValidationError });
-    if (!bucket) return memoryMap(tenantId).get(clean) ?? null;
-    const obj = yield* skillIo(() => bucket.get(skillObjectKey(tenantId, clean)));
+  const cleanSlug = (slug: string) => Effect.try({ try: () => validateSkillSlug(slug), catch: skillValidationError });
+  const readStoredSkill = Effect.fn("Skills.readStored")(function*(bucket: R2Bucket, key: string) {
+    const obj = yield* skillIo(() => bucket.get(key));
     return obj ? parseSkillRecordJson(yield* skillIo(() => obj.text())) : null;
+  });
+  const getSkill = Effect.fn("Skills.get")(function*(tenantId: string, slug: string) {
+    const clean = yield* cleanSlug(slug);
+    return bucket
+      ? yield* readStoredSkill(bucket, skillObjectKey(tenantId, clean))
+      : memoryMap(tenantId).get(clean) ?? null;
   });
 
   const upsertSkill = Effect.fn("Skills.upsert")(function*(tenantId: string, slug: string, input: SkillUpsertInput) {
@@ -1078,17 +1083,15 @@ function skillStore(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
       updatedAt: now,
     };
 
-    if (!bucket) {
+    if (bucket) {
+      const writer = meterEnv ? abuseMeteredBucket(meterEnv, tenantId, bucket) : bucket;
+      yield* skillIo(() => writer.put(skillObjectKey(tenantId, record.slug), JSON.stringify(record), {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+        customMetadata: buildSkillCustomMetadata(record),
+      }));
+    } else {
       memoryMap(tenantId).set(record.slug, record);
-      return toSkillSummary(record);
     }
-
-    const writer = meterEnv ? abuseMeteredBucket(meterEnv, tenantId, bucket) : bucket;
-    yield* skillIo(() => writer.put(skillObjectKey(tenantId, record.slug), JSON.stringify(record), {
-      httpMetadata: { contentType: "application/json; charset=utf-8" },
-      customMetadata: buildSkillCustomMetadata(record),
-    }));
-
     return toSkillSummary(record);
   });
 
@@ -1098,16 +1101,12 @@ function skillStore(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
   ) {
     const prefixFilter = opts?.prefix?.trim() || "";
     const tagFilter = opts?.tag?.trim() || "";
+    const matches = (record: Pick<SkillSummary, "slug" | "tags">) =>
+      (!prefixFilter || record.slug.startsWith(prefixFilter)) && (!tagFilter || record.tags.includes(tagFilter));
+    const bySlug = (a: SkillSummary, b: SkillSummary) => compareSlug(a.slug, b.slug);
 
     if (!bucket) {
-      const out: SkillSummary[] = [];
-      for (const rec of memoryMap(tenantId).values()) {
-        if (prefixFilter && !rec.slug.startsWith(prefixFilter)) continue;
-        if (tagFilter && !rec.tags.includes(tagFilter)) continue;
-        out.push(toSkillSummary(rec));
-      }
-      out.sort((a, b) => compareSlug(a.slug, b.slug));
-      return out;
+      return [...memoryMap(tenantId).values()].filter(matches).map(toSkillSummary).sort(bySlug);
     }
 
     const basePrefix = tenantSkillsPrefix(tenantId);
@@ -1132,25 +1131,15 @@ function skillStore(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
     const summaries = yield* Effect.forEach(jsonObjects, (obj) => Effect.gen(function*() {
       const fromMeta = parseSkillSummaryFromCustomMetadata(obj.customMetadata);
       if (fromMeta) return fromMeta;
-      const bodyObj = yield* skillIo(() => bucket.get(obj.key));
-      if (!bodyObj) return null;
-      const rec = parseSkillRecordJson(yield* skillIo(() => bodyObj.text()));
+      const rec = yield* readStoredSkill(bucket, obj.key);
       return rec ? toSkillSummary(rec) : null;
     }), { concurrency: "unbounded" });
 
-    const out: SkillSummary[] = [];
-    for (const s of summaries) {
-      if (!s) continue;
-      if (prefixFilter && !s.slug.startsWith(prefixFilter)) continue;
-      if (tagFilter && !s.tags.includes(tagFilter)) continue;
-      out.push(s);
-    }
-    out.sort((a, b) => compareSlug(a.slug, b.slug));
-    return out;
+    return summaries.filter((summary): summary is SkillSummary => summary !== null && matches(summary)).sort(bySlug);
   });
 
   const deleteSkill = Effect.fn("Skills.delete")(function*(tenantId: string, slug: string) {
-    const clean = yield* Effect.try({ try: () => validateSkillSlug(slug), catch: skillValidationError });
+    const clean = yield* cleanSlug(slug);
     if (!bucket) {
       return { deleted: memoryMap(tenantId).delete(clean) };
     }
@@ -1168,21 +1157,10 @@ function skillStore(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
     const cleaned = selectors.map((s) => s.trim()).filter(Boolean);
     if (cleaned.length === 0) return [];
 
-    const hasGlob = cleaned.some((s) => s.includes("*"));
-    if (!hasGlob) {
-      const uniqueSlugs = [...new Set(cleaned)];
-      const records = yield* Effect.forEach(uniqueSlugs, (slug) =>
-        SKILL_SLUG_REGEX.test(slug) ? getSkill(tenantId, slug) : Effect.succeed(null), { concurrency: "unbounded" });
-      return records
-        .filter((r): r is SkillRecord => r !== null)
-        .sort((a, b) => compareSlug(a.slug, b.slug));
-    }
-
-    const summaries = yield* listSkills(tenantId);
-    const matched = selectSkillsBySelectors(summaries, cleaned);
-    if (matched.length === 0) return [];
-
-    const records = yield* Effect.forEach(matched, (m) => getSkill(tenantId, m.slug), { concurrency: "unbounded" });
+    const slugs = cleaned.some((s) => s.includes("*"))
+      ? selectSkillsBySelectors(yield* listSkills(tenantId), cleaned).map(({ slug }) => slug)
+      : [...new Set(cleaned)].filter((slug) => SKILL_SLUG_REGEX.test(slug));
+    const records = yield* Effect.forEach(slugs, (slug) => getSkill(tenantId, slug), { concurrency: "unbounded" });
     return records
       .filter((r): r is SkillRecord => r !== null)
       .sort((a, b) => compareSlug(a.slug, b.slug));

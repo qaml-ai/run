@@ -1,18 +1,13 @@
 import * as Clock from "effect/Clock";
-import * as Config from "effect/Config";
-import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { billingPage, creditPrice, isAutoTopUpReadOrOff, PURPOSE, StripeBillingService, type StripeObject } from "./billing-stripe.ts";
+import { billingPage, creditPrice, isAutoTopUpReadOrOff, PURPOSE, StripeBillingService, withStripeBilling, type StripeObject } from "./billing-stripe.ts";
 import { nextMonthStartUtc } from "./funding-guard.ts";
 import { isSuspended } from "./abuse-controls.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
-import { BillingConfig } from "./effect/config-billing.ts";
 import { DoSqlite } from "./effect/do-sqlite.ts";
-import { EgressHttpClient } from "./effect/egress.ts";
-import { BadRequestError, ConflictError, ForbiddenError, ProviderError, ServiceUnavailableError, toApiError, type DomainError } from "./effect/errors.ts";
+import { BadRequestError, ConflictError, ForbiddenError, ProviderError, toApiError } from "./effect/errors.ts";
 import type { AuthContext, Env } from "./types.ts";
 import type { TenantProfile } from "./tenant-do.ts";
 
@@ -73,25 +68,11 @@ const readSucceededIntent = Schema.decodeUnknownOption(Schema.Struct({
   metadata: Schema.Struct({ order: Schema.String }),
 }));
 
-function withStripe<A>(env: Env, request: Effect.Effect<A, DomainError, StripeBillingService>) {
-  let provider = ConfigProvider.fromUnknown(env);
-  if (env.STRIPE_BILLING_URL === "") {
-    provider = ConfigProvider.orElse(provider, ConfigProvider.fromUnknown({ STRIPE_BILLING_URL: "" }, { preserveEmptyStrings: true }));
-  }
-  const config = BillingConfig.layer.pipe(Layer.provide(ConfigProvider.layer(provider)));
-  return request.pipe(
-    Effect.provide(StripeBillingService.layer.pipe(Layer.provide(Layer.mergeAll(config, EgressHttpClient.layer)))),
-    Effect.mapError((error) => error instanceof Config.ConfigError
-      ? new ServiceUnavailableError({ code: "stripe_unavailable", message: "Stripe billing is not configured for this environment" })
-      : error),
-  );
-}
-
 const requestStripe = Effect.fn("AutoTopUp.requestStripe")((env: Env, path: string, body?: URLSearchParams, key?: string) =>
-  withStripe(env, StripeBillingService.use((stripe) => stripe.stripeRequest(path, body, key))));
+  withStripeBilling(env, StripeBillingService.use((stripe) => stripe.stripeRequest(path, body, key))));
 
 const fetchStripe = Effect.fn("AutoTopUp.fetchStripe")((env: Env, path: string, body?: URLSearchParams, key?: string) =>
-  withStripe(env, StripeBillingService.use((stripe) => stripe.stripeFetch(path, body, key))).pipe(
+  withStripeBilling(env, StripeBillingService.use((stripe) => stripe.stripeFetch(path, body, key))).pipe(
     Effect.catchCause(() => Effect.succeed(null)),
   ));
 
@@ -252,7 +233,7 @@ export class AutoTopUp {
       }
       this.write("threshold_cents=?, amount_cents=?, enabled=?, off_reason=?", Math.round(threshold * 100), cents,
         Number(enabled ?? r?.enabled ?? 0), enabled === false ? "turned_off" : enabled === true ? null : r?.off_reason ?? null);
-      if (turningOn) yield* Effect.promise(() => this.maybeTopUp());
+      if (turningOn) yield* this.maybeTopUpEffect();
     }
     return this.summary();
   });

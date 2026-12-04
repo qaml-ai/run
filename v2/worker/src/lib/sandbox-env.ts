@@ -124,12 +124,12 @@ const run = <A>(effect: Effect.Effect<A, ValidationError | ServiceUnavailableErr
  * grammar.
  */
 export function normalizeSystemPackages(list: unknown, field: string): string[] {
-  return run(normalizeSystemPackagesEffect(list, field));
+  try {
+    return packageList(list, field, "system");
+  } catch (cause) {
+    throw cause instanceof ValidationError ? toApiError(cause) : cause;
+  }
 }
-
-export const normalizeSystemPackagesEffect = Effect.fn("SandboxEnv.normalizeSystemPackages")(
-  (list: unknown, field: string) => checked(() => packageList(list, field, "system")),
-);
 
 function packageList(list: unknown, field: string, kind: PackageKind | "system"): string[] {
   if (list == null) return [];
@@ -281,21 +281,14 @@ export function systemPackages(env: SandboxEnvironment | null | undefined): stri
   return env?.packages?.system ?? [];
 }
 
-export const assertEnvironmentNetworkEffect = Effect.fn("SandboxEnv.assertNetwork")(function*(
-  env: SandboxEnvironment | null | undefined, network: NetworkPolicy | null | undefined, field = "sandbox.packages",
-) {
-  // A denylist reaches every host but its blocked ones, the registries included (unless it blocks them).
-  if (network && !isDenylist(network) && installsPackages(env) && !network.packageManagers) {
-    return yield* invalid(`\`${field}\` under a limited network needs \`network.packageManagers: true\`: the install reaches only the package-manager hosts`);
-  }
-});
-
 /**
  * A limited network must allow the package-manager hosts for an environment that installs packages, as Claude Managed
  * Agents requires `allow_package_managers`: the install runs under the agent's own network policy.
  */
 export function assertEnvironmentNetwork(env: SandboxEnvironment | null | undefined, network: NetworkPolicy | null | undefined, field = "sandbox.packages"): void {
-  run(assertEnvironmentNetworkEffect(env, network, field));
+  if (network && !isDenylist(network) && installsPackages(env) && !network.packageManagers) {
+    throw toApiError(invalid(`\`${field}\` under a limited network needs \`network.packageManagers: true\`: the install reaches only the package-manager hosts`));
+  }
 }
 
 function canonical(v: unknown): string {

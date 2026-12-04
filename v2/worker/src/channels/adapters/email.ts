@@ -209,13 +209,23 @@ async function readStored(ctx: Ctx, key: string): Promise<Uint8Array> {
   return bytes;
 }
 
+function missingSendBinding(): SendError {
+  return new SendError(
+    "Email sending is not configured on this deployment (the CHANNEL_EMAIL send_email binding)",
+    { permanent: true, code: "channel_email_not_configured" },
+  );
+}
+
+function replyReferences(references: string[], lastId: string): string {
+  const ids = [...new Set([...references, lastId])];
+  return (ids.length > MAX_REFERENCES ? [ids[0]!, ...ids.slice(1 - MAX_REFERENCES)] : ids).join(" ");
+}
+
 export const emailAdapter: ChannelAdapter = {
   manifest: EMAIL_MANIFEST,
 
   async connect(ctx) {
-    if (!ctx.sendEmail) {
-      throw new SendError("Email sending is not configured on this deployment (the CHANNEL_EMAIL send_email binding)", { permanent: true, code: "channel_email_not_configured" });
-    }
+    if (!ctx.sendEmail) throw missingSendBinding();
     return { account: { address: String(ctx.settings.address ?? "") } };
   },
 
@@ -252,13 +262,12 @@ export const emailAdapter: ChannelAdapter = {
     const verified = senderVerified(verdict, from);
     const recipient = (req.headers["x-envelope-to"] ?? "").toLowerCase();
     const messageId = messageIds(message.messageId)[0] ?? (message.messageId ? oneLine(message.messageId) : `${req.headers["x-raw-sha256"] ?? crypto.randomUUID()}@local`);
-    const earlier = [...messageIds(message.references), ...messageIds(message.inReplyTo)];
-    const root = messageIds(message.references)[0] ?? messageIds(message.inReplyTo)[0] ?? messageId;
+    const references = messageIds(message.references);
+    const replies = messageIds(message.inReplyTo);
+    const root = references[0] ?? replies[0] ?? messageId;
     const subject = oneLine(message.subject ?? "").slice(0, 500) || "(no subject)";
     const body = newText(message.text ?? (message.html ? htmlToText(message.html) : ""));
     const text = `Subject: ${subject}\n\n${body.length > MAX_TEXT ? `${body.slice(0, MAX_TEXT)}\n(message truncated)` : body}`.trim();
-    const refs = [...new Set([...messageIds(message.references), messageId])];
-    const kept = refs.length > MAX_REFERENCES ? [refs[0]!, ...refs.slice(refs.length - MAX_REFERENCES + 1)] : refs;
     const files = attachmentsOf(message).map((attachment, index) => ({
       ref: `${req.storedKey}#${index}`,
       name: fileName(attachment.filename, index),
@@ -279,11 +288,11 @@ export const emailAdapter: ChannelAdapter = {
       files,
       at: Date.now(),
       meta: {
-        aliases: [messageId, ...earlier].join(" "),
+        aliases: [messageId, ...references, ...replies].join(" "),
         replyTo: from,
         subject,
         lastMessageId: messageId,
-        references: kept.join(" "),
+        references: replyReferences(references, messageId),
         auth: verdict.available ? `spf=${verdict.spf ?? "none"} dkim=${verdict.dkim ?? "none"} dmarc=${verdict.dmarc ?? "none"}` : "unavailable",
       },
     };
@@ -300,9 +309,7 @@ export const emailAdapter: ChannelAdapter = {
   },
 
   async send(ctx, to: Target, part) {
-    if (!ctx.sendEmail) {
-      throw new SendError("Email sending is not configured on this deployment (the CHANNEL_EMAIL send_email binding)", { permanent: true, code: "channel_email_not_configured" });
-    }
+    if (!ctx.sendEmail) throw missingSendBinding();
     const meta = to.meta ?? {};
     const recipient = meta.replyTo;
     if (!recipient) throw new SendError("This email conversation has no address to reply to", { permanent: true, code: "no_recipient" });
@@ -345,9 +352,7 @@ export const emailAdapter: ChannelAdapter = {
       });
     }
     const id = messageIds(`<${String(sent.messageId).replace(/^<|>$/g, "")}>`)[0] ?? String(sent.messageId);
-    const nextRefs = [...new Set([...references, id])];
-    const keptRefs = nextRefs.length > MAX_REFERENCES ? [nextRefs[0]!, ...nextRefs.slice(nextRefs.length - MAX_REFERENCES + 1)] : nextRefs;
-    return { ref: id, meta: { aliases: id, lastMessageId: id, references: keptRefs.join(" ") } };
+    return { ref: id, meta: { aliases: id, lastMessageId: id, references: replyReferences(references, id) } };
   },
 
   pairLink(account, code) {

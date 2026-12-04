@@ -1,6 +1,7 @@
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { fetchWithoutRedirects, UnexpectedRedirect } from "./lib/no-redirect.ts";
@@ -41,10 +42,14 @@ const runWebhook = <A>(effect: Effect.Effect<A, WebhookIoError>) =>
   Effect.runPromise(effect.pipe(Effect.mapError((error) => error.cause)));
 
 // Delivery decides from the headers alone and retains the original timeout and redirect errors for classification.
-const postWebhook = Effect.fn("Webhooks.post")(function*(
+const postWebhook = Effect.fn("Webhooks.post")((
   url: string, headers: Record<string, string>, body: string, signal: AbortSignal,
-) {
-  return yield* webhookIo(() => fetchWithoutRedirects(fetch, url, { method: "POST", headers, body, signal }));
+) => webhookIo(() => fetchWithoutRedirects(fetch, url, { method: "POST", headers, body, signal })));
+const safeDestination = (env: Env, url: string) =>
+  Effect.try({ try: () => assertSafeWebhookUrl(url, env).toString(), catch: webhookError });
+const signPayload = Effect.fn("Webhooks.sign")(function*(env: Env, sealedSecret: string, payload: string) {
+  const secret = yield* webhookIo(() => openSecret(sealedSecret, vaultSecret(env)));
+  return yield* webhookIo(() => signWebhookPayload(payload, secret));
 });
 
 function retryableStatus(response: Response, required: boolean, sender: string): WebhookRetryableError | undefined {
@@ -69,35 +74,26 @@ export function parseRetryAfterMs(headerValue: string | null, now = Date.now()):
   return Math.min(MAX_WEBHOOK_RETRY_AFTER_MS, Math.max(1_000, parsedAt - now));
 }
 
-const createWebhookRecordEffect = Effect.fn("Webhooks.create")(function*(
-  env: Env,
-  tenantId: string,
-  input: { url: string; events?: unknown; secret?: string },
-): Effect.fn.Return<WebhookView & { secret: string }, WebhookIoError> {
-  yield* Effect.try({ try: () => assertSafeWebhookUrl(input.url, env), catch: webhookError });
-  return yield* webhookIo(() => getTenantStub(env, tenantId).createWebhook(input));
-});
-
 export async function createWebhookRecord(
   env: Env,
   tenantId: string,
   input: { url: string; events?: unknown; secret?: string },
 ): Promise<WebhookView & { secret: string }> {
-  return runWebhook(createWebhookRecordEffect(env, tenantId, input));
+  assertSafeWebhookUrl(input.url, env);
+  return getTenantStub(env, tenantId).createWebhook(input);
 }
-
-const listWebhookRecordsEffect = Effect.fn("Webhooks.list")((env: Env, tenantId: string) =>
-  webhookIo(() => getTenantStub(env, tenantId).listWebhooks()));
 
 export async function listWebhookRecords(env: Env, tenantId: string): Promise<WebhookView[]> {
-  return runWebhook(listWebhookRecordsEffect(env, tenantId));
+  return getTenantStub(env, tenantId).listWebhooks();
 }
 
+const isBoolean = Schema.is(Schema.Boolean);
+
 function parseWebhookPatch(env: Env, body: unknown): WebhookPatch {
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
+  if (!Predicate.isObject(body)) {
     throw new ApiError(400, "invalid_request", "Send a JSON object with url, events or enabled");
   }
-  const input = body as Record<string, unknown>;
+  const input = body;
   if ("secret" in input) {
     throw new ApiError(400, "invalid_request", "A webhook's secret can't be changed. Delete the webhook and add it again for a new secret.");
   }
@@ -109,7 +105,7 @@ function parseWebhookPatch(env: Env, body: unknown): WebhookPatch {
   // As on create (V2-L20): null or [] is every event.
   if (input.events !== undefined) patch.events = parseWebhookEvents(input.events);
   if (input.enabled !== undefined) {
-    if (typeof input.enabled !== "boolean") throw new ApiError(400, "invalid_request", "enabled must be true or false");
+    if (!isBoolean(input.enabled)) throw new ApiError(400, "invalid_request", "enabled must be true or false");
     patch.enabled = input.enabled;
   }
   if (!Object.keys(patch).length) throw new ApiError(400, "invalid_request", "Send at least one of url, events or enabled");
@@ -134,15 +130,12 @@ export async function updateWebhookRecord(env: Env, tenantId: string, webhookId:
   return runWebhook(updateWebhookRecordEffect(env, tenantId, webhookId, body));
 }
 
-const deleteWebhookRecordEffect = Effect.fn("Webhooks.delete")((env: Env, tenantId: string, webhookId: string) =>
-  webhookIo(() => getTenantStub(env, tenantId).deleteWebhook(webhookId)));
-
 export async function deleteWebhookRecord(
   env: Env,
   tenantId: string,
   webhookId: string,
 ): Promise<boolean> {
-  return runWebhook(deleteWebhookRecordEffect(env, tenantId, webhookId));
+  return getTenantStub(env, tenantId).deleteWebhook(webhookId);
 }
 
 const enqueueWebhookEventEffect = Effect.fn("Webhooks.enqueue")(function*(
@@ -318,10 +311,7 @@ const sendToWebhook = Effect.fn("Webhooks.sendToTarget")(function*(
       status, error, attempt, durationMs: Math.max(0, at - startedAt),
     };
   };
-  const safeUrl = yield* Effect.result(Effect.try({
-    try: () => assertSafeWebhookUrl(hook.url, env).toString(),
-    catch: webhookError,
-  }));
+  const safeUrl = yield* Effect.result(safeDestination(env, hook.url));
   if (safeUrl._tag === "Failure") {
     const error = safeUrl.failure.cause;
     if (error instanceof ApiError && error.code === "invalid_webhook_url") {
@@ -329,8 +319,7 @@ const sendToWebhook = Effect.fn("Webhooks.sendToTarget")(function*(
     }
     return yield* Effect.fail(safeUrl.failure);
   }
-  const secret = yield* webhookIo(() => openSecret(hook.sealedSecret, vaultSecret(env)));
-  const { signature, timestamp } = yield* webhookIo(() => signWebhookPayload(envelope, secret));
+  const { signature, timestamp } = yield* signPayload(env, hook.sealedSecret, envelope);
   const signal = withDeadline(EGRESS_DEADLINES.webhookMs);
   const sent = yield* Effect.result(postWebhook(safeUrl.success, {
     "Content-Type": "application/json",
@@ -443,13 +432,12 @@ export async function deliverWebhookMessage(
 /** How often a webhook that keeps working has its success recorded (V2-L12). */
 export const WEBHOOK_SUCCESS_RECORD_MS = 60_000;
 
-export const deliverChannelReplyMessageEffect = Effect.fn("Webhooks.deliverChannelReply")(function*(
+const deliverChannelReplyMessageEffect = Effect.fn("Webhooks.deliverChannelReply")(function*(
   env: Env,
   item: Extract<QueueMessagePayload, { kind: "channel_reply" }>,
 ): Effect.fn.Return<void, WebhookIoError> {
   if (!item.outboundUrl) return;
-  const outboundUrl = item.outboundUrl;
-  const safeUrl = yield* Effect.try({ try: () => assertSafeWebhookUrl(outboundUrl, env).toString(), catch: webhookError });
+  const safeUrl = yield* safeDestination(env, item.outboundUrl);
 
   const payload =
     item.channelKind === "slack"
@@ -472,9 +460,7 @@ export const deliverChannelReplyMessageEffect = Effect.fn("Webhooks.deliverChann
   };
 
   if (item.sealedSecret) {
-    const sealedSecret = item.sealedSecret;
-    const secret = yield* webhookIo(() => openSecret(sealedSecret, vaultSecret(env)));
-    const { signature } = yield* webhookIo(() => signWebhookPayload(payload, secret));
+    const { signature } = yield* signPayload(env, item.sealedSecret, payload);
     headers["X-CamelRun-Signature"] = signature;
   }
 

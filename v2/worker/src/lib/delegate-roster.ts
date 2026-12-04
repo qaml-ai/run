@@ -100,7 +100,7 @@ export function definitionOfChildKey(childKey: string): string | null {
 type DelegateArgs = { definition?: string; model?: string; instructions?: string; key?: string };
 const forbidden = (message: string) => new ForbiddenError({ code: "forbidden", message });
 
-export const assertDelegateAllowedEffect = Effect.fn("DelegateRoster.assertAllowed")(function*(
+const assertDelegateAllowedEffect = Effect.fn("DelegateRoster.assertAllowed")(function*(
   roster: DelegateRoster, args: DelegateArgs,
 ) {
   const listed = roster.definitions.join(", ") || "(none)";

@@ -425,8 +425,23 @@ class RepoDiffReadError extends Schema.TaggedError<RepoDiffReadError>()("RepoDif
 const repoRead = <A>(read: () => Promise<A>) =>
   Effect.tryPromise({ try: read, catch: (cause) => new RepoDiffReadError({ cause }) });
 const isBudget = Schema.is(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)));
+const identicalDiff = (from: string, to: string, fromTree?: string, toTree?: string): RepoDiffResult => ({
+  from, to,
+  ...(fromTree ? { fromTree } : {}),
+  ...(toTree ? { toTree } : {}),
+  identical: true,
+  summary: { added: 0, modified: 0, deleted: 0, totalFiles: 0 },
+  files: [],
+  truncated: false,
+});
 
-export const computeRepoDiffEffect = Effect.fn("RepoDiff.compute")(function*(
+function entriesByPath(entries: readonly CamelFsLsEntry[]): Map<string, CamelFsLsEntry> {
+  const files = new Map<string, CamelFsLsEntry>();
+  for (const entry of entries) if (entry.type === "file") files.set(entry.path, entry);
+  return files;
+}
+
+const computeRepoDiffEffect = Effect.fn("RepoDiff.compute")(function*(
   cfs: CamelFsClient,
   lineage: string,
   opts: RepoDiffOptions,
@@ -476,16 +491,7 @@ export const computeRepoDiffEffect = Effect.fn("RepoDiff.compute")(function*(
     (fromTarget.commit === toTarget.commit ||
       (fromTarget.tree && toTarget.tree && fromTarget.tree === toTarget.tree))
   ) {
-    return {
-      from: fromTarget.commit,
-      to: toTarget.commit,
-      ...(fromTarget.tree ? { fromTree: fromTarget.tree } : {}),
-      ...(toTarget.tree ? { toTree: toTarget.tree } : {}),
-      identical: true,
-      summary: { added: 0, modified: 0, deleted: 0, totalFiles: 0 },
-      files: [],
-      truncated: false,
-    };
+    return identicalDiff(fromTarget.commit, toTarget.commit, fromTarget.tree, toTarget.tree);
   }
 
   const [fromLs, toLs] = yield* Effect.all([
@@ -499,70 +505,31 @@ export const computeRepoDiffEffect = Effect.fn("RepoDiff.compute")(function*(
   const toTree = toTarget.tree ?? refs.find((r) => r.commit === toCommit)?.tree;
 
   if (!pathFilter && fromCommit === toCommit) {
-    return {
-      from: fromCommit,
-      to: toCommit,
-      ...(fromTree ? { fromTree } : {}),
-      ...(toTree ? { toTree } : {}),
-      identical: true,
-      summary: { added: 0, modified: 0, deleted: 0, totalFiles: 0 },
-      files: [],
-      truncated: false,
-    };
+    return identicalDiff(fromCommit, toCommit, fromTree, toTree);
   }
 
-  const fromMap = new Map<string, CamelFsLsEntry>();
-  for (const ent of fromLs.entries) {
-    if (ent.type === "file") fromMap.set(ent.path, ent);
-  }
-  const toMap = new Map<string, CamelFsLsEntry>();
-  for (const ent of toLs.entries) {
-    if (ent.type === "file") toMap.set(ent.path, ent);
-  }
+  const fromMap = entriesByPath(fromLs.entries);
+  const toMap = entriesByPath(toLs.entries);
 
   const allPaths = Array.from(new Set([...fromMap.keys(), ...toMap.keys()])).sort((a, b) =>
     a < b ? -1 : a > b ? 1 : 0,
   );
 
-  let added = 0;
-  let modified = 0;
-  let deleted = 0;
+  const counts = { added: 0, modified: 0, deleted: 0 };
   const files: RepoDiffFile[] = [];
 
   for (const filePath of allPaths) {
     const oldEnt = fromMap.get(filePath);
     const newEnt = toMap.get(filePath);
-    if (!oldEnt && newEnt) {
-      added++;
-      files.push({
-        path: filePath,
-        status: "added",
-        newHash: newEnt.hash || undefined,
-        newSize: newEnt.size,
-      });
-    } else if (oldEnt && !newEnt) {
-      deleted++;
-      files.push({
-        path: filePath,
-        status: "deleted",
-        oldHash: oldEnt.hash || undefined,
-        oldSize: oldEnt.size,
-      });
-    } else if (oldEnt && newEnt) {
-      // Zero blob reads for unchanged SHA-256 hashes!
-      if (oldEnt.hash && newEnt.hash && oldEnt.hash === newEnt.hash) {
-        continue;
-      }
-      modified++;
-      files.push({
-        path: filePath,
-        status: "modified",
-        oldHash: oldEnt.hash || undefined,
-        newHash: newEnt.hash || undefined,
-        oldSize: oldEnt.size,
-        newSize: newEnt.size,
-      });
-    }
+    // Skip unchanged hashes without reading either blob.
+    if (oldEnt?.hash && oldEnt.hash === newEnt?.hash) continue;
+    const status = !oldEnt ? "added" : !newEnt ? "deleted" : "modified";
+    counts[status]++;
+    files.push({
+      path: filePath, status,
+      ...(oldEnt ? { oldHash: oldEnt.hash || undefined, oldSize: oldEnt.size } : {}),
+      ...(newEnt ? { newHash: newEnt.hash || undefined, newSize: newEnt.size } : {}),
+    });
   }
 
   let truncated = false;
@@ -575,12 +542,8 @@ export const computeRepoDiffEffect = Effect.fn("RepoDiff.compute")(function*(
         file.binary = true;
         continue;
       }
-      if (usedBytes >= maxBytes) {
-        file.truncated = true;
-        truncated = true;
-        continue;
-      }
       if (
+        usedBytes >= maxBytes ||
         (file.oldSize !== undefined && file.oldSize > MAX_DIFF_FILE_BYTES) ||
         (file.newSize !== undefined && file.newSize > MAX_DIFF_FILE_BYTES)
       ) {
@@ -589,45 +552,16 @@ export const computeRepoDiffEffect = Effect.fn("RepoDiff.compute")(function*(
         continue;
       }
 
-      let oldText: string | null = null;
-      let newText: string | null = null;
-      let isBinary = false;
-
-      if (file.status === "added") {
-        const res = yield* repoRead(() => cfs.read(lineage, { at: toCommit, path: file.path }));
-        if (res.binary || res.content === null || isBinaryContent(res.content)) {
-          isBinary = true;
-        } else {
-          newText = res.content;
-        }
-      } else if (file.status === "deleted") {
-        const res = yield* repoRead(() => cfs.read(lineage, { at: fromCommit, path: file.path }));
-        if (res.binary || res.content === null || isBinaryContent(res.content)) {
-          isBinary = true;
-        } else {
-          oldText = res.content;
-        }
-      } else {
-        const [oldRes, newRes] = yield* Effect.all([
-          repoRead(() => cfs.read(lineage, { at: fromCommit, path: file.path })),
-          repoRead(() => cfs.read(lineage, { at: toCommit, path: file.path })),
-        ], { concurrency: "unbounded" });
-        if (
-          oldRes.binary ||
-          oldRes.content === null ||
-          isBinaryContent(oldRes.content) ||
-          newRes.binary ||
-          newRes.content === null ||
-          isBinaryContent(newRes.content)
-        ) {
-          isBinary = true;
-        } else {
-          oldText = oldRes.content;
-          newText = newRes.content;
-        }
-      }
-
-      if (isBinary) {
+      // Null means there is no file on that side. Undefined means a binary result.
+      const readText = (at: string, absent: boolean) => absent
+        ? Effect.succeed(null)
+        : repoRead(() => cfs.read(lineage, { at, path: file.path })).pipe(Effect.map(({ binary, content }) =>
+          binary || content === null || isBinaryContent(content) ? undefined : content,
+        ));
+      const [oldText, newText] = yield* Effect.all([
+        readText(fromCommit, file.status === "added"), readText(toCommit, file.status === "deleted"),
+      ], { concurrency: "unbounded" });
+      if (oldText === undefined || newText === undefined) {
         file.binary = true;
         continue;
       }
@@ -663,12 +597,7 @@ export const computeRepoDiffEffect = Effect.fn("RepoDiff.compute")(function*(
     ...(fromTree ? { fromTree } : {}),
     ...(toTree ? { toTree } : {}),
     identical: files.length === 0,
-    summary: {
-      added,
-      modified,
-      deleted,
-      totalFiles: added + modified + deleted,
-    },
+    summary: { ...counts, totalFiles: files.length },
     files,
     truncated,
   };

@@ -286,7 +286,7 @@ export async function sendOpsAlert(
   ));
 }
 
-export const runCanaryEffect = Effect.fn("Canary.run")(function*(env: Env, call: Call, scheduledTime: number) {
+const runCanaryEffect = Effect.fn("Canary.run")(function*(env: Env, call: Call, scheduledTime: number) {
   const key = env.CANARY_TENANT_KEY?.trim();
   const tenantId = canaryTenantId(key);
   if (!key || !tenantId) return [];
@@ -440,7 +440,7 @@ const queryAnalyticsRows = Effect.fn("Canary.queryAnalyticsRows")(function*(
   );
 });
 
-export const checkAnalyticsAlertsEffect = Effect.fn("Canary.checkAnalyticsAlerts")(function*(env: Env, scheduledTime: number) {
+const checkAnalyticsAlertsEffect = Effect.fn("Canary.checkAnalyticsAlerts")(function*(env: Env, scheduledTime: number) {
   const token = env.CF_ANALYTICS_API_TOKEN?.trim();
   if (!token) return [];
   const account = env.CF_ANALYTICS_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;

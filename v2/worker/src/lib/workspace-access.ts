@@ -186,7 +186,7 @@ export function workspaceReadOnlyError(path?: string): ApiError {
 
 type WorkspaceChanges = { puts?: Array<{ path: string }>; deletes?: string[]; moves?: Array<{ from: string; to: string }> };
 type WriteRequest = WorkspaceChanges & { wholeTree?: boolean };
-export const assertWorkspaceWritableEffect = Effect.fn("WorkspaceAccess.assertWritable")(function*(
+const assertWorkspaceWritableEffect = Effect.fn("WorkspaceAccess.assertWritable")(function*(
   access: WorkspaceAccess | undefined, req: WriteRequest,
 ) {
   if (!isRestricted(access)) return;

@@ -1,7 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { domainFailure } from "./api/support.ts";
 import { assertPlatformFunds, isInternalBilling, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
 import { withFundingReport } from "./funding-guard.ts";
 import { randomId } from "./crypto.ts";
@@ -15,8 +14,11 @@ import {
   owePendingModelCost,
   resolveTenantByokProvider,
   streamPiModel,
+  type MeteredResponse,
+  type PiModelStreamChunk,
+  type StreamPiModelRequest,
 } from "./pi/models.ts";
-import { canonicalJevModel, classifyWithJev, decisionModelSpec, type JevResult } from "./decision-classifiers.ts";
+import { canonicalDecisionModel, classifyWithJev, decisionModelSpec, type JevQuestion, type JevResult } from "./decision-classifiers.ts";
 import { modelErrorFromProvider } from "./pi/provider-errors.ts";
 import { assertMockModelAllowed } from "./lib/runtime-env.ts";
 import { settleUsageNow } from "./settlement.ts";
@@ -66,10 +68,7 @@ export interface DecisionResponse extends Partial<DecisionServedBy> {
   costUsd: number;
 }
 
-export type DecisionQuestion =
-  | { type: "noul"; instructions: string; criteria?: { true?: string; false?: string } }
-  | { type: "choice"; instructions: string; criteria: Record<string, string> }
-  | { type: "score"; instructions: string; criteria: string[] };
+export type DecisionQuestion = JevQuestion;
 
 export type DecisionState = string | Record<string, unknown> | unknown[];
 
@@ -242,10 +241,10 @@ function normalizeScoreMap(
  */
 export function resolveDecisionModel(env: Env, rawModel?: unknown): string {
   if (rawModel !== undefined) {
-    if (typeof rawModel !== "string" || !rawModel.trim()) {
+    if (!isText(rawModel) || !rawModel.trim()) {
       throw new ApiError(400, "invalid_request", "`model` must be a non-empty string");
     }
-    return canonicalJevModel(rawModel) ?? rawModel.trim();
+    return canonicalDecisionModel(rawModel) ?? rawModel.trim();
   }
   const envDefault = env.DEFAULT_MODEL?.trim();
   if (envDefault && (envDefault === "mock" || envDefault.startsWith("mock/"))) {
@@ -264,11 +263,10 @@ async function runJev(
   questions: Record<string, DecisionQuestion>,
   signal: AbortSignal | undefined,
 ): Promise<JevResult> {
-  const canonical = canonicalJevModel(model)!;
-  if (decisionModelSpec(canonical)?.host === "cloudflare") {
-    return mapDecisionHostError(signal, () =>
-      classifyWithJev({ canonicalModel: canonical, env, state, questions, ...(signal ? { signal } : {}) }),
-    );
+  const canonicalModel = canonicalDecisionModel(model)!;
+  const request = { canonicalModel, state, questions, ...(signal ? { signal } : {}) };
+  if (decisionModelSpec(canonicalModel)?.host === "cloudflare") {
+    return classifyDecisionHost({ ...request, env });
   }
   const byok = prefetchedCredentials?.openrouter ?? null;
   // A tenant record supplies its own key only; a key scope never falls back to the platform key.
@@ -280,69 +278,44 @@ async function runJev(
       `No API key configured for provider 'openrouter' (${model} runs on OpenRouter's System One API)`,
     );
   }
-  return mapDecisionHostError(signal, () =>
-    classifyWithJev({
-      canonicalModel: canonical,
-      apiKey,
-      ...(byok?.baseUrl ? { baseUrl: byok.baseUrl } : {}),
-      ...(byok?.headers ? { headers: byok.headers } : {}),
-      state,
-      questions,
-      ...(signal ? { signal } : {}),
-    }),
-  );
+  return classifyDecisionHost({
+    ...request,
+    apiKey,
+    ...(byok?.baseUrl ? { baseUrl: byok.baseUrl } : {}),
+    ...(byok?.headers ? { headers: byok.headers } : {}),
+  });
 }
 
-/** A host failure is a 502 model_error with the provider's message; our own errors (unavailable, mismatch) stay. */
-async function mapDecisionHostError<T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> {
+/** Map host errors using the scrubbed provider message. Keep unavailable and mismatch errors. */
+async function classifyDecisionHost(request: Parameters<typeof classifyWithJev>[0]): Promise<JevResult> {
   try {
-    return await call();
+    return await Effect.runPromise(classifyWithJev(request));
   } catch (err) {
-    if (signal?.aborted || err instanceof ApiError) throw err;
+    if (request.signal?.aborted || err instanceof ApiError) throw err;
     const shape = modelErrorFromProvider(err instanceof Error ? err.message : String(err));
     throw new ApiError(502, shape.code, shape.message, shape.providerError ? { providerError: shape.providerError } : undefined);
   }
 }
 
-function validateCommonOptions(req: DecisionCommonOptions): {
-  keyScope: string | null;
-  actor: string | undefined;
-  maxUsd: number | undefined;
-} {
-  let keyScope: string | null = null;
-  if (req.keyScope !== undefined && req.keyScope !== null) {
-    if (typeof req.keyScope !== "string") {
-      throw new ApiError(400, "invalid_request", "`keyScope` must be a string");
-    }
-    keyScope = req.keyScope.trim() || null;
-  }
+const isText = Schema.is(Schema.String);
+const isNumber = Schema.is(Schema.Number);
+const isBudget = Schema.is(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)));
 
-  let actor: string | undefined;
-  if (req.actor !== undefined && req.actor !== null) {
-    if (typeof req.actor !== "string") {
-      throw new ApiError(400, "invalid_request", "`actor` must be a string");
-    }
-    actor = req.actor.trim() || undefined;
-  } else if (req.subject !== undefined && req.subject !== null) {
-    if (typeof req.subject !== "string") {
-      throw new ApiError(400, "invalid_request", "`subject` must be a string");
-    }
-    actor = req.subject.trim() || undefined;
-  }
+function optionalText(value: unknown, field: string): string | undefined {
+  if (value == null) return undefined;
+  if (!isText(value)) throw new ApiError(400, "invalid_request", `\`${field}\` must be a string`);
+  return value;
+}
 
-  if (req.bucket !== undefined && req.bucket !== null && typeof req.bucket !== "string") {
-    throw new ApiError(400, "invalid_request", "`bucket` must be a string");
+function validateCommonOptions(req: DecisionCommonOptions) {
+  const keyScope = optionalText(req.keyScope, "keyScope")?.trim() || null;
+  const actor = req.actor == null ? optionalText(req.subject, "subject") : optionalText(req.actor, "actor");
+  optionalText(req.bucket, "bucket");
+  const { maxUsd } = req;
+  if (maxUsd !== undefined && !isBudget(maxUsd)) {
+    throw new ApiError(400, "invalid_request", "`maxUsd` must be a non-negative finite number");
   }
-
-  let maxUsd: number | undefined;
-  if (req.maxUsd !== undefined) {
-    if (typeof req.maxUsd !== "number" || !Number.isFinite(req.maxUsd) || req.maxUsd < 0) {
-      throw new ApiError(400, "invalid_request", "`maxUsd` must be a non-negative finite number");
-    }
-    maxUsd = req.maxUsd;
-  }
-
-  return { keyScope, actor, maxUsd };
+  return { keyScope, actor: actor?.trim() || undefined, maxUsd };
 }
 
 interface ValidatedDecisionItem {
@@ -357,7 +330,7 @@ function validateState(rawState: unknown): { stateText: string; stateForPrompt: 
     throw new ApiError(400, "invalid_request", "`state` is required");
   }
   let stateText: string;
-  if (typeof rawState === "string") {
+  if (isText(rawState)) {
     if (!rawState.trim()) {
       throw new ApiError(400, "invalid_request", "`state` must be a non-empty string");
     }
@@ -368,7 +341,7 @@ function validateState(rawState: unknown): { stateText: string; stateForPrompt: 
     } catch {
       throw new ApiError(400, "invalid_request", "`state` must be JSON-serializable");
     }
-    if (typeof stateText !== "string") {
+    if (!isText(stateText)) {
       throw new ApiError(400, "invalid_request", "`state` must be a non-empty string, object, or array");
     }
   } else {
@@ -412,7 +385,7 @@ function validateQuestions(rawQuestions: unknown): {
     if (!isPlainObject(raw)) {
       throw new ApiError(400, "invalid_request", `Question '${qid}' must be an object`);
     }
-    if (typeof raw.instructions !== "string" || !raw.instructions.trim()) {
+    if (!isText(raw.instructions) || !raw.instructions.trim()) {
       throw new ApiError(
         400,
         "invalid_request",
@@ -431,16 +404,13 @@ function validateQuestions(rawQuestions: unknown): {
             `Question '${qid}' noul \`criteria\` must be an object with optional \`true\`/\`false\` strings`,
           );
         }
-        if (raw.criteria.true !== undefined && typeof raw.criteria.true !== "string") {
-          throw new ApiError(400, "invalid_request", `Question '${qid}' criteria.true must be a string`);
+        criteria = {};
+        for (const key of ["true", "false"] as const) {
+          const value = raw.criteria[key];
+          if (value === undefined) continue;
+          if (!isText(value)) throw new ApiError(400, "invalid_request", `Question '${qid}' criteria.${key} must be a string`);
+          criteria[key] = value;
         }
-        if (raw.criteria.false !== undefined && typeof raw.criteria.false !== "string") {
-          throw new ApiError(400, "invalid_request", `Question '${qid}' criteria.false must be a string`);
-        }
-        criteria = {
-          ...(raw.criteria.true !== undefined ? { true: raw.criteria.true } : {}),
-          ...(raw.criteria.false !== undefined ? { false: raw.criteria.false } : {}),
-        };
       }
       normalized[qid] = { type: "noul", instructions, ...(criteria ? { criteria } : {}) };
     } else if (raw.type === "choice") {
@@ -476,7 +446,7 @@ function validateQuestions(rawQuestions: unknown): {
           );
         }
         const desc = raw.criteria[opt];
-        if (typeof desc !== "string") {
+        if (!isText(desc)) {
           throw new ApiError(
             400,
             "invalid_request",
@@ -503,14 +473,15 @@ function validateQuestions(rawQuestions: unknown): {
       }
       const criteria: string[] = [];
       for (let i = 0; i < raw.criteria.length; i++) {
-        if (typeof raw.criteria[i] !== "string") {
+        const description: unknown = raw.criteria[i];
+        if (!isText(description)) {
           throw new ApiError(
             400,
             "invalid_request",
             `Question '${qid}' score criteria[${i}] must be a string`,
           );
         }
-        criteria.push(raw.criteria[i] as string);
+        criteria.push(description);
       }
       normalized[qid] = { type: "score", instructions, criteria };
     } else {
@@ -562,6 +533,28 @@ function estimateStructuredItemTokens(item: ValidatedDecisionItem): {
   };
 }
 
+function choiceAnswer(keys: string[], weights: number[]): Extract<DecisionAnswer, { type: "choice" }> {
+  const normalized = normalizeProbabilitiesArray(weights);
+  const probabilities: Record<string, number> = {};
+  let choice = keys[0]!;
+  let confidence = -1;
+  for (const [i, key] of keys.entries()) {
+    const p = normalized[i]!;
+    probabilities[key] = p;
+    if (p > confidence) {
+      confidence = p;
+      choice = key;
+    }
+  }
+  return { type: "choice", choice, confidence, probabilities };
+}
+
+function scoreAnswer(weights: number[]): Extract<DecisionAnswer, { type: "score" }> {
+  const probabilities = normalizeProbabilitiesArray(weights);
+  const score = Number(probabilities.reduce((sum, p, i) => sum + i * p, 0).toFixed(6));
+  return { type: "score", score, confidence: Math.max(...probabilities), probabilities };
+}
+
 function computeDeterministicStructuredAnswers(
   stateText: string,
   questions: Record<string, DecisionQuestion>,
@@ -579,94 +572,43 @@ function computeDeterministicStructuredAnswers(
       const keys = Object.keys(q.criteria);
       const labelByKey = keys.map((k) => `${k} ${q.criteria[k] ?? ""}`.trim());
       const rawScores = computeDeterministicScores(stateText, labelByKey, q.instructions);
-      const probsArr = normalizeProbabilitiesArray(labelByKey.map((l) => rawScores[l] ?? 0));
-      const probabilities: Record<string, number> = {};
-      let bestChoice = keys[0]!;
-      let bestProb = -1;
-      for (let i = 0; i < keys.length; i++) {
-        const key = keys[i]!;
-        const p = probsArr[i]!;
-        probabilities[key] = p;
-        if (p > bestProb) {
-          bestProb = p;
-          bestChoice = key;
-        }
-      }
-      answers[qid] = {
-        type: "choice",
-        choice: bestChoice,
-        confidence: bestProb,
-        probabilities,
-      };
+      answers[qid] = choiceAnswer(keys, labelByKey.map((label) => rawScores[label] ?? 0));
     } else {
       const levels = q.criteria.map((c, idx) => `${idx} ${c}`.trim());
       const rawScores = computeDeterministicScores(stateText, levels, q.instructions);
-      const probabilities = normalizeProbabilitiesArray(levels.map((l) => rawScores[l] ?? 0));
-      const score = Number(probabilities.reduce((acc, p, i) => acc + i * p, 0).toFixed(6));
-      const confidence = Math.max(...probabilities);
-      answers[qid] = { type: "score", score, confidence, probabilities };
+      answers[qid] = scoreAnswer(levels.map((label) => rawScores[label] ?? 0));
     }
   }
   return answers;
+}
+
+function objectSchema(properties: Record<string, unknown>, required = Object.keys(properties)) {
+  return { type: "object", properties, required };
+}
+
+function numericFieldsSchema(keys: string[]) {
+  const properties: Record<string, unknown> = {};
+  for (const key of keys) properties[key] = { type: "number" };
+  return objectSchema(properties, keys);
 }
 
 function buildStructuredOutputSchema(
   questions: Record<string, DecisionQuestion>,
   questionIds: string[],
 ): Record<string, unknown> {
-  const answerProps: Record<string, Record<string, unknown>> = {};
+  const answerProps: Record<string, unknown> = {};
   for (const qid of questionIds) {
     const q = questions[qid]!;
     if (q.type === "noul") {
-      answerProps[qid] = {
-        type: "object",
-        properties: {
-          noul: { type: "number" },
-        },
-        required: ["noul"],
-      };
-    } else if (q.type === "choice") {
-      const optionKeys = Object.keys(q.criteria);
-      const optionProps: Record<string, Record<string, unknown>> = {};
-      for (const opt of optionKeys) {
-        optionProps[opt] = { type: "number" };
-      }
-      answerProps[qid] = {
-        type: "object",
-        properties: {
-          probabilities: {
-            type: "object",
-            properties: optionProps,
-            required: optionKeys,
-          },
-        },
-        required: ["probabilities"],
-      };
+      answerProps[qid] = numericFieldsSchema(["noul"]);
     } else {
-      answerProps[qid] = {
-        type: "object",
-        properties: {
-          probabilities: {
-            type: "array",
-            items: { type: "number" },
-          },
-        },
-        required: ["probabilities"],
-      };
+      const probabilities = q.type === "choice"
+        ? numericFieldsSchema(Object.keys(q.criteria))
+        : { type: "array", items: { type: "number" } };
+      answerProps[qid] = objectSchema({ probabilities });
     }
   }
-
-  return {
-    type: "object",
-    properties: {
-      answers: {
-        type: "object",
-        properties: answerProps,
-        required: questionIds,
-      },
-    },
-    required: ["answers"],
-  };
+  return objectSchema({ answers: objectSchema(answerProps, questionIds) });
 }
 
 const decodeDecisionJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
@@ -698,6 +640,10 @@ function answerMissing(qid: string, what: string): ApiError {
   return new ApiError(502, "decision_answer_missing", `The decision model returned no ${what} for question '${qid}'`);
 }
 
+function numberOrNaN(value: unknown): number {
+  return isNumber(value) ? value : NaN;
+}
+
 /** Every value the model gave is a number (negatives count as 0, like out-of-range noul is clamped), and some are > 0. */
 function positiveSum(values: number[]): boolean {
   return values.every((v) => Number.isFinite(v)) && values.reduce((a, b) => a + Math.max(0, b), 0) > 0;
@@ -716,37 +662,22 @@ function normalizeStructuredAnswers(
     const raw = container[qid];
 
     if (q.type === "noul") {
-      const rawNum = typeof raw === "number" ? raw : isPlainObject(raw) && typeof raw.noul === "number" ? raw.noul : NaN;
+      const value = isPlainObject(raw) ? raw.noul : raw;
+      const rawNum = numberOrNaN(value);
       if (!Number.isFinite(rawNum)) throw answerMissing(qid, "noul probability");
       answers[qid] = { type: "noul", noul: clamp01(rawNum) };
     } else if (q.type === "choice") {
       const keys = Object.keys(q.criteria);
       const rawMap = isPlainObject(raw) && isPlainObject(raw.probabilities) ? raw.probabilities : null;
-      const rawValues = keys.map((k) => (rawMap && typeof rawMap[k] === "number" ? (rawMap[k] as number) : NaN));
+      const rawValues = keys.map((key) => numberOrNaN(rawMap?.[key]));
       if (!rawMap || !positiveSum(rawValues)) throw answerMissing(qid, "choice probabilities");
-      const normalized = normalizeProbabilitiesArray(rawValues);
-      const probabilities: Record<string, number> = {};
-      let bestChoice = keys[0]!;
-      let bestProb = -1;
-      for (let i = 0; i < keys.length; i++) {
-        const key = keys[i]!;
-        const p = normalized[i]!;
-        probabilities[key] = p;
-        if (p > bestProb) {
-          bestProb = p;
-          bestChoice = key;
-        }
-      }
-      answers[qid] = { type: "choice", choice: bestChoice, confidence: bestProb, probabilities };
+      answers[qid] = choiceAnswer(keys, rawValues);
     } else {
       const len = q.criteria.length;
       const list = isPlainObject(raw) && Array.isArray(raw.probabilities) ? (raw.probabilities as unknown[]) : null;
-      const rawValues = list && list.length === len ? list.map((v) => (typeof v === "number" ? v : NaN)) : [];
+      const rawValues = list && list.length === len ? list.map(numberOrNaN) : [];
       if (rawValues.length !== len || !positiveSum(rawValues)) throw answerMissing(qid, "score probabilities");
-      const probabilities = normalizeProbabilitiesArray(rawValues);
-      const score = Number(probabilities.reduce((acc, p, i) => acc + i * p, 0).toFixed(6));
-      const confidence = Math.max(...probabilities);
-      answers[qid] = { type: "score", score, confidence, probabilities };
+      answers[qid] = scoreAnswer(rawValues);
     }
   }
 
@@ -799,6 +730,38 @@ interface DecisionItemUsage {
   costUsd: number;
 }
 
+type DecisionUsageChunk = Extract<PiModelStreamChunk, { type: "done" | "metered" }>;
+type DecisionStreamRequest = Omit<StreamPiModelRequest, "messages" | "temperature">;
+
+async function readDecisionStream(
+  request: DecisionStreamRequest,
+  input: string,
+  onUsage: (chunk: DecisionUsageChunk) => Promise<void>,
+): Promise<string> {
+  let text = "";
+  for await (const chunk of streamPiModel({
+    ...request,
+    messages: [{ role: "user", content: input, timestamp: Date.now() }],
+    ...(isReasoningModel(request.model) ? {} : { temperature: 0 }),
+  })) {
+    if (chunk.type === "text_delta") text += chunk.delta;
+    else if (chunk.type === "done" || chunk.type === "metered") await onUsage(chunk);
+  }
+  return text;
+}
+
+function pendingDecisionCost(chunk: MeteredResponse) {
+  if (!chunk.costPending && !chunk.costUnknown) return undefined;
+  return {
+    model: `${chunk.message.provider}/${chunk.message.model}`,
+    generationId: chunk.costPending?.generationId ?? null,
+  };
+}
+
+function oweDecisionCost(env: Env, tenantId: string, pending: NonNullable<ReturnType<typeof pendingDecisionCost>>) {
+  return owePendingModelCost(env, tenantId, { refId: `cost:dec:${randomId("d", 8)}`, ...pending, note: "POST /v2/decisions" });
+}
+
 async function evaluateStructuredItem(params: {
   env: Env;
   tenantId: string;
@@ -820,7 +783,7 @@ async function evaluateStructuredItem(params: {
   costUsd: number;
 }> {
   const { env, tenantId, model, keyScope, prefetchedCredentials, item, signal, onUsage } = params;
-  let pendingCost: { model: string; generationId: string | null } | undefined;
+  let pendingCost: ReturnType<typeof pendingDecisionCost>;
   const est = estimateStructuredItemTokens(item);
   let inputTokens = est.inputTokens;
   let outputTokens = est.outputTokens;
@@ -833,7 +796,7 @@ async function evaluateStructuredItem(params: {
     answers = computeDeterministicStructuredAnswers(item.stateText, item.questions, item.questionIds);
     costUsd = calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
     onUsage?.({ inputTokens, outputTokens, cacheReadTokens, costUsd });
-  } else if (canonicalJevModel(model)) {
+  } else if (canonicalDecisionModel(model)) {
     const questions: Record<string, DecisionQuestion> = {};
     for (const qid of item.questionIds) questions[qid] = item.questions[qid]!;
     const jev = await runJev(env, model, keyScope, prefetchedCredentials, item.stateForPrompt, questions, signal);
@@ -849,54 +812,39 @@ async function evaluateStructuredItem(params: {
       state: item.stateForPrompt,
     });
 
-    let rawText = "";
     let gotDone = false;
-    for await (const chunk of streamPiModel({
+    const rawText = await readDecisionStream({
       env,
       tenantId,
       model,
       keyScope,
       prefetchedCredentials,
       instructions: STRUCTURED_SYSTEM_PROMPT,
-      messages: [{ role: "user", content: userPayload, timestamp: Date.now() }],
       outputSchema,
-      ...(isReasoningModel(model) ? {} : { temperature: 0 }),
       signal,
       billingMode: params.isByok ? "byok" : "platform",
       ...(params.decisionId ? { runId: params.decisionId } : {}),
-    })) {
-      if (chunk.type === "text_delta") {
-        rawText += chunk.delta;
-      } else if (chunk.type === "metered") {
+    }, userPayload, async (chunk) => {
+      const pending = pendingDecisionCost(chunk);
+      if (chunk.type === "metered") {
         // MONEY: a failed response the provider billed (#1441); the stream throws next, so meter it here.
-        if ((chunk.costPending || chunk.costUnknown) && !params.isByok) {
-          await owePendingModelCost(env, tenantId, {
-            refId: `cost:dec:${randomId("d", 8)}`,
-            model: `${chunk.message.provider}/${chunk.message.model}`,
-            generationId: chunk.costPending?.generationId ?? null,
-            note: "POST /v2/decisions",
-          });
-        }
+        if (pending && !params.isByok) await oweDecisionCost(env, tenantId, pending);
         onUsage?.({
           inputTokens: chunk.inputTokens,
           outputTokens: chunk.outputTokens,
           cacheReadTokens: chunk.cacheReadTokens ?? 0,
           costUsd: chunk.costUsd,
         });
-      } else if (chunk.type === "done") {
-        gotDone = true;
-        inputTokens = chunk.inputTokens;
-        outputTokens = chunk.outputTokens;
-        cacheReadTokens = chunk.cacheReadTokens ?? 0;
-        responseCostUsd = chunk.costUsd;
-        if (chunk.costPending || chunk.costUnknown) {
-          pendingCost = { model: `${chunk.message.provider}/${chunk.message.model}`, generationId: chunk.costPending?.generationId ?? null };
-        }
+        return;
       }
-    }
-    if (pendingCost && !params.isByok) {
-      await owePendingModelCost(env, tenantId, { refId: `cost:dec:${randomId("d", 8)}`, ...pendingCost, note: "POST /v2/decisions" });
-    }
+      gotDone = true;
+      inputTokens = chunk.inputTokens;
+      outputTokens = chunk.outputTokens;
+      cacheReadTokens = chunk.cacheReadTokens ?? 0;
+      responseCostUsd = chunk.costUsd;
+      if (pending) pendingCost = pending;
+    });
+    if (pendingCost && !params.isByok) await oweDecisionCost(env, tenantId, pendingCost);
 
     costUsd = responseCostUsd ?? calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
     if (gotDone) {
@@ -913,41 +861,39 @@ async function evaluateStructuredItem(params: {
   return { answers, inputTokens, outputTokens, cacheReadTokens, costUsd };
 }
 
-const resolveProviderContextEffect = Effect.fn("Decisions.resolveProviderContext")(function*(
+async function resolveProviderContext(
   env: Env,
   tenantId: string,
   model: string,
   keyScope: string | null,
   billing?: PlatformBilling | null,
   maxUsd?: number,
-): Effect.fn.Return<{
+): Promise<{
   isByok: boolean;
   budgetUsd?: number;
   prefetchedCredentials?: Record<string, ProviderCredentials | null>;
-}, unknown> {
+}> {
   const ref = parsePiModelRef(model, env);
   if (ref.provider === "mock") {
-    yield* decisionIo(() => assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed()));
+    await assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
     return { isByok: false, budgetUsd: maxUsd };
   }
   // A Cloudflare-hosted decision model runs on the platform's Workers AI binding: there is no tenant key for it.
   const resolved = decisionModelSpec(model)?.host === "cloudflare"
     ? { isByok: false, prefetchedProvider: undefined }
-    : yield* decisionIo(() => resolveTenantByokProvider(env, tenantId, model, undefined, keyScope));
+    : await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
   if (resolved.isByok && !platformCreditReserve(env, tenantId)) {
-    yield* decisionIo(() => assertByokInfraFunds(env, tenantId, billing?.balanceUsd));
+    await assertByokInfraFunds(env, tenantId, billing?.balanceUsd);
   }
   let budgetUsd = maxUsd;
   if (!resolved.isByok) {
-    const profile = billing ?? (yield* decisionIo(() => getTenantStub(env, tenantId).getProfile()));
-    const available = yield* decisionIo(() =>
-      withFundingReport(env, { tenantId, model, billing: "platform", surface: "decision" },
-        () => assertPlatformFunds(profile, model, Boolean(platformCreditReserve(env, tenantId)))),
-    );
+    const profile = billing ?? (await getTenantStub(env, tenantId).getProfile());
+    const available = await withFundingReport(env, { tenantId, model, billing: "platform", surface: "decision" },
+      () => assertPlatformFunds(profile, model, Boolean(platformCreditReserve(env, tenantId))));
     if (Number.isFinite(available)) budgetUsd = Math.min(maxUsd ?? available, available);
   }
   assertPlatformModelPriced(model, resolved.isByok, env);
-  yield* decisionIo(() => assertModelCostResolved(env, tenantId, model, resolved.isByok));
+  await assertModelCostResolved(env, tenantId, model, resolved.isByok);
   return {
     isByok: resolved.isByok,
     budgetUsd,
@@ -955,10 +901,6 @@ const resolveProviderContextEffect = Effect.fn("Decisions.resolveProviderContext
       [ref.provider]: resolved.prefetchedProvider?.credentials ?? null,
     },
   };
-});
-
-function resolveProviderContext(...args: Parameters<typeof resolveProviderContextEffect>) {
-  return Effect.runPromise(resolveProviderContextEffect(...args));
 }
 
 /** A decision call's id: its settlement is `dec:<id>`, and its model calls' analytics carry it as the run id. */
@@ -966,21 +908,17 @@ function decisionId(): string {
   return randomId("d", 8);
 }
 
-async function settleDecisionUsage(params: {
+async function settleDecisionUsage(params: DecisionItemUsage & {
   env: Env;
   tenantId: string;
   model: string;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  costUsd: number;
   actor?: string;
   isByok: boolean;
   /** The decision's id (`decisionId()`), also its model calls' correlation id in analytics. */
   decisionId: string;
   /** Metered provider responses the charge covers (a batch's items); one when omitted. */
   responseCount?: number;
-}): Promise<void> {
+}, succeeded: boolean): Promise<void> {
   const { env, tenantId, model, inputTokens, outputTokens, cacheReadTokens, costUsd, actor, isByok } =
     params;
   if (costUsd <= 0 && inputTokens <= 0 && outputTokens <= 0) return;
@@ -988,7 +926,7 @@ async function settleDecisionUsage(params: {
   // One refId for every inline attempt, so a retry can never charge twice.
   // A BYOK decision paid its provider directly and used no VM time: the platform-paid amount is $0
   // (the catalog cost stays in the response for the caller's information), and usage is recorded as own-key.
-  await settleUsageNow(env, tenantId, {
+  const settled = settleUsageNow(env, tenantId, {
     refId: `dec:${params.decisionId}`,
     ...(params.responseCount !== undefined ? { responseCount: params.responseCount } : {}),
     model,
@@ -1001,6 +939,17 @@ async function settleDecisionUsage(params: {
     ...(actor ? { actor } : {}),
     ...(isByok ? { byok: true } : {}),
   }, "POST /v2/decisions");
+  if (succeeded) await settled;
+  else await settled.catch(() => {}); // Preserve the original failure after attempting settlement.
+}
+
+function assertDecisionBudget(
+  model: string, inputTokens: number, outputTokens: number, budgetUsd: number, batch = false,
+) {
+  if (calculateCostUsd(model, inputTokens, outputTokens) > budgetUsd) {
+    const subject = batch ? "decision batch" : "decision";
+    throw new ApiError(402, "spend_limit", `Estimated ${subject} cost exceeds available budget`);
+  }
 }
 
 async function runLegacyDecisionClassifier(
@@ -1010,7 +959,7 @@ async function runLegacyDecisionClassifier(
   signal?: AbortSignal,
   billing?: PlatformBilling | null,
 ): Promise<DecisionResponse> {
-  if (typeof req.input !== "string" || !req.input.trim()) {
+  if (!isText(req.input) || !req.input.trim()) {
     throw new ApiError(400, "invalid_request", "`input` must be a non-empty string");
   }
   if (!Array.isArray(req.choices) || req.choices.length === 0) {
@@ -1030,10 +979,7 @@ async function runLegacyDecisionClassifier(
 
   const { isByok, prefetchedCredentials, budgetUsd } = await resolveProviderContext(env, tenantId, model, keyScope, billing, maxUsd);
   if (budgetUsd !== undefined) {
-    const estimated = calculateCostUsd(model, inputTokens, outputTokens);
-    if (estimated > budgetUsd) {
-      throw new ApiError(402, "spend_limit", "Estimated decision cost exceeds available budget");
-    }
+    assertDecisionBudget(model, inputTokens, outputTokens, budgetUsd);
   }
 
   const id = decisionId();
@@ -1045,7 +991,7 @@ async function runLegacyDecisionClassifier(
     if (model === "mock" || model.startsWith("mock/")) {
       scores = computeDeterministicScores(req.input, choices, req.instructions);
       gotUsage = true;
-    } else if (canonicalJevModel(model)) {
+    } else if (canonicalDecisionModel(model)) {
       // One System One choice question over the choices; the input is the state.
       const jev = await runJev(
         env,
@@ -1072,25 +1018,12 @@ async function runLegacyDecisionClassifier(
       }
       scores = normalizeScoreMap(answer.probabilities, choices);
     } else {
-      const props: Record<string, Record<string, unknown>> = {};
-      for (const c of choices) {
-        props[c] = { type: "number" };
-      }
-      const schema: Record<string, unknown> = {
-        type: "object",
-        properties: {
-          choice: { type: "string", enum: choices },
-          scores: {
-            type: "object",
-            properties: props,
-            required: choices,
-          },
-        },
-        required: ["choice", "scores"],
-      };
+      const schema = objectSchema({
+        choice: { type: "string", enum: choices },
+        scores: numericFieldsSchema(choices),
+      });
 
-      let rawText = "";
-      for await (const chunk of streamPiModel({
+      const rawText = await readDecisionStream({
         env,
         tenantId,
         model,
@@ -1100,32 +1033,20 @@ async function runLegacyDecisionClassifier(
           req.instructions || "Classify the input into exactly one of the allowed choices.",
           `Allowed choices: ${JSON.stringify(choices)}. Return calibrated probabilities summing to 1.0 in 'scores'.`,
         ].join("\n"),
-        messages: [{ role: "user", content: req.input, timestamp: Date.now() }],
         outputSchema: schema,
-        ...(isReasoningModel(model) ? {} : { temperature: 0 }),
         signal,
         billingMode: isByok ? "byok" : "platform",
         runId: id,
-      })) {
-        if (chunk.type === "text_delta") {
-          rawText += chunk.delta;
-        } else if (chunk.type === "done" || chunk.type === "metered") {
-          // `metered`: a failed response the provider billed (#1441); the finally below settles it, then it throws.
-          gotUsage = true;
-          inputTokens = chunk.inputTokens;
-          outputTokens = chunk.outputTokens;
-          cacheReadTokens = chunk.cacheReadTokens ?? 0;
-          responseCostUsd = chunk.costUsd;
-          if ((chunk.costPending || chunk.costUnknown) && !isByok) {
-            await owePendingModelCost(env, tenantId, {
-              refId: `cost:dec:${randomId("d", 8)}`,
-              model: `${chunk.message.provider}/${chunk.message.model}`,
-              generationId: chunk.costPending?.generationId ?? null,
-              note: "POST /v2/decisions",
-            });
-          }
-        }
-      }
+      }, req.input, async (chunk) => {
+        // A failed metered response still reaches the settlement in finally.
+        gotUsage = true;
+        inputTokens = chunk.inputTokens;
+        outputTokens = chunk.outputTokens;
+        cacheReadTokens = chunk.cacheReadTokens ?? 0;
+        responseCostUsd = chunk.costUsd;
+        const pending = pendingDecisionCost(chunk);
+        if (pending && !isByok) await oweDecisionCost(env, tenantId, pending);
+      });
 
       const parsed = parseJsonObject(rawText) as {
         choice?: string;
@@ -1133,7 +1054,7 @@ async function runLegacyDecisionClassifier(
       } | null;
       // Only the model's own scores count: no made-up or uniform probabilities when they are missing.
       const rawScores = parsed?.scores && isPlainObject(parsed.scores) ? parsed.scores : null;
-      const values = choices.map((c) => (rawScores && typeof rawScores[c] === "number" ? (rawScores[c] as number) : NaN));
+      const values = choices.map((choice) => numberOrNaN(rawScores?.[choice]));
       if (!rawScores || !positiveSum(values)) {
         throw new ApiError(502, "decision_answer_missing", "The decision model returned no scores for the choices");
       }
@@ -1147,7 +1068,7 @@ async function runLegacyDecisionClassifier(
       const settledCostUsd = succeeded
         ? costUsd
         : (responseCostUsd ?? calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens));
-      const settle = settleDecisionUsage({
+      await settleDecisionUsage({
         env,
         tenantId,
         model,
@@ -1158,12 +1079,7 @@ async function runLegacyDecisionClassifier(
         actor,
         isByok,
         decisionId: id,
-      });
-      if (succeeded) {
-        await settle;
-      } else {
-        await settle.catch(() => {});
-      }
+      }, succeeded);
     }
   }
 
@@ -1199,11 +1115,8 @@ async function runStructuredDecision(
 
   const { isByok, prefetchedCredentials, budgetUsd } = await resolveProviderContext(env, tenantId, model, keyScope, billing, maxUsd);
   if (budgetUsd !== undefined) {
-    const est = estimateStructuredItemTokens(item);
-    const estimated = calculateCostUsd(model, est.inputTokens, est.outputTokens);
-    if (estimated > budgetUsd) {
-      throw new ApiError(402, "spend_limit", "Estimated decision cost exceeds available budget");
-    }
+    const { inputTokens, outputTokens } = estimateStructuredItemTokens(item);
+    assertDecisionBudget(model, inputTokens, outputTokens, budgetUsd);
   }
   const usageRef: { current: DecisionItemUsage | null } = { current: null };
   const id = decisionId();
@@ -1228,23 +1141,15 @@ async function runStructuredDecision(
   } finally {
     const billedUsage = usageRef.current;
     if (billedUsage) {
-      const settle = settleDecisionUsage({
+      await settleDecisionUsage({
         env,
         tenantId,
         model,
-        inputTokens: billedUsage.inputTokens,
-        outputTokens: billedUsage.outputTokens,
-        cacheReadTokens: billedUsage.cacheReadTokens,
-        costUsd: billedUsage.costUsd,
+        ...billedUsage,
         actor,
         isByok,
         decisionId: id,
-      });
-      if (succeeded) {
-        await settle;
-      } else {
-        await settle.catch(() => {});
-      }
+      }, succeeded);
     }
   }
 
@@ -1300,10 +1205,7 @@ async function runStructuredBatchDecision(
         // Invalid items will return per-item errors and are not billed
       }
     }
-    const estimated = calculateCostUsd(model, estInput, estOutput);
-    if (estimated > budgetUsd) {
-      throw new ApiError(402, "spend_limit", "Estimated decision batch cost exceeds available budget");
-    }
+    assertDecisionBudget(model, estInput, estOutput, budgetUsd, true);
   }
 
   const results = new Array<StructuredBatchItemResult>(req.items.length);
@@ -1370,7 +1272,7 @@ async function runStructuredBatchDecision(
   } finally {
     const settledCostUsd = succeeded ? roundedCostUsd : Number(totalCostUsd.toFixed(8));
     if (settledCostUsd > 0 || totalInputTokens > 0 || totalOutputTokens > 0) {
-      const settle = settleDecisionUsage({
+      await settleDecisionUsage({
         env,
         tenantId,
         model,
@@ -1382,12 +1284,7 @@ async function runStructuredBatchDecision(
         isByok,
         decisionId: id,
         responseCount: responses,
-      });
-      if (succeeded) {
-        await settle;
-      } else {
-        await settle.catch(() => {});
-      }
+      }, succeeded);
     }
   }
 
@@ -1409,12 +1306,6 @@ export async function runDecisionClassifier(
   return Effect.runPromise(runDecision(env, tenantId, req, signal));
 }
 
-export function runDecisionClassifierEffect(
-  env: Env, tenantId: string, req: DecisionEndpointRequest, signal?: AbortSignal,
-) {
-  return runDecision(env, tenantId, req, signal).pipe(Effect.mapError(domainFailure));
-}
-
 const runDecision = Effect.fn("Decisions.run")(function*(
   env: Env, tenantId: string, req: DecisionEndpointRequest, signal?: AbortSignal,
 ): Effect.fn.Return<DecisionEndpointResponse, unknown> {
@@ -1422,18 +1313,18 @@ const runDecision = Effect.fn("Decisions.run")(function*(
     if (!isPlainObject(req)) {
       throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
     }
-    const models = parseFallbackModels(req as DecisionCommonOptions);
+    const models = parseFallbackModels(req);
     // The caller's model and every fallback it listed are checked up front: a retired one is refused with
     // model_retired before any call, rather than tried, failed and skipped over to the next.
     for (const m of [req.model, ...models]) {
-      if (typeof m === "string" && !requestsDefaultModel(m)) assertModelNotRetired(resolveDecisionModel(env, m), env);
+      if (isText(m) && !requestsDefaultModel(m)) assertModelNotRetired(resolveDecisionModel(env, m), env);
     }
     return models;
   });
   const failed: NonNullable<DecisionServedBy["fallbackFrom"]> = [];
   for (let attempt = 0; ; attempt++) {
     const raw = attempt === 0 ? req.model : fallbacks[attempt - 1];
-    const wantsDefault = raw === undefined || (typeof raw === "string" && requestsDefaultModel(raw));
+    const wantsDefault = raw === undefined || (isText(raw) && requestsDefaultModel(raw));
     const profile = wantsDefault
       ? yield* decisionIo(() => getTenantStub(env, tenantId).getProfile())
       : undefined;
@@ -1481,7 +1372,7 @@ const FALLBACK_ELIGIBLE = new Set([
 function parseFallbackModels(req: DecisionCommonOptions): string[] {
   const raw = req.fallbackModels ?? req.fallback_models;
   if (raw === undefined) return [];
-  if (!Array.isArray(raw) || raw.length > 3 || raw.some((m) => typeof m !== "string" || !m.trim())) {
+  if (!Array.isArray(raw) || raw.length > 3 || raw.some((m) => !isText(m) || !m.trim())) {
     throw new ApiError(400, "invalid_request", "`fallbackModels` must be a list of at most 3 model ids");
   }
   return raw.map((m) => m.trim());

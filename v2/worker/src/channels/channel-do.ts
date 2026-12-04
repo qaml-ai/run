@@ -5,12 +5,9 @@ import * as Schema from "effect/Schema";
 import { configJsonNeedsSealing, sealConfigJson } from "../lib/tool-header-seal.ts";
 import { getAgentStub } from "../agent-do.ts";
 import { CamelFsClient } from "../camelfs.ts";
+import { bytesToBase64 } from "../camelfs/objects.ts";
 import { openSecret, randomId, vaultSecret } from "../crypto.ts";
 import { DoSqlite, type SqlStorageError } from "../effect/do-sqlite.ts";
-import {
-  BadRequestError, ConflictError, ForbiddenError, InternalDefectError, NotFoundError, PayloadTooLargeError,
-  RateLimitError, UnauthorizedError, toApiError,
-} from "../effect/errors.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import { ApiError, extractApiError, type Env, type QueueMessagePayload, type RunFile, type RunRecord } from "../types.ts";
 import { adapterAgentKey, ensureChannelAgent } from "./agents.ts";
@@ -138,12 +135,14 @@ const decodePairing = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Nu
 const decodeSend = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Struct({ queued: Schema.Number, conversation: Schema.String, thread: NullableText })));
 const decodeStringMap = Schema.decodeUnknownEffect(Schema.fromJsonString(StringMap));
 const decodeStrings = Schema.decodeUnknownEffect(Schema.fromJsonString(StringList));
+const isText = Schema.is(Schema.String);
 
 function runStorage<A>(effect: Effect.Effect<A, SqlStorageError | Schema.SchemaError>): A {
-  return Effect.runSync(effect.pipe(Effect.mapError((cause) => {
-    if (cause._tag === "SqlStorageError" && cause.cause instanceof ApiError) return cause.cause;
-    return toApiError(new InternalDefectError({ code: "channel_storage_error", message: "Channel storage operation failed", cause }));
-  })));
+  const result = Effect.runSync(Effect.result(effect));
+  if (result._tag === "Success") return result.success;
+  const failure = result.failure;
+  if (failure._tag === "SqlStorageError" && failure.cause instanceof ApiError) throw failure.cause;
+  throw new ApiError(500, "channel_storage_error", "Channel storage operation failed");
 }
 
 const nowMillis = () => Effect.runSync(Clock.currentTimeMillis);
@@ -267,6 +266,10 @@ export class ChannelDO extends DurableObject<Env> {
     this.#exec("DELETE FROM kv WHERE k = ?1", key);
   }
 
+  private claimDelivery(key: string, at: number): boolean {
+    return this.#exec("INSERT INTO dedupe (event_id, at) VALUES (?1, ?2) ON CONFLICT DO NOTHING RETURNING event_id", key, at).length > 0;
+  }
+
   /** The event log: never bodies. `detail` is a short machine-readable reason. */
   private log(type: string, outcome: string, fields: { eventId?: string; conversation?: string; detail?: string; who?: Who; changes?: string[] } = {}): void {
     const { who, changes } = fields;
@@ -335,7 +338,7 @@ export class ChannelDO extends DurableObject<Env> {
     }
     // A channel created before ChannelDO existed (legacy http): pull its record once.
     const record = await getTenantStub(this.env, tenantId).getChannelRuntime(channelId);
-    if (!record) throw toApiError(new NotFoundError({ code: "channel_not_found", message: `Channel '${channelId}' not found` }));
+    if (!record) throw new ApiError(404, "channel_not_found", `Channel '${channelId}' not found`);
     this.kvSet("config", JSON.stringify(record));
     this.cfg = record;
     return record;
@@ -400,9 +403,9 @@ export class ChannelDO extends DurableObject<Env> {
 
   private whoNow(cfg: ChannelRuntimeConfig, event: InboundEvent): Who {
     const who: Who = {};
-    if (event.kind === "uninstall" || typeof event.sender?.id !== "string") return who;
+    if (event.kind === "uninstall" || !isText(event.sender?.id)) return who;
     who.sender = { id: event.sender.id };
-    if (typeof event.thread?.id === "string") who.thread = event.thread.id;
+    if (isText(event.thread?.id)) who.thread = event.thread.id;
     if (cfg.adapter === "telegram") {
       who.sender.name = event.sender.handle ?? event.sender.name;
       if (event.conversation.type !== "dm") who.place = event.conversation.title;
@@ -456,7 +459,7 @@ export class ChannelDO extends DurableObject<Env> {
    */
   async ingest(input: { tenantId: string; channelId: string; request: RawRequest }): Promise<RawResponse> {
     const cfg = await this.loadConfig(input.tenantId, input.channelId);
-    if (!cfg.adapter || cfg.adapter === "http") throw toApiError(new BadRequestError({ code: "invalid_request", message: "This channel is not an adapter channel" }));
+    if (!cfg.adapter || cfg.adapter === "http") throw new ApiError(400, "invalid_request", "This channel is not an adapter channel");
     const adapter = getAdapter(cfg.adapter);
     const ctx = await this.ctxFor(cfg);
     const { credentials, webhookSecret } = await this.openSecrets(cfg);
@@ -471,12 +474,12 @@ export class ChannelDO extends DurableObject<Env> {
         return parsed.respond;
       }
       this.log("inbound", "rejected", { detail: "pending_credentials" });
-      throw toApiError(new ConflictError({ code: "channel_pending_credentials", message: "This channel is waiting for its credentials" }));
+      throw new ApiError(409, "channel_pending_credentials", "This channel is waiting for its credentials");
     }
     this.assertNotDisabled(cfg);
     if (!(await adapter.verify(ctx, input.request, verifySecret))) {
       this.log("inbound", "rejected", { detail: "invalid_signature" });
-      throw toApiError(new UnauthorizedError({ code: "invalid_signature", message: "Channel request signature is invalid" }));
+      throw new ApiError(401, "invalid_signature", "Channel request signature is invalid");
     }
     const { events, respond } = await adapter.parse(ctx, input.request);
     const now = nowMillis();
@@ -484,10 +487,7 @@ export class ChannelDO extends DurableObject<Env> {
     this.#transaction(() => {
       for (const event of events) {
         const who = this.whoNow(cfg, event);
-        const fresh = this.#exec(
-          "INSERT INTO dedupe (event_id, at) VALUES (?1, ?2) ON CONFLICT DO NOTHING RETURNING event_id", event.id, now,
-        ).length > 0;
-        if (!fresh) {
+        if (!this.claimDelivery(event.id, now)) {
           this.log("inbound", "duplicate", { eventId: event.id, who });
           continue;
         }
@@ -525,7 +525,7 @@ export class ChannelDO extends DurableObject<Env> {
   }): Promise<Record<string, unknown>> {
     const cfg = await this.loadConfig(input.tenantId, input.channelId);
     if (cfg.adapter && cfg.adapter !== "http") {
-      throw toApiError(new BadRequestError({ code: "invalid_request", message: `This is a ${cfg.adapter} channel; its platform posts to it` }));
+      throw new ApiError(400, "invalid_request", `This is a ${cfg.adapter} channel; its platform posts to it`);
     }
     this.assertNotDisabled(cfg);
     return processHttpInbound(this.env, cfg, {
@@ -534,9 +534,7 @@ export class ChannelDO extends DurableObject<Env> {
       ...(input.authenticatedTenantId ? { authenticatedTenantId: input.authenticatedTenantId } : {}),
       wait: input.wait,
     }, {
-      claim: async key => this.#exec(
-        "INSERT INTO dedupe (event_id, at) VALUES (?1, ?2) ON CONFLICT DO NOTHING RETURNING event_id", `http:${key}`, nowMillis(),
-      ).length > 0,
+      claim: async key => this.claimDelivery(`http:${key}`, nowMillis()),
       release: async key => { this.#exec("DELETE FROM dedupe WHERE event_id = ?1", `http:${key}`); },
       log: (outcome, fields) => this.log("inbound", outcome, fields),
     });
@@ -645,12 +643,13 @@ export class ChannelDO extends DurableObject<Env> {
         this.#exec("UPDATE inbox SET state = 'done' WHERE id = ?1", row.id);
       } catch (error) {
         const attempts = row.attempts + 1;
-        const code = extractApiError(error)?.code ?? (error as Error)?.name ?? "error";
-        const permanent = (extractApiError(error)?.status ?? 500) < 500 && code !== "rate_limited";
+        const apiError = extractApiError(error);
+        const code = apiError?.code ?? (error as Error)?.name ?? "error";
+        const permanent = (apiError?.status ?? 500) < 500 && code !== "rate_limited";
         if (permanent || attempts >= INBOX_MAX_ATTEMPTS) {
           this.#exec("UPDATE inbox SET state = 'failed', attempts = ?2 WHERE id = ?1", row.id, attempts);
           this.log("turn", "failed", { eventId: row.event_id, conversation: event.conversation.id, detail: `${code}: ${(error as Error)?.message ?? ""}`, who });
-          await this.notifyFailure(cfg, event, code).catch(() => {});
+          await this.notifyFailure(event, code).catch(() => {});
         } else {
           this.#exec("UPDATE inbox SET attempts = ?2, next_at = ?3 WHERE id = ?1", row.id, attempts, nowMillis() + 2_000 * 2 ** attempts);
           this.log("turn", "retry", { eventId: row.event_id, detail: code, who });
@@ -661,7 +660,7 @@ export class ChannelDO extends DurableObject<Env> {
   }
 
   /** A turn that could not start tells the sender so, once: never a silent drop. */
-  private async notifyFailure(cfg: ChannelRuntimeConfig, event: InboundEvent, code: string): Promise<void> {
+  private async notifyFailure(event: InboundEvent, code: string): Promise<void> {
     if (event.kind !== "message" && event.kind !== "command") return;
     const target = this.targetFor(event);
     const key = this.targetKey(target);
@@ -722,7 +721,7 @@ export class ChannelDO extends DurableObject<Env> {
 
   private conversationKey(cfg: ChannelRuntimeConfig, event: InboundEvent, target: Target): string {
     const conversation = target.conversation;
-    const thread = typeof target.thread === "string" ? target.thread : "-";
+    const thread = isText(target.thread) ? target.thread : "-";
     switch (cfg.scope) {
       case "user": return `u:${event.sender.id}`;
       case "chat": return `c:${conversation}`;
@@ -884,7 +883,7 @@ export class ChannelDO extends DurableObject<Env> {
     const { files, notes } = await this.storeInboundFiles(cfg, adapter, event, agentId, who);
     const origin: ChannelOrigin = {
       channel: { id: cfg.id, kind: cfg.adapter! },
-      conversation: { id: target.conversation, type: event.conversation.type, ...(typeof target.thread === "string" ? { thread: target.thread } : {}) },
+      conversation: { id: target.conversation, type: event.conversation.type, ...(isText(target.thread) ? { thread: target.thread } : {}) },
       from: {
         id: event.sender.id, ...(event.sender.handle ? { handle: event.sender.handle } : {}),
         ...(event.sender.name ? { name: event.sender.name } : {}), verified: event.sender.verified,
@@ -958,7 +957,7 @@ export class ChannelDO extends DurableObject<Env> {
   /** A fresh single-use pairing code (24 hours). The first sender who presents it becomes the owner. */
   async newPairingCode(): Promise<{ code: string; expiresAt: number; pairUrl: string | null }> {
     const cfg = this.cfg ?? this.readConfig();
-    if (!cfg) throw toApiError(new NotFoundError({ code: "channel_not_found", message: "Channel is not configured" }));
+    if (!cfg) throw new ApiError(404, "channel_not_found", "Channel is not configured");
     const code = randomId("pair", 9).replace(/^pair_/, "");
     const expiresAt = nowMillis() + PAIRING_TTL_MS;
     this.kvSet("pairing", JSON.stringify({ code, expiresAt }));
@@ -1089,8 +1088,8 @@ export class ChannelDO extends DurableObject<Env> {
     if (message.type === "input_required" && message.input) {
       const input = message.input;
       const prompt = input.prompt ?? {};
-      const question = typeof prompt.question === "string" ? prompt.question
-        : typeof prompt.tool === "string" ? `Approve the call to ${prompt.tool}?`
+      const question = isText(prompt.question) ? prompt.question
+        : isText(prompt.tool) ? `Approve the call to ${prompt.tool}?`
         : input.kind === "approval" ? "The agent asks for approval." : "The agent has a question.";
       const options = Array.isArray(prompt.options) ? (prompt.options as unknown[]).map(String).slice(0, 10) : [];
       this.#exec(
@@ -1112,7 +1111,7 @@ export class ChannelDO extends DurableObject<Env> {
       return;
     }
     if (message.type === "completed") {
-      await this.finishTurn(cfg, adapter, turn, message.text ?? "");
+      await this.finishTurn(adapter, turn, message.text ?? "");
       this.log("turn", "completed", { detail: message.runId });
       return;
     }
@@ -1127,27 +1126,21 @@ export class ChannelDO extends DurableObject<Env> {
   }
 
   /** The final reply: finish the stream, then the rest as ordered outbox parts. */
-  private async finishTurn(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, turn: TurnRow, text: string): Promise<void> {
+  private async finishTurn(adapter: ChannelAdapter, turn: TurnRow, text: string): Promise<void> {
     this.#exec("UPDATE turns SET status = 'done' WHERE run_id = ?1", turn.run_id);
-    const max = adapter.manifest.capabilities.maxTextLength;
-    if (!text.trim()) {
-      if (turn.stream_ref && turn.stream_mode === "native") {
-        this.enqueue(turn.target_key, turn.run_id, { op: "stream_end", ref: turn.stream_ref, text: "", streamLen: turn.stream_len });
-      }
-      this.log("turn", "empty_reply", { detail: turn.run_id });
-      return;
-    }
+    const hasText = Boolean(text.trim());
     if (turn.stream_ref && turn.stream_mode === "native") {
-      this.enqueue(turn.target_key, turn.run_id, { op: "stream_end", ref: turn.stream_ref, text, streamLen: turn.stream_len });
-      return;
+      this.enqueue(turn.target_key, turn.run_id, {
+        op: "stream_end", ref: turn.stream_ref, text: hasText ? text : "", streamLen: turn.stream_len,
+      });
+    } else if (hasText) {
+      const chunks = splitMarkdown(text, adapter.manifest.capabilities.maxTextLength);
+      if (turn.stream_ref && turn.stream_mode === "edit") {
+        this.enqueue(turn.target_key, turn.run_id, { op: "edit", ref: turn.stream_ref, part: { type: "text", markdown: chunks.shift()! } });
+      }
+      for (const markdown of chunks) this.enqueue(turn.target_key, turn.run_id, { op: "send", part: { type: "text", markdown } });
     }
-    const chunks = splitMarkdown(text, max);
-    if (turn.stream_ref && turn.stream_mode === "edit") {
-      this.enqueue(turn.target_key, turn.run_id, { op: "edit", ref: turn.stream_ref, part: { type: "text", markdown: chunks[0]! } });
-      for (const chunk of chunks.slice(1)) this.enqueue(turn.target_key, turn.run_id, { op: "send", part: { type: "text", markdown: chunk } });
-      return;
-    }
-    for (const chunk of chunks) this.enqueue(turn.target_key, turn.run_id, { op: "send", part: { type: "text", markdown: chunk } });
+    if (!hasText) this.log("turn", "empty_reply", { detail: turn.run_id });
   }
 
   private readTurn(runId: string): TurnRow | null {
@@ -1196,7 +1189,7 @@ export class ChannelDO extends DurableObject<Env> {
     const max = adapter.manifest.capabilities.maxTextLength;
     const mode = turn.stream_mode ?? (adapter.stream ? "native" : adapter.manifest.capabilities.edit ? "edit" : "none");
     if (mode === "none") return;
-    if (!this.takeTokens(adapter, target, now)) return;
+    if (this.bucketWait(adapter, target, now) !== 0) return;
     try {
       if (mode === "native" && adapter.stream) {
         if (!turn.stream_ref) {
@@ -1206,11 +1199,10 @@ export class ChannelDO extends DurableObject<Env> {
             this.#exec("UPDATE turns SET stream_mode = ?2 WHERE run_id = ?1", turn.run_id, adapter.manifest.capabilities.edit ? "edit" : "none");
             return;
           }
-          this.#exec("UPDATE turns SET stream_mode = 'native', stream_ref = ?2, stream_len = ?3, last_edit_at = ?4, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, started.ref, text.length, now);
-          this.log("stream", "started", { detail: "native" });
+          this.recordStreamProgress(turn, text.length, now, { mode, ref: started.ref });
         } else {
           await adapter.stream.append(ctx, target, turn.stream_ref, { delta: text.slice(turn.stream_len), full: text });
-          this.#exec("UPDATE turns SET stream_len = ?2, last_edit_at = ?3, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, text.length, now);
+          this.recordStreamProgress(turn, text.length, now);
         }
         return;
       }
@@ -1219,11 +1211,10 @@ export class ChannelDO extends DurableObject<Env> {
         if (text.length > max) return;
         if (!turn.stream_ref) {
           const sent = await adapter.send(ctx, target, { type: "text", markdown: text });
-          this.#exec("UPDATE turns SET stream_mode = 'edit', stream_ref = ?2, stream_len = ?3, last_edit_at = ?4, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, sent.ref, text.length, now);
-          this.log("stream", "started", { detail: "edit" });
+          this.recordStreamProgress(turn, text.length, now, { mode, ref: sent.ref });
         } else {
           await adapter.edit(ctx, target, turn.stream_ref, { type: "text", markdown: text });
-          this.#exec("UPDATE turns SET stream_len = ?2, last_edit_at = ?3, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, text.length, now);
+          this.recordStreamProgress(turn, text.length, now);
         }
       }
     } catch (error) {
@@ -1233,6 +1224,16 @@ export class ChannelDO extends DurableObject<Env> {
       this.#exec("UPDATE turns SET backoff_ms = ?2, last_edit_at = ?3 WHERE run_id = ?1", turn.run_id, backoff, now);
       this.log("stream", "backoff", { detail: `${backoff}ms: ${(error as Error).message}` });
     }
+  }
+
+  private recordStreamProgress(turn: TurnRow, length: number, now: number, started?: { mode: "native" | "edit"; ref: string }): void {
+    const state = started ? ", stream_mode = ?4, stream_ref = ?5" : "";
+    const bindings = started ? [started.mode, started.ref] : [];
+    this.#exec(
+      `UPDATE turns SET stream_len = ?2, last_edit_at = ?3, backoff_ms = 0${state} WHERE run_id = ?1`,
+      turn.run_id, length, now, ...bindings,
+    );
+    if (started) this.log("stream", "started", { detail: started.mode });
   }
 
   private threadTarget(thread: ThreadRow): Target {
@@ -1290,13 +1291,8 @@ export class ChannelDO extends DurableObject<Env> {
     }));
   }
 
-  /** Token buckets: returns true and spends a token in each, or false (and spends nothing) when any is empty. */
-  private takeTokens(adapter: ChannelAdapter, target: Target, now: number): boolean {
-    return this.bucketWait(adapter, target, now, true) === 0;
-  }
-
-  /** Milliseconds until every bucket has a token (0: spent now when `spend`). */
-  private bucketWait(adapter: ChannelAdapter, target: Target, now: number, spend: boolean): number {
+  /** Spends a token in every bucket when available, otherwise returns the wait in milliseconds. */
+  private bucketWait(adapter: ChannelAdapter, target: Target, now: number): number {
     const states = this.bucketKeys(adapter, target).map(bucket => {
       const row = this.#query(BucketRow,
         "SELECT tokens, updated_at, blocked_until FROM buckets WHERE key = ?1", bucket.key,
@@ -1304,10 +1300,10 @@ export class ChannelDO extends DurableObject<Env> {
       const tokens = row ? Math.min(bucket.burst, row.tokens + ((now - row.updated_at) / 1000) * bucket.perSecond) : bucket.burst;
       const blocked = row?.blocked_until ?? 0;
       const wait = blocked > now ? blocked - now : tokens >= 1 ? 0 : Math.ceil(((1 - tokens) / bucket.perSecond) * 1000);
-      return { ...bucket, tokens, blocked, wait };
+      return { key: bucket.key, tokens, wait };
     });
     const wait = Math.max(0, ...states.map(state => state.wait));
-    if (wait === 0 && spend) {
+    if (wait === 0) {
       for (const state of states) {
         this.#exec(
           `INSERT INTO buckets (key, tokens, updated_at, blocked_until) VALUES (?1, ?2, ?3, 0)
@@ -1389,7 +1385,7 @@ export class ChannelDO extends DurableObject<Env> {
           continue;
         }
         const target = this.threadTarget(thread);
-        const wait = this.bucketWait(adapter, target, now, true);
+        const wait = this.bucketWait(adapter, target, now);
         if (wait > 0) {
           this.#exec("UPDATE outbox SET next_at = ?2 WHERE id = ?1", row.id, now + wait);
           continue;
@@ -1437,7 +1433,7 @@ export class ChannelDO extends DurableObject<Env> {
         const ended = await adapter.stream!.end(ctx, target, body.ref!, { delta: text.slice(body.streamLen ?? 0), full: text });
         if (ended.sendFinal && text.trim()) {
           for (const chunk of splitMarkdown(text, adapter.manifest.capabilities.maxTextLength)) {
-            this.enqueueAfter(row, { op: "send", part: { type: "text", markdown: chunk } });
+            this.enqueue(row.target_key, row.run_id, { op: "send", part: { type: "text", markdown: chunk } });
           }
         }
       }
@@ -1452,20 +1448,14 @@ export class ChannelDO extends DurableObject<Env> {
       const send = isSendError(error) ? error : null;
       const permanent = send?.permanent ?? Boolean((error as { permanent?: boolean })?.permanent);
       const message = (error as Error)?.message?.slice(0, 300) ?? "error";
-      if (send?.code === "credential_revoked") {
-        this.#exec("UPDATE outbox SET state = 'failed', attempts = ?2, error = ?3 WHERE id = ?1", row.id, attempts, message);
-        await this.disable(cfg, "credential_revoked");
-        return;
-      }
-      if (send?.uncertain && !adapter.manifest.capabilities.idempotentSend && body.op === "send") {
-        // It may have been delivered. Re-sending could duplicate it, and the turn is never re-run: surface it.
-        this.#exec("UPDATE outbox SET state = 'uncertain', attempts = ?2, error = ?3 WHERE id = ?1", row.id, attempts, message);
-        this.log("outbound", "uncertain", { conversation: target.conversation, detail: message });
-        return;
-      }
-      if (permanent || attempts >= OUTBOX_MAX_ATTEMPTS) {
-        this.#exec("UPDATE outbox SET state = 'failed', attempts = ?2, error = ?3 WHERE id = ?1", row.id, attempts, message);
-        this.log("outbound", "failed", { conversation: target.conversation, detail: message });
+      const revoked = send?.code === "credential_revoked";
+      // If delivery may have succeeded, stop before another send could duplicate it.
+      const uncertain = !revoked && send?.uncertain && !adapter.manifest.capabilities.idempotentSend && body.op === "send";
+      if (revoked || uncertain || permanent || attempts >= OUTBOX_MAX_ATTEMPTS) {
+        const state = uncertain ? "uncertain" : "failed";
+        this.#exec("UPDATE outbox SET state = ?4, attempts = ?2, error = ?3 WHERE id = ?1", row.id, attempts, message, state);
+        if (revoked) await this.disable(cfg, "credential_revoked");
+        else this.log("outbound", state, { conversation: target.conversation, detail: message });
         return;
       }
       const retryAfter = send?.retryAfterMs;
@@ -1474,13 +1464,6 @@ export class ChannelDO extends DurableObject<Env> {
       this.#exec("UPDATE outbox SET state = 'pending', attempts = ?2, next_at = ?3, error = ?4 WHERE id = ?1", row.id, attempts, nowMillis() + delay, message);
       this.log("outbound", "retry", { conversation: target.conversation, detail: `${delay}ms: ${message}` });
     }
-  }
-
-  /** Parts that must follow `row` in its conversation: queued right behind it (before later rows). */
-  private enqueueAfter(row: { id: number; target_key: string; run_id: string | null }, body: OutboxPartJson): void {
-    // Rows are ordered by id; the head is being sent now, so a fresh row after it keeps the stream's order unless other
-    // parts were queued meanwhile, which the run's own serialisation prevents for one turn.
-    this.enqueue(row.target_key, row.run_id, body);
   }
 
   private async disable(cfg: ChannelRuntimeConfig, reason: string): Promise<void> {
@@ -1503,10 +1486,7 @@ export class ChannelDO extends DurableObject<Env> {
   /** The conversation's own agent, made (or brought up to date) from the channel's definition and config. */
   private async conversationAgent(cfg: ChannelRuntimeConfig, event: InboundEvent, target: Target): Promise<{ key: string; id: string }> {
     const key = await adapterAgentKey(cfg.id, this.conversationKey(cfg, event, target));
-    const { agentId } = await ensureChannelAgent(this.env, {
-      id: cfg.id, tenantId: cfg.tenantId, name: cfg.name, kind: cfg.kind, definition: cfg.definition,
-      agentConfigJson: cfg.agentConfigJson, bindChannel: true,
-    }, key);
+    const { agentId } = await ensureChannelAgent(this.env, { ...cfg, bindChannel: true }, key);
     return { key, id: agentId };
   }
 
@@ -1540,11 +1520,11 @@ export class ChannelDO extends DurableObject<Env> {
       const previous = this.kvGet(`send:${input.idempotencyKey}`);
       if (previous) return { ...runStorage(decodeSend(previous)), duplicate: true };
     }
-    if (!cfg?.adapter || cfg.adapter === "http") throw toApiError(new BadRequestError({ code: "invalid_request", message: "This channel has no platform to send to" }));
-    if (cfg.tenantId !== input.tenantId) throw toApiError(new ForbiddenError({ code: "forbidden", message: "The agent belongs to another tenant" }));
-    if (cfg.status !== "active") throw toApiError(new ConflictError({ code: "channel_not_active", message: `The channel is ${cfg.status}` }));
+    if (!cfg?.adapter || cfg.adapter === "http") throw new ApiError(400, "invalid_request", "This channel has no platform to send to");
+    if (cfg.tenantId !== input.tenantId) throw new ApiError(403, "forbidden", "The agent belongs to another tenant");
+    if (cfg.status !== "active") throw new ApiError(409, "channel_not_active", `The channel is ${cfg.status}`);
     const adapter = getAdapter(cfg.adapter);
-    if (adapter.manifest.capabilities.proactive === "none") throw toApiError(new BadRequestError({ code: "proactive_unsupported", message: `${adapter.manifest.label} has no proactive messages` }));
+    if (adapter.manifest.capabilities.proactive === "none") throw new ApiError(400, "proactive_unsupported", `${adapter.manifest.label} has no proactive messages`);
     // The agent's own conversations only: the ones it was started in.
     const own = this.#query(ThreadRow, "SELECT * FROM threads WHERE agent_id = ?1 ORDER BY updated_at DESC LIMIT 1", input.agentId)[0];
     let thread: ThreadRow | undefined;
@@ -1554,21 +1534,21 @@ export class ChannelDO extends DurableObject<Env> {
       thread = active ? this.readThread(active.target_key) ?? undefined : own;
     } else if (input.to === "new") {
       thread = own;
-      if (!adapter.manifest.capabilities.threads) throw toApiError(new BadRequestError({ code: "invalid_request", message: `${adapter.manifest.label} has no threads; send to "this"` }));
+      if (!adapter.manifest.capabilities.threads) throw new ApiError(400, "invalid_request", `${adapter.manifest.label} has no threads; send to "this"`);
     } else {
       const wanted = `${input.to.conversation}|${input.to.thread ?? ""}`;
       thread = this.readThread(wanted) ?? this.#query(ThreadRow, "SELECT * FROM threads WHERE conversation = ?1 ORDER BY updated_at DESC LIMIT 1", input.to.conversation)[0];
       targetThread = input.to.thread;
-      if (!thread) throw toApiError(new NotFoundError({ code: "unknown_conversation", message: "That conversation has never written to this channel" }));
+      if (!thread) throw new ApiError(404, "unknown_conversation", "That conversation has never written to this channel");
     }
-    if (!thread) throw toApiError(new NotFoundError({ code: "no_conversation", message: "This agent has no conversation yet; it can only reply where it has been spoken to" }));
+    if (!thread) throw new ApiError(404, "no_conversation", "This agent has no conversation yet; it can only reply where it has been spoken to");
     const base = this.threadTarget(thread);
     const target: Target = input.to === "new"
       ? { conversation: base.conversation, meta: base.meta }
       : { conversation: base.conversation, ...(targetThread ?? base.thread ? { thread: targetThread ?? base.thread } : {}), meta: base.meta };
     const tkey = this.targetKey(target);
     const result = this.#transaction(() => {
-      if (this.overProactive(cfg)) throw toApiError(new RateLimitError({ code: "proactive_limit", message: `This channel's proactive send limit (${cfg.limits.proactivePerDay} a day) is reached` }));
+      if (this.overProactive(cfg)) throw new ApiError(429, "proactive_limit", `This channel's proactive send limit (${cfg.limits.proactivePerDay} a day) is reached`);
       this.upsertThread(tkey, target);
       let queued = 0;
       for (const chunk of input.text?.trim() ? splitMarkdown(input.text, adapter.manifest.capabilities.maxTextLength) : []) {
@@ -1576,13 +1556,13 @@ export class ChannelDO extends DurableObject<Env> {
         queued++;
       }
       for (const file of input.files ?? []) {
-        if (!adapter.manifest.capabilities.files.out) throw toApiError(new BadRequestError({ code: "files_unsupported", message: `${adapter.manifest.label} can't send files here` }));
-        if (file.size > adapter.manifest.capabilities.files.maxOutBytes) throw toApiError(new PayloadTooLargeError({ code: "file_too_large", message: `${file.name} is over ${adapter.manifest.label}'s limit` }));
+        if (!adapter.manifest.capabilities.files.out) throw new ApiError(400, "files_unsupported", `${adapter.manifest.label} can't send files here`);
+        if (file.size > adapter.manifest.capabilities.files.maxOutBytes) throw new ApiError(413, "file_too_large", `${file.name} is over ${adapter.manifest.label}'s limit`);
         this.enqueue(tkey, input.runId ?? null, { op: "send", part: { type: "file", r2Key: file.r2Key, name: file.name, contentType: file.contentType } });
         queued++;
       }
-      if (queued === 0) throw toApiError(new BadRequestError({ code: "invalid_request", message: "Nothing to send: give text or files" }));
-      const result = { queued, conversation: target.conversation, thread: typeof target.thread === "string" ? target.thread : null };
+      if (queued === 0) throw new ApiError(400, "invalid_request", "Nothing to send: give text or files");
+      const result = { queued, conversation: target.conversation, thread: isText(target.thread) ? target.thread : null };
       if (input.idempotencyKey) this.kvSet(`send:${input.idempotencyKey}`, JSON.stringify(result));
       this.log("proactive", "queued", { conversation: target.conversation, detail: `${queued} parts` });
       return result;
@@ -1652,11 +1632,5 @@ export class ChannelDO extends DurableObject<Env> {
     );
     return { parts: [...parts] };
   }
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
-  return btoa(binary);
 }
 

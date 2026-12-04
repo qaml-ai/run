@@ -138,10 +138,6 @@ export class CdpConnection {
     return Effect.sync(cleanup);
   }));
 
-  send(method: string, params: Record<string, unknown> = {}, opts: { sessionId?: string; timeoutMs?: number } = {}): Promise<Record<string, unknown>> {
-    return Effect.runPromise(this.sendEffect(method, params, opts));
-  }
-
   on(listener: (e: CdpEvent) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);

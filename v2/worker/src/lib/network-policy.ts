@@ -222,20 +222,19 @@ export function hostAllowed(host: string, policy: NetworkPolicy): boolean {
 
 /** Throws the error `web_fetch` reports when `url` is not on an allowed host (or is on a blocked one). */
 export function assertUrlHostAllowed(url: string | URL, policy: NetworkPolicy): void {
-  Effect.runSync(assertUrlHostAllowedEffect(url, policy).pipe(Effect.mapError(toApiError)));
+  const error = urlHostPolicyError(typeof url === "string" ? new URL(url) : url, policy);
+  if (error) throw toApiError(error);
 }
 
-export const assertUrlHostAllowedEffect = Effect.fn("NetworkPolicy.assertUrlHostAllowed")(function*(url: string | URL, policy: NetworkPolicy) {
-  const parsed = typeof url === "string" ? new URL(url) : url;
-  if (!hostAllowed(parsed.hostname, policy)) {
-    return yield* new ForbiddenError({
-      code: "url_not_allowed",
-      message: isDenylist(policy)
-        ? `${parsed.hostname} is in this agent's blocked hosts (network.blockedHosts)`
-        : `${parsed.hostname} is not in this agent's allowed hosts (network.allowedHosts)`,
-    });
-  }
-});
+export function urlHostPolicyError(url: URL, policy: NetworkPolicy): ForbiddenError | undefined {
+  if (hostAllowed(url.hostname, policy)) return;
+  return new ForbiddenError({
+    code: "url_not_allowed",
+    message: isDenylist(policy)
+      ? `${url.hostname} is in this agent's blocked hosts (network.blockedHosts)`
+      : `${url.hostname} is not in this agent's allowed hosts (network.allowedHosts)`,
+  });
+}
 
 /** True when `url` parses and its host is allowed. */
 export function urlHostAllowed(url: unknown, policy: NetworkPolicy): boolean {

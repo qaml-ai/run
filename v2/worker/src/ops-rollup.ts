@@ -78,8 +78,7 @@ export interface OpsRollupTotals { registered: number; captured: number; legacy:
 
 /** `20261202T1745`: the 15-minute slot a time falls in (UTC). */
 export function opsRollupSlot(ms: number): string {
-  const start = Math.floor(ms / SLOT_MS) * SLOT_MS;
-  return new Date(start).toISOString().slice(0, 16).replace(/[-:]/g, "");
+  return new Date(opsRollupSlotStart(ms)).toISOString().slice(0, 16).replace(/[-:]/g, "");
 }
 
 export function opsRollupSlotStart(ms: number): number {
@@ -139,13 +138,6 @@ function rollupWindow(days: number, asOf: number): OpsRollupWindow {
 }
 
 /** Starts the slot's Workflow. `created: false`: that slot already has one (the cron fired twice, or a rerun). */
-export function startOpsRollup(
-  env: Env,
-  input: { slot?: string; asOf?: number; now?: number; instanceSuffix?: string },
-): Promise<{ id: string; created: boolean; slot: string; asOf: number }> {
-  return runLegacy(startOpsRollupEffect(env, input));
-}
-
 export const startOpsRollupEffect = Effect.fn("OpsRollup.start")(function* (
   env: Env,
   input: { slot?: string; asOf?: number; now?: number; instanceSuffix?: string },
@@ -156,9 +148,11 @@ export const startOpsRollupEffect = Effect.fn("OpsRollup.start")(function* (
     return yield* new BadRequestError({ code: "invalid_request", message: "`slot` must be 1-60 characters of A-Z a-z 0-9 _ -" });
   }
   const asOf = input.asOf ?? (input.slot ? now : opsRollupSlotStart(now));
-  const task = yield* legacy(() => durableTask<OpsRollupParams>(env, "ops_rollup"));
-  const id = yield* legacy(() => durableTaskId("ops-rollup", slot, ...(input.instanceSuffix ? [input.instanceSuffix] : [])));
-  const started = yield* legacy(() => task.start(id, { v: 1, slot, asOf }));
+  const started = yield* legacy(async () => {
+    const task = durableTask<OpsRollupParams>(env, "ops_rollup");
+    const id = await durableTaskId("ops-rollup", slot, ...(input.instanceSuffix ? [input.instanceSuffix] : []));
+    return task.start(id, { v: 1, slot, asOf });
+  });
   return { ...started, slot, asOf };
 });
 
@@ -166,7 +160,7 @@ export const startOpsRollupEffect = Effect.fn("OpsRollup.start")(function* (
 export async function scheduleOpsRollup(env: Env, scheduledTime: number): Promise<void> {
   try {
     if ((env.OPS_REPORT_SOURCE ?? "").trim().toLowerCase() === "live") return;
-    const started = await startOpsRollup(env, { now: scheduledTime });
+    const started = await runLegacy(startOpsRollupEffect(env, { now: scheduledTime }));
     console.log(JSON.stringify({ event: "ops_rollup_started", id: started.id, created: started.created }));
   } catch (error) {
     const code = error instanceof ApiError ? error.code : "ops_rollup_start_failed";
@@ -175,10 +169,6 @@ export async function scheduleOpsRollup(env: Env, scheduledTime: number): Promis
 }
 
 /** Step 1: the registry into D1 (in its order, for the batches), and the slot row. Returns how many tenants. */
-export function copyRegistry(env: Env, slot: string, asOf: number): Promise<number> {
-  return runLegacy(copyRegistryEffect(env, slot, asOf));
-}
-
 export const copyRegistryEffect = Effect.fn("OpsRollup.copyRegistry")(function* (env: Env, slot: string, asOf: number) {
   const d1 = yield* D1Client.D1Client;
   const registry = yield* legacy(() => getTenantStub(env, REGISTRY_DO_NAME).listOpsTenants());
@@ -208,22 +198,14 @@ type Captured =
   | { kind: "missing" };
 
 /** One tenant: the v1 rollup RPC when its object has it, else `getOpsSnapshot` once per window. */
-export function captureTenant(env: Env, tenantId: string, asOf: number, usageSinceDay: string): Promise<Captured> {
-  return runLegacy(captureTenantEffect(env, tenantId, asOf, usageSinceDay));
-}
-
 const captureTenantEffect = Effect.fn("OpsRollup.captureTenant")(function* (
   env: Env, tenantId: string, asOf: number, usageSinceDay: string,
 ): Effect.fn.Return<Captured, DomainError> {
   const stub = yield* legacy(() => getTenantStub(env, tenantId));
   const windows = OPS_ROLLUP_WINDOWS.map((days) => rollupWindow(days, asOf));
-  const support = yield* Effect.result(legacy(async () => Number((await stub.opsRollupSupport()).version) || 0));
-  let version: number;
-  if (support._tag === "Success") {
-    version = support.success;
-  } else {
-    version = 0; // Code from before the method: the legacy read below.
-  }
+  // A deferred update can leave tenants running code from before the support RPC.
+  const version = yield* legacy(async () => Number((await stub.opsRollupSupport()).version) || 0)
+    .pipe(Effect.orElseSucceed(() => 0));
   if (version >= 1) {
     const capture = yield* legacy(() => stub.getOpsRollup({ lookbackDays: OPS_ROLLUP_LOOKBACK_DAYS, usageSinceDay, windows }));
     return capture ? { kind: "captured", rpc: "rollup-v1", capture } : { kind: "missing" };
@@ -246,29 +228,12 @@ const captureTenantEffect = Effect.fn("OpsRollup.captureTenant")(function* (
   return { kind: "captured", rpc: "legacy-snapshot", capture: { snapshot: snapshot!, windows: stats } };
 });
 
-function stateOf(snapshot: TenantOpsSnapshot): Omit<TenantOpsSnapshot, "usageDaily"> {
-  const {
-    usageDaily: _usage, agentsRanCurrent: _a, agentsRanPrevious: _b, endUsersCurrent: _c, endUsersPrevious: _d,
-    topAgentUsage: _e, ...state
-  } = snapshot;
-  return state;
-}
-
 const decodeCaptureRegistry = Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({
   tenant_id: Schema.String,
   usage_synced_day: Schema.NullOr(Schema.String),
 })));
 
 /** Step 2..n: one batch of registered tenants, read and written to D1. */
-export function captureBatch(
-  env: Env,
-  slot: string,
-  asOf: number,
-  batch: number,
-): Promise<Omit<OpsRollupTotals, "registered">> {
-  return runLegacy(captureBatchEffect(env, slot, asOf, batch));
-}
-
 export const captureBatchEffect = Effect.fn("OpsRollup.captureBatch")(function* (
   env: Env, slot: string, asOf: number, batch: number,
 ) {
@@ -314,6 +279,8 @@ const writeTenant = Effect.fn("OpsRollup.writeTenant")(function* (
   rpc: string,
   capture: OpsRollupCapture,
 ) {
+  const { usageDaily, agentsRanCurrent: _a, agentsRanPrevious: _b, endUsersCurrent: _c, endUsersPrevious: _d,
+    topAgentUsage: _e, ...state } = capture.snapshot;
   const now = Date.now();
   const statements = [
     d1.unsafe(
@@ -322,13 +289,12 @@ const writeTenant = Effect.fn("OpsRollup.writeTenant")(function* (
        ON CONFLICT (tenant_id, day) DO UPDATE SET slot = excluded.slot, as_of = excluded.as_of,
          captured_at = excluded.captured_at, rpc = excluded.rpc, state_json = excluded.state_json,
          windows_json = excluded.windows_json`,
-      [tenantId, day, slot, asOf, now, rpc, JSON.stringify(stateOf(capture.snapshot)), JSON.stringify(capture.windows)],
+      [tenantId, day, slot, asOf, now, rpc, JSON.stringify(state), JSON.stringify(capture.windows)],
     ),
     d1.unsafe(`DELETE FROM ops_usage_daily WHERE tenant_id = ?1 AND day >= ?2`, [tenantId, sinceDay]),
   ];
-  const usage = capture.snapshot.usageDaily;
-  for (let i = 0; i < usage.length; i += JSON_CHUNK) {
-    const rows = usage.slice(i, i + JSON_CHUNK).map((u) => [
+  for (let i = 0; i < usageDaily.length; i += JSON_CHUNK) {
+    const rows = usageDaily.slice(i, i + JSON_CHUNK).map((u) => [
       u.day, u.model, u.runsCount, u.ownKeyRuns ?? 0, u.inputTokens, u.outputTokens, u.vmMs, u.agentMs ?? 0, u.costUsd,
     ]);
     statements.push(d1.unsafe(
@@ -348,13 +314,9 @@ const writeTenant = Effect.fn("OpsRollup.writeTenant")(function* (
   yield* d1.batch(statements);
 });
 
-/** Last step: the slot's totals; reports start reading it. Snapshots past the lookback are dropped. */
-export function finishSlot(env: Env, slot: string, totals: OpsRollupTotals): Promise<void> {
-  return runLegacy(finishSlotEffect(env, slot, totals));
-}
-
 const decodeSlotAsOf = Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ as_of: Schema.Number })));
 
+/** Last step: the slot's totals; reports start reading it. Snapshots past the lookback are dropped. */
 export const finishSlotEffect = Effect.fn("OpsRollup.finishSlot")(function* (_env: Env, slot: string, totals: OpsRollupTotals) {
   const d1 = yield* D1Client.D1Client;
   const [row] = yield* decodeSlotAsOf(yield* d1.unsafe(`SELECT as_of FROM ops_rollup_slots WHERE slot = ?1`, [slot]));
@@ -390,21 +352,23 @@ const decodeSlots = Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({
   failed: Schema.Number,
 })));
 
-export function readRollupSlot(env: Env, slot: string): Promise<RollupSlotRow | null> {
-  return runLegacy(readRollupSlotEffect(env, slot));
-}
-
 export const readRollupSlotEffect = Effect.fn("OpsRollup.readSlot")(function* (_env: Env, slot: string) {
-  const sql = yield* SqlClient;
-  const [row] = yield* decodeSlots(yield* sql.unsafe(`SELECT * FROM ops_rollup_slots WHERE slot = ?1`, [slot]));
-  return row ?? null;
+  return (yield* readSlot(`SELECT * FROM ops_rollup_slots WHERE slot = ?1`, [slot])) ?? null;
 }, withOpsDb);
 
+const latestSlotOrder = "ORDER BY as_of DESC, slot DESC LIMIT 1";
+
+function readSlot(statement: string, params: readonly string[] = [], requireMigration = false) {
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient;
+    const rows = sql.unsafe(statement, params);
+    const [row] = yield* decodeSlots(yield* (requireMigration ? requireMigratedDb(rows) : rows));
+    return row;
+  });
+}
+
 const latestCompleteSlot = Effect.fn("OpsRollup.latestCompleteSlot")(function* () {
-  const sql = yield* SqlClient;
-  const [row] = yield* decodeSlots(yield* requireMigratedDb(sql.unsafe(
-    `SELECT * FROM ops_rollup_slots WHERE status = 'complete' ORDER BY as_of DESC, slot DESC LIMIT 1`,
-  )));
+  const row = yield* readSlot(`SELECT * FROM ops_rollup_slots WHERE status = 'complete' ${latestSlotOrder}`, [], true);
   if (!row) {
     return yield* new ServiceUnavailableError({
       code: "ops_rollup_pending",
@@ -437,6 +401,20 @@ const decodeUsage = Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({
 })));
 const decodeStoredJson = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
 
+function snapshotInfo(
+  row: Pick<RollupSlotRow, "slot" | "as_of">, tenants: number, failed: number, stale = 0,
+): AdminSnapshotInfo {
+  return {
+    source: "d1",
+    as_of: new Date(row.as_of).toISOString(),
+    slot: row.slot,
+    age_seconds: Math.max(0, Math.round((Date.now() - row.as_of) / 1000)),
+    tenants,
+    stale_tenants: stale,
+    failed_tenants: failed,
+  };
+}
+
 type RollupTenants = {
   tenants: OpsHistoryTenant[];
   registeredCount: number;
@@ -450,14 +428,6 @@ type RollupTenants = {
  * `lookbackDays` before the slot. `windowDays` picks the usage report's window stats; without it they are absent
  * (only the usage report reads them).
  */
-export function loadRollupTenants(
-  env: Env,
-  lookbackDays: number,
-  windowDays?: number,
-): Promise<RollupTenants> {
-  return runLegacy(loadRollupTenantsEffect(env, lookbackDays, windowDays));
-}
-
 export const loadRollupTenantsEffect = Effect.fn("OpsRollup.loadTenants")(function* (
   _env: Env, lookbackDays: number, windowDays?: number,
 ): Effect.fn.Return<RollupTenants, DomainError | SqlError | Schema.SchemaError, D1Client.D1Client | SqlClient> {
@@ -535,23 +505,11 @@ export const loadRollupTenantsEffect = Effect.fn("OpsRollup.loadTenants")(functi
     registeredCount: slot.registered,
     failedCount: slot.failed,
     asOf: slot.as_of,
-    snapshot: {
-      source: "d1",
-      as_of: new Date(slot.as_of).toISOString(),
-      slot: slot.slot,
-      age_seconds: Math.max(0, Math.round((Date.now() - slot.as_of) / 1000)),
-      tenants: tenants.length,
-      stale_tenants: stale,
-      failed_tenants: slot.failed,
-    },
+    snapshot: snapshotInfo(slot, tenants.length, slot.failed, stale),
   };
 }, withOpsDb);
 
 /** The registry as the newest complete slot saw it (the `tenants` report in D1 mode). */
-export function loadRollupRegistry(env: Env): Promise<{ tenants: OpsRegisteredTenant[]; snapshot: AdminSnapshotInfo }> {
-  return runLegacy(loadRollupRegistryEffect(env));
-}
-
 export const loadRollupRegistryEffect = Effect.fn("OpsRollup.loadRegistry")(function* (
   _env: Env,
 ): Effect.fn.Return<{ tenants: OpsRegisteredTenant[]; snapshot: AdminSnapshotInfo }, DomainError | SqlError | Schema.SchemaError, SqlClient> {
@@ -565,34 +523,16 @@ export const loadRollupRegistryEffect = Effect.fn("OpsRollup.loadRegistry")(func
   for (const row of rows) tenants.push((yield* decodeStoredJson(row.registration_json)) as OpsRegisteredTenant);
   return {
     tenants,
-    snapshot: {
-      source: "d1",
-      as_of: new Date(slot.as_of).toISOString(),
-      slot: slot.slot,
-      age_seconds: Math.max(0, Math.round((Date.now() - slot.as_of) / 1000)),
-      tenants: tenants.length,
-      stale_tenants: 0,
-      failed_tenants: slot.failed,
-    },
+    snapshot: snapshotInfo(slot, tenants.length, slot.failed),
   };
 }, withOpsDb);
 
 /** The newest slot row in any state (the rollup status endpoint without `slot`). */
-export function readLatestRollupSlot(env: Env): Promise<RollupSlotRow | null> {
-  return runLegacy(readLatestRollupSlotEffect(env));
-}
-
 export const readLatestRollupSlotEffect = Effect.fn("OpsRollup.readLatestSlot")(function* (_env: Env) {
-  const sql = yield* SqlClient;
-  const [row] = yield* decodeSlots(yield* sql.unsafe(`SELECT * FROM ops_rollup_slots ORDER BY as_of DESC, slot DESC LIMIT 1`));
-  return row ?? null;
+  return (yield* readSlot(`SELECT * FROM ops_rollup_slots ${latestSlotOrder}`)) ?? null;
 }, withOpsDb);
 
 /** One customer-health list, in the slot's clock, into D1. */
-export function captureCustomerHealth(env: Env, slot: string, asOf: number, days: number, limit: number): Promise<void> {
-  return runLegacy(captureCustomerHealthEffect(env, slot, asOf, days, limit));
-}
-
 export const captureCustomerHealthEffect = Effect.fn("OpsRollup.captureCustomerHealth")(function* (
   env: Env, slot: string, asOf: number, days: number, limit: number,
 ) {
@@ -601,7 +541,7 @@ export const captureCustomerHealthEffect = Effect.fn("OpsRollup.captureCustomerH
     const sql = yield* SqlClient;
     yield* sql.unsafe(
       `INSERT INTO ops_customer_health (days, list_limit, slot, as_of, report_json) VALUES (?1, ?2, ?3, ?4, ?5)
-     ON CONFLICT (days, list_limit) DO UPDATE SET slot = excluded.slot, as_of = excluded.as_of, report_json = excluded.report_json`,
+       ON CONFLICT (days, list_limit) DO UPDATE SET slot = excluded.slot, as_of = excluded.as_of, report_json = excluded.report_json`,
       [days, limit, slot, asOf, JSON.stringify(report)],
     );
   }), env);
@@ -614,10 +554,6 @@ const decodeCustomerHealthRows = Schema.decodeUnknownEffect(Schema.Array(Schema.
 })));
 
 /** The customer-health new-customers list from D1 (list mode in D1 mode), with when it was read. */
-export function loadRollupCustomerHealth(env: Env, days: number, limit: number): Promise<AdminCustomerHealthReport> {
-  return runLegacy(loadRollupCustomerHealthEffect(env, days, limit));
-}
-
 export const loadRollupCustomerHealthEffect = Effect.fn("OpsRollup.loadCustomerHealth")(function* (
   env: Env, days: number, limit: number,
 ): Effect.fn.Return<AdminCustomerHealthReport, DomainError> {
@@ -643,14 +579,6 @@ export const loadRollupCustomerHealthEffect = Effect.fn("OpsRollup.loadCustomerH
   const report = (yield* decodeStoredJson(row.report_json).pipe(Effect.mapError(domainFailure))) as AdminCustomerHealthReport;
   return {
     ...report,
-    snapshot: {
-      source: "d1",
-      as_of: new Date(row.as_of).toISOString(),
-      slot: row.slot,
-      age_seconds: Math.max(0, Math.round((Date.now() - row.as_of) / 1000)),
-      tenants: report.accounts.length,
-      stale_tenants: 0,
-      failed_tenants: report.excluded?.unreadable ?? 0,
-    },
+    snapshot: snapshotInfo(row, report.accounts.length, report.excluded?.unreadable ?? 0),
   };
 });

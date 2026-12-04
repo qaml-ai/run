@@ -1,3 +1,4 @@
+import { isObject } from "effect/Predicate";
 import { getAgentStub } from "../agent-do.ts";
 import { openSecret, vaultSecret } from "../crypto.ts";
 import { ApiError, extractApiError, type ChannelWebhookSettings, type Env, type QueueMessagePayload } from "../types.ts";
@@ -42,7 +43,7 @@ export async function processHttpInbound(
   let body: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(input.rawBody);
-    body = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+    body = isObject(parsed) ? parsed : {};
   } catch {
     throw new ApiError(400, "invalid_json", "Expected JSON inbound payload");
   }
@@ -76,10 +77,7 @@ export async function processHttpInbound(
     const agentKey = record.scope === "user" && parsed.endUser
       ? await scopedUserAgentKey(env, record, parsed.endUser)
       : legacyAgentKey(record.id, conversationKey);
-    const { agentId } = await ensureChannelAgent(env, {
-      id: record.id, tenantId: record.tenantId, name: record.name, kind: record.kind, definition: record.definition,
-      agentConfigJson: record.agentConfigJson, bindChannel: false,
-    }, agentKey);
+    const { agentId } = await ensureChannelAgent(env, { ...record, bindChannel: false }, agentKey);
     const agentStub = getAgentStub(env, agentId);
     const actor = parsed.endUser ? `channel:http:${parsed.endUser}` : record.webhookSettings?.sender;
     const origin: ChannelOrigin | undefined = parsed.endUser

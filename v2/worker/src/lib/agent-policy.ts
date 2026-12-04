@@ -15,7 +15,7 @@ import { ServiceUnavailableError, ValidationError, toApiError } from "../effect/
 import type { AgentUpsertInput, Env } from "../types.ts";
 import { normalizeNetworkPolicyEffect, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
 import { normalizeSandboxEnvironmentEffect, type SandboxEnvironment } from "./sandbox-env.ts";
-import { assertSandboxPolicyConfirmedEffect, requiredSandboxPolicyVersion, sandboxPolicyKeys } from "./sandbox-policy.ts";
+import { assertSandboxPolicyConfirmed, requiredSandboxPolicyVersion, sandboxPolicyKeys } from "./sandbox-policy.ts";
 import { isVmSize, normalizeInstanceTypeEffect, VM_SIZES, type VmSize } from "./vm-size.ts";
 import { normalizeWebToolsEffect, WEB_TOOLS_POLICY_VERSION, webToolsKey, type WebToolsPolicy } from "./web-tool-policy.ts";
 import { hasWorkspacePolicy, normalizeWorkspaceAccessEffect, workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
@@ -37,20 +37,22 @@ export interface AgentPolicy {
  * every size. `sandbox` replaces both: one that names no `instanceType` returns to the default, `null` clears both.
  */
 export function splitSandboxInput(raw: unknown, field = "sandbox"): { environment: unknown; instanceType: VmSize | null } {
-  return Effect.runSync(splitSandboxInputEffect(raw, field).pipe(Effect.mapError(toApiError)));
+  const result = splitSandbox(raw, field);
+  if (result instanceof ValidationError) throw toApiError(result);
+  return result;
 }
 
-export const splitSandboxInputEffect = Effect.fn("AgentPolicy.splitSandboxInput")(function*(raw: unknown, field = "sandbox") {
+function splitSandbox(raw: unknown, field = "sandbox") {
   if (!Predicate.isObject(raw)) return { environment: raw ?? null, instanceType: null };
   const { instanceType, ...environment } = raw;
   if (instanceType !== undefined && instanceType !== null && !isVmSize(instanceType)) {
-    return yield* new ValidationError({
+    return new ValidationError({
       code: "invalid_instance_type",
       message: `\`${field}.instanceType\` must be one of ${VM_SIZES.join(", ")}, or null for the default`,
     });
   }
   return { environment: Object.keys(environment).length ? environment : null, instanceType: instanceType ?? null };
-});
+}
 
 const ToolListLimit = Schema.declare<readonly unknown[]>(Array.isArray).check(Schema.isMaxLength(256));
 const isToolList = Schema.is(ToolListLimit);
@@ -115,9 +117,10 @@ export const resolveAgentPolicyEffect = Effect.fn("AgentPolicy.resolve")(functio
     if (layer.webTools !== undefined) out.webTools = yield* normalizeWebToolsEffect(layer.webTools);
     if (layer.workspace !== undefined) out.workspace = layer.workspace === null ? null : yield* normalizeWorkspaceAccessEffect(layer.workspace);
     if (layer.sandbox !== undefined) {
-      const { environment, instanceType } = yield* splitSandboxInputEffect(layer.sandbox);
-      out.sandbox = yield* normalizeSandboxEnvironmentEffect(environment);
-      out.instanceType = instanceType;
+      const sandbox = splitSandbox(layer.sandbox);
+      if (sandbox instanceof ValidationError) return yield* sandbox;
+      out.sandbox = yield* normalizeSandboxEnvironmentEffect(sandbox.environment);
+      out.instanceType = sandbox.instanceType;
     }
   }
   if (out.instanceType) out.instanceType = yield* normalizeInstanceTypeEffect(out.instanceType, env);
@@ -157,7 +160,7 @@ function* assertSupported(
   if (!support || !(support.version >= version())) yield* unavailable();
 }
 
-export const assertAgentPolicySupportedEffect = Effect.fn("AgentPolicy.assertSupported")(function*(
+const assertAgentPolicySupportedEffect = Effect.fn("AgentPolicy.assertSupported")(function*(
   stub: AgentPolicySupport, policy: AgentPolicy,
 ) {
   const want = wanted(policy);
@@ -179,7 +182,7 @@ export const assertAgentPolicySupportedEffect = Effect.fn("AgentPolicy.assertSup
 export const assertWebToolsSupported = (stub: WebToolsSupport): Promise<void> =>
   Effect.runPromise(assertWebToolsSupportedEffect(stub).pipe(Effect.mapError(toApiError)));
 
-export const assertWebToolsSupportedEffect = Effect.fn("AgentPolicy.assertWebToolsSupported")(function*(stub: WebToolsSupport) {
+const assertWebToolsSupportedEffect = Effect.fn("AgentPolicy.assertWebToolsSupported")(function*(stub: WebToolsSupport) {
   const unavailable = () => webToolsUnconfirmed(
     "The agent's object runs code from before per-tool web options (a rollout is in progress), so its web_search and " +
       "web_fetch domain lists cannot be applied; nothing was changed. Retry shortly",
@@ -189,15 +192,11 @@ export const assertWebToolsSupportedEffect = Effect.fn("AgentPolicy.assertWebToo
 
 /** After: throws `503 sandbox_policy_unconfirmed` unless the config the object stored has `policy`'s restrictions. */
 export function assertAgentPolicyStored(policy: AgentPolicy, stored: StoredPolicy): void {
-  Effect.runSync(assertAgentPolicyStoredEffect(policy, stored).pipe(Effect.mapError(toApiError)));
-}
-
-export const assertAgentPolicyStoredEffect = Effect.fn("AgentPolicy.assertStored")(function*(policy: AgentPolicy, stored: StoredPolicy) {
   const want = wanted(policy);
   if (want.webTools && webToolsKey(stored.webTools) !== webToolsKey(want.webTools)) {
-    return yield* webToolsUnconfirmed("The agent's object did not store the per-tool web options (a rollout is in progress); retry shortly");
+    throw toApiError(webToolsUnconfirmed("The agent's object did not store the per-tool web options (a rollout is in progress); retry shortly"));
   }
-  yield* assertSandboxPolicyConfirmedEffect(
+  assertSandboxPolicyConfirmed(
     "the agent",
     sandboxPolicyKeys(want.network ?? null, want.workspace),
     {
@@ -206,10 +205,10 @@ export const assertAgentPolicyStoredEffect = Effect.fn("AgentPolicy.assertStored
     },
   );
   if (want.sandbox && !stored.sandbox) {
-    return yield* sandboxUnconfirmed("The agent's object did not store the sandbox environment (a rollout is in progress); retry shortly");
+    throw toApiError(sandboxUnconfirmed("The agent's object did not store the sandbox environment (a rollout is in progress); retry shortly"));
   }
   if (want.instanceType && stored.instanceType !== want.instanceType) {
     // An object on code from before sizes drops the field: refused, never run at another size.
-    return yield* sandboxUnconfirmed("The agent's object did not store the instance type (a rollout is in progress); retry shortly");
+    throw toApiError(sandboxUnconfirmed("The agent's object did not store the instance type (a rollout is in progress); retry shortly"));
   }
-});
+}

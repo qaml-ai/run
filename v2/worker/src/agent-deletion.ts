@@ -18,7 +18,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type { AgentDO } from "./agent-do.ts";
 import { AGENT_DELETION_VERSION, type AgentDeletionRecord } from "./agent-deletion-record.ts";
-import { fromApiError, runApiEffect, ServiceUnavailableError, type DomainError } from "./effect/errors.ts";
+import { fromApiError, runApiEffect, ServiceUnavailableError } from "./effect/errors.ts";
 import { durableTask, durableTaskId, type DurableTaskStatus } from "./lib/durable-task.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
@@ -49,12 +49,12 @@ export interface AgentDeletionStatus {
   error: { message: string } | null;
 }
 
-export const agentDeletionId = (agentId: string) => durableTaskId("delete-agent", agentId);
-export const agentDeletionStatusUrl = (agentId: string) => `/v2/agents/${encodeURIComponent(agentId)}/deletion`;
+const agentDeletionId = (agentId: string) => durableTaskId("delete-agent", agentId);
+const agentDeletionStatusUrl = (agentId: string) => `/v2/agents/${encodeURIComponent(agentId)}/deletion`;
 
 /** The object's capability, or a retryable refusal: code from before these steps has no such method. */
 export async function requireDeletionSupport(env: Env, agentId: string): Promise<void> {
-  return runDeletion(requireDeletionSupportEffect(env, agentId));
+  return runApiEffect(requireDeletionSupportEffect(env, agentId));
 }
 
 const requireDeletionSupportEffect = Effect.fn("AgentDeletion.requireSupport")(function*(env: Env, agentId: string) {
@@ -85,7 +85,7 @@ export async function startAgentDeletion(
   env: Env,
   input: DeletionInput,
 ): Promise<AgentDeletionStatus> {
-  return runDeletion(startAgentDeletionEffect(env, input));
+  return runApiEffect(startAgentDeletionEffect(env, input));
 }
 
 const startAgentDeletionEffect = Effect.fn("AgentDeletion.start")(function*(env: Env, input: DeletionInput) {
@@ -151,7 +151,7 @@ function render(record: AgentDeletionRecord, task: DurableTaskStatus | null): Ag
  * object still on code without the marker). Read from the agent's tombstone plus the Workflow instance.
  */
 export async function readAgentDeletion(env: Env, tenantId: string, agentId: string): Promise<AgentDeletionStatus | null> {
-  return runDeletion(readAgentDeletionEffect(env, tenantId, agentId));
+  return runApiEffect(readAgentDeletionEffect(env, tenantId, agentId));
 }
 
 const readAgentDeletionEffect = Effect.fn("AgentDeletion.read")(function*(env: Env, tenantId: string, agentId: string) {
@@ -202,7 +202,3 @@ const waitForAgentDeletionEffect = Effect.fn("AgentDeletion.wait")(function*(
   }
   return last;
 });
-
-function runDeletion<A, E extends DomainError>(effect: Effect.Effect<A, E>): Promise<A> {
-  return runApiEffect(effect);
-}

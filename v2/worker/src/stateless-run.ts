@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { assertPlatformFunds, requestsDefaultModel } from "./starter-credit.ts";
-import { domainFailure } from "./api/support.ts";
 import { withFundingReport } from "./funding-guard.ts";
 import type { ImageContent, Message as PiAiMessage, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { randomId } from "./crypto.ts";
@@ -43,6 +43,10 @@ const toolResponseDecoder = new TextDecoder();
 const decodeStatelessOutput = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const IMAGE_MEDIA_TYPE_RE = /^image\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const ImageInput = Schema.is(Schema.Struct({
+  mediaType: Schema.optionalKey(Schema.Unknown), data: Schema.optionalKey(Schema.Unknown),
+}));
+const isString = Schema.is(Schema.String);
 
 export function parseStatelessRunImages(raw: unknown): ParsedStatelessRunImage[] | undefined {
   if (raw === undefined) return undefined;
@@ -57,18 +61,14 @@ export function parseStatelessRunImages(raw: unknown): ParsedStatelessRunImage[]
   let totalBase64Bytes = 0;
   const parsed: ParsedStatelessRunImage[] = [];
   for (const item of raw) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
+    if (!ImageInput(item)) {
       throw new ApiError(400, "invalid_request", "Each image must be an object with `mediaType` and `data`");
     }
-    const { mediaType: rawMediaType, data: rawData } = item as { mediaType?: unknown; data?: unknown };
-    const mediaType = typeof rawMediaType === "string" ? rawMediaType.trim().toLowerCase() : "";
+    const mediaType = isString(item.mediaType) ? item.mediaType.trim().toLowerCase() : "";
     if (!IMAGE_MEDIA_TYPE_RE.test(mediaType)) {
       throw new ApiError(400, "invalid_request", "Each image must have a valid `image/*` mediaType");
     }
-    if (typeof rawData !== "string") {
-      throw new ApiError(400, "invalid_request", "Each image must have non-empty base64 `data`");
-    }
-    const data = rawData.trim();
+    const data = isString(item.data) ? item.data.trim() : "";
     if (!data) {
       throw new ApiError(400, "invalid_request", "Each image must have non-empty base64 `data`");
     }
@@ -112,18 +112,6 @@ export async function executeStatelessRun(
   return Effect.runPromise(runStateless(env, tenantId, body, signal, confirmUsage, onCacheRead, defaultModel));
 }
 
-export function executeStatelessRunEffect(
-  env: Env,
-  tenantId: string,
-  body: StatelessRunInput,
-  signal?: AbortSignal,
-  confirmUsage = false,
-  onCacheRead?: (tokens: number) => void,
-  defaultModel?: string,
-) {
-  return runStateless(env, tenantId, body, signal, confirmUsage, onCacheRead, defaultModel).pipe(Effect.mapError(domainFailure));
-}
-
 const io = <A>(run: () => PromiseLike<A>) =>
   Effect.tryPromise({ try: async () => run(), catch: (cause) => cause });
 const attempt = <A>(run: () => A) => Effect.try({ try: run, catch: (cause) => cause });
@@ -132,7 +120,7 @@ const prepareStatelessRun = Effect.fn("StatelessRun.prepare")(function*(
   env: Env, tenantId: string, body: StatelessRunInput, defaultModel?: string,
 ) {
   const { parsedImages, effectiveInstructions } = yield* attempt(() => {
-    if (typeof body.input !== "string") {
+    if (!isString(body.input)) {
       throw new ApiError(400, "invalid_request", "`input` must be a string");
     }
     const language = body.language !== undefined ? languageInput(body.language) : null;
@@ -340,7 +328,7 @@ async function runStatelessSteps(
         if (body.outputSchema) {
           try {
             structuredOutput = decodeStatelessOutput(finalText.trim());
-            if (confirmUsage && (!structuredOutput || typeof structuredOutput !== "object" || Array.isArray(structuredOutput))) {
+            if (confirmUsage && !Predicate.isObject(structuredOutput)) {
               error = { code: "output_missing", message: "The model returned no structured output" };
             }
           } catch {

@@ -42,7 +42,6 @@ export const VM_SIZES = ["standard-1", "standard-2", "standard-3", "standard-4"]
 export const VmSizeSchema = Schema.Literals(VM_SIZES);
 export type VmSize = typeof VmSizeSchema.Type;
 export const isVmSize = Schema.is(VmSizeSchema);
-const decodeVmSize = Schema.decodeUnknownEffect(VmSizeSchema);
 
 /** The size VMs start at when an agent names none, unless the deployment's `CAMELFS_CONTAINER_INSTANCE` says otherwise. */
 export const DEFAULT_VM_SIZE: VmSize = "standard-2";
@@ -97,17 +96,20 @@ export function vmUsdPerSecond(size: VmSize): number {
 type DefaultSizeEnv = Pick<Env, "CAMELFS_CONTAINER_INSTANCE">;
 type SizesEnv = Pick<Env, "CAMELFS_VM_SIZES" | "CAMELFS_CONTAINER_URL" | "CAMELFS_CONTAINER_DO" | "CAMELFS_TEST_HOOKS">;
 
-export const deploymentVmSizeEffect = Effect.fn("VmSize.deploymentDefault")((env: DefaultSizeEnv) => {
+function configuredVmSize(env: DefaultSizeEnv): VmSize | ConfigError {
   const v = env.CAMELFS_CONTAINER_INSTANCE || DEFAULT_VM_SIZE;
-  return decodeVmSize(v).pipe(Effect.mapError(() => new ConfigError({
+  if (isVmSize(v)) return v;
+  return new ConfigError({
     code: "instance_type_misconfigured",
     message: `CAMELFS_CONTAINER_INSTANCE '${v}' is not one of ${VM_SIZES.join(", ")}`,
-  })));
-});
+  });
+}
 
-/** The deployment's default size (`CAMELFS_CONTAINER_INSTANCE`, else `standard-1`); another value is a config error. */
+/** The configured deployment size, or the platform default when unset. */
 export function deploymentVmSize(env: DefaultSizeEnv): VmSize {
-  return Effect.runSync(deploymentVmSizeEffect(env).pipe(Effect.mapError(toApiError)));
+  const size = configuredVmSize(env);
+  if (size instanceof ConfigError) throw toApiError(size);
+  return size;
 }
 
 /** The size an agent's VMs run at: its own, else the deployment's. */
@@ -121,14 +123,22 @@ export const normalizeInstanceTypeEffect = Effect.fn("VmSize.normalize")(functio
   field = "sandbox.instanceType",
 ) {
   if (raw == null) return null;
-  const defaultSize = yield* deploymentVmSizeEffect(env);
-  const size = yield* decodeVmSize(raw).pipe(Effect.mapError(() => new ValidationError({
-    code: "invalid_instance_type",
-    message: `\`${field}\` must be one of ${VM_SIZES.join(", ")}, or null for the default (${defaultSize})`,
-  })));
-  if (size === defaultSize) return null;
-  yield* assertVmSizesSupportedEffect(env);
-  return size;
+  const defaultSize = configuredVmSize(env);
+  if (defaultSize instanceof ConfigError) return yield* defaultSize;
+  if (!isVmSize(raw)) {
+    return yield* new ValidationError({
+      code: "invalid_instance_type",
+      message: `\`${field}\` must be one of ${VM_SIZES.join(", ")}, or null for the default (${defaultSize})`,
+    });
+  }
+  if (raw === defaultSize) return null;
+  if (!vmSizesSupported(env)) {
+    const message = "This camelRun deployment runs every workspace VM at its one instance type (choosing another needs Cloudflare Containers with CAMELFS_VM_SIZES=on)";
+    return yield* new InternalDefectError({
+      code: "instance_type_unsupported", legacyStatus: 501, message, cause: new Error(message),
+    });
+  }
+  return raw;
 });
 
 /**
@@ -147,19 +157,6 @@ export function normalizeInstanceType(raw: unknown, env: DefaultSizeEnv & SizesE
 export function vmSizesSupported(env: SizesEnv): boolean {
   if (env.CAMELFS_VM_SIZES !== "on" || !env.CAMELFS_CONTAINER_DO) return false;
   return !env.CAMELFS_CONTAINER_URL || env.CAMELFS_TEST_HOOKS === "true";
-}
-
-export const assertVmSizesSupportedEffect = Effect.fn("VmSize.assertSupported")(function*(env: SizesEnv) {
-  if (!vmSizesSupported(env)) {
-    const message = "This camelRun deployment runs every workspace VM at its one instance type (choosing another needs Cloudflare Containers with CAMELFS_VM_SIZES=on)";
-    return yield* new InternalDefectError({
-      code: "instance_type_unsupported", legacyStatus: 501, message, cause: new Error(message),
-    });
-  }
-});
-
-export function assertVmSizesSupported(env: SizesEnv): void {
-  Effect.runSync(assertVmSizesSupportedEffect(env).pipe(Effect.mapError(toApiError)));
 }
 
 /** The policy key of a stored size ("" for none: the deployment's default). */

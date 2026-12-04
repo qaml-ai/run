@@ -172,7 +172,7 @@ export const restoreRedactedSecretsEffect = Effect.fn("Definition.restoreRedacte
   return Redacted.make(result);
 });
 
-export const restoreDefinitionForWriteEffect = Effect.fn("Definition.restoreForWrite")(function*(
+const restoreDefinitionForWriteEffect = Effect.fn("Definition.restoreForWrite")(function*(
   tenant: Pick<TenantDO, "getDefinition">,
   slug: string,
   incoming: AgentUpsertInput,

@@ -1,4 +1,6 @@
 import * as Effect from "effect/Effect";
+import { isObject } from "effect/Predicate";
+import * as Schema from "effect/Schema";
 import { closeDetail, messageJson, redactDetail } from "../lib/voice-socket.ts";
 import { fetchWithoutRedirects } from "../lib/no-redirect.ts";
 import { NO_USAGE, requestVoiceProvider, type RealtimeTool, type RealtimeUsage } from "../lib/realtime-provider.ts";
@@ -55,6 +57,8 @@ const TIMEOUT_MS = 10_000;
 const auth = (apiKey: string, azure = false): Record<string, string> =>
   azure ? { "api-key": apiKey } : { Authorization: `Bearer ${apiKey}` };
 const successful = (status: number) => status >= 200 && status < 300;
+const isRateLimit = Schema.is(Schema.Struct({ name: Schema.String, limit: Schema.Number }));
+const isUsageCount = Schema.is(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)));
 
 /** Broker a WebRTC offer, then attach a server socket for events and tool replies. */
 export function openaiCalls(options: OpenAICallsOptions = {}): OpenAICalls {
@@ -235,7 +239,7 @@ async function openSideband(
           response: event.response_id,
           id: event.call_id,
           name: event.name,
-          args: args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {},
+          args: isObject(args) ? args : {},
         });
         break;
       }
@@ -275,11 +279,8 @@ async function openSideband(
       case "rate_limits.updated":
         if (!limitsReported && Array.isArray(event.rate_limits)) {
           limitsReported = true;
-          events.rateLimits(
-            event.rate_limits
-              .filter((limit: any) => typeof limit?.name === "string" && typeof limit?.limit === "number")
-              .map((limit: any) => ({ name: limit.name, limit: limit.limit })),
-          );
+          const limits: unknown[] = event.rate_limits;
+          events.rateLimits(limits.filter(isRateLimit).map(({ name, limit }) => ({ name, limit })));
         }
         break;
       case "error":
@@ -314,9 +315,7 @@ function rateLimited(error: { code?: unknown; type?: unknown; message?: unknown 
   return /rate_?limit|too_many/i.test(`${error?.code} ${error?.type}`) || /too many tokens|rate limit/i.test(String(error?.message ?? ""));
 }
 
-function num(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
-}
+const num = (value: unknown) => isUsageCount(value) ? value : 0;
 
 function usageOf(usage: any): RealtimeUsage {
   if (!usage || typeof usage !== "object") return { ...NO_USAGE };
