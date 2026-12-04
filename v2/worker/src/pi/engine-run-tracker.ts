@@ -123,6 +123,7 @@ interface RunTrackerDependencies {
   harness(): PiHarnessHost;
   getRootConversation(): Promise<Conversation | undefined>;
   getOrRehydrateActiveTracker(): ActiveRunTracker | null;
+  syncRunEntriesFromPi(tracker: ActiveRunTracker, through?: EntryId): Promise<void>;
   transactionSync: <A>(apply: (sql: SqlStorage) => A & (A extends PromiseLike<unknown> ? never : unknown)) => A;
   recordEntryMeta(entryId: number, runId: string, meta?: Record<string, unknown>, repoCommit?: string | null): void;
 }
@@ -624,7 +625,7 @@ function runTrackerService(deps: RunTrackerDependencies, now: () => number) {
           observeFollowingRun(tracker, live);
         }
         // A slow subscriber can fall behind the watch's bounded window.
-        if (view.before !== undefined) yield* syncRunEntriesFromPi(tracker, view.before);
+        if (view.before !== undefined) yield* Effect.promise(() => deps.syncRunEntriesFromPi(tracker, view.before));
         if (!canProcess()) return;
         for (const entry of view.entries) {
           if (!isBeforeFollowingRun(tracker, entry)) break;

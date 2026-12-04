@@ -338,6 +338,7 @@ export class PiAgentEngine {
       harness: () => this.harness,
       getRootConversation: () => this.getRootConversation(),
       getOrRehydrateActiveTracker: () => this.getOrRehydrateActiveTracker(),
+      syncRunEntriesFromPi: (tracker, through) => this.syncRunEntriesFromPi(tracker, through),
       transactionSync: <A>(apply: (sql: SqlStorage) => A & (A extends PromiseLike<unknown> ? never : unknown)) =>
         this.transactionSync<A>(apply),
       recordEntryMeta: (entryId, runId, meta, repoCommit) => this.history.recordEntryMeta(entryId, runId, meta, repoCommit),
@@ -1562,6 +1563,10 @@ export class PiAgentEngine {
     void this.progress.startWatchForTracker(tracker).catch(() => {});
   }
 
+  private async syncRunEntriesFromPi(tracker: ActiveRunTracker, through?: EntryId): Promise<void> {
+    await Effect.runPromise(this.progress.syncRunEntriesFromPi(tracker, through));
+  }
+
   private trackSubmissionSettlement(
     tracker: ActiveRunTracker,
     attachWatch = false,
@@ -1596,17 +1601,15 @@ export class PiAgentEngine {
           await watch?.stop();
         }
         await tracker.watchProcessing;
-        await Effect.runPromise(Effect.gen({ self: this }, function*() {
-          yield* this.progress.refreshRunSubmission(tracker);
-          warnIfBoundaryMissing();
-          if (tracker.baselineEntryId !== null && (result.status === "done" || result.reason !== "not_found")) {
-            // Pi may still have been accepting the prompt when this isolate stopped.
-            const pi = yield* Effect.promise(() => this.harness.pi());
-            const live = yield* Effect.promise(() => pi.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BG));
-            this.progress.observeFollowingRun(tracker, live);
-            yield* this.progress.syncRunEntriesFromPi(tracker);
-          }
-        }));
+        await Effect.runPromise(this.progress.refreshRunSubmission(tracker));
+        warnIfBoundaryMissing();
+        if (tracker.baselineEntryId !== null && (result.status === "done" || result.reason !== "not_found")) {
+          // Pi may still have been accepting the prompt when this isolate stopped.
+          const pi = await this.harness.pi();
+          const live = await pi.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BG);
+          this.progress.observeFollowingRun(tracker, live);
+          await this.syncRunEntriesFromPi(tracker);
+        }
 
         if (tracker.settled) return;
 
