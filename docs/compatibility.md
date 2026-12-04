@@ -8,9 +8,9 @@ a local camelRun Worker on every CI run (`conformance/`).
 
 | API | SDK | Pass | Fail | Unsupported | Total | % |
 |---|---|---:|---:|---:|---:|---:|
-| Claude Managed Agents API | `@anthropic-ai/sdk` 1.17.0 | 145 | 3 | 52 | 200 | 72.5% |
+| Claude Managed Agents API | `@anthropic-ai/sdk` 1.17.0 | 149 | 0 | 51 | 200 | 74.5% |
 | OpenAI Agents API | `openai` 7.69.0 | 72 | 2 | 14 | 88 | 81.8% |
-| Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.1.0 | 36 | 2 | 10 | 48 | 75.0% |
+| Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.1.0 | 37 | 1 | 10 | 48 | 77.1% |
 
 ## How it is measured
 
@@ -48,7 +48,7 @@ Other vendor material:
 
 ## Claude Managed Agents API
 
-**145/200 cases pass (72.5%)**: 3 fail, 52 unsupported.
+**149/200 cases pass (74.5%)**: 0 fail, 51 unsupported.
 SDK `@anthropic-ai/sdk` 1.17.0; cases from [anthropics/anthropic-sdk-typescript](https://github.com/anthropics/anthropic-sdk-typescript) `tests/api-resources/beta` at `sdk-v1.17.0` (`e63850c48d27`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
@@ -63,22 +63,20 @@ SDK `@anthropic-ai/sdk` 1.17.0; cases from [anthropics/anthropic-sdk-typescript]
 | `files` | 8 | 0 | 1 | 9 | 88.9% |
 | `memory_stores` | 11 | 0 | 0 | 11 | 100.0% |
 | `memory_stores.memories` | 10 | 0 | 0 | 10 | 100.0% |
-| `memory_stores.memory_versions` | 1 | 3 | 2 | 6 | 16.7% |
+| `memory_stores.memory_versions` | 4 | 0 | 2 | 6 | 66.7% |
 | `sessions` | 11 | 0 | 0 | 11 | 100.0% |
 | `sessions.events` | 6 | 0 | 0 | 6 | 100.0% |
 | `sessions.resources` | 10 | 0 | 0 | 10 | 100.0% |
 | `sessions.threads` | 8 | 0 | 2 | 10 | 80.0% |
 | `skills` | 8 | 0 | 0 | 8 | 100.0% |
-| `skills.versions` | 8 | 0 | 1 | 9 | 88.9% |
+| `skills.versions` | 9 | 0 | 0 | 9 | 100.0% |
 | `tunnels` | 0 | 0 | 18 | 18 | 0.0% |
 | `vaults` | 11 | 0 | 0 | 11 | 100.0% |
 | `vaults.credentials` | 14 | 0 | 0 | 14 | 100.0% |
 
 ### Failing
 
-- `beta.memoryStores.memoryVersions.retrieve#retrieve-only-required-params`: response does not decode as the SDK's type: redacted_by: Type 'null' is not assignable to type '{ session_id: string; type: "session_actor"; } | { api_key_id: string; type: "api_actor"; } | { type: "user_actor"; user_id: string; } | ({ ...; } & { ...; }) | undefined'.
-- `beta.memoryStores.memoryVersions.retrieve#retrieve-required-and-optional-params`: response does not decode as the SDK's type: redacted_by: Type 'null' is not assignable to type '{ session_id: string; type: "session_actor"; } | { api_key_id: string; type: "api_actor"; } | { type: "user_actor"; user_id: string; } | ({ ...; } & { ...; }) | undefined'.
-- `beta.memoryStores.memoryVersions.list#list`: response does not decode as the SDK's type: data[0].redacted_by: Type 'null' is not assignable to type '{ session_id: string; type: "session_actor"; } | { api_key_id: string; type: "api_actor"; } | { type: "user_actor"; user_id: string; } | ({ ...; } & { ...; }) | undefined'.
+None.
 
 ### Unsupported
 
@@ -89,7 +87,6 @@ SDK `@anthropic-ai/sdk` 1.17.0; cases from [anthropics/anthropic-sdk-typescript]
 - Only files an agent wrote can be downloaded (at Anthropic too); the mock model writes none: 1 case: `beta.files.download`.
 - Redacting a memory version: a memory store's history is camelFS commits, which camelRun cannot rewrite: 2 cases: `beta.memoryStores.memoryVersions.redact`.
 - Archiving a thread needs a subagent thread (the primary thread cannot be archived, at Anthropic too); the mock model does not spawn subagents: 2 cases: `beta.sessions.threads.archive`.
-- Downloading a skill version: camelRun keeps a skill's files as a /v2 skill (GET /v2/skills/<slug>): 1 case: `beta.skills.versions.download`.
 - Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking: 18 cases: `beta.tunnels.certificates.create`, `beta.tunnels.certificates.retrieve`, `beta.tunnels.certificates.list`, `beta.tunnels.certificates.archive`, `beta.tunnels.create`, `beta.tunnels.retrieve`, `beta.tunnels.list`, `beta.tunnels.archive`, `beta.tunnels.revealToken`, `beta.tunnels.rotateToken`.
 
 ### Passing by refusing an invalid example
@@ -152,7 +149,7 @@ The vendor's own API refuses these examples (its documented rules); camelRun ref
 
 ## Anthropic Terraform provider (acceptance tests)
 
-**36/48 cases pass (75.0%)**: 2 fail, 10 unsupported.
+**37/48 cases pass (77.1%)**: 1 fail, 10 unsupported.
 SDK `anthropics/anthropic` 0.1.0; cases from [anthropics/terraform-provider-anthropic](https://github.com/anthropics/terraform-provider-anthropic) `internal/services` at `v0.1.0` (`233e00dea566`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
@@ -161,7 +158,7 @@ SDK `anthropics/anthropic` 0.1.0; cases from [anthropics/terraform-provider-anth
 | `beta_deployment` | 2 | 0 | 0 | 2 | 100.0% |
 | `beta_environment` | 5 | 0 | 0 | 5 | 100.0% |
 | `beta_memory` | 1 | 0 | 0 | 1 | 100.0% |
-| `beta_memory_store` | 1 | 1 | 0 | 2 | 50.0% |
+| `beta_memory_store` | 2 | 0 | 0 | 2 | 100.0% |
 | `beta_organization_webhook` | 0 | 0 | 1 | 1 | 0.0% |
 | `beta_skill` | 5 | 0 | 1 | 6 | 83.3% |
 | `beta_tunnel` | 0 | 0 | 2 | 2 | 0.0% |
@@ -173,7 +170,6 @@ SDK `anthropics/anthropic` 0.1.0; cases from [anthropics/terraform-provider-anth
 ### Failing
 
 - `beta_agent/TestAccAgent_switchToolArm`: After applying this test step, the refresh plan was not empty. - enabled = true -> null; - permission_policy = "always_allow" -> null; - enabled = true -> null
-- `beta_memory_store/TestAccMemoryStore_clearMetadataAndDescription`: After applying this test step, the refresh plan was not empty. - description = "Notes for one end user." -> null
 
 ### Unsupported
 

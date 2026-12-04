@@ -1,6 +1,6 @@
 {
   "anthropic": {
-    "pass": 145,
+    "pass": 149,
     "sdk": "@anthropic-ai/sdk",
     "version": "1.17.0"
   },
@@ -10,7 +10,7 @@
     "version": "7.69.0"
   },
   "terraform": {
-    "pass": 36,
+    "pass": 37,
     "sdk": "anthropics/anthropic",
     "version": "0.1.0"
   }
