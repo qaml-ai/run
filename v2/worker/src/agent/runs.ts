@@ -1,6 +1,7 @@
 // AgentDO runs: rows and records, the run queue and execution, run starts, pending inputs and aborts.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
+import { scheduleKeepResident } from "./maintenance.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { parseRunBrowserCredentials } from "../browser-session/origin-credentials.ts";
 import { browserLoopbackAllowed } from "../browser-session/engine.ts";
@@ -73,6 +74,9 @@ export function materializeRunRecord(t: Agent, runId: string): RunRecord {
 
 /** Admission failures and explicit cancellations can finish without a live Pi tracker. */
 export function recordTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string): void {
+  // Terminal paths outside pi's run settlement (admission failures, cancellations) also keep the object resident while
+  // the agent's VM is up (maintenance.ts); pi's settled runs do it in onRunSettled.
+  scheduleKeepResident(t);
   if (!t.env.ANALYTICS) return;
   const pending = t.emitTerminalRunAnalytics(runId, defaultModel);
   if (pending) t.ctx.waitUntil(pending);

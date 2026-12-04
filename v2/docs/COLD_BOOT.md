@@ -91,6 +91,15 @@ within five minutes finds its VM running (first command about 1.2 s instead of a
 60 s: their idle VM time counts toward their daily VM minutes and anomaly checks, which stay as they are. Idle time is
 the platform's cost, up to about $0.0038 per idle period at `standard-2`.
 
+## Keeping a just-used agent resident
+
+A follow-up run's first cost is often not the VM but the AgentDO: the platform evicts an idle object after about
+70-140 s, and re-activating it took 350-600 ms (up to 1.8 s) before `startRun` ran (production, 2026-12-04). When a run
+ends and the agent's VM stays up after its last command longer than 60 s (its active idle timeout, kept in the
+AgentDO's KV as `camelfs:vm_active_idle_s`), the AgentDO pushes the alarm job `camelrun:keep_resident`
+(`agent/maintenance.ts`): a tick every 30 s until that window ends, never more than 6 minutes after the run, deleted
+when the window ends and replaced by the next run's end.
+
 ## Readiness deadline
 
 A starting container has 120 s (`CONTAINER_READY_TIMEOUT_MS` in `worker/src/camelfs/container-do.ts`) to run the

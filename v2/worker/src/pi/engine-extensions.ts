@@ -266,7 +266,7 @@ export function vmPrewarmEnabled(env: { CAMELFS_PREWARM?: string }): boolean {
 }
 
 /** How long the agent's VM stays up after a command, as its lineage last answered (AgentDO KV). */
-const VM_ACTIVE_IDLE_KEY = "camelfs:vm_active_idle_s";
+export const VM_ACTIVE_IDLE_KEY = "camelfs:vm_active_idle_s";
 /** Until when the agent's VM is known to be up (AgentDO KV: it outlives the isolate between runs). */
 const VM_WARM_UNTIL_KEY = "camelfs:vm_warm_until";
 
