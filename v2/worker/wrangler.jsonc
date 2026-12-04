@@ -2,6 +2,8 @@
   "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "camelrun-worker-v2",
   "main": "src/index.ts",
+  // shared/ (outside v2) imports `effect`; resolved from here, so the bundle has v2's one copy, not the repo root's too.
+  "alias": { "effect": "effect", "effect/Schema": "effect/Schema" },
   "minify": true,
   "compatibility_date": "2026-11-05",
   "compatibility_flags": ["nodejs_compat", "enhanced_error_serialization"],
