@@ -71,6 +71,7 @@ import {
 } from "./types.ts";
 import {
   deliverChannelReplyMessage,
+  deliverCmaWebhookMessage,
   deliverWebhookMessage,
   OPT_IN_WEBHOOK_EVENTS,
   WebhookRetryableError,
@@ -90,6 +91,7 @@ import { HISTORY_BUILTIN_VERSION, normalizeHistoryConfig } from "./lib/agent-pol
 import { normalizeEgressSecrets } from "./lib/egress-secrets.ts";
 import { reconcileMemoryMounts, type MemoryMountsState } from "./compat/anthropic/memory.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
+import { cmaSessionIdOfKey, cmaSessionRunEvents, cmaThreadIdOfHandle, emitCmaWebhooks } from "./compat/anthropic/webhook-events.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "./lib/tool-header-seal.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
@@ -1457,8 +1459,31 @@ export class AgentDO extends DurableObject<Env> {
         this.enqueueAppWebhook(cfg.tenantId, webhookType, { agentId: cfg.id, agentKey: cfg.key, runId, ...data }, false);
       }
     }
+    if (runId) this.raiseCmaSessionWebhooks(runId, type, data);
 
     return record;
+  }
+
+  /**
+   * A Managed Agents session's webhooks for one run event (`compat/anthropic/webhook-events.ts`): only for a facade
+   * session's agent (`cma_sesn_…`), raised after this returns. `session.budget_reached` is raised once per budget value
+   * (a later run refused at the same budget raises none; a changed budget arms it again), as at Anthropic.
+   */
+  private raiseCmaSessionWebhooks(runId: string, type: string, data: Record<string, unknown>): void {
+    const cfg = this.readConfigOrNull();
+    const sessionId = cmaSessionIdOfKey(cfg?.key);
+    if (!cfg || !sessionId) return;
+    let { events, budgetReached } = cmaSessionRunEvents(sessionId, type, data);
+    if (!events.length) return;
+    if (budgetReached) {
+      const sql = this.ctx.storage.sql;
+      const budget = sql.exec<{ b: number | null }>("SELECT session_budget_usd AS b FROM runs WHERE id = ?1", runId).toArray()[0]?.b;
+      const mark = budget == null ? "run" : String(budget);
+      const prev = sql.exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = 'cma_webhook_budget_reached'").toArray()[0]?.v;
+      if (prev === mark) events = events.filter((e) => e.type !== "session.budget_reached");
+      else sql.exec("INSERT INTO runtime_kv (k, v) VALUES ('cma_webhook_budget_reached', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v", mark);
+    }
+    this.ctx.waitUntil(emitCmaWebhooks(this.env, cfg.tenantId, events));
   }
 
   private findSocketForTool(toolName: string): WebSocket | null {
@@ -3275,6 +3300,8 @@ export class AgentDO extends DurableObject<Env> {
             await deliverChannelReplyMessage(this.env, message);
           } else if (message.kind === "channel_event") {
             await getChannelStub(this.env, message.event.channelId).onRunEvent(message.event);
+          } else if (message.kind === "cma_webhook") {
+            await deliverCmaWebhookMessage(this.env, message, attempts + 1);
           } else {
             await deliverWebhookMessage(this.env, message, required === 1, attempts + 1);
           }
@@ -4290,6 +4317,18 @@ export class AgentDO extends DurableObject<Env> {
       status: msg.status,
       at: Date.now(),
     });
+    const sessionId = cmaSessionIdOfKey(cfg.key);
+    if (sessionId && result === "delivered" && isParentWaitSettled(msg.status)) {
+      // A coordinator told its child's run settled: the child thread is idle (Managed Agents `session.thread_idled`).
+      const handle = this.ctx.storage.sql
+        .exec<{ id: string }>(`SELECT id FROM children WHERE child_agent_id = ?1 ORDER BY rowid DESC LIMIT 1`, msg.childAgentId)
+        .toArray()[0]?.id;
+      if (handle) {
+        this.ctx.waitUntil(emitCmaWebhooks(this.env, cfg.tenantId, [
+          { type: "session.thread_idled", id: sessionId, extra: { session_thread_id: cmaThreadIdOfHandle(handle) } },
+        ]));
+      }
+    }
     return result === "invalid" ? "rejected" : result;
   }
 

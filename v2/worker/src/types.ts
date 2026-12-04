@@ -847,6 +847,17 @@ export type QueueMessagePayload =
       runId: string;
       replyText: string;
       meta?: Record<string, unknown>;
+    }
+  | {
+      /** One Managed Agents webhook event for one endpoint (`compat/anthropic/webhook-events.ts`), Standard Webhooks signed. */
+      kind: "cma_webhook";
+      tenantId: string;
+      endpointId: string;
+      eventType: string;
+      eventId: string;
+      createdAt: number;
+      /** The event's `data`: `type`, `id`, `organization_id`, `workspace_id` and the type's own ids. */
+      data: Record<string, unknown>;
     };
 
 export class ApiError extends Error {

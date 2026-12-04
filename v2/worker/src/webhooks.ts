@@ -1,7 +1,9 @@
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { fetchWithoutRedirects, UnexpectedRedirect } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { openSecret, randomId, signWebhookPayload, vaultSecret } from "./crypto.ts";
+import { openSecret, randomId, signStandardWebhook, signWebhookPayload, vaultSecret } from "./crypto.ts";
+import { CMA_WEBHOOK_TEST_EVENT, cmaWebhookData, cmaWebhookEnvelope } from "./compat/anthropic/webhook-events.ts";
+import { DISABLED_INVALID_ADDRESS, DISABLED_REDIRECT } from "./compat/anthropic/webhook-store.ts";
 import type { WebhookDelivery, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant-do.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { ApiError, type Env, type QueueMessagePayload } from "./types.ts";
@@ -139,6 +141,7 @@ export function eventsQueueRetryDelaySeconds(attempts: number): number {
 export function describeQueueMessage(body: QueueMessagePayload): Record<string, string> {
   if (body.kind === "webhook") return { kind: body.kind, tenantId: body.tenantId, eventType: body.eventType, eventId: body.eventId };
   if (body.kind === "channel_reply") return { kind: body.kind, tenantId: body.tenantId, channelId: body.channelId, runId: body.runId };
+  if (body.kind === "cma_webhook") return { kind: body.kind, tenantId: body.tenantId, eventType: body.eventType, eventId: body.eventId, endpointId: body.endpointId };
   return { kind: body.kind, tenantId: body.tenantId };
 }
 
@@ -153,6 +156,8 @@ export async function processEventsQueueBatch(
         await deliverWebhookMessage(env, body, false, msg.attempts);
       } else if (body.kind === "channel_reply") {
         await deliverChannelReplyMessage(env, body);
+      } else if (body.kind === "cma_webhook") {
+        await deliverCmaWebhookMessage(env, body, msg.attempts);
       }
       msg.ack();
     } catch (error) {
@@ -231,7 +236,8 @@ function webhookEnvelope(item: WebhookMessage): string {
 
 /** One signed POST to one webhook: the URL check, the deadline, the headers, no redirects. Shared by deliveries and tests. */
 async function sendToWebhook(
-  env: Env, hook: WebhookTargetRecord, item: WebhookMessage, envelope: string, attempt: number,
+  env: Env, hook: Pick<WebhookTargetRecord, "url" | "sealedSecret">, item: Pick<WebhookMessage, "eventId" | "eventType">,
+  envelope: string, attempt: number, scheme: "camelrun" | "standard" = "camelrun",
 ): Promise<{ delivery: WebhookDelivery } & ({ error: unknown } | { response: Response })> {
   const startedAt = Date.now();
   const delivery = (status: number | null, error: WebhookDelivery["error"]): WebhookDelivery => {
@@ -251,20 +257,33 @@ async function sendToWebhook(
     throw error;
   }
   const secret = await openSecret(hook.sealedSecret, vaultSecret(env));
-  const { signature, timestamp } = await signWebhookPayload(envelope, secret);
+  let headers: Record<string, string>;
+  if (scheme === "standard") {
+    // Standard Webhooks (Managed Agents): the timestamp is the attempt's, signed again on every retry.
+    const timestamp = Math.floor(Date.now() / 1000);
+    headers = {
+      "Content-Type": "application/json",
+      "webhook-id": item.eventId,
+      "webhook-timestamp": String(timestamp),
+      "webhook-signature": await signStandardWebhook(secret, item.eventId, timestamp, envelope),
+    };
+  } else {
+    const { signature, timestamp } = await signWebhookPayload(envelope, secret);
+    headers = {
+      "Content-Type": "application/json",
+      "X-CamelRun-Signature": signature,
+      "X-CamelRun-Event": item.eventType,
+      "X-CamelRun-Delivery": item.eventId,
+      "X-CamelRun-Timestamp": String(timestamp),
+    };
+  }
   const signal = withDeadline(EGRESS_DEADLINES.webhookMs);
   let response: Response;
   try {
     response = await fetchWithoutRedirects(fetch, safeUrl, {
       method: "POST",
       signal,
-      headers: {
-        "Content-Type": "application/json",
-        "X-CamelRun-Signature": signature,
-        "X-CamelRun-Event": item.eventType,
-        "X-CamelRun-Delivery": item.eventId,
-        "X-CamelRun-Timestamp": String(timestamp),
-      },
+      headers,
       body: envelope,
     });
   } catch (error) {
@@ -363,6 +382,69 @@ export async function deliverWebhookMessage(
 
 /** How often a webhook that keeps working has its success recorded (V2-L12). */
 export const WEBHOOK_SUCCESS_RECORD_MS = 60_000;
+
+type CmaWebhookMessage = Extract<QueueMessagePayload, { kind: "cma_webhook" }>;
+
+/**
+ * One Managed Agents event to one endpoint (`compat/anthropic/webhook-events.ts`), from the events queue: the same
+ * send, deadline, SSRF check and retry policy as camelRun's own webhooks, Standard Webhooks signed.
+ *
+ * - An endpoint deleted or disabled since the event was raised gets neither it nor its retries (Anthropic does not
+ *   replay events of a disabled endpoint either).
+ * - A redirect, or a URL that fails the SSRF check at send time, disables the endpoint (`disabled_reason` as at
+ *   Anthropic) and is not retried.
+ * - Any other failure (a non-2xx, a network error, the deadline) is recorded and thrown, so the queue retries it with
+ *   its backoff (a 429's or 503's Retry-After wins) and dead-letters it after the last attempt.
+ */
+export async function deliverCmaWebhookMessage(env: Env, item: CmaWebhookMessage, attempt = 1): Promise<void> {
+  const tenant = getTenantStub(env, item.tenantId);
+  const hook = await tenant.getCmaWebhookTarget(item.endpointId);
+  if (!hook || hook.state !== "enabled") return;
+  const sent = await sendToWebhook(env, hook, item, cmaWebhookEnvelope(item.eventId, item.createdAt, item.data), attempt, "standard");
+  const result = { ...sent.delivery, webhookId: hook.id, url: hook.url };
+  // Any 3xx is a redirect to Anthropic, not only the ones fetch would follow.
+  const redirect = sent.delivery.error === "redirect" || ("response" in sent && sent.response.status >= 300 && sent.response.status < 400);
+  const disable = redirect ? DISABLED_REDIRECT
+    : sent.delivery.error === "invalid_webhook_url" ? DISABLED_INVALID_ADDRESS
+    : undefined;
+  // As for camelRun's own webhooks (V2-L12): a working endpoint's success is recorded at most once a minute.
+  const lastWorked = hook.lastSuccessAt != null && hook.lastSuccessAt === hook.lastDeliveryAt;
+  if (!result.ok || !lastWorked || result.at - hook.lastSuccessAt! >= WEBHOOK_SUCCESS_RECORD_MS) {
+    try {
+      await tenant.recordCmaWebhookDelivery(result, disable);
+    } catch {
+      console.warn({ message: "Webhook delivery record failed", tenantId: item.tenantId, eventId: item.eventId, endpointId: item.endpointId });
+    }
+  }
+  if (disable) {
+    console.warn({ message: "Managed Agents webhook endpoint auto-disabled", tenantId: item.tenantId, endpointId: hook.id, reason: disable });
+    return;
+  }
+  if ("error" in sent) throw sent.error;
+  const res = sent.response;
+  if (res.ok) return;
+  const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res.headers.get("retry-after")) : undefined;
+  throw new WebhookRetryableError(`Webhook endpoint ${hook.id} failed with HTTP ${res.status}`, res.status, retryAfterMs);
+}
+
+/**
+ * `POST /anthropic/v1/_camelrun/webhooks/:id/test`: one signed `webhook.test` event to that endpoint only, enabled or
+ * not, recorded like any delivery. A test never disables the endpoint and is not retried.
+ */
+export async function sendCmaWebhookTest(env: Env, tenantId: string, endpointId: string): Promise<WebhookDelivery | null> {
+  const tenant = getTenantStub(env, tenantId);
+  const hook = await tenant.getCmaWebhookTarget(endpointId);
+  if (!hook) return null;
+  const item = { eventId: randomId("whe", 16), eventType: CMA_WEBHOOK_TEST_EVENT, createdAt: Date.now() };
+  const data = cmaWebhookData(tenantId, { type: CMA_WEBHOOK_TEST_EVENT, id: hook.id });
+  const { delivery } = await sendToWebhook(env, hook, item, cmaWebhookEnvelope(item.eventId, item.createdAt, data), 1, "standard");
+  try {
+    await tenant.recordCmaWebhookDelivery({ ...delivery, webhookId: hook.id, url: hook.url });
+  } catch {
+    console.warn({ message: "Webhook delivery record failed", tenantId, eventId: item.eventId, endpointId });
+  }
+  return delivery;
+}
 
 export async function deliverChannelReplyMessage(
   env: Env,

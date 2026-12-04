@@ -963,7 +963,7 @@ body; `scope` and `resource` (RFC 8707) are sent when set. A `refresh_token` in 
   it). A transient failure (5xx, 429, network error, deadline) fails the call with `mcp_oauth_refresh_failed` and is
   not marked; the next call tries again. A failure while the run loads the server's tools is a `run_warning`
   (`mcp_server_unavailable`) naming the same error. The error text never holds a token. Anthropic's
-  `vault_credential.refresh_failed` webhook is not sent (camelRun has no Managed Agents webhooks); the mark is not on
+  `vault_credential.refresh_failed` webhook is sent when the token endpoint refuses a refresh (Webhooks below); the mark is not on
   the credential read (the SDK's shape has no field for it): `mcp_oauth_validate` reports it.
 - **`mcp_oauth_validate`.** One MCP `initialize` with the stored token. `valid` when the server accepts it. On a 401
   (or a 403 asking for more scope) the refresh token is exchanged, even for a marked credential: `invalid` when the
@@ -1142,6 +1142,103 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 - Refused with `400`: any other rubric `type`, a file rubric that is not UTF-8 text, unknown fields, a description
   over 20,000 or a rubric over 100,000 characters (camelRun's limits; Anthropic documents none).
 
+## Webhooks
+
+camelRun sends Managed Agents' webhooks: the event names, payloads and signatures of
+[Subscribe to webhooks](https://platform.claude.com/docs/en/managed-agents/webhooks). A delivery is
+
+```json
+{ "type": "event", "id": "whe_…", "created_at": "2026-12-04T10:00:00.000Z",
+  "data": { "type": "session.status_idled", "id": "sesn_01…", "organization_id": "<tenant id>", "workspace_id": "<tenant id>" } }
+```
+
+with `webhook-id` (the event id), `webhook-timestamp` and `webhook-signature` headers (Standard Webhooks,
+HMAC-SHA256 with the endpoint's `whsec_` secret). `client.beta.webhooks.unwrap()` in the official SDKs verifies it
+(`ANTHROPIC_WEBHOOK_SIGNING_KEY` set to the secret). camelRun has one Managed Agents workspace per account, so
+`organization_id` and `workspace_id` are both the camelRun tenant id. `vault_credential.*` events carry `vault_id` and
+`session.thread_*` events `session_thread_id`, as at Anthropic.
+
+### Registering an endpoint (camelRun extension)
+
+Anthropic registers workspace endpoints in its Console and has no API for them. camelRun's API takes the shape of
+Anthropic's organization webhook endpoints (`client.beta.organization.webhooks`), under the facade's extension path,
+with a full-access (`*`) key:
+
+| Route | |
+|---|---|
+| `POST /anthropic/v1/_camelrun/webhooks` | `url`, `enabled_events` (at least one Managed Agents event type), `name`, `description`. Returns the endpoint with `signing_secret` |
+| `GET /anthropic/v1/_camelrun/webhooks` | Newest first (`order`), `limit` (1 to 100), `after_id`, `before_id`; `data`, `has_more`, `first_id`, `last_id` |
+| `GET /anthropic/v1/_camelrun/webhooks/{id}` | The endpoint: `id`, `url`, `name`, `description`, `enabled_events`, `state` (`enabled`, `disabled`), `disabled_reason`, `created_at`, `updated_at`, and camelRun's `camelrun_last_delivery` (the latest attempt: `at`, `event_id`, `event_type`, `ok`, `status`, `error`, `attempt`, `duration_ms`) and `camelrun_consecutive_failures` |
+| `POST /anthropic/v1/_camelrun/webhooks/{id}` | Changes only what is sent: `url`, `name`, `description`, `enabled_events` (replaces the set; `[]` leaves it), `state` (`enabled` clears `disabled_reason`) |
+| `DELETE /anthropic/v1/_camelrun/webhooks/{id}` | `{ "id", "type": "webhook_endpoint_deleted" }` |
+| `POST /anthropic/v1/_camelrun/webhooks/{id}/regenerate_signing_secret` | `{ "signing_secret" }`; the old secret stops working at once |
+| `POST /anthropic/v1/_camelrun/webhooks/{id}/test` | One signed `webhook.test` event (`data.id` is the endpoint), enabled or not; returns the recorded `delivery` |
+
+```ts
+const endpoint = await client.post("/v1/_camelrun/webhooks", {
+  body: { url: "https://example.com/anthropic-webhooks", enabled_events: ["session.status_idled", "session.status_terminated"] },
+});
+// endpoint.signing_secret: store it now; no read returns it again.
+```
+
+- **URL.** `https://` on port 443, no credentials, a public host: the SSRF guard (`assertSafeWebhookUrl`) on create and
+  update, and again before every delivery.
+- **Limits.** 32 endpoints per account, enabled or disabled. `name` up to 255 characters, `description` up to 1,024.
+- **Secret.** A 32-byte `whsec_` secret, sealed at rest (AES-GCM, `VAULT_SECRET`). Only create and regenerate return
+  it, as at Anthropic. It cannot be set.
+- **Separate from `/v2/webhooks`.** These endpoints get only Managed Agents events, and camelRun's own webhooks
+  (`run.completed`, `*`) never get them.
+
+### Events
+
+| Event | When camelRun sends it |
+|---|---|
+| `session.status_run_started` | A turn of the session starts, or resumes after a tool confirmation or custom tool result |
+| `session.status_idled` | A turn ends: done, interrupted, failed (the stream's `retries_exhausted`), or waiting on a `user.tool_confirmation` or `user.custom_tool_result` |
+| `session.budget_reached` | A turn is stopped by the session's `budget`; once per budget value (changing the budget arms it again) |
+| `session.status_terminated` | The session is archived |
+| `session.thread_created` | The coordinator of a multiagent session starts a child thread |
+| `session.thread_idled` | A coordinator waiting on a child thread is told the child's turn ended |
+| `session.outcome_evaluation_ended` | The grader finishes one iteration of a `user.define_outcome` |
+| `session.updated` | `POST /v1/sessions/{id}` changed at least one field |
+| `session.deleted` | The session is deleted |
+| `agent.created`, `agent.updated`, `agent.archived` | Create; an update that makes a new version; the first archive |
+| `environment.created`, `environment.updated`, `environment.archived`, `environment.deleted` | Create; an update that changed a field; the first archive; delete |
+| `vault.created`, `vault.archived`, `vault.deleted` | Archive and delete also send `vault_credential.archived` / `.deleted` for each credential |
+| `vault_credential.created`, `.archived`, `.deleted` | Directly or through the vault |
+| `vault_credential.refresh_failed` | The token endpoint refused an `mcp_oauth` refresh (the credential is marked for re-authorization) |
+| `memory_store.created`, `.archived`, `.deleted` | Create; the first archive; delete |
+| `deployment.*`, `deployment_run.*` | In the catalog for scheduled deployments, which camelRun does not have yet (`cmaDeploymentWebhook` in `compat/anthropic/webhook-events.ts` is their hook) |
+
+Not sent: `session.status_rescheduled` (camelRun does not retry a failed turn), `session.thread_terminated` (a child
+thread cannot be archived, and a failed child idles, as in the event stream), `agent.deleted` (agents cannot be
+deleted). `session.thread_idled` needs a waiting coordinator: a child whose result is collected later with
+`wait_agent` sends none. Events of `/v1/_camelrun/import` are not sent.
+
+### Delivery
+
+- An event goes to the endpoints that are enabled and subscribed to its type when it is raised; nothing is queued
+  when none is. Raising it is one TenantDO call (`emitCmaWebhooks`) that puts one events-queue message per endpoint,
+  so each endpoint retries on its own and every endpoint gets the same event id.
+- Delivery is camelRun's native webhook delivery: 10 s deadline, no redirects, the latest attempt recorded on the
+  endpoint, and the events queue's retries (5 retries, 30 s doubling to 15 minutes; a 429's or 503's `Retry-After`
+  wins), then its dead-letter queue (logged, counted, an ops alert with ids only). Anthropic makes three attempts
+  between 5 and 120 s apart; camelRun keeps its own policy. Any non-2xx is retried, as at Anthropic.
+- A 3xx, or a URL that fails the SSRF guard at send time, disables the endpoint at once with Anthropic's reasons
+  (`auto-disabled: endpoint URL returned a redirect (3xx)`, `auto-disabled: endpoint URL resolved to an invalid
+  address`) and is not retried. camelRun does not auto-disable after sustained failures; `camelrun_consecutive_failures`
+  shows them.
+- An endpoint disabled or deleted after an event was raised gets neither it nor its retries, and events raised while it
+  was disabled are not replayed. The `webhook-timestamp` is signed again on every attempt.
+- An event that could not be raised (a TenantDO error) is logged and counted (`outbound_delivery_dropped`), never
+  dropped silently.
+
+### Version skew
+
+TenantDOs and AgentDOs take new code up to 24 hours after a deploy (deferred updates). An account whose TenantDO is
+still on older code answers its webhook routes with `503` and holds no endpoint, so its objects raise nothing. Session
+events are raised by the session's AgentDO once it runs this code; until then its turns send none.
+
 ## Coverage
 
 | Endpoint | Status | Notes |
@@ -1174,6 +1271,8 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `POST/GET /v1/skills/:id/versions`, `GET/DELETE …/versions/:version` | Supported | Newest first; `latest` resolves; the only version cannot be deleted. `…/versions/:version/content` (download) is a 400 |
 | `multiagent` | Partial | The subagents roster (`multiagent_20261001` with `workflows` disabled, and `coordinator`). Dynamic workflows and the advisor are a 400 (Multiagent sessions) |
 | Deployments, deployment runs | Not supported | 400. camelRun has its own workflows, schedules and webhooks |
+| Webhooks | Supported | Anthropic's event types and payloads, Standard Webhooks signatures; endpoints registered through `/v1/_camelrun/webhooks` (Webhooks above) |
+| `/v1/_camelrun/webhooks` | camelRun extension | Webhook endpoints (Anthropic registers them in its Console) |
 | `POST /v1/_camelrun/import` | camelRun extension | See above |
 
 ### Known gaps
@@ -1185,7 +1284,7 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 - **No `gem` packages** (the image has no Ruby; above). `apt` installs from Debian trixie only, not Ubuntu.
 - **Vault credentials.** A rotated or archived MCP credential reaches a session at its next event, not inside a turn
   already running (an OAuth refresh on a 401 is used at once; an `environment_variable` credential's rotation reaches
-  its next request). No `vault_credential.refresh_failed` webhook.
+  its next request).
 - **`user_location` localizes by country only**, and only on the exa, brave and parallel search providers (Tool
   selection above); each search result says which fields were not used. `permission_policy: auto` is refused.
 - **No documents in.** Document blocks in `user.message` are rejected (images are supported). A custom tool result's

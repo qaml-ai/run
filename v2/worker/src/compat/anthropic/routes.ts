@@ -129,6 +129,8 @@ import {
 } from "./multiagent.ts";
 import * as memory from "./memory.ts";
 import * as github from "./github.ts";
+import { emitCmaWebhooksLater, type CmaWebhookEvent } from "./webhook-events.ts";
+import { registerCmaWebhookRoutes } from "./webhook-routes.ts";
 import { bindingOf, prefixBinding, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultCredentials, withVaultEnv, type SessionVaults } from "./vaults.ts";
 import { assertEgressSecretsStored, MAX_EGRESS_SECRETS, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
@@ -2558,6 +2560,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   const WRITE = "agent:admin";
   const IMPORT = "*";
   const unsupported = (what: string) => (c: C) => toErrorResponse(notSupported(what), requestIds.get(c.req.raw));
+  /** Managed Agents webhooks for what a route did (`webhook-events.ts`), raised after the response. */
+  const hook = (cma: Cma, type: CmaWebhookEvent["type"], id: string) => emitCmaWebhooksLater(cma.env, cma.exec, cma.auth.tenantId, [{ type, id }]);
 
   // Agents
   app.post("/v1/agents", route(WRITE, async (c, cma) => {
@@ -2568,6 +2572,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const agent = { ...built, id, version: 1, created_at: now, updated_at: now, archived_at: null };
     await resolveSkillRefs(skillRefDeps(cma), (agent as Json).skills);
     await putAgent(cma, agent);
+    hook(cma, "agent.created", id);
     return c.json(redactAgentForRead(agent));
   }));
   app.get("/v1/agents", route(READ, async (c, cma) => {
@@ -2606,6 +2611,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const now = new Date().toISOString();
     const agent = { ...next, id: doc.agent.id, version: (doc.agent.version as number) + 1, created_at: doc.agent.created_at, updated_at: now, archived_at: null };
     await putAgent(cma, agent);
+    hook(cma, "agent.updated", agent.id as string);
     return c.json(redactAgentForRead(agent));
   }));
   app.post("/v1/agents/:id/archive", route(WRITE, async (c, cma) => {
@@ -2613,6 +2619,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     if (!doc.agent.archived_at) {
       doc.agent = { ...doc.agent, archived_at: new Date().toISOString() };
       await cma.tenant.compatPut(NS_AGENT, doc.agent.id as string, doc);
+      hook(cma, "agent.archived", doc.agent.id as string);
     }
     return c.json(redactAgentForRead(doc.agent));
   }));
@@ -2647,6 +2654,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     };
     environmentWorkspace(environment.metadata); // validates camelrun.workspace / camelrun.read_only_paths
     await cma.tenant.compatPut(NS_ENV, environment.id, { environment });
+    hook(cma, "environment.created", environment.id);
     return envResponse(c, environment);
   }));
   app.get("/v1/environments", route(READ, async (c, cma) => {
@@ -2669,17 +2677,21 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     if (body.metadata !== undefined) next.metadata = normalizeMetadata(body.metadata, env.metadata as Record<string, string>);
     environmentWorkspace(next.metadata);
     await cma.tenant.compatPut(NS_ENV, env.id as string, { environment: next });
+    // Only an update that changed a field is an `environment.updated`, as at Anthropic.
+    if (JSON.stringify({ ...next, updated_at: null }) !== JSON.stringify({ ...env, updated_at: null })) hook(cma, "environment.updated", env.id as string);
     return envResponse(c, next);
   }));
   app.delete("/v1/environments/:id", route(WRITE, async (c, cma) => {
     const id = pid(c, "Environment");
     if (!(await cma.tenant.compatDelete(NS_ENV, id))) throw notFound("Environment", id);
+    hook(cma, "environment.deleted", id);
     return c.json({ id, type: "environment_deleted" });
   }));
   app.post("/v1/environments/:id/archive", route(WRITE, async (c, cma) => {
     const env = await loadEnv(cma, pid(c, "Environment"));
     const next = env.archived_at ? env : { ...env, archived_at: new Date().toISOString() };
     await cma.tenant.compatPut(NS_ENV, env.id as string, { environment: next });
+    if (!env.archived_at) hook(cma, "environment.archived", env.id as string);
     return envResponse(c, next);
   }));
   app.all("/v1/environments/:id/work/*", unsupported("self-hosted environment work queues"));
@@ -3034,6 +3046,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // Open streams on the session read it now rather than at their next idle poll. Best effort: a stream that misses
     // the notice (an agent object still on older code during a deploy) sends the event at that poll.
     if (updated) cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
+    if (updated) hook(cma, "session.updated", doc.session.id as string);
     return c.json(await renderSessionFull(cma, doc, await readSessionState(cma, doc)));
   }));
   app.delete("/v1/sessions/:id", route(WRITE, async (c, cma) => {
@@ -3056,6 +3069,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     await cma.tenant.compatDeleteByParent(github.NS_GITHUB_TOKEN, doc.session.id as string);
     await cma.tenant.compatDelete(NS_SESSION, doc.session.id as string);
     await deleteRosterDefinitions(cma, doc.roster);
+    hook(cma, "session.deleted", doc.session.id as string);
     return c.json({ id: doc.session.id, type: "session_deleted" });
   }));
   app.post("/v1/sessions/:id/archive", route(WRITE, async (c, cma) => {
@@ -3072,6 +3086,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       // An archived session runs no more: its GitHub tokens are deleted.
       if ((doc.resources ?? []).some((r) => r.github)) await cma.tenant.compatDeleteByParent(github.NS_GITHUB_TOKEN, doc.session.id as string);
       cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
+      hook(cma, "session.status_terminated", doc.session.id as string);
     }
     return c.json(await renderSessionFull(cma, doc, state));
   }));
@@ -3323,6 +3338,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   }));
 
   registerVaultRoutes(app, { route, READ, WRITE, readJson: (c) => readJson(c), limitParam, pageParam, boolParam });
+  registerCmaWebhookRoutes(app, { route, ADMIN: IMPORT, readJson: (c) => readJson(c) });
   // Memory stores (`memory.ts`): camelFS repos with Managed Agents' store, memory and version objects.
   app.use("/v1/memory_stores", memoryBetaGuard);
   app.use("/v1/memory_stores/*", memoryBetaGuard);
@@ -3334,7 +3350,11 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     if (!Number.isInteger(n)) throw invalid(`${name} must be an integer`);
     return n;
   };
-  app.post("/v1/memory_stores", route(WRITE, async (c, cma) => c.json(await memory.createStore(memCtx(cma), await readJson(c)))));
+  app.post("/v1/memory_stores", route(WRITE, async (c, cma) => {
+    const store = await memory.createStore(memCtx(cma), await readJson(c));
+    hook(cma, "memory_store.created", store.id as string);
+    return c.json(store);
+  }));
   app.get("/v1/memory_stores", route(READ, async (c, cma) => c.json(await memory.listStores(memCtx(cma), {
     limit: limitParam(c, 20, 100),
     page: pageParam(c),
@@ -3344,8 +3364,19 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   }))));
   app.get("/v1/memory_stores/:id", route(READ, async (c, cma) => c.json(await memory.getStore(memCtx(cma), storeParam(c)))));
   app.post("/v1/memory_stores/:id", route(WRITE, async (c, cma) => c.json(await memory.updateStore(memCtx(cma), storeParam(c), await readJson(c)))));
-  app.delete("/v1/memory_stores/:id", route(WRITE, async (c, cma) => c.json(await memory.deleteStore(memCtx(cma), storeParam(c)))));
-  app.post("/v1/memory_stores/:id/archive", route(WRITE, async (c, cma) => c.json(await memory.archiveStore(memCtx(cma), storeParam(c)))));
+  app.delete("/v1/memory_stores/:id", route(WRITE, async (c, cma) => {
+    const id = storeParam(c);
+    const out = await memory.deleteStore(memCtx(cma), id);
+    hook(cma, "memory_store.deleted", id);
+    return c.json(out);
+  }));
+  app.post("/v1/memory_stores/:id/archive", route(WRITE, async (c, cma) => {
+    const id = storeParam(c);
+    const before = await memory.getStore(memCtx(cma), id);
+    const store = await memory.archiveStore(memCtx(cma), id);
+    if (!before.archived_at) hook(cma, "memory_store.archived", id);
+    return c.json(store);
+  }));
   app.post("/v1/memory_stores/:id/memories", route(WRITE, async (c, cma) =>
     c.json(await memory.createMemory(memCtx(cma), storeParam(c), await readJson(c), memory.viewParam(c.req.query("view"), "basic"), apiActor(cma)))));
   app.get("/v1/memory_stores/:id/memories", route(READ, async (c, cma) => {
