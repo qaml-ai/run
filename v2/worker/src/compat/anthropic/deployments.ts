@@ -226,7 +226,7 @@ async function resolveAgentRef(tenant: Tenant, raw: unknown): Promise<Json> {
     if (typeof version !== "number" || !Number.isInteger(version) || version < 1) throw invalid("agent.version must be a positive integer");
     if (version !== agent.version) {
       const v = (await tenant.compatGet(NS_AGENT_VERSION, versionDocId(id, version))) as Json | null;
-      if (!v) throw new CompatError(404, "not_found_error", `Agent '${id}' has no version ${version}`);
+      if (!v) throw compatError(404, "not_found_error", `Agent '${id}' has no version ${version}`);
       agent = v;
     }
   }
