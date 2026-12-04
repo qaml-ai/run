@@ -323,7 +323,10 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     `/tmp` stays writable and container-local, and with `readOnly` `$HOME` is a scratch directory beside the
     workspace; neither is ever persisted. Package managers' download caches (`$XDG_CACHE_HOME`, which pip, uv and Go
     use, and npm's `npm_config_cache`) are a scratch directory beside the workspace under every policy, so they are
-    never committed; an environment's `env` or the agent's own variables can point them elsewhere. A changed policy takes effect at the next command: the VM is replaced, never
+    never committed; an environment's `env` or the agent's own variables can point them elsewhere. The shell also sets
+    `PIP_COMPILE=false` (pip does not byte-compile what it installs; Python compiles a module the first time it is
+    imported, and `pip install --compile` still compiles), `PIP_DISABLE_PIP_VERSION_CHECK=1`,
+    `npm_config_update_notifier=false` and `npm_config_fund=false`, each overridable the same way. A changed policy takes effect at the next command: the VM is replaced, never
     reused. Only the Cloudflare Containers backend mounts read-only workspaces; an external `CAMELFS_URL` backend fails
     the command with `501 workspace_read_only_unsupported`. The owner's own repo API (`/v2/repos/:id/write`) is
     unaffected, except for a write that names the agent as its `holder`. Writes that do not go through the VM's mounts
