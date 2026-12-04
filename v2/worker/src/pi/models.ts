@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import * as Effect from "effect/Effect";
+import { isNumber, isObject, isObjectOrArray, isString } from "effect/Predicate";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import {
   calculateCost,
@@ -30,12 +32,6 @@ import * as openAICodexResponsesModule from "@earendil-works/pi-ai/api/openai-co
 import * as openAICompletionsModule from "@earendil-works/pi-ai/api/openai-completions";
 import * as openAIResponsesModule from "@earendil-works/pi-ai/api/openai-responses";
 
-const anthropicMessagesApi = (): ProviderStreams => anthropicMessagesModule as unknown as ProviderStreams;
-const azureOpenAIResponsesApi = (): ProviderStreams => azureOpenAIResponsesModule as unknown as ProviderStreams;
-const googleGenerativeAIApi = (): ProviderStreams => googleGenerativeAIModule as unknown as ProviderStreams;
-const openAICodexResponsesApi = (): ProviderStreams => openAICodexResponsesModule as unknown as ProviderStreams;
-const openAICompletionsApi = (): ProviderStreams => openAICompletionsModule as unknown as ProviderStreams;
-const openAIResponsesApi = (): ProviderStreams => openAIResponsesModule as unknown as ProviderStreams;
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { AZURE_MODELS } from "@earendil-works/pi-ai/providers/azure.models";
 import { GOOGLE_MODELS } from "@earendil-works/pi-ai/providers/google.models";
@@ -80,7 +76,7 @@ import {
 } from "./openrouter-prices.ts";
 import { makeMarker, parseMarker, type ImageReference } from "./image-request-marker.ts";
 import { streamingFetch } from "./image-request-stream.ts";
-import { modelFailure, scrubProviderError } from "./provider-errors.ts";
+import { isReasoningRequiredError, modelFailure, scrubProviderError } from "./provider-errors.ts";
 import { assertMockModelAllowed } from "../lib/runtime-env.ts";
 import { readStoredPiImage } from "./image-storage.ts";
 
@@ -88,22 +84,17 @@ function tenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
 }
 
+const PI_MODEL_CATALOGS = new Map<string, Readonly<Record<string, Model<Api>>>>([
+  ["azure", AZURE_MODELS],
+  ["openai", OPENAI_MODELS],
+  ["anthropic", ANTHROPIC_MODELS],
+  ["gemini", GOOGLE_MODELS],
+  ["openai-codex", OPENAI_CODEX_MODELS],
+]);
+
 function lookupPiAiModel(resolved: string): Model<Api> | undefined {
   const ref = parsePiModelRef(resolved);
-  switch (ref.provider) {
-    case "azure":
-      return (AZURE_MODELS as Record<string, Model<Api>>)[ref.modelId];
-    case "openai":
-      return (OPENAI_MODELS as Record<string, Model<Api>>)[ref.modelId];
-    case "anthropic":
-      return (ANTHROPIC_MODELS as Record<string, Model<Api>>)[ref.modelId];
-    case "gemini":
-      return (GOOGLE_MODELS as Record<string, Model<Api>>)[ref.modelId];
-    case "openai-codex":
-      return (OPENAI_CODEX_MODELS as Record<string, Model<Api>>)[ref.modelId];
-    default:
-      return undefined;
-  }
+  return PI_MODEL_CATALOGS.get(ref.provider)?.[ref.modelId];
 }
 
 /**
@@ -153,28 +144,14 @@ export function agentThinkingLevel<T extends string>(
   return configured ?? defaultThinkingLevel(reasoning ?? isReasoningModel(rawModel), parsePiModelRef(rawModel).provider);
 }
 
-/**
- * A provider 400 that says the model cannot run with reasoning off. OpenRouter: "Reasoning is mandatory for this
- * endpoint and cannot be disabled."; OpenAI: "Unsupported value: 'reasoning.effort' does not support 'none' with
- * this model."; Anthropic and Gemini word it as thinking being required.
- */
+export { isReasoningRequiredError } from "./provider-errors.ts";
+
 /** `AssistantMessage.diagnostics` type of a response that was retried at "low" after a reasoning-off refusal. */
 export const REASONING_RETRY_DIAGNOSTIC = "camelrun_reasoning_retry";
 
 /** Whether a response needed the reasoning retry (see wrapStreamsWithOverrides). */
 export function wasReasoningRetried(message: Pick<AssistantMessage, "diagnostics"> | undefined): boolean {
   return Boolean(message?.diagnostics?.some((d) => d.type === REASONING_RETRY_DIAGNOSTIC));
-}
-
-export function isReasoningRequiredError(message: string | undefined): boolean {
-  if (!message) return false;
-  return (
-    /reasoning[^.]{0,60}\b(mandatory|required|cannot be disabled|can ?not be turned off)/i.test(message) ||
-    /reasoning[._ ]effort[^.]{0,80}(does not support|not supported|unsupported)[^.]{0,40}none/i.test(message) ||
-    /unsupported value[^.]{0,40}reasoning/i.test(message) ||
-    /thinking[^.]{0,60}\b(mandatory|is required|must be enabled|cannot be disabled)/i.test(message) ||
-    /only works in thinking mode/i.test(message)
-  );
 }
 
 /**
@@ -405,21 +382,13 @@ export function responseCostUsd(rawModel: string, message: AssistantMessage): nu
  * A platform-billed response whose cost is not known yet (pending) or at all (unknown): owe it to TenantDO, which
  * reads the exact cost from OpenRouter and settles it, or marks it unresolved, alerts and pauses the model.
  */
-export async function owePendingModelCost(
+export function owePendingModelCost(
   env: Env,
   tenantId: string,
   input: { refId: string; model: string; generationId: string | null; note: string; agentId?: string; actor?: string },
 ): Promise<void> {
-  await runLegacy(owePendingModelCostEffect(env, tenantId, input));
+  return runLegacy(legacy(() => tenantStub(env, tenantId).owePendingCost(input)).pipe(Effect.asVoid));
 }
-
-const owePendingModelCostEffect = Effect.fn("Models.owePendingModelCost")(function*(
-  env: Env,
-  tenantId: string,
-  input: Parameters<typeof owePendingModelCost>[2],
-) {
-  yield* legacy(() => tenantStub(env, tenantId).owePendingCost(input));
-});
 
 /** Refuse a cost_reported model on platform credits while an earlier call's cost for it is unresolved. */
 export function assertModelCostResolved(
@@ -522,40 +491,31 @@ export function getProviderLookupCandidates(
     modelId = model.slice(slashIdx + 1);
   }
 
-  if (explicitProvider === "azure") {
-    const candidates = isUnscopedPlatformAzureModel(modelId, keyScope) ? [] : ["azure"];
-    return { isMock: false, modelId, explicitProvider, candidates };
-  }
-  if (explicitProvider === "openai-codex") return { isMock: false, modelId, explicitProvider, candidates: ["openai-codex"] };
-  if (explicitProvider === "custom" || explicitProvider?.startsWith("bedrock-openai-")) {
-    return { isMock: false, modelId, explicitProvider, candidates: [explicitProvider] };
-  }
-
-  const candidates: string[] = [];
-  if (explicitProvider === "anthropic" || (!explicitProvider && modelId.startsWith("claude-"))) {
-    candidates.push("anthropic");
-  } else if (explicitProvider === "google") {
-    candidates.push("google", "gemini");
-  } else if (
-    explicitProvider === "gemini" ||
-    (!explicitProvider && (modelId.startsWith("gemini-") || modelId.startsWith("gemma-")))
-  ) {
-    candidates.push("gemini", "google");
-  } else if (explicitProvider === "openrouter") {
-    candidates.push("openrouter");
-  } else if (explicitProvider === "openai-responses") {
-    candidates.push("openai-responses", "openai");
-  } else if (explicitProvider === "openai") {
-    candidates.push("openai", "openai-responses");
-  } else if (explicitProvider) {
-    candidates.push(explicitProvider);
-  } else if (modelId.startsWith("grok-")) {
-    candidates.push("xai");
+  let candidates: string[];
+  if (explicitProvider === "azure" && isUnscopedPlatformAzureModel(modelId, keyScope)) {
+    candidates = [];
   } else {
-    candidates.push("openai", "openai-responses");
+    candidates = credentialProviders(explicitProvider ?? inferModelProvider(modelId) ?? "openai");
   }
+  return { isMock: false, modelId, explicitProvider, candidates };
+}
 
-  return { isMock: false, modelId, explicitProvider, candidates: [...new Set(candidates)] };
+// Ordered lookups keep a directly configured key ahead of its older provider spelling.
+function credentialProviders(provider: string): string[] {
+  switch (provider) {
+    case "google": return ["google", "gemini"];
+    case "gemini": return ["gemini", "google"];
+    case "openai-responses": return ["openai-responses", "openai"];
+    case "openai": return ["openai", "openai-responses"];
+    default: return [provider];
+  }
+}
+
+function inferModelProvider(modelId: string): string | undefined {
+  if (modelId.startsWith("claude-")) return "anthropic";
+  if (modelId.startsWith("gemini-") || modelId.startsWith("gemma-")) return "gemini";
+  if (modelId.startsWith("grok-")) return "xai";
+  return undefined;
 }
 
 /**
@@ -594,11 +554,8 @@ export function acceptPrefetchedProvider(
   const { isMock, candidates } = getProviderLookupCandidates(env, concrete, scope);
   if (isMock || candidates.length === 0) return undefined;
   const { credentials } = prefetched;
-  if (credentials !== null && (
-    typeof credentials?.provider !== "string" || !candidates.includes(credentials.provider.toLowerCase())
-  )) {
-    return undefined;
-  }
+  const provider = credentials?.provider;
+  if (credentials !== null && (!isString(provider) || !candidates.includes(provider.toLowerCase()))) return undefined;
   return { ...prefetched, model: concrete };
 }
 
@@ -636,9 +593,30 @@ export const resolveTenantByokProviderEffect = Effect.fn("Models.resolveTenantBy
   prefetchedProvider?: PrefetchedProvider,
   keyScope?: string | null,
 ) {
-  const resolved = yield* resolveTenantByokProviderInner(env, tenantId, rawModel, prefetchedProvider, keyScope);
-  if (!resolved.isByok) yield* Effect.promise(() => warmOpenRouterPrice(rawModel));
-  return resolved;
+  const normScope = keyScope?.trim() || null;
+  const concrete = concreteModelId(rawModel, env);
+  const { isMock, candidates } = yield* Effect.try({
+    try: () => getProviderLookupCandidates(env, concrete, normScope),
+    catch: domainFailure,
+  });
+  let prefetched: PrefetchedProvider = undefined;
+  if (!isMock) {
+    if (candidates.length) prefetched = acceptPrefetchedProvider(env, concrete, normScope, prefetchedProvider);
+    if (!prefetched) {
+      let credentials: ProviderCredentials | null = null;
+      if (candidates.length) {
+        const stub = tenantStub(env, tenantId);
+        for (const candidate of candidates) {
+          credentials = yield* legacy(() => stub.getProviderSecret(candidate, normScope));
+          if (credentials) break;
+        }
+      }
+      prefetched = { model: concrete, keyScope: normScope, credentials };
+    }
+  }
+  const isByok = hasByokCredentials(prefetched?.credentials);
+  if (!isByok) yield* Effect.promise(() => warmOpenRouterPrice(rawModel));
+  return { isByok, prefetchedProvider: prefetched };
 });
 
 /** Warm the OpenRouter price table when `rawModel` is an uncatalogued `openrouter/<id>`. Never throws. */
@@ -646,47 +624,6 @@ export async function warmOpenRouterPrice(rawModel: string): Promise<void> {
   const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
   if (resolved.startsWith("openrouter/") && !lookupCatalogModel(resolved)) await ensureOpenRouterPrices();
 }
-
-const resolveTenantByokProviderInner = Effect.fn("Models.lookupTenantProvider")(function*(
-  env: Env,
-  tenantId: string,
-  rawModel: string,
-  prefetchedProvider?: PrefetchedProvider,
-  keyScope?: string | null,
-): Effect.fn.Return<{
-  isByok: boolean;
-  prefetchedProvider: PrefetchedProvider;
-}, DomainError> {
-  const normScope = keyScope?.trim() || null;
-  const concrete = concreteModelId(rawModel, env);
-  const { isMock, candidates } = yield* Effect.try({
-    try: () => getProviderLookupCandidates(env, concrete, normScope),
-    catch: domainFailure,
-  });
-  if (isMock) {
-    return { isByok: false, prefetchedProvider: undefined };
-  }
-  if (candidates.length === 0) {
-    return {
-      isByok: false,
-      prefetchedProvider: { model: concrete, keyScope: normScope, credentials: null },
-    };
-  }
-  const accepted = acceptPrefetchedProvider(env, concrete, normScope, prefetchedProvider);
-  if (accepted) {
-    return { isByok: hasByokCredentials(accepted.credentials), prefetchedProvider: accepted };
-  }
-  const stub = tenantStub(env, tenantId);
-  let stored: ProviderCredentials | null = null;
-  for (const candidate of candidates) {
-    stored = yield* legacy(() => stub.getProviderSecret(candidate, normScope));
-    if (stored) break;
-  }
-  return {
-    isByok: hasByokCredentials(stored),
-    prefetchedProvider: { model: concrete, keyScope: normScope, credentials: stored },
-  };
-});
 
 /**
  * A virtual model's real id. `camelrun/default` is the runtime's configured default (env.DEFAULT_MODEL, else
@@ -754,14 +691,14 @@ const OPENAI_COMPAT_DEFAULTS: Record<string, { api: Api; baseUrl: string }> = {
   "kimi-coding": { api: "openai-completions", baseUrl: "https://api.kimi.com/coding/v1" },
 };
 
-const LAZY_APIS: Record<string, () => ProviderStreams> = {
-  "azure-openai-responses": azureOpenAIResponsesApi,
-  "openai-responses": openAIResponsesApi,
-  "openai-completions": openAICompletionsApi,
-  "anthropic-messages": anthropicMessagesApi,
-  "google-generative-ai": googleGenerativeAIApi,
-  "openai-codex-responses": openAICodexResponsesApi,
-};
+const PROVIDER_STREAMS: ReadonlyMap<string, ProviderStreams> = new Map<string, ProviderStreams>([
+  ["azure-openai-responses", azureOpenAIResponsesModule as unknown as ProviderStreams],
+  ["openai-responses", openAIResponsesModule as unknown as ProviderStreams],
+  ["openai-completions", openAICompletionsModule as unknown as ProviderStreams],
+  ["anthropic-messages", anthropicMessagesModule as unknown as ProviderStreams],
+  ["google-generative-ai", googleGenerativeAIModule as unknown as ProviderStreams],
+  ["openai-codex-responses", openAICodexResponsesModule as unknown as ProviderStreams],
+]);
 
 function apiForStyle(style: ProviderApiStyle): Api {
   switch (style) {
@@ -826,12 +763,8 @@ export function parsePiModelRef(
     return { provider, modelId };
   }
 
-  if (expanded.startsWith("claude-")) return { provider: "anthropic", modelId: expanded };
-  if (expanded.startsWith("gemini-") || expanded.startsWith("gemma-")) {
-    return { provider: "gemini", modelId: expanded };
-  }
-  if (expanded.startsWith("grok-")) return { provider: "xai", modelId: expanded };
-  if (Object.hasOwn(OPENAI_MODELS, expanded)) return { provider: "openai", modelId: expanded };
+  const provider = inferModelProvider(expanded) ?? (Object.hasOwn(OPENAI_MODELS, expanded) ? "openai" : undefined);
+  if (provider) return { provider, modelId: expanded };
   // A bare id names no provider: never guess one (it used to become openai/<id>).
   throw new ApiError(
     400,
@@ -935,15 +868,12 @@ function buildFallbackModel(
   baseUrl: string,
   declared?: DeclaredModelSpec,
 ): Model<Api> | undefined {
+  const model = { id: modelId, name: modelId, api, provider, baseUrl };
   const cat = lookupCatalogModel(`${provider}/${modelId}`);
   const dyn = cat || provider !== "openrouter" ? undefined : getDynamicOpenRouterPrice(modelId);
   if (dyn) {
     return {
-      id: modelId,
-      name: modelId,
-      api,
-      provider,
-      baseUrl,
+      ...model,
       reasoning: dyn.reasoning,
       input: dyn.inputModalities,
       cost: {
@@ -961,11 +891,7 @@ function buildFallbackModel(
     const inputModalities = cat.input.filter((m): m is "text" | "image" => m === "text" || m === "image");
     const thinkingLevelMap = catalogThinkingLevelMap(cat.id);
     return {
-      id: modelId,
-      name: modelId,
-      api,
-      provider,
-      baseUrl,
+      ...model,
       reasoning: cat.reasoning,
       ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
       input: inputModalities.length > 0 ? inputModalities : ["text"],
@@ -999,11 +925,7 @@ function buildFallbackModel(
     const thinkingLevelMap = base ? catalogThinkingLevelMap(base.id) : undefined;
     const baseInput = base?.input.filter((m): m is "text" | "image" => m === "text" || m === "image");
     return {
-      id: modelId,
-      name: modelId,
-      api,
-      provider,
-      baseUrl,
+      ...model,
       reasoning: declared.reasoning ?? base?.reasoning ?? false,
       ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
       input: declared.input ?? (baseInput?.length ? baseInput : ["text"]),
@@ -1025,57 +947,41 @@ function requireKnownModel(model: Model<Api> | undefined, provider: string, mode
   }));
 }
 
-function createStaticAuth(
-  name: string,
-  apiKey: string | undefined,
-  headers?: Record<string, string>,
-  baseUrl?: string,
-) {
-  const hasHeaders = Boolean(headers && Object.keys(headers).length > 0);
-  const configured = Boolean(apiKey || hasHeaders);
+type ProviderAuth = { apiKey?: string; headers?: Record<string, string>; baseUrl?: string };
+
+function authResult(name: string, credentials: ProviderAuth, hasHeaders = hasCustomAuthHeaders(credentials.headers)) {
+  const { apiKey, headers, baseUrl } = credentials;
+  if (!apiKey && !hasHeaders) return undefined;
+  return {
+    auth: {
+      ...(apiKey ? { apiKey } : {}),
+      ...(hasHeaders ? { headers } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
+    },
+    source: name,
+  };
+}
+
+function createStaticAuth(name: string, apiKey?: string, headers?: Record<string, string>, baseUrl?: string) {
+  const hasHeaders = hasCustomAuthHeaders(headers);
+  return { apiKey: { name, resolve: async () => authResult(name, { apiKey, headers, baseUrl }, hasHeaders) } };
+}
+
+function createLazyAuth(name: string, resolve: () => Promise<ProviderAuth | undefined>) {
   return {
     apiKey: {
       name,
       async resolve() {
-        if (!configured) return undefined;
-        return {
-          auth: {
-            ...(apiKey ? { apiKey } : {}),
-            ...(hasHeaders ? { headers } : {}),
-            ...(baseUrl ? { baseUrl } : {}),
-          },
-          source: name,
-        };
+        const credentials = await resolve();
+        return credentials ? authResult(name, credentials) : undefined;
       },
     },
   };
 }
 
-function createLazyAuth(
-  name: string,
-  resolveAuth: () => Promise<
-    { apiKey?: string; headers?: Record<string, string>; baseUrl?: string } | undefined
-  >,
-) {
-  return {
-    apiKey: {
-      name,
-      async resolve() {
-        const resolved = await resolveAuth();
-        if (!resolved) return undefined;
-        const hasHeaders = Boolean(resolved.headers && Object.keys(resolved.headers).length > 0);
-        if (!resolved.apiKey && !hasHeaders) return undefined;
-        return {
-          auth: {
-            ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
-            ...(hasHeaders ? { headers: resolved.headers } : {}),
-            ...(resolved.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
-          },
-          source: name,
-        };
-      },
-    },
-  };
+function deploymentAlias(byok: ProviderCredentials | null, modelId: string): string | undefined {
+  const aliases = byok?.modelAliases;
+  return aliases && Object.hasOwn(aliases, modelId) ? aliases[modelId] : undefined;
 }
 
 interface ResolvedStreamOverride {
@@ -1090,17 +996,21 @@ export interface BlockedImagesStore {
   block(imageIds: readonly string[], reason: string): void;
 }
 
-interface RequestImageStorage {
-  /** Called with the reasons when a request leaves images out (the model sees "[image omitted: ...]"). */
-  onImagesOmitted?: (reasons: string[]) => void;
-  tenantId: string;
-  mediaBucket: Env["MEDIA_BUCKET"];
-  blockedImages?: BlockedImagesStore;
+/** Optional binding and context for model error and image quarantine analytics. */
+interface ModelAnalyticsContext {
   analytics?: AnalyticsTarget;
   agentId?: string;
   definitionSlug?: string;
   getRunId?: () => string | undefined;
   getBillingMode?: () => "byok" | "platform" | "";
+}
+
+interface RequestImageStorage extends ModelAnalyticsContext {
+  /** Called with the reasons when a request leaves images out (the model sees "[image omitted: ...]"). */
+  onImagesOmitted?: (reasons: string[]) => void;
+  tenantId: string;
+  mediaBucket: Env["MEDIA_BUCKET"];
+  blockedImages?: BlockedImagesStore;
 }
 
 const POISONED_IMAGE_ERROR_RE =
@@ -1140,9 +1050,9 @@ function prepareRequestImages(
   model: Model<Api>,
   context: TranscriptContext,
   { tenantId, mediaBucket, blockedImages, onImagesOmitted }: RequestImageStorage,
+  includedImageIds: string[],
   extraBlocked?: ReadonlySet<string>,
-  includedImageIds: string[] = [],
-): { context: TranscriptContext; allowed: Set<string>; includedImageIds: string[] } {
+): { context: TranscriptContext; allowed: Set<string> } {
   const allowed = new Set<string>();
   const anthropic = model.api === "anthropic-messages" ||
     /(?:^|[/.])anthropic(?:[/.]|$)/i.test(`${model.provider}/${model.id}`);
@@ -1158,7 +1068,7 @@ function prepareRequestImages(
   };
 
   const prepareBlock = (block: ImageContent): ImageContent | TextContent => {
-    if (typeof block.data !== "string") {
+    if (!isString(block.data)) {
       return omit("invalid image data");
     }
     if (parseMarker(block.data)) {
@@ -1226,7 +1136,7 @@ function prepareRequestImages(
       onImagesOmitted?.(omitted);
     } catch {}
   }
-  return { context: messages ? { ...context, messages } : context, allowed, includedImageIds };
+  return { context: messages ? { ...context, messages } : context, allowed };
 }
 
 function imageRequestFetch(transport: typeof fetch, codex: boolean): typeof fetch {
@@ -1263,25 +1173,28 @@ const NO_ERROR_DETAILS = "Unknown error (no error details in response)";
  * these to one tenant in the 48 hours to 2026-12-01 and the run said only "Unknown error".
  */
 export function describeFailedResponse(event: unknown): string | undefined {
-  if (!event || typeof event !== "object") return undefined;
-  const { type, response } = event as { type?: unknown; response?: unknown };
-  if (type !== "response.failed" || !response || typeof response !== "object") return undefined;
-  const r = response as Record<string, unknown>;
+  if (!isObjectOrArray(event) || !("type" in event) || event.type !== "response.failed") return undefined;
+  const response = responseFields(event);
+  if (!response) return undefined;
+  const { id, status, output, usage } = response;
   const parts: string[] = [];
-  if (typeof r.id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(r.id)) parts.push(`response ${r.id}`);
-  if (typeof r.status === "string" && /^[a-z_]{1,40}$/.test(r.status)) parts.push(`status ${r.status}`);
-  parts.push(`${Array.isArray(r.output) ? r.output.length : 0} output items`);
-  const usage = r.usage as { output_tokens?: unknown } | null | undefined;
-  if (usage && typeof usage.output_tokens === "number") parts.push(`${usage.output_tokens} output tokens`);
+  if (isString(id) && /^[A-Za-z0-9_-]{1,100}$/.test(id)) parts.push(`response ${id}`);
+  if (isString(status) && /^[a-z_]{1,40}$/.test(status)) parts.push(`status ${status}`);
+  parts.push(`${Array.isArray(output) ? output.length : 0} output items`);
+  const outputTokens = (usage as { output_tokens?: unknown } | null)?.output_tokens;
+  if (isNumber(outputTokens)) parts.push(`${outputTokens} output tokens`);
   return parts.join(", ");
+}
+
+function responseFields(event: unknown): Record<string, unknown> | undefined {
+  const response = (event as { response?: unknown } | null)?.response;
+  return isObjectOrArray(response) ? response as Record<string, unknown> : undefined;
 }
 
 /** The top-level fields a failed response set, by name, for the log line (values may hold user content). */
 function failedResponseFieldNames(event: unknown): string[] {
-  const response = (event as { response?: unknown } | null)?.response;
-  if (!response || typeof response !== "object") return [];
-  return Object.entries(response as Record<string, unknown>)
-    .filter(([, v]) => v !== null && v !== undefined && !(Array.isArray(v) && v.length === 0))
+  return Object.entries(responseFields(event) ?? {})
+    .filter(([, v]) => v != null && !(Array.isArray(v) && v.length === 0))
     .map(([k]) => k)
     .filter((k) => /^[A-Za-z0-9_]{1,64}$/.test(k))
     .slice(0, 40);
@@ -1303,15 +1216,10 @@ export function wrapStreamsWithOverrides(
   const adapt = async (
     model: Model<Api>,
     context: TranscriptContext,
-    options?: ApiStreamOptions<Api> | SimpleStreamOptions,
+    options: ApiStreamOptions<Api> | SimpleStreamOptions | undefined,
+    includedImageIds: string[],
     extraBlocked?: ReadonlySet<string>,
-    includedImageIds?: string[],
-  ): Promise<{
-    model: Model<Api>;
-    context: TranscriptContext;
-    options: ApiStreamOptions<Api> | SimpleStreamOptions;
-    includedImageIds: string[];
-  }> => {
+  ) => {
     options?.signal?.throwIfAborted();
     // Last line of defence for every caller (agent turns, compaction, decisions, stateless runs, any fallback a
     // caller listed): a request to a model its provider retired is never made, and nothing is sent in its place.
@@ -1332,8 +1240,8 @@ export function wrapStreamsWithOverrides(
       deploymentName && deploymentName !== model.id
         ? async (payload: unknown, payloadModel: Model<Api>) => {
             const mutated =
-              payload && typeof payload === "object"
-                ? { ...(payload as Record<string, unknown>), model: deploymentName }
+              isObjectOrArray(payload)
+                ? { ...payload, model: deploymentName }
                 : payload;
             return (await existingOnPayload?.(mutated, payloadModel)) ?? mutated;
           }
@@ -1354,7 +1262,7 @@ export function wrapStreamsWithOverrides(
           return baseFetch(input, { ...init, headers });
         }
       : options?.fetch;
-    const prepared = prepareRequestImages(nextModel, context, imageStorage, extraBlocked, includedImageIds);
+    const prepared = prepareRequestImages(nextModel, context, imageStorage, includedImageIds, extraBlocked);
     const useCodexSse = prepared.allowed.size > 0 && nextModel.api === "openai-codex-responses";
     if (imageStorage.mediaBucket && prepared.allowed.size > 0) {
       const transport = streamingFetch(customFetch ?? baseFetch, imageStorage.mediaBucket, {
@@ -1367,7 +1275,6 @@ export function wrapStreamsWithOverrides(
     return {
       model: nextModel,
       context: prepared.context,
-      includedImageIds: prepared.includedImageIds,
       options: {
         ...(options ?? {}),
         ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
@@ -1421,15 +1328,12 @@ export function wrapStreamsWithOverrides(
           },
         };
       };
+      const modelName = `${model.provider}/${model.id}`;
+      const warn = (event: string, detail: Record<string, unknown>) => {
+        console.warn(JSON.stringify({ event, tenantId: imageStorage.tenantId, model: modelName, ...detail }));
+      };
       const logError = (errMsg: string, willRetry: boolean) => {
-        console.warn(JSON.stringify({
-          event: "model_stream_error",
-          tenantId: imageStorage.tenantId,
-          model: `${model.provider}/${model.id}`,
-          includedImages: included.length,
-          willRetry,
-          error: scrubProviderError(errMsg),
-        }));
+        warn("model_stream_error", { includedImages: included.length, willRetry, error: scrubProviderError(errMsg) });
         recordModelAnalytics("model_stream_error", errMsg);
       };
       const recordModelAnalytics = (
@@ -1445,7 +1349,7 @@ export function wrapStreamsWithOverrides(
             agentId: imageStorage.agentId ?? "",
             runId: imageStorage.getRunId?.(),
             status: event === "poisoned_image_quarantined" ? "quarantined" : "error",
-            model: `${model.provider}/${model.id}`,
+            model: modelName,
             errorCode: "model_error",
             errorSummary,
             definitionSlug: imageStorage.definitionSlug,
@@ -1468,6 +1372,12 @@ export function wrapStreamsWithOverrides(
         for (const msg of new Set(messages)) if (msg) msg.usage = addUsage(msg.usage, carried);
         carried = undefined;
       };
+      const endFailure = (failure: Extract<AssistantMessageEvent, { type: "error" }>) => {
+        withCarried(failure.error);
+        flushHeld();
+        out.push(failure);
+        out.end(failure.error);
+      };
       let attemptModel = model;
       let attemptOptions = options;
       try {
@@ -1487,9 +1397,8 @@ export function wrapStreamsWithOverrides(
           } as typeof attemptOptions;
           try {
             const adapted = await adapt(
-              attemptModel, context, observedOptions,
+              attemptModel, context, observedOptions, attemptIncluded,
               attempt === 0 ? undefined : new Set(included),
-              attemptIncluded,
             );
             const inner = mode === "stream"
               ? streams.stream(adapted.model, adapted.context, adapted.options as ApiStreamOptions<Api>)
@@ -1531,12 +1440,7 @@ export function wrapStreamsWithOverrides(
           if (failure && failedResponseEvent !== undefined && failure.error.errorMessage?.includes(NO_ERROR_DETAILS)) {
             const detail = describeFailedResponse(failedResponseEvent);
             if (detail) failure.error.errorMessage = `${failure.error.errorMessage} (${detail})`;
-            console.warn(JSON.stringify({
-              event: "model_response_failed_without_error",
-              tenantId: imageStorage.tenantId,
-              model: `${model.provider}/${model.id}`,
-              fields: failedResponseFieldNames(failedResponseEvent),
-            }));
+            warn("model_response_failed_without_error", { fields: failedResponseFieldNames(failedResponseEvent) });
           }
           if (failure) {
             const errMsg = failure.error.errorMessage ?? "";
@@ -1555,12 +1459,7 @@ export function wrapStreamsWithOverrides(
               attemptModel = { ...attemptModel, reasoning: true };
               attemptOptions = { ...(attemptOptions ?? {}), reasoning: "low" } as SimpleStreamOptions;
               held.length = 0;
-              console.warn(JSON.stringify({
-                event: "model_reasoning_retry",
-                tenantId: imageStorage.tenantId,
-                model: `${model.provider}/${model.id}`,
-                error: scrubProviderError(errMsg),
-              }));
+              warn("model_reasoning_retry", { error: scrubProviderError(errMsg) });
               recordModelAnalytics("model_reasoning_retry", errMsg);
               continue;
             }
@@ -1588,31 +1487,15 @@ export function wrapStreamsWithOverrides(
               continue;
             }
             if (attempt === 1 && !aborted) {
-              console.warn(JSON.stringify({
-                event: "poisoned_image_retry_also_failed",
-                tenantId: imageStorage.tenantId,
-                model: `${model.provider}/${model.id}`,
-                includedImages: included.length,
-                error: scrubProviderError(errMsg),
-              }));
+              warn("poisoned_image_retry_also_failed", { includedImages: included.length, error: scrubProviderError(errMsg) });
             }
-            withCarried(failure.error);
-            flushHeld();
-            out.push(failure);
-            out.end(failure.error);
-            return;
+            return endFailure(failure);
           }
 
           // Partial output is not proof: a retry that subsequently fails must not quarantine images.
           if (retryReason !== undefined && (done || emittedOutput) && !options?.signal?.aborted) {
             imageStorage.blockedImages!.block(included, retryReason);
-            console.warn(JSON.stringify({
-              event: "poisoned_images_quarantined",
-              tenantId: imageStorage.tenantId,
-              model: `${model.provider}/${model.id}`,
-              count: included.length,
-              error: scrubProviderError(retryReason, 240),
-            }));
+            warn("poisoned_images_quarantined", { count: included.length, error: scrubProviderError(retryReason, 240) });
             recordModelAnalytics("poisoned_image_quarantined", retryReason);
           }
           if (reasoningRetried && reasoningRetryError !== undefined) {
@@ -1640,10 +1523,7 @@ export function wrapStreamsWithOverrides(
       } catch (err) {
         const failure = errorEvent(err);
         if (!options?.signal?.aborted) logError(failure.error.errorMessage ?? "", false);
-        withCarried(failure.error);
-        flushHeld();
-        out.push(failure);
-        out.end(failure.error);
+        endFailure(failure);
       }
     })();
     return out;
@@ -1660,7 +1540,6 @@ export function wrapStreamsWithOverrides(
 interface ParsedMockDirective {
   parallel: boolean;
   name: string;
-  argsJson: string;
   args: JsonObject;
 }
 
@@ -1668,9 +1547,7 @@ function safeParseArgs(jsonStr: string): JsonObject {
   if (!jsonStr || !jsonStr.trim()) return {};
   try {
     const parsed = JSON.parse(jsonStr);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as JsonObject)
-      : { value: parsed };
+    return isObject(parsed) ? parsed as JsonObject : { value: parsed };
   } catch {
     return { _raw: jsonStr };
   }
@@ -1688,7 +1565,6 @@ function extractMockDirectives(text: string): ParsedMockDirective[] {
     out.push({
       parallel,
       name,
-      argsJson: rawArgs,
       args: safeParseArgs(rawArgs),
     });
   }
@@ -1704,19 +1580,17 @@ function stripMockDirectives(text: string): string {
     .trim();
 }
 
-function extractUserMessageText(content: string | readonly (TextContent | { type: string })[]): string {
-  if (typeof content === "string") return content;
+const isText = Schema.is(Schema.String);
+
+function extractTextBlocks(content: readonly { type: string }[]): string {
   return content
-    .filter((b): b is TextContent => b.type === "text" && typeof (b as TextContent).text === "string")
-    .map((b) => b.text)
+    .filter((block): block is TextContent => block.type === "text" && isText((block as TextContent).text))
+    .map((block) => block.text)
     .join("\n");
 }
 
-function extractToolResultText(content: readonly (TextContent | { type: string })[]): string {
-  return content
-    .filter((b): b is TextContent => b.type === "text" && typeof (b as TextContent).text === "string")
-    .map((b) => b.text)
-    .join("\n");
+function extractText(content: string | readonly { type: string }[]): string {
+  return isString(content) ? content : extractTextBlocks(content);
 }
 
 function synthesizeFromJsonSchema(schema: Record<string, unknown>, seedText: string): unknown {
@@ -1736,7 +1610,7 @@ function synthesizeFromJsonSchema(schema: Record<string, unknown>, seedText: str
     return [synthesizeFromJsonSchema(itemSchema, seedText)];
   }
   if (type === "number" || type === "integer") {
-    return typeof schema.minimum === "number" ? schema.minimum : 1;
+    return isNumber(schema.minimum) ? schema.minimum : 1;
   }
   if (type === "boolean") return true;
   if (type === "null") return null;
@@ -1757,45 +1631,26 @@ function buildMockAssistantMessage(
     }
   }
 
+  type User = Extract<(typeof messages)[number], { role: "user" }>;
+  const latestUserText = turnStartIdx >= 0 ? extractText((messages[turnStartIdx] as User).content) : "";
   let directiveSourceIdx = turnStartIdx;
-  if (turnStartIdx >= 0) {
-    const latestText = extractUserMessageText(
-      (messages[turnStartIdx] as Extract<(typeof messages)[number], { role: "user" }>).content,
-    );
-    if (!/\[(PARALLEL_CALL|CALL):/.test(latestText)) {
-      for (let i = turnStartIdx - 1; i >= 0; i--) {
-        const msg = messages[i]!;
-        if (msg.role === "assistant") {
-          const hasToolCalls = msg.content.some((c) => c.type === "toolCall");
-          if (!hasToolCalls) break;
-        }
-        if (msg.role === "user") {
-          const next = messages[i + 1];
-          const nextHasCalls =
-            next?.role === "assistant" && next.content.some((c) => c.type === "toolCall");
-          if (!nextHasCalls) break;
-          const txt = extractUserMessageText(msg.content);
-          if (/\[(PARALLEL_CALL|CALL):/.test(txt)) {
-            directiveSourceIdx = i;
-            break;
-          }
+  if (!/\[(PARALLEL_CALL|CALL):/.test(latestUserText)) {
+    for (let i = turnStartIdx - 1; i >= 0; i--) {
+      const message = messages[i]!;
+      if (message.role === "assistant" && !message.content.some((block) => block.type === "toolCall")) break;
+      if (message.role === "user") {
+        const next = messages[i + 1];
+        if (next?.role !== "assistant" || !next.content.some((block) => block.type === "toolCall")) break;
+        if (/\[(PARALLEL_CALL|CALL):/.test(extractText(message.content))) {
+          directiveSourceIdx = i;
+          break;
         }
       }
     }
   }
-
-  const latestUserText =
-    turnStartIdx >= 0
-      ? extractUserMessageText(
-          (messages[turnStartIdx] as Extract<(typeof messages)[number], { role: "user" }>).content,
-        )
-      : "";
-  const directiveText =
-    directiveSourceIdx >= 0
-      ? extractUserMessageText(
-          (messages[directiveSourceIdx] as Extract<(typeof messages)[number], { role: "user" }>).content,
-        )
-      : latestUserText;
+  const directiveText = directiveSourceIdx === turnStartIdx
+    ? latestUserText
+    : extractText((messages[directiveSourceIdx] as User).content);
 
   let assistantToolStepsAfterDirective = 0;
   const recentToolResults: string[] = [];
@@ -1805,7 +1660,7 @@ function buildMockAssistantMessage(
       if (m.role === "assistant" && m.content.some((c) => c.type === "toolCall")) {
         assistantToolStepsAfterDirective++;
       } else if (m.role === "toolResult") {
-        const text = extractToolResultText(m.content);
+        const text = extractTextBlocks(m.content);
         if (text) {
           recentToolResults.push(`${m.toolName}=${text}`);
         }
@@ -1816,8 +1671,8 @@ function buildMockAssistantMessage(
   const inputTokens = Math.max(
     1,
     messages.reduce((acc, m) => {
-      if (m.role === "user") return acc + estimateTokens(extractUserMessageText(m.content));
-      if (m.role === "toolResult") return acc + estimateTokens(extractToolResultText(m.content));
+      if (m.role === "user") return acc + estimateTokens(extractText(m.content));
+      if (m.role === "toolResult") return acc + estimateTokens(extractTextBlocks(m.content));
       if (m.role === "assistant") {
         return (
           acc +
@@ -1838,39 +1693,37 @@ function buildMockAssistantMessage(
     ? Number(costMatch[1])
     : (options?.mockCostPerCallUsd ?? 0);
 
-  const mkUsage = (outputTokens: number): Usage => ({
-    input: inputTokens,
-    output: outputTokens,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: inputTokens + outputTokens,
-    cost: {
-      input: explicitCost,
-      output: 0,
+  const reply = (
+    content: AssistantMessage["content"],
+    output: number,
+    stopReason: AssistantMessage["stopReason"] = "stop",
+  ): AssistantMessage => ({
+    role: "assistant",
+    content,
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: inputTokens,
+      output,
       cacheRead: 0,
       cacheWrite: 0,
-      total: explicitCost,
+      totalTokens: inputTokens + output,
+      cost: { input: explicitCost, output: 0, cacheRead: 0, cacheWrite: 0, total: explicitCost },
     },
+    stopReason,
+    timestamp: Date.now(),
   });
 
   const isSummarizationRequest = messages.some(
     (m) =>
       m.role === "system" &&
-      typeof m.content === "string" &&
+      isString(m.content) &&
       m.content.includes("context summarization assistant"),
   );
   if (isSummarizationRequest) {
     const summaryText = `Summary of prior conversation (${Math.max(1, latestUserText.length)} chars summarized).`;
-    return {
-      role: "assistant",
-      content: [{ type: "text", text: summaryText }],
-      api: model.api,
-      provider: model.provider,
-      model: model.id,
-      usage: mkUsage(12),
-      stopReason: "stop",
-      timestamp: Date.now(),
-    };
+    return reply([{ type: "text", text: summaryText }], 12);
   }
 
   const directives = extractMockDirectives(directiveText);
@@ -1886,62 +1739,25 @@ function buildMockAssistantMessage(
         if (added?.name) availableToolNames.add(added.name);
       }
       for (const removed of m.toolsRemoved ?? []) {
-        if (typeof removed === "string") availableToolNames.delete(removed);
-        else if (removed && typeof removed === "object" && "name" in removed && typeof (removed as { name?: unknown }).name === "string") {
-          availableToolNames.delete((removed as { name: string }).name);
-        }
+        if (isString(removed)) availableToolNames.delete(removed);
+        else if (isObjectOrArray(removed) && "name" in removed && isString(removed.name)) availableToolNames.delete(removed.name);
       }
     }
   }
 
-  if (directives.length > 0) {
-    const parallelDirectives = directives.filter((d) => d.parallel);
-    if (parallelDirectives.length > 0 && assistantToolStepsAfterDirective === 0) {
-      const toolCalls: ToolCall[] = parallelDirectives
-        .filter((d) => availableToolNames.size === 0 || availableToolNames.has(d.name))
-        .map((d) => ({
-          type: "toolCall",
-          id: randomId("mcall", 6),
-          name: d.name,
-          arguments: d.args,
-        }));
-      if (toolCalls.length > 0) {
-        return {
-          role: "assistant",
-          content: toolCalls,
-          api: model.api,
-          provider: model.provider,
-          model: model.id,
-          usage: mkUsage(12 * toolCalls.length),
-          stopReason: "toolUse",
-          timestamp: Date.now(),
-        };
-      }
-    }
-
-    const sequentialDirectives = directives.filter((d) => !d.parallel);
-    if (assistantToolStepsAfterDirective < sequentialDirectives.length) {
-      const nextDirective = sequentialDirectives[assistantToolStepsAfterDirective]!;
-      if (availableToolNames.size === 0 || availableToolNames.has(nextDirective.name)) {
-        const call: ToolCall = {
-          type: "toolCall",
-          id: randomId("mcall", 6),
-          name: nextDirective.name,
-          arguments: nextDirective.args,
-        };
-        return {
-          role: "assistant",
-          content: [call],
-          api: model.api,
-          provider: model.provider,
-          model: model.id,
-          usage: mkUsage(12),
-          stopReason: "toolUse",
-          timestamp: Date.now(),
-        };
-      }
-    }
+  const toolAvailable = (directive: ParsedMockDirective) => availableToolNames.size === 0 || availableToolNames.has(directive.name);
+  const toolCall = (directive: ParsedMockDirective): ToolCall => ({
+    type: "toolCall",
+    id: randomId("mcall", 6),
+    name: directive.name,
+    arguments: directive.args,
+  });
+  if (assistantToolStepsAfterDirective === 0) {
+    const calls = directives.filter((directive) => directive.parallel && toolAvailable(directive)).map(toolCall);
+    if (calls.length > 0) return reply(calls, 12 * calls.length, "toolUse");
   }
+  const nextDirective = directives.filter((directive) => !directive.parallel)[assistantToolStepsAfterDirective];
+  if (nextDirective && toolAvailable(nextDirective)) return reply([toolCall(nextDirective)], 12, "toolUse");
 
   const jsonMatch = latestUserText.match(/\[JSON:(\{[\s\S]*\}|\[[\s\S]*\])\]/);
   if (jsonMatch?.[1] || options?.outputSchema) {
@@ -1955,66 +1771,27 @@ function buildMockAssistantMessage(
           : stripMockDirectives(latestUserText) || "ok";
       jsonText = JSON.stringify(synthesizeFromJsonSchema(options!.outputSchema!, seed));
     }
-    return {
-      role: "assistant",
-      content: [{ type: "text", text: jsonText }],
-      api: model.api,
-      provider: model.provider,
-      model: model.id,
-      usage: mkUsage(estimateTokens(jsonText)),
-      stopReason: "stop",
-      timestamp: Date.now(),
-    };
+    return reply([{ type: "text", text: jsonText }], estimateTokens(jsonText));
   }
 
   const cleanPrompt = stripMockDirectives(latestUserText);
-  const parts: string[] = [];
-  if (model.id === "echo") {
-    parts.push(cleanPrompt || latestUserText || "echo");
-  } else {
-    parts.push(`[mock/${model.id}] ${cleanPrompt || "acknowledged"}`);
-  }
-  if (recentToolResults.length > 0) {
-    parts.push(`Tools: ${recentToolResults.join(" | ")}`);
-  }
-  const reply = parts.join(" — ");
-  // `[THINK]` (or `[THINK:<ms>]`): the answer starts with a thinking block, as a reasoning model's does.
-  const thinks = /\[THINK(?::\d+)?\]/.test(latestUserText);
-
-  return {
-    role: "assistant",
-    content: thinks
-      ? [{ type: "thinking", thinking: "Mock reasoning." }, { type: "text", text: reply }]
-      : [{ type: "text", text: reply }],
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    usage: mkUsage(estimateTokens(reply)),
-    stopReason: "stop",
-    timestamp: Date.now(),
-  };
+  const text = model.id === "echo"
+    ? cleanPrompt || latestUserText || "echo"
+    : `[mock/${model.id}] ${cleanPrompt || "acknowledged"}`;
+  const result = recentToolResults.length ? `${text} — Tools: ${recentToolResults.join(" | ")}` : text;
+  const content: AssistantMessage["content"] = [];
+  // `[THINK]` or `[THINK:<ms>]` adds a thinking block before the answer.
+  if (/\[THINK(?::\d+)?\]/.test(latestUserText)) content.push({ type: "thinking", thinking: "Mock reasoning." });
+  content.push({ type: "text", text: result });
+  return reply(content, estimateTokens(result));
 }
 
-/**
- * `[DELAY:<ms>]` in the user message a mock call answers (not a tool result) holds that call's first event for up to
- * 10 s: a model step that takes time, for timing tests on deployments without provider keys.
- */
-function mockDelayMs(context: TranscriptContext | PiAiContext): number {
+/** Test directives on the user message the mock call answers. Tool results never delay a call. */
+function mockWaitMs(context: TranscriptContext | PiAiContext, pattern: RegExp, maxMs: number): number {
   const last = context.messages[context.messages.length - 1];
-  if (!last || last.role !== "user") return 0;
-  const m = /\[DELAY:(\d+)\]/.exec(extractUserMessageText(last.content));
-  return m ? Math.min(Number(m[1]), 10_000) : 0;
-}
-
-/**
- * `[THINK:<ms>]` in the user message a mock call answers: the answer's thinking block streams, then the call holds
- * for up to 5 s before its text, so a live observer sees the thinking partial before any answer text.
- */
-function mockThinkMs(context: TranscriptContext | PiAiContext): number {
-  const last = context.messages[context.messages.length - 1];
-  if (!last || last.role !== "user") return 0;
-  const m = /\[THINK:(\d+)\]/.exec(extractUserMessageText(last.content));
-  return m ? Math.min(Number(m[1]), 5_000) : 0;
+  if (last?.role !== "user") return 0;
+  const match = pattern.exec(extractText(last.content));
+  return match ? Math.min(Number(match[1]), maxMs) : 0;
 }
 
 function streamMockAssistantMessage(
@@ -2092,7 +1869,7 @@ function streamMockAssistantMessage(
   return stream;
 }
 
-export function createMockProvider(options?: {
+function createMockProvider(options?: {
   extraModelIds?: string[];
   getOutputSchema?: () => Record<string, unknown> | null | undefined;
   mockCostPerCallUsd?: number;
@@ -2111,21 +1888,14 @@ export function createMockProvider(options?: {
     maxTokens: 16_384,
   }));
 
-  const mockStreams: ProviderStreams = {
-    stream: (model, context, streamOpts) => {
-      const msg = buildMockAssistantMessage(model, context, {
-        outputSchema: options?.getOutputSchema?.(),
-        mockCostPerCallUsd: options?.mockCostPerCallUsd,
-      });
-      return streamMockAssistantMessage(msg, streamOpts?.signal, mockDelayMs(context), mockThinkMs(context));
-    },
-    streamSimple: (model, context, streamOpts) => {
-      const msg = buildMockAssistantMessage(model, context, {
-        outputSchema: options?.getOutputSchema?.(),
-        mockCostPerCallUsd: options?.mockCostPerCallUsd,
-      });
-      return streamMockAssistantMessage(msg, streamOpts?.signal, mockDelayMs(context), mockThinkMs(context));
-    },
+  const stream = (model: Model<Api>, context: TranscriptContext | PiAiContext, streamOpts?: { signal?: AbortSignal }) => {
+    const message = buildMockAssistantMessage(model, context, {
+      outputSchema: options?.getOutputSchema?.(),
+      mockCostPerCallUsd: options?.mockCostPerCallUsd,
+    });
+    const delayMs = mockWaitMs(context, /\[DELAY:(\d+)\]/, 10_000);
+    const thinkMs = mockWaitMs(context, /\[THINK:(\d+)\]/, 5_000);
+    return streamMockAssistantMessage(message, streamOpts?.signal, delayMs, thinkMs);
   };
 
   return createProvider({
@@ -2134,7 +1904,7 @@ export function createMockProvider(options?: {
     baseUrl: "mock://local",
     auth: createStaticAuth("Mock", "mock"),
     models,
-    api: mockStreams,
+    api: { stream, streamSimple: stream },
   });
 }
 
@@ -2155,7 +1925,7 @@ export function compactReserveTokens(contextWindow: number): number {
   return Math.max(PI_COMPACT_RESERVE_TOKENS, Math.floor(contextWindow * PI_COMPACT_RESERVE_FRACTION));
 }
 
-export interface BuildPiModelsOptions {
+export interface BuildPiModelsOptions extends ModelAnalyticsContext {
   /** A request left images out: agent runs record a visible run_warning. */
   onImagesOmitted?: (reasons: string[]) => void;
   env: Env;
@@ -2173,12 +1943,6 @@ export interface BuildPiModelsOptions {
   mockCostPerCallUsd?: number;
   /** Persistent per-agent quarantine store for images rejected by provider content/format policies. */
   blockedImages?: BlockedImagesStore;
-  /** Optional binding and context for model error and image quarantine analytics. */
-  analytics?: AnalyticsTarget;
-  agentId?: string;
-  definitionSlug?: string;
-  getRunId?: () => string | undefined;
-  getBillingMode?: () => "byok" | "platform" | "";
 }
 
 type PiModels = MutableModels & {
@@ -2236,32 +2000,30 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
   const getSecret = (provider: string): Promise<ProviderCredentials | null> => {
     const cached = secretCache.get(provider);
     if (cached) return cached;
-    const promise = (async () => {
-      if (provider === "gemini") {
-        const direct = await lookupSecret("gemini", normScope);
-        return direct ?? (await lookupSecret("google", normScope));
-      }
-      if (provider === "openai") {
-        const direct = await lookupSecret("openai", normScope);
-        return direct ?? (await lookupSecret("openai-responses", normScope));
-      }
-      return lookupSecret(provider, normScope);
-    })();
+    // Core models parse to these canonical providers. Custom registrations keep their exact key id.
+    const fallback = provider === "gemini" || provider === "openai" ? credentialProviders(provider)[1] : undefined;
+    const primary = lookupSecret(provider, normScope);
+    const promise = fallback ? primary.then((secret) => secret ?? lookupSecret(fallback, normScope)) : primary;
     secretCache.set(provider, promise);
     return promise;
   };
 
-  const eagerSecret = async (provider: string): Promise<ProviderCredentials | null> => {
-    if (
-      requestedRef?.provider === provider ||
-      Object.prototype.hasOwnProperty.call(prefetched, provider) ||
-      (provider === "gemini" && Object.prototype.hasOwnProperty.call(prefetched, "google")) ||
-      (provider === "openai" && Object.prototype.hasOwnProperty.call(prefetched, "openai-responses"))
-    ) {
+  const eagerSecret = (provider: string): Promise<ProviderCredentials | null> => {
+    if (requestedRef?.provider === provider || credentialProviders(provider).some((id) => Object.hasOwn(prefetched, id))) {
       return getSecret(provider);
     }
-    return null;
+    return Promise.resolve(null);
   };
+  const wrappedStreams = (
+    api: Api,
+    resolve: Parameters<typeof wrapStreamsWithOverrides>[1],
+  ) => wrapStreamsWithOverrides(
+    PROVIDER_STREAMS.get(api) ?? PROVIDER_STREAMS.get("openai-completions")!,
+    resolve,
+    imageStorage,
+  );
+  const wrappedApis = (apis: readonly Api[], resolve: Parameters<typeof wrapStreamsWithOverrides>[1]) =>
+    Object.fromEntries(apis.map((api) => [api, wrappedStreams(api, resolve)] as const));
 
   // Mock models are canned test output: refused on a production runtime (unless ALLOW_MOCK_MODELS=1).
   if (requestedRef?.provider === "mock") {
@@ -2352,19 +2114,7 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
         return credentials ? { apiKey: credentials.apiKey, headers: credentials.headers } : undefined;
       }),
       models: azureCatalogModels,
-      api: {
-        "azure-openai-responses": wrapStreamsWithOverrides(
-          azureOpenAIResponsesApi(),
-          resolvePerAzureModel,
-          imageStorage,
-        ),
-        "openai-responses": wrapStreamsWithOverrides(openAIResponsesApi(), resolvePerAzureModel, imageStorage),
-        "openai-completions": wrapStreamsWithOverrides(
-          openAICompletionsApi(),
-          resolvePerAzureModel,
-          imageStorage,
-        ),
-      },
+      api: wrappedApis(["azure-openai-responses", "openai-responses", "openai-completions"], resolvePerAzureModel),
     });
     models.setProvider(azureProvider);
 
@@ -2390,232 +2140,81 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
     };
   }
 
-  // 3. OpenAI
-  {
-    const initialByok = yield* legacy(() => eagerSecret("openai"));
-    const defaultBaseUrl = (initialByok?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-    const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "openai-responses";
-    const list: Model<Api>[] = Object.values(OPENAI_MODELS).map((m) => ({
-      ...m,
-      api: initialByok?.apiStyle ? defaultApi : m.api,
-      baseUrl: defaultBaseUrl,
-    }));
-    if (requestedRef?.provider === "openai" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(yield* requireKnownModel(buildFallbackModel("openai", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openai", requestedRef.modelId));
+  for (const { id, name, authName, keyEnv, apis } of [
+    {
+      id: "openai", name: "OpenAI", authName: "OpenAI API key", keyEnv: "OPENAI_API_KEY",
+      apis: ["openai-responses", "openai-completions"],
+    },
+    {
+      id: "anthropic", name: "Anthropic", authName: "Anthropic API key", keyEnv: "ANTHROPIC_API_KEY",
+      apis: ["anthropic-messages", "openai-completions"],
+    },
+    {
+      id: "gemini", name: "Google Gemini", authName: "Gemini API key", keyEnv: "GEMINI_API_KEY",
+      apis: ["google-generative-ai", "openai-completions"],
+    },
+    {
+      id: "openrouter", name: "OpenRouter", authName: "OpenRouter API key", keyEnv: "OPENROUTER_API_KEY",
+      apis: ["openai-completions", "anthropic-messages"],
+    },
+    {
+      id: "openai-codex", name: "OpenAI Codex", authName: "OpenAI Codex", keyEnv: undefined,
+      apis: ["openai-codex-responses"],
+    },
+  ] as const) {
+    const initialByok = yield* legacy(() => eagerSecret(id));
+    if (id === "openrouter" && requestedRef?.provider === id) {
+      yield* Effect.promise(() => warmOpenRouterPrice(`openrouter/${requestedRef.modelId}`));
     }
-    const resolveOverride = async (model: Model<Api>) => {
-      const byok = await getSecret("openai");
-      const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.OPENAI_API_KEY || "");
-      const baseUrl = (byok?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-      return {
-        apiKey,
-        baseUrl,
-        headers: byok?.headers,
-        deploymentName:
-          byok?.modelAliases && Object.hasOwn(byok.modelAliases, model.id)
-            ? byok.modelAliases[model.id]
-            : undefined,
-      };
-    };
-    models.setProvider(
-      createProvider({
-        id: "openai",
-        name: "OpenAI",
-        baseUrl: defaultBaseUrl,
-        auth: createLazyAuth("OpenAI API key", async () => {
-          const byok = await getSecret("openai");
-          const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.OPENAI_API_KEY || "");
-          const baseUrl = (byok?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-          return { apiKey: apiKey || headerAuthPlaceholder(byok), headers: byok?.headers, baseUrl };
-        }),
-        models: list,
-        api: {
-          "openai-responses": wrapStreamsWithOverrides(openAIResponsesApi(), resolveOverride, imageStorage),
-          "openai-completions": wrapStreamsWithOverrides(openAICompletionsApi(), resolveOverride, imageStorage),
-        },
-      }),
-    );
-  }
+    const codex = id === "openai-codex";
+    const defaults = OPENAI_COMPAT_DEFAULTS[id]!;
+    const baseUrlFor = (byok: ProviderCredentials | null) => (byok?.baseUrl || defaults.baseUrl).replace(/\/+$/, "");
+    const baseUrl = baseUrlFor(initialByok);
+    const apiStyle = codex ? undefined : initialByok?.apiStyle;
+    const modelApi = apiStyle ? apiForStyle(apiStyle) : defaults.api;
+    const list: Model<Api>[] = [];
+    if (id === "openrouter") {
+      // Use the lean catalog instead of bundling pi-ai's OpenRouter catalog.
+      for (const item of V2_MODEL_CATALOG) {
+        if (item.provider === id) list.push(buildFallbackModel(id, item.modelId, modelApi, baseUrl)!);
+      }
+    } else {
+      for (const model of Object.values(PI_MODEL_CATALOGS.get(id)!)) {
+        list.push({
+          ...model,
+          ...(id === "gemini" ? { provider: id } : {}),
+          api: apiStyle ? modelApi : model.api,
+          baseUrl,
+        });
+      }
+    }
+    if (requestedRef?.provider === id && !list.some((m) => m.id === requestedRef.modelId)) {
+      const modelId = requestedRef.modelId;
+      const fallback = buildFallbackModel(id, modelId, modelApi, baseUrl, initialByok?.models?.[modelId]);
+      list.push(yield* requireKnownModel(fallback, id, modelId));
+    }
 
-  // 4. Anthropic
-  {
-    const initialByok = yield* legacy(() => eagerSecret("anthropic"));
-    const defaultBaseUrl = (initialByok?.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
-    const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "anthropic-messages";
-    const list: Model<Api>[] = Object.values(ANTHROPIC_MODELS).map((m) => ({
-      ...m,
-      api: initialByok?.apiStyle ? defaultApi : m.api,
-      baseUrl: defaultBaseUrl,
-    }));
-    if (requestedRef?.provider === "anthropic" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(yield* requireKnownModel(buildFallbackModel("anthropic", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "anthropic", requestedRef.modelId));
-    }
-    const resolveOverride = async (model: Model<Api>) => {
-      const byok = await getSecret("anthropic");
-      const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.ANTHROPIC_API_KEY || "");
-      const baseUrl = (byok?.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
-      return {
-        apiKey,
-        baseUrl,
-        headers: byok?.headers,
-        deploymentName:
-          byok?.modelAliases && Object.hasOwn(byok.modelAliases, model.id)
-            ? byok.modelAliases[model.id]
-            : undefined,
-      };
+    const resolveCredentials = async () => {
+      const byok = await getSecret(id);
+      const platformKey = !normScope && keyEnv ? env[keyEnv] : undefined;
+      const apiKey = (byok ? byok.apiKey : platformKey) || "";
+      return { byok, apiKey, headers: byok?.headers, baseUrl: baseUrlFor(byok) };
     };
-    models.setProvider(
-      createProvider({
-        id: "anthropic",
-        name: "Anthropic",
-        baseUrl: defaultBaseUrl,
-        auth: createLazyAuth("Anthropic API key", async () => {
-          const byok = await getSecret("anthropic");
-          const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.ANTHROPIC_API_KEY || "");
-          const baseUrl = (byok?.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
-          return { apiKey: apiKey || headerAuthPlaceholder(byok), headers: byok?.headers, baseUrl };
-        }),
-        models: list,
-        api: {
-          "anthropic-messages": wrapStreamsWithOverrides(anthropicMessagesApi(), resolveOverride, imageStorage),
-          "openai-completions": wrapStreamsWithOverrides(openAICompletionsApi(), resolveOverride, imageStorage),
-        },
-      }),
-    );
-  }
-
-  // 5. Gemini (Google Generative AI)
-  {
-    const initialByok = yield* legacy(() => eagerSecret("gemini"));
-    const defaultBaseUrl = (
-      initialByok?.baseUrl || "https://generativelanguage.googleapis.com/v1beta"
-    ).replace(/\/+$/, "");
-    const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "google-generative-ai";
-    const list: Model<Api>[] = Object.values(GOOGLE_MODELS).map((m) => ({
-      ...m,
-      provider: "gemini",
-      api: initialByok?.apiStyle ? defaultApi : m.api,
-      baseUrl: defaultBaseUrl,
-    }));
-    if (requestedRef?.provider === "gemini" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(yield* requireKnownModel(buildFallbackModel("gemini", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "gemini", requestedRef.modelId));
-    }
     const resolveOverride = async (model: Model<Api>) => {
-      const byok = await getSecret("gemini");
-      const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.GEMINI_API_KEY || "");
-      const baseUrl = (
-        byok?.baseUrl || "https://generativelanguage.googleapis.com/v1beta"
-      ).replace(/\/+$/, "");
-      return {
-        apiKey,
-        baseUrl,
-        headers: byok?.headers,
-        deploymentName:
-          byok?.modelAliases && Object.hasOwn(byok.modelAliases, model.id)
-            ? byok.modelAliases[model.id]
-            : undefined,
-      };
+      const { byok, ...credentials } = await resolveCredentials();
+      return { ...credentials, deploymentName: codex ? undefined : deploymentAlias(byok, model.id) };
     };
-    models.setProvider(
-      createProvider({
-        id: "gemini",
-        name: "Google Gemini",
-        baseUrl: defaultBaseUrl,
-        auth: createLazyAuth("Gemini API key", async () => {
-          const byok = await getSecret("gemini");
-          const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.GEMINI_API_KEY || "");
-          const baseUrl = (
-            byok?.baseUrl || "https://generativelanguage.googleapis.com/v1beta"
-          ).replace(/\/+$/, "");
-          return { apiKey: apiKey || headerAuthPlaceholder(byok), headers: byok?.headers, baseUrl };
-        }),
-        models: list,
-        api: {
-          "google-generative-ai": wrapStreamsWithOverrides(googleGenerativeAIApi(), resolveOverride, imageStorage),
-          "openai-completions": wrapStreamsWithOverrides(openAICompletionsApi(), resolveOverride, imageStorage),
-        },
+    models.setProvider(createProvider({
+      id,
+      name,
+      baseUrl,
+      auth: createLazyAuth(authName, async () => {
+        const { byok, apiKey, ...credentials } = await resolveCredentials();
+        return { ...credentials, apiKey: apiKey || (codex ? undefined : headerAuthPlaceholder(byok)) };
       }),
-    );
-  }
-
-  // 6. OpenRouter (uses lean V2_MODEL_CATALOG + dynamic requested model ID, avoiding 301 KiB openrouter.json bloat)
-  {
-    const initialByok = yield* legacy(() => eagerSecret("openrouter"));
-    if (requestedRef?.provider === "openrouter") yield* Effect.promise(() => warmOpenRouterPrice(`openrouter/${requestedRef.modelId}`));
-    const defaultBaseUrl = (initialByok?.baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
-    const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "openai-completions";
-    const list: Model<Api>[] = V2_MODEL_CATALOG.filter((m) => m.provider === "openrouter").map(
-      (m) => buildFallbackModel("openrouter", m.modelId, defaultApi, defaultBaseUrl)!,
-    );
-    if (requestedRef?.provider === "openrouter" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(yield* requireKnownModel(buildFallbackModel("openrouter", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openrouter", requestedRef.modelId));
-    }
-    const resolveOverride = async (model: Model<Api>) => {
-      const byok = await getSecret("openrouter");
-      const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.OPENROUTER_API_KEY || "");
-      const baseUrl = (byok?.baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
-      return {
-        apiKey,
-        baseUrl,
-        headers: byok?.headers,
-        deploymentName:
-          byok?.modelAliases && Object.hasOwn(byok.modelAliases, model.id)
-            ? byok.modelAliases[model.id]
-            : undefined,
-      };
-    };
-    models.setProvider(
-      createProvider({
-        id: "openrouter",
-        name: "OpenRouter",
-        baseUrl: defaultBaseUrl,
-        auth: createLazyAuth("OpenRouter API key", async () => {
-          const byok = await getSecret("openrouter");
-          const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.OPENROUTER_API_KEY || "");
-          const baseUrl = (byok?.baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
-          return { apiKey: apiKey || headerAuthPlaceholder(byok), headers: byok?.headers, baseUrl };
-        }),
-        models: list,
-        api: {
-          "openai-completions": wrapStreamsWithOverrides(openAICompletionsApi(), resolveOverride, imageStorage),
-          "anthropic-messages": wrapStreamsWithOverrides(anthropicMessagesApi(), resolveOverride, imageStorage),
-        },
-      }),
-    );
-  }
-
-  // 7. OpenAI Codex (BYOK)
-  {
-    const initialByok = yield* legacy(() => eagerSecret("openai-codex"));
-    const defaultBaseUrl = (initialByok?.baseUrl || "https://chatgpt.com/backend-api").replace(/\/+$/, "");
-    const list: Model<Api>[] = Object.values(OPENAI_CODEX_MODELS).map((m) => ({
-      ...m,
-      baseUrl: defaultBaseUrl,
+      models: list,
+      api: codex ? wrappedStreams("openai-codex-responses", resolveOverride) : wrappedApis(apis, resolveOverride),
     }));
-    if (requestedRef?.provider === "openai-codex" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(yield* requireKnownModel(buildFallbackModel("openai-codex", requestedRef.modelId, "openai-codex-responses", defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openai-codex", requestedRef.modelId));
-    }
-    models.setProvider(
-      createProvider({
-        id: "openai-codex",
-        name: "OpenAI Codex",
-        baseUrl: defaultBaseUrl,
-        auth: createLazyAuth("OpenAI Codex", async () => {
-          const byok = await getSecret("openai-codex");
-          const baseUrl = (byok?.baseUrl || "https://chatgpt.com/backend-api").replace(/\/+$/, "");
-          return { apiKey: byok?.apiKey || undefined, headers: byok?.headers, baseUrl };
-        }),
-        models: list,
-        api: wrapStreamsWithOverrides(openAICodexResponsesApi(), async () => {
-          const byok = await getSecret("openai-codex");
-          return {
-            apiKey: byok?.apiKey || "",
-            baseUrl: (byok?.baseUrl || "https://chatgpt.com/backend-api").replace(/\/+$/, ""),
-            headers: byok?.headers,
-          };
-        }, imageStorage),
-      }),
-    );
   }
 
   // 8. Custom / OpenAI-compatible BYOK providers (e.g. xai, deepseek, custom, bedrock-openai-*)
@@ -2638,7 +2237,6 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
         ? "anthropic-messages"
         : (defaults?.api ?? "openai-completions");
     const baseUrl = bedrockRuntime ?? (byok?.baseUrl || defaults?.baseUrl || "").replace(/\/+$/, "");
-    const apiFactory = LAZY_APIS[api] ?? openAICompletionsApi;
 
     const modelIds = new Set<string>();
     if (requestedRef?.provider === providerId) modelIds.add(requestedRef.modelId);
@@ -2664,15 +2262,12 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
         baseUrl,
         auth: createStaticAuth(providerId, byok?.apiKey || undefined, byok?.headers, baseUrl),
         models: list,
-        api: wrapStreamsWithOverrides(apiFactory(), (model) => ({
+        api: wrappedStreams(api, (model) => ({
           apiKey: byok?.apiKey,
           baseUrl,
           headers: byok?.headers,
-          deploymentName:
-            byok?.modelAliases && Object.hasOwn(byok.modelAliases, model.id)
-              ? byok.modelAliases[model.id]
-              : undefined,
-        }), imageStorage),
+          deploymentName: deploymentAlias(byok, model.id),
+        })),
       }),
     );
   }
@@ -2695,81 +2290,47 @@ export interface ProviderRequestHookOptions {
 export function createProviderRequestHook(
   options?: ProviderRequestHookOptions,
 ): NonNullable<GenerationHooks["beforeProviderRequest"]> {
-  return ({ model, payload }) => {
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-      return undefined;
-    }
+  return ({ model, payload }) => rewriteProviderPayload(model, payload, options);
+}
 
-    let next = payload as Record<string, unknown>;
-    let mutated = false;
-    const ensureClone = () => {
-      if (!mutated) {
-        next = { ...next };
-        mutated = true;
-      }
-    };
+function rewriteProviderPayload(
+  model: Pick<Model<Api>, "api" | "provider">,
+  payload: unknown,
+  options: ProviderRequestHookOptions | undefined,
+): { payload: Record<string, unknown> } | undefined {
+  if (!isObject(payload)) return undefined;
 
-    // 1. Structured output schema injection
-    const outputSchema = options?.getOutputSchema?.();
-    if (outputSchema && typeof outputSchema === "object") {
-      ensureClone();
-      if (
-        model.api === "azure-openai-responses" ||
-        model.api === "openai-responses" ||
-        model.api === "openai-codex-responses"
-      ) {
-        const existingText =
-          next.text && typeof next.text === "object" && !Array.isArray(next.text)
-            ? (next.text as Record<string, unknown>)
-            : {};
-        next.text = {
-          ...existingText,
-          format: {
-            type: "json_schema",
-            name: "structured_output",
-            schema: outputSchema,
-            strict: false,
-          },
-        };
-      } else if (model.api === "openai-completions") {
-        next.response_format = {
-          type: "json_schema",
-          json_schema: {
-            name: "structured_output",
-            schema: outputSchema,
-            strict: false,
-          },
-        };
-      } else if (model.api === "google-generative-ai") {
-        const existingConfig =
-          next.generationConfig &&
-          typeof next.generationConfig === "object" &&
-          !Array.isArray(next.generationConfig)
-            ? (next.generationConfig as Record<string, unknown>)
-            : {};
+  const outputSchema = options?.getOutputSchema?.();
+  const structured = isObjectOrArray(outputSchema);
+  if (!structured && model.provider !== "openrouter") return undefined;
+
+  const next = { ...payload };
+  if (structured) {
+    const format = { name: "structured_output", schema: outputSchema, strict: false };
+    switch (model.api) {
+      case "azure-openai-responses":
+      case "openai-responses":
+      case "openai-codex-responses":
+        next.text = { ...(isObject(next.text) ? next.text : {}), format: { type: "json_schema", ...format } };
+        break;
+      case "openai-completions":
+        next.response_format = { type: "json_schema", json_schema: format };
+        break;
+      case "google-generative-ai":
         next.generationConfig = {
-          ...existingConfig,
+          ...(isObject(next.generationConfig) ? next.generationConfig : {}),
           responseMimeType: "application/json",
           responseSchema: outputSchema,
         };
-      }
+        break;
     }
+  }
 
-    // 2. OpenRouter zero-data-retention privacy flag
-    if (model.provider === "openrouter") {
-      ensureClone();
-      const existingProvider =
-        next.provider && typeof next.provider === "object" && !Array.isArray(next.provider)
-          ? (next.provider as Record<string, unknown>)
-          : {};
-      next.provider = {
-        ...existingProvider,
-        data_collection: "deny",
-      };
-    }
-
-    return mutated ? { payload: next } : undefined;
-  };
+  // Keep OpenRouter zero-data-retention enabled, including when a caller supplies provider settings.
+  if (model.provider === "openrouter") {
+    next.provider = { ...(isObject(next.provider) ? next.provider : {}), data_collection: "deny" };
+  }
+  return { payload: next };
 }
 
 export function createProviderRequestExtension(options?: ProviderRequestHookOptions): Extension {
@@ -2870,9 +2431,12 @@ function hasReportedUsage(message: AssistantMessage | undefined): message is Ass
   return Boolean(u && (u.input > 0 || u.output > 0 || u.cacheRead > 0 || u.cacheWrite > 0 || (u.cost?.total ?? 0) > 0));
 }
 
-/** A failed model call as the HTTP error `/v2/runs` and `/v2/decisions` return: the provider's scrubbed message. */
-function modelApiError(raw: string | undefined): ApiError {
-  return toApiError(modelFailure(raw));
+/** Keep the caller's abort and scrub failed provider calls before exposing them to HTTP clients. */
+function modelStreamError(message: AssistantMessage, signal: AbortSignal | undefined) {
+  if (signal?.aborted) {
+    return signal.reason instanceof Error ? signal.reason : new DOMException("Request was aborted", "AbortError");
+  }
+  return toApiError(modelFailure(message.errorMessage));
 }
 
 export async function* streamPiModel(
@@ -2909,9 +2473,7 @@ export async function* streamPiModel(
     }
   }
 
-  const requestHook = createProviderRequestHook({
-    getOutputSchema: () => req.outputSchema ?? null,
-  });
+  const requestHookOptions = { getOutputSchema: () => req.outputSchema ?? null };
 
   const piTools: PiAiTool[] | undefined =
     req.tools && req.tools.length > 0
@@ -2941,14 +2503,8 @@ export async function* streamPiModel(
     ...(req.maxOutputTokens !== undefined ? { maxTokens: req.maxOutputTokens } : {}),
     ...(req.promptCacheKey ? { sessionId: req.promptCacheKey.slice(0, 64) } : {}),
     ...(defaultReasoning ? { reasoning: defaultReasoning } : {}),
-    onPayload: async (payload, payloadModel) => {
-      const res = await requestHook(
-        { model: payloadModel, payload } as Parameters<typeof requestHook>[0],
-        {} as Parameters<typeof requestHook>[1],
-        {} as Parameters<typeof requestHook>[2],
-      );
-      return res && "payload" in res ? res.payload : payload;
-    },
+    onPayload: async (payload, payloadModel) =>
+      rewriteProviderPayload(payloadModel, payload, requestHookOptions)?.payload ?? payload,
   });
 
   let finalMessage: AssistantMessage | null = null;
@@ -2957,7 +2513,7 @@ export async function* streamPiModel(
       yield { type: "text_delta", delta: ev.delta };
     } else if (ev.type === "toolcall_end") {
       const args =
-        ev.toolCall.arguments && typeof ev.toolCall.arguments === "object"
+        isObjectOrArray(ev.toolCall.arguments)
           ? (ev.toolCall.arguments as Record<string, unknown>)
           : {};
       yield {
@@ -2972,12 +2528,7 @@ export async function* streamPiModel(
     } else if (ev.type === "error") {
       // MONEY: usage the provider reported on a failed response is billed before the error (#1441).
       if (hasReportedUsage(ev.error)) yield { type: "metered", ...meteredResponse(ref, ev.error) };
-      if (req.signal?.aborted) {
-        throw req.signal.reason instanceof Error
-          ? req.signal.reason
-          : new DOMException("Request was aborted", "AbortError");
-      }
-      throw modelApiError(ev.error.errorMessage);
+      throw modelStreamError(ev.error, req.signal);
     }
   }
 
@@ -2986,19 +2537,10 @@ export async function* streamPiModel(
   }
   if (finalMessage.stopReason === "error" || finalMessage.stopReason === "aborted") {
     if (hasReportedUsage(finalMessage)) yield { type: "metered", ...meteredResponse(ref, finalMessage) };
-    if (req.signal?.aborted) {
-      throw req.signal.reason instanceof Error
-        ? req.signal.reason
-        : new DOMException("Request was aborted", "AbortError");
-    }
-    throw modelApiError(finalMessage.errorMessage);
+    throw modelStreamError(finalMessage, req.signal);
   }
 
   yield { type: "done", stopReason: finalMessage.stopReason, ...meteredResponse(ref, finalMessage) };
-}
-
-export function completePiModel(req: StreamPiModelRequest) {
-  return runLegacy(completePiModelEffect(req));
 }
 
 export const completePiModelEffect = Effect.fn("Models.completePiModel")(function*(req: StreamPiModelRequest) {

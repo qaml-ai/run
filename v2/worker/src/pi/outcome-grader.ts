@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { domainFailure, legacy, runLegacy } from "../api/support.ts";
-import { countCorrectionsEffect, parseStructuredAnswer } from "./output-grader.ts";
+import { countCorrectionsEffect, parseStructuredAnswer, scanRecentEntries } from "./output-grader.ts";
 
 /**
  * Outcome grader: a model grades the agent's work against a rubric, and the agent revises until the rubric is met.
@@ -177,23 +177,17 @@ export function workLog(items: string[]): string {
   return kept.join("\n\n");
 }
 
-const PAGE = 32;
 const MAX_PAGES = 64;
 
 /** The run's messages since its prompt (the newest user input that is not an outcome input), oldest first. */
 const runMessages = Effect.fn("OutcomeGrader.runMessages")(function*(api: HookApi, context: Context) {
   const entries: EntryRecord[] = [];
-  let cursor: Parameters<HookApi["entries"]>[2];
-  outer: for (let pages = 0; pages < MAX_PAGES; pages++) {
-    const page = yield* legacy(() => api.entries({ order: "descending" }, PAGE, cursor, context));
-    for (const entry of page.items) {
-      const first = entry.model?.[0];
-      if (first?.role === "user" && !partsText(first.content).startsWith(OUTCOME_MARKER)) break outer;
-      entries.push(entry);
-    }
-    if (!page.next) break;
-    cursor = page.next;
-  }
+  yield* scanRecentEntries((query, limit, cursor) => api.entries(query, limit, cursor, context), MAX_PAGES, (entry) => {
+    const first = entry.model?.[0];
+    if (first?.role === "user" && !partsText(first.content).startsWith(OUTCOME_MARKER)) return false;
+    entries.push(entry);
+    return true;
+  });
   return entries.reverse().flatMap((e) => [...(e.model ?? [])]);
 });
 

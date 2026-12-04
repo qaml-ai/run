@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { SignalKey, ToolExecutionApi, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
+import * as Schema from "effect/Schema";
 import { ClientToolResult, WebhookToolCallback } from "./park-signals.ts";
 
 /** How long a WebSocket client tool call, or an async webhook tool, may stay parked (as the old in-memory timer did). */
@@ -12,6 +13,52 @@ export const MAX_PARKED_RESULT_BYTES = 1_000_000;
 export type ParkCheckpoint = { callId: string };
 
 type Api = ToolExecutionApi<JsonValue, JsonValue>;
+
+interface ToolInvocation {
+  name: string;
+  api: Api;
+  context: Context;
+  format: (result: unknown) => ToolExecutionResult;
+}
+
+export function parkOnSignal<C extends JsonValue>(checkpoint: C, signal: SignalKey<unknown>, until: number): ToolPark<C> {
+  return { kind: "sleep", checkpoint, signals: [signal], until };
+}
+
+export interface HumanInputRequiredEvent {
+  inputId: string;
+  taskId: number;
+  conversationId: number;
+  toolCallId: string;
+  toolName: string;
+  kind: "approval" | "question";
+  prompt: Record<string, unknown>;
+  expiresAt: number;
+  mcpInput?: Record<string, unknown>;
+}
+
+export const HUMAN_INPUT_TIMEOUT_MS = 14 * 24 * 60 * 60_000;
+
+/** Replays reuse the input row and deadline even if interrupted before the park commits. */
+export async function memoToolInput(
+  api: Pick<Api, "memo" | "now">,
+  context: Context,
+  keys: { id: string; until: string },
+  newInputId: () => string,
+  timeoutMs: number,
+) {
+  const inputId = await api.memo(keys.id, newInputId(), context);
+  const expiresAt = await api.memo(keys.until, api.now() + timeoutMs, context);
+  return { inputId, expiresAt };
+}
+
+const isString = Schema.is(Schema.String);
+const isFiniteNumber = Schema.is(Schema.Finite);
+const isClientError = Schema.is(Schema.Struct({
+  is_error: Schema.Literal(true),
+  error: Schema.optionalKey(Schema.Unknown),
+  content: Schema.optionalKey(Schema.Unknown),
+}));
 
 export interface ParkMarker {
   /** The call parks until `until`: the run watch leaves the run alone, and `callId` finds the task from outside. */
@@ -26,7 +73,7 @@ export function boundedToolAnswer(
   now: number,
 ): { ok: boolean; result?: JsonValue; error?: string; at: number } {
   if (answer.error !== undefined && answer.error !== null && answer.error !== false) {
-    const error = typeof answer.error === "string" ? answer.error : JSON.stringify(answer.error);
+    const error = isString(answer.error) ? answer.error : JSON.stringify(answer.error);
     return { ok: false, error: error.slice(0, 16_000), at: now };
   }
   const result = (answer.result ?? null) as JsonValue;
@@ -45,7 +92,7 @@ async function finishFromAnswer(
   marker: ParkMarker,
   format: (result: unknown) => ToolExecutionResult,
 ): Promise<ToolExecutionResult | undefined> {
-  const state = await api.readSignal(signal as typeof ClientToolResult, api.callId, context);
+  const state = await api.readSignal(signal, api.callId, context);
   if (state?.kind === "value") {
     marker.clear(api.taskId, true);
     if (!state.value.ok) throw new Error(state.value.error ?? "Tool failed");
@@ -67,16 +114,12 @@ async function finishFromAnswer(
  * behaviour the in-memory map had: a call never waits on a client that is gone). A client that reconnects cannot
  * answer a call that was sent to the socket that closed; the call fails and the model may call the tool again.
  */
-export async function executeWebSocketTool(opts: {
-  name: string;
+export async function executeWebSocketTool(opts: ToolInvocation & {
   args: Record<string, unknown>;
-  api: Api;
-  context: Context;
   marker: ParkMarker;
   hasSocket: (name: string) => boolean;
   /** Sends the call; calls `onSocket` with the chosen socket's id before it sends, so the park is recorded first. */
   dispatch: (name: string, args: Record<string, unknown>, callId: string, onSocket: (socketId: string) => void) => void;
-  format: (result: unknown) => ToolExecutionResult;
   timeoutMs?: number;
 }): Promise<ToolExecutionResult | ToolPark<ParkCheckpoint>> {
   const { api, context, name, marker } = opts;
@@ -100,12 +143,7 @@ export async function executeWebSocketTool(opts: {
     marker.clear(api.taskId);
     throw error instanceof Error ? error : new Error(String(error));
   }
-  return {
-    kind: "sleep",
-    checkpoint: { callId: api.callId },
-    signals: [ClientToolResult.key(api.callId)],
-    until,
-  };
+  return parkOnSignal({ callId: api.callId }, ClientToolResult.key(api.callId), until);
 }
 
 const ASYNC_WEBHOOK_MIN_MS = 1_000;
@@ -115,7 +153,7 @@ export const CALLBACK_TOKEN_GRACE_MS = 60_000;
 
 export function asyncWebhookTimeoutMs(spec: { callbackTimeoutMs?: number }): number {
   const configured = spec.callbackTimeoutMs;
-  if (typeof configured !== "number" || !Number.isFinite(configured)) return ASYNC_WEBHOOK_TOOL_TIMEOUT_MS;
+  if (!isFiniteNumber(configured)) return ASYNC_WEBHOOK_TOOL_TIMEOUT_MS;
   return Math.min(ASYNC_WEBHOOK_MAX_MS, Math.max(ASYNC_WEBHOOK_MIN_MS, Math.floor(configured)));
 }
 
@@ -132,17 +170,13 @@ export function asyncWebhookTimeoutMs(spec: { callbackTimeoutMs?: number }): num
  * crash between the request and the park ends the call as interrupted rather than sending it twice (a webhook tool is
  * not assumed replay-safe).
  */
-export async function executeAsyncWebhookTool(opts: {
-  name: string;
-  api: Api;
-  context: Context;
+export async function executeAsyncWebhookTool(opts: ToolInvocation & {
   marker: ParkMarker;
   spec: { callbackTimeoutMs?: number };
   /** The webhook request with the callback fields added to its body. */
   post: (callback: { url: string; token: string; expiresAt: number }) => Promise<{ status: number; ok: boolean; text: string }>;
   /** Mints this call's callback (throws when the runtime has no tool identity key). */
   mintCallback: (expiresAtMs: number) => Promise<{ url: string; token: string }>;
-  format: (result: unknown) => ToolExecutionResult;
 }): Promise<ToolExecutionResult | ToolPark<ParkCheckpoint>> {
   const { api, context, marker, name } = opts;
   const done = await finishFromAnswer(api, context, WebhookToolCallback, `the callback of webhook tool '${name}'`, marker, opts.format);
@@ -150,7 +184,7 @@ export async function executeAsyncWebhookTool(opts: {
   const until = api.now() + asyncWebhookTimeoutMs(opts.spec);
   const callback = await opts.mintCallback(until + CALLBACK_TOKEN_GRACE_MS);
   marker.mark({ taskId: api.taskId, kind: "webhook_tool", until, callId: api.callId });
-  let response: { status: number; ok: boolean; text: string };
+  let response: Awaited<ReturnType<typeof opts.post>>;
   try {
     response = await opts.post({ ...callback, expiresAt: until });
   } catch (error) {
@@ -158,12 +192,7 @@ export async function executeAsyncWebhookTool(opts: {
     throw error;
   }
   if (response.status === 202) {
-    return {
-      kind: "sleep",
-      checkpoint: { callId: api.callId },
-      signals: [WebhookToolCallback.key(api.callId)],
-      until,
-    };
+    return parkOnSignal({ callId: api.callId }, WebhookToolCallback.key(api.callId), until);
   }
   marker.clear(api.taskId);
   if (!response.ok) {
@@ -179,23 +208,14 @@ export async function executeAsyncWebhookTool(opts: {
 }
 
 /** A client-executed tool may wait as long as a person would (the `ask_human` default). */
-export const CLIENT_TOOL_TIMEOUT_MS = 14 * 24 * 60 * 60_000;
+export const CLIENT_TOOL_TIMEOUT_MS = HUMAN_INPUT_TIMEOUT_MS;
 
 export type ClientToolCheckpoint = { inputId: string };
 
 /** What a client-executed tool needs from the human-input machinery (`createCamelRunHumanExtension` uses the same). */
 export interface ClientToolInputs {
   /** Records the pending `question` input and pauses the run (`input_required`, slot released). */
-  onInputRequired(event: {
-    inputId: string;
-    taskId: number;
-    conversationId: number;
-    toolCallId: string;
-    toolName: string;
-    kind: "question";
-    prompt: Record<string, unknown>;
-    expiresAt: number;
-  }): Promise<void>;
+  onInputRequired(event: Omit<HumanInputRequiredEvent, "kind" | "mcpInput"> & { kind: "question" }): Promise<void>;
   /** The park woke expired: mark the row and let the run go on (pi owns the expiry). */
   onInputExpired(inputId: string): Promise<void>;
   /** Reads `HumanInputSignal.key(inputId)` (kept out of this module to avoid an import cycle with extensions.ts). */
@@ -218,24 +238,18 @@ export interface ClientToolInputs {
  * The input id and the deadline are memoized, so a rerun of the fresh-call branch (a crash before the park
  * committed, or a registry change) keeps the first ones, and `INSERT OR IGNORE` keeps the row it wrote.
  */
-export async function executeClientTool(opts: {
-  name: string;
+export async function executeClientTool(opts: ToolInvocation & {
   args: Record<string, unknown>;
-  api: Api;
-  context: Context;
   inputs: ClientToolInputs;
   newInputId: () => string;
-  format: (result: unknown) => ToolExecutionResult;
   timeoutMs?: number;
 }): Promise<ToolExecutionResult | ToolPark<ClientToolCheckpoint>> {
   const { api, context, name, inputs } = opts;
   if (!api.wake) {
-    const inputId = await api.memo(`client_tool.inputId:${api.callId}`, opts.newInputId(), context);
-    const expiresAt = await api.memo(
-      `client_tool.until:${api.callId}`,
-      api.now() + (opts.timeoutMs ?? CLIENT_TOOL_TIMEOUT_MS),
-      context,
-    );
+    const { inputId, expiresAt } = await memoToolInput(api, context, {
+      id: `client_tool.inputId:${api.callId}`,
+      until: `client_tool.until:${api.callId}`,
+    }, () => opts.newInputId(), opts.timeoutMs ?? CLIENT_TOOL_TIMEOUT_MS);
     await inputs.onInputRequired({
       inputId,
       taskId: api.taskId,
@@ -246,16 +260,11 @@ export async function executeClientTool(opts: {
       prompt: { clientTool: true, tool: name, args: opts.args },
       expiresAt,
     });
-    return {
-      kind: "sleep",
-      checkpoint: { inputId },
-      signals: [inputs.signalKey(inputId)],
-      until: expiresAt,
-    };
+    return parkOnSignal({ inputId }, inputs.signalKey(inputId), expiresAt);
   }
   const checkpoint = api.checkpoint as ClientToolCheckpoint | undefined;
   const inputId =
-    checkpoint?.inputId ?? ((await api.memo(`client_tool.inputId:${api.callId}`, context)) as string | undefined) ?? "";
+    checkpoint?.inputId ?? (await api.memo<string>(`client_tool.inputId:${api.callId}`, context)) ?? "";
   const sig = inputId ? await inputs.readAnswer(inputId) : undefined;
   if (!sig || sig.kind === "expired" || api.wake.reason === "expired") {
     if (inputId) await inputs.onInputExpired(inputId);
@@ -266,16 +275,15 @@ export async function executeClientTool(opts: {
   }
   if (sig.value.approved === false) {
     // The decline's reason (`message`), when the client gave one, goes to the model with it.
-    const reason = typeof sig.value.message === "string" ? sig.value.message.trim() : "";
+    const reason = isString(sig.value.message) ? sig.value.message.trim() : "";
     const text = reason ? `Client tool '${name}' was declined by the client: ${reason}` : `Client tool '${name}' was declined by the client.`;
     return { isError: true, output: [{ type: "text", text }] };
   }
   const answer = sig.value.answer;
-  const isError = Boolean(answer && typeof answer === "object" && (answer as { is_error?: unknown }).is_error === true);
+  const isError = isClientError(answer);
   // `{ is_error: true, error: "..." }` (the OpenAI facade's failed function call): the message is the result text.
-  const error = isError ? (answer as { error?: unknown }).error : undefined;
-  if (isError && (answer as { content?: unknown }).content === undefined && typeof error === "string") {
-    return { isError: true, output: [{ type: "text", text: error || `Client tool '${name}' failed.` }] };
+  if (isError && answer.content === undefined && isString(answer.error)) {
+    return { isError: true, output: [{ type: "text", text: answer.error || `Client tool '${name}' failed.` }] };
   }
   const formatted = opts.format(answer ?? null);
   return isError ? { ...formatted, isError: true } : formatted;

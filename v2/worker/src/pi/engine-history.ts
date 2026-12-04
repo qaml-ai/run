@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { DoSqlite } from "../effect/do-sqlite.ts";
-import { ConflictError, NotFoundError } from "../effect/errors.ts";
+import { ConflictError, NotFoundError, runApiEffect, type DomainError } from "../effect/errors.ts";
 import { ensurePiHistoryIndexes, readPiHistoryPage } from "./history.ts";
 import { CamelRunUserEntry, isUserContentEntry, type MappedHistoryResult } from "./migrate.ts";
 
@@ -47,8 +47,8 @@ function assistantToolCallIds(entry: EntryRecord): Set<string> | null {
 interface PiHistoryDependencies {
   getSql(): SqlStorage;
   isRootReady(): boolean;
-  ensureRoot(): Promise<{ created: boolean }>;
-  ensureStarted(): Promise<void>;
+  ensureRoot(): Effect.Effect<{ created: boolean }, DomainError>;
+  ensureStarted(): Effect.Effect<void, DomainError>;
   getRootConversation(): Promise<Conversation | undefined>;
 }
 
@@ -111,7 +111,7 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
     return readPiHistoryPage(sql, opts);
   });
 
-  const getMessageCount = Effect.fn("PiHistory.getMessageCount")(function*(): Effect.fn.Return<number | null> {
+  const getMessageCount = Effect.fn("PiHistory.getMessageCount")(function*(): Effect.fn.Return<number | null, DomainError> {
     if (!deps.isRootReady() && !hasPiRootConversation()) {
       return null;
     }
@@ -127,7 +127,7 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
     } catch {
       // Fallback to paginated count below if schema differs in a test harness
     }
-    yield* Effect.promise(deps.ensureStarted);
+    yield* deps.ensureStarted();
     const conv = yield* Effect.promise(deps.getRootConversation);
     if (!conv) return 0;
     let count = 0;
@@ -148,8 +148,8 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
    * `conv.entries()` pages that keeps only the current anchor, plus three indexed lookups on
    * pi_entry_meta. The copy itself streams through `exportForkPages`.
    */
-  const planFork = Effect.fn("PiHistory.planFork")(function*(atSeq?: number, activeRunId?: string | null): Effect.fn.Return<ForkPlan, ConflictError | NotFoundError> {
-    yield* Effect.promise(deps.ensureRoot);
+  const planFork = Effect.fn("PiHistory.planFork")(function*(atSeq?: number, activeRunId?: string | null): Effect.fn.Return<ForkPlan, DomainError> {
+    yield* deps.ensureRoot();
     if (atSeq !== undefined && (!Number.isInteger(atSeq) || atSeq < 0)) {
       return yield* new NotFoundError({ code: "fork_point_invalid", message: `Fork target '${atSeq}' not found in agent history` });
     }
@@ -249,7 +249,7 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
    */
   async function* exportForkEntries(plan: ForkPlan): AsyncGenerator<EntryRecord[]> {
     if (plan.lastEntryId === null) return;
-    await deps.ensureStarted();
+    await runApiEffect(deps.ensureStarted());
     const conv = await deps.getRootConversation();
     if (!conv) return;
     let batch: EntryRecord[] = [];
@@ -303,9 +303,9 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
     }
   });
 
-  const getLatestMessageMeta = Effect.fn("PiHistory.getLatestMessageMeta")(function*(): Effect.fn.Return<{ seq: number; createdAt: number } | null> {
+  const getLatestMessageMeta = Effect.fn("PiHistory.getLatestMessageMeta")(function*(): Effect.fn.Return<{ seq: number; createdAt: number } | null, DomainError> {
     if (!deps.isRootReady() && !hasPiRootConversation()) return null;
-    yield* Effect.promise(deps.ensureStarted);
+    yield* deps.ensureStarted();
     const conv = yield* Effect.promise(deps.getRootConversation);
     if (!conv) return null;
     let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
