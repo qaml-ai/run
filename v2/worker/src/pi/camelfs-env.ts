@@ -286,8 +286,8 @@ export function prewarmIdleTimeoutS(env: CamelFsClientEnv): number {
 
 /**
  * Boots the VM the agent's next command would boot, ahead of it (a run's first model call, a new agent's upsert), and
- * saves its session for that command. It never waits for an environment's build: `environment` is the ready one or
- * null, and the caller skips the prewarm while one is pending. The VM's idle timeout is PREWARM_IDLE_TIMEOUT_S until a
+ * saves its session for that command. `environment` is the ready one or null: the caller waits for a pending build
+ * first (prewarmVm). The VM's idle timeout is PREWARM_IDLE_TIMEOUT_S until a
  * command runs on it. Returns what it did, for the caller's log; throws what the boot threw.
  */
 export async function prewarmCamelFsVm(
