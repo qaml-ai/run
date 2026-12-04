@@ -383,11 +383,8 @@ describe("Managed Agents facade security", () => {
   it("rejects unsupported features with Anthropic-style errors", async () => {
     for (const [method, path] of [
       ["GET", "/v1/skills/skill_01x/versions/v/content"],
-      ["GET", "/v1/deployment_runs"],
-      ["GET", "/v1/deployments"],
-      ["POST", "/v1/deployments"],
     ] as const) {
-      const res = await raw(tenantA.key, method, path, method === "POST" ? {} : undefined);
+      const res = await raw(tenantA.key, method, path, undefined);
       assert.equal(res.status, 400, path);
       const body = (await res.json()) as { type: string; error: { type: string; message: string } };
       assert.equal(body.type, "error");

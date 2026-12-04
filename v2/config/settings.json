@@ -2077,6 +2077,19 @@
       "note": "Workflow (class OpenAIAutomationWorkflow): one occurrence of an OpenAI Agents new_session automation, started by TenantDO's timer; without it such automations answer 503 workflows_not_configured"
     },
     {
+      "name": "ANTHROPIC_DEPLOYMENT_WORKFLOW",
+      "kind": "binding",
+      "binding": "workflow",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "compat-anthropic",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Workflow (class AnthropicDeploymentWorkflow): one scheduled slot of a Claude Managed Agents deployment, started by TenantDO's timer; without it a deployment with a schedule answers 503 (workflows_not_configured)"
+    },
+    {
       "name": "ABUSE_STOP_WORKFLOW",
       "kind": "binding",
       "binding": "workflow",

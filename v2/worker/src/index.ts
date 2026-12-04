@@ -178,6 +178,7 @@ export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, C
 export { ChannelDO } from "./channels/channel-do.ts";
 export { AgentDeletionWorkflow } from "./agent-deletion-workflow.ts";
 export { OpenAIAutomationWorkflow } from "./compat/openai/automation-workflow.ts";
+export { AnthropicDeploymentWorkflow } from "./compat/anthropic/deployment-workflow.ts";
 export { AbuseStopWorkflow, AbuseUnsuspendWorkflow } from "./abuse-workflows.ts";
 export { SignupGuardDO } from "./signup-guard-do.ts";
 export { OpsRollupWorkflow } from "./ops-rollup-workflow.ts";
@@ -186,10 +187,15 @@ export { DurableTaskDO } from "./lib/durable-task-do.ts";
 import { AgentDeletionWorkflow } from "./agent-deletion-workflow.ts";
 import { OpsRollupWorkflow } from "./ops-rollup-workflow.ts";
 import { OpenAIAutomationWorkflow } from "./compat/openai/automation-workflow.ts";
+import { AnthropicDeploymentWorkflow, registerDeploymentInternalFetch } from "./compat/anthropic/deployment-workflow.ts";
+import { fireAnthropicDeployment } from "./compat/anthropic/deployments.ts";
+import { onDeploymentEvent, type DeploymentLifecycleType, type DeploymentRunEventType } from "./compat/anthropic/deployment-events.ts";
+import { cmaDeploymentRunWebhook, cmaDeploymentWebhook } from "./compat/anthropic/webhook-events.ts";
 import { AbuseStopWorkflow, AbuseUnsuspendWorkflow } from "./abuse-workflows.ts";
 import { registerDurableWorkflows } from "./lib/durable-task.ts";
 registerDurableWorkflows({
   agent_deletion: AgentDeletionWorkflow, ops_rollup: OpsRollupWorkflow, openai_automation: OpenAIAutomationWorkflow,
+  anthropic_deployment: AnthropicDeploymentWorkflow,
   abuse_stop: AbuseStopWorkflow, abuse_unsuspend: AbuseUnsuspendWorkflow,
 });
 import { scheduleOpsRollup } from "./ops-rollup.ts";
@@ -3218,6 +3224,15 @@ app.route("/openai/v1", createOpenAICompatApp((request, env, ctx) => app.fetch(r
 registerCompatTimer("oai.automation", (env, _exec, tenantId, id, dueAt) => fireOpenAIAutomation(env, tenantId, id, dueAt));
 // ...each occurrence in its own Workflow (compat/openai/automation-workflow.ts), which creates the session through them.
 registerAutomationInternalFetch((request, env, ctx) => app.fetch(request, env, ctx));
+// Managed Agents scheduled deployments: each slot fires from TenantDO's alarm and runs in its own durable task
+// (compat/anthropic/deployment-workflow.ts), which creates the session through the routes above.
+registerCompatTimer("cma.deployment", (env, _exec, tenantId, id, dueAt) => fireAnthropicDeployment(env, tenantId, id, dueAt));
+registerDeploymentInternalFetch((request, env, ctx) => app.fetch(request, env, ctx));
+// ...and their lifecycle and run events are Managed Agents webhooks; the event's stable id keys the webhook event, so a
+// retried step raises the same one.
+onDeploymentEvent((env, e) => e.data.type === "deployment_run"
+  ? cmaDeploymentRunWebhook(env, e.tenantId, e.type as DeploymentRunEventType, e.data.id, e.id)
+  : cmaDeploymentWebhook(env, e.tenantId, e.type as DeploymentLifecycleType, e.data.id, e.id));
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {

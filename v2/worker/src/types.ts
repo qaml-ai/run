@@ -95,6 +95,8 @@ export interface Env {
   AGENT_DELETION_WORKFLOW?: Workflow<import("./agent-deletion.ts").AgentDeletionParams>;
   /** One occurrence of an OpenAI Agents new_session automation (compat/openai/automation-workflow.ts), a Cloudflare Workflow. */
   OPENAI_AUTOMATION_WORKFLOW?: Workflow<import("./compat/openai/routes.ts").AutomationOccurrence>;
+  /** One scheduled slot of a Managed Agents deployment (compat/anthropic/deployment-workflow.ts), a Cloudflare Workflow. */
+  ANTHROPIC_DEPLOYMENT_WORKFLOW?: Workflow<import("./compat/anthropic/deployments.ts").DeploymentSlot>;
   /** Abuse stop of a tenant's VMs for one event (abuse-workflows.ts), a Cloudflare Workflow. */
   ABUSE_STOP_WORKFLOW?: Workflow<import("./abuse-workflow-record.ts").AbuseStopParams>;
   /** Operator recovery of a suspended tenant's VMs (abuse-workflows.ts), a Cloudflare Workflow. */
