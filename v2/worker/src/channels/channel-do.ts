@@ -25,6 +25,7 @@ import type { ChannelOrigin, ChannelRunEvent, ChannelRuntimeConfig } from "./typ
 
 export { getChannelStub } from "./stub.ts";
 import { configChanges, framePrompt, pairingCodeIn, readInboundFile } from "./channel-do-pure.ts";
+import { outboxBackoffMs } from "../lib/retry-schedules.ts";
 
 /**
  * ChannelDO: one per channel (named by the channel id), hibernating between messages.
@@ -1415,7 +1416,7 @@ export class ChannelDO extends DurableObject<Env> {
       }
       const retryAfter = send?.retryAfterMs;
       if (retryAfter) this.blockBuckets(adapter, target, Date.now() + retryAfter);
-      const delay = Math.max(retryAfter ?? 0, 1_000 * 2 ** Math.min(attempts, 6));
+      const delay = Math.max(retryAfter ?? 0, outboxBackoffMs(attempts));
       sql.exec("UPDATE outbox SET state = 'pending', attempts = ?2, next_at = ?3, error = ?4 WHERE id = ?1", row.id, attempts, Date.now() + delay, message);
       this.log("outbound", "retry", { conversation: target.conversation, detail: `${delay}ms: ${message}` });
     }

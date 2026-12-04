@@ -194,6 +194,20 @@ export default {
     assert.deepEqual(await billing(), before);
   });
 
+  await t.test("two TenantDO failures use all three inline attempts and still bill exactly once", async () => {
+    const before = await billing();
+    const attemptsBefore = await attempts();
+    assert.equal((await worker.fetch(`${origin}/_test/fail-settlements?tenant=${tenantId}&count=2`, { method: "POST" })).status, 204);
+    const input = "settled on the third try";
+    const res = await speech({ input });
+    assert.equal(res.status, 200, await res.clone().text());
+    const mediaId = res.headers.get("x-media-id");
+    assert.equal((await attempts()) - attemptsBefore, 3);
+    const after = await billing();
+    assert.equal(after.recent.filter((row) => row.refId === `tts:${mediaId}`).length, 1);
+    assert.equal(Number((before.balanceUsd - after.balanceUsd).toFixed(8)), Math.max(0.0001, (input.length * 15) / 1_000_000));
+  });
+
   await t.test("a mock model returns a silent clip and is not billed", async () => {
     const before = await billing();
     const res = await speech({ input: "mock", model: "mock/tts", format: "wav" });

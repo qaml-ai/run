@@ -1,6 +1,7 @@
 import { getTenantStub, type TenantDO } from "./tenant-do.ts";
 import { ApiError, extractApiError, type Env } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
+import { retry, RetryError } from "./lib/reliable.ts";
 
 /** The input of `TenantDO.settleUsage`. `refId` is the idempotency key: TenantDO records one ledger row per refId. */
 export type SettleUsageInput = Parameters<TenantDO["settleUsage"]>[0];
@@ -60,25 +61,32 @@ export async function settleUsageNow(
 ): Promise<void> {
   const tenantStub = getTenantStub(env, tenantId);
   let lastError: unknown;
-  for (let attempt = 1; attempt <= attempts; attempt++) {
-    try {
-      await tenantStub.settleUsage(input);
-      return;
-    } catch (error) {
-      lastError = error;
-      logSettlementFailure({
-        event: attempt < attempts ? "settlement_retry_scheduled" : "settlement_failed",
-        source,
-        tenantId,
-        refId: input.refId,
-        costUsd: input.costUsd,
-        attempt,
-        error,
-      });
-      if (attempt < attempts) {
-        await new Promise((resolve) => setTimeout(resolve, SETTLEMENT_INLINE_BACKOFF_MS * 2 ** (attempt - 1)));
-      }
-    }
+  try {
+    // Every error is retried, after 100 ms, then 200 ms (no jitter), with the same refId each time.
+    await retry(
+      async () => {
+        try {
+          await tenantStub.settleUsage(input);
+        } catch (error) {
+          lastError = error;
+          throw error;
+        }
+      },
+      {
+        attempts,
+        baseMs: SETTLEMENT_INLINE_BACKOFF_MS,
+        maxMs: Number.MAX_SAFE_INTEGER,
+        jitter: false,
+        retryOn: () => true,
+        label: `settle ${input.refId}`,
+        onRetry: ({ attempt, error }) =>
+          logSettlementFailure({ event: "settlement_retry_scheduled", source, tenantId, refId: input.refId, costUsd: input.costUsd, attempt, error }),
+      },
+    );
+    return;
+  } catch (error) {
+    if (!(error instanceof RetryError)) throw error;
+    logSettlementFailure({ event: "settlement_failed", source, tenantId, refId: input.refId, costUsd: input.costUsd, attempt: error.attempts, error: lastError });
   }
   const api = extractApiError(lastError);
   throw new ApiError(
