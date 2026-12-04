@@ -30,6 +30,7 @@ export const DURABLE_TASKS = {
   agent_deletion: "AGENT_DELETION_WORKFLOW",
   ops_rollup: "OPS_ROLLUP_WORKFLOW",
   openai_automation: "OPENAI_AUTOMATION_WORKFLOW",
+  anthropic_deployment: "ANTHROPIC_DEPLOYMENT_WORKFLOW",
   abuse_stop: "ABUSE_STOP_WORKFLOW",
   abuse_unsuspend: "ABUSE_UNSUSPEND_WORKFLOW",
 } as const;

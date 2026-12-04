@@ -1208,7 +1208,7 @@ const endpoint = await client.post("/v1/_camelrun/webhooks", {
 | `vault_credential.created`, `.archived`, `.deleted` | Directly or through the vault |
 | `vault_credential.refresh_failed` | The token endpoint refused an `mcp_oauth` refresh (the credential is marked for re-authorization) |
 | `memory_store.created`, `.archived`, `.deleted` | Create; the first archive; delete |
-| `deployment.*`, `deployment_run.*` | In the catalog for scheduled deployments, which camelRun does not have yet (`cmaDeploymentWebhook` in `compat/anthropic/webhook-events.ts` is their hook) |
+| `deployment.*`, `deployment_run.*` | Each deployment's lifecycle change (`created`, `updated`, `paused`, `unpaused`, `archived`, `deleted`) and each scheduled run's `started` and `succeeded` or `failed` (manual runs raise none, as at Anthropic). A run's events have stable ids, so a retried step of the slot's task raises the same event (Deployments below) |
 
 Not sent: `session.status_rescheduled` (camelRun does not retry a failed turn), `session.thread_terminated` (a child
 thread cannot be archived, and a failed child idles, as in the event stream), `agent.deleted` (agents cannot be
@@ -1239,6 +1239,50 @@ TenantDOs and AgentDOs take new code up to 24 hours after a deploy (deferred upd
 still on older code answers its webhook routes with `503` and holds no endpoint, so its objects raise nothing. Session
 events are raised by the session's AgentDO once it runs this code; until then its turns send none.
 
+## Deployments
+
+A deployment (`client.beta.deployments`) runs an agent on a cron schedule: each run creates a session with the
+deployment's agent version, environment, resources, vaults and `budget`, and sends its `initial_events`. The shapes
+are `@anthropic-ai/sdk` 1.14.0's (`depl_…`, `drun_…`); the code is `worker/src/compat/anthropic/deployments.ts`.
+
+- **Schedule.** `schedule: { type: "cron", expression, timezone }`: a 5-field POSIX cron (`0`–`7` day-of-week, no
+  seconds, `L`, `W`, `#`, `?` or `@daily`) and an IANA timezone, matched on wall-clock time: a time a spring-forward day
+  skips does not fire, one a fall-back day repeats fires twice. `upcoming_runs_at` lists the next five (none once
+  archived); `last_run_at` is when the latest scheduled run started (manual runs leave it). camelRun adds no jitter. A
+  deployment without a schedule is manual-only. At most 1,000 scheduled deployments per account.
+- **How a slot runs.** The schedule is the account's TenantDO facade timer (`cma.deployment`). When it is due, its
+  handler starts the slot's durable task, `AnthropicDeploymentWorkflow` (instance `cmad-<tenant>-<deployment>-<slot>`),
+  on Cloudflare Workflows (`ANTHROPIC_DEPLOYMENT_WORKFLOW`) or, self-hosted, on `DurableTaskDO`, and arms the next
+  slot. The task checks the deployment, creates the session through the facade's own `POST /v1/sessions` with the run
+  id as its `Idempotency-Key`, sends the initial events once, and records the run. The instance id, the run id and
+  the session's key all come from the slot, so a retried alarm, a retried step, an outage or a lost response gives one
+  run and one session. A slot that fires late (an outage, or a TenantDO still on code from before deployments, which
+  has no handler for the timer and retries it every minute) runs once, late; missed slots are not backfilled.
+- **Admission and billing.** Each run creates its session as the deployment's own camelRun key
+  (`anthropic-deployment:<id>`, created with the deployment and deleted when it is archived or deleted), through the
+  same routes as a client: the same admission, slots, billing and the deployment's `budget` copied onto the session.
+  A month at its monthly cap records `session_creation_rejected_error` (`monthly_cap_exceeded: …`) before any session
+  is made; a suspended account records `organization_disabled_error` and pauses the deployment; a rate limit records
+  `session_rate_limited_error`. A session whose first turn is refused is removed, so a run has a `session_id` or an
+  `error`, never both. Exhausted credits are the session's own: its turn fails with `insufficient_credits`, as for
+  any session.
+- **Failures, as at Anthropic.** An archived or deleted agent archives the deployment and records no run. An archived
+  or missing environment, vault, file or memory store, an archived roster agent, or a retired model records a failed
+  run (`environment_archived_error`, `vault_not_found_error`, ..., `unknown_error` for the model) and pauses the
+  deployment with `paused_reason: { type: "error", error: { type } }`. Any other refusal is
+  `session_creation_rejected_error`, and an outage that outlasts the retries is `unknown_error`; neither pauses.
+- **Lifecycle.** Pause stops scheduled runs (`paused_reason: { type: "manual" }`), unpause resumes from the next slot,
+  archive is terminal (the deployment then reads `status: "active"` with `archived_at`, and refuses updates and runs).
+  `POST /v1/deployments/{id}/run` runs now, also while paused, as `trigger_context: { type: "manual" }`; its failures
+  pause nothing. Updates follow the vendor: an omitted field is kept, `null` clears `schedule`, `budget`,
+  `description`, `resources` and `vault_ids`, `metadata` is a patch, and a bare agent id pins the agent's latest version.
+- **Events.** Each lifecycle change and each scheduled run's start and end go to
+  `compat/anthropic/deployment-events.ts` (`deployment.*`, `deployment_run.started|succeeded|failed`, with stable ids),
+  which raises them as webhooks (Webhooks above). Each run event is a step of the slot's task of its own, so a retried
+  step raises it once.
+- **Resources.** `file`, `memory_store` and `github_repository` resources, as on sessions; a repository's
+  `authorization_token` is kept sealed for the runs and never returned. Self-hosted environments do not exist in camelRun.
+
 ## Coverage
 
 | Endpoint | Status | Notes |
@@ -1251,8 +1295,8 @@ events are raised by the session's AgentDO once it runs this code; until then it
 | `GET /v1/agents/:id/versions` | Supported | Newest first, paged |
 | `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | The list pages up to 1,000 (`limit`), as at Anthropic. `cloud` only (`self_hosted` is a 400); `limited` networking enforced; `packages` installed (apt from Debian trixie, pip, npm, cargo, go) |
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
-| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file, `memory_store` and `github_repository` `resources` (GitHub repositories above). `vault_ids` (Vaults above). `deployment_id` is rejected |
-| `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `agent_version` (with `agent_id`), `created_at[gt\|gte\|lt\|lte]`, `memory_store_id`, `include_archived`, `statuses`, `order`. `deployment_id` lists nothing (camelRun has no deployments). `usage` covers camelRun's recent runs (last 64) |
+| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file, `memory_store` and `github_repository` `resources` (GitHub repositories above). `vault_ids` (Vaults above). `Idempotency-Key` names the session: a retried create returns the session the first one made. `deployment_id` is rejected |
+| `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `agent_version` (with `agent_id`), `created_at[gt\|gte\|lt\|lte]`, `memory_store_id`, `include_archived`, `statuses`, `order`. `deployment_id` (the sessions a deployment's runs created; each such session has `deployment_id`). `usage` covers camelRun's recent runs (last 64) |
 | `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic. Emits `session.updated` with the changed fields |
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | A running session is refused (400) for both, as at Anthropic: interrupt it first. Archiving ends the session: its status (and its primary thread's) is `terminated` and `session.status_terminated` is logged. Delete removes the camelRun agent |
 | `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt` (with `session_thread_id`), `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`), `user.define_outcome` (Outcomes below), `system.message` (System messages above). Not supported: `user.tool_result` (self-hosted environments only) |
@@ -1270,7 +1314,8 @@ events are raised by the session's AgentDO once it runs this code; until then it
 | `POST/GET /v1/skills`, `GET/DELETE /v1/skills/:id` | Supported | Custom skills, the non-beta shapes; camelRun's store limits (512 KiB of UTF-8 text, 50 files). `source=anthropic` and the `skills-2025-10-02` beta shapes are a 400 (see Skills) |
 | `POST/GET /v1/skills/:id/versions`, `GET/DELETE …/versions/:version` | Supported | Newest first; `latest` resolves; the only version cannot be deleted. `…/versions/:version/content` (download) is a 400 |
 | `multiagent` | Partial | The subagents roster (`multiagent_20261001` with `workflows` disabled, and `coordinator`). Dynamic workflows and the advisor are a 400 (Multiagent sessions) |
-| Deployments, deployment runs | Not supported | 400. camelRun has its own workflows, schedules and webhooks |
+| `POST/GET /v1/deployments`, `GET/POST /v1/deployments/:id`, `…/pause`, `…/unpause`, `…/archive`, `…/run` | Supported | Cron schedules (Deployments above). Archiving an agent archives its deployments. `DELETE /v1/deployments/:id` is a camelRun addition |
+| `GET /v1/deployment_runs`, `GET /v1/deployment_runs/:id` | Supported | `deployment_id`, `has_error`, `trigger_type`, `created_at[gt\|gte\|lt\|lte]`, `limit` (up to 1,000), `page`. The newest 1,000 runs of each deployment are kept |
 | Webhooks | Supported | Anthropic's event types and payloads, Standard Webhooks signatures; endpoints registered through `/v1/_camelrun/webhooks` (Webhooks above) |
 | `/v1/_camelrun/webhooks` | camelRun extension | Webhook endpoints (Anthropic registers them in its Console) |
 | `POST /v1/_camelrun/import` | camelRun extension | See above |
