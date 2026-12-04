@@ -354,12 +354,12 @@ const decodeSlots = Schema.decodeUnknownEffect(Schema.Array(slotRow));
 const latestSlotOrder = "ORDER BY as_of DESC, slot DESC LIMIT 1";
 
 /** The named slot, or the newest one in any state when there is no name. */
-export const readRollupSlotEffect = Effect.fn("OpsRollup.readSlot")(function* (_env: Env, slot?: string) {
-  const row = yield* slot === undefined
+export const readRollupSlotEffect = Effect.fn("OpsRollup.readSlot")(function* (env: Env, slot?: string) {
+  const read = slot === undefined
     ? readSlot(`SELECT * FROM ops_rollup_slots ${latestSlotOrder}`)
     : readSlot(`SELECT * FROM ops_rollup_slots WHERE slot = ?1`, [slot]);
-  return row ?? null;
-}, withOpsDb);
+  return (yield* withOpsDb(read, env)) ?? null;
+});
 
 function readSlot(statement: string, params: readonly string[] = [], requireMigration = false) {
   return Effect.gen(function* () {

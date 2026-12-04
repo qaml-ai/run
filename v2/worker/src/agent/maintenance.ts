@@ -51,7 +51,7 @@ export interface CreateScheduleInput {
   prompt: string;
 }
 
-interface ScheduleRow {
+type ScheduleRow = {
   id: string;
   interval_seconds: number | null;
   cron_expr: string | null;
@@ -59,7 +59,7 @@ interface ScheduleRow {
   prompt: string;
   next_due_at: number;
   enabled: number;
-}
+};
 
 interface AgentMaintenanceHost {
   sql(): SqlStorage;
