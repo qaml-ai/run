@@ -138,13 +138,13 @@ function tokenCost(model, u) {
   const plainInput = (u.input_tokens ?? 0) - (u.input_tokens_details ? cacheRead : 0);
   return (plainInput * p.input + (u.output_tokens ?? 0) * p.output + cacheRead * p.cacheRead + cacheWrite * p.cacheWrite) / 1e6;
 }
-// A session's model cost: its reported tokens at list price. Claude Managed Agents also reports `list_cost`, rounded
-// to the cent (so $0 for one short turn); it is kept in `usage` and used when it is the larger figure. A session whose
+// A session's model cost: its reported tokens at list price. Claude Managed Agents also reports `list_cost` in cents
+// (an integer string, so "0" for one short turn); it is kept in `usage` and used when it is the larger figure. A session whose
 // vendor reports no usage counts as UNKNOWN_SESSION_USD against the spend cap, so the cap stays conservative.
 const UNKNOWN_SESSION_USD = 0.02;
 function sessionCost(model, usage) {
   const tokens = tokenCost(model, usage);
-  const listCost = Number(usage?.list_cost?.amount);
+  const listCost = usage?.list_cost?.currency === "USD" ? Number(usage.list_cost.amount) / 100 : NaN;
   if (tokens === null && !(listCost > 0)) return { usd: null, source: "unreported", cap_usd: UNKNOWN_SESSION_USD };
   if (listCost > (tokens ?? 0)) return { usd: listCost, source: "vendor_list_cost", cap_usd: listCost };
   return { usd: tokens, source: "tokens_x_list_price", cap_usd: tokens };

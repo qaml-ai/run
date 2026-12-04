@@ -60,6 +60,14 @@ jobs:
           args=(--runs="$RUNS" --max-usd="$MAX_USD" --max-minutes=150 --out="$out")
           if [[ -n "$CASES" ]]; then args+=(--cases="$CASES"); fi
           node bench.mjs "${args[@]}"
+      - name: Delete anything a failed or cancelled run left behind
+        if: failure() || cancelled()
+        working-directory: benchmarks/agent-sandbox
+        env:
+          BENCH_ANTHROPIC_API_KEY: ${{ secrets.BENCH_ANTHROPIC_API_KEY }}
+          BENCH_OPENAI_API_KEY: ${{ secrets.BENCH_OPENAI_API_KEY }}
+          BENCH_CAMELRUN_API_KEY: ${{ secrets.BENCH_CAMELRUN_API_KEY }}
+        run: node sweep.mjs
       - name: Upload the raw results
         if: always() && steps.bench.outputs.out != ''
         uses: actions/upload-artifact@v6

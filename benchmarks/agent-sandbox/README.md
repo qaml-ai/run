@@ -150,6 +150,8 @@ pushed and the run prints a warning.
 - [`bench.mjs`](bench.mjs): the runner. Writes `results/<UTC time>.json` (schema below) as it goes, so a cancelled
   run keeps its partial data.
 - [`cases.mjs`](cases.mjs): the cases, the system prompt and the user prompt.
+- [`sweep.mjs`](sweep.mjs): deletes what a killed run left behind (agents named `agent-sandbox-bench-*`, their
+  sessions, and Anthropic-SDK environments). The workflow runs it when a run fails or is cancelled.
 - [`report.mjs`](report.mjs): statistics, the SVG chart and the results section of `docs/benchmarks.md`.
   `node report.mjs --check` fails when the page is out of date.
 - `results/*.json`: one file per run: `started_at`, `finished_at`, `git_commit`, `runner` (platform, CI run URL,

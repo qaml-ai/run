@@ -85,13 +85,20 @@ export function chartSvg(doc, st) {
   const title = (c) => doc.case_definitions?.[c]?.title ?? CASES[c]?.title ?? c;
   const bar = 12, gap = 2, groupPad = 18;
   const groupH = surfaces.length * (bar + gap) - gap;
-  const labelW = 170, panelW = 330, panelGap = 40, valueW = 46, right = 16;
+  const labelW = 170, panelW = 340, panelGap = 40, valueW = 96, right = 16;
   const top = 92, bottom = 40;
   const width = labelW + 2 * panelW + panelGap + right;
   const height = top + cases.length * (groupH + groupPad) + bottom;
   // Each panel has its own scale (both in seconds): new-environment times run an order of magnitude longer.
-  const maxOf = (phase) => Math.max(1000, ...cases.flatMap((c) => surfaces.map((s) => st[`${s.id}|${c}|${phase}`]?.max ?? 0)));
-  const nice = (ms) => { const s = ms / 1000; const step = s > 60 ? 20 : s > 30 ? 10 : s > 12 ? 5 : 2; return { max: Math.ceil(s / step) * step, step }; };
+  // The axis covers every run up to 2.5x the panel's largest median; a slower outlier's line is cut at the edge and
+  // its value printed, so one stuck run cannot flatten every other bar.
+  const cells = (phase) => cases.flatMap((c) => surfaces.map((s) => st[`${s.id}|${c}|${phase}`])).filter((v) => v?.median != null);
+  const maxOf = (phase) => Math.max(1000, Math.min(Math.max(...cells(phase).map((v) => v.max)), 2.5 * Math.max(...cells(phase).map((v) => v.median))));
+  const nice = (ms) => {
+    const s = ms / 1000;
+    const step = [1, 2, 5, 10, 20, 25, 50, 100, 200].find((x) => s / x <= 6) ?? 500;
+    return { max: Math.ceil(s / step) * step, step };
+  };
   const out = [];
   out.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif">`);
   out.push(`<title id="t">Agent sandbox benchmark: seconds until the first command succeeds</title>`);
@@ -136,9 +143,12 @@ export function chartSvg(doc, st) {
         const w = Math.max(2, xs(v.median) - x0);
         const tip = `${s.label}, ${title(c)}, ${phase.label}: median ${sec(v.median)} s, min ${sec(v.min)}, p90 ${sec(v.p90)}, max ${sec(v.max)} (${v.ok}/${v.n} ok)`;
         out.push(`<g><title>${esc(tip)}</title><path class="s${si}" d="M${x0},${y} h${w - 4} a4,4 0 0 1 4,4 v${bar - 8} a4,4 0 0 1 -4,4 h${-(w - 4)} z"/>`);
-        out.push(`<line class="whisk" x1="${xs(v.min)}" x2="${xs(v.max)}" y1="${y + bar / 2}" y2="${y + bar / 2}" stroke-width="1.5"/>`);
+        const edge = x0 + plotW;
+        const clipped = xs(v.max) > edge;
+        out.push(`<line class="whisk" x1="${xs(v.min)}" x2="${Math.min(xs(v.max), edge)}" y1="${y + bar / 2}" y2="${y + bar / 2}" stroke-width="1.5"/>`);
         const fail = v.ok < v.n ? ` (${v.n - v.ok} failed)` : "";
-        out.push(`<text class="ink2 v" x="${Math.max(xs(v.max), xs(v.median)) + 4}" y="${y + bar - 2}">${sec(v.median)}${fail}</text></g>`);
+        const slow = clipped ? ` · max ${sec(v.max)} →` : "";
+        out.push(`<text class="ink2 v" x="${Math.min(Math.max(xs(v.max), xs(v.median)), edge) + 4}" y="${y + bar - 2}">${sec(v.median)}${fail}${slow}</text></g>`);
       });
     });
   });
@@ -199,7 +209,7 @@ function resultsMarkdown(run, runs, st) {
   const failures = doc.samples.filter((s) => !s.ok);
   if (failures.length) {
     lines.push("<details><summary>Failed runs</summary>", "");
-    for (const f of failures) lines.push(`- ${SURFACES.find((s) => s.id === f.surface)?.label ?? f.surface}, ${title(f.case)}, ${f.phase} run ${f.rep}: ${String(f.error ?? "").replace(/\s+/g, " ").replace(/\|/g, "\\|").slice(0, 300)}`);
+    for (const f of failures) lines.push(`- ${SURFACES.find((s) => s.id === f.surface)?.label ?? f.surface}, ${title(f.case)}, ${PHASES.find((p) => p.id === f.phase)?.label ?? f.phase}, repetition ${f.rep}: ${String(f.error ?? "").replace(/\s+/g, " ").replace(/\|/g, "\\|").slice(0, 300)}`);
     lines.push("", "</details>", "");
   }
   if (doc.skipped?.length) lines.push(`Skipped by the run's caps: ${doc.skipped.length} case runs (${[...new Set(doc.skipped.map((s) => s.reason))].join(", ")}).`, "");
