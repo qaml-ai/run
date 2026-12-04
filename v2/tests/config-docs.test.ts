@@ -115,7 +115,7 @@ function section(markdown: string, anchor: string): string | undefined {
 
 const BINDING_LISTS = ["services", "analytics_engine_datasets", "r2_buckets", "kv_namespaces", "d1_databases", "hyperdrive", "vectorize", "workflows", "send_email", "dispatch_namespaces", "mtls_certificates", "secrets_store_secrets", "pipelines"];
 const BINDING_OBJECTS = ["ai", "browser", "images", "assets", "version_metadata"];
-const NOT_BINDINGS = new Set(["$schema", "name", "main", "minify", "compatibility_date", "compatibility_flags", "vars", "account_id", "keep_vars", "workers_dev", "preview_urls", "routes", "route", "observability", "migrations", "containers", "rules", "limits", "logpush", "placement", "triggers", "build", "dev", "upload_source_maps", "tail_consumers", "durable_objects", "queues"]);
+const NOT_BINDINGS = new Set(["$schema", "name", "main", "minify", "compatibility_date", "compatibility_flags", "vars", "account_id", "keep_vars", "workers_dev", "preview_urls", "routes", "route", "observability", "migrations", "containers", "rules", "limits", "logpush", "placement", "triggers", "build", "dev", "upload_source_maps", "tail_consumers", "durable_objects", "queues", "alias"]);
 
 /** Var names and binding names a wrangler config declares; throws on a top-level key this test does not know. */
 export function declaredNames(config: Record<string, unknown>, file: string): { vars: string[]; bindings: string[] } {
