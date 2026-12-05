@@ -1077,6 +1077,18 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase, bin
 		// blob store writes. The JSON encoding of the answer comes after and is not in either.
 		"timing": map[string]int64{"collectMs": collectMs, "encodeMs": time.Since(encodeStart).Milliseconds()},
 	}
+	if len(delta.Skipped) > 0 {
+		type wireSkipped struct {
+			Path  string `json:"path"`
+			Size  int64  `json:"size"`
+			Limit int64  `json:"limit"`
+		}
+		skipped := make([]wireSkipped, 0, len(delta.Skipped))
+		for _, f := range delta.Skipped {
+			skipped = append(skipped, wireSkipped{Path: f.Path, Size: f.Size, Limit: cfcontainer.MaxDeltaFileBytes})
+		}
+		out["skipped"] = skipped
+	}
 	if res != nil {
 		out["deltaId"] = res.DeltaID
 		out["hasMore"] = res.HasMore

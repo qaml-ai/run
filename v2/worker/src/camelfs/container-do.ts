@@ -2,7 +2,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
 import { DeadlineError, FetchError, fetchChecked, readBodyCapped, withTimeout } from "../lib/reliable.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
-import { decodeVmLineage, getObject, storeVerifiedBlob } from "./objects.ts";
+import { decodeVmLineage, getObject, objectKey, storeVerifiedBlob } from "./objects.ts";
 import { hostMatches, sandboxEgress, sandboxEgressKey, sandboxNetworkKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import {
@@ -581,6 +581,22 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       });
     }
     if (!this.env.CAMELFS_BUCKET) throw new ApiError(503, "camelfs_not_configured", "CAMELFS_BUCKET is not configured");
+    // A blob stored by camelRun (its kind in the metadata) streams from R2: a file up to the per-file checkpoint limit
+    // (512 MiB) never sits whole in this object's memory. An older object without metadata may be a packed legacy
+    // copy, which getObject unpacks in memory.
+    const obj = await this.env.CAMELFS_BUCKET.get(objectKey(hash));
+    if (!obj) return missing();
+    if (obj.customMetadata?.kind === "blob") {
+      return new Response(obj.body, {
+        headers: {
+          ...BLOB_HEADERS,
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(obj.size),
+          ETag: `"${hash}"`,
+        },
+      });
+    }
+    await obj.body.cancel().catch(() => {});
     try {
       const { data } = await getObject(this.env.CAMELFS_BUCKET, hash, "blob");
       return new Response(data, {

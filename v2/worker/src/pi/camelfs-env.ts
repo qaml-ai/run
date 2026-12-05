@@ -1501,6 +1501,27 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             `They are committed by the next command, or before the sandbox stops.\n`;
           execRes = { ...execRes, stderr: `${execRes.stderr ?? ""}${note}` };
         }
+        const fileList = (files: Array<{ path: string; size: number }>) =>
+          files.slice(0, 20).map((f) => `/workspace/${f.path} (${(f.size / (1024 * 1024)).toFixed(1)} MiB)`).join(", ") +
+          (files.length > 20 ? `, and ${files.length - 20} more` : "");
+        const limitMiB = (files: Array<{ limit?: number }>) => {
+          const limit = files.find((f) => f.limit)?.limit;
+          return limit ? `${Math.round(limit / (1024 * 1024))} MiB` : "the per-file limit";
+        };
+        if (execRes.commit?.skipped?.length) {
+          // Everything else from the command is committed; these files are over the sandbox's per-file limit.
+          const files = execRes.commit.skipped;
+          const note = `\ncamelfs: NOT saved, over the ${limitMiB(files)} per-file limit: ${fileList(files)}. ` +
+            `Everything else is committed. These files exist only in this sandbox and are lost when it stops; ` +
+            `split or compress them, or delete them if they are not needed.\n`;
+          execRes = { ...execRes, stderr: `${execRes.stderr ?? ""}${note}` };
+        }
+        if (execRes.commit?.lostOnStop?.length) {
+          const files = execRes.commit.lostOnStop;
+          const note = `\ncamelfs: when the previous sandbox stopped, these files were over the ${limitMiB(files)} per-file ` +
+            `limit and were NOT saved: ${fileList(files)}. Everything else was committed. Recreate them if needed.\n`;
+          execRes = { ...execRes, stderr: `${execRes.stderr ?? ""}${note}` };
+        }
 
         if (execRes.stdout) {
           options?.onOutput?.(execRes.stdout, context, { stream: "stdout" });

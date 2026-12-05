@@ -176,6 +176,13 @@ export interface CamelFsVmExecResult {
      * (which keeps the VM running until everything is committed).
      */
     pending?: boolean;
+    /**
+     * Files left out of this checkpoint as over the sandbox's per-file limit (512 MiB): everything else is committed,
+     * and these exist only in the live workspace until they shrink or go (they are lost when the VM stops).
+     */
+    skipped?: Array<{ path: string; size: number; limit?: number }>;
+    /** Files an earlier VM of this agent stopped with that were over the per-file limit, so never saved (told once). */
+    lostOnStop?: Array<{ path: string; size: number; limit?: number }>;
   };
 }
 
