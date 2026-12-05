@@ -1,4 +1,4 @@
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import {
   ROOT_CONVERSATION_ID,
   type AgentChange,
@@ -92,6 +92,8 @@ export interface PiHarnessHostOptions {
   readonly isDestroying?: () => boolean;
   /** pi went idle (`pi:active` was cancelled). Called after the current call; may be async. */
   readonly onIdle?: () => unknown;
+  /** pi transitioned from inactive to active. Called asynchronously after wake sync; may be async. */
+  readonly onActive?: () => unknown;
   readonly now?: () => number;
   /** How long an open may take before it fails with a clear error (default 20 s, under the platform's 30 s). */
   readonly openTimeoutMs?: number;
@@ -137,6 +139,7 @@ export class PiHarnessHost {
   private readonly openPi: PiHarnessHostOptions["open"];
   private readonly isDestroying: () => boolean;
   private readonly onIdle: (() => unknown) | undefined;
+  private readonly onActive: (() => unknown) | undefined;
   private readonly now: () => number;
   private readonly openTimeoutMs: number;
   private everOpened = false;
@@ -145,6 +148,8 @@ export class PiHarnessHost {
   private opening: Promise<Opened> | undefined;
   private opened: Opened | undefined;
   private lastClose: Promise<unknown> = Promise.resolve();
+  private readonly inactiveWaiters = new Set<() => void>();
+  private wasActive = false;
 
   constructor(options: PiHarnessHostOptions) {
     this.ctx = options.ctx;
@@ -152,10 +157,27 @@ export class PiHarnessHost {
     this.openPi = options.open;
     this.isDestroying = options.isDestroying ?? (() => false);
     this.onIdle = options.onIdle;
+    this.onActive = options.onActive;
     this.now = options.now ?? Date.now;
     this.openTimeoutMs = options.openTimeoutMs ?? PI_OPEN_TIMEOUT_MS;
     this.kv = options.kv;
     this.onCrashLoop = options.onCrashLoop;
+  }
+
+  /** Whether pi currently needs the isolate kept alive (running tasks, reconcile work, or due sleep). */
+  isActive(): boolean {
+    if (this.opened) {
+      const wake = this.opened.pi.wake();
+      return wake.active || (wake.at !== undefined && wake.at <= this.now());
+    }
+    return this.jobs.get(PI_ACTIVE_JOB) !== undefined;
+  }
+
+  private resolveInactiveWaiters(): void {
+    for (const resolve of [...this.inactiveWaiters]) {
+      this.inactiveWaiters.delete(resolve);
+      resolve();
+    }
   }
 
   /** Whether the breaker stopped pi's wake. */
@@ -289,6 +311,8 @@ export class PiHarnessHost {
       pi.subscribeClose(() => {
         if (this.opened?.pi === pi) this.opened = undefined;
         if (this.opening === self()) this.opening = undefined;
+        this.wasActive = false;
+        this.resolveInactiveWaiters();
         this.lastClose = closed;
       });
       // Open recovered what a dead isolate left running; scheduling starts here.
@@ -326,17 +350,30 @@ export class PiHarnessHost {
   private syncWake(wake: Wake): boolean {
     const now = this.now();
     const active = wake.active || (wake.at !== undefined && wake.at <= now);
+    const becameActive = active && !this.wasActive;
+    this.wasActive = active;
     let changed = false;
     if (active) {
       changed = this.armActiveSync() || changed;
-    } else if (this.jobs.cancelSync(PI_ACTIVE_JOB)) {
-      changed = true;
-      const onIdle = this.onIdle;
-      if (onIdle) {
-        void Promise.resolve().then(onIdle).catch((error: unknown) => {
-          console.error("pi wake: onIdle failed", error);
-        });
+      if (becameActive) {
+        const onActive = this.onActive;
+        if (onActive) {
+          void Promise.resolve().then(onActive).catch((error: unknown) => {
+            console.error("pi wake: onActive failed", error);
+          });
+        }
       }
+    } else {
+      if (this.jobs.cancelSync(PI_ACTIVE_JOB)) {
+        changed = true;
+        const onIdle = this.onIdle;
+        if (onIdle) {
+          void Promise.resolve().then(onIdle).catch((error: unknown) => {
+            console.error("pi wake: onIdle failed", error);
+          });
+        }
+      }
+      this.resolveInactiveWaiters();
     }
     if (wake.at !== undefined && wake.at > now) {
       const existing = this.jobs.get(PI_SLEEP_JOB);
@@ -438,13 +475,13 @@ export class PiHarnessHost {
   }
 
   /** Wait for pi to settle an operation, by its request id. */
-  async wait(operationId: string): Promise<PiOperationResult> {
+  async wait(operationId: string, context: Context = BG): Promise<PiOperationResult> {
     const conversation = await this.rootConversation();
     const { pi, storage } = await this.open();
-    const record = await storage.submissionByRequest(conversation.id, operationId, BG);
-    const submission = record ? await pi.submission(record.id, BG) : undefined;
+    const record = await storage.submissionByRequest(conversation.id, operationId, context);
+    const submission = record ? await pi.submission(record.id, context) : undefined;
     if (!submission) return { operationId, status: "unanswered", reason: "not_found" };
-    const settled: SettledSubmissionRecord = await submission.wait(BG);
+    const settled: SettledSubmissionRecord = await submission.wait(context);
     if (settled.status === "unanswered") {
       const { reason, detail } = settled as { reason?: unknown; detail?: unknown };
       return {
@@ -457,6 +494,80 @@ export class PiHarnessHost {
     if (settled.type === "write" || settled.answer === undefined) return { operationId, status: "done" };
     const page = await conversation.entries({ minEntryId: settled.answer, maxEntryId: settled.answer }, 1, undefined, BG);
     return { operationId, status: "done", text: assistantText(page.items[0]) };
+  }
+
+  /** True if `operationId` has already settled (`done` / `unanswered`) or has no submission record in pi. */
+  async isSubmissionSettledOrMissing(operationId: string): Promise<boolean> {
+    const conversation = await this.rootConversation();
+    const { storage } = await this.open();
+    const record = await storage.submissionByRequest(conversation.id, operationId, BG);
+    if (!record) return true;
+    return record.status === "done" || record.status === "unanswered";
+  }
+
+  /**
+   * When pi appears inactive, yield a microtask so any in-flight wake/settlement finishes, then classify
+   * whether the harness closed, the operation settled/is missing, pi became active again, or it is parked.
+   */
+  private async classifyInactive(operationId: string): Promise<"parked" | "settled" | "closed" | "active"> {
+    if (!this.opened && !this.opening) return "closed";
+    if (this.isActive()) return "active";
+    await Promise.resolve();
+    if (!this.opened && !this.opening) return "closed";
+    if (await this.isSubmissionSettledOrMissing(operationId)) return "settled";
+    if (!this.opened && !this.opening) return "closed";
+    return this.isActive() ? "active" : "parked";
+  }
+
+  /**
+   * Wait until `operationId` settles in pi OR pi becomes inactive (`active === false`) with the
+   * operation still unsettled (parked/sleeping). Detaching on park cancels the underlying submission
+   * waiter via its AbortController so nothing stays pinned across hibernation.
+   */
+  async waitWhileActive(
+    operationId: string,
+  ): Promise<{ readonly parked: true } | { readonly parked: false; readonly result: PiOperationResult }> {
+    if (!this.isActive()) {
+      const initial = await this.classifyInactive(operationId);
+      if (initial === "parked") return { parked: true };
+      if (initial !== "active") return { parked: false, result: await this.wait(operationId) };
+    }
+
+    const ac = new AbortController();
+    const waitPromise = this.wait(operationId, withAbortSignal(ac.signal, BG));
+    waitPromise.catch(() => {});
+
+    for (;;) {
+      let cancelInactiveWait: (() => void) | undefined;
+      const inactivePromise = this.isActive()
+        ? new Promise<void>((resolve) => {
+            cancelInactiveWait = () => this.inactiveWaiters.delete(resolve);
+            this.inactiveWaiters.add(resolve);
+          })
+        : Promise.resolve();
+
+      const outcome = await Promise.race([
+        waitPromise.then(
+          (result) => ({ kind: "settled" as const, result }),
+          (error: unknown) => ({ kind: "error" as const, error }),
+        ),
+        inactivePromise.then(() => ({ kind: "inactive" as const })),
+      ]);
+      cancelInactiveWait?.();
+
+      if (outcome.kind === "settled") return { parked: false, result: outcome.result };
+      if (outcome.kind === "error") throw outcome.error;
+
+      const state = await this.classifyInactive(operationId);
+      if (state === "parked") {
+        ac.abort();
+        return { parked: true };
+      }
+      if (state !== "active") {
+        // Harness closed or operation settled while classifying; await existing waitPromise rather than reopening.
+        return { parked: false, result: await waitPromise };
+      }
+    }
   }
 
   /**
@@ -518,9 +629,12 @@ export class PiHarnessHost {
   /** Close pi's in-memory resources. Durable state is untouched. */
   async dispose(): Promise<void> {
     const opening = this.opening;
+    const prevOpened = this.opened;
     this.opening = undefined;
     this.opened = undefined;
-    const opened = await opening?.catch(() => undefined);
+    this.wasActive = false;
+    this.resolveInactiveWaiters();
+    const opened = (await opening?.catch(() => undefined)) ?? prevOpened;
     await opened?.pi.close(BG).catch(() => {});
   }
 }

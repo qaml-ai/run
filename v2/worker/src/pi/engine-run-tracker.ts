@@ -109,14 +109,22 @@ export async function steerActiveRun(t: Engine, prompt: string, steerRunId: stri
   });
 }
 
+function canAttachTracker(t: Engine, tracker: ActiveRunTracker | null | undefined): tracker is ActiveRunTracker {
+  return Boolean(
+    tracker &&
+      !tracker.settled &&
+      !tracker.pausedForInput &&
+      !tracker.aborted &&
+      !tracker.submitting &&
+      !tracker.watchPromise &&
+      !t.host.isDestroying() &&
+      t.harness.isOpen(),
+  );
+}
+
 export function getOrRehydrateActiveTracker(t: Engine): ActiveRunTracker | null {
   if (t.activeTracker && !t.activeTracker.settled) {
-    if (
-      t.activeTracker.recovered &&
-      !t.activeTracker.pausedForInput &&
-      !t.activeTracker.watchPromise &&
-      t.harness.isOpen()
-    ) {
+    if (canAttachTracker(t, t.activeTracker) && t.harness.isActive()) {
       t.trackSubmissionSettlement(t.activeTracker, t.host.hasEventSubscribers());
     }
     return t.activeTracker;
@@ -137,11 +145,37 @@ export function getOrRehydrateActiveTracker(t: Engine): ActiveRunTracker | null 
   t.activeTracker = tracker;
   if (isRunning) {
     t.host.setActiveRunId(row.id);
-    if (t.harness.isOpen()) {
+    if (canAttachTracker(t, tracker) && t.harness.isActive()) {
       t.trackSubmissionSettlement(tracker, t.host.hasEventSubscribers());
     }
   }
   return tracker;
+}
+
+/**
+ * Attach settlement tracking when pi wakes or has already settled while the isolate was asleep or
+ * evicted. Safe to call repeatedly.
+ */
+export async function reattachActiveTracker(t: Engine): Promise<void> {
+  if (t.host.isDestroying() || !t.harness.isOpen()) return;
+  const tracker = t.getOrRehydrateActiveTracker();
+  if (!canAttachTracker(t, tracker)) return;
+
+  const statusRow = t.host.ctx.storage.sql
+    .exec<{ status: string }>(`SELECT status FROM runs WHERE id = ?1 LIMIT 1`, tracker.runId)
+    .toArray()[0];
+  if (!statusRow || statusRow.status !== "running") return;
+
+  if (t.host.getActiveRunId() !== tracker.runId) {
+    t.host.setActiveRunId(tracker.runId);
+  }
+
+  const shouldAttach =
+    t.harness.isActive() || (await t.harness.isSubmissionSettledOrMissing(tracker.runId));
+  if (!shouldAttach || !canAttachTracker(t, tracker)) {
+    return;
+  }
+  t.trackSubmissionSettlement(tracker, t.host.hasEventSubscribers());
 }
 
 export function rehydrateTracker(t: Engine, row: ActiveRunRow): ActiveRunTracker {
@@ -681,7 +715,8 @@ export function countRunModelResponses(t: Engine, tracker: ActiveRunTracker): nu
 
 export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, attachWatch = false): Promise<void> {
   if (tracker.watchPromise) return tracker.watchPromise;
-  const work = (async () => {
+  let work!: Promise<void>;
+  work = (async () => {
     const cfg = t.host.getConfig();
     const tenantStub = getTenantStub(t.host.env, cfg.tenantId);
     let warnedAboutBoundary = false;
@@ -695,21 +730,55 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
       }));
     };
 
-    try {
-      if (attachWatch && !tracker.watchHandle) {
-        await t.startWatchForTracker(tracker).catch(() => {});
-      }
-      const result = await t.harness.wait(tracker.runId);
-
-      // Give the last watch publication a chance to flush, then finish from Pi's committed transcript.
-      tracker.settling = true;
+    const flushWatch = async (ignoreErrors: boolean) => {
       if (tracker.watchHandle) {
         await new Promise((r) => setTimeout(r, 0));
         const watch = tracker.watchHandle;
         tracker.watchHandle = null;
-        await watch?.stop();
+        await (ignoreErrors ? watch?.stop().catch(() => {}) : watch?.stop());
       }
-      await tracker.watchProcessing;
+      await (ignoreErrors ? tracker.watchProcessing?.catch(() => {}) : tracker.watchProcessing);
+    };
+
+    let detachedForPark = false;
+    try {
+      if (
+        tracker.agentSegStartedAt === null &&
+        !tracker.settled &&
+        !tracker.pausedForInput &&
+        t.harness.isActive() &&
+        !t.runHasParkedWaits(tracker.runId)
+      ) {
+        tracker.agentSegStartedAt = Date.now();
+        t.persistTrackerProgress(tracker);
+      }
+      if (attachWatch && !tracker.watchHandle) {
+        await t.startWatchForTracker(tracker).catch(() => {});
+      }
+      const outcome = await t.harness.waitWhileActive(tracker.runId);
+      if (outcome.parked) {
+        await flushWatch(true);
+        if (tracker.baselineEntryId !== null && t.harness.isOpen()) {
+          const pi = await t.harness.pi();
+          t.observeFollowingRun(tracker, await pi.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BG));
+          await t.syncRunEntriesFromPi(tracker);
+        }
+        if (!tracker.settled && !tracker.pausedForInput) {
+          // MONEY: while pi is parked/sleeping and holding no isolate invocation, stop metering agent time.
+          if (tracker.agentSegStartedAt !== null) {
+            t.accrueAgentTime(tracker);
+            tracker.agentSegStartedAt = null;
+          }
+          t.persistTrackerProgress(tracker);
+        }
+        detachedForPark = true;
+        return;
+      }
+      const result = outcome.result;
+
+      // Give the last watch publication a chance to flush, then finish from Pi's committed transcript.
+      tracker.settling = true;
+      await flushWatch(false);
       await t.refreshRunSubmission(tracker);
       warnIfBoundaryMissing();
       if (tracker.baselineEntryId !== null && (result.status === "done" || result.reason !== "not_found")) {
@@ -788,9 +857,21 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
       });
       tracker.settled = true;
     } finally {
+      if (tracker.watchPromise === work) {
+        tracker.watchPromise = null;
+      }
       if (tracker.watchHandle) {
         await tracker.watchHandle.stop().catch(() => {});
         tracker.watchHandle = null;
+      }
+      if (detachedForPark && !tracker.settled) {
+        if (
+          canAttachTracker(t, tracker) &&
+          (t.harness.isActive() || await t.harness.isSubmissionSettledOrMissing(tracker.runId).catch(() => false))
+        ) {
+          void t.reattachActiveTracker().catch(() => {});
+        }
+        return;
       }
       // MONEY: finishTrackedRun wrote the charge-owed row with the terminal state (on every branch above).
       // Deliver it now; a failure leaves the row for the periodic retry armed by scheduleNextAlarm below.

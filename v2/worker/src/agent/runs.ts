@@ -603,7 +603,7 @@ export async function drainRunQueue(t: Agent): Promise<void> {
         )
         .toArray()[0];
       if (openRun) {
-        if (openRun.status === "running") await t.ensurePiEngine().ensureStarted();
+        if (openRun.status === "running" && !t.activeRunId) await t.ensurePiEngine().ensureStarted();
         break;
       }
 
@@ -704,6 +704,7 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
   const tenantStub = getTenantStub(t.env, cfg.tenantId);
 
   let slotAcquired = false;
+  let parked = false;
   t.activeRunId = runId;
   let hints = t.preRunHints.get(runId);
   t.preRunHints.delete(runId);
@@ -741,7 +742,7 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
 
     const handedOffSlot = slotAcquired;
     slotAcquired = false; // Ownership transferred to PiAgentEngine.executeRun
-    const finalRecord = await t.ensurePiEngine().executeRun({
+    const result = await t.ensurePiEngine().executeRun({
       runId,
       prompt,
       actor: t.runActor(runId),
@@ -754,8 +755,14 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
       hints,
       slotAcquired: handedOffSlot,
     });
+    parked = result.parked;
+    if (parked) {
+      // Run parked (delegate, webhook, client tool, or retry sleep) and unpinned the isolate.
+      // `onRunSettled` will finalize followers and re-drain the queue later.
+      return;
+    }
 
-    t.finalizeFollowers(finalRecord, batchedFollowerIds);
+    t.finalizeFollowers(result.record, batchedFollowerIds);
   } catch (err) {
     if (slotAcquired) {
       await tenantStub.releaseSlot(runId).catch((releaseErr: unknown) => {
@@ -784,12 +791,14 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
     const failedRecord = t.materializeRunRecord(runId);
     t.finalizeFollowers(failedRecord, batchedFollowerIds);
   } finally {
-    if (t.activeRunId === runId) {
-      t.activeRunId = null;
-    }
-    t.notifyRunWaiters(runId);
-    for (const fid of batchedFollowerIds) {
-      t.notifyRunWaiters(fid);
+    if (!parked) {
+      if (t.activeRunId === runId) {
+        t.activeRunId = null;
+      }
+      t.notifyRunWaiters(runId);
+      for (const fid of batchedFollowerIds) {
+        t.notifyRunWaiters(fid);
+      }
     }
   }
 }
