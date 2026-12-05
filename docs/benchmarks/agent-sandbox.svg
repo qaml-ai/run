@@ -1,0 +1,198 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 906 564" width="906" height="564" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
+<title id="t">Agent sandbox benchmark: seconds until the first command succeeds</title>
+<desc id="d">Median per vendor and case, with a line from the fastest to the slowest run. Run mx9c8j4s266c, 2026-12-04. The table in docs/benchmarks.md has every number.</desc>
+<style>
+  .bg{fill:#fcfcfb}.ink{fill:#0b0b0b}.ink2{fill:#52514e}.muted{fill:#898781}.grid{stroke:#e1e0d9}.axis{stroke:#c3c2b7}.whisk{stroke:#52514e}
+  .s0{fill:#eb6834}.s1{fill:#2a78d6}.s2{fill:#eda100}.s3{fill:#1baf7a}
+  @media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.ink{fill:#f0efec}.ink2{fill:#c3c2b7}.grid{stroke:#2c2c2a}.axis{stroke:#383835}.whisk{stroke:#c3c2b7}
+  .s0{fill:#d95926}.s1{fill:#3987e5}.s2{fill:#c98500}.s3{fill:#199e70}}
+  text{font-size:12px}.h{font-size:15px;font-weight:600}.sub{font-size:12px}.v{font-size:11px;font-variant-numeric:tabular-nums}
+</style>
+<rect class="bg" width="906" height="564" rx="8"/>
+<text class="ink h" x="16" y="26">Seconds until the agent's first command succeeds (median; line: fastest to slowest run)</text>
+<text class="ink2 sub" x="16" y="44">2026-12-04 · 5 runs per case · commit 243397ef05 · lower is better</text>
+<rect class="s0" x="16" y="58" width="12" height="12" rx="3"/><text class="ink2" x="33" y="68">camelRun (Anthropic SDK)</text>
+<rect class="s1" x="208.39999999999998" y="58" width="12" height="12" rx="3"/><text class="ink2" x="225.39999999999998" y="68">Claude Managed Agents</text>
+<rect class="s2" x="381" y="58" width="12" height="12" rx="3"/><text class="ink2" x="398" y="68">camelRun (OpenAI SDK)</text>
+<rect class="s3" x="553.6" y="58" width="12" height="12" rx="3"/><text class="ink2" x="570.6" y="68">OpenAI Agents API</text>
+<text class="ink" x="170" y="84" font-weight="600">Create environment → command OK</text>
+<line class="axis" x1="170" x2="170" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="170" y="542" text-anchor="middle">0s</text>
+<line class="grid" x1="210.66666666666666" x2="210.66666666666666" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="210.66666666666666" y="542" text-anchor="middle">20s</text>
+<line class="grid" x1="251.33333333333331" x2="251.33333333333331" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="251.33333333333331" y="542" text-anchor="middle">40s</text>
+<line class="grid" x1="292" x2="292" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="292" y="542" text-anchor="middle">60s</text>
+<line class="grid" x1="332.66666666666663" x2="332.66666666666663" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="332.66666666666663" y="542" text-anchor="middle">80s</text>
+<line class="grid" x1="373.33333333333337" x2="373.33333333333337" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="373.33333333333337" y="542" text-anchor="middle">100s</text>
+<line class="grid" x1="414" x2="414" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="414" y="542" text-anchor="middle">120s</text>
+<text class="ink" x="16" y="129">Plain boot</text>
+<g><title>camelRun (Anthropic SDK), Plain boot, new environment: median 3.7 s, min 3.0, p90 3.7, max 3.7 (5/5 ok)</title><path class="s0" d="M170,98 h3.4847000000000037 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-3.4847000000000037 z"/>
+<line class="whisk" x1="176.03493333333333" x2="177.55993333333333" y1="104" y2="104" stroke-width="1.5"/>
+<text class="ink2 v" x="181.55993333333333" y="108">3.7</text></g>
+<g><title>Claude Managed Agents, Plain boot, new environment: median 3.8 s, min 2.7, p90 5.7, max 5.7 (5/5 ok)</title><path class="s1" d="M170,112 h3.683966666666663 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-3.683966666666663 z"/>
+<line class="whisk" x1="175.551" x2="181.61033333333333" y1="118" y2="118" stroke-width="1.5"/>
+<text class="ink2 v" x="185.61033333333333" y="122">3.8</text></g>
+<g><title>camelRun (OpenAI SDK), Plain boot, new environment: median 3.2 s, min 3.1, p90 4.1, max 4.1 (5/5 ok)</title><path class="s2" d="M170,126 h2.4721000000000117 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-2.4721000000000117 z"/>
+<line class="whisk" x1="176.34603333333334" x2="178.28379999999999" y1="132" y2="132" stroke-width="1.5"/>
+<text class="ink2 v" x="182.28379999999999" y="136">3.2</text></g>
+<g><title>OpenAI Agents API, Plain boot, new environment: median 16.4 s, min 14.3, p90 27.7, max 27.7 (5/5 ok)</title><path class="s3" d="M170,140 h29.42596666666668 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-29.42596666666668 z"/>
+<line class="whisk" x1="199.12343333333334" x2="226.2481" y1="146" y2="146" stroke-width="1.5"/>
+<text class="ink2 v" x="230.2481" y="150">16.4</text></g>
+<text class="ink" x="16" y="201">apt: units</text>
+<g><title>camelRun (Anthropic SDK), apt: units, new environment: median 20.3 s, min 13.8, p90 43.1, max 43.1 (5/5 ok)</title><path class="s0" d="M170,170 h37.297 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-37.297 z"/>
+<line class="whisk" x1="198.1515" x2="257.6814" y1="176" y2="176" stroke-width="1.5"/>
+<text class="ink2 v" x="261.6814" y="180">20.3</text></g>
+<g><title>Claude Managed Agents, apt: units, new environment: median 12.8 s, min 9.8, p90 15.4, max 15.4 (5/5 ok)</title><path class="s1" d="M170,184 h21.97786666666667 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-21.97786666666667 z"/>
+<line class="whisk" x1="189.97953333333334" x2="201.32553333333334" y1="190" y2="190" stroke-width="1.5"/>
+<text class="ink2 v" x="205.32553333333334" y="194">12.8</text></g>
+<g><title>camelRun (OpenAI SDK), apt: units, new environment: median 19.3 s, min 17.9, p90 39.6, max 39.6 (5/5 ok)</title><path class="s2" d="M170,198 h35.237233333333336 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-35.237233333333336 z"/>
+<line class="whisk" x1="206.38446666666667" x2="250.48340000000002" y1="204" y2="204" stroke-width="1.5"/>
+<text class="ink2 v" x="254.48340000000002" y="208">19.3</text></g>
+<g><title>OpenAI Agents API, apt: units, new environment: median 25.8 s, min 20.1, p90 38.2, max 38.2 (5/5 ok)</title><path class="s3" d="M170,212 h48.41730000000001 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-48.41730000000001 z"/>
+<line class="whisk" x1="210.9493" x2="247.714" y1="218" y2="218" stroke-width="1.5"/>
+<text class="ink2 v" x="251.714" y="222">25.8</text></g>
+<text class="ink" x="16" y="273">apt: texlive-latex-base</text>
+<g><title>camelRun (Anthropic SDK), apt: texlive-latex-base, new environment: median 62.4 s, min 52.8, p90 102.6, max 102.6 (5/5 ok)</title><path class="s0" d="M170,242 h122.81696666666664 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-122.81696666666664 z"/>
+<line class="whisk" x1="277.4494666666667" x2="378.5610333333333" y1="248" y2="248" stroke-width="1.5"/>
+<text class="ink2 v" x="382.5610333333333" y="252">62.4</text></g>
+<g><title>Claude Managed Agents, apt: texlive-latex-base, new environment: median 9.2 s, min 7.1, p90 9.4, max 9.4 (5/5 ok)</title><path class="s1" d="M170,256 h14.617199999999997 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-14.617199999999997 z"/>
+<line class="whisk" x1="184.5058" x2="189.10316666666665" y1="262" y2="262" stroke-width="1.5"/>
+<text class="ink2 v" x="193.10316666666665" y="266">9.2</text></g>
+<g><title>camelRun (OpenAI SDK), apt: texlive-latex-base, new environment: median 54.9 s, min 51.9, p90 118.4, max 118.4 (5/5 ok)</title><path class="s2" d="M170,270 h107.61576666666667 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-107.61576666666667 z"/>
+<line class="whisk" x1="275.4974666666667" x2="410.6958333333333" y1="276" y2="276" stroke-width="1.5"/>
+<text class="ink2 v" x="414.6958333333333" y="280">54.9</text></g>
+<g><title>OpenAI Agents API, apt: texlive-latex-base, new environment: median 45.1 s, min 42.2, p90 53.8, max 53.8 (5/5 ok)</title><path class="s3" d="M170,284 h87.73180000000002 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-87.73180000000002 z"/>
+<line class="whisk" x1="255.87783333333334" x2="279.31606666666664" y1="290" y2="290" stroke-width="1.5"/>
+<text class="ink2 v" x="283.31606666666664" y="294">45.1</text></g>
+<text class="ink" x="16" y="345">pip install</text>
+<g><title>camelRun (Anthropic SDK), pip install, new environment: median 21.9 s, min 17.9, p90 40.5, max 40.5 (5/5 ok)</title><path class="s0" d="M170,314 h40.58083333333332 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-40.58083333333332 z"/>
+<line class="whisk" x1="206.46376666666666" x2="252.3093333333333" y1="320" y2="320" stroke-width="1.5"/>
+<text class="ink2 v" x="256.3093333333333" y="324">21.9</text></g>
+<g><title>Claude Managed Agents, pip install, new environment: median 14.5 s, min 11.8, p90 20.5, max 20.5 (5/5 ok)</title><path class="s1" d="M170,328 h25.45689999999999 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-25.45689999999999 z"/>
+<line class="whisk" x1="194.02383333333333" x2="211.64266666666666" y1="334" y2="334" stroke-width="1.5"/>
+<text class="ink2 v" x="215.64266666666666" y="338">14.5</text></g>
+<g><title>camelRun (OpenAI SDK), pip install, new environment: median 24.9 s, min 21.8, p90 35.8, max 35.8 (5/5 ok)</title><path class="s2" d="M170,342 h46.69506666666666 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-46.69506666666666 z"/>
+<line class="whisk" x1="214.34903333333332" x2="242.81976666666668" y1="348" y2="348" stroke-width="1.5"/>
+<text class="ink2 v" x="246.81976666666668" y="352">24.9</text></g>
+<g><title>OpenAI Agents API, pip install, new environment: median 28.7 s, min 24.6, p90 44.7, max 44.7 (5/5 ok)</title><path class="s3" d="M170,356 h54.36683333333332 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-54.36683333333332 z"/>
+<line class="whisk" x1="219.9529" x2="260.87170000000003" y1="362" y2="362" stroke-width="1.5"/>
+<text class="ink2 v" x="264.87170000000003" y="366">28.7</text></g>
+<text class="ink" x="16" y="417">npm install</text>
+<g><title>camelRun (Anthropic SDK), npm install, new environment: median 18.3 s, min 16.1, p90 19.7, max 19.7 (5/5 ok)</title><path class="s0" d="M170,386 h33.25880000000001 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-33.25880000000001 z"/>
+<line class="whisk" x1="202.70006666666666" x2="210.08106666666666" y1="392" y2="392" stroke-width="1.5"/>
+<text class="ink2 v" x="214.08106666666666" y="396">18.3</text></g>
+<g><title>Claude Managed Agents, npm install, new environment: median 8.9 s, min 6.6, p90 10.8, max 10.8 (5/5 ok)</title><path class="s1" d="M170,400 h14.037700000000001 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-14.037700000000001 z"/>
+<line class="whisk" x1="183.37323333333333" x2="191.9356" y1="406" y2="406" stroke-width="1.5"/>
+<text class="ink2 v" x="195.9356" y="410">8.9</text></g>
+<g><title>camelRun (OpenAI SDK), npm install, new environment: median 20.0 s, min 16.9, p90 25.3, max 25.3 (5/5 ok)</title><path class="s2" d="M170,414 h36.64226666666667 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-36.64226666666667 z"/>
+<line class="whisk" x1="204.4162" x2="221.46163333333334" y1="420" y2="420" stroke-width="1.5"/>
+<text class="ink2 v" x="225.46163333333334" y="424">20.0</text></g>
+<g><title>OpenAI Agents API, npm install, new environment: median 27.8 s, min 21.1, p90 34.2, max 34.2 (5/5 ok)</title><path class="s3" d="M170,428 h52.45143333333334 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-52.45143333333334 z"/>
+<line class="whisk" x1="212.9074" x2="239.4546" y1="434" y2="434" stroke-width="1.5"/>
+<text class="ink2 v" x="243.4546" y="438">27.8</text></g>
+<text class="ink" x="16" y="489">git clone</text>
+<g><title>camelRun (Anthropic SDK), git clone, new environment: median 6.0 s, min 5.3, p90 9.2, max 9.2 (5/5 ok)</title><path class="s0" d="M170,458 h8.301666666666677 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-8.301666666666677 z"/>
+<line class="whisk" x1="180.87630000000001" x2="188.6355" y1="464" y2="464" stroke-width="1.5"/>
+<text class="ink2 v" x="192.6355" y="468">6.0</text></g>
+<g><title>Claude Managed Agents, git clone, new environment: median 4.6 s, min 4.3, p90 5.9, max 5.9 (5/5 ok)</title><path class="s1" d="M170,472 h5.278099999999995 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-5.278099999999995 z"/>
+<line class="whisk" x1="178.67013333333333" x2="181.99869999999999" y1="478" y2="478" stroke-width="1.5"/>
+<text class="ink2 v" x="185.99869999999999" y="482">4.6</text></g>
+<g><title>camelRun (OpenAI SDK), git clone, new environment: median 6.4 s, min 4.9, p90 13.2, max 13.2 (5/5 ok)</title><path class="s2" d="M170,486 h9.104833333333346 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-9.104833333333346 z"/>
+<line class="whisk" x1="179.96943333333334" x2="196.87863333333334" y1="492" y2="492" stroke-width="1.5"/>
+<text class="ink2 v" x="200.87863333333334" y="496">6.4</text></g>
+<g><title>OpenAI Agents API, git clone, new environment: median 20.3 s, min 18.2, p90 44.2, max 44.2 (5/5 ok)</title><path class="s3" d="M170,500 h37.34783333333334 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-37.34783333333334 z"/>
+<line class="whisk" x1="206.93143333333333" x2="259.9445" y1="506" y2="506" stroke-width="1.5"/>
+<text class="ink2 v" x="263.9445" y="510">20.3</text></g>
+<text class="ink" x="550" y="84" font-weight="600">Second session, same environment → command OK</text>
+<line class="axis" x1="550" x2="550" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="550" y="542" text-anchor="middle">0s</text>
+<line class="grid" x1="590.6666666666666" x2="590.6666666666666" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="590.6666666666666" y="542" text-anchor="middle">10s</text>
+<line class="grid" x1="631.3333333333334" x2="631.3333333333334" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="631.3333333333334" y="542" text-anchor="middle">20s</text>
+<line class="grid" x1="672" x2="672" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="672" y="542" text-anchor="middle">30s</text>
+<line class="grid" x1="712.6666666666666" x2="712.6666666666666" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="712.6666666666666" y="542" text-anchor="middle">40s</text>
+<line class="grid" x1="753.3333333333334" x2="753.3333333333334" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="753.3333333333334" y="542" text-anchor="middle">50s</text>
+<line class="grid" x1="794" x2="794" y1="92" y2="528" stroke-width="1"/>
+<text class="muted v" x="794" y="542" text-anchor="middle">60s</text>
+<g><title>camelRun (Anthropic SDK), Plain boot, second session: median 3.0 s, min 2.7, p90 3.7, max 3.7 (5/5 ok)</title><path class="s0" d="M550,98 h8.208133333333308 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-8.208133333333308 z"/>
+<line class="whisk" x1="560.8864666666667" x2="564.9694" y1="104" y2="104" stroke-width="1.5"/>
+<text class="ink2 v" x="568.9694" y="108">3.0</text></g>
+<g><title>Claude Managed Agents, Plain boot, second session: median 3.2 s, min 2.9, p90 3.4, max 3.4 (5/5 ok)</title><path class="s1" d="M550,112 h9.192266666666683 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-9.192266666666683 z"/>
+<line class="whisk" x1="561.9234666666666" x2="563.9649333333333" y1="118" y2="118" stroke-width="1.5"/>
+<text class="ink2 v" x="567.9649333333333" y="122">3.2</text></g>
+<g><title>camelRun (OpenAI SDK), Plain boot, second session: median 3.8 s, min 2.9, p90 6.3, max 6.3 (5/5 ok)</title><path class="s2" d="M550,126 h11.599733333333347 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-11.599733333333347 z"/>
+<line class="whisk" x1="561.8706" x2="575.5101999999999" y1="132" y2="132" stroke-width="1.5"/>
+<text class="ink2 v" x="579.5101999999999" y="136">3.8</text></g>
+<g><title>OpenAI Agents API, Plain boot, second session: median 6.1 s, min 5.5, p90 9.0, max 9.0 (5/5 ok)</title><path class="s3" d="M550,140 h20.944933333333324 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-20.944933333333324 z"/>
+<line class="whisk" x1="572.1633333333333" x2="586.4536" y1="146" y2="146" stroke-width="1.5"/>
+<text class="ink2 v" x="590.4536" y="150">6.1</text></g>
+<g><title>camelRun (Anthropic SDK), apt: units, second session: median 3.4 s, min 2.6, p90 12.5, max 12.5 (5/5 ok)</title><path class="s0" d="M550,170 h9.818533333333335 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-9.818533333333335 z"/>
+<line class="whisk" x1="560.4025333333333" x2="600.8414666666666" y1="176" y2="176" stroke-width="1.5"/>
+<text class="ink2 v" x="604.8414666666666" y="180">3.4</text></g>
+<g><title>Claude Managed Agents, apt: units, second session: median 13.7 s, min 11.7, p90 17.1, max 17.1 (5/5 ok)</title><path class="s1" d="M550,184 h51.88819999999998 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-51.88819999999998 z"/>
+<line class="whisk" x1="597.763" x2="619.3854666666666" y1="190" y2="190" stroke-width="1.5"/>
+<text class="ink2 v" x="623.3854666666666" y="194">13.7</text></g>
+<g><title>camelRun (OpenAI SDK), apt: units, second session: median 5.9 s, min 3.6, p90 9.4, max 9.4 (4/5 ok)</title><path class="s2" d="M550,198 h19.96690000000001 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-19.96690000000001 z"/>
+<line class="whisk" x1="564.5261333333333" x2="588.4096666666667" y1="204" y2="204" stroke-width="1.5"/>
+<text class="ink2 v" x="592.4096666666667" y="208">5.9 (1 failed)</text></g>
+<g><title>OpenAI Agents API, apt: units, second session: median 6.5 s, min 5.2, p90 7.8, max 7.8 (5/5 ok)</title><path class="s3" d="M550,212 h22.278800000000047 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-22.278800000000047 z"/>
+<line class="whisk" x1="570.9555333333333" x2="581.5288666666667" y1="218" y2="218" stroke-width="1.5"/>
+<text class="ink2 v" x="585.5288666666667" y="222">6.5</text></g>
+<g><title>camelRun (Anthropic SDK), apt: texlive-latex-base, second session: median 5.3 s, min 3.0, p90 375.8, max 375.8 (5/5 ok)</title><path class="s0" d="M550,242 h17.634666666666703 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-17.634666666666703 z"/>
+<line class="whisk" x1="562.2732" x2="794" y1="248" y2="248" stroke-width="1.5"/>
+<text class="ink2 v" x="798" y="252">5.3 · max 375.8 →</text></g>
+<g><title>Claude Managed Agents, apt: texlive-latex-base, second session: median 9.1 s, min 3.4, p90 12.0, max 12.0 (5/5 ok)</title><path class="s1" d="M550,256 h32.888733333333334 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-32.888733333333334 z"/>
+<line class="whisk" x1="563.8307333333333" x2="598.9626666666667" y1="262" y2="262" stroke-width="1.5"/>
+<text class="ink2 v" x="602.9626666666667" y="266">9.1</text></g>
+<g><title>camelRun (OpenAI SDK), apt: texlive-latex-base, second session: median 12.4 s, min 3.7, p90 15.3, max 15.3 (5/5 ok)</title><path class="s2" d="M550,270 h46.44293333333337 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-46.44293333333337 z"/>
+<line class="whisk" x1="564.8474" x2="612.0532666666667" y1="276" y2="276" stroke-width="1.5"/>
+<text class="ink2 v" x="616.0532666666667" y="280">12.4</text></g>
+<g><title>OpenAI Agents API, apt: texlive-latex-base, second session: median 7.0 s, min 6.2, p90 8.3, max 8.3 (5/5 ok)</title><path class="s3" d="M550,284 h24.36500000000001 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-24.36500000000001 z"/>
+<line class="whisk" x1="575.3597333333333" x2="583.9241333333333" y1="290" y2="290" stroke-width="1.5"/>
+<text class="ink2 v" x="587.9241333333333" y="294">7.0</text></g>
+<g><title>camelRun (Anthropic SDK), pip install, second session: median 22.1 s, min 18.5, p90 30.3, max 30.3 (5/5 ok)</title><path class="s0" d="M550,314 h85.89773333333335 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-85.89773333333335 z"/>
+<line class="whisk" x1="625.2984" x2="673.0858" y1="320" y2="320" stroke-width="1.5"/>
+<text class="ink2 v" x="677.0858" y="324">22.1</text></g>
+<g><title>Claude Managed Agents, pip install, second session: median 15.1 s, min 12.2, p90 18.6, max 18.6 (5/5 ok)</title><path class="s1" d="M550,328 h57.256200000000035 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-57.256200000000035 z"/>
+<line class="whisk" x1="599.6052" x2="625.5871333333333" y1="334" y2="334" stroke-width="1.5"/>
+<text class="ink2 v" x="629.5871333333333" y="338">15.1</text></g>
+<g><title>camelRun (OpenAI SDK), pip install, second session: median 22.3 s, min 17.2, p90 26.0, max 26.0 (5/5 ok)</title><path class="s2" d="M550,342 h86.88186666666661 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-86.88186666666661 z"/>
+<line class="whisk" x1="619.9995333333334" x2="655.6845333333333" y1="348" y2="348" stroke-width="1.5"/>
+<text class="ink2 v" x="659.6845333333333" y="352">22.3</text></g>
+<g><title>OpenAI Agents API, pip install, second session: median 16.8 s, min 14.2, p90 26.3, max 26.3 (5/5 ok)</title><path class="s3" d="M550,356 h64.18579999999997 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-64.18579999999997 z"/>
+<line class="whisk" x1="607.5555333333333" x2="656.9533333333334" y1="362" y2="362" stroke-width="1.5"/>
+<text class="ink2 v" x="660.9533333333334" y="366">16.8</text></g>
+<g><title>camelRun (Anthropic SDK), npm install, second session: median 19.5 s, min 13.1, p90 34.5, max 34.5 (5/5 ok)</title><path class="s0" d="M550,386 h75.44640000000004 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-75.44640000000004 z"/>
+<line class="whisk" x1="603.2204666666667" x2="690.1129333333333" y1="392" y2="392" stroke-width="1.5"/>
+<text class="ink2 v" x="694.1129333333333" y="396">19.5</text></g>
+<g><title>Claude Managed Agents, npm install, second session: median 8.9 s, min 7.1, p90 12.7, max 12.7 (5/5 ok)</title><path class="s1" d="M550,400 h32.07946666666669 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-32.07946666666669 z"/>
+<line class="whisk" x1="578.8774" x2="601.6873333333333" y1="406" y2="406" stroke-width="1.5"/>
+<text class="ink2 v" x="605.6873333333333" y="410">8.9</text></g>
+<g><title>camelRun (OpenAI SDK), npm install, second session: median 19.7 s, min 16.0, p90 24.2, max 24.2 (5/5 ok)</title><path class="s2" d="M550,414 h76.2800666666667 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-76.2800666666667 z"/>
+<line class="whisk" x1="615.2252666666667" x2="648.5678666666666" y1="420" y2="420" stroke-width="1.5"/>
+<text class="ink2 v" x="652.5678666666666" y="424">19.7</text></g>
+<g><title>OpenAI Agents API, npm install, second session: median 9.6 s, min 7.6, p90 13.4, max 13.4 (5/5 ok)</title><path class="s3" d="M550,428 h35.17826666666667 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-35.17826666666667 z"/>
+<line class="whisk" x1="580.7318" x2="604.473" y1="434" y2="434" stroke-width="1.5"/>
+<text class="ink2 v" x="608.473" y="438">9.6</text></g>
+<g><title>camelRun (Anthropic SDK), git clone, second session: median 5.7 s, min 5.2, p90 8.7, max 8.7 (5/5 ok)</title><path class="s0" d="M550,458 h19.236933333333354 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-19.236933333333354 z"/>
+<line class="whisk" x1="571.1426" x2="585.3108666666667" y1="464" y2="464" stroke-width="1.5"/>
+<text class="ink2 v" x="589.3108666666667" y="468">5.7</text></g>
+<g><title>Claude Managed Agents, git clone, second session: median 4.6 s, min 3.9, p90 4.8, max 4.8 (5/5 ok)</title><path class="s1" d="M550,472 h14.625333333333288 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-14.625333333333288 z"/>
+<line class="whisk" x1="565.8518666666666" x2="569.3492" y1="478" y2="478" stroke-width="1.5"/>
+<text class="ink2 v" x="573.3492" y="482">4.6</text></g>
+<g><title>camelRun (OpenAI SDK), git clone, second session: median 5.5 s, min 5.0, p90 12.3, max 12.3 (5/5 ok)</title><path class="s2" d="M550,486 h18.370733333333305 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-18.370733333333305 z"/>
+<line class="whisk" x1="570.1788" x2="600.0566" y1="492" y2="492" stroke-width="1.5"/>
+<text class="ink2 v" x="604.0566" y="496">5.5</text></g>
+<g><title>OpenAI Agents API, git clone, second session: median 9.2 s, min 6.5, p90 11.2, max 11.2 (5/5 ok)</title><path class="s3" d="M550,500 h33.41740000000004 a4,4 0 0 1 4,4 v4 a4,4 0 0 1 -4,4 h-33.41740000000004 z"/>
+<line class="whisk" x1="576.5594" x2="595.5466666666666" y1="506" y2="506" stroke-width="1.5"/>
+<text class="ink2 v" x="599.5466666666666" y="510">9.2</text></g>
+</svg>
