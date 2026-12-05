@@ -459,18 +459,6 @@
       }
     },
     {
-      "name": "TOOL_HEADER_SEALING",
-      "kind": "var",
-      "workers": [
-        "api"
-      ],
-      "required": "optional",
-      "feature": "core",
-      "default": "seal",
-      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "seal: MCP and webhook tool header values are sealed at rest with VAULT_SECRET; read: stored as given, sealed ones still open (the first of two rollout deploys)"
-    },
-    {
       "name": "PUBLIC_HOSTNAMES",
       "kind": "var",
       "workers": [

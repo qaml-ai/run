@@ -8,12 +8,11 @@
  * explicit empty list and `null` included; a field no layer sets is absent (the agent keeps what it has).
  */
 import { ApiError, type AgentUpsertInput, type Env } from "../types.ts";
-import { normalizeNetworkPolicy, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
+import { normalizeNetworkPolicy, type NetworkPolicy } from "./network-policy.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "./sandbox-env.ts";
-import { assertSandboxPolicyConfirmed, requiredSandboxPolicyVersion, sandboxPolicyKeys } from "./sandbox-policy.ts";
 import { isVmSize, normalizeInstanceType, VM_SIZES, type VmSize } from "./vm-size.ts";
-import { normalizeWebTools, WEB_TOOLS_POLICY_VERSION, webToolsKey, type WebToolsPolicy } from "./web-tool-policy.ts";
-import { hasWorkspacePolicy, normalizeWorkspaceAccess, workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
+import { normalizeWebTools, type WebToolsPolicy } from "./web-tool-policy.ts";
+import { normalizeWorkspaceAccess, type WorkspaceAccess } from "./workspace-access.ts";
 
 export interface AgentPolicy {
   builtinTools?: string[] | null;
@@ -103,90 +102,6 @@ export function resolveAgentPolicy(env: InstanceTypeEnv, ...layers: Array<Partia
   return out;
 }
 
-/** What of `policy` the agent's object must confirm: the restrictions it sets (clearing one asks nothing of it). */
-function wanted(policy: AgentPolicy) {
-  return {
-    network: policy.network || undefined,
-    webTools: policy.webTools || undefined,
-    workspace: policy.workspace && hasWorkspacePolicy(policy.workspace) ? policy.workspace : undefined,
-    sandbox: policy.sandbox || undefined,
-    instanceType: policy.instanceType || undefined,
-  };
-}
-
-/**
- * Before an agent's object is given `policy`: throws `503 sandbox_policy_unconfirmed` unless its code applies it
- * (`lib/sandbox-policy.ts`). Code from before policies has no `sandboxPolicySupport` and would store a weaker config.
- */
-export async function assertAgentPolicySupported(
-  stub: {
-    sandboxPolicySupport(): Promise<{ version: number }>;
-    webToolsSupport?(): Promise<{ version: number }>;
-    historySupport?(): Promise<{ version: number }>;
-  },
-  policy: AgentPolicy,
-  history?: unknown,
-): Promise<void> {
-  await assertHistorySupported(stub, history);
-  const want = wanted(policy);
-  if (want.webTools) await assertWebToolsSupported(stub);
-  if (!want.network && !want.workspace && !want.sandbox && !want.instanceType) return;
-  const support = await stub.sandboxPolicySupport().catch(() => null);
-  if (support && support.version >= requiredSandboxPolicyVersion(want.workspace, want.sandbox, want.instanceType, want.network)) return;
-  throw new ApiError(
-    503,
-    "sandbox_policy_unconfirmed",
-    `The agent's object runs code from before sandbox policies (a rollout is in progress), so its ${want.instanceType ? "instance type" : want.sandbox ? "sandbox environment" : want.network ? "network" : "workspace"} ` +
-      "policy cannot be applied; nothing was changed. Retry shortly",
-  );
-}
-
-/**
- * Throws `503 web_tools_unconfirmed` unless the agent's object applies per-tool web options (`lib/web-tool-policy.ts`).
- * Code from before them has no `webToolsSupport` and would store the config without its domain lists.
- */
-export async function assertWebToolsSupported(stub: { webToolsSupport?(): Promise<{ version: number }> }): Promise<void> {
-  const support = await Promise.resolve()
-    .then(() => stub.webToolsSupport!())
-    .catch(() => null);
-  if (support && support.version >= WEB_TOOLS_POLICY_VERSION) return;
-  throw new ApiError(
-    503,
-    "web_tools_unconfirmed",
-    "The agent's object runs code from before per-tool web options (a rollout is in progress), so its web_search and " +
-      "web_fetch domain lists cannot be applied; nothing was changed. Retry shortly",
-  );
-}
-
-/** After: throws `503 sandbox_policy_unconfirmed` unless the config the object stored has `policy`'s restrictions. */
-export function assertAgentPolicyStored(
-  policy: AgentPolicy,
-  stored: { network?: NetworkPolicy | null; webTools?: WebToolsPolicy | null; workspace?: WorkspaceAccess | null; sandbox?: SandboxEnvironment | null; instanceType?: VmSize | null },
-): void {
-  const want = wanted(policy);
-  if (want.webTools && webToolsKey(stored.webTools) !== webToolsKey(want.webTools)) {
-    throw new ApiError(503, "web_tools_unconfirmed", "The agent's object did not store the per-tool web options (a rollout is in progress); retry shortly");
-  }
-  assertSandboxPolicyConfirmed(
-    "the agent",
-    sandboxPolicyKeys(want.network ?? null, want.workspace),
-    {
-      networkKey: want.network ? (stored.network ? sandboxNetworkKey(stored.network) : undefined) : "",
-      accessKey: want.workspace ? (stored.workspace ? workspaceAccessKey(stored.workspace) : undefined) : "",
-    },
-  );
-  if (want.sandbox && !stored.sandbox) {
-    throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the sandbox environment (a rollout is in progress); retry shortly");
-  }
-  if (want.instanceType && stored.instanceType !== want.instanceType) {
-    // An object on code from before sizes drops the field: refused, never run at another size.
-    throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the instance type (a rollout is in progress); retry shortly");
-  }
-}
-
-/** What `historySupport()` answers on code that has the history tools (`pi/history-extension.ts`). */
-export const HISTORY_BUILTIN_VERSION = 1;
-
 /** `history`: `{ enabled?: boolean }` or `null` (the default: on). Anything else is a 400. */
 export function normalizeHistoryConfig(raw: unknown): { enabled: boolean } {
   if (raw === null) return { enabled: true };
@@ -198,27 +113,4 @@ export function normalizeHistoryConfig(raw: unknown): { enabled: boolean } {
     throw new ApiError(400, "invalid_request", "`history.enabled` must be a boolean");
   }
   return { enabled: enabled !== false };
-}
-
-/**
- * Throws `503 history_unconfirmed` when `history` is given explicitly and the agent's object runs code from before
- * the history tools. Durable Objects take a deploy up to a day later; an older object would drop the field, so an
- * opt-out would be lost (and the tools would appear once it updates). Without the field nothing is asked: such an
- * object just has no history tools until it updates.
- */
-export async function assertHistorySupported(
-  stub: { historySupport?(): Promise<{ version: number }> },
-  history: unknown,
-): Promise<void> {
-  if (history === undefined) return;
-  const support = await Promise.resolve()
-    .then(() => stub.historySupport!())
-    .catch(() => null);
-  if (support && support.version >= HISTORY_BUILTIN_VERSION) return;
-  throw new ApiError(
-    503,
-    "history_unconfirmed",
-    "The agent's object runs code from before the history tools (a rollout is in progress, up to 24 hours), so " +
-      "it would not keep the `history` setting; nothing was changed. Retry later, or leave `history` out",
-  );
 }

@@ -166,19 +166,14 @@ export async function resolveAgentRepository(t: Agent): Promise<{
     // it while the TenantDO records the repo (ensureAgentLineage). The TenantDO only records it.
     const own = await t.createReservedLineage();
     // One call creates the repo and points the agent's index row at it.
-    const created: { repoId: string; lineage: string; defaultRef: string; agentIndexed?: boolean } =
-      await stub.createRepo({
-        name: `${cfg.key}-repo`,
-        existingLineage: own.lineage,
-        defaultRef: own.defaultRef,
-        commit: own.commit,
-        forAgent: { agentId: cfg.id, ...(cfg.branch ? { branch: cfg.branch } : {}) },
-      });
+    const created = await stub.createRepo({
+      name: `${cfg.key}-repo`,
+      existingLineage: own.lineage,
+      defaultRef: own.defaultRef,
+      commit: own.commit,
+      forAgent: { agentId: cfg.id, ...(cfg.branch ? { branch: cfg.branch } : {}) },
+    });
     const branch = cfg.branch || created.defaultRef;
-    // A TenantDO from before forAgent (Durable Object updates are deferred up to a day) creates the repo but leaves
-    // the agent's index row without it; a later keyed upsert would then detach the workspace (#1444). Without the
-    // acknowledgement, point the row at the repo before the repo counts as provisioned. updateAgentRepo is idempotent.
-    if (created.agentIndexed !== true) await stub.updateAgentRepo(cfg.id, created.repoId, branch);
     console.log(JSON.stringify({ event: "agent_repo_provisioned", agentId: cfg.id, createRepoMs: Date.now() - startedAt }));
     return { repoId: created.repoId, lineage: created.lineage, branch };
   }

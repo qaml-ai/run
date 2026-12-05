@@ -89,22 +89,6 @@ export function automationWorkflowSuite(engine: DurableTaskEngine): void {
     assert.equal((await call<{ status: string }>("GET", `/openai/v1/agents/automations/${auto.id}`, undefined, key)).status, "completed");
   });
 
-  await t.test("version skew: a TenantDO on old code is refused retryably, then the occurrence runs once it updates", async () => {
-    const runAt = Math.ceil(Date.now() / 1000) + 7200;
-    const auto = await automation(runAt);
-    const dueAt = runAt * 1000;
-    await call("POST", `/_fixture/old-tenant?tenant=${tenant}&on=1`);
-    await call("POST", `/_fixture/start?tenant=${tenant}&id=${auto.id}&dueAt=${dueAt}`);
-    await new Promise((r) => setTimeout(r, 2_500));
-    const waiting = await call<{ state: string }>("GET", `/_fixture/status?tenant=${tenant}&id=${auto.id}&dueAt=${dueAt}`);
-    assert.notEqual(waiting.state, "complete");
-    assert.notEqual(waiting.state, "errored");
-    await call("POST", `/_fixture/old-tenant?tenant=${tenant}&on=0`);
-    await until(() => call<{ state: string }>("GET", `/_fixture/status?tenant=${tenant}&id=${auto.id}&dueAt=${dueAt}`), (s) => s.state === "complete");
-    const list = await invocations(auto.id);
-    assert.equal(list.length, 1);
-    assert.equal(list[0]!.status, "completed", JSON.stringify(list[0]));
-  });
   await t.test("#1445: a lost task-start acknowledgement and a lost session response: one occurrence, one session, one run", async () => {
     type Sess = { id: string };
     const sessions = async () => (await call<{ data: Sess[] }>("GET", "/openai/v1/agents/sessions?limit=100", undefined, key)).data.map((x) => x.id);

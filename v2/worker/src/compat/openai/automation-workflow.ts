@@ -9,14 +9,10 @@
  *    saved request (the id names the session, so a retry finds it) and starts its run; `existing_session` starts a turn
  *    on the target session within its spend limit;
  * 3. records the outcome (and completes a one-time automation).
- *
- * The steps call TenantDO's `compatGet`/`compatPut`, which a deferred object on code from before the facade lacks:
- * such a step refuses retryably until it updates.
  */
 import type { WorkflowEvent, WorkflowStep, WorkflowStepConfig } from "cloudflare:workers";
 import { NonRetryableError } from "cloudflare:workflows";
 import { DurableWorkflow } from "../../lib/durable-workflow.ts";
-import { isMissingRpcMethod } from "../../tenant-rpc.ts";
 import type { Env } from "../../types.ts";
 import type { AutomationOccurrence, InternalFetch } from "./routes.ts";
 
@@ -34,18 +30,6 @@ export function registerAutomationInternalFetch(fetcher: InternalFetch): void {
   internalFetch = fetcher;
 }
 
-/** A TenantDO without the facade's documents is on old code: retry until it updates. */
-async function capable<T>(work: () => Promise<T>): Promise<T> {
-  try {
-    return await work();
-  } catch (error) {
-    for (const method of ["compatGet", "compatPut"]) {
-      if (isMissingRpcMethod(error, method)) throw new Error(`TenantDO has no ${method} yet (deferred update); retrying`);
-    }
-    throw error;
-  }
-}
-
 export class OpenAIAutomationWorkflow extends DurableWorkflow<Env, AutomationOccurrence> {
   protected readonly retries: Record<"record" | "deliver", WorkflowStepConfig> = {
     record: { retries: { limit: 10, delay: "5 seconds", backoff: "exponential" }, timeout: "1 minute" },
@@ -61,11 +45,11 @@ export class OpenAIAutomationWorkflow extends DurableWorkflow<Env, AutomationOcc
     if (!internal) throw new NonRetryableError("the Worker's fetch is not registered (registerAutomationInternalFetch)");
     let invocationId: string | null;
     try {
-      ({ invocationId } = await step.do("record invocation", this.retries.record, () => capable(async () => (await routes()).recordAutomationQueued(this.env, o))));
+      ({ invocationId } = await step.do("record invocation", this.retries.record, async () => (await routes()).recordAutomationQueued(this.env, o)));
     } catch (error) {
       // Retries ran out: the occurrence fails visibly rather than leaving nothing behind.
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
-      const failed = await step.do("record invocation failure", this.retries.record, () => capable(async () => (await routes()).recordAutomationRecordFailure(this.env, o, message)));
+      const failed = await step.do("record invocation failure", this.retries.record, async () => (await routes()).recordAutomationRecordFailure(this.env, o, message));
       return { v: 1, invocationId: failed.invocationId, status: "failed" };
     }
     if (!invocationId) return { v: 1, invocationId: null, status: "skipped" };
@@ -75,7 +59,7 @@ export class OpenAIAutomationWorkflow extends DurableWorkflow<Env, AutomationOcc
     try {
       // The step's result is the outcome as JSON text (its `error` is free-form JSON, which a step result type cannot name).
       outcome = JSON.parse(await step.do("create session and start run", this.retries.deliver, async () =>
-        JSON.stringify(await capable(async () => (await routes()).deliverAutomationSession(this.env, exec, internal, o, invocationId))))) as Outcome;
+        JSON.stringify(await (await routes()).deliverAutomationSession(this.env, exec, internal, o, invocationId)))) as Outcome;
     } catch (error) {
       // Retries ran out: the invocation fails with the last error rather than staying queued.
       outcome = {
@@ -84,11 +68,10 @@ export class OpenAIAutomationWorkflow extends DurableWorkflow<Env, AutomationOcc
       };
     }
     const { v: _v, ...result } = outcome;
-    await step.do("record outcome", this.retries.record, () =>
-      capable(async () => {
-        const { recordAutomationOutcome } = await routes();
-        return recordAutomationOutcome(this.env, o, invocationId, result as Parameters<typeof recordAutomationOutcome>[3]);
-      }));
+    await step.do("record outcome", this.retries.record, async () => {
+      const { recordAutomationOutcome } = await routes();
+      return recordAutomationOutcome(this.env, o, invocationId, result as Parameters<typeof recordAutomationOutcome>[3]);
+    });
     return { v: 1, invocationId, status: outcome.status };
   }
 }

@@ -354,26 +354,6 @@ test("AgentDO settlement outbox: charges are committed with the terminal state a
     assert.equal((await api("DELETE", `/v2/agents/${delAgent.id}`)).status, 404);
   });
 
-  await t.test("version skew: DELETE refuses an object on old code; the Workflow's steps refuse it until it updates", async () => {
-    const skewAgent = await camel.agents.upsert("skew-agent", { model: "azure/gpt-6.2-sol", builtins: [] });
-    await fixture(`agent/${skewAgent.id}/old-code?on=1`, { method: "POST" });
-    const refused = await api<{ error: { code: string } }>("DELETE", `/v2/agents/${skewAgent.id}`);
-    assert.equal(refused.status, 503, JSON.stringify(refused.body));
-    assert.equal(refused.body.error.code, "agent_update_pending");
-    assert.equal(await fixture(`agent/${skewAgent.id}/deletion`), null, "a refused DELETE marks nothing");
-
-    // A Workflow that reaches the old object anyway (started on new code) does nothing to it and keeps retrying.
-    await fixture(`agent/${skewAgent.id}/start-deletion-directly`, { method: "POST", body: JSON.stringify({ tenantId: tenant }) });
-    await new Promise((resolve) => setTimeout(resolve, 2_500));
-    const pending = (await deletionOf(skewAgent.id)).body;
-    assert.equal(pending.status, "deleting", JSON.stringify(pending));
-    assert.equal(await fixture<boolean>(`agent/${skewAgent.id}/config-present`), true, "nothing is wiped on old code");
-
-    await fixture(`agent/${skewAgent.id}/old-code?on=0`, { method: "POST" });
-    assert.equal((await waitDeleted(skewAgent.id)).status, "deleted");
-    assert.equal(await fixture<boolean>(`agent/${skewAgent.id}/config-present`), false);
-  });
-
   await t.test("the status of an agent that was never deleted, or another tenant's, is a 404", async () => {
     assert.equal((await deletionOf(agent.id)).status, 404);
     const other = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey, name: "settlement-other", initialCreditsUsd: 1 });

@@ -277,39 +277,6 @@ test("settings expose fresh setup state and persist full-access patches", async 
   assert.equal((await request("GET", "settings")).setup, null);
 });
 
-test("a new Worker reports unavailable setup on an old TenantDO and still saves defaultModel", async t => {
-  class OldTenantDO extends TenantDO {
-    override async getSettings() {
-      const result = await super.getSettings();
-      Reflect.deleteProperty(result, "setup");
-      Reflect.deleteProperty(result, "firstApiKeyRunAt");
-      return result;
-    }
-    override async patchSettings(): Promise<never> {
-      throw new Error('RPC receiver does not implement the method "patchSettings"');
-    }
-    override async updateSettings(patch: { defaultModel?: string | null }) {
-      // The old implementation accepted only defaultModel and had no patchSettings RPC.
-      if (patch.defaultModel !== undefined) {
-        this.ctx.storage.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", patch.defaultModel);
-      }
-      return this.getSettings();
-    }
-  }
-  const { request, db } = await account(t, { Tenant: OldTenantDO });
-  const settings = await request("GET", "settings");
-  assert.equal("setup" in settings, false);
-  assert.equal("firstApiKeyRunAt" in settings, false);
-  await request("PATCH", "settings", { defaultModel: "mock/original" });
-  for (const patch of [{ setup: "skipped" }, { defaultModel: null, setup: null }]) {
-    const res = await request("PATCH", "settings", patch, 503);
-    assert.deepEqual(res.error, { code: "settings_unavailable", message: "Saving setup isn't available on this account yet. Try again later today." });
-  }
-  assert.equal(db.prepare("SELECT setup_state FROM tenant_profile WHERE id = 1").get()!.setup_state, null);
-  assert.equal((await request("GET", "settings")).defaultModel, "mock/original");
-  assert.equal((await request("PATCH", "settings", { defaultModel: null })).defaultModel, null);
-});
-
 test("an old Worker's empty settings patch echoes the setup stored by the new TenantDO", async t => {
   const { tenant } = await account(t);
   await tenant.patchSettings({ setup: "skipped", defaultModel: "mock/custom" });

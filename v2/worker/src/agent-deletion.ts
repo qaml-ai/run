@@ -13,14 +13,11 @@
  *    uses, with their lineages (`TenantDO.deleteAgentOwnedRepos`); a repo the caller supplied is never deleted, and
  *    `keepRepo` (in the params, so retries and restarts see it) skips the step;
  * 7. records the outcome on the tombstone.
- *
- * Each step is an RPC into the agent's object, which may still run code from before these steps (deferred updates):
- * every step asks `agentDeletionSupport` first and refuses retryably until the object has them.
  */
 import type { AgentDO } from "./agent-do.ts";
-import { AGENT_DELETION_VERSION, type AgentDeletionRecord } from "./agent-deletion-record.ts";
+import type { AgentDeletionRecord } from "./agent-deletion-record.ts";
 import { durableTask, durableTaskId, type DurableTaskStatus } from "./lib/durable-task.ts";
-import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
 
 /** The agent's object (as `getAgentStub`; not imported, so AgentDO can import this module). */
@@ -56,26 +53,6 @@ export interface AgentDeletionStatus {
 export const agentDeletionId = (agentId: string) => durableTaskId("delete-agent", agentId);
 export const agentDeletionStatusUrl = (agentId: string) => `/v2/agents/${encodeURIComponent(agentId)}/deletion`;
 
-/** The object's capability, or a retryable refusal: code from before these steps has no such method. */
-export async function requireDeletionSupport(env: Env, agentId: string): Promise<void> {
-  let version: number;
-  try {
-    version = (await getAgentStub(env, agentId).agentDeletionSupport()).version;
-  } catch (error) {
-    if (!isMissingRpcMethod(error, "agentDeletionSupport")) throw error;
-    throw new ApiError(
-      503,
-      "agent_update_pending",
-      "This agent's object still runs the previous release, which cannot delete asynchronously; retry shortly",
-    );
-  }
-  if (!(version >= AGENT_DELETION_VERSION)) {
-    throw new ApiError(503, "agent_update_pending", `This agent's object runs deletion steps v${version}; v${AGENT_DELETION_VERSION} is needed. Retry shortly`);
-  }
-}
-
-
-
 /**
  * Marks the agent deleting and starts (or joins) its deletion. The engine is checked first, so an agent is never
  * marked deleting with nothing to finish it. A deletion whose retries ran out is restarted.
@@ -85,7 +62,6 @@ export async function startAgentDeletion(
   input: { tenantId: string; agentId: string; agentKey?: string | null; keepRepo?: boolean },
 ): Promise<AgentDeletionStatus> {
   const task = durableTask<AgentDeletionParams>(env, "agent_deletion");
-  await requireDeletionSupport(env, input.agentId);
   const deletionId = await agentDeletionId(input.agentId);
   const record = await getAgentStub(env, input.agentId).beginDeletion({
     v: 1, tenantId: input.tenantId, agentId: input.agentId, instanceId: deletionId, requestedAt: Date.now(),
@@ -101,12 +77,7 @@ export async function startAgentDeletion(
     );
   }
   // Its channels turn off now, not when the index entry goes at the end (the agent already refuses their turns).
-  try {
-    await getTenantStub(env, input.tenantId).disableAgentChannels(input.agentId);
-  } catch (error) {
-    // A TenantDO still on older code: the last step (deleteAgentIndex) turns them off.
-    if (!isMissingRpcMethod(error, "disableAgentChannels")) throw error;
-  }
+  await getTenantStub(env, input.tenantId).disableAgentChannels(input.agentId);
   const params: AgentDeletionParams = {
     v: 1, tenantId: record.tenantId, agentId: record.agentId, agentKey: record.agentKey, requestedAt: record.requestedAt,
     // The object's record is the authority (a restart after a failure keeps the first choice); an object from before
@@ -144,17 +115,11 @@ function render(record: AgentDeletionRecord, task: DurableTaskStatus | null): Ag
 }
 
 /**
- * The deletion of `agentId` for `tenantId`, or null when there is none (never deleted, another tenant's, or an
- * object still on code without the marker). Read from the agent's tombstone plus the Workflow instance.
+ * The deletion of `agentId` for `tenantId`, or null when there is none (never deleted or another tenant's).
+ * Read from the agent's tombstone plus the Workflow instance.
  */
 export async function readAgentDeletion(env: Env, tenantId: string, agentId: string): Promise<AgentDeletionStatus | null> {
-  let record: AgentDeletionRecord | null;
-  try {
-    record = await getAgentStub(env, agentId).getDeletion();
-  } catch (error) {
-    if (isMissingRpcMethod(error, "getDeletion")) return null;
-    throw error;
-  }
+  let record = await getAgentStub(env, agentId).getDeletion();
   if (!record || record.tenantId !== tenantId) return null;
   record = structuredClone(record);
   let task: DurableTaskStatus | null = null;

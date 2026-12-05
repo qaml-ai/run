@@ -1441,11 +1441,6 @@ export class ChannelDO extends DurableObject<Env> {
 
   // ---- Which agent answers ----
 
-  /** #1388: this ChannelDO knows `agent`. The Worker asks before it gives a channel one; a missing method refuses. */
-  async channelAgentsSupported(): Promise<true> {
-    return true;
-  }
-
   /** The conversation's own agent, made (or brought up to date) from the channel's definition and config. */
   private async conversationAgent(cfg: ChannelRuntimeConfig, event: InboundEvent, target: Target): Promise<{ key: string; id: string }> {
     const key = await adapterAgentKey(cfg.id, this.conversationKey(cfg, event, target));

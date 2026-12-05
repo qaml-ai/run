@@ -414,8 +414,7 @@ export async function collectAccountRuns(env: Env, tenantId: string, since: numb
   if (!profile) return null;
   const [listed, mark] = await Promise.all([
     tenant.listAgents(),
-    // A TenantDO still on older code has no getFirstApiRun: not known rather than an error.
-    Promise.resolve().then(() => tenant.getFirstApiRun()).catch(() => null),
+    tenant.getFirstApiRun(),
   ]);
   const ran = listed
     .filter((agent) => agent.latestRun !== null)

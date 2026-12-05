@@ -120,6 +120,9 @@ function environment(live: V1OpsHistoryTenant[] = [], media?: R2Bucket, registry
           async getOpsSnapshot() { snapshotReads.push(id); return live.find((t) => t.reg.tenantId === id)?.snapshot ?? null; },
           async getProfile() { return live.find((t) => t.reg.tenantId === id)?.snapshot.profile ?? null; },
           async getInfraCredit() { return null; },
+          async getFundingHeadroom() { return null; },
+          async listOpsAudit() { return []; },
+          async openBrowserSessions() { return { open: 0, limit: 2 }; },
           async getAbuseStatus() {
             abuseReads.push(id);
             assert.ok(live.some(tenant=>tenant.reg.tenantId===id),"abuse status is read only for an existing live tenant");

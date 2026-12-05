@@ -10,40 +10,8 @@
  */
 import { ApiError } from "../types.ts";
 import { vmEgressKey, type EgressSecretBinding } from "./egress-secrets.ts";
-import { isDenylist, type NetworkPolicy } from "./network-policy.ts";
-import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
-
-/**
- * The sandbox policies an AgentDO's code understands: 1 = `network` and `workspace`, 2 = `sandbox` (environments),
- * 3 = `workspace.sessionDir`, 4 = a read-only `workspace` is also the agent's holder policy in its lineage
- * (`setHolderAccess`), so writes as the agent outside its VM are refused there too, 5 = `workspace.memoryDir`, 6 =
- * `sandbox.packages.system` (its environment checks that the builder confirms system packages), 7 =
- * `sandbox.instanceType` (lib/vm-size.ts), 8 = a denylist `network` (`blockedHosts`: open egress except those hosts,
- * enforced by the gateway, web_fetch and web_search). The Worker asks the agent's object
- * (`sandboxPolicySupport`) before writing a config that carries a policy, on a direct create or update and on a
- * delegated child's, so an object still on older code (with no such method, or a lower version) is refused before
- * anything is stored, rather than storing a weaker config that could run.
- */
-export const SANDBOX_POLICY_VERSION = 8;
-
-/**
- * The oldest AgentDO policy version that stores a config with this workspace policy, environment, instance type
- * (`instanceType`: a non-default size; the deployment's default needs nothing new) and network.
- */
-export function requiredSandboxPolicyVersion(
-  access: WorkspaceAccess | null | undefined,
-  sandbox?: unknown,
-  instanceType?: string | null,
-  network?: NetworkPolicy | null,
-): number {
-  if (isDenylist(network)) return 8;
-  if (instanceType) return 7;
-  if (((sandbox as { packages?: { system?: unknown[] } } | null | undefined)?.packages?.system?.length ?? 0) > 0) return 6;
-  if (access?.memoryDir) return 5;
-  if (isRestricted(access ?? undefined)) return 4;
-  if (access?.sessionDir) return 3;
-  return sandbox ? 2 : 1;
-}
+import { type NetworkPolicy } from "./network-policy.ts";
+import { workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
 
 export interface SandboxPolicyKeys {
   /** `vmEgressKey`: the network policy's key and any bound vault variables ("" unrestricted, none). */

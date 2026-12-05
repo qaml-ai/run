@@ -7,7 +7,6 @@ const maxUsd = 10000;
 const billingErrors = {
   cap_above_self_serve_max: [400, "Monthly caps above $10,000 are set by camelRun support: email support@camelai.com."],
   cap_managed_by_camelrun: [409, "camelRun manages this account's billing. To change the monthly cap, email support@camelai.com."],
-  billing_settings_unavailable: [503, "Billing settings aren't available on this account yet. Try again later today."],
 } as const;
 
 export function billingError(code: keyof typeof billingErrors) {

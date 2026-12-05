@@ -22,12 +22,7 @@ export class AbuseTestTenant extends TenantDO {
       ctx.storage.kv.put("fixture-alerts",[...alerts,message]);
     }} as unknown as Env["EVENTS_QUEUE"]});
   }
-  override async abuseWorkflowSupport() {
-    if(this.ctx.storage.kv.get<boolean>("fixture-old-code")) throw new Error('RPC receiver does not implement the method "abuseWorkflowSupport".');
-    return super.abuseWorkflowSupport();
-  }
   async fixture(op:string,body:Record<string,unknown>):Promise<unknown> {
-    if(op==="old-code") { this.ctx.storage.kv.put("fixture-old-code",Boolean(body.on)); return {}; }
     if(op==="unsuspend-start") return this.unsuspendAbuse("Reviewed", "operator@example.com");
     if(op==="abuse-workflow") return this.getAbuseWorkflow(String(body.instanceId));
     if(op==="config") { Object.assign(this.env,body.config); return this.getAbuseStatus(); }
@@ -153,10 +148,8 @@ export class AbuseTestTenant extends TenantDO {
 
 export class AbuseTestLineage extends DurableObject {
   async getVmAbuseObservation(id:string) {
-    if(await this.ctx.storage.get<boolean>(`legacy:${id}`)) throw new Error('The RPC receiver does not implement the method "getVmAbuseObservation".');
     return this.getVmAbuseStats(id);
   }
-  async legacyObservation(id:string,legacy:boolean) { await this.ctx.storage.put(`legacy:${id}`,legacy); }
   async getVmAbuseStats(id:string) {
     await this.ctx.storage.put(`stats:${id}`,(await this.statsCalls(id))+1);
     return {stopped:await this.ctx.storage.get<boolean>(id)??false,egressBytes:await this.ctx.storage.get<number>(`egress:${id}`)??0,recoveryRequired:await this.ctx.storage.get<boolean>(`required:${id}`)??false};
@@ -189,7 +182,6 @@ export default {
     if(op==="vm-running") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").setRunning(body.ids as string[]); return Response.json({}); }
     if(op==="vm-stopped") return Response.json({stopped:await env.CAMELFS_LINEAGE_DO.getByName("lineage").stopped(String(body.id))});
     if(op==="vm-stats-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").statsCalls(String(body.id))});
-    if(op==="vm-legacy-observation") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").legacyObservation(String(body.id),Boolean(body.legacy)); return Response.json({}); }
     if(op==="vm-stop-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").stopCalls(String(body.id))});
     if(op==="evict") { evictBeforeStep(String(body.task),String(body.id),String(body.step)); return Response.json({}); }
     if(op==="task-attempts") return Response.json({attempts:stepAttempts(String(body.task),String(body.id)),evictions:evictionCount(String(body.task),String(body.id))});

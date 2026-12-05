@@ -21,7 +21,6 @@
 import type { Context, Hono } from "hono";
 import { parseSkillFrontmatter, SKILL_MAX_BYTES, SKILL_MAX_FILES, utf8ByteLength, validateSkillFilePath } from "../../skills.ts";
 import type { Env } from "../../types.ts";
-import { isMissingRpcMethod } from "../../tenant-rpc.ts";
 import { zipStored } from "../../lib/zip.ts";
 import { CompatError, invalid, notFound, notSupported } from "./errors.ts";
 import type { Json } from "./mapping.ts";
@@ -460,23 +459,13 @@ export function mountSkillRoutes<X>(
     const version = await loadVersion(d, skill, raw);
     // The minimum count, the delete and moving `latest` are one TenantDO transaction: two concurrent deletes of a
     // skill's two versions are one success and one refusal, never a skill with no version (#1447).
-    let result: Awaited<ReturnType<Tenant["compatDeleteSkillVersion"]>>;
-    try {
-      result = await d.tenant.compatDeleteSkillVersion({
-        skillNamespace: NS_SKILL,
-        versionNamespace: NS_SKILL_VERSION,
-        skillId: String(skill.skill.id),
-        versionId: String(version.version.id),
-        now: new Date().toISOString(),
-      });
-    } catch (err) {
-      if (isMissingRpcMethod(err, "compatDeleteSkillVersion")) {
-        // The account's object still runs code from before this method (deferred updates, up to a day). The old
-        // two-step delete is the race this method closes, so it is not used: nothing was changed.
-        throw new CompatError(503, "overloaded_error", "Deleting a skill version isn't available on this account for a short while (an update is rolling out); nothing was changed. Retry shortly");
-      }
-      throw err;
-    }
+    const result = await d.tenant.compatDeleteSkillVersion({
+      skillNamespace: NS_SKILL,
+      versionNamespace: NS_SKILL_VERSION,
+      skillId: String(skill.skill.id),
+      versionId: String(version.version.id),
+      now: new Date().toISOString(),
+    });
     if (result.status === "not_found") throw notFound("Skill version", raw);
     if (result.status === "last_version") {
       throw invalid("A skill must keep at least one version: upload a replacement version first, or delete the skill");

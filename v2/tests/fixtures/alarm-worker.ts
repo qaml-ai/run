@@ -18,18 +18,7 @@ const realNow = Date.now.bind(Date);
 Date.now = () => realNow() + clockOffset;
 
 export class TenantDO extends RuntimeTenantDO {
-  private modelIndexUpdatesEnabled = true;
   private failTextSettlements = 0;
-  private legacyTextRpc = false;
-
-  useLegacyTextRpc(): void {
-    this.legacyTextRpc = true;
-  }
-
-  override async claimTextRun(key: string): Promise<void> {
-    if (this.legacyTextRpc) throw new Error("Existing billing object does not implement claimTextRun");
-    return super.claimTextRun(key);
-  }
 
   /** Fail every inline attempt of the next settlement, so the request cannot recover by retrying. */
   failNextTextSettlement(): void {
@@ -42,21 +31,6 @@ export class TenantDO extends RuntimeTenantDO {
       throw new Error("Synthetic settlement failure");
     }
     return super.settleUsage(input);
-  }
-
-  setModelIndexUpdatesEnabled(enabled: boolean): void {
-    this.modelIndexUpdatesEnabled = enabled;
-  }
-
-  override async authorizeAndPrepareRun(params: Parameters<RuntimeTenantDO["authorizeAndPrepareRun"]>[0]) {
-    const result = await super.authorizeAndPrepareRun(params);
-    if (!this.modelIndexUpdatesEnabled) delete result.modelIndexUpdates;
-    return result;
-  }
-
-  override async updateAgentModel(...args: Parameters<RuntimeTenantDO["updateAgentModel"]>) {
-    if (!this.modelIndexUpdatesEnabled) throw new Error("The old tenant object has no model update RPC");
-    await super.updateAgentModel(...args);
   }
 }
 
@@ -122,7 +96,6 @@ export default {
         await stub.failNextTextSettlement();
         return new Response(null, { status: 204 });
       }
-      await stub.useLegacyTextRpc();
       const minted = await mintTenantApiKey(textTestTenant);
       await getTenantStub(env, textTestTenant).initTenant({
         tenantId: textTestTenant, name: "text test", initialCreditsUsd: 0, concurrencyLimit: 1,
@@ -137,12 +110,6 @@ export default {
         keyId: minted.id, keyPrefix: minted.prefix, keyHash: minted.keyHash,
       });
       return Response.json({ apiKey: minted.token });
-    }
-    const tenant = /^\/test-model-index\/([^/]+)$/.exec(url.pathname);
-    if (tenant && request.method === "POST") {
-      const stub = env.TENANT_DO.get(env.TENANT_DO.idFromName(tenant[1]!)) as unknown as TenantDO;
-      await stub.setModelIndexUpdatesEnabled(url.searchParams.get("enabled") === "true");
-      return new Response(null, { status: 204 });
     }
     const match = /^\/test-alarm\/([^/]+)$/.exec(url.pathname);
     if (!match) return app.fetch(request, env, ctx);

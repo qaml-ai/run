@@ -14,7 +14,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { CamelRun } from "../sdk/src/index.ts";
-import { assertHistorySupported, normalizeHistoryConfig } from "../worker/src/lib/agent-policy.ts";
+import { normalizeHistoryConfig } from "../worker/src/lib/agent-policy.ts";
 import { camelConfigFor, normalizeTools } from "../worker/src/compat/anthropic/mapping.ts";
 import { filterEnabledToolEntries } from "../worker/src/pi/workflow-guards.ts";
 
@@ -35,17 +35,7 @@ function loadDirModules(dir: string) {
   return modules;
 }
 
-test("version skew: only an explicit `history` asks the object, and an old one is refused", async () => {
-  // No field: nothing is asked (an old object simply has no history tools until it updates).
-  let asked = false;
-  await assertHistorySupported({ historySupport: async () => ((asked = true), { version: 1 }) }, undefined);
-  assert.equal(asked, false);
-  // An explicit setting on an old object would be dropped (an opt-out lost): refused, nothing stored.
-  for (const history of [{ enabled: false }, { enabled: true }, null]) {
-    await assert.rejects(assertHistorySupported({}, history), (err: { status?: number; code?: string }) =>
-      err.status === 503 && err.code === "history_unconfirmed");
-  }
-  await assertHistorySupported({ historySupport: async () => ({ version: 1 }) }, { enabled: false });
+test("normalizes history config", () => {
   assert.deepEqual(normalizeHistoryConfig(null), { enabled: true });
   assert.deepEqual(normalizeHistoryConfig({}), { enabled: true });
   assert.deepEqual(normalizeHistoryConfig({ enabled: false }), { enabled: false });

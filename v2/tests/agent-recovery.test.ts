@@ -90,24 +90,6 @@ describe("agent recovery (#1444)", () => {
     };
   }
 
-  it("keeps the workspace when the TenantDO ignores forAgent and a keyed upsert names no repo", async () => {
-    const { camel, tenant, agent } = await setup("recovery-workspace");
-    try {
-      await tenant("legacy-create-repo", { on: true });
-      const handle = await camel.agents.upsert("ws-1444", { model: "mock/default" });
-      const repo = await agent<{ repoId: string; lineage: string }>(handle.id, "provision-repo");
-      assert.ok(repo.repoId && repo.lineage);
-      assert.equal((await tenant<{ repoId: string | null }>("agent", { key: "ws-1444" })).repoId, repo.repoId,
-        "the agent's index row must point at its repo without the TenantDO's acknowledgement");
-
-      await camel.agents.upsert("ws-1444", { model: "mock/default", instructions: "Updated" });
-      assert.deepEqual(await agent(handle.id, "config"), { repoId: repo.repoId, lineage: repo.lineage });
-      assert.equal((await tenant<{ repoId: string | null }>("agent", { key: "ws-1444" })).repoId, repo.repoId);
-    } finally {
-      await camel.close();
-    }
-  });
-
   it("leaves an answer refused a slot pending, and delivers the retried answer once", { timeout: 60_000 }, async () => {
     const { camel, tenant } = await setup("recovery-answer");
     try {
