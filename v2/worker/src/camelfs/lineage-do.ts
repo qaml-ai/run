@@ -18,7 +18,9 @@ import type {
   CamelFsWriteResponse,
 } from "../camelfs.ts";
 import {
+  BINARY_DELTA_CONTENT_TYPE,
   callContainerDaemon,
+  callContainerDaemonBytes,
   destroyContainerInstance,
   EXEC_CALL_GRACE_MS,
   LIMITED_EGRESS_SHELL_ENV,
@@ -27,6 +29,7 @@ import {
   type VmEnvironment,
 } from "./container-do.ts";
 import { reportEnvironmentRestoreFailed } from "./environments.ts";
+import { parseDeltaChunk, type ContainerDeltaResponse } from "./delta-wire.ts";
 import { startHedged } from "./boot-retry.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "../lib/network-policy.ts";
 import { egressSecretsShellEnv, normalizeEgressSecrets, vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
@@ -122,20 +125,6 @@ interface VmRow {
   access_key: string;
 }
 
-interface ContainerDeltaResponse {
-  /**
-   * `blob`: a file of at least DELTA_BLOB_MIN_BYTES that the daemon kept apart (daemons with /delta_blob). Its bytes
-   * are read in ranges under the chunk's deltaId; objectHash is their repository hash, checked on arrival.
-   */
-  puts: Array<{ path: string; mode: number; base64?: string; linkTarget?: string; blob?: { size: number; objectHash: string } }>;
-  deletes: string[];
-  /** Two-phase protocol (daemons with /ack_delta): absent from a legacy daemon, which consumed the delta. */
-  deltaId?: string;
-  hasMore?: boolean;
-  nextAfterPath?: string;
-  /** The daemon's own time for this chunk (daemons from 2026-12-05): the collect (walk, read, hash) and the encoding. */
-  timing?: { collectMs?: number; encodeMs?: number };
-}
 
 /** Tree edits staged from collected delta chunks; blobs are already durable when these exist. */
 type TreeUpdate = { path: string; entry: TreeEntry | null };
@@ -521,6 +510,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly stopping = new Map<string, Promise<unknown>>();
   /** VMs whose container DO or daemon predates blob uploads: their blobs go through /delta_blob (uploadDeltaBlob). */
   private readonly blobUploadUnsupported = new Set<string>();
+  /** VMs whose container DO or daemon predates the binary delta framing: their chunks come as JSON. */
+  private readonly binaryDeltaUnsupported = new Set<string>();
   /** Per ref: a checkpoint's commit and a live file-tool write never interleave (withRefLock). */
   private readonly refLocks = new Map<string, Promise<unknown>>();
   /** CAMELFS_TEST_HOOKS only: one-shot holds (ms) at named steps, and "drop_ack". */
@@ -2995,12 +2986,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const seen = new Set<string>();
     let directR2Puts = 0;
     let afterPath = "";
-    const collect = (after: string) => this.vmDaemon<ContainerDeltaResponse>(vmId, "/collect_delta", {
-      vmId,
-      twoPhase: true,
-      afterPath: after,
-      ...DELTA_COLLECT_OPTIONS,
-    });
+    const collect = (after: string) => this.collectDeltaChunk(vmId, after);
     // The next chunk is collected while this one stages: a collect is read-only on the daemon, and its cursor is the
     // last path of the chunk in hand. Only one collect runs ahead, and it starts once this chunk's blobs were read, so
     // a chunk's blobs are never pushed out of the daemon's store (it keeps four chunks) before they are copied.
@@ -3040,6 +3026,36 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if (ahead) await (ahead as Promise<ContainerDeltaResponse>).catch(() => {});
     }
     return staged;
+  }
+
+  /**
+   * One /collect_delta chunk, in the binary delta framing when the daemon and the container DO have it (raw bytes, no
+   * base64: a third fewer bytes through the container-DO hop and no decode here). A daemon that does not know `binary`
+   * answers JSON, which is read the same; a container DO from before proxyBytes (a deferred code update) fails the
+   * call, and the chunk is asked for again as JSON. Either is remembered per VM and logged once.
+   */
+  private async collectDeltaChunk(vmId: string, afterPath: string): Promise<ContainerDeltaResponse> {
+    const payload = { vmId, twoPhase: true, afterPath, ...DELTA_COLLECT_OPTIONS };
+    if (!this.binaryDeltaUnsupported.has(vmId)) {
+      try {
+        const { contentType, bytes } = await callContainerDaemonBytes(this.env, vmId, "/collect_delta", { ...payload, binary: true });
+        if (!contentType.toLowerCase().startsWith(BINARY_DELTA_CONTENT_TYPE)) {
+          this.binaryDeltaUnsupported.add(vmId);
+          logEvent("camelfs_binary_delta_unsupported", { vmId, why: "daemon answered JSON" });
+        }
+        return parseDeltaChunk(contentType, bytes);
+      } catch (err) {
+        if (isVmLostError(err)) {
+          await this.markVmLost(vmId, "daemon /collect_delta answered vm_lost");
+          throw err;
+        }
+        // The daemon's own errors (an ApiError with its code) are the chunk's answer; only a missing path falls back.
+        if (err instanceof ApiError && err.code !== "delta_frame_invalid") throw err;
+        this.binaryDeltaUnsupported.add(vmId);
+        logEvent("camelfs_binary_delta_unsupported", { vmId, why: err instanceof Error ? err.message : String(err) }, { level: "warn" });
+      }
+    }
+    return this.vmDaemon<ContainerDeltaResponse>(vmId, "/collect_delta", payload);
   }
 
   /** Persists one chunk's blobs and appends its tree edits. Returns the number of direct R2 puts made. */
@@ -3103,7 +3119,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         });
         continue;
       }
-      const data = put.base64 ? base64ToBytes(put.base64) : new Uint8Array(0);
+      const data = put.data ?? (put.base64 ? base64ToBytes(put.base64) : new Uint8Array(0));
       const hash = await hashObject("blob", data);
       if (data.byteLength > HOT_BLOB_MAX_BYTES) large.push({ kind: "blob", hash, data });
       else hot.push({ hash, data });

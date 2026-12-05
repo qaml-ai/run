@@ -142,6 +142,7 @@ export const API_ERROR_CODES = {
   delta_blob_invalid: { status: 502 },
   delta_blob_mismatch: { status: 502 },
   delta_cursor_stuck: { status: 500 },
+  delta_frame_invalid: { status: 502 },
   delta_too_large: { status: 413 },
   delta_unknown: { status: 409 },
   disposable_email: { status: 400 },

@@ -1,6 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
-import { DeadlineError, withTimeout } from "../lib/reliable.ts";
+import { DeadlineError, FetchError, fetchChecked, readBodyCapped, withTimeout } from "../lib/reliable.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
 import { decodeVmLineage, getObject, storeVerifiedBlob } from "./objects.ts";
 import { hostMatches, sandboxEgress, sandboxEgressKey, sandboxNetworkKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
@@ -1134,6 +1134,31 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     return { status: res.status, text, coldStarted, bootMs, execReadyMs };
   }
 
+  /** proxy() for an answer that may be binary (the binary delta framing): its bytes and content type, not text. */
+  async proxyBytes(
+    path: string,
+    method: string,
+    body?: string,
+    timeoutMs?: number,
+  ): Promise<{ status: number; contentType: string; bytes: Uint8Array }> {
+    const bound = Math.min(Math.max(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, 1_000), PROXY_MAX_TIMEOUT_MS);
+    await this.armOrphanAlarm(bound + 60_000);
+    const { container, controlToken } = await this.ensureStarted();
+    const tcp = container.getTcpPort(this.port);
+    const res = await tcp.fetch(`http://container${path}`, {
+      method,
+      headers: {
+        "X-Camelfs-Daemon-Token": controlToken,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      body,
+      signal: AbortSignal.timeout(bound),
+    });
+    const bytes = await readDaemonResponseBytes(res);
+    await this.armOrphanAlarm();
+    return { status: res.status, contentType: res.headers.get("Content-Type") ?? "", bytes };
+  }
+
   /** Owner-driven stop. The orphan alarm stays armed until the destroy succeeded. */
   /** `container.destroy()`, failing with `504 container_destroy_timeout` when the platform has not answered in time. */
   private async boundedDestroy(container: Container): Promise<void> {
@@ -1338,6 +1363,83 @@ export async function prestartContainer(
 }
 
 /** A daemon response is read up to EXEC_OUTPUT_LIMITS.daemonResponseBytes; past that it is an error, not a buffer. */
+async function readDaemonResponseBytes(res: Response): Promise<Uint8Array> {
+  try {
+    return await readBodyCapped(res, EXEC_OUTPUT_LIMITS.daemonResponseBytes, { label: "camelfs-cf-containerd" });
+  } catch (err) {
+    if (err instanceof FetchError && err.kind === "too_large") {
+      throw new ApiError(502, "container_response_too_large", `camelfs-cf-containerd response exceeded ${EXEC_OUTPUT_LIMITS.daemonResponseBytes} bytes`);
+    }
+    throw err;
+  }
+}
+
+/** The binary delta framing's content type (camelfs-cf-containerd writeBinaryDelta). */
+export const BINARY_DELTA_CONTENT_TYPE = "application/vnd.camelfs.delta-v1";
+
+/**
+ * callContainerDaemon for an answer that may be binary: its bytes and content type. Errors are those of
+ * callContainerDaemon. A container DO from before proxyBytes (a deferred code update) has no such method: the caller
+ * sees that error and goes back to callContainerDaemon.
+ */
+export async function callContainerDaemonBytes(
+  env: Env,
+  vmId: string,
+  path: string,
+  payload: unknown,
+): Promise<{ contentType: string; bytes: Uint8Array }> {
+  const bodyStr = JSON.stringify(payload);
+  const timeoutMs = daemonCallTimeoutMs(path, payload);
+  let status: number;
+  let contentType: string;
+  let bytes: Uint8Array;
+  const containerStub = env.CAMELFS_CONTAINER_DO?.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
+  if (env.CAMELFS_CONTAINER_URL) {
+    if (!env.CAMELFS_CONTAINER_TOKEN) {
+      throw new ApiError(503, "container_auth_missing", "CAMELFS_CONTAINER_TOKEN is required for the local daemon override");
+    }
+    // Every status counts as an answer here: the daemon's error body is read below like any other.
+    const res = await fetchChecked(`${env.CAMELFS_CONTAINER_URL.replace(/\/+$/, "")}${path}`, {
+      label: "camelfs-cf-containerd",
+      timeoutMs: Math.min(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, PROXY_MAX_TIMEOUT_MS),
+      maxBytes: EXEC_OUTPUT_LIMITS.daemonResponseBytes,
+      okStatuses: () => true,
+      init: {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Camel-Vm-Id": vmId,
+          "X-Camelfs-Daemon-Token": env.CAMELFS_CONTAINER_TOKEN,
+        },
+        body: bodyStr,
+      },
+    }).catch((err: unknown) => {
+      if (err instanceof FetchError && err.kind === "too_large") {
+        throw new ApiError(502, "container_response_too_large", `camelfs-cf-containerd response exceeded ${EXEC_OUTPUT_LIMITS.daemonResponseBytes} bytes`);
+      }
+      throw err;
+    });
+    status = res.status;
+    contentType = res.headers.get("Content-Type") ?? "";
+    bytes = res.bytes;
+  } else if (containerStub) {
+    ({ status, contentType, bytes } = await containerStub.proxyBytes(path, "POST", bodyStr, timeoutMs));
+  } else {
+    throw new ApiError(503, "compute_not_configured", "Neither CAMELFS_CONTAINER_URL nor CAMELFS_CONTAINER_DO binding is configured");
+  }
+  if (status < 200 || status >= 300) {
+    const text = new TextDecoder().decode(bytes);
+    let errObj: { code?: string; message?: string } | undefined;
+    try {
+      errObj = (JSON.parse(text) as { error?: { code?: string; message?: string } }).error;
+    } catch {
+      errObj = undefined;
+    }
+    throw new ApiError(status, errObj?.code ?? `container_${status}`, errObj?.message ?? (text || `camelfs-cf-containerd HTTP ${status}`));
+  }
+  return { contentType, bytes };
+}
+
 async function readDaemonResponseText(res: Response): Promise<string> {
   try {
     return await readResponseTextBounded(res, EXEC_OUTPUT_LIMITS.daemonResponseBytes);

@@ -278,6 +278,12 @@ the other side (no protocol change).
   `502 blob_upload_failed` otherwise. The lineage DO then checks the object with an R2 `head`. On a daemon without the
   endpoint (`404`), a container DO without `takeBlobUpload`, or any failed upload, the lineage DO reads the blob
   through `/delta_blob` as before.
+- `/collect_delta` with `"binary": true` (two-phase only; daemons from 2026-12-05) answers `Content-Type:
+  application/vnd.camelfs.delta-v1`: a 4-byte big-endian length, that many bytes of the JSON answer whose file puts
+  carry `offset` and `length` into the data section instead of `base64`, then the data section (the files' raw bytes,
+  back to back). An older daemon ignores the field and answers JSON. The lineage DO reads either, and falls back to the
+  JSON call for a VM whose container DO has no `proxyBytes` (logged as `camelfs_binary_delta_unsupported`). `/exec`'s
+  `delta` stays JSON.
 - `/exec` answers `"deltaDeferred": true` and no `delta` when the request had `blobMinBytes` and the command's output
   left less than 256 KiB of `maxBytes`: the Worker collects the first chunk with `/collect_delta`.
 - `POST /check_delta { vmId, deltaIds }` → `{ stale: [paths], unknown: [deltaIds] }`: the paths of those chunks that

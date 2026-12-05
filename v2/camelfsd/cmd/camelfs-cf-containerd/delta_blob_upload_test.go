@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -93,5 +96,46 @@ func TestDeltaBlobUploadOfAnUnknownBlobIsAConflict(t *testing.T) {
 	code, body := rawCall(t, d.handleDeltaBlobUpload, "/delta_blob_upload", map[string]any{"vmId": "vm_up", "deltaId": "dlt_x", "objectHash": strings.Repeat("a", 64), "ticket": "t"})
 	if code != http.StatusConflict || !strings.Contains(string(body), "delta_blob_unknown") {
 		t.Fatalf("code=%d body=%s", code, body)
+	}
+}
+
+func TestBinaryDeltaFramingCarriesRawBytes(t *testing.T) {
+	a, b := []byte("first file"), bytes.Repeat([]byte{0, 255, 7}, 1000)
+	offA, lenA, offB, lenB := int64(0), int64(len(a)), int64(len(a)), int64(len(b))
+	out := map[string]any{
+		"puts": []map[string]any{
+			{"path": "a.txt", "mode": 0o644, "offset": offA, "length": lenA},
+			{"path": "b.bin", "mode": 0o644, "offset": offB, "length": lenB},
+		},
+		"deletes": []string{"gone"},
+		"deltaId": "dlt_1",
+	}
+	rec := httptest.NewRecorder()
+	writeBinaryDelta(rec, out, [][]byte{a, b})
+	body := rec.Body.Bytes()
+	if rec.Header().Get("Content-Type") != binaryDeltaContentType || rec.Header().Get("Content-Length") != strconv.Itoa(len(body)) {
+		t.Fatalf("headers: %v", rec.Header())
+	}
+	n := int(binary.BigEndian.Uint32(body[:4]))
+	var header struct {
+		Puts []struct {
+			Path   string `json:"path"`
+			Offset int64  `json:"offset"`
+			Length int64  `json:"length"`
+		} `json:"puts"`
+		DeltaID string `json:"deltaId"`
+	}
+	if err := json.Unmarshal(body[4:4+n], &header); err != nil {
+		t.Fatal(err)
+	}
+	data := body[4+n:]
+	if header.DeltaID != "dlt_1" || len(header.Puts) != 2 || len(data) != len(a)+len(b) {
+		t.Fatalf("header=%+v data=%d", header, len(data))
+	}
+	for i, want := range [][]byte{a, b} {
+		p := header.Puts[i]
+		if !bytes.Equal(data[p.Offset:p.Offset+p.Length], want) {
+			t.Fatalf("put %s bytes differ", p.Path)
+		}
 	}
 }
