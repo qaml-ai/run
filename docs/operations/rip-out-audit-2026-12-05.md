@@ -1,8 +1,15 @@
 # Rip-out audit (2026-12-05)
 
-What camelRun can delete to shrink the code, the cold Worker bundle, CI time and maintenance. Cold start costs about
-23 ms per MB a cold isolate parses (`docs/perf/worker-profile-2026-12-05.md`), so bundle numbers below are KiB of
-the deployed split build's static import closure (what a cold isolate loads), measured on main at `7dc538d24`.
+What camelRun can delete to shrink the code, the uploaded Worker script, CI time and maintenance. Bundle numbers
+below are KiB of the deployed split build, measured on main at `7dc538d24`. "Cold KiB" is a module's share of the
+static import closure of `index.js`; "lazy KiB" is code behind `import()`.
+
+> **Correction (2026-12-05, after the DO-split probes on real Cloudflare deploys):** production cold start tracks the
+> **uploaded script size**, not the static import closure. A thin main module that lazy-imports the rest, with the same
+> 5.3 MB uploaded, measured 231 ms cold against 228 ms today, although `wrangler check startup` and Cloudflare's
+> `startup_time_ms` reported 3 ms against 32. So moving code behind `import()` shows up in `v2-perf` but not in
+> production cold start. Only deleting code (features, dependencies, data) shrinks the upload and the cold start. The
+> estimates of ms saved from lazy loading in the first version of this report are withdrawn below.
 
 The safe removals are in four PRs. Customer-facing features and API surface are not removed here: they are listed
 for a founder decision with their usage evidence, savings and risk.
@@ -26,7 +33,7 @@ for a founder decision with their usage evidence, savings and risk.
 |---|---|---:|---|
 | #1600 | 17 unused root npm packages from the v1 server and chat SDK (`hono`, `@hono/node-server`, `zod`, `typebox`, `undici`, `ws`, `express`, `ai`, `@ai-sdk/react`, `vue`, `svelte`, `solid-js`, `react-markdown`, `remark-gfm`, `axe-core`, `@types/express`, `@types/ws`) and the v1 `.npmrc` | −2,272 | root lockfile 544 → 392 packages; every CI job's `npm ci` on a cache miss installs less. Worker bundle unchanged |
 | #1601 | camelfsd's AWS store (DynamoDB + S3), the Firecracker VM driver, its guest (`cmd/camelfs-guest-init`, `internal/fuseoverlay`, `install-guest-init.sh`) and their flags | −4,684 | go.mod 23 → 2 required modules (all of `aws-sdk-go-v2`, `smithy-go`, `x/net`); fewer Go tests in `v2-build`. Container image unchanged |
-| #1602 | Dead exports (`email-sender.ts`, `PAGE_HELPER_SOURCE`, `BROWSER_PROVIDERS`, `safeUrlForLog`, `promptFromContent`, `HISTORY_TABLES`, `RUN_TERMINAL_STATUSES`, `resetV1MigrationCacheForTest`, three types); `config/settings.json` off the cold path | −62 | cold JS 4,298 → 4,251 KiB (settings.json was 47 KiB of docs parsed by every cold isolate for `/v2/health/deep` alone) |
+| #1602 | Dead exports (`email-sender.ts`, `PAGE_HELPER_SOURCE`, `BROWSER_PROVIDERS`, `safeUrlForLog`, `promptFromContent`, `HISTORY_TABLES`, `RUN_TERMINAL_STATUSES`, `resetV1MigrationCacheForTest`, three types); `config/settings.json` off the cold path | −62 | static closure 4,298 → 4,251 KiB. The upload is unchanged (settings.json moved behind `import()`), so this is no production cold-start gain (see the correction above) |
 | #1603 | v1-only docs (10 operations pages, 3 unreferenced plans) and two retired AWS scripts (`scripts/ec2-unit7.sh`, `v2/scripts/migrate-aws-camelfs.mjs`) | −2,484 | none |
 
 None of them removes an RPC method, a Durable Object class or a storage schema.
@@ -39,8 +46,9 @@ own `package.json` has no unused dependency (knip). `postal-mime` (70 KiB) and t
 ## Founder decisions: features with low or no usage
 
 Usage is 30 days to 2026-12-05 unless stated. "Self-serve" excludes camelAI's own tenants (camel-builder and
-camel-bot-manager are most of the volume). Cold KiB is what the feature adds to every cold isolate today; it is saved
-by making the feature lazy even if it stays. Removing any Durable Object class (`VoiceCallDO`, `ChannelDO`,
+camel-bot-manager are most of the volume). Cold KiB is the feature's share of the static import closure; removing the feature
+removes it from the upload too (lazy KiB as well). Making a feature lazy without removing it does not change the
+upload, so it is not a cold-start saving. Removing any Durable Object class (`VoiceCallDO`, `ChannelDO`,
 `CamelfsLineageDO`, ...) needs a `deleted_classes` migration, and an RPC method can go only after every deployed
 version that calls it is gone (deferred updates: up to 24 h).
 
@@ -111,15 +119,14 @@ time), `conformance` 188 s, `v2-perf` 117 s, `v2-build` 115 s.
 
 ## Bigger simplifications worth considering
 
-1. **Load the provider SDKs on first use** (`@google/genai` 435 KiB, `openai` 388, `@anthropic-ai/sdk` 174: ~1 MB,
-   ~20-25 ms of every cold start). The profile doc has the plan. Google alone is ~10 ms and production defaults to
-   Azure OpenAI.
-2. **Take zod off the cold path** (444 KiB, ~10 ms): three modules still import it statically (`mcp.ts`,
-   `run-files.ts`, `voice/schema.ts`). Dropping voice (decision 1) removes one of them.
-3. **Make whole features lazy, whether or not they stay:** browser sessions (~164 KiB), channels (~113 KiB), voice
-   (~54 KiB), the still-cold compat modules (~173 KiB) and the ops API (`ops-api.ts` 54 KiB, `ops-rollup` 11 KiB,
-   `ops-transcripts` 8 KiB: only operators call them). That's about 580 KiB, ~13 ms per cold start, with no product
-   change. A DO class an entry exports stays static, but its handlers can move behind `import()`.
+1. **Drop provider SDKs the deployment does not need** (`@google/genai` 435 KiB, `openai` 388, `@anthropic-ai/sdk`
+   174). Loading them lazily would not change the upload. Only removing a provider from the bundle shrinks it
+   (production defaults to Azure OpenAI; Google is the largest).
+2. **Replace zod where it is cheap to** (444 KiB): three Worker modules import it (`mcp.ts`, `run-files.ts`,
+   `voice/schema.ts`), but pi and the MCP SDK may still pull it in; it saves upload only if nothing else bundles it.
+3. **Lazy loading of whole features (browser, channels, voice, compat, ops API: ~580 KiB of static closure): paused.**
+   With the same upload it gives no production cold-start gain and adds `import()` boundaries and DO shells to
+   maintain. The KiB per feature above is the size of the deletion, if the founder drops one.
 4. **Retire camelfsd's server for tests and self-host.** The deployed path is `camelfs-cf-containerd` plus
    `CamelfsLineageDO`. `camelfsd` (repo engine, local store, local and remote drivers, the `/v1` API) is now only the
    E2E suites' and self-host's backend, a second implementation of the camelFS contract to keep in step. Running
