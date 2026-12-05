@@ -287,6 +287,9 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     assert.equal(made.exitCode, 0, made.stderr);
     assert.equal(made.commit.error, undefined, JSON.stringify(made.commit));
     assert.equal(made.commit.filesChanged.length, 905);
+    const timing = (made.commit as { timing?: Record<string, number> }).timing;
+    assert.ok(timing && timing.chunks! >= 3 && timing.files === 905 && timing.blobs === 5, JSON.stringify(timing));
+    assert.ok(timing.daemonCollectMs! >= 0 && timing.totalMs! >= timing.stageMs!, JSON.stringify(timing));
     await t.stop(vmId);
     const next = await t.boot();
     const check = await t.exec(next.vmId, `printf '%s\\n' '${made.stdout.trim()}' | sha256sum -c --quiet`);

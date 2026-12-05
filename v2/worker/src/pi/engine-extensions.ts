@@ -237,6 +237,17 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
       if (bootMs > 0) tracker.usage.vmBootMs = (tracker.usage.vmBootMs ?? 0) + bootMs;
       t.persistTrackerProgress(tracker);
     },
+    onVmCommit: (timing) => {
+      const tracker = t.getOrRehydrateActiveTracker();
+      if (!tracker) return;
+      tracker.usage.vmCommitMs = (tracker.usage.vmCommitMs ?? 0) + (timing.totalMs ?? 0);
+      const phases = { ...(tracker.usage.vmCommitPhasesMs ?? {}) };
+      for (const [k, v] of Object.entries(timing)) {
+        if (k !== "totalMs" && Number.isFinite(v)) phases[k] = (phases[k] ?? 0) + v;
+      }
+      tracker.usage.vmCommitPhasesMs = phases;
+      t.persistTrackerProgress(tracker);
+    },
     onVmReady: (bootSource) => {
       // The run's first command decides (RunUsage.vmBootSource); later commands of the run are warm by then.
       const tracker = t.getOrRehydrateActiveTracker();

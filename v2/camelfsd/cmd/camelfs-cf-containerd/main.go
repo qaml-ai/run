@@ -863,6 +863,7 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase bool
 	if !twoPhase {
 		opts.BlobMinBytes, opts.MaxBlobBytes = 0, 0 // the one-shot form has no delta id to read blobs under
 	}
+	collectStart := time.Now()
 	if twoPhase {
 		res, err = sess.fuse.CollectDeltaChunk(opts)
 		if err == nil {
@@ -880,6 +881,8 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase bool
 		}
 		return nil, http.StatusInternalServerError, "delta_failed", err
 	}
+	collectMs := time.Since(collectStart).Milliseconds()
+	encodeStart := time.Now()
 	type wireBlob struct {
 		Size       int64  `json:"size"`
 		ObjectHash string `json:"objectHash"`
@@ -921,6 +924,9 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase bool
 	out := map[string]any{
 		"puts":    puts,
 		"deletes": deletes,
+		// Where the daemon's time went: the walk, reads and hashes of the collect, then the base64 encoding and the
+		// blob store writes. The JSON encoding of the answer comes after and is not in either.
+		"timing": map[string]int64{"collectMs": collectMs, "encodeMs": time.Since(encodeStart).Milliseconds()},
 	}
 	if res != nil {
 		out["deltaId"] = res.DeltaID

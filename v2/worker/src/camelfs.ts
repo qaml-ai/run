@@ -172,6 +172,11 @@ export interface CamelFsVmExecResult {
      * the live workspace (the daemon's baseline did not move) and the next command re-collects them.
      */
     error?: { code: string; message: string };
+    /**
+     * Where the checkpoint's time went, in ms per phase plus its size (lineage-do.ts ExecCommitTiming). A diagnostic:
+     * only on the live answer, absent from a replayed receipt and from older lineage DOs.
+     */
+    timing?: Record<string, number>;
   };
 }
 

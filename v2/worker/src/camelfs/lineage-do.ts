@@ -132,6 +132,8 @@ interface ContainerDeltaResponse {
   deltaId?: string;
   hasMore?: boolean;
   nextAfterPath?: string;
+  /** The daemon's own time for this chunk (daemons from 2026-12-05): the collect (walk, read, hash) and the encoding. */
+  timing?: { collectMs?: number; encodeMs?: number };
 }
 
 /** Tree edits staged from collected delta chunks; blobs are already durable when these exist. */
@@ -146,8 +148,15 @@ interface StagedWorkspaceDelta {
   timing: CommitTiming;
 }
 
-/** Milliseconds per phase of one checkpoint, and its size. The phases overlap: collects run while chunks stage. */
-interface CommitTiming {
+/**
+ * Milliseconds per phase of one checkpoint, and its size. The phases overlap: collects run while chunks stage. The
+ * Workers clock moves only across I/O, so CPU-only work (base64 decode, hashing, the SQLite transaction) shows up in
+ * the next phase that waits on I/O, not as its own: `decodeHashMs` and `hotWriteMs` read 0 in production.
+ */
+type CommitTiming = {
+  /** The daemon's collects (walk, read, hash) and encodings, all chunks, the one returned by /exec included. */
+  daemonCollectMs: number;
+  daemonEncodeMs: number;
   /** Time spent waiting for a chunk the daemon had not answered yet (not overlapped with staging). */
   collectWaitMs: number;
   decodeHashMs: number;
@@ -159,10 +168,21 @@ interface CommitTiming {
   bytes: number;
   blobs: number;
   blobBytes: number;
-}
+};
+
+/** One exec's checkpoint: CommitTiming plus the steps around it, from the exec's return (CamelFsVmExecResult.commit). */
+export type ExecCommitTiming = CommitTiming & {
+  chunks: number;
+  /** From /exec's answer to the first chunk staging (head lookup). */
+  gapMs: number;
+  stageMs: number;
+  publishMs: number;
+  /** From /exec's answer to the commit's end, the ack excluded. */
+  totalMs?: number;
+};
 
 function newCommitTiming(): CommitTiming {
-  return { collectWaitMs: 0, decodeHashMs: 0, admitMs: 0, largePutMs: 0, blobCopyMs: 0, hotWriteMs: 0, files: 0, bytes: 0, blobs: 0, blobBytes: 0 };
+  return { daemonCollectMs: 0, daemonEncodeMs: 0, collectWaitMs: 0, decodeHashMs: 0, admitMs: 0, largePutMs: 0, blobCopyMs: 0, hotWriteMs: 0, files: 0, bytes: 0, blobs: 0, blobBytes: 0 };
 }
 
 /** Runs fn over items with at most `limit` in flight; the first failure rejects once all started calls settled. */
@@ -2741,6 +2761,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       ...(collect ? { collect: DELTA_COLLECT_OPTIONS } : {}),
     });
     const durationMs = Math.max(Date.now() - startedAt, 1);
+    const execReturnedAt = Date.now();
+    let commitTiming: ExecCommitTiming | undefined;
     // Collecting and committing a large delta takes its own time; stay "active" through it.
     this.sql.exec(`UPDATE vms SET last_active_at = ? WHERE vm_id = ?`, Date.now(), vmId);
 
@@ -2806,6 +2828,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         const stageStart = Date.now();
         staged = await this.collectWorkspaceDelta(vmId, false, execOut.delta);
         const stageMs = Date.now() - stageStart;
+        commitTiming = { ...staged.timing, chunks: staged.chunks, gapMs: stageStart - execReturnedAt, stageMs, publishMs: 0 };
         if (staged.updates.length > 0) {
           const author = (req.commit?.author ?? "").trim() || `agent:${vm.holder}`;
           const message =
@@ -2813,9 +2836,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             `bash: ${req.command.replaceAll("\n", "; ").slice(0, 72)}`;
           const publishStart = Date.now();
           commitRes = await this.commitStagedDelta(vmId, author, message, staged, false, recordExec);
-          logEvent("camelfs_commit_timing", {
-            vmId, execId, chunks: staged.chunks, stageMs, publishMs: Date.now() - publishStart, ...staged.timing,
-          });
+          commitTiming.publishMs = Date.now() - publishStart;
         }
       } catch (err) {
         // The command ran: its exit status, output and VM time are kept whatever the checkpoint met. A VM lost now
@@ -2846,6 +2867,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     // meanwhile), so it is written now, with its VM time.
     if (!response) this.ctx.storage.transactionSync(() => recordExec(commitRes));
     const result = response as unknown as CamelFsVmExecResult;
+    if (commitTiming) {
+      // On the answer only (the receipt was written with the commit): a diagnostic, not part of the command's result.
+      const timing = { ...commitTiming, totalMs: Date.now() - execReturnedAt };
+      result.commit = { ...result.commit, timing };
+      logEvent("camelfs_commit_timing", { vmId, execId, ...timing });
+    }
 
     if (commitRes.changed && staged) {
       await this.ackWorkspaceDelta(vmId, staged);
@@ -2946,6 +2973,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         const chunk = await (ahead ?? collect(afterPath));
         ahead = null;
         staged.timing.collectWaitMs += Date.now() - waitStart;
+        staged.timing.daemonCollectMs += chunk.timing?.collectMs ?? 0;
+        staged.timing.daemonEncodeMs += chunk.timing?.encodeMs ?? 0;
         staged.chunks++;
         if (chunk.deltaId) staged.deltaIds.push(chunk.deltaId);
         else staged.twoPhase = false; // legacy daemon: it consumed the delta, there is nothing to ack
@@ -2988,6 +3017,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     blobsRead?: () => void,
   ): Promise<number> {
     const decodeStart = Date.now();
+    const updatesBefore = updates.length;
     for (const delPath of chunk.deletes ?? []) {
       const norm = exactWorkspacePath(delPath);
       if (seen.has(norm)) continue;
@@ -3044,7 +3074,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       });
     }
     timing.decodeHashMs += Date.now() - decodeStart;
-    timing.files += updates.length;
+    timing.files += updates.length - updatesBefore;
     timing.bytes += hot.reduce((n, b) => n + b.data.byteLength, 0) + large.reduce((n, b) => n + b.data.byteLength, 0);
     timing.blobs += blobs.length;
     timing.blobBytes += blobs.reduce((n, b) => n + b.size, 0);
