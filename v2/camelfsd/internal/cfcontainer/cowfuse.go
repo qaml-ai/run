@@ -449,7 +449,9 @@ type MountSession struct {
 	ovSeq        map[string]uint64 // per-path mutation sequence (ApplyOps) for two-phase acks
 	ovSeqCounter uint64
 	ovPending    pendingSet
-	ovInspect    *overlayInspect // optional test hook for whiteouts/opaque dirs without CAP_MKNOD
+	ovStat       map[string]statKey // stat of files known to match ovBaseline (statcache.go)
+	ovNow        func() time.Time   // scan clock; nil is time.Now (a test hook)
+	ovInspect    *overlayInspect    // optional test hook for whiteouts/opaque dirs without CAP_MKNOD
 
 	access  WorkspaceAccess
 	roBinds []string // read-only bind mounts over the overlay, unmounted (in reverse) before it

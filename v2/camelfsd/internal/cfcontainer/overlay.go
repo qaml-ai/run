@@ -250,6 +250,8 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 	dirLowerMap := make(map[string]string)
 	redirectedDirs := make(map[string]string)
 
+	// Taken before any stat: a change after a file's stat stamps a ctime at or after this (statcache.go).
+	scanStart := s.ovNowLocked()
 	root, err := safepath.OpenRoot(s.UpperDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -536,7 +538,13 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 		}
 
 		if mode.IsRegular() {
-			data, _, err := it.sourceRoot.ReadFileLimit(it.sourceRel, MaxDeltaFileBytes)
+			// Only upper files are cached: a file projected from a redirected lower dir has no stable stat here.
+			walkStat, statOK := statKeyOf(it.info)
+			statOK = statOK && it.sourceRoot == root
+			if statOK && s.ovStatHitLocked(rel, walkStat) {
+				continue // unchanged since its bytes were known to match the baseline
+			}
+			data, readInfo, err := it.sourceRoot.ReadFileLimit(it.sourceRel, MaxDeltaFileBytes)
 			if err != nil {
 				if isTransientUpperErr(err) {
 					continue
@@ -549,15 +557,20 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 			}
 			fullMode := S_IFREG | perm
 			sig := commitSig{hash: sha256.Sum256(data), mode: fullMode}
+			readStat, readOK := statKeyOf(readInfo)
+			cacheable := statOK && readOK && readStat == walkStat && !walkStat.racy(scanStart)
 			if prev, ok := s.ovBaseline[rel]; !ok || prev != sig {
 				res.Delta.Puts = append(res.Delta.Puts, DeltaPut{
 					Path: rel,
 					Mode: fullMode,
 					Data: data,
 				})
-				pend.updates = append(pend.updates, baselineUpdate{path: rel, sig: sig, seq: s.ovSeq[rel]})
+				pend.updates = append(pend.updates, baselineUpdate{path: rel, sig: sig, seq: s.ovSeq[rel], stat: walkStat, hasStat: cacheable})
 				budget.addFile(rel, int64(len(data)))
 				res.NextAfterPath = rel
+			} else if cacheable {
+				// The file matches what is already committed: its stat can stand for those bytes now, with no ack.
+				s.ovSetStatLocked(rel, walkStat)
 			}
 		}
 	}
@@ -586,8 +599,14 @@ func (s *MountSession) AckDelta(deltaID string) error {
 		}
 		if u.del {
 			delete(s.ovBaseline, u.path)
+			delete(s.ovStat, u.path)
 		} else {
 			s.ovBaseline[u.path] = u.sig
+			if u.hasStat {
+				s.ovSetStatLocked(u.path, u.stat)
+			} else {
+				delete(s.ovStat, u.path)
+			}
 		}
 	}
 	return nil
@@ -614,9 +633,12 @@ func (s *MountSession) PendingDeltas() int {
 	return s.ovPending.len()
 }
 
+// ovTouchLocked records a daemon-side mutation of rel (ApplyOps): later acks of earlier collects skip it, and its
+// cached stat no longer stands for the baseline.
 func (s *MountSession) ovTouchLocked(rel string) {
 	s.ovSeqCounter++
 	s.ovSeq[rel] = s.ovSeqCounter
+	delete(s.ovStat, rel)
 }
 
 // ApplyOps applies Worker API writes/deletes/moves directly into the live mounted workspace

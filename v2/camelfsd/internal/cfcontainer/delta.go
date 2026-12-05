@@ -71,6 +71,10 @@ type baselineUpdate struct {
 	del  bool
 	sig  commitSig
 	seq  uint64 // mutation sequence of path at collect time
+	// stat is the file's stat when it was read for sig, when it may be cached (hasStat): not racy and unchanged
+	// across the read. An ack keeps it with the baseline (statcache.go).
+	stat    statKey
+	hasStat bool
 }
 
 type pendingDelta struct {
