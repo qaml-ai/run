@@ -274,6 +274,13 @@ the other side (no protocol change).
   `/apply_ops` changed after they were collected. The Worker leaves them out of the commit (the newer write holds
   them), as the ack would.
 - `/mount` of a tree with a file or symlink that has descendants answers `422 invalid_tree` and mounts nothing.
+- A collect reads and hashes only the upper files whose stat (inode, size, mode, mtime, ctime) differs from the stat
+  the daemon kept when it last knew the file matched the committed baseline. It keeps a file's stat when the ack of
+  its put arrives, or at once when a collect finds the file equal to the baseline, and never for a file whose ctime is
+  within 2 s of the scan (it could change again in the same timestamp tick). File-tool writes clear the path's stat.
+  The cache lives in the daemon's memory: a restarted daemon hashes every file once again. A process that writes
+  through a long-lived shared `mmap` of a workspace file without moving its mtime is not seen until the file changes
+  otherwise (git has the same limit).
 
 `v2/camelfsd/scripts/readonly-e2e.sh` runs the attack list (writes, `git`, remount, unmount, user-namespace
 remounts, the overlay upper and FUSE lower, the setuid `fusermount3`) in the real image.
