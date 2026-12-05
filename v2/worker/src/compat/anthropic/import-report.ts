@@ -354,3 +354,29 @@ export class ReportBuilder {
   }
 }
 
+
+/** A kind of thing a dry run found not ready, and how many: the importer's demand signal (`compat_import_gap`). */
+export interface ImportGap {
+  /** `item:<kind>`, `tool:<kind>` or `model:<anthropic model>`: never an id, a path or a reason's text. */
+  kind: string;
+  status: "needs_action" | "dropped";
+  count: number;
+}
+
+/** At most this many gap kinds per import (the Analytics Engine points one dry run writes). */
+export const MAX_IMPORT_GAPS = 24;
+
+/** What the report says is not ready, by kind: needs_action items and models, needs_action or dropped tools. */
+export function importGaps(report: Pick<ImportReport, "items" | "models" | "tools">): ImportGap[] {
+  const counts = new Map<string, ImportGap>();
+  const add = (kind: string, status: ImportGap["status"]) => {
+    const key = `${kind}\u0000${status}`;
+    const gap = counts.get(key);
+    if (gap) gap.count++;
+    else counts.set(key, { kind, status, count: 1 });
+  };
+  for (const it of report.items) if (it.status === "needs_action") add(`item:${it.kind}`, "needs_action");
+  for (const m of report.models) if (m.status === "needs_action") add(`model:${m.anthropic_model.slice(0, 96)}`, "needs_action");
+  for (const t of report.tools) if (t.status === "needs_action" || t.status === "dropped") add(`tool:${t.kind}`, t.status);
+  return [...counts.values()].sort((a, b) => b.count - a.count).slice(0, MAX_IMPORT_GAPS);
+}

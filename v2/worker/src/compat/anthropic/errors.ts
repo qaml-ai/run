@@ -34,8 +34,10 @@ export function invalid(message: string): CompatError {
   return new CompatError(400, "invalid_request_error", message);
 }
 
+export const NOT_SUPPORTED_PREFIX = "Not supported by the camelRun Managed Agents compatibility API: ";
+
 export function notSupported(what: string): CompatError {
-  return new CompatError(400, "invalid_request_error", `Not supported by the camelRun Managed Agents compatibility API: ${what}`);
+  return new CompatError(400, "invalid_request_error", `${NOT_SUPPORTED_PREFIX}${what}`);
 }
 
 export function notFound(kind: string, id: string): CompatError {

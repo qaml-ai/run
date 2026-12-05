@@ -12,6 +12,8 @@
 import { waitForAgentDeletion, type AgentDeletionStatus } from "../../agent-deletion.ts";
 import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
+import { routePath } from "hono/route";
+import { noteCompatError, noteCompatTenant, recordCompatRequest } from "../request-analytics.ts";
 import { getAgentStub } from "../../agent-do.ts";
 import { MAX_PARKED_RESULT_BYTES } from "../../pi/custom-tool-parks.ts";
 import { CamelFsClient } from "../../camelfs.ts";
@@ -29,7 +31,7 @@ import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "../../camelf
 import type { SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import { vmSizesSupported } from "../../lib/vm-size.ts";
 import type { DirectHandlers } from "../anthropic/routes.ts";
-import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
+import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported, UNSUPPORTED_CODE, UNSUPPORTED_SUFFIX } from "./errors.ts";
 import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFile, readFileBytes, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
 import { importFromOpenAI } from "./importer.ts";
 import { expandEnvironmentTemplate, registerTemplateRoutes } from "./templates.ts";
@@ -191,6 +193,7 @@ async function context(c: C, internal: InternalFetch): Promise<Ctx> {
     throw new OpenAICompatError(403, "permission_error", "Use a tenant API key (cr_live_...); agent tokens cannot use the Agents API.", "insufficient_permissions");
   }
   assertTenantScope(auth);
+  noteCompatTenant(c.req.raw, auth.tenantId);
   return {
     env: c.env,
     exec: c.executionCtx as unknown as ExecutionContext,
@@ -1918,6 +1921,7 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
   }
   timing.mark("authorize");
   assertTenantScope(authorized.auth);
+  noteCompatTenant(c.req.raw, authorized.auth.tenantId);
   const claimed = authorized.claimed?.agentId;
   const spare = typeof claimed === "string" && AGENT_ID_RE.test(claimed) ? claimed : null;
   const ctx: Ctx = {
@@ -2219,13 +2223,49 @@ async function sessionTraces(ctx: Ctx, doc: SessionDoc): Promise<Json[]> {
 
 // ---- The app ----
 
+/**
+ * What a thrown error answered, for the request's `compat_request` point: a not-supported answer with what was not
+ * supported, any other by its code (`unknown_url`, `invalid_api_key`, a camelRun code such as `monthly_cap_exceeded`).
+ */
+function noteOpenAIError(c: C, err: unknown): void {
+  if (err instanceof OpenAICompatError) {
+    if (err.code === UNSUPPORTED_CODE) noteCompatError(c.req.raw, null, err.message.replace(UNSUPPORTED_SUFFIX, ""));
+    else noteCompatError(c.req.raw, err.code ?? err.type);
+    return;
+  }
+  noteCompatError(c.req.raw, extractApiError(err)?.code ?? null);
+}
+
 export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHandlers): Hono<{ Bindings: Env }> {
   const app = new Hono<{ Bindings: Env }>();
+  // Every request is one `compat_request` Analytics Engine point (`compat/request-analytics.ts`).
+  app.use("*", async (c, next) => {
+    const started = Date.now();
+    await next();
+    let waitUntil: ((p: Promise<unknown>) => void) | undefined;
+    try {
+      const exec = c.executionCtx;
+      waitUntil = (p) => exec.waitUntil(p);
+    } catch {
+      waitUntil = undefined;
+    }
+    recordCompatRequest(c.env, waitUntil, {
+      vendor: "openai",
+      request: c.req.raw,
+      method: c.req.method,
+      routePath: routePath(c),
+      path: c.req.path,
+      status: c.res.status,
+      durationMs: Date.now() - started,
+      fallbackErrorCode: typeForStatus,
+    });
+  });
   type Handler = (ctx: Ctx, c: C) => Promise<Response>;
   const h = (fn: Handler) => async (c: C) => {
     try {
       return await fn(await context(c, internal), c);
     } catch (err) {
+      noteOpenAIError(c, err);
       return errorResponse(err);
     }
   };
@@ -2294,6 +2334,7 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     try {
       return await createSessionFast(c, internal, direct);
     } catch (err) {
+      noteOpenAIError(c, err);
       return errorResponse(err);
     }
   });

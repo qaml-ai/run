@@ -60,9 +60,12 @@ export function notFound(what: string, id: string): OpenAICompatError {
   return new OpenAICompatError(404, "not_found_error", `No ${what} found with id '${id}'.`, "not_found");
 }
 
+export const UNSUPPORTED_CODE = "unsupported_parameter";
+export const UNSUPPORTED_SUFFIX = " is not supported by camelRun's OpenAI Agents API compatibility layer.";
+
 /** A field or endpoint camelRun does not implement. Always a clear 400, never a silent no-op. */
 export function unsupported(what: string, param: string | null = null): OpenAICompatError {
-  return new OpenAICompatError(400, "invalid_request_error", `${what} is not supported by camelRun's OpenAI Agents API compatibility layer.`, "unsupported_parameter", param);
+  return new OpenAICompatError(400, "invalid_request_error", `${what}${UNSUPPORTED_SUFFIX}`, UNSUPPORTED_CODE, param);
 }
 
 export function errorBody(status: number, type: OpenAIErrorType, message: string, code: string | null, param: string | null) {

@@ -439,6 +439,67 @@ Bots tenant, any of these holds a day after the rollout:
   Object's soft limit (on 2026-12-01 the busiest tenant peaked at 32 runs a minute, about 3 calls a second);
 - failed report calls other than `missing_method` above 1% of report calls.
 
+## Vendor facade requests
+
+Every request to the Claude Managed Agents facade (`/anthropic`) and the OpenAI Agents facade (`/openai/v1`) writes
+one `compat_request` point to `camelrun_runs_prod` (`worker/src/compat/request-analytics.ts`), so we can see which
+vendor routes customers call, which fail, and what they ask for that camelRun does not support:
+
+| Column | `compat_request` |
+| --- | --- |
+| `index1`, `blob2` | tenant whose key the facade verified; `""` without one. A 404 or not-supported answer (which needs no key) verifies a `cr_live_` key after the response, in `waitUntil`, so it still names the tenant that asked |
+| `blob3` | vendor: `anthropic` or `openai` |
+| `blob4` | method |
+| `blob5`, `double12` | HTTP status (text, number) |
+| `blob6` | the route **template** Hono matched (`/v1/sessions/:id/events`). A request no route matched is `unmatched:` and its path with every segment that is not a plain lowercase word (or `v1`) replaced by `:id` |
+| `blob7` | error code on a 4xx/5xx: `not_supported` (either vendor), `route_not_found` (no route matched), a camelRun code (`monthly_cap_exceeded`), else the vendor's error code or type (`invalid_api_key`, `not_found_error`) |
+| `blob8` | for `not_supported`, what was not supported, with ids, numbers and quoted values replaced (`'*'`, `N`) except quoted lowercase words (`'document'`) |
+| `double1` | ms to the response's headers (a stream's first byte, not its end) |
+
+It never holds a body, a header, a query string, a raw path or content. The `console.log` "anthropic compat request"
+line is unchanged.
+
+A Managed Agents import **dry run** (`POST /anthropic/v1/_camelrun/import`, `dry_run: true`) also writes what it found
+not ready, one `compat_import_gap` point per kind (at most 24): `blob3` = `anthropic`, `blob6` = `item:<kind>`
+(`item:file`, `item:vault`, `item:environment`, ...), `tool:<kind>` (`tool:skill`, `tool:mcp_server`, ...) or
+`model:<Anthropic model>`, `blob5` = `needs_action` or `dropped`, `double12` = how many.
+
+Top unsupported or unmatched routes by tenant count over 30 days (the demand signal for the facades):
+
+```sql
+SELECT blob3 AS vendor, blob4 AS method, blob6 AS route, blob7 AS code, blob8 AS reason,
+  COUNT(DISTINCT index1) AS tenants, SUM(_sample_interval) AS requests
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '30' DAY AND blob1 = 'compat_request'
+  AND (blob7 IN ('not_supported', 'route_not_found') OR blob5 = '404') AND index1 != ''
+GROUP BY vendor, method, route, code, reason
+ORDER BY tenants DESC, requests DESC LIMIT 50
+```
+
+`404` also catches routes that matched but named a missing object (`not_found_error`); add
+`AND blob7 != 'not_found_error'` (Anthropic) `AND blob7 != 'not_found'` (OpenAI) to keep only missing routes. Drop
+`AND index1 != ''` to include callers without a valid key.
+
+Facade traffic, errors and latency by route over the last day:
+
+```sql
+SELECT blob3 AS vendor, blob4 AS method, blob6 AS route, SUM(_sample_interval) AS requests,
+  SUM(IF(double12 >= 400, _sample_interval, 0)) AS errors,
+  quantileExactWeighted(0.5)(double1, _sample_interval) AS p50_ms, quantileExactWeighted(0.95)(double1, _sample_interval) AS p95_ms
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '1' DAY AND blob1 = 'compat_request'
+GROUP BY vendor, method, route ORDER BY requests DESC LIMIT 50
+```
+
+What import dry runs found not ready, by tenant count over 30 days:
+
+```sql
+SELECT blob6 AS gap, blob5 AS status, COUNT(DISTINCT index1) AS tenants, SUM(_sample_interval * double12) AS items
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '30' DAY AND blob1 = 'compat_import_gap'
+GROUP BY gap, status ORDER BY tenants DESC, items DESC LIMIT 50
+```
+
 ## Workers Logs volume and sampling
 
 `camelrun-v2-prod` keeps logs for 10% of invocations, with invocation logs off (`0b4c2f592`, 2026-12-01). That change
