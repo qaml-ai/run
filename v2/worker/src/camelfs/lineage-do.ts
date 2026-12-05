@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { isSuspensionEnforced, suspensionError } from "../abuse-controls.ts";
 import { randomId } from "../crypto.ts";

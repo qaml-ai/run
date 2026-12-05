@@ -1,0 +1,61 @@
+{
+  // PROTOTYPE, NOT DEPLOYED (docs/perf/do-script-split-2026-12-05.md). The camelfs Worker script of the DO split:
+  // CamelfsLineageDO, CamelfsContainerDO and the container's outbound gateways, moved out of camelrun-v2-pilot so a
+  // cold Lineage or Container isolate loads ~250 KiB instead of ~4.3 MB. camelrun-v2-pilot keeps everything else and
+  // binds these two classes with script_name "camelrun-v2-pilot-camelfs".
+  //
+  // Data moves with Cloudflare's `exports` transfer (four deploys, see the doc): this file is step 2 ("receive"). Step 4
+  // turns both entries into live { "type": "durable-object", "storage": "sqlite" } entries and adds the bindings below
+  // without script_name. Secrets this script needs (set with `wrangler secret put -c` before step 3): VAULT_SECRET,
+  // CAMELFS_SIGNING_KEY, CAMELFS_CONTAINER_TOKEN when the pilot sets it.
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "camelrun-v2-pilot-camelfs",
+  "main": ".split-camelfs/index.js",
+  "build": { "command": "node scripts/split-build.mjs --entry worker/src/entry-camelfs.ts --outdir worker/.split-camelfs" },
+  "no_bundle": true,
+  "find_additional_modules": true,
+  "base_dir": ".split-camelfs",
+  "rules": [{ "type": "ESModule", "globs": ["**/*.js"], "fallthrough": false }],
+  "compatibility_date": "2026-11-05",
+  "compatibility_flags": ["nodejs_compat", "enhanced_error_serialization"],
+  // The camelfs code's vars, the same values as worker/wrangler.pilot.jsonc (keep in step; check-worker-config should
+  // compare them once this ships).
+  "vars": {
+    "OPS_INTERNAL_DOMAINS": "camelai.com,qaml.ai",
+    "NEW_TENANT_QUOTAS_ENABLED": "false",
+    "AUTO_SUSPEND_ENABLED": "true",
+    "AUTO_SUSPEND_MODE": "log",
+    "STRIPE_MODE": "test",
+    "CAMELFS_BACKEND": "cloudflare",
+    "CAMELFS_CONTAINER_INSTANCE": "standard-2",
+    "CAMELFS_VM_SIZES": "on"
+  },
+  "r2_buckets": [{ "binding": "CAMELFS_BUCKET", "bucket_name": "camelrun-v2-pilot-camelfs" }],
+  "durable_objects": {
+    "code_update_strategy": { "mode": "deferred", "max_delay": 86400 },
+    "bindings": [
+      // Lineage and Container DOs call TenantDO (abuse checks, metering), which stays in the front script.
+      { "name": "TENANT_DO", "class_name": "TenantDO", "script_name": "camelrun-v2-pilot" }
+      // Step 4 adds { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO" } and
+      // { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO" }: Cloudflare's transfer flow binds the
+      // class on the target only after the source's commit deploy has fully rolled out.
+    ]
+  },
+  "containers": [
+    {
+      // Containers bind to a class in the script that exports it. Whether the existing application
+      // ("camelrun-v2-pilot") follows the namespace in a transfer is undocumented: test on a throwaway pair first.
+      "name": "camelrun-v2-pilot-camelfs",
+      "class_name": "CamelfsContainerDO",
+      "scheduling_policy": "durable_object",
+      "images": { "camelfs": { "dockerfile": "../camelfsd/Dockerfile.cf-container" } }
+    }
+  ],
+  "exports": {
+    "CamelfsLineageDO": { "type": "durable-object", "state": "expecting-transfer", "storage": "sqlite", "transfer_from": "camelrun-v2-pilot" },
+    "CamelfsContainerDO": { "type": "durable-object", "state": "expecting-transfer", "storage": "sqlite", "transfer_from": "camelrun-v2-pilot" }
+  },
+  "account_id": "85bbd288051330fb51ee1c86031a299b",
+  "workers_dev": false,
+  "preview_urls": false
+}

@@ -10,3 +10,6 @@ camelfsd/bin/
 .dev.vars
 .perf/
 worker/.split/
+worker/.split-*/
+worker/.do-entries/
+worker/.do-closure/

@@ -5,9 +5,10 @@ import { testOverrideUrl } from "./lib/runtime-env.ts";
 import { timingSafeEqual } from "node:crypto";
 import { redactDetail } from "./lib/voice-socket.ts";
 import { NO_USAGE, realtimePrice, type RealtimePrice, type RealtimeUsage } from "./lib/realtime-provider.ts";
-import { getAgentStub } from "./agent-do.ts";
+import { getAgentStub } from "./agent/shared.ts";
 import { logSettlementFailure } from "./settlement.ts";
-import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
+import { platformCreditReserve } from "./tenant/shared.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
 import { enqueueWebhookEvent } from "./webhooks.ts";
 import {
