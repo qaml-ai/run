@@ -19,17 +19,18 @@ writes its numbers to the job summary.
 Cold start fails when the head's median is:
 
 1. above `ceilingMs`, whatever else; or
-2. more than `tolerance` (10%) above `medianMs`, unless the base measured in the same run is above that limit too.
-   The baseline is measured on GitHub's `ubuntu-latest` runner, where CI runs it. A pool sprite is slower (about 314
-   ms against 187 ms), so `scripts/sprite-ci` runs are judged by this rule, and a main that has drifted would
-   otherwise fail every PR. In that case the head is judged against the base alone; or
-3. more than `tolerance` above the base measured in the same run.
+2. more than `baseTolerance` (5%) above the base measured in the same run, or `baseSlackMs` (8 ms) when that is more.
+   This is the main gate: base and head run interleaved on the same machine, so the runner's speed cancels out; or
+3. more than `tolerance` (25%) above `medianMs`, unless the same-run base is above that limit too (a slower runner,
+   or a main that has drifted: the base decides then). This only guards against slow drift. A GitHub runner's speed
+   alone moves the absolute number by more than 10%: on 2026-12-05 main measured 161.1 ms on one runner against the
+   146.6 ms baseline from another, and a +0.4% head failed the former 10% absolute limit.
 
 In CI the base is the PR's base commit (on a push to main, the previous main). The job checks it out next to the
 head, builds its bundle, and runs base and head interleaved (base, head, base, head…) on the same runner, so machine
 noise hits both. Startup on one machine still moves between rounds of 5: on a GitHub runner the base and head of a
 no-op change measured 185.5 and 186.8 ms (runs from 180 to 196 ms); on a pool sprite two identical trees measured 322
-and 341 ms. 10% keeps that from failing PRs, and a round over budget is measured again (`runs`
+and 341 ms. 5% (8 ms at least) keeps that from failing PRs, and a round over budget is measured again (`runs`
 + 1 more, an odd total) and judged on all runs before the job fails. `scripts/sprite-ci` compares with the merge base of the ref and
 `origin/main`, which `scripts/perf-base.sh` fetches from GitHub on the sprite.
 
@@ -37,8 +38,8 @@ Bundle sizes are deterministic, so they are judged against the baseline alone: r
 under `ceilingGzipKiB`. Ceilings sit well under Cloudflare's limits (10 MB compressed on Workers Paid; 1 s startup
 CPU).
 
-Many changes each under 10% can still add up. The baseline does not move by itself: once main is 10% over it, the
-next PR that grows the number fails, and someone has to decide.
+Many changes each under 5% can still add up. The baseline does not move by itself: once main is 25% over it on the
+runner that measures, the next PR that grows the number fails, and someone has to decide.
 
 ## Updating a baseline on purpose
 
@@ -47,7 +48,8 @@ When a change is worth the cost (or makes things faster and you want to keep the
 1. Measure on the machine the baseline names. In CI that is the `v2-perf` job; its summary prints every number.
 2. Write the new numbers. Either edit the JSON by hand from the job summary, or run
    `npm run perf:budget -- --write-baseline --measured-on "github ubuntu-latest"` (from `v2/`, with the console built). It
-   rewrites `medianMs`, the bundle sizes, `measuredOn`, `measuredAt` and `commit`, and keeps `tolerance`,
+   rewrites `medianMs`, the bundle sizes, `measuredOn`, `measuredAt` and `commit`, and keeps the tolerances (`tolerance`,
+   `baseTolerance`, `baseSlackMs`),
    `ceilingMs` and `ceilingGzipKiB`.
 3. Commit the JSON in the same PR as the change, and say in the PR why the cost is worth it, with the before and
    after numbers.

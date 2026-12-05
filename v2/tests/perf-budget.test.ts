@@ -21,7 +21,9 @@ const startupBaseline: StartupBaseline = {
   config: "worker/wrangler.production.jsonc",
   runs: 5,
   medianMs: 300,
-  tolerance: 0.1,
+  tolerance: 0.25,
+  baseTolerance: 0.05,
+  baseSlackMs: 8,
   ceilingMs: 700,
   measuredOn: "test",
   measuredAt: "2026-12-04",
@@ -42,6 +44,9 @@ test("a baseline with a missing field is an error, not a default", () => {
   assert.throws(() => parseStartupBaseline(noTolerance), PerfBudgetError);
   assert.throws(() => parseStartupBaseline({ ...startupBaseline, runs: 4 }), /odd/);
   assert.throws(() => parseStartupBaseline({ ...startupBaseline, tolerance: 10 }), /between 0 and 1/);
+  assert.throws(() => parseStartupBaseline({ ...startupBaseline, baseTolerance: 2 }), /"baseTolerance" must be between 0 and 1/);
+  const { baseSlackMs: _s, ...noSlack } = startupBaseline;
+  assert.throws(() => parseStartupBaseline(noSlack), /baseSlackMs/);
   assert.throws(() => parseBundleBaseline({ tolerance: 0.1, measuredAt: "x", commit: "x", workers: {} }), /no workers/);
   assert.throws(() => parseBundleBaseline({ tolerance: 0.1, measuredAt: "x", commit: "x", workers: { w: { config: "c", rawKiB: 1, gzipKiB: 1 } } }), /ceilingGzipKiB/);
 });
@@ -70,23 +75,33 @@ test("startup: within the baseline passes", () => {
   assert.equal(j.verdict, "pass");
   assert.equal(j.headMs, 305);
   assert.equal(j.baseMs, 301);
-  assert.equal(j.limitMs, 330);
+  assert.equal(j.limitMs, 375);
 });
 
-test("startup: over the baseline fails when the base is within it", () => {
-  const j = judgeStartup(startupBaseline, [340, 340, 340], [320, 320, 320]);
-  assert.equal(j.verdict, "fail");
-  assert.match(j.failures.join("\n"), /over the baseline 300 ms \(limit 330 ms\)/);
-  assert.equal(j.failures.length, 1, "+6% over the base alone does not fail");
+test("startup: the same-run base is the main gate: over it by more than 5% (8 ms at least) fails", () => {
+  // +6% over the base fails even within the baseline.
+  const over = judgeStartup(startupBaseline, [340, 340, 340], [320, 320, 320]);
+  assert.equal(over.verdict, "fail");
+  assert.match(over.failures.join("\n"), /over the base measured in this run, 320 ms \(limit 336 ms/);
+  // +5% passes; on a fast tree the 8 ms slack applies (100 + 8 ms, not 105).
+  assert.equal(judgeStartup(startupBaseline, [336, 336, 336], [320, 320, 320]).verdict, "pass");
+  assert.equal(judgeStartup({ ...startupBaseline, medianMs: 100 }, [107.9, 107.9, 107.9], [100, 100, 100]).verdict, "pass");
+  assert.equal(judgeStartup({ ...startupBaseline, medianMs: 100 }, [108.1, 108.1, 108.1], [100, 100, 100]).verdict, "fail");
 });
 
-test("startup: a slow runner (base over the baseline too) is judged against the base", () => {
-  const pass = judgeStartup(startupBaseline, [470, 470, 470], [450, 450, 450]);
-  assert.equal(pass.verdict, "pass");
-  assert.match(pass.notes.join("\n"), /runner is slower or main has drifted/);
-  const fail = judgeStartup(startupBaseline, [500, 500, 500], [450, 450, 450]);
-  assert.equal(fail.verdict, "fail");
-  assert.match(fail.failures.join("\n"), /over the base measured in this run, 450 ms/);
+test("startup: a slower runner does not fail a change that matches its base (2026-12-05: 161.7 vs 161.1 ms, baseline 146.6)", () => {
+  const b = { ...startupBaseline, medianMs: 146.6 };
+  const j = judgeStartup(b, [161.7, 160.9, 162.3, 161.5, 162], [161.1, 160.4, 161.9, 161.3, 160.8]);
+  assert.equal(j.verdict, "pass", j.failures.join("\n"));
+});
+
+test("startup: drift over the baseline by more than 25% fails unless the base drifted too", () => {
+  const drift = judgeStartup(startupBaseline, [380, 380, 380], [370, 370, 370]);
+  assert.equal(drift.verdict, "fail", "the base is within 25%: the head drifted");
+  assert.match(drift.failures.join("\n"), /over the baseline 300 ms \(limit 375 ms\)/);
+  const slow = judgeStartup(startupBaseline, [470, 470, 470], [460, 460, 460]);
+  assert.equal(slow.verdict, "pass");
+  assert.match(slow.notes.join("\n"), /runner is slower or main has drifted/);
 });
 
 test("startup: the ceiling fails whatever the base says", () => {
@@ -96,9 +111,9 @@ test("startup: the ceiling fails whatever the base says", () => {
 });
 
 test("startup: without a base, the baseline decides and the summary says so", () => {
-  const j = judgeStartup(startupBaseline, [331, 331, 331], null);
+  const j = judgeStartup(startupBaseline, [376, 376, 376], null);
   assert.equal(j.verdict, "fail");
-  const md = renderStartupSummary(startupBaseline, j, [331, 331, 331], null);
+  const md = renderStartupSummary(startupBaseline, j, [376, 376, 376], null);
   assert.match(md, /### Worker cold start: \*\*FAIL\*\*/);
   assert.match(md, /no base was measured/);
   assert.doesNotMatch(md, /\| base \|/);
