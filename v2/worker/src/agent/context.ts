@@ -59,6 +59,8 @@ export interface AgentInternals {
   eventSeqReservedUntil: number;
   eventSeqLoaded: boolean;
   ephemeralEvents: AgentEventRecord[];
+  /** Finished run records served to polling (agent/runs.ts getRun), most recently used last. */
+  finishedRuns: Map<string, runs.CachedRunRecord>;
   readonly lastRunActivityAt: Map<string, number>;
   repoProvisioning?: Promise<{ repoId: string; lineage: string; branch: string }>;
   /** In-flight creations of the agent's own lineage (workspace.createReservedLineage), by lineage id. */

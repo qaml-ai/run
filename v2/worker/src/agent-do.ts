@@ -66,6 +66,7 @@ export class AgentDO extends DurableObject<Env> {
   private eventSeqReservedUntil = 0;
   private eventSeqLoaded = false;
   private ephemeralEvents: AgentEventRecord[] = [];
+  private finishedRuns = new Map<string, runs.CachedRunRecord>();
   private readonly lastRunActivityAt = new Map<string, number>();
   private repoProvisioning?: Promise<{ repoId: string; lineage: string; branch: string }>;
   private readonly lineageCreation = singleFlight<string, { lineage: string; defaultRef: string; commit: string }>();

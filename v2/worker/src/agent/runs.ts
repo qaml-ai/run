@@ -956,16 +956,59 @@ export async function appendPassiveNote(t: Agent, text: string, meta?: Record<st
   return { ok: true };
 }
 
+/** A finished run's record, kept while its version stands (getRun). */
+export interface CachedRunRecord {
+  version: number;
+  record: RunRecord;
+}
+
+/** Finished run records an AgentDO keeps for polling, and the largest it keeps (text and tool-call characters). */
+export const FINISHED_RUN_CACHE_SIZE = 16;
+export const FINISHED_RUN_CACHE_MAX_CHARS = 64 * 1024;
+
+const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
+
+/**
+ * One run's record. Clients poll `GET /v2/agents/:key/runs/:id`, mostly for runs that already ended
+ * (docs/perf/worker-profile-2026-12-05.md, hotspot 4): a finished run's record is kept in memory, keyed by its
+ * `row_version` (which every change to its row or inputs bumps, agent/storage.ts), and served while that version
+ * stands. A running run, or a row without a version yet, is always read.
+ */
 export async function getRun(t: Agent, runId: string, byIdempotencyKey = false): Promise<RunRecord> {
   t.ensureSql();
-  if (byIdempotencyKey) {
-    const row = t.ctx.storage.sql
-      .exec<{ id: string }>("SELECT id FROM runs WHERE idempotency_key = ?1", runId)
-      .toArray()[0];
-    if (!row) throw new ApiError(404, "run_not_found", "No run for that idempotency key");
-    return t.materializeRunRecord(row.id);
+  const head = t.ctx.storage.sql
+    .exec<{ id: string; status: string; row_version: number | null }>(
+      byIdempotencyKey
+        ? "SELECT id, status, row_version FROM runs WHERE idempotency_key = ?1"
+        : "SELECT id, status, row_version FROM runs WHERE id = ?1 LIMIT 1",
+      runId,
+    )
+    .toArray()[0];
+  if (!head) {
+    throw byIdempotencyKey
+      ? new ApiError(404, "run_not_found", "No run for that idempotency key")
+      : new ApiError(404, "run_not_found", `Run '${runId}' not found`);
   }
-  return t.materializeRunRecord(runId);
+  const cacheable = TERMINAL_STATUSES.has(head.status) && head.row_version !== null;
+  if (cacheable) {
+    const hit = t.finishedRuns.get(head.id);
+    if (hit && hit.version === head.row_version) {
+      // Most recently used last.
+      t.finishedRuns.delete(head.id);
+      t.finishedRuns.set(head.id, hit);
+      return hit.record;
+    }
+  }
+  const record = t.materializeRunRecord(head.id);
+  if (cacheable && record.status === head.status) {
+    const chars = (record.text?.length ?? 0) + JSON.stringify(record.toolCalls ?? []).length + JSON.stringify(record.output ?? null).length;
+    t.finishedRuns.delete(head.id);
+    if (chars <= FINISHED_RUN_CACHE_MAX_CHARS) {
+      t.finishedRuns.set(head.id, { version: head.row_version!, record });
+      while (t.finishedRuns.size > FINISHED_RUN_CACHE_SIZE) t.finishedRuns.delete(t.finishedRuns.keys().next().value!);
+    }
+  }
+  return record;
 }
 
 /** What getRunState answers. With `since`: `runs` holds only the window's runs changed since that version (and every
