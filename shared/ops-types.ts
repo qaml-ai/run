@@ -734,6 +734,20 @@ export interface AdminCustomerHealth {
    */
   agents: { listed: number; with_runs: number; read: number; ever_succeeded: number; truncated: boolean };
   attention: { score: number; reasons: AdminAttentionReason[] };
+  /**
+   * Account mode, only while RUN_FOLLOWUP_TENANT_IDS is set (absent otherwise): completed runs by what the customer did
+   * next (Analytics Engine `run_followup`, written in the window). `rate`: regretted / completed; `coverage`: completed
+   * runs with any follow-up signal / completed. Null for an account outside the allowlist or without analytics.
+   */
+  silent_failure_rate?: {
+    rate: number | null;
+    coverage: number | null;
+    completed: number;
+    with_signal: number;
+    accepted: number;
+    regretted: number;
+    abandoned: number;
+  } | null;
 }
 
 export interface AdminCustomerHealthReport {

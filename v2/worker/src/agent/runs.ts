@@ -2,6 +2,8 @@
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import { scheduleKeepResident } from "./maintenance.ts";
+import { emitRunFollowups } from "./followup.ts";
+import { runFollowupEnabled } from "../run-followup.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { parseRunBrowserCredentials } from "../browser-session/origin-credentials.ts";
 import { browserLoopbackAllowed } from "../browser-session/engine.ts";
@@ -541,6 +543,8 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     runId,
     queueMode: cfg.queue.mode,
   });
+  // Allowlisted tenants only (RUN_FOLLOWUP_TENANT_IDS): the runs before this one are classified by what came next.
+  if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
 
   const generation = t.storageGeneration;
   const settlement = wait ? t.waitForRunSettlement(runId) : undefined;
