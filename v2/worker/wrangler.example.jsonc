@@ -35,8 +35,6 @@
     "NEW_TENANT_QUOTAS_ENABLED": "true",
     "AUTO_SUSPEND_ENABLED": "true",
     "AUTO_SUSPEND_MODE": "log",
-    // MCP and webhook tool headers sealed at rest (seal). Upgrading from before sealing: read for one deploy first.
-    "TOOL_HEADER_SEALING": "seal",
     // test until you take payments with a live Stripe key.
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",

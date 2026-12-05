@@ -632,23 +632,6 @@ test("auto top-up through the Worker, TenantDO alarm and signed webhook", { time
     assert.equal((await a.turnOn({}, 409)).error.code, "monthly_cap_required");
   });
 
-  await t.test("new Worker with old TenantDO hides the field, returns 503 and fails dispute delivery", async () => {
-    const headers = { authorization: "Bearer cr_live_tnt_legacy.fixture", "x-old-do": "1" };
-    const old = await h.call("/v2/billing", "GET", undefined, headers);
-    assert.equal("autoTopUp" in old, false);
-    for (const [method, path] of routes) {
-      assert.equal((await h.call("/v2/billing/auto-top-up" + path, method, method === "GET" ? undefined : {}, headers, 503)).error.code, "auto_top_up_unavailable");
-    }
-    const pi = h.manual("tnt_legacy");
-    await h.webhook("charge.dispute.created", { payment_intent: pi.id }, headers, 503);
-    assert.deepEqual(await h.webhook("charge.dispute.created", { payment_intent: pi.id }, { ...headers, ...workerOff }), { received: true });
-    const a = await h.account();
-    assert.equal((await a.unlock(undefined, headers, 503)).error.code, "auto_top_up_unavailable");
-    for (const method of ["GET", "PATCH"]) {
-      await h.call(base, method, method === "GET" ? undefined : { enabled: false }, { ...headers, ...workerOff }, 404);
-    }
-  });
-
   await t.test("the flag-off Worker forwards state, turn-off, disputes and automatic refunds to an enrolled DO", async () => {
     const a = await h.account(0), headers = { ...a.headers("reader"), ...workerOff };
     await a.save();

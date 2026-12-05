@@ -5,7 +5,7 @@ import { openSecret, randomId, signStandardWebhook, signWebhookPayload, vaultSec
 import { CMA_WEBHOOK_TEST_EVENT, cmaWebhookData, cmaWebhookEnvelope } from "./compat/anthropic/webhook-events.ts";
 import { DISABLED_INVALID_ADDRESS, DISABLED_REDIRECT } from "./compat/anthropic/webhook-store.ts";
 import type { WebhookDelivery, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant-do.ts";
-import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type QueueMessagePayload } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 
@@ -72,12 +72,7 @@ export async function updateWebhookRecord(env: Env, tenantId: string, webhookId:
   }
   if (!Object.keys(patch).length) throw new ApiError(400, "invalid_request", "Send at least one of url, events or enabled");
 
-  const hook = await getTenantStub(env, tenantId).updateWebhook(webhookId, patch).catch(error => {
-    if (isMissingRpcMethod(error, "updateWebhook")) {
-      throw new ApiError(503, "webhook_update_unavailable", "Changing a webhook isn't available on this account yet. Try again later today.");
-    }
-    throw error;
-  });
+  const hook = await getTenantStub(env, tenantId).updateWebhook(webhookId, patch);
   if (!hook) throw new ApiError(404, "not_found", "Webhook not found");
   return hook;
 }
@@ -312,12 +307,7 @@ async function recordDeliveries(
 /** `POST /v2/webhooks/:id/test` (V2-L19): one signed `webhook.test` event to that webhook only, paused or not. */
 export async function sendWebhookTest(env: Env, tenantId: string, webhookId: string): Promise<WebhookDelivery> {
   const tenant = getTenantStub(env, tenantId);
-  const hook = await tenant.getWebhookTarget(webhookId).catch(error => {
-    if (isMissingRpcMethod(error, "getWebhookTarget")) {
-      throw new ApiError(503, "webhook_test_unavailable", "Sending a test event isn't available on this account yet. Try again later today.");
-    }
-    throw error;
-  });
+  const hook = await tenant.getWebhookTarget(webhookId);
   if (!hook) throw new ApiError(404, "not_found", "Webhook not found");
 
   const item: WebhookMessage = {

@@ -164,12 +164,11 @@ export function abuseControlsSuite(engine: DurableTaskEngine): void {
     }
   });
 
-  await t.test("recovery Workflow: joined by instance id, a transient resume failure retried, refused on old code until it updates",async()=>{
+  await t.test("recovery Workflow: joined by instance id, a transient resume failure retried",async()=>{
     const tenant="wf-recovery",vm="wf-vm";
     await call(tenant,"init",{id:tenant});
     await call(tenant,"vm",{id:vm});
     await call(tenant,"suspend");
-    await call(tenant,"old-code",{on:true});
     await call(tenant,"vm-fail-resume-times",{id:vm,times:1});
     type Started=AbuseStatus&{workflow:{instanceId:string;status:string}|null};
     const first=await call<Started>(tenant,"unsuspend-start");
@@ -178,12 +177,6 @@ export function abuseControlsSuite(engine: DurableTaskEngine): void {
     assert.equal(first.workflow!.status,"started");
     assert.equal(second.workflow!.instanceId,first.workflow!.instanceId,"a second unsuspend joins the running recovery");
     assert.equal(second.workflow!.status,"joined");
-    // On old code every step refuses (retryably): nothing is resumed and the account stays suspended.
-    await new Promise(resolve=>setTimeout(resolve,2_500));
-    assert.equal((await call<{calls:number}>(tenant,"vm-resume-calls",{id:vm})).calls,0);
-    assert.equal((await call(tenant,"status")).suspended,true);
-    assert.deepEqual((await call<{open:string[]}>(tenant,"abuse-workflows")).open,[first.workflow!.instanceId]);
-    await call(tenant,"old-code",{on:false});
     type Record={finishedAt:number|null;outcomes:Array<{vmId:string;ok:boolean}>|null};
     let record:Record;
     const until=Date.now()+30_000;
@@ -216,7 +209,6 @@ export function abuseControlsSuite(engine: DurableTaskEngine): void {
     assert.deepEqual(record.outcomes?.map(vm=>[vm.vmId,vm.ok]),[["evict-a",true],["evict-b",true]]);
     const seen=await call<{attempts:Record<string,number[]>;evictions:number}>(tenant,"task-attempts",{task:"abuse_unsuspend",id:instanceId});
     assert.equal(seen.evictions,1,"the object was aborted mid-flow");
-    assert.equal(seen.attempts["tenant capability"]?.length,1,"a completed step is not re-run after the eviction");
     assert.equal(seen.attempts["resume vm evict-a"]?.length,1);
     assert.equal(seen.attempts["resume vm evict-b"]?.length,2,"the interrupted attempt, then its retry");
     assert.equal(seen.attempts["record outcome and alert"]?.length,1);
@@ -361,18 +353,12 @@ export function abuseControlsSuite(engine: DurableTaskEngine): void {
     }
   });
 
-  await t.test("switching to log mode ignores old suspension and missing observer RPCs fail open",async()=>{
+  await t.test("switching to log mode ignores old suspension",async()=>{
     const tenant="observe-old-state",id="old-state-vm";
     await call(tenant,"init",{id:tenant});
     await call(tenant,"vm",{id});
     await call(tenant,"suspend");
     await call(tenant,"config",{config:{NEW_TENANT_QUOTAS_ENABLED:"false",AUTO_SUSPEND_ENABLED:"true",AUTO_SUSPEND_MODE:"log"}});
-    await call(tenant,"vm-legacy-observation",{id,legacy:true});
-    await call(tenant,"alarm");
-    assert.equal((await call<{calls:number}>(tenant,"vm-stats-calls",{id})).calls,0,"old RPCs must not fall back to mutating telemetry");
-    assert.equal((await call<{calls:number}>(tenant,"vm-stop-calls",{id})).calls,0);
-    assert.equal((await call<{vms:number}>(tenant,"state-counts")).vms,1,"upgrade retries keep the observation registered");
-    await call(tenant,"vm-legacy-observation",{id,legacy:false});
     await call(tenant,"alarm");
     assert.equal((await call<{calls:number}>(tenant,"vm-stats-calls",{id})).calls,1);
     assert.equal((await call<{calls:number}>(tenant,"vm-stop-calls",{id})).calls,0);

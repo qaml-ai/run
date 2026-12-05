@@ -1,5 +1,4 @@
 /** Params, results and records of the abuse Workflows (`abuse-workflows.ts`), shared with TenantDO. */
-export const ABUSE_WORKFLOW_VERSION = 1;
 
 export interface AbuseWorkflowVm { vmId: string; lineage: string }
 

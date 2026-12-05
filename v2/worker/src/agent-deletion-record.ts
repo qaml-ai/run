@@ -2,7 +2,6 @@
  * The deletion marker an AgentDO keeps from the moment its deletion begins (`agent-deletion.ts`). After the wipe it is
  * the only row left: a tombstone that answers status reads and keeps the id refused.
  */
-export const AGENT_DELETION_VERSION = 1;
 
 export interface AgentDeletionRecord {
   v: 1;

@@ -2,17 +2,13 @@ import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../
 import type { RunReport } from "../../worker/src/pi/run-report-outbox.ts";
 import { ApiError, type Env } from "../../worker/src/types.ts";
 
-type Page = Awaited<ReturnType<RuntimeTenantDO["listAgents"]>>;
-type UnpagedEntries = Array<Omit<Page["agents"][number], "failedRuns24h">>;
-type Options = Parameters<RuntimeTenantDO["listAgents"]>[0];
-type Mode = "healthy" | "old" | "failure" | "replace-on-ack" | "view-error";
+type Mode = "healthy" | "failure" | "replace-on-ack";
 
 export class TenantDO extends RuntimeTenantDO {
   setReportMode(mode: Mode) { return this.ctx.storage.put("report-mode", mode); }
 
   override async reportRunStates(agentId: string, reports: RunReport[]) {
     const mode = await this.ctx.storage.get<Mode>("report-mode");
-    if (mode === "old") throw new TypeError('The RPC receiver does not implement the method "reportRunStates".');
     if (mode === "failure") throw new ApiError(503, "report_unavailable", "Fixture outage");
     await super.reportRunStates(agentId, reports);
     if (mode === "replace-on-ack") {
@@ -21,30 +17,6 @@ export class TenantDO extends RuntimeTenantDO {
       const agent = this.env.AGENT_DO.getByName(agentId) as unknown as AgentDO;
       await agent.finishFixtureRun(reports[0]!.runId);
     }
-  }
-
-  override async listAgentsView() {
-    const mode = await this.ctx.storage.get<Mode>("report-mode");
-    if (mode === "old") throw new TypeError('The RPC receiver does not implement the method "listAgentsView".');
-    if (mode === "view-error") throw new ApiError(503, "view_unavailable", "Fixture outage");
-    return super.listAgentsView();
-  }
-
-  override listAgents(): Promise<UnpagedEntries>;
-  override listAgents(options: Options): Promise<Page>;
-  override async listAgents(options?: Options): Promise<Page | UnpagedEntries> {
-    const result = options ? await super.listAgents(options) : await super.listAgents();
-    if (await this.ctx.storage.get("report-mode") === "old") {
-      for (const entry of Array.isArray(result) ? result : result.agents) {
-        Reflect.deleteProperty(entry, "effectiveModel");
-        Reflect.deleteProperty(entry, "keyScope");
-        Reflect.deleteProperty(entry, "latestRun");
-        Reflect.deleteProperty(entry, "needsInput");
-        Reflect.deleteProperty(entry, "failedRuns24h");
-      }
-      if (!Array.isArray(result)) Reflect.deleteProperty(result, "failures24h");
-    }
-    return result;
   }
 
   // Seed old directory rows to exercise the default page limit and the tenant-wide aggregate.
@@ -129,12 +101,6 @@ export class AgentDO extends RuntimeAgentDO {
     (this as unknown as { recordAndBroadcastEvent(id: string, type: string, data: object): void })
       .recordAndBroadcastEvent(id, type, { runId: id });
   }
-}
-
-// A pre-report AgentDO still runs, bills, and acquires and releases slots normally.
-export class OldAgentDO extends AgentDO {
-  protected override queueRunReport() {}
-  protected override async flushRunReports() {}
 }
 
 export default {

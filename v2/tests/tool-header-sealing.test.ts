@@ -14,7 +14,6 @@ import {
   openConfigHeaders,
   openToolHeaders,
   sealConfigHeaders,
-  toolHeaderSealingMode,
 } from "../worker/src/lib/tool-header-seal.ts";
 import { redactAgentConfigFields } from "../worker/src/lib/redact.ts";
 import { ApiError } from "../worker/src/types.ts";
@@ -89,18 +88,12 @@ describe("sealing helpers", () => {
     assert.equal(opened.mcpServers[0]!.headers!.Authorization, foreign);
   });
 
-  it("reserves the sealed prefix and honours TOOL_HEADER_SEALING", async () => {
+  it("reserves the sealed prefix and reports lazy sealing state", async () => {
     await assert.rejects(
       sealConfigHeaders(VAULT, "tnt_a", { tools: [{ name: "t", headers: { A: "crsh1.vs1.b1.not.real" } }] }),
       (e: ApiError) => e.status === 400 && e.code === "invalid_request",
     );
-    const read = { ...VAULT, TOOL_HEADER_SEALING: "read" };
-    assert.equal(toolHeaderSealingMode(read), "read");
-    assert.equal(toolHeaderSealingMode(VAULT), "seal");
-    assert.deepEqual(await sealConfigHeaders(read, "tnt_a", cfg), cfg);
-    assert.equal(needsHeaderSealing(read, cfg), false);
     assert.equal(needsHeaderSealing(VAULT, cfg), true);
-    assert.throws(() => toolHeaderSealingMode({ TOOL_HEADER_SEALING: "on" }), (e: ApiError) => e.code === "invalid_setting");
   });
 
   it("redaction shows only names, for sealed and plain values alike", async () => {
@@ -357,31 +350,6 @@ describe("tool headers at rest, end to end", { timeout: 240_000 }, () => {
       assert.ok([200, 201].includes((await call("PUT", "/v2/agents/own", { mcpServers: servers(), tools: tools() })).status));
       await assertAgentSealed(w, ownId);
       await assertOutbound(w, "own");
-    } finally {
-      await w.dispose();
-    }
-
-    // Rolled back to deploy 1 (read): sealed rows still open; new writes are stored as given.
-    w = await start({ ...VAULT, TOOL_HEADER_SEALING: "read" }, state);
-    let plainId: string;
-    try {
-      await assertOutbound(w, "own");
-      const plain = await api(w)("PUT", "/v2/agents/plain", { mcpServers: servers(), tools: tools() });
-      assert.ok([200, 201].includes(plain.status), JSON.stringify(plain.body));
-      plainId = plain.body.id;
-      const raw = (await hookOp(w)("agent-raw", { agentId: plainId }))!;
-      assert.ok(String(raw.config_json).includes(HOOK_SIG), "read mode sealed a new value");
-      assert.equal(raw.headers_sealed_by, "plain");
-      await assertOutbound(w, "plain");
-    } finally {
-      await w.dispose();
-    }
-
-    // Deploy 2 again (seal): the plain row is sealed on its next use.
-    w = await start({ ...VAULT }, state);
-    try {
-      await assertOutbound(w, "plain");
-      await assertAgentSealed(w, plainId);
     } finally {
       await w.dispose();
     }

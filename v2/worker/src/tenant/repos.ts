@@ -227,7 +227,7 @@ export async function createRepo(t: Tenant, body?: {
     commit?: string;
     /** Also points this agent at the new repo (what `updateAgentRepo` does), in the same call; `branch` defaults to the repo's. */
     forAgent?: { agentId: string; branch?: string };
-  }): Promise<RepoRecord & { agentIndexed?: true }> {
+  }): Promise<RepoRecord> {
   const profile = t.requireProfile();
   const repoId = body?.repoId || randomId("repo", 8);
   const name = body?.name?.trim() || repoId;
@@ -283,9 +283,6 @@ export async function createRepo(t: Tenant, body?: {
     defaultRef,
     commit,
     createdAt,
-    // The acknowledgement that the agent's index row points at this repo (#1444). A TenantDO from before forAgent
-    // returns the repo without it, and the AgentDO then records the repo itself.
-    ...(body?.forAgent ? { agentIndexed: true as const } : {}),
   };
 }
 

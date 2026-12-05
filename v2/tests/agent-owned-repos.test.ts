@@ -186,15 +186,4 @@ test("agent deletion deletes the repo provisioned for it, and only that", { time
     assert.equal((await camel.agents.delete(i.id, { wait: true })).keepRepo, false);
     assert.equal(await repoStatus(repoI.repoId), 404);
   });
-
-  await t.test("version skew: a TenantDO without the step is waited for, then the repo is deleted", async () => {
-    const e = await upsert("skewed-owner");
-    const repo = await provision("skewed-owner");
-    await fixture(`fail?key=tenant/deleteAgentOwnedRepos/${e.id}&count=3`);
-    await deleteAgent(e.id);
-    const attempts = await fixture<Record<string, number[]>>(`attempts?task=agent_deletion&id=delete-agent-${e.id}`);
-    assert.equal(attempts["delete owned repos"]?.length, 4, "three refusals as older code, then the step");
-    assert.equal(await repoStatus(repo.repoId), 404);
-    assert.ok(deletedLineages.includes(repo.lineage));
-  });
 });

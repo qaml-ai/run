@@ -2,13 +2,12 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   assertEnvironmentNetwork,
-  confirmedHolder,
   DEBIAN_MIRROR_HOSTS,
   normalizeSandboxEnvironment,
   validDebianPackage,
   sandboxEnvKey,
 } from "../worker/src/lib/sandbox-env.ts";
-import { assertSandboxPolicyConfirmed, requiredSandboxPolicyVersion, SANDBOX_POLICY_VERSION, sandboxPolicyKey, sandboxPolicyKeys } from "../worker/src/lib/sandbox-policy.ts";
+import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../worker/src/lib/sandbox-policy.ts";
 import { ApiError } from "../worker/src/types.ts";
 
 /**
@@ -74,22 +73,6 @@ describe("normalizeSandboxEnvironment", () => {
   });
   it("installs packages under a denylist: the registries are reachable unless it blocks them", () => {
     assertEnvironmentNetwork(normalizeSandboxEnvironment({ packages: { pip: ["requests"] } }), { allowedHosts: [], blockedHosts: ["example.com"] });
-  });
-  it("stores system packages only in an agent object that confirms them (policy 6)", () => {
-    assert.equal(SANDBOX_POLICY_VERSION, 8); // 7 added sandbox.instanceType, 8 a network denylist
-    // A network denylist needs policy 8, whatever else the agent has.
-    assert.equal(requiredSandboxPolicyVersion(null, null, null, { allowedHosts: [], blockedHosts: ["example.com"] }), 8);
-    assert.equal(requiredSandboxPolicyVersion(null, normalizeSandboxEnvironment({ packages: { system: ["units"] } }), null, { allowedHosts: [] }), 6);
-    assert.equal(requiredSandboxPolicyVersion(null, normalizeSandboxEnvironment({ packages: { system: ["units"] } })), 6);
-    assert.equal(requiredSandboxPolicyVersion(null, normalizeSandboxEnvironment({ packages: { pip: ["x"] } })), 2);
-  });
-  it("refuses a builder on code from before system packages", () => {
-    const spec = normalizeSandboxEnvironment({ packages: { system: ["units"] } })!;
-    const status = { envKey: "env-0123456789abcdef0123456789abcdef", state: "ready" as const, updatedAt: 1 };
-    assert.throws(() => confirmedHolder(spec, status), (err: unknown) => err instanceof ApiError && err.status === 503 && err.code === "sandbox_policy_unconfirmed");
-    assert.equal(confirmedHolder(spec, { ...status, envProtocol: 2 }).state, "ready");
-    // An environment without system packages does not need it.
-    assert.equal(confirmedHolder({ packages: { pip: ["x"] } }, status).state, "ready");
   });
   it("needs the package-manager hosts under a limited network, as Managed Agents needs allow_package_managers", () => {
     const env = normalizeSandboxEnvironment({ packages: { pip: ["requests"] } });

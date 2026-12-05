@@ -327,20 +327,3 @@ export const DEFAULT_IMAGE_SYSTEM_PACKAGES: readonly string[] = [
   "libc6-dev", "libnss-myhostname", "make", "procps", "python3", "python3-pip", "python3-venv", "ripgrep", "tar", "unzip",
   "util-linux",
 ];
-
-/**
- * What an environment holder's status confirms it applies: 2 = system packages, built in their own container under
- * the Debian mirror's egress. Code from before it would build such an environment without them.
- */
-export const ENV_HOLDER_PROTOCOL = 2;
-
-/**
- * A holder on code from before system packages would build the environment without them: its status is refused for
- * such an environment (`503 sandbox_policy_unconfirmed`, as other unconfirmed policies), never used.
- */
-export function confirmedHolder<T extends SandboxEnvStatus & { envProtocol?: number }>(spec: SandboxEnvironment, status: T): T {
-  if (systemPackages(spec).length > 0 && (status.envProtocol ?? 1) < ENV_HOLDER_PROTOCOL) {
-    throw new ApiError(503, "sandbox_policy_unconfirmed", "The environment's builder runs code from before system packages (a deploy is rolling out); retry shortly");
-  }
-  return status;
-}

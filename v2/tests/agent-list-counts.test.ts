@@ -32,10 +32,4 @@ test("GET /v2/agents counts waiting and failed agents across the account (V2-L26
   const page = await f.page("limit=5") as Awaited<ReturnType<typeof f.page>> & { counts?: Counts };
   assert.equal(page.counts, undefined);
   assert.equal(page.agents.length, 5);
-
-  // An account object from before V2-L26 (no listAgentsView here) answers without counts: unknown, not 0.
-  await f.mode("old");
-  const old = await f.view() as Awaited<ReturnType<typeof f.view>> & { counts?: Counts };
-  assert.equal(old.counts, undefined);
-  assert.equal(old.agents.length, 200);
 });

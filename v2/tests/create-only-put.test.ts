@@ -7,26 +7,26 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 
-async function start(t: TestContext, oldTenant = false) {
+async function start(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "create-only-put-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const config = join(dir, "wrangler.json");
   const admin = "fixture-admin";
   writeFileSync(config, JSON.stringify({
-    name: oldTenant ? "create-only-put-old-tenant" : "create-only-put",
+    name: "create-only-put",
     main: fileURLToPath(new URL("./fixtures/create-only-worker.ts", import.meta.url)),
     compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       DURABLE_TASK_ENGINE: "cloudflare_workflows", ADMIN_SECRET: admin, VAULT_SECRET: "fixture-create-only-vault-32-bytes-minimum", DEFAULT_MODEL: "mock/echo",
-      ...(oldTenant ? { OLD_TENANT: "1" } : { FAIL_INIT: "1" }),
+      FAIL_INIT: "1",
     },
     durable_objects: {
       bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }],
       code_update_strategy: { mode: "deferred", max_delay: 86400 },
     },
     workflows: [{
-      name: oldTenant ? "create-only-put-old-tenant-agent-deletion" : "create-only-put-agent-deletion",
+      name: "create-only-put-agent-deletion",
       binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow",
     }],
     migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }],
@@ -208,15 +208,4 @@ test("create-only PUTs on current Durable Objects", { timeout: 60_000 }, async t
     assert.equal((await read(await request(plain, "PUT", { instructions: "updated" }))).created, false);
     assert.equal((await read(await request(plain))).instructions, "updated");
   });
-});
-
-test("create-only PUTs fail closed on an older TenantDO and plain PUTs still upsert", { timeout: 30_000 }, async t => {
-  const { request, create } = await start(t, true);
-  for (const [resource, success] of [["agents", 201], ["definitions", 200]] as const) {
-    const path = resource + "/skew";
-    await expectError(await create(path, {}), 503, "create_only_unavailable");
-    assert.equal((await request(path)).status, 404);
-    await read(await request(path, "PUT", { instructions: "first" }), success);
-    await read(await request(path, "PUT", { instructions: "plain update" }));
-  }
 });

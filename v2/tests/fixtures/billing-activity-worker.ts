@@ -65,8 +65,6 @@ export class BillingTestTenant extends TenantDO {
       const first = totals();
       const page = await this.getBillingPage({ limit: 50, cursor });
       const middle = totals();
-      await this.getBillingSummary();
-      const legacy = totals();
       const byTime = sql.exec<{ id: string }>(`SELECT ${columns} FROM credit_ledger
         WHERE created_at < ?1 OR (created_at = ?1 AND rowid < ?2) ORDER BY created_at DESC, rowid DESC LIMIT 51`,
         stamp, before).toArray();
@@ -76,7 +74,7 @@ export class BillingTestTenant extends TenantDO {
       const byKind = sql.exec<{ id: string }>(`${branches.join(" UNION ALL ")} ORDER BY created_at DESC, seq DESC LIMIT 51`,
         stamp, before, ...kinds).toArray();
       const union = totals();
-      return { first, middle, legacy, keyset, union,
+      return { first, middle, keyset, union,
         middleIds: page.recent.map(row => row.id), keysetIds: byTime.map(row => row.id), unionIds: byKind.map(row => row.id) };
     } finally {
       sql.exec = exec;
@@ -107,7 +105,6 @@ export default {
           return Response.json(null);
         case "voice-tables": return Response.json(await tenant.hasVoiceTables());
         case "page": return Response.json(await tenant.getBillingPage({ limit: input.limit, cursor: input.cursor }));
-        case "summary": return Response.json(await tenant.getBillingSummary());
         case "measure": return Response.json(await tenant.measurePages(input.before, input.cursor!));
         case "settle":
           return Response.json(await tenant.settleUsage({ refId: input.refId, note: "Agent fixture (agt_f)", model: "fixture", costUsd: 1,

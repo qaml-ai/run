@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  buildPiModels, concreteModelId, getProviderLookupCandidates, parsePiModelRef,
+  buildPiModels, concreteModelId, parsePiModelRef,
   prefetchedCredentialsFor, resolveTenantByokProvider,
 } from "../worker/src/pi/models.ts";
 import type { Env, ProviderCredentials, StartRunHints } from "../worker/src/types.ts";
-import { oldPrefetchedCredentialsFor } from "./helpers/old-byok-prefetch.ts";
 
 const fast = "openrouter/meta/muse-ember";
 const claude = "anthropic/claude-sonnet-5-5";
@@ -134,23 +133,6 @@ test("mock and unscoped platform Azure models never file a prefetched record", a
       assert.equal(resolved.isByok, false);
       assert.deepEqual(resolved.prefetchedProvider, model === "mock/echo" ? undefined : { model, keyScope: null, credentials: null });
       assert.equal(prefetchedCredentialsFor(env, model, null, resolved.prefetchedProvider), undefined);
-    }
-  }
-});
-
-test("an old AgentDO refuses new concrete labels for aliases and files accepted records in their own family", () => {
-  for (const [workerDefault, agentDefault] of [[openai, claude], [google, "camelrun/strong"]]) {
-    const workerEnv = { DEFAULT_MODEL: workerDefault } as Env;
-    for (const stored of ["camelrun/default", "camelrun/fast", "camelrun/strong", "muse-ember", openai, claude, fast, google, "openai-responses/gpt-4o"]) {
-      const model = concreteModelId(stored, workerEnv);
-      const credentials = getProviderLookupCandidates(workerEnv, model).candidates.map(p => records[p]).find(Boolean);
-      assert.ok(credentials);
-      const filed = oldPrefetchedCredentialsFor({ DEFAULT_MODEL: agentDefault }, stored, null, { model, credentials });
-      if (stored.startsWith("camelrun/") || stored === "muse-ember") {
-        assert.equal(filed, undefined, stored);
-      } else {
-        assert.deepEqual(filed, { [family(credentials.provider)]: credentials }, stored);
-      }
     }
   }
 });

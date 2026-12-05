@@ -10,10 +10,6 @@
  *   (`as_of`), with the same builders the live path uses. They carry `snapshot` (source, as_of, slot, age).
  * - `OPS_REPORT_SOURCE=live` keeps the old fan-out (self-host without D1): an explicit mode, never a fallback.
  *
- * Version skew: Durable Objects run deferred code updates up to a day old. Each tenant is asked `opsRollupSupport()`
- * first; an object without it is read with `getOpsSnapshot` once per window (same figures, more work) and counted as
- * `legacy` in the slot.
- *
  * The Workflow class is in `ops-rollup-workflow.ts`. Schema: `worker/migrations/ops/`, documented in
  * `v2/docs/OPS_ROLLUP.md`.
  */
@@ -163,39 +159,15 @@ export async function copyRegistry(env: Env, slot: string, asOf: number): Promis
 }
 
 type Captured =
-  | { kind: "captured"; rpc: "rollup-v1" | "legacy-snapshot"; capture: OpsRollupCapture }
+  | { kind: "captured"; rpc: "rollup-v1"; capture: OpsRollupCapture }
   | { kind: "missing" };
 
-/** One tenant: the v1 rollup RPC when its object has it, else `getOpsSnapshot` once per window. */
+/** One tenant via `getOpsRollup`. */
 export async function captureTenant(env: Env, tenantId: string, asOf: number, usageSinceDay: string): Promise<Captured> {
   const stub = getTenantStub(env, tenantId);
   const windows = OPS_ROLLUP_WINDOWS.map((days) => rollupWindow(days, asOf));
-  let version = 0;
-  try {
-    version = Number((await stub.opsRollupSupport()).version) || 0;
-  } catch {
-    version = 0; // Code from before the method: the legacy read below.
-  }
-  if (version >= 1) {
-    const capture = await stub.getOpsRollup({ lookbackDays: OPS_ROLLUP_LOOKBACK_DAYS, usageSinceDay, windows });
-    return capture ? { kind: "captured", rpc: "rollup-v1", capture } : { kind: "missing" };
-  }
-  let snapshot: TenantOpsSnapshot | null = null;
-  const stats: Record<string, OpsWindowStats> = {};
-  for (const w of windows) {
-    const s = await stub.getOpsSnapshot(OPS_ROLLUP_LOOKBACK_DAYS, w);
-    if (!s) return { kind: "missing" };
-    snapshot ??= s;
-    stats[String(w.days)] = {
-      agentsRanCurrent: s.agentsRanCurrent ?? 0,
-      agentsRanPrevious: s.agentsRanPrevious ?? 0,
-      endUsersCurrent: s.endUsersCurrent ?? 0,
-      endUsersPrevious: s.endUsersPrevious ?? 0,
-      topAgentUsage: s.topAgentUsage ?? [],
-    };
-  }
-  snapshot!.usageDaily = snapshot!.usageDaily.filter((row) => row.day >= usageSinceDay);
-  return { kind: "captured", rpc: "legacy-snapshot", capture: { snapshot: snapshot!, windows: stats } };
+  const capture = await stub.getOpsRollup({ lookbackDays: OPS_ROLLUP_LOOKBACK_DAYS, usageSinceDay, windows });
+  return capture ? { kind: "captured", rpc: "rollup-v1", capture } : { kind: "missing" };
 }
 
 function stateOf(snapshot: TenantOpsSnapshot): Omit<TenantOpsSnapshot, "usageDaily"> {
@@ -252,7 +224,6 @@ export async function captureBatch(
     }
     await writeTenant(d1, reg.tenant_id, slot, asOf, day, sinceDay, got.rpc, got.capture);
     out.captured++;
-    if (got.rpc === "legacy-snapshot") out.legacy++;
   });
   return out;
 }

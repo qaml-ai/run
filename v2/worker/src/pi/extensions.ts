@@ -89,12 +89,9 @@ import {
 import { awaitWithRenderDeadline, normalizeSvgRasterInput, recordSvgRenderUsage, renderSvg } from "../svg-render.ts";
 import type { TenantDO } from "../tenant-do.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import { correctDefaultModelSnapshot } from "../tenant-rpc.ts";
 import type { ToolApproval } from "../tool-identity.ts";
 import { ApiError } from "../types.ts";
-import { assertAgentPolicyStored, assertAgentPolicySupported } from "../lib/agent-policy.ts";
 import { combineWebTools } from "../lib/web-tool-policy.ts";
-import { assertEgressSecretsStored } from "../lib/egress-secrets.ts";
 import { ChildRunSettled } from "./park-signals.ts";
 import type {
   AgentConfig,
@@ -2300,19 +2297,16 @@ async function upsertChildAgent(
   const followsDefault = requestsDefaultModel(opts.model);
   const model = followsDefault ? concreteModelId((await tenantStub.getMe()).defaultModel, env) : opts.model;
   const indexedModel = followsDefault ? "camelrun/default" : model;
-  // A child never has more egress or write access than its parent: its object confirms the parent's network and
-  // workspace policy before anything is written and after init, as on a direct create (lib/agent-policy.ts), so a
-  // child on older code is refused (503 sandbox_policy_unconfirmed) and never started.
+  // A child never has more egress or write access than its parent.
   const policy = {
     network: opts.network ?? null,
     // Its own web tool lists bound by its parent's (combineWebTools); null clears a stale one.
     webTools: opts.webTools ?? null,
     workspace: hasWorkspacePolicy(opts.workspace) ? opts.workspace! : null,
-    // Its VMs start at the parent's instance type (null clears a stale one), confirmed as the policy above.
+    // Its VMs start at the parent's instance type (null clears a stale one).
     instanceType: opts.instanceType ?? null,
   };
   const stub = getAgentStub(env, id);
-  await assertAgentPolicySupported(stub, policy, opts.history);
 
   if (!existingId) {
     const { token, tokenHash } = await mintAgentToken(tenantId, id);
@@ -2360,9 +2354,6 @@ async function upsertChildAgent(
     lineage: opts.lineage,
     branch: opts.branch,
   });
-  assertAgentPolicyStored(policy, result.config);
-  assertEgressSecretsStored(opts.egressSecrets ?? null, result.config.egressSecrets);
-  if (!existingId && followsDefault) await correctDefaultModelSnapshot(tenantStub, result.config);
 
   return { id, key };
 }

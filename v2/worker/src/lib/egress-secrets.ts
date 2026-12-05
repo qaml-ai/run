@@ -183,23 +183,6 @@ export function egressKeyWithSecrets(egressKey: string, bindings: readonly Egres
   return secrets ? `${egressKey}|${secrets}` : egressKey;
 }
 
-/**
- * After an agent's object was given `want`: throws `503 sandbox_policy_unconfirmed` unless it stored them. An AgentDO
- * on code from before egress secrets drops the field, and its sandbox would lack the variables.
- */
-export function assertEgressSecretsStored(
-  want: readonly EgressSecretBinding[] | null | undefined,
-  stored: readonly EgressSecretBinding[] | null | undefined,
-): void {
-  if (egressSecretsKey(want) !== egressSecretsKey(stored)) {
-    throw new ApiError(
-      503,
-      "sandbox_policy_unconfirmed",
-      "The agent's object did not store the session's environment variable credentials (a rollout is in progress); retry shortly",
-    );
-  }
-}
-
 /** The sandbox environment of the bindings: each variable holds its placeholder. */
 export function egressSecretsShellEnv(bindings: readonly EgressSecretBinding[] | null | undefined): Record<string, string> {
   return Object.fromEntries((bindings ?? []).map((b) => [b.name, b.placeholder]));

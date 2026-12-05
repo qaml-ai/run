@@ -2,13 +2,7 @@ import { getAgentStub } from "./agent-do.ts";
 import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import {
-  CONSOLE_ACCOUNTS_DO_NAME,
-  getTenantStub,
-  type ChannelAdapterRecord,
-  type ChannelView,
-} from "./tenant-do.ts";
-import { isMissingRpcMethod } from "./tenant-rpc.ts";
+import { getTenantStub, CONSOLE_ACCOUNTS_DO_NAME, type ChannelAdapterRecord, type ChannelView } from "./tenant-do.ts";
 import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings, type Env } from "./types.ts";
 import { adapterAgentKey, ensureChannelAgent } from "./channels/agents.ts";
 import { getChannelStub } from "./channels/stub.ts";
@@ -395,7 +389,6 @@ function checkAgentAccess(access: ChannelAccess, input: ChannelCreateBody["acces
 async function channelAgentFor(
   env: Env,
   tenantId: string,
-  channelId: string,
   adapter: AdapterId,
   access: ChannelAccess,
   input: Pick<ChannelCreateBody, "agent" | "definition" | "agentConfig" | "access">,
@@ -413,15 +406,7 @@ async function channelAgentFor(
   }
   // Refused up front, before any object is asked; the confirmation for a channel already shared waits for the agent's id.
   checkAgentAccess(access, input.access, sharedWith !== undefined);
-  const tenantStub = getTenantStub(env, tenantId);
-  const unavailable = () => new ApiError(503, "channel_agents_unavailable", "Channels can't answer as an existing agent on this account yet. Try again later today.");
-  await tenantStub.channelAgentsSupported().catch(error => {
-    throw isMissingRpcMethod(error, "channelAgentsSupported") ? unavailable() : error;
-  });
-  await getChannelStub(env, channelId).channelAgentsSupported().catch(error => {
-    throw isMissingRpcMethod(error, "channelAgentsSupported") ? unavailable() : error;
-  });
-  const entry = await tenantStub.resolveAgent(agent.trim());
+  const entry = await getTenantStub(env, tenantId).resolveAgent(agent.trim());
   if (!entry) throw new ApiError(404, "agent_not_found", `No agent '${agent.trim()}' on this account`);
   if (sharedWith !== undefined && sharedWith !== entry.id) checkAgentAccess(access, input.access, false);
   return { id: entry.id, key: entry.key };
@@ -429,19 +414,14 @@ async function channelAgentFor(
 
 /** Give the agent its channel binding (send_channel_message), or take it back. Only that field of the agent changes. */
 async function bindAgentToChannel(env: Env, tenantId: string, agentId: string, channel: { id: string; kind: string }): Promise<void> {
-  await getAgentStub(env, agentId).bindChannel({ tenantId, channel }).catch(error => {
-    if (isMissingRpcMethod(error, "bindChannel")) {
-      throw new ApiError(503, "channel_agents_unavailable", "This agent can't answer on a channel until it next restarts on current code. Try again later today.");
-    }
-    throw error;
-  });
+  await getAgentStub(env, agentId).bindChannel({ tenantId, channel });
 }
 
 async function unbindAgentFromChannel(env: Env, tenantId: string, agentId: string, channelId: string): Promise<void> {
   // The agent may be gone already (deleted, which is why the channel let it go): nothing to take back then.
   await getAgentStub(env, agentId).bindChannel({ tenantId, channel: null, expectChannelId: channelId }).catch(error => {
     const known = extractApiError(error);
-    if (known?.code === "agent_not_initialized" || isMissingRpcMethod(error, "bindChannel")) return;
+    if (known?.code === "agent_not_initialized") return;
     throw error;
   });
 }
@@ -473,7 +453,7 @@ async function checkChannelAgentChange(
   if (input.agent === null) return runtime.agent ? { to: null } : null;
   const access = normalizeAccess(runtime.adapter as AdapterId, input.access, runtime.access);
   const sharedWith = runtime.agent && sharedBeyondOwner(runtime.access) ? runtime.agent : undefined;
-  const next = await channelAgentFor(env, tenantId, runtime.id, runtime.adapter as AdapterId, access, input, sharedWith);
+  const next = await channelAgentFor(env, tenantId, runtime.adapter as AdapterId, access, input, sharedWith);
   return next.id === runtime.agent ? null : { to: next };
 }
 
@@ -534,7 +514,7 @@ export async function createChannelRecord(
   const settings = normalizeSettings(adapter, env, input.settings);
   checkSharedAgentField(input.access, input.agent != null);
   const channelId = mintChannelId(tenantId);
-  const answeringAs = input.agent != null ? await channelAgentFor(env, tenantId, channelId, adapter, access, input) : null;
+  const answeringAs = input.agent != null ? await channelAgentFor(env, tenantId, adapter, access, input) : null;
   // The agent learns its channel before anything else is set up (a webhook registered, an address taken): an agent
   // already on another channel refuses here, and a channel row never names an agent that would refuse it.
   if (answeringAs) await bindAgentToChannel(env, tenantId, answeringAs.id, { id: channelId, kind: adapter });
@@ -574,11 +554,6 @@ export async function createChannelRecord(
     if (answeringAs) await unbindAgentFromChannel(env, tenantId, answeringAs.id, channelId).catch(() => {});
     throw error;
   });
-  if (answeringAs && view.agent !== answeringAs.id) {
-    // Never a channel that silently makes its own agents instead.
-    await deleteChannelRecord(env, tenantId, view.id).catch(() => {});
-    throw new ApiError(503, "channel_agents_unavailable", "Channels can't answer as an existing agent on this account yet. Try again later today.");
-  }
   const runtime = await tenantStub.getChannelRuntime(view.id);
   await getChannelStub(env, view.id).configure(runtime!);
   return finishResponse(env, view, origin, { pair: access.mode !== "anyone" });
@@ -628,10 +603,7 @@ export async function updateChannelRecord(
     const channel = adapterRecord || env.CHANNEL_DO ? getChannelStub(env, channelId) : undefined;
     if (secret !== undefined) {
       const sealed = await sealSecret(secret, vaultSecret(env));
-      const replaced = await tenantStub.replaceChannelSecret(channelId, sealed).catch(error => {
-        if (!isMissingRpcMethod(error, "replaceChannelSecret")) throw error;
-        throw new ApiError(503, "channel_secret_unavailable", "Replacing a channel's secret isn't available on this account yet. Try again later today.");
-      });
+      const replaced = await tenantStub.replaceChannelSecret(channelId, sealed);
       if (!replaced) throw new ApiError(404, "not_found", "Channel not found");
     }
     const updated = await tenantStub.updateChannel(channelId, {
@@ -641,12 +613,7 @@ export async function updateChannelRecord(
       ...(adapterRecord ? { adapterRecord } : {}),
     });
     if (!updated) throw new ApiError(404, "not_found", "Channel not found");
-    const clearOwner = input.access?.owner === null;
-    const configured = await channel?.configure(updated.runtime, { clearOwner });
-    if (adapterRecord && clearOwner && configured?.owner !== null) {
-      // A channel object still running the previous release keeps its owner: say so rather than report an unpair.
-      throw new ApiError(503, "channel_update_pending", "The channel did not drop its owner yet; send access.owner: null again in a minute");
-    }
+    await channel?.configure(updated.runtime, { clearOwner: input.access?.owner === null });
     return updated.view;
   };
   if (!runtime.adapter) {

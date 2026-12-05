@@ -372,19 +372,13 @@ export function tenantOAuthStub(env: Pick<Env, "TENANT_DO">, tenantId: string): 
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as TenantOAuthStub;
 }
 
-/** The TenantDO's answer, or a named failure when its code is from before vault OAuth (deferred updates, 24 h). */
+/** The TenantDO's answer, or a named failure if the RPC fails. */
 export async function askVaultOAuthToken(stub: TenantOAuthStub, req: VaultOAuthTokenRequest): Promise<VaultOAuthTokenResult> {
   try {
     return await stub.vaultOAuthToken(req);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return fail(
-      "mcp_oauth_refresh_failed",
-      req.credentialId,
-      /vaultOAuthToken|not a function|does not exist|no such method/i.test(msg)
-        ? "the account's object runs code from before vault OAuth refresh (a rollout is in progress)"
-        : `the account's object failed (${msg.slice(0, 120)})`,
-    );
+    return fail("mcp_oauth_refresh_failed", req.credentialId, `the account's object failed (${msg.slice(0, 120)})`);
   }
 }
 

@@ -6,7 +6,6 @@ import { mintAgentToken, randomId, sealSecret, vaultSecret } from "../crypto.ts"
 import type { ForkPage } from "../pi/agent-engine.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-do.ts";
-import { correctDefaultModelSnapshot } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig, type StoredMessage } from "../types.ts";
 import { startAgentDeletion } from "../agent-deletion.ts";
 import { type SourceImportProgress, getAgentStub } from "./shared.ts";
@@ -417,16 +416,13 @@ export async function forkAgent(t: Agent, body?: {
       }
       pending = page;
     }
-    const seeded = await forkedStub.seedFork({
+    await forkedStub.seedFork({
       config: forkedConfig,
       followsDefault,
       piEntries: pending?.entries ?? [],
       entryMeta: pending?.entryMeta ?? [],
       page: { first, last: true },
     });
-    if (followsDefault && !seeded.followsDefault) {
-      await correctDefaultModelSnapshot(tenantStub, forkedConfig);
-    }
   } catch (error) {
     // A half-seeded child must not be served: it carries `fork_seeding` until its last page
     // commits, and is removed here (best effort, each step independent).

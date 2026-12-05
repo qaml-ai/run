@@ -1,4 +1,3 @@
-import { autoTopUpRpcError } from "./billing-stripe.ts";
 import type { Hono } from "hono";
 import { isMockModel } from "./lib/runtime-env.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
@@ -1785,12 +1784,11 @@ export async function buildAccountDetail(
         getTenantStub(env, tenantId).getInfraCredit(),
       ]);
   const abuse = live ? await getTenantStub(env, tenantId).getAbuseStatus() : null;
-  // Older TenantDO code (a deferred update) lacks these: show the account without them.
   const [funding, audit, browserSessions] = live
     ? await Promise.all([
-        Promise.resolve().then(() => getTenantStub(env, tenantId).getFundingHeadroom({})).catch(() => null),
-        Promise.resolve().then(() => getTenantStub(env, tenantId).listOpsAudit(100)).catch(() => []),
-        Promise.resolve().then(() => getTenantStub(env, tenantId).openBrowserSessions()).catch(() => null),
+        getTenantStub(env, tenantId).getFundingHeadroom({}),
+        getTenantStub(env, tenantId).listOpsAudit(100),
+        getTenantStub(env, tenantId).openBrowserSessions(),
       ])
     : [null, [], null];
   let accountTenant: OpsHistoryTenant | undefined;
@@ -2214,8 +2212,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       throw new ApiError(400, "invalid_request", "Give the auto top-up revision you read, so a replayed unlock can't clear a newer lock.");
     }
     const state = await tenant.unlockAutoTopUp(c.req.header("x-ops-viewer")?.trim() || "operator", body.reason.trim(),
-      typeof body.attemptId === "string" ? body.attemptId : undefined, body.revision as number)
-      .catch(error => autoTopUpRpcError(error, "unlockAutoTopUp"));
+      typeof body.attemptId === "string" ? body.attemptId : undefined, body.revision as number);
     return state === null ? c.notFound() : c.json(state);
   });
 

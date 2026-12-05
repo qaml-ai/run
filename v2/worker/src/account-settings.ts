@@ -3,7 +3,7 @@ import { assertModelNotRetired } from "./model-availability.ts";
 import { listV2Models } from "./models.ts";
 import { expandModelAlias } from "./pi/models.ts";
 import type { TenantDO } from "./tenant-do.ts";
-import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { accountSettingsPatch, ApiError, type Env } from "./types.ts";
 
 async function unavailableReason(env: Env, tenantId: string, model: string) {
@@ -35,19 +35,8 @@ async function withAvailability(env: Env, tenantId: string, { defaultModelBlocke
   }
 }
 
-function settingsRpcError(
-  error: unknown,
-  method: string,
-  message = "Account settings aren't available on this account yet. Try again later today.",
-): never {
-  if (isMissingRpcMethod(error, method)) {
-    throw new ApiError(503, "settings_unavailable", message);
-  }
-  throw error;
-}
-
 export async function getAccountSettings(env: Env, tenantId: string) {
-  const settings = await getTenantStub(env, tenantId).getSettings().catch(error => settingsRpcError(error, "getSettings"));
+  const settings = await getTenantStub(env, tenantId).getSettings();
   return withAvailability(env, tenantId, settings);
 }
 
@@ -67,10 +56,6 @@ export async function updateAccountSettings(env: Env, tenantId: string, body: un
       throw new ApiError(400, "model_unavailable", `Model '${patch.defaultModel}' is unavailable`, { unavailableReason: reason });
     }
   }
-  const tenant = getTenantStub(env, tenantId);
-  const settings = patch.setup !== undefined
-    ? await tenant.patchSettings(patch).catch(error =>
-      settingsRpcError(error, "patchSettings", "Saving setup isn't available on this account yet. Try again later today."))
-    : await tenant.updateSettings(patch).catch(error => settingsRpcError(error, "updateSettings"));
+  const settings = await getTenantStub(env, tenantId).patchSettings(patch);
   return withAvailability(env, tenantId, settings, Boolean(patch.defaultModel));
 }

@@ -11,7 +11,6 @@ export { VoiceCallDO } from "../../worker/src/index.ts";
 type Hold = { calls: number; release?: () => void };
 
 export class TenantDO extends RuntimeTenantDO {
-  private legacyCreateRepo = false;
   private refuseAcquireFor: string | null = null;
   private readonly holds = new Map<string, Hold>();
   private readonly acquires: string[] = [];
@@ -23,18 +22,6 @@ export class TenantDO extends RuntimeTenantDO {
     await new Promise<void>((resolve) => { hold.release = resolve; });
     // The held call never takes effect: only a retry from the restarted object does.
     throw new Error(`fixture held ${key}`);
-  }
-
-  override async createRepo(body?: Parameters<RuntimeTenantDO["createRepo"]>[0]) {
-    if (!this.legacyCreateRepo) return super.createRepo(body);
-    // A TenantDO from before forAgent ignores it and returns the plain repo record.
-    const { forAgent: _ignored, ...rest } = body ?? {};
-    const { agentIndexed: _none, ...repo } = await super.createRepo({
-      ...rest,
-      existingLineage: rest.existingLineage ?? `lin_fixture_${crypto.randomUUID()}`,
-      commit: rest.commit ?? "0".repeat(40),
-    });
-    return repo;
   }
 
   override async acquireSlot(...args: Parameters<RuntimeTenantDO["acquireSlot"]>) {
@@ -58,9 +45,6 @@ export class TenantDO extends RuntimeTenantDO {
 
   async fixture(action: string, body: Record<string, unknown>): Promise<unknown> {
     switch (action) {
-      case "legacy-create-repo":
-        this.legacyCreateRepo = Boolean(body.on);
-        return null;
       case "refuse-acquire-once":
         this.refuseAcquireFor = String(body.agentId);
         return null;

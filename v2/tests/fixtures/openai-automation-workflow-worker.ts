@@ -25,16 +25,8 @@ let failInvocationRecords = false;
 /** The durable_object engine's object, when the test selects that engine (DURABLE_TASK_ENGINE=durable_object). */
 export class DurableTaskDO extends EvictableDurableTaskDO<Env> {}
 
-/** TenantDO that can answer as code from before the facade's documents (deferred updates) would. */
+/** TenantDO wrapper that can fail invocation records for testing. */
 export class TenantDO extends RuntimeTenantDO {
-  private onOldCode = false;
-  simulateOldCode(on: boolean): void {
-    this.onOldCode = on;
-  }
-  override async compatGet(...args: Parameters<RuntimeTenantDO["compatGet"]>) {
-    if (this.onOldCode) throw new Error('RPC receiver does not implement the method "compatGet".');
-    return super.compatGet(...args);
-  }
   failInvocationRecords(on: boolean): void {
     failInvocationRecords = on;
   }
@@ -128,19 +120,10 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
         await stub.compatPut("oai.session", q.get("id")!, doc, doc.agent_id, { createdAt: doc.created_at });
         return Response.json({ ok: true });
       }
-      case "old-tenant": {
-        await (env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as TenantDO).simulateOldCode(q.get("on") === "1");
-        return Response.json({ ok: true });
-      }
       case "fire": {
         // The timer handler, as TenantDO's alarm calls it, for one occurrence.
         const next = await fireOpenAIAutomation(env, tenantId, q.get("id")!, Number(q.get("dueAt")));
         return Response.json({ next });
-      }
-      case "start": {
-        // The occurrence's Workflow alone (the alarm's half skipped), for a TenantDO that is on old code.
-        const o = { v: 1 as const, tenantId, automationId: q.get("id")!, dueAt: Number(q.get("dueAt")) };
-        return Response.json(await durableTask(env, "openai_automation").start(await automationOccurrenceId(o.tenantId, o.automationId, o.dueAt), o));
       }
       case "status": {
         const id = await automationOccurrenceId(tenantId, q.get("id")!, Number(q.get("dueAt")));

@@ -4,13 +4,6 @@ import type { Tenant } from "./context.ts";
 import { ApiError } from "../types.ts";
 import { type BillingMode, type FirstApiRun, type OpsAuditEntry, type OpsRegisteredTenant, type OpsRollupCapture, type OpsRollupWindow, type OpsWindowStats, type TenantOpsSnapshot, type TenantProfile, extractAgentFeatureKeys, isScanLoginTenantId } from "./shared.ts";
 
-/**
- * The ops rollup RPC this code answers (`ops-rollup.ts`): 1 = `getOpsRollup`. The rollup Workflow asks
- * `opsRollupSupport()` first; an object still on code from before (deferred updates, up to a day) has no such method
- * and is read with the older `getOpsSnapshot`, once per window.
- */
-export const OPS_ROLLUP_VERSION = 1;
-
 export function parseAgentUsageNote(note: string): { agentKey: string; agentId: string } | null {
   const match = /^Agent (.+) \(([^()]+)\)$/.exec(note);
   if (!match) return null;
@@ -347,11 +340,6 @@ export async function listOpsTenants(t: Tenant): Promise<OpsRegisteredTenant[]> 
   }
 
   return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
-}
-
-/** The ops rollup RPC this code answers (`OPS_ROLLUP_VERSION`); code from before has no such method. */
-export async function opsRollupSupport(t: Tenant): Promise<{ version: number }> {
-  return { version: OPS_ROLLUP_VERSION };
 }
 
 /**

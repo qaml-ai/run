@@ -1,5 +1,5 @@
 import { recordCamelRunAnalytics } from "../analytics.ts";
-import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import type { Env, RunStatus } from "../types.ts";
 
 // V2-L14. The primary key is the table's storage key, so an insert or delete writes one row.
@@ -119,7 +119,7 @@ export async function deliverRunReports(
   } catch (error) {
     failed = true;
     const code = (error as { code?: unknown } | null)?.code;
-    errorCode = isMissingRpcMethod(error, "reportRunStates") ? "missing_method" : typeof code === "string" ? code : undefined;
+    errorCode = typeof code === "string" ? code : undefined;
   }
   recordCamelRunAnalytics(env, {
     event: "run_report_flush", tenantId: cfg.tenantId, agentId: cfg.id,

@@ -1,11 +1,10 @@
 import { getAgentStub } from "../agent-do.ts";
-import { assertAgentPolicyStored, assertAgentPolicySupported, resolveAgentPolicy } from "../lib/agent-policy.ts";
+import { resolveAgentPolicy } from "../lib/agent-policy.ts";
 import { openConfigHeaders } from "../lib/tool-header-seal.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultSecret } from "../crypto.ts";
 import { languageInput } from "../lib/language.ts";
 import { concreteModelId } from "../pi/models.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import { correctDefaultModelSnapshot } from "../tenant-rpc.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import type { AgentUpsertInput, Env } from "../types.ts";
 
@@ -96,8 +95,6 @@ export async function ensureChannelAgent(
   const branch = config.branch ?? existing?.branch ?? "refs/heads/main";
   const agentId = existing?.id ?? randomId("agt", 8);
   const agentStub = getAgentStub(env, agentId);
-  // Asked before anything is written: an object on older code would store the config without the policy.
-  await assertAgentPolicySupported(agentStub, policy, config.history);
 
   if (!existing) {
     const { token, tokenHash } = await mintAgentToken(channel.tenantId, agentId);
@@ -141,7 +138,5 @@ export async function ensureChannelAgent(
     ...(channel.bindChannel ? { channel: { id: channel.id, kind: channel.kind } } : {}),
   });
   // Nothing runs before this returns: the delivery starts its run only after.
-  assertAgentPolicyStored(policy, result.config);
-  if (adoptDefault) await correctDefaultModelSnapshot(tenantStub, result.config);
   return { agentId, created: !existing };
 }
