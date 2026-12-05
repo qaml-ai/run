@@ -973,6 +973,15 @@ function oauthJsonError(c: Context, err: unknown): Response {
 export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
   const preflight = (c: Context) =>
     c.body(null, 204, { ...OAUTH_CORS, "Access-Control-Max-Age": "86400" });
+  const postOnlyNotAllowed = (c: Context) => {
+    const headers = { ...OAUTH_CORS, Allow: "POST, OPTIONS" };
+    if (c.req.method === "HEAD") return c.body(null, 405, headers);
+    return c.json(
+      { error: "invalid_request", error_description: `Method ${c.req.method} not allowed; use POST` },
+      405,
+      headers,
+    );
+  };
 
   // 1. RFC 8414 Authorization Server Metadata
   app.options("/.well-known/oauth-authorization-server", preflight);
@@ -1087,6 +1096,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
       return oauthJsonError(c, err);
     }
   });
+  app.all("/oauth/register", postOnlyNotAllowed);
 
   // 4. OAuth 2.1 Authorization & Consent Screen
   const showAuthorizeError = (c: Context, err: unknown) => {
@@ -1411,6 +1421,7 @@ ${hiddenInputs}
       return oauthJsonError(c, err);
     }
   });
+  app.all("/oauth/token", postOnlyNotAllowed);
 
   // 6. RFC 7009 Token Revocation
   app.options("/oauth/revoke", preflight);
@@ -1456,4 +1467,5 @@ ${hiddenInputs}
       return oauthJsonError(c, err);
     }
   });
+  app.all("/oauth/revoke", postOnlyNotAllowed);
 }

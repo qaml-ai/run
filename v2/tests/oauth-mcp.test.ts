@@ -1225,4 +1225,26 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   assert.equal(legacyApprove.status, 302);
   const legacyCallback = new URL(legacyApprove.headers.get("location")!);
   assert.equal(legacyCallback.searchParams.get("iss"), LEGACY_ORIGIN);
+
+  // POST-only OAuth endpoints answer 405 Method Not Allowed with Allow: POST, OPTIONS and OAUTH_CORS headers.
+  for (const path of ["/oauth/register", "/oauth/token", "/oauth/revoke"]) {
+    const preflightRes = await ingressFetch(path, { method: "OPTIONS" });
+    assert.equal(preflightRes.status, 204, `OPTIONS ${path}`);
+    assert.equal(preflightRes.headers.get("access-control-allow-origin"), "*");
+
+    for (const method of ["GET", "HEAD", "PUT", "DELETE"]) {
+      const res = await ingressFetch(path, { method });
+      assert.equal(res.status, 405, `${method} ${path}`);
+      assert.equal(res.headers.get("allow"), "POST, OPTIONS", `${method} ${path} Allow`);
+      assert.equal(res.headers.get("access-control-allow-origin"), "*", `${method} ${path} CORS`);
+      assert.equal(res.headers.get("cache-control"), "no-store", `${method} ${path} Cache-Control`);
+      const text = await res.text();
+      if (method === "HEAD") {
+        assert.equal(text, "", `HEAD ${path} must have empty body`);
+      } else {
+        const body = JSON.parse(text) as { error?: string; error_description?: string };
+        assert.equal(body.error, "invalid_request", `${method} ${path} error`);
+      }
+    }
+  }
 });
