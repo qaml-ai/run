@@ -489,11 +489,24 @@ func (b *envBuilder) install(ctx context.Context, spec envSpec) (*envManifest, i
 	}
 	p := spec.Packages
 	if len(p.Pip) > 0 {
-		if code, err := run("python3 -m venv", home, "python3", "-m", "venv", "--system-site-packages", filepath.Join(root, "python")); err != nil {
-			return nil, code, err
-		}
-		if code, err := run("pip install "+strings.Join(p.Pip, " "), home, append([]string{filepath.Join(root, "python", "bin", "pip"), "install", "--no-input"}, p.Pip...)...); err != nil {
-			return nil, code, err
+		venv := filepath.Join(root, "python")
+		if uv, ok := lookPath("uv"); ok && !usesPipConfig(spec.Env) {
+			// uv installs the same wheels several times faster than pip (pilot, requests numpy pandas: 3 s, pip 23 s).
+			// --seed puts pip in the venv as `python3 -m venv` does, so the tenant's own `pip install` keeps working;
+			// --compile-bytecode writes the .pyc files pip writes, so a session's first import does not compile them.
+			if code, err := run("uv venv", home, uv, "venv", "--quiet", "--seed", "--system-site-packages", venv); err != nil {
+				return nil, code, err
+			}
+			if code, err := run("pip install "+strings.Join(p.Pip, " ")+" (uv)", home, append([]string{uv, "pip", "install", "--compile-bytecode", "--python", filepath.Join(venv, "bin", "python")}, p.Pip...)...); err != nil {
+				return nil, code, err
+			}
+		} else {
+			if code, err := run("python3 -m venv", home, "python3", "-m", "venv", "--system-site-packages", venv); err != nil {
+				return nil, code, err
+			}
+			if code, err := run("pip install "+strings.Join(p.Pip, " "), home, append([]string{filepath.Join(venv, "bin", "pip"), "install", "--no-input"}, p.Pip...)...); err != nil {
+				return nil, code, err
+			}
 		}
 	}
 	if len(p.Npm) > 0 {
@@ -561,11 +574,22 @@ func (b *envBuilder) install(ctx context.Context, spec envSpec) (*envManifest, i
 	}
 	// After the tenant's commands ran, the prefix may hold links they planted: the cleanup runs as the tenant too.
 	// The scratch workspace goes, and download caches, which only make the snapshot (and every restore) larger.
-	if code, err := run("finish", home, "rm", "-rf", "--", work, filepath.Join(home, ".cache", "pip"), filepath.Join(home, ".npm", "_cacache"),
+	if code, err := run("finish", home, "rm", "-rf", "--", work, filepath.Join(home, ".cache", "pip"), filepath.Join(home, ".cache", "uv"), filepath.Join(home, ".npm", "_cacache"),
 		filepath.Join(root, "cargo", "registry", "cache"), filepath.Join(root, "gopath", "pkg", "mod", "cache", "download")); err != nil {
 		return nil, code, err
 	}
 	return m, 0, nil
+}
+
+// usesPipConfig reports whether the environment configures pip through its variables (PIP_INDEX_URL,
+// PIP_EXTRA_INDEX_URL, PIP_CONFIG_FILE, ...). uv does not read them, so such an environment installs with pip itself.
+func usesPipConfig(env map[string]string) bool {
+	for k := range env {
+		if strings.HasPrefix(k, "PIP_") {
+			return true
+		}
+	}
+	return false
 }
 
 // writeEnvManifest is the last step of a successful build: root-owned, outside the tenant's prefix.

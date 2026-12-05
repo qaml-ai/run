@@ -211,3 +211,12 @@ func TestEnvironmentManifestLoad(t *testing.T) {
 		t.Fatal("a broken manifest was accepted")
 	}
 }
+
+func TestUsesPipConfig(t *testing.T) {
+	if usesPipConfig(map[string]string{"FOO": "1", "UV_INDEX_URL": "https://example.com/simple"}) {
+		t.Fatal("no PIP_ variable: uv")
+	}
+	if !usesPipConfig(map[string]string{"PIP_INDEX_URL": "https://example.com/simple"}) {
+		t.Fatal("PIP_INDEX_URL: pip")
+	}
+}
