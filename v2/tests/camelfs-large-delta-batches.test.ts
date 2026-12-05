@@ -13,8 +13,9 @@ import { unstable_startWorker } from "wrangler";
  * 50 of 2 MB) is committed in bounded batches, never refused as a deterministic 413 delta_too_large, and the reaper
  * never stops the VM with any of it uncommitted. Before the fix the exec answered "delta_too_large ... will be committed
  * with the next command" and the reaper then stopped the VM with none of the 12,000 files: the workspace was lost.
- * A fork of a lineage whose outbox holds more than one invocation writes waits (503 fork_flush_pending, retried by
- * CamelFsClient) instead of writing it all in one call ("Too many API requests by single Worker invocation" after 220 s).
+ * A fork of a lineage whose outbox is not yet in R2 hands those objects to the new lineage and answers at once, instead
+ * of flushing them first ("Too many API requests by single Worker invocation" after 220 s, then over 15 minutes of
+ * bounded flushes on the pilot).
  */
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -31,7 +32,7 @@ const FILES: Spec[] = [];
 for (let i = 0; i < 12_000; i++) {
   const size = i < 50 ? 2 * 1024 * 1024 : i < 1_050 ? 300 * 1024 : 4096;
   // Small files sort first: the command's batch holds all of them (they cost no direct storage request), so its commit
-  // leaves a large outbox, which the fork below must wait for.
+  // leaves a large outbox.
   const group = size === 4096 ? "a-small" : size === 300 * 1024 ? "m-large" : "z-blob";
   FILES.push({ path: `seed/${group}/${String(Math.floor(i / 100)).padStart(3, "0")}/f${String(i).padStart(5, "0")}.bin`, size, index: i });
 }
@@ -60,7 +61,7 @@ function cost(f: Spec, blobMin: number): number {
   return f.size > HOT_BLOB_MAX_BYTES ? 1 : 0;
 }
 
-test("a 12k-file delta commits in bounded batches and the reaper never drops it; a large fork waits for its flush", { timeout: 600_000 }, async (t) => {
+test("a 12k-file delta commits in bounded batches and the reaper never drops it; a fork hands over its unflushed objects", { timeout: 600_000 }, async (t) => {
   let written = false;
   const acked = new Set<string>();
   const pending = new Map<string, Spec[]>();
@@ -177,13 +178,18 @@ export class CamelfsLineageDO extends Base {
     const rows: Array<[string, Uint8Array]> = [];
     for (let i = 0; i < n; i++) {
       const data = new TextEncoder().encode("outbox-" + i);
-      rows.push([Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", data)), (b) => b.toString(16).padStart(2, "0")).join(""), data]);
+      // The repository's object hash: sha256 of "blob <size>\\0" and the bytes.
+      const framed = new Uint8Array([...new TextEncoder().encode("blob " + data.byteLength + "\\0"), ...data]);
+      rows.push([Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", framed)), (b) => b.toString(16).padStart(2, "0")).join(""), data]);
     }
     const now = Date.now();
     for (const [hash, data] of rows) {
       this.ctx.storage.sql.exec("INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'blob', ?, ?)", hash, data, now);
     }
     return this.forkLineage({ tenantId: "tnt_ld" });
+  }
+  async hasHot(hash: string): Promise<boolean> {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM hot_blobs WHERE hash = ?", hash).toArray().length > 0;
   }
   async outboxCount(): Promise<number> {
     return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM r2_outbox").one().n);
@@ -223,6 +229,7 @@ export default {
         return { files: ls.entries.filter((e: any) => e.type === "file").map((e: any) => e.path), commits: hist.commits.map((c: any) => c.message) };
       });
       case "/_t/outbox": return wrap(() => lin(env, name).outboxCount());
+      case "/_t/has-hot": return wrap(() => lin(env, name).hasHot(url.searchParams.get("hash")));
       case "/_t/fork-once": return wrap(() => lin(env, name).forkWithOutbox(500));
       case "/_t/fork": return wrap(() => new CamelFsClient(env, "tnt_ld").forkLineage(name));
     }
@@ -243,8 +250,6 @@ export default {
       // One batch per invocation (production: 4), so this 12k delta (about 1,100 storage requests, two batches) takes
       // the path a delta of several thousand large files takes: part committed by the command, the rest by the stop.
       CAMELFS_CHECKPOINT_BATCHES_PER_CALL: "1",
-      // A fork writes 100 outbox objects itself (production: 2,000) before answering fork_flush_pending.
-      CAMELFS_FORK_FLUSH_MAX_PER_CALL: "100",
     },
     r2_buckets: [...(base.r2_buckets ?? []), { binding: "CAMELFS_BUCKET", bucket_name: "camelfs-large-delta-test" }],
     durable_objects: {
@@ -278,10 +283,11 @@ export default {
   assert.equal(batchCosts.length, 1, `one batch per invocation: ${batchCosts} ${JSON.stringify(calls)} ${JSON.stringify(exec.body).slice(0, 400)}`);
   assert.ok(batchCosts[0]! <= BATCH_BUDGET, `the batch stays within the budget: ${batchCosts}`);
 
-  // A fork while the outbox still holds more than one fork call writes: 503 fork_flush_pending, nothing forked.
-  const once = await call<{ error?: { code: string } }>(`/_t/fork-once?lineage=${lineage}`);
-  assert.equal(once.status, 503, JSON.stringify(once.body));
-  assert.equal(once.body.error?.code, "fork_flush_pending");
+  // A fork right after objects were queued (500 not yet in R2) answers at once: the new lineage holds them.
+  const once = await call<{ lineage: string }>(`/_t/fork-once?lineage=${lineage}`);
+  assert.equal(once.status, 200, JSON.stringify(once.body));
+  const queued = createHash("sha256").update(`blob ${"outbox-0".length}\0`).update("outbox-0").digest("hex");
+  assert.equal((await call<boolean>(`/_t/has-hot?lineage=${once.body.lineage}&hash=${queued}`)).body, true, "the fork holds the source's unflushed objects");
 
   // The reaper keeps the VM until every change is committed, a bounded batch per alarm.
   const vmId = exec.body.vmId;
@@ -302,8 +308,7 @@ export default {
   assert.equal(ls.body.files.length, FILES.length, "nothing of the 12,000 files is lost");
   assert.ok(ls.body.commits.some((m) => m.includes("vm stop: final workspace sync")), "the stop committed the rest");
 
-  // The client retries the fork until the outbox is all in R2, and it succeeds.
+  // A fork through the client after the stop: the whole workspace, at once.
   const fork = await call<{ lineage: string; commit: string }>(`/_t/fork?lineage=${lineage}`);
   assert.equal(fork.status, 200, JSON.stringify(fork.body));
-  assert.equal((await call<number>(`/_t/outbox?lineage=${lineage}`)).body, 0, "the fork waited for the whole outbox");
 });
