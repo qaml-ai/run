@@ -14,7 +14,7 @@
  *   lifetime and bill are the tenant's; a reconnect that no longer finds the session's tab rebuilds it, as for Kitesurf.
  */
 import { browserRunSessions } from "../bindings/browser.ts";
-import type { BrowserEngine, BrowserEnv, BrowserProviderId, BrowserResultEngine } from "../browser.ts";
+import type { BrowserEnv, BrowserProviderId, BrowserResultEngine } from "../browser.ts";
 import { adaptWebSocket, openWorkersCdpSocket, type CdpEndpoint, type CdpSocket, type CdpSocketOpener } from "../lib/cdp.ts";
 import { ApiError } from "../types.ts";
 
@@ -160,6 +160,3 @@ export function cdpDriver(endpoint: CdpEndpoint, options: { openSocket?: CdpSock
     recordedTimes: async () => null,
   };
 }
-
-/** The driver for a provider and engine (as stored on the session). */
-export type DriverFactory = (provider: BrowserProviderId, engine: BrowserEngine | "cdp") => Promise<SessionDriver>;

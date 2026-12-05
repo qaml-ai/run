@@ -8,14 +8,6 @@ import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./lib/wo
 import { vmSizesSupported, type VmSize } from "./lib/vm-size.ts";
 import { FetchError, fetchChecked } from "./lib/reliable.ts";
 
-export interface CamelFsLineageInfo {
-  lineage: string;
-  defaultRef?: string;
-  ref?: string;
-  commit: string;
-  tree: string;
-}
-
 export interface CamelFsRefInfo {
   name: string;
   commit: string;

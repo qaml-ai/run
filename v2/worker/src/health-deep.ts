@@ -9,7 +9,6 @@
  * share one run, and nothing calls them on ordinary requests. The ops Health tab shows the same report as checks.
  */
 import { durableTaskEngines, type DurableTaskEngineReport, type DurableTaskName } from "./lib/durable-task.ts";
-import { missingWorkerConfig } from "./production-config.ts";
 import { operatorFundingHeadroom, type FundingHeadroom } from "./funding-guard.ts";
 import { DIRECT_SEARCH_PROVIDERS, parseResults, SEARCH_KEY_ENV, searchRequest, type DirectSearchProviderId } from "./pi/web-search.ts";
 import type { Env } from "./types.ts";
@@ -208,6 +207,8 @@ export async function buildDeepHealth(env: Env, fetchImpl: typeof fetch = fetch,
     env.TENANT_DO ? operatorFundingHeadroom(env, now).catch(() => [] as FundingHeadroom[]) : Promise.resolve([] as FundingHeadroom[]),
   ]);
   const bindings = Object.fromEntries(BINDINGS.map((name) => [name, Boolean((env as unknown as Record<string, unknown>)[name])]));
+  // settings.json (~47 KiB) loads with the first deep health check, not when an isolate starts.
+  const { missingWorkerConfig } = await import("./production-config.ts");
   const missing = missingWorkerConfig(env);
   const ok = providers.every((p) => p.status !== "failed") &&
     missing.required.length === 0 &&

@@ -36,10 +36,7 @@ const INDEX_CACHE_MS = 60_000;
 
 // ---- Loading ----
 
-let indexCache = new WeakMap<R2Bucket, { at: number; index: V1ExportIndex | null }>();
-export function resetV1MigrationCacheForTest(): void {
-  indexCache = new WeakMap();
-}
+const indexCache = new WeakMap<R2Bucket, { at: number; index: V1ExportIndex | null }>();
 
 export function v1MigrationEnabled(env: Pick<Env, "V1_MIGRATION">): boolean {
   return env.V1_MIGRATION === "claim";

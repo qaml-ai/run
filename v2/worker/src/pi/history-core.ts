@@ -33,8 +33,6 @@ export interface HistoryDoc {
 /** At most this much of one message is indexed (the rest is still read back verbatim by `history_read`). */
 export const MAX_INDEXED_CHARS = 32_000;
 
-export const HISTORY_TABLES = ["camelrun_history_turns", "camelrun_history_fts", "camelrun_history_state"] as const;
-
 export function ensureHistoryTables(sql: HistorySql): void {
   sql.exec(`CREATE TABLE IF NOT EXISTS camelrun_history_turns (
     entry_id INTEGER PRIMARY KEY,

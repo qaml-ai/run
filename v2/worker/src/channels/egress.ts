@@ -86,13 +86,3 @@ export function createEgressFetch(options: EgressOptions): typeof fetch {
     return response;
   }) as typeof fetch;
 }
-
-/** Scrub a URL for logs: no path segment that could carry a token (Telegram puts the token in the path). */
-export function safeUrlForLog(url: string): string {
-  try {
-    const parsed = new URL(url);
-    return `${parsed.protocol}//${parsed.host}`;
-  } catch {
-    return "(invalid url)";
-  }
-}

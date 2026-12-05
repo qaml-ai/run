@@ -806,15 +806,6 @@ export interface ScheduleRecord {
   enabled: boolean;
 }
 
-export interface ChildAgentRecord {
-  id: string;
-  childAgentId: string;
-  childAgentKey: string;
-  parentRunId: string | null;
-  status: "running" | "completed" | "failed";
-  result: unknown;
-}
-
 export type ProviderApiStyle =
   | "openai-chat"
   | "openai-responses"

@@ -8,7 +8,6 @@ import { ApiError, type Env, type LlmToolSchema, type ProviderCredentials } from
 export type BrowserEngine = "kitesurf" | "chromium";
 /** Who runs the browser: Cloudflare Browser Run (camelRun's, billed by engine), or a tenant's own over CDP. */
 export type BrowserProviderId = "cloudflare" | "cdp";
-export const BROWSER_PROVIDERS: readonly BrowserProviderId[] = ["cloudflare", "cdp"];
 /** The engine a result reports: a Browser Run engine, or `cdp` for a tenant's own browser (whatever it runs). */
 export type BrowserResultEngine = BrowserEngine | "cdp";
 export type BrowserExtractMode = "scrape" | "links" | "content" | "accessibilityTree";
