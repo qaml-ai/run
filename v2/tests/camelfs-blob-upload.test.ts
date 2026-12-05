@@ -168,6 +168,24 @@ describe("camelFS container DO upload tickets", () => {
     assert.equal((await dobj.receiveBlobUpload(hash, ticket, data.byteLength, streamOf(data))).status, 403, "a ticket is used once");
   });
 
+  it("batched tickets: one per object; only objects it verified and stored are confirmed, once", async () => {
+    const { dobj } = containerDo();
+    const a = bytes(4096, 1);
+    const b = bytes(4096, 2);
+    const ha = objectHash(a);
+    const hb = objectHash(b);
+    const { tickets } = await dobj.takeBlobUploads([{ hash: ha, size: a.byteLength }, { hash: hb, size: b.byteLength }]);
+    assert.equal(tickets.length, 2);
+    assert.notEqual(tickets[0], tickets[1]);
+    assert.equal((await dobj.receiveBlobUpload(ha, tickets[0]!, a.byteLength, streamOf(a))).status, 201);
+    const wrong = new Uint8Array(b);
+    wrong[7] ^= 1;
+    assert.equal((await dobj.receiveBlobUpload(hb, tickets[1]!, b.byteLength, streamOf(wrong))).status, 422);
+    // The daemon may claim both: only what the gateway verified and stored counts.
+    assert.deepEqual((await dobj.confirmBlobUploads([ha, hb])).stored, [ha]);
+    assert.deepEqual((await dobj.confirmBlobUploads([ha])).stored, [], "a confirmation is given once");
+  });
+
   it("answers 422 for bytes that do not verify and keeps the ticket for a retry", async () => {
     const { dobj, objects } = containerDo();
     const data = bytes(4096);

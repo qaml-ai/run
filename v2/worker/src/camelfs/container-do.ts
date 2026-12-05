@@ -543,6 +543,29 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     return { ticket };
   }
 
+  /** takeBlobUpload for many objects at once (a batched upload, /delta_blob_upload_batch): one ticket each, in order. */
+  async takeBlobUploads(items: Array<{ hash: string; size: number }>): Promise<{ tickets: string[] }> {
+    if (!Array.isArray(items) || items.length > 512) throw new ApiError(400, "invalid_request", "at most 512 uploads at once");
+    const tickets: string[] = [];
+    for (const it of items) tickets.push((await this.takeBlobUpload(it.hash, it.size)).ticket);
+    return { tickets };
+  }
+
+  /**
+   * Objects this gateway stored (or found already stored) for an upload ticket, since the ticket was taken: the
+   * verified answer a batched upload is checked against, instead of the daemon's report or an R2 head per object.
+   * In memory, like the tickets; an object asked about is forgotten.
+   */
+  private storedUploads = new Map<string, number>();
+
+  async confirmBlobUploads(hashes: string[]): Promise<{ stored: string[] }> {
+    const now = Date.now();
+    for (const [h, until] of this.storedUploads) if (until <= now) this.storedUploads.delete(h);
+    const stored = (Array.isArray(hashes) ? hashes : []).filter((h) => this.storedUploads.has(h));
+    for (const h of stored) this.storedUploads.delete(h);
+    return { stored };
+  }
+
   /** The gateway's PUT /uploads/<hash>: stores the bytes when the ticket names exactly this object and they verify. */
   async receiveBlobUpload(hash: string, ticket: string, size: number, body: ReadableStream<Uint8Array>): Promise<Response> {
     const answer = (status: number, text = "") => new Response(text, { status, headers: { ...BLOB_HEADERS, "Content-Type": "text/plain" } });
@@ -558,6 +581,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     try {
       const stored = await storeVerifiedBlob(this.env.CAMELFS_BUCKET, hash, size, body);
       this.uploadTickets.delete(ticket); // used: a ticket stores one object once (a refused upload may retry)
+      this.storedUploads.set(hash, Date.now() + UPLOAD_TICKET_TTL_MS);
       return answer(stored === "stored" ? 201 : 200, stored);
     } catch (err) {
       if (err instanceof ApiError && err.status === 422) return answer(422, err.message);

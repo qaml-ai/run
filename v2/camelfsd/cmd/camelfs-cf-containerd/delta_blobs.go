@@ -285,6 +285,95 @@ func (d *daemonServer) handleDeltaBlobUpload(w http.ResponseWriter, r *http.Requ
 	writeErr(w, http.StatusBadGateway, code, fmt.Sprintf("upload of %d bytes answered %d: %v", size, status, lastErr))
 }
 
+// blobUploadBatchMax bounds one /delta_blob_upload_batch call, and blobUploadBatchParallel how many of its uploads run
+// at once: each is the gateway's own request, so they overlap freely (the Worker's six-requests-in-flight limit is per
+// invocation, and every upload is an invocation of its own).
+const (
+	blobUploadBatchMax      = 512
+	blobUploadBatchParallel = 16
+)
+
+// handleDeltaBlobUploadBatch is /delta_blob_upload for many kept blobs in one call, each with its own one-time
+// ticket: the daemon uploads them blobUploadBatchParallel at a time and answers each one's outcome. The Worker then
+// asks the container DO which objects it stored (it never trusts these answers alone). A blob this daemon no longer
+// holds is reported as delta_blob_unknown, like the single call; an endpoint the gateway lacks as unsupported.
+func (d *daemonServer) handleDeltaBlobUploadBatch(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		VMID  string `json:"vmId"`
+		Items []struct {
+			DeltaID    string `json:"deltaId"`
+			ObjectHash string `json:"objectHash"`
+			Ticket     string `json:"ticket"`
+		} `json:"items"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if len(req.Items) == 0 || len(req.Items) > blobUploadBatchMax {
+		writeErr(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("items: 1 to %d uploads", blobUploadBatchMax))
+		return
+	}
+	for _, it := range req.Items {
+		if !objectHashRE.MatchString(it.ObjectHash) || it.Ticket == "" || len(it.Ticket) > 256 {
+			writeErr(w, http.StatusBadRequest, "invalid_request", "each item needs a 64-hex objectHash and a ticket")
+			return
+		}
+	}
+	sess, ok := d.getSession(req.VMID)
+	if !ok {
+		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
+		return
+	}
+	type result struct {
+		ObjectHash string `json:"objectHash"`
+		OK         bool   `json:"ok"`
+		Code       string `json:"code,omitempty"`
+		Status     int    `json:"status,omitempty"`
+	}
+	results := make([]result, len(req.Items))
+	start := time.Now()
+	sem := make(chan struct{}, blobUploadBatchParallel)
+	var wg sync.WaitGroup
+	for i, it := range req.Items {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, deltaID, hash, ticket string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			res := result{ObjectHash: hash}
+			for attempt := 1; attempt <= blobUploadAttempts; attempt++ {
+				f, n, err := sess.deltaBlobs().open(deltaID, hash)
+				if errors.Is(err, errDeltaBlobUnknown) {
+					res.Code = "delta_blob_unknown"
+					break
+				}
+				if err != nil {
+					res.Code = "delta_blob_failed"
+					break
+				}
+				status, uerr := d.uploadBlob(r.Context(), f, n, hash, ticket)
+				_ = f.Close()
+				res.Status = status
+				if uerr == nil {
+					res.OK, res.Code = true, ""
+					break
+				}
+				res.Code = "blob_upload_failed"
+				if status == http.StatusNotFound {
+					res.Code = "blob_upload_unsupported"
+				}
+				if status != http.StatusUnprocessableEntity || r.Context().Err() != nil {
+					break
+				}
+			}
+			results[i] = res
+		}(i, it.DeltaID, it.ObjectHash, it.Ticket)
+	}
+	wg.Wait()
+	writeJSON(w, http.StatusOK, map[string]any{"results": results, "ms": time.Since(start).Milliseconds()})
+}
+
 // uploadBlob PUTs size bytes of body to the upload endpoint. It returns the HTTP status (0 when none arrived).
 func (d *daemonServer) uploadBlob(ctx context.Context, body io.Reader, size int64, hash, ticket string) (int, error) {
 	// The client's own 30 s bound is for small blob reads; an upload gets one scaled to its size (at least 1 MB/s).

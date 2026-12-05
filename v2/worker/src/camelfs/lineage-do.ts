@@ -201,13 +201,23 @@ async function forEachLimit<T>(items: T[], limit: number, fn: (item: T) => Promi
   if (failures.length > 0) throw failures[0];
 }
 
+/**
+ * Requests this object makes for one daemon-kept blob: a batched upload shares its three calls with the chunk's other
+ * blobs (counted as one each, a margin for a fallback), a single upload is three (ticket, daemon, head), a copy two per
+ * range plus the multipart's two.
+ */
+function blobStorageRequests(size: number, batched: boolean): number {
+  if (batched) return 1;
+  const ranges = Math.max(1, Math.ceil(size / DELTA_BLOB_RANGE_BYTES));
+  return Math.max(3, ranges === 1 ? 2 : 2 * ranges + 2);
+}
+
 /** Storage requests (R2 puts and daemon range reads) staging `chunk` takes at most (stageDeltaChunk). */
-function chunkStorageRequests(chunk: ContainerDeltaResponse): number {
+function chunkStorageRequests(chunk: ContainerDeltaResponse, batched = false): number {
   let n = 0;
   for (const put of chunk.puts ?? []) {
     if (put.blob) {
-      const ranges = Math.max(1, Math.ceil(put.blob.size / DELTA_BLOB_RANGE_BYTES));
-      n += ranges === 1 ? 2 : 2 * ranges + 2;
+      n += blobStorageRequests(put.blob.size, batched);
     } else if ((put.data?.byteLength ?? (put.base64 ? Math.floor((put.base64.length * 3) / 4) : 0)) > HOT_BLOB_MAX_BYTES) {
       n += 1;
     }
@@ -304,6 +314,12 @@ const DELTA_CHUNK_MAX_PUTS = 400;
 const DELTA_BLOB_MIN_BYTES = 1024 * 1024;
 const DELTA_CHUNK_MAX_BLOB_BYTES = 64 * 1024 * 1024;
 const DELTA_BLOB_RANGE_BYTES = 5 * 1024 * 1024;
+// With batched uploads (uploadDeltaBlobsBatch) every file too big to stay hot is a daemon-kept blob: the daemon uploads
+// a chunk's blobs in parallel through the gateway, each upload a request of its own, while a direct put from here
+// shares this invocation's six R2 requests in flight (1,000 files of 300 KB took 67 s that way on the pilot, 2026-12-05).
+const DELTA_BATCH_BLOB_MIN_BYTES = HOT_BLOB_MAX_BYTES + 1;
+// Most uploads in one /delta_blob_upload_batch call (the daemon's own bound).
+const BLOB_UPLOAD_BATCH_MAX = 512;
 // Daemon-held blobs sent to R2 at once. An upload holds nothing here; a copy through /delta_blob (the fallback) holds
 // one range (5 MiB, and its base64 on the way in), beside the chunk being staged and the one collected ahead: three
 // keeps the isolate well under its 128 MB.
@@ -560,6 +576,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly stopping = new Map<string, Promise<unknown>>();
   /** VMs whose container DO or daemon predates blob uploads: their blobs go through /delta_blob (uploadDeltaBlob). */
   private readonly blobUploadUnsupported = new Set<string>();
+  /** VMs whose container DO or daemon predates batched uploads (uploadDeltaBlobsBatch). */
+  private readonly blobBatchUnsupported = new Set<string>();
   /** VMs whose container DO or daemon predates the binary delta framing: their chunks come as JSON. */
   private readonly binaryDeltaUnsupported = new Set<string>();
   /** Per ref: a checkpoint's commit and a live file-tool write never interleave (withRefLock). */
@@ -2883,7 +2901,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       cwd: req.cwd ?? "",
       env: req.env ?? {},
       timeoutS,
-      ...(collect ? { collect: DELTA_COLLECT_OPTIONS } : {}),
+      ...(collect ? { collect: this.deltaCollectOptions(vmId) } : {}),
     });
     const durationMs = Math.max(Date.now() - startedAt, 1);
     const execReturnedAt = Date.now();
@@ -3113,7 +3131,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         // acked, so the daemon reports its paths again on the next collect.
         if (
           staged.chunks > 0 && chunk.deltaId &&
-          (directR2Puts + 2 * (staged.chunks + 1) + chunkStorageRequests(chunk) > MAX_DIRECT_R2_PUTS_PER_COMMIT ||
+          (directR2Puts + 2 * (staged.chunks + 1) + chunkStorageRequests(chunk, this.batchUploadsOn(vmId)) > MAX_DIRECT_R2_PUTS_PER_COMMIT ||
             staged.chunks + 1 > CHECKPOINT_MAX_CHUNKS_PER_BATCH)
         ) {
           staged.more = true;
@@ -3160,7 +3178,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    * call, and the chunk is asked for again as JSON. Either is remembered per VM and logged once.
    */
   private async collectDeltaChunk(vmId: string, afterPath: string): Promise<ContainerDeltaResponse> {
-    const payload = { vmId, twoPhase: true, afterPath, ...DELTA_COLLECT_OPTIONS };
+    const payload = { vmId, twoPhase: true, afterPath, ...this.deltaCollectOptions(vmId) };
     if (!this.binaryDeltaUnsupported.has(vmId)) {
       try {
         const { contentType, bytes } = await callContainerDaemonBytes(this.env, vmId, "/collect_delta", { ...payload, binary: true });
@@ -3236,7 +3254,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         // Each range is one daemon call and, past one range, one R2 part (plus the multipart create and complete). An
         // upload (uploadDeltaBlob) is three: the ticket, the daemon call and the head; count whichever is more.
         const ranges = Math.max(1, Math.ceil(size / DELTA_BLOB_RANGE_BYTES));
-        blobSubrequests += Math.max(3, ranges === 1 ? 2 : 2 * ranges + 2);
+        blobSubrequests += blobStorageRequests(size, this.batchUploadsOn(vmId));
         updates.push({
           path: norm,
           entry: { path: norm, type: "file", size, mode: put.mode || DEFAULT_FILE_MODE, hash: objectHash },
@@ -3269,8 +3287,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const sent = await Promise.allSettled([
       large.length > 0 ? putObjectsParallel(this.bucket, large, 6) : Promise.resolve(),
       (async () => {
+        // One batched upload for the chunk's blobs first; what it did not store goes one at a time, as before.
+        const rest = blobs.length > 0 && this.batchUploadsOn(vmId) ? await this.uploadDeltaBlobsBatch(vmId, chunk.deltaId!, blobs, timing) : blobs;
         // DELTA_BLOB_COPIES at a time: at most that many ranges (5 MiB each) of large files are in this isolate at once.
-        await forEachLimit(blobs, DELTA_BLOB_COPIES, async (b) => {
+        await forEachLimit(rest, DELTA_BLOB_COPIES, async (b) => {
           if (await this.uploadDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size)) timing.blobUploads++;
           else await this.copyDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size);
         });
@@ -3310,6 +3330,77 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    * hashed as they pass and must match the hash the tree will name; a mismatch, a short read or a blob the daemon no
    * longer holds fails the checkpoint (nothing is acked, the next collect reports the file again).
    */
+  /** Whether this VM's chunks use batched uploads (and so keep every file over HOT_BLOB_MAX_BYTES as a blob). */
+  private batchUploadsOn(vmId: string): boolean {
+    return !this.env.CAMELFS_CONTAINER_URL && Boolean(this.env.CAMELFS_CONTAINER_DO) &&
+      !this.blobBatchUnsupported.has(vmId) && !this.blobUploadUnsupported.has(vmId);
+  }
+
+  /** The collect options for this VM: blobs from HOT_BLOB_MAX_BYTES up with batched uploads, from 1 MiB otherwise. */
+  private deltaCollectOptions(vmId: string) {
+    return { ...DELTA_COLLECT_OPTIONS, blobMinBytes: this.batchUploadsOn(vmId) ? DELTA_BATCH_BLOB_MIN_BYTES : DELTA_BLOB_MIN_BYTES };
+  }
+
+  /**
+   * Sends a chunk's daemon-kept blobs to R2 in one round: one RPC takes a ticket per blob from the VM's container DO,
+   * one daemon call uploads them all in parallel through the gateway (each upload its own request there), and one RPC
+   * asks the container DO which objects it verified and stored. Returns the blobs that are not confirmed stored, for
+   * the one-at-a-time path. A container DO or daemon without these calls (a deferred update, an older image) is
+   * remembered per VM, logged, and falls back for every blob; a blob the daemon no longer holds fails the checkpoint.
+   */
+  private async uploadDeltaBlobsBatch(
+    vmId: string,
+    deltaId: string,
+    blobs: Array<{ hash: string; size: number }>,
+    timing: CommitTiming,
+  ): Promise<Array<{ hash: string; size: number }>> {
+    const ns = this.env.CAMELFS_CONTAINER_DO;
+    if (!ns) return blobs;
+    const container = ns.get(ns.idFromName(vmId));
+    const unsupported = (why: string) => {
+      this.blobBatchUnsupported.add(vmId);
+      logEvent("camelfs_blob_upload_batch_unsupported", { vmId, why });
+      return blobs;
+    };
+    const confirmed = new Set<string>();
+    for (let at = 0; at < blobs.length; at += BLOB_UPLOAD_BATCH_MAX) {
+      const part = blobs.slice(at, at + BLOB_UPLOAD_BATCH_MAX);
+      let tickets: string[];
+      try {
+        ({ tickets } = await container.takeBlobUploads(part.map((b) => ({ hash: b.hash, size: b.size }))));
+      } catch (err) {
+        return unsupported(`container DO: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      let results: Array<{ objectHash: string; ok: boolean; code?: string }>;
+      try {
+        ({ results } = await this.vmDaemon<{ results: Array<{ objectHash: string; ok: boolean; code?: string }> }>(vmId, "/delta_blob_upload_batch", {
+          vmId,
+          items: part.map((b, i) => ({ deltaId, objectHash: b.hash, ticket: tickets[i] })),
+        }));
+      } catch (err) {
+        if (isVmLostError(err)) throw err;
+        if (err instanceof ApiError && err.status === 404) return unsupported(`daemon: ${err.code}`);
+        logEvent("camelfs_blob_upload_batch_failed", { vmId, blobs: part.length, error: err }, { level: "warn" });
+        continue;
+      }
+      if (results.some((r) => r.code === "delta_blob_unknown")) {
+        throw new ApiError(409, "delta_blob_unknown", "the sandbox no longer holds a collected file; it is collected again next time");
+      }
+      if (results.some((r) => r.code === "blob_upload_unsupported")) return unsupported("gateway: blob_upload_unsupported");
+      const uploaded = results.filter((r) => r.ok).map((r) => r.objectHash);
+      if (uploaded.length === 0) continue;
+      try {
+        // The daemon relays the gateway's answers: what counts is what the gateway itself verified and stored.
+        const { stored } = await container.confirmBlobUploads(uploaded);
+        for (const h of stored) confirmed.add(h);
+      } catch (err) {
+        return unsupported(`container DO confirm: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    timing.blobUploads += confirmed.size;
+    return blobs.filter((b) => !confirmed.has(b.hash));
+  }
+
   /**
    * Has the daemon send one kept blob straight to R2 through this VM's container DO (its gateway hashes the bytes
    * and stores them only when they match; objects/storeVerifiedBlob), then confirms the object is there. Returns

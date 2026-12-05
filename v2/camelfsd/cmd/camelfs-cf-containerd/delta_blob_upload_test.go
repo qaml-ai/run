@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -137,5 +138,63 @@ func TestBinaryDeltaFramingCarriesRawBytes(t *testing.T) {
 		if !bytes.Equal(data[p.Offset:p.Offset+p.Length], want) {
 			t.Fatalf("put %s bytes differ", p.Path)
 		}
+	}
+}
+
+// One batch call uploads every listed blob with its own ticket, in parallel, and answers each one's outcome: a blob no
+// longer held is delta_blob_unknown, bytes refused once (422) are sent again, and a gateway without the endpoint is
+// blob_upload_unsupported.
+func TestDeltaBlobUploadBatchUploadsEachWithItsTicket(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string]string{} // ticket -> bytes
+	refusedOnce := false
+	d, sess := uploadDaemon(t, blobTransportFunc(func(r *http.Request) (*http.Response, error) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		ticket := r.Header.Get("X-Camelfs-Upload-Ticket")
+		if ticket == "t_old" {
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}}, nil
+		}
+		if ticket == "t_b" && !refusedOnce {
+			refusedOnce = true
+			return &http.Response{StatusCode: http.StatusUnprocessableEntity, Body: io.NopCloser(strings.NewReader("mismatch")), Header: http.Header{}}, nil
+		}
+		got[ticket] = string(b)
+		return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}}, nil
+	}))
+	ha, _ := sess.deltaBlobs().put("dlt_1", []byte("alpha"))
+	hb, _ := sess.deltaBlobs().put("dlt_1", []byte("bravo"))
+	hc, _ := sess.deltaBlobs().put("dlt_2", []byte("charlie"))
+	code, body := rawCall(t, d.handleDeltaBlobUploadBatch, "/delta_blob_upload_batch", map[string]any{"vmId": "vm_up", "items": []map[string]any{
+		{"deltaId": "dlt_1", "objectHash": ha, "ticket": "t_a"},
+		{"deltaId": "dlt_1", "objectHash": hb, "ticket": "t_b"},
+		{"deltaId": "dlt_9", "objectHash": hc, "ticket": "t_c"},
+		{"deltaId": "dlt_2", "objectHash": hc, "ticket": "t_old"},
+	}})
+	if code != http.StatusOK {
+		t.Fatalf("batch: %d %s", code, body)
+	}
+	var res struct {
+		Results []struct {
+			ObjectHash string `json:"objectHash"`
+			OK         bool   `json:"ok"`
+			Code       string `json:"code"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil || len(res.Results) != 4 {
+		t.Fatalf("answer = %s", body)
+	}
+	want := []struct {
+		ok   bool
+		code string
+	}{{true, ""}, {true, ""}, {false, "delta_blob_unknown"}, {false, "blob_upload_unsupported"}}
+	for i, w := range want {
+		if res.Results[i].OK != w.ok || res.Results[i].Code != w.code {
+			t.Fatalf("result %d = %+v, want ok=%v code=%q", i, res.Results[i], w.ok, w.code)
+		}
+	}
+	if got["t_a"] != "alpha" || got["t_b"] != "bravo" {
+		t.Fatalf("uploaded = %v", got)
 	}
 }
