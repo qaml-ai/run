@@ -2,6 +2,29 @@
 
 > **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
 
+## `scripts/sprite-ci` (current)
+
+`scripts/sprite-ci [ref]` runs every job of `ci.yml` at once on the warm pool, one sprite per job, and prints a
+summary (`scripts/sprite-ci --help`). GitHub PR CI is the pre-merge gate (`AGENTS.md`). Use sprite-ci when GitHub
+Actions is down or stalled, or when a reviewer asks for it. Agents run targeted tests before a push, not sprite-ci.
+
+- **All or none.** A run leases a sprite for every job before any job starts (`scripts/sprite-test --gate`). If the
+  pool cannot give it all of them, it releases them and retries every 30 s, for up to `SPRITE_WAIT_MINUTES` (30).
+  Before this, each job waited on its own: one run had its 17 jobs queued onto 4 sprites (`fa9ed7fd5`, 1,314 s), and
+  40% of sprite jobs queued. Runs from one machine lease one at a time (`~/.local/state/sprite-test/ci-gang.lock`).
+- **camelfsd once.** The E2E shards need a camelfsd binary. It is built once for each camelfsd source tree (job
+  `camelfsd`, one Go build), cached in `~/.local/state/sprite-test/camelfsd/<tree>/`, and sent to every shard inside
+  its tree (`scripts/sprite-test --add`). A run whose camelfsd source is unchanged builds nothing. If the build
+  fails, the shards do not run, and the summary says so.
+- **Shards by measured time.** The E2E files are split so that each shard gets about the same measured time:
+  longest first, each onto the least-loaded shard. Before this, node's `--test-shard=i/N` took every Nth file. Times
+  come from the shards themselves: `scripts/test-file-durations.mjs` is a node:test reporter that prints one line
+  per file, and sprite-ci keeps each file's last 5 passing times in `~/.local/state/sprite-test/ci-durations.tsv`.
+  Files with no local time use `scripts/sprite-ci-durations.tsv` (the median over the 2026-12-04 runs before `fa9ed7fd5`), and new
+  files use the median file time. `scripts/sprite-ci --list` prints the plan.
+
+The rest of this page describes `scripts/sprite-ci.mjs`, an earlier tool that has since been removed.
+
 When GitHub Actions is down or stalled, `scripts/sprite-ci.mjs` runs CI's gates for one commit on the sprite pool
 (`scripts/sprite-test`, the rt-pool sprites) and posts the result on that commit as a commit status named
 `sprite-ci`. It is a fallback for reviewers and for whoever merges: it does not change branch protection, and the

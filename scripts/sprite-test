@@ -25,6 +25,11 @@
 #   --docker         make sure dockerd is up and remove containers earlier runs left before the command
 #   --no-deps        don't restore or install node_modules
 #   --sprite NAME    use this pool sprite (waits for its lease) instead of picking one
+#   --add FILE:DIR   also send this local file, at DIR/<its name> in the tree (DIR relative to the repo root;
+#                    repeatable), e.g. a binary built once for several runs (scripts/sprite-ci ships camelfsd so)
+#   --gate PREFIX    lease all-or-none with other runs (scripts/sprite-ci): once leased, write PREFIX.leased and wait
+#                    for PREFIX.go (then run) or PREFIX.abort (then release the sprite and exit 75); when no sprite is
+#                    free, write PREFIX.busy and exit 75 at once instead of waiting
 #   -o, --org ORG    sprite org (default $SPRITE_ORG or camelai)
 #   --quiet          only the command's output and errors (no progress lines)
 #
@@ -558,7 +563,7 @@ case ${1:-} in
 esac
 
 # ---------------------------------------------------------------------------------------------------------------------
-ref=HEAD dirty=0 run_dir= setup= root=0 docker=0 deps=1 pin= pulls=() envs=()
+ref=HEAD dirty=0 run_dir= setup= root=0 docker=0 deps=1 pin= pulls=() envs=() adds=() gate=
 while (( $# )); do
   case $1 in
     --ref) ref=${2:?--ref needs a ref}; shift 2 ;;
@@ -571,6 +576,8 @@ while (( $# )); do
     --docker) docker=1; shift ;;
     --no-deps) deps=0; shift ;;
     --sprite) pin=${2:?--sprite needs a name}; shift 2 ;;
+    --add) [[ ${2:-} == ?*:* ]] || die "--add takes FILE:DIR"; adds+=("$2"); shift 2 ;;
+    --gate) gate=${2:?--gate needs a path prefix}; shift 2 ;;
     -o|--org) org=${2:?}; shift 2 ;;
     --quiet) quiet=1; shift ;;
     --) shift; break ;;
@@ -585,6 +592,16 @@ root_dir=$(git rev-parse --show-toplevel 2>/dev/null) || die "run it inside the 
 run_dir=${run_dir%/}; run_dir=${run_dir:-.}
 [[ $run_dir != /* && $run_dir != *..* ]] || die "--dir must be relative to the repo root"
 for p in "${pulls[@]+"${pulls[@]}"}"; do [[ $p != /* && $p != *..* ]] || die "--pull paths are relative to the run directory"; done
+# --add: git archive's --add-file puts a file at the last --prefix plus its name.
+add_args=()
+for a in "${adds[@]+"${adds[@]}"}"; do
+  f=${a%:*} d=${a##*:}; d=${d%/}
+  [[ $d != /* && $d != *..* && -n $d ]] || die "--add: DIR must be relative to the repo root"
+  # A gated run's file may still be on its way (sprite-ci builds camelfsd while the gang leases); it is checked at go.
+  [[ -n $gate || -f $f ]] || die "--add: no file $f"
+  add_args+=("--prefix=$d/" "--add-file=$(realpath -m "$f")")
+done
+(( ! ${#add_args[@]} )) || add_args+=(--prefix=)
 cd "$root_dir"
 
 if (( dirty )); then
@@ -677,12 +694,29 @@ while [[ -z $name ]]; do
     esac
     continue
   fi
-  # Nothing left to try: wait, then try them all again.
+  # Nothing left to try: wait, then try them all again. A gated run does not wait: its caller retries the whole gang.
+  if [[ -n $gate ]]; then echo "$pin" > "$gate.busy"; log "no pool sprite is free; leaving it to the gang to retry"; exit 75; fi
   (( waited < wait_s )) || { warn "no pool sprite came free in $(( wait_s / 60 )) minutes (SPRITE_POOL=$cap; raise it, or scripts/sprite-test --stats)"; exit 75; }
   if [[ -n $pin ]]; then what_busy="$pin is busy"; else what_busy="all ${prefix}1..$cap are busy"; fi
   (( announced )) || { log "$what_busy; waiting (up to $(( wait_s / 60 )) min)"; announced=1; }
   sleep 15; waited=$(( waited + 15 )); tried=" "
 done
+
+# All-or-none (--gate): hold the lease, renewed, until the gang's caller says go or abort.
+if [[ -n $gate ]]; then
+  (while sleep 60 && kill -0 $$ 2>/dev/null; do remote "$name" 30 renew "$lease" >/dev/null 2>&1 || true; done) & renewer=$!
+  echo "$name" > "$gate.leased"
+  trap 'remote "$name" 30 unlock "$lease" >/dev/null 2>&1 || true; exit 130' INT TERM HUP
+  waited=0
+  until [[ -e $gate.go || -e $gate.abort ]]; do
+    if (( waited >= 1800 )); then warn "no go from the gang in 30 min; releasing $name"; rm -f "$gate.leased"; remote "$name" 30 unlock "$lease" >/dev/null 2>&1 || true; exit 75; fi
+    sleep 1; waited=$(( waited + 1 ))
+  done
+  kill "$renewer" 2>/dev/null || true; renewer=
+  if [[ -e $gate.abort ]]; then log "gang aborted; releasing $name"; remote "$name" 30 unlock "$lease" >/dev/null 2>&1 || true; exit 75; fi
+  for a in "${adds[@]+"${adds[@]}"}"; do [[ -f ${a%:*} ]] || { warn "--add: ${a%:*} is gone"; remote "$name" 30 unlock "$lease" >/dev/null 2>&1 || true; exit 2; }; done
+  log "gang complete; going"
+fi
 
 # ---------------------------------------------------------------------------------------------------------------------
 # The job: its settings, then the job body and Docker functions.
@@ -725,7 +759,7 @@ t0=$SECONDS
 # the renewer ends with this process, so a killed client's claim lapses after SPRITE_LEASE_STALE.
 (while sleep 60 && kill -0 $$ 2>/dev/null; do remote "$name" 30 renew "$lease" >/dev/null 2>&1 || true; done) & renewer=$!
 for try in 1 2 3; do
-  out=$(git archive --format=tar "$sha" -- . "${excludes[@]}" | gzip -1 |
+  out=$(git archive --format=tar "${add_args[@]+"${add_args[@]}"}" "$sha" -- . "${excludes[@]}" | gzip -1 |
     limit 300 sprite exec -o "$org" -s "$name" --stdin -- bash -c "$REMOTE" remote start "$lease" "$id" "$(make_job)" 2>&1) \
     && [[ ${out##*$'\n'} == "started "* ]] && break
   # A retried start whose first attempt did launch the job is answered with that job's id (see launch).
@@ -758,7 +792,11 @@ if [[ $status == lost ]]; then warn "the job on $name vanished without an exit c
 
 if (( ${#pulls[@]} )); then
   out_dir=${SPRITE_TEST_OUT:-$state/out}/$id; mkdir -p "$out_dir"
-  if sprite exec -o "$org" -s "$name" --no-stdin -- cat "/tmp/pool/runs/$id.pull.tgz" | tar -xz -C "$out_dir" 2>/dev/null; then
+  # sprite file pull, not exec + cat: exec's output stream keeps only its last ~2 MB for a resume, so a large pull
+  # (camelfsd's binary for scripts/sprite-ci) broke with "cannot resume output at byte 0".
+  if limit 300 sprite file pull -o "$org" -s "$name" "/tmp/pool/runs/$id.pull.tgz" "$out_dir/.pull.tgz" >/dev/null 2>&1 &&
+     tar -xzf "$out_dir/.pull.tgz" -C "$out_dir" 2>/dev/null; then
+    rm -f "$out_dir/.pull.tgz"
     log "pulled ${pulls[*]} to $out_dir/"
   else warn "could not pull ${pulls[*]}"; fi
 fi

@@ -24,7 +24,7 @@ with the [Quickstart](../quickstart.md) and [Concepts](../concepts.md) instead.
 - [Ops dashboard](admin-analytics.md): the team's dashboard at run.camelai.com/ops: Cloudflare Access, deployment, and what each figure counts
 - [Tenant isolation](isolation.md)
 - [Sandbox](sandbox.md): the codemode sandbox's layers and limits
-- [CI on the sprite pool](sprite-ci.md): `scripts/sprite-ci.mjs` runs CI's gates for a PR head on the sprites and posts the `sprite-ci` commit status, for when GitHub Actions is down
+- [CI on the sprite pool](sprite-ci.md): `scripts/sprite-ci` runs every CI job at once on the warm pool (all-or-none leases, camelfsd built once, shards split by measured time), for when GitHub Actions is down
 - [CI: an LKGR "next" branch, simulated](ci-lkgr-simulation.md): 2026-12-03's merges replayed through a last-known-good branch: full runs, batch sizes, time to main, stalls and reverts against today
 
 ## Code and development
