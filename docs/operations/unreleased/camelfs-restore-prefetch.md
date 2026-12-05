@@ -9,6 +9,9 @@ reading to the front.
   command's own reads never wait behind it.
 - Fetched files are kept on the container's disk instead of in the daemon's memory.
 - Every file is still checked against its content hash before it is used.
+- A restored workspace's files now all show the same modification time, 2000-01-01T00:00:00Z, on every VM, instead
+  of the time the VM mounted them. Python bytecode compiled after one restore therefore stays valid on later ones;
+  before, every new VM recompiled every imported module.
 
 #### Config changes
 
