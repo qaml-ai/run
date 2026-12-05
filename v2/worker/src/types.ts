@@ -189,8 +189,6 @@ export interface Env {
   CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES?: string;
   /** Tests only: checkpoint batches one invocation commits (CHECKPOINT_MAX_BATCHES_PER_CALL). */
   CAMELFS_CHECKPOINT_BATCHES_PER_CALL?: string;
-  /** Tests only: outbox objects a fork writes itself before answering fork_flush_pending (FORK_FLUSH_MAX_PER_CALL). */
-  CAMELFS_FORK_FLUSH_MAX_PER_CALL?: string;
   CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES?: string;
   CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES?: string;
   TOOL_IDENTITY_ISSUER?: string;

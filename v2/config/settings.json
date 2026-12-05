@@ -1830,18 +1830,6 @@
       "note": "Checkpoint batches per invocation"
     },
     {
-      "name": "CAMELFS_FORK_FLUSH_MAX_PER_CALL",
-      "kind": "var",
-      "workers": [
-        "api"
-      ],
-      "required": "test-only",
-      "feature": "tests",
-      "default": null,
-      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
-      "note": "Outbox objects a fork writes itself"
-    },
-    {
       "name": "CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES",
       "kind": "var",
       "workers": [

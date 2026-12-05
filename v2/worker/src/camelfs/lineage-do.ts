@@ -207,7 +207,7 @@ function chunkStorageRequests(chunk: ContainerDeltaResponse): number {
   for (const put of chunk.puts ?? []) {
     if (put.blob) {
       const ranges = Math.max(1, Math.ceil(put.blob.size / DELTA_BLOB_RANGE_BYTES));
-      n += ranges === 1 ? 2 : 2 * ranges + 2;
+      n += Math.max(3, ranges === 1 ? 2 : 2 * ranges + 2); // as stageDeltaChunk counts it (an upload is three)
     } else if ((put.data?.byteLength ?? (put.base64 ? Math.floor((put.base64.length * 3) / 4) : 0)) > HOT_BLOB_MAX_BYTES) {
       n += 1;
     }
@@ -299,15 +299,22 @@ const HOT_BLOB_MAX_BYTES = 256 * 1024;
 // (EXEC_OUTPUT_LIMITS.daemonResponseBytes). An older daemon reads maxBytes as raw bytes and ignores the blob options.
 const DELTA_CHUNK_MAX_BYTES = 6 * 1024 * 1024;
 const DELTA_CHUNK_MAX_PUTS = 400;
-// Files of at least this size travel apart from the chunk: the daemon keeps their bytes and they are read in
-// DELTA_BLOB_RANGE_BYTES ranges (base64 under the read bound; also R2's multipart part size, at least 5 MiB).
-const DELTA_BLOB_MIN_BYTES = 1024 * 1024;
+// Files of at least this size travel apart from the chunk: the daemon keeps their bytes and uploads them through the
+// gateway (uploadDeltaBlob), or they are read in DELTA_BLOB_RANGE_BYTES ranges (base64 under the read bound; also R2's
+// multipart part size, at least 5 MiB). Every file too big to stay hot goes this way: a direct R2 put from this object
+// shares the invocation's six R2 requests in flight (1,000 files of 300 KB took 67 s on the pilot, 2026-12-05), while
+// each upload is the gateway's own request.
+const DELTA_BLOB_MIN_BYTES = HOT_BLOB_MAX_BYTES + 1;
 const DELTA_CHUNK_MAX_BLOB_BYTES = 64 * 1024 * 1024;
 const DELTA_BLOB_RANGE_BYTES = 5 * 1024 * 1024;
 // Daemon-held blobs sent to R2 at once. An upload holds nothing here; a copy through /delta_blob (the fallback) holds
 // one range (5 MiB, and its base64 on the way in), beside the chunk being staged and the one collected ahead: three
 // keeps the isolate well under its 128 MB.
 const DELTA_BLOB_COPIES = 3;
+// Blobs of at most one MiB sent at once: an upload holds nothing here, and a copy (the fallback) holds at most that
+// file, so sixteen stay under 32 MiB.
+const DELTA_SMALL_BLOB_BYTES = 1024 * 1024;
+const DELTA_SMALL_BLOB_COPIES = 16;
 // One stored piece of a receipt's stream: 256 Ki UTF-16 units are at most 768 KiB of UTF-8.
 const RECEIPT_OUTPUT_PART_CHARS = 256 * 1024;
 const DELTA_COLLECT_OPTIONS = {
@@ -337,9 +344,13 @@ const OUTBOX_RETRY_MS = 5_000;
 // With CHECKPOINT_MAX_BATCHES_PER_CALL batches of at most MAX_DIRECT_R2_PUTS_PER_COMMIT each (and a flush after
 // each), one invocation stays near 5,200 storage requests, under the platform's 10,000 subrequests.
 const OUTBOX_FLUSH_MAX_PER_CALL = 500;
-// A fork writes this much of the outbox itself, then answers 503 fork_flush_pending (the client retries) while the
-// alarm writes the rest: the fork's invocation never flushes an unbounded outbox.
-const FORK_FLUSH_MAX_PER_CALL = 2000;
+// A fork flushes an outbox this small itself; a larger one is handed to the new lineage (handPendingObjectsTo), in
+// pages of at most FORK_IMPORT_MAX_ROWS objects and FORK_IMPORT_MAX_BYTES (an RPC carries up to 32 MiB).
+const FORK_FLUSH_INLINE_MAX = 100;
+// kv: the lineage this one was forked from and whether its object handover is still open (importPendingObjects).
+const FORK_PARENT_KEY = "fork_parent";
+const FORK_IMPORT_MAX_ROWS = 2000;
+const FORK_IMPORT_MAX_BYTES = 8 * 1024 * 1024;
 // Checkpoint batches (each at most MAX_DIRECT_R2_PUTS_PER_COMMIT storage requests) one invocation commits. A larger
 // delta is committed in several commits; what is left after this many stays in the workspace for the next command or,
 // for a stop, the next alarm (the VM keeps running until it is all committed).
@@ -1369,6 +1380,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     initialTreeEntries?: TreeEntry[];
     defaultRef?: string;
     failIfExists?: boolean;
+    /**
+     * The lineage this one is forked from (forkLineage): the only one that may hand it objects (importPendingObjects),
+     * until it closes the handover (finishForkImport).
+     */
+    forkedFrom?: string;
   }): Promise<{ lineage: string; defaultRef: string; commit: string; tree: string; serverMs?: number }> {
     const calledAt = Date.now();
     const existing = this.getLineageMeta();
@@ -1441,6 +1457,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         this.putMetaRow("commit", commitHash, JSON.stringify(initCommitObj));
       }
       this.indexCommits([commitHash]);
+      if (req.forkedFrom) this.ctx.storage.kv.put(FORK_PARENT_KEY, { lineage: req.forkedFrom, tenantId, open: true });
       if (initTreeBytes && initCommitBytes) {
         this.sql.exec(
           `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'tree', ?, ?)`,
@@ -1544,6 +1561,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       this.sql.exec(`DELETE FROM vms`);
       this.sql.exec(`DELETE FROM refs`);
       this.sql.exec(`DELETE FROM lineage_meta`);
+      this.ctx.storage.kv.delete(FORK_PARENT_KEY);
       this.sql.exec(`DELETE FROM r2_outbox`);
       this.sql.exec(`DELETE FROM hot_blobs`);
       this.sql.exec(`DELETE FROM meta_objects`);
@@ -1572,16 +1590,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const resolved = await this.resolveCommit(req.atCommit?.trim() || req.sourceRef?.trim() || DEFAULT_REF);
     const treeEntries = await this.getTreeFast(resolved.commit.tree);
 
-    // Every blob this lineage references must be durable in R2 before the fork reads them. A large outbox is written
-    // a bounded share per call (the alarm writes the rest): until it is empty the fork answers 503 fork_flush_pending,
-    // which CamelFsClient.forkLineage retries.
-    if (this.countOutbox() > 0) {
-      await this.flushOutboxToR2(this.intOverride(this.env.CAMELFS_FORK_FLUSH_MAX_PER_CALL, FORK_FLUSH_MAX_PER_CALL));
-      const left = this.countOutbox();
-      if (left > 0) {
-        throw new ApiError(503, "fork_flush_pending", `${left} workspace objects are still being written to storage; retry the fork shortly`);
-      }
-    }
+    // Objects still in this lineage's outbox (not yet in R2) are handed to the new lineage below, which serves them
+    // and writes them to R2 itself: a fork never waits for this lineage's flush (25k unflushed files took over 15
+    // minutes on the pilot, 2026-12-05: an invocation has six R2 requests in flight at most). A small outbox is
+    // flushed here instead, as before.
+    if (this.countOutbox() > 0 && this.countOutbox() <= FORK_FLUSH_INLINE_MAX) await this.flushOutboxToR2(FORK_FLUSH_INLINE_MAX);
 
     const targetStub = getCamelfsLineageStub(this.env, targetLineage);
     await targetStub.createLineage({
@@ -1593,7 +1606,16 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       initialCommitObj: resolved.commit,
       initialTreeEntries: treeEntries,
       failIfExists: true,
+      forkedFrom: meta.lineage,
     });
+    try {
+      await this.handPendingObjectsTo(targetStub);
+      await targetStub.finishForkImport(meta.lineage);
+    } catch (err) {
+      // A fork that did not get every pending object is not handed out: the new lineage goes.
+      await targetStub.deleteLineage().catch(() => {});
+      throw err;
+    }
 
     return {
       lineage: targetLineage,
@@ -1601,6 +1623,97 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       commit: resolved.hash,
       tree: resolved.commit.tree,
     };
+  }
+
+  /**
+   * Copies every object still in this lineage's outbox to `target` (importPendingObjects), in pages of at most
+   * FORK_IMPORT_MAX_BYTES, so a fork serves them without waiting for R2. Both lineages then write them to R2 (the
+   * same keys; a second put of an object is harmless).
+   */
+  private async handPendingObjectsTo(target: RpcStub<CamelfsLineageDO>): Promise<void> {
+    const meta = this.requireLineage();
+    const from = { from: meta.lineage, tenantId: meta.tenant_id };
+    // This lineage can be deleted while a page is in flight: its unflushed objects would then exist nowhere, so the
+    // fork fails rather than answer with a workspace it cannot serve.
+    const stillHere = () => {
+      if (!this.getLineageMeta()) throw new ApiError(409, "fork_source_deleted", `lineage "${meta.lineage}" was deleted during the fork`);
+    };
+    let after = "";
+    for (;;) {
+      stillHere();
+      const rows = this.sql
+        .exec(`SELECT hash, kind, data FROM r2_outbox WHERE hash > ? ORDER BY hash LIMIT ?`, after, FORK_IMPORT_MAX_ROWS)
+        .toArray() as unknown as Array<{ hash: string; kind: ObjectKind; data: unknown }>;
+      if (rows.length === 0) return;
+      let page: Array<{ hash: string; kind: ObjectKind; data: Uint8Array }> = [];
+      let bytes = 0;
+      for (const r of rows) {
+        const data = toBytes(r.data);
+        if (page.length > 0 && bytes + data.byteLength > FORK_IMPORT_MAX_BYTES) {
+          await this.testHold("fork_import_page");
+          stillHere();
+          await target.importPendingObjects({ ...from, objects: page });
+          page = [];
+          bytes = 0;
+        }
+        page.push({ hash: r.hash, kind: r.kind, data });
+        bytes += data.byteLength;
+      }
+      await this.testHold("fork_import_page");
+      stillHere();
+      await target.importPendingObjects({ ...from, objects: page });
+      after = rows[rows.length - 1]!.hash;
+    }
+  }
+
+  /**
+   * A fork's source hands over the objects it has not written to R2 yet (handPendingObjectsTo). Each must hash to its
+   * name; it is kept like a fresh write (served from here, blobs also hot, and queued for R2). Called only by
+   * forkLineage on the lineage it just created.
+   */
+  async importPendingObjects(req: {
+    from: string;
+    tenantId: string;
+    objects: Array<{ hash: string; kind: ObjectKind; data: Uint8Array }>;
+  }): Promise<{ imported: number }> {
+    const meta = this.requireLineage();
+    const parent = this.ctx.storage.kv.get<{ lineage: string; tenantId: string; open: boolean }>(FORK_PARENT_KEY);
+    // Only this lineage's own fork parent, of the same tenant, while the handover is open: no other lineage, and no
+    // later call, can add objects here.
+    if (!parent || !parent.open || parent.lineage !== req.from || parent.tenantId !== meta.tenant_id || req.tenantId !== meta.tenant_id) {
+      throw new ApiError(403, "fork_import_refused", "only this lineage's fork parent may hand it objects, during the fork");
+    }
+    const objects = req.objects ?? [];
+    const checked: Array<{ hash: string; kind: ObjectKind; data: Uint8Array }> = [];
+    for (const o of objects) {
+      if (!/^[0-9a-f]{64}$/.test(o.hash) || !["blob", "tree", "commit"].includes(o.kind)) {
+        throw new ApiError(400, "invalid_request", "importPendingObjects: an object needs a hash and a kind");
+      }
+      const data = toBytes(o.data);
+      if ((await hashObject(o.kind, data)) !== o.hash) {
+        throw new ApiError(400, "invalid_request", `importPendingObjects: object ${o.hash} does not hash to its name`);
+      }
+      checked.push({ hash: o.hash, kind: o.kind, data });
+    }
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      for (const o of checked) {
+        if (o.kind === "blob") {
+          this.sql.exec(`INSERT OR IGNORE INTO hot_blobs (hash, data, size, updated_at) VALUES (?, ?, ?, ?)`, o.hash, o.data, o.data.byteLength, now);
+        }
+        this.sql.exec(`INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, ?, ?, ?)`, o.hash, o.kind, o.data, now);
+      }
+    });
+    if (checked.length > 0) this.triggerAsyncOutboxFlush();
+    return { imported: checked.length };
+  }
+
+  /** Closes the handover from the fork parent (forkLineage, once every pending object was handed over). */
+  async finishForkImport(from: string): Promise<void> {
+    this.requireLineage();
+    const parent = this.ctx.storage.kv.get<{ lineage: string; tenantId: string; open: boolean }>(FORK_PARENT_KEY);
+    if (!parent || parent.lineage !== from) throw new ApiError(403, "fork_import_refused", "only this lineage's fork parent may close its handover");
+    this.ctx.storage.kv.put(FORK_PARENT_KEY, { ...parent, open: false });
   }
 
   async listRefs(prefix?: string): Promise<{ refs: CamelFsRefInfo[] }> {
@@ -2722,7 +2835,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   /** Tests only (CAMELFS_TEST_HOOKS=true): hold the next checkpoint `ms` at step `at`, or drop the next delta ack. */
-  async setTestHook(at: "after_first_chunk" | "before_commit" | "drop_ack", ms = 0): Promise<void> {
+  async setTestHook(at: "after_first_chunk" | "before_commit" | "drop_ack" | "fork_import_page", ms = 0): Promise<void> {
     if (this.env.CAMELFS_TEST_HOOKS !== "true") throw new ApiError(404, "not_found", "test hooks are off");
     this.testHooks.set(at, ms);
   }
@@ -3270,10 +3383,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       large.length > 0 ? putObjectsParallel(this.bucket, large, 6) : Promise.resolve(),
       (async () => {
         // DELTA_BLOB_COPIES at a time: at most that many ranges (5 MiB each) of large files are in this isolate at once.
-        await forEachLimit(blobs, DELTA_BLOB_COPIES, async (b) => {
+        const send = async (b: { hash: string; size: number }) => {
           if (await this.uploadDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size)) timing.blobUploads++;
           else await this.copyDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size);
-        });
+        };
+        await Promise.all([
+          forEachLimit(blobs.filter((b) => b.size <= DELTA_SMALL_BLOB_BYTES), DELTA_SMALL_BLOB_COPIES, send),
+          forEachLimit(blobs.filter((b) => b.size > DELTA_SMALL_BLOB_BYTES), DELTA_BLOB_COPIES, send),
+        ]);
         if (blobs.length > 0) blobsRead?.();
       })(),
     ]);
