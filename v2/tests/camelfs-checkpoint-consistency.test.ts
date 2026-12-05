@@ -273,6 +273,27 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     await t.camel.close();
   });
 
+  it("a delta of many chunks with daemon-held blobs in several of them commits every file intact", async () => {
+    const t = await setup("cf-pipelined-chunks");
+    const { vmId } = await t.boot();
+    // 900 small files (three chunks of at most 400 puts) and five 1.5 MB files (daemon-held blobs, >= 1 MiB) whose
+    // paths sort into different chunks: the Worker collects the next chunk while it stages one, and copies blobs two
+    // at a time.
+    const made = await t.exec(vmId, [
+      "for d in a m z; do mkdir -p $d; for i in $(seq 1 300); do echo $d$i > $d/f$i.txt; done; done",
+      "for p in a/big0 a/big1 m/big2 z/big3 z/big4; do head -c 1572864 /dev/urandom > $p.bin; done",
+      "sha256sum a/big0.bin a/big1.bin m/big2.bin z/big3.bin z/big4.bin a/f7.txt m/f300.txt z/f150.txt",
+    ].join(" && "));
+    assert.equal(made.exitCode, 0, made.stderr);
+    assert.equal(made.commit.error, undefined, JSON.stringify(made.commit));
+    assert.equal(made.commit.filesChanged.length, 905);
+    await t.stop(vmId);
+    const next = await t.boot();
+    const check = await t.exec(next.vmId, `printf '%s\\n' '${made.stdout.trim()}' | sha256sum -c --quiet`);
+    assert.equal(check.exitCode, 0, `${check.stdout}\n${check.stderr}`);
+    await t.camel.close();
+  });
+
   it("refuses a write that would give a file a descendant and keeps the head", async () => {
     const t = await setup("cf-invalid-tree");
     await t.camel.repos.write(t.repo.repoId, { message: "file", puts: [{ path: "a.txt", content: "a\n" }] });
