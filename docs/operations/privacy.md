@@ -36,7 +36,7 @@ the export.
 
 The runtime keeps an email address where someone signs in with it: the Google address of a Google sign-in
 (`tenants.google_email`), and the address of a password (`tenant_passwords.email`), lowercased. Where account
-mail is configured ([Account email](account-email.md)), it also keeps, for each link it mails, the address it
+mail is configured (Account email (a v1 page, removed 2026-12-05)), it also keeps, for each link it mails, the address it
 went to, the SHA-256 of the link's token (never the token) and, for a sign-up or an added password, the
 password's scrypt hash (`account_email_links`); a link lasts a day (a reset link an hour) and is deleted when
 used, replaced or swept after it expires. An address that never verifies leaves nothing else behind.

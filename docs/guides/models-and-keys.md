@@ -228,9 +228,8 @@ stores it, and refuses one the provider rejects. `{"apiKey": "…", "verify": fa
 stores it unchecked (a placeholder, a key for a provider the runtime cannot
 reach yet). A run on a key the provider refuses fails with `model_key_invalid`.
 
-A self-hosted runtime's operator can also give an account keys, and route its
-model calls through a gateway of the operator's own: see
-[Billing](../operations/billing.md) and [Model endpoints](../operations/model-endpoints.md).
+A self-hosted runtime's operator can also give an account keys: see
+[Billing](../operations/billing.md).
 
 ### Amazon Bedrock
 

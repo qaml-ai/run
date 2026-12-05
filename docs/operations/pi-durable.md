@@ -2,7 +2,7 @@
 
 > **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
 
-Every agent runs on `@earendil-works/pi-durable`, built from a commit of Pi's main ([Vendored Pi](pi-vendoring.md)), in process or inline
+Every agent runs on `@earendil-works/pi-durable` (from npm, pinned in `v2/package.json`), in process or inline
 hosting. The earlier pi-agent-core loop (the "legacy" engine) was removed: no
 session runs on it, and nothing rolls a session back to it. `AGENT_ENGINE`,
 `AGENT_PI_CANARY_AGENTS` and `AGENT_PI_CANARY_TENANTS` are ignored; a node that has
