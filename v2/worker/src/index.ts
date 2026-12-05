@@ -1043,7 +1043,6 @@ app.get("/v2/repos/:repoId/files", async (c) => {
 
 const READ_ALL_MAX_FILES = 1_000;
 const READ_ALL_MAX_BYTES = 16 * 1024 * 1024;
-const READ_ALL_CONCURRENCY = 16;
 
 app.get("/v2/repos/:repoId/read-all", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
@@ -1062,33 +1061,12 @@ app.get("/v2/repos/:repoId/read-all", async (c) => {
   if (totalBytes > READ_ALL_MAX_BYTES) {
     throw new ApiError(413, "repo_too_large", `Repository total size ${totalBytes} exceeds ${READ_ALL_MAX_BYTES} bytes`);
   }
-  const files: Array<{
-    path: string;
-    size: number;
-    mode: number;
-    hash: string;
-    binary: boolean;
-    content: string | null;
-    base64: string | null;
-  }> = new Array(fileEntries.length);
-  let cursor = 0;
-  const workers = Array.from({ length: Math.min(READ_ALL_CONCURRENCY, fileEntries.length) }, async () => {
-    while (cursor < fileEntries.length) {
-      const idx = cursor++;
-      const entry = fileEntries[idx]!;
-      const read = await cfs.read(repo.lineage, { at: listed.commit, path: entry.path });
-      files[idx] = {
-        path: entry.path,
-        size: read.size,
-        mode: read.mode,
-        hash: entry.hash,
-        binary: read.binary,
-        content: read.content,
-        base64: read.base64,
-      };
-    }
+  // One Lineage RPC per batch of files, not one per file (docs/perf/worker-profile-2026-12-05.md).
+  const reads = await cfs.readMany(repo.lineage, listed.commit, fileEntries.map((e) => e.path));
+  const files = fileEntries.map((entry, i) => {
+    const read = reads[i]!;
+    return { path: entry.path, size: read.size, mode: read.mode, hash: entry.hash, binary: read.binary, content: read.content, base64: read.base64 };
   });
-  await Promise.all(workers);
   return c.json({ commit: listed.commit, files });
 });
 

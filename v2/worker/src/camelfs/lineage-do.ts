@@ -45,6 +45,7 @@ import {
 import {
   base64ToBytes,
   buildReadResponse,
+  READ_MANY_MAX_PATHS,
   bytesToBase64,
   DEFAULT_FILE_MODE,
   DEFAULT_REF,
@@ -443,6 +444,9 @@ export function getCamelfsLineageStub(env: Env, lineage: string): RpcStub<Camelf
  *   - Non-blocking R2 archival via `ctx.waitUntil` + DO `alarm()` retry safety net
  *   - Deterministic SHA-256 parallel R2 uploads for large files, forks, and container checkpoints
  */
+/** `readMany`: blob reads in flight at once. */
+const READ_MANY_CONCURRENCY = 8;
+
 export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly sql: SqlStorage;
   private flushInFlight: Promise<number> | null = null;
@@ -1952,6 +1956,35 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     const data = await this.getBlobFast(ent.hash, Boolean(params.bypassCache));
     return buildReadResponse(commitHash, normPath, data, ent.mode, offset, limit);
+  }
+
+  /**
+   * Many whole files at one commit, for `GET /v2/repos/:id/read-all` (one RPC per batch instead of one per file). The
+   * commit and its tree are resolved once. At most READ_MANY_MAX_PATHS paths per call, so a call makes at most that
+   * many R2 reads (blobs not in the hot cache), well within one invocation's subrequest limit; the caller batches.
+   * Only stored objects are read (a commit hash never names a running VM), as `read` does for a commit. A missing
+   * path is the same 404 `read` answers.
+   */
+  async readMany(params: { at: string; paths: string[] }): Promise<{ commit: string; files: CamelFsReadResponse[] }> {
+    this.requireLineage();
+    if (!Array.isArray(params.paths) || params.paths.length > READ_MANY_MAX_PATHS) {
+      throw new ApiError(400, "invalid_request", `readMany takes at most ${READ_MANY_MAX_PATHS} paths`);
+    }
+    const paths = params.paths.map((p) => normalizeRelPath(p, false));
+    const { hash: commitHash, commit } = await this.resolveCommit(params.at);
+    const byPath = new Map((await this.getTreeFast(commit.tree)).map((e) => [e.path, e]));
+    const files: CamelFsReadResponse[] = new Array(paths.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < paths.length) {
+        const i = next++;
+        const ent = byPath.get(paths[i]!);
+        if (!ent) throw new ApiError(404, "not_found", `path "${paths[i]}" not found at "${commitHash}"`);
+        files[i] = buildReadResponse(commitHash, paths[i]!, await this.getBlobFast(ent.hash), ent.mode);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(READ_MANY_CONCURRENCY, paths.length) }, worker));
+    return { commit: commitHash, files };
   }
 
   async ls(params: {
