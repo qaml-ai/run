@@ -151,7 +151,7 @@ export class AgentDO extends DurableObject<Env> {
   private materializeRunRecord(runId: string): RunRecord { return runs.materializeRunRecord(agent(this), runId); }
   private recordTerminalRunAnalytics(runId: string, defaultModel?: string): void { return runs.recordTerminalRunAnalytics(agent(this), runId, defaultModel); }
   private emitTerminalRunAnalytics(runId: string, defaultModel?: string): Promise<void> | void { return runs.emitTerminalRunAnalytics(agent(this), runId, defaultModel); }
-  private materializeRunRecordFromRow(row: NonNullable<ReturnType<AgentDO["readRunRowOrNull"]>>, cfg: AgentConfig): RunRecord { return runs.materializeRunRecordFromRow(agent(this), row, cfg); }
+  private materializeRunRecordFromRow(row: NonNullable<ReturnType<AgentDO["readRunRowOrNull"]>>, cfg: AgentConfig, inputRows?: Parameters<typeof runs.materializeRunRecordFromRow>[3]): RunRecord { return runs.materializeRunRecordFromRow(agent(this), row, cfg, inputRows); }
   private waitForRunSettlement(runId: string): Promise<RunRecord> { return runs.waitForRunSettlement(agent(this), runId); }
   private notifyRunWaiters(runId: string): void { return runs.notifyRunWaiters(agent(this), runId); }
   private releaseUnusedPreacquiredHint(tenantId: string, hints?: StartRunHints): void { return runs.releaseUnusedPreacquiredHint(agent(this), tenantId, hints); }
