@@ -148,14 +148,13 @@ export async function copyRegistry(env: Env, slot: string, asOf: number): Promis
       `INSERT INTO ops_rollup_slots (slot, as_of, started_at, status, registered) VALUES (?1, ?2, ?3, 'running', ?4)
        ON CONFLICT (slot) DO UPDATE SET registered = excluded.registered`,
     ).bind(slot, asOf, Date.now(), registry.length),
+    d1.prepare(`DELETE FROM ops_registry_slots WHERE slot = ?1`).bind(slot),
   ];
   for (let i = 0; i < registry.length; i += JSON_CHUNK) {
     const rows = registry.slice(i, i + JSON_CHUNK).map((reg, j) => ({ id: reg.tenantId, reg: JSON.stringify(reg), pos: i + j }));
     statements.push(d1.prepare(
-      `INSERT INTO ops_registry (tenant_id, registration_json, seen_slot, position)
-       SELECT value ->> '$.id', value ->> '$.reg', ?2, value ->> '$.pos' FROM json_each(?1) WHERE true
-       ON CONFLICT (tenant_id) DO UPDATE SET registration_json = excluded.registration_json,
-         seen_slot = excluded.seen_slot, position = excluded.position`,
+      `INSERT INTO ops_registry_slots (slot, tenant_id, registration_json, position)
+       SELECT ?2, value ->> '$.id', value ->> '$.reg', value ->> '$.pos' FROM json_each(?1) WHERE true`,
     ).bind(JSON.stringify(rows), slot));
   }
   await d1.batch(statements);
@@ -218,7 +217,7 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   return out;
 }
 
-/** Step 2..n: one batch of registered tenants, read and written to D1. */
+/** Step 2..n: one batch of registered tenants, read and written to D1 under the slot's own RCU keys. */
 export async function captureBatch(
   env: Env,
   slot: string,
@@ -228,13 +227,20 @@ export async function captureBatch(
   const d1 = db(env);
   const day = utcDate(asOf);
   const fullResync = slot.endsWith("T0000");
+  const mutableSinceDay = utcDate(asOf - USAGE_RESYNC_DAYS * DAY_MS);
   const { results: regs } = await d1.prepare(
-    `SELECT tenant_id, usage_synced_day FROM ops_registry WHERE seen_slot = ?1 ORDER BY position LIMIT ?2 OFFSET ?3`,
+    `SELECT r.tenant_id, (SELECT MAX(day) FROM ops_tenant_snapshots s WHERE s.tenant_id = r.tenant_id) AS usage_synced_day
+     FROM ops_registry_slots r
+     WHERE r.slot = ?1
+     ORDER BY r.position LIMIT ?2 OFFSET ?3`,
   ).bind(slot, OPS_ROLLUP_BATCH, batch * OPS_ROLLUP_BATCH).all<{ tenant_id: string; usage_synced_day: string | null }>();
   const out = { captured: 0, legacy: 0, missing: 0, failed: 0 };
   await mapLimit(regs, OPS_ROLLUP_CONCURRENCY, async (reg) => {
     // A tenant synced before keeps its older days; the first sync, and the day's first slot, read all of them.
-    const sinceDay = !reg.usage_synced_day || fullResync ? "0000-00-00" : utcDate(asOf - USAGE_RESYNC_DAYS * DAY_MS);
+    const syncedMs = reg.usage_synced_day ? Date.parse(`${reg.usage_synced_day}T00:00:00Z`) : NaN;
+    const sinceDay = fullResync || !Number.isFinite(syncedMs)
+      ? "0000-00-00"
+      : [utcDate(syncedMs - USAGE_RESYNC_DAYS * DAY_MS), mutableSinceDay].sort()[0]!;
     let got: Captured;
     try {
       got = await captureTenant(env, reg.tenant_id, asOf, sinceDay);
@@ -250,7 +256,7 @@ export async function captureBatch(
       out.missing++;
       return;
     }
-    await writeTenant(d1, reg.tenant_id, slot, asOf, day, sinceDay, got.rpc, got.capture);
+    await writeTenant(d1, reg.tenant_id, slot, asOf, day, got.rpc, got.capture);
     out.captured++;
     if (got.rpc === "legacy-snapshot") out.legacy++;
   });
@@ -263,20 +269,19 @@ async function writeTenant(
   slot: string,
   asOf: number,
   day: string,
-  sinceDay: string,
   rpc: string,
   capture: OpsRollupCapture,
 ): Promise<void> {
   const now = Date.now();
   const statements: D1PreparedStatement[] = [
     d1.prepare(
-      `INSERT INTO ops_tenant_snapshots (tenant_id, day, slot, as_of, captured_at, rpc, state_json, windows_json)
+      `INSERT INTO ops_slot_snapshots (slot, tenant_id, day, as_of, captured_at, rpc, state_json, windows_json)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-       ON CONFLICT (tenant_id, day) DO UPDATE SET slot = excluded.slot, as_of = excluded.as_of,
+       ON CONFLICT (slot, tenant_id) DO UPDATE SET day = excluded.day, as_of = excluded.as_of,
          captured_at = excluded.captured_at, rpc = excluded.rpc, state_json = excluded.state_json,
          windows_json = excluded.windows_json`,
-    ).bind(tenantId, day, slot, asOf, now, rpc, JSON.stringify(stateOf(capture.snapshot)), JSON.stringify(capture.windows)),
-    d1.prepare(`DELETE FROM ops_usage_daily WHERE tenant_id = ?1 AND day >= ?2`).bind(tenantId, sinceDay),
+    ).bind(slot, tenantId, day, asOf, now, rpc, JSON.stringify(stateOf(capture.snapshot)), JSON.stringify(capture.windows)),
+    d1.prepare(`DELETE FROM ops_slot_usage_daily WHERE slot = ?1 AND tenant_id = ?2`).bind(slot, tenantId),
   ];
   const usage = capture.snapshot.usageDaily;
   for (let i = 0; i < usage.length; i += JSON_CHUNK) {
@@ -284,33 +289,73 @@ async function writeTenant(
       u.day, u.model, u.runsCount, u.ownKeyRuns ?? 0, u.inputTokens, u.outputTokens, u.vmMs, u.agentMs ?? 0, u.costUsd,
     ]);
     statements.push(d1.prepare(
-      `INSERT INTO ops_usage_daily (tenant_id, day, model, runs_count, own_key_runs, input_tokens, output_tokens, vm_ms,
-         agent_ms, cost_usd, captured_at)
-       SELECT ?1, value ->> '$[0]', value ->> '$[1]', value ->> '$[2]', value ->> '$[3]', value ->> '$[4]',
-         value ->> '$[5]', value ->> '$[6]', value ->> '$[7]', value ->> '$[8]', ?3 FROM json_each(?2) WHERE true
-       ON CONFLICT (tenant_id, day, model) DO UPDATE SET runs_count = excluded.runs_count,
+      `INSERT INTO ops_slot_usage_daily (slot, tenant_id, day, model, runs_count, own_key_runs, input_tokens,
+         output_tokens, vm_ms, agent_ms, cost_usd)
+       SELECT ?1, ?2, value ->> '$[0]', value ->> '$[1]', value ->> '$[2]', value ->> '$[3]', value ->> '$[4]',
+         value ->> '$[5]', value ->> '$[6]', value ->> '$[7]', value ->> '$[8]' FROM json_each(?3) WHERE true
+       ON CONFLICT (slot, tenant_id, day, model) DO UPDATE SET runs_count = excluded.runs_count,
          own_key_runs = excluded.own_key_runs, input_tokens = excluded.input_tokens,
          output_tokens = excluded.output_tokens, vm_ms = excluded.vm_ms, agent_ms = excluded.agent_ms,
-         cost_usd = excluded.cost_usd, captured_at = excluded.captured_at`,
-    ).bind(tenantId, JSON.stringify(rows), now));
+         cost_usd = excluded.cost_usd`,
+    ).bind(slot, tenantId, JSON.stringify(rows)));
   }
-  statements.push(d1.prepare(`UPDATE ops_registry SET usage_synced_day = ?2 WHERE tenant_id = ?1`).bind(tenantId, day));
-  // One batch is one transaction: a tenant's day range is replaced whole or not at all.
+  // One batch is one transaction: the slot's tenant snapshot and usage rows are replaced whole or not at all.
   await d1.batch(statements);
 }
 
-/** Last step: the slot's totals; reports start reading it. Snapshots past the lookback are dropped. */
+/**
+ * Last step: atomically flip the slot to `complete`, promote snapshots and >7d usage when no newer slot has
+ * completed, and prune RCU slot rows older than the 2 newest complete slots (never deleting `running` slots).
+ */
 export async function finishSlot(env: Env, slot: string, totals: OpsRollupTotals): Promise<void> {
   const d1 = db(env);
   const row = await d1.prepare(`SELECT as_of FROM ops_rollup_slots WHERE slot = ?1`).bind(slot).first<{ as_of: number }>();
-  const oldest = utcDate((row?.as_of ?? Date.now()) - OPS_ROLLUP_LOOKBACK_DAYS * DAY_MS);
+  const asOf = row?.as_of ?? Date.now();
+  const now = Date.now();
+  const oldest = utcDate(asOf - OPS_ROLLUP_LOOKBACK_DAYS * DAY_MS);
+  const mutableSinceDay = utcDate(asOf - USAGE_RESYNC_DAYS * DAY_MS);
+  const newerGuard = `NOT EXISTS (
+    SELECT 1 FROM ops_rollup_slots newer
+    WHERE newer.status = 'complete' AND (newer.as_of > ?1 OR (newer.as_of = ?1 AND newer.slot > ?2))
+  )`;
+  const keepTwoComplete = `SELECT slot FROM ops_rollup_slots WHERE status = 'complete' ORDER BY as_of DESC, slot DESC LIMIT 2`;
+  const keepTwoHealth = `SELECT s.slot FROM ops_rollup_slots s
+    WHERE s.status = 'complete' AND EXISTS (SELECT 1 FROM ops_customer_health_slots c WHERE c.slot = s.slot)
+    ORDER BY s.as_of DESC, s.slot DESC LIMIT 2`;
+
   await d1.batch([
     d1.prepare(
       `UPDATE ops_rollup_slots SET status = 'complete', finished_at = ?2, registered = ?3, captured = ?4, legacy = ?5,
          missing = ?6, failed = ?7 WHERE slot = ?1`,
-    ).bind(slot, Date.now(), totals.registered, totals.captured, totals.legacy, totals.missing, totals.failed),
+    ).bind(slot, now, totals.registered, totals.captured, totals.legacy, totals.missing, totals.failed),
+    d1.prepare(
+      `INSERT INTO ops_tenant_snapshots (tenant_id, day, slot, as_of, captured_at, rpc, state_json, windows_json)
+       SELECT s.tenant_id, s.day, s.slot, s.as_of, s.captured_at, s.rpc, s.state_json, s.windows_json
+       FROM ops_slot_snapshots s
+       WHERE s.slot = ?2 AND ${newerGuard}
+       ON CONFLICT (tenant_id, day) DO UPDATE SET slot = excluded.slot, as_of = excluded.as_of,
+         captured_at = excluded.captured_at, rpc = excluded.rpc, state_json = excluded.state_json,
+         windows_json = excluded.windows_json`,
+    ).bind(asOf, slot),
+    d1.prepare(
+      `INSERT INTO ops_usage_daily (tenant_id, day, model, runs_count, own_key_runs, input_tokens, output_tokens, vm_ms,
+         agent_ms, cost_usd, captured_at)
+       SELECT u.tenant_id, u.day, u.model, u.runs_count, u.own_key_runs, u.input_tokens, u.output_tokens, u.vm_ms,
+         u.agent_ms, u.cost_usd, ?3
+       FROM ops_slot_usage_daily u
+       WHERE u.slot = ?2 AND ${newerGuard}
+       ON CONFLICT (tenant_id, day, model) DO UPDATE SET runs_count = excluded.runs_count,
+         own_key_runs = excluded.own_key_runs, input_tokens = excluded.input_tokens,
+         output_tokens = excluded.output_tokens, vm_ms = excluded.vm_ms, agent_ms = excluded.agent_ms,
+         cost_usd = excluded.cost_usd, captured_at = excluded.captured_at`,
+    ).bind(asOf, slot, now),
+    d1.prepare(`DELETE FROM ops_slot_usage_daily WHERE slot = ?1 AND day < ?2`).bind(slot, mutableSinceDay),
     d1.prepare(`DELETE FROM ops_tenant_snapshots WHERE day < ?1`).bind(oldest),
     d1.prepare(`DELETE FROM ops_usage_daily WHERE day < ?1`).bind(oldest),
+    ...(["ops_registry_slots", "ops_slot_snapshots", "ops_slot_usage_daily"] as const).map((table) =>
+      d1.prepare(`DELETE FROM ${table} WHERE slot IN (SELECT slot FROM ops_rollup_slots WHERE status = 'complete' AND slot NOT IN (${keepTwoComplete}))`),
+    ),
+    d1.prepare(`DELETE FROM ops_customer_health_slots WHERE slot IN (SELECT s.slot FROM ops_rollup_slots s WHERE s.status = 'complete' AND s.slot NOT IN (${keepTwoHealth}))`),
   ]);
 }
 
@@ -325,17 +370,24 @@ export async function readRollupSlot(env: Env, slot: string): Promise<RollupSlot
   return db(env).prepare(`SELECT * FROM ops_rollup_slots WHERE slot = ?1`).bind(slot).first<RollupSlotRow>();
 }
 
+function rethrowNotMigrated(error: unknown): never {
+  if (/no such table/i.test(error instanceof Error ? error.message : String(error))) {
+    throw new ApiError(503, "ops_db_not_migrated", "OPS_DB has no rollup tables: apply worker/migrations/ops (wrangler d1 migrations apply OPS_DB)");
+  }
+  throw error;
+}
+
 async function latestCompleteSlot(d1: D1Database): Promise<RollupSlotRow> {
   let row: RollupSlotRow | null;
   try {
     row = await d1.prepare(
-      `SELECT * FROM ops_rollup_slots WHERE status = 'complete' ORDER BY as_of DESC, slot DESC LIMIT 1`,
+      `SELECT s.* FROM ops_rollup_slots s
+       WHERE s.status = 'complete'
+         AND (s.registered = 0 OR EXISTS (SELECT 1 FROM ops_registry_slots r WHERE r.slot = s.slot))
+       ORDER BY s.as_of DESC, s.slot DESC LIMIT 1`,
     ).first<RollupSlotRow>();
   } catch (error) {
-    if (/no such table/i.test(error instanceof Error ? error.message : String(error))) {
-      throw new ApiError(503, "ops_db_not_migrated", "OPS_DB has no rollup tables: apply worker/migrations/ops (wrangler d1 migrations apply OPS_DB)");
-    }
-    throw error;
+    rethrowNotMigrated(error);
   }
   if (!row) {
     throw new ApiError(503, "ops_rollup_pending", "No ops rollup slot has completed yet. The cron starts one every 15 minutes; POST /v2/admin/ops/rollup starts one now");
@@ -365,28 +417,49 @@ export async function loadRollupTenants(
         `ask for one of those (got ${windowDays})`,
     );
   }
-  const [regs, snaps, usage] = await d1.batch([
-    d1.prepare(`SELECT tenant_id, registration_json FROM ops_registry WHERE seen_slot = ?1 ORDER BY position`).bind(slot.slot),
-    d1.prepare(
-      `SELECT s.tenant_id, s.slot, s.state_json, s.windows_json FROM ops_tenant_snapshots s
-       JOIN ops_registry r ON r.tenant_id = s.tenant_id AND r.seen_slot = ?1
-       WHERE s.day = (SELECT MAX(day) FROM ops_tenant_snapshots t WHERE t.tenant_id = s.tenant_id)`,
-    ).bind(slot.slot),
-    d1.prepare(
-      `SELECT u.tenant_id, u.day, u.model, u.runs_count, u.own_key_runs, u.input_tokens, u.output_tokens, u.vm_ms,
-         u.agent_ms, u.cost_usd
-       FROM ops_usage_daily u JOIN ops_registry r ON r.tenant_id = u.tenant_id AND r.seen_slot = ?1
-       WHERE u.day >= ?2 ORDER BY u.tenant_id, u.day DESC, u.model ASC`,
-    ).bind(slot.slot, since),
-  ]);
-  const usageByTenant = new Map<string, TenantOpsSnapshot["usageDaily"]>();
-  for (const u of usage!.results as Array<Record<string, unknown>>) {
+  let regsRes: D1Result<Record<string, unknown>>;
+  let slotSnapsRes: D1Result<Record<string, unknown>>;
+  let fallbackSnapsRes: D1Result<Record<string, unknown>>;
+  let slotUsageRes: D1Result<Record<string, unknown>>;
+  let histUsageRes: D1Result<Record<string, unknown>>;
+  try {
+    [regsRes, slotSnapsRes, fallbackSnapsRes, slotUsageRes, histUsageRes] = await d1.batch([
+      d1.prepare(`SELECT tenant_id, registration_json FROM ops_registry_slots WHERE slot = ?1 ORDER BY position`).bind(slot.slot),
+      d1.prepare(`SELECT tenant_id, slot, state_json, windows_json FROM ops_slot_snapshots WHERE slot = ?1`).bind(slot.slot),
+      d1.prepare(
+        `SELECT s.tenant_id, s.slot, s.state_json, s.windows_json FROM ops_tenant_snapshots s
+         JOIN ops_registry_slots r ON r.tenant_id = s.tenant_id AND r.slot = ?1
+         WHERE s.day = (SELECT MAX(day) FROM ops_tenant_snapshots t WHERE t.tenant_id = s.tenant_id)
+           AND NOT EXISTS (SELECT 1 FROM ops_slot_snapshots ss WHERE ss.slot = ?1 AND ss.tenant_id = s.tenant_id)`,
+      ).bind(slot.slot),
+      d1.prepare(
+        `SELECT u.tenant_id, u.day, u.model, u.runs_count, u.own_key_runs, u.input_tokens, u.output_tokens, u.vm_ms,
+           u.agent_ms, u.cost_usd
+         FROM ops_slot_usage_daily u JOIN ops_registry_slots r ON r.tenant_id = u.tenant_id AND r.slot = ?1
+         WHERE u.slot = ?1 AND u.day >= ?2`,
+      ).bind(slot.slot, since),
+      d1.prepare(
+        `SELECT u.tenant_id, u.day, u.model, u.runs_count, u.own_key_runs, u.input_tokens, u.output_tokens, u.vm_ms,
+           u.agent_ms, u.cost_usd
+         FROM ops_usage_daily u JOIN ops_registry_slots r ON r.tenant_id = u.tenant_id AND r.slot = ?1
+         WHERE u.day >= ?2`,
+      ).bind(slot.slot, since),
+    ]);
+  } catch (error) {
+    rethrowNotMigrated(error);
+  }
+
+  // Coalesce historical usage with the slot's mutable recent days (slot rows override historical rows).
+  const usageMap = new Map<string, Map<string, TenantOpsSnapshot["usageDaily"][number]>>();
+  for (const u of [...histUsageRes!.results, ...slotUsageRes!.results]) {
     const id = String(u.tenant_id);
-    let list = usageByTenant.get(id);
-    if (!list) usageByTenant.set(id, (list = []));
-    list.push({
-      day: String(u.day),
-      model: String(u.model),
+    let byKey = usageMap.get(id);
+    if (!byKey) usageMap.set(id, (byKey = new Map()));
+    const day = String(u.day);
+    const model = String(u.model);
+    byKey.set(`${day}\0${model}`, {
+      day,
+      model,
       runsCount: Number(u.runs_count),
       ownKeyRuns: Number(u.own_key_runs),
       inputTokens: Number(u.input_tokens),
@@ -397,12 +470,12 @@ export async function loadRollupTenants(
     });
   }
   const snapById = new Map<string, { slot: string; state: string; windows: string }>();
-  for (const s of snaps!.results as Array<Record<string, unknown>>) {
+  for (const s of [...fallbackSnapsRes!.results, ...slotSnapsRes!.results]) {
     snapById.set(String(s.tenant_id), { slot: String(s.slot), state: String(s.state_json), windows: String(s.windows_json) });
   }
   const tenants: OpsHistoryTenant[] = [];
   let stale = 0;
-  for (const r of regs!.results as Array<Record<string, unknown>>) {
+  for (const r of regsRes!.results) {
     const id = String(r.tenant_id);
     const snap = snapById.get(id);
     if (!snap) continue; // Never captured (no profile, or failed every slot so far): the live path skips it too.
@@ -413,9 +486,11 @@ export async function loadRollupTenants(
     if (windowDays !== undefined && !win) {
       throw new ApiError(503, "ops_window_not_rolled_up", `Tenant ${id}'s snapshot has no ${windowDays}-day window yet; the next slot adds it`);
     }
+    const usageDaily = [...(usageMap.get(id)?.values() ?? [])]
+      .sort((a, b) => b.day.localeCompare(a.day) || a.model.localeCompare(b.model));
     tenants.push({
       reg: JSON.parse(String(r.registration_json)) as OpsRegisteredTenant,
-      snapshot: { ...state, ...(win ?? {}), usageDaily: usageByTenant.get(id) ?? [] },
+      snapshot: { ...state, ...(win ?? {}), usageDaily },
     });
   }
   return {
@@ -439,9 +514,14 @@ export async function loadRollupTenants(
 export async function loadRollupRegistry(env: Env): Promise<{ tenants: OpsRegisteredTenant[]; snapshot: AdminSnapshotInfo }> {
   const d1 = db(env);
   const slot = await latestCompleteSlot(d1);
-  const { results } = await d1.prepare(
-    `SELECT registration_json FROM ops_registry WHERE seen_slot = ?1 ORDER BY position`,
-  ).bind(slot.slot).all<{ registration_json: string }>();
+  let results: Array<{ registration_json: string }>;
+  try {
+    ({ results } = await d1.prepare(
+      `SELECT registration_json FROM ops_registry_slots WHERE slot = ?1 ORDER BY position`,
+    ).bind(slot.slot).all<{ registration_json: string }>());
+  } catch (error) {
+    rethrowNotMigrated(error);
+  }
   const tenants = results.map((r) => JSON.parse(r.registration_json) as OpsRegisteredTenant);
   return {
     tenants,
@@ -462,13 +542,13 @@ export async function readLatestRollupSlot(env: Env): Promise<RollupSlotRow | nu
   return db(env).prepare(`SELECT * FROM ops_rollup_slots ORDER BY as_of DESC, slot DESC LIMIT 1`).first<RollupSlotRow>();
 }
 
-/** One customer-health list, in the slot's clock, into D1. */
+/** One customer-health list, in the slot's clock, into the slot's RCU table in D1. */
 export async function captureCustomerHealth(env: Env, slot: string, asOf: number, days: number, limit: number): Promise<void> {
   const report = await buildNewCustomers(env, days, limit, asOf);
   await db(env).prepare(
-    `INSERT INTO ops_customer_health (days, list_limit, slot, as_of, report_json) VALUES (?1, ?2, ?3, ?4, ?5)
-     ON CONFLICT (days, list_limit) DO UPDATE SET slot = excluded.slot, as_of = excluded.as_of, report_json = excluded.report_json`,
-  ).bind(days, limit, slot, asOf, JSON.stringify(report)).run();
+    `INSERT INTO ops_customer_health_slots (slot, days, list_limit, as_of, report_json) VALUES (?1, ?2, ?3, ?4, ?5)
+     ON CONFLICT (slot, days, list_limit) DO UPDATE SET as_of = excluded.as_of, report_json = excluded.report_json`,
+  ).bind(slot, days, limit, asOf, JSON.stringify(report)).run();
 }
 
 /** The customer-health new-customers list from D1 (list mode in D1 mode), with when it was read. */
@@ -481,15 +561,19 @@ export async function loadRollupCustomerHealth(env: Env, days: number, limit: nu
         "ask for one of those, or add source=live",
     );
   }
+  const d1 = db(env);
   let row: { slot: string; as_of: number; report_json: string } | null;
   try {
-    row = await db(env).prepare(`SELECT slot, as_of, report_json FROM ops_customer_health WHERE days = ?1 AND list_limit = ?2`)
-      .bind(days, limit).first();
+    row = await d1.prepare(
+      `SELECT c.slot, c.as_of, c.report_json
+       FROM ops_customer_health_slots c
+       JOIN ops_rollup_slots s ON s.slot = c.slot
+       WHERE s.status = 'complete' AND c.days = ?1 AND c.list_limit = ?2
+       ORDER BY s.as_of DESC, s.slot DESC
+       LIMIT 1`,
+    ).bind(days, limit).first<{ slot: string; as_of: number; report_json: string }>();
   } catch (error) {
-    if (/no such table/i.test(error instanceof Error ? error.message : String(error))) {
-      throw new ApiError(503, "ops_db_not_migrated", "OPS_DB has no rollup tables: apply worker/migrations/ops (wrangler d1 migrations apply OPS_DB)");
-    }
-    throw error;
+    rethrowNotMigrated(error);
   }
   if (!row) {
     throw new ApiError(503, "ops_rollup_pending", "No hourly ops rollup slot has kept this list yet; POST /v2/admin/ops/rollup starts one now");

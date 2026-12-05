@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -366,6 +367,79 @@ test("a missing alert destination is a bad health check, and the attention monit
     event: "ops_alert_undelivered", eventType: "ops.customer_attention", due: 1,
     reason: "OPS_ABUSE_ALERT_TENANT_ID is not set: ops alerts reach no receiver, only Workers Logs",
   }]);
+});
+
+test("runCustomerAttentionMonitor reuses a fresh completed ops_customer_health_slots report instead of fanning out AgentDO RPCs", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(readFileSync(new URL("../worker/migrations/ops/0001_ops_rollup.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../worker/migrations/ops/0002_ops_rollup_rcu.sql", import.meta.url), "utf8"));
+  const runStmt = (query: string, params: unknown[]) => {
+    const stmt = db.prepare(query);
+    return /\?\d+/.test(query)
+      ? stmt.all(Object.fromEntries(params.map((v, i) => [String(i + 1), v as SQLInputValue])))
+      : stmt.all(...(params as SQLInputValue[]));
+  };
+  const makePrepared = (query: string, params: unknown[] = []) => ({
+    query, params,
+    bind: (...next: unknown[]) => makePrepared(query, next),
+    all: async <T>() => ({ results: runStmt(query, params) as T[], success: true, meta: {} }),
+    first: async <T>() => (runStmt(query, params)[0] as T | undefined) ?? null,
+    run: async () => { runStmt(query, params); return { success: true, meta: {} }; },
+  });
+  const d1 = {
+    prepare: (query: string) => makePrepared(query),
+    batch: async (stmts: Array<ReturnType<typeof makePrepared>>) => stmts.map((s) => ({ results: runStmt(s.query, s.params), success: true, meta: {} })),
+  } as unknown as D1Database;
+
+  const stats = ch.emptyRunStats();
+  ch.mergeAgentStats(stats, agentStats("tnt_cached", [run("f1", NOW - DAY, "failed", "provider_error"), run("f2", NOW - DAY + 10, "failed", "provider_error")]));
+  const failingHealth = ch.toCustomerHealth(who({ tenantId: "tnt_cached" }), stats, { listed: 1, with_runs: 1, truncated: false }, null, 14, NOW);
+  const cachedReport = {
+    schema_version: 1, generated_at: new Date(NOW).toISOString(), mode: "new_customers", window_days: 14,
+    sandbox_boot: { available: false, reason: "test" }, accounts: [failingHealth],
+    excluded: { staff: 0, operator: 0, unreadable: 0, over_limit: 0 },
+  };
+
+  let agentRpcCalls = 0;
+  let registryCalls = 0;
+  const claimed = new Set<string>();
+  const env = {
+    OPS_DB: d1,
+    OPS_ABUSE_ALERT_TENANT_ID: "tnt_ops",
+    TENANT_DO: {
+      idFromName: (n: string) => n,
+      get: (n: string) => ({
+        listOpsTenants: async () => { registryCalls++; return []; },
+        claimCustomerAttentionAlert: async () => { if (claimed.has(n)) return false; claimed.add(n); return true; },
+      }),
+    },
+    AGENT_DO: {
+      idFromName: (n: string) => n,
+      get: () => ({ getOpsHealthStats: async () => { agentRpcCalls++; return agentStats("tnt_cached", []); } }),
+    },
+  } as unknown as Env;
+  const sent: Array<{ type: string; id: string }> = [];
+  const send = async (_env: Env, type: string, id: string) => void sent.push({ type, id });
+
+  // Stale (previous hour) and running (incomplete) rows must NOT be reused.
+  db.prepare("INSERT INTO ops_rollup_slots (slot, as_of, started_at, finished_at, status) VALUES ('prev', ?, ?, ?, 'complete')").run(NOW - 3_600_000, NOW, NOW);
+  db.prepare("INSERT INTO ops_customer_health_slots (slot, days, list_limit, as_of, report_json) VALUES ('prev', 14, 100, ?, ?)").run(NOW - 3_600_000, JSON.stringify(cachedReport));
+  db.prepare("INSERT INTO ops_rollup_slots (slot, as_of, started_at, status) VALUES ('cur-run', ?, ?, 'running')").run(NOW, NOW);
+  db.prepare("INSERT INTO ops_customer_health_slots (slot, days, list_limit, as_of, report_json) VALUES ('cur-run', 14, 100, ?, ?)").run(NOW, JSON.stringify(cachedReport));
+
+  await ch.runCustomerAttentionMonitor(env, NOW + 15 * 60_000, send);
+  assert.equal(registryCalls, 1, "falls back to live buildNewCustomers when only stale/running rows exist");
+  assert.equal(sent.length, 0);
+
+  // Publish completed current-hour report for (days=14, limit=100) -> reused at NOW+15m with 0 live DO fan-outs!
+  db.prepare("UPDATE ops_rollup_slots SET status = 'complete', finished_at = ? WHERE slot = 'cur-run'").run(NOW + 60_000);
+  const alerted = await ch.runCustomerAttentionMonitor(env, NOW + 15 * 60_000, send);
+  assert.equal(registryCalls, 1, "no duplicate listOpsTenants");
+  assert.equal(agentRpcCalls, 0, "no duplicate AgentDO.getOpsHealthStats RPCs");
+  assert.deepEqual(alerted, [{ tenantId: "tnt_cached", reasons: ["first_runs_failed", "consecutive_failures"] }]);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.id, "customer_attention:tnt_cached:2026-12-02");
 });
 
 async function captureErrors<T>(fn: () => Promise<T>): Promise<{ result: T; lines: string[] }> {
