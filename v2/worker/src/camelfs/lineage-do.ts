@@ -299,22 +299,17 @@ const HOT_BLOB_MAX_BYTES = 256 * 1024;
 // (EXEC_OUTPUT_LIMITS.daemonResponseBytes). An older daemon reads maxBytes as raw bytes and ignores the blob options.
 const DELTA_CHUNK_MAX_BYTES = 6 * 1024 * 1024;
 const DELTA_CHUNK_MAX_PUTS = 400;
-// Files of at least this size travel apart from the chunk: the daemon keeps their bytes and uploads them through the
-// gateway (uploadDeltaBlob), or they are read in DELTA_BLOB_RANGE_BYTES ranges (base64 under the read bound; also R2's
-// multipart part size, at least 5 MiB). Every file too big to stay hot goes this way: a direct R2 put from this object
-// shares the invocation's six R2 requests in flight (1,000 files of 300 KB took 67 s on the pilot, 2026-12-05), while
-// each upload is the gateway's own request.
-const DELTA_BLOB_MIN_BYTES = HOT_BLOB_MAX_BYTES + 1;
+// Files of at least this size travel apart from the chunk: the daemon keeps their bytes and they are read in
+// DELTA_BLOB_RANGE_BYTES ranges (base64 under the read bound; also R2's multipart part size, at least 5 MiB). Not lower:
+// on the pilot (2026-12-05) sending 934 files of 300 KB through gateway uploads (each a ticket, a daemon call and a head
+// from here) took 84 s, against 67 s as direct puts.
+const DELTA_BLOB_MIN_BYTES = 1024 * 1024;
 const DELTA_CHUNK_MAX_BLOB_BYTES = 64 * 1024 * 1024;
 const DELTA_BLOB_RANGE_BYTES = 5 * 1024 * 1024;
 // Daemon-held blobs sent to R2 at once. An upload holds nothing here; a copy through /delta_blob (the fallback) holds
 // one range (5 MiB, and its base64 on the way in), beside the chunk being staged and the one collected ahead: three
 // keeps the isolate well under its 128 MB.
 const DELTA_BLOB_COPIES = 3;
-// Blobs of at most one MiB sent at once: an upload holds nothing here, and a copy (the fallback) holds at most that
-// file, so sixteen stay under 32 MiB.
-const DELTA_SMALL_BLOB_BYTES = 1024 * 1024;
-const DELTA_SMALL_BLOB_COPIES = 16;
 // One stored piece of a receipt's stream: 256 Ki UTF-16 units are at most 768 KiB of UTF-8.
 const RECEIPT_OUTPUT_PART_CHARS = 256 * 1024;
 const DELTA_COLLECT_OPTIONS = {
@@ -3383,14 +3378,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       large.length > 0 ? putObjectsParallel(this.bucket, large, 6) : Promise.resolve(),
       (async () => {
         // DELTA_BLOB_COPIES at a time: at most that many ranges (5 MiB each) of large files are in this isolate at once.
-        const send = async (b: { hash: string; size: number }) => {
+        await forEachLimit(blobs, DELTA_BLOB_COPIES, async (b) => {
           if (await this.uploadDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size)) timing.blobUploads++;
           else await this.copyDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size);
-        };
-        await Promise.all([
-          forEachLimit(blobs.filter((b) => b.size <= DELTA_SMALL_BLOB_BYTES), DELTA_SMALL_BLOB_COPIES, send),
-          forEachLimit(blobs.filter((b) => b.size > DELTA_SMALL_BLOB_BYTES), DELTA_BLOB_COPIES, send),
-        ]);
+        });
         if (blobs.length > 0) blobsRead?.();
       })(),
     ]);
