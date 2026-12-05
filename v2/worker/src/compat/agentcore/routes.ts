@@ -35,8 +35,9 @@ import { keyManagerRefusal } from "./policy.ts";
 import { parseSigV4Authorization } from "./sigv4.ts";
 import type { JsonObject } from "./store.ts";
 
-export const DATA_PREFIX = "/agentcore";
-export const CONTROL_PREFIX = "/agentcore/control";
+import { CONTROL_PREFIX, DATA_PREFIX, isAgentCorePath } from "./paths.ts";
+
+export { CONTROL_PREFIX, DATA_PREFIX, isAgentCorePath };
 const MAX_BODY = 2 * 1024 * 1024;
 /** POST /v2/agentcore/access-keys takes `{ name, scopes }`; nothing legitimate is near this. */
 const MAX_ACCESS_KEY_BODY = 8 * 1024;
@@ -45,12 +46,6 @@ const MAX_ACCESS_KEY_BODY = 8 * 1024;
 export function agentCoreEnabled(env: Env): boolean {
   const v = env.AGENTCORE_COMPAT_ENABLED;
   return v === undefined || !/^(false|0|off|no)$/i.test(v.trim());
-}
-
-/** True for every path the AgentCore compat layer owns. */
-export function isAgentCorePath(pathname: string): boolean {
-  return pathname === DATA_PREFIX || pathname.startsWith(`${DATA_PREFIX}/`) || pathname === "/v2/agentcore" ||
-    pathname.startsWith("/v2/agentcore/") || pathname === "/v2/import/agentcore";
 }
 
 interface CompiledOp {

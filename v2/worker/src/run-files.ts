@@ -6,21 +6,22 @@ import { toolImageKey, type ToolImageRef } from "./tool-images.ts";
 import { z } from "zod";
 import { fitImage } from "@earendil-works/pi-durable/images/fit";
 import type { ImageLimits, ImageProcessor } from "@earendil-works/pi-durable/tools";
+import { lazy } from "./lib/lazy.ts";
 import { FILE_LIMITS } from "./lib/limits.ts";
 import { CamelFsClient, normalizeRepoPath } from "./camelfs.ts";
 import { ApiError, type Env, type RunFile, type StoredRunFile } from "./types.ts";
 
-const runFilesSchema = z.array(z.object({
+const runFilesSchema = lazy(() => z.array(z.object({
   path: z.string().transform(normalizeRepoPath).refine(
     (path) => path.split("/").every((part) => part && part !== "." && part !== ".." && !/[\\\x00-\x1f]/.test(part)),
   ),
   commit: z.string().regex(/^[a-f0-9]{64}$/),
   contentType: z.string().toLowerCase().regex(/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/),
-})).max(FILE_LIMITS.attachments);
+})).max(FILE_LIMITS.attachments));
 
 export function parseRunFiles(input: unknown): RunFile[] {
   if (input === undefined) return [];
-  const parsed = runFilesSchema.safeParse(input);
+  const parsed = runFilesSchema().safeParse(input);
   if (!parsed.success) {
     throw new ApiError(400, "invalid_attachments", "Each attachment requires a workspace file path, a commit hash, and a media type");
   }
