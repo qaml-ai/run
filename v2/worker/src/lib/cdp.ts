@@ -104,31 +104,86 @@ export const openWorkersCdpSocket: CdpSocketOpener = async (endpoint, signal) =>
   return adaptWebSocket(ws);
 };
 
-interface CdpMessage {
-  id?: number;
-  method?: string;
-  params?: Record<string, unknown>;
-  result?: Record<string, unknown>;
-  error?: { message?: string; code?: number };
+export interface CdpEvent {
+  method: string;
+  params: Record<string, unknown>;
   sessionId?: string;
 }
 
-class CdpClient {
+/** A CDP failure with the browser's own error code (-32601: the engine has no such method). */
+export class CdpCommandError extends Error {
+  readonly method: string;
+  readonly cdpCode: number | undefined;
+  constructor(method: string, message: string, cdpCode?: number) {
+    super(message);
+    this.name = "CdpCommandError";
+    this.method = method;
+    this.cdpCode = cdpCode;
+  }
+  /** The engine does not implement the method (or the domain). */
+  get unsupported(): boolean {
+    return this.cdpCode === -32601 || /wasn't found|not found|not supported|unknown method/i.test(this.message);
+  }
+}
+
+export class CdpClosedError extends Error {
+  readonly reason: string;
+  constructor(reason: string) {
+    super(`the browser connection closed: ${reason}`);
+    this.name = "CdpClosedError";
+    this.reason = reason;
+  }
+}
+
+export class CdpTimeoutError extends Error {
+  readonly method: string;
+  constructor(method: string, ms: number) {
+    super(`${method} did not answer within ${ms} ms`);
+    this.name = "CdpTimeoutError";
+    this.method = method;
+  }
+}
+
+export interface CdpConnectionOptions {
+  signal?: AbortSignal;
+}
+
+export interface CdpSendOptions {
+  sessionId?: string;
+  timeoutMs?: number;
+  deadline?: number;
+}
+
+interface PendingCommand {
+  method: string;
+  resolve: (v: Record<string, unknown>) => void;
+  reject: (e: Error) => void;
+  cleanup: () => void;
+}
+
+/**
+ * A Chrome DevTools Protocol JSON-RPC connection over a `CdpSocket`: per-command timeouts/deadlines,
+ * optional caller `AbortSignal`, multiplexed event listeners, and explicit close notification.
+ */
+export class CdpConnection {
   private nextId = 1;
-  private readonly pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
-  private readonly listeners = new Set<(m: CdpMessage) => void>();
+  private readonly pending = new Map<number, PendingCommand>();
+  private readonly listeners = new Set<(e: CdpEvent) => void>();
+  private readonly closeListeners = new Set<(reason: string) => void>();
   private closedReason: string | null = null;
+  /** When the last command was sent (for keep-alive pings). */
+  lastSentAt = Date.now();
 
   private readonly socket: CdpSocket;
   private readonly signal: AbortSignal | undefined;
 
-  constructor(socket: CdpSocket, signal: AbortSignal | undefined) {
+  constructor(socket: CdpSocket, opts: CdpConnectionOptions = {}) {
     this.socket = socket;
-    this.signal = signal;
+    this.signal = opts.signal;
     socket.onMessage((raw) => {
-      let msg: CdpMessage;
+      let msg: { id?: number; method?: string; params?: Record<string, unknown>; result?: Record<string, unknown>; error?: { message?: string; code?: number }; sessionId?: string };
       try {
-        msg = JSON.parse(raw) as CdpMessage;
+        msg = JSON.parse(raw);
       } catch {
         return;
       }
@@ -136,53 +191,136 @@ class CdpClient {
         const p = this.pending.get(msg.id);
         if (!p) return;
         this.pending.delete(msg.id);
-        if (msg.error) p.reject(new CdpFailure("browser_cdp_failed", `the browser refused a command: ${msg.error.message ?? "error"}`));
+        p.cleanup();
+        if (msg.error) p.reject(new CdpCommandError(p.method, `${p.method}: ${msg.error.message ?? "error"}`, msg.error.code));
         else p.resolve(msg.result ?? {});
         return;
       }
-      for (const l of this.listeners) l(msg);
+      if (typeof msg.method === "string") {
+        const ev: CdpEvent = { method: msg.method, params: msg.params ?? {}, ...(msg.sessionId ? { sessionId: msg.sessionId } : {}) };
+        for (const l of [...this.listeners]) {
+          try {
+            l(ev);
+          } catch {
+            // a listener's failure is its own
+          }
+        }
+      }
     });
-    socket.onClose((reason) => {
-      if (this.closedReason) return;
-      this.closedReason = reason;
-      const err = new CdpFailure("browser_cdp_closed", `the CDP connection closed: ${reason}`);
-      for (const p of this.pending.values()) p.reject(err);
-      this.pending.clear();
-    });
+    socket.onClose((reason) => this.markClosed(reason));
   }
 
-  /** Resolves with `p`, or rejects at `deadline` (epoch ms) or on the caller's abort. */
-  private bounded<T>(p: Promise<T>, deadline: number, what: string): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      const left = deadline - Date.now();
-      const timer = setTimeout(() => reject(new CdpFailure("browser_timeout", `${what} did not finish in time`, 504)), Math.max(0, left));
-      const onAbort = () => reject(this.signal?.reason ?? new Error("aborted"));
-      this.signal?.addEventListener("abort", onAbort, { once: true });
-      p.then(resolve, reject).finally(() => {
-        clearTimeout(timer);
-        this.signal?.removeEventListener("abort", onAbort);
-      });
-    });
+  get closed(): boolean {
+    return this.closedReason !== null;
   }
 
-  send(method: string, params: Record<string, unknown>, deadline: number, sessionId?: string): Promise<Record<string, unknown>> {
-    if (this.closedReason) return Promise.reject(new CdpFailure("browser_cdp_closed", `the CDP connection closed: ${this.closedReason}`));
+  get closeReason(): string | null {
+    return this.closedReason;
+  }
+
+  private resolveTimeoutMs(opts: { timeoutMs?: number; deadline?: number }): number {
+    return opts.deadline !== undefined ? Math.max(0, opts.deadline - Date.now()) : (opts.timeoutMs ?? 30_000);
+  }
+
+  private abortError(): Error {
+    return this.signal?.reason instanceof Error ? this.signal.reason : new Error(String(this.signal?.reason ?? "aborted"));
+  }
+
+  private markClosed(reason: string): void {
+    if (this.closedReason) return;
+    this.closedReason = reason;
+    const err = new CdpClosedError(reason);
+    for (const p of this.pending.values()) {
+      p.cleanup();
+      p.reject(err);
+    }
+    this.pending.clear();
+    for (const l of [...this.closeListeners]) l(reason);
+  }
+
+  send(method: string, params: Record<string, unknown> = {}, opts: CdpSendOptions = {}): Promise<Record<string, unknown>> {
+    if (this.closedReason) return Promise.reject(new CdpClosedError(this.closedReason));
     if (this.signal?.aborted) return Promise.reject(this.signal.reason ?? new Error("aborted"));
     const id = this.nextId++;
-    const p = new Promise<Record<string, unknown>>((resolve, reject) => this.pending.set(id, { resolve, reject }));
-    this.socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
-    return this.bounded(p, deadline, method);
+    const timeoutMs = this.resolveTimeoutMs(opts);
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        if (!this.pending.delete(id)) return;
+        cleanup();
+        reject(this.signal?.reason ?? this.abortError());
+      };
+      const timer = setTimeout(() => {
+        if (!this.pending.delete(id)) return;
+        cleanup();
+        reject(new CdpTimeoutError(method, timeoutMs));
+      }, timeoutMs);
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.signal?.removeEventListener("abort", onAbort);
+      };
+      this.signal?.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, { method, resolve, reject, cleanup });
+      try {
+        this.socket.send(JSON.stringify({ id, method, params, ...(opts.sessionId ? { sessionId: opts.sessionId } : {}) }));
+        this.lastSentAt = Date.now();
+      } catch (err) {
+        this.pending.delete(id);
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   }
 
-  waitFor(match: (m: CdpMessage) => boolean, deadline: number, what: string): Promise<CdpMessage> {
-    let listener: (m: CdpMessage) => void = () => {};
-    const p = new Promise<CdpMessage>((resolve) => {
-      listener = (m) => {
-        if (match(m)) resolve(m);
+  on(listener: (e: CdpEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  onClose(listener: (reason: string) => void): () => void {
+    this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
+  }
+
+  /** Resolves with the first event `match` accepts, or rejects after `timeoutOrOpts` (or when closed/aborted). */
+  waitFor(match: (e: CdpEvent) => boolean, timeoutOrOpts: number | { timeoutMs?: number; deadline?: number }, what: string): Promise<CdpEvent> {
+    if (this.closedReason) return Promise.reject(new CdpClosedError(this.closedReason));
+    if (this.signal?.aborted) return Promise.reject(this.signal.reason ?? new Error("aborted"));
+    const timeoutMs = typeof timeoutOrOpts === "number" ? timeoutOrOpts : this.resolveTimeoutMs(timeoutOrOpts);
+    return new Promise((resolve, reject) => {
+      const off = this.on((e) => {
+        if (!match(e)) return;
+        cleanup();
+        resolve(e);
+      });
+      const offClose = this.onClose((reason) => {
+        cleanup();
+        reject(new CdpClosedError(reason));
+      });
+      const onAbort = () => {
+        cleanup();
+        reject(this.signal?.reason ?? this.abortError());
       };
-      this.listeners.add(listener);
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new CdpTimeoutError(what, timeoutMs));
+      }, timeoutMs);
+      const cleanup = () => {
+        off();
+        offClose();
+        clearTimeout(timer);
+        this.signal?.removeEventListener("abort", onAbort);
+      };
+      this.signal?.addEventListener("abort", onAbort, { once: true });
     });
-    return this.bounded(p, deadline, what).finally(() => this.listeners.delete(listener));
+  }
+
+  close(): void {
+    try {
+      this.socket.close();
+    } catch {
+      // already closed
+    }
+    this.markClosed("closed by camelRun");
   }
 }
 
@@ -373,21 +511,21 @@ export async function cdpQuickAction(
   let socket: CdpSocket | undefined;
   let targetId: string | undefined;
   let browserContextId: string | undefined;
-  let cdp: CdpClient | undefined;
+  let cdp: CdpConnection | undefined;
   try {
     socket = await (opts.openSocket ?? openWorkersCdpSocket)(endpoint, opts.signal);
-    cdp = new CdpClient(socket, opts.signal);
+    cdp = new CdpConnection(socket, { signal: opts.signal });
     const client = cdp;
     if (opts.isolatedContext) {
-      const context = await client.send("Target.createBrowserContext", { disposeOnDetach: true }, deadline);
+      const context = await client.send("Target.createBrowserContext", { disposeOnDetach: true }, { deadline });
       browserContextId = String(context.browserContextId ?? "");
       if (!browserContextId) throw new CdpFailure("browser_cdp_failed", "the browser created no browser context");
     }
-    const created = await client.send("Target.createTarget", { url: "about:blank", ...(browserContextId ? { browserContextId } : {}) }, deadline);
+    const created = await client.send("Target.createTarget", { url: "about:blank", ...(browserContextId ? { browserContextId } : {}) }, { deadline });
     targetId = String(created.targetId ?? "");
-    const attached = await client.send("Target.attachToTarget", { targetId, flatten: true }, deadline);
+    const attached = await client.send("Target.attachToTarget", { targetId, flatten: true }, { deadline });
     const sessionId = String(attached.sessionId ?? "");
-    const s = (method: string, params: Record<string, unknown> = {}, until = deadline) => client.send(method, params, until, sessionId);
+    const s = (method: string, params: Record<string, unknown> = {}, until = deadline) => client.send(method, params, { sessionId, deadline: until });
     const evaluate = async (expression: string): Promise<unknown> => {
       const r = await s("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
       if (r.exceptionDetails) throw new CdpFailure("browser_cdp_failed", "the page script the action needs threw an exception");
@@ -409,7 +547,7 @@ export async function cdpQuickAction(
           : waitUntil === "networkidle0" || waitUntil === "networkidle2"
             ? m.method === "Page.lifecycleEvent" && m.params?.name === lifecycle
             : m.method === "Page.loadEventFired"),
-      navDeadline,
+      { deadline: navDeadline },
       `navigation (${waitUntil})`,
     );
     loaded.catch(() => {});
@@ -488,11 +626,16 @@ export async function cdpQuickAction(
     });
   } catch (err) {
     if (opts.signal?.aborted) throw err;
-    if (err instanceof CdpFailure) return errorResponse(err.code, err.message, err.status, socket ? Date.now() - started : undefined);
+    const msUsed = socket ? Date.now() - started : undefined;
+    if (err instanceof CdpFailure) return errorResponse(err.code, err.message, err.status, msUsed);
+    if (err instanceof CdpCommandError) return errorResponse("browser_cdp_failed", `the browser refused a command: ${err.message.slice(err.method.length + 2)}`, 502, msUsed);
+    if (err instanceof CdpClosedError) return errorResponse("browser_cdp_closed", `the CDP connection closed: ${err.reason}`, 502, msUsed);
+    if (err instanceof CdpTimeoutError) return errorResponse("browser_timeout", `${err.method} did not finish in time`, 504, msUsed);
     throw err;
   } finally {
-    if (cdp && browserContextId) await cdp.send("Target.disposeBrowserContext", { browserContextId }, Date.now() + 2_000).catch(() => {});
-    else if (cdp && targetId) await cdp.send("Target.closeTarget", { targetId }, Date.now() + 2_000).catch(() => {});
-    socket?.close();
+    if (cdp && browserContextId) await cdp.send("Target.disposeBrowserContext", { browserContextId }, { deadline: Date.now() + 2_000 }).catch(() => {});
+    else if (cdp && targetId) await cdp.send("Target.closeTarget", { targetId }, { deadline: Date.now() + 2_000 }).catch(() => {});
+    if (cdp) cdp.close();
+    else socket?.close();
   }
 }

@@ -11,6 +11,7 @@ import { maskSecrets } from "../../../shared/ops-types.ts";
 import { getAgentStub } from "./agent-do.ts";
 import { redactSecretText } from "./analytics.ts";
 import { verifyAdminHeader } from "./auth.ts";
+import { mapWithConcurrency } from "./lib/reliable.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import { ApiError, type Env, type RunRecord } from "./types.ts";
 
@@ -296,18 +297,6 @@ function notInTenant(): never {
   throw new ApiError(404, "agent_not_found", "No such agent in this account");
 }
 
-async function mapLimited<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
-      const index = next++;
-      out[index] = await fn(items[index]!);
-    }
-  }));
-  return out;
-}
-
 export function registerOpsTranscriptRoutes(app: Hono<{ Bindings: Env }>): void {
   /** A tenant's agents with run counts by status and the newest runs' outcomes. No prompts, answers or tool output. */
   app.get("/v2/admin/ops/account/agents", async (c) => {
@@ -318,7 +307,7 @@ export function registerOpsTranscriptRoutes(app: Hono<{ Bindings: Env }>): void 
     const tenant = getTenantStub(c.env, tenantId);
     if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
     const listed = await tenant.listAgents();
-    const agents = await mapLimited(listed.slice(0, limit), 10, async (agent) => {
+    const agents = await mapWithConcurrency(listed.slice(0, limit), 10, async (agent) => {
       const overview = await getAgentStub(c.env, agent.id).getOpsRunsOverview(recentRuns).catch(() => null);
       const scoped = overview && overview.tenantId === tenantId ? overview : null;
       return {
@@ -394,7 +383,7 @@ export function registerOpsTranscriptRoutes(app: Hono<{ Bindings: Env }>): void 
       if (overview.tenantId !== tenantId) notInTenant();
       runIds = overview.recent.map((run) => run.id);
     }
-    const runs = await mapLimited(runIds, 4, async (id) => {
+    const runs = await mapWithConcurrency(runIds, 4, async (id) => {
       const messages: HistoryMessage[] = [];
       let cursor = 0;
       let run: RunRecord | null = null;

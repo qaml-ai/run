@@ -378,7 +378,16 @@ export function errorDiagnostic(body: string): string | undefined {
   return text.replace(/\s+/g, " ").slice(0, 300);
 }
 
-class BodyTooLarge extends Error {}
+export class StreamTooLargeError extends Error {
+  readonly maxBytes: number;
+  readonly declaredBytes?: number;
+  constructor(maxBytes: number, declaredBytes?: number) {
+    super(declaredBytes !== undefined ? `body is ${declaredBytes} bytes, more than ${maxBytes}` : `body is larger than ${maxBytes} bytes`);
+    this.name = "StreamTooLargeError";
+    this.maxBytes = maxBytes;
+    if (declaredBytes !== undefined) this.declaredBytes = declaredBytes;
+  }
+}
 
 function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason);
@@ -391,38 +400,47 @@ function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
 
 /**
  * Reads at most `max` bytes. When `signal` aborts, the read is cancelled (so a stalled body can't outlive the deadline,
- * even where the runtime doesn't error the stream on abort). Strict mode (a body the caller wants) throws BodyTooLarge
- * past `max` and `signal.reason` on abort; `partial` mode (an error body) returns what it has, flagging an abort.
+ * even where the runtime doesn't error the stream on abort). Strict mode (a body the caller wants) throws
+ * `StreamTooLargeError` past `max` and `signal.reason` on abort; `partial` mode (an error body) returns what it has,
+ * flagging an abort.
  */
 async function readCapped(
   body: ReadableStream<Uint8Array> | null,
   max: number,
-  signal: AbortSignal,
+  signal: AbortSignal | undefined,
   partial: boolean,
 ): Promise<{ bytes: Uint8Array; aborted: boolean }> {
   let aborted = false;
   if (!body) return { bytes: new Uint8Array(), aborted };
-  if (signal.aborted) {
+  if (signal?.aborted) {
     body.cancel().catch(() => {});
     if (!partial) throw signal.reason;
     return { bytes: new Uint8Array(), aborted: true };
   }
   const reader = body.getReader();
-  const onAbort = () => void reader.cancel(signal.reason).catch(() => {});
-  signal.addEventListener("abort", onAbort, { once: true });
+  const onAbort = () => void reader.cancel(signal!.reason).catch(() => {});
+  signal?.addEventListener("abort", onAbort, { once: true });
   const chunks: Uint8Array[] = [];
   let size = 0;
+  let completed = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (signal.aborted) {
+      if (signal?.aborted) {
         if (!partial) throw signal.reason;
         aborted = true;
         break;
       }
-      if (done) break;
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
       if (size + value.byteLength > max) {
-        if (!partial) throw new BodyTooLarge();
+        if (!partial) {
+          await reader.cancel().catch(() => {});
+          throw new StreamTooLargeError(max);
+        }
         chunks.push(value.subarray(0, max - size));
         size = max;
         break;
@@ -431,8 +449,9 @@ async function readCapped(
       size += value.byteLength;
     }
   } finally {
-    signal.removeEventListener("abort", onAbort);
-    reader.cancel().catch(() => {});
+    signal?.removeEventListener("abort", onAbort);
+    if (completed) reader.releaseLock();
+    else reader.cancel().catch(() => {});
   }
   const out = new Uint8Array(size);
   let at = 0;
@@ -441,6 +460,29 @@ async function readCapped(
     at += c.byteLength;
   }
   return { bytes: out, aborted };
+}
+
+/**
+ * Reads a `ReadableStream` up to `maxBytes`, rejecting declared `Content-Length` values over the cap before reading
+ * and cancelling the stream immediately on overflow. Throws `StreamTooLargeError` when the cap is exceeded.
+ */
+export async function readStreamBounded(
+  body: ReadableStream<Uint8Array> | null,
+  contentLength: string | number | null | undefined,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const declared =
+    typeof contentLength === "number"
+      ? contentLength
+      : typeof contentLength === "string" && contentLength.trim() !== ""
+        ? Number(contentLength)
+        : NaN;
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await body?.cancel().catch(() => {});
+    throw new StreamTooLargeError(maxBytes, declared);
+  }
+  return (await readCapped(body, maxBytes, signal, false)).bytes;
 }
 
 async function statusError(
@@ -490,15 +532,10 @@ export async function throwIfNotOk(
  */
 export async function readBodyCapped(res: Response, maxBytes: number, opts: { label: string; signal?: AbortSignal }): Promise<Uint8Array> {
   const url = String(redactUrl(res.url || "(unknown url)"));
-  const length = Number(res.headers.get("content-length"));
-  if (Number.isFinite(length) && length > maxBytes) {
-    res.body?.cancel().catch(() => {});
-    throw new FetchError(opts.label, "too_large", url, `body is ${length} bytes, more than ${maxBytes}`);
-  }
   try {
-    return (await readCapped(res.body, maxBytes, opts.signal ?? new AbortController().signal, false)).bytes;
+    return await readStreamBounded(res.body, res.headers.get("content-length"), maxBytes, opts.signal);
   } catch (err) {
-    if (err instanceof BodyTooLarge) throw new FetchError(opts.label, "too_large", url, `body is larger than ${maxBytes} bytes`);
+    if (err instanceof StreamTooLargeError) throw new FetchError(opts.label, "too_large", url, err.message);
     if (err instanceof DeadlineError) throw new FetchError(opts.label, "timeout", url, err.message, { cause: err });
     if (opts.signal?.aborted) throw new FetchError(opts.label, "aborted", url, "aborted by the caller", { cause: err });
     throw new FetchError(opts.label, "transport", url, `body read failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
@@ -527,7 +564,7 @@ export async function fetchChecked(input: RequestInfo | URL, opts: FetchCheckedR
     if (err instanceof FetchError) return err;
     if (deadline.signal.aborted) return new FetchError(label, "timeout", url, `no response within ${opts.timeoutMs} ms`, { cause: err });
     if (callerSignal?.aborted) return new FetchError(label, "aborted", url, "aborted by the caller", { cause: callerSignal.reason ?? err });
-    if (err instanceof BodyTooLarge) return new FetchError(label, "too_large", url, `body is larger than ${opts.maxBytes} bytes`);
+    if (err instanceof StreamTooLargeError) return new FetchError(label, "too_large", url, err.message);
     return new FetchError(label, "transport", url, `request failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
   };
   try {
@@ -543,14 +580,9 @@ export async function fetchChecked(input: RequestInfo | URL, opts: FetchCheckedR
       throw await statusError(res, { label, url, signal, errorBodyBytes: opts.errorBodyBytes, errorBodyTimeoutMs: Math.min(opts.errorBodyTimeoutMs ?? 2000, opts.timeoutMs) });
     }
     if (opts.stream) return res;
-    const length = Number(res.headers.get("content-length"));
-    if (Number.isFinite(length) && length > opts.maxBytes) {
-      res.body?.cancel().catch(() => {});
-      throw new FetchError(label, "too_large", url, `body is ${length} bytes, more than ${opts.maxBytes}`);
-    }
     let bytes: Uint8Array;
     try {
-      bytes = (await readCapped(res.body, opts.maxBytes, signal, false)).bytes;
+      bytes = await readStreamBounded(res.body, res.headers.get("content-length"), opts.maxBytes, signal);
     } catch (err) {
       throw fail(err);
     }
@@ -600,6 +632,78 @@ export function singleFlight<K, V>(): SingleFlight<K, V> {
     has: (key) => inflight.has(key),
     get size() {
       return inflight.size;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// mapWithConcurrency & serializers
+
+/**
+ * Maps `items` through `fn` with at most `limit` concurrent invocations, preserving input order in the returned array.
+ */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const workerCount = Math.min(Math.max(1, Math.floor(Number.isFinite(limit) ? limit : 1)), items.length);
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const index = cursor++;
+        results[index] = await fn(items[index]!, index);
+      }
+    }),
+  );
+  return results;
+}
+
+export interface Serializer {
+  /** Queues `fn` after every previously queued task settles; resolves or rejects with `fn`'s own outcome. */
+  run<T>(fn: () => Promise<T>): Promise<T>;
+}
+
+/** Single-lane async mutex: queued tasks run one at a time in FIFO order; a failure never stalls later callers. */
+export function createSerializer(): Serializer {
+  let tail: Promise<unknown> = Promise.resolve();
+  return {
+    run: <T>(fn: () => Promise<T>): Promise<T> => {
+      const next = tail.then(fn);
+      tail = next.catch(() => {});
+      return next;
+    },
+  };
+}
+
+export interface KeyedSerializer<K = string> {
+  /** Queues `fn` behind any active or queued task for `key`; removes `key` once its chain drains. */
+  run<T>(key: K, fn: () => Promise<T>): Promise<T>;
+  has(key: K): boolean;
+  readonly size: number;
+}
+
+/** Per-key async mutex: tasks for the same key run sequentially; distinct keys run concurrently. */
+export function createKeyedSerializer<K = string>(): KeyedSerializer<K> {
+  const chains = new Map<K, Promise<unknown>>();
+  return {
+    run: async <T>(key: K, fn: () => Promise<T>): Promise<T> => {
+      const prev = chains.get(key) ?? Promise.resolve();
+      const next = prev.then(fn);
+      const settled = next.catch(() => {});
+      chains.set(key, settled);
+      try {
+        return await next;
+      } finally {
+        if (chains.get(key) === settled) chains.delete(key);
+      }
+    },
+    has: (key) => chains.has(key),
+    get size() {
+      return chains.size;
     },
   };
 }

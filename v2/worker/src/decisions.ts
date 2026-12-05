@@ -15,6 +15,7 @@ import {
 import { canonicalJevModel, classifyWithJev, decisionModelSpec, type JevResult } from "./decision-classifiers.ts";
 import { modelErrorFromProvider } from "./pi/provider-errors.ts";
 import { assertMockModelAllowed } from "./lib/runtime-env.ts";
+import { mapWithConcurrency } from "./lib/reliable.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { assertModelNotRetired } from "./model-availability.ts";
 import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
@@ -1288,7 +1289,7 @@ async function runStructuredBatchDecision(
     }
   }
 
-  const results = new Array<StructuredBatchItemResult>(req.items.length);
+  let results: StructuredBatchItemResult[] = [];
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let totalCacheReadTokens = 0;
@@ -1297,56 +1298,47 @@ async function runStructuredBatchDecision(
   let responses = 0;
   const id = decisionId();
 
-  let nextIdx = 0;
   let succeeded = false;
   let roundedCostUsd = 0;
   try {
-    const workerCount = Math.min(BATCH_CONCURRENCY, req.items.length);
-    const workers = Array.from({ length: workerCount }, async () => {
-      while (true) {
-        const idx = nextIdx++;
-        if (idx >= req.items.length) break;
-        if (signal?.aborted) {
-          results[idx] = { error: { message: "Request was aborted" } };
-          continue;
-        }
-        try {
-          const validated = validateDecisionItem(req.items[idx]);
-          const evaluated = await evaluateStructuredItem({
-            env,
-            tenantId,
-            model,
-            keyScope,
-            prefetchedCredentials,
-            isByok,
-            item: validated,
-            signal,
-            decisionId: id,
-            onUsage: (u) => {
-              responses += 1;
-              totalInputTokens += u.inputTokens;
-              totalOutputTokens += u.outputTokens;
-              totalCacheReadTokens += u.cacheReadTokens;
-              totalCostUsd += u.costUsd;
-            },
-          });
-          results[idx] = {
-            answers: evaluated.answers,
-            usage: {
-              inputTokens: evaluated.inputTokens,
-              outputTokens: evaluated.outputTokens,
-            },
-            costUsd: evaluated.costUsd,
-          };
-        } catch (err) {
-          const api = extractApiError(err);
-          const message = api?.message ?? (err instanceof Error ? err.message : String(err));
-          results[idx] = { error: { ...(api ? { code: api.code } : {}), message } };
-        }
+    results = await mapWithConcurrency(req.items, BATCH_CONCURRENCY, async (rawItem): Promise<StructuredBatchItemResult> => {
+      if (signal?.aborted) {
+        return { error: { message: "Request was aborted" } };
+      }
+      try {
+        const validated = validateDecisionItem(rawItem);
+        const evaluated = await evaluateStructuredItem({
+          env,
+          tenantId,
+          model,
+          keyScope,
+          prefetchedCredentials,
+          isByok,
+          item: validated,
+          signal,
+          decisionId: id,
+          onUsage: (u) => {
+            responses += 1;
+            totalInputTokens += u.inputTokens;
+            totalOutputTokens += u.outputTokens;
+            totalCacheReadTokens += u.cacheReadTokens;
+            totalCostUsd += u.costUsd;
+          },
+        });
+        return {
+          answers: evaluated.answers,
+          usage: {
+            inputTokens: evaluated.inputTokens,
+            outputTokens: evaluated.outputTokens,
+          },
+          costUsd: evaluated.costUsd,
+        };
+      } catch (err) {
+        const api = extractApiError(err);
+        const message = api?.message ?? (err instanceof Error ? err.message : String(err));
+        return { error: { ...(api ? { code: api.code } : {}), message } };
       }
     });
-
-    await Promise.all(workers);
     roundedCostUsd = Number(totalCostUsd.toFixed(8));
     succeeded = true;
   } finally {

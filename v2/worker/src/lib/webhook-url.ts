@@ -118,7 +118,7 @@ function parseIpv6Bytes(raw: string): Uint8Array | undefined {
   return bytes;
 }
 
-function parseIpBytes(address: string): Uint8Array | undefined {
+export function parseIpBytes(address: string): Uint8Array | undefined {
   return parseIpv4Bytes(address) ?? parseIpv6Bytes(address);
 }
 
@@ -164,6 +164,96 @@ export interface WebhookUrlEnv {
   STRIPE_MODE?: string;
 }
 
+export interface SafePublicUrlOptions {
+  /** Maximum trimmed URL length (default: 2048). */
+  maxLength?: number;
+  /** Whether `http://` URLs are allowed in addition to `https://` (default: false). */
+  allowHttp?: boolean;
+  /** When true, `http://127.0.0.1[:port]/...` bypasses the HTTPS and loopback block (for local tests). */
+  allowTestLoopback?: boolean;
+  /** Subject label used in error messages (default: `"Webhook URL"`). */
+  label?: string;
+  /** Error factory for blocked or invalid URLs (default: `ApiError(400, "invalid_webhook_url", msg)`). */
+  createError?: (message: string) => Error;
+}
+
+/**
+ * Validates that a URL targets a public HTTP(S) host safe against SSRF:
+ * - No embedded credentials
+ * - Allowed schemes (`https:` only by default, or `http:`/`https:` when `allowHttp` is true; optional local-test
+ *   `http://127.0.0.1` bypass when `allowTestLoopback` is true)
+ * - Not localhost, internal/local suffixes (including `.home.arpa`), single-label hostnames, or private/loopback/
+ *   link-local/metadata IP literals
+ */
+export function assertSafePublicUrl(rawUrl: unknown, opts: SafePublicUrlOptions = {}): URL {
+  const maxLength = opts.maxLength ?? MAX_WEBHOOK_URL_LENGTH;
+  const label = opts.label ?? "Webhook URL";
+  const createError = opts.createError ?? ((message: string) => new ApiError(400, "invalid_webhook_url", message));
+
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    throw createError(`${label} must be a non-empty string`);
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.length > maxLength) {
+    throw createError(`${label} exceeds ${maxLength} characters`);
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw createError(`${label} is invalid`);
+  }
+
+  // Checked before allowTestLoopback so http://user:pass@127.0.0.1/ is always rejected.
+  if (parsed.username || parsed.password) {
+    throw createError(`${label}s may not contain credentials`);
+  }
+
+  const rawHost = parsed.hostname;
+  if (!rawHost) {
+    throw createError(`${label} is missing a hostname`);
+  }
+
+  // Strip IPv6 brackets and trailing FQDN dots.
+  const host = rawHost.replace(/^\[(.*)\]$/, "$1").replace(/\.+$/, "").toLowerCase();
+  if (!host) {
+    throw createError(`${label} hostname is empty`);
+  }
+
+  if (opts.allowTestLoopback && parsed.protocol === "http:" && host === "127.0.0.1") {
+    return parsed;
+  }
+
+  if (opts.allowHttp) {
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw createError(`Only http:// and https:// URLs are allowed (got ${parsed.protocol})`);
+    }
+  } else if (parsed.protocol !== "https:") {
+    throw createError(`${label}s must use https://`);
+  }
+
+  // Check IP literals (WHATWG URL has already canonicalized decimal/octal/hex/short IPv4 spellings).
+  const ipBytes = parseIpBytes(host);
+  if (ipBytes) {
+    if (isBlockedIpBytes(ipBytes)) {
+      throw createError(`${label} targets a blocked private or reserved IP address`);
+    }
+    return parsed;
+  }
+
+  if (BLOCKED_HOSTNAMES.has(host) || BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
+    throw createError(`${label} targets a blocked internal or local hostname`);
+  }
+
+  // Reject single-label non-IP hostnames (e.g. "http://redis/", "http://camelfsd:8790/").
+  if (!host.includes(".")) {
+    throw createError(`${label} must use a public hostname`);
+  }
+
+  return parsed;
+}
+
 /**
  * Validates that an outbound webhook or channel reply URL is safe against SSRF:
  * - HTTPS only (in local dev/test environments where neither `CAMELFS_BACKEND=cloudflare` nor
@@ -172,61 +262,12 @@ export interface WebhookUrlEnv {
  * - Not localhost, internal/local suffixes, single-label hostnames, or private/loopback/link-local/metadata IP literals
  */
 export function assertSafeWebhookUrl(rawUrl: unknown, env?: WebhookUrlEnv): URL {
-  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
-    throw new ApiError(400, "invalid_webhook_url", "Webhook URL must be a non-empty string");
-  }
-  const trimmed = rawUrl.trim();
-  if (trimmed.length > MAX_WEBHOOK_URL_LENGTH) {
-    throw new ApiError(400, "invalid_webhook_url", `Webhook URL exceeds ${MAX_WEBHOOK_URL_LENGTH} characters`);
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new ApiError(400, "invalid_webhook_url", "Webhook URL is invalid");
-  }
-
-  if (parsed.username || parsed.password) {
-    throw new ApiError(400, "invalid_webhook_url", "Webhook URLs may not contain credentials");
-  }
-
-  const rawHost = parsed.hostname;
-  if (!rawHost) {
-    throw new ApiError(400, "invalid_webhook_url", "Webhook URL is missing a hostname");
-  }
-
-  const host = rawHost.replace(/^\[(.*)\]$/, "$1").replace(/\.+$/, "").toLowerCase();
-  if (!host) {
-    throw new ApiError(400, "invalid_webhook_url", "Webhook URL hostname is empty");
-  }
-
-  const allowTestLoopback = env?.CAMELFS_BACKEND !== "cloudflare" && env?.STRIPE_MODE !== "live";
-  if (allowTestLoopback && parsed.protocol === "http:" && host === "127.0.0.1") {
-    return parsed;
-  }
-
-  if (parsed.protocol !== "https:") {
-    throw new ApiError(400, "invalid_webhook_url", "Webhook URLs must use https://");
-  }
-
-  const ipBytes = parseIpBytes(host);
-  if (ipBytes) {
-    if (isBlockedIpBytes(ipBytes)) {
-      throw new ApiError(400, "invalid_webhook_url", "Webhook URL targets a blocked private or reserved IP address");
-    }
-    return parsed;
-  }
-
-  if (BLOCKED_HOSTNAMES.has(host) || BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
-    throw new ApiError(400, "invalid_webhook_url", "Webhook URL targets a blocked internal or local hostname");
-  }
-
-  if (!host.includes(".")) {
-    throw new ApiError(400, "invalid_webhook_url", "Webhook URL must use a public hostname");
-  }
-
-  return parsed;
+  return assertSafePublicUrl(rawUrl, {
+    maxLength: MAX_WEBHOOK_URL_LENGTH,
+    allowHttp: false,
+    allowTestLoopback: env?.CAMELFS_BACKEND !== "cloudflare" && env?.STRIPE_MODE !== "live",
+    label: "Webhook URL",
+  });
 }
 
 /**
