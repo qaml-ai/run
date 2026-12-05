@@ -23,6 +23,7 @@
  */
 import { OPS_ALERT_NOT_CONFIGURED, opsAlertDestination, sendOpsAlert } from "./canary.ts";
 import { exclusionOf } from "./customer-health.ts";
+import { mapWithConcurrency } from "./lib/reliable.ts";
 import { getStaffDomains } from "./ops-metadata.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub, type FirstApiRun, type OpsRegisteredTenant } from "./tenant-do.ts";
 import type { Env } from "./types.ts";
@@ -103,18 +104,6 @@ export function splitForRateLimit(alerts: NewCustomerAlert[], perTick = NEW_CUST
   return { individual: sorted.slice(0, perTick), digest: sorted.slice(perTick) };
 }
 
-async function mapLimited<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
-      const index = next++;
-      out[index] = await fn(items[index]!);
-    }
-  }));
-  return out;
-}
-
 /** The cron tick's check (`scheduled` in index.ts). */
 export async function runNewCustomerAlerts(
   env: Env,
@@ -125,7 +114,7 @@ export async function runNewCustomerAlerts(
   const registry = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();
   const candidates = newCustomerCandidates(env, registry, now);
   const configured = opsAlertDestination(env) !== null;
-  const answers = await mapLimited(candidates, FANOUT, async (reg) => {
+  const answers = await mapWithConcurrency(candidates, FANOUT, async (reg) => {
     try {
       const due = await getTenantStub(env, reg.tenantId).claimNewCustomerAlerts({
         signup: reg.createdAt >= now - SIGNUP_ALERT_FRESH_MS, now, dryRun: !configured,

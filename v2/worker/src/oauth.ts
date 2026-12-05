@@ -37,6 +37,7 @@ import {
   LEGACY_V1_OAUTH_ISSUER,
   resolveOAuthAuthorizeIssuer,
 } from "./oauth-issuer.ts";
+import { mapWithConcurrency, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import type { Env } from "./types.ts";
 
@@ -540,34 +541,15 @@ function getVerifiedConsoleSession(env: Env, request: Request): OAuthUserSession
 }
 
 async function readLimitedText(request: Request, maxBytes: number): Promise<string> {
-  if (Number(request.headers.get("content-length") ?? 0) > maxBytes) {
-    throw new OAuthError("invalid_request", `Request body exceeds ${maxBytes} bytes`);
-  }
-  if (!request.body) return "";
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
   try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        throw new OAuthError("invalid_request", `Request body exceeds ${maxBytes} bytes`);
-      }
-      chunks.push(value);
+    const bytes = await readStreamBounded(request.body, request.headers.get("content-length"), maxBytes);
+    return decoder.decode(bytes);
+  } catch (err) {
+    if (err instanceof StreamTooLargeError) {
+      throw new OAuthError("invalid_request", `Request body exceeds ${maxBytes} bytes`);
     }
-  } finally {
-    reader.releaseLock();
+    throw err;
   }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return decoder.decode(merged);
 }
 
 async function readFormOrJsonParams(request: Request): Promise<URLSearchParams> {
@@ -924,21 +906,6 @@ export async function resolveOAuthAccessToken(
     login: grant.login,
     provider: grant.provider ?? null,
   };
-}
-
-async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  const workers = Math.min(limit, items.length);
-  await Promise.all(
-    Array.from({ length: workers }, async () => {
-      while (cursor < items.length) {
-        const i = cursor++;
-        results[i] = await fn(items[i]!);
-      }
-    }),
-  );
-  return results;
 }
 
 /** Lists all OAuth grant records stored in R2 (for ops MCP & acquisition aggregation). */

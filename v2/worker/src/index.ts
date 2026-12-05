@@ -31,6 +31,7 @@ import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
+import { readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
@@ -2263,35 +2264,15 @@ app.post("/v2/channels/:id/test", async (c) => {
 const MAX_CHANNEL_WEBHOOK_BYTES = 1024 * 1024; // 1 MiB
 
 async function readBoundedRequestText(request: Request, maxBytes: number): Promise<string> {
-  const declared = Number(request.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    throw new ApiError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes`);
-  }
-  if (!request.body) return "";
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new ApiError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes`);
-      }
-      chunks.push(value);
+    const bytes = await readStreamBounded(request.body, request.headers.get("content-length"), maxBytes);
+    return new TextDecoder().decode(bytes);
+  } catch (err) {
+    if (err instanceof StreamTooLargeError) {
+      throw new ApiError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes`);
     }
-  } finally {
-    reader.releaseLock();
+    throw err;
   }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(merged);
 }
 
 /**
