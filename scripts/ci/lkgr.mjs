@@ -284,13 +284,15 @@ function redRunFailures(runId, tmp) {
   const lines = gh(["api", "--paginate", `repos/${repo()}/actions/runs/${runId}/jobs?filter=latest&per_page=100`, "--jq", ".jobs[] | {name, conclusion, runner: .runner_name} | tojson"]);
   const jobs = lines.split("\n").filter(Boolean).map((line) => JSON.parse(line));
   const failed = jobs.filter((job) => ["failure", "timed_out", "cancelled"].includes(job.conclusion) && job.name !== "CI success");
-  gh(["run", "download", String(runId), "-R", repo(), "--pattern", "failed-files-ci-*", "--dir", tmp], { allowFail: true });
   const files = [];
   let filesComplete = true;
   for (const job of failed) {
     const shard = /^v2-tests \((\d+)\)$/.exec(job.name)?.[1];
     if (!shard) continue;
-    const path = join(tmp, `failed-files-ci-${shard}`, "failed-files.txt");
+    // One artifact by name lands directly in its --dir.
+    const dir = join(tmp, `shard-${shard}`);
+    gh(["run", "download", String(runId), "-R", repo(), "--name", `failed-files-ci-${shard}`, "--dir", dir], { allowFail: true });
+    const path = join(dir, "failed-files.txt");
     const named = existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : [];
     if (named.length === 0) filesComplete = false;
     files.push(...named);
