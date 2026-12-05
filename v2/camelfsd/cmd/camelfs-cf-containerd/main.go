@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -798,7 +800,7 @@ func (d *daemonServer) handleExec(w http.ResponseWriter, r *http.Request) {
 			opts.MaxBytes = 1 // an older Worker: the first entry alone, as before
 		}
 	}
-	delta, status, code, err := collectWire(sess, opts, true)
+	delta, _, status, code, err := collectWire(sess, opts, true, false)
 	var derr *deltaError
 	if err != nil {
 		derr = &deltaError{Status: status, Code: code, Message: err.Error()}
@@ -828,6 +830,8 @@ func (d *daemonServer) handleCollectDelta(w http.ResponseWriter, r *http.Request
 		// See cfcontainer.CollectOptions; two-phase only.
 		BlobMinBytes int64 `json:"blobMinBytes"`
 		MaxBlobBytes int64 `json:"maxBlobBytes"`
+		// Binary: answer in the binary delta framing (writeBinaryDelta) instead of JSON with base64. Two-phase only.
+		Binary bool `json:"binary"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -838,23 +842,56 @@ func (d *daemonServer) handleCollectDelta(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
 		return
 	}
-	out, status, code, err := collectWire(sess, cfcontainer.CollectOptions{
+	binaryOut := req.Binary && req.TwoPhase
+	out, data, status, code, err := collectWire(sess, cfcontainer.CollectOptions{
 		AfterPath:    req.AfterPath,
 		MaxBytes:     req.MaxBytes,
 		MaxPuts:      req.MaxPuts,
 		BlobMinBytes: req.BlobMinBytes,
 		MaxBlobBytes: req.MaxBlobBytes,
-	}, req.TwoPhase)
+	}, req.TwoPhase, binaryOut)
 	if err != nil {
 		writeErr(w, status, code, err.Error())
+		return
+	}
+	if binaryOut {
+		writeBinaryDelta(w, out, data)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
+// binaryDeltaContentType names the binary delta framing: a 4-byte big-endian length, that many bytes of the JSON
+// answer (each file put has "offset" and "length" into the data section instead of "base64"), then the data section:
+// the files' raw bytes, back to back. It spares the base64 (a third more bytes) on the way to the Worker and its
+// decoding there. Only a Worker that asks ("binary": true) gets it; the JSON answer stays for every other.
+const binaryDeltaContentType = "application/vnd.camelfs.delta-v1"
+
+func writeBinaryDelta(w http.ResponseWriter, out map[string]any, data [][]byte) {
+	header, err := json.Marshal(out)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "delta_failed", err.Error())
+		return
+	}
+	total := 4 + len(header)
+	for _, d := range data {
+		total += len(d)
+	}
+	w.Header().Set("Content-Type", binaryDeltaContentType)
+	w.Header().Set("Content-Length", strconv.Itoa(total))
+	w.WriteHeader(http.StatusOK)
+	var n [4]byte
+	binary.BigEndian.PutUint32(n[:], uint32(len(header)))
+	_, _ = w.Write(n[:])
+	_, _ = w.Write(header)
+	for _, d := range data {
+		_, _ = w.Write(d)
+	}
+}
+
 // collectWire is /collect_delta's answer: the workspace delta (two-phase: one bounded chunk with its deltaId; legacy:
 // all of it, the baseline moving now), as the wire map, or the HTTP status and code of its error.
-func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase bool) (map[string]any, int, string, error) {
+func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase, binaryData bool) (map[string]any, [][]byte, int, string, error) {
 	var (
 		delta *cfcontainer.WorkspaceDelta
 		res   *cfcontainer.CollectResult
@@ -874,12 +911,12 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase bool
 	}
 	if err != nil {
 		if errors.Is(err, cfcontainer.ErrReadOnly) {
-			return nil, http.StatusConflict, "workspace_read_only", err
+			return nil, nil, http.StatusConflict, "workspace_read_only", err
 		}
 		if errors.Is(err, safepath.ErrFileTooLarge) {
-			return nil, http.StatusRequestEntityTooLarge, "file_too_large", err
+			return nil, nil, http.StatusRequestEntityTooLarge, "file_too_large", err
 		}
-		return nil, http.StatusInternalServerError, "delta_failed", err
+		return nil, nil, http.StatusInternalServerError, "delta_failed", err
 	}
 	collectMs := time.Since(collectStart).Milliseconds()
 	encodeStart := time.Now()
@@ -891,10 +928,14 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase bool
 		Path       string    `json:"path"`
 		Mode       uint32    `json:"mode"`
 		Base64     string    `json:"base64,omitempty"`
+		Offset     *int64    `json:"offset,omitempty"`
+		Length     *int64    `json:"length,omitempty"`
 		LinkTarget string    `json:"linkTarget,omitempty"`
 		Blob       *wireBlob `json:"blob,omitempty"`
 	}
 	puts := make([]wirePut, 0, len(delta.Puts))
+	var data [][]byte
+	var dataBytes int64
 	for _, p := range delta.Puts {
 		mode := uint32(0o644)
 		if p.Mode&cfcontainer.S_IFMT == cfcontainer.S_IFLNK {
@@ -905,9 +946,16 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase bool
 		if p.LinkTarget == "" && opts.IsBlob(int64(len(p.Data))) {
 			hash, err := sess.deltaBlobs().put(res.DeltaID, p.Data)
 			if err != nil {
-				return nil, http.StatusInternalServerError, "delta_failed", fmt.Errorf("keep %s for the Worker: %w", p.Path, err)
+				return nil, nil, http.StatusInternalServerError, "delta_failed", fmt.Errorf("keep %s for the Worker: %w", p.Path, err)
 			}
 			puts = append(puts, wirePut{Path: p.Path, Mode: mode, Blob: &wireBlob{Size: int64(len(p.Data)), ObjectHash: hash}})
+			continue
+		}
+		if binaryData && p.LinkTarget == "" {
+			offset, length := dataBytes, int64(len(p.Data))
+			data = append(data, p.Data)
+			dataBytes += length
+			puts = append(puts, wirePut{Path: p.Path, Mode: mode, Offset: &offset, Length: &length})
 			continue
 		}
 		puts = append(puts, wirePut{
@@ -933,7 +981,7 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase bool
 		out["hasMore"] = res.HasMore
 		out["nextAfterPath"] = res.NextAfterPath
 	}
-	return out, http.StatusOK, "", nil
+	return out, data, http.StatusOK, "", nil
 }
 
 func (d *daemonServer) handleAckDelta(w http.ResponseWriter, r *http.Request) {
