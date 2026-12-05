@@ -81,7 +81,7 @@ alone does not predict production cold cost.
 ## 3. Cold activation on Cloudflare (probe Workers)
 
 The pilot was not used: the coordinator held off the pilot transfer for now (see §5), and the probes isolate the
-variable more cleanly. The setup is five throwaway Workers (`dosplit-probe-*`), workers.dev only, with no routes,
+variable more cleanly. The setup is five throwaway Workers (the go-ahead covered four; the AgentDO-only probe was the fifth) (`dosplit-probe-*`), workers.dev only, with no routes,
 secrets, containers or customer data, deleted afterwards:
 
 - `front` holds DO bindings with `script_name` to the four others, plus a `LOCAL` probe DO in its own script.
@@ -109,7 +109,19 @@ rounds per batch, two batches):
 "Fresh DO id" is a new DO's first call. Its isolate was also cold, so it landed on another machine. It costs ~150 ms
 more than "existing" for every probe, and that part is placement, not code size.
 
-**Cold after idling 150 s** (the eviction case; 12 rounds): IDLE_RESULTS
+**Cold after idling 150 s** (the eviction case; nothing called the probes for 150 s before each round; 12 rounds; in
+this batch `agent` is the thin variant):
+
+| Probe | Existing DO: median (p25–p75) | Isolate cold? | Fresh DO id: median (p25–p75) |
+|---|---:|---|---:|
+| big (today) | 254 (241–317) ms | 12/12 | 423 (399–516) ms |
+| thin: full upload, camelfs main module | 220 (214–237) | 12/12 | 387 (361–481) |
+| camelfs only | **97 (95–102)** | 12/12 | **202 (162–265)** |
+| trivial | 62 (60–67) | 0/12 (the isolate stayed warm) | 170 (157–281) |
+
+After 150 s idle, the isolates of big, thin and camelfs were cold in every round; trivial's stayed warm. The DO
+instance itself was new each time. Evicted and re-activated, an existing camelfs DO answered **157 ms faster** than
+today's script (97 against 254 ms).
 
 **Warm hop** (`/hop`, 30 sequential calls per request to one warm DO, the first call dropped, the two kinds of request
 interleaved):
