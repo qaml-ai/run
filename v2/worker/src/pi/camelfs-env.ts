@@ -201,6 +201,12 @@ export interface CamelFsExecutionEnvOptions {
   /** Optional commit/ref override for read operations. */
   at?: string;
   ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
+  /**
+   * The lineage and branch a VM boots on, without waiting for the repository record (a new agent's own lineage, its
+   * empty workspace): a boot runs while the repository is recorded, and only what commits waits for `ensureRepo`.
+   * Absent: `ensureRepo`.
+   */
+  ensureLineage?: () => Promise<{ lineage: string; branch: string }>;
   /** The agent's current network policy; bash runs only in a VM booted under it. */
   getNetwork?: () => NetworkPolicy | undefined;
   /** The agent's vault environment variables (`lib/egress-secrets.ts`); bash runs only in a VM booted with them. */
@@ -298,7 +304,8 @@ export async function prewarmCamelFsVm(
   const req = vmRequestFor(opts, environment);
   if (req.network || req.egressSecrets.length) cfs.assertCanLimitNetwork?.();
   const startedAt = Date.now();
-  const { lineage, branch } = await opts.ensureRepo();
+  // The lineage only: the repository record is the first commit's to wait for, not the boot's.
+  const { lineage, branch } = await (opts.ensureLineage ?? opts.ensureRepo)();
   const repoMs = Date.now() - startedAt;
   // Always asked: a saved session can outlive its VM (the reaper stopped it), and the lineage reuses a running one.
   const bootStartedAt = Date.now();
@@ -1307,7 +1314,11 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         // agent with vault environment variables only runs behind the gateway that substitutes them.
         if (network || egressSecrets.length) cfs.assertCanLimitNetwork?.();
         const waitStartedAt = Date.now();
-        const { repoId, lineage, branch } = await getRepoInfo();
+        // The VM needs only the lineage; the repository record is created meanwhile (a new agent's first command)
+        // and waited for just before the exec, whose commit it records.
+        const repoInfo = getRepoInfo();
+        repoInfo.catch(() => {});
+        const { lineage, branch } = opts.ensureLineage ? await opts.ensureLineage() : await repoInfo;
         const repoMs = Date.now() - waitStartedAt;
         let bootServerMs: number | undefined;
 
@@ -1381,6 +1392,9 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           },
         };
 
+        const repoWaitAt = Date.now();
+        const { repoId } = await repoInfo;
+        const repoWaitMs = Date.now() - repoWaitAt;
         opts.onVmExecStart?.(execRequest.timeoutS ?? 60);
         let execRes: CamelFsVmExecResult;
         const execStartedAt = Date.now();
@@ -1443,6 +1457,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           agentId: opts.agentId,
           vmId: session.vmId,
           repoMs,
+          ...(repoWaitMs >= 5 ? { repoWaitMs } : {}),
           bootMs,
           ...(bootServerMs !== undefined ? { bootHopMs: Math.max(0, ownBootMs - bootServerMs) } : {}),
           ...(prewarmWaitMs ? { prewarmWaitMs } : {}),

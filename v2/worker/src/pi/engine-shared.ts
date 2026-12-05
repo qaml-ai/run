@@ -53,6 +53,11 @@ export interface PiAgentHost {
   runOrigin?(runId: string): Record<string, unknown> | undefined;
   isDestroying(): boolean;
   ensureAgentRepository(): Promise<{ repoId: string; lineage: string; branch: string }>;
+  /**
+   * The lineage and branch the workspace VM boots on, without waiting for the repository record (a new agent's own
+   * lineage; `AgentDO.ensureAgentLineage`). Absent: `ensureAgentRepository`.
+   */
+  ensureAgentLineage?(): Promise<{ lineage: string; branch: string }>;
   hasWebSocketTool(name: string): boolean;
   /** Sends a tool call to the client socket that registered `name`; `onSocket` runs first with that socket's id. */
   dispatchWebSocketTool(
