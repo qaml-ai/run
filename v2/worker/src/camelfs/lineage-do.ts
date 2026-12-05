@@ -29,7 +29,7 @@ import {
   type VmEnvironment,
 } from "./container-do.ts";
 import { reportEnvironmentRestoreFailed } from "./environments.ts";
-import { parseDeltaChunk, type ContainerDeltaResponse } from "./delta-wire.ts";
+import { parseDeltaChunk, type ContainerDeltaResponse, type SkippedFile } from "./delta-wire.ts";
 import { startHedged } from "./boot-retry.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "../lib/network-policy.ts";
 import { egressSecretsShellEnv, normalizeEgressSecrets, vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
@@ -141,6 +141,8 @@ interface StagedWorkspaceDelta {
    * That chunk is never acked, so the daemon reports its paths again on the next collect.
    */
   more?: boolean;
+  /** Files the daemon left out as over its per-file limit (ContainerDeltaResponse.skipped), one entry per path. */
+  skipped: SkippedFile[];
 }
 
 /**
@@ -345,6 +347,9 @@ const CHECKPOINT_MAX_BATCHES_PER_CALL = 4;
 // Collected chunks one checkpoint batch stages: the daemon keeps at most 64 collected chunks unacked
 // (camelfsd maxPendingDeltas) and forgets the oldest beyond that, which would fail the batch's commit (delta_unknown).
 const CHECKPOINT_MAX_CHUNKS_PER_BATCH = 48;
+// kv: the files a holder's VM stopped with that were over the daemon's per-file limit (never committed), reported on
+// that holder's next command (CamelFsVmExecResult.commit.lostOnStop) and then cleared.
+const LOST_ON_STOP_KEY_PREFIX = "lost_on_stop:";
 // A stop whose final sync committed part of a large delta continues from the alarm after this delay.
 const STOP_SYNC_CONTINUE_MS = 1_000;
 
@@ -2932,6 +2937,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         });
         commitTiming = { ...out.timing, chunks: out.chunks, gapMs: stageStart - execReturnedAt, stageMs: out.stageMs, publishMs: out.publishMs };
         if (out.commit) commitRes = out.commit;
+        if (out.skipped.length) commitRes = { ...commitRes, skipped: out.skipped };
         if (out.error) throw out.error;
       } catch (err) {
         // The command ran: its exit status, output and VM time are kept whatever the checkpoint met. A VM lost now
@@ -2965,7 +2971,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     // meanwhile), so it is written now, with its VM time. After a batch committed and a later one failed, the receipt
     // holds what was committed and the error.
     if (!response) this.ctx.storage.transactionSync(() => recordExec(commitRes));
-    else if (commitRes.error || commitRes.pending) this.ctx.storage.transactionSync(() => this.updateExecReceiptCommitSync(vmId, execId, commitRes));
+    else if (commitRes.error || commitRes.pending || commitRes.skipped) this.ctx.storage.transactionSync(() => this.updateExecReceiptCommitSync(vmId, execId, commitRes));
+    // Files an earlier VM of this holder stopped with, left out as over the per-file limit: told once, on the next
+    // command (the stop had no command to report them on).
+    const lostKey = `${LOST_ON_STOP_KEY_PREFIX}${vm.holder}`;
+    const lostOnStop = this.ctx.storage.kv.get<SkippedFile[]>(lostKey);
+    if (lostOnStop?.length) {
+      commitRes = { ...commitRes, lostOnStop };
+      this.ctx.storage.kv.delete(lostKey);
+    }
     const result = responseFor(commitRes);
     if (commitTiming) {
       // On the answer only (the receipt was written with the commit): a diagnostic, not part of the command's result.
@@ -3045,7 +3059,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    */
   /** `first`: the first chunk, when the exec already returned it (`/exec` with `collect`); later chunks are fetched. */
   private async collectWorkspaceDelta(vmId: string, preserve=false, first?: ContainerDeltaResponse): Promise<StagedWorkspaceDelta> {
-    const staged: StagedWorkspaceDelta = { updates: [], deltaIds: [], chunks: 0, twoPhase: true, timing: newCommitTiming() };
+    const staged: StagedWorkspaceDelta = { updates: [], deltaIds: [], chunks: 0, twoPhase: true, timing: newCommitTiming(), skipped: [] };
     // A read-only workspace is mounted read-only: it never has changes and never produces a commit.
     // (Its daemon would refuse the collect with 409 workspace_read_only.)
     if (accessFromKey(this.getVmRow(vmId)?.access_key).readOnly) return staged;
@@ -3080,6 +3094,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         staged.timing.daemonCollectMs += chunk.timing?.collectMs ?? 0;
         staged.timing.daemonEncodeMs += chunk.timing?.encodeMs ?? 0;
         staged.chunks++;
+        for (const f of chunk.skipped ?? []) {
+          if (typeof f?.path === "string" && !staged.skipped.some((x) => x.path === f.path)) staged.skipped.push(f);
+        }
         if (chunk.deltaId) staged.deltaIds.push(chunk.deltaId);
         else staged.twoPhase = false; // legacy daemon: it consumed the delta, there is nothing to ack
         if (staged.chunks === 1) await this.testHold("after_first_chunk");
@@ -3550,12 +3567,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     chunks: number;
     stageMs: number;
     publishMs: number;
+    /** Files left out as over the daemon's per-file limit: everything else is committed; these stay in the live workspace only. */
+    skipped: SkippedFile[];
   }> {
     const timing = newCommitTiming();
     let chunks = 0;
     let stageMs = 0;
     let publishMs = 0;
-    const done = (r: { commit: CamelFsVmExecResult["commit"] | null; more: boolean; error?: unknown }) => ({ ...r, timing, chunks, stageMs, publishMs });
+    const skipped: SkippedFile[] = [];
+    const done = (r: { commit: CamelFsVmExecResult["commit"] | null; more: boolean; error?: unknown }) => ({ ...r, timing, chunks, stageMs, publishMs, skipped });
     let first = opts.first;
     let last: CamelFsVmExecResult["commit"] | null = null;
     const files: string[] = [];
@@ -3568,6 +3588,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         stageMs += Date.now() - stageStart;
         first = undefined;
         chunks += staged.chunks;
+        for (const f of staged.skipped) if (!skipped.some((x) => x.path === f.path)) skipped.push(f);
         for (const k of Object.keys(timing) as Array<keyof CommitTiming>) timing[k] += staged.timing[k];
         if (staged.updates.length > 0) {
           const n = committed;
@@ -3848,6 +3869,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           preserve: refreshAbuse,
         });
         if (out.commit?.changed) headCommit = out.commit.commit;
+        if (!out.more && out.skipped.length) {
+          // Everything else is committed; these files are over the per-file limit and go with the VM. Recorded for
+          // operators, and for the holder's next command, which tells the agent which files were not saved.
+          logEvent("camelfs_final_sync_files_skipped", { vmId, holder: vm.holder, commit: headCommit, files: out.skipped }, { level: "error" });
+          const lostKey = `${LOST_ON_STOP_KEY_PREFIX}${vm.holder}`;
+          const prior = this.ctx.storage.kv.get<SkippedFile[]>(lostKey) ?? [];
+          this.ctx.storage.kv.put(lostKey, [...prior.filter((p) => !out.skipped.some((f) => f.path === p.path)), ...out.skipped].slice(-100));
+        }
         if (out.more) {
           // A delta larger than one invocation commits: what is committed stays, and the VM keeps running (with the
           // rest of its changes) while the alarm commits the next batches. Progress, not a failure: nothing counts

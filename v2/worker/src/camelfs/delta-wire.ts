@@ -23,6 +23,17 @@ export interface ContainerDeltaResponse {
   nextAfterPath?: string;
   /** The daemon's own time for this chunk (daemons from 2026-12-05): the collect (walk, read, hash) and the encoding. */
   timing?: { collectMs?: number; encodeMs?: number };
+  /**
+   * Files the daemon left out of this chunk because they are over its per-file limit (`limit` bytes): the rest of the
+   * delta commits, and they stay in the live workspace only (daemons from 2026-12-05; older ones fail the collect).
+   */
+  skipped?: SkippedFile[];
+}
+
+export interface SkippedFile {
+  path: string;
+  size: number;
+  limit?: number;
 }
 
 const decoder = new TextDecoder();

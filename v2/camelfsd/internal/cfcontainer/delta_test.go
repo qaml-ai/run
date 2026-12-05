@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -14,7 +13,6 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/qaml-ai/camelrun-next/camelfsd/internal/safepath"
 )
 
 // overlayDirSession builds an overlay-mode session over a plain directory: the kernel
@@ -584,7 +582,7 @@ func TestOverlayRejectsOversizedSparseFileAndDoesNotFollowSymlinkDirs(t *testing
 		t.Fatalf("unexpected puts for symlink dir: %+v", r1.Delta.Puts)
 	}
 
-	// A 50 GiB sparse file must fail loudly with safepath.ErrFileTooLarge without OOMing.
+	// A 50 GiB sparse file is reported as skipped (never read, so no OOM), and the rest of the delta still collects.
 	f, err := os.Create(filepath.Join(dir, "sparse.bin"))
 	if err != nil {
 		t.Fatal(err)
@@ -599,9 +597,30 @@ func TestOverlayRejectsOversizedSparseFileAndDoesNotFollowSymlinkDirs(t *testing
 	if err := os.WriteFile(filepath.Join(dir, "normal.txt"), []byte("ok"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err = sess.CollectDeltaChunk(CollectOptions{})
-	if !errors.Is(err, safepath.ErrFileTooLarge) {
-		t.Fatalf("sparse file collect err = %v, want errors.Is(_, safepath.ErrFileTooLarge)", err)
+	r2, err := sess.CollectDeltaChunk(CollectOptions{})
+	if err != nil {
+		t.Fatalf("a file over the limit must not fail the collect: %v", err)
+	}
+	assertSkippedOnly(t, r2.Delta, "sparse.bin", 50*1024*1024*1024, "normal.txt")
+}
+
+// assertSkippedOnly: big is reported in Skipped with its size and is not among the puts, and ok is.
+func assertSkippedOnly(t *testing.T, d *WorkspaceDelta, big string, size int64, ok string) {
+	t.Helper()
+	if len(d.Skipped) != 1 || d.Skipped[0].Path != big || d.Skipped[0].Size != size {
+		t.Fatalf("skipped = %+v, want only %s (%d bytes)", d.Skipped, big, size)
+	}
+	sawOK := false
+	for _, p := range d.Puts {
+		if p.Path == big {
+			t.Fatalf("%s is over the limit and must not be a put", big)
+		}
+		if p.Path == ok {
+			sawOK = true
+		}
+	}
+	if !sawOK {
+		t.Fatalf("%s must still be collected next to a skipped file: %+v", ok, d.Puts)
 	}
 }
 
@@ -809,13 +828,13 @@ func TestCowFuseRejectsOversizedTruncateWriteAndDelta(t *testing.T) {
 		t.Fatal("ok.txt node missing")
 	}
 
-	// Setattr truncate above MaxCowFuseFileSize (64 MiB + 1) must return -EFBIG without touching disk.
+	// Setattr truncate above MaxCowFuseFileSize (+1) must return -EFBIG without touching disk.
 	body := make([]byte, 88)
 	binary.LittleEndian.PutUint32(body[0:4], fattrSize)
 	binary.LittleEndian.PutUint64(body[16:24], MaxCowFuseFileSize+1)
 	rep := srv.handleSetattr(context.Background(), 1, n.ino, body)
 	if gotErr := int32(binary.LittleEndian.Uint32(rep[4:8])); gotErr != -int32(syscall.EFBIG) {
-		t.Fatalf("setattr >64MiB errno = %d, want %d (-EFBIG)", gotErr, -int32(syscall.EFBIG))
+		t.Fatalf("setattr over the limit errno = %d, want %d (-EFBIG)", gotErr, -int32(syscall.EFBIG))
 	}
 
 	// Write above MaxCowFuseFileSize must also return -EFBIG.
@@ -825,12 +844,11 @@ func TestCowFuseRejectsOversizedTruncateWriteAndDelta(t *testing.T) {
 	copy(wBody[40:], "boom")
 	wRep := srv.handleWrite(context.Background(), 2, n.ino, wBody)
 	if gotErr := int32(binary.LittleEndian.Uint32(wRep[4:8])); gotErr != -int32(syscall.EFBIG) {
-		t.Fatalf("write >64MiB errno = %d, want %d (-EFBIG)", gotErr, -int32(syscall.EFBIG))
+		t.Fatalf("write over the limit errno = %d, want %d (-EFBIG)", gotErr, -int32(syscall.EFBIG))
 	}
 
-	// If an upper file exceeds MaxDeltaFileBytes (> 64 MiB), CollectDeltaChunk must propagate
-	// safepath.ErrFileTooLarge (so handleCollectDelta fails loudly with HTTP 413 instead of
-	// silently losing the file on final sync/unmount).
+	// An upper file over MaxDeltaFileBytes is reported in Skipped (the Worker tells the agent and logs it), and the
+	// rest of the delta collects: one file never fails a checkpoint, which used to drop every change on a stop.
 	up := filepath.Join(srv.upperDir, "oversized.blob")
 	f, err := os.Create(up)
 	if err != nil {
@@ -853,12 +871,13 @@ func TestCowFuseRejectsOversizedTruncateWriteAndDelta(t *testing.T) {
 	okNode.dirty = true
 	srv.dirtyPaths["ok.txt"] = struct{}{}
 	srv.mu.Unlock()
-	_, err = srv.CollectDeltaChunk(CollectOptions{})
-	if !errors.Is(err, safepath.ErrFileTooLarge) {
-		t.Fatalf("cowfuse CollectDeltaChunk oversized err = %v, want errors.Is(_, safepath.ErrFileTooLarge)", err)
+	cr, err := srv.CollectDeltaChunk(CollectOptions{})
+	if err != nil {
+		t.Fatalf("cowfuse: a file over the limit must not fail the collect: %v", err)
 	}
+	assertSkippedOnly(t, cr.Delta, "f.txt", MaxDeltaFileBytes+4096, "ok.txt")
 
-	// Overlay mode must also propagate safepath.ErrFileTooLarge instead of silently skipping.
+	// Overlay mode reports it the same way.
 	ovSess, ovDir := overlayDirSession(t)
 	ovBig, err := os.Create(filepath.Join(ovDir, "big.bin"))
 	if err != nil {
@@ -872,8 +891,9 @@ func TestCowFuseRejectsOversizedTruncateWriteAndDelta(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ovDir, "ok.txt"), []byte("ok"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err = ovSess.CollectDeltaChunk(CollectOptions{})
-	if !errors.Is(err, safepath.ErrFileTooLarge) {
-		t.Fatalf("overlay CollectDeltaChunk oversized err = %v, want errors.Is(_, safepath.ErrFileTooLarge)", err)
+	or, err := ovSess.CollectDeltaChunk(CollectOptions{})
+	if err != nil {
+		t.Fatalf("overlay: a file over the limit must not fail the collect: %v", err)
 	}
+	assertSkippedOnly(t, or.Delta, "big.bin", MaxDeltaFileBytes+4096, "ok.txt")
 }

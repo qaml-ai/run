@@ -549,6 +549,12 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 				if isTransientUpperErr(err) {
 					continue
 				}
+				if errors.Is(err, safepath.ErrFileTooLarge) {
+					// One file over the limit never fails the checkpoint: it is reported, stays dirty, and the rest commits.
+					res.Delta.Skipped = append(res.Delta.Skipped, SkippedFile{Path: rel, Size: it.info.Size()})
+					res.NextAfterPath = rel
+					continue
+				}
 				return nil, fmt.Errorf("read upper file %s: %w", rel, err)
 			}
 			perm := uint32(mode.Perm())

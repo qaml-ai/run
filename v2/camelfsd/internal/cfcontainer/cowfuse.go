@@ -24,8 +24,13 @@ import (
 )
 
 const (
-	// MaxDeltaFileBytes caps individual file reads during CollectDeltaChunk in both cowfuse and overlay modes.
-	MaxDeltaFileBytes int64 = safepath.DefaultMaxFileBytes
+	// MaxDeltaFileBytes caps one file a checkpoint collects, in both cowfuse and overlay modes: the size of the
+	// overlay's writable layer (a 512 MiB tmpfs), so any file the workspace can hold is committed. Files of at least
+	// CollectOptions.BlobMinBytes never travel in a chunk (the daemon keeps them and the Worker copies or uploads them
+	// in parts), so the size bounds the daemon's memory for one file, not a response. A larger file (possible only
+	// where the tmpfs could not be mounted) is reported in CollectResult.Skipped and the rest of the delta is
+	// committed: one file never fails a checkpoint.
+	MaxDeltaFileBytes int64 = 512 << 20
 	// MaxCowFuseFileSize caps regular file sizes created via truncate/write in cowfuse mode,
 	// matching MaxDeltaFileBytes so cowfuse writes never create files larger than checkpointing can collect.
 	MaxCowFuseFileSize uint64 = uint64(MaxDeltaFileBytes)
@@ -172,6 +177,15 @@ type DeltaPut struct {
 type WorkspaceDelta struct {
 	Puts    []DeltaPut
 	Deletes []string
+	// Skipped: files left out because they are larger than MaxDeltaFileBytes. They stay dirty (never acked) and are
+	// reported again by every collect until they shrink or go.
+	Skipped []SkippedFile
+}
+
+// SkippedFile is a file a collect left out, and why.
+type SkippedFile struct {
+	Path string
+	Size int64
 }
 
 // LiveOp is an external API write applied directly to the live FUSE workspace.
@@ -887,6 +901,15 @@ func (s *CowFuseServer) CollectDeltaChunk(opts CollectOptions) (*CollectResult, 
 			data, err = readFileBounded(n.upperPath, MaxDeltaFileBytes)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				if errors.Is(err, safepath.ErrFileTooLarge) {
+					var size int64
+					if info, serr := os.Stat(n.upperPath); serr == nil {
+						size = info.Size()
+					}
+					res.Delta.Skipped = append(res.Delta.Skipped, SkippedFile{Path: p, Size: size})
+					res.NextAfterPath = p
 					continue
 				}
 				return nil, fmt.Errorf("read dirty upper file %s: %w", p, err)
