@@ -150,16 +150,15 @@ test("V2-L4: container outbound binding enforces durable lineage ownership witho
     assert.equal((await get("alice", `${i}`.repeat(64))).status, 404);
   }
   assert.equal(await call("alice", "tree-loads"), 0, "repeated 404 probes must skip already-indexed trees");
-  for (const durability of ["serial_r2", "parallel_r2", "sqlite_async_r2"]) {
-    await call("alice", "write", { puts: [{ path: "private.txt", content: durability }], durability });
-    await call("alice", "flush");
-    assert.equal((await get("alice", blobHash(durability))).status, 200);
-  }
+  await call("alice", "write", { puts: [{ path: "private.txt", content: "alice-updated" }] });
+  await call("alice", "flush");
+  assert.equal((await get("alice", blobHash("alice-updated"))).status, 200);
   await call("alice", "flush");
   await call("alice", "prune");
   assert.equal((await get("alice", aliceHash)).status, 200, "ownership survives cache pruning and head changes");
+  await call("fork", "delete").catch(() => {});
   await call("alice", "fork", { target: "fork" });
-  assert.equal((await get("fork", blobHash("sqlite_async_r2"))).status, 200);
+  assert.equal((await get("fork", blobHash("alice-updated"))).status, 200);
   assert.equal((await get("fork", bobHash)).status, 404);
   for (const lineage of ["alice", "bob"]) await call(lineage, "boot");
   assert.equal(mounts.length, 2);
@@ -169,5 +168,5 @@ test("V2-L4: container outbound binding enforces durable lineage ownership witho
     assert.ok(!("blobBaseUrl" in mount), "container cannot select its blob origin");
   }
   await call("fork", "delete");
-  assert.equal((await get("fork", blobHash("sqlite_async_r2"))).status, 404);
+  assert.equal((await get("fork", blobHash("alice-updated"))).status, 404);
 });

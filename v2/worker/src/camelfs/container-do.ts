@@ -1196,8 +1196,6 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         // Still pending: the next alarm runs the tenant stage from this snapshot.
         nextStage = await finish({ systemBase: { id: base.id, size: base.size }, buildStartedAt: Date.now() });
         return nextStage;
-        console.log(JSON.stringify({ event: "camelfs_env_build_system_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: base.size }));
-        return false;
       }
       const snap = await snapshotter.snapshotContainer({ name: row.envKey });
       phase.snapshotMs = Date.now() - snapshotStartedAt;
@@ -1303,9 +1301,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
 /** Time bound for one daemon call: an exec runs for its own timeout plus marshalling grace. */
 export function daemonCallTimeoutMs(path: string, payload: unknown): number | undefined {
   if (path === "/delta_blob_upload") {
-    // The daemon's own bound on the upload (30 s plus 1 s per MiB, delta_blobs.go uploadBlob), for each of its attempts.
+    // The daemon's own bound on the upload (30 s plus 1 s per MiB, delta_blobs.go uploadBlob).
     const size = (payload as { size?: number } | undefined)?.size;
-    return typeof size === "number" && size > 0 ? 3 * (30_000 + Math.ceil(size / (1 << 20)) * 1_000) + 10_000 : undefined;
+    return typeof size === "number" && size > 0 ? 30_000 + Math.ceil(size / (1 << 20)) * 1_000 + 10_000 : undefined;
   }
   if (!path.startsWith("/exec")) return undefined;
   const timeoutS = (payload as { timeoutS?: number } | undefined)?.timeoutS;
@@ -1319,11 +1317,8 @@ export async function callContainerDaemon<T>(
   path: string,
   method: "GET" | "POST" = "POST",
   payload?: unknown,
-  /**
-   * `/mount` only: the VM's network policy, fixed for its life. `prestarted`: `prestartContainer` already bound the
-   * container to this VM under this policy and confirmed it, so the mount does not bind it again.
-   */
-  mount?: { network?: NetworkPolicy | null; prestarted?: boolean },
+  /** `/mount` only: the VM's network policy, fixed for its life (bound earlier by `prestartContainer`). */
+  mount?: { network?: NetworkPolicy | null },
 ): Promise<T> {
   const bodyStr = payload !== undefined ? JSON.stringify(payload) : undefined;
   const timeoutMs = daemonCallTimeoutMs(path, payload);
@@ -1331,19 +1326,9 @@ export async function callContainerDaemon<T>(
   let text: string;
 
   const containerStub = env.CAMELFS_CONTAINER_DO?.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
-  // Bind before the VM can start fetching. Later exec/collect/ack calls keep the immutable
-  // binding and need no additional inter-DO RPC on their request path.
   if (mount?.network && (env.CAMELFS_CONTAINER_URL || !containerStub)) {
     // A local daemon override or a missing container binding has no egress control: refuse, never run unrestricted.
     throw new ApiError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
-  }
-  if (containerStub && path === "/mount" && !mount?.prestarted) {
-    const bound = await containerStub.initializeLineage(vmId, mount?.network ?? null);
-    // A container DO still on code from before network policies ignores the policy and returns nothing.
-    assertSandboxPolicyConfirmed("the workspace container", { networkKey: sandboxNetworkKey(mount?.network), accessKey: "" }, {
-      networkKey: (bound as { egressKey?: string } | undefined)?.egressKey,
-      accessKey: "",
-    });
   }
 
   if (env.CAMELFS_CONTAINER_URL) {
@@ -1402,9 +1387,8 @@ export async function callContainerDaemon<T>(
 
 /**
  * A cold boot's container start, begun before the boot's other work (`CamelfsContainerDO.prestart`): binds the container
- * to the VM under its network policy, confirms the egress it echoes (lib/sandbox-policy.ts), and starts it. Its
- * `/mount` then passes `prestarted`. Without a container binding (an external daemon) it does nothing; a limited VM there
- * is refused, as `/mount` refuses it.
+ * to the VM under its network policy, confirms the egress it echoes (lib/sandbox-policy.ts), and starts it.
+ * Without a container binding (an external daemon) it does nothing; a limited VM there is refused, as `/mount` refuses it.
  */
 export async function prestartContainer(
   env: Env,

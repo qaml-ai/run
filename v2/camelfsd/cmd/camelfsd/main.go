@@ -25,10 +25,9 @@ func main() {
 		listenAddr   = flag.String("listen", envOr("CAMELFSD_LISTEN", "127.0.0.1:8790"), "HTTP listen address")
 		dataDir      = flag.String("data-dir", envOr("CAMELFSD_DATA_DIR", "./data"), "Data directory for local backend and VM workspaces")
 		backend      = flag.String("backend", envOr("CAMELFSD_BACKEND", "local"), "Storage backend: local")
-		vmDriverName = flag.String("vm-driver", envOr("CAMELFSD_VM_DRIVER", "local"), "VM driver: local | remote")
+		vmDriverName = flag.String("vm-driver", envOr("CAMELFSD_VM_DRIVER", "local"), "VM driver: local")
 		publicKeys   = flag.String("public-keys", os.Getenv("CAMELFSD_PUBLIC_KEYS"), "Comma-separated <kid>:<base64url-ed25519-pubkey> entries")
 		devToken     = flag.String("dev-token", os.Getenv("CAMELFSD_DEV_TOKEN"), "Shared bearer secret fallback for local development")
-		hostToken    = flag.String("host-token", os.Getenv("CAMELFSD_HOST_TOKEN"), "Shared token authenticating outbound compute hosts")
 	)
 	flag.Parse()
 
@@ -38,7 +37,6 @@ func main() {
 	verifier, err := auth.NewVerifier(auth.Config{
 		PublicKeysSpec: *publicKeys,
 		DevToken:       *devToken,
-		HostToken:      *hostToken,
 	})
 	if err != nil {
 		log.Fatalf("camelfsd: invalid auth config: %v", err)
@@ -56,8 +54,6 @@ func main() {
 	}
 	defer func() { _ = st.Close() }()
 
-	hostMux := vm.NewHostMux(st, time.Now)
-
 	repoEngine := repo.NewEngine(st, time.Now)
 
 	var drv vm.Driver
@@ -67,17 +63,14 @@ func main() {
 		if err != nil {
 			log.Fatalf("camelfsd: init local VM driver: %v", err)
 		}
-	case "remote":
-		drv = vm.NewRemoteDriver(hostMux)
 	default:
-		log.Fatalf("camelfsd: unsupported --vm-driver %q (expected local|remote)", *vmDriverName)
+		log.Fatalf("camelfsd: unsupported --vm-driver %q (expected local)", *vmDriverName)
 	}
 
 	vmMgr := vm.NewManager(vm.ManagerConfig{
-		Store:   st,
-		Repo:    repoEngine,
-		Driver:  drv,
-		HostMux: hostMux,
+		Store:  st,
+		Repo:   repoEngine,
+		Driver: drv,
 	})
 	defer func() { _ = vmMgr.Close() }()
 

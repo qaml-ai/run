@@ -287,54 +287,6 @@ app.get("/v2/internal/camelfs/lineages/:lineage/storage", async (c) => {
   return c.json({ ...stats, maintenance });
 });
 
-app.post("/v2/internal/camelfs/import-lineages", async (c) => {
-  if (!verifyAdminHeader(c.env, c.req.raw)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
-  const body = (await c.req.json()) as {
-    lineages: Array<{
-      lineage: string;
-      tenantId: string;
-      defaultRef: string;
-      createdAt: number;
-      refs: Array<{ name: string; commit: string; tree: string; updatedAt: number }>;
-    }>;
-  };
-  if (!Array.isArray(body.lineages) || body.lineages.length === 0) {
-    throw new ApiError(400, "invalid_request", "`lineages` non-empty array is required");
-  }
-  if (body.lineages.length > 50) {
-    throw new ApiError(400, "invalid_request", "max 50 lineages per batch");
-  }
-  const results = await Promise.all(
-    body.lineages.map((lin) => getCamelfsLineageStub(c.env, lin.lineage).importLineage(lin)),
-  );
-  let importedRefs = 0;
-  let skippedNewerRefs = 0;
-  for (const r of results) {
-    importedRefs += r.importedRefs;
-    skippedNewerRefs += r.skippedNewerRefs;
-  }
-  return c.json({ count: results.length, importedRefs, skippedNewerRefs });
-});
-
-app.post("/v2/internal/camelfs/put-raw-r2", async (c) => {
-  if (!verifyAdminHeader(c.env, c.req.raw)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
-  if (!c.env.CAMELFS_BUCKET) {
-    throw new ApiError(503, "camelfs_not_configured", "CAMELFS_BUCKET not configured");
-  }
-  const key = c.req.query("key") ?? "";
-  if (!key.startsWith("objects/")) {
-    throw new ApiError(400, "invalid_request", "key must start with objects/");
-  }
-  const kind = c.req.query("kind") ?? "";
-  const body = await c.req.arrayBuffer();
-  await c.env.CAMELFS_BUCKET.put(key, body, kind ? { customMetadata: { kind } } : undefined);
-  return c.json({ ok: true, key, bytes: body.byteLength });
-});
-
 app.get("/v2/internal/camelfs/lineages/:lineage/verify", async (c) => {
   if (!verifyAdminHeader(c.env, c.req.raw)) {
     throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");

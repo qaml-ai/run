@@ -2,14 +2,12 @@ package api
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/apperr"
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/auth"
@@ -62,11 +60,6 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/vms/{vmId}/exec", s.handleExecVM)
 	s.mux.HandleFunc("POST /v1/vms/{vmId}/lease", s.handleRenewVMLease)
 	s.mux.HandleFunc("POST /v1/vms/{vmId}/stop", s.handleStopVM)
-
-	// Outbound Compute Host Multiplexing endpoints
-	s.mux.HandleFunc("POST /v1/hosts/heartbeat", s.handleHostHeartbeat)
-	s.mux.HandleFunc("GET /v1/hosts/{hostId}/commands", s.handleHostCommands)
-	s.mux.HandleFunc("POST /v1/hosts/{hostId}/results", s.handleHostResults)
 }
 
 type errorBody struct {
@@ -597,67 +590,4 @@ func (s *Server) handleStopVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleHostHeartbeat(w http.ResponseWriter, r *http.Request) {
-	if err := s.auth.VerifyHostRequest(r); err != nil {
-		writeError(w, err)
-		return
-	}
-	var req vm.HostHeartbeatRequest
-	if err := decodeJSONBody(r, &req, false); err != nil {
-		writeError(w, err)
-		return
-	}
-	res, err := s.vm.HostMux().Heartbeat(r.Context(), req)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleHostCommands(w http.ResponseWriter, r *http.Request) {
-	if err := s.auth.VerifyHostRequest(r); err != nil {
-		writeError(w, err)
-		return
-	}
-	hostID := r.PathValue("hostId")
-	waitMs := 0
-	if raw := r.URL.Query().Get("waitMs"); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
-			if v > 30_000 {
-				v = 30_000
-			}
-			waitMs = v
-		}
-	}
-	res, err := s.vm.HostMux().PollCommands(r.Context(), hostID, time.Duration(waitMs)*time.Millisecond)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleHostResults(w http.ResponseWriter, r *http.Request) {
-	if err := s.auth.VerifyHostRequest(r); err != nil {
-		writeError(w, err)
-		return
-	}
-	hostID := r.PathValue("hostId")
-	var req vm.HostResultRequest
-	if err := decodeJSONBody(r, &req, false); err != nil {
-		writeError(w, err)
-		return
-	}
-	if errors.Is(r.Context().Err(), nil) || r.Context().Err() == nil {
-		res, err := s.vm.HostMux().SubmitResult(r.Context(), hostID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, res)
-		return
-	}
 }

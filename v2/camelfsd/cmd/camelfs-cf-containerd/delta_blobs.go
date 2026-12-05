@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -198,10 +197,6 @@ func (d *daemonServer) handleDeltaBlob(w http.ResponseWriter, r *http.Request) {
 // CamelfsBlobGateway, through the platform's outbound interception). A variable so tests can point it at a server.
 var blobUploadBaseURL = "http://camelfs.internal/uploads"
 
-// blobUploadAttempts bounds the retries of one upload: the gateway refuses bytes that do not hash to the object (the
-// interception has delivered bodies with a region out of order, see httpBlobFetcher), and a retry sends them again.
-const blobUploadAttempts = 3
-
 // open returns the kept file of the blob and its size.
 func (s *deltaBlobStore) open(deltaID, hash string) (*os.File, int64, error) {
 	s.mu.Lock()
@@ -250,33 +245,20 @@ func (d *daemonServer) handleDeltaBlobUpload(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	start := time.Now()
-	var (
-		status  int
-		lastErr error
-		size    int64
-	)
-	for attempt := 1; attempt <= blobUploadAttempts; attempt++ {
-		f, n, err := sess.deltaBlobs().open(req.DeltaID, req.ObjectHash)
-		if errors.Is(err, errDeltaBlobUnknown) {
-			writeErr(w, http.StatusConflict, "delta_blob_unknown", "the collected file is no longer held; collect the workspace again")
-			return
-		}
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "delta_blob_failed", err.Error())
-			return
-		}
-		size = n
-		status, lastErr = d.uploadBlob(r.Context(), f, n, req.ObjectHash, req.Ticket)
-		_ = f.Close()
-		if lastErr == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"objectHash": req.ObjectHash, "size": size, "status": status, "ms": time.Since(start).Milliseconds(), "attempts": attempt})
-			return
-		}
-		// Only bytes that arrived wrong are worth sending again; a refused ticket or a missing endpoint is final.
-		if status != http.StatusUnprocessableEntity || r.Context().Err() != nil {
-			break
-		}
-		log.Printf(`{"event":"camelfs_blob_upload_retry","hash":%q,"bytes":%d,"attempt":%d}`, req.ObjectHash, n, attempt)
+	f, size, err := sess.deltaBlobs().open(req.DeltaID, req.ObjectHash)
+	if errors.Is(err, errDeltaBlobUnknown) {
+		writeErr(w, http.StatusConflict, "delta_blob_unknown", "the collected file is no longer held; collect the workspace again")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "delta_blob_failed", err.Error())
+		return
+	}
+	status, lastErr := d.uploadBlob(r.Context(), f, size, req.ObjectHash, req.Ticket)
+	_ = f.Close()
+	if lastErr == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"objectHash": req.ObjectHash, "size": size, "status": status, "ms": time.Since(start).Milliseconds()})
+		return
 	}
 	code := "blob_upload_failed"
 	if status == http.StatusNotFound {

@@ -18,17 +18,15 @@ type ManagerConfig struct {
 	Store          store.Store
 	Repo           *repo.Engine
 	Driver         Driver
-	HostMux        *HostMux
 	NowFn          func() time.Time
 	ReaperInterval time.Duration
 }
 
 type Manager struct {
-	store   store.Store
-	repo    *repo.Engine
-	driver  Driver
-	hostMux *HostMux
-	nowFn   func() time.Time
+	store  store.Store
+	repo   *repo.Engine
+	driver Driver
+	nowFn  func() time.Time
 
 	locksMu  sync.Mutex
 	refLocks map[string]*sync.Mutex
@@ -43,15 +41,10 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	mux := cfg.HostMux
-	if mux == nil {
-		mux = NewHostMux(cfg.Store, nowFn)
-	}
 	m := &Manager{
 		store:    cfg.Store,
 		repo:     cfg.Repo,
 		driver:   cfg.Driver,
-		hostMux:  mux,
 		nowFn:    nowFn,
 		refLocks: make(map[string]*sync.Mutex),
 		vmLocks:  make(map[string]*sync.Mutex),
@@ -68,10 +61,6 @@ func NewManager(cfg ManagerConfig) *Manager {
 	m.reaperDone = make(chan struct{})
 	go m.reaperLoop(rCtx, interval)
 	return m
-}
-
-func (m *Manager) HostMux() *HostMux {
-	return m.hostMux
 }
 
 func (m *Manager) Close() error {
@@ -364,9 +353,6 @@ func (m *Manager) BootOrReuse(ctx context.Context, req BootVMRequest) (*BootVMRe
 	if err != nil {
 		_, _ = m.repo.LeaseRef(ctx, lineage, repo.LeaseRequest{Ref: ref, Holder: holder, Release: true})
 		return nil, err
-	}
-	if hostID != "" && hostID != "local" {
-		m.hostMux.BindVMHost(vmID, hostID)
 	}
 
 	rec := &store.VMRecord{

@@ -205,10 +205,8 @@ type Stats struct {
 	WriteCalls       int64 `json:"writeCalls"`
 	BlobFetches      int64 `json:"blobFetches"`
 	BlobBytesFetched int64 `json:"blobBytesFetched"`
-	// BlobCacheDiskBytes and BlobCacheMemBytes: fetched blobs held on the container's disk, and in memory (only
-	// when the disk did not take them).
+	// BlobCacheDiskBytes: fetched blobs held on the container's disk.
 	BlobCacheDiskBytes int64          `json:"blobCacheDiskBytes"`
-	BlobCacheMemBytes  int64          `json:"blobCacheMemBytes"`
 	Prefetch           *PrefetchStats `json:"prefetch,omitempty"`
 	InodeCount         int            `json:"inodeCount"`
 	DirtyCount         int            `json:"dirtyCount"`
@@ -344,6 +342,10 @@ func NewCowFuseServerWithConfig(manifest []TreeEntry, fetcher BlobFetcher, upper
 	if err := os.MkdirAll(upperDir, 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir upperDir: %w", err)
 	}
+	blobs, err := newBlobStore(filepath.Join(filepath.Dir(upperDir), "blobs"))
+	if err != nil {
+		return nil, fmt.Errorf("init blob cache: %w", err)
+	}
 	now := time.Now()
 	uid := uint32(os.Getuid())
 	gid := uint32(os.Getgid())
@@ -376,7 +378,7 @@ func NewCowFuseServerWithConfig(manifest []TreeEntry, fetcher BlobFetcher, upper
 		deletedPaths: make(map[string]struct{}),
 		knownPaths:   make(map[string]commitSig),
 		pathSeq:      make(map[string]uint64),
-		blobs:        newBlobStore(filepath.Join(filepath.Dir(upperDir), "blobs")),
+		blobs:        blobs,
 		inFlight:     make(map[string]*inFlightCall),
 	}
 
@@ -703,9 +705,9 @@ func (s *CowFuseServer) Stats() Stats {
 	dirty := len(s.dirtyPaths)
 	deleted := len(s.deletedPaths)
 	s.mu.RUnlock()
-	var diskBytes, memBytes int64
+	var diskBytes int64
 	if s.blobs != nil {
-		diskBytes, memBytes = s.blobs.diskBytes.Load(), s.blobs.memBytes.Load()
+		diskBytes = s.blobs.diskBytes.Load()
 	}
 	return Stats{
 		FuseRequests:       s.fuseRequests.Load(),
@@ -715,7 +717,6 @@ func (s *CowFuseServer) Stats() Stats {
 		BlobFetches:        s.blobFetches.Load(),
 		BlobBytesFetched:   s.blobBytesFetched.Load(),
 		BlobCacheDiskBytes: diskBytes,
-		BlobCacheMemBytes:  memBytes,
 		InodeCount:         inodes,
 		DirtyCount:         dirty,
 		DeletedCount:       deleted,

@@ -45,31 +45,15 @@ func (f *httpBlobFetcher) FetchBlob(ctx context.Context, hash string) ([]byte, e
 	if _, err := hex.DecodeString(hash); err != nil {
 		return nil, fmt.Errorf("invalid blob hash")
 	}
-	// The blob arrives through the platform's outbound interception, which on the pilot (2026-12-03) sometimes
-	// delivered a body of the right size with a region out of order. A blob is its content address: bytes that do not
-	// hash to it are fetched again, and never served.
-	for attempt := 1; ; attempt++ {
-		data, err := f.fetchOnce(ctx, hash)
-		if err != nil {
-			return nil, err
-		}
-		if objectHash(data) == hash {
-			return data, nil
-		}
-		blobHashMismatches.Add(1)
-		if attempt >= blobFetchAttempts || ctx.Err() != nil {
-			return nil, fmt.Errorf("blob %s: %d bytes arrived that do not hash to it (%d attempts)", hash, len(data), attempt)
-		}
-		log.Printf(`{"event":"camelfs_blob_hash_mismatch","hash":%q,"bytes":%d,"attempt":%d}`, hash, len(data), attempt)
+	data, err := f.fetchOnce(ctx, hash)
+	if err != nil {
+		return nil, err
 	}
+	if objectHash(data) != hash {
+		return nil, fmt.Errorf("blob %s: %d bytes arrived that do not hash to it", hash, len(data))
+	}
+	return data, nil
 }
-
-// blobFetchAttempts is how often a blob whose bytes do not match its hash is fetched.
-const blobFetchAttempts = 3
-
-// blobHashMismatches counts blob bodies that arrived not hashing to their address (each refetch or failed read),
-// reported in GET /stats as blobHashMismatches.
-var blobHashMismatches atomic.Int64
 
 func (f *httpBlobFetcher) fetchOnce(ctx context.Context, hash string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, blobBaseURL+"/"+hash, nil)
@@ -100,7 +84,7 @@ const (
 )
 
 // FetchBlobs fetches several blobs in one request (cfcontainer.BatchBlobFetcher). Every blob is checked against its
-// hash; one that does not match is left out, so the caller fetches it alone (FetchBlob, with its retries).
+// hash; one that does not match is left out, so the caller fetches it alone.
 func (f *httpBlobFetcher) FetchBlobs(ctx context.Context, hashes []string) (map[string][]byte, error) {
 	if len(hashes) == 0 {
 		return map[string][]byte{}, nil
@@ -173,7 +157,6 @@ func (f *httpBlobFetcher) FetchBlobs(ctx context.Context, hashes []string) (map[
 			return nil, fmt.Errorf("blob batch: truncated blob: %w", err)
 		}
 		if objectHash(data) != hash {
-			blobHashMismatches.Add(1)
 			log.Printf(`{"event":"camelfs_blob_hash_mismatch","hash":%q,"bytes":%d,"batch":true}`, hash, len(data))
 			continue
 		}
@@ -1271,9 +1254,8 @@ func (d *daemonServer) handleStats(w http.ResponseWriter, r *http.Request) {
 	// A failure omits the measurement; missing telemetry must never trigger suspension.
 	response := struct {
 		cfcontainer.Stats
-		EgressBytes        *uint64 `json:"egressBytes,omitempty"`
-		BlobHashMismatches int64   `json:"blobHashMismatches"`
-	}{Stats: sess.fuse.Server.Stats(), BlobHashMismatches: blobHashMismatches.Load()}
+		EgressBytes *uint64 `json:"egressBytes,omitempty"`
+	}{Stats: sess.fuse.Server.Stats()}
 	if n, err := d.egressBytes(); err == nil {
 		response.EgressBytes = &n
 	}

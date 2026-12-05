@@ -1,7 +1,6 @@
 import { ApiError } from "../types.ts";
 
 export type ObjectKind = "blob" | "tree" | "commit";
-export type WriteDurabilityMode = "serial_r2" | "parallel_r2" | "sqlite_async_r2";
 
 export interface TreeEntry {
   path: string;
@@ -185,16 +184,6 @@ export async function putObjectsParallel(
   await Promise.all(workers);
 }
 
-export async function putObject(
-  bucket: R2Bucket,
-  kind: ObjectKind,
-  data: Uint8Array,
-): Promise<string> {
-  const hash = await hashObject(kind, data);
-  await putObjectPrehashed(bucket, kind, hash, data);
-  return hash;
-}
-
 export function encodeTreeBytes(entries: TreeEntry[]): Uint8Array {
   const canonical = entries
     .map((e) => ({
@@ -284,19 +273,11 @@ export async function getObject(
   return { kind, data };
 }
 
-export async function putTree(bucket: R2Bucket, entries: TreeEntry[]): Promise<string> {
-  return putObject(bucket, "tree", encodeTreeBytes(entries));
-}
-
 export async function getTree(bucket: R2Bucket, hash: string): Promise<TreeEntry[]> {
   if (!hash) return [];
   const { data } = await getObject(bucket, hash, "tree");
   const parsed = JSON.parse(decoder.decode(data)) as TreeEntry[] | null;
   return Array.isArray(parsed) ? parsed : [];
-}
-
-export async function putCommit(bucket: R2Bucket, commit: CommitObject): Promise<string> {
-  return putObject(bucket, "commit", encodeCommitBytes(commit));
 }
 
 export async function getCommit(bucket: R2Bucket, hash: string): Promise<CommitObject> {

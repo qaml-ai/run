@@ -70,34 +70,25 @@ func TestDaemonBlobClientDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
-// Bytes that do not hash to the blob's address are fetched again and never served (the platform's interception
-// once delivered a right-sized body with a region out of order).
+// Bytes that do not hash to the blob's address are rejected and never served.
 func TestBlobFetcherVerifiesContentHash(t *testing.T) {
 	good := []byte("the workspace file's real bytes")
 	hash := objectHash(good)
-	bodies := []string{"the workspace file's REAL bytes", string(good)}
+	body := string(good)
 	calls := 0
 	client := &http.Client{Transport: blobTransportFunc(func(r *http.Request) (*http.Response, error) {
-		body := bodies[min(calls, len(bodies)-1)]
 		calls++
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
 	})}
-	before := blobHashMismatches.Load()
 	got, err := (&httpBlobFetcher{client: client}).FetchBlob(context.Background(), hash)
-	if err != nil || string(got) != string(good) || calls != 2 {
-		t.Fatalf("corrupted blob not refetched: calls=%d got=%q err=%v", calls, got, err)
-	}
-	if n := blobHashMismatches.Load() - before; n != 1 {
-		t.Fatalf("mismatches counted %d, want 1", n)
+	if err != nil || string(got) != string(good) || calls != 1 {
+		t.Fatalf("valid blob fetch failed: calls=%d got=%q err=%v", calls, got, err)
 	}
 
 	calls = 0
-	bodies = []string{"never the right bytes"}
-	if got, err := (&httpBlobFetcher{client: client}).FetchBlob(context.Background(), hash); err == nil || got != nil || calls != blobFetchAttempts {
+	body = "never the right bytes"
+	if got, err := (&httpBlobFetcher{client: client}).FetchBlob(context.Background(), hash); err == nil || got != nil || calls != 1 {
 		t.Fatalf("corrupted blob served: calls=%d got=%q err=%v", calls, got, err)
-	}
-	if n := blobHashMismatches.Load() - before; n != 1+int64(blobFetchAttempts) {
-		t.Fatalf("mismatches counted %d, want %d", n, 1+blobFetchAttempts)
 	}
 }
 
@@ -132,16 +123,12 @@ func TestBlobFetcherBatch(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{"X-Camelfs-Blob-Batch": {"1"}}}, nil
 	})}
-	before := blobHashMismatches.Load()
 	got, err := (&httpBlobFetcher{client: client}).FetchBlobs(context.Background(), []string{ha, hb, hc})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 1 || string(got[ha]) != string(a) {
 		t.Fatalf("batch served %v", got)
-	}
-	if n := blobHashMismatches.Load() - before; n != 1 {
-		t.Fatalf("mismatches counted %d, want 1", n)
 	}
 
 	old := &http.Client{Transport: blobTransportFunc(func(r *http.Request) (*http.Response, error) {

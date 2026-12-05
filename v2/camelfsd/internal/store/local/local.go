@@ -112,16 +112,6 @@ CREATE TABLE IF NOT EXISTS exec_receipts (
 	created_at INTEGER NOT NULL,
 	PRIMARY KEY (vm_id, exec_id)
 );
-
-CREATE TABLE IF NOT EXISTS hosts (
-	host_id TEXT PRIMARY KEY,
-	address TEXT NOT NULL,
-	capacity_vms INTEGER NOT NULL,
-	running_vms INTEGER NOT NULL,
-	status TEXT NOT NULL,
-	labels_json TEXT NOT NULL,
-	last_heartbeat_at INTEGER NOT NULL
-);
 `
 	_, err := s.db.Exec(schema)
 	if err != nil {
@@ -900,77 +890,4 @@ func (s *LocalStore) CompleteExec(ctx context.Context, p store.CompleteExecParam
 		return apperr.Internal("commit completed exec", err)
 	}
 	return nil
-}
-
-func (s *LocalStore) UpsertHost(ctx context.Context, h *store.HostRecord) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	labelsBytes, _ := json.Marshal(h.Labels)
-	_, err := s.db.ExecContext(
-		ctx,
-		`INSERT INTO hosts(host_id, address, capacity_vms, running_vms, status, labels_json, last_heartbeat_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(host_id) DO UPDATE SET
-			address = excluded.address,
-			capacity_vms = excluded.capacity_vms,
-			running_vms = excluded.running_vms,
-			status = excluded.status,
-			labels_json = excluded.labels_json,
-			last_heartbeat_at = excluded.last_heartbeat_at`,
-		h.HostID, h.Address, h.CapacityVMs, h.RunningVMs, h.Status, string(labelsBytes), h.LastHeartbeatAt,
-	)
-	if err != nil {
-		return apperr.Internal("upsert host", err)
-	}
-	return nil
-}
-
-func (s *LocalStore) GetHost(ctx context.Context, hostID string) (*store.HostRecord, error) {
-	var (
-		h          store.HostRecord
-		labelsJSON string
-	)
-	err := s.db.QueryRowContext(
-		ctx,
-		`SELECT host_id, address, capacity_vms, running_vms, status, labels_json, last_heartbeat_at FROM hosts WHERE host_id = ?`,
-		hostID,
-	).Scan(&h.HostID, &h.Address, &h.CapacityVMs, &h.RunningVMs, &h.Status, &labelsJSON, &h.LastHeartbeatAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, apperr.NotFoundf("host %q not found", hostID)
-	}
-	if err != nil {
-		return nil, apperr.Internal("get host", err)
-	}
-	if labelsJSON != "" {
-		_ = json.Unmarshal([]byte(labelsJSON), &h.Labels)
-	}
-	return &h, nil
-}
-
-func (s *LocalStore) ListHosts(ctx context.Context) ([]*store.HostRecord, error) {
-	rows, err := s.db.QueryContext(
-		ctx,
-		`SELECT host_id, address, capacity_vms, running_vms, status, labels_json, last_heartbeat_at FROM hosts ORDER BY host_id ASC`,
-	)
-	if err != nil {
-		return nil, apperr.Internal("list hosts", err)
-	}
-	defer rows.Close()
-
-	var out []*store.HostRecord
-	for rows.Next() {
-		var (
-			h          store.HostRecord
-			labelsJSON string
-		)
-		if err := rows.Scan(&h.HostID, &h.Address, &h.CapacityVMs, &h.RunningVMs, &h.Status, &labelsJSON, &h.LastHeartbeatAt); err != nil {
-			return nil, apperr.Internal("scan host", err)
-		}
-		if labelsJSON != "" {
-			_ = json.Unmarshal([]byte(labelsJSON), &h.Labels)
-		}
-		out = append(out, &h)
-	}
-	return out, nil
 }
