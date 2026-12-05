@@ -73,7 +73,7 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
     `UPDATE runs SET status = 'input_required' WHERE id = ?1`,
     runId,
   );
-  let release: Promise<void> | undefined;
+  let release: Promise<unknown> | undefined;
   if (tracker) {
     tracker.pausedForInput = true;
     t.persistTrackerProgress(tracker);

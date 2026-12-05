@@ -116,15 +116,41 @@ export async function renewSlot(t: Tenant, runId: string, agentId: string, ttlMs
   return { expiresAt };
 }
 
-export async function releaseSlot(t: Tenant, runId: string): Promise<void> {
+export interface ReleaseSlotReportOpts {
+  agentId: string;
+  report: RunReport;
+}
+
+export interface ReleaseSlotResult {
+  released: true;
+  reportAckSeq?: number;
+}
+
+export async function releaseSlot(
+  t: Tenant,
+  runId: string,
+  reportOpts?: ReleaseSlotReportOpts,
+): Promise<ReleaseSlotResult> {
   t.ensureSql();
-  t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, runId);
   const now = Date.now();
-  t.ctx.storage.kv.put(`slot_released:${runId}`, now + SLOT_RELEASE_TOMBSTONE_MS);
-  // Drop expired tombstones so the kv doesn't grow without bound.
-  for (const [k, v] of t.ctx.storage.kv.list<number>({ prefix: "slot_released:" })) {
-    if (v <= now) t.ctx.storage.kv.delete(k);
-  }
+  const canApplyReport = Boolean(reportOpts && !t.neverInitialized() && t.readProfileOrNull());
+  let reportAckSeq: number | undefined;
+  t.ctx.storage.transactionSync(() => {
+    t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, runId);
+    t.ctx.storage.kv.put(`slot_released:${runId}`, now + SLOT_RELEASE_TOMBSTONE_MS);
+    // Drop expired tombstones so the kv doesn't grow without bound.
+    for (const [k, v] of t.ctx.storage.kv.list<number>({ prefix: "slot_released:" })) {
+      if (v <= now) t.ctx.storage.kv.delete(k);
+    }
+    if (canApplyReport && reportOpts) {
+      applyRunReportsSync(t, reportOpts.agentId, [reportOpts.report], now);
+      reportAckSeq = reportOpts.report.seq;
+    }
+  });
+  return {
+    released: true,
+    ...(reportAckSeq !== undefined ? { reportAckSeq } : {}),
+  };
 }
 
 /**
@@ -854,36 +880,42 @@ export async function updateAgentRepo(t: Tenant, agentId: string, repoId: string
  * Each agent's latest run (V2-L14). A report needs a newer seq, or a time more than a minute newer: an agent
  * destroyed and recreated under the same id (a delete whose index step failed) starts its seq again.
  */
+function applyRunReportsSync(t: Tenant, agentId: string, reports: RunReport[], now = Date.now()): void {
+  const sql = t.ctx.storage.sql;
+  const cutoff = now - 48 * 3_600_000;
+  for (const report of reports.slice().sort((a, b) => a.seq - b.seq)) {
+    const { runId, status, at, seq } = report;
+    const code = status === "failed" || status === "cancelled" ? report.errorCode?.slice(0, 64) ?? null : null;
+    const provider = status === "failed" && code === "model_error" ? report.providerError?.slice(0, 64) ?? null : null;
+    if (status === "failed") {
+      const inserted = sql.exec(
+        `INSERT OR IGNORE INTO agent_run_failures (run_id, agent_id, at, error_code)
+           SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM agents_index WHERE id = ?2)`,
+        runId, agentId, at, code,
+      );
+      if (inserted.rowsWritten) {
+        sql.exec(
+          `DELETE FROM agent_run_failures WHERE rowid IN (
+               SELECT rowid FROM agent_run_failures WHERE at < ? ORDER BY at LIMIT 500
+             )`, cutoff,
+        );
+      }
+    }
+    sql.exec(
+      `UPDATE agents_index SET last_run_id = ?1, last_run_status = ?2, last_run_at = ?3, last_run_error_code = ?4,
+           last_run_provider_error = ?5, last_run_seq = ?6, updated_at = MAX(updated_at, ?3)
+         WHERE id = ?7 AND (last_run_seq < ?6 OR ?3 > last_run_at + 60000)`,
+      runId, status, at, code, provider, seq, agentId,
+    );
+  }
+}
+
 export async function reportRunStates(t: Tenant, agentId: string, reports: RunReport[]): Promise<void> {
   if (!Array.isArray(reports) || !reports.length || reports.length > 50 || t.neverInitialized() || !t.readProfileOrNull()) return;
-  const sql = t.ctx.storage.sql;
-  const cutoff = Date.now() - 48 * 3_600_000;
+  const validReports = reports.filter(isRunReport);
+  if (!validReports.length) return;
   t.ctx.storage.transactionSync(() => {
-    for (const report of reports.filter(isRunReport).sort((a, b) => a.seq - b.seq)) {
-      const { runId, status, at, seq } = report;
-      const code = status === "failed" || status === "cancelled" ? report.errorCode?.slice(0, 64) ?? null : null;
-      const provider = status === "failed" && code === "model_error" ? report.providerError?.slice(0, 64) ?? null : null;
-      if (status === "failed") {
-        const inserted = sql.exec(
-          `INSERT OR IGNORE INTO agent_run_failures (run_id, agent_id, at, error_code)
-             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM agents_index WHERE id = ?2)`,
-          runId, agentId, at, code,
-        );
-        if (inserted.rowsWritten) {
-          sql.exec(
-            `DELETE FROM agent_run_failures WHERE rowid IN (
-                 SELECT rowid FROM agent_run_failures WHERE at < ? ORDER BY at LIMIT 500
-               )`, cutoff,
-          );
-        }
-      }
-      sql.exec(
-        `UPDATE agents_index SET last_run_id = ?1, last_run_status = ?2, last_run_at = ?3, last_run_error_code = ?4,
-             last_run_provider_error = ?5, last_run_seq = ?6, updated_at = MAX(updated_at, ?3)
-           WHERE id = ?7 AND (last_run_seq < ?6 OR ?3 > last_run_at + 60000)`,
-        runId, status, at, code, provider, seq, agentId,
-      );
-    }
+    applyRunReportsSync(t, agentId, validReports);
   });
 }
 

@@ -330,20 +330,22 @@ export function followerIdsFor(t: Agent, runId: string): string[] {
 }
 
 export function finalizeFollowers(t: Agent, primaryRecord: RunRecord, followerIds: string[]): void {
+  const isPaused = primaryRecord.status === "input_required";
+  const statusGuard = isPaused ? "('queued', 'running')" : "('queued', 'running', 'input_required')";
   for (const fid of followerIds) {
-    t.ctx.storage.sql.exec(
+    const updated = t.ctx.storage.sql.exec(
       `UPDATE runs
          SET status = ?1, batched_into = ?2, text = ?3, output_json = ?4, error_json = ?5, ended_at = ?6
-         WHERE id = ?7`,
+         WHERE id = ?7 AND status IN ${statusGuard}`,
       primaryRecord.status,
       primaryRecord.id,
       primaryRecord.text,
       JSON.stringify(primaryRecord.output),
       primaryRecord.error ? JSON.stringify(primaryRecord.error) : null,
-      primaryRecord.status === "input_required" ? null : Date.now(),
+      isPaused ? null : Date.now(),
       fid,
     );
-    if (primaryRecord.status !== "input_required") {
+    if (updated.rowsWritten > 0 && !isPaused) {
       t.logRunLifecycle(fid, `run_${primaryRecord.status}`, primaryRecord.error?.code);
     }
   }
@@ -526,14 +528,19 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   }
 
   if (hints) {
-    // A turn waiting behind another one takes its default and credentials when it can actually start.
+    // A turn waiting behind another one takes fresh billing (and default/credentials if default-mode) when it starts.
     const batchWindow = cfg.queue.mode === "batch" && cfg.queue.windowMs > 0 && spendLimitUsd == null && actor == null && !outcome;
-    const waiting = requestsDefaultModel(cfg.model) && (batchWindow || t.ctx.storage.sql.exec(
+    const queuedBehind = batchWindow || t.activeRunId !== null || t.ctx.storage.sql.exec(
       "SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') AND batched_into IS NULL LIMIT 1",
-    ).toArray().length > 0);
-    t.preRunHints.set(runId, waiting
-      ? { runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true }
-      : hints);
+    ).toArray().length > 0;
+    if (queuedBehind && requestsDefaultModel(cfg.model)) {
+      t.preRunHints.set(runId, { runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true });
+    } else if (queuedBehind) {
+      const { prefetchedBilling: _b, prefetchedBalanceUsd: _bal, ...freshBillingHints } = hints;
+      t.preRunHints.set(runId, freshBillingHints);
+    } else {
+      t.preRunHints.set(runId, hints);
+    }
   }
 
   const now = Date.now();
@@ -803,25 +810,84 @@ export function logRunLifecycle(t: Agent, runId: string, event: string, code?: s
   }
 }
 
-export function watchableRuns(t: Agent): Array<{ id: string; status: string; started_at: number }> {
-  return readWatchableRuns(t.ctx.storage.sql, t.parkedWaitsExist(), Date.now() - PARK_WATCH_GRACE_MS);
+export function watchableRuns(t: Agent, now = Date.now()): Array<{ id: string; status: string; started_at: number }> {
+  return readWatchableRuns(t.ctx.storage.sql, t.parkedWaitsExist(), now - PARK_WATCH_GRACE_MS);
 }
 
+const TERMINAL_RUN_REPORT_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled"]);
 
 export function reportStalledRuns(t: Agent, now: number): void {
   const sql = t.ctx.storage.sql;
-  for (const run of t.watchableRuns()) {
-    if (now - run.started_at < RUN_STALL_AFTER_MS) continue;
+  const watchable = watchableRuns(t, now);
+  if (!watchable.some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) return;
+
+  let piProgressAt: number | undefined;
+  const readPiProgressAt = (): number => {
+    if (piProgressAt !== undefined) return piProgressAt;
+    const tables = new Set(
+      sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('pi_entries', 'pi_tasks')")
+        .toArray()
+        .map((r) => r.name),
+    );
+    const entriesTs = tables.has("pi_entries")
+      ? sql
+          .exec<{ ts: number | null }>(
+            "SELECT MAX(COALESCE(CAST(json_extract(record, '$.model[0].timestamp') AS INTEGER), CAST(json_extract(record, '$.timestamp') AS INTEGER), 0)) AS ts FROM pi_entries",
+          )
+          .one().ts ?? 0
+      : 0;
+    const tasksTs = tables.has("pi_tasks")
+      ? sql
+          .exec<{ ts: number | null }>(
+            "SELECT MAX(MAX(COALESCE(CAST(json_extract(record, '$.startedAt') AS INTEGER), 0), COALESCE(CAST(json_extract(record, '$.updatedAt') AS INTEGER), 0))) AS ts FROM pi_tasks",
+          )
+          .one().ts ?? 0
+      : 0;
+    return (piProgressAt = Math.max(entriesTs, tasksTs));
+  };
+
+  const lastProgressAtFor = (run: { id: string; status: string; started_at: number }): number => {
     const lastEvent = sql
       .exec<{ created_at: number }>(
         "SELECT created_at FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
         run.id,
       )
       .toArray()[0];
-    const lastProgressAt = Math.max(
-      lastEvent?.created_at ?? run.started_at,
-      t.lastRunActivityAt.get(run.id) ?? 0,
-    );
+    let lastAt = Math.max(lastEvent?.created_at ?? run.started_at, t.lastRunActivityAt.get(run.id) ?? 0);
+    if (run.status === "running" && now - lastAt >= RUN_STALL_AFTER_MS) {
+      lastAt = Math.max(lastAt, readPiProgressAt());
+    }
+    return lastAt;
+  };
+
+  const hasOldQueued = watchable.some((r) => r.status === "queued" && now - r.started_at >= RUN_STALL_AFTER_MS);
+  const runningPrimary = hasOldQueued
+    ? sql
+        .exec<{ id: string; started_at: number }>(
+          "SELECT id, started_at FROM runs WHERE status = 'running' AND batched_into IS NULL ORDER BY started_at LIMIT 1",
+        )
+        .toArray()[0]
+    : undefined;
+  const runningProgress =
+    runningPrimary && now - runningPrimary.started_at >= RUN_STALL_AFTER_MS
+      ? t.parkedWaitsExist() &&
+        sql
+          .exec(
+            "SELECT 1 FROM parked_waits WHERE run_id = ?1 AND until_at > ?2 LIMIT 1",
+            runningPrimary.id,
+            now - PARK_WATCH_GRACE_MS,
+          )
+          .toArray().length > 0
+        ? now
+        : lastProgressAtFor({ ...runningPrimary, status: "running" })
+      : runningPrimary?.started_at ?? 0;
+  const activeRunningHealthy = Boolean(runningPrimary && now - runningProgress < RUN_STALL_AFTER_MS);
+
+  for (const run of watchable) {
+    if (run.status === "queued" && activeRunningHealthy) continue;
+    if (now - run.started_at < RUN_STALL_AFTER_MS) continue;
+    const lastProgressAt = run.id === runningPrimary?.id ? runningProgress : lastProgressAtFor(run);
     if (now - lastProgressAt < RUN_STALL_AFTER_MS) continue;
     const key = `last_stall_${run.status}`;
     const marker = `${run.id}:${lastProgressAt}`;
@@ -843,6 +909,8 @@ export function reportStalledRuns(t: Agent, now: number): void {
 export function queueRunReport(t: Agent, runId: string, seq: number, event: string, at: number, error: unknown): void {
   if (!enqueueRunReport(t.ctx.storage.sql, runId, seq, event, at, error)) return;
   t.firstRunReportSeq ??= seq;
+  // Terminal reports for a run holding a concurrency slot piggyback on TenantDO.releaseSlot().
+  if (TERMINAL_RUN_REPORT_EVENTS.has(event) && t.piEngine?.willPiggybackSlotRelease?.(runId)) return;
   // The event can be inside transactionSync. Read the committed outbox on the next tick.
   t.ctx.waitUntil(Promise.resolve().then(() => t.flushRunReports()));
 }

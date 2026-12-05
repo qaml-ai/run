@@ -10,6 +10,7 @@ import { getTenantStub } from "../tenant-do.ts";
 import { extractApiError, type RunErrorShape, type RunUsage, type ToolCallSummary } from "../types.ts";
 import { buildOutputGrade, normalizeOutputSchemaRetries, countCorrections, parseStructuredAnswer, type OutputGrade } from "./output-grader.ts";
 import { readRunOutcome } from "./run-outcome.ts";
+import { ackRunReport, peekRunReport } from "./run-report-outbox.ts";
 import { enqueueSettlement, reconcileUnsettledRuns } from "./settlement-outbox.ts";
 import { CamelRunUserEntry } from "./migrate.ts";
 import { concreteModelId } from "./models.ts";
@@ -797,9 +798,26 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
       await t.flushSettlement(`run:${tracker.runId}`);
       if (tracker.slotAcquired) {
         tracker.slotAcquired = false;
-        await tenantStub.releaseSlot(tracker.runId).catch((err: unknown) => {
-        console.warn("concurrency slot release failed", tracker.runId, err instanceof Error ? err.message : String(err));
-      });
+        const pendingReport = peekRunReport(t.host.ctx.storage.sql, tracker.runId);
+        const cfg = pendingReport ? t.host.readConfigOrNull() : null;
+        const reportOpts = pendingReport && cfg ? { agentId: cfg.id, report: pendingReport } : undefined;
+        let ackSeq: number | undefined;
+        let releaseFailed = false;
+        try {
+          const res = await tenantStub.releaseSlot(tracker.runId, reportOpts);
+          const rawAck = res && typeof res === "object" ? (res as { reportAckSeq?: unknown }).reportAckSeq : undefined;
+          if (typeof rawAck === "number") ackSeq = rawAck;
+        } catch (err: unknown) {
+          releaseFailed = true;
+          console.warn("concurrency slot release failed", tracker.runId, err instanceof Error ? err.message : String(err));
+        }
+        if (pendingReport) {
+          if (!releaseFailed && reportOpts && ackSeq === pendingReport.seq) {
+            ackRunReport(t.host.ctx.storage.sql, tracker.runId, pendingReport.seq);
+          } else if (t.host.flushRunReports) {
+            await t.host.flushRunReports().catch(() => {});
+          }
+        }
       }
       if (t.activeTracker === tracker) {
         t.activeTracker = null;

@@ -120,4 +120,30 @@ test("run report delivery across AgentDO and TenantDO", { timeout: 90_000 }, asy
     assert.deepEqual((await f.view()).failures24h, { runs: 2, agents: 1 });
     assert.deepEqual((await f.page("limit=200")).failures24h, { runs: 2, agents: 1 });
   });
+
+  await t.test("healthy releaseSlot piggybacks terminal report without extra reportRunStates terminal RPC", async () => {
+    await f.mode("healthy");
+    const before = await f.call<{ releaseSlotWithReport: number; reportRunStatesTerminal: number }>("tenant", "stats");
+    const run = await f.agent.run("piggyback terminal report");
+    assert.equal(run.status, "completed");
+    await until(indexed, a => a.latestRun?.id === run.id && a.latestRun?.status === "completed", "piggybacked terminal report");
+    await until(f.rows, rows => rows.length === 0, "acked outbox row removed");
+    const after = await f.call<{ releaseSlotWithReport: number; reportRunStatesTerminal: number }>("tenant", "stats");
+    assert.equal(after.releaseSlotWithReport, before.releaseSlotWithReport + 1);
+    assert.equal(after.reportRunStatesTerminal, before.reportRunStatesTerminal);
+  });
+
+  await t.test("lost releaseSlot reply retains report and falls back to reportRunStates outbox delivery", async () => {
+    await f.mode("lost-release-ack");
+    const before = await f.call<{ releaseSlotWithReport: number; reportRunStatesTerminal: number }>("tenant", "stats");
+    const run = await f.agent.run("lost release reply");
+    assert.equal(run.status, "completed");
+    const row = await until(indexed, a => a.latestRun?.id === run.id && a.latestRun?.status === "completed", "fallback reportRunStates delivery");
+    assert.equal(row.latestRun?.status, "completed");
+    await until(f.rows, rows => rows.length === 0, "fallback cleared outbox");
+    const after = await f.call<{ releaseSlotWithReport: number; reportRunStatesTerminal: number }>("tenant", "stats");
+    assert.equal(after.releaseSlotWithReport, before.releaseSlotWithReport + 1);
+    assert.ok(after.reportRunStatesTerminal > before.reportRunStatesTerminal, "fallback reportRunStates delivers unacked terminal report");
+    await f.mode("healthy");
+  });
 });

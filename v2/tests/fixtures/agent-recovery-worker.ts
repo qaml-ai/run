@@ -46,9 +46,9 @@ export class TenantDO extends RuntimeTenantDO {
     return super.acquireSlot(...args);
   }
 
-  override async releaseSlot(runId: string): Promise<void> {
-    await this.held(`release:${runId}`);
-    return super.releaseSlot(runId);
+  override async releaseSlot(...args: Parameters<RuntimeTenantDO["releaseSlot"]>) {
+    await this.held(`release:${args[0]}`);
+    return super.releaseSlot(...args);
   }
 
   override async upsertAgentIndex(...args: Parameters<RuntimeTenantDO["upsertAgentIndex"]>) {

@@ -110,6 +110,7 @@ export interface PiAgentHost {
     extra?: { callId?: string; detail?: string },
   ): void;
   clearParked?(taskId: number, answered?: boolean): void;
+  flushRunReports?(): Promise<void>;
   runWorkflow?(body: { code: string; idempotencyKey?: string }): Promise<unknown>;
 }
 

@@ -80,6 +80,26 @@ type Row = {
   error_code: string | null; provider_error: string | null; next_attempt_at: number; attempts: number;
 };
 
+function rowToRunReport(row: Pick<Row, "run_id" | "seq" | "status" | "at" | "error_code" | "provider_error">): RunReport {
+  return {
+    runId: row.run_id, seq: row.seq, status: row.status, at: row.at,
+    ...(row.error_code ? { errorCode: row.error_code } : {}),
+    ...(row.provider_error ? { providerError: row.provider_error } : {}),
+  };
+}
+
+export function peekRunReport(sql: SqlStorage, runId: string): RunReport | null {
+  const row = sql.exec<Pick<Row, "run_id" | "seq" | "status" | "at" | "error_code" | "provider_error">>(
+    "SELECT run_id, seq, status, at, error_code, provider_error FROM run_reports WHERE run_id = ?1 LIMIT 1",
+    runId,
+  ).toArray()[0];
+  return row ? rowToRunReport(row) : null;
+}
+
+export function ackRunReport(sql: SqlStorage, runId: string, seq: number): boolean {
+  return sql.exec("DELETE FROM run_reports WHERE run_id = ?1 AND seq = ?2", runId, seq).rowsWritten > 0;
+}
+
 /** Single-flight caller. firstNewSeq identifies the first claim made by this isolate (seq survives resets). */
 export async function deliverRunReports(
   env: Env, sql: SqlStorage, cfg: { id: string; tenantId: string }, firstNewSeq: number | null,
@@ -105,11 +125,7 @@ export async function deliverRunReports(
       sql.exec("UPDATE run_reports SET next_attempt_at = ? WHERE run_id = ?", now + CLAIM_MS, row.run_id);
     }
   }
-  const reports = rows.map(row => ({
-    runId: row.run_id, seq: row.seq, status: row.status, at: row.at,
-    ...(row.error_code ? { errorCode: row.error_code } : {}),
-    ...(row.provider_error ? { providerError: row.provider_error } : {}),
-  }));
+  const reports = rows.map(rowToRunReport);
 
   const start = Date.now();
   let failed = false;
