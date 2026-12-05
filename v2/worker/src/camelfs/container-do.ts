@@ -1111,9 +1111,10 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     let status: SandboxEnvStatus & { snapshotId?: string };
     let first: SandboxEnvStatus["state"] | undefined;
     try {
+      // Hit or built: the shared stage's state before waiting (environmentAwait answers only once a pending build ends).
+      first = (await stub.environmentEnsure(input)).state;
       for (;;) {
         status = await stub.environmentAwait(input, Math.max(0, deadlineAt - Date.now()));
-        first ??= status.state;
         if (status.state !== "pending" || Date.now() >= deadlineAt) break;
       }
     } catch (err) {
