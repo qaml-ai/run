@@ -44,7 +44,7 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   scripts/sprite-test --dir v2 --setup '(cd camelfsd && go build -o bin/camelfsd ./cmd/camelfsd)' -- \
     node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/<file>.test.ts
   scripts/sprite-test --dirty -- npm run test:ui     # the working tree (secrets stay here)
-  scripts/sprite-ci [ref]                            # every CI job at once, one sprite each: the pre-merge gate
+  scripts/sprite-ci [ref]                            # every CI job at once, one sprite each (when GitHub CI is down)
   ```
 
   It sends committed code at `--ref` (default HEAD); use `--dirty` for work in progress. Fan out by starting several
@@ -52,7 +52,11 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   only when a lockfile is new to that sprite. `scripts/sprite-test --stats` shows the pool, `--grow N` adds warm
   sprites, `--reap [days|all]` destroys idle ones. `sprite-run` (throwaway sprite, full install every time) is the
   fallback when the pool is unavailable. `scripts/sprite-test --help` has the rest.
-- **CI costs money; spend it once.** Run the files your change touches first, plus `npm run typecheck` (on the pool: `scripts/sprite-test`), and `scripts/sprite-ci` before you push.
+- **CI costs money; spend it once.** Before you push, run only **targeted** tests on the pool (`scripts/sprite-test`):
+  the test files your change touches or that cover the code it touches, plus `npm run typecheck` (in `v2/`, and at
+  the root when you touched the console, `packages/cli` or `plugins/`). Don't run `scripts/sprite-ci` before a push:
+  GitHub PR CI is the single full pre-merge gate, and a PR merges only when CI is green at its exact head commit.
+  Keep `scripts/sprite-ci` for when GitHub Actions is down or stalled, or when a reviewer asks for it.
   Push when the change is ready: batch fixes into one push, never push to "see what CI says", and rebase once rather
   than on every main commit. A red CI run means read its log and fix locally, not push again and hope. Don't rerun a
   failed job to get it green; a flaky test is fixed.
