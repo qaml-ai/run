@@ -150,6 +150,36 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
   return t.piEngine;
 }
 
+/**
+ * Run versions for `getRunState({ since })` (agent/runs.ts): one counter, and triggers that give a run the next value
+ * whenever its row or one of its inputs is inserted, updated or deleted. Every writer is covered, whatever its SQL.
+ * The update trigger skips its own write (recursive triggers are off; the WHEN also guards it).
+ */
+const RUN_VERSION_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS run_version (id INTEGER PRIMARY KEY CHECK (id = 1), v INTEGER NOT NULL);
+  INSERT OR IGNORE INTO run_version (id, v) VALUES (1, 0);
+  CREATE TRIGGER IF NOT EXISTS runs_version_insert AFTER INSERT ON runs BEGIN
+    UPDATE run_version SET v = v + 1 WHERE id = 1;
+    UPDATE runs SET row_version = (SELECT v FROM run_version WHERE id = 1) WHERE rowid = NEW.rowid;
+  END;
+  CREATE TRIGGER IF NOT EXISTS runs_version_update AFTER UPDATE ON runs WHEN NEW.row_version IS OLD.row_version BEGIN
+    UPDATE run_version SET v = v + 1 WHERE id = 1;
+    UPDATE runs SET row_version = (SELECT v FROM run_version WHERE id = 1) WHERE rowid = NEW.rowid;
+  END;
+  CREATE TRIGGER IF NOT EXISTS inputs_version_insert AFTER INSERT ON inputs BEGIN
+    UPDATE run_version SET v = v + 1 WHERE id = 1;
+    UPDATE runs SET row_version = (SELECT v FROM run_version WHERE id = 1) WHERE id = NEW.run_id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS inputs_version_update AFTER UPDATE ON inputs BEGIN
+    UPDATE run_version SET v = v + 1 WHERE id = 1;
+    UPDATE runs SET row_version = (SELECT v FROM run_version WHERE id = 1) WHERE id IN (NEW.run_id, OLD.run_id);
+  END;
+  CREATE TRIGGER IF NOT EXISTS inputs_version_delete AFTER DELETE ON inputs BEGIN
+    UPDATE run_version SET v = v + 1 WHERE id = 1;
+    UPDATE runs SET row_version = (SELECT v FROM run_version WHERE id = 1) WHERE id = OLD.run_id;
+  END;
+`;
+
 export function ensureSql(t: Agent): void {
   if (t.sqlReady) return;
   t.ctx.storage.sql.exec(`
@@ -339,6 +369,12 @@ export function ensureSql(t: Agent): void {
   if (!runColumns.some((column) => column.name === "agent_seg_started_at")) {
     t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN agent_seg_started_at INTEGER");
   }
+  if (!runColumns.some((column) => column.name === "row_version")) {
+    // A run's version (getRunState's `since`): bumped by the triggers below whenever its row or one of its inputs
+    // changes. NULL on rows untouched since the column was added; a delta read only follows a full one.
+    t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN row_version INTEGER");
+  }
+  t.ctx.storage.sql.exec(RUN_VERSION_SCHEMA);
   ensureRunSettlementColumn(t.ctx.storage.sql);
   const metaColumns = t.ctx.storage.sql
     .exec<{ name: string }>("PRAGMA table_info(pi_entry_meta)")

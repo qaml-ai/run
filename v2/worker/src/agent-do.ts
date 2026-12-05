@@ -384,7 +384,7 @@ export class AgentDO extends DurableObject<Env> {
   }): Promise<ParentDeliveryOutcome> { return delegation.deliverChildRunSettled(agent(this), msg); }
   appendPassiveNote(text: string, meta?: Record<string, unknown>): Promise<{ ok: true }> { return runs.appendPassiveNote(agent(this), text, meta); }
   getRun(runId: string, byIdempotencyKey = false): Promise<RunRecord> { return runs.getRun(agent(this), runId, byIdempotencyKey); }
-  getRunState(): Promise<{ cursor: number; activeRunId: string | null; runs: RunRecord[] }> { return runs.getRunState(agent(this)); }
+  getRunState(opts?: { since?: number }): Promise<runs.RunStateRead> { return runs.getRunState(agent(this), opts); }
   getRunRepoCommits(runIds: string[]): Promise<Record<string, string>> { return runs.getRunRepoCommits(agent(this), runIds); }
   getRunsWithPendingInputs(): Promise<RunRecord[]> { return runs.getRunsWithPendingInputs(agent(this)); }
   abortRuns(body?: { keepQueued?: boolean; supersedeInputs?: boolean }): Promise<{

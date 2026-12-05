@@ -968,35 +968,66 @@ export async function getRun(t: Agent, runId: string, byIdempotencyKey = false):
   return t.materializeRunRecord(runId);
 }
 
-export async function getRunState(t: Agent): Promise<{ cursor: number; activeRunId: string | null; runs: RunRecord[] }> {
+/** What getRunState answers. With `since`: `runs` holds only the window's runs changed since that version (and every
+ * open run, whose live text is not in its row), and `ids` the whole window in order, for the caller to merge. */
+export interface RunStateRead {
+  cursor: number;
+  activeRunId: string | null;
+  runs: RunRecord[];
+  /** The agent's run version now (absent from code before it existed: treat the answer as full). */
+  version?: number;
+  /** With `since`: the window's run ids, oldest first, open runs last. */
+  ids?: string[];
+}
+
+const OPEN_STATUSES = new Set(["queued", "running", "input_required"]);
+
+/**
+ * The run window: the 64 latest ended runs, oldest first, then the open ones. `since` (a `version` this returned
+ * before) returns only runs changed after it: the OpenAI Agents and Managed Agents streams re-read this on every
+ * lifecycle event, and shipping the whole window each time was most of their cost
+ * (docs/perf/worker-profile-2026-12-05.md). A version from before a rollback or reset is safe: a run changed since
+ * has a higher version, and unchanged ones are still the caller's.
+ */
+export async function getRunState(t: Agent, opts?: { since?: number }): Promise<RunStateRead> {
   t.ensureSql();
   const sql = t.ctx.storage.sql;
-  // Whole rows and every listed run's inputs up front: four queries for up to 64+ runs, where materializing each run by
-  // id read its row and its inputs again (two queries per run). The OpenAI Agents stream reads this on every
-  // lifecycle event (docs/perf/worker-profile-2026-12-05.md).
-  type RunRow = NonNullable<ReturnType<typeof readRunRowOrNull>>;
+  type Head = { id: string; status: string; row_version: number | null };
   const open = sql
-    .exec<RunRow>(
-      "SELECT * FROM runs WHERE status IN ('queued', 'running', 'input_required') ORDER BY started_at, rowid",
-    )
+    .exec<Head>("SELECT id, status, row_version FROM runs WHERE status IN ('queued', 'running', 'input_required') ORDER BY started_at, rowid")
     .toArray();
   const recent = sql
-    .exec<RunRow>(
-      `SELECT * FROM runs WHERE status IN ('completed', 'failed', 'cancelled')
+    .exec<Head>(
+      `SELECT id, status, row_version FROM runs WHERE status IN ('completed', 'failed', 'cancelled')
          ORDER BY started_at DESC, rowid DESC LIMIT 64`,
     )
     .toArray();
   const sqlCursor = sql.exec<{ seq: number }>("SELECT coalesce(max(seq), 0) AS seq FROM events").one().seq;
   const ephemeralCursor = t.ephemeralEvents.length > 0 ? t.ephemeralEvents[t.ephemeralEvents.length - 1]!.seq : 0;
   const cursor = Math.max(sqlCursor, ephemeralCursor);
-  const rows = [...recent.reverse(), ...open];
+  const version = sql.exec<{ v: number }>("SELECT v FROM run_version WHERE id = 1").toArray()[0]?.v ?? 0;
+  const heads = [...recent.reverse(), ...open];
+  const since = opts?.since;
+  const delta = typeof since === "number" && Number.isFinite(since);
+  const wanted = delta
+    ? heads.filter((h) => OPEN_STATUSES.has(h.status) || (h.row_version !== null && h.row_version > since))
+    : heads;
   let runs: RunRecord[] = [];
-  if (rows.length) {
+  if (wanted.length) {
+    // Whole rows and every wanted run's inputs in one query each, not two per run.
+    type RunRow = NonNullable<ReturnType<typeof readRunRowOrNull>>;
+    const ids = wanted.map((h) => h.id);
+    const byId = new Map(
+      sql.exec<RunRow>("SELECT * FROM runs WHERE id IN (SELECT value FROM json_each(?1))", JSON.stringify(ids)).toArray().map((r) => [r.id, r]),
+    );
     const cfg = t.requireConfig();
-    const inputs = readInputRowsByRun(t, rows.map((row) => row.id));
-    runs = rows.map((row) => t.materializeRunRecordFromRow(row, cfg, inputs.get(row.id)));
+    const inputs = readInputRowsByRun(t, ids);
+    runs = ids.flatMap((id) => {
+      const row = byId.get(id);
+      return row ? [t.materializeRunRecordFromRow(row, cfg, inputs.get(id))] : [];
+    });
   }
-  return { cursor, activeRunId: t.activeRunId, runs };
+  return { cursor, activeRunId: t.activeRunId, runs, version, ...(delta ? { ids: heads.map((h) => h.id) } : {}) };
 }
 
 /**
