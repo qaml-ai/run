@@ -302,3 +302,68 @@ test("bridgeEvents drains buffered duringReplay events across interior replay ga
     { seq: 11, type: "run_completed" },
   ]);
 });
+
+test("bridgeEvents emits retry: 100, closes cleanly at maxMs lease, and resumes from Last-Event-ID without duplicates", async () => {
+  const socket1 = new FakeSocket();
+  const socket2 = new FakeSocket();
+  const observedAfters: Array<number | "latest" | undefined> = [];
+  let conn = 0;
+  const stub = {
+    async fetch() {
+      conn += 1;
+      const socket = conn === 1 ? socket1 : socket2;
+      return { ok: true, status: 101, webSocket: socket } as unknown as Response;
+    },
+    async getRun() {
+      return { id: "run_1", status: "running" };
+    },
+    async getState() {
+      return { activeRunId: "run_1" };
+    },
+    async getEvents(opts?: { after?: number | "latest"; runId?: string | null }) {
+      observedAfters.push(opts?.after);
+      if (conn === 1) {
+        if (opts?.after === "latest") return { events: [], nextAfter: 2 };
+        if (opts?.after === 0) return { events: [makeEvent(1), makeEvent(2)], nextAfter: 2 };
+        return { events: [], nextAfter: 2 };
+      }
+      if (opts?.after === "latest") {
+        queueMicrotask(() => {
+          socket2.emitEvent(makeEvent(3, "text_delta"));
+          socket2.emitEvent(makeEvent(4, "run_completed"));
+        });
+        return { events: [], nextAfter: 3 };
+      }
+      if (opts?.after === 2) return { events: [makeEvent(3, "text_delta")], nextAfter: 3 };
+      return { events: [], nextAfter: Number(opts?.after ?? 0) };
+    },
+  } as unknown as RpcStub<AgentDO>;
+
+  const c1 = new AbortController();
+  const res1 = await bridgeEvents(stub, { after: 0, runId: "run_1", follow: true, maxMs: 30 }, c1.signal);
+  assert.equal(res1.status, 200);
+  const body1 = await res1.text();
+  assert.ok(body1.startsWith(": connected\n\nretry: 100\n\n"), `expected retry directive at start, got ${body1.slice(0, 40)}`);
+  assert.equal(socket1.closed, true, "lease expiration closes upstream WebSocket cleanly");
+  const events1 = parseSseIds(body1);
+  assert.deepEqual(events1, [
+    { seq: 1, type: "text_delta" },
+    { seq: 2, type: "text_delta" },
+  ]);
+
+  // Simulate browser/SDK reconnect using Last-Event-ID (= last seq received).
+  const lastEventId = events1.at(-1)!.seq;
+  const c2 = new AbortController();
+  const res2 = await bridgeEvents(stub, { after: lastEventId, runId: "run_1", follow: true }, c2.signal);
+  assert.equal(res2.status, 200);
+  const body2 = await res2.text();
+  assert.ok(body2.includes("retry: 100\n\n"));
+  const events2 = parseSseIds(body2);
+  assert.deepEqual([...events1, ...events2], [
+    { seq: 1, type: "text_delta" },
+    { seq: 2, type: "text_delta" },
+    { seq: 3, type: "text_delta" },
+    { seq: 4, type: "run_completed" },
+  ]);
+  assert.ok(observedAfters.includes(2));
+});

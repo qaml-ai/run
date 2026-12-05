@@ -7,14 +7,18 @@ const FRAME_BYTES = 1_100_000;
 const encoder = new TextEncoder();
 const terminalEvents = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
 
-interface EventStreamOptions {
+export const SSE_LEASE_MAX_MS = 240_000;
+
+export interface EventStreamOptions {
   after: number;
   runId: string | null;
   follow: boolean;
+  /** Close long-lived SSE connections before the Worker hits exceededWallTime; native clients reconnect from Last-Event-ID. */
+  maxMs?: number;
 }
 
 /** Keep the SSE response and heartbeat in the front Worker. Use RPC and a hibernatable socket to read the agent. */
-export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follow }: EventStreamOptions, signal: AbortSignal): Promise<Response> {
+export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follow, maxMs }: EventStreamOptions, signal: AbortSignal): Promise<Response> {
   const upstream = await stub.fetch("https://agent.internal/ws", { headers: { Upgrade: "websocket" } });
   if (!upstream.ok && upstream.status !== 101) return upstream;
   const socket = upstream.webSocket;
@@ -23,6 +27,7 @@ export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follo
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
   const writer = writable.getWriter();
   let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let leaseTimer: ReturnType<typeof setTimeout> | undefined;
   let ended = false;
   let cursor = after;
   let queuedBytes = 0;
@@ -31,6 +36,7 @@ export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follo
     if (ended) return;
     ended = true;
     clearInterval(heartbeat);
+    clearTimeout(leaseTimer);
     signal.removeEventListener("abort", abort);
     duringReplay = undefined;
     void (error ? writer.abort(error) : writer.close()).catch(() => {});
@@ -98,7 +104,7 @@ export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follo
   }
 
   async function replay() {
-    await writer.write(encoder.encode(": connected\n\n"));
+    await writer.write(encoder.encode(": connected\n\nretry: 100\n\n"));
     const run = runId ? await stub.getRun(runId).catch((error: unknown) => {
       if (extractApiError(error)?.status === 404) return null;
       throw error;
@@ -151,6 +157,10 @@ export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follo
       void writer.write(encoder.encode(": heartbeat\n\n")).catch(finish);
     }
   }, 10_000);
+  const leaseMs = maxMs ?? SSE_LEASE_MAX_MS;
+  if (Number.isFinite(leaseMs)) {
+    leaseTimer = setTimeout(() => finish(), Math.max(0, leaseMs));
+  }
   signal.addEventListener("abort", abort, { once: true });
   if (signal.aborted) abort();
   else void replay().catch(finish);

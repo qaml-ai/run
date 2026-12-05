@@ -64,6 +64,7 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
         t.recordAndBroadcastEvent(runId, type, data),
       broadcastEphemeralEvent: (runId, type, data) =>
         t.broadcastEphemeralEvent(runId, type, data),
+      flushRunReports: () => t.flushRunReports(),
       hasEventSubscribers: () => t.ctx.getWebSockets().length > 0 || t.activeRunStreamsToChannel(),
       enqueueAppWebhook: (tenantId, eventType, payload, options) =>
         t.enqueueAppWebhook(tenantId, eventType, payload, options?.retry ?? true, false, options?.eventId, options?.outlivesAgent === true),

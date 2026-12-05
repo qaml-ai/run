@@ -31,6 +31,7 @@ import * as voice from "./tenant/voice.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
 export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type WebhookView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
 export { OPS_ROLLUP_VERSION } from "./tenant/ops.ts";
+export type { ReleaseSlotReportOpts, ReleaseSlotResult } from "./tenant/agents.ts";
 export { PENDING_COST_UNRESOLVED_ATTEMPTS } from "./tenant/ledger.ts";
 export { legacyGithubMissingEmail } from "./tenant/accounts.ts";
 
@@ -360,7 +361,9 @@ export class TenantDO extends DurableObject<Env> {
     prefetchedProvider?: { model: string; keyScope: string | null; credentials: ProviderCredentials | null };
   }> { return agents.acquireSlot(tenant(this), runId, agentId, ttlMs, prefetchDefaultFor); }
   renewSlot(runId: string, agentId: string, ttlMs = 600_000): Promise<{ expiresAt: number }> { return agents.renewSlot(tenant(this), runId, agentId, ttlMs); }
-  releaseSlot(runId: string): Promise<void> { return agents.releaseSlot(tenant(this), runId); }
+  releaseSlot(runId: string, reportOpts?: agents.ReleaseSlotReportOpts): Promise<agents.ReleaseSlotResult> {
+    return agents.releaseSlot(tenant(this), runId, reportOpts);
+  }
   acquireBrowserSessionLease(agentId: string, sessionId: string, ttlMs: number): Promise<{ ok: boolean; open: number; limit: number }> { return agents.acquireBrowserSessionLease(tenant(this), agentId, sessionId, ttlMs); }
   releaseBrowserSessionLease(agentId: string, sessionId: string): Promise<void> { return agents.releaseBrowserSessionLease(tenant(this), agentId, sessionId); }
   openBrowserSessions(): Promise<{ open: number; limit: number }> { return agents.openBrowserSessions(tenant(this)); }

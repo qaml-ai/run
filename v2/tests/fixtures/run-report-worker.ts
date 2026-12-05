@@ -5,15 +5,40 @@ import { ApiError, type Env } from "../../worker/src/types.ts";
 type Page = Awaited<ReturnType<RuntimeTenantDO["listAgents"]>>;
 type UnpagedEntries = Array<Omit<Page["agents"][number], "failedRuns24h">>;
 type Options = Parameters<RuntimeTenantDO["listAgents"]>[0];
-type Mode = "healthy" | "old" | "failure" | "replace-on-ack" | "view-error";
+type Mode = "healthy" | "old" | "failure" | "replace-on-ack" | "view-error" | "lost-release-ack";
 
 export class TenantDO extends RuntimeTenantDO {
+  private readonly stats = { reportRunStatesTerminal: 0, releaseSlotWithReport: 0 };
   setReportMode(mode: Mode) { return this.ctx.storage.put("report-mode", mode); }
+  reportStats() { return { ...this.stats }; }
+
+  override async releaseSlot(runId: string, reportOpts?: Parameters<RuntimeTenantDO["releaseSlot"]>[1]) {
+    const mode = await this.ctx.storage.get<Mode>("report-mode");
+    if (mode === "old") {
+      await super.releaseSlot(runId);
+      return undefined as never;
+    }
+    if (mode === "failure") {
+      // Simulate RPC outage preventing combined report delivery so outbox fallback exercises retry/backoff.
+      return super.releaseSlot(runId);
+    }
+    if (reportOpts) this.stats.releaseSlotWithReport += 1;
+    if (mode === "lost-release-ack") {
+      await super.releaseSlot(runId, reportOpts);
+      return undefined as never;
+    }
+    return super.releaseSlot(runId, reportOpts);
+  }
 
   override async reportRunStates(agentId: string, reports: RunReport[]) {
     const mode = await this.ctx.storage.get<Mode>("report-mode");
     if (mode === "old") throw new TypeError('The RPC receiver does not implement the method "reportRunStates".');
     if (mode === "failure") throw new ApiError(503, "report_unavailable", "Fixture outage");
+    for (const r of reports) {
+      if (r && typeof r === "object" && (r.status === "completed" || r.status === "failed" || r.status === "cancelled")) {
+        this.stats.reportRunStatesTerminal += 1;
+      }
+    }
     await super.reportRunStates(agentId, reports);
     if (mode === "replace-on-ack") {
       // A newer event commits before this RPC's acknowledgement returns to the AgentDO.
@@ -160,6 +185,7 @@ export default {
         case "delete": await t.deleteAgentIndex(body!.agentId); break;
         case "acquire": await t.acquireSlot(body!.runId, body!.agentId); break;
         case "release": await t.releaseSlot(body!.runId); break;
+        case "stats": return Response.json(await t.reportStats());
         default: return new Response(null, { status: 404 });
       }
     } else {

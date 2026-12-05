@@ -237,6 +237,7 @@ export class PiAgentEngine {
   syncAgentTimeToParks(runId: string): void { return runTracker.syncAgentTimeToParks(engine(this), runId); }
   private persistTrackerProgress(tracker: ActiveRunTracker): void { return runTracker.persistTrackerProgress(engine(this), tracker); }
   private persistStreamProgress(tracker: ActiveRunTracker, events: RunProgressEvent[]): boolean { return runTracker.persistStreamProgress(engine(this), tracker, events); }
+  willPiggybackSlotRelease(runId: string): boolean { return Boolean(this.activeTracker && this.activeTracker.runId === runId && this.activeTracker.slotAcquired); }
   private buildCustomAndWebExtension(cfg: AgentConfig): Extension { return extensions.buildCustomAndWebExtension(engine(this), cfg); }
   private buildCodemodeFsGlobals(): CodemodeGlobal[] { return extensions.buildCodemodeFsGlobals(engine(this)); }
   private ensureExtensionsInstalled(cfg: AgentConfig): Promise<void> { return extensions.ensureExtensionsInstalled(engine(this), cfg); }
