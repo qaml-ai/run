@@ -14,6 +14,7 @@ test("dispatches native, compatibility, and Hosted MCP requests directly to V2 o
   const cases: Array<[string, RequestInit?]> = [
     ["/v2"],
     ["/v2/health"],
+    ["/v2/version"],
     ["/v2/agents/example/runs", { method: "POST", body: "{\"prompt\":\"test\"}" }],
     ["/v2/agents/example/ws", { headers: { upgrade: "websocket" } }],
     ["/v2/webhooks", { method: "POST", body: "{}" }],

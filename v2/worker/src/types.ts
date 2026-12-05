@@ -79,6 +79,8 @@ export interface Env {
   MEDIA_BUCKET?: R2Bucket;
   CAMELFS_BUCKET?: R2Bucket;
   IMAGES?: ImagesBinding;
+  /** Worker version metadata (`version_metadata` binding): `GET /v2/version` reports it. The deploy sets `tag` to the commit. */
+  CF_VERSION_METADATA?: WorkerVersionMetadata;
   /**
    * Cloudflare Browser Run. The code assumes it is bound and uses `quickAction` and the Chromium session methods
    * (`acquire`, `connectSession`, `closeSession`, `getSession`, `history`), all of it in
