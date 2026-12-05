@@ -1488,10 +1488,17 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             ? `\ncamelfs: the command ran, but the sandbox was lost before its file changes were committed ` +
               `(${execRes.commit.error.code}). Those changes are gone: the workspace is back at the last commit. ` +
               `Do not assume the command's files exist; check, and redo what is needed.\n`
-            : `\ncamelfs: the file changes from this command were NOT committed ` +
+            : `\ncamelfs: ${execRes.commit.changed ? "some of the file changes" : "the file changes"} from this command were NOT committed ` +
               `(${execRes.commit.error.code}: ${execRes.commit.error.message}). ` +
-              `They are still in the live workspace and will be committed with the next command; ` +
-              `if this repeats, stop and report it.\n`;
+              `They are still in the live workspace; the next command tries to commit them again. ` +
+              `If this repeats, stop and report it.\n`;
+          execRes = { ...execRes, stderr: `${execRes.stderr ?? ""}${note}` };
+        } else if (execRes.commit?.pending) {
+          // A large delta is committed in batches: this commit holds part of it, and the rest stays in the live
+          // workspace until the next command or the sandbox's stop commits it (the stop waits for all of it).
+          const note = `\ncamelfs: this command changed more files than one checkpoint commits; ` +
+            `${execRes.commit.filesChanged.length} are committed and the rest are still in the live workspace. ` +
+            `They are committed by the next command, or before the sandbox stops.\n`;
           execRes = { ...execRes, stderr: `${execRes.stderr ?? ""}${note}` };
         }
 
