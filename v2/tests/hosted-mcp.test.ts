@@ -307,6 +307,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
         DEFAULT_MODEL: "openai/gpt-4o-mini",
         VOICE_PUBLIC_URL: "https://run.camelai.com",
       },
+      r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "mcp-test-media" }],
       durable_objects: {
         bindings: [
           { name: "TENANT_DO", class_name: "TenantDO" },

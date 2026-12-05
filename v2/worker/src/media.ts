@@ -150,28 +150,17 @@ function resolveAudioFileMeta(
 }
 
 async function extractUpstreamErrorMessage(res: Response, fallback: string): Promise<string> {
-  const raw = await res.text().catch(() => "");
-  if (!raw.trim()) return fallback;
+  const raw = (await res.text().catch(() => "")).trim();
+  if (!raw) return fallback;
   try {
     const parsed = JSON.parse(raw) as { error?: { message?: unknown } | string; message?: unknown };
-    if (typeof parsed.error === "string" && parsed.error.trim()) {
-      return parsed.error.trim().slice(0, 500);
-    }
-    if (
-      parsed.error &&
-      typeof parsed.error === "object" &&
-      typeof parsed.error.message === "string" &&
-      parsed.error.message.trim()
-    ) {
-      return parsed.error.message.trim().slice(0, 500);
-    }
-    if (typeof parsed.message === "string" && parsed.message.trim()) {
-      return parsed.message.trim().slice(0, 500);
-    }
+    const candidates = [typeof parsed.error === "string" ? parsed.error : parsed.error?.message, parsed.message];
+    const msg = candidates.find((v): v is string => typeof v === "string" && v.trim().length > 0);
+    if (msg) return msg.trim().slice(0, 500);
   } catch {
     // Plain text error response
   }
-  return raw.trim().slice(0, 500);
+  return raw.slice(0, 500);
 }
 
 function parseReferenceImages(raw: unknown): Array<{ bytes: Uint8Array; mediaType: string; filename: string }> {
@@ -255,6 +244,139 @@ function synthesizeSilentWav(durationMs = 200): Uint8Array {
   return new Uint8Array(buf);
 }
 
+/** OpenAI base for media calls: the tenant's own endpoint, else the platform's (`MEDIA_OPENAI_BASE_URL`, tests). */
+function openAiBase(env: Env, cred: { apiKey?: string | null; baseUrl?: string | null } | null | undefined): string {
+  // The tenant's endpoint; on the platform key OpenAI itself (a loopback override only in tests).
+  const base = cred ? cred.baseUrl || "https://api.openai.com/v1" : testOverrideUrl(env, env.MEDIA_OPENAI_BASE_URL) || "https://api.openai.com/v1";
+  return base.replace(/\/+$/, "");
+}
+
+interface ResolvedOpenAiMedia {
+  apiKey: string | undefined;
+  platformKey: boolean;
+  base: string;
+  useUpstream: boolean;
+}
+
+async function resolveOpenAiMedia(
+  env: Env,
+  tenantId: string,
+  opts: {
+    missingKeyMessage: string;
+    model?: string;
+    checkPlatformPrice?: () => void;
+    validateUpstream?: () => void;
+  },
+): Promise<ResolvedOpenAiMedia> {
+  const tenantStub = getTenantStub(env, tenantId);
+  const cred = await tenantStub.getProviderSecret("openai");
+  const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
+  const platformKey = !cred;
+  const mock = opts.model !== undefined && isMockModel(opts.model);
+  if (opts.model !== undefined) {
+    await assertMockModelAllowed(env, opts.model, () => tenantStub.mockModelsAllowed());
+  }
+  if (!mock && !apiKey) {
+    throw new ApiError(503, "missing_provider_key", opts.missingKeyMessage);
+  }
+  const useUpstream = !mock;
+  if (useUpstream && platformKey) opts.checkPlatformPrice?.();
+  if (useUpstream) opts.validateUpstream?.();
+  if (useUpstream && platformKey && opts.checkPlatformPrice) {
+    await assertPlatformBalance(env, tenantId);
+  }
+  return { apiKey, platformKey, base: openAiBase(env, cred), useUpstream };
+}
+
+async function postOpenAiMedia(
+  media: { base: string; apiKey: string },
+  path: string,
+  body: FormData | Record<string, unknown>,
+  opts: { errorCode: string; label: string; preserve5xxStatus?: boolean },
+): Promise<Response> {
+  const isForm = body instanceof FormData;
+  let upstream: Response;
+  try {
+    upstream = await fetch(`${media.base}${path}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${media.apiKey}`,
+        ...(isForm ? {} : { "Content-Type": "application/json" }),
+      },
+      body: isForm ? body : JSON.stringify(body),
+      signal: withDeadline(EGRESS_DEADLINES.mediaMs),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : `Upstream ${opts.label} request failed`;
+    throw new ApiError(502, opts.errorCode, msg);
+  }
+  if (!upstream.ok) {
+    const errMsg = await extractUpstreamErrorMessage(upstream, `Upstream ${opts.label} failed (${upstream.status})`);
+    const status = !opts.preserve5xxStatus && upstream.status >= 500 ? 502 : upstream.status;
+    throw new ApiError(status, opts.errorCode, errMsg);
+  }
+  return upstream;
+}
+
+async function readUpstreamJson<T>(res: Response, errorCode: string, fallback: string): Promise<T> {
+  try {
+    return (await res.json()) as T;
+  } catch (err) {
+    throw new ApiError(502, errorCode, err instanceof Error ? err.message : fallback);
+  }
+}
+
+async function putMediaObject(
+  env: Env,
+  tenantId: string,
+  key: string,
+  bytes: Uint8Array,
+  contentType: string,
+  customMetadata: Record<string, string>,
+): Promise<void> {
+  const bucket = requireProductionBinding(env, "MEDIA_BUCKET", env.MEDIA_BUCKET);
+  if (!bucket) return;
+  await abuseMeteredBucket(env, tenantId, bucket).put(key, bytes, {
+    httpMetadata: { contentType },
+    customMetadata,
+  });
+}
+
+async function settleMediaUsage(
+  env: Env,
+  tenantId: string,
+  platformKey: boolean,
+  usage: {
+    refId: string;
+    model: string;
+    inputTokens: number;
+    outputTokens?: number;
+    costUsd: number;
+    note: string;
+    action?: string;
+  },
+): Promise<void> {
+  // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
+  // Tenants on their own OpenAI key pay the provider directly: the platform charge is $0 (catalog cost
+  // stays in the response for the caller's information), and usage is recorded as own-key.
+  await settleUsageNow(
+    env,
+    tenantId,
+    {
+      responseCount: 0,
+      refId: usage.refId,
+      model: usage.model,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens ?? 0,
+      vmMs: 0,
+      costUsd: platformKey ? usage.costUsd : 0,
+      note: usage.note,
+      ...(platformKey ? {} : { byok: true }),
+    },
+    usage.action ?? usage.note,
+  );
+}
+
 export async function handleTranscriptionRequest(
   env: Env,
   tenantId: string,
@@ -268,85 +390,55 @@ export async function handleTranscriptionRequest(
   let hintText = "";
   let language = "";
 
+  const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
   if (ct.includes("multipart/form-data")) {
     const form = await req.formData();
     const fileEntry = form.get("file");
     if (fileEntry && typeof fileEntry === "object" && "arrayBuffer" in fileEntry) {
       audioBytes = new Uint8Array(await fileEntry.arrayBuffer());
-      if ("name" in fileEntry && typeof fileEntry.name === "string" && fileEntry.name.trim()) {
-        explicitFilename = fileEntry.name.trim();
-      }
-      if ("type" in fileEntry && typeof fileEntry.type === "string" && fileEntry.type.trim()) {
-        explicitContentType = fileEntry.type.trim();
-      }
+      if ("name" in fileEntry) explicitFilename = str(fileEntry.name);
+      if ("type" in fileEntry) explicitContentType = str(fileEntry.type);
     }
-    const m = form.get("model");
-    if (typeof m === "string" && m.trim()) model = m.trim();
+    model = str(form.get("model")) ?? model;
+    language = str(form.get("language")) ?? language;
     const prompt = form.get("prompt");
     if (typeof prompt === "string") hintText = prompt;
-    const lang = form.get("language");
-    if (typeof lang === "string" && lang.trim()) language = lang.trim();
   } else {
-    const json = (await req.json().catch(() => ({}))) as {
-      audioBase64?: unknown;
-      filename?: unknown;
-      contentType?: unknown;
-      mimeType?: unknown;
-      model?: unknown;
-      prompt?: unknown;
-      language?: unknown;
-      text?: unknown;
-    };
-    if (typeof json.audioBase64 === "string" && json.audioBase64.trim()) {
-      audioBytes = decodeBase64(json.audioBase64, "audioBase64");
-    }
-    if (typeof json.filename === "string" && json.filename.trim()) {
-      explicitFilename = json.filename.trim();
-    }
-    if (typeof json.contentType === "string" && json.contentType.trim()) {
-      explicitContentType = json.contentType.trim();
-    } else if (typeof json.mimeType === "string" && json.mimeType.trim()) {
-      explicitContentType = json.mimeType.trim();
-    }
-    if (typeof json.model === "string" && json.model.trim()) model = json.model.trim();
-    if (typeof json.language === "string" && json.language.trim()) language = json.language.trim();
-    if (typeof json.text === "string") hintText = json.text;
-    else if (typeof json.prompt === "string") hintText = json.prompt;
+    const json = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+    const rawB64 = str(json.audioBase64);
+    if (rawB64) audioBytes = decodeBase64(rawB64, "audioBase64");
+    explicitFilename = str(json.filename);
+    explicitContentType = str(json.contentType) ?? str(json.mimeType);
+    model = str(json.model) ?? model;
+    language = str(json.language) ?? language;
+    hintText = typeof json.text === "string" ? json.text : typeof json.prompt === "string" ? json.prompt : "";
   }
 
   const { filename, contentType } = resolveAudioFileMeta(explicitFilename, explicitContentType);
   const mediaId = randomId("aud", 8);
-
-  const tenantStub = getTenantStub(env, tenantId);
-  const cred = await tenantStub.getProviderSecret("openai");
-  const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
-  const platformKey = !cred;
-  const mock = isMockModel(model);
-  await assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
-  // No key is an error, never a made-up transcript.
-  if (!mock && !apiKey) throw new ApiError(503, "missing_provider_key", "No OpenAI API key is configured for transcription");
-  const useUpstream = !mock;
   const ratePerMinute = TRANSCRIPTION_USD_PER_MINUTE[model];
-  if (useUpstream && platformKey && ratePerMinute === undefined) {
-    throw new ApiError(400, "model_price_unknown", `Transcription model '${model}' has no known price on platform credits; use ${Object.keys(TRANSCRIPTION_USD_PER_MINUTE).join(", ")}, or your own OpenAI key`);
-  }
 
-  if (useUpstream && audioBytes.byteLength === 0) {
-    throw new ApiError(400, "invalid_request", "Audio file is required");
-  }
-  if (useUpstream && platformKey) {
-    await assertPlatformBalance(env, tenantId);
-  }
+  // No key is an error, never a made-up transcript.
+  const media = await resolveOpenAiMedia(env, tenantId, {
+    missingKeyMessage: "No OpenAI API key is configured for transcription",
+    model,
+    checkPlatformPrice: () => {
+      if (ratePerMinute === undefined) {
+        throw new ApiError(400, "model_price_unknown", `Transcription model '${model}' has no known price on platform credits; use ${Object.keys(TRANSCRIPTION_USD_PER_MINUTE).join(", ")}, or your own OpenAI key`);
+      }
+    },
+    validateUpstream: () => {
+      if (audioBytes.byteLength === 0) throw new ApiError(400, "invalid_request", "Audio file is required");
+    },
+  });
 
-  if (requireProductionBinding(env, "MEDIA_BUCKET", env.MEDIA_BUCKET)) {
-    await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET!).put(`${tenantId}/transcriptions/${mediaId}/${filename}`, audioBytes, {
-      httpMetadata: { contentType },
-      customMetadata: { tenantId, model, createdAt: String(Date.now()) },
-    });
-  }
+  await putMediaObject(env, tenantId, `${tenantId}/transcriptions/${mediaId}/${filename}`, audioBytes, contentType, {
+    tenantId,
+    model,
+    createdAt: String(Date.now()),
+  });
 
-  if (useUpstream && apiKey) {
-    const base = openAiBase(env, cred);
+  if (media.useUpstream && media.apiKey) {
     const fd = new FormData();
     fd.append("file", new Blob([audioBytes as BufferSource], { type: contentType }), filename);
     fd.append("model", model);
@@ -354,35 +446,20 @@ export async function handleTranscriptionRequest(
     if (hintText) fd.append("prompt", hintText);
     if (language) fd.append("language", language);
 
-    let upstream: Response;
-    try {
-      upstream = await fetch(`${base}/audio/transcriptions`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}` },
-        body: fd,
-        signal: withDeadline(EGRESS_DEADLINES.mediaMs),
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Upstream transcription request failed";
-      throw new ApiError(502, "transcription_failed", msg);
-    }
-
-    if (!upstream.ok) {
-      const errMsg = await extractUpstreamErrorMessage(
-        upstream,
-        `Upstream transcription failed (${upstream.status})`,
-      );
-      throw new ApiError(upstream.status, "transcription_failed", errMsg);
-    }
-
-    const data = (await upstream.json()) as {
-      text?: string;
-      language?: string | null;
-      duration?: number;
-    };
+    const upstream = await postOpenAiMedia(
+      { base: media.base, apiKey: media.apiKey },
+      "/audio/transcriptions",
+      fd,
+      { errorCode: "transcription_failed", label: "transcription", preserve5xxStatus: true },
+    );
+    const data = await readUpstreamJson<{ text?: string; language?: string | null; duration?: number }>(
+      upstream,
+      "transcription_failed",
+      "Failed to read upstream transcription response",
+    );
     const rawDuration = Number(data.duration);
     const durationSeconds = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null;
-    if (platformKey && durationSeconds === null) {
+    if (media.platformKey && durationSeconds === null) {
       // The price is per minute of audio: without the provider's duration there is nothing true to bill.
       console.error(JSON.stringify({ event: "transcription_duration_unknown", tenantId, model, refId: `tr:${mediaId}` }));
       throw new ApiError(502, "transcription_duration_unknown", "The provider reported no audio duration, so the transcription cannot be billed");
@@ -391,20 +468,13 @@ export async function handleTranscriptionRequest(
       ? Number(((durationSeconds / 60) * ratePerMinute).toFixed(8))
       : 0;
 
-    // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
-    // Tenants on their own OpenAI key pay the provider directly: the platform charge is $0 (catalog cost
-    // stays in the response for the caller's information), and usage is recorded as own-key.
-    await settleUsageNow(env, tenantId, {
-      responseCount: 0,
+    await settleMediaUsage(env, tenantId, media.platformKey, {
       refId: `tr:${mediaId}`,
       model,
       inputTokens: 0,
-      outputTokens: 0,
-      vmMs: 0,
-      costUsd: platformKey ? costUsd : 0,
+      costUsd,
       note: "POST /v2/transcriptions",
-      ...(platformKey ? {} : { byok: true }),
-    }, "POST /v2/transcriptions");
+    });
 
     return jsonResponse({
       id: mediaId,
@@ -425,13 +495,6 @@ export async function handleTranscriptionRequest(
     model,
     costUsd: 0,
   });
-}
-
-/** OpenAI base for media calls: the tenant's own endpoint, else the platform's (`MEDIA_OPENAI_BASE_URL`, tests). */
-function openAiBase(env: Env, cred: { apiKey?: string | null; baseUrl?: string | null } | null | undefined): string {
-  // The tenant's endpoint; on the platform key OpenAI itself (a loopback override only in tests).
-  const base = cred ? cred.baseUrl || "https://api.openai.com/v1" : testOverrideUrl(env, env.MEDIA_OPENAI_BASE_URL) || "https://api.openai.com/v1";
-  return base.replace(/\/+$/, "");
 }
 
 
@@ -478,80 +541,45 @@ export async function handleSpeechRequest(
   const voice = body.voice || "alloy";
   const mediaId = randomId("tts", 8);
 
-  const cred = await getTenantStub(env, tenantId).getProviderSecret("openai");
-  const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
-  const platformKey = !cred;
-  const mock = isMockModel(model);
-  await assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
   // No key is an error, never a silent clip.
-  if (!mock && !apiKey) throw new ApiError(503, "missing_provider_key", "No OpenAI API key is configured for speech");
-  const useUpstream = !mock;
-  if (useUpstream && platformKey && speechCostUsd(model, 0) === null) {
-    throw new ApiError(400, "model_price_unknown", `Speech model '${model}' has no known price on platform credits; use ${Object.keys(SPEECH_USD_PER_MILLION_CHARS).join(", ")}, or your own OpenAI key`);
-  }
-
-  if (useUpstream && platformKey) {
-    await assertPlatformBalance(env, tenantId);
-  }
+  const media = await resolveOpenAiMedia(env, tenantId, {
+    missingKeyMessage: "No OpenAI API key is configured for speech",
+    model,
+    checkPlatformPrice: () => {
+      if (speechCostUsd(model, 0) === null) {
+        throw new ApiError(400, "model_price_unknown", `Speech model '${model}' has no known price on platform credits; use ${Object.keys(SPEECH_USD_PER_MILLION_CHARS).join(", ")}, or your own OpenAI key`);
+      }
+    },
+  });
 
   let audioBytes: Uint8Array;
   let contentType: string;
   let costUsd = 0;
 
-  if (useUpstream && apiKey) {
-    let upstream: Response;
-    try {
-      const base = openAiBase(env, cred);
-      upstream = await fetch(`${base}/audio/speech`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model,
-          voice,
-          input: speechInput,
-          response_format: body.format ?? "mp3",
-        }),
-        signal: withDeadline(EGRESS_DEADLINES.mediaMs),
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Upstream speech request failed";
-      throw new ApiError(502, "speech_failed", msg);
-    }
-    if (!upstream.ok) {
-      const errMsg = await extractUpstreamErrorMessage(upstream, `Upstream speech failed (${upstream.status})`);
-      throw new ApiError(upstream.status >= 500 ? 502 : upstream.status, "speech_failed", errMsg);
-    }
+  if (media.useUpstream && media.apiKey) {
+    const upstream = await postOpenAiMedia(
+      { base: media.base, apiKey: media.apiKey },
+      "/audio/speech",
+      { model, voice, input: speechInput, response_format: body.format ?? "mp3" },
+      { errorCode: "speech_failed", label: "speech" },
+    );
     audioBytes = new Uint8Array(await upstream.arrayBuffer());
     contentType = upstream.headers.get("content-type") || "audio/mpeg";
-    // Tenants on their own OpenAI key pay the provider directly (usage is still metered, like voice calls).
-    costUsd = platformKey ? speechCostUsd(model, speechInput.length)! : 0;
-    // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
-    await settleUsageNow(env, tenantId, {
-      responseCount: 0,
+    costUsd = media.platformKey ? speechCostUsd(model, speechInput.length)! : 0;
+    await settleMediaUsage(env, tenantId, media.platformKey, {
       refId: `tts:${mediaId}`,
       model,
       inputTokens: speechInput.length,
-      outputTokens: 0,
-      vmMs: 0,
       costUsd,
       note: "POST /v2/speech",
-      ...(platformKey ? {} : { byok: true }),
-    }, "POST /v2/speech");
+    });
   } else {
     // A mock model only (refused in production): a silent clip, never billed.
     audioBytes = synthesizeSilentWav(250);
     contentType = "audio/wav";
   }
 
-  if (requireProductionBinding(env, "MEDIA_BUCKET", env.MEDIA_BUCKET)) {
-    await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET!).put(`speech/${mediaId}`, audioBytes, {
-      httpMetadata: { contentType },
-      customMetadata: { tenantId, voice, model },
-    });
-  }
+  await putMediaObject(env, tenantId, `speech/${mediaId}`, audioBytes, contentType, { tenantId, voice, model });
 
   return new Response(audioBytes as BufferSource, {
     status: 200,
@@ -588,149 +616,91 @@ export async function handleImageGenerateRequest(
   const referenceImages = parseReferenceImages(body.images);
 
   const imageId = randomId("img", 8);
-  const tenantStub = getTenantStub(env, tenantId);
-  const cred = await tenantStub.getProviderSecret("openai");
-  const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
-  const platformKey = !cred;
   // The requested model exactly; with none, the documented default. Never rewritten to another model.
   const model = requestedModel || DEFAULT_IMAGE_MODEL;
-  const mock = isMockModel(model);
-  await assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
-  // No key is an error, never a placeholder image.
-  if (!mock && !apiKey) throw new ApiError(503, "missing_provider_key", "No OpenAI API key is configured for images");
-  const useUpstream = !mock;
   const imagePrice = IMAGE_TOKEN_PRICES[model];
-  if (useUpstream && platformKey && !imagePrice) {
-    throw new ApiError(400, "image_model_unsupported", `Image model '${model}' is not offered on platform credits; use ${Object.keys(IMAGE_TOKEN_PRICES).join(", ")}, or your own OpenAI key`);
-  }
 
-  if (useUpstream && platformKey) {
-    await assertPlatformBalance(env, tenantId);
-  }
+  // No key is an error, never a placeholder image.
+  const media = await resolveOpenAiMedia(env, tenantId, {
+    missingKeyMessage: "No OpenAI API key is configured for images",
+    model,
+    checkPlatformPrice: () => {
+      if (!imagePrice) {
+        throw new ApiError(400, "image_model_unsupported", `Image model '${model}' is not offered on platform credits; use ${Object.keys(IMAGE_TOKEN_PRICES).join(", ")}, or your own OpenAI key`);
+      }
+    },
+  });
 
   let imageBytes: Uint8Array = MINIMAL_PNG_BYTES;
   let usageTokens = { inputTokens: 0, outputTokens: 0 };
   let costUsd = 0;
 
-  if (useUpstream && apiKey) {
-    const base = openAiBase(env, cred);
+  if (media.useUpstream && media.apiKey) {
     const modelLower = model.toLowerCase();
     const isGptImageModel = modelLower.startsWith("gpt-image-") || modelLower.includes("/gpt-image-");
-
-    let upstream: Response;
-    try {
-      if (referenceImages.length > 0) {
-        const fd = new FormData();
-        const fieldName = referenceImages.length === 1 ? "image" : "image[]";
-        for (const img of referenceImages) {
-          fd.append(fieldName, new Blob([img.bytes as BufferSource], { type: img.mediaType }), img.filename);
-        }
-        fd.append("model", model);
-        fd.append("prompt", prompt);
-        fd.append("size", size);
-        if (quality) fd.append("quality", quality);
-        if (background) fd.append("background", background);
-        if (!isGptImageModel) fd.append("response_format", "b64_json");
-
-        upstream = await fetch(`${base}/images/edits`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${apiKey}` },
-          body: fd,
-          signal: withDeadline(EGRESS_DEADLINES.mediaMs),
-        });
-      } else {
-        const payload: Record<string, unknown> = {
-          model,
-          prompt,
-          size,
-        };
-        if (!isGptImageModel) {
-          payload.response_format = "b64_json";
-        }
-        if (quality) payload.quality = quality;
-        if (background) payload.background = background;
-
-        upstream = await fetch(`${base}/images/generations`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(payload),
-          signal: withDeadline(EGRESS_DEADLINES.mediaMs),
-        });
+    const fields: Record<string, string> = {
+      model,
+      prompt,
+      size,
+      ...(quality ? { quality } : {}),
+      ...(background ? { background } : {}),
+      ...(isGptImageModel ? {} : { response_format: "b64_json" }),
+    };
+    let reqBody: FormData | Record<string, unknown> = fields;
+    if (referenceImages.length > 0) {
+      const fd = new FormData();
+      const fieldName = referenceImages.length === 1 ? "image" : "image[]";
+      for (const img of referenceImages) {
+        fd.append(fieldName, new Blob([img.bytes as BufferSource], { type: img.mediaType }), img.filename);
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Upstream image request failed";
-      throw new ApiError(502, "image_generation_failed", msg);
+      for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+      reqBody = fd;
     }
 
-    if (!upstream.ok) {
-      const errMsg = await extractUpstreamErrorMessage(
-        upstream,
-        `Upstream image generation failed (${upstream.status})`,
-      );
-      throw new ApiError(upstream.status >= 500 ? 502 : upstream.status, "image_generation_failed", errMsg);
-    }
+    const upstream = await postOpenAiMedia(
+      { base: media.base, apiKey: media.apiKey },
+      referenceImages.length > 0 ? "/images/edits" : "/images/generations",
+      reqBody,
+      { errorCode: "image_generation_failed", label: "image generation" },
+    );
+    const json = await readUpstreamJson<{
+      data?: Array<{ b64_json?: string; url?: string }>;
+      usage?: ImageUsage;
+    }>(upstream, "image_generation_failed", "Failed to read upstream image response");
 
-    let json: { data?: Array<{ b64_json?: string; url?: string }>; usage?: ImageUsage };
-    try {
-      json = (await upstream.json()) as {
-        data?: Array<{ b64_json?: string; url?: string }>;
-        usage?: ImageUsage;
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to read upstream image response";
-      throw new ApiError(502, "image_generation_failed", msg);
-    }
     // Billed per token from the provider's usage; a platform image without usage is not billed at a guess.
     const billed = imagePrice ? imageCostUsd(imagePrice, json.usage) : null;
-    if (platformKey && billed === null) {
+    if (media.platformKey && billed === null) {
       console.error(JSON.stringify({ event: "image_cost_unreported", tenantId, model, refId: `img:${imageId}` }));
       throw new ApiError(502, "image_cost_unreported", "The provider reported no token usage for the image, so it cannot be billed");
     }
     costUsd = billed?.costUsd ?? 0;
     usageTokens = billed ? { inputTokens: billed.inputTokens, outputTokens: billed.outputTokens } : usageTokens;
     if (costUsd > 0) {
-      // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
-      // The provider bills the generation once it answered with usage, so the charge settles here, before the image is
-      // downloaded, validated or written to R2: a later failure still bills what was used (#1442). A client retry is
-      // a new generation and a new charge.
-      // Tenants on their own OpenAI key pay the provider directly: the platform charge is $0 (catalog cost
-      // stays in the response for the caller's information), and usage is recorded as own-key.
-      await settleUsageNow(env, tenantId, {
-        responseCount: 0,
+      // MONEY: the provider bills the generation once it answered with usage, so the charge settles here, before
+      // download, validation or R2 write: a later failure still bills what was used (#1442).
+      await settleMediaUsage(env, tenantId, media.platformKey, {
         refId: `img:${imageId}`,
         model,
         inputTokens: usageTokens.inputTokens,
         outputTokens: usageTokens.outputTokens,
-        vmMs: 0,
-        costUsd: platformKey ? costUsd : 0,
+        costUsd,
         note: referenceImages.length > 0 ? "POST /v2/images (edit)" : "POST /v2/images",
-        ...(platformKey ? {} : { byok: true }),
-      }, "POST /v2/images");
+        action: "POST /v2/images",
+      });
     }
     const first = json.data?.[0];
     if (typeof first?.b64_json === "string" && first.b64_json.trim()) {
       imageBytes = decodeBase64(first.b64_json, "upstream image b64_json");
     } else if (typeof first?.url === "string" && first.url.trim()) {
-      let imgRes: Response;
       try {
-        imgRes = await fetch(first.url, { signal: withDeadline(EGRESS_DEADLINES.imageDownloadMs) });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "Failed to download generated image";
-        throw new ApiError(502, "image_generation_failed", msg);
-      }
-      if (!imgRes.ok) {
-        throw new ApiError(502, "image_generation_failed", `Failed to download generated image (${imgRes.status})`);
-      }
-      try {
+        const imgRes = await fetch(first.url, { signal: withDeadline(EGRESS_DEADLINES.imageDownloadMs) });
+        if (!imgRes.ok) throw new Error(`Failed to download generated image (${imgRes.status})`);
         imageBytes = await readResponseBytesBounded(imgRes, EGRESS_DEADLINES.imageDownloadBytes);
       } catch (err) {
-        if (err instanceof ResponseTooLargeError) {
-          throw new ApiError(502, "image_generation_failed", `Generated image exceeds ${err.maxBytes} bytes`);
-        }
-        const msg = err instanceof Error ? err.message : "Failed to download generated image";
+        const msg = err instanceof ResponseTooLargeError
+          ? `Generated image exceeds ${err.maxBytes} bytes`
+          : err instanceof Error ? err.message : "Failed to download generated image";
         throw new ApiError(502, "image_generation_failed", msg);
       }
     } else {
@@ -746,17 +716,12 @@ export async function handleImageGenerateRequest(
   }
   const contentType = header.mimeType;
 
-  if (requireProductionBinding(env, "MEDIA_BUCKET", env.MEDIA_BUCKET)) {
-    await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET!).put(`images/${imageId}`, imageBytes, {
-      httpMetadata: { contentType },
-      customMetadata: {
-        tenantId,
-        prompt: prompt.slice(0, 256),
-        model,
-        createdAt: String(Date.now()),
-      },
-    });
-  }
+  await putMediaObject(env, tenantId, `images/${imageId}`, imageBytes, contentType, {
+    tenantId,
+    prompt: prompt.slice(0, 256),
+    model,
+    createdAt: String(Date.now()),
+  });
 
   return jsonResponse({
     id: imageId,
@@ -787,13 +752,15 @@ export async function handleImageGetRequest(
   });
   if (obj.customMetadata?.source === "upload") {
     let maxAge = MEDIA_SIGNED_URL_TTL_SECONDS;
-    const hasSignedParams = Boolean(signed?.exp && signed?.sig);
     if (tenantId && ownerTenant === tenantId && !signed?.requireSignedUrl) {
       // Authorized owner tenant with media-read scope
-    } else if (hasSignedParams && ownerTenant) {
-      const verified = await verifyMediaUrlSignature(env, imageId, ownerTenant, signed?.exp, signed?.sig);
-      if (!verified.valid) {
-        if (tenantId && ownerTenant !== tenantId) {
+    } else {
+      const verified =
+        signed?.exp && signed?.sig && ownerTenant
+          ? await verifyMediaUrlSignature(env, imageId, ownerTenant, signed.exp, signed.sig)
+          : null;
+      if (!verified?.valid) {
+        if (tenantId && (!ownerTenant || ownerTenant !== tenantId)) {
           throw new ApiError(404, "media_not_found", `Media '${imageId}' not found`);
         }
         if (signed?.requireSignedUrl) {
@@ -802,14 +769,6 @@ export async function handleImageGetRequest(
         throw new ApiError(401, "unauthorized", "Authentication or valid signed URL required for uploaded media");
       }
       maxAge = Math.min(MEDIA_SIGNED_URL_TTL_SECONDS, verified.remainingSeconds);
-    } else {
-      if (tenantId && (!ownerTenant || ownerTenant !== tenantId)) {
-        throw new ApiError(404, "media_not_found", `Media '${imageId}' not found`);
-      }
-      if (signed?.requireSignedUrl) {
-        throw new ApiError(403, "forbidden", "Missing required scope: media:read");
-      }
-      throw new ApiError(401, "unauthorized", "Authentication or valid signed URL required for uploaded media");
     }
     headers.set("Cache-Control", `private, max-age=${maxAge}`);
     headers.set("Vary", "Authorization");
@@ -857,35 +816,17 @@ export async function handleImageModerationRequest(
     throw new ApiError(413, "payload_too_large", "Image exceeds 5 MiB moderation limit");
   }
 
-  const cred = await getTenantStub(env, tenantId).getProviderSecret("openai");
-  const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
-  if (!apiKey) {
-    throw new ApiError(503, "missing_provider_key", "OpenAI API key is not configured for image moderation");
-  }
-
-  const base = openAiBase(env, cred);
-  const dataUrl = `data:${rawCt};base64,${bytesToBase64(new Uint8Array(buf))}`;
-  const upstream = await fetch(`${base}/moderations`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "omni-moderation-latest",
-      input: [{ type: "image_url", image_url: { url: dataUrl } }],
-    }),
-    signal: withDeadline(EGRESS_DEADLINES.mediaMs),
+  const media = await resolveOpenAiMedia(env, tenantId, {
+    missingKeyMessage: "OpenAI API key is not configured for image moderation",
   });
-  if (!upstream.ok) {
-    const detail = await upstream.text().catch(() => "");
-    throw new ApiError(
-      upstream.status >= 500 ? 502 : upstream.status,
-      "moderation_upstream_error",
-      detail.slice(0, 300) || `Upstream moderation failed (${upstream.status})`,
-    );
-  }
-  const data = (await upstream.json()) as {
+  const dataUrl = `data:${rawCt};base64,${bytesToBase64(new Uint8Array(buf))}`;
+  const upstream = await postOpenAiMedia(
+    { base: media.base, apiKey: media.apiKey! },
+    "/moderations",
+    { model: "omni-moderation-latest", input: [{ type: "image_url", image_url: { url: dataUrl } }] },
+    { errorCode: "moderation_upstream_error", label: "moderation" },
+  );
+  const data = await readUpstreamJson<{
     id?: string;
     model?: string;
     results?: Array<{
@@ -894,7 +835,7 @@ export async function handleImageModerationRequest(
       category_scores?: Record<string, number>;
       category_applied_input_types?: Record<string, string[]>;
     }>;
-  };
+  }>(upstream, "moderation_upstream_error", "Malformed moderation response");
   const first = data.results?.[0];
   if (!data.id || !data.model || !first || typeof first.flagged !== "boolean") {
     throw new ApiError(502, "moderation_upstream_error", "Malformed moderation response");
@@ -1030,14 +971,8 @@ export async function handleVoiceSearchRequest(
     .slice(0, limit)
     .map((v) => {
       const labels: Record<string, string> = {};
-      for (const [k, val] of [
-        ["accent", v.accent],
-        ["gender", v.gender],
-        ["age", v.age],
-        ["descriptive", v.descriptive],
-        ["use_case", v.use_case],
-        ["language", v.language],
-      ] as const) {
+      for (const k of ["accent", "gender", "age", "descriptive", "use_case", "language"] as const) {
+        const val = v[k];
         if (typeof val === "string" && val.trim()) labels[k] = val.trim();
       }
       return {

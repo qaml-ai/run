@@ -48,6 +48,23 @@ const VOICE_FOR: Readonly<Record<string, string>> = Object.freeze(
 );
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+const num = (v: unknown) => (typeof v === "number" ? v : undefined);
+const bool = (v: unknown) => (typeof v === "boolean" ? v : undefined);
+const strOrNull = (v: unknown) => (typeof v === "string" || v === null ? v : undefined);
+
+async function probeSection<T>(
+  apiKey: string | undefined,
+  fn: () => Promise<T>,
+  needsKey = true,
+): Promise<({ ok: true } & T) | { ok: false; error: string }> {
+  if (needsKey && !apiKey) return { ok: false, error: "ELEVENLABS_API_KEY is not configured" };
+  try {
+    return { ok: true, ...(await fn()) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
 
 export function terminationReasonToEnd(text: string): "max_duration" | "client" | "agent" | "provider" {
   if (/max call duration/i.test(text)) return "max_duration";
@@ -243,12 +260,11 @@ export function elevenlabsCalls(env: Env, origin: string) {
         status?: unknown;
         metadata?: { call_duration_secs?: unknown; termination_reason?: unknown };
       }>(apiKey, "get conversation", `/v1/convai/conversations/${encodeURIComponent(conversationId)}`);
-      const duration = result?.metadata?.call_duration_secs;
+      const duration = num(result?.metadata?.call_duration_secs);
       return {
-        durationSeconds: typeof duration === "number" && Number.isFinite(duration) ? Math.max(0, duration) : undefined,
-        status: typeof result?.status === "string" ? result.status : undefined,
-        terminationReason:
-          typeof result?.metadata?.termination_reason === "string" ? result.metadata.termination_reason : undefined,
+        durationSeconds: duration !== undefined && Number.isFinite(duration) ? Math.max(0, duration) : undefined,
+        status: str(result?.status),
+        terminationReason: str(result?.metadata?.termination_reason),
       };
     },
     async agentFor(agentId: string): Promise<{ keyHash: string; toolSecret: string } | undefined> {
@@ -272,7 +288,7 @@ export function elevenlabsCalls(env: Env, origin: string) {
         : 10;
       const cursor = options?.cursor?.trim() || undefined;
 
-      type AgentDetailResponse = {
+      type AgentDetail = {
         agent_id?: string;
         name?: string;
         archived?: boolean;
@@ -286,269 +302,187 @@ export function elevenlabsCalls(env: Env, origin: string) {
         };
       };
 
-      const fetchDetail = async (agentId: string): Promise<
-        | { ok: true; detail: AgentDetailResponse }
-        | { ok: false; missing: boolean; error: string }
-      > => {
-        if (!apiKey) return { ok: false, missing: false, error: "No ElevenLabs API key configured" };
-        try {
-          const detail = await api<AgentDetailResponse>(
-            apiKey,
-            `get agent ${agentId}`,
-            `/v1/convai/agents/${encodeURIComponent(agentId)}`,
+      const [subscription, agentsListResult, conversations, cacheResult] = await Promise.all([
+        probeSection(apiKey, async () => {
+          const sub = (await api<Record<string, unknown>>(apiKey!, "get subscription", "/v1/user/subscription")) ?? {};
+          const characterCount = num(sub.character_count);
+          const characterLimit = num(sub.character_limit);
+          const canExtendCharacterLimit = bool(sub.can_extend_character_limit);
+          const nextResetUnix = num(sub.next_character_count_reset_unix);
+          const hasCounts = characterCount !== undefined && characterLimit !== undefined;
+          return {
+            tier: str(sub.tier),
+            status: str(sub.status),
+            characterCount,
+            characterLimit,
+            charactersRemaining: hasCounts ? Math.max(0, characterLimit - characterCount) : undefined,
+            percentUsed: hasCounts && characterLimit > 0 ? Math.round((characterCount / characterLimit) * 10000) / 100 : undefined,
+            quotaExhausted: hasCounts && characterCount >= characterLimit && canExtendCharacterLimit === false,
+            nextCharacterCountResetUnix: nextResetUnix,
+            nextCharacterCountResetAt: nextResetUnix !== undefined ? new Date(nextResetUnix * 1000).toISOString() : undefined,
+            canExtendCharacterLimit,
+            allowedToExtendCharacterLimit: bool(sub.allowed_to_extend_character_limit),
+            currency: strOrNull(sub.currency),
+            billingPeriod: strOrNull(sub.billing_period),
+            characterRefreshPeriod: strOrNull(sub.character_refresh_period),
+            nextInvoice: sub.next_invoice ?? undefined,
+          };
+        }),
+        probeSection(apiKey, async () => {
+          const list = await api<{
+            agents?: Array<{ agent_id?: string; name?: string; archived?: boolean; created_at_unix_secs?: number; last_call_time_unix_secs?: number }>;
+            has_more?: boolean;
+          }>(apiKey!, "list agents", "/v1/convai/agents?page_size=20");
+          return { agents: list?.agents ?? [], hasMore: Boolean(list?.has_more) };
+        }),
+        probeSection(apiKey, async () => {
+          const query = new URLSearchParams({ page_size: String(conversationsPageSize), ...(cursor ? { cursor } : {}) });
+          const list = await api<{
+            conversations?: Array<{
+              conversation_id?: string;
+              agent_id?: string;
+              agent_name?: string;
+              status?: string;
+              call_successful?: string;
+              start_time_unix_secs?: number;
+              call_duration_secs?: number;
+              message_count?: number;
+            }>;
+            has_more?: boolean;
+            next_cursor?: string | null;
+          }>(apiKey!, "list conversations", `/v1/convai/conversations?${query}`);
+          const convs = list?.conversations ?? [];
+          const detailEntries = await Promise.all(
+            convs.slice(0, 3).map(async (c) =>
+              c.conversation_id
+                ? ([
+                    c.conversation_id,
+                    await api<Record<string, unknown>>(
+                      apiKey!,
+                      `get conversation ${c.conversation_id}`,
+                      `/v1/convai/conversations/${encodeURIComponent(c.conversation_id)}`,
+                    ).catch(() => undefined),
+                  ] as const)
+                : undefined,
+            ),
           );
-          return { ok: true, detail: detail ?? {} };
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          return { ok: false, missing: /HTTP 404\b/.test(msg), error: msg };
-        }
-      };
-
-      const [subscriptionResult, agentsListResult, conversationsResult, cacheResult] = await Promise.all([
-        (async () => {
-          if (!apiKey) return { ok: false as const, error: "ELEVENLABS_API_KEY is not configured" };
-          try {
-            const sub = await api<Record<string, unknown>>(apiKey, "get subscription", "/v1/user/subscription");
-            const characterCount = typeof sub?.character_count === "number" ? sub.character_count : undefined;
-            const characterLimit = typeof sub?.character_limit === "number" ? sub.character_limit : undefined;
-            const canExtendCharacterLimit =
-              typeof sub?.can_extend_character_limit === "boolean" ? sub.can_extend_character_limit : undefined;
-            const nextResetUnix =
-              typeof sub?.next_character_count_reset_unix === "number"
-                ? sub.next_character_count_reset_unix
-                : undefined;
-            const charactersRemaining =
-              characterCount !== undefined && characterLimit !== undefined
-                ? Math.max(0, characterLimit - characterCount)
-                : undefined;
-            const percentUsed =
-              characterCount !== undefined && characterLimit !== undefined && characterLimit > 0
-                ? Math.round((characterCount / characterLimit) * 10000) / 100
-                : undefined;
-            const quotaExhausted =
-              characterCount !== undefined &&
-              characterLimit !== undefined &&
-              characterCount >= characterLimit &&
-              canExtendCharacterLimit === false;
-            return {
-              ok: true as const,
-              tier: typeof sub?.tier === "string" ? sub.tier : undefined,
-              status: typeof sub?.status === "string" ? sub.status : undefined,
-              characterCount,
-              characterLimit,
-              charactersRemaining,
-              percentUsed,
-              quotaExhausted,
-              nextCharacterCountResetUnix: nextResetUnix,
-              nextCharacterCountResetAt:
-                nextResetUnix !== undefined ? new Date(nextResetUnix * 1000).toISOString() : undefined,
-              canExtendCharacterLimit,
-              allowedToExtendCharacterLimit:
-                typeof sub?.allowed_to_extend_character_limit === "boolean"
-                  ? sub.allowed_to_extend_character_limit
-                  : undefined,
-              currency: typeof sub?.currency === "string" || sub?.currency === null ? sub.currency : undefined,
-              billingPeriod:
-                typeof sub?.billing_period === "string" || sub?.billing_period === null ? sub.billing_period : undefined,
-              characterRefreshPeriod:
-                typeof sub?.character_refresh_period === "string" || sub?.character_refresh_period === null
-                  ? sub.character_refresh_period
-                  : undefined,
-              nextInvoice: sub?.next_invoice ?? undefined,
-            };
-          } catch (err) {
-            return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
-          }
-        })(),
-        (async () => {
-          if (!apiKey) return { ok: false as const, error: "ELEVENLABS_API_KEY is not configured" };
-          try {
-            const list = await api<{
-              agents?: Array<{
-                agent_id?: string;
-                name?: string;
-                archived?: boolean;
-                created_at_unix_secs?: number;
-                last_call_time_unix_secs?: number;
-              }>;
-              has_more?: boolean;
-            }>(apiKey, "list agents", "/v1/convai/agents?page_size=20");
-            return { ok: true as const, agents: list?.agents ?? [], hasMore: Boolean(list?.has_more) };
-          } catch (err) {
-            return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
-          }
-        })(),
-        (async () => {
-          if (!apiKey) return { ok: false as const, error: "ELEVENLABS_API_KEY is not configured" };
-          try {
-            const query = new URLSearchParams({ page_size: String(conversationsPageSize) });
-            if (cursor) query.set("cursor", cursor);
-            const list = await api<{
-              conversations?: Array<{
-                conversation_id?: string;
-                agent_id?: string;
-                agent_name?: string;
-                status?: string;
-                call_successful?: string;
-                start_time_unix_secs?: number;
-                call_duration_secs?: number;
-                message_count?: number;
-              }>;
-              has_more?: boolean;
-              next_cursor?: string | null;
-            }>(apiKey, "list conversations", `/v1/convai/conversations?${query}`);
-            const convs = list?.conversations ?? [];
-            const detailMap = new Map<string, Record<string, unknown>>();
-            await Promise.all(
-              convs.slice(0, 3).map(async (conv) => {
-                if (!conv.conversation_id) return;
-                try {
-                  const detail = await api<Record<string, unknown>>(
-                    apiKey,
-                    `get conversation ${conv.conversation_id}`,
-                    `/v1/convai/conversations/${encodeURIComponent(conv.conversation_id)}`,
-                  );
-                  if (detail) detailMap.set(conv.conversation_id, detail);
-                } catch {
-                  // Best-effort detail lookup
-                }
-              }),
-            );
-            return {
-              ok: true as const,
-              count: convs.length,
-              hasMore: Boolean(list?.has_more),
-              nextCursor: typeof list?.next_cursor === "string" ? list.next_cursor : null,
-              items: convs.map((c) => {
-                const detail = c.conversation_id ? detailMap.get(c.conversation_id) : undefined;
-                const meta = (detail?.metadata ?? undefined) as Record<string, unknown> | undefined;
-                return {
-                  conversationId: c.conversation_id ?? "",
-                  agentId: c.agent_id,
-                  agentName: c.agent_name,
-                  status: (typeof detail?.status === "string" ? detail.status : c.status) ?? undefined,
-                  callSuccessful: c.call_successful,
-                  startTimeUnixSecs: c.start_time_unix_secs,
-                  callDurationSecs: c.call_duration_secs,
-                  messageCount: c.message_count,
-                  terminationReason:
-                    typeof meta?.termination_reason === "string" ? meta.termination_reason : undefined,
-                  failureReason:
-                    typeof detail?.failure_reason === "string"
-                      ? detail.failure_reason
-                      : typeof meta?.error === "string"
-                        ? meta.error
-                        : undefined,
-                  error: meta?.error ?? undefined,
-                };
-              }),
-            };
-          } catch (err) {
-            return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
-          }
-        })(),
-        (async () => {
-          try {
-            const cached = await indexStub.listElevenLabsCache();
-            return { ok: true as const, ...cached };
-          } catch (err) {
-            return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
-          }
-        })(),
+          const detailMap = new Map(
+            detailEntries.filter((e): e is readonly [string, Record<string, unknown>] => Boolean(e?.[1])),
+          );
+          return {
+            count: convs.length,
+            hasMore: Boolean(list?.has_more),
+            nextCursor: str(list?.next_cursor) ?? null,
+            items: convs.map((c) => {
+              const detail = c.conversation_id ? detailMap.get(c.conversation_id) : undefined;
+              const meta = detail?.metadata as Record<string, unknown> | undefined;
+              return {
+                conversationId: c.conversation_id ?? "",
+                agentId: c.agent_id,
+                agentName: c.agent_name,
+                status: str(detail?.status) ?? c.status,
+                callSuccessful: c.call_successful,
+                startTimeUnixSecs: c.start_time_unix_secs,
+                callDurationSecs: c.call_duration_secs,
+                messageCount: c.message_count,
+                terminationReason: str(meta?.termination_reason),
+                failureReason: str(detail?.failure_reason) ?? str(meta?.error),
+                error: meta?.error ?? undefined,
+              };
+            }),
+          };
+        }),
+        probeSection(apiKey, () => indexStub.listElevenLabsCache(), false),
       ]);
 
       // Fetch details for up to 10 agents (prioritizing cached agents, then remote listed agents)
-      const detailIds: string[] = [];
-      const addDetailId = (id?: string) => {
-        if (id && !detailIds.includes(id) && detailIds.length < 10) detailIds.push(id);
-      };
-      if (cacheResult.ok) {
-        for (const a of cacheResult.agents) addDetailId(a.agentId);
-      }
-      if (agentsListResult.ok) {
-        for (const a of agentsListResult.agents) addDetailId(a.agent_id);
-      }
-      const detailsByAgentId = new Map<string, Awaited<ReturnType<typeof fetchDetail>>>();
-      if (apiKey && detailIds.length > 0) {
-        await Promise.all(
-          detailIds.map(async (id) => {
-            detailsByAgentId.set(id, await fetchDetail(id));
-          }),
-        );
-      }
-
-      const agentsOut = agentsListResult.ok
-        ? {
-            ok: true as const,
-            count: agentsListResult.agents.length,
-            hasMore: agentsListResult.hasMore,
-            items: agentsListResult.agents.map((a) => {
-              const res = a.agent_id ? detailsByAgentId.get(a.agent_id) : undefined;
-              const detail = res?.ok ? res.detail : undefined;
-              return {
-                agentId: a.agent_id ?? "",
-                name: a.name ?? detail?.name,
-                archived: detail?.archived ?? a.archived,
-                createdAtUnixSecs: a.created_at_unix_secs,
-                lastCallTimeUnixSecs: a.last_call_time_unix_secs,
-                llm: detail?.conversation_config?.agent?.prompt?.llm,
-                thinkingBudget: detail?.conversation_config?.agent?.prompt?.thinking_budget,
-                ttsModelId: detail?.conversation_config?.tts?.model_id,
-                ttsVoiceId: detail?.conversation_config?.tts?.voice_id,
-                toolCount: detail?.conversation_config?.agent?.prompt?.tool_ids?.length,
-                enableAuth: detail?.platform_settings?.auth?.enable_auth,
-                postCallWebhookId: detail?.platform_settings?.workspace_overrides?.webhooks?.post_call_webhook_id,
-                ...(res && !res.ok ? { detailError: res.error } : {}),
-              };
-            }),
-          }
-        : agentsListResult;
-
-      const cacheOut = cacheResult.ok
-        ? {
-            ok: true as const,
-            platformKeyHashPrefix: keyHash ? keyHash.slice(0, 12) : null,
-            agents: cacheResult.agents.map((a) => {
-              const res = detailsByAgentId.get(a.agentId);
-              const detail = res?.ok ? res.detail : undefined;
-              return {
-                agentId: a.agentId,
-                model: a.model,
-                personaHash: a.personaHash,
-                keyMatchesPlatform: keyHash ? a.keyHash === keyHash : false,
-                createdAt: a.createdAt,
-                lastUsedAt: a.lastUsedAt,
-                ...(res
-                  ? res.ok
-                    ? {
-                        remoteStatus: "ok" as const,
-                        remoteArchived: detail?.archived ?? false,
-                        remoteLlm: detail?.conversation_config?.agent?.prompt?.llm,
-                        remoteTtsModelId: detail?.conversation_config?.tts?.model_id,
-                      }
-                    : {
-                        remoteStatus: res.missing ? ("missing" as const) : ("error" as const),
-                        remoteError: res.error,
-                      }
-                  : {}),
-              };
-            }),
-            webhooks: cacheResult.webhooks.map((w) => ({
-              webhookId: w.webhookId,
-              keyMatchesPlatform: keyHash ? w.keyHash === keyHash : false,
-              createdAt: w.createdAt,
-            })),
-          }
-        : cacheResult;
+      const detailIds = [...new Set([
+        ...(cacheResult.ok ? cacheResult.agents.map((a) => a.agentId) : []),
+        ...(agentsListResult.ok ? agentsListResult.agents.map((a) => a.agent_id).filter((id): id is string => Boolean(id)) : []),
+      ])].slice(0, 10);
+      type AgentDetailResult = { ok: true; detail: AgentDetail } | { ok: false; missing: boolean; error: string };
+      const detailsByAgentId = new Map<string, AgentDetailResult>(
+        apiKey
+          ? await Promise.all(
+              detailIds.map(async (id): Promise<[string, AgentDetailResult]> => {
+                try {
+                  const detail = (await api<AgentDetail>(apiKey, `get agent ${id}`, `/v1/convai/agents/${encodeURIComponent(id)}`)) ?? {};
+                  return [id, { ok: true, detail }];
+                } catch (err) {
+                  const error = err instanceof Error ? err.message : String(err);
+                  return [id, { ok: false, missing: /HTTP 404\b/.test(error), error }];
+                }
+              }),
+            )
+          : [],
+      );
 
       return {
         configured: Boolean(apiKey),
         baseUrl: base,
         publicUrl: publicBase,
-        subscription: subscriptionResult,
-        agents: agentsOut,
-        conversations: conversationsResult,
-        cache: cacheOut,
+        subscription,
+        agents: agentsListResult.ok
+          ? {
+              ok: true as const,
+              count: agentsListResult.agents.length,
+              hasMore: agentsListResult.hasMore,
+              items: agentsListResult.agents.map((a) => {
+                const res = a.agent_id ? detailsByAgentId.get(a.agent_id) : undefined;
+                const d = res?.ok ? res.detail : undefined;
+                const prompt = d?.conversation_config?.agent?.prompt;
+                return {
+                  agentId: a.agent_id ?? "",
+                  name: a.name ?? d?.name,
+                  archived: d?.archived ?? a.archived,
+                  createdAtUnixSecs: a.created_at_unix_secs,
+                  lastCallTimeUnixSecs: a.last_call_time_unix_secs,
+                  llm: prompt?.llm,
+                  thinkingBudget: prompt?.thinking_budget,
+                  ttsModelId: d?.conversation_config?.tts?.model_id,
+                  ttsVoiceId: d?.conversation_config?.tts?.voice_id,
+                  toolCount: prompt?.tool_ids?.length,
+                  enableAuth: d?.platform_settings?.auth?.enable_auth,
+                  postCallWebhookId: d?.platform_settings?.workspace_overrides?.webhooks?.post_call_webhook_id,
+                  ...(res && !res.ok ? { detailError: res.error } : {}),
+                };
+              }),
+            }
+          : agentsListResult,
+        conversations,
+        cache: cacheResult.ok
+          ? {
+              ok: true as const,
+              platformKeyHashPrefix: keyHash ? keyHash.slice(0, 12) : null,
+              agents: cacheResult.agents.map((a) => {
+                const res = detailsByAgentId.get(a.agentId);
+                const d = res?.ok ? res.detail : undefined;
+                return {
+                  agentId: a.agentId,
+                  model: a.model,
+                  personaHash: a.personaHash,
+                  keyMatchesPlatform: keyHash ? a.keyHash === keyHash : false,
+                  createdAt: a.createdAt,
+                  lastUsedAt: a.lastUsedAt,
+                  ...(res
+                    ? res.ok
+                      ? {
+                          remoteStatus: "ok" as const,
+                          remoteArchived: d?.archived ?? false,
+                          remoteLlm: d?.conversation_config?.agent?.prompt?.llm,
+                          remoteTtsModelId: d?.conversation_config?.tts?.model_id,
+                        }
+                      : { remoteStatus: res.missing ? ("missing" as const) : ("error" as const), remoteError: res.error }
+                    : {}),
+                };
+              }),
+              webhooks: cacheResult.webhooks.map((w) => ({
+                webhookId: w.webhookId,
+                keyMatchesPlatform: keyHash ? w.keyHash === keyHash : false,
+                createdAt: w.createdAt,
+              })),
+            }
+          : cacheResult,
       };
     },
     async resetCache(filter?: {

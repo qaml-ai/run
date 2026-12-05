@@ -55,6 +55,7 @@ import {
 } from "../worker/src/pi/models.ts";
 import { getSkillStore, type SkillRecord } from "../worker/src/skills.ts";
 import { ApiError, type Env, type ProviderCredentials } from "../worker/src/types.ts";
+import { createFakeR2Bucket } from "./helpers/fake-r2.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -208,6 +209,7 @@ function makeBaseEnv(overrides?: Partial<Env>): Env {
     ADMIN_SECRET: "test-admin",
     VAULT_SECRET: "test-vault-secret-32-bytes-long!!",
     CAMELFS_URL: "http://127.0.0.1:8790",
+    MEDIA_BUCKET: createFakeR2Bucket(),
     TENANT_DO: undefined as unknown as Env["TENANT_DO"],
     AGENT_DO: undefined as unknown as Env["AGENT_DO"],
     BROWSER: undefined as unknown as Env["BROWSER"],
