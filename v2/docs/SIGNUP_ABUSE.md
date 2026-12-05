@@ -24,7 +24,7 @@ Existing GitHub accounts matched by immutable provider ID can sign in when `/use
 
 ## Planned v2 account email (not implemented)
 
-Implement an Amazon SES-backed `EmailSender` in the v2 Worker, sending from `accounts@mail.camelai.com`. [The historical account-email runbook](../../docs/operations/account-email.md) describes the retired v1 SES setup and useful delivery safeguards; its endpoints, infrastructure and production status are not evidence of a working v2 sender.
+Implement an Amazon SES-backed `EmailSender` in the v2 Worker, sending from `accounts@mail.camelai.com`. The historical account-email runbook (a v1 page, removed 2026-12-05) describes the retired v1 SES setup and useful delivery safeguards; its endpoints, infrastructure and production status are not evidence of a working v2 sender.
 
 - Keep account creation and sign-in immediate. Queue delivery asynchronously with durable retries; a sender outage, bounced message or unverified address must never block signup or sign-in.
 - Store only hashes of random, expiring, single-use verification tokens bound to the account and intended email. Keep tokens and addresses out of logs. Consuming a valid token sets `verified: true` atomically. Apply shared per-IP and per-address/account resend limits, generic responses and bounded retry/backoff. Handle bounces, complaints and suppression without retry storms.

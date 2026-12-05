@@ -515,7 +515,7 @@ Journal forks before the newest retained context head use raw history from the h
 
 `scripts/ops/reclaim-checkpoints.ts --stage host-transcript` removes a retired host transcript's records, archive and
 snapshot document, for sessions whose history index holds the history before their journal's base: dry run by
-default, idle sessions only, one transaction each. See [Reclaim superseded journal checkpoints](journal-reclaim.md).
+default, idle sessions only, one transaction each. See Reclaim superseded journal checkpoints.
 
 ### Judged tool approvals
 
@@ -1317,7 +1317,7 @@ Implementation: `src/voice/jukebox.ts`, `src/voice/audio-decode.ts` (minimp3, Ap
 ### 50 live voice sessions per account, spread across nodes
 
 - `AGENT_VOICE_SESSIONS_PER_TENANT` now defaults to 50 (was 10), measured against what a node holds; see
-  [the pipeline](voice-pipeline.md#sessions-per-node). A tenant's `maxVoiceSessions` still comes first.
+  the pipeline. A tenant's `maxVoiceSessions` still comes first.
 - `AGENT_VOICE_SESSIONS_PER_NODE` now defaults to 15 (was 200), and is no longer a hard stop: a node at its share leaves
   a session to its peers, and any node takes one no peer has taken within 30 seconds. **Self-hosters:** on a single node,
   a session past 15 connects about 30 seconds later, unless you set this for your machine.
@@ -2686,7 +2686,7 @@ removed and `AGENT_SANDBOX_SOCKETS` is now `AGENT_SANDBOX_DIR`. Migrations 050 t
 ### Sign-up, password reset and adding a password by email
 
 Off unless account mail is configured (`AGENT_ACCOUNT_EMAIL_FROM`); without it nothing changes. See
-[Account email](account-email.md).
+Account email.
 
 - **Sign up with an email and a password** on the console (`/console/signup`) and the MCP consent page, with
   `AGENT_OPEN_SIGNUP=true`. The password is 12 to 256 characters, not one of the most common, not the address;

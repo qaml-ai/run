@@ -442,7 +442,7 @@ even if the eligibility policy or grant amount changes. An incomplete profile is
 retried before creating the account. People who do not qualify can add credit or
 contact support@camelai.com if they believe this was a mistake.
 
-With account mail configured ([Account email](account-email.md)), anyone may also sign up with an email
+With account mail configured (Account email (a v1 page, removed 2026-12-05)), anyone may also sign up with an email
 address and a password, verified through a mailed link; the tenant, with a random neutral id (`u-<16 hex>`), is
 made only then, and like a Google tenant gets no starting credit at signup.
 
@@ -705,7 +705,7 @@ Email is optional. Without `AGENT_BILLING_EMAIL_FROM`, no worker starts and addi
 or resending recipients returns 503; balance events and threshold editing still
 work. Mail uses confirmed recipients, a durable outbox, templates and one-click
 unsubscribe controls, and goes through Amazon SES (camelRun's setup:
-`infra/terraform/ses-mail.tf`, and [Account email](account-email.md#camelruns-mail-all-through-ses)).
+`infra/terraform/ses-mail.tf`, and Account email (a v1 page, removed 2026-12-05)).
 
 Configure it with (`AGENT_BILLING_EMAIL_PROVIDER` may be omitted; `ses` is the only provider):
 

@@ -74,7 +74,7 @@
 | `AGENT_EMAIL_SNS_TOPICS` | SNS topic ARNs (comma-separated) whose notifications `/channels/email/inbound` accepts; with none, no mail is received |
 | `AGENT_EMAIL_BUCKET` | the bucket an SES S3 receipt action stores mail in (the runtime reads messages and their attachments from it, under the task role); without it, only mail SES puts in the SNS notification itself (up to 150 KB) arrives |
 | `AGENT_EMAIL_REGION` | SES and S3's region (default `AWS_REGION`) |
-| `AGENT_ACCOUNT_EMAIL_FROM` | optional sender of account mail: with it, people sign up with an email and password (with `AGENT_OPEN_SIGNUP=true`), reset a forgotten password, and add a password to a GitHub or Google account, each through a link mailed to the address. Unset (the default): none of these is offered, and passwords are the operator's to set. See [Account email](account-email.md) |
+| `AGENT_ACCOUNT_EMAIL_FROM` | optional sender of account mail: with it, people sign up with an email and password (with `AGENT_OPEN_SIGNUP=true`), reset a forgotten password, and add a password to a GitHub or Google account, each through a link mailed to the address. Unset (the default): none of these is offered, and passwords are the operator's to set. See Account email (a v1 page, removed 2026-12-05) |
 | `AGENT_ACCOUNT_EMAIL_PROVIDER` | `ses` (default): Amazon SES's API, with the runtime's AWS credentials and `AWS_REGION`; the sender must be a verified SES identity and the credentials allowed `ses:SendEmail` as it. `log`: no mail; each link and its address are written to the log for the operator to pass on. `log` is refused with `AGENT_OPEN_SIGNUP=true` unless `AGENT_PUBLIC_URL` is a loopback address, so a public runtime never logs a sign-up link |
 | `AGENT_ACCOUNT_EMAIL_NAME`, `AGENT_ACCOUNT_EMAIL_CONFIGURATION_SET` | optional: the sender's display name (default `camelRun`), and an SES configuration set to send with |
 | `AGENT_RATE_LIMIT_EMAIL_REQUESTS_PER_IP`, `AGENT_RATE_LIMIT_EMAILS_PER_ADDRESS` | requests that mail a link (sign-up, password reset, adding a password) per client address an hour (default 10, on by default only with `AGENT_TRUST_CF_CONNECTING_IP=true`), and such mails per email address a UTC day (default 5, on everywhere). Counted whether or not the address has an account; a refused password counts nothing; 0 turns one off |
@@ -118,7 +118,7 @@
 | `AGENT_COMPUTER_PROVIDER` | `lambda` (default) or `boat`; existing sessions retain their provider |
 | `AGENT_BOAT_API_URL` | Boat's API base for managed and bring-your-own Boat computers (default `https://boat.dev/api/v1`); tests point it at a fake |
 | `AGENT_MICROVM_IMAGE`, `AGENT_MICROVM_IMAGE_VERSION` | image ARN and optional pinned version for Lambda managed computers |
-| `AGENT_MICROVM_REGION`, `AGENT_MICROVM_IDLE_SECONDS` | runtime AWS region and idle suspend delay (default 300, minimum 60); see [Lambda managed computers](microvm-computers.md) |
+| `AGENT_MICROVM_REGION`, `AGENT_MICROVM_IDLE_SECONDS` | runtime AWS region and idle suspend delay (default 300, minimum 60); see Lambda managed computers (a v1 page, removed 2026-12-05) |
 | `AGENT_MANAGED_COMPUTERS` | `on` enables managed computers, billed to credit (default `off`) |
 | `AGENT_WEB_SEARCH_PROVIDERS` | the providers `web_search` tries, in order (default `exa,brave,parallel`) |
 | `AGENT_WEB_SEARCH_TIMEOUT_MS` | how long each search provider gets before the next is tried (default 5000) |
