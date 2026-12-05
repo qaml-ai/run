@@ -784,6 +784,33 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return hot ? { owned: true, data: hot } : { owned: true };
   }
 
+  /**
+   * `readOwnedBlob` for a batch (`CamelfsContainerDO.readBlobs`), in the order asked. Bytes this DO holds are returned
+   * up to `maxBytes` in all; past that a blob is `skip`ped (the daemon fetches it alone), as is one only the outbox
+   * holds. Owned without `data` or `skip`: R2 has it.
+   */
+  async readOwnedBlobs(hashes: string[], maxBytes: number): Promise<Array<{ owned: boolean; data?: Uint8Array; skip?: boolean }>> {
+    let budget = maxBytes;
+    const out: Array<{ owned: boolean; data?: Uint8Array; skip?: boolean }> = [];
+    for (const hash of hashes.slice(0, 256)) {
+      if (!/^[a-f0-9]{64}$/.test(hash) || !(await this.ownsBlob(hash))) {
+        out.push({ owned: false });
+        continue;
+      }
+      const pending = this.sql.exec(`SELECT data FROM r2_outbox WHERE hash = ? AND kind = 'blob'`, hash).toArray() as unknown as Array<{ data: unknown }>;
+      const data = pending[0] ? toBytes(pending[0].data) : this.getHotBlob(hash);
+      if (!data) {
+        out.push({ owned: true });
+      } else if (data.byteLength <= budget) {
+        budget -= data.byteLength;
+        out.push({ owned: true, data });
+      } else {
+        out.push({ owned: true, skip: true });
+      }
+    }
+    return out;
+  }
+
   private countOutbox(): number {
     const rows = this.sql.exec(`SELECT COUNT(*) AS n FROM r2_outbox`).toArray() as unknown as Array<{ n: number }>;
     return Number(rows[0]?.n ?? 0);
@@ -2517,6 +2544,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         ...(access.readOnlyPaths?.length ? { readOnlyPaths: access.readOnlyPaths } : {}),
         ...(access.sessionDir ? { sessionDir: true } : {}),
         ...(access.memoryDir ? { memoryDir: true } : {}),
+        ...(this.env.CAMELFS_PREFETCH === "off" ? { prefetch: false } : {}),
       }, { network, prestarted: true });
       // The daemon echoes the access it mounted. An image from before read-only workspaces ignores the fields and
       // mounts writable: refuse it (the catch below destroys the container) rather than run writable.

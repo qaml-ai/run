@@ -212,6 +212,25 @@ export async function startLocalCamelfsHarness(options: HarnessOptions): Promise
     const proxy = createServer(async (req, res) => {
       try {
         const target = new URL(req.url ?? "", "http://invalid.test");
+        if (req.method === "POST" && target.hostname === "camelfs.internal" && target.pathname === "/objects/batch" && !target.search) {
+          // The Worker's batch endpoint (CamelfsBlobGateway), framed the same way from single reads.
+          let text = "";
+          for await (const chunk of req) text += chunk;
+          const hashes = (JSON.parse(text) as { hashes: string[] }).hashes;
+          const parts: Buffer[] = [];
+          for (const hash of hashes) {
+            const blob = await options.readBlob(vmId, hash);
+            const data = blob.ok ? Buffer.from(await blob.arrayBuffer()) : Buffer.alloc(0);
+            const head = Buffer.alloc(73);
+            head.write(hash, 0, "ascii");
+            head[64] = blob.ok ? 0x31 : 0x30;
+            head.writeBigUInt64BE(BigInt(data.length), 65);
+            parts.push(head, data);
+          }
+          res.writeHead(200, { "Content-Type": "application/octet-stream", "X-Camelfs-Blob-Batch": "1" });
+          res.end(Buffer.concat(parts));
+          return;
+        }
         const match = /^\/objects\/([a-f0-9]{64})$/.exec(target.pathname);
         if (req.method !== "GET" || target.protocol !== "http:" || target.hostname !== "camelfs.internal" ||
             target.port || target.username || target.password || target.search || !match) {

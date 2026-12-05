@@ -3,7 +3,7 @@ import type { Env } from "../../worker/src/types.ts";
 export * from "../../worker/src/index.ts";
 
 export class CamelfsContainerDO extends RuntimeContainerDO {
-  async interceptedFetch(url: string, method = "GET", headers: Record<string, string> = {}): Promise<Response> {
+  async interceptedFetch(url: string, method = "GET", headers: Record<string, string> = {}, body?: string): Promise<Response> {
     let gateway: Fetcher | undefined;
     await this.interceptBlobRequests({
       async interceptOutboundHttp(host, binding) {
@@ -12,7 +12,7 @@ export class CamelfsContainerDO extends RuntimeContainerDO {
       },
     });
     if (!gateway) throw new Error("Missing outbound binding");
-    return gateway.fetch(url, { method, headers });
+    return gateway.fetch(url, { method, headers, ...(body === undefined ? {} : { body }) });
   }
 }
 
@@ -61,7 +61,7 @@ export default {
     const ns = (env as unknown as { CAMELFS_LINEAGE_DO: DurableObjectNamespace<CamelfsLineageDO> }).CAMELFS_LINEAGE_DO;
     const stub = ns.get(ns.idFromName(match[1]!));
     const body = await request.json() as Parameters<RuntimeLineageDO["write"]>[0] & {
-      target: string; url: string; method?: string; headers?: Record<string, string>;
+      target: string; url: string; method?: string; headers?: Record<string, string>; body?: string;
     };
     let result: unknown;
     switch (match[2]) {
@@ -86,7 +86,7 @@ export default {
         const containers = env.CAMELFS_CONTAINER_DO as unknown as DurableObjectNamespace<CamelfsContainerDO>;
         const container = containers.get(containers.idFromName(vmId));
         await container.initializeLineage(vmId);
-        return container.interceptedFetch(body.url, body.method, body.headers);
+        return container.interceptedFetch(body.url, body.method, body.headers, body.body);
       }
       default: return new Response(null, { status: 404 });
     }
