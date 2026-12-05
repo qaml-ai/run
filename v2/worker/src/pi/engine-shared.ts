@@ -98,6 +98,7 @@ export interface PiAgentHost {
   getActiveRunId(): string | null;
   /** Runs synchronously inside the terminal run SQLite transaction when a run transitions to terminal. */
   onRunTerminalInTx?(runId: string, replyText: string): void;
+  onRunInputRequired?(runId: string): void;
   onRunSettled?(runId: string): void;
   /** pi's recovery crashed repeatedly and its wake was stopped: fail the runs it was working on. */
   failRunsForCrashLoop(strikes: number): void | Promise<void>;
@@ -165,6 +166,7 @@ export interface ActiveRunTracker {
   slotExpiresAt: number;
   settling: boolean;
   settled: boolean;
+  submitting?: boolean;
   pausedForInput: boolean;
   spendLimitError: { code: "spend_limit_exceeded"; message: string } | null;
   aborted: boolean;

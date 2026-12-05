@@ -131,6 +131,7 @@ export interface EngineInternals {
   processLiveProgress: Method<typeof runTracker.processLiveProgress>;
   startWatchForTracker: Method<typeof runTracker.startWatchForTracker>;
   countRunModelResponses: Method<typeof runTracker.countRunModelResponses>;
+  reattachActiveTracker: Method<typeof runTracker.reattachActiveTracker>;
   trackSubmissionSettlement: Method<typeof runTracker.trackSubmissionSettlement>;
   owe: Method<typeof billing.owe>;
   flushSettlement: Method<typeof billing.flushSettlement>;

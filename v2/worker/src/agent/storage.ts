@@ -80,6 +80,19 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       onRunTerminalInTx: (runId, replyText) => {
         t.flushPendingChannelReplyInTx(runId, replyText);
       },
+      onRunInputRequired: (runId) => {
+        if (t.destroying || !t.sqlReady) return;
+        const rec = t.materializeRunRecordOrNull(runId);
+        if (!rec || rec.status !== "input_required") return;
+        const followerIds = t.followerIdsFor(runId);
+        if (followerIds.length > 0) {
+          t.finalizeFollowers(rec, followerIds);
+          for (const fid of followerIds) {
+            t.flushPendingChannelReply(fid, rec.text);
+            t.notifyRunWaiters(fid);
+          }
+        }
+      },
       onRunSettled: (runId) => {
         if (t.destroying || !t.sqlReady) return;
         // The object stays resident while the agent's VM does (agent/maintenance.ts KEEP_RESIDENT_JOB).

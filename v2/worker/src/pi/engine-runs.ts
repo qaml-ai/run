@@ -106,6 +106,7 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
   });
   if (release) await release;
   t.host.setActiveRunId(null);
+  t.host.onRunInputRequired?.(runId);
   t.host.notifyRunWaiters(runId);
 }
 
@@ -159,7 +160,8 @@ export function findMostRecentActiveRunId(t: Engine): string | null {
 /**
  * Executes a single already-admitted queued run (owned by `AgentDO.drainRunQueue`)
  * with full Pi durability, billing, spend-limit enforcement, and streaming events.
- * Returns once the run reaches a terminal or `input_required` state.
+ * Returns once the run reaches a terminal or `input_required` state, or `{ parked: true }`
+ * when Pi goes inactive across a parked wait/sleep so nothing stays pinned.
  */
 export async function executeRun(t: Engine, params: {
     runId: string;
@@ -173,7 +175,7 @@ export async function executeRun(t: Engine, params: {
     keyScope?: string | null;
     hints?: StartRunHints;
     slotAcquired: boolean;
-  }): Promise<RunRecord> {
+  }): Promise<{ record: RunRecord; parked: boolean }> {
   const config = t.host.getConfig();
   const tenantStub = getTenantStub(t.host.env, config.tenantId);
   let billingModel: string | null = null;
@@ -181,7 +183,7 @@ export async function executeRun(t: Engine, params: {
   let { spendLimitUsd } = params;
   let slotAcquired = params.slotAcquired;
 
-  const failImmediately = (code: string, message: string): RunRecord => {
+  const failImmediately = (code: string, message: string): { record: RunRecord; parked: boolean } => {
     if (slotAcquired) {
       slotAcquired = false;
       void tenantStub.releaseSlot(runId).catch((err: unknown) => {
@@ -206,7 +208,7 @@ export async function executeRun(t: Engine, params: {
     });
     if (didFinish) t.host.recordTerminalRunAnalytics(runId);
     t.host.notifyRunWaiters(runId);
-    return t.host.materializeRunRecord(runId);
+    return { record: t.host.materializeRunRecord(runId), parked: false };
   };
 
   try {
@@ -410,15 +412,29 @@ export async function executeRun(t: Engine, params: {
         ? { files: JSON.parse(JSON.stringify(verifiedFiles)) }
         : {}),
     };
-    await t.harness.submit(userInput, {
-      operationId: runId,
-      whenBusy: "followUp",
-      entry: { kind: CamelRunUserEntry.kind, data: entryData },
-    });
+    tracker.submitting = true;
+    try {
+      await t.harness.submit(userInput, {
+        operationId: runId,
+        whenBusy: "followUp",
+        entry: { kind: CamelRunUserEntry.kind, data: entryData },
+      });
+    } finally {
+      tracker.submitting = false;
+    }
 
     const waitPromise = t.host.waitForRunSettlement(runId);
-    t.trackSubmissionSettlement(tracker);
-    return await waitPromise;
+    const trackPromise = t.trackSubmissionSettlement(tracker);
+    return await Promise.race([
+      waitPromise.then((record) => ({ record, parked: false })),
+      trackPromise.then(() => {
+        const record = t.host.materializeRunRecord(runId);
+        return {
+          record,
+          parked: !tracker.settled && !tracker.pausedForInput && record.status === "running",
+        };
+      }),
+    ]);
   } catch (err) {
     if (t.activeTracker?.runId === runId) {
       if (t.activeTracker.watchHandle) {
@@ -494,10 +510,7 @@ export function raiseCmaThreadCreated(t: Engine, handleId: string): void {
 
 export async function deliverSignal<T>(t: Engine, taskId: number, token: import("@earendil-works/pi-durable").SignalToken<T>, key: string, value: T): Promise<import("@earendil-works/pi-durable").SignalResult> {
   const result = await t.harness.signal(taskId as import("@earendil-works/pi-durable").TaskId, token, key, value);
-  // Opening the harness inside signal() may have rehydrated activeTracker before isOpen() became true.
-  if (t.harness.isOpen()) {
-    t.getOrRehydrateActiveTracker();
-  }
+  await t.reattachActiveTracker();
   return result;
 }
 
@@ -591,21 +604,10 @@ export async function resumeRunAfterInput(t: Engine, runId: string, inputId: str
     tracker.slotExpiresAt = Date.now() + SLOT_LEASE_TTL_MS;
   }
 
-  if (reattach) {
-    tracker.pausedForInput = false;
-    t.activeTracker = tracker;
-    if (t.host.hasEventSubscribers()) {
-      await t.startWatchForTracker(tracker);
-    }
-    t.trackSubmissionSettlement(tracker);
-  } else {
-    tracker.pausedForInput = false;
-    if (!tracker.watchHandle && t.host.hasEventSubscribers()) {
-      await t.startWatchForTracker(tracker);
-    }
-    if (!tracker.watchPromise) {
-      t.trackSubmissionSettlement(tracker);
-    }
+  tracker.pausedForInput = false;
+  if (reattach) t.activeTracker = tracker;
+  if (!tracker.watchPromise && t.harness.isActive()) {
+    t.trackSubmissionSettlement(tracker, t.host.hasEventSubscribers());
   }
 
   t.host.setActiveRunId(runId);
@@ -729,6 +731,7 @@ export async function respondToInput(t: Engine, inputRow: {
         status: newStatus,
       });
     }
+    await t.reattachActiveTracker();
 
     if (!wait) {
       return t.host.materializeRunRecord(inputRow.run_id);
@@ -783,6 +786,9 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
   if (stoppedRunId) cancelledRunIds.push(stoppedRunId);
 
   await t.ensureStarted();
+  if (!stoppedRunId) {
+    await t.stopActiveTrackerForAbort();
+  }
   if (body?.keepQueued && t.activeTracker) {
     await t.harness.abort(t.activeTracker.runId).catch(() => {});
   } else {
@@ -790,7 +796,9 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
   }
 
   const now = Date.now();
+  const settledUnwatchedRunIds: string[] = [];
   for (const row of activeOrPaused) {
+    const hadWatchPromise = Boolean(t.activeTracker?.runId === row.id && t.activeTracker.watchPromise);
     if (!cancelledRunIds.includes(row.id)) cancelledRunIds.push(row.id);
     const pendingInputs = pendingByRun.get(row.id) ?? [];
     await t.finalizeAbortedInputs(row.id, pendingInputs, reasonText);
@@ -810,6 +818,28 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
     if (res.rowsWritten > 0) {
       t.host.recordTerminalRunAnalytics(row.id);
       t.host.recordAndBroadcastEvent(row.id, "run_cancelled", { runId: row.id });
+    }
+    if (t.activeTracker?.runId === row.id && !t.activeTracker.watchPromise) {
+      const parkedTracker = t.activeTracker;
+      parkedTracker.settled = true;
+      if (parkedTracker.slotAcquired) {
+        parkedTracker.slotAcquired = false;
+        const cfg = t.host.readConfigOrNull();
+        if (cfg) {
+          await getTenantStub(t.host.env, cfg.tenantId)
+            .releaseSlot(row.id)
+            .catch((err: unknown) => {
+              console.warn("concurrency slot release failed", row.id, err instanceof Error ? err.message : String(err));
+            });
+        }
+      }
+      t.activeTracker = null;
+      if (t.host.getActiveRunId() === row.id) {
+        t.host.setActiveRunId(null);
+      }
+    }
+    if (!hadWatchPromise && res.rowsWritten > 0) {
+      settledUnwatchedRunIds.push(row.id);
     }
     t.host.notifyRunWaiters(row.id);
   }
@@ -847,5 +877,8 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
 
   if (!body?.keepQueued) await t.host.alarmJobs.rearm();
   await t.reconcileTerminalRuns();
+  for (const id of settledUnwatchedRunIds) {
+    t.host.onRunSettled?.(id);
+  }
   return { aborted: true, cancelledRunIds };
 }

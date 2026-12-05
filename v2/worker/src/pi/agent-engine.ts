@@ -79,6 +79,7 @@ export class PiAgentEngine {
       jobs: host.alarmJobs,
       isDestroying: () => host.isDestroying(),
       onIdle: () => host.scheduleNextAlarm(),
+      onActive: () => void runTracker.reattachActiveTracker(engine(this)).catch(() => {}),
       kv: {
         get: (k) => host.ctx.storage.sql.exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = ?1", k).toArray()[0]?.v,
         set: (k, v) => void host.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, ?2)", k, v),
@@ -290,6 +291,7 @@ export class PiAgentEngine {
   private processLiveProgress(tracker: ActiveRunTracker, live: LiveState | undefined): void { return runTracker.processLiveProgress(engine(this), tracker, live); }
   private startWatchForTracker(tracker: ActiveRunTracker): Promise<void> { return runTracker.startWatchForTracker(engine(this), tracker); }
   private countRunModelResponses(tracker: ActiveRunTracker): number | undefined { return runTracker.countRunModelResponses(engine(this), tracker); }
+  private reattachActiveTracker(): Promise<void> { return runTracker.reattachActiveTracker(engine(this)); }
   private trackSubmissionSettlement(tracker: ActiveRunTracker, attachWatch = false): Promise<void> { return runTracker.trackSubmissionSettlement(engine(this), tracker, attachWatch); }
   private owe(owed: OwedSettlement): Promise<void> { return billing.owe(engine(this), owed); }
   private flushSettlement(refId: string): Promise<void> { return billing.flushSettlement(engine(this), refId); }
@@ -309,7 +311,7 @@ export class PiAgentEngine {
     keyScope?: string | null;
     hints?: StartRunHints;
     slotAcquired: boolean;
-  }): Promise<RunRecord> { return runs.executeRun(engine(this), params); }
+  }): Promise<{ record: RunRecord; parked: boolean }> { return runs.executeRun(engine(this), params); }
   private finalizeAbortedInputs(runId: string, inputs: Array<{ id: string; tool_call_id: string; prompt_json: string | null }>, reasonText: string): Promise<void> { return runs.finalizeAbortedInputs(engine(this), runId, inputs, reasonText); }
   private stopActiveTrackerForAbort(runId?: string): Promise<string | null> { return runs.stopActiveTrackerForAbort(engine(this), runId); }
   private raiseCmaThreadCreated(handleId: string): void { return runs.raiseCmaThreadCreated(engine(this), handleId); }
