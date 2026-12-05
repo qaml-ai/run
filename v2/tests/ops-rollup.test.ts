@@ -66,12 +66,13 @@ async function startRollupWorker(t: TestContext, opts: { main?: string; tenantCl
   });
   t.after(() => worker.dispose());
 
-  const req = (path: string, init: { method?: string; body?: unknown; key?: string } = {}) =>
+  const req = (path: string, init: { method?: string; body?: unknown; key?: string; headers?: Record<string, string> } = {}) =>
     worker.fetch(`https://ops-rollup.test${path}`, {
       method: init.method ?? "GET",
       headers: {
         ...(init.key ? { Authorization: `Bearer ${init.key}` } : { "X-Admin-Key": ADMIN_KEY, "X-Ops-Viewer": "ops@camelai.com" }),
         ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(init.headers ?? {}),
       },
       ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
       signal: AbortSignal.timeout(30_000),
@@ -247,4 +248,174 @@ test("ops rollup: a TenantDO on code from before the rollup RPC is read with get
   for (const path of ["/v2/admin/ops/usage?days=30", "/v2/admin/ops/usage?days=7", "/v2/admin/ops/growth?days=30", "/v2/admin/ops/revenue?days=30"]) {
     same(await json(path), await json(`${path}&source=live`), `${path}: D1 (legacy read) and live differ`);
   }
+});
+
+test("ops rollup RCU: paused slot never blanks or mutates readers, atomic switch on finish, slow older slot does not regress, and pruning retains 2 complete + running slots", { timeout: 240_000 }, async (t) => {
+  const { req, json } = await startRollupWorker(t, { main: join(v2, "tests/fixtures/ops-rollup-rcu-worker.ts") });
+  const postTest = async <T>(path: string, body: unknown): Promise<T> => {
+    const res = await req(path, { method: "POST", body });
+    const text = await res.text();
+    assert.equal(res.status, 200, `${path}: ${text}`);
+    return JSON.parse(text) as T;
+  };
+  const runManualSlot = async (slot: string, asOf: number) => {
+    const { registered } = await postTest<{ registered: number }>("/_test/rollup/copy-registry", { slot, asOf });
+    const batch = await postTest<{ captured: number; legacy: number; missing: number; failed: number }>("/_test/rollup/capture-batch", { slot, asOf, batch: 0 });
+    for (const [days, limit] of [[7, 100], [14, 100], [30, 100], [90, 100], [14, 50]] as const) {
+      await postTest("/_test/rollup/capture-customer-health", { slot, asOf, days, limit });
+    }
+    await postTest("/_test/rollup/finish-slot", { slot, totals: { registered, ...batch } });
+  };
+
+  // Seed Slot A tenants: X (self-serve with 1 run) and Y (operator with 1 agent).
+  const x = await (await req("/v2/admin/console/oauth-login", {
+    method: "POST",
+    body: { provider: "github", emailVerified: true, externalId: "4001", email: "x@example.com", login: "user-x", name: "User X" },
+  })).json() as { tenantId: string; apiKey: string };
+  assert.equal((await req("/v2/admin/ops/account/credits", { method: "POST", body: { tenantId: x.tenantId, amountUsd: 10, note: "Init" } })).status, 200);
+  assert.equal((await req("/v2/agents/ax", { method: "PUT", key: x.apiKey, body: { model: "mock/echo", prompt: "One", wait: true } })).status, 201);
+
+  const yRes = await req("/v2/tenants", { method: "POST", body: { name: "op-y", initialCreditsUsd: 20, kind: "operator" } });
+  assert.equal(yRes.status, 201);
+  const y = await yRes.json() as { tenantId: string; apiKey: string };
+  assert.equal((await req("/v2/agents/ay", { method: "PUT", key: y.apiKey, body: { model: "mock/echo", prompt: "Op", wait: true } })).status, 201);
+
+  const tB = Date.now();
+  const tA = tB - 120_000;
+  await runManualSlot("slot-a", tA);
+
+  const readPaths = [
+    "/v2/admin/ops/tenants",
+    "/v2/admin/ops/growth?days=30",
+    "/v2/admin/ops/usage?days=30",
+    "/v2/admin/ops/usage?days=7",
+    "/v2/admin/ops/revenue?days=30",
+    "/v2/admin/ops/acquisition?days=30",
+    "/v2/admin/ops/mcp?days=30",
+    "/v2/admin/ops/activity-trend?days=14",
+    "/v2/admin/ops/product-signals?time_zone=UTC",
+    "/v2/admin/ops/customer-health?days=14&limit=50",
+    "/v2/admin/ops/customer-health?days=30&limit=100",
+    "/v2/admin/ops/customer-health?days=14&limit=100",
+  ];
+  const slotAResponses = new Map<string, Record<string, unknown>>();
+  for (const path of readPaths) {
+    const body = await json<Record<string, unknown> & { snapshot: AdminSnapshotInfo }>(path);
+    assert.equal(body.snapshot.slot, "slot-a", path);
+    slotAResponses.set(path, body);
+  }
+  assert.equal((slotAResponses.get("/v2/admin/ops/tenants") as { tenants: unknown[] }).tenants.length, 2);
+  assert.equal((slotAResponses.get("/v2/admin/ops/usage?days=30") as unknown as AdminUsage).tiles.self_serve_responses.current, 1);
+
+  // Mutate live state: X runs twice more, and new tenant Z joins with its own agent + run.
+  assert.equal((await req("/v2/agents/ax/runs", { method: "POST", key: x.apiKey, body: { prompt: "Two", wait: true } })).status, 200);
+  assert.equal((await req("/v2/agents/ax/runs", { method: "POST", key: x.apiKey, body: { prompt: "Three", wait: true } })).status, 200);
+  const z = await (await req("/v2/admin/console/oauth-login", {
+    method: "POST",
+    body: { provider: "github", emailVerified: true, externalId: "4002", email: "z@example.com", login: "user-z", name: "User Z" },
+  })).json() as { tenantId: string; apiKey: string };
+  assert.equal((await req("/v2/admin/ops/account/credits", { method: "POST", body: { tenantId: z.tenantId, amountUsd: 15, note: "Init Z" } })).status, 200);
+  assert.equal((await req("/v2/agents/az", { method: "PUT", key: z.apiKey, body: { model: "mock/echo", prompt: "Zed", wait: true } })).status, 201);
+
+  // Start Slot B (copyRegistry + captureBatch + captureCustomerHealth) and PAUSE before finishSlot!
+  const { registered: regB } = await postTest<{ registered: number }>("/_test/rollup/copy-registry", { slot: "slot-b", asOf: tB });
+  assert.equal(regB, 3);
+  const batchB = await postTest<{ captured: number; legacy: number; missing: number; failed: number }>("/_test/rollup/capture-batch", { slot: "slot-b", asOf: tB, batch: 0 });
+  assert.equal(batchB.captured, 3);
+  for (const [days, limit] of [[7, 100], [14, 100], [30, 100], [90, 100], [14, 50]] as const) {
+    await postTest("/_test/rollup/capture-customer-health", { slot: "slot-b", asOf: tB, days, limit });
+  }
+
+  // Every reader must STILL return 100% of Slot A's exact tenants, snapshots, usage, and customer health.
+  for (const path of readPaths) {
+    const duringB = await json<Record<string, unknown> & { snapshot: AdminSnapshotInfo }>(path);
+    assert.equal(duringB.snapshot.slot, "slot-a", `${path} stayed on slot-a while slot-b is running`);
+    assert.equal(duringB.snapshot.as_of, new Date(tA).toISOString(), path);
+    same(duringB, slotAResponses.get(path)!, `${path} changed mid-rollup while slot-b was paused`);
+  }
+  const healthDuringB = await json<{ snapshot: AdminSnapshotInfo; checks: Array<{ key: string; value: string }> }>("/v2/admin/ops/health?days=30");
+  assert.equal(healthDuringB.snapshot.slot, "slot-a");
+  assert.equal(healthDuringB.checks.find((c) => c.key === "tenants_registry")?.value, "2 / 2");
+
+  // Finish Slot B: readers switch atomically to Slot B (3 tenants, 4 self-serve responses).
+  await postTest("/_test/rollup/finish-slot", { slot: "slot-b", totals: { registered: regB, ...batchB } });
+  const slotBUsage = await json<AdminUsage & { snapshot: AdminSnapshotInfo }>("/v2/admin/ops/usage?days=30");
+  assert.equal(slotBUsage.snapshot.slot, "slot-b");
+  assert.equal(slotBUsage.tiles.self_serve_responses.current, 4);
+  const slotBTenants = await json<{ tenants: Array<{ tenantId: string }>; snapshot: AdminSnapshotInfo }>("/v2/admin/ops/tenants");
+  assert.equal(slotBTenants.snapshot.slot, "slot-b");
+  assert.equal(slotBTenants.tenants.length, 3);
+  for (const path of ["/v2/admin/ops/usage?days=30", "/v2/admin/ops/growth?days=30", "/v2/admin/ops/customer-health?days=14&limit=50"]) {
+    same(await json(path), await json(`${path}&source=live`), `${path} after atomic switch to slot-b`);
+  }
+
+  // Slow older slot finishing AFTER Slot B must NEVER regress latestCompleteSlot() or published data.
+  const tOld = tA + 1_000;
+  await runManualSlot("slot-old", tOld);
+  const afterOldUsage = await json<AdminUsage & { snapshot: AdminSnapshotInfo }>("/v2/admin/ops/usage?days=30");
+  assert.equal(afterOldUsage.snapshot.slot, "slot-b", "older slot finishing later must not regress latestCompleteSlot()");
+  assert.equal(afterOldUsage.tiles.self_serve_responses.current, 4);
+  const afterOldHealth = await json<{ snapshot: AdminSnapshotInfo; accounts: unknown[] }>("/v2/admin/ops/customer-health?days=14&limit=50");
+  assert.equal(afterOldHealth.snapshot.slot, "slot-b");
+  assert.equal(afterOldHealth.accounts.length, 2);
+
+  // Start a running slot that remains in-progress, then complete two newer slots (slot-c, slot-d):
+  // pruning must keep the 2 newest complete slots (slot-c, slot-d) AND preserve slot-running!
+  const tRunning = tB + 30_000;
+  await postTest("/_test/rollup/copy-registry", { slot: "slot-running", asOf: tRunning });
+  await postTest("/_test/rollup/capture-batch", { slot: "slot-running", asOf: tRunning, batch: 0 });
+  await postTest("/_test/rollup/capture-customer-health", { slot: "slot-running", asOf: tRunning, days: 14, limit: 50 });
+
+  await runManualSlot("slot-c", tB + 60_000);
+  await runManualSlot("slot-d", tB + 120_000);
+
+  for (const table of ["ops_registry_slots", "ops_slot_snapshots", "ops_slot_usage_daily", "ops_customer_health_slots"]) {
+    const { results } = await postTest<{ results: Array<{ slot: string }> }>("/_test/ops-db/query", {
+      sql: `SELECT DISTINCT slot FROM ${table} ORDER BY slot`,
+      params: [],
+    });
+    assert.deepEqual(results.map((r) => r.slot), ["slot-c", "slot-d", "slot-running"], `${table} keeps 2 newest complete + running`);
+  }
+});
+
+test("ops rollup RCU: historical+slot usage coalescing preserves immutable >7d days and overrides mutable days", { timeout: 240_000 }, async (t) => {
+  const { req, json } = await startRollupWorker(t, { main: join(v2, "tests/fixtures/ops-rollup-rcu-worker.ts") });
+  const postTest = async <T>(path: string, body: unknown): Promise<T> => {
+    const res = await req(path, { method: "POST", body });
+    const text = await res.text();
+    assert.equal(res.status, 200, `${path}: ${text}`);
+    return JSON.parse(text) as T;
+  };
+
+  // Complete a new RCU slot and verify slot rows override overlapping historical rows
+  // while non-overlapping historical days from ops_usage_daily are preserved.
+  const u = await (await req("/v2/admin/console/oauth-login", {
+    method: "POST",
+    body: { provider: "github", emailVerified: true, externalId: "4003", email: "coalesce@example.com", login: "coalesce", name: "Coalesce" },
+  })).json() as { tenantId: string; apiKey: string };
+  assert.equal((await req("/v2/admin/ops/account/credits", { method: "POST", body: { tenantId: u.tenantId, amountUsd: 10, note: "Init" } })).status, 200);
+  assert.equal((await req("/v2/agents/ac", { method: "PUT", key: u.apiKey, body: { model: "mock/echo", prompt: "Hi", wait: true } })).status, 201);
+
+  const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const histDay = new Date(now - 45 * 86_400_000).toISOString().slice(0, 10);
+  const { registered } = await postTest<{ registered: number }>("/_test/rollup/copy-registry", { slot: "rcu-1", asOf: now });
+  const batch = await postTest<{ captured: number; legacy: number; missing: number; failed: number }>("/_test/rollup/capture-batch", { slot: "rcu-1", asOf: now, batch: 0 });
+  await postTest("/_test/rollup/finish-slot", { slot: "rcu-1", totals: { registered, ...batch } });
+
+  // Inject an immutable historical day (45d ago) and a stale today row into ops_usage_daily; ops_slot_usage_daily has today's real count (1).
+  await postTest("/_test/ops-db/run", {
+    sql: `INSERT INTO ops_usage_daily (tenant_id, day, model, runs_count, own_key_runs, input_tokens, output_tokens, vm_ms, agent_ms, cost_usd, captured_at)
+          VALUES (?1, ?2, 'mock/echo', 7, 0, 70, 14, 200, 100, 0.7, ?3)
+          ON CONFLICT (tenant_id, day, model) DO UPDATE SET runs_count = excluded.runs_count`,
+    params: [u.tenantId, histDay, now],
+  });
+  await postTest("/_test/ops-db/run", {
+    sql: `UPDATE ops_usage_daily SET runs_count = 999 WHERE tenant_id = ?1 AND day = ?2 AND model = 'mock/echo'`,
+    params: [u.tenantId, today],
+  });
+  const coalesced = await json<AdminUsage & { snapshot: AdminSnapshotInfo }>("/v2/admin/ops/usage?days=90");
+  assert.equal(coalesced.snapshot.slot, "rcu-1");
+  // 7 historical + 1 coalesced today (not 999 and not 7 + 1 + 999)
+  assert.equal(coalesced.tiles.self_serve_responses.current, 8);
 });

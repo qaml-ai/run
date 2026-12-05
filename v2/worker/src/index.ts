@@ -3262,14 +3262,16 @@ export default {
     else await processEventsQueueBatch(batch, env);
   },
   // The canary and analytics alerts (`canary.ts`), the new-customer signup and first-API-run alerts
-  // (`new-customer-alerts.ts`) and the ops rollup (`ops-rollup.ts`) every tick, and once an hour (the tick in the first
-  // quarter of the hour) the new-customer failure alert (`customer-health.ts`) and the speed alert (`speed.ts`); only the production config has the
-  // cron trigger.
+  // (`new-customer-alerts.ts`) and the ops rollup (`ops-rollup.ts`) every tick; once an hour at :00 (`minute < 15`)
+  // the speed alert (`speed.ts`); once an hour at :15 (`15 <= minute < 30`) the new-customer failure alert
+  // (`customer-health.ts`) so it reuses the completed :00 `OPS_DB` customer-health rollup. Only production has the cron trigger.
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    const hourly = new Date(controller.scheduledTime).getUTCMinutes() < 15;
+    const minute = new Date(controller.scheduledTime).getUTCMinutes();
+    const hourly = minute < 15;
+    const attentionHourly = minute >= 15 && minute < 30;
     await Promise.all([
       runScheduledMonitoring(env, async (request) => app.fetch(request, env, ctx), controller.scheduledTime),
-      hourly
+      attentionHourly
         ? runCustomerAttentionMonitor(env, controller.scheduledTime).catch((error: unknown) => {
           console.error(JSON.stringify({ event: "customer_attention_monitor_crashed", error: error instanceof Error ? error.message : String(error) }));
         })
