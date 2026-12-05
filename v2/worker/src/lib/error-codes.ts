@@ -141,6 +141,7 @@ export const API_ERROR_CODES = {
   deletion_not_found: { status: 404 },
   delta_blob_invalid: { status: 502 },
   delta_blob_mismatch: { status: 502 },
+  delta_blob_unknown: { status: 409 },
   delta_cursor_stuck: { status: 500 },
   delta_frame_invalid: { status: 502 },
   delta_too_large: { status: 413 },
