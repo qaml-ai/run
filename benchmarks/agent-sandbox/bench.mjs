@@ -387,6 +387,19 @@ async function edgeTrace(origin) {
   } catch { return null; }
 }
 
+// Which camelRun build answered: GET /v2/version (the Worker version id and the commit the deploy tagged it with).
+// Read before and after the run, so a deploy in the middle shows as two different builds. A failure is recorded as
+// the error, never guessed: claims/check.mjs refuses a camelRun number whose build is unknown.
+async function camelrunBuild() {
+  const at = new Date().toISOString();
+  try {
+    const res = await fetch(`${CAMELRUN_URL}/v2/version`, { signal: AbortSignal.timeout(10_000), headers: { "cache-control": "no-store" } });
+    if (!res.ok) return { at, error: `GET /v2/version: HTTP ${res.status}` };
+    const v = await res.json();
+    return { at, version_id: v.version_id ?? null, commit: v.commit ?? null, tag: v.tag ?? null, uploaded_at: v.uploaded_at ?? null };
+  } catch (e) { return { at, error: `GET /v2/version: ${errText(e).slice(0, 200)}` }; }
+}
+
 function sdkVersion(pkg) {
   try { return JSON.parse(readFileSync(join(here, "node_modules", pkg, "package.json"), "utf8")).version; } catch { return null; }
 }
@@ -492,6 +505,7 @@ function writeResults(finishedAt = null) {
     git_commit: meta?.git_commit ?? null,
     git_dirty: meta?.git_dirty ?? null,
     runner: meta?.runner ?? null,
+    camelrun_build: meta?.camelrun_build ?? null,
     config: {
       runs: RUNS, cases: caseNames, surfaces: surfaceNames, concurrency: CONCURRENCY, max_usd: MAX_USD,
       max_minutes: MAX_MS / 60_000, session_timeout_minutes: SESSION_TIMEOUT_MS / 60_000,
@@ -510,6 +524,7 @@ function writeResults(finishedAt = null) {
 }
 
 meta = {
+  camelrun_build: { url: `${CAMELRUN_URL}/v2/version`, before: await camelrunBuild(), after: null },
   git_commit: gitCommit(),
   git_dirty: gitDirty(),
   sdk_versions: { "@anthropic-ai/sdk": sdkVersion("@anthropic-ai/sdk"), openai: sdkVersion("openai"), node: process.version },
@@ -533,6 +548,7 @@ try {
 } finally {
   log("cleaning up", created.length, "resources");
   await cleanupAll();
+  meta.camelrun_build.after = await camelrunBuild();
   writeResults(new Date().toISOString());
 }
 const failed = samples.filter((s) => !s.ok).length;

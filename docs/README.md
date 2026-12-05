@@ -61,5 +61,6 @@ Guides marked **Retired v1 API** describe the API retired on 2026-11-21.
    - [CLI and MCP server](reference/cli.md): deploy and manage agents from a terminal, or from a coding agent over the hosted MCP server
 4. **[Benchmarks](benchmarks.md)**: time to a working agent sandbox on camelRun, Claude Managed Agents and the
    OpenAI Agents API, measured weekly with a public, reproducible method
+   ([how a weekly post is made](benchmarks-posting.md))
 
 Running or developing the runtime itself? See [Operations](operations/README.md).

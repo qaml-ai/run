@@ -132,6 +132,12 @@ cap as inputs). It runs against production camelRun, Anthropic and OpenAI on a G
 JSON as an artifact (kept 90 days), regenerates the page, pushes a `bench/agent-sandbox-results-<run id>` branch and
 opens a pull request into main. It never pushes to main: a person reads the numbers and merges.
 
+The pull request is the draft post: its body (`post.txt`, written by `report.mjs`) compares this run with the previous
+one per surface pair and links the Actions run, the results JSON at its commit and the reproduce command. It also adds
+the week's draft claim (`benchmarks/claims/<ISO week>.json`) and the text
+[`benchmarks/claims/check.mjs`](../claims/check.mjs) renders from it, or why it refuses. Merging approves the numbers.
+Nothing is posted automatically: [docs/benchmarks-posting.md](../../docs/benchmarks-posting.md) has the rest.
+
 It needs three repository secrets (Settings → Secrets and variables → Actions):
 
 | Secret | What |
@@ -154,7 +160,11 @@ pushed and the run prints a warning.
   sessions, and Anthropic-SDK environments). The workflow runs it when a run fails or is cancelled.
 - [`report.mjs`](report.mjs): statistics, the SVG chart and the results section of `docs/benchmarks.md`.
   `node report.mjs --check` fails when the page is out of date.
-- `results/*.json`: one file per run: `started_at`, `finished_at`, `git_commit`, `runner` (platform, CI run URL,
-  vendor edges reached), `config` (runs, cases, models, list prices), `sdk_versions`, `surfaces` (model requested and
+  It also writes `post.txt` (the results PR body; gitignored), and with `--post-only --results-ref=<commit>` only that
+  and the week's draft claim.
+- [`../claims/check.mjs`](../claims/check.mjs): renders a claim into postable text, or refuses it.
+- `results/*.json`: one file per run: `started_at`, `finished_at`, `git_commit`, `git_dirty`, `runner` (platform,
+  `ci`, `github_run_url`, vendor edges reached), `camelrun_build` (`GET /v2/version` before and after the run: the
+  production Worker version id and the commit it was deployed from), `config` (runs, cases, models, list prices), `sdk_versions`, `surfaces` (model requested and
   reported back), `case_definitions`, `samples` (one per session: surface, case, phase, repetition, start time,
   pass/fail, ms, marks, vendor-reported usage and cost, error), `skipped`, `cleanup` and `spend`.

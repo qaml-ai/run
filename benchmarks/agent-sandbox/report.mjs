@@ -5,8 +5,14 @@
 //   node report.mjs                      # newest results file
 //   node report.mjs --file=results/X.json
 //   node report.mjs --check              # exit 1 when docs/benchmarks.md or the chart is out of date
+//   node report.mjs --post-only --results-ref=<sha>
+//                                        # only write post.txt (the results PR body) and the week's draft claim,
+//                                        # linking the results JSON at <sha> (the commit that adds it)
+//
+// Every run also writes post.txt (gitignored): this run against the previous one, per surface pair, with its
+// provenance. claims/check.mjs (benchmarks/claims/) imports the statistics and provenance checks from here.
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CASES } from "./cases.mjs";
 
@@ -23,14 +29,14 @@ const arg = (name) => process.argv.find((a) => a.startsWith(`--${name}=`))?.slic
 const check = process.argv.includes("--check");
 
 // Display order and labels. Colors are the validated categorical slots 1-4 (light / dark surface).
-const SURFACES = [
+export const SURFACES = [
   { id: "camelrun-anthropic", label: "camelRun (Anthropic SDK)", light: "#eb6834", dark: "#d95926" },
   { id: "anthropic", label: "Claude Managed Agents", light: "#2a78d6", dark: "#3987e5" },
   { id: "camelrun-openai", label: "camelRun (OpenAI SDK)", light: "#eda100", dark: "#c98500" },
   { id: "openai", label: "OpenAI Agents API", light: "#1baf7a", dark: "#199e70" },
 ];
-const SURFACE_SDK = { anthropic: "anthropic", "camelrun-anthropic": "anthropic", openai: "openai", "camelrun-openai": "openai" };
-const PHASES = [
+export const SURFACE_SDK = { anthropic: "anthropic", "camelrun-anthropic": "anthropic", openai: "openai", "camelrun-openai": "openai" };
+export const PHASES = [
   { id: "cold", label: "new environment" },
   { id: "warm", label: "second session" },
 ];
@@ -66,7 +72,7 @@ export function stats(samples) {
 }
 
 // ---- Loading ----
-function loadRuns() {
+export function loadRuns() {
   if (!existsSync(resultsDir)) return [];
   return readdirSync(resultsDir)
     .filter((f) => f.endsWith(".json"))
@@ -75,7 +81,7 @@ function loadRuns() {
     .sort((a, b) => a.doc.started_at.localeCompare(b.doc.started_at));
 }
 
-const sec = (ms) => (ms === null || ms === undefined ? "–" : `${(ms / 1000).toFixed(1)}`);
+export const sec = (ms) => (ms === null || ms === undefined ? "–" : `${(ms / 1000).toFixed(1)}`);
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 // ---- Chart ----
@@ -237,22 +243,131 @@ function resultsMarkdown(run, runs, st) {
   return lines.join("\n");
 }
 
-const runs = loadRuns();
-const chosen = arg("file") ? runs.find((r) => r.file.endsWith(arg("file").replace(/^.*results\//, "results/"))) : runs.at(-1);
-if (!chosen) throw new Error(runs.length ? `No finished results file matches ${arg("file")}` : `No finished results in ${relative(repo, resultsDir)}`);
-const st = stats(chosen.doc.samples);
-const svg = chartSvg(chosen.doc, st);
-const doc = readFileSync(docPath, "utf8");
-const a = doc.indexOf(START), b = doc.indexOf(END);
-if (a < 0 || b < a) throw new Error(`${relative(repo, docPath)} has no results markers (${START} ... ${END})`);
-const next = doc.slice(0, a) + resultsMarkdown(chosen, runs, st) + doc.slice(b + END.length);
-if (check) {
-  const stale = next !== doc || !existsSync(svgPath) || readFileSync(svgPath, "utf8") !== svg;
-  if (stale) { console.error("docs/benchmarks.md or its chart is out of date: run node benchmarks/agent-sandbox/report.mjs"); process.exit(1); }
-  console.log("up to date");
-} else {
-  mkdirSync(dirname(svgPath), { recursive: true });
-  writeFileSync(svgPath, svg);
-  writeFileSync(docPath, next);
-  console.log(`wrote ${relative(repo, docPath)} and ${relative(repo, svgPath)} from ${relative(repo, chosen.file)}`);
+// ---- Provenance: whether a run's numbers may be published (claims/check.mjs refuses a claim on any of these) ----
+export const PRODUCTION_CAMELRUN = "https://run.camelai.com";
+const isCamelrun = (doc, id) => doc.surfaces?.[id]?.vendor === "camelRun" || id.startsWith("camelrun");
+export function provenanceProblems(doc) {
+  const p = [];
+  if (!doc.finished_at) p.push("the run did not finish (no finished_at)");
+  if (doc.runner?.ci !== "github-actions") p.push(`not measured in CI (runner.ci is ${JSON.stringify(doc.runner?.ci ?? null)}): only the weekly workflow's runs can be posted`);
+  else if (!doc.runner?.github_run_url) p.push("no github_run_url: the Actions run that measured it is unknown");
+  if (doc.git_dirty !== false) p.push(`the benchmark code had uncommitted changes or unknown state (git_dirty is ${JSON.stringify(doc.git_dirty ?? null)})`);
+  const camel = (doc.config?.surfaces ?? []).filter((id) => isCamelrun(doc, id));
+  for (const id of camel) {
+    const url = doc.surfaces?.[id]?.base_url;
+    let origin = null;
+    try { origin = new URL(url).origin; } catch {}
+    if (origin !== PRODUCTION_CAMELRUN) p.push(`${id} measured ${url ?? "an unknown base_url"}, not production camelRun (${PRODUCTION_CAMELRUN})`);
+  }
+  if (camel.length) {
+    const b = doc.camelrun_build;
+    if (!b) p.push("the camelRun build is unknown: no camelrun_build (the run predates GET /v2/version)");
+    else if (b.before?.error || !b.before?.commit) p.push(`the camelRun build is unknown: ${b.before?.error ?? "GET /v2/version named no commit"}`);
+    else if (!b.after || b.after.error || b.after.version_id !== b.before.version_id) p.push(`camelRun changed version during the run (${b.before.version_id} before, ${b.after?.version_id ?? b.after?.error ?? "unknown"} after)`);
+  }
+  return p;
+}
+
+// ---- The results PR body (post.txt) and the week's draft claim ----
+export function isoWeek(iso) {
+  const d = new Date(`${iso.slice(0, 10)}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+  const week = Math.ceil(((d - Date.UTC(d.getUTCFullYear(), 0, 1)) / 86_400_000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
+}
+const PAIRS = [["camelrun-anthropic", "anthropic"], ["camelrun-openai", "openai"]];
+const label = (id) => SURFACES.find((s) => s.id === id)?.label ?? id;
+const cell = (st, id, c, p) => {
+  const v = st[`${id}|${c}|${p}`];
+  if (!v) return "not run";
+  if (v.median === null) return `failed ${v.n}/${v.n}`;
+  return `${sec(v.median)}${v.ok < v.n ? ` (${v.ok}/${v.n} ok)` : ""}`;
+};
+
+/** A claim to start from: plain boot, new environment, both pairs. A person edits the wording; check.mjs renders it. */
+export function starterClaim(doc, resultsRel, ref, st) {
+  const ph = (fn, id) => `{${fn}(${id},plain,cold)}`;
+  const okNote = (id) => (st[`${id}|plain|cold`]?.ok < st[`${id}|plain|cold`]?.n ? ` (${ph("ok", id)} passed)` : "");
+  const side = ([c, v]) => doc.config.surfaces.includes(c) && doc.config.surfaces.includes(v)
+    ? `${label(c)} ${ph("median", c)}s${okNote(c)} vs ${label(v)} ${ph("median", v)}s${okNote(v)}` : null;
+  const sides = PAIRS.map(side).filter(Boolean);
+  return {
+    run: `${resultsRel}@${ref}`,
+    text: `Agent sandbox benchmark, {date}, {runs} runs per case, production camelRun {camelrun_commit}. Median seconds from creating an environment to the agent's first command succeeding: ${sides.join("; ")}. Data and method: {run_url}`,
+  };
+}
+
+function postText(run, prev, st, { ref, claimPath, claim }) {
+  const doc = run.doc;
+  const rel = relative(repo, run.file);
+  const prevSt = prev ? stats(prev.doc.samples) : null;
+  const problems = provenanceProblems(doc);
+  const b = doc.camelrun_build?.before;
+  const L = [];
+  L.push(`Weekly agent sandbox benchmark: run \`${doc.run_id}\`, ${doc.started_at.slice(0, 16).replace("T", " ")} UTC, ${doc.config.runs} runs per case.`, "");
+  L.push("**This PR is the draft post. Merging it approves the numbers.** Nothing is posted automatically: a person posts the text `benchmarks/claims/check.mjs` renders from the claim below (docs/benchmarks-posting.md).", "");
+  L.push("### Provenance", "");
+  L.push(`- Actions run: ${doc.runner?.github_run_url ?? "none (not measured in CI)"}`);
+  L.push(`- Results JSON: ${ref ? `${REPO_URL}/blob/${ref}/${rel}` : `\`${rel}\` (not committed yet)`}`);
+  L.push(`- camelRun build: ${b?.commit ? `[\`${b.commit.slice(0, 10)}\`](${REPO_URL}/commit/${b.commit}), Worker version \`${b.version_id}\`` : `unknown (${b?.error ?? "no camelrun_build"})`}`);
+  L.push(`- Benchmark code: ${doc.git_commit ? `[\`${doc.git_commit.slice(0, 10)}\`](${REPO_URL}/commit/${doc.git_commit})` : "unknown"}${doc.git_dirty ? " plus uncommitted changes" : ""}`);
+  L.push(`- Reproduce: \`git checkout ${doc.git_commit ?? "<commit>"} && cd benchmarks/agent-sandbox && npm ci && node bench.mjs --runs=${doc.config.runs} --cases=${doc.config.cases.join(",")} --surfaces=${doc.config.surfaces.join(",")}\` (needs BENCH_* keys). Recompute these numbers from the raw data: \`node benchmarks/agent-sandbox/report.mjs --file=${rel}\``);
+  L.push(problems.length ? `- **Not postable**: ${problems.join("; ")}.` : "- Postable: provenance checks pass.");
+  L.push("");
+  L.push(`### Median seconds, this run against the previous run${prev ? ` (\`${prev.doc.run_id}\`, ${prev.doc.started_at.slice(0, 10)})` : " (none)"}`, "");
+  L.push("Comparisons across runs are for review only: a claim may compare surfaces within one run, never across runs.", "");
+  for (const [c0, v0] of PAIRS) {
+    if (!doc.config.surfaces.includes(c0) || !doc.config.surfaces.includes(v0)) continue;
+    L.push(`**${label(c0)} vs ${label(v0)}**`, "");
+    L.push(`| Case | Phase | ${label(c0)} | ${label(v0)} | ${label(c0)}, previous | ${label(v0)}, previous |`, "|---|---|--:|--:|--:|--:|");
+    for (const c of doc.config.cases) for (const p of PHASES) {
+      const was = (id) => (prevSt ? cell(prevSt, id, c, p.id) : "–");
+      L.push(`| ${doc.case_definitions?.[c]?.title ?? CASES[c]?.title ?? c} | ${p.label} | ${cell(st, c0, c, p.id)} | ${cell(st, v0, c, p.id)} | ${was(c0)} | ${was(v0)} |`);
+    }
+    L.push("");
+  }
+  if (claim) L.push(`### Draft claim (\`${claimPath}\`)`, "", "```json", JSON.stringify(claim, null, 2), "```", "");
+  return `${L.join("\n")}\n`;
+}
+
+// ---- Main ----
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const runs = loadRuns();
+  const chosen = arg("file") ? runs.find((r) => r.file.endsWith(arg("file").replace(/^.*results\//, "results/"))) : runs.at(-1);
+  if (!chosen) throw new Error(runs.length ? `No finished results file matches ${arg("file")}` : `No finished results in ${relative(repo, resultsDir)}`);
+  const st = stats(chosen.doc.samples);
+  const prev = runs[runs.indexOf(chosen) - 1] ?? null;
+  const ref = arg("results-ref");
+  if (ref !== undefined && !/^[0-9a-f]{40}$/.test(ref)) throw new Error("--results-ref must be a full commit sha");
+  const postPath = resolve(arg("post") ?? join(here, "post.txt"));
+  let claimPath = null, claim = null;
+  if (ref) {
+    claimPath = `benchmarks/claims/${isoWeek(chosen.doc.started_at)}.json`;
+    claim = starterClaim(chosen.doc, relative(repo, chosen.file), ref, st);
+  }
+  if (!process.argv.includes("--post-only")) {
+    const svg = chartSvg(chosen.doc, st);
+    const doc = readFileSync(docPath, "utf8");
+    const a = doc.indexOf(START), b = doc.indexOf(END);
+    if (a < 0 || b < a) throw new Error(`${relative(repo, docPath)} has no results markers (${START} ... ${END})`);
+    const next = doc.slice(0, a) + resultsMarkdown(chosen, runs, st) + doc.slice(b + END.length);
+    if (check) {
+      const stale = next !== doc || !existsSync(svgPath) || readFileSync(svgPath, "utf8") !== svg;
+      if (stale) { console.error("docs/benchmarks.md or its chart is out of date: run node benchmarks/agent-sandbox/report.mjs"); process.exit(1); }
+      console.log("up to date");
+      process.exit(0);
+    }
+    mkdirSync(dirname(svgPath), { recursive: true });
+    writeFileSync(svgPath, svg);
+    writeFileSync(docPath, next);
+    console.log(`wrote ${relative(repo, docPath)} and ${relative(repo, svgPath)} from ${relative(repo, chosen.file)}`);
+  }
+  if (claim) {
+    mkdirSync(join(repo, "benchmarks", "claims"), { recursive: true });
+    writeFileSync(join(repo, claimPath), `${JSON.stringify(claim, null, 2)}\n`);
+    console.log(`wrote ${claimPath}`);
+  }
+  writeFileSync(postPath, postText(chosen, prev, st, { ref, claimPath, claim }));
+  console.log(`wrote ${relative(process.cwd(), postPath)}`);
 }

@@ -3,6 +3,11 @@
 # artifact, then opens a pull request that adds the JSON under benchmarks/agent-sandbox/results/ and regenerates
 # docs/benchmarks.md and its chart. Nothing is pushed to main: a person reviews and merges the PR.
 #
+# The PR is the draft post: its body (post.txt from report.mjs) compares this run with the previous one, links the run,
+# the results JSON at its commit and the reproduce command, and adds the week's draft claim (benchmarks/claims/) with
+# the text benchmarks/claims/check.mjs renders from it, or why it refuses. Merging the PR approves the numbers. Nothing
+# is ever posted automatically (docs/benchmarks-posting.md).
+#
 # Off until it is set up: the run needs the repository secrets BENCH_ANTHROPIC_API_KEY, BENCH_OPENAI_API_KEY and
 # BENCH_CAMELRUN_API_KEY, and fails at the start, naming the missing one, without them.
 name: Agent sandbox benchmark
@@ -38,6 +43,7 @@ jobs:
       pull-requests: write # open the results pull request
     steps:
       - uses: actions/checkout@v6
+        with: { fetch-depth: 0 } # claims/check.mjs reads committed files with git show
       - uses: actions/setup-node@v6
         with: { node-version: 22 }
       - name: Install the vendor SDKs (pinned by the lockfile)
@@ -86,14 +92,32 @@ jobs:
         run: |
           set -euo pipefail
           branch="bench/agent-sandbox-results-${GITHUB_RUN_ID}"
+          name="$(basename "$OUT" .json)"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
           git add "benchmarks/agent-sandbox/$OUT" docs/benchmarks.md docs/benchmarks/agent-sandbox.svg
-          git commit -m "benchmarks: agent sandbox results $(basename "$OUT" .json)"
+          git commit -m "benchmarks: agent sandbox results $name"
+          # The draft claim and the PR body link the results JSON at the commit that adds it.
+          node benchmarks/agent-sandbox/report.mjs --file="$OUT" --post-only --results-ref="$(git rev-parse HEAD)" --post=post.txt
+          git add benchmarks/claims/
+          claim="$(git diff --cached --name-only -- benchmarks/claims/)"
+          git commit -m "benchmarks: draft claim for agent sandbox results $name"
+          {
+            echo "### What \`benchmarks/claims/check.mjs\` renders from the draft claim"
+            echo
+            echo '```'
+            if ! node benchmarks/claims/check.mjs $claim; then
+              echo "::warning::The draft claim is refused (the PR body says why); the results are still in the PR." >&2
+            fi
+            echo '```'
+            echo
+            echo "Edit the claim's wording in this PR if needed; CI checks it again. Once merged, post the text \`node benchmarks/claims/check.mjs $claim\` prints on main."
+            echo
+            echo "A pull request opened by GITHUB_TOKEN does not start CI on its own: close and reopen it (or push to it) to run the checks."
+          } >> post.txt
           git push origin "$branch"
-          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           gh pr create --base main --head "$branch" \
-            --title "benchmarks: agent sandbox results $(basename "$OUT" .json)" \
-            --body "Weekly agent sandbox benchmark from $run_url: the raw results and the regenerated docs/benchmarks.md. Review the numbers and the failed runs before merging. A pull request opened by GITHUB_TOKEN does not start CI on its own: close and reopen it (or push to it) to run the checks." \
+            --title "benchmarks: agent sandbox results $name" \
+            --body-file post.txt \
             || echo "::warning::Could not open the pull request (is 'Allow GitHub Actions to create pull requests' off?). The results are on branch $branch and in the run's artifact."

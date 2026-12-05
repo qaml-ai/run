@@ -64,6 +64,19 @@ jobs:
           echo "Docs-only change detected; skipping heavy CI jobs."
           echo "code=false" >> "$GITHUB_OUTPUT"
 
+  # Benchmark claims (benchmarks/claims/*.json): every committed claim must render. Also the checker's own tests and
+  # the generated benchmark page. Plain Node, no dependencies; full history because claims read committed files.
+  benchmark-claims:
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v6
+        with: { node-version: 22 }
+      - run: node --test benchmarks/claims/check.test.mjs
+      - run: node benchmarks/claims/check.mjs
+      - run: node benchmarks/agent-sandbox/report.mjs --check
   checks:
     needs: changes
     if: needs.changes.outputs.code == 'true'
