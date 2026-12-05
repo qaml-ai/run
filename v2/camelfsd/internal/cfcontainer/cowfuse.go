@@ -679,6 +679,10 @@ func (s *CowFuseServer) Stats() Stats {
 	dirty := len(s.dirtyPaths)
 	deleted := len(s.deletedPaths)
 	s.mu.RUnlock()
+	var diskBytes, memBytes int64
+	if s.blobs != nil {
+		diskBytes, memBytes = s.blobs.diskBytes.Load(), s.blobs.memBytes.Load()
+	}
 	return Stats{
 		FuseRequests:       s.fuseRequests.Load(),
 		MetadataCalls:      s.metadataCalls.Load(),
@@ -686,8 +690,8 @@ func (s *CowFuseServer) Stats() Stats {
 		WriteCalls:         s.writeCalls.Load(),
 		BlobFetches:        s.blobFetches.Load(),
 		BlobBytesFetched:   s.blobBytesFetched.Load(),
-		BlobCacheDiskBytes: s.blobs.diskBytes.Load(),
-		BlobCacheMemBytes:  s.blobs.memBytes.Load(),
+		BlobCacheDiskBytes: diskBytes,
+		BlobCacheMemBytes:  memBytes,
 		InodeCount:         inodes,
 		DirtyCount:         dirty,
 		DeletedCount:       deleted,

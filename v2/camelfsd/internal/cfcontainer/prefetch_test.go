@@ -59,7 +59,7 @@ func prefetchTree(t *testing.T, store *fakeBlobStore, dirs []string, perDir int,
 	var manifest []TreeEntry
 	for _, d := range dirs {
 		for i := 0; i < perDir; i++ {
-			body := bytes.Repeat([]byte(fmt.Sprintf("%s/%d.", d, i)), size/8+1)[:size]
+			body := bytes.Repeat([]byte(fmt.Sprintf("%s/%d.", d, i)), size+1)[:size]
 			manifest = append(manifest, TreeEntry{Path: fmt.Sprintf("%s/f%03d.py", d, i), Type: "file", Mode: 0o644, Size: uint64(len(body)), BlobHash: store.put(body)})
 		}
 	}
