@@ -114,11 +114,32 @@ interface EnvHolderRow {
   buildMs?: number;
   /** Where each stage's time went (SandboxEnvStatus.buildPhases). */
   buildPhases?: SandboxEnvBuildPhase[];
+  /** A shared system-packages holder (`systemStageHolderName`): it builds the apt stage only, for every account. */
+  systemOnly?: boolean;
+  /** The shared system stage this environment's tenant stage continues from (`systemStageKey`). */
+  systemKey?: string;
 }
 
 /** The holder of (tenant, environment): a CamelfsContainerDO that builds the snapshot in its own container. */
 export function environmentHolderName(tenantId: string, envKey: string): string {
   return `env:${tenantId}:${envKey}`;
+}
+
+/**
+ * The shared system-packages stage (prototype): the apt stage of every environment with the same system packages, on
+ * the same image and daemon, is built once for all accounts. Its holder has no account (`SYSTEM_STAGE_TENANT`) and its
+ * key is only the scope and the sorted packages: no account, no network, no tenant input reaches that build (it runs as
+ * root before any tenant process, its egress limited to the Debian mirror, environment_system.go).
+ */
+export const SYSTEM_STAGE_TENANT = "";
+export function systemStageHolderName(systemKey: string): string {
+  return `env-system:${systemKey}`;
+}
+export async function systemStageKey(scope: string, packages: readonly string[]): Promise<string> {
+  const sorted = [...new Set(packages)].sort();
+  const bytes = new TextEncoder().encode(JSON.stringify({ v: 1, scope, system: sorted }));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return `env-${Array.from(digest.slice(0, 16), (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 const BLOB_HEADERS = { "Cache-Control": "private, no-store" };
 /**
@@ -774,7 +795,8 @@ export class CamelfsContainerDO extends DurableObject<Env> {
 
   private assertHolder(tenantId: string, envKey: string): void {
     const ns = this.env.CAMELFS_CONTAINER_DO;
-    if (!ns || !/^env-[0-9a-f]{32}$/.test(envKey) || !this.ctx.id.equals(ns.idFromName(environmentHolderName(tenantId, envKey)))) {
+    const name = tenantId === SYSTEM_STAGE_TENANT ? systemStageHolderName(envKey) : environmentHolderName(tenantId, envKey);
+    if (!ns || !/^env-[0-9a-f]{32}$/.test(envKey) || !this.ctx.id.equals(ns.idFromName(name))) {
       throw new ApiError(400, "invalid_environment", "Environment identity does not match this holder");
     }
   }
@@ -815,6 +837,16 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     }
     await this.ctx.storage.put(ROLE_KEY, "environment");
     const scope = this.envScope();
+    const systemOnly = input.tenantId === SYSTEM_STAGE_TENANT;
+    if (systemOnly) {
+      // The shared stage takes nothing but its packages, and its key must be theirs on this image.
+      const system = systemPackages(input.spec);
+      const { packages, ...rest } = input.spec;
+      if (!system.length || Object.keys(rest).length || Object.keys(packages ?? {}).some((k) => k !== "system") || input.network !== null ||
+          input.envKey !== await systemStageKey(scope, system)) {
+        throw new ApiError(400, "invalid_environment", "A shared system stage takes only its system packages");
+      }
+    }
     let row = await this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY);
     const now = Date.now();
     const stale = row?.state === "pending" && !this.envBuilding && now - (row.buildStartedAt ?? row.updatedAt) > ENV_BUILD_STALE_MS;
@@ -827,7 +859,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       this.orphanAlarmAt = null;
       console.log(JSON.stringify({ event: "camelfs_env_build_resumed", envKey: input.envKey, scope }));
     } else if (!row || row.scope !== scope || retry || stale) {
-      row = { tenantId: input.tenantId, envKey: input.envKey, spec: input.spec, network: input.network, scope, state: "pending", updatedAt: now };
+      row = { tenantId: input.tenantId, envKey: input.envKey, spec: input.spec, network: input.network, scope, state: "pending", updatedAt: now, ...(systemOnly ? { systemOnly: true } : {}) };
       await this.ctx.storage.put(ENV_HOLDER_KEY, row);
       await this.ctx.storage.setAlarm(now + 10);
       this.orphanAlarmAt = null;
@@ -947,9 +979,12 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     const fail = (code: string, message: string, logTail?: string) =>
       finish({ state: "failed", snapshot: undefined, systemBase: undefined, error: { code, message: message.slice(0, 2000), ...(logTail ? { logTail: logTail.slice(-8192) } : {}) } });
     const system = systemPackages(row.spec);
-    const tenantSteps = installsPackages(row.spec) || (row.spec.setup?.length ?? 0) > 0;
-    // "system": the apt stage of a two-stage build; "tenant": its second stage; "single": everything in one container.
-    const stage: "system" | "tenant" | "single" = system.length && tenantSteps ? (row.systemBase ? "tenant" : "system") : "single";
+    // Shared system stage (prototype): an account's environment with system packages takes its apt stage from the
+    // shared holder of those packages (built once for every account), then always runs its own tenant stage from that
+    // snapshot (its packages, setup, files and variables, and the manifest naming this environment).
+    if (system.length && !row.systemOnly && !row.systemBase) return this.sharedSystemStage(row, system, phase, t0, deadlineAt, finish);
+    // "system": the apt stage (of the shared holder); "tenant": the account's stage from it.
+    const stage: "system" | "tenant" | "single" = row.systemOnly ? "system" : row.systemBase ? "tenant" : "single";
     phase.stage = stage;
     const mirrorOnly = system.length > 0 && stage !== "tenant";
     // Set when the system stage is done: the tenant stage runs next (environmentAlarm).
@@ -972,9 +1007,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         env: row.spec.env ?? {},
         shellEnv: row.network && !mirrorOnly ? LIMITED_EGRESS_SHELL_ENV : {},
         timeoutS: ENV_INSTALL_TIMEOUT_S,
-        ...(system.length ? { system: { packages: system, ...(pins ? { pins: pins.pins, pinnedAt: pins.at } : {}) } } : {}),
+        ...(system.length ? { system: { packages: row.systemKey ? [...new Set(system)].sort() : system, ...(pins ? { pins: pins.pins, pinnedAt: pins.at } : {}) } } : {}),
         ...(stage === "system" ? { stage: "system" } : {}),
-        ...(stage === "tenant" ? { systemInstalled: true } : {}),
+        ...(stage === "tenant" ? { systemInstalled: true, ...(row.systemKey ? { systemKey: row.systemKey } : {}) } : {}),
       }), 60_000);
       // The build container's cold start is part of that call.
       phase.containerStartMs = install.coldStarted ? install.bootMs : 0;
@@ -1024,12 +1059,11 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       }
       const snapshotStartedAt = Date.now();
       if (stage === "system") {
+        // The shared holder's whole build: its snapshot is every account's system base.
         const base = await snapshotter.snapshotContainer({ name: `${row.envKey}-system` });
         phase.snapshotMs = Date.now() - snapshotStartedAt;
-        // Still pending: the next alarm runs the tenant stage from this snapshot.
-        nextStage = await finish({ systemBase: { id: base.id, size: base.size }, buildStartedAt: Date.now() });
-        return nextStage;
-        console.log(JSON.stringify({ event: "camelfs_env_build_system_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: base.size }));
+        await finish({ state: "ready", snapshot: { id: base.id, size: base.size }, systemBase: { id: base.id, size: base.size }, error: undefined });
+        console.log(JSON.stringify({ event: "camelfs_env_build_system_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: base.size, phase }));
         return false;
       }
       const snap = await snapshotter.snapshotContainer({ name: row.envKey });
@@ -1037,6 +1071,10 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       await finish({ state: "ready", snapshot: { id: snap.id, size: snap.size }, error: undefined });
       console.log(JSON.stringify({ event: "camelfs_env_build_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: snap.size, stage, phase }));
     } catch (err) {
+      // The tenant stage could not start from the shared system snapshot (expired, gone): its holder builds it again.
+      if (stage === "tenant" && row.systemKey && row.systemBase) {
+        await this.systemStageStub(row.systemKey).environmentRestoreFailed(SYSTEM_STAGE_TENANT, row.systemKey, row.systemBase.id, String(err)).catch(() => {});
+      }
       await fail("environment_build_error", err instanceof Error ? err.message : String(err));
     } finally {
       await this.destroyContainer().catch((err) => console.error("camelfs env build: destroy failed", err));
@@ -1045,6 +1083,60 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
     }
     return nextStage;
+  }
+
+  private systemStageStub(systemKey: string) {
+    const ns = this.env.CAMELFS_CONTAINER_DO!;
+    return ns.get(ns.idFromName(systemStageHolderName(systemKey))) as unknown as CamelfsContainerDO;
+  }
+
+  /**
+   * An account's environment waits for the shared system stage of its packages (building it when no account has on
+   * this image), then continues at its own tenant stage from that snapshot. The shared stage's failure is this
+   * environment's failure, with its code and log.
+   */
+  private async sharedSystemStage(
+    row: EnvHolderRow,
+    system: string[],
+    phase: SandboxEnvBuildPhase,
+    t0: number,
+    deadlineAt: number,
+    finish: (update: Partial<EnvHolderRow>) => Promise<boolean>,
+  ): Promise<boolean> {
+    phase.stage = "system";
+    const systemKey = await systemStageKey(row.scope, system);
+    const stub = this.systemStageStub(systemKey);
+    // Sorted: every account with these packages, in any order, names the same stage (and its record, the daemon's marker).
+    const input = { tenantId: SYSTEM_STAGE_TENANT, envKey: systemKey, spec: { packages: { system: [...new Set(system)].sort() } }, network: null };
+    let status: SandboxEnvStatus & { snapshotId?: string };
+    let first: SandboxEnvStatus["state"] | undefined;
+    try {
+      for (;;) {
+        status = await stub.environmentAwait(input, Math.max(0, deadlineAt - Date.now()));
+        first ??= status.state;
+        if (status.state !== "pending" || Date.now() >= deadlineAt) break;
+      }
+    } catch (err) {
+      await finish({ state: "failed", error: { code: "environment_build_error", message: `shared system stage: ${err instanceof Error ? err.message : String(err)}`.slice(0, 2000) } });
+      return false;
+    }
+    phase.shared = first === "ready" ? "hit" : "built";
+    phase.installMs = Date.now() - t0;
+    if (status.state === "failed") {
+      await finish({ state: "failed", error: status.error ?? { code: "environment_build_failed", message: "The shared system stage failed" } });
+      return false;
+    }
+    if (status.state !== "ready" || !status.snapshotId) {
+      await finish({ state: "failed", error: { code: "environment_build_timeout", message: "The shared system stage did not finish in time" } });
+      return false;
+    }
+    console.log(JSON.stringify({ event: "camelfs_env_shared_system_stage", envKey: row.envKey, systemKey, shared: phase.shared, waitMs: Date.now() - t0 }));
+    return finish({
+      systemKey,
+      systemBase: { id: status.snapshotId, size: status.snapshotBytes ?? 0 },
+      ...(status.systemPackages?.length ? { systemPackages: status.systemPackages } : {}),
+      buildStartedAt: Date.now(),
+    });
   }
 
   async proxy(

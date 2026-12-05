@@ -310,6 +310,8 @@ export interface SandboxEnvStatus {
  */
 export interface SandboxEnvBuildPhase {
   stage: "single" | "system" | "tenant";
+  /** system, from the shared system stage (prototype): `hit` it was built already, `built` this build waited for it. */
+  shared?: "hit" | "built";
   queueMs: number;
   containerStartMs?: number;
   installMs?: number;

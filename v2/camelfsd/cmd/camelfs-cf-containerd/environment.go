@@ -83,6 +83,9 @@ type envSpec struct {
 	System          *envSystemSpec `json:"system,omitempty"`
 	Stage           string         `json:"stage,omitempty"`
 	SystemInstalled bool           `json:"systemInstalled,omitempty"`
+	// SystemKey names the shared system stage this container was restored from (its record's envKey), when the
+	// system packages were built once for every account rather than under this environment's own key.
+	SystemKey string `json:"systemKey,omitempty"`
 }
 
 // envManifest is what a VM restored from the environment's snapshot applies to tenant commands.
@@ -160,6 +163,9 @@ func validateEnvSpec(s *envSpec) error {
 				return fmt.Errorf("invalid %s package %q", kind, truncate(p, 80))
 			}
 		}
+	}
+	if s.SystemKey != "" && (!s.SystemInstalled || !envKeyRE.MatchString(s.SystemKey)) {
+		return fmt.Errorf("invalid systemKey")
 	}
 	if err := validateSystemSpec(s); err != nil {
 		return err

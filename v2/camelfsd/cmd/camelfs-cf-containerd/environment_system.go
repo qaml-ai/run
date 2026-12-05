@@ -743,7 +743,11 @@ func checkSystemMarker(p string, spec envSpec) error {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return envErr(errBuildFailed, "the system packages' stage record is invalid")
 	}
-	if m.EnvKey != spec.EnvKey || strings.Join(m.Packages, " ") != strings.Join(spec.System.Packages, " ") {
+	want := spec.EnvKey
+	if spec.SystemKey != "" {
+		want = spec.SystemKey
+	}
+	if m.EnvKey != want || strings.Join(m.Packages, " ") != strings.Join(spec.System.Packages, " ") {
 		return envErr(errBuildFailed, "the system packages' stage was built for another environment (%s)", truncate(m.EnvKey, 80))
 	}
 	return nil
