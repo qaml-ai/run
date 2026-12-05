@@ -17,6 +17,7 @@ import { HISTORY_BUILTIN_VERSION, normalizeHistoryConfig } from "../lib/agent-po
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { noteConfigEdit } from "./followup.ts";
+import { reportedActiveRunId } from "./runs.ts";
 
 // ---- Native Durable Object RPC Methods ----
 
@@ -367,6 +368,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
   // Header values opened for the caller (it redacts them for API responses, or writes them back).
   const opened = await t.configForRpc(stored);
   const cfg = { ...stored, tools: opened.tools, mcpServers: opened.mcpServers };
+  const activeRunId = reportedActiveRunId(t);
   const latestRunRow = t.ctx.storage.sql
     .exec<{ id: string }>(`SELECT id FROM runs ORDER BY started_at DESC LIMIT 1`)
     .toArray()[0];
@@ -418,8 +420,8 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     ...(cfg.delegateRoster ? { delegateRoster: cfg.delegateRoster } : {}),
     // The channel it answers on (a channel's own agent, or an existing agent a channel answers as, #1388).
     ...(cfg.channel ? { channel: cfg.channel } : {}),
-    status: t.activeRunId ? "running" : "idle",
-    activeRunId: t.activeRunId,
+    status: activeRunId ? "running" : "idle",
+    activeRunId,
     messageCount,
     lastRun: latestRunRow ? t.materializeRunRecord(latestRunRow.id) : null,
     createdAt: cfg.createdAt,
