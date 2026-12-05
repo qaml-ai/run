@@ -22,6 +22,7 @@ import {
 } from "../../../shared/ops-types.ts";
 import { buildNewCustomers } from "./customer-health.ts";
 import { durableTask, durableTaskId } from "./lib/durable-task.ts";
+import { mapWithConcurrency } from "./lib/reliable.ts";
 import {
   getTenantStub,
   type OpsRegisteredTenant,
@@ -177,18 +178,6 @@ function stateOf(snapshot: TenantOpsSnapshot): Omit<TenantOpsSnapshot, "usageDai
   return state;
 }
 
-async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
-      const i = next++;
-      out[i] = await fn(items[i]!);
-    }
-  }));
-  return out;
-}
-
 /** Step 2..n: one batch of registered tenants, read and written to D1 under the slot's own RCU keys. */
 export async function captureBatch(
   env: Env,
@@ -207,7 +196,7 @@ export async function captureBatch(
      ORDER BY r.position LIMIT ?2 OFFSET ?3`,
   ).bind(slot, OPS_ROLLUP_BATCH, batch * OPS_ROLLUP_BATCH).all<{ tenant_id: string; usage_synced_day: string | null }>();
   const out = { captured: 0, legacy: 0, missing: 0, failed: 0 };
-  await mapLimit(regs, OPS_ROLLUP_CONCURRENCY, async (reg) => {
+  await mapWithConcurrency(regs, OPS_ROLLUP_CONCURRENCY, async (reg) => {
     // A tenant synced before keeps its older days; the first sync, and the day's first slot, read all of them.
     const syncedMs = reg.usage_synced_day ? Date.parse(`${reg.usage_synced_day}T00:00:00Z`) : NaN;
     const sinceDay = fullResync || !Number.isFinite(syncedMs)

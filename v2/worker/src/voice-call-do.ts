@@ -2,6 +2,7 @@ import { assertPlatformFunds } from "./starter-credit.ts";
 import { withFundingReport } from "./funding-guard.ts";
 import { DurableObject } from "cloudflare:workers";
 import { testOverrideUrl } from "./lib/runtime-env.ts";
+import { createSerializer } from "./lib/reliable.ts";
 import { timingSafeEqual } from "node:crypto";
 import { redactDetail } from "./lib/voice-socket.ts";
 import { NO_USAGE, realtimePrice, type RealtimePrice, type RealtimeUsage } from "./lib/realtime-provider.ts";
@@ -180,16 +181,10 @@ function computeVoiceCost(
 }
 
 export class VoiceCallDO extends DurableObject<Env> {
-  private tail: Promise<unknown> = Promise.resolve();
+  private readonly serial = createSerializer().run;
   private sideband?: Sideband;
   private readonly answers = new Map<number, PromiseWithResolvers<ToolAnswer>>();
   private readonly running = new Map<number, AbortController>();
-
-  private serial<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.tail.then(fn);
-    this.tail = next.catch(() => {});
-    return next;
-  }
 
   private background(fn: () => Promise<unknown>): void {
     this.ctx.waitUntil(this.serial(fn).catch(() => console.error("voice_call_operation_failed")));

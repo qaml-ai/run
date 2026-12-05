@@ -26,6 +26,7 @@ import type { ChannelOrigin, ChannelRunEvent, ChannelRuntimeConfig } from "./typ
 export { getChannelStub } from "./stub.ts";
 import { configChanges, framePrompt, pairingCodeIn, readInboundFile } from "./channel-do-pure.ts";
 import { outboxBackoffMs } from "../lib/retry-schedules.ts";
+import { createKeyedSerializer } from "../lib/reliable.ts";
 
 /**
  * ChannelDO: one per channel (named by the channel id), hibernating between messages.
@@ -130,7 +131,7 @@ export class ChannelDO extends DurableObject<Env> {
   private draining: Promise<void> | null = null;
   /** An alarm is known to be armed, so a logged row needs no retention check until the next one is scheduled (V2-L20). */
   private retentionArmed = false;
-  private turnChains = new Map<string, Promise<unknown>>();
+  private readonly turnChains = createKeyedSerializer();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1016,7 +1017,7 @@ export class ChannelDO extends DurableObject<Env> {
       "INSERT INTO run_events (key, at) VALUES (?1, ?2) ON CONFLICT DO NOTHING RETURNING key", key, Date.now(),
     ).toArray().length > 0;
     if (!fresh) return { ok: true };
-    await this.serializeTurn(message.runId, () => this.applyRunEvent(cfg, message));
+    await this.turnChains.run(message.runId, () => this.applyRunEvent(cfg, message));
     await this.drainOutbox();
     await this.scheduleAlarm();
     return { ok: true };
@@ -1097,15 +1098,6 @@ export class ChannelDO extends DurableObject<Env> {
     return (this.sql().exec("SELECT * FROM turns WHERE run_id = ?1", runId).toArray()[0] as unknown as TurnRow | undefined) ?? null;
   }
 
-  private serializeTurn<T>(runId: string, work: () => Promise<T>): Promise<T> {
-    const previous = this.turnChains.get(runId) ?? Promise.resolve();
-    const next = previous.then(work, work);
-    const settled = next.catch(() => undefined);
-    this.turnChains.set(runId, settled);
-    void settled.then(() => { if (this.turnChains.get(runId) === settled) this.turnChains.delete(runId); });
-    return next;
-  }
-
   /**
    * Best-effort progress while a turn runs (AgentDO pushes it at most about once a second): the text so far, and what
    * the agent is doing. Streams natively where the adapter can, else posts once and edits, with backoff on errors.
@@ -1113,7 +1105,7 @@ export class ChannelDO extends DurableObject<Env> {
   async onRunProgress(message: { runId: string; text: string; status?: string }): Promise<{ ok: true }> {
     const cfg = this.cfg ?? this.readConfig();
     if (!cfg?.adapter || cfg.adapter === "http") return { ok: true };
-    await this.serializeTurn(message.runId, () => this.applyProgress(cfg, message)).catch(error => {
+    await this.turnChains.run(message.runId, () => this.applyProgress(cfg, message)).catch(error => {
       this.log("stream", "error", { detail: (error as Error).message });
     });
     return { ok: true };

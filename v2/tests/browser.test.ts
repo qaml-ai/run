@@ -44,6 +44,7 @@ test("assertSafeBrowserUrl blocks non-http(s), credentials, internal hosts, and 
     "http://metadata.google.internal/computeMetadata/v1/",
     "http://service.internal/",
     "http://printer.local/",
+    "http://router.home.arpa/",
     "http://127.0.0.1/",
     "http://127.1/",
     "http://2130706433/",

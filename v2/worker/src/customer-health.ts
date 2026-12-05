@@ -20,6 +20,7 @@ import { getAgentStub, type OpsHealthRun } from "./agent-do.ts";
 import { verifyAdminHeader } from "./auth.ts";
 import { ANALYTICS_DATASET, DEFAULT_ACCOUNT_ID, OPS_ALERT_NOT_CONFIGURED, opsAlertDestination, sendOpsAlert } from "./canary.ts";
 import { isConfiguredFirstPartyTenant } from "./funding-guard.ts";
+import { mapWithConcurrency } from "./lib/reliable.ts";
 import { getStaffDomains, isStaffAccount } from "./ops-metadata.ts";
 import { getTenantStub, type OpsRegisteredTenant } from "./tenant-do.ts";
 import { ApiError, type Env } from "./types.ts";
@@ -387,18 +388,6 @@ export async function readBootTimes(env: Env, tenantIds: string[], days: number,
 
 // ---- Collection ----
 
-async function mapLimited<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
-      const index = next++;
-      out[index] = await fn(items[index]!);
-    }
-  }));
-  return out;
-}
-
 /**
  * Reads one account's agents (those with a run, newest run first, at most `agentLimit`) and merges their figures.
  * An agent whose AgentDO disagrees on the tenant is skipped. Null when the account does not exist.
@@ -421,7 +410,7 @@ export async function collectAccountRuns(env: Env, tenantId: string, since: numb
     .sort((a, b) => (b.latestRun?.at ?? 0) - (a.latestRun?.at ?? 0));
   const read = ran.slice(0, Math.max(0, agentLimit));
   const stats = emptyRunStats();
-  const results = await mapLimited(read, FANOUT, (agent) =>
+  const results = await mapWithConcurrency(read, FANOUT, (agent) =>
     getAgentStub(env, agent.id).getOpsHealthStats({ since, sequence: SEQUENCE }).catch(() => null));
   for (const result of results) {
     if (result && result.tenantId === tenantId) mergeAgentStats(stats, result);
@@ -509,7 +498,7 @@ export async function buildNewCustomers(
   excluded.over_limit = Math.max(0, candidates.length - limit);
   const chosen = candidates.slice(0, limit);
   const share = Math.max(LIST_AGENT_FLOOR, Math.min(LIST_AGENT_LIMIT, Math.floor(LIST_AGENT_BUDGET / Math.max(1, chosen.length))));
-  const collected = await mapLimited(chosen, 4, async (reg) => {
+  const collected = await mapWithConcurrency(chosen, 4, async (reg) => {
     try {
       return { reg, result: await collectAccountRuns(env, reg.tenantId, since, share) };
     } catch {
