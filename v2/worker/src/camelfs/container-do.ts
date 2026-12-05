@@ -131,6 +131,22 @@ const UPLOAD_TICKET_TTL_MS = 5 * 60_000;
  */
 export const DAEMON_PROTOCOL = 8;
 
+/**
+ * The batch blob endpoint, `POST http://camelfs.internal/objects/batch` with `{"hashes": [...]}`: at most
+ * BLOB_BATCH_MAX_HASHES hashes, answered (with BLOB_BATCH_HEADER) as one frame per hash in the order asked: the
+ * 64-character hash, `1` (served) or `0` (not served: missing, another lineage's, or left for a single fetch), a
+ * big-endian uint64 length, and the bytes. A daemon prefetching a restored workspace takes many small blobs per
+ * request instead of one (cfcontainer/prefetch.go). Every blob it serves is one this VM's lineage owns, as for a
+ * single GET, and a foreign one is indistinguishable from a missing one.
+ */
+const BLOB_BATCH_PATH = "/objects/batch";
+const BLOB_BATCH_HEADER = "X-Camelfs-Blob-Batch";
+export const BLOB_BATCH_MAX_HASHES = 256;
+/** The bytes one batch answer carries at most; blobs past it are not served, and the daemon fetches them alone. */
+export const BLOB_BATCH_MAX_BYTES = 16 << 20;
+/** R2 reads in flight for one batch (each is a subrequest of the container DO's invocation, at most MAX_HASHES). */
+const BLOB_BATCH_R2_CONCURRENCY = 8;
+
 /** Only the platform's outbound binding supplies props; HTTP callers cannot select a DO. */
 export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {
   async fetch(request: Request): Promise<Response> {
@@ -141,6 +157,20 @@ export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: str
     const stub = ns.get(ns.idFromString(this.ctx.props.containerId));
     const read = /^\/objects\/([a-f0-9]{64})$/.exec(url.pathname);
     if (request.method === "GET" && read) return stub.readBlob(read[1]!);
+    if (request.method === "POST" && url.pathname === BLOB_BATCH_PATH) {
+      let hashes: unknown;
+      try {
+        const text = await readResponseTextBounded(new Response(request.body), 64 * 1024);
+        hashes = (JSON.parse(text) as { hashes?: unknown }).hashes;
+      } catch {
+        hashes = undefined;
+      }
+      if (!Array.isArray(hashes) || hashes.length === 0 || hashes.length > BLOB_BATCH_MAX_HASHES ||
+          !hashes.every((h) => typeof h === "string" && /^[a-f0-9]{64}$/.test(h))) {
+        return new Response("invalid blob batch\n", { status: 400, headers: { ...BLOB_HEADERS, [BLOB_BATCH_HEADER]: "1" } });
+      }
+      return stub.readBlobs(hashes as string[]);
+    }
     // A collected file's bytes from the daemon (POST /delta_blob_upload), under a ticket the lineage DO took for it.
     const upload = /^\/uploads\/([a-f0-9]{64})$/.exec(url.pathname);
     if (request.method === "PUT" && upload && request.body) {
@@ -560,6 +590,74 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       if (err instanceof ApiError && err.status === 404) return missing();
       throw err;
     }
+  }
+
+  /** The batch form of `readBlob` (BLOB_BATCH_PATH): one lineage call, then R2 for what the lineage does not hold. */
+  async readBlobs(hashes: string[]): Promise<Response> {
+    hashes = hashes.slice(0, BLOB_BATCH_MAX_HASHES).filter((h) => /^[a-f0-9]{64}$/.test(h));
+    const served: Array<Uint8Array | null> = hashes.map(() => null);
+    const lineage = await this.ctx.storage.get<string>("blob-lineage-v1");
+    const lineages = this.env.CAMELFS_LINEAGE_DO;
+    if (lineage && lineages) {
+      let owned: Array<{ owned: boolean; data?: Uint8Array; skip?: boolean }> | null = null;
+      try {
+        owned = await lineages.get(lineages.idFromName(lineage)).readOwnedBlobs(hashes, BLOB_BATCH_MAX_BYTES);
+      } catch (err) {
+        // A lineage DO still on code from before the batch read (a deploy in progress): nothing is served here, and
+        // the daemon fetches each blob alone.
+        console.warn(JSON.stringify({ event: "camelfs_blob_batch_lineage_failed", error: String((err as Error)?.message ?? err).slice(0, 300) }));
+      }
+      let budget = BLOB_BATCH_MAX_BYTES;
+      const fromR2: number[] = [];
+      owned?.forEach((o, i) => {
+        if (!o.owned || o.skip || i >= hashes.length) return;
+        if (o.data) {
+          served[i] = o.data;
+          budget -= o.data.byteLength;
+        } else {
+          fromR2.push(i);
+        }
+      });
+      const bucket = this.env.CAMELFS_BUCKET;
+      if (bucket && fromR2.length) {
+        let next = 0;
+        const worker = async () => {
+          while (next < fromR2.length && budget > 0) {
+            const i = fromR2[next++]!;
+            try {
+              const { data } = await getObject(bucket, hashes[i]!, "blob");
+              if (data.byteLength <= budget) {
+                served[i] = data;
+                budget -= data.byteLength;
+              }
+            } catch {
+              // Not served: the daemon's single fetch answers it (and reports its error).
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(BLOB_BATCH_R2_CONCURRENCY, fromR2.length) }, worker));
+      }
+    }
+    let total = 0;
+    for (const d of served) total += 73 + (d?.byteLength ?? 0);
+    const body = new Uint8Array(total);
+    const view = new DataView(body.buffer);
+    const ascii = new TextEncoder();
+    let at = 0;
+    hashes.forEach((hash, i) => {
+      const d = served[i];
+      body.set(ascii.encode(hash), at);
+      body[at + 64] = d ? 0x31 : 0x30;
+      view.setBigUint64(at + 65, BigInt(d?.byteLength ?? 0));
+      at += 73;
+      if (d) {
+        body.set(d, at);
+        at += d.byteLength;
+      }
+    });
+    return new Response(body, {
+      headers: { ...BLOB_HEADERS, "Content-Type": "application/octet-stream", [BLOB_BATCH_HEADER]: "1" },
+    });
   }
 
   private ensureStarted() {

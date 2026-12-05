@@ -108,6 +108,39 @@ test("V2-L4: container outbound binding enforces durable lineage ownership witho
   assert.equal(await pendingForeign.text(), await pendingMissing.text(), "a foreign unflushed blob looks missing");
   assert.equal((await get("bob", blobHash("alice-unflushed"))).status, 404, "nor the other way round");
   assert.equal((await get("bob", blobHash("bob-unflushed"))).status, 200);
+  // The batch endpoint (a restored workspace's prefetch): one frame per hash, in order, under the same ownership.
+  const batch = (lineage: string, body: unknown, method = "POST") => worker.fetch(`https://x.test/_security/${lineage}/blob`, {
+    method: "POST",
+    body: JSON.stringify({ url: "http://camelfs.internal/objects/batch", method, ...(method === "POST" ? { body: JSON.stringify(body) } : {}) }),
+  });
+  const frames = async (res: { arrayBuffer(): Promise<ArrayBuffer> }) => {
+    const buf = Buffer.from(await res.arrayBuffer());
+    const out: Array<{ hash: string; served: boolean; text: string }> = [];
+    for (let at = 0; at < buf.length;) {
+      const len = Number(buf.readBigUInt64BE(at + 65));
+      out.push({ hash: buf.subarray(at, at + 64).toString(), served: buf[at + 64] === 0x31, text: buf.subarray(at + 73, at + 73 + len).toString() });
+      at += 73 + len;
+    }
+    return out;
+  };
+  const asked = [aliceHash, blobHash("bob-unflushed"), blobHash("alice-unflushed"), "d".repeat(64), bobHash];
+  const answer = await batch("alice", { hashes: asked });
+  assert.equal(answer.status, 200);
+  assert.equal(answer.headers.get("X-Camelfs-Blob-Batch"), "1");
+  assert.equal(answer.headers.get("Cache-Control"), "private, no-store");
+  assert.deepEqual(await frames(answer), [
+    { hash: aliceHash, served: true, text: "alice-private" },
+    { hash: blobHash("bob-unflushed"), served: false, text: "" },
+    { hash: blobHash("alice-unflushed"), served: true, text: "alice-unflushed" },
+    { hash: "d".repeat(64), served: false, text: "" },
+    { hash: bobHash, served: false, text: "" },
+  ], "own blobs from R2 and the outbox are served; foreign ones look missing");
+  for (const bad of [{ hashes: [] }, { hashes: ["../x"] }, { hashes: Array(257).fill(aliceHash) }, { nope: 1 }]) {
+    const res = await batch("alice", bad);
+    assert.equal(res.status, 400);
+    assert.equal(res.headers.get("X-Camelfs-Blob-Batch"), "1");
+  }
+  assert.equal((await batch("alice", { hashes: [aliceHash] }, "GET")).status, 404, "the batch path takes POST only");
   await call("alice", "flush");
   await call("alice", "forget");
   await call("alice", "tree-loads");

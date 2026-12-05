@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/qaml-ai/camelrun-next/camelfsd/internal/cfcontainer"
 )
 
 type blobTransportFunc func(*http.Request) (*http.Response, error)
@@ -93,5 +98,71 @@ func TestBlobFetcherVerifiesContentHash(t *testing.T) {
 	}
 	if n := blobHashMismatches.Load() - before; n != 1+int64(blobFetchAttempts) {
 		t.Fatalf("mismatches counted %d, want %d", n, 1+blobFetchAttempts)
+	}
+}
+
+func blobBatchFrame(hash string, data []byte, served bool) []byte {
+	head := make([]byte, 73)
+	copy(head, hash)
+	head[64] = '0'
+	if served {
+		head[64] = '1'
+		binary.BigEndian.PutUint64(head[65:], uint64(len(data)))
+		return append(head, data...)
+	}
+	return head
+}
+
+// The batch endpoint: one POST, a frame per hash; a blob whose bytes do not match its hash is left out (the caller
+// fetches it alone), and an older Worker's 404 means no batch endpoint.
+func TestBlobFetcherBatch(t *testing.T) {
+	a, b, c := []byte("first blob"), []byte("second blob"), []byte("third blob")
+	ha, hb, hc := objectHash(a), objectHash(b), objectHash(c)
+	var body []byte
+	body = append(body, blobBatchFrame(ha, a, true)...)
+	body = append(body, blobBatchFrame(hb, nil, false)...)
+	body = append(body, blobBatchFrame(hc, []byte("third BLOB"), true)...)
+	client := &http.Client{Transport: blobTransportFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPost || r.URL.String() != "http://camelfs.internal/objects/batch" {
+			t.Fatalf("unexpected batch request: %s %s", r.Method, r.URL)
+		}
+		var req struct{ Hashes []string }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Hashes) != 3 {
+			t.Fatalf("batch body: %v %v", req, err)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{"X-Camelfs-Blob-Batch": {"1"}}}, nil
+	})}
+	before := blobHashMismatches.Load()
+	got, err := (&httpBlobFetcher{client: client}).FetchBlobs(context.Background(), []string{ha, hb, hc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || string(got[ha]) != string(a) {
+		t.Fatalf("batch served %v", got)
+	}
+	if n := blobHashMismatches.Load() - before; n != 1 {
+		t.Fatalf("mismatches counted %d, want 1", n)
+	}
+
+	old := &http.Client{Transport: blobTransportFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}}, nil
+	})}
+	if _, err := (&httpBlobFetcher{client: old}).FetchBlobs(context.Background(), []string{ha}); !errors.Is(err, cfcontainer.ErrBatchUnsupported) {
+		t.Fatalf("an older Worker's 404 is %v, want ErrBatchUnsupported", err)
+	}
+
+	for name, answer := range map[string][]byte{
+		"foreign hash": blobBatchFrame(objectHash([]byte("other")), []byte("other"), true),
+		"truncated":    blobBatchFrame(ha, a, true)[:80],
+	} {
+		bad := &http.Client{Transport: blobTransportFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(answer)), Header: http.Header{"X-Camelfs-Blob-Batch": {"1"}}}, nil
+		})}
+		if _, err := (&httpBlobFetcher{client: bad}).FetchBlobs(context.Background(), []string{ha}); err == nil {
+			t.Fatalf("%s: malformed batch accepted", name)
+		}
+	}
+	if _, err := (&httpBlobFetcher{client: old}).FetchBlobs(context.Background(), []string{"../x"}); err == nil {
+		t.Fatal("invalid hash accepted")
 	}
 }

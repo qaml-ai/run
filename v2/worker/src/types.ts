@@ -180,6 +180,11 @@ export interface Env {
   CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S?: string;
   /** `off` turns workspace VM prewarms off (pi/engine-extensions.ts prewarmVm); unset or `on`: on. */
   CAMELFS_PREWARM?: string;
+  /**
+   * `off`: a mounted VM does not prefetch its committed workspace in the background (the daemon's `prefetch: false`);
+   * its files then come back only as they are read. Unset or `on`: it prefetches.
+   */
+  CAMELFS_PREFETCH?: string;
   /** Test-only overrides of the lineage DO storage maintenance budgets (bytes). */
   CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES?: string;
   /** Tests only: checkpoint batches one invocation commits (CHECKPOINT_MAX_BATCHES_PER_CALL). */

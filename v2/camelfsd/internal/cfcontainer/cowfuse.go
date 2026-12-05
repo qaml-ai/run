@@ -191,9 +191,14 @@ type Stats struct {
 	WriteCalls       int64 `json:"writeCalls"`
 	BlobFetches      int64 `json:"blobFetches"`
 	BlobBytesFetched int64 `json:"blobBytesFetched"`
-	InodeCount       int   `json:"inodeCount"`
-	DirtyCount       int   `json:"dirtyCount"`
-	DeletedCount     int   `json:"deletedCount"`
+	// BlobCacheDiskBytes and BlobCacheMemBytes: fetched blobs held on the container's disk, and in memory (only
+	// when the disk did not take them).
+	BlobCacheDiskBytes int64          `json:"blobCacheDiskBytes"`
+	BlobCacheMemBytes  int64          `json:"blobCacheMemBytes"`
+	Prefetch           *PrefetchStats `json:"prefetch,omitempty"`
+	InodeCount         int            `json:"inodeCount"`
+	DirtyCount         int            `json:"dirtyCount"`
+	DeletedCount       int            `json:"deletedCount"`
 }
 
 type cowNode struct {
@@ -251,9 +256,11 @@ type CowFuseServer struct {
 	pathSeq      map[string]uint64    // per-path mutation sequence for two-phase acks
 	seqCounter   uint64
 	pending      pendingSet
-	blobCache    map[string][]byte
+	blobs        *blobStore
 	sfMu         sync.Mutex
 	inFlight     map[string]*inFlightCall
+	prefetch     atomic.Pointer[prefetcher] // set while a background prefetch runs (StartPrefetch)
+	demandActive atomic.Int32               // on-demand blob fetches in flight; prefetch yields to them
 
 	negotiatedFlags  atomic.Uint32
 	negotiatedFlags2 atomic.Uint32
@@ -306,6 +313,14 @@ func normalizeEntryMode(e TreeEntry) uint32 {
 	return S_IFREG | perm
 }
 
+// LowerMtimeSec is the modification time of every file and directory of a mounted commit (2000-01-01T00:00:00Z).
+// A tree does not record mtimes, and one that changes on every mount (the mount's time, before) made every
+// Python bytecode file stale after a VM restart: `.pyc` records its source's mtime, so the first `import pandas`
+// on a new VM recompiled every module it imported (about 4-5 s of CPU on the pilot, after the blobs were all on
+// disk) and the rewritten `.pyc` files were committed again. With a fixed time, a file rewritten after one restore
+// (the bytecode, a git index refreshed against it) stays valid on every later one.
+const LowerMtimeSec uint64 = 946684800
+
 // NewCowFuseServer initializes the in-memory inode tree from a commit manifest (zero blob RPCs).
 func NewCowFuseServer(manifest []TreeEntry, fetcher BlobFetcher, upperDir string) (*CowFuseServer, error) {
 	return NewCowFuseServerWithConfig(manifest, fetcher, upperDir, MountConfig{})
@@ -347,7 +362,7 @@ func NewCowFuseServerWithConfig(manifest []TreeEntry, fetcher BlobFetcher, upper
 		deletedPaths: make(map[string]struct{}),
 		knownPaths:   make(map[string]commitSig),
 		pathSeq:      make(map[string]uint64),
-		blobCache:    make(map[string][]byte),
+		blobs:        newBlobStore(filepath.Join(filepath.Dir(upperDir), "blobs")),
 		inFlight:     make(map[string]*inFlightCall),
 	}
 
@@ -393,15 +408,14 @@ func NewCowFuseServerWithConfig(manifest []TreeEntry, fetcher BlobFetcher, upper
 			ino := s.nextIno
 			s.nextIno++
 			n := &cowNode{
-				ino:       ino,
-				parent:    cur.ino,
-				name:      part,
-				mode:      S_IFDIR | 0o755,
-				nlink:     1,
-				uid:       uid,
-				gid:       gid,
-				mtimeSec:  uint64(now.Unix()),
-				mtimeNsec: uint32(now.Nanosecond()),
+				ino:      ino,
+				parent:   cur.ino,
+				name:     part,
+				mode:     S_IFDIR | 0o755,
+				nlink:    1,
+				uid:      uid,
+				gid:      gid,
+				mtimeSec: LowerMtimeSec,
 			}
 			if isLast {
 				n.mode = normalizeEntryMode(e)
@@ -612,6 +626,7 @@ func mountDirect(mountDir string, readOnly bool) (*os.File, error) {
 
 // Close unmounts the overlayfs (if active) and FUSE mountpoint and stops worker goroutines cleanly.
 func (s *MountSession) Close() error {
+	s.Server.stopPrefetch()
 	var firstErr error
 	fuseTarget := s.MountDir
 	for i := len(s.roBinds) - 1; i >= 0; i-- {
@@ -671,16 +686,23 @@ func (s *CowFuseServer) Stats() Stats {
 	dirty := len(s.dirtyPaths)
 	deleted := len(s.deletedPaths)
 	s.mu.RUnlock()
+	var diskBytes, memBytes int64
+	if s.blobs != nil {
+		diskBytes, memBytes = s.blobs.diskBytes.Load(), s.blobs.memBytes.Load()
+	}
 	return Stats{
-		FuseRequests:     s.fuseRequests.Load(),
-		MetadataCalls:    s.metadataCalls.Load(),
-		ReadCalls:        s.readCalls.Load(),
-		WriteCalls:       s.writeCalls.Load(),
-		BlobFetches:      s.blobFetches.Load(),
-		BlobBytesFetched: s.blobBytesFetched.Load(),
-		InodeCount:       inodes,
-		DirtyCount:       dirty,
-		DeletedCount:     deleted,
+		FuseRequests:       s.fuseRequests.Load(),
+		MetadataCalls:      s.metadataCalls.Load(),
+		ReadCalls:          s.readCalls.Load(),
+		WriteCalls:         s.writeCalls.Load(),
+		BlobFetches:        s.blobFetches.Load(),
+		BlobBytesFetched:   s.blobBytesFetched.Load(),
+		BlobCacheDiskBytes: diskBytes,
+		BlobCacheMemBytes:  memBytes,
+		InodeCount:         inodes,
+		DirtyCount:         dirty,
+		DeletedCount:       deleted,
+		Prefetch:           s.prefetchStats(),
 	}
 }
 
@@ -1957,6 +1979,14 @@ func (s *CowFuseServer) handleRead(ctx context.Context, unique, nodeid uint64, b
 		return finishReply(out, unique, 0)
 	}
 
+	if hash != "" {
+		buf := make([]byte, fuseOutHeaderSize+int(size))
+		if nr, ok := s.blobs.readAt(hash, buf[fuseOutHeaderSize:], int64(offset)); ok {
+			return finishReply(buf[:fuseOutHeaderSize+nr], unique, 0)
+		}
+		// A miss: the reader waits on this blob, so what sits next to it is likely read next.
+		s.boostPrefetch(nodeid)
+	}
 	data, err := s.fetchBlobSingleFlight(ctx, hash)
 	if err != nil {
 		return makeErrorReply(unique, -int32(syscall.EIO))
@@ -2029,12 +2059,9 @@ func (s *CowFuseServer) fetchBlobSingleFlight(ctx context.Context, hash string) 
 	if hash == "" {
 		return nil, nil
 	}
-	s.mu.RLock()
-	if cached, ok := s.blobCache[hash]; ok {
-		s.mu.RUnlock()
+	if cached, ok := s.blobs.get(hash); ok {
 		return cached, nil
 	}
-	s.mu.RUnlock()
 
 	s.sfMu.Lock()
 	if call, ok := s.inFlight[hash]; ok {
@@ -2050,13 +2077,21 @@ func (s *CowFuseServer) fetchBlobSingleFlight(ctx context.Context, hash string) 
 	s.inFlight[hash] = call
 	s.sfMu.Unlock()
 
-	fetched, err := s.fetcher.FetchBlob(ctx, hash)
-	if err == nil {
-		s.blobFetches.Add(1)
-		s.blobBytesFetched.Add(int64(len(fetched)))
-		s.mu.Lock()
-		s.blobCache[hash] = fetched
-		s.mu.Unlock()
+	// A blob a prefetch batch stored since the check above needs no request of its own.
+	fetched, ok := s.blobs.get(hash)
+	var err error
+	if !ok {
+		s.demandActive.Add(1)
+		fetched, err = s.fetcher.FetchBlob(ctx, hash)
+		s.demandActive.Add(-1)
+		if p := s.prefetch.Load(); p != nil {
+			p.wake()
+		}
+		if err == nil {
+			s.blobFetches.Add(1)
+			s.blobBytesFetched.Add(int64(len(fetched)))
+			s.blobs.put(hash, fetched)
+		}
 	}
 	call.data = fetched
 	call.err = err

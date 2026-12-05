@@ -586,6 +586,18 @@
       "note": "on: a bash agent's workspace VM boots when its run starts or it is upserted, alongside the model's first call, unless its last 2 prewarms saw no command. An unused prewarmed VM stops after 30 s, at the deployment's cost. off: the first bash command boots it"
     },
     {
+      "name": "CAMELFS_PREFETCH",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "on",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "on: a workspace VM fetches its committed files in the background after it boots (batched, up to 2 GiB and 10 minutes), so files from an earlier VM read fast. off: each file is fetched when it is first read"
+    },
+    {
       "name": "CAMELFS_URL",
       "kind": "var",
       "workers": [

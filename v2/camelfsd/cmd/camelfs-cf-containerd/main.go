@@ -88,6 +88,100 @@ func (f *httpBlobFetcher) fetchOnce(ctx context.Context, hash string) ([]byte, e
 	return io.ReadAll(resp.Body)
 }
 
+// The batch blob endpoint (CamelfsBlobGateway, POST /objects/batch): the request is {"hashes": [...]}, and a 200
+// answer carrying blobBatchHeader is one frame per requested hash, in order: the 64-character hash, '1' (served) or
+// '0' (not served: missing, foreign, or left for a single fetch), a big-endian uint64 length, then that many bytes.
+// A Worker from before the endpoint answers 404 without the header.
+const (
+	blobBatchURL       = blobBaseURL + "/batch"
+	blobBatchHeader    = "X-Camelfs-Blob-Batch"
+	blobBatchMaxHashes = 256
+	blobBatchMaxBytes  = 64 << 20
+)
+
+// FetchBlobs fetches several blobs in one request (cfcontainer.BatchBlobFetcher). Every blob is checked against its
+// hash; one that does not match is left out, so the caller fetches it alone (FetchBlob, with its retries).
+func (f *httpBlobFetcher) FetchBlobs(ctx context.Context, hashes []string) (map[string][]byte, error) {
+	if len(hashes) == 0 {
+		return map[string][]byte{}, nil
+	}
+	if len(hashes) > blobBatchMaxHashes {
+		return nil, fmt.Errorf("blob batch of %d hashes exceeds %d", len(hashes), blobBatchMaxHashes)
+	}
+	want := make(map[string]struct{}, len(hashes))
+	for _, h := range hashes {
+		if len(h) != 64 || h != strings.ToLower(h) {
+			return nil, fmt.Errorf("invalid blob hash")
+		}
+		if _, err := hex.DecodeString(h); err != nil {
+			return nil, fmt.Errorf("invalid blob hash")
+		}
+		want[h] = struct{}{}
+	}
+	body, err := json.Marshal(struct {
+		Hashes []string `json:"hashes"`
+	}{hashes})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, blobBatchURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.Header.Get(blobBatchHeader) != "1" {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+			return nil, cfcontainer.ErrBatchUnsupported
+		}
+		return nil, fmt.Errorf("blob batch HTTP %d", resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("blob batch HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	r := bufio.NewReaderSize(resp.Body, 64<<10)
+	out := make(map[string][]byte, len(hashes))
+	var total int64
+	head := make([]byte, 64+1+8)
+	for range hashes {
+		if _, err := io.ReadFull(r, head); err != nil {
+			return nil, fmt.Errorf("blob batch: truncated frame: %w", err)
+		}
+		hash := string(head[:64])
+		if _, ok := want[hash]; !ok {
+			return nil, fmt.Errorf("blob batch: unexpected hash in answer")
+		}
+		n := binary.BigEndian.Uint64(head[65:])
+		if head[64] != '1' {
+			if head[64] != '0' || n != 0 {
+				return nil, fmt.Errorf("blob batch: malformed frame")
+			}
+			continue
+		}
+		total += int64(n)
+		if n > blobBatchMaxBytes || total > blobBatchMaxBytes {
+			return nil, fmt.Errorf("blob batch: answer exceeds %d bytes", blobBatchMaxBytes)
+		}
+		data := make([]byte, n)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return nil, fmt.Errorf("blob batch: truncated blob: %w", err)
+		}
+		if objectHash(data) != hash {
+			blobHashMismatches.Add(1)
+			log.Printf(`{"event":"camelfs_blob_hash_mismatch","hash":%q,"bytes":%d,"batch":true}`, hash, len(data))
+			continue
+		}
+		out[hash] = data
+	}
+	return out, nil
+}
+
 var errShellClosed = errors.New("shell closed")
 
 type persistentShell struct {
@@ -548,6 +642,9 @@ type mountRequest struct {
 	// MemoryDir: /mnt/memory is the workspace's mnt/memory/ (Claude Managed Agents' memory store mounts). Only a
 	// dedicated container can make the link; anywhere else the mount is refused, never mounted without it.
 	MemoryDir bool `json:"memoryDir"`
+	// Prefetch false: no background prefetch of the workspace's blobs after the mount (the Worker's switch,
+	// CAMELFS_PREFETCH=off). Absent: on.
+	Prefetch *bool `json:"prefetch,omitempty"`
 }
 
 func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
@@ -713,6 +810,10 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	d.sessions[req.VMID] = sess
 	mounted = true
 	d.mu.Unlock()
+	if req.Prefetch == nil || *req.Prefetch {
+		// The committed tree comes back lazily, one blob per file read; fetch it in the background, in batches.
+		mnt.StartPrefetch(cfcontainer.DefaultPrefetchConfig())
+	}
 
 	writeMountResponse(w, sess)
 }
