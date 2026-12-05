@@ -301,8 +301,8 @@ export function vmPrewarmAllowed(t: Engine, cfg: AgentConfig): boolean {
  * Boots the agent's workspace VM while something else runs (a run's first model call, or the gap after an upsert), so
  * its first bash command finds it running instead of booting it (1-2 s, and 7-8 s on a host without the image). Only for
  * bash agents whose recent prewarms were used (vmPrewarmAllowed): an agent whose last PREWARM_MAX_UNUSED prewarms saw no
- * command gets none until it runs one. A prewarm never waits for an environment build or boots without VM credits,
- * and its VM stops PREWARM_IDLE_TIMEOUT_S after the boot unless a command runs on it. Fire-and-forget: a failure is
+ * command gets none until it runs one. A prewarm waits for a pending environment build (as a command would), never
+ * boots without VM credits, and its VM stops PREWARM_IDLE_TIMEOUT_S after the boot unless a command runs on it. Fire-and-forget: a failure is
  * logged and the command boots as before.
  *
  * MONEY: booting is not billed VM time (VM time is billed per command); an unused prewarm is the platform's cost, about
@@ -315,20 +315,26 @@ export function prewarmVm(t: Engine, cfg: AgentConfig, trigger: "run" | "upsert"
   const work = (async () => {
     await t.assertVmComputeCredits(cfg);
     let environment: VmEnvironment | null;
+    const envWaitAt = Date.now();
     try {
-      environment = await t.resolveSandboxEnvironment(0);
+      // A pending build is waited for as long as a command would wait: the VM then boots from the snapshot the moment
+      // it exists, while the session's first model call runs, instead of when its first command asks (on production
+      // 2026-12-04 that boot took 5.5-8.5 s after a new environment's build). A command arriving meanwhile waits for
+      // this prewarm and reuses its VM (awaitVmPrewarm), so nothing boots twice.
+      environment = await t.resolveSandboxEnvironment(ENVIRONMENT_COMMAND_WAIT_MS);
     } catch (err) {
-      // A pending build (or a failed one) is the command's to wait for or report.
+      // A failed build (or one still pending after the wait) is the command's to report.
       console.log(JSON.stringify({ event: "camelfs_vm_prewarm_skipped", agentId: cfg.id, trigger, reason: (err as { code?: string })?.code ?? "environment" }));
       return;
     }
+    const envWaitMs = Date.now() - envWaitAt;
     const opts = executionEnvOptions(t);
     const done = await prewarmCamelFsVm(opts, environment);
     markVmWarm(t, prewarmIdleTimeoutS(t.host.env));
     if (!done.reused) t.prewarmBootSource = vmBootSourceOf({ reused: false }, environment);
     // A VM booted for nothing yet; a command resets the count (onVmExecStart), which then runs after this.
     if (!done.reused) kv.put(PREWARM_UNUSED_KEY, (kv.get<number>(PREWARM_UNUSED_KEY) ?? 0) + 1);
-    console.log(JSON.stringify({ event: "camelfs_vm_prewarm", agentId: cfg.id, trigger, ...done, totalMs: Date.now() - startedAt }));
+    console.log(JSON.stringify({ event: "camelfs_vm_prewarm", agentId: cfg.id, trigger, ...done, ...(envWaitMs >= 50 ? { envWaitMs } : {}), totalMs: Date.now() - startedAt }));
   })()
     .catch((err: unknown) => {
       console.warn(JSON.stringify({
