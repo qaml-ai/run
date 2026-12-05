@@ -12,7 +12,6 @@ import (
 	"sync"
 	"syscall"
 	"testing"
-
 )
 
 // overlayDirSession builds an overlay-mode session over a plain directory: the kernel
