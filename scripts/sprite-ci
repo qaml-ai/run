@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # sprite-ci: run every job of .github/workflows/ci.yml at once, each on its own warm pool sprite (scripts/sprite-test),
-# and print a one-screen summary. The exit code is 0 only when every job passed.
+# and print a one-screen summary. The exit code is 0 only when every job passed. GitHub PR CI is the pre-merge gate;
+# this is for when GitHub Actions is down or stalled, or when a reviewer asks for it (AGENTS.md).
 #
 #   scripts/sprite-ci                 # HEAD
 #   scripts/sprite-ci origin/main     # any ref (a branch, a sha, a PR's head after git fetch)
 #   scripts/sprite-ci --dirty         # the working tree (secrets stay here, as with sprite-test --dirty)
 #   scripts/sprite-ci --only v2-test-1,typecheck HEAD
 #   scripts/sprite-ci --shards 8      # the E2E suite in 8 shards instead of CI's 4 (the suite is the critical path)
-#   scripts/sprite-ci --list          # the jobs and their commands
+#   scripts/sprite-ci --list          # the jobs, their commands and the shard plan
 #
 # The jobs mirror ci.yml's (checks, v2-build, v2-perf, terraform-provider, conformance, the 4 v2-tests shards), split
 # further so they run in parallel: root typecheck and test:ui; camelfsd's gofmt, vet, tests and build (as root, for FUSE);
@@ -18,13 +19,24 @@
 # local Worker, and the baseline ratchet); and the E2E suite in 4 shards. CI=true is set, as on
 # GitHub. Each job's full log is kept in ~/.local/state/sprite-test/ci/<run>/<job>.log; failed jobs' last lines are
 # printed below the summary. Docs-only changes are not skipped: you asked for the run.
+#
+# All or none: a run leases a sprite for every job before any job starts (sprite-test --gate). When the pool cannot
+# give it all of them, it releases what it got and tries again every 30 s (up to SPRITE_WAIT_MINUTES, 30), so a run
+# never piles its jobs onto a few sprites. One run leases at a time from this machine (~/.local/state/sprite-test/
+# ci-gang.lock).
+# camelfsd once: the E2E shards need a camelfsd binary. It is built once per camelfsd source tree, on one sprite of
+# the gang (job camelfsd), kept in ~/.local/state/sprite-test/camelfsd/<tree>/ and sent to every shard with its tree;
+# a later run on the same camelfsd source reuses it without a build. If the build fails, the shards do not run.
+# Shards by duration: the E2E files are split so each shard gets about the same measured time (longest first, onto the
+# least-loaded shard), not by node's --test-shard (every Nth file). Times come from the shards' own reporter
+# (scripts/test-file-durations.mjs): the mean of each file's last 5 passing runs on this machine
+# (~/.local/state/sprite-test/ci-durations.tsv), else scripts/sprite-ci-durations.tsv, else the median file.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 state=${XDG_STATE_HOME:-$HOME/.local/state}/sprite-test
 
 xdg='XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs'
 strip='node --experimental-strip-types --disable-warning=ExperimentalWarning'
-camelfsd='(cd camelfsd && go build -o bin/camelfsd ./cmd/camelfsd)'
 # name|dir|sprite-test options|command
 jobs=(
   "typecheck|.||npm run typecheck"
@@ -36,12 +48,6 @@ jobs=(
   "conformance|conformance||npm run ci"
   "tf-provider|terraform-provider-camelrun||test -z \"\$(gofmt -l .)\" && go vet ./... && go test ./... && TF_ACC=1 go test ./internal/provider -run TestAcc -count=1 -timeout 30m"
 )
-add_shards() {
-  local s
-  for (( s = 1; s <= $1; s++ )); do
-    jobs+=("v2-test-$s|.|--setup '(cd v2 && $camelfsd)'|XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=v2/.wrangler/logs $strip --test --test-shard=$s/$1 --test-concurrency=1 --test-timeout=180000 --test-force-exit v2/tests/*.test.ts")
-  done
-}
 
 ref=HEAD dirty=() only= shards=4 list=0
 while (( $# )); do
@@ -50,16 +56,75 @@ while (( $# )); do
     --list) list=1; shift ;;
     --dirty) dirty=(--dirty); shift ;;
     --only) only=,${2:?--only takes job names},; shift 2 ;;
-    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "sprite-ci: unknown option $1" >&2; exit 2 ;;
     *) ref=$1; shift ;;
   esac
 done
-add_shards "$shards"
-if (( list )); then for j in "${jobs[@]}"; do IFS='|' read -r n d o c <<<"$j"; printf '%-13s (%s%s) %s\n' "$n" "$d" "${o:+ $o}" "$c"; done; exit 0; fi
 cd "$(git rev-parse --show-toplevel)"
 # Pin the ref to one commit, so every job tests the same tree.
 sha=$(git rev-parse --verify "$ref^{commit}" 2>/dev/null) || { echo "sprite-ci: no such ref: $ref" >&2; exit 2; }
+
+# The tree the jobs get: the commit, or (--dirty) the commit plus the working tree, as sprite-test sends it.
+tree=$sha
+if (( ${#dirty[@]} )); then
+  idx=$(mktemp); GIT_INDEX_FILE=$idx git read-tree "$sha"; GIT_INDEX_FILE=$idx git add -A; tree=$(GIT_INDEX_FILE=$idx git write-tree); rm -f "$idx"
+fi
+
+# ---- The E2E shards, split by measured file time ---------------------------------------------------------------------
+durations_local=$state/ci-durations.tsv
+plan_shards() { # <n> <dir>: writes <dir>/shard-<i>.files and prints "<i> <planned seconds> <files>" per shard
+  local n=$1 dir=$2 loc=/dev/null base=scripts/sprite-ci-durations.tsv
+  [[ -s $base ]] || base=/dev/null
+  [[ -s $durations_local ]] && loc=$durations_local
+  git ls-tree --name-only "$tree" v2/tests/ | grep -E '\.test\.ts$' > "$dir/files"
+  # Each file's time: the mean of its last 5 local measurements, else the committed one (ms).
+  awk -F'\t' -v files="$dir/files" -v base="$base" '
+    FILENAME == files { want[$1] = 1; next }
+    FILENAME == base { b[$1] = $2; next }
+    { k = ++cnt[$1]; s[$1, k] = $2 }
+    END {
+      for (f in want) {
+        m = cnt[f]
+        if (m) { t = 0; c = 0; for (k = m; k > m - 5; k--) { t += s[f, k]; c++ } printf "%d\t%s\n", t / c, f }
+        else if (f in b) printf "%d\t%s\n", b[f], f
+        else printf "?\t%s\n", f
+      }
+    }' "$dir/files" "$base" "$loc" > "$dir/known"
+  # Files never measured get the median known time.
+  local med
+  med=$(grep -v '^?' "$dir/known" | cut -f1 | sort -n | awk '{ v[NR] = $1 } END { print NR ? v[int((NR + 1) / 2)] : 1000 }')
+  # Longest first, onto the least-loaded shard (ties: the lower shard).
+  sed "s/^?/$med/" "$dir/known" | sort -t$'\t' -k1,1nr -k2,2 | awk -F'\t' -v n="$n" -v dir="$dir" '
+    { best = 1; for (j = 2; j <= n; j++) if (load[j] < load[best]) best = j
+      load[best] += $1; count[best]++; print $2 > (dir "/shard-" best ".files") }
+    END { for (j = 1; j <= n; j++) printf "%d %d %d\n", j, load[j] / 1000, count[j] }'
+}
+
+out_tmp=$(mktemp -d); trap 'rm -rf "$out_tmp"' EXIT
+plan=$(plan_shards "$shards" "$out_tmp")
+reporter=()
+if git cat-file -e "$tree:scripts/test-file-durations.mjs" 2>/dev/null; then
+  reporter=(--test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-file-durations.mjs --test-reporter-destination=stdout)
+fi
+for (( s = 1; s <= shards; s++ )); do
+  [[ -s $out_tmp/shard-$s.files ]] || { echo "sprite-ci: shard $s of $shards has no test files (fewer files than shards?)" >&2; exit 2; }
+  jobs+=("v2-test-$s|.|SHARD|XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=v2/.wrangler/logs $strip --test --test-concurrency=1 --test-timeout=180000 --test-force-exit${reporter[*]:+ ${reporter[*]}} $(tr '\n' ' ' < "$out_tmp/shard-$s.files")")
+done
+
+# ---- camelfsd, built once per source tree --------------------------------------------------------------------------
+fsd_key=$(git rev-parse "$tree:v2/camelfsd")
+fsd_cache=$state/camelfsd/$fsd_key
+need_fsd=0
+[[ -x $fsd_cache/camelfsd ]] || need_fsd=1
+
+if (( list )); then
+  for j in "${jobs[@]}"; do IFS='|' read -r n d o c <<<"$j"; printf '%-13s (%s%s) %s\n' "$n" "$d" "${o:+ $o}" "$c"; done
+  echo "camelfsd      $( (( need_fsd )) && echo "built on its own sprite (tree ${fsd_key:0:9})" || echo "cached: $fsd_cache/camelfsd")"
+  echo "shard plan (shard, planned seconds, files):"; sed 's/^/  /' <<<"$plan"
+  exit 0
+fi
+
 run=$(date +%Y%m%d-%H%M%S)-${sha:0:9}; out=$state/ci/$run; mkdir -p "$out"
 # The perf job compares cold start with the base (origin/main where this ref forked), fetched on the sprite.
 perf_base=$(git merge-base "$sha" origin/main 2>/dev/null) || { echo "sprite-ci: no merge base with origin/main for the v2-perf job (git fetch origin?)" >&2; exit 2; }
@@ -68,24 +133,106 @@ what="$(git log --oneline -1 "$sha" | cut -c1-70)"; (( ! ${#dirty[@]} )) || what
 echo "sprite-ci: $what"
 echo "sprite-ci: logs in $out"
 
-t0=$SECONDS pids=() names=()
+names=() shard_names=()
 for j in "${jobs[@]}"; do
-  IFS='|' read -r n d o c <<<"$j"
+  IFS='|' read -r n _ o _ <<<"$j"
   [[ -z $only || $only == *",$n,"* ]] || continue
-  names+=("$n")
+  names+=("$n"); [[ $o != SHARD ]] || shard_names+=("$n")
+done
+(( ${#names[@]} )) || { echo "sprite-ci: no job matches --only" >&2; exit 2; }
+(( ${#shard_names[@]} && need_fsd )) && names=(camelfsd "${names[@]}")
+if (( ${#shard_names[@]} )); then
+  echo "sprite-ci: shards by measured time (planned s): $(awk '{printf "%s%d=%ds/%d files", (NR > 1 ? ", " : ""), $1, $2, $3}' <<<"$plan")"
+  if (( need_fsd )); then echo "sprite-ci: camelfsd (tree ${fsd_key:0:9}) is built once, on its own sprite, and sent to the shards"
+  else echo "sprite-ci: camelfsd (tree ${fsd_key:0:9}) from $fsd_cache"; fi
+fi
+
+job_spec() { # <name>: prints dir|options|command
+  local j n d o c
+  [[ $1 == camelfsd ]] && { echo "v2/camelfsd|--no-deps --pull bin/camelfsd|go build -o bin/camelfsd ./cmd/camelfsd"; return; }
+  for j in "${jobs[@]}"; do IFS='|' read -r n d o c <<<"$j"; [[ $n == "$1" ]] && { echo "$d|$o|$c"; return; }; done
+}
+start_job() { # <name> <gate prefix>
+  local n=$1 gate=$2 d o c spec
+  spec=$(job_spec "$n"); IFS='|' read -r d o c <<<"$spec"
   (
     s=$SECONDS
-    eval "opts=($o)"
+    if [[ $o == SHARD ]]; then opts=(--add "$fsd_cache/camelfsd:v2/camelfsd/bin")
+    else eval "opts=($o)"; fi
     set +e
-    "$here/sprite-test" --ref "$sha" "${dirty[@]+"${dirty[@]}"}" --dir "$d" --env CI=true "${opts[@]+"${opts[@]}"}" -- bash -c "$c" > "$out/$n.log" 2>&1
-    code=$?
+    SPRITE_TEST_OUT=$out/pull "$here/sprite-test" --ref "$sha" "${dirty[@]+"${dirty[@]}"}" --dir "$d" --env CI=true --gate "$gate" \
+      "${opts[@]+"${opts[@]}"}" -- bash -c "$c" > "$out/$n.log" 2>&1 7>&- &
+    # On TERM, stop sprite-test too (it stops its job or releases its lease), then record what it returned.
+    child=$!
+    trap 'kill -TERM $child 2>/dev/null' TERM
+    while :; do wait $child; code=$?; kill -0 $child 2>/dev/null || break; done
     sprite=$(grep -o 'leased rt-pool-[0-9]*' "$out/$n.log" | tail -1 | cut -d' ' -f2)
     echo "$code $(( SECONDS - s )) ${sprite:--}" > "$out/$n.result"
   ) &
-  pids+=($!)
+  pids[$n]=$!
+}
+for n in "${shard_names[@]+"${shard_names[@]}"}"; do cp "$out_tmp/shard-${n#v2-test-}.files" "$out/$n.files"; done
+
+declare -A pids=()
+# Stopping: jobs still at the gate release their sprites on abort (they look every second); then stop the rest.
+trap 'echo "sprite-ci: stopping"; for n in "${!pids[@]}"; do [[ -e $out/gang/$n.go ]] || touch "$out/gang/$n.abort"; done; sleep 2; kill "${pids[@]}" 2>/dev/null; wait; exit 130' INT TERM
+
+# ---- Lease all or none ---------------------------------------------------------------------------------------------
+t0=$SECONDS deadline=$(( SECONDS + ${SPRITE_WAIT_MINUTES:-30} * 60 )) tries=0
+exec 7> "$state/ci-gang.lock"
+while :; do
+  tries=$(( tries + 1 ))
+  flock 7
+  rm -rf "$out/gang"; mkdir -p "$out/gang"; rm -f "$out"/*.result
+  pids=()
+  for n in "${names[@]}"; do start_job "$n" "$out/gang/$n"; done
+  # Wait until every job holds a sprite, or one cannot get one (busy) or ended before leasing.
+  verdict=
+  while [[ -z $verdict ]]; do
+    leased=0 busy= ended=
+    for n in "${names[@]}"; do
+      if [[ -e $out/gang/$n.leased ]]; then leased=$(( leased + 1 ))
+      elif [[ -e $out/gang/$n.busy ]]; then busy=$n
+      elif [[ -e $out/$n.result ]]; then ended=$n; fi
+    done
+    if (( leased == ${#names[@]} )); then verdict=go
+    elif [[ -n $ended ]]; then verdict="ended:$ended"
+    elif [[ -n $busy ]]; then verdict=busy
+    else sleep 1; fi
+  done
+  if [[ $verdict == go ]]; then flock -u 7; break; fi
+  for n in "${names[@]}"; do touch "$out/gang/$n.abort"; done
+  wait
+  flock -u 7
+  if [[ $verdict == ended:* ]]; then
+    n=${verdict#ended:}; echo "sprite-ci: $n ended before it leased a sprite:"; grep -v '^ *$' "$out/$n.log" | tail -5; exit 1
+  fi
+  if (( SECONDS >= deadline )); then
+    echo "sprite-ci: the pool never had ${#names[@]} free sprites at once in ${SPRITE_WAIT_MINUTES:-30} min (scripts/sprite-test --stats)"; exit 75
+  fi
+  (( tries > 1 )) || echo "sprite-ci: the pool has fewer than ${#names[@]} free sprites; released them, retrying every 30 s"
+  sleep 30
 done
-(( ${#names[@]} )) || { echo "sprite-ci: no job matches --only" >&2; exit 2; }
-trap 'echo "sprite-ci: stopping"; kill "${pids[@]}" 2>/dev/null; wait; exit 130' INT TERM
+echo "sprite-ci: leased ${#names[@]} sprites in $(( SECONDS - t0 ))s ($tries tries)"
+
+# Go: everything but the shards now; the shards once camelfsd is in the cache.
+for n in "${names[@]}"; do [[ " ${shard_names[*]+"${shard_names[*]}"} " == *" $n "* ]] || touch "$out/gang/$n.go"; done
+fsd_failed=0
+if (( ${#shard_names[@]} )); then
+  if (( need_fsd )); then
+    while [[ ! -e $out/camelfsd.result ]]; do sleep 1; done
+    read -r code _ < "$out/camelfsd.result"
+    bin=$(ls "$out"/pull/*/bin/camelfsd 2>/dev/null | head -1 || true)
+    if [[ $code == 0 && -n $bin ]]; then
+      mkdir -p "$state/camelfsd"; tmp=$(mktemp -d "$state/camelfsd/.new.XXXXXX"); mv "$bin" "$tmp/camelfsd"; chmod +x "$tmp/camelfsd"
+      mv -T "$tmp" "$fsd_cache" 2>/dev/null || rm -rf "$tmp"   # another run may have cached it first
+      find "$state/camelfsd" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null || true
+      echo "sprite-ci: camelfsd built in $(cut -d' ' -f2 "$out/camelfsd.result")s; sending it to ${#shard_names[@]} shards"
+    else fsd_failed=1; echo "sprite-ci: the camelfsd build or its pull failed; the shards do not run (see $out/camelfsd.log)"; fi
+  fi
+  for n in "${shard_names[@]}"; do if (( fsd_failed )); then touch "$out/gang/$n.abort"; else touch "$out/gang/$n.go"; fi; done
+fi
+
 # A line every 30 s while jobs run.
 while :; do
   left=(); for n in "${names[@]}"; do [[ -e $out/$n.result ]] || left+=("$n"); done
@@ -100,20 +247,31 @@ echo
 printf '%-13s %-9s %6s  %-12s %s\n' JOB RESULT TIME SPRITE LOG
 for n in "${names[@]}"; do
   read -r code secs sprite < "$out/$n.result"
-  if [[ $code == 0 ]]; then r=pass; else r="FAIL"; fail=1; fi
-  [[ $code == 0 || $code == 1 ]] || r="FAIL($code)"
+  if (( fsd_failed )) && [[ $n == v2-test-* ]]; then r="NOT RUN"; fail=1
+  elif [[ $code == 0 ]]; then r=pass
+  else r="FAIL"; fail=1; [[ $code == 1 ]] || r="FAIL($code)"; fi
   printf '%-13s %-9s %5ss  %-12s %s\n' "$n" "$r" "$secs" "$sprite" "$out/$n.log"
 done
 echo
+# Passing shards' file times feed the next run's shard plan (the last 5 per file are kept).
+for n in "${shard_names[@]+"${shard_names[@]}"}"; do
+  read -r code _ < "$out/$n.result"
+  [[ $code == 0 ]] || continue
+  grep -a $'^sprite-ci-duration\t' "$out/$n.log" | cut -f2,3 >> "$durations_local" || true
+done
+if [[ -s $durations_local ]]; then
+  tac "$durations_local" | awk -F'\t' '++seen[$1] <= 5' | tac > "$durations_local.new" && mv "$durations_local.new" "$durations_local"
+fi
 for n in "${names[@]}"; do
   read -r code _ < "$out/$n.result"
   [[ $code != 0 ]] || continue
+  (( ! fsd_failed )) || [[ $n != v2-test-* ]] || continue
   if grep -q '^✖ failing tests:' "$out/$n.log"; then
     echo "---- $n (exit $code): failing tests"
     sed -n '/^✖ failing tests:/,$p' "$out/$n.log" | grep -E '^(test at|✖ )' | grep -v 'failing tests:' | head -20
   else
     echo "---- $n (exit $code): last lines"
-    grep -vE '^sprite-test: (leased|sending|started)' "$out/$n.log" | tail -15
+    grep -vE '^sprite-(test|ci-duration)' "$out/$n.log" | tail -15
   fi
 done
 if (( fail )); then echo "sprite-ci: FAILED at ${sha:0:9} in $(( SECONDS - t0 ))s"; exit 1; fi
