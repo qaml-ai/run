@@ -78,6 +78,6 @@ jobs:
           git push -u origin "$branch"
           versions=$(node -e 'const v=require("./conformance/vendors.json");for(const [k,x] of Object.entries(v))console.log(`- ${k}: ${x.sdk} ${x.version} (${x.tag})`)')
           body=$(printf 'The weekly conformance bump: the vendor SDKs and test material at their latest releases.\n\n%s\n\n```\n%s\n```\n\nNew failures are new vendor features or changes camelRun does not handle yet: fix them, or document them in `conformance/gaps.json`. The baseline (`conformance/baseline.json`) is never lowered here.\n' "$versions" "$SUMMARY")
-          gh pr create --base main --head "$branch" --title "conformance: vendor SDK bump $(date -u +%Y-%m-%d)" --body "$body"
+          gh pr create --base next --head "$branch" --title "conformance: vendor SDK bump $(date -u +%Y-%m-%d)" --body "$body"
           # A PR opened with GITHUB_TOKEN does not start CI on its own; a dispatch does.
           gh workflow run ci.yml --ref "$branch"

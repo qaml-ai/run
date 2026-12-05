@@ -4,9 +4,10 @@ camelRun (qaml-ai/run) is the agent runtime behind https://run.camelai.com. Sinc
 **camelRun v2** in `v2/`: Cloudflare Workers and SQLite Durable Objects (no Postgres, no D1), R2, Queues and
 Cloudflare Containers. The agent loop is pi-durable (`@earendil-works/pi-*` from npm). camelFS (repos, refs, files
 and workspace shells) runs natively on Cloudflare since 2026-11-25. The Node/Postgres/ECS v1 backend was deleted on
-2026-11-21. Main is production: when CI passes on main, `.github/workflows/deploy.yml` deploys the v2 Workers
-(`camelrun-v2-prod`, ingress, svg-renderer, codemode-sandbox) and, when changed, the camelFS container image. Every
-commit on main must be deployable. Test before merging.
+2026-11-21. Main is production, and PRs go to `next`: `main` only fast-forwards to a `next` commit whose full CI run
+passed (`promote.yml`), and then `.github/workflows/deploy.yml` deploys the v2 Workers (`camelrun-v2-prod`, ingress,
+svg-renderer, codemode-sandbox) and, when changed, the camelFS container image. Every commit on next must be
+deployable. Test before merging. See [docs/operations/ci-next-branch.md](docs/operations/ci-next-branch.md).
 
 ## Build and test
 
@@ -25,7 +26,7 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   from `v2/`. The E2E suites compile `camelfsd` first (`go build ./cmd/camelfsd`).
 - **Repo root**: `npm run typecheck` (console SPA, `packages/cli`, `plugins/`), `npm run test:ui` (console), `npm run test:sdk` (SDK and CLI against the API stub), `npm run test:smoke` (packed tarballs and wheel), `npm run build:console`,
   `npm run test:v2` (= the v2 suite; root `npm test` runs the same).
-- **CI** (`.github/workflows/ci.yml`): `checks` (typecheck and UI tests), `v2-build` (gofmt/vet/go test, console
+- **CI** (`.github/workflows/ci.yml`): `checks` (typecheck, UI tests, `scripts/ci` tests), `v2-build` (gofmt/vet/go test, console
   build, typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 4 shards), `conformance` and the `ci`
   gate that requires all of them. Docs-only changes skip the heavy jobs except when they change an ingress text module
   (`docs/SKILL.md` or `docs/llms-full.txt`).
@@ -55,11 +56,24 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
 - **CI costs money; spend it once.** Before you push, run only **targeted** tests on the pool (`scripts/sprite-test`):
   the test files your change touches or that cover the code it touches, plus `npm run typecheck` (in `v2/`, and at
   the root when you touched the console, `packages/cli` or `plugins/`). Don't run `scripts/sprite-ci` before a push:
-  GitHub PR CI is the single full pre-merge gate, and a PR merges only when CI is green at its exact head commit.
-  Keep `scripts/sprite-ci` for when GitHub Actions is down or stalled, or when a reviewer asks for it.
+  GitHub PR CI is the single full pre-merge gate. Keep `scripts/sprite-ci` for when GitHub Actions is down or
+  stalled, or when a reviewer asks for it.
   Push when the change is ready: batch fixes into one push, never push to "see what CI says", and rebase once rather
-  than on every main commit. A red CI run means read its log and fix locally, not push again and hope. Don't rerun a
+  than on every `next` commit. A red CI run means read its log and fix locally, not push again and hope. Don't rerun a
   failed job to get it green; a flaky test is fixed.
+- **Merging: PRs target `next`** (`gh pr create --base next`; it is the default branch). A PR merges into `next` when
+  its targeted tests are green on the pool **and** PR CI is green at its exact head commit. Merge by squash, so each
+  PR is one commit on `next`. Full CI on `next`'s tip gates promotion to `main`; nobody pushes to `main` or `next`
+  directly.
+  - "No checks reported" from `gh pr checks` means CI has not started. It is not green; never merge on it.
+  - Before merging, check the diffstat (`gh pr diff <n> --name-only`, `git diff --stat origin/next...HEAD`) for
+    files the change should not touch: an agent working from a stale tree can revert others' work.
+  - A red tip on `next` is triaged by `ci-red.yml`: a revert PR of the culprit against `next` (merge it, then reland
+    the change with a fix), or a comment on the "CI flakes on next" issue. "Promotion from next to main is stalled"
+    means `main` has not moved for over an hour or 2 CI runs: fix that before landing more.
+  - **Urgent fix**: a PR to `next` like any other; it reaches `main` with the next green run. **Break-glass** (an
+    incident, a human decides): a PR against `main` that still needs green PR CI, then merge the "Merge main into
+    next" PR that `sync-next.yml` opens. Steps in `docs/operations/ci-next-branch.md`.
 - Release notes in `docs/operations/unreleased/` are gathered elsewhere: no relative links in them (write the path in
   backticks).
 
@@ -69,9 +83,10 @@ Start here when you pick this repo up on a fresh machine.
 
 **Branches**
 
-- `main` is the only live branch. Since 2026-11-21 work lands on main as single commits with a `v2:`, `v2(pi):`,
-  `feat(v2):` or `fix(v2):` prefix (78 such commits between 2026-11-21 and 2026-11-28), or as a small PR merged by
-  rebase (#1285, #1286). The cutover itself landed as 47 PRs into main from `camelfs/*` branches between 2026-11-18
+- `next` takes PRs and `main` follows it (production; fast-forward only, after a green full run). Before 2026-12-05
+  work landed on main directly: since 2026-11-21 as single commits with a `v2:`, `v2(pi):`, `feat(v2):` or
+  `fix(v2):` prefix (78 such commits between 2026-11-21 and 2026-11-28), or as a small PR merged by rebase (#1285,
+  #1286). The cutover itself landed as 47 PRs into main from `camelfs/*` branches between 2026-11-18
   and 2026-11-20.
 - `camelfs/files-model` is retired. Its last commit is #1227 (2026-11-17); its 22 PRs after #1157 were never merged
   into main, and the AWS tier they built was decommissioned on 2026-11-25. Do not branch from it. Its two docs

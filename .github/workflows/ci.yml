@@ -1,36 +1,60 @@
+# The full suite. PRs target `next` (docs/operations/ci-next-branch.md). On `next` one run goes and one waits (no
+# cancel-in-progress; a newer tip replaces the waiting one), and each run covers everything since `main`; a green run
+# fast-forwards `main` to its exact commit (promote.yml), and a red one is triaged (ci-red.yml), which calls this
+# workflow with `label` set for targeted runs: only `jobs`, and only `tests` of v2-tests, at `ref`. A push to `main`
+# runs here only for a break-glass fix: promote.yml pushes with GITHUB_TOKEN, which starts no workflow.
 name: CI
 on:
-  push: { branches: [main] }
+  push: { branches: [main, next] }
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref: { description: Commit to test, type: string, required: true }
+      label: { description: Name of this targeted run (artifact names), type: string, required: true }
+      jobs: { description: 'Space-separated jobs to run (checks v2-build v2-tests v2-perf terraform-provider conformance)', type: string, required: true }
+      tests: { description: Space-separated v2 test files for v2-tests (empty runs the whole suite), type: string, required: false, default: '' }
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.workflow }}-${{ inputs.label && format('target-{0}-{1}', github.run_id, inputs.label) || github.ref == 'refs/heads/next' && 'next' || github.ref == 'refs/heads/main' && github.sha || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !inputs.label && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/next' }}
 jobs:
   changes:
     timeout-minutes: 5
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      # The jobs to run, space-padded (" checks v2-tests "); empty for a docs-only change.
+      jobs: ${{ steps.filter.outputs.code == 'true' && format(' {0} ', inputs.label && inputs.jobs || 'checks v2-build v2-tests v2-perf terraform-provider conformance') || '' }}
+      # The commit this run is compared with: the PR base, main for next (everything since the last promotion), else
+      # the previous tip.
+      base: ${{ steps.filter.outputs.base }}
     steps:
       - uses: actions/checkout@v6
-        with: { fetch-depth: 0 }
+        with: { fetch-depth: 0, ref: '${{ inputs.ref }}' }
       - id: filter
+        env:
+          LABEL: ${{ inputs.label }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          if [[ -n "$LABEL" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             base="${{ github.event.pull_request.base.sha }}"
             range="$base...HEAD"
+          elif [[ "$GITHUB_REF" == refs/heads/next ]]; then
+            # A pending run on next is replaced by a newer one, so the previous push is not what was tested last:
+            # main is. Comparing with it keeps a docs-only push from skipping code an older push brought in.
+            base=$(git merge-base origin/main "$GITHUB_SHA" 2>/dev/null || true)
+            range="$base..$GITHUB_SHA"
           else
             base="${{ github.event.before }}"
             range="$base..$GITHUB_SHA"
           fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
           if [[ -z "$base" || "$base" == "0000000000000000000000000000000000000000" ]]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -62,22 +86,26 @@ jobs:
 
   checks:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: contains(needs.changes.outputs.jobs, ' checks ')
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with: { ref: '${{ inputs.ref }}' }
       - uses: ./.github/actions/node-dependencies
       - run: npm run typecheck
       - run: npm run test:ui
+      - name: The next-branch scripts (promote, triage, stall) against local git fixtures
+        run: if [[ -f scripts/ci/lkgr.test.mjs ]]; then node --test scripts/ci/lkgr.test.mjs; fi
 
   v2-build:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: contains(needs.changes.outputs.jobs, ' v2-build ')
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with: { ref: '${{ inputs.ref }}' }
       - uses: ./.github/actions/node-dependencies
       - uses: actions/cache@v5
         id: v2-deps
@@ -122,15 +150,17 @@ jobs:
 
   v2-tests:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: contains(needs.changes.outputs.jobs, ' v2-tests ')
     timeout-minutes: 15
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        # A targeted run of named files is one job; the whole suite is 4 shards.
+        shard: ${{ fromJSON(inputs.tests && '[1]' || '[1, 2, 3, 4]') }}
     steps:
       - uses: actions/checkout@v6
+        with: { ref: '${{ inputs.ref }}' }
       - uses: ./.github/actions/node-dependencies
       - uses: actions/cache@v5
         id: v2-deps
@@ -147,19 +177,48 @@ jobs:
         working-directory: v2/camelfsd
         run: go build -o bin/camelfsd ./cmd/camelfsd
       - name: Run v2 Worker & Ingress E2E tests (shard ${{ matrix.shard }}/4)
+        env:
+          TESTS: ${{ inputs.tests }}
+          LKGR_FAILED_FILES: ${{ runner.temp }}/failed-files.txt
         run: |
+          if [[ -n "$TESTS" ]]; then
+            # A targeted run (ci-red.yml): only the named files that exist at this commit; a file added later in the
+            # batch is not a failure here.
+            files=()
+            for f in $TESTS; do
+              if [[ -f "$f" ]]; then files+=("$f"); else echo "$f is not at this commit; skipping it"; fi
+            done
+            if (( ${#files[@]} == 0 )); then echo "None of the targeted test files is at this commit."; exit 0; fi
+            shard=()
+          else
+            files=(v2/tests/*.test.ts)
+            shard=(--test-shard=${{ matrix.shard }}/4)
+          fi
+          # Names each failing file in $LKGR_FAILED_FILES, for the red-tip triage on next.
+          reporter=()
+          if [[ -f scripts/ci/failed-files-reporter.mjs ]]; then
+            reporter=(--test-reporter=spec --test-reporter-destination=stdout
+              --test-reporter=./scripts/ci/failed-files-reporter.mjs --test-reporter-destination=stdout)
+          fi
           XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=v2/.wrangler/logs \
             node --experimental-strip-types --disable-warning=ExperimentalWarning \
-            --test --test-shard=${{ matrix.shard }}/4 --test-concurrency=1 --test-timeout=180000 --test-force-exit v2/tests/*.test.ts
+            --test "${shard[@]}" "${reporter[@]}" --test-concurrency=1 --test-timeout=180000 --test-force-exit "${files[@]}"
+      - if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: failed-files-${{ inputs.label || 'ci' }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/failed-files.txt
+          if-no-files-found: ignore
+          overwrite: true
 
   v2-perf:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: contains(needs.changes.outputs.jobs, ' v2-perf ')
     timeout-minutes: 25
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-        with: { fetch-depth: 0 }
+        with: { fetch-depth: 0, ref: '${{ inputs.ref }}' }
       - uses: ./.github/actions/node-dependencies
       - uses: actions/cache@v5
         id: v2-deps
@@ -177,7 +236,7 @@ jobs:
         id: base
         env:
           EVENT: ${{ github.event_name }}
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ needs.changes.outputs.base }}
         run: |
           if [[ "$EVENT" == "workflow_dispatch" || -z "$BASE" || "$BASE" == "0000000000000000000000000000000000000000" ]]; then
             echo "No base commit for a $EVENT run: cold start is judged against the baseline only."
@@ -193,11 +252,12 @@ jobs:
 
   terraform-provider:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: contains(needs.changes.outputs.jobs, ' terraform-provider ')
     timeout-minutes: 25
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with: { ref: '${{ inputs.ref }}' }
       - uses: actions/setup-go@v6
         with: { go-version-file: terraform-provider-camelrun/go.mod, cache-dependency-path: terraform-provider-camelrun/go.sum }
       - name: Lint and unit test the Terraform provider
@@ -231,12 +291,12 @@ jobs:
 
   conformance:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: contains(needs.changes.outputs.jobs, ' conformance ')
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-        with: { fetch-depth: 2 }
+        with: { fetch-depth: 2, ref: '${{ inputs.ref }}' }
       - uses: actions/setup-node@v6
         with: { node-version: 24 }
       - uses: actions/cache@v5
@@ -269,7 +329,7 @@ jobs:
         run: npm run check
       - if: always()
         uses: actions/upload-artifact@v6
-        with: { name: conformance-results, path: conformance/results.json, if-no-files-found: ignore }
+        with: { name: "conformance-results${{ inputs.label && format('-{0}', inputs.label) || '' }}", path: conformance/results.json, if-no-files-found: ignore, overwrite: true }
 
   ci:
     name: CI success
@@ -278,6 +338,18 @@ jobs:
     needs: [changes, checks, v2-build, v2-perf, v2-tests, terraform-provider, conformance]
     runs-on: ubuntu-latest
     steps:
+      # A targeted run (ci-red.yml) reports its result as an artifact for the triage to read.
+      - name: Record the targeted run's result
+        if: inputs.label
+        env: { RESULTS: '${{ toJSON(needs) }}', LABEL: '${{ inputs.label }}', REF: '${{ inputs.ref }}' }
+        run: |
+          mkdir -p "$RUNNER_TEMP/lkgr"
+          ok=false
+          if echo "$RESULTS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")' >/dev/null; then ok=true; fi
+          jq -n --arg label "$LABEL" --arg ref "$REF" --argjson ok "$ok" '{label: $label, ref: $ref, ok: $ok}' > "$RUNNER_TEMP/lkgr/result.json"
+      - if: inputs.label
+        uses: actions/upload-artifact@v6
+        with: { name: 'lkgr-result-${{ inputs.label }}', path: '${{ runner.temp }}/lkgr/result.json', overwrite: true }
       - name: Require all checks green
         env: { RESULTS: '${{ toJSON(needs) }}' }
         run: echo "$RESULTS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")'

@@ -1,0 +1,43 @@
+# Fast-forwards main to a `next` commit whose full CI run passed (docs/operations/ci-next-branch.md): exactly the
+# run's head SHA, only when main is its ancestor and it is still on next, never a force push. GITHUB_TOKEN pushes start
+# no workflow, so main gets no second CI run, and this job dispatches Deploy (which deploys main as before) and the
+# Terraform provider mirror itself.
+name: Promote
+run-name: Promote ${{ github.event.workflow_run.head_sha }}
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [next]
+permissions:
+  contents: read
+concurrency:
+  group: promote-main
+  cancel-in-progress: false
+jobs:
+  promote:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'next' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - id: promote
+        name: Fast-forward main
+        env: { SHA: '${{ github.event.workflow_run.head_sha }}' }
+        run: node scripts/ci/lkgr.mjs promote "$SHA"
+      - name: Deploy main
+        if: steps.promote.outputs.promoted == 'true'
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: gh workflow run deploy.yml --ref main
+      - name: Mirror the Terraform provider
+        if: steps.promote.outputs.terraform == 'true'
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: gh workflow run terraform-provider-mirror.yml --ref main
