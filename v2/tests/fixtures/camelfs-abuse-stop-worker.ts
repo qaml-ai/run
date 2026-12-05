@@ -1,5 +1,5 @@
 import { CamelfsLineageDO as RuntimeLineageDO } from "../../worker/src/camelfs/lineage-do.ts";
-import { TENANT_ABUSE_JOB, TenantDO as RuntimeTenantDO } from "../../worker/src/tenant-do.ts";
+import { TenantDO as RuntimeTenantDO } from "../../worker/src/tenant-do.ts";
 import { ApiError, extractApiError } from "../../worker/src/types.ts";
 import { AbuseStopWorkflow as RuntimeStop, AbuseUnsuspendWorkflow as RuntimeUnsuspend } from "../../worker/src/abuse-workflows.ts";
 import { FAST_ABUSE_RETRIES, settleAbuseWorkflows } from "../helpers/abuse-workflows.ts";
@@ -17,12 +17,8 @@ export class TenantDO extends RuntimeTenantDO {
   async fixture(action: string): Promise<void> {
     if (action === "suspend") this.ctx.storage.sql.exec("UPDATE abuse_state SET reason='fixture suspension',suspended_at=?", Date.now());
     if (action === "reject-vm") this.ctx.storage.kv.put("reject-vm", true);
-    if (action === "age-vm") {
-      // 55 minutes nobody observed: no sampling ran in them, and none runs before the test's next step (the recheck a
-      // recovery schedules a second out would otherwise confirm the VM alive and charge them as observed time).
-      this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=accounted_at-? WHERE id='fixture-vm'",55*60_000);
-      await this.alarmJobs.push({ id: TENANT_ABUSE_JOB, fn: TENANT_ABUSE_JOB, time: Date.now() + 10 * 60_000, retry: "retry" });
-    }
+    // 55 minutes nobody observed: no sampling ran in them (the runtime's alarm never samples here, see alarm() below).
+    if (action === "age-vm") this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=accounted_at-? WHERE id='fixture-vm'",55*60_000);
     if (action === "recorded-55") {
       await this.raiseAbuseQuota({vmMinutesPerDay:60},"fixture");
       this.ctx.storage.sql.exec("INSERT INTO abuse_daily(day,vm_ms) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET vm_ms=excluded.vm_ms",new Date().toISOString().slice(0,10),55*60_000);
@@ -32,7 +28,7 @@ export class TenantDO extends RuntimeTenantDO {
     if (action === "mode-log") this.env.AUTO_SUSPEND_MODE="log";
     if (action === "mode-enforce") this.env.AUTO_SUSPEND_MODE="enforce";
     if (action === "exhaust-vm-quota") this.ctx.storage.sql.exec("INSERT INTO abuse_daily(day,vm_ms) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET vm_ms=excluded.vm_ms",new Date().toISOString().slice(0,10),60_000);
-    if (action === "alarm") { await this.makeAlarmJobsDue(); await this.alarm(); await settleAbuseWorkflows(this,"stop"); }
+    if (action === "alarm") { await this.makeAlarmJobsDue(); await super.alarm(); await settleAbuseWorkflows(this,"stop"); }
     if (action === "purchase") this.ctx.storage.sql.exec("INSERT INTO credit_ledger(id,ref_id,amount_usd,kind,created_at) VALUES('fixture-payment','stripe:fixture',10,'purchase',?)",Date.now());
     if (action === "operator") await this.configureAbuseIdentity({kind:"operator_made",email:"operator@example.com",verified:true,provider:"github"});
     if (action === "self-serve") {
@@ -40,6 +36,14 @@ export class TenantDO extends RuntimeTenantDO {
       await this.configureAbuseIdentity({kind:"self_serve",email:"test@example.com",verified:true,provider:"github"});
     }
   }
+  /**
+   * The test runs this object's alarm by hand (the "alarm" action above), so the runtime's own alarm does nothing. It
+   * would fire on whatever schedule the last step left (a finished abuse Workflow asks for a recheck a second out, a
+   * recovery five seconds out, and moving the job later does not hold: an earlier request wins) and sample the VMs
+   * between two steps. After age-vm that sample finds the VM alive and charges the 55 unobserved minutes ("lost
+   * checkpoint time must not be charged"); after recorded-55 it charges the five hours and suspends the tenant.
+   */
+  override async alarm(): Promise<void> {}
   override async admitAbuseVm(id: string, lineage: string): Promise<{ vmTimeCounted: boolean }> {
     if (this.ctx.storage.kv.get("reject-vm")) throw new ApiError(429, "tenant_vm_quota", "VM quota reached");
     return super.admitAbuseVm(id, lineage);
