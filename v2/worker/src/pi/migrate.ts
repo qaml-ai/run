@@ -81,27 +81,6 @@ export interface ImportedEntryMeta {
 const MAX_TOOL_CALL_ARGS_JSON_LENGTH = 512 * 1024;
 const TRUNCATED_TOOL_CALL_PREVIEW_LENGTH = 4_000;
 
-function sanitizeLoneSurrogates(text: string): string {
-  let out = "";
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        out += text[i]! + text[i + 1]!;
-        i++;
-      } else {
-        out += "\ufffd";
-      }
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      out += "\ufffd";
-    } else {
-      out += text[i]!;
-    }
-  }
-  return out;
-}
-
 function safeParseToolArgs(tc: ToolCallInvocation): JsonObject {
   const rawJson =
     typeof tc.argumentsJson === "string" && tc.argumentsJson.length > 0
@@ -113,7 +92,7 @@ function safeParseToolArgs(tc: ToolCallInvocation): JsonObject {
     return {
       _truncated: true,
       originalLength: rawJson.length,
-      preview: sanitizeLoneSurrogates(rawJson.slice(0, TRUNCATED_TOOL_CALL_PREVIEW_LENGTH)),
+      preview: rawJson.slice(0, TRUNCATED_TOOL_CALL_PREVIEW_LENGTH).toWellFormed(),
     };
   }
   if (tc.argumentsJson) {
@@ -135,7 +114,7 @@ function safeParseToolArgs(tc: ToolCallInvocation): JsonObject {
 function formatUserMessageContent(msg: StoredMessage): string {
   const files = msg.content.files;
   const textParts: string[] = [];
-  if (msg.content.text) textParts.push(sanitizeLoneSurrogates(msg.content.text));
+  if (msg.content.text) textParts.push(msg.content.text.toWellFormed());
   if (files?.length) {
     for (const file of files) {
       textParts.push(
@@ -232,7 +211,7 @@ export async function importLegacyTranscriptToPi(
     if (msg.role === "assistant") {
       const rawCalls = msg.content.toolCalls ?? [];
       if (rawCalls.length === 0) {
-        const text = sanitizeLoneSurrogates(msg.content.text ?? "");
+        const text = (msg.content.text ?? "").toWellFormed();
         const assistantMsg: AssistantMessage = {
           role: "assistant",
           content: [{ type: "text", text }],
@@ -268,7 +247,7 @@ export async function importLegacyTranscriptToPi(
       const pairedCalls = rawCalls.filter((c) => !pendingCallIds.has(c.id));
       const contentBlocks: (TextContent | ToolCall)[] = [];
       if (msg.content.text) {
-        contentBlocks.push({ type: "text", text: sanitizeLoneSurrogates(msg.content.text) });
+        contentBlocks.push({ type: "text", text: msg.content.text.toWellFormed() });
       }
       for (const tc of pairedCalls) {
         contentBlocks.push({
@@ -299,7 +278,7 @@ export async function importLegacyTranscriptToPi(
 
       for (const resMsg of pairedResults) {
         const textParts: string[] = [];
-        if (resMsg.content.text) textParts.push(sanitizeLoneSurrogates(resMsg.content.text));
+        if (resMsg.content.text) textParts.push(resMsg.content.text.toWellFormed());
         if (resMsg.content.toolImages?.length) {
           for (const img of resMsg.content.toolImages) {
             textParts.push(

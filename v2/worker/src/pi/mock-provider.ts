@@ -1,0 +1,364 @@
+import {
+  createAssistantMessageEventStream,
+  createProvider,
+  type Api,
+  type AssistantMessage,
+  type Context as PiAiContext,
+  type Model,
+  type ProviderStreams,
+  type TextContent,
+  type ToolCall,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import type { JsonObject } from "@earendil-works/pi-durable";
+import { randomId } from "../crypto.ts";
+import { estimateTokens } from "../types.ts";
+
+interface ParsedMockDirective {
+  parallel: boolean;
+  name: string;
+  args: JsonObject;
+}
+
+const DIRECTIVE_RE = /\[(PARALLEL_CALL|CALL):([A-Za-z0-9_.:-]+)(?:\(([\s\S]*?)\)|\s+(\{[\s\S]*?\}))?\]/g;
+
+function safeParseArgs(jsonStr: string): JsonObject {
+  if (!jsonStr || !jsonStr.trim()) return {};
+  try {
+    const parsed = JSON.parse(jsonStr);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as JsonObject)
+      : { value: parsed };
+  } catch {
+    return { _raw: jsonStr };
+  }
+}
+
+function extractMockDirectives(text: string): ParsedMockDirective[] {
+  const out: ParsedMockDirective[] = [];
+  const regex = new RegExp(DIRECTIVE_RE.source, "g");
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const rawArgs = (match[3] ?? match[4])?.trim() || "{}";
+    out.push({
+      parallel: match[1] === "PARALLEL_CALL",
+      name: match[2]!,
+      args: safeParseArgs(rawArgs),
+    });
+  }
+  return out;
+}
+
+function stripMockDirectives(text: string): string {
+  return text
+    .replace(DIRECTIVE_RE, "")
+    .replace(/\[COST:[^\]]+\]/g, "")
+    .replace(/\[DELAY:\d+\]/g, "")
+    .replace(/\[THINK(?::\d+)?\]/g, "")
+    .trim();
+}
+
+function extractText(content: string | readonly (TextContent | { type: string })[]): string {
+  if (typeof content === "string") return content;
+  return content
+    .filter((b): b is TextContent => b.type === "text" && typeof (b as TextContent).text === "string")
+    .map((b) => b.text)
+    .join("\n");
+}
+
+function synthesizeFromJsonSchema(schema: Record<string, unknown>, seedText: string): unknown {
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) return schema.enum[0];
+  if ("const" in schema) return schema.const;
+  const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
+  if (type === "object" || schema.properties) {
+    const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+    const result: Record<string, unknown> = {};
+    for (const [k, propSchema] of Object.entries(props)) {
+      result[k] = synthesizeFromJsonSchema(propSchema, seedText);
+    }
+    return result;
+  }
+  if (type === "array") {
+    return [synthesizeFromJsonSchema((schema.items ?? { type: "string" }) as Record<string, unknown>, seedText)];
+  }
+  if (type === "number" || type === "integer") return typeof schema.minimum === "number" ? schema.minimum : 1;
+  if (type === "boolean") return true;
+  if (type === "null") return null;
+  return seedText.slice(0, 120) || "ok";
+}
+
+function buildMockAssistantMessage(
+  model: Model<Api>,
+  context: TranscriptContext | PiAiContext,
+  options?: { outputSchema?: Record<string, unknown> | null; mockCostPerCallUsd?: number },
+): AssistantMessage {
+  const messages = context.messages;
+  const userTextAt = (idx: number): string => {
+    const msg = idx >= 0 ? messages[idx] : undefined;
+    return msg?.role === "user" ? extractText(msg.content) : "";
+  };
+
+  let turnStartIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]!.role === "user") {
+      turnStartIdx = i;
+      break;
+    }
+  }
+
+  let directiveSourceIdx = turnStartIdx;
+  if (turnStartIdx >= 0 && !/\[(PARALLEL_CALL|CALL):/.test(userTextAt(turnStartIdx))) {
+    for (let i = turnStartIdx - 1; i >= 0; i--) {
+      const msg = messages[i]!;
+      if (msg.role === "assistant" && !msg.content.some((c) => c.type === "toolCall")) break;
+      if (msg.role === "user") {
+        const next = messages[i + 1];
+        if (next?.role !== "assistant" || !next.content.some((c) => c.type === "toolCall")) break;
+        if (/\[(PARALLEL_CALL|CALL):/.test(extractText(msg.content))) {
+          directiveSourceIdx = i;
+          break;
+        }
+      }
+    }
+  }
+
+  const latestUserText = userTextAt(turnStartIdx);
+  const directiveText = directiveSourceIdx >= 0 ? userTextAt(directiveSourceIdx) : latestUserText;
+
+  let assistantToolStepsAfterDirective = 0;
+  const recentToolResults: string[] = [];
+  if (directiveSourceIdx >= 0) {
+    for (let i = directiveSourceIdx + 1; i < messages.length; i++) {
+      const m = messages[i]!;
+      if (m.role === "assistant" && m.content.some((c) => c.type === "toolCall")) {
+        assistantToolStepsAfterDirective++;
+      } else if (m.role === "toolResult") {
+        const text = extractText(m.content);
+        if (text) recentToolResults.push(`${m.toolName}=${text}`);
+      }
+    }
+  }
+
+  const inputTokens = Math.max(
+    1,
+    messages.reduce((acc, m) => {
+      if (m.role === "user" || m.role === "toolResult") return acc + estimateTokens(extractText(m.content));
+      if (m.role === "assistant") {
+        return acc + estimateTokens(m.content.map((c) => (c.type === "text" ? c.text : c.type === "toolCall" ? c.name : "")).join(" "));
+      }
+      return acc + 10;
+    }, 0),
+  );
+
+  // Allow optional `[COST:0.25]` directive in test prompts for deterministic billing/spend-limit tests
+  const costMatch = latestUserText.match(/\[COST:([0-9]+(?:\.[0-9]+)?)\]/);
+  const explicitCost = costMatch ? Number(costMatch[1]) : (options?.mockCostPerCallUsd ?? 0);
+
+  const reply = (
+    content: AssistantMessage["content"],
+    stopReason: AssistantMessage["stopReason"],
+    outputTokens: number,
+  ): AssistantMessage => ({
+    role: "assistant",
+    content,
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: inputTokens,
+      output: outputTokens,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: inputTokens + outputTokens,
+      cost: { input: explicitCost, output: 0, cacheRead: 0, cacheWrite: 0, total: explicitCost },
+    },
+    stopReason,
+    timestamp: Date.now(),
+  });
+
+  if (messages.some((m) => m.role === "system" && typeof m.content === "string" && m.content.includes("context summarization assistant"))) {
+    return reply([{ type: "text", text: `Summary of prior conversation (${Math.max(1, latestUserText.length)} chars summarized).` }], "stop", 12);
+  }
+
+  const directives = extractMockDirectives(directiveText);
+  const availableToolNames = new Set<string>();
+  if ("tools" in context && Array.isArray(context.tools)) {
+    for (const t of context.tools) if (t?.name) availableToolNames.add(t.name);
+  }
+  for (const m of messages) {
+    if (m.role !== "system") continue;
+    for (const added of m.toolsAdded ?? []) if (added?.name) availableToolNames.add(added.name);
+    for (const removed of m.toolsRemoved ?? []) {
+      const name = typeof removed === "string" ? removed : (removed as { name?: unknown } | null)?.name;
+      if (typeof name === "string") availableToolNames.delete(name);
+    }
+  }
+
+  const toToolCall = (d: ParsedMockDirective): ToolCall => ({
+    type: "toolCall",
+    id: randomId("mcall", 6),
+    name: d.name,
+    arguments: d.args,
+  });
+
+  if (directives.length > 0) {
+    const parallelDirectives = directives.filter((d) => d.parallel);
+    if (parallelDirectives.length > 0 && assistantToolStepsAfterDirective === 0) {
+      const toolCalls = parallelDirectives
+        .filter((d) => availableToolNames.size === 0 || availableToolNames.has(d.name))
+        .map(toToolCall);
+      if (toolCalls.length > 0) return reply(toolCalls, "toolUse", 12 * toolCalls.length);
+    }
+
+    const sequentialDirectives = directives.filter((d) => !d.parallel);
+    if (assistantToolStepsAfterDirective < sequentialDirectives.length) {
+      const nextDirective = sequentialDirectives[assistantToolStepsAfterDirective]!;
+      if (availableToolNames.size === 0 || availableToolNames.has(nextDirective.name)) {
+        return reply([toToolCall(nextDirective)], "toolUse", 12);
+      }
+    }
+  }
+
+  const jsonMatch = latestUserText.match(/\[JSON:(\{[\s\S]*\}|\[[\s\S]*\])\]/);
+  if (jsonMatch?.[1] || options?.outputSchema) {
+    const seed =
+      recentToolResults.length > 0
+        ? `${latestUserText} (${recentToolResults.join("; ")})`.trim()
+        : stripMockDirectives(latestUserText) || "ok";
+    const jsonText = jsonMatch?.[1] ?? JSON.stringify(synthesizeFromJsonSchema(options!.outputSchema!, seed));
+    return reply([{ type: "text", text: jsonText }], "stop", estimateTokens(jsonText));
+  }
+
+  const cleanPrompt = stripMockDirectives(latestUserText);
+  const parts: string[] = [
+    model.id === "echo" ? (cleanPrompt || latestUserText || "echo") : `[mock/${model.id}] ${cleanPrompt || "acknowledged"}`,
+  ];
+  if (recentToolResults.length > 0) parts.push(`Tools: ${recentToolResults.join(" | ")}`);
+  const text = parts.join(" — ");
+  // `[THINK]` (or `[THINK:<ms>]`): the answer starts with a thinking block, as a reasoning model's does.
+  const thinks = /\[THINK(?::\d+)?\]/.test(latestUserText);
+  return reply(
+    thinks ? [{ type: "thinking", thinking: "Mock reasoning." }, { type: "text", text }] : [{ type: "text", text }],
+    "stop",
+    estimateTokens(text),
+  );
+}
+
+/**
+ * `[DELAY:<ms>]` holds the first event for up to 10 s; `[THINK:<ms>]` holds for up to 5 s after the thinking block
+ * so a live observer sees the thinking partial before any answer text.
+ */
+function mockTagMs(context: TranscriptContext | PiAiContext, pattern: RegExp, maxMs: number): number {
+  const last = context.messages[context.messages.length - 1];
+  if (!last || last.role !== "user") return 0;
+  const m = pattern.exec(extractText(last.content));
+  return m ? Math.min(Number(m[1]), maxMs) : 0;
+}
+
+function streamMockAssistantMessage(
+  message: AssistantMessage,
+  signal?: AbortSignal,
+  delayMs = 0,
+  thinkMs = 0,
+) {
+  const stream = createAssistantMessageEventStream();
+  const begin = (fn: () => void | Promise<void>) => (delayMs > 0 ? setTimeout(fn, delayMs) : queueMicrotask(() => void fn()));
+  begin(async () => {
+    const partial: AssistantMessage = { ...message, content: [], stopReason: "stop" };
+    if (signal?.aborted) {
+      const aborted: AssistantMessage = { ...partial, stopReason: "aborted", errorMessage: "Request was aborted" };
+      stream.push({ type: "error", reason: "aborted", error: aborted });
+      stream.end(aborted);
+      return;
+    }
+
+    stream.push({ type: "start", partial: { ...partial } });
+
+    for (let i = 0; i < message.content.length; i++) {
+      const block = message.content[i]!;
+      if (block.type === "text") {
+        const textBlock: TextContent = { type: "text", text: "" };
+        partial.content = [...partial.content, textBlock];
+        stream.push({ type: "text_start", contentIndex: i, partial: { ...partial } });
+        const chunkSize = Math.max(8, Math.ceil(block.text.length / 3));
+        for (let off = 0; off < block.text.length; off += chunkSize) {
+          const delta = block.text.slice(off, off + chunkSize);
+          textBlock.text += delta;
+          stream.push({ type: "text_delta", contentIndex: i, delta, partial: { ...partial } });
+        }
+        stream.push({ type: "text_end", contentIndex: i, content: block.text, partial: { ...partial } });
+      } else if (block.type === "thinking") {
+        const thinkingBlock = { type: "thinking" as const, thinking: "" };
+        partial.content = [...partial.content, thinkingBlock];
+        stream.push({ type: "thinking_start", contentIndex: i, partial: { ...partial } });
+        thinkingBlock.thinking = block.thinking;
+        stream.push({ type: "thinking_delta", contentIndex: i, delta: block.thinking, partial: { ...partial } });
+        stream.push({ type: "thinking_end", contentIndex: i, content: block.thinking, partial: { ...partial } });
+        if (thinkMs > 0) await new Promise((r) => setTimeout(r, thinkMs));
+      } else if (block.type === "toolCall") {
+        const callBlock: ToolCall = { type: "toolCall", id: block.id, name: block.name, arguments: {} };
+        partial.content = [...partial.content, callBlock];
+        stream.push({ type: "toolcall_start", contentIndex: i, partial: { ...partial } });
+        const json = JSON.stringify(block.arguments);
+        callBlock.arguments = block.arguments;
+        stream.push({ type: "toolcall_delta", contentIndex: i, delta: json, partial: { ...partial } });
+        stream.push({ type: "toolcall_end", contentIndex: i, toolCall: block, partial: { ...partial } });
+      }
+    }
+
+    const doneReason =
+      message.stopReason === "toolUse" || message.stopReason === "length" ? message.stopReason : "stop";
+    stream.push({ type: "done", reason: doneReason, message });
+    stream.end(message);
+  });
+  return stream;
+}
+
+export function createMockProvider(options?: {
+  extraModelIds?: string[];
+  getOutputSchema?: () => Record<string, unknown> | null | undefined;
+  mockCostPerCallUsd?: number;
+}) {
+  const modelIds = new Set(["default", "echo", "fast", "strong", ...(options?.extraModelIds ?? [])]);
+  const models: Model<Api>[] = [...modelIds].map((id) => ({
+    id,
+    name: `Mock (${id})`,
+    api: "openai-responses",
+    provider: "mock",
+    baseUrl: "mock://local",
+    reasoning: false,
+    input: ["text", "image"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 128_000,
+    maxTokens: 16_384,
+  }));
+
+  const runStream: ProviderStreams["stream"] = (model, context, streamOpts) => {
+    const msg = buildMockAssistantMessage(model, context, {
+      outputSchema: options?.getOutputSchema?.(),
+      mockCostPerCallUsd: options?.mockCostPerCallUsd,
+    });
+    return streamMockAssistantMessage(
+      msg,
+      streamOpts?.signal,
+      mockTagMs(context, /\[DELAY:(\d+)\]/, 10_000),
+      mockTagMs(context, /\[THINK:(\d+)\]/, 5_000),
+    );
+  };
+
+  return createProvider({
+    id: "mock",
+    name: "Mock",
+    baseUrl: "mock://local",
+    auth: {
+      apiKey: {
+        name: "Mock",
+        async resolve() {
+          return { auth: { apiKey: "mock" }, source: "Mock" };
+        },
+      },
+    },
+    models,
+    api: { stream: runStream, streamSimple: runStream },
+  });
+}

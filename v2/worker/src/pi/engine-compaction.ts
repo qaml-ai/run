@@ -1,15 +1,16 @@
 // PiAgentEngine idle and manual compaction, context reset, dreams.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
-import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
-import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
-import { AssistantEntry, CompactionEntry, ToolResultEntry, type EntryId, type EntryRecord, type SubmissionId } from "@earendil-works/pi-durable";
+import type { TextContent } from "@earendil-works/pi-ai";
+import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { AssistantEntry, CompactionEntry, ToolResultEntry, type Cursor, type EntryId, type EntryRecord, type SubmissionId } from "@earendil-works/pi-durable";
 import { CamelFsClient } from "../camelfs.ts";
 import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { randomId } from "../crypto.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import { ApiError, DEFAULT_COMPACT_ON_IDLE_KEEP_RECENT_TOKENS, type AgentConfig } from "../types.ts";
 import type { BillingUsageEvent } from "./extensions.ts";
+import { estimateRequestTokens } from "./bounded-compaction.ts";
 import { cleanMemoryDoc, DREAM_SYSTEM_PROMPT, dreamChunkBudgetChars, dreamChunks, dreamItemLine, dreamUserPrompt } from "./dream-core.ts";
 import { isUserContentEntry, mapPiHistoryMessage, unwrapCompactionSummary, wrapCompactionSummary } from "./migrate.ts";
 import { completePiModel, getModelContextWindow, parsePiModelRef, prefetchedCredentialsFor } from "./models.ts";
@@ -17,6 +18,9 @@ import { BG } from "./engine-shared.ts";
 
 /** Chunks (model requests) one dream folds at most; the rest of the history waits for the next pass. */
 export const DREAM_MAX_CHUNKS = 8;
+
+const isContentEntry = (e: EntryRecord) =>
+  isUserContentEntry(e) || AssistantEntry.is(e) || ToolResultEntry.is(e);
 
 export async function getIdleCompactionState(t: Engine, _cfg?: AgentConfig): Promise<{ latestSeq: number; latestAt: number; activeTokens: number } | null> {
   if (!t.rootReady && !t.hasPiRootConversation()) return null;
@@ -27,34 +31,73 @@ export async function getIdleCompactionState(t: Engine, _cfg?: AgentConfig): Pro
   const latest = await t.getLatestMessageMeta();
   if (!latest) return null;
 
-  // Exact pi-durable estimateContext() logic: measured assistant usage after view.head +
-  // estimateMessageTokens() for any messages after it.
   const view = await conv.context(BG);
-  let measured: AssistantMessage | undefined;
-  const after = view.head?.id ?? Number.NEGATIVE_INFINITY;
-  for (let index = view.entries.length - 1; index >= 0 && measured === undefined; index--) {
-    const entry = view.entries[index]!;
-    if (entry.id <= after) continue;
-    const contrib = view.contributions[index] ?? [];
-    for (let j = contrib.length - 1; j >= 0; j--) {
-      const msg = contrib[j]!;
-      if (msg.role === "assistant" && calculateContextTokens(msg.usage) > 0) {
-        measured = msg;
-        break;
-      }
-    }
-  }
-  const from = measured === undefined ? 0 : view.messages.lastIndexOf(measured) + 1;
-  let activeTokens = measured === undefined ? 0 : calculateContextTokens(measured.usage);
-  for (const msg of view.messages.slice(from)) {
-    activeTokens += estimateMessageTokens(msg);
-  }
-
   return {
     latestSeq: latest.seq,
     latestAt: latest.createdAt,
-    activeTokens,
+    activeTokens: estimateRequestTokens(view.messages),
   };
+}
+
+async function runCompactionTask(
+  t: Engine,
+  conv: NonNullable<Awaited<ReturnType<Engine["getRootConversation"]>>>,
+  opts: {
+    keepRecentTokens: number;
+    contentEntries: readonly EntryRecord[];
+    minEntryId?: number;
+    onFailure: (failure: { reason: string; message: string }) => never;
+  },
+): Promise<{ summary: string; upToSeq: number; compactedCount: number } | null> {
+  const pi = await t.harness.pi();
+  await conv.configure({ compaction: { enabled: true, keepRecentTokens: opts.keepRecentTokens } }, BG);
+  try {
+    const taskId = await conv.compact(undefined, BG);
+    const settled = await pi.waitForTask(taskId, BG);
+    const failure = t.compactionFailure(Number(taskId), settled.state);
+    if (failure) opts.onFailure(failure);
+    if (settled.state.status !== "terminal" || settled.state.outcome.status !== "completed") return null;
+
+    const result = settled.state.outcome.result as
+      | { entryId?: EntryId; submissionId?: SubmissionId }
+      | undefined;
+    if (result?.submissionId !== undefined) {
+      const sub = await pi.submission(result.submissionId, BG);
+      await sub?.wait(BG);
+    }
+    if (result?.entryId === undefined && result?.submissionId === undefined) return null;
+
+    let compEntry: EntryRecord | undefined;
+    let cursor: Cursor | undefined;
+    for (;;) {
+      const page = await conv.entries({ order: "descending" }, 16, cursor, BG);
+      compEntry =
+        result?.entryId !== undefined
+          ? page.items.find((e) => Number(e.id) === Number(result.entryId))
+          : page.items.find((e) => CompactionEntry.is(e));
+      if (compEntry || !page.next) break;
+      cursor = page.next;
+    }
+    if (!compEntry || (opts.minEntryId !== undefined && Number(compEntry.id) <= opts.minEntryId)) {
+      return null;
+    }
+
+    const msg = compEntry.model?.[0];
+    const rawText =
+      msg && msg.role === "user"
+        ? typeof msg.content === "string"
+          ? msg.content
+          : msg.content
+              .filter((c): c is TextContent => c.type === "text")
+              .map((c) => c.text)
+              .join("\n")
+        : "";
+    const upToSeq = Number(compEntry.head ?? compEntry.id);
+    const compactedCount = opts.contentEntries.filter((e) => Number(e.id) < upToSeq).length;
+    return { summary: unwrapCompactionSummary(rawText), upToSeq, compactedCount };
+  } finally {
+    await conv.configure({ compaction: null }, BG).catch(() => {});
+  }
 }
 
 export async function runIdleCompaction(t: Engine, cfg: AgentConfig, latestAt: number): Promise<boolean> {
@@ -84,86 +127,43 @@ export async function runIdleCompaction(t: Engine, cfg: AgentConfig, latestAt: n
   const contentEntries: EntryRecord[] = [];
   for (let i = 0; i < activeEntries.length; i++) {
     const entry = activeEntries[i]!;
-    const msgs = activeContributions[i] ?? [];
     let entryTokens = 0;
-    for (const m of msgs) {
-      if (m.role !== "system") {
-        entryTokens += estimateMessageTokens(m);
-      }
+    for (const m of activeContributions[i] ?? []) {
+      if (m.role !== "system") entryTokens += estimateMessageTokens(m);
     }
     estimatedActiveTokens += entryTokens;
     if (entryTokens > 0 && firstNonSystemEntryTokens === null) {
       firstNonSystemEntryTokens = entryTokens;
     }
-    if (isUserContentEntry(entry) || AssistantEntry.is(entry) || ToolResultEntry.is(entry)) {
-      contentEntries.push(entry);
-    }
+    if (isContentEntry(entry)) contentEntries.push(entry);
   }
   if (contentEntries.length === 0) return false;
 
-  const keepRecentTokens =
-    idleCfg.keepRecentTokens ?? DEFAULT_COMPACT_ON_IDLE_KEEP_RECENT_TOKENS;
+  const keepRecentTokens = idleCfg.keepRecentTokens ?? DEFAULT_COMPACT_ON_IDLE_KEEP_RECENT_TOKENS;
   const tailTokensAfterOldest =
-    firstNonSystemEntryTokens !== null
-      ? estimatedActiveTokens - firstNonSystemEntryTokens
-      : 0;
+    firstNonSystemEntryTokens !== null ? estimatedActiveTokens - firstNonSystemEntryTokens : 0;
   if (tailTokensAfterOldest <= 0) return false;
 
   await t.assertPlatformLlmCredits(cfg);
 
-  const effectiveKeepRecentTokens = Math.min(keepRecentTokens, tailTokensAfterOldest);
-  const pi = await t.harness.pi();
-  const prevHeadId = view.head ? Number(view.head.id) : 0;
+  const res = await runCompactionTask(t, conv, {
+    keepRecentTokens: Math.min(keepRecentTokens, tailTokensAfterOldest),
+    contentEntries,
+    minEntryId: view.head ? Number(view.head.id) : 0,
+    onFailure: (failure) => {
+      // A failed summary is an error for the maintenance backoff (retried, then skipped), not a no-op (#1440).
+      throw new Error(`Idle compaction failed (${failure.reason}): ${failure.message}`);
+    },
+  });
+  if (!res || res.compactedCount <= 0) return false;
 
-  await conv.configure(
-    { compaction: { enabled: true, keepRecentTokens: effectiveKeepRecentTokens } },
-    BG,
-  );
-  try {
-    const taskId = await conv.compact(undefined, BG);
-    const settled = await pi.waitForTask(taskId, BG);
-    // A failed summary is an error for the maintenance backoff (retried, then skipped), not a no-op (#1440).
-    const failure = t.compactionFailure(Number(taskId), settled.state);
-    if (failure) throw new Error(`Idle compaction failed (${failure.reason}): ${failure.message}`);
-    if (settled.state.status === "terminal" && settled.state.outcome.status === "completed") {
-      const result = settled.state.outcome.result as
-        | { entryId?: EntryId; submissionId?: SubmissionId }
-        | undefined;
-      if (result?.submissionId !== undefined) {
-        const sub = await pi.submission(result.submissionId, BG);
-        await sub?.wait(BG);
-      }
-      if (result?.entryId !== undefined || result?.submissionId !== undefined) {
-        let compEntry: EntryRecord | undefined;
-        let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
-        for (;;) {
-          const page = await conv.entries({ order: "descending" }, 16, cursor, BG);
-          compEntry =
-            result?.entryId !== undefined
-              ? page.items.find((e) => Number(e.id) === Number(result.entryId))
-              : page.items.find((e) => CompactionEntry.is(e));
-          if (compEntry || !page.next) break;
-          cursor = page.next;
-        }
-        if (compEntry && Number(compEntry.id) > prevHeadId) {
-          const headId = Number(compEntry.head ?? compEntry.id);
-          const compactedCount = contentEntries.filter((e) => Number(e.id) < headId).length;
-          if (compactedCount > 0) {
-            t.host.recordAndBroadcastEvent(null, "context_compacted", {
-              upToSeq: headId,
-              compactedCount,
-              reason: "idle",
-              idleSeconds: Math.max(0, Math.round((Date.now() - latestAt) / 1000)),
-            });
-            return true;
-          }
-        }
-      }
-    }
-    return false;
-  } finally {
-    await conv.configure({ compaction: null }, BG).catch(() => {});
-  }
+  t.host.recordAndBroadcastEvent(null, "context_compacted", {
+    upToSeq: res.upToSeq,
+    compactedCount: res.compactedCount,
+    reason: "idle",
+    idleSeconds: Math.max(0, Math.round((Date.now() - latestAt) / 1000)),
+  });
+  return true;
 }
 
 /**
@@ -188,29 +188,23 @@ export async function compactHistory(t: Engine, body?: {
   await t.refreshModels(cfg);
   await t.ensureRoot(cfg);
 
-  const pi = await t.harness.pi();
   const conv = await t.getRootConversation();
-  if (!conv) {
-    return { summary: "", upToSeq: 0, compactedCount: 0 };
-  }
+  if (!conv) return { summary: "", upToSeq: 0, compactedCount: 0 };
 
-  const activeEntries = await t.harness.messages();
-  const contentEntries = activeEntries.filter(
-    (e) => isUserContentEntry(e) || AssistantEntry.is(e) || ToolResultEntry.is(e),
-  );
+  const contentEntries = (await t.harness.messages()).filter(isContentEntry);
   const keepLast = Math.max(0, Math.trunc(body?.keepLast ?? 0));
+  let cutIdx = Math.max(0, contentEntries.length - keepLast);
+  while (cutIdx > 0 && ToolResultEntry.is(contentEntries[cutIdx]!)) {
+    cutIdx--;
+  }
 
   if (body?.summary?.trim()) {
     const summary = body.summary.trim();
-    let safeCutIdx = Math.max(0, contentEntries.length - keepLast);
-    while (safeCutIdx > 0 && ToolResultEntry.is(contentEntries[safeCutIdx]!)) {
-      safeCutIdx--;
-    }
-    const firstKept = contentEntries[safeCutIdx];
-    const compactedCount = safeCutIdx;
+    const firstKept = contentEntries[cutIdx];
+    const compactedCount = cutIdx;
     const upToSeq =
-      safeCutIdx > 0
-        ? Number(contentEntries[safeCutIdx - 1]!.id)
+      cutIdx > 0
+        ? Number(contentEntries[cutIdx - 1]!.id)
         : Number(contentEntries.at(-1)?.id ?? 0);
 
     const sub = await conv.submit(
@@ -219,13 +213,7 @@ export async function compactHistory(t: Engine, body?: {
         entry: {
           kind: CompactionEntry.kind,
           head: firstKept ? firstKept.id : "self",
-          model: [
-            {
-              role: "user",
-              content: wrapCompactionSummary(summary),
-              timestamp: Date.now(),
-            },
-          ],
+          model: [{ role: "user", content: wrapCompactionSummary(summary), timestamp: Date.now() }],
           data: { reason: "manual" },
         },
       },
@@ -233,16 +221,11 @@ export async function compactHistory(t: Engine, body?: {
     );
     await sub.wait(BG);
 
-    t.host.recordAndBroadcastEvent(null, "context_compacted", {
-      upToSeq,
-      compactedCount,
-    });
+    t.host.recordAndBroadcastEvent(null, "context_compacted", { upToSeq, compactedCount });
     return { summary, upToSeq, compactedCount };
   }
 
-  if (contentEntries.length === 0) {
-    return { summary: "", upToSeq: 0, compactedCount: 0 };
-  }
+  if (contentEntries.length === 0) return { summary: "", upToSeq: 0, compactedCount: 0 };
 
   if (t.activeRunRow()) {
     throw new ApiError(
@@ -256,26 +239,16 @@ export async function compactHistory(t: Engine, body?: {
   await t.assertPlatformLlmCredits(cfg);
 
   // Run native pi-durable CompactionTask, computing keepRecentTokens from `keepLast`
-  let keepRecentTokens = 0;
-  if (keepLast > 0) {
-    let cutIdx = Math.max(0, contentEntries.length - keepLast);
-    while (cutIdx > 0 && ToolResultEntry.is(contentEntries[cutIdx]!)) {
-      cutIdx--;
-    }
-    keepRecentTokens = contentEntries
-      .slice(cutIdx)
-      .reduce(
-        (sum, e) => sum + (e.model ?? []).reduce((s, m) => s + estimateMessageTokens(m), 0),
-        0,
-      );
-  }
-  await conv.configure({ compaction: { enabled: true, keepRecentTokens } }, BG);
+  const keepRecentTokens = keepLast > 0
+    ? contentEntries
+        .slice(cutIdx)
+        .reduce((sum, e) => sum + (e.model ?? []).reduce((s, m) => s + estimateMessageTokens(m), 0), 0)
+    : 0;
 
-  try {
-    const taskId = await conv.compact(undefined, BG);
-    const settled = await pi.waitForTask(taskId, BG);
-    const failure = t.compactionFailure(Number(taskId), settled.state);
-    if (failure) {
+  const res = await runCompactionTask(t, conv, {
+    keepRecentTokens,
+    contentEntries,
+    onFailure: (failure) => {
       // The reason only: a provider's error text stays in the logs.
       console.warn("Manual compaction failed", { agentId: cfg.id, reason: failure.reason, error: failure.message });
       throw new ApiError(
@@ -283,54 +256,15 @@ export async function compactHistory(t: Engine, body?: {
         "compaction_failed",
         `Compaction failed: the model did not produce a summary (${failure.reason}); nothing was compacted`,
       );
-    }
-    if (settled.state.status === "terminal" && settled.state.outcome.status === "completed") {
-      const result = settled.state.outcome.result as
-        | { entryId?: EntryId; submissionId?: SubmissionId }
-        | undefined;
-      if (result?.submissionId !== undefined) {
-        const sub = await pi.submission(result.submissionId, BG);
-        await sub?.wait(BG);
-      }
-      if (result?.entryId !== undefined || result?.submissionId !== undefined) {
-        let compEntry: EntryRecord | undefined;
-        let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
-        for (;;) {
-          const page = await conv.entries({ order: "descending" }, 16, cursor, BG);
-          compEntry =
-            result?.entryId !== undefined
-              ? page.items.find((e) => Number(e.id) === Number(result.entryId))
-              : page.items.find((e) => CompactionEntry.is(e));
-          if (compEntry || !page.next) break;
-          cursor = page.next;
-        }
-        if (compEntry) {
-          const msg = compEntry.model?.[0];
-          const rawText =
-            msg && msg.role === "user"
-              ? typeof msg.content === "string"
-                ? msg.content
-                : msg.content
-                    .filter((c): c is TextContent => c.type === "text")
-                    .map((c) => c.text)
-                    .join("\n")
-              : "";
-          const summary = unwrapCompactionSummary(rawText);
-          const headId = Number(compEntry.head ?? compEntry.id);
-          const compactedCount = contentEntries.filter((e) => Number(e.id) < headId).length;
-          const upToSeq = headId;
-          t.host.recordAndBroadcastEvent(null, "context_compacted", {
-            upToSeq,
-            compactedCount,
-          });
-          return { summary, upToSeq, compactedCount };
-        }
-      }
-    }
-    return { summary: "", upToSeq: 0, compactedCount: 0 };
-  } finally {
-    await conv.configure({ compaction: null }, BG).catch(() => {});
-  }
+    },
+  });
+  if (!res) return { summary: "", upToSeq: 0, compactedCount: 0 };
+
+  t.host.recordAndBroadcastEvent(null, "context_compacted", {
+    upToSeq: res.upToSeq,
+    compactedCount: res.compactedCount,
+  });
+  return res;
 }
 
 export async function resetContext(t: Engine, body?: {
