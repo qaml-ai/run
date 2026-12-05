@@ -1219,14 +1219,6 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
 
     assert.equal((await patchModel("mock/default", agent.agentToken!)).status, 403);
     const headers = { Authorization: `Bearer ${apiKey}` };
-    const modelIndexFixture = `${workerUrl}/test-model-index/${tenantId}`;
-    assert.equal((await fetch(modelIndexFixture, { method: "POST" })).status, 204);
-    const unavailable = await patchModel("mock/default");
-    assert.equal(unavailable.status, 503);
-    assert.equal(unavailable.body.error?.code, "model_update_unavailable");
-    const previousState = await fetch(`${workerUrl}/v2/agents/${agent.id}`, { headers });
-    assert.equal((await previousState.json() as { model: string }).model, "mock/default");
-    assert.equal((await fetch(modelIndexFixture + "?enabled=true", { method: "POST" })).status, 204);
     assert.equal((await patchModel("mock/another")).body.error?.code, "model_changed");
     const paused = await agent.run('Pause [CALL:ask_human {"question":"Continue?"}]');
     assert.equal(paused.status, "input_required");

@@ -1,6 +1,6 @@
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { authenticateRequest, assertTenantScope } from "./auth.ts";
-import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import type { AutoTopUpAction } from "./auto-top-up.ts";
 import { ApiError, extractApiError, type Env } from "./types.ts";
 import { verifyStripeSignature } from "./stripe-signature.ts";
@@ -72,14 +72,6 @@ export function billingPage(env: Env, requestUrl: string): URL {
   return page;
 }
 
-const autoTopUpUnavailable = () => new ApiError(503, "auto_top_up_unavailable", "Auto top-up isn't available on this account yet. Try again later.");
-
-export function autoTopUpRpcError(error: unknown, method: string, flagOn = true) {
-  if (!isMissingRpcMethod(error, method)) throw error;
-  if (flagOn) throw autoTopUpUnavailable();
-  return null;
-}
-
 export function isAutoTopUpReadOrOff(action: AutoTopUpAction, body: unknown) {
   return action === "read" || (action === "settings" && body !== null && typeof body === "object" &&
     "enabled" in body && body.enabled === false && Object.keys(body).length === 1);
@@ -101,8 +93,7 @@ export async function changeAutoTopUp(env: Env, request: Request, action: AutoTo
     ? "OAuth tokens cannot access this endpoint" : "Agent-scoped tokens cannot access tenant management routes");
   const { kind, keyId, scopes } = auth;
   if (on && (action === "settings" || action === "complete")) body = await readBody();
-  return getTenantStub(env, auth.tenantId).changeAutoTopUp({ kind, keyId, scopes }, action, body, request.url)
-    .catch(error => autoTopUpRpcError(error, "changeAutoTopUp", on));
+  return getTenantStub(env, auth.tenantId).changeAutoTopUp({ kind, keyId, scopes }, action, body, request.url);
 }
 
 export async function createStripeCheckout(env: Env, request: Request): Promise<StripeObject> {
@@ -244,9 +235,7 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
     const info = purchase(intent, live);
     if (!info) return { received: true };
     if (event.type === "charge.dispute.created") {
-      const recorded = await getTenantStub(env, info.tenant).disputeAutoTopUp()
-        .catch(error => autoTopUpRpcError(error, "disputeAutoTopUp", false));
-      if (!recorded && env.STRIPE_AUTO_TOP_UP === "on") throw autoTopUpUnavailable();
+      await getTenantStub(env, info.tenant).disputeAutoTopUp();
       return { received: true };
     }
     if (intent.currency !== "usd" || intent.amount !== info.totalCents || intent.amount_received !== info.totalCents || intent.status !== "succeeded") {

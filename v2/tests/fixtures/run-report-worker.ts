@@ -2,10 +2,7 @@ import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../
 import type { RunReport } from "../../worker/src/pi/run-report-outbox.ts";
 import { ApiError, type Env } from "../../worker/src/types.ts";
 
-type Page = Awaited<ReturnType<RuntimeTenantDO["listAgents"]>>;
-type UnpagedEntries = Array<Omit<Page["agents"][number], "failedRuns24h">>;
-type Options = Parameters<RuntimeTenantDO["listAgents"]>[0];
-type Mode = "healthy" | "old" | "failure" | "replace-on-ack" | "view-error" | "lost-release-ack";
+type Mode = "healthy" | "failure" | "replace-on-ack" | "lost-release-ack";
 
 export class TenantDO extends RuntimeTenantDO {
   private readonly stats = { reportRunStatesTerminal: 0, releaseSlotWithReport: 0 };
@@ -14,10 +11,6 @@ export class TenantDO extends RuntimeTenantDO {
 
   override async releaseSlot(runId: string, reportOpts?: Parameters<RuntimeTenantDO["releaseSlot"]>[1]) {
     const mode = await this.ctx.storage.get<Mode>("report-mode");
-    if (mode === "old") {
-      await super.releaseSlot(runId);
-      return undefined as never;
-    }
     if (mode === "failure") {
       // Simulate RPC outage preventing combined report delivery so outbox fallback exercises retry/backoff.
       return super.releaseSlot(runId);
@@ -32,7 +25,6 @@ export class TenantDO extends RuntimeTenantDO {
 
   override async reportRunStates(agentId: string, reports: RunReport[]) {
     const mode = await this.ctx.storage.get<Mode>("report-mode");
-    if (mode === "old") throw new TypeError('The RPC receiver does not implement the method "reportRunStates".');
     if (mode === "failure") throw new ApiError(503, "report_unavailable", "Fixture outage");
     for (const r of reports) {
       if (r && typeof r === "object" && (r.status === "completed" || r.status === "failed" || r.status === "cancelled")) {
@@ -46,30 +38,6 @@ export class TenantDO extends RuntimeTenantDO {
       const agent = this.env.AGENT_DO.getByName(agentId) as unknown as AgentDO;
       await agent.finishFixtureRun(reports[0]!.runId);
     }
-  }
-
-  override async listAgentsView() {
-    const mode = await this.ctx.storage.get<Mode>("report-mode");
-    if (mode === "old") throw new TypeError('The RPC receiver does not implement the method "listAgentsView".');
-    if (mode === "view-error") throw new ApiError(503, "view_unavailable", "Fixture outage");
-    return super.listAgentsView();
-  }
-
-  override listAgents(): Promise<UnpagedEntries>;
-  override listAgents(options: Options): Promise<Page>;
-  override async listAgents(options?: Options): Promise<Page | UnpagedEntries> {
-    const result = options ? await super.listAgents(options) : await super.listAgents();
-    if (await this.ctx.storage.get("report-mode") === "old") {
-      for (const entry of Array.isArray(result) ? result : result.agents) {
-        Reflect.deleteProperty(entry, "effectiveModel");
-        Reflect.deleteProperty(entry, "keyScope");
-        Reflect.deleteProperty(entry, "latestRun");
-        Reflect.deleteProperty(entry, "needsInput");
-        Reflect.deleteProperty(entry, "failedRuns24h");
-      }
-      if (!Array.isArray(result)) Reflect.deleteProperty(result, "failures24h");
-    }
-    return result;
   }
 
   // Seed old directory rows to exercise the default page limit and the tenant-wide aggregate.
@@ -154,12 +122,6 @@ export class AgentDO extends RuntimeAgentDO {
     (this as unknown as { recordAndBroadcastEvent(id: string, type: string, data: object): void })
       .recordAndBroadcastEvent(id, type, { runId: id });
   }
-}
-
-// A pre-report AgentDO still runs, bills, and acquires and releases slots normally.
-export class OldAgentDO extends AgentDO {
-  protected override queueRunReport() {}
-  protected override async flushRunReports() {}
 }
 
 export default {

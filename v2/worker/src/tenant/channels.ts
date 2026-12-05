@@ -472,15 +472,6 @@ export async function setChannelStatus(t: Tenant, channelId: string, status: Cha
 }
 
 /**
- * #1388: whether this TenantDO stores a channel's agent. The Worker asks before it creates or changes a channel with
- * `agent`, so a TenantDO still on older code (up to a day after a deploy) refuses instead of dropping the field and
- * leaving a channel that makes its own agents from no definition. A missing method is the refusal.
- */
-export async function channelAgentsSupported(t: Tenant): Promise<true> {
-  return true;
-}
-
-/**
  * Point an adapter channel at an existing agent (its id), or back at its definition (`null`). Choosing an agent
  * clears the definition and the agentConfig overlay, which no longer apply; going back sets the given definition.
  */

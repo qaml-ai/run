@@ -4,10 +4,10 @@
  */
 import { ApiError, type Env } from "../types.ts";
 import type { NetworkPolicy } from "../lib/network-policy.ts";
-import { confirmedHolder, sandboxEnvKey, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
+import { sandboxEnvKey, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 import { environmentHolderName, type VmEnvironment } from "./container-do.ts";
 
-type HolderStatus = SandboxEnvStatus & { snapshotId?: string; envProtocol?: number };
+type HolderStatus = SandboxEnvStatus & { snapshotId?: string };
 
 function holder(env: Env, tenantId: string, envKey: string) {
   const ns = env.CAMELFS_CONTAINER_DO;
@@ -26,13 +26,13 @@ export async function ensureSandboxEnvironment(
   opts: { retry?: boolean } = {},
 ): Promise<SandboxEnvStatus> {
   const envKey = await sandboxEnvKey(spec, network);
-  const { snapshotId: _hidden, envProtocol: _p, ...status } = confirmedHolder(spec, await holder(env, tenantId, envKey).environmentEnsure({
+  const { snapshotId: _hidden, ...status } = await holder(env, tenantId, envKey).environmentEnsure({
     tenantId,
     envKey,
     spec,
     network: network ?? null,
     ...(opts.retry ? { retry: true } : {}),
-  }) as HolderStatus);
+  }) as HolderStatus;
   return status;
 }
 
@@ -46,7 +46,7 @@ export async function sandboxEnvironmentStatus(
   const envKey = await sandboxEnvKey(spec, network);
   const status = await holder(env, tenantId, envKey).environmentStatus(tenantId, envKey) as HolderStatus | null;
   if (!status) return null;
-  const { snapshotId: _hidden, envProtocol: _p, ...rest } = confirmedHolder(spec, status);
+  const { snapshotId: _hidden, ...rest } = status;
   return rest;
 }
 
@@ -88,7 +88,7 @@ export async function readySandboxEnvironment(
       await new Promise((r) => setTimeout(r, 1_000));
       continue;
     }
-    const status = confirmedHolder(spec, raw);
+    const status = raw;
     if (status.state === "ready" && status.snapshotId) return { envKey, snapshotId: status.snapshotId };
     if (status.state === "failed") throw environmentFailedError(status);
     if (Date.now() >= deadline) {

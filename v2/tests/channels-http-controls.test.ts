@@ -20,7 +20,7 @@ test("HTTP channel controls in workerd", { timeout: 120_000 }, async t => {
   const classes = { TENANT_DO: "TenantDO", AGENT_DO: "AgentDO", CHANNEL_DO: "ChannelDO", SIGNUP_GUARD_DO: "SignupGuardDO", VOICE_CALL_DO: "VoiceCallDO" };
   writeFileSync(config, JSON.stringify({
     name: "channels-http-controls",
-    main: fileURLToPath(new URL("./fixtures/channels-http-controls-worker.ts", import.meta.url)),
+    main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
     compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET: admin, VAULT_SECRET: newSecret(), DEFAULT_MODEL: "mock/echo", CHANNEL_EMAIL_DOMAIN: "agents.example, mail.example" },
     send_email: [{ name: "CHANNEL_EMAIL" }],
@@ -163,21 +163,5 @@ test("HTTP channel controls in workerd", { timeout: 120_000 }, async t => {
     assert.equal(error.message, "status is for adapter channels; this is a legacy http channel");
     await rejectedPatch(legacy.id, { status: "disabled", secret: newSecret() });
     await inbound(`/v2/channels/${legacy.id}/inbound`, secret);
-  });
-
-  await t.test("an old TenantDO refuses the whole PATCH", async () => {
-    await request(`/__test/old-tenant/${tenant.tenantId}`, "POST");
-    for (const adapter of [false, true]) {
-      const oldSecret = newSecret();
-      const { id } = await create({ kind: "http", ...(adapter ? { scope: "user" } : {}), name: "original", secret: oldSecret });
-      const replacement = newSecret();
-      const error = await rejectedPatch(id, { name: "renamed", secret: replacement }, 503);
-      assert.equal(error.code, "channel_secret_unavailable");
-      assert.equal(error.message, "Replacing a channel's secret isn't available on this account yet. Try again later today.");
-      assert.equal((await get(id)).name, "original");
-      const path = `/v2/channels/${id}/inbound`;
-      await inbound(path, oldSecret);
-      await inbound(path, replacement, 401);
-    }
   });
 });

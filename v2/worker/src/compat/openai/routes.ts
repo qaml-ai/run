@@ -24,7 +24,6 @@ import { assertTenantScope, authenticateRequest, parseRequestCredentials } from 
 import { mintTenantApiKey, openSecret, randomId, sealSecret, vaultSecret } from "../../crypto.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
 import { getTenantStub } from "../../tenant-do.ts";
-import { isMissingRpcMethod } from "../../tenant-rpc.ts";
 import { durableTask, durableTaskId } from "../../lib/durable-task.ts";
 import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredImage } from "../anthropic/content.ts";
@@ -38,7 +37,7 @@ import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpire
 import { importFromOpenAI } from "./importer.ts";
 import { expandEnvironmentTemplate, registerTemplateRoutes } from "./templates.ts";
 import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultEnv, withVaultOAuthRefs, withVaultSecrets, type SessionVaults } from "./vaults.ts";
-import { assertEgressSecretsStored, egressSecretsKey, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
+import { egressSecretsKey, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import {
   applyConfig,
   buildTrace,
@@ -876,15 +875,14 @@ async function pushSessionAgent(ctx: Ctx, doc: SessionDoc, created: boolean, str
 
 /**
  * The session agent's `egressSecrets` (`environment_variable` credentials) set to what its vaults hold now, keeping
- * the placeholders of credentials it already had. Confirmed stored, as a sandbox policy is (a rollout).
+ * the placeholders of credentials it already had.
  */
 async function syncAgentEgressSecrets(ctx: Ctx, doc: SessionDoc, agentId: string, strict: boolean): Promise<void> {
   const stub = getAgentStub(ctx.env, agentId);
   const current = await stub.getState();
   const want = await withVaultEnv(ctx, doc, current.egressSecrets ?? [], strict);
   if (egressSecretsKey(want) === egressSecretsKey(current.egressSecrets)) return;
-  const res = await stub.initAgent({ id: agentId, tenantId: ctx.auth.tenantId, key: doc.camel.key, egressSecrets: want });
-  assertEgressSecretsStored(want, res.config.egressSecrets);
+  await stub.initAgent({ id: agentId, tenantId: ctx.auth.tenantId, key: doc.camel.key, egressSecrets: want });
 }
 
 export async function readAllHistory(ctx: Ctx, doc: SessionDoc): Promise<HistoryMessage[]> {
@@ -964,17 +962,6 @@ async function startTurn(
   // A message sent during an active turn steers that turn, also while the turn waits for function results: it joins
   // the parked turn (never supersedes it) and the model reads it after the tool results, in the same turn.
   const parked = state.pending.length > 0 ? state.pending[0]!.runId : null;
-  if (parked) {
-    const support = await stubOf(ctx, doc).parkedSteerSupport().catch(() => null);
-    if (!support || !(support.version >= 1)) {
-      throw new OpenAICompatError(
-        503,
-        "server_error",
-        "The session's agent runs code from before steering a turn that waits for function results (a rollout is in progress); nothing was sent. Retry shortly.",
-        "steer_unsupported",
-      );
-    }
-  }
   const steer = parked !== null || busy(state);
   const format = doc.config.text.format;
   const body: Json = {
@@ -1340,29 +1327,6 @@ const NEW_SESSION_TARGET_PARAMS = new Set(["type", "agent", "agent_id", "environ
 /** The saved session request of a `new_session` target (inline files and images count), so its document fits. */
 const MAX_NEW_SESSION_REQUEST_BYTES = 300_000;
 const MAX_INVOCATIONS_KEPT = 50;
-
-/** Whether the tenant's TenantDO fires `existing_session` automations from facade timers (its code is from 2026-12-02 on). */
-async function timersFireExistingSessions(ctx: Ctx): Promise<boolean> {
-  try {
-    return (await ctx.tenant.compatTimerFeatures()).version >= 2;
-  } catch (error) {
-    if (isMissingRpcMethod(error, "compatTimerFeatures")) return false;
-    throw error;
-  }
-}
-
-async function scheduleFor(ctx: Ctx, auto: Json, agentId: string): Promise<string> {
-  const target = auto.target as Json;
-  const body: Json = { prompt: target.instructions };
-  if (auto.type === "periodic") {
-    body.cron = auto.expression;
-    if (auto.timezone) body.timeZone = auto.timezone;
-  } else {
-    body.runAt = Number(auto.run_at) * 1000;
-  }
-  const rec = await v2<{ id: string }>(ctx, "POST", `/v2/agents/${agentId}/schedules`, body);
-  return rec.id;
-}
 
 /** When a `new_session` automation fires next after `from` (Unix ms), or null for a one-time one already past. */
 function nextOccurrence(auto: Json, from: number): number | null {
@@ -2649,15 +2613,10 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
       createdAt: Number(d.automation.created_at) * 1000,
     });
   };
-  /**
-   * Starts (or stops) what fires an automation: its facade timer, whose occurrences run as durable tasks. A TenantDO
-   * still on code from before 2026-12-02 (a deferred update) cannot fire an `existing_session` timer: there the
-   * automation stays a camelRun schedule on its session's agent, which that object adopts onto a timer once it updates.
-   */
+  /** Starts (or stops) what fires an automation: its facade timer, whose occurrences run as durable tasks. */
   const arm = async (ctx: Ctx, d: AutomationDoc) => {
     const active = d.automation.status === "active";
-    const legacySchedule = !isNewSession(d) && !(await timersFireExistingSessions(ctx));
-    if (active && !legacySchedule) {
+    if (active) {
       // A deployment without an engine for the occurrences refuses the automation rather than never firing it (the
       // engine's own 503: workflows_not_configured, durable_task_engine_not_selected, ...).
       try {
@@ -2669,11 +2628,6 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     }
     if (d.camel.scheduleId && d.camel.agentId) await v2(ctx, "DELETE", `/v2/agents/${d.camel.agentId}/schedules/${d.camel.scheduleId}`).catch(() => {});
     d.camel.scheduleId = null;
-    if (legacySchedule) {
-      await ctx.tenant.compatTimerSet(NS_AUTOMATION, String(d.automation.id), null);
-      d.camel.scheduleId = active && d.camel.agentId ? await scheduleFor(ctx, d.automation, d.camel.agentId) : null;
-      return;
-    }
     await ctx.tenant.compatTimerSet(NS_AUTOMATION, String(d.automation.id), active ? nextOccurrence(d.automation, Date.now()) : null);
   };
   const sealRequest = async (ctx: Ctx, d: AutomationDoc, request: Json) => {

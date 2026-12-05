@@ -15,7 +15,7 @@ import {
 } from "../lib/egress-secrets.ts";
 import { resolveEgressCredentials } from "../compat/vaults.ts";
 import { getTenantStub } from "../tenant-do.ts";
-import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, ENV_HOLDER_PROTOCOL, installsPackages, systemPackages, type SandboxEnvBuildPhase, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
+import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, installsPackages, systemPackages, type SandboxEnvBuildPhase, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, vmSizesSupported, vmStartInstance, type VmSize } from "../lib/vm-size.ts";
 
 declare global {
@@ -950,7 +950,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     return `${this.imageRef() ?? "unnamed-image"}|daemon-${DAEMON_PROTOCOL}`;
   }
 
-  private static envStatus(row: EnvHolderRow): SandboxEnvStatus & { snapshotId?: string; envProtocol: number } {
+  private static envStatus(row: EnvHolderRow): SandboxEnvStatus & { snapshotId?: string } {
     return {
       envKey: row.envKey,
       state: row.state,
@@ -960,7 +960,6 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       ...(row.buildMs !== undefined ? { buildMs: row.buildMs } : {}),
       ...(row.buildPhases?.length ? { buildPhases: row.buildPhases } : {}),
       ...(row.systemPackages?.length ? { systemPackages: row.systemPackages } : {}),
-      envProtocol: ENV_HOLDER_PROTOCOL,
     };
   }
 

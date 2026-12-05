@@ -30,7 +30,6 @@ import * as voice from "./tenant/voice.ts";
 
 export { getTenantStub } from "./tenant-rpc.ts";
 export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type WebhookView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
-export { OPS_ROLLUP_VERSION } from "./tenant/ops.ts";
 export type { ReleaseSlotReportOpts, ReleaseSlotResult } from "./tenant/agents.ts";
 export { PENDING_COST_UNRESOLVED_ATTEMPTS } from "./tenant/ledger.ts";
 export { legacyGithubMissingEmail } from "./tenant/accounts.ts";
@@ -168,7 +167,6 @@ export class TenantDO extends DurableObject<Env> {
   sampleAbuseVm(id:string, egressBytes?:number): Promise<AbuseStatus> { return abuse.sampleAbuseVm(tenant(this), id, egressBytes); }
   suspendAbuse(reason:string, operator?:string): Promise<AbuseSuspendResult> { return abuse.suspendAbuse(tenant(this), reason, operator); }
   unsuspendAbuse(reason?:string, operator?:string): Promise<AbuseUnsuspendResult> { return abuse.unsuspendAbuse(tenant(this), reason, operator); }
-  abuseWorkflowSupport(): Promise<{version:number}> { return abuse.abuseWorkflowSupport(tenant(this)); }
   private ensureAbuseWorkflowTable(): SqlStorage { return abuse.ensureAbuseWorkflowTable(tenant(this)); }
   private abuseWorkflowRef(instanceId:string, kind:"stop"|"unsuspend", status:AbuseWorkflowRef["status"]): AbuseWorkflowRef { return abuse.abuseWorkflowRef(tenant(this), instanceId, kind, status); }
   private runningAbuseRecovery(): {instance_id:string}|null { return abuse.runningAbuseRecovery(tenant(this)); }
@@ -185,7 +183,6 @@ export class TenantDO extends DurableObject<Env> {
   raiseAbuseQuota(input:Partial<AbuseQuotas>, operator?:string): Promise<AbuseStatus> { return abuse.raiseAbuseQuota(tenant(this), input, operator); }
   override alarm(): Promise<void> { return runtime.alarm(tenant(this)); }
   private runAlarmJob(job:AlarmJob): Promise<AlarmJobOutcome> { return runtime.runAlarmJob(tenant(this), job); }
-  compatTimerFeatures(): Promise<{ version: number }> { return compat.compatTimerFeatures(tenant(this)); }
   compatTimerSet(namespace: string, id: string, dueAt: number | null): Promise<void> { return compat.compatTimerSet(tenant(this), namespace, id, dueAt); }
   compatTimerGet(namespace: string, id: string): Promise<number | null> { return compat.compatTimerGet(tenant(this), namespace, id); }
   private nextCompatTimerAt(): number | null { return compat.nextCompatTimerAt(tenant(this)); }
@@ -283,7 +280,6 @@ export class TenantDO extends DurableObject<Env> {
       costUsd: number;
     }>;
   } { return ledger.billingSummarySync(tenant(this)); }
-  getBillingSummary() { return ledger.getBillingSummary(tenant(this)); }
   getBillingPage(input: { limit: number; cursor?: string }) { return ledger.getBillingPage(tenant(this), input); }
   private selfServeCap(profile: TenantProfile) { return ledger.selfServeCap(tenant(this), profile); }
   getBillingControls() { return ledger.getBillingControls(tenant(this)); }
@@ -388,7 +384,6 @@ export class TenantDO extends DurableObject<Env> {
   private compatPutSync(namespace: string, id: string, doc: Record<string, unknown>, parent?: string | null, opts?: { ifAbsent?: boolean; createdAt?: number }): { createdAt: number; updatedAt: number; written: boolean } { return compat.compatPutSync(tenant(this), namespace, id, doc, parent, opts); }
   vaultCredentialCas(namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string): Promise<boolean> { return compat.vaultCredentialCas(tenant(this), namespace, id, expectedUpdatedAt, credential, parent); }
   private vaultCredentialCasSync(namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string | null): boolean { return compat.vaultCredentialCasSync(tenant(this), namespace, id, expectedUpdatedAt, credential, parent); }
-  vaultOAuthSupport(): Promise<{ version: number }> { return compat.vaultOAuthSupport(tenant(this)); }
   vaultOAuthToken(req: VaultOAuthTokenRequest): Promise<VaultOAuthTokenResult> { return compat.vaultOAuthToken(tenant(this), req); }
   compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null> { return compat.compatGet(tenant(this), namespace, id); }
   compatList(namespace: string, opts?: { parent?: string | null; limit?: number; after?: string; afterId?: string | null; order?: "asc" | "desc" }): Promise<{ docs: Array<Record<string, unknown>>; next: string | null }> { return compat.compatList(tenant(this), namespace, opts); }
@@ -458,7 +453,6 @@ export class TenantDO extends DurableObject<Env> {
     billing?: PlatformBilling;
     slotAcquired: boolean;
     prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
-    modelIndexUpdates?: true;
     /** The run `preacquireRunId` is admitted (abuse controls), so the agent does not call `admitAbuseRun` again. */
     runAdmitted?: true;
     defaultModel?: string;
@@ -496,7 +490,7 @@ export class TenantDO extends DurableObject<Env> {
     commit?: string;
     /** Also points this agent at the new repo (what `updateAgentRepo` does), in the same call; `branch` defaults to the repo's. */
     forAgent?: { agentId: string; branch?: string };
-  }): Promise<RepoRecord & { agentIndexed?: true }> { return repos.createRepo(tenant(this), body); }
+  }): Promise<RepoRecord> { return repos.createRepo(tenant(this), body); }
 
   async listRepos(): Promise<RepoRecord[]>;
   async listRepos(opts: {
@@ -562,7 +556,6 @@ export class TenantDO extends DurableObject<Env> {
   replaceChannelSecret(channelId: string, sealedSecret: string): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> { return channels.replaceChannelSecret(tenant(this), channelId, sealedSecret); }
   setChannelOwner(channelId: string, owner: string | null): Promise<void> { return channels.setChannelOwner(tenant(this), channelId, owner); }
   setChannelStatus(channelId: string, status: ChannelRuntimeConfig["status"], reason: string | null): Promise<void> { return channels.setChannelStatus(tenant(this), channelId, status, reason); }
-  channelAgentsSupported(): Promise<true> { return channels.channelAgentsSupported(tenant(this)); }
   setChannelAgent(channelId: string, agentId: string | null, definition?: string | null): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> { return channels.setChannelAgent(tenant(this), channelId, agentId, definition); }
   deleteChannel(channelId: string): Promise<boolean> { return channels.deleteChannel(tenant(this), channelId); }
   claimChannelDelivery(channelId: string, deliveryKey: string): Promise<boolean> { return channels.claimChannelDelivery(tenant(this), channelId, deliveryKey); }
@@ -736,7 +729,6 @@ export class TenantDO extends DurableObject<Env> {
     createdAt?: number;
   }): Promise<OpsRegisteredTenant> { return ops.registerOpsTenant(tenant(this), input); }
   listOpsTenants(): Promise<OpsRegisteredTenant[]> { return ops.listOpsTenants(tenant(this)); }
-  opsRollupSupport(): Promise<{ version: number }> { return ops.opsRollupSupport(tenant(this)); }
   getOpsRollup(req: { lookbackDays: number; usageSinceDay: string; windows: OpsRollupWindow[] }): Promise<OpsRollupCapture | null> { return ops.getOpsRollup(tenant(this), req); }
   getOpsSnapshot(lookbackDays = 400, opts?: { currentFromMs?: number; currentUntilMs?: number; previousFromMs?: number }): Promise<TenantOpsSnapshot | null> { return ops.getOpsSnapshot(tenant(this), lookbackDays, opts); }
   private opsWindowStats(currentFromMs: number, currentUntilMs: number, previousFromMs: number): OpsWindowStats { return ops.opsWindowStats(tenant(this), currentFromMs, currentUntilMs, previousFromMs); }

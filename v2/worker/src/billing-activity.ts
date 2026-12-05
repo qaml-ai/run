@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env } from "./types.ts";
 
 export const DEFAULT_BILLING_LIMIT = 50;
@@ -127,23 +127,11 @@ export function readBillingActivity(
   return { recent, nextCursor };
 }
 
-/**
- * GET /v2/billing and Hosted MCP get_billing. An older TenantDO has no getBillingPage: the first page falls back to
- * its 50 newest entries without nextCursor (unknown), and a cursor is refused, since that object would ignore it and
- * answer page one again.
- */
+/** GET /v2/billing and Hosted MCP get_billing. */
 export async function readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }) {
   validateBillingLimit(input.limit);
   decodeBillingCursor(input.cursor);
   const tenant = getTenantStub(env, tenantId);
-  const page = tenant.getBillingPage(input).catch(async error => {
-    if (!isMissingRpcMethod(error, "getBillingPage")) throw error;
-    if (input.cursor !== undefined) {
-      throw new ApiError(503, "billing_paging_unavailable", "Paging billing activity isn't available on this account yet. Try again later today.");
-    }
-    const legacy = await tenant.getBillingSummary();
-    return { ...legacy, recent: legacy.recent.slice(0, input.limit) };
-  });
-  const [summary, infra] = await Promise.all([page, tenant.getInfraCredit()]);
+  const [summary, infra] = await Promise.all([tenant.getBillingPage(input), tenant.getInfraCredit()]);
   return { ...summary, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
 }

@@ -181,7 +181,7 @@ describe("the agent's own lineage", () => {
           createRepo: async (body: Record<string, unknown>) => {
             createRepoCalls.push(body);
             await createRepoGate.promise;
-            return { repoId: "repo_w", lineage: body.existingLineage, defaultRef: body.defaultRef, commit: body.commit, agentIndexed: true };
+            return { repoId: "repo_w", lineage: body.existingLineage, defaultRef: body.defaultRef, commit: body.commit };
           },
         }),
       },

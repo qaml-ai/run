@@ -237,6 +237,7 @@ test("the hourly monitor alerts new customers' failing first runs once, leaving 
     listOpsTenants: async () => registry,
     getProfile: async () => ({ id: name, createdAt: registry.find((r) => r.tenantId === name)!.createdAt, billingMode: name === "tnt_internal" ? "internal" : "prepaid" }),
     listAgents: async () => [{ id: `agent:${name}`, latestRun: { at: NOW - DAY } }],
+    getFirstApiRun: async () => null,
     claimCustomerAttentionAlert: async ({ fingerprint }: { fingerprint: string }) => {
       const seen = claims.get(name) ?? new Set();
       claims.set(name, seen);
@@ -354,6 +355,7 @@ test("a missing alert destination is a bad health check, and the attention monit
       listOpsTenants: async () => registry,
       getProfile: async () => ({ id: n, createdAt: NOW - 2 * DAY, billingMode: "prepaid" }),
       listAgents: async () => [{ id: "agent:tnt_fail", latestRun: { at: NOW - DAY } }],
+      getFirstApiRun: async () => null,
       claimCustomerAttentionAlert: async () => { claimed++; return true; },
     }) },
     AGENT_DO: { idFromName: (n: string) => n, get: () => ({

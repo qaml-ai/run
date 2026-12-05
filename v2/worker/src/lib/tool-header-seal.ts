@@ -10,17 +10,14 @@
 // - API responses redact every header value to "***" (`lib/redact.ts`), as before.
 //
 // Rows from before sealing hold plain values: reads accept both forms, and a row is sealed on its next write or read
-// for a run (lazy, no mass wake-up). TOOL_HEADER_SEALING=read stores plain values (deploy 1 of 2: every object first
-// runs code that can open sealed values, so a rollback never leaves values old code can't read).
+// for a run (lazy, no mass wake-up).
 
 import { openSecretBound, sealSecretBound, vaultSecret, type VaultEnv } from "../crypto.ts";
 import { ApiError, type CustomToolSpec, type McpServerSpec } from "../types.ts";
 
 export const SEALED_HEADER_PREFIX = "crsh1.";
 
-export interface ToolHeaderSealEnv extends VaultEnv {
-  TOOL_HEADER_SEALING?: string;
-}
+export type ToolHeaderSealEnv = VaultEnv;
 
 /**
  * The keys that seal and open headers, by key id: the one place a key comes from. Today `vs1` is VAULT_SECRET (a
@@ -39,14 +36,6 @@ export async function toolHeaderKey(env: ToolHeaderSealEnv, kid: string): Promis
     throw new ApiError(500, "tool_header_key_unknown", `A stored header was sealed with key "${kid}", which this deployment does not have`);
   }
   return source(env);
-}
-
-/** `seal` (default): new and old plain values are sealed when stored. `read`: values are stored as given; sealed ones still open. */
-export function toolHeaderSealingMode(env: ToolHeaderSealEnv): "seal" | "read" {
-  const raw = env.TOOL_HEADER_SEALING;
-  if (raw === undefined || raw === "" || raw === "seal") return "seal";
-  if (raw === "read") return "read";
-  throw new ApiError(500, "invalid_setting", 'TOOL_HEADER_SEALING must be "seal" or "read"');
 }
 
 export function isSealedHeaderValue(value: unknown): value is string {
@@ -122,7 +111,6 @@ async function sealValue(env: ToolHeaderSealEnv, tenantId: string, owner: Header
     }
     return value;
   }
-  if (toolHeaderSealingMode(env) === "read") return value;
   const kid = CURRENT_TOOL_HEADER_KEY_ID;
   return `${SEALED_HEADER_PREFIX}${kid}.${await sealSecretBound(value, await toolHeaderKey(env, kid), aad(kid, tenantId, header))}`;
 }
@@ -150,7 +138,7 @@ async function mapHeaders<T extends WithHeaders>(
   };
 }
 
-/** The config with every header value sealed (or, with TOOL_HEADER_SEALING=read, as given). Inputs are not changed. */
+/** The config with every header value sealed. Inputs are not changed. */
 export async function sealConfigHeaders<T extends WithHeaders>(env: ToolHeaderSealEnv, tenantId: string, cfg: T): Promise<T> {
   return mapHeaders(cfg, async (owner, headers) => {
     const out: Record<string, string> = {};
@@ -200,9 +188,9 @@ export function headerSealState(cfg: WithHeaders): string {
   return [...ids].sort().join(",");
 }
 
-/** True when a stored row still has plain header values the current mode would seal. */
-export function needsHeaderSealing(env: ToolHeaderSealEnv, cfg: WithHeaders): boolean {
-  return toolHeaderSealingMode(env) === "seal" && headerSealState(cfg).split(",").includes("plain");
+/** True when a stored row still has plain header values to seal lazily. */
+export function needsHeaderSealing(_env: ToolHeaderSealEnv, cfg: WithHeaders): boolean {
+  return headerSealState(cfg).split(",").includes("plain");
 }
 
 function parseConfigJson(json: string): WithHeaders | null {

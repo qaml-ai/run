@@ -28,18 +28,17 @@ export async function agentsView(url: string, apiKey: string, fetcher = fetch): 
   return response.json() as Promise<AgentListView>;
 }
 
-export async function reportFixture(t: TestContext, oldAgent = false) {
+export async function reportFixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "run-reports-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const config = join(dir, "wrangler.json");
-  const agentClass = oldAgent ? "OldAgentDO" : "AgentDO";
   writeFileSync(config, JSON.stringify({
     name: "run-report-test",
     main: fileURLToPath(new URL("../fixtures/run-report-worker.ts", import.meta.url)),
     compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET: "fixture", VAULT_SECRET: "run-report-fixture", DEFAULT_MODEL: "mock/default" },
-    durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: agentClass }] },
-    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", agentClass] }],
+    durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }] },
+    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }],
   }));
   const worker = await unstable_startWorker({ config, dev: {
     persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false,

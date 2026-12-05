@@ -9,8 +9,9 @@ import type { WorkflowEvent, WorkflowStep } from "cloudflare:workers";
 import app, {
   AgentDO as RuntimeAgentDO,
   AgentDeletionWorkflow as RuntimeAgentDeletionWorkflow,
-  TenantDO as RuntimeTenantDO,
+  TenantDO,
 } from "../../worker/src/index.ts";
+export { TenantDO };
 import { durableTask, durableTaskStub, registerDurableWorkflow } from "../../worker/src/lib/durable-task.ts";
 import { DurableWorkflow } from "../../worker/src/lib/durable-workflow.ts";
 import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
@@ -95,16 +96,6 @@ export class AgentDeletionWorkflow extends RuntimeAgentDeletionWorkflow {
   };
 }
 registerDurableWorkflow("agent_deletion", AgentDeletionWorkflow as never);
-
-/** TenantDO that can answer as code from before `deleteAgentOwnedRepos` (version skew), `tenant/deleteAgentOwnedRepos/<agentId>`. */
-export class TenantDO extends RuntimeTenantDO {
-  override async deleteAgentOwnedRepos(agentId: string) {
-    if (take(`tenant/deleteAgentOwnedRepos/${agentId}`)) {
-      throw new TypeError(`The RPC receiver does not implement the method "deleteAgentOwnedRepos".`);
-    }
-    return super.deleteAgentOwnedRepos(agentId);
-  }
-}
 
 /** AgentDO whose deletion steps can be made to fail. */
 export class AgentDO extends RuntimeAgentDO {

@@ -339,7 +339,6 @@ All in the example configs; you only change resource names.
 | `CAMELFS_URL` | `http://127.0.0.1:8790` | An external camelfsd, with `CAMELFS_BACKEND=http` (self-hosting) |
 | `AGENTCORE_COMPAT_ENABLED` | on | `false`, `0`, `off` or `no` answers 404 on the AgentCore routes |
 | `V1_MIGRATION` | `off` | camelAI's own v1 account claims (`claim`). Leave it `off` |
-| `TOOL_HEADER_SEALING` | `seal` | MCP server and webhook tool header values (tokens) are sealed with `VAULT_SECRET` when stored, and opened only for the outbound call. `read` stores new values as given and still opens sealed ones: use it for one deploy when you upgrade a deployment from before sealing, so a rollback finds no values the old code can't read, then remove it. Any other value is refused (`invalid_setting`) |
 
 ### Model provider keys
 
