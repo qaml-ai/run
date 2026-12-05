@@ -646,6 +646,12 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shell.envDefaults = packageCacheEnv(cacheDir)
+	seedStart := time.Now()
+	if linked, err := seedPycache(imagePycacheMirror, pycachePrefix(cacheDir), tenantFileOwner()); err != nil {
+		log.Printf(`{"event":"camelfs_pycache_seed_failed","vmId":%q,"linked":%d,"error":%q}`, req.VMID, linked, err.Error())
+	} else if linked > 0 {
+		log.Printf(`{"event":"camelfs_pycache_seeded","vmId":%q,"linked":%d,"ms":%d}`, req.VMID, linked, time.Since(seedStart).Milliseconds())
+	}
 
 	fetcher := &httpBlobFetcher{client: d.httpCli}
 	mnt, err := cfcontainer.MountBestOwnedAccess(context.Background(), req.Tree, fetcher, stateDir, mountDir, tenantFileOwner(), access)
