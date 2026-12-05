@@ -34,6 +34,7 @@ test("a cold isolate does not load the OpenAI Agents, Managed Agents or AgentCor
     "worker/src/compat/agentcore/routes.ts",
     "worker/src/compat/agentcore/importer.ts",
     "worker/src/compat/agentcore/memory.ts",
+    "worker/src/production-config.ts",
   ]) {
     assert.ok(![...inputs].some((i) => i.endsWith(lazyModule)), `${lazyModule} is in a cold isolate's static imports`);
   }

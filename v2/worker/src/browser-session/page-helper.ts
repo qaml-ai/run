@@ -446,4 +446,3 @@ export function pageOpOf(expression: string): PageOp | null {
   return m ? (m[1] as PageOp) : null;
 }
 
-export const PAGE_HELPER_SOURCE = HELPER_SOURCE;

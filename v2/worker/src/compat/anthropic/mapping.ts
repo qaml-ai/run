@@ -1273,20 +1273,6 @@ export function sumUsage(runs: RunRecord[]): Json {
   };
 }
 
-/** `user.message` content → camelRun prompt text. Only text blocks are accepted for now. */
-export function promptFromContent(content: unknown): string {
-  if (!Array.isArray(content) || content.length === 0) {
-    throw invalid("user.message content must be a non-empty array of blocks");
-  }
-  const parts: string[] = [];
-  for (const block of content) {
-    if (!isObj(block)) throw invalid("content blocks must be objects");
-    if (block.type === "text" && typeof block.text === "string") parts.push(block.text);
-    else throw notSupported(`'${String(block.type)}' content blocks in user.message (send text blocks)`);
-  }
-  return parts.join("\n\n");
-}
-
 /** The largest result content a client may send (it lives in the parked task's record). */
 export const MAX_TOOL_RESULT_CHARS = 1_000_000;
 

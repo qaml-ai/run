@@ -113,7 +113,6 @@ export function enqueueSettlement(sql: SqlStorage, owed: OwedSettlement, now = D
 export const SETTLEMENT_RECONCILE_WINDOW_MS = 7 * 24 * 3_600_000;
 /** Rows reconciled per periodic tick; the alarm re-arms while any remain. */
 export const SETTLEMENT_RECONCILE_BATCH = 25;
-export const RUN_TERMINAL_STATUSES = ["completed", "failed", "cancelled"] as const;
 
 /**
  * Add `runs.settlement_enqueued_at` (the per-run "its charge has been accounted for" stamp) and backfill it for
