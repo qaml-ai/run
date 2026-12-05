@@ -3,6 +3,8 @@
 import type { Agent } from "./context.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { readReservedLineage } from "./workspace.ts";
+import { emitRunFollowups } from "./followup.ts";
+import { runFollowupEnabled } from "../run-followup.ts";
 import { flushAllSettlements, hasUnreconciledRuns, reconcileUnsettledRuns } from "../pi/settlement-outbox.ts";
 import { ApiError, extractApiError } from "../types.ts";
 import { AGENT_DELETION_VERSION, type AgentDeletionRecord } from "../agent-deletion-record.ts";
@@ -94,6 +96,9 @@ export async function beginDeletion(t: Agent, input: { v: 1; tenantId: string; a
     state: "deleting", requestedAt: input.requestedAt, wipedAt: null, completedAt: null,
     keepRepo: input.keepRepo === true,
   };
+  // Allowlisted tenants only: the last finished runs are classified before the history goes (a delete soon after a
+  // run is the `deleted` signal). Runs still active are cancelled by the deletion and left out.
+  if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live", deletedAt: input.requestedAt });
   t.writeDeletion(record);
   t.destroying = true;
   // Active runs stop now; the first step cancels again and waits for them.

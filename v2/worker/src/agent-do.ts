@@ -15,6 +15,7 @@ import * as delegation from "./agent/delegation.ts";
 import * as deletion from "./agent/deletion.ts";
 import * as delivery from "./agent/delivery.ts";
 import * as events from "./agent/events.ts";
+import * as followup from "./agent/followup.ts";
 import * as history from "./agent/history.ts";
 import * as lifecycle from "./agent/lifecycle.ts";
 import * as maintenance from "./agent/maintenance.ts";
@@ -443,6 +444,13 @@ export class AgentDO extends DurableObject<Env> {
     first: OpsHealthRun[];
     recent: OpsHealthRun[];
   }> { return ops.getOpsHealthStats(agent(this), opts); }
+  /**
+   * Admin backfill of run follow-up signals over this agent's history (`agent/followup.ts`): counts and run ids only.
+   * Null when the agent's tenant is not in RUN_FOLLOWUP_TENANT_IDS. Repeatable: a run is recorded once.
+   */
+  async runFollowupBackfill(opts: { sample?: number } = {}): Promise<followup.FollowupPass | null> {
+    return followup.emitRunFollowups(agent(this), { source: "backfill", sample: opts.sample });
+  }
   getOpsTranscriptPage(opts: { runId?: string | null; after?: number; limit?: number }): Promise<{
     tenantId: string;
     run: RunRecord | null;

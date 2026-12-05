@@ -1612,6 +1612,18 @@
       }
     },
     {
+      "name": "RUN_FOLLOWUP_TENANT_IDS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "first-party",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#first-party-and-internal",
+      "note": "Tenants whose runs are classified by the customer's next action (run_followup analytics); empty is off"
+    },
+    {
       "name": "SCAN_LOGIN_SECRET",
       "kind": "secret",
       "workers": [

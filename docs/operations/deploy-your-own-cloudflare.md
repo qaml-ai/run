@@ -561,7 +561,8 @@ in the [test-mode checklist](billing.md#founder-checklist-in-stripe-test-mode).
 ### First-party and internal
 
 camelAI's own; leave them unset: `BUILDER_CUTOVER_CREDIT_TENANT_ID` and `APP_RUNTIME_CREDIT_TENANT_IDS` (first-party
-tenants whose credit is replenished), `V1_MIGRATION` (above), and the security-scanner login `SCAN_LOGIN_SECRET`,
+tenants whose credit is replenished), `RUN_FOLLOWUP_TENANT_IDS` (tenants whose agents classify each finished run by
+what the customer did next, for the `run_followup` analytics event; empty, the default, turns it off), `V1_MIGRATION` (above), and the security-scanner login `SCAN_LOGIN_SECRET`,
 `SCAN_LOGIN_ADMIN_TOKEN`, `SCAN_LOGIN_USER` and `SCAN_LOGIN_IPS` (with the `scan-login-edge` Worker).
 
 ### Tests only

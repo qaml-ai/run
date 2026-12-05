@@ -16,6 +16,7 @@ import { WEB_TOOLS_POLICY_VERSION } from "../lib/web-tool-policy.ts";
 import { HISTORY_BUILTIN_VERSION, normalizeHistoryConfig } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
+import { noteConfigEdit } from "./followup.ts";
 
 // ---- Native Durable Object RPC Methods ----
 
@@ -183,6 +184,7 @@ export async function initAgent(t: Agent, incoming: Partial<Omit<AgentConfig, "c
     );
   }
   t.writeConfig(merged);
+  if (existing) noteConfigEdit(t, existing, merged);
   // A changed read-only policy is recorded in the agent's lineage now, not only before its next write.
   if (incoming.workspace !== undefined && merged.repoId) await t.ensureAgentRepository();
   if (!existing && t.env.ANALYTICS) {

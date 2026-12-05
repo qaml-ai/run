@@ -92,6 +92,7 @@ import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe
 import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signup-guard.ts";
 import { registerOpsTranscriptRoutes } from "./ops-transcripts.ts";
 import { registerCustomerHealthRoutes } from "./customer-health.ts";
+import { registerRunFollowupRoutes } from "./run-followup-ops.ts";
 import { OPS_ALERT_NOT_CONFIGURED, opsAlertDestination } from "./canary.ts";
 
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
@@ -2141,6 +2142,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   // Audited, redacted transcript reads and run outcomes (`ops-transcripts.ts`).
   registerOpsTranscriptRoutes(app);
   registerCustomerHealthRoutes(app);
+  registerRunFollowupRoutes(app);
 
   // V2-L3: ingress owns the operator allowlist; this admin-only bridge uses the
   // same token resolver as hosted MCP and returns only its verified identity.

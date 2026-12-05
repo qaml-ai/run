@@ -153,6 +153,11 @@ export interface Env {
   STRIPE_BILLING_URL?: string;
   BUILDER_CUTOVER_CREDIT_TENANT_ID?: string;
   APP_RUNTIME_CREDIT_TENANT_IDS?: string;
+  /**
+   * Tenant ids (comma-separated) whose agents classify each finished run by the customer's next action (`run_followup`
+   * analytics, `run-followup.ts`). Empty (the default): off for everyone; no prompt is read for it.
+   */
+  RUN_FOLLOWUP_TENANT_IDS?: string;
   /** Staff email domains, comma-separated (exempt from new-tenant quotas, staff in ops). No default. */
   OPS_INTERNAL_DOMAINS?: string;
   /** The deployment's public hostnames, comma-separated, the first primary (`shared/public-hosts.ts`). No default. */

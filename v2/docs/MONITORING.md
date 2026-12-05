@@ -327,6 +327,35 @@ WHERE timestamp >= NOW() - INTERVAL '24' HOUR
 GROUP BY boot_source, size ORDER BY runs DESC LIMIT 50
 ```
 
+## Run follow-up signals (experiment)
+
+Does a customer's next action label whether their agent succeeded? For tenants in `RUN_FOLLOWUP_TENANT_IDS` only (a
+dashboard var, default empty: off for everyone else), each AgentDO classifies a finished run when it admits the next
+one, when it is deleted, or on the admin backfill, and writes one `run_followup` point (`worker/src/run-followup.ts`
+classifies, `worker/src/agent/followup.ts` reads the runs). Prompts never leave the object: the point holds a class
+(blob5: `accepted`, `regretted`, `abandoned`), the run's status (blob7), `live` or `backfill` (blob9), the gap to the
+next run (double1, -1 none) and double12..20: prompt similarity (word-set Jaccard, -1 none), reask, correction, steered,
+cancelled, config edit within 30 minutes, deleted within 30 minutes, terminal (nothing within 7 days), automated.
+
+Regretted is a cancel, a steer, a correction opening the next prompt, a re-ask (similarity 0.6 or more within a day;
+identical prompts of schedules, HTTP webhooks and prompts seen three times are not re-asks) or a config edit. Abandoned
+is a delete or seven days of silence. Accepted is any other next run. Channel turns are framed by the channel, so a
+correction in them is not seen.
+
+- Backfill, one page of an allowlisted account's agents per call (repeatable: a run is recorded once):
+  `POST /v2/admin/ops/run-followup/backfill` with `{ "tenantId": "...", "cursor"?: "...", "limit"?: 100, "sample"?: 30 }`.
+  It answers counts, rates, random completed run ids per class (with their agent, for the audited transcript route) and
+  `nextCursor` while agents remain.
+- `GET /v2/admin/ops/customer-health?tenantId=...` shows `silent_failure_rate` (regretted share and coverage of the
+  account's completed runs) while the allowlist is set.
+
+```sql
+SELECT index1 AS tenant, blob5 AS class, SUM(_sample_interval) AS runs
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '30' DAY AND blob1 = 'run_followup' AND blob7 = 'completed'
+GROUP BY tenant, class
+```
+
 ## Stripe reversals and reinstated disputes
 
 `stripe_reversal_unmatched` records each webhook delivery that returns `503 stripe_payment_pending`.

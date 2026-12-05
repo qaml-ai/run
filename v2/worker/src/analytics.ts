@@ -43,7 +43,14 @@ export type CamelRunAnalyticsEventName =
    * agentId the vendor, model the kind (`item:<kind>`, `tool:<kind>`, `model:<anthropic model>`), status
    * needs_action, skipped or dropped, itemCount (double12) how many.
    */
-  | "compat_import_gap";
+  | "compat_import_gap"
+  /**
+   * What the customer did after a finished run (`run-followup.ts`, allowlisted tenants only): status the class
+   * (accepted, regretted, abandoned), errorCode the run's own status, definitionSlug live or backfill, durationMs the
+   * gap to the next run (-1: none), phaseMs similarity (-1: none) then reask, correction, steered, cancelled,
+   * config_edit, deleted, terminal, automated as 0 or 1. Counts only: no prompt or answer text.
+   */
+  | "run_followup";
 
 export type CamelRunAnalyticsStatus =
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
@@ -51,7 +58,9 @@ export type CamelRunAnalyticsStatus =
   /** compat_request: the HTTP status. */
   | `${number}`
   /** compat_import_gap: the not-ready items' status. */
-  | "needs_action" | "skipped" | "dropped";
+  | "needs_action" | "skipped" | "dropped"
+  /** run_followup: the run's class. */
+  | "accepted" | "regretted" | "abandoned";
 
 export interface CamelRunAnalyticsEvent {
   event: CamelRunAnalyticsEventName;
@@ -142,6 +151,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   critical_signal: "error",
   compat_request: "200",
   compat_import_gap: "needs_action",
+  run_followup: "accepted",
 };
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */
@@ -285,6 +295,7 @@ function pipelineOf(target: AnalyticsTarget): Pipeline<CamelRunAnalyticsRecord> 
  * double12..20: event-specific. run_report_flush: double12 = itemCount (reports in the call). vm_boot: phaseMs
  *               (see logVmBoot). canary_check first_command: phaseMs (see canary.ts firstCommandCheck).
  *               compat_request: double12 = HTTP status. compat_import_gap: double12 = itemCount.
+ *               run_followup: phaseMs (similarity, then 0/1 flags; see agent/followup.ts).
  *               run_completed, run_failed, run_cancelled (from 2026-12-04, `SPEED_EVENTS`): double12 = vmBootMs,
  *               double13 = environmentWaitMs, double14 = firstToolMs, double15 = firstTokenMs (ms from the run's
  *               start; -1 = never reached).

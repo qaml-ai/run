@@ -24,6 +24,7 @@ import { getStaffDomains, isStaffAccount } from "./ops-metadata.ts";
 import { getTenantStub, type OpsRegisteredTenant } from "./tenant-do.ts";
 import { ApiError, type Env } from "./types.ts";
 import { loadRollupCustomerHealth, opsReportSource } from "./ops-rollup.ts";
+import { readSilentFailureRate } from "./run-followup-ops.ts";
 
 const DAY_MS = 86_400_000;
 const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
@@ -456,10 +457,11 @@ export function exclusionOf(env: Env, reg: OpsRegisteredTenant, staffDomains: Se
 
 export async function buildAccountHealth(env: Env, tenantId: string, days: number, now = Date.now()): Promise<AdminCustomerHealthReport | null> {
   const since = now - days * DAY_MS;
-  const [collected, registry, boot] = await Promise.all([
+  const [collected, registry, boot, silent] = await Promise.all([
     collectAccountRuns(env, tenantId, since, ACCOUNT_AGENT_LIMIT),
     getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants().catch(() => [] as OpsRegisteredTenant[]),
     readBootTimes(env, [tenantId], days),
+    readSilentFailureRate(env, tenantId, days),
   ]);
   if (!collected) return null;
   const reg = registry.find((r) => r.tenantId === tenantId);
@@ -471,9 +473,13 @@ export async function buildAccountHealth(env: Env, tenantId: string, days: numbe
     mode: "account",
     window_days: days,
     sandbox_boot: boot.available ? { available: true } : { available: false, reason: boot.reason },
-    accounts: [toCustomerHealth(who, collected.stats, collected.agents,
-      boot.available ? boot.byTenant.get(tenantId) ?? { boots: 0, reused: 0, p50_ms: null, p95_ms: null } : null, days, now,
-      collected.firstApiRun)],
+    accounts: [{
+      ...toCustomerHealth(who, collected.stats, collected.agents,
+        boot.available ? boot.byTenant.get(tenantId) ?? { boots: 0, reused: 0, p50_ms: null, p95_ms: null } : null, days, now,
+        collected.firstApiRun),
+      // Hidden while RUN_FOLLOWUP_TENANT_IDS is empty (run-followup-ops.ts).
+      ...(silent !== undefined ? { silent_failure_rate: silent } : {}),
+    }],
   };
 }
 
