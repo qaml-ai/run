@@ -39,8 +39,11 @@ const { ApiError } = await import("../worker/src/types.ts");
 
 const never = () => new Promise<never>(() => {});
 
-/** A container DO whose container answers /healthz at once but whose readiness exec never returns. */
-function stalledExecContainerDo() {
+/** A configurable container DO mock for readiness probe, protocol, port, and CA install tests. */
+function makeReadinessContainerDo(opts?: {
+  exec?: (() => Promise<{ exitCode: Promise<number> }>) | null;
+  fetch?: () => Promise<Response>;
+}) {
   const vmId = encodeVmId("lin_stalled_exec");
   const id = { name: vmId, toString: () => "container-id", equals: (other: unknown) => other === id };
   const data = new Map<string, unknown>();
@@ -56,37 +59,109 @@ function stalledExecContainerDo() {
     async getAlarm() { return null; },
   };
   let destroyed = 0;
-  const container = {
+  let execCalls = 0;
+  const execFn = opts?.exec === undefined ? () => never() : opts.exec;
+  const fetchFn = opts?.fetch ?? (async () => new Response("ok", { headers: { "X-Camelfs-Daemon-Protocol": String(DAEMON_PROTOCOL) } }));
+  const container: Record<string, unknown> = {
     running: false,
     start() { this.running = true; },
     monitor: () => never(),
-    // The platform never runs (or never reports) the probe, and ignores the abort signal.
-    exec: () => never(),
-    getTcpPort: () => ({
-      fetch: async () => new Response("ok", { headers: { "X-Camelfs-Daemon-Protocol": String(DAEMON_PROTOCOL) } }),
-    }),
+    ...(execFn
+      ? {
+          exec: () => {
+            execCalls++;
+            return execFn();
+          },
+        }
+      : {}),
+    getTcpPort: () => ({ fetch: fetchFn }),
     interceptOutboundHttp: async () => {},
+    interceptAllOutboundHttp: async () => {},
+    interceptOutboundHttps: async () => {},
     async destroy() { destroyed++; this.running = false; },
   };
-  const ctx = { id, storage, container, exports: { CamelfsBlobGateway: () => ({}) }, waitUntil() {} };
+  const ctx = {
+    id,
+    storage,
+    container,
+    exports: { CamelfsBlobGateway: () => ({}), CamelfsEgressGateway: () => ({}) },
+    waitUntil() {},
+  };
   const env = { CAMELFS_CONTAINER_DO: { idFromName: (name: string) => (name === vmId ? id : {}) } };
   const dobj = new CamelfsContainerDO(ctx as never, env as never);
   Object.assign(dobj as unknown as Record<string, number>, { readyTimeoutMs: 200, readyWaitSlackMs: 100 });
-  return { dobj, vmId, destroyed: () => destroyed };
+  return { dobj, vmId, destroyed: () => destroyed, execCalls: () => execCalls };
 }
 
 const ok = <T>(value: T): PromiseSettledResult<T> => ({ status: "fulfilled", value });
 const no = (reason: unknown): PromiseSettledResult<never> => ({ status: "rejected", reason });
 
 describe("camelFS boot: a stalled container start", () => {
-  it("a readiness exec that never returns fails the prestart (504 container_port_timeout) and destroys the container", async () => {
-    const { dobj, vmId, destroyed } = stalledExecContainerDo();
+  it("ordinary boot (probe === null) succeeds immediately on authenticated /healthz without calling container.exec", async () => {
+    const { dobj, vmId, destroyed, execCalls } = makeReadinessContainerDo({ exec: () => never() });
     const t0 = Date.now();
-    await assert.rejects(dobj.prestart(vmId, null, null), (err: { code?: string; message?: string }) =>
+    const res = await dobj.prestart(vmId, null, null);
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 1_000, `prestart took ${elapsed} ms despite skipping exec`);
+    assert.equal(res.coldStarted, true);
+    assert.equal(res.execReadyMs, 0);
+    assert.equal(execCalls(), 0, "container.exec must not run when probe === null");
+    assert.equal(destroyed(), 0);
+  });
+
+  it("probe !== null (limited egress CA install) still runs readyExec and fails (504 container_port_timeout) if exec stalls", async () => {
+    const { dobj, vmId, destroyed, execCalls } = makeReadinessContainerDo({ exec: () => never() });
+    const t0 = Date.now();
+    await assert.rejects(dobj.prestart(vmId, { allowedHosts: ["example.com"] }, null), (err: { code?: string; message?: string }) =>
       err.code === "container_port_timeout" && /readiness exec never returned, \/healthz answered/.test(err.message ?? ""));
     const elapsed = Date.now() - t0;
     assert.ok(elapsed < 2_000, `prestart took ${elapsed} ms: the stalled exec held it`);
+    assert.equal(execCalls(), 1, "CA install probe must run when probe !== null");
     assert.equal(destroyed(), 1, "the container that never became ready is destroyed");
+  });
+
+  it("fails cleanly on wrong daemon protocol, unavailable port, or CA install failures", async () => {
+    const badProto = makeReadinessContainerDo({
+      fetch: async () => new Response("ok", { headers: { "X-Camelfs-Daemon-Protocol": String(DAEMON_PROTOCOL - 1) } }),
+    });
+    await assert.rejects(
+      badProto.dobj.prestart(badProto.vmId, null, null),
+      (err: { status?: number; code?: string }) => err.status === 502 && err.code === "daemon_protocol_mismatch",
+    );
+    assert.equal(badProto.destroyed(), 1);
+
+    const noPort = makeReadinessContainerDo({
+      fetch: async () => { throw new Error("connection refused"); },
+    });
+    await assert.rejects(
+      noPort.dobj.prestart(noPort.vmId, null, null),
+      (err: { status?: number; code?: string }) => err.status === 504 && err.code === "container_port_timeout",
+    );
+    assert.equal(noPort.destroyed(), 1);
+
+    const caFailed = makeReadinessContainerDo({
+      exec: async () => ({ exitCode: Promise.resolve(1) }),
+    });
+    await assert.rejects(
+      caFailed.dobj.prestart(caFailed.vmId, { allowedHosts: ["example.com"] }, null),
+      (err: { status?: number; code?: string }) => err.status === 502 && err.code === "egress_ca_unavailable",
+    );
+    assert.equal(caFailed.destroyed(), 1);
+
+    const caMissingExec = makeReadinessContainerDo({ exec: null });
+    await assert.rejects(
+      caMissingExec.dobj.prestart(caMissingExec.vmId, { allowedHosts: ["example.com"] }, null),
+      (err: { status?: number; code?: string }) => err.status === 502 && err.code === "egress_ca_unavailable",
+    );
+    assert.equal(caMissingExec.destroyed(), 1);
+
+    const caHealthy = makeReadinessContainerDo({
+      exec: async () => ({ exitCode: Promise.resolve(0) }),
+    });
+    const okLimited = await caHealthy.dobj.prestart(caHealthy.vmId, { allowedHosts: ["example.com"] }, null);
+    assert.equal(okLimited.coldStarted, true);
+    assert.equal(caHealthy.execCalls(), 1);
+    assert.equal(caHealthy.destroyed(), 0);
   });
 
   it("recognises the stalls production saw, across the RPC (message only) and as ApiErrors", () => {

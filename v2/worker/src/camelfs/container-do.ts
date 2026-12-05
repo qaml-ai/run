@@ -303,9 +303,6 @@ const EGRESS_CA_PROBE: EgressCaProbe = {
   argv: [DAEMON_BINARY, "install-egress-ca"],
 };
 
-/** The readiness probe of an unrestricted container: the daemon binary, not the image's `true`. */
-const READY_PROBE_ARGV = [DAEMON_BINARY, "ready"];
-
 /**
  * Shell environment for a limited-network VM: every HTTPS connection is terminated by the platform with the
  * interception CA, so the tools that keep their own CA bundle are pointed at the system one (which has it).
@@ -812,22 +809,22 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     );
     watch?.catch(() => {});
 
-    // The readiness exec (and, under limited egress, the CA install) and the daemon's /healthz are awaited together:
-    // the daemon listens as soon as its process runs, so polling it only after the exec returned added a round trip.
+    // When `probe === null` (unrestricted start, no CA install), skip `container.exec` and satisfy readiness
+    // directly from authenticated `/healthz`: the platform's readiness exec can stall indefinitely while the daemon
+    // is already serving (production 2026-12-04). When `probe !== null`, the CA install exec still runs alongside
+    // `/healthz`.
     let execReadyMs = 0;
     let settled = false;
-    const readyExec = containerWithExtras.exec
+    const readyExec = probe
       ? (async () => {
-        const proc = await containerWithExtras.exec!(probe?.argv ?? READY_PROBE_ARGV, {
+        const proc = await containerWithExtras.exec!(probe.argv, {
           signal: AbortSignal.timeout(this.readyTimeoutMs),
           stdout: "ignore",
           stderr: "ignore",
         });
         const rc = await proc.exitCode;
         if (rc !== 0) {
-          throw probe
-            ? new ApiError(502, probe.code, `Installing the interception CA for limited networking exited with ${rc}`)
-            : new ApiError(502, "container_exec_failed", `Container startup probe exited with ${rc}`);
+          throw new ApiError(502, probe.code, `Installing the interception CA for limited networking exited with ${rc}`);
         }
         execReadyMs = Date.now() - t0;
       })()
@@ -886,7 +883,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       throw new ApiError(
         504,
         "container_port_timeout",
-        `camelfs-cf-containerd not ready within ${err.ms} ms: the platform's readiness exec ${execReadyMs ? "returned" : "never returned"}, /healthz ${healthy ? "answered" : "did not answer"}`,
+        `camelfs-cf-containerd not ready within ${err.ms} ms: the platform's readiness exec ${probe ? (execReadyMs ? "returned" : "never returned") : "was skipped"}, /healthz ${healthy ? "answered" : "did not answer"}`,
       );
     } finally {
       settled = true;
