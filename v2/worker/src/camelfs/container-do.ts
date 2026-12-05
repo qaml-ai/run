@@ -1,6 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
-import { DeadlineError, FetchError, readBodyCapped, withTimeout } from "../lib/reliable.ts";
+import { DeadlineError, FetchError, fetchChecked, readBodyCapped, withTimeout } from "../lib/reliable.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
 import { decodeVmLineage, getObject, storeVerifiedBlob } from "./objects.ts";
 import { hostMatches, sandboxEgress, sandboxEgressKey, sandboxNetworkKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
@@ -1398,19 +1398,30 @@ export async function callContainerDaemonBytes(
     if (!env.CAMELFS_CONTAINER_TOKEN) {
       throw new ApiError(503, "container_auth_missing", "CAMELFS_CONTAINER_TOKEN is required for the local daemon override");
     }
-    const res = await fetch(`${env.CAMELFS_CONTAINER_URL.replace(/\/+$/, "")}${path}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Camel-Vm-Id": vmId,
-        "X-Camelfs-Daemon-Token": env.CAMELFS_CONTAINER_TOKEN,
+    // Every status counts as an answer here: the daemon's error body is read below like any other.
+    const res = await fetchChecked(`${env.CAMELFS_CONTAINER_URL.replace(/\/+$/, "")}${path}`, {
+      label: "camelfs-cf-containerd",
+      timeoutMs: Math.min(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, PROXY_MAX_TIMEOUT_MS),
+      maxBytes: EXEC_OUTPUT_LIMITS.daemonResponseBytes,
+      okStatuses: () => true,
+      init: {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Camel-Vm-Id": vmId,
+          "X-Camelfs-Daemon-Token": env.CAMELFS_CONTAINER_TOKEN,
+        },
+        body: bodyStr,
       },
-      body: bodyStr,
-      signal: AbortSignal.timeout(Math.min(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, PROXY_MAX_TIMEOUT_MS)),
+    }).catch((err: unknown) => {
+      if (err instanceof FetchError && err.kind === "too_large") {
+        throw new ApiError(502, "container_response_too_large", `camelfs-cf-containerd response exceeded ${EXEC_OUTPUT_LIMITS.daemonResponseBytes} bytes`);
+      }
+      throw err;
     });
     status = res.status;
     contentType = res.headers.get("Content-Type") ?? "";
-    bytes = await readDaemonResponseBytes(res);
+    bytes = res.bytes;
   } else if (containerStub) {
     ({ status, contentType, bytes } = await containerStub.proxyBytes(path, "POST", bodyStr, timeoutMs));
   } else {
