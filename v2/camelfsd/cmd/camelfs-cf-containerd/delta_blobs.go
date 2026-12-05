@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -8,13 +9,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // Delta blobs: a collected file of at least CollectOptions.BlobMinBytes does not travel inside the collect response
@@ -188,6 +192,123 @@ func (d *daemonServer) handleDeltaBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"size": size, "offset": req.Offset, "base64": base64.StdEncoding.EncodeToString(data)})
+}
+
+// blobUploadBaseURL is where the daemon sends a collected file's bytes for the Worker to store (the container DO's
+// CamelfsBlobGateway, through the platform's outbound interception). A variable so tests can point it at a server.
+var blobUploadBaseURL = "http://camelfs.internal/uploads"
+
+// blobUploadAttempts bounds the retries of one upload: the gateway refuses bytes that do not hash to the object (the
+// interception has delivered bodies with a region out of order, see httpBlobFetcher), and a retry sends them again.
+const blobUploadAttempts = 3
+
+// open returns the kept file of the blob and its size.
+func (s *deltaBlobStore) open(deltaID, hash string) (*os.File, int64, error) {
+	s.mu.Lock()
+	p, ok := s.files[deltaID][hash]
+	s.mu.Unlock()
+	if !ok {
+		return nil, 0, errDeltaBlobUnknown
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, errDeltaBlobUnknown
+		}
+		return nil, 0, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+	return f, info.Size(), nil
+}
+
+// handleDeltaBlobUpload sends one kept blob's raw bytes to the Worker's upload endpoint, which hashes them and stores
+// them under their object hash only when they match (it never trusts the daemon's hash). The Worker names the blob
+// and passes a one-time upload ticket it registered with the container DO; the tenant never sees the ticket. This
+// replaces reading the blob in base64 ranges through /delta_blob, which a Worker without the endpoint still uses.
+func (d *daemonServer) handleDeltaBlobUpload(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		VMID       string `json:"vmId"`
+		DeltaID    string `json:"deltaId"`
+		ObjectHash string `json:"objectHash"`
+		Ticket     string `json:"ticket"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if !objectHashRE.MatchString(req.ObjectHash) || req.Ticket == "" || len(req.Ticket) > 256 {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "objectHash must be 64 hex digits and ticket is required")
+		return
+	}
+	sess, ok := d.getSession(req.VMID)
+	if !ok {
+		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
+		return
+	}
+	start := time.Now()
+	var (
+		status  int
+		lastErr error
+		size    int64
+	)
+	for attempt := 1; attempt <= blobUploadAttempts; attempt++ {
+		f, n, err := sess.deltaBlobs().open(req.DeltaID, req.ObjectHash)
+		if errors.Is(err, errDeltaBlobUnknown) {
+			writeErr(w, http.StatusConflict, "delta_blob_unknown", "the collected file is no longer held; collect the workspace again")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "delta_blob_failed", err.Error())
+			return
+		}
+		size = n
+		status, lastErr = d.uploadBlob(r.Context(), f, n, req.ObjectHash, req.Ticket)
+		_ = f.Close()
+		if lastErr == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"objectHash": req.ObjectHash, "size": size, "status": status, "ms": time.Since(start).Milliseconds(), "attempts": attempt})
+			return
+		}
+		// Only bytes that arrived wrong are worth sending again; a refused ticket or a missing endpoint is final.
+		if status != http.StatusUnprocessableEntity || r.Context().Err() != nil {
+			break
+		}
+		log.Printf(`{"event":"camelfs_blob_upload_retry","hash":%q,"bytes":%d,"attempt":%d}`, req.ObjectHash, n, attempt)
+	}
+	code := "blob_upload_failed"
+	if status == http.StatusNotFound {
+		code = "blob_upload_unsupported" // a container DO without the upload endpoint
+	}
+	writeErr(w, http.StatusBadGateway, code, fmt.Sprintf("upload of %d bytes answered %d: %v", size, status, lastErr))
+}
+
+// uploadBlob PUTs size bytes of body to the upload endpoint. It returns the HTTP status (0 when none arrived).
+func (d *daemonServer) uploadBlob(ctx context.Context, body io.Reader, size int64, hash, ticket string) (int, error) {
+	// The client's own 30 s bound is for small blob reads; an upload gets one scaled to its size (at least 1 MB/s).
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second+time.Duration(size/(1<<20))*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, blobUploadBaseURL+"/"+hash, body)
+	if err != nil {
+		return 0, err
+	}
+	req.ContentLength = size
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Camelfs-Upload-Ticket", ticket)
+	client := &http.Client{Transport: d.httpCli.Transport, CheckRedirect: d.httpCli.CheckRedirect}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return resp.StatusCode, nil
+	}
+	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode, fmt.Errorf("%s", strings.TrimSpace(string(msg)))
 }
 
 // handleCheckDelta reports the paths of pending deltas that changed through the daemon (a file-tool write) since
