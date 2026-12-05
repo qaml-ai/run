@@ -207,6 +207,22 @@ export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnTyp
   };
 }
 
+/**
+ * The run the agent reports as active (`activeRunId`, `status: "running"`). `t.activeRunId` is set in memory when a
+ * run starts here and when pi rehydrates its tracker; after the object restarts mid-run (a deploy, an eviction while a
+ * tool call parks) it stays null until pi next touches the run, while the run's row still says `running`. Readers
+ * (camelAI's chat view among them) took that window for the run having ended, so the stored row answers too.
+ */
+export function reportedActiveRunId(t: Agent): string | null {
+  if (t.activeRunId) return t.activeRunId;
+  const row = t.ctx.storage.sql
+    .exec<{ id: string }>(
+      `SELECT id FROM runs WHERE status = 'running' AND batched_into IS NULL ORDER BY started_at DESC LIMIT 1`,
+    )
+    .toArray()[0];
+  return row?.id ?? null;
+}
+
 export function waitForRunSettlement(t: Agent, runId: string): Promise<RunRecord> {
   const current = t.materializeRunRecord(runId);
   if (
@@ -1026,7 +1042,7 @@ export async function getRunState(t: Agent, opts?: { since?: string }): Promise<
     const cfg = t.requireConfig();
     runs = wanted.map((row) => t.materializeRunRecordFromRow(row, cfg, inputs.get(row.id)));
   }
-  return { cursor, activeRunId: t.activeRunId, runs, version, ...(delta ? { ids: rows.map((row) => row.id) } : {}) };
+  return { cursor, activeRunId: reportedActiveRunId(t), runs, version, ...(delta ? { ids: rows.map((row) => row.id) } : {}) };
 }
 
 /**
