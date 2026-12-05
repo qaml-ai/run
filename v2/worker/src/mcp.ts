@@ -7,6 +7,7 @@ import { authorizationAfter401, vaultOAuthRefOf } from "./compat/vault-oauth.ts"
 import { mcpUrlKey } from "./compat/vaults.ts";
 import { toolImageContent } from "./tool-images.ts";
 import { z } from "zod";
+import { lazy } from "./lib/lazy.ts";
 import { signToolIdentity, type ToolCallIdentity } from "./tool-identity.ts";
 import { ApiError, type AgentConfig, type Env, type LlmToolSchema, type McpServerSpec } from "./types.ts";
 
@@ -18,35 +19,39 @@ type McpIdentity = {
   onCredentialsDropped?: (event: McpCredentialsDropped) => void;
 };
 
-const elicitationRequestSchema = z.object({
-  method: z.literal("elicitation/create"),
-  params: z.discriminatedUnion("mode", [
-    z.object({
-      mode: z.literal("form"),
-      message: z.string(),
-      requestedSchema: z.record(z.string(), z.unknown()),
-    }),
-    z.object({
-      mode: z.literal("url"),
-      message: z.string(),
-      url: z.url({ protocol: /^https$/ }),
-      elicitationId: z.string(),
-    }),
-  ]),
+/** The MCP input requests camelRun answers; built on first use (lib/lazy.ts). */
+const inputRequestSchema = lazy(() => {
+  const elicitationRequestSchema = z.object({
+    method: z.literal("elicitation/create"),
+    params: z.discriminatedUnion("mode", [
+      z.object({
+        mode: z.literal("form"),
+        message: z.string(),
+        requestedSchema: z.record(z.string(), z.unknown()),
+      }),
+      z.object({
+        mode: z.literal("url"),
+        message: z.string(),
+        url: z.url({ protocol: /^https$/ }),
+        elicitationId: z.string(),
+      }),
+    ]),
+  });
+  return z.discriminatedUnion("method", [
+    elicitationRequestSchema,
+    z.object({ method: z.literal("agent-runtime/approval") }),
+  ]);
 });
-const inputRequestSchema = z.discriminatedUnion("method", [
-  elicitationRequestSchema,
-  z.object({ method: z.literal("agent-runtime/approval") }),
-]);
+type McpInputRequest = z.infer<ReturnType<typeof inputRequestSchema>>;
 
 export class McpInputRequired extends Error {
   readonly key: string;
-  readonly input: z.infer<typeof inputRequestSchema>;
+  readonly input: McpInputRequest;
   readonly requestState?: string;
 
   constructor(
     key: string,
-    input: z.infer<typeof inputRequestSchema>,
+    input: McpInputRequest,
     requestState?: string,
   ) {
     super("MCP tool is waiting for input");
@@ -234,7 +239,7 @@ export async function invokeMcpTool(
     signal,
   );
   if (result.resultType === "input_required") {
-    const requests = Object.entries(z.record(z.string(), inputRequestSchema).parse(result.inputRequests));
+    const requests = Object.entries(z.record(z.string(), inputRequestSchema()).parse(result.inputRequests));
     const entry = requests[0];
     if (!tool.server.auth || requests.length !== 1 || !entry) {
       throw new Error(`MCP tool '${tool.remoteName}' returned an unsupported input request`);

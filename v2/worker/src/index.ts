@@ -137,7 +137,7 @@ import {
   type V1ClaimOutcome,
   type V1Match,
 } from "./v1-migration.ts";
-import { handleAgentCore, isAgentCorePath } from "./compat/agentcore/routes.ts";
+import { isAgentCorePath } from "./compat/agentcore/paths.ts";
 import {
   handleAdminElevenLabsDiagnostics,
   handleAdminElevenLabsReset,
@@ -3264,9 +3264,10 @@ export default {
     if (pathname === SCAN_LOGIN_PATH) return handleScanLogin(request, env);
     if (pathname === SCAN_LOGIN_ADMIN_PATH) return handleScanLoginAdmin(request, env);
     // AWS Bedrock AgentCore compatibility; AGENTCORE_COMPAT_ENABLED=false turns every route into a 404.
+    // Its routes load on the first such request, not when an isolate starts.
     if (isAgentCorePath(pathname)) {
-      const agentCore = handleAgentCore(request, env, ctx, (req, e, c) => app.fetch(req, e, c));
-      if (agentCore) return agentCore;
+      return import("./compat/agentcore/routes.ts").then(({ handleAgentCore }) =>
+        handleAgentCore(request, env, ctx, (req, e, c) => app.fetch(req, e, c)) ?? app.fetch(request, env, ctx));
     }
     return app.fetch(request, env, ctx);
   },

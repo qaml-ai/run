@@ -18,14 +18,14 @@ import { NonRetryableError } from "cloudflare:workflows";
 import { DurableWorkflow } from "../../lib/durable-workflow.ts";
 import { isMissingRpcMethod } from "../../tenant-rpc.ts";
 import type { Env } from "../../types.ts";
-import {
-  deliverAutomationSession,
-  recordAutomationOutcome,
-  recordAutomationQueued,
-  recordAutomationRecordFailure,
-  type AutomationOccurrence,
-  type InternalFetch,
-} from "./routes.ts";
+import type { AutomationOccurrence, InternalFetch } from "./routes.ts";
+
+/**
+ * The facade's routes module, loaded by the first step that needs it. This class is exported by the Worker's entry,
+ * so a static import put the whole OpenAI Agents facade (about 140 KiB) on every cold isolate's startup
+ * (v2/docs/COLD_BOOT.md, docs/perf/worker-profile-2026-12-05.md).
+ */
+const routes = () => import("./routes.ts");
 
 let internalFetch: InternalFetch | null = null;
 
@@ -61,11 +61,11 @@ export class OpenAIAutomationWorkflow extends DurableWorkflow<Env, AutomationOcc
     if (!internal) throw new NonRetryableError("the Worker's fetch is not registered (registerAutomationInternalFetch)");
     let invocationId: string | null;
     try {
-      ({ invocationId } = await step.do("record invocation", this.retries.record, () => capable(() => recordAutomationQueued(this.env, o))));
+      ({ invocationId } = await step.do("record invocation", this.retries.record, () => capable(async () => (await routes()).recordAutomationQueued(this.env, o))));
     } catch (error) {
       // Retries ran out: the occurrence fails visibly rather than leaving nothing behind.
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
-      const failed = await step.do("record invocation failure", this.retries.record, () => capable(() => recordAutomationRecordFailure(this.env, o, message)));
+      const failed = await step.do("record invocation failure", this.retries.record, () => capable(async () => (await routes()).recordAutomationRecordFailure(this.env, o, message)));
       return { v: 1, invocationId: failed.invocationId, status: "failed" };
     }
     if (!invocationId) return { v: 1, invocationId: null, status: "skipped" };
@@ -75,7 +75,7 @@ export class OpenAIAutomationWorkflow extends DurableWorkflow<Env, AutomationOcc
     try {
       // The step's result is the outcome as JSON text (its `error` is free-form JSON, which a step result type cannot name).
       outcome = JSON.parse(await step.do("create session and start run", this.retries.deliver, async () =>
-        JSON.stringify(await capable(() => deliverAutomationSession(this.env, exec, internal, o, invocationId))))) as Outcome;
+        JSON.stringify(await capable(async () => (await routes()).deliverAutomationSession(this.env, exec, internal, o, invocationId))))) as Outcome;
     } catch (error) {
       // Retries ran out: the invocation fails with the last error rather than staying queued.
       outcome = {
@@ -85,7 +85,10 @@ export class OpenAIAutomationWorkflow extends DurableWorkflow<Env, AutomationOcc
     }
     const { v: _v, ...result } = outcome;
     await step.do("record outcome", this.retries.record, () =>
-      capable(() => recordAutomationOutcome(this.env, o, invocationId, result as Parameters<typeof recordAutomationOutcome>[3])));
+      capable(async () => {
+        const { recordAutomationOutcome } = await routes();
+        return recordAutomationOutcome(this.env, o, invocationId, result as Parameters<typeof recordAutomationOutcome>[3]);
+      }));
     return { v: 1, invocationId, status: outcome.status };
   }
 }

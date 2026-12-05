@@ -79,7 +79,13 @@ module, parsed only when first used: hosted MCP, the
 `/anthropic` and `/openai/v1` facades (`lazyRoute` in `index.ts`), the LangGraph importer, postal-mime and the
 disposable-domain list. A cold isolate loads about 4.5 MB of 5.3 MB. The model provider SDKs stay static: pi-ai's
 `api/*.lazy` wrappers broke the single-bundle builds the tests use (esbuild's lazy init of `models.js`). Keep new rarely used subsystems behind such an
-import; a static import from `index.ts` puts them back on every cold start.
+import; a static import from `index.ts` puts them back on every cold start. A class the entry exports (a Durable
+Object or a Workflow) is always loaded, so it reaches the rest of its subsystem through `import()` too: the OpenAI
+automation Workflow loads the facade's routes in its steps, and the AgentCore routes load on the first `/agentcore`
+or `/v2/agentcore` request (`compat/agentcore/paths.ts` is all the entry imports). The top level of every loaded module
+runs at startup as well: build zod schemas and other tables on first use (`lib/lazy.ts`), not at import. Since
+2026-12-05 a cold isolate loads 4,298 KiB, 174 ms against 184 ms before on one sprite (`tests/cold-load.test.ts` pins
+what stays out; `docs/perf/worker-profile-2026-12-05.md` has the profile).
 
 ## Idle timeout after a command
 
