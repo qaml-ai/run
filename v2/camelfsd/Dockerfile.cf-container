@@ -23,6 +23,8 @@ RUN PYTHONPYCACHEPREFIX=/opt/camelrun/pycache python3 -m compileall -q -j0 /usr/
     PYTHONPYCACHEPREFIX=/opt/camelrun/pycache python3 -c 'import importlib.util, os, sys; p = importlib.util.cache_from_source(os.__file__); assert p.startswith("/opt/camelrun/pycache/") and os.path.isfile(p), p'
 # The Node base image supplies the unprivileged node user/group at UID/GID 1000.
 RUN test "$(id -u node)" = 1000 && test "$(id -g node)" = 1000
+# uv: environment builds install pip packages with it (environment.go), several times faster than pip; tenants can use it too.
+COPY --from=ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d /uv /usr/local/bin/uv
 COPY --from=builder /camelfs-cf-containerd /usr/local/bin/camelfs-cf-containerd
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/camelfs-cf-containerd", "--listen", ":8080", "--data-dir", "/tmp/camelfs", "--container-process-scope"]
