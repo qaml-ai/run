@@ -1,4 +1,3 @@
-import { DurableObject } from "cloudflare:workers";
 import app, { TenantDO as BaseTenantDO } from "../../worker/src/index.ts";
 import { AUTO_TOP_UP_JOB, type AutoTopUp, type AutoTopUpAuth } from "../../worker/src/auto-top-up.ts";
 import { mintTenantApiKey, openSecret, vaultSecret } from "../../worker/src/crypto.ts";
@@ -90,19 +89,10 @@ export class TenantDO extends BaseTenantDO {
   }
 }
 
-// No auto top-up RPCs at all, as on the previous deploy.
-export class LegacyTenantDO extends DurableObject {
-  async verifyApiKey() { return { tenantId: "tnt_legacy", keyId: "key", scopes: ["*"] }; }
-  async getBillingPage() { return { balanceUsd: 0, recent: [], usage: [] }; }
-  async getInfraCredit() { return null; }
-}
-
-type FixtureEnv = Env & { LEGACY: DurableObjectNamespace<LegacyTenantDO> };
 export default {
-  async fetch(request: Request, env: FixtureEnv, ctx: ExecutionContext) {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
     const [, prefix, id, op] = new URL(request.url).pathname.split("/");
     if (prefix !== "fixture") {
-      if (request.headers.has("x-old-do")) env = { ...env, TENANT_DO: env.LEGACY as unknown as Env["TENANT_DO"] };
       if (request.headers.has("x-worker-flag")) env = { ...env, STRIPE_AUTO_TOP_UP: request.headers.get("x-worker-flag") === "on" ? "on" : undefined };
       return app.fetch(request, env, ctx);
     }

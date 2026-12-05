@@ -11,18 +11,10 @@ import type { TenantDO } from "../tenant-do.ts";
 /** One facade document (an agent version, an environment, a session) and how many one namespace may hold. */
 export const COMPAT_DOC_MAX_BYTES = 512 * 1024;
 
+/** The facade's documents: a vault or an environment. */
 export const COMPAT_DOCS_PER_NAMESPACE = 100_000;
 
 // ---- Facade timers (`lib/compat-timers.ts`): the OpenAI Agents facade's new-session automations ----
-
-/**
- * What this object's facade timers do (its own code's handlers): version 2 fires `existing_session` automations and
- * keeps an occurrence's `due_at` across retries (#1445). A caller on newer code than a deferred object checks this
- * before moving work onto a timer; an object on older code has no such method.
- */
-export async function compatTimerFeatures(t: Tenant): Promise<{ version: number }> {
-  return { version: 2 };
-}
 
 /** Sets (or, with null, removes) a facade timer, and arms the alarm for it. A change clears a pending retry. */
 export async function compatTimerSet(t: Tenant, namespace: string, id: string, dueAt: number | null): Promise<void> {
@@ -205,11 +197,6 @@ export function vaultCredentialCasSync(t: Tenant, namespace: string, id: string,
   if (!stored || stored.updated_at !== expectedUpdatedAt) return false;
   t.compatPutSync(namespace, id, { credential }, parent ?? row.parent);
   return true;
-}
-
-/** Vault OAuth refresh in this code (`compat/vault-oauth.ts`); code from before it has no such method. */
-export async function vaultOAuthSupport(t: Tenant): Promise<{ version: number }> {
-  return { version: 1 };
 }
 
 /**

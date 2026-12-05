@@ -77,7 +77,7 @@ test("a newer seq survives an older ack or failure, and retry records only the e
         assert.equal(f.write("run", 1, "run_started", at), false);
         if (oldFails) throw Object.assign(new Error("private detail"), { code: "unavailable" });
       } else {
-        throw new TypeError('The RPC receiver does not implement the method "reportRunStates".');
+        throw Object.assign(new Error("outage"), { code: "report_unavailable" });
       }
     });
     t.after(() => f.sql.db.close());
@@ -97,7 +97,7 @@ test("a newer seq survives an older ack or failure, and retry records only the e
     const [first, second] = f.points;
     assert.equal(first.blobs[6], oldFails ? "unavailable" : "");
     assert.equal(second.blobs[4], "error");
-    assert.equal(second.blobs[6], "missing_method");
+    assert.equal(second.blobs[6], "report_unavailable");
     assert.equal(second.blobs[7], "");
     assert.equal(second.doubles[11], 1);
   }
@@ -147,7 +147,7 @@ test("a long outage retries the whole backlog together, and a success sends it a
   const calls: string[][] = [];
   const f = setup(async (_, reports) => {
     calls.push(reports.map(r => r.runId));
-    if (!healthy) throw new TypeError('The RPC receiver does not implement the method "reportRunStates".');
+    if (!healthy) throw new Error("report unavailable");
   });
   t.after(() => f.sql.db.close());
   const due = () => f.sql.exec<{ run_id: string; next_attempt_at: number }>(

@@ -393,32 +393,6 @@ export function billingSummarySync(t: Tenant): {
   };
 }
 
-/** For Workers from before getBillingPage (a rollout or a rollback); remove a release after V2-L18 ships. */
-export async function getBillingSummary(t: Tenant) {
-  const summary = t.billingSummarySync();
-  const ledgerRows = t.ctx.storage.sql
-    .exec<{
-      id: string;
-      ref_id: string;
-      amount_usd: number;
-      kind: string;
-      note: string | null;
-      created_at: number;
-    }>(`SELECT id, ref_id, amount_usd, kind, note, created_at FROM credit_ledger ORDER BY created_at DESC LIMIT 50`)
-    .toArray();
-  return {
-    ...summary,
-    recent: ledgerRows.map((l) => ({
-      id: l.id,
-      refId: l.ref_id,
-      amountUsd: Number(l.amount_usd),
-      kind: l.kind,
-      note: l.note,
-      createdAt: Number(l.created_at),
-    })),
-  };
-}
-
 export async function getBillingPage(t: Tenant, input: { limit: number; cursor?: string }) {
   const limit = validateBillingLimit(input.limit);
   const before = decodeBillingCursor(input.cursor);

@@ -12,7 +12,7 @@ import {
 } from "./svg-render.ts";
 import { Hono, type Context } from "hono";
 import { parseBillingLimit, readBillingView } from "./billing-activity.ts";
-import { billingError, billingPatch } from "./billing-controls.ts";
+import { billingPatch } from "./billing-controls.ts";
 import { changeAutoTopUp, createStripeCheckout, handleStripeWebhook } from "./billing-stripe.ts";
 import { cors } from "hono/cors";
 import { AgentDO, getAgentStub } from "./agent-do.ts";
@@ -34,10 +34,10 @@ import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { assertAgentPolicyStored, assertAgentPolicySupported, normalizeApprovalRequired, normalizeBuiltinTools, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
+import { normalizeApprovalRequired, normalizeBuiltinTools, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
 import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
-import { assertEgressSecretsStored, type EgressSecretBinding } from "./lib/egress-secrets.ts";
+import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { normalizeSandboxEnvironment } from "./lib/sandbox-env.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
@@ -119,9 +119,9 @@ import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { registerAutomationInternalFetch } from "./compat/openai/automation-workflow.ts";
 import { concreteModelId, DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
-import { correctDefaultModelSnapshot, isMissingRpcMethod } from "./tenant-rpc.ts";
+import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
-import { getTenantStub, isScanLoginTenantId, legacyGithubMissingEmail, TenantDO } from "./tenant-do.ts";
+import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
 import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
 import {
@@ -228,6 +228,9 @@ app.use("*", async (c, next) => {
 });
 
 app.onError((err) => {
+  if (isMissingRpcMethod(err)) {
+    return errorResponse(503, "do_update_pending", "Service is completing an upgrade; retry shortly.");
+  }
   return toApiErrorResponse(err);
 });
 
@@ -770,12 +773,8 @@ app.get("/v2/billing", async (c) => {
   const page = await readBillingView(c.env, auth.tenantId, {
     limit: parseBillingLimit(c.req.query("limit")), cursor: c.req.query("cursor"),
   });
-  try {
-    const { monthlyCapControl } = await getTenantStub(c.env, auth.tenantId).getBillingControls();
-    return c.json({ ...page, monthlyCapControl });
-  } catch {
-    return c.json(page);
-  }
+  const { monthlyCapControl } = await getTenantStub(c.env, auth.tenantId).getBillingControls();
+  return c.json({ ...page, monthlyCapControl });
 });
 
 app.patch("/v2/billing", async c => {
@@ -790,10 +789,7 @@ app.patch("/v2/billing", async c => {
   }
   const body = billingPatch(parsed);
   const tenant = getTenantStub(c.env, auth.tenantId);
-  const result = await tenant.applyBillingPatch(body, auth.keyId ?? "").catch(error => {
-    if (isMissingRpcMethod(error, "applyBillingPatch")) throw billingError("billing_settings_unavailable");
-    throw error;
-  });
+  const result = await tenant.applyBillingPatch(body, auth.keyId ?? "");
   return c.json(result, "effect" in result ? 409 : 200);
 });
 
@@ -851,13 +847,6 @@ function createOnlyRequested(request: Request): boolean {
   throw new ApiError(400, "invalid_request", "`If-None-Match` must be `*` (create only); this API has no ETags");
 }
 
-function createOnlyRpcError(error: unknown, method: string): never {
-  if (isMissingRpcMethod(error, method)) {
-    throw new ApiError(503, "create_only_unavailable", "Create-only writes aren't available on this account yet, so nothing was saved. Try again later today.");
-  }
-  throw error;
-}
-
 app.put("/v2/definitions/:slug", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw, { allowAdmin: true });
   assertTenantScope(auth);
@@ -900,7 +889,7 @@ app.put("/v2/definitions/:slug", async (c) => {
   const tenant = getTenantStub(c.env, auth.tenantId);
   const restored = await restoreDefinitionForWrite(tenant, slug, config, c.req.query("secretsFrom"));
   const saved = createOnly
-    ? await tenant.createDefinition(slug, restored).catch(error => createOnlyRpcError(error, "createDefinition"))
+    ? await tenant.createDefinition(slug, restored)
     : await tenant.upsertDefinition(slug, restored);
   return c.json(redactDefinition(saved));
 });
@@ -1393,7 +1382,6 @@ async function getAgentTarget(
     auth: prep.auth,
     agentId: prep.agentId,
     balanceUsd: prep.balanceUsd,
-    modelIndexUpdates: prep.modelIndexUpdates,
     defaultModel: prep.defaultModel,
     stub: getAgentStub(env, prep.agentId),
   };
@@ -1533,7 +1521,7 @@ export async function upsertKeyedAgent(
     ...(opts.compatPut ? { compatPut: opts.compatPut } : {}),
   };
   const prep = opts.createOnly
-    ? await tenantStub.authorizeAndPrepareNewAgent(params).catch(error => createOnlyRpcError(error, "authorizeAndPrepareNewAgent"))
+    ? await tenantStub.authorizeAndPrepareNewAgent(params)
     : await tenantStub.authorizeAndPrepareAgent(params);
   opts.mark?.("prepare");
   const agentStub = getAgentStub(env, prep.agentId);
@@ -1600,26 +1588,19 @@ export async function upsertKeyedAgent(
       : undefined;
 
   // The policy fields as the definition and the request resolve them (lib/agent-policy.ts): the policy check, the
-  // stored config and the environment build all use these. Sandbox policies are confirmed before anything runs
-  // (lib/sandbox-policy.ts): an unconfirmed one leaves nothing runnable. The agent's object is asked first, before any
-  // config is written, and anything this upsert created is removed again if the stored config does not confirm it.
+  // stored config and the environment build all use these.
   const policy = await afterClaim(() => resolveAgentPolicy(env, defCfg, input));
-  const undoUnconfirmed = async () => {
-    if (opts.createOnly && prep.created) return undoCreateOnly();
-    if (prep.slotAcquired && preacquireRunId) await tenantStub.releaseSlot(preacquireRunId).catch(() => {});
-    if (prep.created) {
-      await startAgentDeletion(env, { tenantId: creds.tenantId, agentId: prep.agentId }).catch(() => {});
-      await tenantStub.deleteAgentIndex(prep.agentId).catch(() => {});
+  if (policy.sandbox && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
+    if (opts.createOnly && prep.created) {
+      await undoCreateOnly();
+    } else {
+      if (prep.slotAcquired && preacquireRunId) await tenantStub.releaseSlot(preacquireRunId).catch(() => {});
+      if (prep.created) {
+        await startAgentDeletion(env, { tenantId: creds.tenantId, agentId: prep.agentId }).catch(() => {});
+        await tenantStub.deleteAgentIndex(prep.agentId).catch(() => {});
+      }
     }
-  };
-  try {
-    if (policy.sandbox && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
-      throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
-    }
-    await assertAgentPolicySupported(agentStub, policy, input.history !== undefined ? input.history : defCfg?.history);
-  } catch (err) {
-    await undoUnconfirmed();
-    throw err;
+    throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
   }
 
   let initResult: Awaited<ReturnType<ReturnType<typeof getAgentStub>["initAgent"]>>;
@@ -1712,21 +1693,11 @@ export async function upsertKeyedAgent(
     throw err;
   }
   opts.mark?.("init");
-  // The agent's object must have stored the sandbox policy it was given. An AgentDO still on code from before
-  // network or workspace policies drops the field and would run unrestricted (lib/sandbox-policy.ts).
-  try {
-    assertAgentPolicyStored(policy, initResult.config);
-    if (opts.egressSecrets !== undefined) assertEgressSecretsStored(opts.egressSecrets, initResult.config.egressSecrets);
-  } catch (err) {
-    await undoUnconfirmed();
-    throw err;
-  }
   // The environment builds once per account and image; saving the agent starts it (and retries a failed build).
   const sandboxStatus = initResult.config.sandbox
     ? await ensureSandboxEnvironment(env, initResult.config.tenantId, initResult.config.sandbox, initResult.config.network, { retry: input.sandbox !== undefined })
     : undefined;
 
-  const snapshot = followsDefault ? await correctDefaultModelSnapshot(tenantStub, initResult.config) : undefined;
   return {
     body: {
       id: prep.agentId,
@@ -1735,7 +1706,9 @@ export async function upsertKeyedAgent(
       repoId: prep.repoId,
       branch: prep.branch,
       model: initResult.config.model,
-      effectiveModel: snapshot ? concreteModelId(snapshot, env) : prep.effectiveModel,
+      effectiveModel: initResult.config.model === "camelrun/default"
+        ? prep.effectiveModel
+        : concreteModelId(initResult.config.model, env),
       language: initResult.config.language ?? null,
       engine: "pi",
       created: prep.created,
@@ -1762,12 +1735,7 @@ app.get("/v2/agents", async (c) => {
     }
     return c.json(await tenant.listAgents({ limit: limit === undefined ? undefined : Math.min(200, Number(limit)), cursor, order, prefix, definitionId }));
   }
-  try {
-    return c.json(await tenant.listAgentsView());
-  } catch (error) {
-    if (!isMissingRpcMethod(error, "listAgentsView")) throw error;
-    return c.json({ agents: await tenant.listAgents() });
-  }
+  return c.json(await tenant.listAgentsView());
 });
 
 app.get("/v2/agents/:idOrKey", async (c) => {
@@ -1788,7 +1756,7 @@ app.get("/v2/agents/:idOrKey", async (c) => {
 });
 
 app.patch("/v2/agents/:idOrKey/model", async (c) => {
-  const { auth, stub, modelIndexUpdates, defaultModel } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
+  const { auth, stub, defaultModel } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
   const body = await c.req.json().catch(() => null) as { model?: unknown; expectedModel?: unknown; keyScope?: unknown } | null;
   if (typeof body?.model !== "string" || !body.model.trim() ||
       typeof body.expectedModel !== "string" || !body.expectedModel.trim()) {
@@ -1796,9 +1764,6 @@ app.patch("/v2/agents/:idOrKey/model", async (c) => {
   }
   if (body.keyScope !== undefined && body.keyScope !== null && typeof body.keyScope !== "string") {
     throw new ApiError(400, "invalid_request", "keyScope must be a string or null");
-  }
-  if (!modelIndexUpdates) {
-    throw new ApiError(503, "model_update_unavailable", "The tenant is still using an earlier runtime version");
   }
   const followsDefault = requestsDefaultModel(body.model);
   const model = followsDefault
@@ -2188,9 +2153,7 @@ app.post("/v2/runs/text", async (c) => {
   const leaseId = randomId("srun", 8);
   let acquired = false;
   try {
-    // New duplicate claims use their own name. Existing tenant objects can still be on an older
-    // version during deferred upgrades, so they only receive the original billing and quota RPCs.
-    await getTenantStub(c.env, `camelrun:text-run-admission:${auth.tenantId}`).claimTextRun(key);
+    await tenant.claimTextRun(key);
     await tenant.checkRateLimit("runs");
     const slot = await tenant.acquireSlot(leaseId, leaseId, timeoutMs);
     acquired = true;
@@ -2726,26 +2689,11 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   const unclaimedGithubLogin = provider === "github" && login ? login.toLowerCase() : null;
 
   const accountsStub = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
-  // Keep the ownership check here as well as in TenantDO: a deferred directory
-  // upgrade can still be running the old username-based lookup implementation.
   const byProvider = await accountsStub.lookupConsoleAccount({ identityKeys: [providerIdentity] });
   if (!byProvider && body.emailVerificationUnavailable === true) {
     throw new ApiError(503, "provider_verification_unavailable", "GitHub email verification is temporarily unavailable. New and legacy accounts require verified email. Please retry sign-in shortly.");
   }
-  const byOAuthEmail = !byProvider && email
-    ? await accountsStub.lookupConsoleAccount({ identityKeys: [`oauth_email:${email}`] })
-    : null;
-  // A password preclaim cannot block the email owner's OAuth signup. Its account
-  // stays separate; only the verified OAuth namespace joins provider identities.
-  let existing = byProvider ?? byOAuthEmail ?? await accountsStub.lookupConsoleAccount({ identityKeys, email, verifiedEmails, unclaimedGithubLogin, rejectPasswordLink: true });
-  if (existing?.passwordHash && !byProvider) existing = null;
-  if (existing && !byProvider && !byOAuthEmail) {
-    const storedEmail = normalizeConsoleEmail(existing.email);
-    if (!storedEmail && provider === "github") throw legacyGithubMissingEmail(existing);
-    if (!storedEmail || !verifiedEmails.includes(storedEmail)) {
-      throw new ApiError(409, "account_link_required", "This sign-in matches a legacy account. Verify that account's email address with the provider, or contact support to recover and link the account.");
-    }
-  }
+  const existing = byProvider ?? await accountsStub.lookupConsoleAccount({ identityKeys, email, verifiedEmails, unclaimedGithubLogin, rejectPasswordLink: true });
   if (!existing) {
     if (!email || body.emailVerified !== true) {
       throw new ApiError(403, "verified_email_required", "Sign up with a GitHub or Google account with a verified primary email address.");
@@ -2790,36 +2738,14 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
       kind: "self_serve", email, verified: body.emailVerified === true, provider, existingOnly: Boolean(existing),
     });
   }
-  // Existing aliases are migration metadata. Never write them during OAuth:
-  // an older directory's upsert could transfer another account's username.
-  let saveEmail = email;
-  let saveOAuthEmail = email;
-  if (email) {
-    try {
-      const emailOwner = await accountsStub.lookupConsoleAccount({ identityKeys: [`email:${email}`], email });
-      if (emailOwner && emailOwner.id !== existing?.id) {
-        saveEmail = null;
-        console.warn({ code: "oauth_email_identity_conflict", message: "Stable provider sign-in retained; conflicting email link skipped" });
-      }
-    } catch {
-      saveEmail = null;
-      console.warn({ code: "oauth_email_link_unavailable", message: "Stable provider sign-in retained; email link lookup unavailable" });
-    }
-  }
-  if (byProvider && email) {
-    try {
-      const owner = await accountsStub.lookupConsoleAccount({ identityKeys: [`oauth_email:${email}`] });
-      if (owner && owner.id !== byProvider.id) saveOAuthEmail = null;
-    } catch { saveOAuthEmail = null; }
-  }
-  const saveIdentityKeys = [providerIdentity, ...(saveOAuthEmail ? [`oauth_email:${saveOAuthEmail}`] : []), ...(saveEmail ? [`email:${saveEmail}`] : [])];
+  const saveIdentityKeys = [providerIdentity, ...(email ? [`oauth_email:${email}`, `email:${email}`] : [])];
   if (existing && !byProvider && existing.email) saveIdentityKeys.push(`email:${normalizeConsoleEmail(existing.email)!}`);
   const saved = await accountsStub.saveConsoleAccount({
     accountId: existing?.id,
     tenantId,
     identityKeys: saveIdentityKeys,
     verifiedEmails: body.emailVerificationUnavailable === true ? undefined : verifiedEmails,
-    email: saveEmail,
+    email,
     login,
     name,
     sealedConsoleKey: consoleKey.sealedConsoleKey,

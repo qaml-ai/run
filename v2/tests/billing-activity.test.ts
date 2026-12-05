@@ -9,16 +9,14 @@ import { decodeBillingCursor, encodeBillingCursor, readBillingView, type Billing
 import type { Env } from "../worker/src/types.ts";
 import type { BillingTestTenant, SeedRow } from "./fixtures/billing-activity-worker.ts";
 
-async function start(t: TestContext, legacy = false) {
+async function start(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "billing-activity-"));
   const config = join(dir, "wrangler.json");
-  const fixture = legacy ? "billing-activity-skew-worker" : "billing-activity-worker";
-  const className = legacy ? "LegacyTenantDO" : "BillingTestTenant";
   writeFileSync(config, JSON.stringify({
-    name: fixture, main: fileURLToPath(new URL(`./fixtures/${fixture}.ts`, import.meta.url)),
+    name: "billing-activity-worker", main: fileURLToPath(new URL("./fixtures/billing-activity-worker.ts", import.meta.url)),
     compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-    durable_objects: { bindings: [{ name: "TENANT_DO", class_name: className }] },
-    migrations: [{ tag: "v1", new_sqlite_classes: [className] }],
+    durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "BillingTestTenant" }] },
+    migrations: [{ tag: "v1", new_sqlite_classes: ["BillingTestTenant"] }],
   }));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const worker = await unstable_startWorker({ config, dev: {
@@ -82,10 +80,9 @@ test("TenantDO pages billing activity and the real billing routes agree", { time
   await t.test("measures ledger rows read and all rows written", async t => {
     const before = count / 2;
     const stats = await fixture<Awaited<ReturnType<BillingTestTenant["measurePages"]>>>(tenant, "measure", { before, cursor: encodeBillingCursor(before) });
-    t.diagnostic(`${seeded} ledger rows, limit 50. Rows read: rowid first ${stats.first.ledgerReads}, middle ${stats.middle.ledgerReads}; legacy ${stats.legacy.ledgerReads}; (created_at, rowid) ${stats.keyset.ledgerReads}; per-kind UNION ALL ${stats.union.ledgerReads}. Page writes: ${stats.first.writes} first, ${stats.middle.writes} middle.`);
+    t.diagnostic(`${seeded} ledger rows, limit 50. Rows read: rowid first ${stats.first.ledgerReads}, middle ${stats.middle.ledgerReads}; (created_at, rowid) ${stats.keyset.ledgerReads}; per-kind UNION ALL ${stats.union.ledgerReads}. Page writes: ${stats.first.writes} first, ${stats.middle.writes} middle.`);
     assert.ok(stats.first.ledgerReads <= 51);
     assert.ok(stats.middle.ledgerReads <= 51);
-    assert.ok(stats.legacy.ledgerReads >= count);
     assert.equal(stats.first.writes, 0);
     assert.equal(stats.middle.writes, 0);
     assert.deepEqual(stats.keysetIds.slice(0, 50), stats.middleIds);
@@ -99,17 +96,6 @@ test("TenantDO pages billing activity and the real billing routes agree", { time
     assert.deepEqual([...first.recent, ...second.recent].map(row => row.refId),
       Array.from({ length: 6 }, (_, i) => `row-${count - i}`));
     assert.deepEqual((await page(3)).recent.map(row => row.refId), ["new-3", "new-2", "new-1"]);
-  });
-
-  await t.test("the legacy summary keeps created_at order and its original entry shape", async () => {
-    // Insert the oldest timestamp last so ordering by rowid would put it first.
-    await fixture(tenant, "rows", { rows: [{ id: "backdated", note: "Agent fixture (agt_f)", createdAt: 0 }] });
-    const summary = await fixture<{ recent: BillingActivityEntry[] }>(tenant, "summary");
-    assert.ok(!("nextCursor" in summary));
-    assert.equal(summary.recent.length, 50);
-    assert.ok(summary.recent.every((row, i) => row.id !== "backdated" && (!i || row.createdAt <= summary.recent[i - 1].createdAt)));
-    assert.ok(summary.recent.some(row => row.note === "Agent fixture (agt_f)"));
-    for (const row of summary.recent) assert.deepEqual(Object.keys(row), ["id", "refId", "amountUsd", "kind", "note", "createdAt"]);
   });
 
   await t.test("the DO rejects bad limits and cursors directly", async () => {
@@ -201,32 +187,4 @@ test("TenantDO pages billing activity and the real billing routes agree", { time
     assert.equal(large.recent.length, 200);
     assert.equal(typeof large.nextCursor, "string");
   });
-});
-
-test("new Worker validates before falling back to a legacy TenantDO", { timeout: 120_000 }, async t => {
-  const worker = await start(t, true);
-  const get = (query: string) => worker.fetch(`${origin}/v2/billing${query}`, {
-    headers: { Authorization: "Bearer cr_live_tnt_skew.fixture" },
-  });
-  for (const [query, length] of [["", 50], ["?limit=10", 10]] as const) {
-    const response = await get(query);
-    assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { balanceUsd: 7, usage: [], infraCreditUsd: 3,
-      recent: Array.from({ length }, (_, i) => ({ id: `row-${60 - i}`, refId: `ref-${60 - i}`,
-        amountUsd: -1, kind: "usage", note: "Agent old (agt_f)", createdAt: 60 - i })) });
-  }
-  for (const query of ["?cursor=nope", "?cursor="]) {
-    const response = await get(query);
-    assert.equal(response.status, 400);
-    assert.deepEqual(await response.json(), { error: cursorError });
-  }
-  for (const value of ["0", "201", "abc", "1.5", "", "+2", "2e0"]) {
-    const response = await get(`?limit=${value}`);
-    assert.equal(response.status, 400);
-    assert.deepEqual(await response.json(), { error: limitError });
-  }
-  const response = await get(`?cursor=${encodeBillingCursor(50)}`);
-  assert.equal(response.status, 503);
-  assert.deepEqual(await response.json(), { error: { code: "billing_paging_unavailable",
-    message: "Paging billing activity isn't available on this account yet. Try again later today." } });
 });

@@ -665,7 +665,6 @@ export async function authorizeAndPrepareRun(t: Tenant, params: {
     billing?: PlatformBilling;
     slotAcquired: boolean;
     prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
-    modelIndexUpdates?: true;
     /** The run `preacquireRunId` is admitted (abuse controls), so the agent does not call `admitAbuseRun` again. */
     runAdmitted?: true;
     defaultModel?: string;
@@ -770,7 +769,6 @@ export async function authorizeAndPrepareRun(t: Tenant, params: {
     } } : {}),
     slotAcquired,
     prefetchedProvider,
-    ...(params.operation === "admin" ? { modelIndexUpdates: true } : {}),
     ...(runAdmitted ? { runAdmitted: true as const } : {}),
   };
 }

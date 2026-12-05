@@ -44,7 +44,6 @@ import { isSealedHeaderValue } from "../../lib/tool-header-seal.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../../lib/sandbox-policy.ts";
 import { deniedWritePath, type WorkspaceAccess } from "../../lib/workspace-access.ts";
 import { parseDomainEntry } from "../../lib/web-tool-policy.ts";
-import { assertWebToolsSupported } from "../../lib/agent-policy.ts";
 import { CamelFsClient, useCloudflareCamelfsBackend } from "../../camelfs.ts";
 import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
@@ -140,7 +139,7 @@ import { registerCmaWebhookRoutes } from "./webhook-routes.ts";
 import { getModel, listModels, organizationIdFor, ORGANIZATION_HEADER, WORKSPACE_HEADER, workspaceIdFor } from "./identity.ts";
 import { archiveAgentDeployments, registerDeploymentRoutes } from "./deployments.ts";
 import { bindingOf, prefixBinding, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultCredentials, withVaultEnv, type SessionVaults } from "./vaults.ts";
-import { assertEgressSecretsStored, MAX_EGRESS_SECRETS, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
+import { MAX_EGRESS_SECRETS, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
 import { ensureSandboxEnvironment } from "../../camelfs/environments.ts";
 
@@ -477,8 +476,7 @@ async function syncSessionVaults(cma: Cma, doc: SessionDoc): Promise<void> {
     const repos = (current.egressSecrets ?? []).filter((b) => b.kind === "github");
     const all = [...applied.egressSecrets, ...repos].sort((a, b) => a.name.localeCompare(b.name));
     const want = all.length ? all : null;
-    const res = await stub.initAgent({ id: doc.camelAgentId, tenantId: cma.auth.tenantId, key: doc.camelKey, egressSecrets: want });
-    assertEgressSecretsStored(want, res.config.egressSecrets);
+    await stub.initAgent({ id: doc.camelAgentId, tenantId: cma.auth.tenantId, key: doc.camelKey, egressSecrets: want });
     doc.vaults = { ...doc.vaults!, env: applied.env };
     changed = true;
   }
@@ -2960,7 +2958,6 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       ...(sandbox ? { sandbox } : {}),
     };
     let roster: SessionRosterEntry[] | undefined;
-    let rosterWebTools = false;
     if (delegates(snapshot.multiagent as Json | null)) {
       if (sandbox) {
         throw notSupported(
@@ -2974,7 +2971,6 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         const source = e.kind === "agent" ? rostered.find((r) => r.id === e.agent.id && r.version === e.agent.version)! : snapshot;
         const skills = e.kind === "agent" ? await resolveSkillRefs(skillRefDeps(cma), source.skills) : skillSlugs;
         const { queue: _queue, ...def } = camelConfigFor({ ...source, multiagent: null }, { model: route, skills });
-        if (def.webTools) rosterWebTools = true;
         if (vaultIds.length > 0 && def.mcpServers?.length) {
           const applied = await withVaultCredentials(cma, vaultIds, def.mcpServers);
           def.mcpServers = applied.servers;
@@ -3052,9 +3048,6 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // `PUT /v2/agents/:key` without its HTTP pass: the same validation and authorization, with the session document
     // written in the transaction that indexes the agent, then the agent's own object configured.
     const camelAgentId = spare ?? freshAgentId;
-    // The coordinator's object combines a rostered agent's web tool lists with its own when it starts that thread
-    // (combineWebTools): code from before them would start it unrestricted, so it must apply them (deferred updates).
-    if (rosterWebTools && !config.webTools) await assertWebToolsSupported(getAgentStub(cma.env, camelAgentId));
     let created: { id: string };
     try {
       created = (await cma.direct.upsertKeyedAgent(

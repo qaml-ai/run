@@ -33,7 +33,6 @@ import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZon
 import { reportFundingBlocked } from "../../funding-guard.ts";
 import { monthlyCapEnforced } from "../../starter-credit.ts";
 import { getTenantStub, platformCreditReserve } from "../../tenant-do.ts";
-import { isMissingRpcMethod } from "../../tenant-rpc.ts";
 import { ApiError, type AuthContext, type Env } from "../../types.ts";
 import { emitDeploymentEvent, type DeploymentLifecycleType, type DeploymentRunEventType } from "./deployment-events.ts";
 import { CompatError, invalid, notFound } from "./errors.ts";
@@ -399,14 +398,7 @@ function assertEngine(env: Env): void {
 async function arm(tenant: Tenant, d: DeploymentDoc): Promise<void> {
   const p = d.deployment;
   const due = p.schedule && !p.archived_at && !p.paused_reason ? nextOccurrence(p.schedule as Json, Date.now()) : null;
-  try {
-    await tenant.compatTimerSet(NS_DEPLOYMENT, String(p.id), due);
-  } catch (error) {
-    if (isMissingRpcMethod(error, "compatTimerSet")) {
-      throw new CompatError(503, "overloaded_error", "This account's storage is still updating to code with timers; retry in a few minutes");
-    }
-    throw error;
-  }
+  await tenant.compatTimerSet(NS_DEPLOYMENT, String(p.id), due);
 }
 
 /** Archives a deployment (terminal): its timer and its key go. */

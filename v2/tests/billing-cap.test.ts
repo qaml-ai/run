@@ -21,7 +21,7 @@ test("self-serve monthly cap in workerd", { timeout: 120_000 }, async t => {
   execFileSync(join(root, "node_modules/.bin/wrangler"), ["deploy", "--dry-run", "-c", join(dir, "wrangler.json"), "--outdir", dir],
     { cwd: root, env: { ...process.env, WRANGLER_LOG_PATH: join(dir, "logs"), XDG_CONFIG_HOME: dir }, stdio: "pipe" });
 
-  const bindings = { TENANT_DO: "TenantDO", SIGNUP_GUARD_DO: "SignupGuardDO", LEGACY: "LegacyTenantDO", READ_ONLY: "ReadOnlyTenantDO" };
+  const bindings = { TENANT_DO: "TenantDO", SIGNUP_GUARD_DO: "SignupGuardDO" };
   for (const name of ["permissions", "recheck", "confirmation", "reset", "validation", "managed", "audit", "rollout"] satisfies BillingCase[]) {
     await t.test(name, () => {
       const config = `using Workerd = import "/workerd/workerd.capnp";

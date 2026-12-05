@@ -376,19 +376,6 @@ export function renderRefresh(c: CredentialRecord): Record<string, unknown> | nu
   return { client_id: r.client_id, resource: r.resource, scope: r.scope, token_endpoint: r.token_endpoint, token_endpoint_auth: { type: r.token_endpoint_auth } };
 }
 
-/**
- * Before an `mcp_oauth` credential is written: the account's object must run code that refreshes it (deferred
- * updates, 24 h). Older code would store the credential but could never refresh it, so it is refused, retryably.
- */
-export async function assertVaultOAuthSupported(s: VaultScope): Promise<void> {
-  const tenant = s.tenant as unknown as { vaultOAuthSupport?: () => Promise<{ version: number }> };
-  const support = await Promise.resolve()
-    .then(() => tenant.vaultOAuthSupport?.())
-    .catch(() => null);
-  if (support && support.version >= 1) return;
-  throw s.errors.unavailable("mcp_oauth credentials cannot be stored yet: the account's object runs code from before vault OAuth refresh (a rollout is in progress); nothing was changed. Retry shortly");
-}
-
 /** Creates a credential: the vault must be active, under 20 active credentials, and its URL free. */
 export async function createCredential(
   s: VaultScope,
@@ -405,7 +392,6 @@ export async function createCredential(
     },
 ): Promise<CredentialRecord> {
   if (vault.archived_at) throw s.errors.invalid(`Vault '${vault.id}' is archived`);
-  if ("oauth" in input) await assertVaultOAuthSupported(s);
   const active = (await allCredentials(s, vault.id)).filter((c) => !c.archived_at);
   if (active.length >= MAX_CREDENTIALS_PER_VAULT) {
     throw s.errors.invalid(`A vault holds at most ${MAX_CREDENTIALS_PER_VAULT} active credentials`);
@@ -506,7 +492,6 @@ export async function updateCredential(
     return next;
   }
   // `mcp_oauth`: compare-and-set against a refresh that may be writing the same record.
-  await assertVaultOAuthSupported(s);
   let current = cred;
   for (let i = 0; i < CAS_ATTEMPTS; i++) {
     const next: CredentialRecord = { ...current, ...(patch.oauth ? await applyOAuthPatch(s, current, patch.oauth) : {}), updated_at: Math.max(Date.now(), current.updated_at + 1) };

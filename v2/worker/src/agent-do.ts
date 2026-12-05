@@ -302,7 +302,7 @@ export class AgentDO extends DurableObject<Env> {
     piEntries: EntryRecord[];
     entryMeta?: ForkEntryMeta[];
     page?: { first: boolean; last: boolean };
-  }): Promise<{ seeded: true; followsDefault?: boolean }> { return lifecycle.seedFork(agent(this), payload); }
+  }): Promise<{ seeded: true }> { return lifecycle.seedFork(agent(this), payload); }
   importHistory(body: {
     messages?: StoredMessage[];
     append?: boolean;
@@ -517,16 +517,11 @@ export class AgentDO extends DurableObject<Env> {
     summary: string;
   }> { return maintenance.triggerDream(agent(this)); }
   private waitForAllBillableWork(): Promise<void> { return maintenance.waitForAllBillableWork(agent(this)); }
-  sandboxPolicySupport(): Promise<{ version: number }> { return lifecycle.sandboxPolicySupport(agent(this)); }
-  historySupport(): Promise<{ version: number }> { return lifecycle.historySupport(agent(this)); }
-  webToolsSupport(): Promise<{ version: number }> { return lifecycle.webToolsSupport(agent(this)); }
-  parkedSteerSupport(): Promise<{ version: number }> { return lifecycle.parkedSteerSupport(agent(this)); }
   private assertNotDeleting(): void { return deletion.assertNotDeleting(agent(this)); }
 
   private static deletionMarked(sql: SqlStorage): boolean {
     return sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_deletion'").toArray().length > 0;
   }
-  agentDeletionSupport(): Promise<{ version: number }> { return deletion.agentDeletionSupport(agent(this)); }
   private readDeletion(): AgentDeletionRecord | null { return deletion.readDeletion(agent(this)); }
   private writeDeletion(record: AgentDeletionRecord): void { return deletion.writeDeletion(agent(this), record); }
   private requireDeletion(): AgentDeletionRecord { return deletion.requireDeletion(agent(this)); }

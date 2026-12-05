@@ -11,7 +11,7 @@ import {
   normalizeWorkspaceAccess,
   workspaceAccessKey,
 } from "../worker/src/lib/workspace-access.ts";
-import { assertSandboxPolicyConfirmed, requiredSandboxPolicyVersion, sandboxPolicyKeys } from "../worker/src/lib/sandbox-policy.ts";
+import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../worker/src/lib/sandbox-policy.ts";
 import { environmentWorkspace, sessionWorkspace } from "../worker/src/compat/anthropic/workspace.ts";
 import { exactWorkspacePath } from "../worker/src/camelfs/objects.ts";
 
@@ -105,9 +105,6 @@ describe("read-only workspace policy (unit)", () => {
       workspaceAccessKey({ readOnlyPaths: ["mnt/memory/ref"], sessionDir: true, memoryDir: true }),
       workspaceAccessKey({ readOnlyPaths: ["mnt/memory/ref"], sessionDir: true }),
     );
-    // The memory directory needs sandbox policy 5 (an agent object on older code is refused).
-    assert.equal(requiredSandboxPolicyVersion({ sessionDir: true, memoryDir: true }), 5);
-    assert.equal(requiredSandboxPolicyVersion({ readOnlyPaths: ["mnt/memory/ref"], sessionDir: true, memoryDir: true }), 5);
   });
 
   it("a daemon that does not echo memoryDir (protocol 6) is refused with sandbox_policy_unconfirmed", () => {

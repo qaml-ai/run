@@ -150,7 +150,7 @@ test("ops rollup: the Workflow fills D1, reruns are idempotent, D1 reports equal
   assert.equal(done.slot!.registered, 3);
   assert.equal(done.slot!.captured, 3);
   assert.equal(done.slot!.failed, 0);
-  assert.equal(done.slot!.legacy, 0, "every object here answers opsRollupSupport");
+  assert.equal(done.slot!.legacy, 0);
 
   // 2. Parity: the D1 report equals the live fan-out on the same fixtures.
   const reports = [
@@ -227,24 +227,4 @@ test("ops rollup: the Workflow fills D1, reruns are idempotent, D1 reports equal
   assert.equal(next.tiles.self_serve_responses.current, 3);
   const liveNext = await json<AdminUsage & { snapshot: AdminSnapshotInfo }>("/v2/admin/ops/usage?days=30&source=live");
   same(next as unknown as Record<string, unknown>, liveNext as unknown as Record<string, unknown>, "usage after the next slot");
-});
-
-test("ops rollup: a TenantDO on code from before the rollup RPC is read with getOpsSnapshot, with the same figures", { timeout: 240_000 }, async (t) => {
-  const { req, json, waitFor } = await startRollupWorker(t, {
-    main: join(v2, "tests/fixtures/ops-rollup-skew-worker.ts"),
-    tenantClass: "OldTenantDO",
-  });
-  const ann = await (await req("/v2/admin/console/oauth-login", {
-    method: "POST",
-    body: { provider: "github", emailVerified: true, externalId: "3001", email: "old@example.com", login: "old-dev", name: "Old" },
-  })).json() as { tenantId: string; apiKey: string };
-  assert.equal((await req("/v2/admin/ops/account/credits", { method: "POST", body: { tenantId: ann.tenantId, amountUsd: 5, note: "Welcome" } })).status, 200);
-  assert.equal((await req("/v2/agents/helper", { method: "PUT", key: ann.apiKey, body: { model: "mock/echo", prompt: "Hello", wait: true } })).status, 201);
-  assert.equal((await req("/v2/admin/ops/rollup", { method: "POST", body: { slot: "skew-1" } })).status, 202);
-  const done = await waitFor("slot=skew-1");
-  assert.equal(done.slot!.captured, 1);
-  assert.equal(done.slot!.legacy, 1, "the old object is counted as read the older way");
-  for (const path of ["/v2/admin/ops/usage?days=30", "/v2/admin/ops/usage?days=7", "/v2/admin/ops/growth?days=30", "/v2/admin/ops/revenue?days=30"]) {
-    same(await json(path), await json(`${path}&source=live`), `${path}: D1 (legacy read) and live differ`);
-  }
 });

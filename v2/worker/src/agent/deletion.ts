@@ -7,18 +7,10 @@ import { emitRunFollowups } from "./followup.ts";
 import { runFollowupEnabled } from "../run-followup.ts";
 import { flushAllSettlements, hasUnreconciledRuns, reconcileUnsettledRuns } from "../pi/settlement-outbox.ts";
 import { ApiError, extractApiError } from "../types.ts";
-import { AGENT_DELETION_VERSION, type AgentDeletionRecord } from "../agent-deletion-record.ts";
+import type { AgentDeletionRecord } from "../agent-deletion-record.ts";
 
-/**
- * The agent-deletion steps this code runs (`agent-deletion.ts`). The Worker and the deletion Workflow ask first: an
- * object still on code from before them (deferred updates, up to a day) has no such method and is refused, retryably.
- */
 export function assertNotDeleting(t: Agent): void {
   if (t.destroying) throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
-}
-
-export async function agentDeletionSupport(t: Agent): Promise<{ version: number }> {
-  return { version: AGENT_DELETION_VERSION };
 }
 
 /** The persisted deletion marker (null when the agent is not being deleted). Reads nothing else, creates nothing. */

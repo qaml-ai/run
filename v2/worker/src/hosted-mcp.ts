@@ -1,6 +1,5 @@
 import { DEFAULT_BILLING_LIMIT, MAX_BILLING_LIMIT, readBillingView } from "./billing-activity.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
-import { correctDefaultModelSnapshot } from "./tenant-rpc.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -23,7 +22,7 @@ import {
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
-import { assertAgentPolicyStored, assertAgentPolicySupported, assertHistorySupported, resolveAgentPolicy } from "./lib/agent-policy.ts";
+import { resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { getTenantStub, type RepoRecord } from "./tenant-do.ts";
 import {
   ApiError,
@@ -1662,22 +1661,9 @@ function createTenantMcpServer(
           : undefined;
 
       const { model, followsDefault } = prep;
-      // The definition's policy fields, as `PUT /v2/agents/:key` resolves them (lib/agent-policy.ts), confirmed by the
-      // agent's object before and after; an agent this call created is removed again when they are not.
+      // The definition's policy fields, as `PUT /v2/agents/:key` resolves them (lib/agent-policy.ts).
       const policy = resolveAgentPolicy(env, defCfg, input);
       const agentStub = getAgentStub(env, prep.agentId);
-      const confirmed = async <T>(step: () => Promise<T> | T): Promise<T> => {
-        try {
-          return await step();
-        } catch (err) {
-          if (prep.created) {
-            await startAgentDeletion(env, { tenantId: prep.tenantId, agentId: prep.agentId }).catch(() => {});
-            await tenantStub.deleteAgentIndex(prep.agentId).catch(() => {});
-          }
-          throw err;
-        }
-      };
-      await confirmed(() => assertAgentPolicySupported(agentStub, policy, input.history !== undefined ? input.history : defCfg?.history));
       const initResult = await agentStub.initAgent({
         id: prep.agentId,
         tenantId: prep.tenantId,
@@ -1717,8 +1703,6 @@ function createTenantMcpServer(
           ? { history: (input.history !== undefined ? input.history : defCfg?.history)! }
           : {}),
       });
-      await confirmed(() => assertAgentPolicyStored(policy, initResult.config));
-      if (followsDefault) await correctDefaultModelSnapshot(tenantStub, initResult.config);
 
       return {
         id: prep.agentId,
@@ -1766,7 +1750,6 @@ function createTenantMcpServer(
         throw new ApiError(400, "invalid_request", "Provide at least one configuration field to update");
       }
       const { entry, stub } = await resolveAgentOrThrow(agent);
-      await assertHistorySupported(stub, patch.history);
 
       let nextRepoId: string | null | undefined;
       let nextLineage: string | null | undefined;

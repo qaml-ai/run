@@ -23,7 +23,6 @@ import {
   normalizeWebTools,
   webToolsKey,
 } from "../worker/src/lib/web-tool-policy.ts";
-import { assertAgentPolicyStored, assertAgentPolicySupported } from "../worker/src/lib/agent-policy.ts";
 import { executeWebFetch } from "../worker/src/pi/tool-guards.ts";
 import { webSearch } from "../worker/src/pi/web-search.ts";
 import { ApiError } from "../worker/src/types.ts";
@@ -133,18 +132,7 @@ describe("web tool domain lists: Managed Agents' rules", () => {
     }
   });
 
-  it("refuses an agent's object on code from before web tool options (deferred updates), before and after the write", async () => {
-    const policy = { webTools: { fetch: { allowedDomains: ["example.com"] } } };
-    const old = { sandboxPolicySupport: async () => ({ version: 6 }) };
-    await assert.rejects(assertAgentPolicySupported(old, policy), (e: unknown) => e instanceof ApiError && e.status === 503 && e.code === "web_tools_unconfirmed");
-    const rpcLike = { sandboxPolicySupport: async () => ({ version: 6 }), webToolsSupport: () => Promise.reject(new TypeError("no such method")) };
-    await assert.rejects(assertAgentPolicySupported(rpcLike, policy), (e: unknown) => e instanceof ApiError && e.code === "web_tools_unconfirmed");
-    const current = { sandboxPolicySupport: async () => ({ version: 6 }), webToolsSupport: async () => ({ version: 1 }) };
-    await assertAgentPolicySupported(current, policy);
-    await assertAgentPolicySupported(old, { webTools: null }); // clearing asks nothing of the object
-    assert.throws(() => assertAgentPolicyStored(policy, {}), (e: unknown) => e instanceof ApiError && e.code === "web_tools_unconfirmed");
-    assert.throws(() => assertAgentPolicyStored(policy, { webTools: { fetch: { allowedDomains: ["other.org"] } } }), /did not store/);
-    assertAgentPolicyStored(policy, { webTools: policy.webTools });
+  it("keys per-tool web options by configuration", () => {
     assert.notEqual(webToolsKey({ search: { userLocation: { country: "US" } } }), webToolsKey({ search: { userLocation: { country: "CA" } } }));
   });
 });

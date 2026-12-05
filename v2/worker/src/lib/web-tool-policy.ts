@@ -17,15 +17,8 @@
  * The facades validate their vendor's own rules (list sizes, one list per entry, error texts) and map onto this. A
  * delegated child is bound by its own lists and its parent's (`combineWebTools`): allowlists intersect, blocklists add
  * up, and `userLocation` and `maxContentTokens` come from the child when it sets them, else from the parent.
- *
- * Version skew: an agent's object on code from before these options would store the config without them and run its
- * web tools unrestricted. The Worker asks it first (`webToolsSupport`, `lib/agent-policy.ts`) and checks the stored
- * config afterwards, as for sandbox policies.
  */
 import { ApiError } from "../types.ts";
-
-/** What `webToolsSupport()` answers on code that applies these options. */
-export const WEB_TOOLS_POLICY_VERSION = 1;
 
 export interface UserLocation {
   city?: string;

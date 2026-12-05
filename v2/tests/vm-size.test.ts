@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { billedInstanceType } from "../worker/src/pi/camelfs-env.ts";
-import { assertSandboxPolicyConfirmed, requiredSandboxPolicyVersion, sandboxPolicyKey, sandboxPolicyKeys } from "../worker/src/lib/sandbox-policy.ts";
+import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../worker/src/lib/sandbox-policy.ts";
 import {
   CF_CONTAINER_RATES,
   deploymentVmSize,
@@ -141,11 +141,6 @@ describe("OpenAI container_size", () => {
 
 describe("the instance type is part of the confirmed sandbox policy", () => {
   const unconfirmed = (err: unknown) => err instanceof ApiError && err.status === 503 && err.code === "sandbox_policy_unconfirmed";
-  it("needs AgentDO policy version 7 only for a size other than the default", () => {
-    assert.equal(requiredSandboxPolicyVersion(null, null, "standard-2"), 7);
-    assert.equal(requiredSandboxPolicyVersion(null, null, null), 1);
-    assert.equal(requiredSandboxPolicyVersion(null, { packages: {} }, undefined), 2);
-  });
   it("refuses a VM that echoes no size, or another one", () => {
     const keys = sandboxPolicyKeys(null, null, null, vmSizeKey("standard-4"));
     assertSandboxPolicyConfirmed("x", keys, { networkKey: "", accessKey: "", sizeKey: "standard-4" });

@@ -45,17 +45,6 @@ export class AgentDeletionWorkflow extends RuntimeAgentDeletionWorkflow {
 
 export class AgentDO extends RuntimeAgentDO {
   private failNextStartRuns = 0;
-  private onOldCode = false;
-
-  /** Answers as an object still on code from before the deletion steps (deferred updates) would. */
-  simulateOldCode(on: boolean): void {
-    this.onOldCode = on;
-  }
-
-  override async agentDeletionSupport() {
-    if (this.onOldCode) throw new Error('RPC receiver does not implement the method "agentDeletionSupport".');
-    return super.agentDeletionSupport();
-  }
 
   configPresent(): boolean {
     return (this as unknown as { readConfigOrNull(): unknown }).readConfigOrNull() !== null;
@@ -314,18 +303,8 @@ export default {
             await stub.seedOutboxRow(body.refId, body.tenantId, body.costUsd, body.nextAttemptAt);
             return new Response(null, { status: 204 });
           }
-          case "old-code": await stub.simulateOldCode(url.searchParams.get("on") === "1"); return new Response(null, { status: 204 });
           case "config-present": return Response.json(await stub.configPresent());
           case "deletion": return Response.json(await stub.getDeletion());
-          case "start-deletion-directly": {
-            // Marks the agent deleting and creates its Workflow without the Worker's capability check, as a Workflow
-            // started on new code would find an object that has since been rolled back (or not yet updated).
-            const body = await request.json<{ tenantId: string }>();
-            const instanceId = `delete-agent-${agent[1]}`;
-            const record = await stub.beginDeletion({ v: 1, tenantId: body.tenantId, agentId: agent[1]!, instanceId, requestedAt: Date.now() });
-            await env.AGENT_DELETION_WORKFLOW!.create({ id: instanceId, params: { v: 1, tenantId: record.tenantId, agentId: record.agentId, agentKey: record.agentKey, requestedAt: record.requestedAt } });
-            return Response.json({ instanceId });
-          }
           case "destroy-during-dream": {
             const body = await request.json<{ refId: string; tenantId: string; costUsd: number }>();
             return Response.json(await stub.destroyDuringInFlightDream(body.refId, body.tenantId, body.costUsd));

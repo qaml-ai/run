@@ -14,7 +14,6 @@ export class HolderDO extends CamelfsContainerDO {
       envKey: input.envKey,
       state: this.fakeState,
       updatedAt: Date.now(),
-      envProtocol: 99,
       ...(this.fakeState === "ready" ? { snapshotId: "snap-1" } : {}),
       ...(this.fakeState === "failed" ? { error: { code: "environment_build_failed", message: "boom" } } : {}),
     };

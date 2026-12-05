@@ -4,7 +4,7 @@ import type { Tenant } from "./context.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { deliverWebhookMessage } from "../webhooks.ts";
 import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "../abuse-controls.ts";
-import { ABUSE_WORKFLOW_VERSION, type AbuseStopParams, type AbuseUnsuspendParams, type AbuseVmOutcome, type AbuseWorkflowRecord, type AbuseWorkflowVm } from "../abuse-workflow-record.ts";
+import type { AbuseStopParams, AbuseUnsuspendParams, AbuseVmOutcome, AbuseWorkflowRecord, AbuseWorkflowVm } from "../abuse-workflow-record.ts";
 import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } from "../lib/durable-task.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { ApiError, extractApiError } from "../types.ts";
@@ -281,9 +281,6 @@ export async function unsuspendAbuse(t: Tenant, reason?:string, operator?:string
 }
 
 // ---- Abuse Workflows (abuse-workflows.ts): the steps call these ----
-
-/** The abuse Workflow steps this code runs; the Workflow asks first (deferred updates). */
-export async function abuseWorkflowSupport(t: Tenant): Promise<{version:number}> { return {version:ABUSE_WORKFLOW_VERSION}; }
 
 export function ensureAbuseWorkflowTable(t: Tenant): SqlStorage {
   const sql=t.ctx.storage.sql;

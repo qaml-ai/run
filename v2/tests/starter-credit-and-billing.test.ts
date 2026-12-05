@@ -27,7 +27,6 @@ const { seedOpenRouterPrices, resetOpenRouterPriceCache } = await import("../wor
 const { PiHarnessHost } = await import("../worker/src/pi/harness-host.ts");
 const { CamelRun } = await import("../sdk/src/index.ts");
 const { ensureChannelAgent } = await import("../worker/src/channels/agents.ts");
-const { default: skewWorker, AgentDO: SkewAgentDO } = await import("./fixtures/byok-prefetch-skew-worker.ts");
 const { deliverDueSettlements, enqueueSettlement, SETTLEMENT_OUTBOX_SCHEMA } = await import("../worker/src/pi/settlement-outbox.ts");
 const { executeStatelessRun } = await import("../worker/src/stateless-run.ts");
 const { runDecisionClassifier } = await import("../worker/src/decisions.ts");
@@ -99,16 +98,14 @@ function objectState(t: TestContext, path = ":memory:") {
   return { db, ctx, async drain() { while (pending.size) await Promise.all([...pending]); } };
 }
 
-function bindTestAgents(t: TestContext, env: Env, oldAgent: (id: string) => boolean = () => false) {
+function bindTestAgents(t: TestContext, env: Env) {
   const states = new Map<string, ReturnType<typeof objectState>>();
   const agents = new Map<string, InstanceType<typeof AgentDO>>();
   const get = (id: string) => {
     if (!agents.has(id)) {
       const state = objectState(t);
       states.set(id, state);
-      agents.set(id, oldAgent(id)
-        ? new SkewAgentDO(state.ctx, { ...env, SETTINGS_SKEW: "old-agent" } as Env)
-        : new AgentDO(state.ctx, env));
+      agents.set(id, new AgentDO(state.ctx, env));
     }
     return agents.get(id)!;
   };
@@ -184,7 +181,7 @@ test("account settings validate account-wide availability and override starter c
   const set = await sdk.settings.update({ defaultModel: " camelrun/fast " });
   assert.deepEqual(set, { ...initial, defaultModel: "camelrun/fast", effectiveDefaultModel: "openrouter/meta/muse-ember" });
   assert.deepEqual(await (await request({ unused: 1 })).json(), set);
-  for (const view of [await sdk.me(), await tenant.getBillingSummary()]) {
+  for (const view of [await sdk.me(), await tenant.getBillingPage({ limit: 50 })]) {
     assert.equal(view?.defaultModel, set.effectiveDefaultModel);
     assert.equal(view?.accountDefaultModel, set.defaultModel);
     assert.equal(view?.platformDefaultModel, initial.platformDefaultModel);
@@ -214,13 +211,95 @@ test("account settings validate account-wide availability and override starter c
   assert.equal((await sdk.settings.update({ defaultModel: "mock/test" })).defaultModelAvailable, true);
 });
 
-test("a rolled-back Worker passes a concrete initialModel to an old AgentDO", async t => {
+test("default-following agent uses its scope's own key and refuses a missing scoped key", async t => {
   const { env, tenant, ctx } = await setup(t, 5);
-  await tenant.updateSettings({ defaultModel: "mock/account" });
-  bindTestAgents(t, env, () => true);
-  const response = await skewWorker.fetch(new Request("https://test/_test/old-worker/test", { method: "POST" }), env, ctx as unknown as ExecutionContext);
-  assert.deepEqual(await response.json(), { prepared: "mock/account", stored: "mock/account", followsDefault: true });
-  assert.equal((await tenant.resolveAgent("rollback"))?.model, "camelrun/default");
+  env.ALLOW_DEV_VAULT_SECRET = "1";
+  const fast = "openrouter/meta/muse-ember";
+  seedOpenRouterPrices({});
+  t.after(resetOpenRouterPriceCache);
+  const agents = bindTestAgents(t, env);
+  const key = await mintTenantApiKey("test");
+  await tenant.createApiKey({ id: key.id, name: "owner", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+  const headers = { authorization: `Bearer ${key.token}`, "content-type": "application/json" };
+  const rawCall = (path: string, method = "GET", body?: unknown) => app.fetch(new Request("https://test" + path, {
+    method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  }), env, ctx as unknown as ExecutionContext);
+  const call = async <T>(path: string, method = "GET", body?: unknown) => {
+    const res = await rawCall(path, method, body);
+    assert.ok(res.ok, `${method} ${path} returned ${res.status}`);
+    return res.json() as Promise<T>;
+  };
+  const upstreamCalls: Array<string | null> = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input, init);
+    assert.equal(req.url, "https://fixture.test/v1/chat/completions");
+    upstreamCalls.push(req.headers.get("authorization"));
+    const chunk = { choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 1 } };
+    return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+  });
+  const settle = t.mock.method(tenant, "settleUsage");
+  await call("/v2/providers/openrouter", "PUT", { apiKey: "fixture-openrouter", baseUrl: "https://fixture.test/v1", apiStyle: "openai-chat" });
+  await call("/v2/settings", "PATCH", { defaultModel: fast });
+  const scopeUrl = "/v2/key-scopes/customer/providers/openrouter";
+  await call(scopeUrl, "PUT", { apiKey: "fixture-scope", baseUrl: "https://fixture.test/v1", apiStyle: "openai-chat" });
+  const agent = await call<{ id: string }>("/v2/agents/scoped", "PUT", { keyScope: "customer", builtins: [] });
+  const run = await call<{ id: string; status: string; text: string }>(`/v2/agents/${agent.id}/runs`, "POST", { prompt: "hi", wait: true });
+  assert.equal(run.status, "completed");
+  assert.equal(run.text, "ok");
+  assert.deepEqual(upstreamCalls, ["Bearer fixture-scope"]);
+  for (const state of agents.states.values()) await state.drain();
+  const settled = settle.mock.calls.find(c => c.arguments[0].refId === `run:${run.id}`)?.arguments[0];
+  assert.equal(settled?.model, fast);
+  assert.equal(settled?.byok, true);
+
+  await call(scopeUrl, "DELETE");
+  await call("/v2/agents/scoped", "PUT", { model: "mock/pinned", builtins: [] });
+  const refused = await rawCall("/v2/agents/scoped/model", "PATCH", { model: "camelrun/default", expectedModel: "mock/pinned" });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(await refused.json(), { error: { code: "model_unavailable", unavailableReason: "no_tenant_key",
+    message: `Model key set 'customer' has no openrouter key, so this agent can't follow the account default (${fast}).` } });
+  await call("/v2/agents/scoped", "PUT", { model: "camelrun/default", builtins: [] });
+  const failed = await call<{ status: string; error?: { code: string } }>(`/v2/agents/${agent.id}/runs`, "POST", { prompt: "hi", wait: true });
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error?.code, "missing_provider_key");
+  for (const state of agents.states.values()) await state.drain();
+});
+
+test("a refused switch heals an index row that lost the agent's key scope, so the counts stop offering it", async t => {
+  const { db, env, tenant, ctx } = await setup(t, 5);
+  env.ALLOW_DEV_VAULT_SECRET = "1";
+  bindTestAgents(t, env);
+  seedOpenRouterPrices({});
+  t.after(resetOpenRouterPriceCache);
+  await tenant.setProviderSecret("openrouter", "fixture-openrouter");
+  await tenant.updateSettings({ defaultModel: "openrouter/meta/muse-ember" });
+  const key = await mintTenantApiKey("test");
+  await tenant.createApiKey({ id: key.id, name: "owner", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+  const headers = { authorization: `Bearer ${key.token}`, "content-type": "application/json" };
+  const rawCall = (path: string, method = "GET", body?: unknown) => app.fetch(new Request("https://test" + path, {
+    method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  }), env, ctx as unknown as ExecutionContext);
+  const call = async <T>(path: string, method = "GET", body?: unknown) => {
+    const res = await rawCall(path, method, body);
+    assert.ok(res.ok, `${method} ${path} returned ${res.status}`);
+    return res.json() as Promise<T>;
+  };
+  type Settings = { agents: { followDefault: number; ownModel: number; ownModelInKeySet: number } };
+  type Listed = { agents: Array<{ id: string; keyScope?: string | null }> };
+  const agent = await call<{ id: string }>("/v2/agents/legacy-scoped", "PUT", { keyScope: "customer", model: "mock/pinned", builtins: [] });
+  db.prepare("UPDATE agents_index SET key_scope = NULL WHERE id = ?").run(agent.id);
+  const scopeInList = async () => ((await call<Listed>("/v2/agents")).agents.find(entry => entry.id === agent.id))?.keyScope ?? null;
+  assert.equal(await scopeInList(), null, "the index lost the scope");
+  const before = (await call<Settings>("/v2/settings")).agents;
+
+  const refused = await rawCall(`/v2/agents/${agent.id}/model`, "PATCH", { model: "camelrun/default", expectedModel: "mock/pinned" });
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json() as { error: { code: string } }).error.code, "model_unavailable");
+
+  assert.equal(await scopeInList(), "customer", "the refusal healed the index");
+  const after = (await call<Settings>("/v2/settings")).agents;
+  assert.deepEqual(after, { ...before, ownModelInKeySet: before.ownModelInKeySet + 1 });
 });
 
 test("index upserts preserve the key scope for an older caller and honor an explicit clear", async t => {
@@ -363,8 +442,6 @@ test("REST upsert and list preserve stored selections while a paused run keeps i
   await tenant.upsertDefinition("fixed", { model: "mock/fixed" });
   const fixed = await client.agents.upsert("fixed", { definition: "fixed" });
   assert.equal(fixed.model, "mock/fixed");
-  // A retry can see the original alias in the index if the old object's correction was interrupted.
-  await tenant.updateAgentModel(fixed.id, "camelrun/default", Date.now());
   const retried = await client.agents.upsert("fixed", {});
   assert.equal(retried.model, "mock/fixed", "initialModel never overwrites an existing snapshot");
   assert.equal(retried.summary.effectiveModel, "mock/fixed");
@@ -467,14 +544,14 @@ test("default model uses and settles the account or scoped key, and refuses a re
   assert.equal(typeof missingAccount.error === "object" && missingAccount.error?.code, "missing_provider_key");
   assert.equal(upstream.mock.callCount(), 2);
   await tenant.updateSettings({ defaultModel: null });
-  const before = await tenant.getBillingSummary();
+  const before = await tenant.getBillingPage({ limit: 50 });
   const platform = await handle.run("hello");
   assert.equal(platform.text, "platform");
   await state.drain();
   const charge = settle.mock.calls.find(call => call.arguments[0].refId === "run:" + platform.id)?.arguments[0];
   assert.equal(charge?.model, "azure/gpt-6.1-terra");
   assert.ok(charge && !charge.byok && charge.costUsd > 0);
-  const after = await tenant.getBillingSummary();
+  const after = await tenant.getBillingPage({ limit: 50 });
   assert.ok(Math.abs(before.balanceUsd - after.balanceUsd - charge.costUsd) < 1e-6);
   assert.equal(after.starterCreditUsd, before.starterCreditUsd);
   assert.equal(getMe.mock.callCount(), 0);
@@ -568,31 +645,26 @@ test("a queued default-following turn refreshes its model and key after its leas
   assert.deepEqual(db.prepare("SELECT run_id FROM active_leases").all().map(r => r.run_id), ["other"]);
 });
 
-test("forked and delegated children inherit their parent's default across AgentDO versions", async t => {
-  for (const oldChild of [true, false]) {
-    await t.test(oldChild ? "old child" : "current child", async t => {
-      const { env, tenant } = await setup(t, 5);
-      env.ALLOW_DEV_VAULT_SECRET = "1";
-      const concrete = "mock/account";
-      await tenant.updateSettings({ defaultModel: concrete });
-      const { states, get } = bindTestAgents(t, env, id => oldChild && id !== "parent");
-      const parent = get("parent");
-      await parent.initAgent({ tenantId: "test", id: "parent", key: "parent", model: concrete, followsDefault: true, keyScope: "parent-keys", builtins: ["delegate"] });
-      await parent.forkAgent({ key: "fork", forkRepo: false });
-      const run = await parent.startRun({ prompt: 'Start a child [CALL:spawn_agent {"prompt":"hello","key":"delegated"}]', wait: true });
-      assert.equal(run.status, "completed", JSON.stringify(run.error));
-      for (const state of states.values()) await state.drain();
-      for (const key of ["fork", "delegated"]) {
-        const indexed = await tenant.resolveAgent(key);
-        assert.ok(indexed, key);
-        const expected = oldChild ? concrete : "camelrun/default";
-        assert.equal(indexed.model, expected, key);
-        assert.equal(indexed.keyScope, "parent-keys", key);
-        const state = await get(indexed.id).getState();
-        assert.equal(state.model, concrete, key);
-        assert.equal(Boolean(state.followsDefault), !oldChild, key);
-      }
-    });
+test("forked and delegated children inherit their parent's default", async t => {
+  const { env, tenant } = await setup(t, 5);
+  env.ALLOW_DEV_VAULT_SECRET = "1";
+  const concrete = "mock/account";
+  await tenant.updateSettings({ defaultModel: concrete });
+  const { states, get } = bindTestAgents(t, env);
+  const parent = get("parent");
+  await parent.initAgent({ tenantId: "test", id: "parent", key: "parent", model: concrete, followsDefault: true, keyScope: "parent-keys", builtins: ["delegate"] });
+  await parent.forkAgent({ key: "fork", forkRepo: false });
+  const run = await parent.startRun({ prompt: 'Start a child [CALL:spawn_agent {"prompt":"hello","key":"delegated"}]', wait: true });
+  assert.equal(run.status, "completed", JSON.stringify(run.error));
+  for (const state of states.values()) await state.drain();
+  for (const key of ["fork", "delegated"]) {
+    const indexed = await tenant.resolveAgent(key);
+    assert.ok(indexed, key);
+    assert.equal(indexed.model, "camelrun/default", key);
+    assert.equal(indexed.keyScope, "parent-keys", key);
+    const state = await get(indexed.id).getState();
+    assert.equal(state.model, concrete, key);
+    assert.equal(Boolean(state.followsDefault), true, key);
   }
 });
 
@@ -635,9 +707,9 @@ test("Luna starter draws are atomic, idempotent and only waive spillover on the 
 
   await settle("first", 0.25);
   await settle("first", 0.25);
-  assert.equal((await tenant.getBillingSummary()).starterCreditUsd, 0.75);
+  assert.equal((await tenant.getBillingPage({ limit: 50 })).starterCreditUsd, 0.75);
   await Promise.all([settle("second", 1.5), settle("third", 0.25)]);
-  const billing = await tenant.getBillingSummary();
+  const billing = await tenant.getBillingPage({ limit: 50 });
   assert.equal(billing.balanceUsd, -0.25);
   assert.equal(billing.starterCreditUsd, 0);
   assert.equal(billing.monthSpendUsd, 2);
@@ -656,7 +728,7 @@ test("BYOK draws infra credit, OpenRouter draws cash, and platform Luna spills o
   assert.equal((await tenant.getMe()).starterCreditUsd, 1);
   await settle("luna", 1.5);
   await settle("luna", 1.5);
-  const billing = await tenant.getBillingSummary();
+  const billing = await tenant.getBillingPage({ limit: 50 });
   assert.equal(billing.balanceUsd, 1.3);
   // Platform spend: $0.20 OpenRouter + $1.50 Luna ($1 starter + $0.50 cash); infra-covered BYOK stays $0 in usage_daily.
   assert.equal(billing.monthSpendUsd, 1.7);
@@ -671,7 +743,7 @@ test("billing includes every recent model and sums only the current UTC month", 
   for (let i = 0; i < 97; i++) insert.run("2026-03-01", `model/${i}`, 0.125);
   insert.run("2026-02-28", "previous month", 3);
   insert.run("2026-01-01", "outside the 31-day window", 100);
-  const billing = await tenant.getBillingSummary();
+  const billing = await tenant.getBillingPage({ limit: 50 });
   assert.equal(billing.usage.length, 98);
   assert.ok(billing.usage.some(row => row.day === "2026-02-28"));
   assert.equal(billing.monthSpendUsd, 97 * 0.125);
@@ -805,52 +877,50 @@ test("Hosted MCP and REST agree on billing and resolve the configured default fo
     return azureResponse({ type: "message", id: "m", role: "assistant", status: "completed", content: [{ type: "output_text", text: "done" }] });
   });
 
-  for (const version of ["current", "old-agent"]) {
-    const { states, get } = bindTestAgents(t, env, () => version === "old-agent");
-    const expected = version === "current" ? "camelrun/default" : STARTER_CREDIT_MODEL;
-    const stored = async (key: string, model = expected) => {
-      const entry = await tenant.resolveAgent(key);
-      assert.equal(entry?.model, model, key + " index");
-      const state = await get(entry!.id).getState();
-      assert.equal(state.model, model === "camelrun/default" ? STARTER_CREDIT_MODEL : model, key + " config");
-      assert.equal(Boolean(state.followsDefault), model === "camelrun/default", key);
-    };
+  const { states, get } = bindTestAgents(t, env);
+  const expected = "camelrun/default";
+  const stored = async (key: string, model = expected) => {
+    const entry = await tenant.resolveAgent(key);
+    assert.equal(entry?.model, model, key + " index");
+    const state = await get(entry!.id).getState();
+    assert.equal(state.model, model === "camelrun/default" ? STARTER_CREDIT_MODEL : model, key + " config");
+    assert.equal(Boolean(state.followsDefault), model === "camelrun/default", key);
+  };
 
-    const mcpKey = `mcp-${version}`;
-    assert.equal((await callTool("upsert_agent", { key: mcpKey })).model, expected);
-    await stored(mcpKey);
-    await callTool("configure_agent", { agent: mcpKey, model: platform });
-    await stored(mcpKey, platform);
-    await callTool("configure_agent", { agent: mcpKey, model: "camelrun/default" });
-    await stored(mcpKey);
+  const mcpKey = "mcp-current";
+  assert.equal((await callTool("upsert_agent", { key: mcpKey })).model, expected);
+  await stored(mcpKey);
+  await callTool("configure_agent", { agent: mcpKey, model: platform });
+  await stored(mcpKey, platform);
+  await callTool("configure_agent", { agent: mcpKey, model: "camelrun/default" });
+  await stored(mcpKey);
 
-    const restKey = `rest-${version}`;
-    const url = "https://test/v2/agents/" + restKey;
-    const created = await app.fetch(new Request(url, { method: "PUT", headers, body: "{}" }), env, ctx);
-    assert.equal(created.status, 201);
-    await stored(restKey);
-    const patch = async (model: string, expectedModel: string) => {
-      const res = await app.fetch(new Request(url + "/model", { method: "PATCH", headers,
-        body: JSON.stringify({ model, expectedModel }) }), env, ctx);
-      assert.equal(res.status, 200);
-      return (await res.json() as { model: string }).model;
-    };
-    assert.equal(await patch(platform, expected), platform);
-    assert.equal(await patch("camelrun/default", platform), expected);
-    await stored(restKey);
+  const restKey = "rest-current";
+  const url = "https://test/v2/agents/" + restKey;
+  const created = await app.fetch(new Request(url, { method: "PUT", headers, body: "{}" }), env, ctx);
+  assert.equal(created.status, 201);
+  await stored(restKey);
+  const patch = async (model: string, expectedModel: string) => {
+    const res = await app.fetch(new Request(url + "/model", { method: "PATCH", headers,
+      body: JSON.stringify({ model, expectedModel }) }), env, ctx);
+    assert.equal(res.status, 200);
+    return (await res.json() as { model: string }).model;
+  };
+  assert.equal(await patch(platform, expected), platform);
+  assert.equal(await patch("camelrun/default", platform), expected);
+  await stored(restKey);
 
-    const channelKey = `channel-${version}`;
-    await ensureChannelAgent(env, channel, channelKey);
-    await stored(channelKey);
-    const getMe = t.mock.method(tenant, "getMe");
-    await ensureChannelAgent(env, channel, channelKey);
-    assert.equal(getMe.mock.callCount(), version === "current" ? 0 : 1);
-    getMe.mock.restore();
-    const agent = get((await tenant.resolveAgent(restKey))!.id);
-    const run = await agent.startRun({ prompt: "hello", wait: true });
-    assert.equal(run.status, "completed", JSON.stringify(run.error));
-    for (const state of states.values()) await state.drain();
-  }
+  const channelKey = "channel-current";
+  await ensureChannelAgent(env, channel, channelKey);
+  await stored(channelKey);
+  const getMe = t.mock.method(tenant, "getMe");
+  await ensureChannelAgent(env, channel, channelKey);
+  assert.equal(getMe.mock.callCount(), 0);
+  getMe.mock.restore();
+  const agent = get((await tenant.resolveAgent(restKey))!.id);
+  const run = await agent.startRun({ prompt: "hello", wait: true });
+  assert.equal(run.status, "completed", JSON.stringify(run.error));
+  for (const state of states.values()) await state.drain();
 });
 
 test("a warmed REST run updates the directory without a second usage charge", async t => {
@@ -934,7 +1004,7 @@ test("platform runs and decisions refuse a reached cap and admit default Luna wh
     await tenant.updateSettings({ defaultModel: null });
   }
   assert.equal(calls, 4);
-  const billing = await tenant.getBillingSummary();
+  const billing = await tenant.getBillingPage({ limit: 50 });
   assert.equal(billing.balanceUsd, 0);
   assert.ok(billing.starterCreditUsd < 0.75);
 });
@@ -1118,7 +1188,7 @@ test("post-grant Luna debt and usage totals are independent of which subsequent 
     assert.equal((await tenant.getMe()).balanceUsd, 0);
     await settle("a", costs[0]!);
     await settle("b", costs[1]!);
-    const billing = await tenant.getBillingSummary();
+    const billing = await tenant.getBillingPage({ limit: 50 });
     assert.equal(billing.balanceUsd, -0.4);
     assert.equal(billing.monthSpendUsd, 1.6);
   }
@@ -1258,10 +1328,10 @@ test("paid tools use their owning run's funding and direct tools require cash", 
       (id, provider, engine, remote_id, status, run_id, emulation_json, idle_ms, created_at, acquired_at, last_used_at)
       VALUES (?, 'cloudflare', 'chromium', ?, 'open', ?, '{}', 1000, ?4, ?4, ?4)`).run(run, run, run, openedAt);
   }
-  const before = await tenant.getBillingSummary();
+  const before = await tenant.getBillingPage({ limit: 50 });
   await manager.reap();
   await state.drain();
-  const after = await tenant.getBillingSummary();
+  const after = await tenant.getBillingPage({ limit: 50 });
   // Opened before rates were captured (no usd_per_hour on the row): billed at the $0.09 they opened under.
   assert.equal(after.starterCreditUsd, before.starterCreditUsd - 0.09);
   assert.equal(after.balanceUsd, before.balanceUsd - 0.09);
@@ -1272,7 +1342,7 @@ test("paid tools use their owning run's funding and direct tools require cash", 
     VALUES ('luna-new', 'cloudflare', 'chromium', 'luna-new', 'open', 'luna', '{}', 1000, ?1, ?1, ?1, 0.12)`).run(openedAt);
   await manager.reap();
   await state.drain();
-  const later = await tenant.getBillingSummary();
+  const later = await tenant.getBillingPage({ limit: 50 });
   assert.equal(Number((after.starterCreditUsd - later.starterCreditUsd).toFixed(8)), 0.12);
 });
 
@@ -1296,14 +1366,14 @@ test("a standalone compaction's paid responses each settle once, replays include
     return settleUsage(input);
   });
   const pending = t.mock.method(tenant, "owePendingCost", async () => ({ ok: true }));
-  const before = await tenant.getBillingSummary();
+  const before = await tenant.getBillingPage({ limit: 50 });
   const events = [chunk(0, 0.01), chunk(1, 0.02), chunk(2, 0.04)];
   for (const ev of events) await engine.handleBillingUsage(ev);
   await state.drain();
   // Delivery and the hook replayed: nothing more is charged or counted.
   for (const ev of events) await engine.handleBillingUsage(ev);
   await state.drain();
-  const after = await tenant.getBillingSummary();
+  const after = await tenant.getBillingPage({ limit: 50 });
   assert.equal(Number((after.monthSpendUsd - before.monthSpendUsd).toFixed(8)), 0.07);
   const usage = (await tenant.getUsageDays(1)).filter((row) => row.model === STARTER_CREDIT_MODEL);
   assert.equal(usage.reduce((n, row) => n + row.input, 0), 6_000);
@@ -1420,13 +1490,13 @@ test("a resumed run keeps the payer it started with; the next run uses a key add
       assert.notEqual(parked.usage.byok, true);
       // While it waits, the tenant adds its own key.
       await tenant.setProviderSecret(c.provider, "tenant-fixture", "https://tenant.example.test", undefined, { apiStyle: "openai-responses" });
-      const before = await tenant.getBillingSummary();
+      const before = await tenant.getBillingPage({ limit: 50 });
       const resumed = await agent.respondToInput(parked.inputs[0]!.id, { answer: "yes", wait: true });
       assert.equal(resumed.status, "completed", JSON.stringify(resumed.error));
       await state.drain();
       assert.deepEqual(hosts, [c.platformHost, c.platformHost], "the resumed call went to the platform's endpoint");
       assert.notEqual(resumed.usage.byok, true);
-      const after = await tenant.getBillingSummary();
+      const after = await tenant.getBillingPage({ limit: 50 });
       assert.ok(after.monthSpendUsd > before.monthSpendUsd, "and was debited to platform credit");
 
       calls = 1;

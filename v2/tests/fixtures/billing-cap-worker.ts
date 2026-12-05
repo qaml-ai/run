@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { DurableObject } from "cloudflare:workers";
 import app, { TenantDO as BaseTenantDO } from "../../worker/src/index.ts";
 import { mintTenantApiKey, sha256Hex } from "../../worker/src/crypto.ts";
 import type { Env } from "../../worker/src/types.ts";
@@ -7,7 +6,7 @@ export { SignupGuardDO } from "../../worker/src/index.ts";
 
 // Fix the billing month and its next UTC reset.
 Date.now = () => Date.UTC(2026, 11, 2, 12);
-type FixtureEnv = Env & { BILLING_CASE: BillingCase; LEGACY: DurableObjectNamespace; READ_ONLY: DurableObjectNamespace };
+type FixtureEnv = Env & { BILLING_CASE: BillingCase };
 type Reply = { status: number; body: Record<string, any> };
 
 function withTenant(env: FixtureEnv, id: string, replacement: unknown): Env {
@@ -42,17 +41,6 @@ export class TenantDO extends BaseTenantDO {
   addUsage(day: string, usd: number) {
     this.ctx.storage.sql.exec("INSERT INTO usage_daily(day,model,cost_usd) VALUES (?,?,?)", day, "mock/fixture", usd);
   }
-}
-
-export class LegacyTenantDO extends DurableObject {
-  verifyApiKey() { return { tenantId: "skew", keyId: "fixture", scopes: ["*"] }; }
-  getBillingSummary() { return { balanceUsd: 42, recent: [{ id: "entry" }] }; }
-  getInfraCredit() { return { remainingUsd: 5 }; }
-}
-
-export class ReadOnlyTenantDO extends LegacyTenantDO {
-  getBillingPage() { return { recent: [{ id: "paged" }], nextCursor: null }; }
-  getBillingControls() { throw new Error("fixture controls unavailable"); }
 }
 
 function expect(reply: Reply, status: number) {
@@ -90,7 +78,6 @@ function fixture(env: FixtureEnv, ctx: ExecutionContext) {
 }
 
 type Fixture = ReturnType<typeof fixture>;
-const unavailable = "Billing settings aren't available on this account yet. Try again later today.";
 const initialControl = { selfServe: true, minUsd: 1, maxUsd: 10000 };
 
 const cases = {
@@ -296,19 +283,8 @@ const cases = {
     assert.deepEqual(await fresh.stub.listOpsAudit(), []);
   },
 
-  async rollout({ env, account, mixed, route }: Fixture) {
-    const a = await account("skew");
-    const legacy = env.LEGACY.getByName("skew");
-    const old = mixed(a.id, legacy);
-    assert.deepEqual(expect(await route("billing", "GET", a.token, undefined, old), 200),
-      { balanceUsd: 42, infraCreditUsd: 5, recent: [{ id: "entry" }] });
-    error(await a.patch({ monthlyCapUsd: 90 }, a.token, old), 503, "billing_settings_unavailable", unavailable);
-    const readOnly = mixed(a.id, env.READ_ONLY.getByName(a.id));
-    assert.deepEqual(expect(await route("billing", "GET", a.token, undefined, readOnly), 200),
-      { recent: [{ id: "paged" }], nextCursor: null, infraCreditUsd: 5 });
-    error(await a.patch({ monthlyCapUsd: 90 }, a.token, readOnly),
-      503, "billing_settings_unavailable", unavailable);
-
+  async rollout({ account, route }: Fixture) {
+    const a = await account("cap");
     await a.stub.addCredits({ refId: "grant:first", amountUsd: 1, kind: "grant" });
     await a.stub.addCredits({ refId: "grant:second", amountUsd: 2, kind: "grant" });
     assert.deepEqual((await a.get()).monthlyCapControl, initialControl);

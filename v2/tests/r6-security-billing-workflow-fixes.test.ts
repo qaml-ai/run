@@ -579,6 +579,7 @@ describe("B3: stateless run default maxSteps cap, mid-run spend/balance caps, an
       async getProfile() {
         return { id: "t_r6_srun", balanceUsd: tenantBalanceUsd };
       },
+      async admitAbuseRun() {},
       async getProviderSecret() {
         return null;
       },
@@ -1834,14 +1835,10 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
       ["Webhook delivery record failed", "Webhook delivery record failed"]);
   });
 
-  it("reports an unknown test target or unavailable lookup without sending", async (t) => {
-    const { env, item, tenant } = await webhookFixture();
+  it("reports an unknown test target without sending", async (t) => {
+    const { env, item } = await webhookFixture();
     const send = t.mock.method(globalThis, "fetch", async () => new Response());
     await assert.rejects(sendWebhookTest(env, item.tenantId, "missing"), apiError(404, "not_found"));
-    t.mock.method(tenant, "getWebhookTarget", async () => {
-      throw new Error('RPC receiver does not implement the method "getWebhookTarget"');
-    });
-    await assert.rejects(sendWebhookTest(env, item.tenantId, "wh_1"), apiError(503, "webhook_test_unavailable"));
     assert.equal(send.mock.callCount(), 0);
   });
 
@@ -1875,16 +1872,12 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
     assert.deepEqual(updated, { id, url, events: [" run.completed "], enabled: false, createdAt: 1 });
   });
 
-  it("maps a missing webhook or update RPC and preserves other update errors", async (t) => {
+  it("maps a missing webhook and preserves other update errors", async (t) => {
     const { env, item, tenant } = await webhookFixture();
     const update = (id: string) => updateWebhookRecord(env, item.tenantId, id, { enabled: true });
     await assert.rejects(update("missing"), apiError(404, "not_found"));
-    const rpc = t.mock.method(tenant, "updateWebhook", async () => {
-      throw new Error('RPC receiver does not implement the method "updateWebhook"');
-    });
-    await assert.rejects(update("wh_1"), apiError(503, "webhook_update_unavailable"));
     const other = new Error("storage unavailable");
-    rpc.mock.mockImplementation(async () => { throw other; });
+    t.mock.method(tenant, "updateWebhook", async () => { throw other; });
     await assert.rejects(update("wh_1"), err => err === other);
   });
 

@@ -33,7 +33,7 @@ globalThis.fetch = (input, options) => {
     : upstream(request);
 };
 `);
-  const bindings = [["TENANT_DO", "TenantDO"], ["LEGACY", "LegacyTenantDO"], ["AGENT_DO", "AgentDO"], ["VOICE_CALL_DO", "VoiceCallDO"]];
+  const bindings = [["TENANT_DO", "TenantDO"], ["AGENT_DO", "AgentDO"], ["VOICE_CALL_DO", "VoiceCallDO"]];
   const config = join(dir, "wrangler.json");
   writeFileSync(config, JSON.stringify({
     name: "auto-top-up-test", main: "wrapper.ts", compatibility_date: "2026-11-05",

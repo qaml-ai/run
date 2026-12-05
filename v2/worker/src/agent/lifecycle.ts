@@ -1,4 +1,4 @@
-// AgentDO init, model and spend-limit updates, fork seeding, state and support probes.
+// AgentDO init, model and spend-limit updates, fork seeding and state.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import type { EntryRecord } from "@earendil-works/pi-durable";
@@ -11,9 +11,7 @@ import { getTenantStub } from "../tenant-do.ts";
 import { ApiError, normalizeCompactOnIdleConfig, type AgentConfig, type CompactOnIdleConfig, type RunRecord, type StartRunHints, type StartRunInput } from "../types.ts";
 import { hasWorkspacePolicy, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
-import { SANDBOX_POLICY_VERSION } from "../lib/sandbox-policy.ts";
-import { WEB_TOOLS_POLICY_VERSION } from "../lib/web-tool-policy.ts";
-import { HISTORY_BUILTIN_VERSION, normalizeHistoryConfig } from "../lib/agent-policy.ts";
+import { normalizeHistoryConfig } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { noteConfigEdit } from "./followup.ts";
@@ -333,7 +331,7 @@ export async function seedFork(t: Agent, payload: {
     piEntries: EntryRecord[];
     entryMeta?: ForkEntryMeta[];
     page?: { first: boolean; last: boolean };
-  }): Promise<{ seeded: true; followsDefault?: boolean }> {
+  }): Promise<{ seeded: true }> {
   t.assertNotDeleting();
   t.ensureSql();
   const cfg: AgentConfig = { ...(await sealConfigHeaders(t.env, payload.config.tenantId, payload.config)), engine: "pi" };
@@ -347,7 +345,7 @@ export async function seedFork(t: Agent, payload: {
   }
   await t.ensurePiEngine().seedForkEntries(cfg, payload.piEntries, payload.entryMeta, page);
   if (page.last) t.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = 'fork_seeding'`);
-  return { seeded: true, ...(payload.followsDefault && { followsDefault: t.requireConfig().model === "camelrun/default" }) };
+  return { seeded: true };
 }
 
 export async function getState(t: Agent, defaultModel?: string): Promise<
@@ -440,30 +438,4 @@ export async function warm(t: Agent, persist = false): Promise<{ configured: boo
   if (!persist) return { configured: t.sqlReady && t.readConfigOrNull() !== null };
   t.ensureSql();
   return { configured: t.readConfigOrNull() !== null };
-}
-
-/** The sandbox policies this code applies (`lib/sandbox-policy.ts`); code from before them has no such method. */
-export async function sandboxPolicySupport(t: Agent): Promise<{ version: number }> {
-  return { version: SANDBOX_POLICY_VERSION };
-}
-
-/**
- * 1: the history tools, on for every agent unless `history: { enabled: false }` (`lib/agent-policy.ts` asks before
- * sending an explicit `history`); code from before has no such method and would drop the field.
- */
-export async function historySupport(t: Agent): Promise<{ version: number }> {
-  return { version: HISTORY_BUILTIN_VERSION };
-}
-
-/** The per-tool web options this code applies (`lib/web-tool-policy.ts`); code from before them has no such method. */
-export async function webToolsSupport(t: Agent): Promise<{ version: number }> {
-  return { version: WEB_TOOLS_POLICY_VERSION };
-}
-
-/**
- * 1: `whileRunning: "steer"` with `supersedeInputs: false` joins a turn parked on a pending input. Code from before
- * has no such method, and would queue the message as a turn of its own: callers ask first.
- */
-export async function parkedSteerSupport(t: Agent): Promise<{ version: number }> {
-  return { version: 1 };
 }
