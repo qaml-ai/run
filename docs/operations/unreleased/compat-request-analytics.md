@@ -1,0 +1,3 @@
+### Vendor facade requests in Analytics Engine
+
+Every request to the Claude Managed Agents facade (`/anthropic`) and the OpenAI Agents facade (`/openai/v1`) now writes a `compat_request` point to `camelrun_runs_prod`: the vendor, the route template (never a raw path with ids), the method, the HTTP status, the error code or not-supported reason, the verified tenant and the latency. It never records a body, header, query string or content. A Managed Agents import dry run also records what it found not ready, by kind (`compat_import_gap`). Columns and a ready-to-run query for the top unsupported or 404 routes by tenant count are in `v2/docs/MONITORING.md` (Vendor facade requests).

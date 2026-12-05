@@ -30,10 +30,12 @@
 import { waitForAgentDeletion, type AgentDeletionStatus } from "../../agent-deletion.ts";
 import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
+import { routePath } from "hono/route";
 import { getAgentStub, type WorkspaceSetupResult } from "../../agent-do.ts";
 import { startPreparedRun } from "../../agent-run-start.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
 import { randomId } from "../../crypto.ts";
+import { recordCamelRunAnalytics } from "../../analytics.ts";
 import type { upsertKeyedAgent } from "../../index.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
 import { isSealedHeaderValue } from "../../lib/tool-header-seal.ts";
@@ -54,8 +56,10 @@ import {
 } from "../../lib/network-policy.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, parseUserContent, type StoredImage } from "./content.ts";
 import { deleteFile, isExpired, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresIn, publishSessionOutputs, putFile, putMountedCopy, readFileBytes, readOutputBytes, validateFilename, type FileDoc } from "./files.ts";
-import { CompatError, errorResponse, invalid, newRequestId, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
+import { CompatError, errorResponse, invalid, newRequestId, NOT_SUPPORTED_PREFIX, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
+import { noteCompatError, noteCompatTenant, recordCompatRequest, ROUTE_NOT_FOUND_CODE } from "../request-analytics.ts";
 import { anthropicApiOrigin, importFromAnthropic } from "./importer.ts";
+import { importGaps } from "./import-report.ts";
 import { SessionEventCursor, type SessionEventSource } from "./stream.ts";
 import {
   advanceTail,
@@ -2557,6 +2561,30 @@ async function streamSession(
 
 // ---- App ----
 
+/** `waitUntil` of the request's execution context, when it has one (Hono throws on `executionCtx` without). */
+function waitUntilOf(c: C): ((p: Promise<unknown>) => void) | undefined {
+  try {
+    const exec = c.executionCtx;
+    return (p) => exec.waitUntil(p);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What a thrown error answered, for the request's `compat_request` point: a not-supported answer with what was not
+ * supported, a camelRun error by its code (`monthly_cap_exceeded`), any other by its Anthropic error type.
+ */
+function noteError(c: C, err: unknown): void {
+  if (err instanceof CompatError) {
+    if (err.message.startsWith(NOT_SUPPORTED_PREFIX)) noteCompatError(c.req.raw, null, err.message.slice(NOT_SUPPORTED_PREFIX.length));
+    else noteCompatError(c.req.raw, err.type);
+    return;
+  }
+  const code = (err as { code?: unknown } | null)?.code;
+  noteCompatError(c.req.raw, typeof code === "string" ? code : null);
+}
+
 /** Managed Agents answers 400 when a memory store call names both betas; so does the facade (it requires neither). */
 async function memoryBetaGuard(c: C, next: () => Promise<void>): Promise<Response | void> {
   if (memory.bothBetas(c.req.header("anthropic-beta"))) {
@@ -2597,13 +2625,25 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         c.res = new Response(c.res.body, { status: c.res.status, statusText: c.res.statusText, headers });
       }
     }
+    const ms = Date.now() - started;
     console.log({
       message: "anthropic compat request",
       request_id: requestId,
       method: c.req.method,
       path: c.req.path.slice(0, 200),
       status: c.res.status,
-      ms: Date.now() - started,
+      ms,
+    });
+    if (tenantId) noteCompatTenant(c.req.raw, tenantId);
+    recordCompatRequest(c.env, waitUntilOf(c), {
+      vendor: "anthropic",
+      request: c.req.raw,
+      method: c.req.method,
+      routePath: routePath(c),
+      path: c.req.path,
+      status: c.res.status,
+      durationMs: ms,
+      fallbackErrorCode: typeForStatus,
     });
   });
   type Handler = (c: C, cma: Cma) => Promise<Response>;
@@ -2618,6 +2658,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       }
       return await handler(c, cma);
     } catch (err) {
+      noteError(c, err);
       return toErrorResponse(err, requestIds.get(c.req.raw));
     }
   };
@@ -2626,6 +2667,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     try {
       return await handler(c, await cmaCredentials(c, internal, direct));
     } catch (err) {
+      noteError(c, err);
       return toErrorResponse(err, requestIds.get(c.req.raw));
     }
   };
@@ -2633,7 +2675,10 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   const RUN = ["agent:run"];
   const WRITE = "agent:admin";
   const IMPORT = "*";
-  const unsupported = (what: string) => (c: C) => toErrorResponse(notSupported(what), requestIds.get(c.req.raw));
+  const unsupported = (what: string) => (c: C) => {
+    noteCompatError(c.req.raw, null, what);
+    return toErrorResponse(notSupported(what), requestIds.get(c.req.raw));
+  };
   /** Managed Agents webhooks for what a route did (`webhook-events.ts`), raised after the response. */
   const hook = (cma: Cma, type: CmaWebhookEvent["type"], id: string) => emitCmaWebhooksLater(cma.env, cma.exec, cma.auth.tenantId, [{ type, id }]);
 
@@ -3420,6 +3465,15 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       // `networking: limited` is enforced for every session on the environment (sessionNetwork).
       networkingEnforced: true,
     });
+    // A dry run is a migration being weighed: what it found not ready is the demand signal for the facade.
+    if (report.dry_run) {
+      for (const gap of importGaps(report)) {
+        recordCamelRunAnalytics(cma.env, {
+          event: "compat_import_gap", tenantId: cma.auth.tenantId, agentId: "anthropic",
+          model: gap.kind, status: gap.status, itemCount: gap.count,
+        });
+      }
+    }
     return c.json(report);
   }));
 
@@ -3621,6 +3675,9 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   });
   app.all("/v1/tunnels", tunnels);
   app.all("/v1/tunnels/*", tunnels);
-  app.all("*", (c) => errorResponse(404, "not_found_error", `Route not found: ${c.req.method} ${c.req.path.slice(0, 200)}`, requestIds.get(c.req.raw)));
+  app.all("*", (c) => {
+    noteCompatError(c.req.raw, ROUTE_NOT_FOUND_CODE);
+    return errorResponse(404, "not_found_error", `Route not found: ${c.req.method} ${c.req.path.slice(0, 200)}`, requestIds.get(c.req.raw));
+  });
   return app;
 }

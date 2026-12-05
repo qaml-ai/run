@@ -31,11 +31,27 @@ export type CamelRunAnalyticsEventName =
    */
   | "vm_boot"
   /** A Basin Pipelines send of the long-term copy failed (`ANALYTICS_PIPELINE`); errorSummary is the error. */
-  | "analytics_pipeline_failed";
+  | "analytics_pipeline_failed"
+  /**
+   * One request to a vendor facade (`compat/request-analytics.ts`): agentId is the vendor (anthropic, openai), runId
+   * the method, status the HTTP status, model the route template, errorCode and errorSummary the error code and a
+   * not-supported reason, durationMs the latency to the response's headers, httpStatus (double12) the status again.
+   */
+  | "compat_request"
+  /**
+   * What a Managed Agents import dry run found not ready (`compat/anthropic/import-report.ts`), one point per kind:
+   * agentId the vendor, model the kind (`item:<kind>`, `tool:<kind>`, `model:<anthropic model>`), status
+   * needs_action, skipped or dropped, itemCount (double12) how many.
+   */
+  | "compat_import_gap";
 
 export type CamelRunAnalyticsStatus =
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
-  | "cold" | "limited" | "environment" | "blocked";
+  | "cold" | "limited" | "environment" | "blocked"
+  /** compat_request: the HTTP status. */
+  | `${number}`
+  /** compat_import_gap: the not-ready items' status. */
+  | "needs_action" | "skipped" | "dropped";
 
 export interface CamelRunAnalyticsEvent {
   event: CamelRunAnalyticsEventName;
@@ -63,6 +79,8 @@ export interface CamelRunAnalyticsEvent {
   imageCount?: number;
   /** run_report_flush: the reports in the call, in double12. An event has this or phaseMs, not both. */
   itemCount?: number;
+  /** compat_request: the HTTP status, in double12. */
+  httpStatus?: number;
   /** Extra doubles after double11, for events with their own phase split (vm_boot; see logVmBoot). At most 9. */
   phaseMs?: number[];
   /**
@@ -122,6 +140,8 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   analytics_pipeline_failed: "error",
   event_dead_lettered: "error",
   critical_signal: "error",
+  compat_request: "200",
+  compat_import_gap: "needs_action",
 };
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */
@@ -264,6 +284,7 @@ function pipelineOf(target: AnalyticsTarget): Pipeline<CamelRunAnalyticsRecord> 
  *              filesChangedCount, imageCount, agentMs.
  * double12..20: event-specific. run_report_flush: double12 = itemCount (reports in the call). vm_boot: phaseMs
  *               (see logVmBoot). canary_check first_command: phaseMs (see canary.ts firstCommandCheck).
+ *               compat_request: double12 = HTTP status. compat_import_gap: double12 = itemCount.
  *               run_completed, run_failed, run_cancelled (from 2026-12-04, `SPEED_EVENTS`): double12 = vmBootMs,
  *               double13 = environmentWaitMs, double14 = firstToolMs, double15 = firstTokenMs (ms from the run's
  *               start; -1 = never reached).
@@ -325,7 +346,9 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
         finite(input.filesChangedCount),
         finite(input.imageCount),
         finite(input.agentMs),
-        ...(input.itemCount !== undefined
+        ...(input.httpStatus !== undefined
+          ? [finite(input.httpStatus)]
+          : input.itemCount !== undefined
           ? [finite(input.itemCount)]
           : runSpeed
             ? [finite(input.vmBootMs), finite(input.environmentWaitMs), msOrNone(input.firstToolMs), msOrNone(input.firstTokenMs)]

@@ -105,6 +105,15 @@ Other events reuse `double12`..`double20` for their own phases: `vm_boot` (one p
 `canary_check` with `blob3 = 'canary:first_command'` (`double12` create to first command, `double13` firstToolMs,
 `double14` vmBootMs, `double15` firstTokenMs, `blob15`/`blob16` as on runs).
 
+Vendor facade requests (from 2026-12-05): `compat_request`, one per request to `/anthropic` or `/openai/v1`:
+`blob3` vendor (`anthropic`/`openai`), `blob4` method, `blob5` HTTP status (text; `double12` the same number),
+`blob6` route template (`/v1/sessions/:id/events`; `unmatched:/v1/foo/:id` when no route matched, ids replaced),
+`blob7` error code on 4xx/5xx (`not_supported`, `route_not_found`, a camelRun code, else the vendor's code or type),
+`blob8` the not-supported reason with ids, numbers and quoted values removed, `double1` ms to response headers,
+`index1`/`blob2` the verified tenant (`""` without one). `compat_import_gap`: one per kind a Managed Agents import dry
+run found not ready, `blob6` `item:<kind>`/`tool:<kind>`/`model:<name>`, `blob5` `needs_action`/`dropped`,
+`double12` count. Never bodies or raw paths. Details: `v2/docs/MONITORING.md#vendor-facade-requests`.
+
 Speed columns: AgentDOs pick up new code up to 24 h after a deploy, so select `blob15 != ''` to read only rows that
 have them, and filter `double14 >= 0` / `double15 >= 0` for runs that reached a tool or a token. The ops `speed`
 report (`v2/worker/src/speed.ts`, `v2/docs/MONITORING.md#speed`) runs these as p50/p90/p99 over 1 h, 24 h and 7 d.
@@ -223,6 +232,26 @@ WHERE timestamp >= NOW() - INTERVAL '24' HOUR
 GROUP BY event, error_code, error_summary
 ORDER BY events DESC
 LIMIT 30
+SQL
+```
+
+### Top unsupported or 404 facade routes by tenant count (30d)
+
+The demand signal for the vendor facades: what customers' SDKs call that camelRun does not serve. `404` also counts
+routes that matched but named a missing object; add `AND blob7 NOT IN ('not_found_error', 'not_found')` to drop them.
+
+```bash
+node .agents/skills/cloudflare-analytics-engine/scripts/query.mjs <<'SQL'
+SELECT blob3 AS vendor, blob4 AS method, blob6 AS route, blob7 AS code, blob8 AS reason,
+       COUNT(DISTINCT index1) AS tenants, SUM(_sample_interval) AS requests
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '30' DAY
+  AND blob1 = 'compat_request'
+  AND (blob7 IN ('not_supported', 'route_not_found') OR blob5 = '404')
+  AND index1 != ''
+GROUP BY vendor, method, route, code, reason
+ORDER BY tenants DESC, requests DESC
+LIMIT 50
 SQL
 ```
 
