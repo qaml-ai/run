@@ -256,10 +256,11 @@ func (p *prefetcher) run() {
 		}()
 	}
 	wg.Wait()
+	finished := p.ctx.Err() == nil
 	p.cancel()
 	p.mu.Lock()
 	p.stats.ElapsedMs = time.Since(p.start).Milliseconds()
-	if p.stopReason == "" && p.ctx.Err() == nil {
+	if p.stopReason == "" && finished {
 		p.stats.State = "done"
 	} else {
 		p.stats.State = "stopped"
