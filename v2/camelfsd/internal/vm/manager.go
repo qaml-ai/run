@@ -356,11 +356,7 @@ func (m *Manager) BootOrReuse(ctx context.Context, req BootVMRequest) (*BootVMRe
 
 	vmID := store.RandomID("vm")
 	spec := StartSpec{VMID: vmID, VCPUs: vcpus, MemoryMiB: memMiB, Env: req.Env}
-	if _, firecracker := m.driver.(*FirecrackerDriver); firecracker {
-		_, spec.Tree, err = m.repo.LoadCommitTree(ctx, leaseRes.Commit)
-	} else {
-		_, spec.Files, err = m.repo.LoadCommitFiles(ctx, leaseRes.Commit)
-	}
+	_, spec.Files, err = m.repo.LoadCommitFiles(ctx, leaseRes.Commit)
 	var hostID string
 	if err == nil {
 		hostID, err = m.driver.Start(ctx, spec)
@@ -369,7 +365,7 @@ func (m *Manager) BootOrReuse(ctx context.Context, req BootVMRequest) (*BootVMRe
 		_, _ = m.repo.LeaseRef(ctx, lineage, repo.LeaseRequest{Ref: ref, Holder: holder, Release: true})
 		return nil, err
 	}
-	if hostID != "" && hostID != "local" && hostID != firecrackerHost {
+	if hostID != "" && hostID != "local" {
 		m.hostMux.BindVMHost(vmID, hostID)
 	}
 

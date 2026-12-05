@@ -97,8 +97,8 @@ Start here when you pick this repo up on a fresh machine.
 - camelFS is `CAMELFS_BACKEND=cloudflare` in every deployed config: refs and objects in `CamelfsLineageDO` (SQLite
   write-through, async R2 outbox), workspace shells in `CamelfsContainerDO` (Cloudflare Containers,
   `scheduling_policy: durable_object`, image `v2/camelfsd/Dockerfile.cf-container`: read-only lazy FUSE lower layer,
-  tmpfs upper layer, kernel overlayfs; a checkpoint walks only the upper layer). The `--backend=aws` store and the
-  Firecracker VM driver remain in `v2/camelfsd` but nothing deployed uses them.
+  tmpfs upper layer, kernel overlayfs; a checkpoint walks only the upper layer). The AWS store and the Firecracker VM
+  driver were removed from `v2/camelfsd` on 2026-12-05.
 - v1 data moves into v2 through `POST /v2/agents/:idOrKey/import-history` (2026-11-27) and the admin `migrate-pi`
   sweep (2026-11-24). Camel Bots builders were staged and switched to v2 on 2026-11-19.
 - Voice runs on `VoiceCallDO`: client-held OpenAI Realtime (WebRTC) and ElevenLabs calls, Azure OpenAI Realtime GA
