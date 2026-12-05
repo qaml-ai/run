@@ -121,6 +121,7 @@ export class AgentDO extends DurableObject<Env> {
     lineage: string;
     branch: string;
   }> { return workspace.ensureAgentRepository(agent(this)); }
+  protected createReservedLineage(): Promise<{ lineage: string; defaultRef: string; commit: string }> { return workspace.createReservedLineage(agent(this)); }
   ensureAgentLineage(): Promise<{ lineage: string; branch: string }> { return workspace.ensureAgentLineage(agent(this)); }
   private syncWorkspaceAccess(lineage: string): Promise<void> { return workspace.syncWorkspaceAccess(agent(this), lineage); }
   private resolveAgentRepository(): Promise<{

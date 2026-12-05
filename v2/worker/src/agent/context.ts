@@ -99,6 +99,7 @@ export interface AgentInternals {
   readSetupDone: Method<typeof workspace.readSetupDone>;
   syncWorkspaceAccess: Method<typeof workspace.syncWorkspaceAccess>;
   resolveAgentRepository: Method<typeof workspace.resolveAgentRepository>;
+  createReservedLineage: Method<typeof workspace.createReservedLineage>;
   nextEventSeq: Method<typeof events.nextEventSeq>;
   dispatchLiveEvent: Method<typeof events.dispatchLiveEvent>;
   broadcastEphemeralEvent: Method<typeof events.broadcastEphemeralEvent>;

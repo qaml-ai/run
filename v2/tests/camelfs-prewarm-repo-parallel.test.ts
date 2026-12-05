@@ -152,6 +152,7 @@ function fakeAgent(env: Record<string, unknown>) {
   };
   t.ensureAgentRepository = () => workspace.ensureAgentRepository(t as never);
   t.resolveAgentRepository = () => workspace.resolveAgentRepository(t as never);
+  t.createReservedLineage = () => workspace.createReservedLineage(t as never);
   return { t, kv, cfg: () => cfg };
 }
 

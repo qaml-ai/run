@@ -164,7 +164,7 @@ export async function resolveAgentRepository(t: Agent): Promise<{
     const startedAt = Date.now();
     // The agent creates its lineage itself, under the id it keeps (createReservedLineage), so a prewarm can boot on
     // it while the TenantDO records the repo (ensureAgentLineage). The TenantDO only records it.
-    const own = await createReservedLineage(t);
+    const own = await t.createReservedLineage();
     // One call creates the repo and points the agent's index row at it.
     const created: { repoId: string; lineage: string; defaultRef: string; agentIndexed?: boolean } =
       await stub.createRepo({
@@ -235,7 +235,7 @@ export async function ensureAgentLineage(t: Agent): Promise<{ lineage: string; b
     const repo = await t.ensureAgentRepository();
     return { lineage: repo.lineage, branch: repo.branch };
   }
-  const own = await createReservedLineage(t);
+  const own = await t.createReservedLineage();
   await t.syncWorkspaceAccess(own.lineage);
   return { lineage: own.lineage, branch: cfg.branch || own.defaultRef };
 }
