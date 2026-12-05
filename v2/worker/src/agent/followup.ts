@@ -68,7 +68,7 @@ function canonicalConfig(value: unknown): string {
  * An existing agent's config was written through initAgent (an owner's update, or an upsert by key that may change
  * nothing). Recorded as an edit only when the config changed, and only for allowlisted tenants.
  */
-export function noteConfigEdit(t: Agent, before: unknown, after: { tenantId: string }, at = Date.now()): void {
+export function noteConfigEdit<T extends { tenantId: string }>(t: Agent, before: unknown, after: T, at = Date.now()): void {
   try {
     if (!runFollowupEnabled(t.env, after.tenantId)) return;
     if (canonicalConfig(before) === canonicalConfig(after)) return;
