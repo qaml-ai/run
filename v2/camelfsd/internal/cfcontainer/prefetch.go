@@ -19,7 +19,7 @@ import (
 // Order: directory locality (a depth-first walk of the tree), and the directory a reader is waiting on first: a
 // read that misses moves its directory's subtree to the front (the newest miss first), since a reader importing a
 // package reads its siblings next. Bounds: bytes, time, free disk and Concurrency. On-demand reads never queue behind
-// it: they make their own request, and while one is in flight at most one prefetch request starts.
+// it: they make their own request, and while one is in flight the prefetch keeps to half its requests.
 
 // BatchBlobFetcher fetches many blobs in one request.
 type BatchBlobFetcher interface {
@@ -38,7 +38,7 @@ type PrefetchConfig struct {
 	MaxBytes int64
 	// MaxDuration stops it after this long.
 	MaxDuration time.Duration
-	// Concurrency is the most prefetch requests in flight (one while an on-demand fetch is).
+	// Concurrency is the most prefetch requests in flight (half of it while an on-demand fetch is).
 	Concurrency int
 	// BatchMaxBlobs and BatchMaxBytes bound one batch request (by the tree's sizes).
 	BatchMaxBlobs int
@@ -56,9 +56,9 @@ func DefaultPrefetchConfig() PrefetchConfig {
 	return PrefetchConfig{
 		MaxBytes:          2 << 30,
 		MaxDuration:       10 * time.Minute,
-		Concurrency:       4,
-		BatchMaxBlobs:     128,
-		BatchMaxBytes:     4 << 20,
+		Concurrency:       6,
+		BatchMaxBlobs:     64,
+		BatchMaxBytes:     2 << 20,
 		SingleMinBytes:    1 << 20,
 		SingleConcurrency: 8,
 		MinFreeBytes:      1 << 30,
@@ -286,7 +286,11 @@ func (p *prefetcher) next() []prefetchItem {
 		}
 		limit := p.cfg.Concurrency
 		if p.s.demandActive.Load() > 0 {
-			limit = 1 // an on-demand read is waiting on its own request: leave it the path
+			// An on-demand read is waiting on its own request: leave it room. Not all of it: a reader such as
+			// Python's import waits on one miss after another, and the prefetch (boosted to the reader's
+			// directory) is what makes its next reads hits. On the pilot, one request in flight left a cold
+			// `import pandas` at 10.7 s.
+			limit = max(1, p.cfg.Concurrency/2)
 		}
 		if p.active < limit {
 			break

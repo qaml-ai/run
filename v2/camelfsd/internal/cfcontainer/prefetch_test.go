@@ -236,3 +236,24 @@ func TestReadServesPrefetchedBlobFromDisk(t *testing.T) {
 		t.Fatalf("%d fetches for a held blob", n)
 	}
 }
+
+// A mounted commit's files keep one mtime across mounts, so bytecode compiled against them stays valid after a
+// VM restart (see LowerMtimeSec).
+func TestLowerFilesHaveFixedMtime(t *testing.T) {
+	store := newFakeBlobStore()
+	body := []byte("x = 1\n")
+	manifest := []TreeEntry{{Path: "pkg/mod.py", Type: "file", Mode: 0o644, Size: uint64(len(body)), BlobHash: store.put(body)}}
+	for i := 0; i < 2; i++ {
+		s, err := NewCowFuseServerWithConfig(manifest, store, filepath.Join(t.TempDir(), "upper"), MountConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.mu.RLock()
+		for _, p := range []string{"pkg", "pkg/mod.py"} {
+			if n := s.lookupPathLocked(p); n.mtimeSec != LowerMtimeSec || n.mtimeNsec != 0 {
+				t.Fatalf("%s mtime %d.%d, want %d", p, n.mtimeSec, n.mtimeNsec, LowerMtimeSec)
+			}
+		}
+		s.mu.RUnlock()
+	}
+}

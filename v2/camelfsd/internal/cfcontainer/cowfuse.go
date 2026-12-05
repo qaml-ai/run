@@ -313,6 +313,14 @@ func normalizeEntryMode(e TreeEntry) uint32 {
 	return S_IFREG | perm
 }
 
+// LowerMtimeSec is the modification time of every file and directory of a mounted commit (2000-01-01T00:00:00Z).
+// A tree does not record mtimes, and one that changes on every mount (the mount's time, before) made every
+// Python bytecode file stale after a VM restart: `.pyc` records its source's mtime, so the first `import pandas`
+// on a new VM recompiled every module it imported (about 4-5 s of CPU on the pilot, after the blobs were all on
+// disk) and the rewritten `.pyc` files were committed again. With a fixed time, a file rewritten after one restore
+// (the bytecode, a git index refreshed against it) stays valid on every later one.
+const LowerMtimeSec uint64 = 946684800
+
 // NewCowFuseServer initializes the in-memory inode tree from a commit manifest (zero blob RPCs).
 func NewCowFuseServer(manifest []TreeEntry, fetcher BlobFetcher, upperDir string) (*CowFuseServer, error) {
 	return NewCowFuseServerWithConfig(manifest, fetcher, upperDir, MountConfig{})
@@ -400,15 +408,14 @@ func NewCowFuseServerWithConfig(manifest []TreeEntry, fetcher BlobFetcher, upper
 			ino := s.nextIno
 			s.nextIno++
 			n := &cowNode{
-				ino:       ino,
-				parent:    cur.ino,
-				name:      part,
-				mode:      S_IFDIR | 0o755,
-				nlink:     1,
-				uid:       uid,
-				gid:       gid,
-				mtimeSec:  uint64(now.Unix()),
-				mtimeNsec: uint32(now.Nanosecond()),
+				ino:      ino,
+				parent:   cur.ino,
+				name:     part,
+				mode:     S_IFDIR | 0o755,
+				nlink:    1,
+				uid:      uid,
+				gid:      gid,
+				mtimeSec: LowerMtimeSec,
 			}
 			if isLast {
 				n.mode = normalizeEntryMode(e)
