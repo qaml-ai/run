@@ -9,9 +9,9 @@ import { hasDueParentNotification, parentNotificationDueAt } from "../pi/parent-
 import { SLOT_RELEASE_JOB_FN } from "../pi/agent-engine.ts";
 import { VM_ACTIVE_IDLE_KEY } from "../pi/engine-extensions.ts";
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "../pi/harness-host.ts";
-import { deliverDueSettlements, closeRunAgentSegmentSql, hasDueSettlement, hasUnreconciledRuns, reconcileUnsettledRuns, settlementDueAt } from "../pi/settlement-outbox.ts";
-import { runReportDueAt } from "../pi/run-report-outbox.ts";
+import { deliverDueSettlements, closeRunAgentSegmentSql, hasDueSettlement, reconcileUnsettledRuns } from "../pi/settlement-outbox.ts";
 import { computeNextScheduleDue } from "../schedules.ts";
+import { readAlarmSources } from "./alarm-sources.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import { withTimeout } from "../lib/reliable.ts";
 import { ApiError, DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS, extractApiError, type AgentConfig } from "../types.ts";
@@ -90,22 +90,19 @@ export async function scheduleNextAlarm(t: Agent): Promise<void> {
   // While pi has work, its recovery alarm ticks on boundaries that divide the run watch's minute, so it checks at least as often, and the alarm handler checks
   // for due periodic work on each tick, so the run watch needs no job of its own. When pi goes idle it
   // calls back here, and the watch takes over for a run still open.
-  if (t.watchableRuns().length > 0 && !t.alarmJobs.get(PI_ACTIVE_JOB)) {
+  // The job lookup is in memory; the watchable runs are two or three queries, needed only when pi is idle.
+  if (!t.alarmJobs.get(PI_ACTIVE_JOB) && t.watchableRuns().length > 0) {
     candidates.push((Math.floor(now / RUN_WATCH_INTERVAL_MS) + 1) * RUN_WATCH_INTERVAL_MS);
   }
 
-  const delivery = t.ctx.storage.sql
-    .exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM app_webhook_deliveries")
-    .one();
-  if (delivery.due !== null) candidates.push(delivery.due);
-  if (t.hasReconcilablePendingChannelReplies()) candidates.push(now);
-
-  const reportDue = runReportDueAt(t.ctx.storage.sql);
-  if (reportDue !== null) candidates.push(reportDue);
-  const settlementDue = settlementDueAt(t.ctx.storage.sql);
-  if (settlementDue !== null) candidates.push(settlementDue);
+  // Seven sources in one statement (readAlarmSources); scheduleNextAlarm runs several times per run.
+  const due = readAlarmSources(t.ctx.storage.sql);
+  if (due.deliveryDue !== null) candidates.push(due.deliveryDue);
+  if (due.pendingChannelReplies) candidates.push(now);
+  if (due.reportDue !== null) candidates.push(due.reportDue);
+  if (due.settlementDue !== null) candidates.push(due.settlementDue);
   // A terminal run with no charge-owed row yet is reconciled by the next tick (each tick stamps a batch).
-  if (hasUnreconciledRuns(t.ctx.storage.sql)) candidates.push(now + 1_000);
+  if (due.unreconciledRuns) candidates.push(now + 1_000);
   const parentNotifyDue = t.parentNotificationsExist() ? parentNotificationDueAt(t.ctx.storage.sql) : null;
   if (parentNotifyDue !== null) candidates.push(parentNotifyDue);
   // A parked run's watch resumes after its deadline, so a wake that never comes is still reported.
@@ -116,25 +113,11 @@ export async function scheduleNextAlarm(t: Agent): Promise<void> {
     : undefined;
   if (parkedDue !== undefined) candidates.push(parkedDue + PARK_WATCH_GRACE_MS);
 
-  const schedRows = t.ctx.storage.sql
-    .exec<{ next_due_at: number }>(
-      `SELECT MIN(next_due_at) AS next_due_at FROM schedules WHERE enabled = 1`,
-    )
-    .toArray();
-  if (schedRows[0]?.next_due_at) {
-    candidates.push(Number(schedRows[0].next_due_at));
-  }
+  if (due.scheduleDue) candidates.push(due.scheduleDue);
 
   // Input expiry is pi's: its parked call's `until` is the pi:sleep job, so no inputs term here.
 
-  const vmRows = t.ctx.storage.sql
-    .exec<{ lease_expires_at: number }>(
-      `SELECT MIN(lease_expires_at) AS lease_expires_at FROM vm_session`,
-    )
-    .toArray();
-  if (vmRows[0]?.lease_expires_at) {
-    candidates.push(Number(vmRows[0].lease_expires_at));
-  }
+  if (due.vmLeaseDue) candidates.push(due.vmLeaseDue);
 
   if (cfg.dreaming?.enabled && cfg.dreaming.idleSeconds > 0) {
     const latest = await t.ensurePiEngine().getLatestMessageMeta();

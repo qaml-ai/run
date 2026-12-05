@@ -18,6 +18,7 @@ import { parseRunFiles } from "../run-files.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import { ApiError, emptyUsage, extractApiError, type AgentConfig, type Env, type PendingInputView, type RunFile, type RunRecord, type RunStatus, type RunUsage, type StartRunHints, type StartRunInput, type ToolCallSummary } from "../types.ts";
 import { needsHeaderSealing } from "../lib/tool-header-seal.ts";
+import { readWatchableRuns } from "./alarm-sources.ts";
 import { PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
 
 export const EXPECTED_RUN_FAILURES = new Set([
@@ -787,30 +788,9 @@ export function logRunLifecycle(t: Agent, runId: string, event: string, code?: s
 }
 
 export function watchableRuns(t: Agent): Array<{ id: string; status: string; started_at: number }> {
-  const sql = t.ctx.storage.sql;
-  const parkedUntil = Date.now() - PARK_WATCH_GRACE_MS;
-  const parked = t.parkedWaitsExist();
-  const oldest = (status: string) =>
-    parked
-      ? sql
-          .exec<{ id: string; status: string; started_at: number }>(
-            `SELECT id, status, started_at FROM runs
-               WHERE status = ? AND batched_into IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM parked_waits p WHERE p.run_id = runs.id AND p.until_at > ?)
-               ORDER BY started_at LIMIT 1`,
-            status,
-            parkedUntil,
-          )
-          .toArray()
-      : sql
-          .exec<{ id: string; status: string; started_at: number }>(
-            "SELECT id, status, started_at FROM runs WHERE status = ? AND batched_into IS NULL ORDER BY started_at LIMIT 1",
-            status,
-          )
-          .toArray();
-  const running = oldest("running");
-  return oldest("input_required").length > 0 ? running : [...running, ...oldest("queued")];
+  return readWatchableRuns(t.ctx.storage.sql, t.parkedWaitsExist(), Date.now() - PARK_WATCH_GRACE_MS);
 }
+
 
 export function reportStalledRuns(t: Agent, now: number): void {
   const sql = t.ctx.storage.sql;
