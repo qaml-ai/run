@@ -78,17 +78,15 @@ func (p *Principal) Authorize(scope string, lineage string) error {
 }
 
 type Verifier struct {
-	pubKeys   map[string]ed25519.PublicKey
-	devToken  string
-	hostToken string
-	nowFn     func() time.Time
+	pubKeys  map[string]ed25519.PublicKey
+	devToken string
+	nowFn    func() time.Time
 }
 
 type Config struct {
 	PublicKeysSpec string
 	PublicKeys     map[string]ed25519.PublicKey
 	DevToken       string
-	HostToken      string
 	NowFn          func() time.Time
 }
 
@@ -116,10 +114,9 @@ func NewVerifier(cfg Config) (*Verifier, error) {
 		nowFn = time.Now
 	}
 	return &Verifier{
-		pubKeys:   keys,
-		devToken:  cfg.DevToken,
-		hostToken: cfg.HostToken,
-		nowFn:     nowFn,
+		pubKeys:  keys,
+		devToken: cfg.DevToken,
+		nowFn:    nowFn,
 	}, nil
 }
 
@@ -273,28 +270,6 @@ func (v *Verifier) VerifyBearer(authHeader string, tenantHeader string) (*Princi
 		Lineage:  claims.Lin,
 		Scopes:   scopeSet,
 	}, nil
-}
-
-func (v *Verifier) VerifyHostRequest(r *http.Request) error {
-	expected := v.hostToken
-	if expected == "" {
-		expected = v.devToken
-	}
-	if expected == "" {
-		return apperr.Unauthorized("host authentication is not configured")
-	}
-	candidate := strings.TrimSpace(r.Header.Get("X-Host-Token"))
-	if candidate == "" {
-		var err error
-		candidate, err = extractBearer(r.Header.Get("Authorization"))
-		if err != nil {
-			return err
-		}
-	}
-	if subtle.ConstantTimeCompare([]byte(candidate), []byte(expected)) != 1 {
-		return apperr.Unauthorized("invalid host token")
-	}
-	return nil
 }
 
 // SignToken creates an Ed25519 camelfs+jwt token.

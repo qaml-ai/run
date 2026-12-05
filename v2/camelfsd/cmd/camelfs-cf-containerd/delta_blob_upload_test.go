@@ -53,35 +53,31 @@ func TestDeltaBlobUploadSendsTheKeptBytesWithTheTicket(t *testing.T) {
 	}
 }
 
-// The gateway refuses bytes that do not hash to the object (422): they are sent again, at most blobUploadAttempts
-// times. A refused ticket or a gateway without the endpoint is final, and named so the Worker can fall back.
-func TestDeltaBlobUploadRetriesOnlyMismatchedBytes(t *testing.T) {
+// An upload refusal (hash mismatch, refused ticket, or missing endpoint) returns a named failure without retrying.
+func TestDeltaBlobUploadReturnsNamedFailureWithoutRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		statuses []int
+		status   int
 		wantCode int
 		wantErr  string
-		wantHits int
 	}{
-		{"mismatch then ok", []int{422, 201}, http.StatusOK, "", 2},
-		{"mismatch every time", []int{422, 422, 422, 201}, http.StatusBadGateway, "blob_upload_failed", blobUploadAttempts},
-		{"ticket refused", []int{403, 201}, http.StatusBadGateway, "blob_upload_failed", 1},
-		{"old container DO", []int{404}, http.StatusBadGateway, "blob_upload_unsupported", 1},
+		{"hash mismatch", 422, http.StatusBadGateway, "blob_upload_failed"},
+		{"ticket refused", 403, http.StatusBadGateway, "blob_upload_failed"},
+		{"old container DO", 404, http.StatusBadGateway, "blob_upload_unsupported"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hits := 0
 			d, sess := uploadDaemon(t, blobTransportFunc(func(r *http.Request) (*http.Response, error) {
 				_, _ = io.Copy(io.Discard, r.Body)
-				status := tc.statuses[hits]
 				hits++
-				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("why")), Header: http.Header{}}, nil
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader("why")), Header: http.Header{}}, nil
 			}))
 			hash, err := sess.deltaBlobs().put("dlt_1", []byte("payload"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			code, body := rawCall(t, d.handleDeltaBlobUpload, "/delta_blob_upload", map[string]any{"vmId": "vm_up", "deltaId": "dlt_1", "objectHash": hash, "ticket": "t"})
-			if code != tc.wantCode || hits != tc.wantHits || (tc.wantErr != "" && !strings.Contains(string(body), tc.wantErr)) {
+			if code != tc.wantCode || hits != 1 || !strings.Contains(string(body), tc.wantErr) {
 				t.Fatalf("code=%d hits=%d body=%s", code, hits, body)
 			}
 		})

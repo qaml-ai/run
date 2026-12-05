@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
+import { getObject, objectKey, unpackLegacyS3Object } from "../worker/src/camelfs/objects.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -407,7 +408,7 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     await camel.close();
   });
 
-  it("3. Decodes legacy AWS S3 zlib-packed objects (Sippy/Slurper raw copy) and idempotently imports DynamoDB lineages", async () => {
+  it("3. Decodes legacy AWS S3 zlib-packed objects (Sippy/Slurper raw copy)", async () => {
     const hashObj = (kind: string, data: Buffer) =>
       createHash("sha256").update(Buffer.concat([Buffer.from(`${kind} ${data.length}\0`), data])).digest("hex");
     const packS3 = (kind: string, data: Buffer) =>
@@ -415,13 +416,11 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
 
     const blobData = Buffer.from("legacy aws s3 payload!\n", "utf8");
     const blobHash = hashObj("blob", blobData);
-
     const treeData = Buffer.from(
       JSON.stringify([{ path: "legacy/hello.txt", type: "file", size: blobData.length, mode: 420, hash: blobHash }]),
       "utf8",
     );
     const treeHash = hashObj("tree", treeData);
-
     const commitData = Buffer.from(
       JSON.stringify({
         tree: treeHash,
@@ -434,74 +433,28 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     );
     const commitHash = hashObj("commit", commitData);
 
-    // Upload zlib-packed bytes WITHOUT customMetadata.kind (exact format copied by R2 Sippy / Super Slurper)
+    // Zlib-packed objects without customMetadata.kind (exact format copied by R2 Sippy / Super Slurper)
+    const rawStore = new Map<string, Uint8Array>();
     for (const [kind, hash, data] of [
       ["blob", blobHash, blobData],
       ["tree", treeHash, treeData],
       ["commit", commitHash, commitData],
     ] as const) {
-      const packed = packS3(kind, data);
-      const putRes = await fetch(
-        `${workerUrl}/v2/internal/camelfs/put-raw-r2?key=${encodeURIComponent(`objects/${hash.slice(0, 2)}/${hash}`)}`,
-        {
-          method: "POST",
-          headers: { "X-Admin-Key": ADMIN_SECRET },
-          body: packed,
-        },
-      );
-      assert.equal(putRes.status, 200);
+      const packed = new Uint8Array(packS3(kind, data));
+      rawStore.set(objectKey(hash), packed);
+      const unpacked = await unpackLegacyS3Object(packed);
+      assert.equal(unpacked.kind, kind);
+      assert.deepEqual(Buffer.from(unpacked.data), data);
     }
+    const fakeBucket = {
+      async get(key: string) {
+        const bytes = rawStore.get(key);
+        return bytes ? { async arrayBuffer() { return bytes.slice().buffer; } } : null;
+      },
+    } as unknown as R2Bucket;
 
-    // Import the lineage via bulk import endpoint
-    const impRes = await fetch(`${workerUrl}/v2/internal/camelfs/import-lineages`, {
-      method: "POST",
-      headers: { "X-Admin-Key": ADMIN_SECRET, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        lineages: [
-          {
-            lineage: "lin_legacy_aws_1",
-            tenantId: "tnt_legacy",
-            defaultRef: "refs/heads/main",
-            createdAt: 1795500000000,
-            refs: [{ name: "refs/heads/main", commit: commitHash, tree: treeHash, updatedAt: 1795500000000 }],
-          },
-        ],
-      }),
-    });
-    assert.equal(impRes.status, 200);
-    assert.deepEqual(await impRes.json(), { count: 1, importedRefs: 1, skippedNewerRefs: 0 });
-
-    // Verify re-importing the same or older ref is a safe no-op
-    const impAgain = await fetch(`${workerUrl}/v2/internal/camelfs/import-lineages`, {
-      method: "POST",
-      headers: { "X-Admin-Key": ADMIN_SECRET, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        lineages: [
-          {
-            lineage: "lin_legacy_aws_1",
-            tenantId: "tnt_legacy",
-            defaultRef: "refs/heads/main",
-            createdAt: 1795500000000,
-            refs: [{ name: "refs/heads/main", commit: commitHash, tree: treeHash, updatedAt: 1795500000000 }],
-          },
-        ],
-      }),
-    });
-    assert.equal(impAgain.status, 200);
-    assert.deepEqual(await impAgain.json(), { count: 1, importedRefs: 0, skippedNewerRefs: 1 });
-
-    // Verify DO seamlessly unpacks legacy zlib commit, tree, and blob!
-    const verRes = await fetch(
-      `${workerUrl}/v2/internal/camelfs/lineages/lin_legacy_aws_1/verify?path=${encodeURIComponent("legacy/hello.txt")}`,
-      { headers: { "X-Admin-Key": ADMIN_SECRET } },
-    );
-    assert.equal(verRes.status, 200);
-    const ver = (await verRes.json()) as {
-      entryCount: number;
-      file: { content: string; commit: string };
-    };
-    assert.equal(ver.entryCount, 1);
-    assert.equal(ver.file.commit, commitHash);
-    assert.equal(ver.file.content, "legacy aws s3 payload!\n");
+    assert.deepEqual(Buffer.from((await getObject(fakeBucket, blobHash, "blob")).data), blobData);
+    assert.deepEqual(Buffer.from((await getObject(fakeBucket, treeHash, "tree")).data), treeData);
+    assert.deepEqual(Buffer.from((await getObject(fakeBucket, commitHash, "commit")).data), commitData);
   });
 });

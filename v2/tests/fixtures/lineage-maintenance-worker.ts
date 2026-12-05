@@ -52,7 +52,7 @@ export class CamelfsLineageDO extends RuntimeLineageDO {
         await tenant.configureAbuseIdentity({ kind: "self_serve", email: "cas@example.com", verified: true, provider: "github" });
         const initial = await this.createLineage({ lineage: "l", tenantId: "t" });
         const results = await Promise.allSettled(["winner-a", "winner-b"].map(content => this.write({
-          ref: initial.defaultRef, expectedCommit: initial.commit, puts: [{ path: "conflict.txt", content }], durability: "sqlite_async_r2",
+          ref: initial.defaultRef, expectedCommit: initial.commit, puts: [{ path: "conflict.txt", content }],
         })));
         const metadata = self.sql.exec<{ kind: string; json_body: string }>("SELECT kind,json_body FROM meta_objects").toArray();
         const expectedBytes = metadata.reduce((sum, row) => sum + (row.kind === "tree"

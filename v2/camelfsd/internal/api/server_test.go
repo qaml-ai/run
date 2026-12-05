@@ -23,13 +23,12 @@ import (
 )
 
 type testEnv struct {
-	srv       *httptest.Server
-	privKey   ed25519.PrivateKey
-	devToken  string
-	hostToken string
+	srv      *httptest.Server
+	privKey  ed25519.PrivateKey
+	devToken string
 }
 
-func setupTestServer(t *testing.T, useRemoteDriver bool) *testEnv {
+func setupTestServer(t *testing.T) *testEnv {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -43,29 +42,21 @@ func setupTestServer(t *testing.T, useRemoteDriver bool) *testEnv {
 	verifier, err := auth.NewVerifier(auth.Config{
 		PublicKeysSpec: "kid1:" + base64.RawURLEncoding.EncodeToString(pub),
 		DevToken:       "dev-tok-secret",
-		HostToken:      "host-tok-secret",
 	})
 	if err != nil {
 		t.Fatalf("NewVerifier: %v", err)
 	}
 
-	mux := vm.NewHostMux(st, time.Now)
-	var drv vm.Driver
-	if useRemoteDriver {
-		drv = vm.NewRemoteDriver(mux)
-	} else {
-		drv, err = vm.NewLocalDriver(dir)
-		if err != nil {
-			t.Fatalf("NewLocalDriver: %v", err)
-		}
+	drv, err := vm.NewLocalDriver(dir)
+	if err != nil {
+		t.Fatalf("NewLocalDriver: %v", err)
 	}
 
 	repoEng := repo.NewEngine(st, time.Now)
 	vmMgr := vm.NewManager(vm.ManagerConfig{
-		Store:   st,
-		Repo:    repoEng,
-		Driver:  drv,
-		HostMux: mux,
+		Store:  st,
+		Repo:   repoEng,
+		Driver: drv,
 	})
 	apiSrv := api.NewServer(verifier, repoEng, vmMgr)
 	ts := httptest.NewServer(apiSrv)
@@ -76,10 +67,9 @@ func setupTestServer(t *testing.T, useRemoteDriver bool) *testEnv {
 		_ = st.Close()
 	})
 	return &testEnv{
-		srv:       ts,
-		privKey:   priv,
-		devToken:  "dev-tok-secret",
-		hostToken: "host-tok-secret",
+		srv:      ts,
+		privKey:  priv,
+		devToken: "dev-tok-secret",
 	}
 }
 
@@ -136,7 +126,7 @@ func doJSON(t *testing.T, method, url, bearer string, reqBody any, dst any) int 
 }
 
 func TestHTTPContractEndToEndRepoVMAndSSE(t *testing.T) {
-	env := setupTestServer(t, false)
+	env := setupTestServer(t)
 	base := env.srv.URL
 
 	// 1. /healthz unauthenticated
@@ -332,168 +322,4 @@ func TestHTTPContractEndToEndRepoVMAndSSE(t *testing.T) {
 		t.Fatalf("POST /v1/vms/{id}/stop failed: %d %+v", code, stopRes)
 	}
 	_ = finalExec
-}
-
-func TestOutboundHostMuxRegistrationAndCommandDispatch(t *testing.T) {
-	env := setupTestServer(t, true)
-	base := env.srv.URL
-
-	// 1. Register outbound compute host with --host-token
-	var hbRes vm.HostHeartbeatResponse
-	if code := doJSON(t, "POST", base+"/v1/hosts/heartbeat", env.hostToken, vm.HostHeartbeatRequest{
-		HostID:      "host_compute_1",
-		CapacityVMs: 8,
-		RunningVMs:  0,
-		Status:      "ready",
-	}, &hbRes); code != 200 || !hbRes.OK {
-		t.Fatalf("POST /v1/hosts/heartbeat failed: %d %+v", code, hbRes)
-	}
-
-	// Simulate an outbound host agent polling /v1/hosts/host_compute_1/commands and posting /results!
-	stopAgent := make(chan struct{})
-	agentDone := make(chan struct{})
-	defer func() {
-		close(stopAgent)
-		<-agentDone
-	}()
-
-	go func() {
-		defer close(agentDone)
-		filesOnHost := map[string]map[string]any{}
-		for {
-			select {
-			case <-stopAgent:
-				return
-			default:
-			}
-			var cmds vm.HostCommandsResponse
-			code := doJSON(t, "GET", base+"/v1/hosts/host_compute_1/commands?waitMs=200", env.hostToken, nil, &cmds)
-			if code != 200 {
-				return
-			}
-			for _, cmd := range cmds.Commands {
-				switch cmd.Type {
-				case "vm.start":
-					var p struct {
-						Files map[string]map[string]any `json:"files"`
-					}
-					_ = json.Unmarshal(cmd.Payload, &p)
-					if p.Files != nil {
-						filesOnHost = p.Files
-					}
-					_ = doJSON(t, "POST", base+"/v1/hosts/host_compute_1/results", env.hostToken, vm.HostResultRequest{
-						CommandID: cmd.CommandID,
-						VMID:      cmd.VMID,
-						OK:        true,
-						Done:      true,
-					}, nil)
-				case "vm.exec":
-					// Stream a chunk first (done=false), mutate simulated workspace, then send final result (done=true).
-					_ = doJSON(t, "POST", base+"/v1/hosts/host_compute_1/results", env.hostToken, vm.HostResultRequest{
-						CommandID:   cmd.CommandID,
-						VMID:        cmd.VMID,
-						OK:          true,
-						StdoutChunk: "remote-exec-ok\n",
-						Done:        false,
-					}, nil)
-					filesOnHost["remote.txt"] = map[string]any{
-						"mode":   float64(420),
-						"base64": base64.StdEncoding.EncodeToString([]byte("created-on-remote-host\n")),
-					}
-					resRaw, _ := json.Marshal(vm.DriverExecResult{
-						ExitCode: 0,
-						Stdout:   "remote-exec-ok\n",
-						Stderr:   "",
-						Cwd:      "/workspace",
-					})
-					_ = doJSON(t, "POST", base+"/v1/hosts/host_compute_1/results", env.hostToken, vm.HostResultRequest{
-						CommandID: cmd.CommandID,
-						VMID:      cmd.VMID,
-						OK:        true,
-						Done:      true,
-						Result:    resRaw,
-					}, nil)
-				case "vm.read":
-					var p struct {
-						Path   string `json:"path"`
-						Offset int64  `json:"offset"`
-						Limit  int64  `json:"limit"`
-					}
-					_ = json.Unmarshal(cmd.Payload, &p)
-					if f, ok := filesOnHost[p.Path]; ok {
-						raw, _ := base64.StdEncoding.DecodeString(f["base64"].(string))
-						rr := repo.BuildReadResponse("", p.Path, raw, int(f["mode"].(float64)), p.Offset, p.Limit)
-						rrRaw, _ := json.Marshal(rr)
-						_ = doJSON(t, "POST", base+"/v1/hosts/host_compute_1/results", env.hostToken, vm.HostResultRequest{
-							CommandID: cmd.CommandID,
-							VMID:      cmd.VMID,
-							OK:        true,
-							Done:      true,
-							Result:    rrRaw,
-						}, nil)
-					} else {
-						_ = doJSON(t, "POST", base+"/v1/hosts/host_compute_1/results", env.hostToken, vm.HostResultRequest{
-							CommandID: cmd.CommandID,
-							VMID:      cmd.VMID,
-							OK:        false,
-							Error:     "not found",
-							Done:      true,
-						}, nil)
-					}
-				case "vm.snapshot":
-					snapRaw, _ := json.Marshal(map[string]any{"files": filesOnHost})
-					_ = doJSON(t, "POST", base+"/v1/hosts/host_compute_1/results", env.hostToken, vm.HostResultRequest{
-						CommandID: cmd.CommandID,
-						VMID:      cmd.VMID,
-						OK:        true,
-						Done:      true,
-						Result:    snapRaw,
-					}, nil)
-				case "vm.stop":
-					_ = doJSON(t, "POST", base+"/v1/hosts/host_compute_1/results", env.hostToken, vm.HostResultRequest{
-						CommandID: cmd.CommandID,
-						VMID:      cmd.VMID,
-						OK:        true,
-						Done:      true,
-					}, nil)
-				}
-			}
-		}
-	}()
-
-	// 2. Create lineage, boot VM (dispatched to host_compute_1), exec (dispatched & snapshotted), and verify commit!
-	var lin repo.CreateLineageResponse
-	if code := doJSON(t, "POST", base+"/v1/lineages", env.devToken, map[string]any{"lineage": "lin_remote"}, &lin); code != 200 {
-		t.Fatalf("create lineage: %d", code)
-	}
-
-	var bootRes vm.BootVMResponse
-	if code := doJSON(t, "POST", base+"/v1/vms", env.devToken, vm.BootVMRequest{
-		Lineage: "lin_remote",
-		Ref:     "refs/heads/main",
-		Holder:  "agt_remote",
-	}, &bootRes); code != 200 {
-		t.Fatalf("boot remote VM failed: %d", code)
-	}
-
-	var execRes vm.ExecResponse
-	if code := doJSON(t, "POST", fmt.Sprintf("%s/v1/vms/%s/exec", base, bootRes.VMID), env.devToken, vm.ExecRequest{
-		ExecID:  "exec_rem_1",
-		Command: "echo remote-exec-ok",
-	}, &execRes); code != 200 {
-		t.Fatalf("remote exec failed: %d", code)
-	}
-	if !execRes.Commit.Changed {
-		t.Fatalf("expected commit changed from remote host snapshot, got %+v", execRes)
-	}
-
-	var readRem repo.ReadResponse
-	if code := doJSON(t, "GET", base+"/v1/lineages/lin_remote/read?at=refs/heads/main&path=remote.txt", env.devToken, nil, &readRem); code != 200 || *readRem.Content != "created-on-remote-host\n" {
-		t.Fatalf("expected remote.txt readable in repo, got %d %+v", code, readRem)
-	}
-
-	var stopRes vm.StopVMResponse
-	if code := doJSON(t, "POST", fmt.Sprintf("%s/v1/vms/%s/stop", base, bootRes.VMID), env.devToken, map[string]any{}, &stopRes); code != 200 || stopRes.State != "stopped" {
-		t.Fatalf("remote stop failed: %d %+v", code, stopRes)
-	}
 }
