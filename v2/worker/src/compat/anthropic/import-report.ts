@@ -255,7 +255,7 @@ export class ReportBuilder {
     this.sessionUses.set(sessionId, { subject, model, environmentId });
   }
 
-  finish(base: Omit<ImportReport, "summary" | "counts" | "items" | "models" | "tools" | "sessions_ready" | "not_moved" | "checklist">): ImportReport {
+  finish(dry_run: boolean): ImportReport {
     const counts: ImportReport["counts"] = { all: emptyCounts() };
     for (const it of this.items) {
       const c = (counts[it.kind] ??= emptyCounts());
@@ -300,7 +300,7 @@ export class ReportBuilder {
     ];
 
     const lines: string[] = [];
-    lines.push(base.dry_run ? "Claude Managed Agents import: dry run (nothing was written)." : "Claude Managed Agents import: done.");
+    lines.push(dry_run ? "Claude Managed Agents import: dry run (nothing was written)." : "Claude Managed Agents import: done.");
     const kindLine = (label: string, kind: ItemKind) => {
       const c = counts[kind];
       if (!c) return `${label}: 0`;
@@ -325,18 +325,54 @@ export class ReportBuilder {
     lines.push("After importing:");
     checklist.forEach((c, i) => lines.push(`${i + 1}. ${c}`));
 
-    const warnings = [...base.warnings];
+    const agents: ImportReport["agents"] = { imported: [], skipped: [] };
+    const environments: ImportReport["environments"] = { imported: [], skipped: [] };
+    const sessions: ImportReport["sessions"] = { imported: [], skipped: [], failed: [] };
+    const needsReentry: ImportReport["needs_reentry"] = [];
+    const warnings: string[] = [];
+    const vaultRefs = new Map<string, string[]>(), resCounts = new Map<string, number>();
     for (const it of this.items) {
+      if (!it.session_id) continue;
+      if (it.kind === "vault_reference") (vaultRefs.get(it.session_id) ?? vaultRefs.set(it.session_id, []).get(it.session_id)!).push(it.id);
+      else if (it.kind === "repository_reference" || it.kind === "memory_store_reference" || (it.kind === "file" && it.source === "mounted_resource")) {
+        resCounts.set(it.session_id, (resCounts.get(it.session_id) ?? 0) + 1);
+      }
+    }
+    for (const it of this.items) {
+      if (it.kind === "agent") {
+        if (it.status === "imported" || it.status === "imported_with_changes") agents.imported.push(it.id);
+        else if (it.reason.startsWith("already in camelRun")) agents.skipped.push(it.id);
+        else if (it.reason === "its id is not a valid Managed Agents id") warnings.push("an agent with an invalid id was skipped");
+        else if (it.status === "skipped") warnings.push(`agent ${it.id}: ${it.reason}`);
+      } else if (it.kind === "environment") {
+        if (it.status !== "skipped") environments.imported.push(it.id);
+        else if (it.reason.startsWith("already in camelRun")) environments.skipped.push(it.id);
+        else warnings.push(`environment ${it.id}: not found at Anthropic`);
+      } else if (it.kind === "vault") {
+        if (it.id === "vaults") warnings.push(it.reason.replace(/; any secret they hold must be re-entered$/, ""));
+        else needsReentry.push({ kind: "vault", id: it.id, detail: it.reason.replace(/: its credentials are write-only at Anthropic, so none were copied$/, ": credentials are write-only at Anthropic") });
+      } else if (it.kind === "memory_store" && it.status === "needs_action") {
+        warnings.push(it.id === "memory_stores" ? it.reason.replace(/; none were copied$/, "") : `memory store ${it.id}: ${it.reason.replace(/^not copied: /, "")}`);
+      } else if (it.kind === "session") {
+        if (it.status === "skipped") sessions.skipped.push(it.id);
+        else if (it.reason === "not found at Anthropic") sessions.failed.push({ id: it.id, error: "not found at Anthropic" });
+        else if (it.reason.startsWith("import failed: ")) sessions.failed.push({ id: it.id, error: it.reason.slice("import failed: ".length) });
+        else {
+          const m = /^transcript copied \((\d+) message\(s\)\)/.exec(it.reason);
+          sessions.imported.push({ id: it.id, messages: m ? Number(m[1]) : 0 });
+          const vaults = vaultRefs.get(it.id), resCount = resCounts.get(it.id) ?? 0;
+          if (vaults?.length) needsReentry.push({ kind: "session_vaults", id: it.id, detail: `uses vaults ${vaults.join(", ")}` });
+          if (resCount > 0) needsReentry.push({ kind: "session_resources", id: it.id, detail: `${resCount} mounted resource(s) not copied; use camelRun repos` });
+        }
+      }
       if (it.status === "needs_action") warnings.push(`${it.kind} ${it.path ?? it.id}: ${it.reason}`);
     }
     for (const m of models) if (m.status === "needs_action") warnings.push(`model ${m.anthropic_model}: ${m.reason}`);
     for (const t of this.tools) if (t.status !== "honoured" && t.status !== "enforced") warnings.push(`${t.subject} ${t.kind}: ${t.detail}`);
-    warnings.push(
-      "Transcripts are copied. Workspace files, environment packages, vault secrets, MCP credentials, memory store history, files, deployments and scheduled runs are not: see not_moved",
-    );
+    warnings.push("Transcripts are copied. Workspace files, environment packages, vault secrets, MCP credentials, memory store history, files, deployments and scheduled runs are not: see not_moved");
 
     return {
-      dry_run: base.dry_run,
+      dry_run,
       summary: lines.join("\n"),
       counts,
       items: this.items,
@@ -345,10 +381,10 @@ export class ReportBuilder {
       sessions_ready: sessionsReady,
       not_moved: NOT_MOVED,
       checklist,
-      agents: base.agents,
-      environments: base.environments,
-      sessions: base.sessions,
-      needs_reentry: base.needs_reentry,
+      agents,
+      environments,
+      sessions,
+      needs_reentry: needsReentry,
       warnings: [...new Set(warnings)],
     };
   }

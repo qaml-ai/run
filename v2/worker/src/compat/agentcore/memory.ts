@@ -115,14 +115,10 @@ function memoryId(ctx: OpContext): string {
   return str(id, "memoryId", { min: 12, max: 112 });
 }
 
-async function requireMemory(ctx: OpContext): Promise<MemoryResource> {
-  const mem = await ctx.stub.getMemory(memoryId(ctx));
-  if (!mem) throw notFound(`Memory ${ctx.params.memoryId} not found`);
-  return mem;
-}
-
-function memoryNotFound(ctx: OpContext): AwsError {
-  return notFound(`Memory ${ctx.params.memoryId} not found`);
+async function withMemory<T>(ctx: OpContext, fn: (id: string) => Promise<T | null | false>): Promise<T> {
+  const res = await fn(memoryId(ctx)).catch(mapLimit);
+  if (!res) throw notFound(`Memory ${ctx.params.memoryId} not found`);
+  return res;
 }
 
 function isObj(v: unknown): v is JsonObject {
@@ -283,10 +279,9 @@ async function createEvent(ctx: OpContext): Promise<OpResult> {
     throw new AwsError(413, "ValidationException", `Event (payload, metadata and branch) exceeds ${LIMITS.eventPayloadBytes} bytes`, "FieldValidationFailed");
   }
   const clientToken = b.clientToken === undefined ? undefined : str(b.clientToken, "clientToken", { min: 1, max: 256 });
-  const res = await ctx.stub.putEvent({
-    memoryId: memoryId(ctx), actorId, sessionId, eventId: newEventId(ts), eventTimestamp: ts, payload, branch, metadata, clientToken,
-  }).catch(mapLimit);
-  if (!res) throw memoryNotFound(ctx);
+  const res = await withMemory(ctx, (id) => ctx.stub.putEvent({
+    memoryId: id, actorId, sessionId, eventId: newEventId(ts), eventTimestamp: ts, payload, branch, metadata, clientToken,
+  }));
   return { status: 201, body: { event: eventOut(res.event) } };
 }
 
@@ -297,8 +292,8 @@ async function listEvents(ctx: OpContext): Promise<OpResult> {
   if (filter && isObj(filter.branch)) {
     branch = { name: str(filter.branch.name, "filter.branch.name", { min: 1, max: 100 }), includeParentBranches: filter.branch.includeParentBranches === true };
   }
-  const res = await ctx.stub.listEvents({
-    memoryId: memoryId(ctx),
+  const res = await withMemory(ctx, (id) => ctx.stub.listEvents({
+    memoryId: id,
     actorId: str(ctx.params.actorId, "actorId", { min: 1, max: 255 }),
     sessionId: str(ctx.params.sessionId, "sessionId", { min: 1, max: 100 }),
     includePayloads: b.includePayloads !== false,
@@ -306,8 +301,7 @@ async function listEvents(ctx: OpContext): Promise<OpResult> {
     nextToken: cursor(b.nextToken),
     branch,
     metadata: validateFilters(filter?.eventMetadata, "filter.eventMetadata", "event"),
-  }).catch(mapLimit);
-  if (!res) throw memoryNotFound(ctx);
+  }));
   return { status: 200, body: withToken({ events: res.events.map(eventOut) }, res.nextToken) };
 }
 
@@ -318,22 +312,21 @@ async function getEvent(ctx: OpContext): Promise<OpResult> {
 }
 
 async function deleteEvent(ctx: OpContext): Promise<OpResult> {
-  await requireMemory(ctx);
-  const ok = await ctx.stub.deleteEvent(memoryId(ctx), ctx.params.actorId!, ctx.params.sessionId!, ctx.params.eventId!);
+  const id = memoryId(ctx);
+  await withMemory(ctx, (memId) => ctx.stub.getMemory(memId));
+  const ok = await ctx.stub.deleteEvent(id, ctx.params.actorId!, ctx.params.sessionId!, ctx.params.eventId!);
   if (!ok) throw notFound(`Event ${ctx.params.eventId} not found`);
   return { status: 200, body: { eventId: ctx.params.eventId } };
 }
 
 async function listActors(ctx: OpContext): Promise<OpResult> {
-  const res = await ctx.stub.listActors(memoryId(ctx), cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)).catch(mapLimit);
-  if (!res) throw memoryNotFound(ctx);
+  const res = await withMemory(ctx, (id) => ctx.stub.listActors(id, cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)));
   return { status: 200, body: withToken({ actorSummaries: res.actors.map((actorId) => ({ actorId })) }, res.nextToken) };
 }
 
 async function listSessions(ctx: OpContext): Promise<OpResult> {
   const actorId = str(ctx.params.actorId, "actorId", { min: 1, max: 255 });
-  const res = await ctx.stub.listSessions(memoryId(ctx), actorId, cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)).catch(mapLimit);
-  if (!res) throw memoryNotFound(ctx);
+  const res = await withMemory(ctx, (id) => ctx.stub.listSessions(id, actorId, cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)));
   return { status: 200, body: withToken({ sessionSummaries: res.sessions.map((s) => ({ sessionId: s.sessionId, actorId, createdAt: secs(s.createdAt) })) }, res.nextToken) };
 }
 
@@ -346,14 +339,13 @@ function nsFilter(b: JsonObject): { namespace?: string; namespacePath?: string }
 
 async function listMemoryRecords(ctx: OpContext): Promise<OpResult> {
   const b = ctx.body;
-  const res = await ctx.stub.listRecords(memoryId(ctx), {
+  const res = await withMemory(ctx, (id) => ctx.stub.listRecords(id, {
     ...nsFilter(b),
     memoryStrategyId: b.memoryStrategyId === undefined ? undefined : str(b.memoryStrategyId, "memoryStrategyId", { min: 1, max: 100 }),
     metadataFilters: validateFilters(b.metadataFilters, "metadataFilters", "record"),
     nextToken: cursor(b.nextToken),
     maxResults: int(b.maxResults, "maxResults", 1, 100, 20),
-  }).catch(mapLimit);
-  if (!res) throw memoryNotFound(ctx);
+  }));
   return { status: 200, body: withToken({ memoryRecordSummaries: res.records.map((r) => recordOut(r, false)) }, res.nextToken) };
 }
 
@@ -361,7 +353,7 @@ async function retrieveMemoryRecords(ctx: OpContext): Promise<OpResult> {
   const b = ctx.body;
   if (!isObj(b.searchCriteria)) throw validation("searchCriteria is required");
   const sc = b.searchCriteria;
-  const res = await ctx.stub.retrieveRecords(memoryId(ctx), {
+  const res = await withMemory(ctx, (id) => ctx.stub.retrieveRecords(id, {
     ...nsFilter(b),
     query: str(sc.searchQuery, "searchCriteria.searchQuery", { min: 1, max: 10_000 }),
     memoryStrategyId: sc.memoryStrategyId === undefined ? undefined : str(sc.memoryStrategyId, "searchCriteria.memoryStrategyId", { min: 1, max: 100 }),
@@ -369,8 +361,7 @@ async function retrieveMemoryRecords(ctx: OpContext): Promise<OpResult> {
     metadataFilters: validateFilters(sc.metadataFilters, "searchCriteria.metadataFilters", "record"),
     offset: token(b.nextToken),
     maxResults: int(b.maxResults, "maxResults", 1, 100, 20),
-  });
-  if (!res) throw memoryNotFound(ctx);
+  }));
   return { status: 200, body: withToken({ memoryRecordSummaries: res.records.map((r) => recordOut(r, true)) }, res.nextToken) };
 }
 
@@ -381,8 +372,7 @@ async function getMemoryRecord(ctx: OpContext): Promise<OpResult> {
 }
 
 async function deleteMemoryRecord(ctx: OpContext): Promise<OpResult> {
-  const res = await ctx.stub.deleteRecords(memoryId(ctx), [ctx.params.memoryRecordId!]);
-  if (!res) throw memoryNotFound(ctx);
+  const res = await withMemory(ctx, (id) => ctx.stub.deleteRecords(id, [ctx.params.memoryRecordId!]));
   if (res.ok.length === 0) throw notFound(`Memory record ${ctx.params.memoryRecordId} not found`);
   return { status: 200, body: { memoryRecordId: ctx.params.memoryRecordId } };
 }
@@ -419,8 +409,7 @@ async function batchRecords(ctx: OpContext, mode: "create" | "update"): Promise<
   const list = ctx.body.records;
   if (!Array.isArray(list) || list.length > 100) throw validation("records must be a list of at most 100 items");
   const records = list.map((r, i) => recordInput(r, i, mode));
-  const res = await ctx.stub.putRecords(memoryId(ctx), records, mode);
-  if (!res) throw memoryNotFound(ctx);
+  const res = await withMemory(ctx, (id) => ctx.stub.putRecords(id, records, mode));
   return { status: mode === "create" ? 201 : 200, body: batchOut(res) };
 }
 
@@ -428,8 +417,7 @@ async function batchDeleteRecords(ctx: OpContext): Promise<OpResult> {
   const list = ctx.body.records;
   if (!Array.isArray(list) || list.length > 100) throw validation("records must be a list of at most 100 items");
   const ids = list.map((r, i) => str(isObj(r) ? r.memoryRecordId : undefined, `records[${i}].memoryRecordId`, { min: 40, max: 50 }));
-  const res = await ctx.stub.deleteRecords(memoryId(ctx), ids);
-  if (!res) throw memoryNotFound(ctx);
+  const res = await withMemory(ctx, (id) => ctx.stub.deleteRecords(id, ids));
   return { status: 200, body: batchOut({ ok: res.ok.map((memoryRecordId) => ({ memoryRecordId })), failed: res.missing.map((memoryRecordId) => ({ memoryRecordId, errorCode: 404, errorMessage: "Memory record not found" })) }) };
 }
 
@@ -564,7 +552,7 @@ async function createMemory(ctx: OpContext): Promise<OpResult> {
 }
 
 async function getMemory(ctx: OpContext): Promise<OpResult> {
-  return { status: 200, body: { memory: memoryOut(await requireMemory(ctx)) } };
+  return { status: 200, body: { memory: memoryOut(await withMemory(ctx, (id) => ctx.stub.getMemory(id))) } };
 }
 
 async function listMemories(ctx: OpContext): Promise<OpResult> {
@@ -579,13 +567,12 @@ async function listMemories(ctx: OpContext): Promise<OpResult> {
 
 async function deleteMemory(ctx: OpContext): Promise<OpResult> {
   const id = memoryId(ctx);
-  const had = await ctx.stub.deleteMemory(id);
-  if (!had) throw memoryNotFound(ctx);
+  await withMemory(ctx, (memId) => ctx.stub.deleteMemory(memId));
   return { status: 202, body: { memoryId: id, status: "DELETING" } };
 }
 
 async function updateMemory(ctx: OpContext): Promise<OpResult> {
-  const mem = await requireMemory(ctx);
+  const mem = await withMemory(ctx, (id) => ctx.stub.getMemory(id));
   const b = ctx.body;
   const now = Date.now();
   if (b.memoryStrategies !== undefined) {

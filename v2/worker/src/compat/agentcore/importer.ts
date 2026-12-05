@@ -16,8 +16,9 @@
  * `https://<service>.<region>.amazonaws.com`, without redirects.
  */
 import type { Env } from "../../types.ts";
+import { fetchBounded, paginate, RemoteHttpError, Scrubber } from "../import-core.ts";
 import { AwsError, validation } from "./errors.ts";
-import { BodyTooLargeError, jsonBytes, readBytesLimited, readTextLimited } from "./body.ts";
+import { BodyTooLargeError, jsonBytes, readTextLimited } from "./body.ts";
 import { agentCoreStub } from "./caller.ts";
 import { signSigV4, type AwsCredentials } from "./sigv4.ts";
 import { LIMITS, newEventId, type Json, type JsonObject, type MemoryResource, type StoredEvent, type StoredRecord } from "./store.ts";
@@ -74,21 +75,6 @@ export interface ImportReport {
   truncated: string[];
 }
 
-// ---------------- secret hygiene ----------------
-
-class Scrubber {
-  private readonly secrets: string[] = [];
-  add(...values: Array<string | undefined>) {
-    for (const v of values) if (v && v.length >= 8) this.secrets.push(v);
-  }
-  clean(text: string): string {
-    let out = text;
-    for (const s of this.secrets) out = out.split(s).join("[REDACTED]");
-    // Any AWS access key id or long base64 blob that slipped into an upstream message.
-    return out.replace(/\b(AKIA|ASIA|AROA|AIDA)[A-Z0-9]{12,}\b/g, "[REDACTED]").replace(/[A-Za-z0-9/+=]{120,}/g, "[REDACTED]").slice(0, 500);
-  }
-}
-
 // ---------------- AWS client ----------------
 
 export function assertAwsUrl(url: URL): void {
@@ -141,72 +127,48 @@ class AwsClient {
   async assumeRole(roleArn: string, externalId?: string): Promise<AwsCredentials> {
     const url = new URL(`https://sts.${this.region}.amazonaws.com/`);
     assertAwsUrl(url);
-    const form = new URLSearchParams({ Action: "AssumeRole", Version: "2011-06-15", RoleArn: roleArn, RoleSessionName: "camelrun-agentcore-import", DurationSeconds: "900" });
-    if (externalId) form.set("ExternalId", externalId);
-    const body = form.toString();
+    const body = new URLSearchParams({ Action: "AssumeRole", Version: "2011-06-15", RoleArn: roleArn, RoleSessionName: "camelrun-agentcore-import", DurationSeconds: "900", ...(externalId ? { ExternalId: externalId } : {}) }).toString();
     const headers = await signSigV4({ method: "POST", url, body, credentials: this.creds, region: this.region, service: "sts", headers: { "content-type": "application/x-www-form-urlencoded; charset=utf-8" } });
-    const res = await this.fetchOnce(url, "POST", headers, body);
-    if (res.status >= 300 && res.status < 400) {
-      await res.body?.cancel().catch(() => {});
-      throw new AwsCallError(502, "UnexpectedRedirect", `${url.hostname} answered with a redirect; not followed`);
-    }
-    const text = await this.readLimited(res, MAX_STS_RESPONSE, "STS");
-    if (!res.ok) {
-      const code = /<Code>([^<]+)<\/Code>/.exec(text)?.[1] ?? `HTTP${res.status}`;
-      const msg = /<Message>([^<]*)<\/Message>/.exec(text)?.[1] ?? "AssumeRole failed";
-      throw new AwsCallError(res.status, code, this.scrub.clean(msg));
-    }
+    const text = await this.fetchText(url, "POST", headers, body, MAX_STS_RESPONSE, MAX_STS_RESPONSE, "STS", true);
     const pick = (tag: string) => new RegExp(`<${tag}>([^<]+)</${tag}>`).exec(text)?.[1];
-    const accessKeyId = pick("AccessKeyId");
-    const secretAccessKey = pick("SecretAccessKey");
-    const sessionToken = pick("SessionToken");
+    const [accessKeyId, secretAccessKey, sessionToken] = [pick("AccessKeyId"), pick("SecretAccessKey"), pick("SessionToken")];
     if (!accessKeyId || !secretAccessKey || !sessionToken) throw new AwsCallError(502, "MalformedResponse", "STS AssumeRole returned no credentials");
     this.scrub.add(accessKeyId, secretAccessKey, sessionToken);
     return { accessKeyId, secretAccessKey, sessionToken };
   }
 
-  private async fetchOnce(url: URL, method: string, headers: Record<string, string>, body?: string): Promise<Response> {
+  /** Bytes of AWS response bodies read so far (budgets for one session / one memory are taken from this). */
+  bytesRead = 0;
+
+  private async fetchText(url: URL, method: string, headers: Record<string, string>, body: string | undefined, max: number, cap: number, what: string, sts: boolean): Promise<string> {
     try {
-      return await fetch(url.toString(), { method, headers, body, redirect: "manual", signal: AbortSignal.timeout(30_000) });
-    } catch {
+      const res = await fetchBounded(url.toString(), { label: `${method} ${url.hostname}${url.pathname}`, timeoutMs: 30_000, maxBytes: max, errorBodyBytes: sts ? MAX_STS_RESPONSE : 64 * 1024, readErrorHeaders: !sts, init: { method, headers, body } });
+      this.bytesRead += res.bytes.byteLength;
+      return new TextDecoder().decode(res.bytes);
+    } catch (err) {
+      if (!(err instanceof RemoteHttpError)) throw err;
+      if (err.kind === "redirect") throw new AwsCallError(502, "UnexpectedRedirect", `${url.hostname} answered with a redirect; not followed`);
+      if (err.kind === "too_large") {
+        throw new AwsCallError(502, max < cap ? "BudgetExceeded" : "ResponseTooLarge", max < cap ? `${what} response over the remaining ${max} byte budget; not read` : `${what} response over ${max} bytes; not read`);
+      }
+      if (err.kind === "status") {
+        const s = err.status ?? 502, text = err.body ?? "";
+        this.bytesRead += text.length;
+        if (sts) {
+          throw new AwsCallError(s, /<Code>([^<]+)<\/Code>/.exec(text)?.[1] ?? `HTTP${s}`, this.scrub.clean(/<Message>([^<]*)<\/Message>/.exec(text)?.[1] ?? "AssumeRole failed", 500));
+        }
+        let json: JsonObject = {};
+        try { json = text ? (JSON.parse(text) as JsonObject) : {}; } catch {}
+        const type = (err.headers?.get("x-amzn-errortype") ?? String(json.__type ?? json.code ?? `HTTP${s}`)).split(":")[0]!.split("#").pop()!;
+        throw new AwsCallError(s, this.scrub.clean(type, 500), this.scrub.clean(String(json.message ?? json.Message ?? "AWS request failed"), 500));
+      }
       throw new AwsCallError(502, "NetworkError", `Could not reach ${url.hostname}`);
     }
   }
 
-  /** Bytes of AWS response bodies read so far (budgets for one session / one memory are taken from this). */
-  bytesRead = 0;
-
-  private async readLimited(res: Response, max: number, what: string, cap = max): Promise<string> {
-    try {
-      const bytes = await readBytesLimited(res, max);
-      this.bytesRead += bytes.byteLength;
-      return new TextDecoder().decode(bytes);
-    } catch (err) {
-      if (err instanceof BodyTooLargeError && max < cap) throw new AwsCallError(502, "BudgetExceeded", `${what} response over the remaining ${max} byte budget; not read`);
-      if (err instanceof BodyTooLargeError) throw new AwsCallError(502, "ResponseTooLarge", `${what} response over ${max} bytes; not read`);
-      throw new AwsCallError(502, "NetworkError", `${what} response could not be read`);
-    }
-  }
-
   private async send(url: URL, method: string, headers: Record<string, string>, body: string | undefined, maxBytes: number): Promise<JsonObject> {
-    const res = await this.fetchOnce(url, method, headers, body);
-    if (res.status >= 300 && res.status < 400) {
-      await res.body?.cancel().catch(() => {});
-      throw new AwsCallError(502, "UnexpectedRedirect", `${url.hostname} answered with a redirect; not followed`);
-    }
-    const text = await this.readLimited(res, maxBytes, "AWS", MAX_AWS_RESPONSE);
-    let json: JsonObject = {};
-    try {
-      json = text ? (JSON.parse(text) as JsonObject) : {};
-    } catch {
-      if (res.ok) throw new AwsCallError(502, "MalformedResponse", "AWS returned non-JSON");
-    }
-    if (!res.ok) {
-      const type = (res.headers.get("x-amzn-errortype") ?? String(json.__type ?? json.code ?? `HTTP${res.status}`)).split(":")[0]!.split("#").pop()!;
-      const message = String(json.message ?? json.Message ?? "AWS request failed");
-      throw new AwsCallError(res.status, this.scrub.clean(type), this.scrub.clean(message));
-    }
-    return json;
+    const text = await this.fetchText(url, method, headers, body, maxBytes, MAX_AWS_RESPONSE, "AWS", false);
+    try { return text ? (JSON.parse(text) as JsonObject) : {}; } catch { throw new AwsCallError(502, "MalformedResponse", "AWS returned non-JSON"); }
   }
 }
 
@@ -480,43 +442,35 @@ async function camel(ctx: Ctx, method: string, path: string, body?: unknown): Pr
   return { status: res.status, json };
 }
 
-/**
- * Follow `nextToken` for at most `limits.pages` pages and LIST_BYTES of responses. Each page may read only what is
- * left of that budget. Stops (and says so in `report.truncated`) at either limit or when AWS hands back a cursor it
- * already gave, which would otherwise loop.
- */
-async function paginate(aws: AwsClient, limits: { pages: number }, report: ImportReport, label: string, fetchPage: (nextToken: string | undefined, maxBytes: number) => Promise<JsonObject>, key: string): Promise<JsonObject[]> {
-  const items: JsonObject[] = [];
-  const cursors = new Set<string>();
-  const start = aws.bytesRead;
-  let next: string | undefined;
-  for (let page = 0; page < limits.pages; page++) {
-    const left = LIST_BYTES - (aws.bytesRead - start);
-    if (left <= 0) {
-      report.truncated.push(`${label}: stopped after ${LIST_BYTES} bytes`);
-      return items;
-    }
-    let res: JsonObject;
-    try {
-      res = await fetchPage(next, left);
-    } catch (err) {
-      if (err instanceof AwsCallError && err.type === "BudgetExceeded") {
-        report.truncated.push(`${label}: stopped after ${LIST_BYTES} bytes`);
-        return items;
-      }
-      throw err;
-    }
-    for (const it of (res[key] as JsonObject[] | undefined) ?? []) items.push(it);
-    next = typeof res.nextToken === "string" && res.nextToken ? res.nextToken : undefined;
-    if (!next) return items;
-    if (cursors.has(next)) {
-      report.truncated.push(`${label}: AWS repeated a nextToken; stopped after ${page + 1} pages`);
-      return items;
-    }
-    cursors.add(next);
-  }
-  report.truncated.push(`${label}: stopped after ${limits.pages} pages`);
-  return items;
+/** Follow `nextToken` for at most `limits.pages` pages and a byte budget, reporting any truncation. */
+async function paginateAws(
+  aws: AwsClient, limits: { pages: number }, report: ImportReport, label: string,
+  fetchPage: (nextToken: string | undefined, maxBytes: number) => Promise<JsonObject>, key: string,
+  opts: { maxBytes?: number; maxItems?: number; itemLabel?: string; onItems?: (rows: JsonObject[]) => boolean | void; spent?: { bytes: number }; skipBudgetNote?: boolean } = {},
+): Promise<{ items: JsonObject[]; stopped: string }> {
+  const budget = opts.maxBytes ?? LIST_BYTES;
+  const spent = opts.spent ?? { bytes: 0 };
+  const res = await paginate<JsonObject, JsonObject>(
+    limits.pages,
+    async (cursor) => {
+      const left = budget - spent.bytes;
+      if (left <= 0) throw new AwsCallError(502, "BudgetExceeded", "");
+      const before = aws.bytesRead;
+      const r = await fetchPage(cursor, left);
+      spent.bytes += aws.bytesRead - before;
+      return r;
+    },
+    (r) => (r[key] as JsonObject[] | undefined) ?? [],
+    (r) => (typeof r.nextToken === "string" && r.nextToken ? r.nextToken : null),
+    { maxItems: opts.maxItems, onPage: opts.onItems, isBudget: (err) => err instanceof AwsCallError && err.type === "BudgetExceeded" },
+  );
+  const p = opts.itemLabel ? `${opts.itemLabel} ` : "";
+  const msg = res.stopped === "budget" ? `${p}stopped after ${budget} bytes`
+    : res.stopped === "max_items" ? `${p}capped at ${opts.maxItems}`
+    : res.stopped === "repeated_cursor" ? `AWS repeated a nextToken; stopped after ${res.pages} pages`
+    : res.stopped === "max_pages" ? `${p}stopped after ${limits.pages} pages` : "";
+  if (msg && !(opts.skipBudgetNote && (res.stopped === "budget" || res.stopped === "max_items"))) report.truncated.push(`${label}: ${msg}`);
+  return { items: res.items, stopped: res.stopped };
 }
 
 /** A resource the import refuses to write rather than fill with a guess (an unmapped model, no instructions). */
@@ -553,8 +507,10 @@ export function instructionsFor(opts: Pick<ImportOptions, "placeholderInstructio
 
 export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<ImportReport> {
   const opts = parseImportRequest(rawBody);
-  const scrub = new Scrubber();
-  scrub.add(opts.credentials.accessKeyId, opts.credentials.secretAccessKey, opts.credentials.sessionToken);
+  const scrub = new Scrubber({
+    secrets: [opts.credentials.accessKeyId, opts.credentials.secretAccessKey, opts.credentials.sessionToken],
+    minLen: 8, extra: [/\b(AKIA|ASIA|AROA|AIDA)[A-Z0-9]{12,}\b/g, /[A-Za-z0-9/+=]{120,}/g],
+  });
   const report: ImportReport = {
     dryRun: opts.dryRun, region: opts.region,
     source: { credentialKind: opts.assumeRole ? "assumed-role" : "sts-session" },
@@ -563,19 +519,19 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
   };
   const aws = new AwsClient(opts.credentials, opts.region, scrub);
   const fail = (step: string, err: unknown) => {
-    if (err instanceof ImportRefusal) report.errors.push({ step, type: err.code, message: scrub.clean(err.message) });
-    else if (err instanceof AwsCallError) report.errors.push({ step, type: err.type, message: scrub.clean(err.message) });
-    else if (err instanceof AwsError) report.errors.push({ step, type: err.type, message: scrub.clean(err.message) });
+    if (err instanceof ImportRefusal) report.errors.push({ step, type: err.code, message: scrub.clean(err.message, 500) });
+    else if (err instanceof AwsCallError) report.errors.push({ step, type: err.type, message: scrub.clean(err.message, 500) });
+    else if (err instanceof AwsError) report.errors.push({ step, type: err.type, message: scrub.clean(err.message, 500) });
     else report.errors.push({ step, type: "InternalError", message: "Unexpected error" });
+  };
+  const runStep = async <T>(step: string, fn: () => Promise<T>): Promise<T | undefined> => {
+    try { return await fn(); } catch (err) { fail(step, err); return undefined; }
   };
 
   if (opts.assumeRole) {
-    try {
-      aws.setCredentials(await aws.assumeRole(opts.assumeRole.roleArn, opts.assumeRole.externalId));
-    } catch (err) {
-      fail("sts:AssumeRole", err);
-      return report;
-    }
+    const assumed = await runStep("sts:AssumeRole", () => aws.assumeRole(opts.assumeRole!.roleArn, opts.assumeRole!.externalId));
+    if (!assumed) return report;
+    aws.setCredentials(assumed);
   }
   const accountFrom = (arn: unknown) => {
     const m = typeof arn === "string" ? /^arn:aws[^:]*:[^:]+:[^:]*:(\d{12}):/.exec(arn) : null;
@@ -585,12 +541,12 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
   // ---- gateways first, so their MCP servers can be attached to the definitions ----
   const gatewayServers: Array<{ name: string; url: string; from: string; gatewayArn?: string; headers?: Record<string, string> }> = [];
   if (opts.include.gateways !== false) {
-    try {
-      const gws = await paginate(aws, opts.limits, report, "ListGateways", (t, maxBytes) => aws.call("control", "GET", "/gateways/", { maxBytes, query: { maxResults: "100", nextToken: t } }), "items");
+    await runStep("ListGateways", async () => {
+      const { items: gws } = await paginateAws(aws, opts.limits, report, "ListGateways", (t, maxBytes) => aws.call("control", "GET", "/gateways/", { maxBytes, query: { maxResults: "100", nextToken: t } }), "items");
       for (const gs of gws) {
         const gwId = String(gs.gatewayId);
         if (!selected(opts.include.gateways, gwId, String(gs.name))) continue;
-        try {
+        await runStep(`gateway ${gwId}`, async () => {
           const gw = await aws.call("control", "GET", `/gateways/${encodeURIComponent(gwId)}/`);
           accountFrom(gw.gatewayArn);
           if (gw.gatewayUrl) {
@@ -598,7 +554,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
           }
           if (gw.policyEngineConfiguration) report.cannotMove.push({ resource: `gateway/${gw.name}`, what: "policy engine", reason: "AgentCore Policy (Cedar) has no camelRun equivalent; use tools with requiresApproval or MCP allowTools" });
           if (gw.interceptorConfigurations) report.cannotMove.push({ resource: `gateway/${gw.name}`, what: "interceptors", reason: "Lambda interceptors run on AWS" });
-          const targets = await paginate(aws, opts.limits, report, `ListGatewayTargets ${gw.name}`, (t, maxBytes) => aws.call("control", "GET", `/gateways/${encodeURIComponent(gwId)}/targets/`, { maxBytes, query: { maxResults: "100", nextToken: t } }), "items");
+          const { items: targets } = await paginateAws(aws, opts.limits, report, `ListGatewayTargets ${gw.name}`, (t, maxBytes) => aws.call("control", "GET", `/gateways/${encodeURIComponent(gwId)}/targets/`, { maxBytes, query: { maxResults: "100", nextToken: t } }), "items");
           for (const ts of targets) {
             const tgt = await aws.call("control", "GET", `/gateways/${encodeURIComponent(gwId)}/targets/${encodeURIComponent(String(ts.targetId))}/`);
             const resource = `gateway/${gw.name}/target/${tgt.name}`;
@@ -611,48 +567,48 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
               const name = `${gw.name}-${tgt.name}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 64);
               gatewayServers.push({ name, url: mcpServer.endpoint, from: resource, gatewayArn: String(gw.gatewayArn ?? "") });
               if (credTypes.length) report.manualSteps.push(`${resource}: the MCP server needs ${credTypes.join(", ")} credentials. Add them as MCP headers or a camelRun provider key; AgentCore Identity secrets cannot be exported.`);
-            } else if (mcp.openApiSchema) {
-              report.cannotMove.push({ resource, what: "OpenAPI target", reason: "camelRun has no OpenAPI-to-MCP gateway; serve the API through an MCP server, or declare the operations you need as camelRun custom tools (webhook tools) with their JSON schemas" });
-            } else if (mcp.smithyModel) {
-              report.cannotMove.push({ resource, what: "Smithy target", reason: "AWS-service tools are signed by the gateway's IAM role; wrap them in an MCP server or webhook tool that you host" });
-            } else if (mcp.lambda) {
-              report.cannotMove.push({ resource, what: "Lambda target", reason: "The Lambda stays on AWS. Front it with an HTTPS endpoint and register it as a camelRun webhook tool, or expose it as an MCP server" });
-            } else if (mcp.apiGateway) {
-              report.cannotMove.push({ resource, what: "API Gateway target", reason: "Register the API Gateway stage as webhook tools or an MCP server" });
-            } else if (http) {
-              report.cannotMove.push({ resource, what: "HTTP target", reason: "Runtime/passthrough targets point at AWS-hosted agents" });
             } else {
-              report.cannotMove.push({ resource, what: "target", reason: "Unrecognized target type" });
+              const bad: Array<[unknown, string, string]> = [
+                [mcp.openApiSchema, "OpenAPI target", "camelRun has no OpenAPI-to-MCP gateway; serve the API through an MCP server, or declare the operations you need as camelRun custom tools (webhook tools) with their JSON schemas"],
+                [mcp.smithyModel, "Smithy target", "AWS-service tools are signed by the gateway's IAM role; wrap them in an MCP server or webhook tool that you host"],
+                [mcp.lambda, "Lambda target", "The Lambda stays on AWS. Front it with an HTTPS endpoint and register it as a camelRun webhook tool, or expose it as an MCP server"],
+                [mcp.apiGateway, "API Gateway target", "Register the API Gateway stage as webhook tools or an MCP server"],
+                [http, "HTTP target", "Runtime/passthrough targets point at AWS-hosted agents"],
+              ];
+              const match = bad.find(([flag]) => Boolean(flag));
+              report.cannotMove.push({ resource, what: match?.[1] ?? "target", reason: match?.[2] ?? "Unrecognized target type" });
             }
           }
-        } catch (err) {
-          fail(`gateway ${gwId}`, err);
-        }
+        });
       }
-    } catch (err) {
-      fail("ListGateways", err);
-    }
+    });
   }
   const mcpSpecs = gatewayServers.map((s) => ({ name: s.name, url: s.url }));
   const definitionSlugs: string[] = [];
 
-  const writeDefinition = async (slug: string, config: Record<string, unknown>, from: string, instructionsFrom: string) => {
+  const writeDefinition = async (
+    kind: "runtime" | "harness", id: string, name: string, awsModel: string | undefined, instructions: string | undefined,
+    placeholder: string, instructionsFrom: string, mcpServers: Array<{ name: string; url: string; headers?: Record<string, string> }>, builtins?: string[],
+  ) => {
+    const resource = `${kind}/${name}`, model = modelFor(opts, awsModel, report, resource);
+    const config: Record<string, unknown> = { instructions: instructionsFor(opts, instructions, placeholder, resource) };
+    if (model) config.model = model;
+    if (mcpServers.length) config.mcpServers = mcpServers;
+    if (builtins?.length) config.builtins = builtins;
+    const slug = definitionSlug(kind, name);
     if (!opts.dryRun) await camel(ctx, "PUT", `/v2/definitions/${encodeURIComponent(slug)}`, config);
     definitionSlugs.push(slug);
-    report.created.definitions.push({
-      slug, from, model: config.model as string | undefined, instructionsFrom,
-      mcpServers: ((config.mcpServers as Array<{ name: string }> | undefined) ?? []).map((m) => m.name),
-    });
+    report.created.definitions.push({ slug, from: `${kind} ${id}`, model, instructionsFrom, mcpServers: mcpServers.map((m) => m.name) });
   };
 
   // ---- runtimes ----
   if (opts.include.runtimes !== false) {
-    try {
-      const runtimes = await paginate(aws, opts.limits, report, "ListAgentRuntimes", (t, maxBytes) => aws.call("control", "POST", "/runtimes/", { maxBytes, query: { maxResults: "100", nextToken: t } }), "agentRuntimes");
+    await runStep("ListAgentRuntimes", async () => {
+      const { items: runtimes } = await paginateAws(aws, opts.limits, report, "ListAgentRuntimes", (t, maxBytes) => aws.call("control", "POST", "/runtimes/", { maxBytes, query: { maxResults: "100", nextToken: t } }), "agentRuntimes");
       for (const rs of runtimes) {
         const id = String(rs.agentRuntimeId);
         if (!selected(opts.include.runtimes, id, String(rs.agentRuntimeName))) continue;
-        try {
+        await runStep(`runtime ${id}`, async () => {
           const rt = await aws.call("control", "GET", `/runtimes/${encodeURIComponent(id)}/`);
           accountFrom(rt.agentRuntimeArn);
           const name = String(rt.agentRuntimeName ?? id);
@@ -670,47 +626,34 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
           if (rt.authorizerConfiguration) report.manualSteps.push(`${resource}: inbound JWT authorizer (${JSON.stringify(((rt.authorizerConfiguration as JsonObject).customJWTAuthorizer as JsonObject | undefined)?.discoveryUrl ?? "custom")}) does not move. Callers use camelRun API keys, agent tokens or OAuth; pass your end user's id as \`actor\`.`);
           if (rt.networkConfiguration && ((rt.networkConfiguration as JsonObject).networkMode === "VPC")) report.cannotMove.push({ resource, what: "VPC network mode", reason: "camelRun agents run on the public internet; tools inside your VPC must be exposed (MCP over HTTPS) to be reachable" });
           if (env.otherNames.length) report.manualSteps.push(`${resource}: environment variables not copied (values withheld; may hold secrets): ${env.otherNames.join(", ")}. Store keys as camelRun provider keys (PUT /v2/providers/:provider) or MCP headers.`);
-          const model = modelFor(opts, env.model, report, resource);
-          const config: Record<string, unknown> = {
-            instructions: instructionsFor(opts, env.instructions, `You are the ${name} agent, migrated from AWS Bedrock AgentCore runtime ${id}. Replace these instructions with your agent's system prompt.`, resource),
-          };
-          if (model) config.model = model;
-          if (mcpSpecs.length) config.mcpServers = mcpSpecs;
+          await writeDefinition("runtime", id, name, env.model, env.instructions, `You are the ${name} agent, migrated from AWS Bedrock AgentCore runtime ${id}. Replace these instructions with your agent's system prompt.`, env.instructions ? "environment" : "placeholder", mcpSpecs);
           if (!env.instructions) report.manualSteps.push(`${resource}: no SYSTEM_PROMPT-style env var; set the definition's instructions to your agent's prompt.`);
-          await writeDefinition(definitionSlug("runtime", name), config, `runtime ${id}`, env.instructions ? "environment" : "placeholder");
-        } catch (err) {
-          fail(`runtime ${id}`, err);
-        }
+        });
       }
-    } catch (err) {
-      fail("ListAgentRuntimes", err);
-    }
+    });
   }
 
   // ---- harnesses (AgentCore's managed agent loop: the closest thing to a camelRun definition) ----
   if (opts.include.harnesses !== false) {
-    try {
-      const list = await paginate(aws, opts.limits, report, "ListHarnesses", (t, maxBytes) => aws.call("control", "GET", "/harnesses", { maxBytes, query: { maxResults: "100", nextToken: t } }), "harnesses");
+    await runStep("ListHarnesses", async () => {
+      const { items: list } = await paginateAws(aws, opts.limits, report, "ListHarnesses", (t, maxBytes) => aws.call("control", "GET", "/harnesses", { maxBytes, query: { maxResults: "100", nextToken: t } }), "harnesses");
       for (const hs of list) {
         const id = String(hs.harnessId);
         if (!selected(opts.include.harnesses, id, String(hs.harnessName))) continue;
-        try {
+        await runStep(`harness ${id}`, async () => {
           const h = ((await aws.call("control", "GET", `/harnesses/${encodeURIComponent(id)}`)).harness ?? {}) as JsonObject;
           accountFrom(h.arn);
           const name = String(h.harnessName ?? id);
           const resource = `harness/${name}`;
-          const modelCfg = (h.model ?? {}) as JsonObject;
-          const firstModel = Object.values(modelCfg)[0] as JsonObject | undefined;
+          const firstModel = Object.values((h.model ?? {}) as JsonObject)[0] as JsonObject | undefined;
           const system = ((h.systemPrompt as JsonObject[] | undefined) ?? []).map((b) => (typeof b.text === "string" ? b.text : "")).filter(Boolean).join("\n\n");
           const mcpServers: Array<{ name: string; url: string; headers?: Record<string, string> }> = [];
           const builtins = new Set<string>();
           for (const tool of (h.tools as JsonObject[] | undefined) ?? []) {
-            const type = String(tool.type);
-            const cfg = (tool.config ?? {}) as JsonObject;
+            const type = String(tool.type), cfg = (tool.config ?? {}) as JsonObject;
             if (type === "remote_mcp" && cfg.remoteMcp) {
-              const r = cfg.remoteMcp as JsonObject;
+              const r = cfg.remoteMcp as JsonObject, headers = r.headers as Record<string, string> | undefined;
               const spec: { name: string; url: string; headers?: Record<string, string> } = { name: String(tool.name ?? `mcp${mcpServers.length + 1}`), url: String(r.url) };
-              const headers = r.headers as Record<string, string> | undefined;
               if (headers && Object.keys(headers).length) {
                 if (opts.copyMcpHeaders) spec.headers = headers;
                 else report.manualSteps.push(`${resource}: MCP server ${spec.name} had headers ${Object.keys(headers).join(", ")} (values not copied; pass copyMcpHeaders: true or set them yourself).`);
@@ -727,22 +670,10 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
           if (Array.isArray(h.skills) && h.skills.length) report.manualSteps.push(`${resource}: ${h.skills.length} harness skills (S3/git/path) were not fetched; upload them with PUT /v2/skills/:slug.`);
           if (h.hooks) report.cannotMove.push({ resource, what: "hooks", reason: "Lambda lifecycle hooks run on AWS; use camelRun tools with requiresApproval, or webhooks" });
           if (h.memory) report.manualSteps.push(`${resource}: harness memory configuration maps to the imported AgentCore memory; point your app at the camelRun Memory facade.`);
-          const model = modelFor(opts, firstModel?.modelId as string | undefined, report, resource);
-          const config: Record<string, unknown> = {
-            instructions: instructionsFor(opts, system || undefined, `You are the ${name} agent, migrated from an AWS Bedrock AgentCore harness.`, resource),
-          };
-          if (model) config.model = model;
-          const merged = [...mcpServers, ...mcpSpecs.filter((g) => !mcpServers.some((m) => m.url === g.url))];
-          if (merged.length) config.mcpServers = merged;
-          if (builtins.size) config.builtins = [...builtins];
-          await writeDefinition(definitionSlug("harness", name), config, `harness ${id}`, system ? "systemPrompt" : "placeholder");
-        } catch (err) {
-          fail(`harness ${id}`, err);
-        }
+          await writeDefinition("harness", id, name, firstModel?.modelId as string | undefined, system || undefined, `You are the ${name} agent, migrated from an AWS Bedrock AgentCore harness.`, system ? "systemPrompt" : "placeholder", [...mcpServers, ...mcpSpecs.filter((g) => !mcpServers.some((m) => m.url === g.url))], [...builtins]);
+        });
       }
-    } catch (err) {
-      fail("ListHarnesses", err);
-    }
+    });
   }
   for (const s of gatewayServers) report.created.mcpServers.push({ name: s.name, url: s.url, from: s.from, attachedTo: [...definitionSlugs] });
   if (gatewayServers.length && definitionSlugs.length === 0) report.warnings.push("Gateway MCP servers were found but no definitions were imported to attach them to; add them to an agent's mcpServers yourself.");
@@ -751,13 +682,13 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
   if (opts.include.memories !== false) {
     let sessionDefinition = opts.sessionDefinition;
     if (!sessionDefinition && definitionSlugs.length === 1) sessionDefinition = definitionSlugs[0];
-    try {
+    await runStep("ListMemories", async () => {
       const store = agentCoreStub(ctx.env, ctx.tenantId);
-      const memories = await paginate(aws, opts.limits, report, "ListMemories", (t, maxBytes) => aws.call("control", "POST", "/memories/", { maxBytes, body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "memories");
+      const { items: memories } = await paginateAws(aws, opts.limits, report, "ListMemories", (t, maxBytes) => aws.call("control", "POST", "/memories/", { maxBytes, body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "memories");
       for (const ms of memories) {
         const memoryId = String(ms.id);
         if (!selected(opts.include.memories, memoryId)) continue;
-        try {
+        await runStep(`memory ${memoryId}`, async () => {
           const mem = ((await aws.call("control", "GET", `/memories/${encodeURIComponent(memoryId)}/details`, { query: { view: "full" } })).memory ?? {}) as JsonObject;
           accountFrom(mem.arn);
           const name = String(mem.name ?? memoryId.replace(/-[A-Za-z0-9]{10}$/, "")).slice(0, 48);
@@ -788,37 +719,20 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
           // events → facade + session history
           let eventCount = 0;
           let sessionCount = 0;
-          const actors = await paginate(aws, opts.limits, report, `ListActors ${name}`, (t, maxBytes) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actors`, { maxBytes, body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "actorSummaries");
+          const { items: actors } = await paginateAws(aws, opts.limits, report, `ListActors ${name}`, (t, maxBytes) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actors`, { maxBytes, body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "actorSummaries");
           outer: for (const a of actors) {
             const actorId = String(a.actorId);
-            const sessions = await paginate(aws, opts.limits, report, `ListSessions ${name}/${actorId}`, (t, maxBytes) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions`, { maxBytes, body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "sessionSummaries");
+            const { items: sessions } = await paginateAws(aws, opts.limits, report, `ListSessions ${name}/${actorId}`, (t, maxBytes) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions`, { maxBytes, body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "sessionSummaries");
             for (const s of sessions) {
               if (sessionCount >= opts.limits.sessions) { report.truncated.push(`memory/${name}: sessions capped at ${opts.limits.sessions}`); break outer; }
               sessionCount++;
               const sessionId = String(s.sessionId);
-              const raw: JsonObject[] = [];
               const where = `memory/${name}/${actorId}/${sessionId}`;
-              const cursors = new Set<string>();
-              const startBytes = aws.bytesRead;
-              let next: string | undefined;
-              for (let page = 0; ; page++) {
-                if (page >= opts.limits.pages) { report.truncated.push(`${where}: events stopped after ${opts.limits.pages} pages`); break; }
-                const left = SESSION_EVENT_BYTES - (aws.bytesRead - startBytes);
-                let res: JsonObject;
-                try {
-                  res = await aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions/${encodeURIComponent(sessionId)}`, { body: { includePayloads: true, maxResults: 100, ...(next ? { nextToken: next } : {}) }, maxBytes: left });
-                } catch (err) {
-                  if (err instanceof AwsCallError && err.type === "BudgetExceeded") { report.truncated.push(`${where}: events stopped after ${SESSION_EVENT_BYTES} bytes`); break; }
-                  throw err;
-                }
-                raw.push(...(((res.events as JsonObject[] | undefined) ?? [])));
-                next = typeof res.nextToken === "string" && res.nextToken ? res.nextToken : undefined;
-                if (!next) break;
-                if (raw.length >= opts.limits.eventsPerSession) { report.truncated.push(`${where}: events capped at ${opts.limits.eventsPerSession}`); break; }
-                if (cursors.has(next)) { report.truncated.push(`${where}: AWS repeated a nextToken; stopped after ${page + 1} pages`); break; }
-                if (aws.bytesRead - startBytes >= SESSION_EVENT_BYTES) { report.truncated.push(`${where}: events stopped after ${SESSION_EVENT_BYTES} bytes`); break; }
-                cursors.add(next);
-              }
+              const { items: raw } = await paginateAws(
+                aws, opts.limits, report, where,
+                (t, maxBytes) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions/${encodeURIComponent(sessionId)}`, { body: { includePayloads: true, maxResults: 100, ...(t ? { nextToken: t } : {}) }, maxBytes }),
+                "events", { maxBytes: SESSION_EVENT_BYTES, maxItems: opts.limits.eventsPerSession, itemLabel: "events" },
+              );
               let invalidEvents = 0;
               const events: StoredEvent[] = [];
               for (const e of raw.slice(0, opts.limits.eventsPerSession)) {
@@ -858,18 +772,15 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
                 report.created.sessions.push(entry);
                 continue;
               }
-              if (!opts.dryRun) {
-                try {
+              await runStep(`session ${actorId}/${sessionId}`, async () => {
+                if (!opts.dryRun) {
                   const agent = await camel(ctx, "PUT", `/v2/agents/${encodeURIComponent(key)}`, { definition: sessionDefinition });
                   entry.agentId = String(agent.json.id);
                   const imp = await camel(ctx, "POST", `/v2/agents/${encodeURIComponent(entry.agentId)}/import-history`, { messages: history, append: false });
                   entry.alreadyImported = imp.json.alreadyImported === true;
-                } catch (err) {
-                  fail(`session ${actorId}/${sessionId}`, err);
-                  continue;
                 }
-              }
-              report.created.sessions.push(entry);
+                report.created.sessions.push(entry);
+              });
             }
           }
           if (opts.sessions && !sessionDefinition && report.created.sessions.some((s) => s.memoryId === memoryId)) {
@@ -880,55 +791,36 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
           const prefixes = new Set<string>();
           for (const st of resource.strategies) for (const ns of ((st.namespaces as string[] | undefined) ?? [])) prefixes.add(ns.split("{")[0] || "/");
           if (prefixes.size === 0) prefixes.add("/");
-          // Pages are consumed one at a time: before each call the record limit and the remaining byte budget are
-          // checked, and the call itself may read only what is left of the budget.
-          const seen = new Map<string, StoredRecord>();
-          let invalidRecords = 0;
-          let recordBytes = 0;
-          let stopped: string | null = null;
-          byPrefix: for (const prefix of prefixes) {
-            const label = `ListMemoryRecords ${name} ${prefix}`;
-            const cursors = new Set<string>();
-            let next: string | undefined;
-            for (let page = 0; ; page++) {
-              if (seen.size >= opts.limits.records) { stopped = `records capped at ${opts.limits.records}`; break byPrefix; }
-              const left = MEMORY_RECORD_BYTES - recordBytes;
-              if (left <= 0) { stopped = `records stopped after ${MEMORY_RECORD_BYTES} bytes`; break byPrefix; }
-              if (page >= opts.limits.pages) { report.truncated.push(`${label}: stopped after ${opts.limits.pages} pages`); break; }
-              const before = aws.bytesRead;
-              let res: JsonObject;
-              try {
-                res = await aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/memoryRecords`, { body: { namespacePath: prefix, maxResults: 100, ...(next ? { nextToken: next } : {}) }, maxBytes: left });
-              } catch (err) {
-                if (err instanceof AwsCallError && err.type === "BudgetExceeded") { stopped = `records stopped after ${MEMORY_RECORD_BYTES} bytes`; break byPrefix; }
-                throw err;
-              }
-              recordBytes += aws.bytesRead - before;
-              for (const r of (res.memoryRecordSummaries as JsonObject[] | undefined) ?? []) {
-                if (seen.size >= opts.limits.records) { stopped = `records capped at ${opts.limits.records}`; break byPrefix; }
-                const text = String(((r.content ?? {}) as JsonObject).text ?? "");
-                if (!r.memoryRecordId || !text) continue;
-                try {
-                  const id = String(r.memoryRecordId);
-                  const ns = Array.isArray(r.namespaces) && typeof r.namespaces[0] === "string" ? r.namespaces[0] : "/";
-                  if (!/^mem-[a-zA-Z0-9_-]{36,46}$/.test(id) || ns.length > 1024 || !NAMESPACE_RE.test(ns)) throw new Error("invalid");
-                  const createdAt = r.createdAt === undefined ? Date.now() : parseTimestamp(r.createdAt, "createdAt");
-                  const metadata = validateMetadataMap(r.metadata ?? undefined, "metadata", 20, "record");
-                  seen.set(id, {
-                    memoryRecordId: id, memoryStrategyId: String(r.memoryStrategyId ?? "imported").slice(0, 100),
-                    namespaces: [ns], content: { text: text.slice(0, 16_000) },
-                    createdAt, ...(r.timestamp !== undefined ? { timestamp: parseTimestamp(r.timestamp, "timestamp") } : {}),
-                    ...(metadata ? { metadata } : {}),
-                  });
-                } catch {
-                  invalidRecords++;
-                }
-              }
-              next = typeof res.nextToken === "string" && res.nextToken ? res.nextToken : undefined;
-              if (!next) break;
-              if (cursors.has(next)) { report.truncated.push(`${label}: AWS repeated a nextToken; stopped after ${page + 1} pages`); break; }
-              cursors.add(next);
-            }
+          const seen = new Map<string, StoredRecord>(), recSpent = { bytes: 0 };
+          let invalidRecords = 0, stopped: string | null = null;
+          for (const prefix of prefixes) {
+            if (seen.size >= opts.limits.records) { stopped = `records capped at ${opts.limits.records}`; break; }
+            if (recSpent.bytes >= MEMORY_RECORD_BYTES) { stopped = `records stopped after ${MEMORY_RECORD_BYTES} bytes`; break; }
+            const { stopped: s } = await paginateAws(
+              aws, opts.limits, report, `ListMemoryRecords ${name} ${prefix}`,
+              (t, maxBytes) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/memoryRecords`, { body: { namespacePath: prefix, maxResults: 100, ...(t ? { nextToken: t } : {}) }, maxBytes }),
+              "memoryRecordSummaries",
+              {
+                maxBytes: MEMORY_RECORD_BYTES, spent: recSpent, skipBudgetNote: true,
+                onItems: (rows) => {
+                  for (const r of rows) {
+                    if (seen.size >= opts.limits.records) return false;
+                    const text = String(((r.content ?? {}) as JsonObject).text ?? "");
+                    if (!r.memoryRecordId || !text) continue;
+                    try {
+                      const id = String(r.memoryRecordId);
+                      const ns = Array.isArray(r.namespaces) && typeof r.namespaces[0] === "string" ? r.namespaces[0] : "/";
+                      if (!/^mem-[a-zA-Z0-9_-]{36,46}$/.test(id) || ns.length > 1024 || !NAMESPACE_RE.test(ns)) throw new Error("invalid");
+                      const createdAt = r.createdAt === undefined ? Date.now() : parseTimestamp(r.createdAt, "createdAt");
+                      const metadata = validateMetadataMap(r.metadata ?? undefined, "metadata", 20, "record");
+                      seen.set(id, { memoryRecordId: id, memoryStrategyId: String(r.memoryStrategyId ?? "imported").slice(0, 100), namespaces: [ns], content: { text: text.slice(0, 16_000) }, createdAt, ...(r.timestamp !== undefined ? { timestamp: parseTimestamp(r.timestamp, "timestamp") } : {}), ...(metadata ? { metadata } : {}) });
+                    } catch { invalidRecords++; }
+                  }
+                },
+              },
+            );
+            if (s === "max_items") { stopped = `records capped at ${opts.limits.records}`; break; }
+            if (s === "budget") { stopped = `records stopped after ${MEMORY_RECORD_BYTES} bytes`; break; }
           }
           if (stopped) report.truncated.push(`memory/${name}: ${stopped}`);
           if (invalidRecords) report.warnings.push(`memory/${name}: ${invalidRecords} records had invalid ids, namespaces or metadata and were skipped`);
@@ -948,13 +840,9 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
             report.manualSteps.push(`memory/${name}: records are in skill ${skillSlug}, not attached to any agent because records of different end users share it. Attach it (skills: ["${skillSlug}"]) only to agents that may see all of them, or query per user with RetrieveMemoryRecords.`);
           }
           report.created.memories.push({ memoryId, name, events: eventCount, records: records.length, strategies: resource.strategies.length });
-        } catch (err) {
-          fail(`memory ${memoryId}`, err);
-        }
+        });
       }
-    } catch (err) {
-      fail("ListMemories", err);
-    }
+    });
   }
 
   report.cannotMove.push({ resource: "identity", what: "credential providers and workload identities", reason: "AgentCore Identity does not export OAuth client secrets or API keys (only Secrets Manager ARNs). Re-enter them as camelRun provider keys, MCP headers, or MCP OAuth; camelRun signs calls to MCP servers configured with auth: { type: \"runtime\" } with its own tool identity (GET /v2/.well-known/jwks.json); webhook tools are not signed, so give them a secret in their headers" });

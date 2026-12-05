@@ -20,9 +20,9 @@
  * the path and the content hash, and its bytes are read from that commit, so an id always downloads the bytes it was
  * published with. Writing the path again publishes a new file next to the old one, as Files API files are immutable.
  */
-import { abuseMeteredBucket } from "../../abuse-storage.ts";
 import { CamelFsClient } from "../../camelfs.ts";
 import type { Env } from "../../types.ts";
+import { mimeFor, parseExpiresIn as parseExpiresInRange, putR2File, r2Bucket, readR2Bytes, type CompatTenant } from "../files-core.ts";
 import { CompatError, invalid, notFound } from "./errors.ts";
 import { newId, type Json } from "./mapping.ts";
 
@@ -57,22 +57,10 @@ interface OutputSource extends CommittedSource {
   hash: string;
 }
 
-type Tenant = {
-  compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null>;
-  compatPut(
-    namespace: string,
-    id: string,
-    doc: Record<string, unknown>,
-    parent?: string | null,
-    opts?: { ifAbsent?: boolean },
-  ): Promise<unknown>;
-  compatDelete(namespace: string, id: string): Promise<boolean>;
-};
+type Tenant = CompatTenant;
 
-function bucket(env: Env, tenantId: string): R2Bucket {
-  if (!env.MEDIA_BUCKET) throw new CompatError(503, "api_error", "File storage is not configured on this deployment (MEDIA_BUCKET)");
-  return abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET);
-}
+const bucket = (env: Env, tenantId: string): R2Bucket =>
+  r2Bucket(env, tenantId, () => new CompatError(503, "api_error", "File storage is not configured on this deployment (MEDIA_BUCKET)"));
 
 const fileKey = (tenantId: string, fileId: string) => `cma-files/${tenantId}/${fileId}`;
 
@@ -85,12 +73,9 @@ export function validateFilename(name: unknown): string {
 }
 
 export function parseExpiresIn(raw: unknown): number | null {
-  if (raw === undefined || raw === null || raw === "") return null;
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < MIN_EXPIRES_S || n > MAX_EXPIRES_S) {
-    throw invalid(`expires_in_seconds must be an integer from ${MIN_EXPIRES_S} to ${MAX_EXPIRES_S}`);
-  }
-  return n;
+  return parseExpiresInRange(raw, MIN_EXPIRES_S, MAX_EXPIRES_S, () =>
+    invalid(`expires_in_seconds must be an integer from ${MIN_EXPIRES_S} to ${MAX_EXPIRES_S}`),
+  );
 }
 
 export function isExpired(file: Json, now = Date.now()): boolean {
@@ -109,7 +94,6 @@ export async function putFile(
   }
   const id = newId("file");
   const now = Date.now();
-  await bucket(env, tenantId).put(fileKey(tenantId, id), input.bytes, { httpMetadata: { contentType: input.mimeType } });
   const file: Json = {
     id,
     type: "file",
@@ -121,20 +105,21 @@ export async function putFile(
     scope: input.scopeSessionId ? { id: input.scopeSessionId, type: "session" } : null,
     size_bytes: input.bytes.byteLength,
   };
-  try {
-    await tenant.compatPut(NS_FILE, id, { file }, input.scopeSessionId ?? null);
-  } catch (err) {
-    await bucket(env, tenantId).delete(fileKey(tenantId, id)).catch(() => {});
-    throw err;
-  }
+  await putR2File(bucket(env, tenantId), fileKey(tenantId, id), input.bytes, input.mimeType, () =>
+    tenant.compatPut(NS_FILE, id, { file }, input.scopeSessionId ?? null),
+  );
   return file;
+}
+
+async function loadFileDoc(tenant: Tenant, id: string): Promise<FileDoc> {
+  const doc = /^file_[A-Za-z0-9_-]{1,128}$/.test(id) ? ((await tenant.compatGet(NS_FILE, id)) as FileDoc | null) : null;
+  if (!doc) throw new CompatError(404, "not_found_error", `File \`${id.slice(0, 128)}\` not found.`);
+  return doc;
 }
 
 /** A file's metadata, or Anthropic's not-found error (`File \`file_…\` not found.`). */
 export async function loadFile(tenant: Tenant, id: string): Promise<Json> {
-  const doc = /^file_[A-Za-z0-9_-]{1,128}$/.test(id) ? ((await tenant.compatGet(NS_FILE, id)) as FileDoc | null) : null;
-  if (!doc) throw new CompatError(404, "not_found_error", `File \`${id.slice(0, 128)}\` not found.`);
-  return doc.file;
+  return (await loadFileDoc(tenant, id)).file;
 }
 
 /**
@@ -142,42 +127,24 @@ export async function loadFile(tenant: Tenant, id: string): Promise<Json> {
  * session output's or a mounted copy's from the workspace commit they were made at.
  */
 export async function readFileBytes(env: Env, tenant: Tenant, tenantId: string, id: string): Promise<{ file: Json; bytes: Uint8Array }> {
-  const file = await loadFile(tenant, id);
+  const doc = await loadFileDoc(tenant, id);
+  const { file } = doc;
   if (isExpired(file)) throw new CompatError(404, "not_found_error", `File \`${id}\` has expired.`);
-  const doc = (await tenant.compatGet(NS_FILE, String(file.id))) as FileDoc | null;
-  const committed = doc?.output ?? doc?.mounted;
+  const committed = doc.output ?? doc.mounted;
   if (committed) return { file, bytes: await readCommittedBytes(env, tenantId, file, committed) };
-  const obj = await bucket(env, tenantId).get(fileKey(tenantId, id));
-  if (!obj) throw notFound("File content", id);
-  return { file, bytes: new Uint8Array(await obj.arrayBuffer()) };
+  const bytes = await readR2Bytes(bucket(env, tenantId), fileKey(tenantId, id), () => notFound("File content", id));
+  return { file, bytes };
 }
 
 export async function deleteFile(env: Env, tenant: Tenant, tenantId: string, id: string): Promise<void> {
-  await loadFile(tenant, id);
-  const doc = (await tenant.compatGet(NS_FILE, id)) as FileDoc | null;
-  if (doc?.output) {
+  const doc = await loadFileDoc(tenant, id);
+  if (doc.output) {
     // The bytes are the workspace's; deleting the file only unpublishes it, for good.
     await tenant.compatPut(NS_FILE_DELETED, id, { deleted_at: new Date().toISOString() });
-  } else if (!doc?.mounted) {
+  } else if (!doc.mounted) {
     await bucket(env, tenantId).delete(fileKey(tenantId, id));
   }
   await tenant.compatDelete(NS_FILE, id);
-}
-
-const MIME_BY_EXT: Record<string, string> = {
-  txt: "text/plain", md: "text/markdown", csv: "text/csv", tsv: "text/tab-separated-values", json: "application/json",
-  html: "text/html", htm: "text/html", css: "text/css", js: "text/javascript", ts: "text/plain", py: "text/x-python",
-  xml: "application/xml", yaml: "application/yaml", yml: "application/yaml", log: "text/plain", sql: "text/plain",
-  pdf: "application/pdf", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
-  svg: "image/svg+xml", zip: "application/zip", gz: "application/gzip", tar: "application/x-tar",
-  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-};
-
-function mimeFor(filename: string): string {
-  const dot = filename.lastIndexOf(".");
-  return (dot > 0 && MIME_BY_EXT[filename.slice(dot + 1).toLowerCase()]) || "application/octet-stream";
 }
 
 async function outputFileId(sessionId: string, path: string, hash: string): Promise<string> {

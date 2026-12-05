@@ -386,14 +386,18 @@ export class AgentCoreDO extends DurableObject<Env> {
 
   // ---- memory resources ----
 
-  async createMemory(mem: MemoryResource): Promise<{ memory: MemoryResource; created: boolean }> {
-    this.schema();
-    const existing = this.sql.exec<Row>(`SELECT json FROM ac_memories WHERE memory_id = ?`, mem.id).toArray()[0];
-    if (existing) return { memory: JSON.parse(String(existing.json)) as MemoryResource, created: false };
+  private insertMemoryRow(mem: MemoryResource): void {
     const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_memories`).one().n;
     if (n >= LIMITS.memoriesPerTenant) throw new Error("memory_limit");
     if (jsonBytes(mem) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
     this.sql.exec(`INSERT INTO ac_memories (memory_id, json, created_at, etag) VALUES (?, ?, ?, ?)`, mem.id, JSON.stringify(withoutEtag(mem)), mem.createdAt, newEtag());
+  }
+
+  async createMemory(mem: MemoryResource): Promise<{ memory: MemoryResource; created: boolean }> {
+    this.schema();
+    const existing = this.sql.exec<Row>(`SELECT json FROM ac_memories WHERE memory_id = ?`, mem.id).toArray()[0];
+    if (existing) return { memory: JSON.parse(String(existing.json)) as MemoryResource, created: false };
+    this.insertMemoryRow(mem);
     await this.armCleanup();
     return { memory: mem, created: true };
   }
@@ -412,10 +416,7 @@ export class AgentCoreDO extends DurableObject<Env> {
         const from = (JSON.parse(String(existing.json)) as MemoryResource).importedFrom ?? null;
         return from === mem.importedFrom ? { status: "same" as const } : { status: "conflict" as const, importedFrom: from };
       }
-      const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_memories`).one().n;
-      if (n >= LIMITS.memoriesPerTenant) throw new Error("memory_limit");
-      if (jsonBytes(mem) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
-      this.sql.exec(`INSERT INTO ac_memories (memory_id, json, created_at, etag) VALUES (?, ?, ?, ?)`, mem.id, JSON.stringify(withoutEtag(mem)), mem.createdAt, newEtag());
+      this.insertMemoryRow(mem);
       return { status: "created" as const };
     });
     if (result.status === "created") await this.armCleanup();
@@ -474,13 +475,11 @@ export class AgentCoreDO extends DurableObject<Env> {
 
   async deleteMemory(memoryId: string): Promise<boolean> {
     if (!this.hasSchema()) return false;
-    const had = this.sql.exec<Row>(`SELECT 1 FROM ac_memories WHERE memory_id = ?`, memoryId).toArray().length > 0;
-    this.ctx.storage.transactionSync(() => {
+    return this.ctx.storage.transactionSync(() => {
       this.sql.exec(`DELETE FROM ac_events WHERE memory_id = ?`, memoryId);
       this.sql.exec(`DELETE FROM ac_records WHERE memory_id = ?`, memoryId);
-      this.sql.exec(`DELETE FROM ac_memories WHERE memory_id = ?`, memoryId);
+      return this.sql.exec(`DELETE FROM ac_memories WHERE memory_id = ?`, memoryId).rowsWritten > 0;
     });
-    return had;
   }
 
   // ---- events ----
@@ -568,9 +567,7 @@ export class AgentCoreDO extends DurableObject<Env> {
 
   async deleteEvent(memoryId: string, actorId: string, sessionId: string, eventId: string): Promise<boolean> {
     if (!this.hasSchema()) return false;
-    const had = this.sql.exec<Row>(`SELECT 1 FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND event_id = ?`, memoryId, actorId, sessionId, eventId).toArray().length > 0;
-    this.sql.exec(`DELETE FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND event_id = ?`, memoryId, actorId, sessionId, eventId);
-    return had;
+    return this.sql.exec(`DELETE FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND event_id = ?`, memoryId, actorId, sessionId, eventId).rowsWritten > 0;
   }
 
   /** Newest first, as AgentCore returns them (the Strands session manager reverses the list). */
@@ -718,8 +715,7 @@ export class AgentCoreDO extends DurableObject<Env> {
     const ok: string[] = [];
     const missing: string[] = [];
     for (const id of ids) {
-      const had = this.sql.exec<Row>(`SELECT 1 FROM ac_records WHERE record_id = ? AND memory_id = ?`, id, memoryId).toArray().length > 0;
-      if (had) { this.sql.exec(`DELETE FROM ac_records WHERE record_id = ? AND memory_id = ?`, id, memoryId); ok.push(id); } else missing.push(id);
+      (this.sql.exec(`DELETE FROM ac_records WHERE record_id = ? AND memory_id = ?`, id, memoryId).rowsWritten > 0 ? ok : missing).push(id);
     }
     return { ok, missing };
   }

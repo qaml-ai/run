@@ -12,8 +12,8 @@
  * a 400: camelRun has no Batch, Fine-tuning or Evals API, and a file stored for them could never be used. As at
  * OpenAI, a `user_data` file cannot be downloaded (`fileContent`).
  */
-import { abuseMeteredBucket } from "../../abuse-storage.ts";
 import type { Env } from "../../types.ts";
+import { getR2Object, parseExpiresIn as parseExpiresInRange, putR2File, r2Bucket, readR2Bytes, type CompatTenant } from "../files-core.ts";
 import { invalid, OpenAICompatError, openAIError, unsupported } from "./errors.ts";
 import type { Json } from "./mapping.ts";
 
@@ -38,22 +38,10 @@ export interface OpenAIFileDoc extends Json {
   mime_type: string;
 }
 
-type Tenant = {
-  compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null>;
-  compatPut(
-    namespace: string,
-    id: string,
-    doc: Record<string, unknown>,
-    parent?: string | null,
-    opts?: { ifAbsent?: boolean; createdAt?: number },
-  ): Promise<{ written: boolean }>;
-  compatDelete(namespace: string, id: string): Promise<boolean>;
-};
+export type Tenant = CompatTenant<{ written: boolean }>;
 
-function bucket(env: Env, tenantId: string): R2Bucket {
-  if (!env.MEDIA_BUCKET) throw new OpenAICompatError(503, "server_error", "File storage is not configured on this deployment (MEDIA_BUCKET).", "storage_unavailable");
-  return abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET);
-}
+const bucket = (env: Env, tenantId: string): R2Bucket =>
+  r2Bucket(env, tenantId, () => new OpenAICompatError(503, "server_error", "File storage is not configured on this deployment (MEDIA_BUCKET).", "storage_unavailable"));
 
 const objectKey = (tenantId: string, fileId: string) => `oai-files/${tenantId}/${fileId}`;
 
@@ -91,11 +79,9 @@ export function parseExpiresAfter(anchor: unknown, seconds: unknown): number | n
   const absent = (v: unknown) => v === undefined || v === null || v === "";
   if (absent(anchor) && absent(seconds)) return null;
   if (anchor !== "created_at") throw invalid("`expires_after.anchor` must be created_at.", "expires_after.anchor");
-  const n = Number(seconds);
-  if (absent(seconds) || !Number.isInteger(n) || n < MIN_EXPIRES_S || n > MAX_EXPIRES_S) {
-    throw invalid(`\`expires_after.seconds\` must be an integer from ${MIN_EXPIRES_S} to ${MAX_EXPIRES_S}.`, "expires_after.seconds");
-  }
-  return n;
+  const err = () => invalid(`\`expires_after.seconds\` must be an integer from ${MIN_EXPIRES_S} to ${MAX_EXPIRES_S}.`, "expires_after.seconds");
+  if (absent(seconds)) throw err();
+  return parseExpiresInRange(seconds, MIN_EXPIRES_S, MAX_EXPIRES_S, err);
 }
 
 /** A filename OpenAI would keep: 1-255 characters, no path separators or control characters. */
@@ -133,21 +119,15 @@ export async function putFile(
     status: "processed",
     status_details: null,
   };
-  const r2 = bucket(env, tenantId);
-  await r2.put(objectKey(tenantId, id), input.bytes, { httpMetadata: { contentType: input.mimeType } });
-  try {
+  const out = await putR2File(bucket(env, tenantId), objectKey(tenantId, id), input.bytes, input.mimeType, () =>
     // The purpose is the document's parent, so `GET /files?purpose=` is one indexed page. The list order is the upload
     // time in milliseconds (files uploaded in the same second list in upload order); an imported file keeps its own.
-    const out = await tenant.compatPut(NS_FILE, id, { file, mime_type: input.mimeType }, input.purpose, {
+    tenant.compatPut(NS_FILE, id, { file, mime_type: input.mimeType }, input.purpose, {
       ifAbsent: input.id !== undefined,
       createdAt: input.createdAtSec !== undefined ? created * 1000 : nowMs,
-    });
-    if (!out.written) return { file, written: false };
-  } catch (err) {
-    await r2.delete(objectKey(tenantId, id)).catch(() => {});
-    throw err;
-  }
-  return { file, written: true };
+    }),
+  );
+  return { file, written: out.written };
 }
 
 export function tooLarge(): OpenAICompatError {
@@ -172,9 +152,8 @@ export async function readFileBytes(env: Env, tenant: Tenant, tenantId: string, 
     }
     throw err;
   }
-  const obj = await bucket(env, tenantId).get(objectKey(tenantId, id));
-  if (!obj) throw fileNotFound(id);
-  return { doc, bytes: new Uint8Array(await obj.arrayBuffer()) };
+  const bytes = await readR2Bytes(bucket(env, tenantId), objectKey(tenantId, id), () => fileNotFound(id));
+  return { doc, bytes };
 }
 
 /**
@@ -191,8 +170,7 @@ export async function fileContent(env: Env, tenant: Tenant, tenantId: string, id
   if (NOT_DOWNLOADABLE_PURPOSES.has(purpose)) {
     throw openAIError(400, "invalid_request_error", `Not allowed to download files of purpose: ${purpose}`);
   }
-  const obj = await bucket(env, tenantId).get(objectKey(tenantId, id));
-  if (!obj) throw fileNotFound(id);
+  const obj = await getR2Object(bucket(env, tenantId), objectKey(tenantId, id), () => fileNotFound(id));
   return new Response(obj.body, {
     headers: {
       "content-type": doc.mime_type || "application/octet-stream",
