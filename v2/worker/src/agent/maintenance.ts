@@ -7,11 +7,13 @@ import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import { takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "../lib/alarm-jobs.ts";
 import { hasDueParentNotification, parentNotificationDueAt } from "../pi/parent-notify-outbox.ts";
 import { SLOT_RELEASE_JOB_FN } from "../pi/agent-engine.ts";
+import { VM_ACTIVE_IDLE_KEY } from "../pi/engine-extensions.ts";
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "../pi/harness-host.ts";
 import { deliverDueSettlements, closeRunAgentSegmentSql, hasDueSettlement, hasUnreconciledRuns, reconcileUnsettledRuns, settlementDueAt } from "../pi/settlement-outbox.ts";
 import { runReportDueAt } from "../pi/run-report-outbox.ts";
 import { computeNextScheduleDue } from "../schedules.ts";
 import { getTenantStub } from "../tenant-do.ts";
+import { withTimeout } from "../lib/reliable.ts";
 import { ApiError, DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS, extractApiError, type AgentConfig } from "../types.ts";
 import { MEMORY_SYNC_JOB, PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, RUN_WATCH_INTERVAL_MS } from "./shared.ts";
 
@@ -21,6 +23,57 @@ import { MEMORY_SYNC_JOB, PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, RUN_WATCH_INT
  */
 /** A periodic job already due within this of the wanted time is left alone instead of rewritten. */
 export const MAINTENANCE_BUSY_RETRY_MS = 60_000;
+
+/**
+ * Keeping a just-used agent resident. The platform evicts an idle Durable Object after about 70-140 s, and bringing
+ * it back costs a follow-up run 350-600 ms before any of our code runs (production, 2026-12-04: POST to run_queued
+ * 0.48-1.8 s after 150 s idle, 0.12-0.23 s when resident). While the agent's VM stays up after its last command
+ * (its active idle timeout, VM_ACTIVE_IDLE_KEY: 300 s for funded accounts), an alarm every KEEP_RESIDENT_TICK_MS keeps
+ * the object in memory too, so the next run finds both warm. Never past KEEP_RESIDENT_MAX_MS after the run ended,
+ * and not at all when the window is no longer than the platform keeps an object anyway (60 s, new accounts).
+ * Cost: duration of a resident object, about $0.0005 per 300 s at 128 MB, at the platform's expense.
+ */
+export const KEEP_RESIDENT_JOB = "camelrun:keep_resident";
+export const KEEP_RESIDENT_FN = "camelrun_keep_resident";
+export const KEEP_RESIDENT_TICK_MS = 30_000;
+export const KEEP_RESIDENT_MAX_MS = 6 * 60_000;
+/** A window at most this long needs no alarm: the platform keeps an idle object at least about this long. */
+export const KEEP_RESIDENT_MIN_WINDOW_MS = 60_000;
+
+/** Until when an agent whose run ended at `endedAt` stays resident (null: no need), given its VM's active idle. */
+export function keepResidentUntil(endedAt: number, activeIdleS: number | undefined): number | null {
+  const windowMs = Math.min((activeIdleS ?? 0) * 1000, KEEP_RESIDENT_MAX_MS);
+  return windowMs > KEEP_RESIDENT_MIN_WINDOW_MS ? endedAt + windowMs : null;
+}
+
+/** The keep-resident job's outcome at `now`: due again at the next tick, or done (deleted) once the window ends. */
+export function keepResidentNext(now: number, payload: unknown): AlarmJobOutcome {
+  const p = payload as { until?: unknown; endedAt?: unknown } | undefined;
+  if (typeof p?.until !== "number" || typeof p.endedAt !== "number") return;
+  const until = Math.min(p.until, p.endedAt + KEEP_RESIDENT_MAX_MS);
+  if (now + 1_000 >= until) return;
+  return { rescheduleAt: Math.min(now + KEEP_RESIDENT_TICK_MS, until) };
+}
+
+/** A run just ended: keep the object resident while its VM stays up (see KEEP_RESIDENT_JOB). Never throws. */
+export function scheduleKeepResident(t: Agent, endedAt = Date.now()): void {
+  try {
+    if (t.destroying || !t.sqlReady) return;
+    const until = keepResidentUntil(endedAt, t.ctx.storage.kv.get<number>(VM_ACTIVE_IDLE_KEY));
+    if (until === null) return;
+    t.alarmJobs.pushSync({
+      id: KEEP_RESIDENT_JOB,
+      fn: KEEP_RESIDENT_FN,
+      time: endedAt + KEEP_RESIDENT_TICK_MS,
+      payload: { until, endedAt },
+      retry: "best-effort",
+    });
+    t.ctx.waitUntil(t.alarmJobs.rearm().catch(() => {}));
+    console.log(JSON.stringify({ event: "agent_keep_resident", untilMs: until - endedAt }));
+  } catch (err) {
+    console.warn(JSON.stringify({ event: "agent_keep_resident_failed", error: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200) }));
+  }
+}
 
 export const PERIODIC_JOB_SLACK_MS = 1_000;
 
@@ -399,6 +452,17 @@ export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): 
       // Idempotent; a failure throws and the job retries.
       await getTenantStub(t.env, cfg.tenantId).releaseSlot(runId);
       return;
+    }
+    case KEEP_RESIDENT_FN: {
+      // The alarm itself keeps this object resident. Its tenant's object is on every run's path too (the run's
+      // admission), so it is kept resident with it: a run after 150 s idle otherwise waited 0.1-0.6 s for TenantDO
+      // (pilot, 2026-12-04). An older TenantDO without keepAlive, or one that does not answer in time, is skipped.
+      const next = keepResidentNext(Date.now(), job.payload);
+      const tenantId = t.readConfigOrNull()?.tenantId;
+      if (next && tenantId) {
+        await withTimeout(() => getTenantStub(t.env, tenantId).keepAlive(), 2_000, "tenant keep-alive").catch(() => {});
+      }
+      return next;
     }
     case BROWSER_REAP_JOB: {
       // Idle browser sessions close, pending session bills retry (browser-session/manager.ts).

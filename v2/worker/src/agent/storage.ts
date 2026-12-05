@@ -1,6 +1,7 @@
 // AgentDO schema (ensureSql), config, the pi engine and alarm-job failure reporting.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
+import { scheduleKeepResident } from "./maintenance.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
 import { PARENT_NOTIFY_SCHEMA } from "../pi/parent-notify-outbox.ts";
@@ -79,6 +80,8 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       },
       onRunSettled: (runId) => {
         if (t.destroying || !t.sqlReady) return;
+        // The object stays resident while the agent's VM does (agent/maintenance.ts KEEP_RESIDENT_JOB).
+        scheduleKeepResident(t);
         t.ensurePiEngine().harness.noteRunSettled();
         // Ephemeral browser sessions of the run close; its browser tokens leave every session.
         t.ctx.waitUntil(t.ensurePiEngine().browserSessions().onRunSettled(runId).catch(() => {}));

@@ -181,8 +181,12 @@ jobs:
             || grep -Eq '^v2/codemode-sandbox/|^v2/package(-lock)?\.json$' <<< "$files"; then
             codemode_sandbox=true
           fi
+          # Only what goes into the image rolls it out: every new image digest sends Cloudflare's container hosts cold
+          # (pilot 2026-12-04: first boots after a rollout up to 9-13 s, also when the base layers were unchanged), so
+          # camelfsd's tests, test data, docs and scripts do not.
+          image_files=$(grep -Ev '_test\.go$|/testdata/|\.md$|^v2/camelfsd/scripts/' <<< "$files" || true)
           if [[ "$FORCE_CONTAINERS" == "true" ]] \
-            || grep -Eq '^v2/camelfsd/|^v2/worker/wrangler\.production\.jsonc$' <<< "$files"; then
+            || grep -Eq '^v2/camelfsd/|^v2/worker/wrangler\.production\.jsonc$' <<< "$image_files"; then
             containers=true
           fi
           if [[ "$deploy_all" == "true" || "$FORCE_WORKER" == "true" || "$containers" == "true" ]] \
