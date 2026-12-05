@@ -9,7 +9,7 @@ export { CamelfsContainerDO, CamelfsBlobGateway, CamelfsEgressGateway } from "./
 
 /** Only Durable Object RPC reaches this script; it has no routes and no workers.dev URL. */
 export default {
-  fetch(): Response {
+  fetch(_request: Request): Response {
     return new Response(null, { status: 404 });
   },
 };
