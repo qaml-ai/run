@@ -164,6 +164,8 @@ type CommitTiming = {
   largePutMs: number;
   blobCopyMs: number;
   hotWriteMs: number;
+  /** Blobs the daemon sent straight to R2 (the rest went through /delta_blob). */
+  blobUploads: number;
   files: number;
   bytes: number;
   blobs: number;
@@ -182,7 +184,7 @@ export type ExecCommitTiming = CommitTiming & {
 };
 
 function newCommitTiming(): CommitTiming {
-  return { daemonCollectMs: 0, daemonEncodeMs: 0, collectWaitMs: 0, decodeHashMs: 0, admitMs: 0, largePutMs: 0, blobCopyMs: 0, hotWriteMs: 0, files: 0, bytes: 0, blobs: 0, blobBytes: 0 };
+  return { daemonCollectMs: 0, daemonEncodeMs: 0, collectWaitMs: 0, decodeHashMs: 0, admitMs: 0, largePutMs: 0, blobCopyMs: 0, hotWriteMs: 0, blobUploads: 0, files: 0, bytes: 0, blobs: 0, blobBytes: 0 };
 }
 
 /** Runs fn over items with at most `limit` in flight; the first failure rejects once all started calls settled. */
@@ -291,9 +293,10 @@ const DELTA_CHUNK_MAX_PUTS = 400;
 const DELTA_BLOB_MIN_BYTES = 1024 * 1024;
 const DELTA_CHUNK_MAX_BLOB_BYTES = 64 * 1024 * 1024;
 const DELTA_BLOB_RANGE_BYTES = 5 * 1024 * 1024;
-// Daemon-held blobs copied to R2 at once. Each holds one range (5 MiB, and its base64 on the way in) in memory, beside
-// the chunk being staged and the one collected ahead: two keeps the isolate well under its 128 MB.
-const DELTA_BLOB_COPIES = 2;
+// Daemon-held blobs sent to R2 at once. An upload holds nothing here; a copy through /delta_blob (the fallback) holds
+// one range (5 MiB, and its base64 on the way in), beside the chunk being staged and the one collected ahead: three
+// keeps the isolate well under its 128 MB.
+const DELTA_BLOB_COPIES = 3;
 // One stored piece of a receipt's stream: 256 Ki UTF-16 units are at most 768 KiB of UTF-8.
 const RECEIPT_OUTPUT_PART_CHARS = 256 * 1024;
 const DELTA_COLLECT_OPTIONS = {
@@ -512,6 +515,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly activeExecs = new Map<string, number>();
   /** vmIds whose stop is in progress; a concurrent exec waits for it and then reports vm_stopped. */
   private readonly stopping = new Map<string, Promise<unknown>>();
+  /** VMs whose container DO or daemon predates blob uploads: their blobs go through /delta_blob (uploadDeltaBlob). */
+  private readonly blobUploadUnsupported = new Set<string>();
   /** Per ref: a checkpoint's commit and a live file-tool write never interleave (withRefLock). */
   private readonly refLocks = new Map<string, Promise<unknown>>();
   /** CAMELFS_TEST_HOOKS only: one-shot holds (ms) at named steps, and "drop_ack". */
@@ -3055,9 +3060,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           throw new ApiError(502, "delta_blob_invalid", `the sandbox described "${norm}" as a blob it cannot be read as`);
         }
         blobs.push({ hash: objectHash, size });
-        // Each range is one daemon call and, past one range, one R2 part (plus the multipart create and complete).
+        // Each range is one daemon call and, past one range, one R2 part (plus the multipart create and complete). An
+        // upload (uploadDeltaBlob) is three: the ticket, the daemon call and the head; count whichever is more.
         const ranges = Math.max(1, Math.ceil(size / DELTA_BLOB_RANGE_BYTES));
-        blobSubrequests += ranges === 1 ? 2 : 2 * ranges + 2;
+        blobSubrequests += Math.max(3, ranges === 1 ? 2 : 2 * ranges + 2);
         updates.push({
           path: norm,
           entry: { path: norm, type: "file", size, mode: put.mode || DEFAULT_FILE_MODE, hash: objectHash },
@@ -3095,7 +3101,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       large.length > 0 ? putObjectsParallel(this.bucket, large, 6) : Promise.resolve(),
       (async () => {
         // DELTA_BLOB_COPIES at a time: at most that many ranges (5 MiB each) of large files are in this isolate at once.
-        await forEachLimit(blobs, DELTA_BLOB_COPIES, (b) => this.copyDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size));
+        await forEachLimit(blobs, DELTA_BLOB_COPIES, async (b) => {
+          if (await this.uploadDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size)) timing.blobUploads++;
+          else await this.copyDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size);
+        });
         if (blobs.length > 0) blobsRead?.();
       })(),
     ]);
@@ -3132,6 +3141,48 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    * hashed as they pass and must match the hash the tree will name; a mismatch, a short read or a blob the daemon no
    * longer holds fails the checkpoint (nothing is acked, the next collect reports the file again).
    */
+  /**
+   * Has the daemon send one kept blob straight to R2 through this VM's container DO (its gateway hashes the bytes
+   * and stores them only when they match; objects/storeVerifiedBlob), then confirms the object is there. Returns
+   * false when this path is not available: no container DO binding (an external daemon), a container DO or daemon
+   * from before uploads (remembered per VM), or an upload that failed. The caller then copies the blob through
+   * /delta_blob, as before, so a failure here costs time, never the commit. Each fallback is logged.
+   */
+  private async uploadDeltaBlob(vmId: string, deltaId: string, objectHash: string, size: number): Promise<boolean> {
+    const ns = this.env.CAMELFS_CONTAINER_DO;
+    if (this.env.CAMELFS_CONTAINER_URL || !ns || this.blobUploadUnsupported.has(vmId)) return false;
+    const unsupported = (why: string) => {
+      this.blobUploadUnsupported.add(vmId);
+      logEvent("camelfs_blob_upload_unsupported", { vmId, why });
+      return false;
+    };
+    let ticket: string;
+    try {
+      ({ ticket } = await ns.get(ns.idFromName(vmId)).takeBlobUpload(objectHash, size));
+    } catch (err) {
+      // A container DO still on code from before uploads has no such method.
+      return unsupported(`container DO: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    try {
+      await this.vmDaemon(vmId, "/delta_blob_upload", { vmId, deltaId, objectHash, ticket, size });
+    } catch (err) {
+      if (isVmLostError(err)) throw err;
+      if (err instanceof ApiError && (err.status === 404 || err.code === "blob_upload_unsupported")) {
+        return unsupported(`daemon: ${err.code}`);
+      }
+      if (err instanceof ApiError && err.code === "delta_blob_unknown") throw err; // /delta_blob would fail the same way
+      logEvent("camelfs_blob_upload_failed", { vmId, objectHash, size, error: err }, { level: "warn" });
+      return false;
+    }
+    // The daemon relays the gateway's answer, so it is checked here: the object exists with the size the tree names.
+    const head = await this.bucket.head(objectKey(objectHash));
+    if (!head || head.size !== size) {
+      logEvent("camelfs_blob_upload_failed", { vmId, objectHash, size, error: head ? `stored ${head.size} bytes` : "not stored" }, { level: "warn" });
+      return false;
+    }
+    return true;
+  }
+
   private async copyDeltaBlob(vmId: string, deltaId: string, objectHash: string, size: number): Promise<void> {
     const read = async (offset: number): Promise<Uint8Array> => {
       const length = Math.min(DELTA_BLOB_RANGE_BYTES, size - offset);

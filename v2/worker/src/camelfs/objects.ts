@@ -72,6 +72,97 @@ export async function putObjectPrehashed(
   });
 }
 
+/** Multipart part size of storeVerifiedBlob: R2 wants equal parts of at least 5 MiB but the last. */
+export const VERIFIED_BLOB_PART_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Stores an untrusted upload under the object hash it claims, only when its bytes are `size` bytes that hash to it
+ * (`sha256("blob <size>\0" + bytes)`). Objects live under `objects/<hash>` in a bucket every lineage shares and are
+ * never overwritten, so a caller's word for the hash is never enough: the bytes are hashed as they stream in. Up to
+ * one part they are put once verified; larger, they go up as a multipart upload that is completed only after the
+ * whole stream verified and aborted otherwise, so no reader ever sees an object under a hash it does not have. An
+ * object already there is kept and the body is not read. Throws ApiError 422 `blob_mismatch` on wrong bytes or size.
+ */
+export async function storeVerifiedBlob(
+  bucket: R2Bucket,
+  hash: string,
+  size: number,
+  body: ReadableStream<Uint8Array>,
+  partBytes = VERIFIED_BLOB_PART_BYTES,
+): Promise<"stored" | "exists"> {
+  if (!/^[0-9a-f]{64}$/.test(hash) || !Number.isSafeInteger(size) || size < 0) {
+    await body.cancel().catch(() => {});
+    throw new ApiError(400, "invalid_request", "an upload names a 64-hex object hash and its size");
+  }
+  const key = objectKey(hash);
+  if (await bucket.head(key)) {
+    await body.cancel().catch(() => {});
+    return "exists";
+  }
+  const digest = new crypto.DigestStream("SHA-256");
+  const hashed = digest.getWriter();
+  await hashed.write(encoder.encode(`blob ${size}\0`));
+  const mismatch = (why: string) => new ApiError(422, "blob_mismatch", why);
+  // Fills `part` from the stream; returns how many bytes it holds (fewer than its length only at the end).
+  const reader = body.getReader();
+  let pending: Uint8Array | null = null;
+  let received = 0;
+  const fill = async (part: Uint8Array): Promise<number> => {
+    let n = 0;
+    while (n < part.byteLength) {
+      if (!pending || pending.byteLength === 0) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        pending = value;
+      }
+      const take = Math.min(pending.byteLength, part.byteLength - n);
+      part.set(pending.subarray(0, take), n);
+      pending = pending.subarray(take);
+      n += take;
+    }
+    received += n;
+    if (received > size) throw mismatch(`the upload is longer than ${size} bytes`);
+    return n;
+  };
+  const verify = async () => {
+    // One byte past the end proves the stream is over (a longer body is refused, never truncated).
+    if ((await fill(new Uint8Array(1))) !== 0 || received !== size) throw mismatch(`the upload has ${received} bytes, not ${size}`);
+    await hashed.close();
+    const got = Array.from(new Uint8Array(await digest.digest), (b) => b.toString(16).padStart(2, "0")).join("");
+    if (got !== hash) throw mismatch(`the upload hashes to ${got}, not ${hash}`);
+  };
+  try {
+    if (size <= partBytes) {
+      const data = new Uint8Array(size);
+      const n = await fill(data);
+      await hashed.write(data.subarray(0, n));
+      await verify();
+      await bucket.put(key, data, { customMetadata: { kind: "blob" } });
+      return "stored";
+    }
+    const upload = await bucket.createMultipartUpload(key, { customMetadata: { kind: "blob" } });
+    try {
+      const parts: R2UploadedPart[] = [];
+      for (let number = 1; received < size; number++) {
+        const part = new Uint8Array(Math.min(partBytes, size - received));
+        const n = await fill(part);
+        if (n === 0) break;
+        const bytes = n === part.byteLength ? part : part.subarray(0, n);
+        await hashed.write(bytes);
+        parts.push(await upload.uploadPart(number, bytes));
+      }
+      await verify();
+      await upload.complete(parts);
+      return "stored";
+    } catch (err) {
+      await upload.abort().catch(() => {});
+      throw err;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 export async function putObjectsParallel(
   bucket: R2Bucket,
   items: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }>,

@@ -43,6 +43,7 @@ export const API_ERROR_CODES = {
   auto_top_up_unavailable: { status: 503, retryable: true },
   billing_paging_unavailable: { status: 503, retryable: true },
   binding_missing: { status: 503 },
+  blob_mismatch: { status: 422 },
   browser_cdp_connect_failed: { status: 502 },
   browser_cdp_failed: { status: 502 },
   browser_credential_lookup_failed: { status: 503, retryable: true },

@@ -2,7 +2,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
 import { DeadlineError, withTimeout } from "../lib/reliable.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
-import { decodeVmLineage, getObject } from "./objects.ts";
+import { decodeVmLineage, getObject, storeVerifiedBlob } from "./objects.ts";
 import { hostMatches, sandboxEgress, sandboxEgressKey, sandboxNetworkKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import {
@@ -121,6 +121,8 @@ export function environmentHolderName(tenantId: string, envKey: string): string 
   return `env:${tenantId}:${envKey}`;
 }
 const BLOB_HEADERS = { "Cache-Control": "private, no-store" };
+/** How long an upload ticket stays valid: the daemon starts its upload right after the lineage DO took it. */
+const UPLOAD_TICKET_TTL_MS = 5 * 60_000;
 /**
  * 4: read-only workspaces; 5: environments (/env/install, `envKey` in the mount); 6: Claude Managed Agents' session
  * directory (sessionDir: /mnt/session) and `/workspace` as the workspace root; 7: Claude Managed Agents' memory store
@@ -133,13 +135,20 @@ export const DAEMON_PROTOCOL = 8;
 export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const match = /^\/objects\/([a-f0-9]{64})$/.exec(url.pathname);
-    if (request.method !== "GET" || url.origin !== `http://${BLOB_HOST}` || url.search || !match) {
-      return new Response(null, { status: 404, headers: BLOB_HEADERS });
-    }
     const ns = this.env.CAMELFS_CONTAINER_DO;
-    if (!ns || !this.ctx.props.containerId) return new Response(null, { status: 404, headers: BLOB_HEADERS });
-    return ns.get(ns.idFromString(this.ctx.props.containerId)).readBlob(match[1]!);
+    const notFound = () => new Response(null, { status: 404, headers: BLOB_HEADERS });
+    if (url.origin !== `http://${BLOB_HOST}` || url.search || !ns || !this.ctx.props.containerId) return notFound();
+    const stub = ns.get(ns.idFromString(this.ctx.props.containerId));
+    const read = /^\/objects\/([a-f0-9]{64})$/.exec(url.pathname);
+    if (request.method === "GET" && read) return stub.readBlob(read[1]!);
+    // A collected file's bytes from the daemon (POST /delta_blob_upload), under a ticket the lineage DO took for it.
+    const upload = /^\/uploads\/([a-f0-9]{64})$/.exec(url.pathname);
+    if (request.method === "PUT" && upload && request.body) {
+      const size = Number(request.headers.get("Content-Length") ?? "");
+      const ticket = request.headers.get("X-Camelfs-Upload-Ticket") ?? "";
+      return stub.receiveBlobUpload(upload[1]!, ticket, size, request.body);
+    }
+    return notFound();
   }
 }
 
@@ -477,6 +486,53 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     await container.interceptOutboundHttp(BLOB_HOST, this.ctx.exports.CamelfsBlobGateway({
       props: { containerId: this.ctx.id.toString() },
     }));
+  }
+
+  /**
+   * Upload tickets the lineage DO took (takeBlobUpload), by ticket: the one object each may store, and until when. In
+   * memory: a ticket outlives neither this instance nor UPLOAD_TICKET_TTL_MS, and a lost one only fails that upload
+   * (the lineage DO then reads the blob through /delta_blob).
+   */
+  private uploadTickets = new Map<string, { hash: string; size: number; expiresAt: number }>();
+
+  /**
+   * Called by the trusted lineage DO, never from inside the container: lets this container's daemon upload one
+   * collected file, `size` bytes claimed to hash to `hash`. The ticket travels to the daemon over the control channel,
+   * which the tenant cannot read, so a tenant process cannot store objects through the gateway. The bytes are still
+   * verified on arrival (storeVerifiedBlob): the ticket limits who uploads, never what is trusted.
+   */
+  async takeBlobUpload(hash: string, size: number): Promise<{ ticket: string }> {
+    if (!/^[0-9a-f]{64}$/.test(hash) || !Number.isSafeInteger(size) || size < 0) {
+      throw new ApiError(400, "invalid_request", "an upload names a 64-hex object hash and its size");
+    }
+    const now = Date.now();
+    for (const [t, v] of this.uploadTickets) if (v.expiresAt <= now) this.uploadTickets.delete(t);
+    const bytes = crypto.getRandomValues(new Uint8Array(24));
+    const ticket = `upl_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+    this.uploadTickets.set(ticket, { hash, size, expiresAt: now + UPLOAD_TICKET_TTL_MS });
+    return { ticket };
+  }
+
+  /** The gateway's PUT /uploads/<hash>: stores the bytes when the ticket names exactly this object and they verify. */
+  async receiveBlobUpload(hash: string, ticket: string, size: number, body: ReadableStream<Uint8Array>): Promise<Response> {
+    const answer = (status: number, text = "") => new Response(text, { status, headers: { ...BLOB_HEADERS, "Content-Type": "text/plain" } });
+    const t = this.uploadTickets.get(ticket);
+    if (!t || t.expiresAt <= Date.now() || t.hash !== hash || t.size !== size) {
+      await body.cancel().catch(() => {});
+      return answer(403, "no upload ticket for this object");
+    }
+    if (!this.env.CAMELFS_BUCKET) {
+      await body.cancel().catch(() => {});
+      return answer(503, "CAMELFS_BUCKET is not configured");
+    }
+    try {
+      const stored = await storeVerifiedBlob(this.env.CAMELFS_BUCKET, hash, size, body);
+      this.uploadTickets.delete(ticket); // used: a ticket stores one object once (a refused upload may retry)
+      return answer(stored === "stored" ? 201 : 200, stored);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 422) return answer(422, err.message);
+      throw err;
+    }
   }
 
   async readBlob(hash: string): Promise<Response> {
@@ -1110,6 +1166,11 @@ export class CamelfsContainerDO extends DurableObject<Env> {
 
 /** Time bound for one daemon call: an exec runs for its own timeout plus marshalling grace. */
 export function daemonCallTimeoutMs(path: string, payload: unknown): number | undefined {
+  if (path === "/delta_blob_upload") {
+    // The daemon's own bound on the upload (30 s plus 1 s per MiB, delta_blobs.go uploadBlob), for each of its attempts.
+    const size = (payload as { size?: number } | undefined)?.size;
+    return typeof size === "number" && size > 0 ? 3 * (30_000 + Math.ceil(size / (1 << 20)) * 1_000) + 10_000 : undefined;
+  }
   if (!path.startsWith("/exec")) return undefined;
   const timeoutS = (payload as { timeoutS?: number } | undefined)?.timeoutS;
   if (typeof timeoutS !== "number" || !(timeoutS > 0)) return undefined;
