@@ -15,8 +15,15 @@ export interface StartupBaseline {
   runs: number;
   /** Median startup CPU (ms) of `config` at `commit`, measured on `measuredOn`. */
   medianMs: number;
-  /** Allowed rise over medianMs (and over the same-run base) before the job fails: 0.1 = 10%. */
+  /**
+   * Allowed rise over medianMs before the job fails: a loose guard against slow drift (0.25 = 25%). A runner's speed
+   * moves the absolute number by more than a change does, so the same-run base decides most cases.
+   */
   tolerance: number;
+  /** Allowed rise over the base measured in the same run (same runner, interleaved): 0.05 = 5%. */
+  baseTolerance: number;
+  /** A rise over the same-run base this small (ms) never fails, whatever baseTolerance says: runner noise. */
+  baseSlackMs: number;
   /** Fail above this, whatever the baseline or base say. */
   ceilingMs: number;
   measuredOn: string;
@@ -61,9 +68,9 @@ function obj(v: unknown, where: string): Record<string, unknown> {
   return v as Record<string, unknown>;
 }
 
-function tolerance(o: Record<string, unknown>, where: string): number {
-  const t = num(o, "tolerance", where);
-  if (t <= 0 || t >= 1) throw new PerfBudgetError(`${where}: "tolerance" must be between 0 and 1 (0.1 = 10%)`);
+function tolerance(o: Record<string, unknown>, where: string, key = "tolerance"): number {
+  const t = num(o, key, where);
+  if (t <= 0 || t >= 1) throw new PerfBudgetError(`${where}: "${key}" must be between 0 and 1 (0.1 = 10%)`);
   return t;
 }
 
@@ -77,6 +84,8 @@ export function parseStartupBaseline(json: unknown, where = "perf/startup-baseli
     runs,
     medianMs: num(o, "medianMs", where),
     tolerance: tolerance(o, where),
+    baseTolerance: tolerance(o, where, "baseTolerance"),
+    baseSlackMs: num(o, "baseSlackMs", where),
     ceilingMs: num(o, "ceilingMs", where),
     measuredOn: str(o, "measuredOn", where),
     measuredAt: str(o, "measuredAt", where),
@@ -137,10 +146,10 @@ const pct = (a: number, b: number) => `${a >= b ? "+" : ""}${(((a - b) / b) * 10
 /**
  * The startup rules (perf/README.md):
  * - above ceilingMs fails;
- * - above the baseline by more than `tolerance` fails, unless the base measured in the same run (same machine,
- *   interleaved) is above it too: then the runner is slower or main has drifted, and the head is judged against the
- *   base instead;
- * - above the same-run base by more than `tolerance` fails.
+ * - above the base measured in the same run (same runner, interleaved) by more than `baseTolerance`, or `baseSlackMs`
+ *   when that is more, fails: the main gate, since both trees ran on the same machine;
+ * - above the baseline by more than `tolerance` (a loose drift guard, 25%) fails, unless the same-run base is above it
+ *   too: then the runner is slower or main has drifted, and the base decides.
  */
 export function judgeStartup(baseline: StartupBaseline, head: readonly number[], base: readonly number[] | null): StartupJudgement {
   const headMs = median(head);
@@ -157,8 +166,8 @@ export function judgeStartup(baseline: StartupBaseline, head: readonly number[],
     }
   }
   if (baseMs !== null) {
-    const vsBase = Math.round(baseMs * (1 + baseline.tolerance) * 10) / 10;
-    if (headMs > vsBase) failures.push(`startup ${headMs} ms is ${pct(headMs, baseMs)} over the base measured in this run, ${baseMs} ms (limit ${vsBase} ms)`);
+    const vsBase = Math.round((baseMs + Math.max(baseline.baseSlackMs, baseMs * baseline.baseTolerance)) * 10) / 10;
+    if (headMs > vsBase) failures.push(`startup ${headMs} ms is ${pct(headMs, baseMs)} over the base measured in this run, ${baseMs} ms (limit ${vsBase} ms: +${Math.round(baseline.baseTolerance * 100)}% or ${baseline.baseSlackMs} ms, whichever is more)`);
   } else {
     notes.push("no base was measured in this run: judged against the baseline and ceiling only");
   }
@@ -214,7 +223,7 @@ export function renderStartupSummary(baseline: StartupBaseline, j: StartupJudgem
   lines.push(
     `| baseline | ${baseline.medianMs} ms (head ${pct(j.headMs, baseline.medianMs)}) | ${baseline.measuredOn}, ${baseline.measuredAt}, ${baseline.commit} |`,
     "",
-    `Limits: baseline +${Math.round(baseline.tolerance * 100)}% = ${j.limitMs} ms; ceiling ${baseline.ceilingMs} ms.`,
+    `Limits: the same-run base +${Math.round(baseline.baseTolerance * 100)}% or ${baseline.baseSlackMs} ms (whichever is more); baseline +${Math.round(baseline.tolerance * 100)}% = ${j.limitMs} ms (drift); ceiling ${baseline.ceilingMs} ms.`,
   );
   for (const f of j.failures) lines.push(`- FAIL: ${f}`);
   for (const n of j.notes) lines.push(`- note: ${n}`);
