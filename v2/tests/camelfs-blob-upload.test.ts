@@ -95,7 +95,7 @@ function streamOf(data: Uint8Array, piece = 777_777): ReadableStream<Uint8Array>
 
 function bytes(n: number, seed = 7): Uint8Array {
   const out = new Uint8Array(n);
-  for (let i = 0; i < n; i++) out[i] = (i * 2654435761 + seed) >>> 24;
+  for (let i = 0; i < n; i++) out[i] = (Math.imul(i, 2654435761) >>> 24) ^ seed;
   return out;
 }
 
@@ -139,7 +139,7 @@ describe("camelFS verified blob upload", () => {
     const hash = objectHash(data);
     objects.set(objectKey(hash), data);
     let pulled = false;
-    const body = new ReadableStream<Uint8Array>({ pull() { pulled = true; } });
+    const body = new ReadableStream<Uint8Array>({ pull() { pulled = true; } }, { highWaterMark: 0 });
     assert.equal(await storeVerifiedBlob(bucket, hash, data.byteLength, body), "exists");
     assert.ok(!pulled && !ops.some((o) => o.startsWith("put")));
   });
