@@ -411,7 +411,9 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     const again = await testPost<Exec>(`/_test/exec-vm/${lineage}/${encodeURIComponent(vmId)}`, { command, execId });
     assert.equal(again.stdout, first.stdout);
     assert.equal(again.stderr, first.stderr);
-    assert.deepEqual(again.commit, first.commit);
+    // `timing` is a diagnostic of the live answer only; the replayed receipt has the rest of the commit.
+    const { timing: _timing, ...firstCommit } = first.commit as typeof first.commit & { timing?: unknown };
+    assert.deepEqual(again.commit, firstCommit);
     assert.equal((await adminVms(repo.lineage)).find((v) => v.vmId === vmId)!.billedMs, billed);
     assert.equal((await camel.repos.history(repo.repoId, { limit: 50 })).commits.length, commitsAfterFirst);
 

@@ -577,6 +577,14 @@ export interface RunUsage {
    */
   environmentWaitMs?: number;
   vmBootMs?: number;
+  /**
+   * Time the run's commands spent after they finished, committing their workspace changes before the tool result
+   * returned (not billed as VM time), and that time and the checkpoints' sizes summed by phase (`chunks`, `files`,
+   * `bytes`, `daemonCollectMs`, `stageMs`, `publishMs`, ...: lineage-do.ts `ExecCommitTiming`). A diagnostic; its
+   * phase names can change.
+   */
+  vmCommitMs?: number;
+  vmCommitPhasesMs?: Record<string, number>;
   /** Wall-clock ms the run spent in `running` status (not queued / input_required); billed at AGENT_TIME_USD_PER_HOUR (not metered while parked on a signal). */
   agentMs?: number;
   /** web_search calls a provider answered, and what they cost (included in `costUsd`; $0 on the tenant's own key). */

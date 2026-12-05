@@ -596,6 +596,9 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   `usage.inputTokens` counts all input, cache reads and writes included (`cacheReadTokens`, `cacheWriteTokens`).
   A run whose commands waited before running has `environmentWaitMs` (for its sandbox environment's build to finish)
   and `vmBootMs` (for VMs to boot, from the environment's snapshot when it has one); neither is billed as VM time.
+  `vmCommitMs` is the time its commands spent committing their workspace changes after they finished, before
+  their tool results returned (not billed), and `vmCommitPhasesMs` the same checkpoints summed by phase and size (a
+  diagnostic whose names can change).
   A run that searched has `webSearches` and `webSearchUsd` (per search: `cloudflare-ceramic` $0.00025,
   `cloudflare-exa` $0.007, `cloudflare-linkup` $0.005, `exa` $0.007, `brave` $0.005, `parallel` $0.001; $0 on the
   tenant's own key; included in `costUsd`). A run that used the browser tools has `browserCalls`, `browserMs` (the browser time Browser

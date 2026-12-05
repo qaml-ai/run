@@ -243,6 +243,8 @@ export interface CamelFsExecutionEnvOptions {
   onVmBillableMs?: (billableMs: number, size: VmSize) => void;
   /** A command waited for its environment's build and/or a VM boot before it ran (RunUsage.environmentWaitMs, vmBootMs). */
   onVmWait?: (wait: { environmentWaitMs: number; bootMs: number }) => void;
+  /** A command's workspace checkpoint, after the command itself (RunUsage.vmCommitMs, vmCommitPhasesMs). */
+  onVmCommit?: (timing: Record<string, number>) => void;
   /** A command has its VM: how it got it (RunUsage.vmBootSource; `vmBootSourceOf`). Called for every command. */
   onVmReady?: (bootSource: VmBootSource) => void;
   /**
@@ -1465,7 +1467,9 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           ...(execRes.serverMs !== undefined ? { execHopMs: Math.max(0, execMs - execRes.serverMs) } : {}),
           commandMs: execRes.durationMs,
           totalMs: Date.now() - waitStartedAt,
+          ...(execRes.commit?.timing ? { commit: execRes.commit.timing } : {}),
         }));
+        if (execRes.commit?.timing) opts.onVmCommit?.(execRes.commit.timing);
         opts.onVmBillableMs?.(execRes.billableMs || execRes.durationMs || 0, billedInstanceType(execRes, size, opts.env));
         if (execRes.commit?.filesChanged?.length) {
           opts.onFilesChanged?.(execRes.commit.filesChanged);

@@ -33,6 +33,7 @@ import { egressSecretsShellEnv, normalizeEgressSecrets, vmEgressKey, type Egress
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { effectiveVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { boundExecOutput } from "../lib/exec-output.ts";
+import { logEvent } from "../lib/reliable.ts";
 import {
   accessFromKey,
   deniedWritePath,
@@ -131,6 +132,8 @@ interface ContainerDeltaResponse {
   deltaId?: string;
   hasMore?: boolean;
   nextAfterPath?: string;
+  /** The daemon's own time for this chunk (daemons from 2026-12-05): the collect (walk, read, hash) and the encoding. */
+  timing?: { collectMs?: number; encodeMs?: number };
 }
 
 /** Tree edits staged from collected delta chunks; blobs are already durable when these exist. */
@@ -141,6 +144,62 @@ interface StagedWorkspaceDelta {
   deltaIds: string[];
   chunks: number;
   twoPhase: boolean;
+  /** Where the checkpoint's time went (logged as `camelfs_commit_timing`). */
+  timing: CommitTiming;
+}
+
+/**
+ * Milliseconds per phase of one checkpoint, and its size. The phases overlap: collects run while chunks stage. The
+ * Workers clock moves only across I/O, so CPU-only work (base64 decode, hashing, the SQLite transaction) shows up in
+ * the next phase that waits on I/O, not as its own: `decodeHashMs` and `hotWriteMs` read 0 in production.
+ */
+type CommitTiming = {
+  /** The daemon's collects (walk, read, hash) and encodings, all chunks, the one returned by /exec included. */
+  daemonCollectMs: number;
+  daemonEncodeMs: number;
+  /** Time spent waiting for a chunk the daemon had not answered yet (not overlapped with staging). */
+  collectWaitMs: number;
+  decodeHashMs: number;
+  admitMs: number;
+  largePutMs: number;
+  blobCopyMs: number;
+  hotWriteMs: number;
+  files: number;
+  bytes: number;
+  blobs: number;
+  blobBytes: number;
+};
+
+/** One exec's checkpoint: CommitTiming plus the steps around it, from the exec's return (CamelFsVmExecResult.commit). */
+export type ExecCommitTiming = CommitTiming & {
+  chunks: number;
+  /** From /exec's answer to the first chunk staging (head lookup). */
+  gapMs: number;
+  stageMs: number;
+  publishMs: number;
+  /** From /exec's answer to the commit's end, the ack excluded. */
+  totalMs?: number;
+};
+
+function newCommitTiming(): CommitTiming {
+  return { daemonCollectMs: 0, daemonEncodeMs: 0, collectWaitMs: 0, decodeHashMs: 0, admitMs: 0, largePutMs: 0, blobCopyMs: 0, hotWriteMs: 0, files: 0, bytes: 0, blobs: 0, blobBytes: 0 };
+}
+
+/** Runs fn over items with at most `limit` in flight; the first failure rejects once all started calls settled. */
+async function forEachLimit<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const failures: unknown[] = [];
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (failures.length === 0 && next < items.length) {
+      const item = items[next++]!;
+      try {
+        await fn(item);
+      } catch (err) {
+        failures.push(err);
+      }
+    }
+  }));
+  if (failures.length > 0) throw failures[0];
 }
 
 export interface CamelFsVmRow {
@@ -232,6 +291,9 @@ const DELTA_CHUNK_MAX_PUTS = 400;
 const DELTA_BLOB_MIN_BYTES = 1024 * 1024;
 const DELTA_CHUNK_MAX_BLOB_BYTES = 64 * 1024 * 1024;
 const DELTA_BLOB_RANGE_BYTES = 5 * 1024 * 1024;
+// Daemon-held blobs copied to R2 at once. Each holds one range (5 MiB, and its base64 on the way in) in memory, beside
+// the chunk being staged and the one collected ahead: two keeps the isolate well under its 128 MB.
+const DELTA_BLOB_COPIES = 2;
 // One stored piece of a receipt's stream: 256 Ki UTF-16 units are at most 768 KiB of UTF-8.
 const RECEIPT_OUTPUT_PART_CHARS = 256 * 1024;
 const DELTA_COLLECT_OPTIONS = {
@@ -2699,6 +2761,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       ...(collect ? { collect: DELTA_COLLECT_OPTIONS } : {}),
     });
     const durationMs = Math.max(Date.now() - startedAt, 1);
+    const execReturnedAt = Date.now();
+    let commitTiming: ExecCommitTiming | undefined;
     // Collecting and committing a large delta takes its own time; stay "active" through it.
     this.sql.exec(`UPDATE vms SET last_active_at = ? WHERE vm_id = ?`, Date.now(), vmId);
 
@@ -2761,13 +2825,18 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             ? new ApiError(e.status && e.status >= 400 ? e.status : 500, e.code, e.message || e.code)
             : new ApiError(502, "exec_delta_missing", "The sandbox answered the command without its workspace changes");
         }
+        const stageStart = Date.now();
         staged = await this.collectWorkspaceDelta(vmId, false, execOut.delta);
+        const stageMs = Date.now() - stageStart;
+        commitTiming = { ...staged.timing, chunks: staged.chunks, gapMs: stageStart - execReturnedAt, stageMs, publishMs: 0 };
         if (staged.updates.length > 0) {
           const author = (req.commit?.author ?? "").trim() || `agent:${vm.holder}`;
           const message =
             (req.commit?.message ?? "").trim() ||
             `bash: ${req.command.replaceAll("\n", "; ").slice(0, 72)}`;
+          const publishStart = Date.now();
           commitRes = await this.commitStagedDelta(vmId, author, message, staged, false, recordExec);
+          commitTiming.publishMs = Date.now() - publishStart;
         }
       } catch (err) {
         // The command ran: its exit status, output and VM time are kept whatever the checkpoint met. A VM lost now
@@ -2798,6 +2867,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     // meanwhile), so it is written now, with its VM time.
     if (!response) this.ctx.storage.transactionSync(() => recordExec(commitRes));
     const result = response as unknown as CamelFsVmExecResult;
+    if (commitTiming) {
+      // On the answer only (the receipt was written with the commit): a diagnostic, not part of the command's result.
+      const timing = { ...commitTiming, totalMs: Date.now() - execReturnedAt };
+      result.commit = { ...result.commit, timing };
+      logEvent("camelfs_commit_timing", { vmId, execId, ...timing });
+    }
 
     if (commitRes.changed && staged) {
       await this.ackWorkspaceDelta(vmId, staged);
@@ -2874,7 +2949,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    */
   /** `first`: the first chunk, when the exec already returned it (`/exec` with `collect`); later chunks are fetched. */
   private async collectWorkspaceDelta(vmId: string, preserve=false, first?: ContainerDeltaResponse): Promise<StagedWorkspaceDelta> {
-    const staged: StagedWorkspaceDelta = { updates: [], deltaIds: [], chunks: 0, twoPhase: true };
+    const staged: StagedWorkspaceDelta = { updates: [], deltaIds: [], chunks: 0, twoPhase: true, timing: newCommitTiming() };
     // A read-only workspace is mounted read-only: it never has changes and never produces a commit.
     // (Its daemon would refuse the collect with 409 workspace_read_only.)
     if (accessFromKey(this.getVmRow(vmId)?.access_key).readOnly) return staged;
@@ -2882,23 +2957,49 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const seen = new Set<string>();
     let directR2Puts = 0;
     let afterPath = "";
-    for (let pending = first?.deltaId ? first : undefined; ; pending = undefined) {
-      const chunk = pending ?? await this.vmDaemon<ContainerDeltaResponse>(vmId, "/collect_delta", {
-        vmId,
-        twoPhase: true,
-        afterPath,
-        ...DELTA_COLLECT_OPTIONS,
-      });
-      staged.chunks++;
-      if (chunk.deltaId) staged.deltaIds.push(chunk.deltaId);
-      else staged.twoPhase = false; // legacy daemon: it consumed the delta, there is nothing to ack
-      directR2Puts += await this.stageDeltaChunk(vmId, chunk, staged.updates, seen, directR2Puts, preserve);
-      if (staged.chunks === 1) await this.testHold("after_first_chunk");
-      if (!chunk.hasMore || !chunk.nextAfterPath) break;
-      if (chunk.nextAfterPath <= afterPath) {
-        throw new ApiError(500, "delta_cursor_stuck", `collect_delta cursor did not advance past "${afterPath}"`);
+    const collect = (after: string) => this.vmDaemon<ContainerDeltaResponse>(vmId, "/collect_delta", {
+      vmId,
+      twoPhase: true,
+      afterPath: after,
+      ...DELTA_COLLECT_OPTIONS,
+    });
+    // The next chunk is collected while this one stages: a collect is read-only on the daemon, and its cursor is the
+    // last path of the chunk in hand. Only one collect runs ahead, and it starts once this chunk's blobs were read, so
+    // a chunk's blobs are never pushed out of the daemon's store (it keeps four chunks) before they are copied.
+    let ahead: Promise<ContainerDeltaResponse> | null = first?.deltaId ? Promise.resolve(first) : null;
+    try {
+      for (;;) {
+        const waitStart = Date.now();
+        const chunk = await (ahead ?? collect(afterPath));
+        ahead = null;
+        staged.timing.collectWaitMs += Date.now() - waitStart;
+        staged.timing.daemonCollectMs += chunk.timing?.collectMs ?? 0;
+        staged.timing.daemonEncodeMs += chunk.timing?.encodeMs ?? 0;
+        staged.chunks++;
+        if (chunk.deltaId) staged.deltaIds.push(chunk.deltaId);
+        else staged.twoPhase = false; // legacy daemon: it consumed the delta, there is nothing to ack
+        if (staged.chunks === 1) await this.testHold("after_first_chunk");
+        let nextAfter: string | null = null;
+        if (chunk.hasMore && chunk.nextAfterPath) {
+          if (chunk.nextAfterPath <= afterPath) {
+            throw new ApiError(500, "delta_cursor_stuck", `collect_delta cursor did not advance past "${afterPath}"`);
+          }
+          nextAfter = chunk.nextAfterPath;
+        }
+        // A legacy daemon (no deltaId) consumes what it reports: never collect ahead of a chunk not yet staged.
+        const startNext = nextAfter !== null && chunk.deltaId
+          ? () => {
+            ahead = collect(nextAfter!);
+            ahead.catch(() => {}); // awaited below; a failure while staging must not surface as unhandled
+          }
+          : undefined;
+        directR2Puts += await this.stageDeltaChunk(vmId, chunk, staged.updates, seen, directR2Puts, preserve, staged.timing, startNext);
+        if (nextAfter === null) break;
+        afterPath = nextAfter;
       }
-      afterPath = chunk.nextAfterPath;
+    } finally {
+      // A chunk that failed to stage leaves its read-ahead in flight: wait for it, so no daemon call outlives the commit.
+      if (ahead) await (ahead as Promise<ContainerDeltaResponse>).catch(() => {});
     }
     return staged;
   }
@@ -2911,7 +3012,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     seen: Set<string>,
     directR2PutsSoFar: number,
     preserve=false,
+    timing: CommitTiming = newCommitTiming(),
+    /** Called once this chunk's blobs were read from the daemon (at once when it has none): the next collect may start. */
+    blobsRead?: () => void,
   ): Promise<number> {
+    const decodeStart = Date.now();
+    const updatesBefore = updates.length;
     for (const delPath of chunk.deletes ?? []) {
       const norm = exactWorkspacePath(delPath);
       if (seen.has(norm)) continue;
@@ -2967,6 +3073,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         entry: { path: norm, type: "file", size: data.byteLength, mode: put.mode || DEFAULT_FILE_MODE, hash },
       });
     }
+    timing.decodeHashMs += Date.now() - decodeStart;
+    timing.files += updates.length - updatesBefore;
+    timing.bytes += hot.reduce((n, b) => n + b.data.byteLength, 0) + large.reduce((n, b) => n + b.data.byteLength, 0);
+    timing.blobs += blobs.length;
+    timing.blobBytes += blobs.reduce((n, b) => n + b.size, 0);
+    if (blobs.length === 0) blobsRead?.();
     if (directR2PutsSoFar + large.length + blobSubrequests > MAX_DIRECT_R2_PUTS_PER_COMMIT) {
       throw new ApiError(
         413,
@@ -2974,13 +3086,24 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         `workspace delta needs more than ${MAX_DIRECT_R2_PUTS_PER_COMMIT} storage requests for its files over ${HOT_BLOB_MAX_BYTES} bytes; commit them in smaller steps`,
       );
     }
+    let phase = Date.now();
     await this.admitObjects([...large,...hot,...blobs],preserve);
-    if (large.length > 0) {
-      await putObjectsParallel(this.bucket, large, 6);
-    }
-    // One blob at a time: at most one range (5 MiB) of a large file is in this isolate at once.
-    for (const b of blobs) await this.copyDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size);
+    timing.admitMs += Date.now() - phase;
+    phase = Date.now();
+    // The large files and the daemon-held blobs go to R2 together: they are independent requests.
+    const sent = await Promise.allSettled([
+      large.length > 0 ? putObjectsParallel(this.bucket, large, 6) : Promise.resolve(),
+      (async () => {
+        // DELTA_BLOB_COPIES at a time: at most that many ranges (5 MiB each) of large files are in this isolate at once.
+        await forEachLimit(blobs, DELTA_BLOB_COPIES, (b) => this.copyDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size));
+        if (blobs.length > 0) blobsRead?.();
+      })(),
+    ]);
+    for (const r of sent) if (r.status === "rejected") throw r.reason;
+    timing.largePutMs += large.length > 0 ? Date.now() - phase : 0;
+    timing.blobCopyMs += blobs.length > 0 ? Date.now() - phase : 0;
     if (hot.length > 0) {
+      phase = Date.now();
       const now = Date.now();
       this.ctx.storage.transactionSync(() => {
         for (const b of hot) {
@@ -2999,6 +3122,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           );
         }
       });
+      timing.hotWriteMs += Date.now() - phase;
     }
     return large.length + blobSubrequests;
   }
