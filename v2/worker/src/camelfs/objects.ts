@@ -393,6 +393,12 @@ export function isBinary(data: Uint8Array): boolean {
   return false;
 }
 
+/**
+ * Paths per `CamelfsLineageDO.readMany` call. Each may be one R2 read inside the Lineage's invocation, so a call stays
+ * far below the per-invocation subrequest limit (1,000); callers split larger reads into batches.
+ */
+export const READ_MANY_MAX_PATHS = 100;
+
 export function buildReadResponse(
   commitHash: string,
   relPath: string,

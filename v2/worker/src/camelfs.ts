@@ -1,7 +1,8 @@
 import { mintCamelfsToken, randomId } from "./crypto.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
-import { decodeVmLineage, type WriteDurabilityMode } from "./camelfs/objects.ts";
+import { decodeVmLineage, READ_MANY_MAX_PATHS, type WriteDurabilityMode } from "./camelfs/objects.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
+import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import type { NetworkPolicy } from "./lib/network-policy.ts";
 import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./lib/workspace-access.ts";
@@ -506,6 +507,44 @@ export class CamelFsClient {
         limit: params.limit,
       },
     });
+  }
+
+  /**
+   * Whole files at one commit, in `paths` order (`GET /v2/repos/:id/read-all`). On the Cloudflare backend: one Lineage
+   * RPC per READ_MANY_MAX_PATHS paths, `concurrency` batches at a time, instead of one RPC per file. A Lineage object
+   * still on code without `readMany` (a deferred update) is read file by file, as before; so is an external backend.
+   */
+  async readMany(lineage: string, at: string, paths: readonly string[], concurrency = 4): Promise<CamelFsReadResponse[]> {
+    const out: CamelFsReadResponse[] = new Array(paths.length);
+    const perFile = async (from: number, to: number) => {
+      for (let i = from; i < to; i++) out[i] = await this.read(lineage, { at, path: paths[i]! });
+    };
+    const batches: Array<[number, number]> = [];
+    for (let i = 0; i < paths.length; i += READ_MANY_MAX_PATHS) batches.push([i, Math.min(i + READ_MANY_MAX_PATHS, paths.length)]);
+    let batched = this.nativeCloudflare;
+    let next = 0;
+    const worker = async () => {
+      while (next < batches.length) {
+        const [from, to] = batches[next++]!;
+        if (batched) {
+          try {
+            const res = await this.lineageStub(lineage).readMany({ at, paths: paths.slice(from, to).map((p) => normalizeRepoPath(p)) });
+            res.files.forEach((f, j) => { out[from + j] = f; });
+            continue;
+          } catch (error) {
+            if (!isMissingRpcMethod(error, "readMany")) throw error;
+            batched = false;
+          }
+        }
+        // Batches of per-file reads keep the caller's concurrency (16 reads at a time, as read-all did).
+        await Promise.all(Array.from({ length: 4 }, (_, k) => {
+          const size = Math.ceil((to - from) / 4);
+          return perFile(from + k * size, Math.min(from + (k + 1) * size, to));
+        }));
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, batches.length) }, worker));
+    return out;
   }
 
   async ls(
