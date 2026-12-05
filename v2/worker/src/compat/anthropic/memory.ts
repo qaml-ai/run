@@ -202,17 +202,32 @@ export async function createStore(ctx: MemCtx, body: Json): Promise<Json> {
   return store;
 }
 
+const archivedMemMsg = (id: string) => `Memory store '${id}' is archived: its memories cannot be created or updated`;
+const actorName = (actor: Actor) => (actor.type === "session_actor" ? `session:${actor.session_id}` : `api:${actor.api_key_id}`);
+
+function sha256Param(raw: unknown, field: string): string {
+  if (typeof raw !== "string" || !/^[0-9a-f]{64}$/.test(raw)) throw invalid(`${field} must be 64 lowercase hexadecimal characters`);
+  return raw;
+}
+
+async function withFreshStore<T>(ctx: MemCtx, storeId: string, archivedMsg: string | null, fn: (fresh: StoreDoc, cfs: CamelFsClient, holder: string) => Promise<T>): Promise<T> {
+  const doc = await loadStoreDoc(ctx, storeId);
+  if (archivedMsg && doc.store.archived_at) throw invalid(archivedMsg);
+  const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
+  return withStoreLock(cfs, doc, async (holder) => {
+    const fresh = await loadStoreDoc(ctx, storeId);
+    if (archivedMsg && fresh.store.archived_at) throw invalid(archivedMsg);
+    return fn(fresh, cfs, holder);
+  });
+}
+
 export async function updateStore(ctx: MemCtx, id: string, body: Json): Promise<Json> {
   const name = body.name === undefined || body.name === null ? undefined : storeName(body.name);
   // Left out keeps it; null or "" clears it (to "", as an unset description reads). Anthropic's Terraform provider
   // clears a removed description with null.
   const description = body.description === undefined ? undefined : storeDescription(body.description);
-  const doc = await loadStoreDoc(ctx, id);
-  if (doc.store.archived_at) throw invalid(`Memory store '${id}' is archived and cannot be updated`);
   // Under the store lock: memory writes change the same document (its count).
-  return withStoreLock(new CamelFsClient(ctx.env, ctx.tenantId), doc, async () => {
-    const fresh = await loadStoreDoc(ctx, id);
-    if (fresh.store.archived_at) throw invalid(`Memory store '${id}' is archived and cannot be updated`);
+  return withFreshStore(ctx, id, `Memory store '${id}' is archived and cannot be updated`, async (fresh) => {
     const next = { ...fresh.store };
     if (name !== undefined) next.name = name;
     if (description !== undefined) next.description = description;
@@ -229,9 +244,7 @@ export async function updateStore(ctx: MemCtx, id: string, body: Json): Promise<
 export async function archiveStore(ctx: MemCtx, id: string): Promise<Json> {
   const doc = await loadStoreDoc(ctx, id);
   if (doc.store.archived_at) return doc.store;
-  const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
-  return withStoreLock(cfs, doc, async () => {
-    const fresh = await loadStoreDoc(ctx, id);
+  return withFreshStore(ctx, id, null, async (fresh) => {
     const now = new Date().toISOString();
     const store = { ...fresh.store, archived_at: now, updated_at: now };
     await ctx.tenant.compatPut(NS_MEMSTORE, id, { ...fresh, store });
@@ -307,46 +320,16 @@ export async function importStore(ctx: MemCtx, src: Json, memories: Array<{ path
   const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
   const rels = memories.map((m) => memoryPath(m.path));
   const commits: string[] = new Array(memories.length);
-  let start = 0;
-  let head = repo.commit;
-  while (start < memories.length) {
-    let end = start;
-    let bytes = 0;
-    while (end < memories.length && (end === start || bytes + memories[end]!.content.length <= COPY_CHUNK_BYTES)) bytes += memories[end++]!.content.length;
-    const out = await cfs.write(repo.lineage, {
-      ref: repo.defaultRef,
-      ...(head ? { expectedCommit: head } : {}),
-      author: actor.type === "api_actor" ? `api:${actor.api_key_id}` : `session:${actor.session_id}`,
-      message: `import memories from Managed Agents store ${id}`,
-      puts: memories.slice(start, end).map((m, i) => ({ path: rels[start + i]!, content: m.content })),
-    });
-    head = out.commit;
-    for (let i = start; i < end; i++) commits[i] = out.commit;
-    start = end;
-  }
-  if (head) await ctx.tenant.updateRepoCommit(repo.repoId, head).catch(() => {});
+  await writeRepoBatched(ctx, cfs, { lineage: repo.lineage, ref: repo.defaultRef, repoId: repo.repoId }, {
+    expectedCommit: repo.commit ?? undefined,
+    author: actorName(actor),
+    message: `import memories from Managed Agents store ${id}`,
+    puts: memories.map((m, i) => ({ path: rels[i]!, content: m.content })),
+    onCommit: (start, end, commit) => { for (let i = start; i < end; i++) commits[i] = commit; },
+  });
   const ops: DocOp[] = [];
   for (const [i, m] of memories.entries()) {
-    const memoryId = memId("mem");
-    const versionId = memId("memver");
-    const path = `/${rels[i]!}`;
-    const sha = await sha256Hex(m.content);
-    const size = utf8Bytes(m.content);
-    const at = time(m.created_at);
-    const memory: Json = {
-      id: memoryId,
-      content_sha256: sha,
-      content_size_bytes: size,
-      created_at: at,
-      memory_store_id: id,
-      memory_version_id: versionId,
-      path,
-      type: "memory",
-      updated_at: now,
-    };
-    ops.push({ namespace: NS_MEMPATH, id: pathKey(id, path), doc: { memory, commit: commits[i]! }, parent: id });
-    ops.push({ namespace: NS_MEMORY, id: memoryId, doc: { storeId: id, path }, parent: id });
-    ops.push(versionOp(id, versionId, memoryId, "created", path, sha, size, actor, now, commits[i]!));
+    ops.push(...(await buildMemoryWrite(id, `/${rels[i]!}`, m.content, commits[i]!, actor, now, time(m.created_at))).ops);
   }
   for (let i = 0; i < ops.length; i += 300) await ctx.tenant.compatBatch(ops.slice(i, i + 300));
   const store: Json = {
@@ -442,6 +425,25 @@ type Change =
   | { op: "write"; path: string; content: string; entry: MemoryEntry | null; renameFrom?: string }
   | { op: "delete"; entry: MemoryEntry };
 
+async function buildMemoryWrite(
+  storeId: string, path: string, content: string, commit: string, actor: Actor, now: string, createdAt: string, existing?: MemoryEntry | null,
+): Promise<{ memory: Json; ops: DocOp[] }> {
+  const versionId = memId("memver");
+  const sha = await sha256Hex(content), size = utf8Bytes(content);
+  const id = (existing?.memory.id as string | undefined) ?? memId("mem");
+  const memory: Json = {
+    id, content_sha256: sha, content_size_bytes: size, created_at: (existing?.memory.created_at as string | undefined) ?? createdAt,
+    memory_store_id: storeId, memory_version_id: versionId, path, type: "memory", updated_at: now,
+  };
+  const ops: DocOp[] = [
+    ...(existing && existing.memory.path !== path ? [{ namespace: NS_MEMPATH, id: pathKey(storeId, existing.memory.path as string), doc: null }] : []),
+    { namespace: NS_MEMPATH, id: pathKey(storeId, path), doc: { memory, commit }, parent: storeId },
+    { namespace: NS_MEMORY, id, doc: { storeId, path }, parent: storeId },
+    versionOp(storeId, versionId, id, existing ? "modified" : "created", path, sha, size, actor, now, commit),
+  ];
+  return { memory, ops };
+}
+
 /**
  * Applies `changes` holding the store lock: one camelFS commit, then the documents (memories, path index, versions,
  * the store's count) in one TenantDO transaction. Returns the memories as written.
@@ -468,7 +470,7 @@ async function applyChanges(
   const out = await cfs.write(doc.lineage, {
     ref: doc.ref,
     holder,
-    author: actor.type === "session_actor" ? `session:${actor.session_id}` : `api:${actor.api_key_id}`,
+    author: actorName(actor),
     message,
     ...(puts.length > 0 ? { puts } : {}),
     ...(deletes.length > 0 ? { deletes } : {}),
@@ -479,35 +481,18 @@ async function applyChanges(
   const memories: Json[] = [];
   let count = doc.count;
   for (const c of changes) {
-    const versionId = memId("memver");
     if (c.op === "delete") {
       const m = c.entry.memory;
       ops.push({ namespace: NS_MEMPATH, id: pathKey(storeId, m.path as string), doc: null });
       ops.push({ namespace: NS_MEMORY, id: m.id as string, doc: null });
-      ops.push(versionOp(storeId, versionId, m.id as string, "deleted", m.path as string, null, null, actor, now, null));
+      ops.push(versionOp(storeId, memId("memver"), m.id as string, "deleted", m.path as string, null, null, actor, now, null));
       count--;
       continue;
     }
-    const sha = await sha256Hex(c.content);
-    const size = utf8Bytes(c.content);
-    const id = (c.entry?.memory.id as string | undefined) ?? memId("mem");
-    const memory: Json = {
-      id,
-      content_sha256: sha,
-      content_size_bytes: size,
-      created_at: (c.entry?.memory.created_at as string | undefined) ?? now,
-      memory_store_id: storeId,
-      memory_version_id: versionId,
-      path: c.path,
-      type: "memory",
-      updated_at: now,
-    };
-    if (c.entry && c.entry.memory.path !== c.path) ops.push({ namespace: NS_MEMPATH, id: pathKey(storeId, c.entry.memory.path as string), doc: null });
-    ops.push({ namespace: NS_MEMPATH, id: pathKey(storeId, c.path), doc: { memory, commit: out.commit }, parent: storeId });
-    ops.push({ namespace: NS_MEMORY, id, doc: { storeId, path: c.path }, parent: storeId });
-    ops.push(versionOp(storeId, versionId, id, c.entry ? "modified" : "created", c.path, sha, size, actor, now, out.commit));
+    const built = await buildMemoryWrite(storeId, c.path, c.content, out.commit, actor, now, now, c.entry);
+    ops.push(...built.ops);
     if (!c.entry) count++;
-    memories.push(memory);
+    memories.push(built.memory);
   }
   doc.count = Math.max(0, count);
   ops.push({ namespace: NS_MEMSTORE, id: storeId, doc: { ...(await ctx.tenant.compatGet(NS_MEMSTORE, storeId) ?? doc), count: doc.count } });
@@ -576,12 +561,7 @@ async function loadEntry(ctx: MemCtx, storeId: string, memoryId: string): Promis
 export async function createMemory(ctx: MemCtx, storeId: string, body: Json, view: View, actor: Actor): Promise<Json> {
   const rel = memoryPath(body.path);
   const content = memoryContent(body.content);
-  const doc = await loadStoreDoc(ctx, storeId);
-  if (doc.store.archived_at) throw invalid(`Memory store '${storeId}' is archived: its memories cannot be created or updated`);
-  const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
-  const written = await withStoreLock(cfs, doc, async (holder) => {
-    const fresh = await loadStoreDoc(ctx, storeId);
-    if (fresh.store.archived_at) throw invalid(`Memory store '${storeId}' is archived: its memories cannot be created or updated`);
+  const written = await withFreshStore(ctx, storeId, archivedMemMsg(storeId), async (fresh, cfs, holder) => {
     if (fresh.count >= MAX_MEMORIES_PER_STORE) throw invalid(`Memory store '${storeId}' holds ${MAX_MEMORIES_PER_STORE} memories, the most a store can hold`);
     const tree = await storeTree(cfs, fresh);
     const conflict = conflictingPath(tree.files, rel);
@@ -605,17 +585,9 @@ export async function updateMemory(ctx: MemCtx, storeId: string, memoryId: strin
   if (body.precondition !== undefined && body.precondition !== null) {
     const p = body.precondition as Json;
     if (typeof p !== "object" || p.type !== "content_sha256") throw invalid("precondition.type must be 'content_sha256'");
-    if (typeof p.content_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(p.content_sha256)) {
-      throw invalid("precondition.content_sha256 must be 64 lowercase hexadecimal characters");
-    }
-    wantSha = p.content_sha256;
+    wantSha = sha256Param(p.content_sha256, "precondition.content_sha256");
   }
-  const doc = await loadStoreDoc(ctx, storeId);
-  if (doc.store.archived_at) throw invalid(`Memory store '${storeId}' is archived: its memories cannot be created or updated`);
-  const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
-  return withStoreLock(cfs, doc, async (holder) => {
-    const fresh = await loadStoreDoc(ctx, storeId);
-    if (fresh.store.archived_at) throw invalid(`Memory store '${storeId}' is archived: its memories cannot be created or updated`);
+  return withFreshStore(ctx, storeId, archivedMemMsg(storeId), async (fresh, cfs, holder) => {
     const entry = await loadEntry(ctx, storeId, memoryId);
     const m = entry.memory;
     const path = newRel !== null ? `/${newRel}` : (m.path as string);
@@ -639,14 +611,11 @@ export async function updateMemory(ctx: MemCtx, storeId: string, memoryId: strin
 }
 
 export async function deleteMemory(ctx: MemCtx, storeId: string, memoryId: string, expectedSha: string | undefined, actor: Actor): Promise<Json> {
-  if (expectedSha !== undefined && !/^[0-9a-f]{64}$/.test(expectedSha)) throw invalid("expected_content_sha256 must be 64 lowercase hexadecimal characters");
-  const doc = await loadStoreDoc(ctx, storeId);
-  const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
-  await withStoreLock(cfs, doc, async (holder) => {
-    const fresh = await loadStoreDoc(ctx, storeId);
+  const wantSha = expectedSha === undefined ? undefined : sha256Param(expectedSha, "expected_content_sha256");
+  await withFreshStore(ctx, storeId, null, async (fresh, cfs, holder) => {
     const entry = await loadEntry(ctx, storeId, memoryId);
-    if (expectedSha !== undefined && entry.memory.content_sha256 !== expectedSha) {
-      throw new CompatError(409, "memory_precondition_failed_error", `Memory '${memoryId}' does not have content_sha256 ${expectedSha}`);
+    if (wantSha !== undefined && entry.memory.content_sha256 !== wantSha) {
+      throw new CompatError(409, "memory_precondition_failed_error", `Memory '${memoryId}' does not have content_sha256 ${wantSha}`);
     }
     await applyChanges(ctx, cfs, fresh, holder, [{ op: "delete", entry }], actor, `delete ${String(entry.memory.path)}`);
   });
@@ -968,50 +937,32 @@ async function mapLimit<T, R>(items: T[], n: number, fn: (item: T) => Promise<R>
   return out;
 }
 
-/**
- * Writes `puts` (repo-relative path → text) and `deletes` to the session's branch in commits of about
- * `COPY_CHUNK_BYTES`; the first commit expects `expected` (no write in between). Returns the new head, or `expected`.
- * `asAgent` false (a `read_only` mount) writes with no holder, which the lineage refuses while the workspace VM runs.
- */
-async function writeAgent(
-  ctx: MemCtx,
-  cfs: CamelFsClient,
-  repo: AgentRepo,
-  asAgent: boolean,
-  expected: string,
-  puts: Array<{ path: string; content: string }>,
-  deletes: string[],
-  message: string,
-): Promise<string> {
-  let head = expected;
-  const batches: Array<{ puts: Array<{ path: string; content: string }>; deletes: string[] }> = [];
-  let cur: { puts: Array<{ path: string; content: string }>; deletes: string[] } = { puts: [], deletes: [...deletes] };
-  let bytes = 0;
-  for (const p of puts) {
-    if (bytes > 0 && bytes + p.content.length > COPY_CHUNK_BYTES) {
-      batches.push(cur);
-      cur = { puts: [], deletes: [] };
-      bytes = 0;
-    }
-    cur.puts.push(p);
-    bytes += p.content.length;
-  }
-  if (cur.puts.length > 0 || cur.deletes.length > 0) batches.push(cur);
-  for (const b of batches) {
+async function writeRepoBatched(
+  ctx: MemCtx, cfs: CamelFsClient, repo: { lineage: string; ref: string; repoId: string },
+  opts: { expectedCommit?: string; holder?: string; author: string; message: string; puts: Array<{ path: string; content: string }>; deletes?: string[]; onCommit?: (start: number, end: number, commit: string) => void },
+): Promise<string | undefined> {
+  let head = opts.expectedCommit, start = 0, dels = opts.deletes ?? [];
+  while (start < opts.puts.length || dels.length > 0) {
+    let end = start, bytes = 0;
+    while (end < opts.puts.length && (end === start || bytes + opts.puts[end]!.content.length <= COPY_CHUNK_BYTES)) bytes += opts.puts[end++]!.content.length;
+    const puts = opts.puts.slice(start, end);
     const out = await cfs.write(repo.lineage, {
-      ref: repo.branch,
-      expectedCommit: head,
-      ...(asAgent ? { holder: repo.holder } : {}),
-      author: "anthropic-compat",
-      message,
-      ...(b.puts.length > 0 ? { puts: b.puts } : {}),
-      ...(b.deletes.length > 0 ? { deletes: b.deletes } : {}),
+      ref: repo.ref, ...(head ? { expectedCommit: head } : {}), ...(opts.holder ? { holder: opts.holder } : {}),
+      author: opts.author, message: opts.message, ...(puts.length > 0 ? { puts } : {}), ...(dels.length > 0 ? { deletes: dels } : {}),
     });
     head = out.commit;
+    opts.onCommit?.(start, end, out.commit);
+    start = end;
+    dels = [];
   }
-  if (head !== expected) await ctx.tenant.updateRepoCommit(repo.repoId, head).catch(() => {});
+  if (head && head !== opts.expectedCommit) await ctx.tenant.updateRepoCommit(repo.repoId, head).catch(() => {});
   return head;
 }
+
+const writeAgent = (ctx: MemCtx, cfs: CamelFsClient, repo: AgentRepo, asAgent: boolean, expected: string, puts: Array<{ path: string; content: string }>, deletes: string[], message: string) =>
+  writeRepoBatched(ctx, cfs, { lineage: repo.lineage, ref: repo.branch, repoId: repo.repoId }, {
+    expectedCommit: expected, ...(asAgent ? { holder: repo.holder } : {}), author: "anthropic-compat", message, puts, deletes,
+  }).then((h) => h ?? expected);
 
 /** Copies each store's current memories into the new session's workspace. Returns the state the sync starts from. */
 export async function mountMemoryStores(ctx: MemCtx, repo: AgentRepo, sessionId: string, mounts: PreparedMount[]): Promise<MemoryMountsState> {

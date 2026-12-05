@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { AgentServerClient } from "../worker/src/compat/langgraph/remote.ts";
+import { AgentServerClient } from "../worker/src/compat/import-core.ts";
 import { ApiError } from "../worker/src/types.ts";
 
 const KEY = "lsv2-test-key-not-real";

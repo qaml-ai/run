@@ -16,7 +16,7 @@
 import { authenticateRequest, assertTenantScope } from "../../auth.ts";
 import { getTenantStub } from "../../tenant-rpc.ts";
 import { ApiError, type BuiltinSuite, type Env } from "../../types.ts";
-import { AgentServerClient } from "./remote.ts";
+import { AgentServerClient, isRecord as isObj, paginate } from "../import-core.ts";
 import {
   cronPrompt,
   LIMITS,
@@ -35,7 +35,6 @@ import {
 export type Dispatch = (request: Request) => Promise<Response>;
 
 type Obj = Record<string, unknown>;
-const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_SOURCE_REQUESTS = 600;
@@ -215,16 +214,14 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
   const note = (n: ReportNote) => (ACTION_KINDS.has(n.kind) ? report.actionRequired : report.notImported).push(n);
   const errorText = (error: unknown) => source.scrub(error instanceof Error ? error.message : String(error)).slice(0, 300);
 
-  const paginate = async (path: string, body: Obj, cap: number): Promise<Obj[]> => {
-    const out: Obj[] = [];
-    for (let offset = 0; out.length < cap; offset += PAGE) {
-      const page = await source.request<unknown>("POST", path, { ...body, limit: PAGE, offset });
-      const rows = Array.isArray(page) ? page : isObj(page) && Array.isArray(page.items) ? page.items : [];
-      for (const row of rows) if (isObj(row) && out.length < cap) out.push(row);
-      if (rows.length < PAGE) break;
-    }
-    return out;
-  };
+  const searchAll = async (path: string, body: Obj, cap: number): Promise<Obj[]> =>
+    (await paginate<Obj, unknown>(
+      Math.ceil(cap / PAGE) + 1,
+      (_c, page) => source.request<unknown>("POST", path, { ...body, limit: PAGE, offset: page * PAGE }),
+      (res) => (Array.isArray(res) ? res : isObj(res) && Array.isArray(res.items) ? res.items : []).filter(isObj),
+      (_res, rows, page) => (rows.length < PAGE ? null : String(page + 1)),
+      { maxItems: cap },
+    )).items.slice(0, cap);
 
   try {
     // ---- Assistants -> definitions ----
@@ -233,7 +230,7 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
     const skippedAssistants = new Set<string>();
     const translateOpts = { prefix: opts.prefix, modelMap: opts.modelMap, defaultModel: opts.defaultModel, extraBuiltins: opts.builtins };
     if (opts.include.assistants || opts.include.threads || opts.include.crons) {
-      const assistants = await paginate("/assistants/search", {}, MAX_ASSISTANTS);
+      const assistants = await searchAll("/assistants/search", {}, MAX_ASSISTANTS);
       const verdicts = new Map<string, ReturnType<typeof stateSchemaVerdict>>();
       for (const assistant of assistants) {
         const assistantId = typeof assistant.assistant_id === "string" ? assistant.assistant_id : "";
@@ -487,24 +484,26 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
       for (const ns of namespaces) {
         if (full) break;
         const found: Record<string, { value: unknown; created_at?: unknown; updated_at?: unknown }> = {};
-        for (let offset = 0; ; offset += PAGE) {
-          const res = await source.request<Obj>("POST", "/store/items/search", { namespace_prefix: ns, limit: PAGE, offset });
-          const rows = Array.isArray(res.items) ? res.items.filter(isObj) : [];
-          for (const item of rows) {
-            // A prefix search also returns child namespaces; keep this namespace's own items.
-            const itemNs = Array.isArray(item.namespace) ? item.namespace : [];
-            if (itemNs.length !== ns.length || itemNs.some((l, j) => l !== ns[j]) || typeof item.key !== "string") continue;
-            const size = JSON.stringify(item.value ?? null).length;
-            if (items >= LIMITS.storeItems || bytes + size > LIMITS.storeBytes) {
-              full = true;
-              break;
-            }
-            found[item.key] = { value: item.value ?? null, created_at: item.created_at, updated_at: item.updated_at };
-            items++;
-            bytes += size;
-          }
-          if (full || rows.length < PAGE) break;
-        }
+        await paginate<Obj, Obj>(
+          LIMITS.storeItems,
+          (_c, page) => source.request<Obj>("POST", "/store/items/search", { namespace_prefix: ns, limit: PAGE, offset: page * PAGE }),
+          (res) => (Array.isArray(res.items) ? res.items.filter(isObj) : []),
+          (_res, rows, page) => (rows.length < PAGE ? null : String(page + 1)),
+          {
+            onPage: (rows) => {
+              for (const item of rows) {
+                // A prefix search also returns child namespaces; keep this namespace's own items.
+                const itemNs = Array.isArray(item.namespace) ? item.namespace : [];
+                if (itemNs.length !== ns.length || itemNs.some((l, j) => l !== ns[j]) || typeof item.key !== "string") continue;
+                const size = JSON.stringify(item.value ?? null).length;
+                if (items >= LIMITS.storeItems || bytes + size > LIMITS.storeBytes) { full = true; return false; }
+                found[item.key] = { value: item.value ?? null, created_at: item.created_at, updated_at: item.updated_at };
+                items++;
+                bytes += size;
+              }
+            },
+          },
+        );
         if (Object.keys(found).length) {
           puts.push({ path: storeFilePath(ns), content: `${JSON.stringify({ namespace: ns, items: found }, null, 2)}\n` });
         }
@@ -525,7 +524,7 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
 
     // ---- Crons -> schedules ----
     if (opts.include.crons) {
-      const crons = await paginate("/runs/crons/search", {}, MAX_CRONS);
+      const crons = await searchAll("/runs/crons/search", {}, MAX_CRONS);
       for (const cron of crons) {
         const cronId = typeof cron.cron_id === "string" ? cron.cron_id : "";
         if (!cronId) continue;

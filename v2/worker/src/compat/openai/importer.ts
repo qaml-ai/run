@@ -18,11 +18,13 @@
  */
 import { randomId } from "../../crypto.ts";
 import { vmSizesSupported } from "../../lib/vm-size.ts";
+import { domainEntryProblem } from "../../lib/web-tool-policy.ts";
+import { mimeFor } from "../files-core.ts";
+import { fetchBounded, paginate, RemoteHttpError, safeId, testOrigin, toBase64 } from "../import-core.ts";
 import { invalid, OpenAICompatError } from "./errors.ts";
 import { normalizeEnvironmentNetwork, type Json } from "./mapping.ts";
 import { createAgentDoc, createSessionDoc, v2, type Ctx } from "./routes.ts";
 import { MAX_FILE_BYTES, putFile, USABLE_PURPOSES } from "./files.ts";
-import { domainEntryProblem } from "../../lib/web-tool-policy.ts";
 
 const OPENAI_API = "https://api.openai.com/v1";
 const PAGE_LIMIT = 100;
@@ -55,46 +57,28 @@ interface Upstream {
  * `http://127.0.0.1:<port>` with `OPENAI_IMPORT_BASE_URL`; nothing else is accepted.
  */
 export function openaiApiBase(env: { CAMELFS_BACKEND?: string; STRIPE_MODE?: string; OPENAI_IMPORT_BASE_URL?: string }): string {
-  const override = env.OPENAI_IMPORT_BASE_URL;
-  const local = env.CAMELFS_BACKEND !== "cloudflare" && env.STRIPE_MODE !== "live";
-  if (local && typeof override === "string" && /^http:\/\/127\.0\.0\.1:\d{1,5}\/v1$/.test(override)) return override;
-  return OPENAI_API;
+  return testOrigin(env, env.OPENAI_IMPORT_BASE_URL, /^http:\/\/127\.0\.0\.1:\d{1,5}\/v1$/, OPENAI_API);
 }
 
 function upstream(base: string, key: string, headers: Record<string, string>): Upstream {
   return {
     async get(path: string, opts?: { binary?: boolean; max?: number }) {
-      let res: Response;
+      const what = describe(path);
       try {
-        res = await fetch(`${base}${path}`, {
-          method: "GET",
-          headers: {
-            authorization: `Bearer ${key}`,
-            "OpenAI-Beta": "agents=v1",
-            accept: opts?.binary ? "application/octet-stream" : "application/json",
-            ...headers,
-          },
-          redirect: "manual",
-          signal: AbortSignal.timeout(30_000),
+        const { bytes } = await fetchBounded(`${base}${path}`, {
+          label: what, timeoutMs: 30_000, maxBytes: opts?.max ?? (opts?.binary ? MAX_ARTIFACT_BYTES : MAX_RESPONSE_BYTES),
+          errorBodyBytes: 0,
+          init: { headers: { authorization: `Bearer ${key}`, "OpenAI-Beta": "agents=v1", accept: opts?.binary ? "application/octet-stream" : "application/json", ...headers } },
         });
-      } catch {
-        throw new UpstreamError(0, describe(path));
-      }
-      if (res.status >= 300 && res.status < 400) {
-        await res.body?.cancel().catch(() => {});
-        throw new UpstreamError(res.status, describe(path));
-      }
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => {});
-        throw new UpstreamError(res.status, describe(path));
-      }
-      const buf = await readBounded(res, opts?.max ?? (opts?.binary ? MAX_ARTIFACT_BYTES : MAX_RESPONSE_BYTES));
-      if (buf === null) throw new UpstreamError(413, describe(path));
-      if (opts?.binary) return buf;
-      try {
-        return JSON.parse(new TextDecoder().decode(buf));
-      } catch {
-        throw new UpstreamError(502, describe(path));
+        if (opts?.binary) return bytes;
+        try { return JSON.parse(new TextDecoder().decode(bytes)); } catch { throw new UpstreamError(502, what); }
+      } catch (err) {
+        if (err instanceof UpstreamError) throw err;
+        if (err instanceof RemoteHttpError) {
+          if (err.kind === "too_large") throw new UpstreamError(413, what);
+          if (err.kind === "redirect" || err.kind === "status") throw new UpstreamError(err.status ?? 502, what);
+        }
+        throw new UpstreamError(0, what);
       }
     },
   };
@@ -105,48 +89,13 @@ function describe(path: string): string {
   return `GET /v1${path.split("?")[0]}`;
 }
 
-async function readBounded(res: Response, max: number): Promise<Uint8Array | null> {
-  const reader = res.body?.getReader();
-  if (!reader) return new Uint8Array();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > max) {
-      await reader.cancel().catch(() => {});
-      return null;
-    }
-    chunks.push(value);
-  }
-  const out = new Uint8Array(total);
-  let at = 0;
-  for (const c of chunks) {
-    out.set(c, at);
-    at += c.byteLength;
-  }
-  return out;
-}
-
 async function listAll(api: Upstream, path: string, query = ""): Promise<Json[]> {
-  const out: Json[] = [];
-  let after: string | null = null;
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const sep = path.includes("?") ? "&" : "?";
-    const q = `${sep}limit=${PAGE_LIMIT}${query}${after ? `&after=${encodeURIComponent(after)}` : ""}`;
-    const body = (await api.get(`${path}${q}`)) as { data?: Json[]; has_more?: boolean; last_id?: string | null };
-    const data = Array.isArray(body?.data) ? body.data : [];
-    out.push(...data);
-    const last = (body?.last_id as string | undefined) ?? (data[data.length - 1]?.id as string | undefined) ?? null;
-    if (!body?.has_more || !last || last === after) break;
-    after = last;
-  }
-  return out;
-}
-
-function safeId(raw: unknown): string | null {
-  return typeof raw === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(raw) ? raw : null;
+  return (await paginate<Json, { data?: Json[]; has_more?: boolean; last_id?: string | null }>(
+    MAX_PAGES,
+    (cursor) => api.get(`${path}${path.includes("?") ? "&" : "?"}limit=${PAGE_LIMIT}${query}${cursor ? `&after=${encodeURIComponent(cursor)}` : ""}`) as Promise<{ data?: Json[]; has_more?: boolean; last_id?: string | null }>,
+    (b) => (Array.isArray(b?.data) ? b.data : []),
+    (b, d) => (b?.has_more ? ((b.last_id as string | undefined) ?? (d[d.length - 1]?.id as string | undefined) ?? null) : null),
+  )).items;
 }
 
 /** Drops what camelRun cannot take from a config, saying what and why. */
@@ -371,22 +320,6 @@ function artifactPath(raw: unknown): string | null {
   return p;
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(bin);
-}
-
-/** The stored type of an imported file, from its name (OpenAI's list does not say; images are checked by their bytes). */
-function mimeOf(filename: string): string {
-  const ext = /\.([A-Za-z0-9]+)$/.exec(filename)?.[1]?.toLowerCase() ?? "";
-  const types: Record<string, string> = {
-    png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", pdf: "application/pdf",
-    txt: "text/plain", md: "text/markdown", csv: "text/csv", json: "application/json", jsonl: "application/jsonl", html: "text/html",
-  };
-  return types[ext] ?? "application/octet-stream";
-}
-
 function upstreamFailure(err: unknown): string {
   if (err instanceof UpstreamError) return err.status === 0 ? `${err.what}: api.openai.com could not be reached` : err.message;
   if (err instanceof OpenAICompatError) return err.message;
@@ -448,13 +381,13 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
     throw new OpenAICompatError(502, "server_error", upstreamFailure(err), "openai_unavailable");
   }
 
+  const tryList = (path: string, label: string, query = "") =>
+    listAll(api, path, query).catch((err) => { warnings.push(`${label}: ${upstreamFailure(err)}`); return [] as Json[]; });
+
   // -- Files (first: sessions and code name them by id) --
   if (want("files")) {
     const files = report.files as { imported: string[]; skipped: Json[] };
-    const list = await listAll(api, "/files", "&order=asc").catch((err) => {
-      warnings.push(`files: ${upstreamFailure(err)}`);
-      return [] as Json[];
-    });
+    const list = await tryList("/files", "files", "&order=asc");
     let fileBytes = 0;
     const nowSec = Math.floor(Date.now() / 1000);
     for (const f of list) {
@@ -490,7 +423,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
           bytes,
           filename,
           purpose: f.purpose,
-          mimeType: mimeOf(filename),
+          mimeType: mimeFor(filename),
           expiresInS: typeof f.expires_at === "number" ? f.expires_at - created : null,
           id,
           createdAtSec: created,
@@ -505,12 +438,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
 
   // -- Agents --
   if (want("agents")) {
-    let list: Json[] = [];
-    try {
-      list = await listAll(api, "/agents", "&order=asc");
-    } catch (err) {
-      warnings.push(`agents: ${upstreamFailure(err)}`);
-    }
+    const list = await tryList("/agents", "agents", "&order=asc");
     for (const a of list) {
       const id = safeId(a.id);
       if (!id) {
@@ -599,10 +527,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
         }
         let artifacts = 0;
         if (want("artifacts")) {
-          const arts = await listAll(api, `/agents/sessions/${id}/artifacts`).catch((err) => {
-            warnings.push(`${what}: artifacts: ${upstreamFailure(err)}`);
-            return [] as Json[];
-          });
+          const arts = await tryList(`/agents/sessions/${id}/artifacts`, `${what}: artifacts`);
           let repoId: string | null = null;
           for (const art of arts) {
             const path = artifactPath(art.path);
@@ -622,7 +547,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
               repoId ??= (await v2<{ repoId: string }>(ctx, "PUT", `/v2/agents/${doc.camel.agentId}/repo`)).repoId;
               await v2(ctx, "POST", `/v2/repos/${encodeURIComponent(repoId)}/write`, {
                 message: `import artifact ${path} from OpenAI`,
-                puts: [{ path, base64: bytesToBase64(bytes) }],
+                puts: [{ path, base64: toBase64(bytes) }],
               });
               artifacts++;
             } catch (err) {
@@ -640,10 +565,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
 
   // -- Automations: those that target an imported session, and those that create a new session on each run --
   if (want("automations")) {
-    const list = await listAll(api, "/agents/automations", "&order=asc").catch((err) => {
-      warnings.push(`automations: ${upstreamFailure(err)}`);
-      return [] as Json[];
-    });
+    const list = await tryList("/agents/automations", "automations", "&order=asc");
     for (const a of list) {
       const target = (a.target ?? {}) as Json;
       const id = safeId(a.id);
@@ -714,10 +636,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
 
   // -- Vaults: listed so their secrets can be entered again; values never leave OpenAI. --
   if (want("vaults")) {
-    const vaults = await listAll(api, "/vaults").catch((err) => {
-      warnings.push(`vaults: ${upstreamFailure(err)}`);
-      return [] as Json[];
-    });
+    const vaults = await tryList("/vaults", "vaults");
     for (const v of vaults) {
       const vid = safeId(v.id);
       const creds = vid
