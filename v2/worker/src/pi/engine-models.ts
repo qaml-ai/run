@@ -19,12 +19,9 @@ import { type ActiveRunTracker, BG } from "./engine-shared.ts";
 export async function ensureStarted(t: Engine): Promise<void> {
   if (!t.harness.isOpen()) await t.harness.pi();
   else if (t.modelsNeedRefresh) await t.refreshModels(t.host.getConfig());
-  // If the DO was evicted mid-run and woken by its pi wake alarm, rehydrate the active run tracker
-  // so post-eviction billing, spend limits, outputSchema, and terminal settlement continue.
-  const tracker = t.activeTracker ?? t.getOrRehydrateActiveTracker();
-  if (tracker?.recovered && !tracker.settled && !tracker.pausedForInput) {
-    t.trackSubmissionSettlement(tracker, t.host.hasEventSubscribers());
-  }
+  // Rehydrate and attach the active run tracker whenever pi is active or already settled
+  // (e.g., alarm wake after DO eviction or sleep/park in the same isolate).
+  await t.reattachActiveTracker();
 }
 
 export async function dispose(t: Engine): Promise<void> {
