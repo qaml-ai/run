@@ -1,3 +1,5 @@
+import { readStreamBounded, StreamTooLargeError } from "./reliable.ts";
+
 /**
  * Deadlines for the Worker's outbound calls. Every provider, media, MCP and webhook fetch carries
  * one: without it a hung peer holds the caller to the Worker wall limit (a run, a queue batch with
@@ -59,32 +61,12 @@ export class ResponseTooLargeError extends Error {
  * is cancelled on overflow so the connection is released.
  */
 export async function readResponseBytesBounded(res: Response, maxBytes: number): Promise<Uint8Array> {
-  if (!res.body) return new Uint8Array(0);
-  const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    await res.body.cancel().catch(() => {});
-    throw new ResponseTooLargeError(maxBytes);
+  try {
+    return await readStreamBounded(res.body, res.headers.get("content-length"), maxBytes);
+  } catch (err) {
+    if (err instanceof StreamTooLargeError) throw new ResponseTooLargeError(maxBytes);
+    throw err;
   }
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new ResponseTooLargeError(maxBytes);
-    }
-    chunks.push(value);
-  }
-  const joined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    joined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return joined;
 }
 
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);

@@ -1,6 +1,7 @@
 import { autoTopUpRpcError } from "./billing-stripe.ts";
 import type { Hono } from "hono";
 import { isMockModel } from "./lib/runtime-env.ts";
+import { mapWithConcurrency } from "./lib/reliable.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { deepHealth, type DeepHealthReport } from "./health-deep.ts";
 import { buildSpeedReport, speedCheck, speedReportOrThrow } from "./speed.ts";
@@ -236,25 +237,6 @@ function payerOf(t: HydratedTenant): AdminPayer {
   if (ledger.purchasedUsd - ledger.refundedUsd > 0) return "paying";
   if (ledger.grantedUsd > 0 || (t.snapshot.starterCredit?.grantedUsd ?? 0) > 0 || t.snapshot.profile.balanceUsd > 0) return "free";
   return "unbilled";
-}
-
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  limit: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  const workerCount = Math.min(limit, items.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (cursor < items.length) {
-        const idx = cursor++;
-        results[idx] = await fn(items[idx]!);
-      }
-    }),
-  );
-  return results;
 }
 
 function hydrateTenant(env: Env, tenant: OpsHistoryTenant, staffDomains = getStaffDomains(env)): HydratedTenant {

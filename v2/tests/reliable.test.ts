@@ -8,14 +8,19 @@ import {
   DeadlineError,
   FetchError,
   RetryError,
+  StreamTooLargeError,
   apiError,
   backoffMs,
   cleanup,
+  createKeyedSerializer,
+  createSerializer,
   errorDiagnostic,
   fetchChecked,
   isRetryableFetchError,
   logEvent,
+  mapWithConcurrency,
   readBodyCapped,
+  readStreamBounded,
   retry,
   singleFlight,
   sleep,
@@ -498,5 +503,97 @@ describe("logEvent and apiError", () => {
     assert.equal(err.code, "agent_not_found");
     assert.equal(apiError("model_retired", "gone", { replacement: "m2" }).replacement, "m2");
     assert.equal(API_ERROR_CODES.rate_limited.retryable, true);
+  });
+});
+
+describe("readStreamBounded", () => {
+  test("reads null/within-cap streams and rejects declared or streamed overflows", async () => {
+    assert.deepEqual(await readStreamBounded(null, null, 10), new Uint8Array());
+    assert.deepEqual(await readStreamBounded(new Response("ok").body, "2", 2), new TextEncoder().encode("ok"));
+
+    let cancelled = false;
+    const declaredBody = new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } });
+    const declaredErr = await readStreamBounded(declaredBody, "11", 10).catch((e: unknown) => e);
+    assert.ok(declaredErr instanceof StreamTooLargeError);
+    assert.equal(declaredErr.declaredBytes, 11);
+    assert.equal(cancelled, true);
+
+    let pulls = 0;
+    const hugeStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++;
+        controller.enqueue(new Uint8Array(6));
+      },
+    });
+    const streamErr = await readStreamBounded(hugeStream, null, 10).catch((e: unknown) => e);
+    assert.ok(streamErr instanceof StreamTooLargeError);
+    assert.equal(streamErr.declaredBytes, undefined);
+    assert.ok(pulls <= 2, `kept pulling: ${pulls}`);
+
+    const ac = new AbortController();
+    const stalled = new ReadableStream<Uint8Array>({ start() {} });
+    const p = readStreamBounded(stalled, null, 100, ac.signal);
+    ac.abort(new Error("stop stream"));
+    await assert.rejects(p, /stop stream/);
+  });
+});
+
+describe("mapWithConcurrency and serializers", () => {
+  test("mapWithConcurrency preserves order and enforces concurrency limit", async () => {
+    assert.deepEqual(await mapWithConcurrency([], 3, async () => 1), []);
+    let active = 0;
+    let maxActive = 0;
+    const out = await mapWithConcurrency([10, 20, 30, 40, 50], 2, async (item, index) => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await delay(index === 0 ? 15 : 5);
+      active--;
+      return item + index;
+    });
+    assert.deepEqual(out, [10, 21, 32, 43, 54]);
+    assert.ok(maxActive <= 2, `maxActive=${maxActive}`);
+  });
+
+  test("createSerializer and createKeyedSerializer serialize chains and recover after failure", async () => {
+    const serial = createSerializer();
+    const order: string[] = [];
+    const first = serial.run(async () => {
+      await delay(10);
+      order.push("first-fail");
+      throw new Error("boom");
+    });
+    const second = serial.run(async () => {
+      order.push("second");
+      return 42;
+    });
+    await assert.rejects(first, /boom/);
+    assert.equal(await second, 42);
+    assert.deepEqual(order, ["first-fail", "second"]);
+
+    const keyed = createKeyedSerializer<string>();
+    const events: string[] = [];
+    const a1 = keyed.run("a", async () => {
+      events.push("a1:start");
+      await delay(15);
+      events.push("a1:end");
+      throw new Error("a1");
+    });
+    const b1 = keyed.run("b", async () => {
+      events.push("b1");
+    });
+    const a2 = keyed.run("a", async () => {
+      events.push("a2");
+      return "ok";
+    });
+    assert.equal(keyed.has("a"), true);
+    assert.equal(keyed.has("b"), true);
+    await b1;
+    await assert.rejects(a1, /a1/);
+    assert.equal(keyed.has("a"), true);
+    assert.equal(await a2, "ok");
+    assert.equal(keyed.has("a"), false);
+    assert.equal(keyed.size, 0);
+    assert.ok(events.indexOf("b1") < events.indexOf("a2"), `expected b1 before a2: ${events}`);
+    assert.ok(events.indexOf("a1:end") < events.indexOf("a2"), `expected a1 before a2: ${events}`);
   });
 });

@@ -14,11 +14,11 @@
 import { Buffer } from "node:buffer";
 import { assertSafeBrowserUrl, BROWSER_PRICE_USD_PER_HOUR, BROWSER_PRICE_USD_PER_HOUR_BEFORE_RATE_CAPTURE, BROWSER_LIMITS, type BrowserEngine, type BrowserProviderId, type BrowserUsage } from "../browser.ts";
 import { openSecret, randomId, sealSecret, vaultSecret } from "../crypto.ts";
-import { CDP_PAGE_SCRIPTS } from "../lib/cdp.ts";
+import { CDP_PAGE_SCRIPTS, CdpClosedError, CdpCommandError, CdpConnection, CdpTimeoutError, type CdpEvent } from "../lib/cdp.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
+import { createKeyedSerializer } from "../lib/reliable.ts";
 import { ApiError } from "../types.ts";
-import { CdpClosedError, CdpCommandError, CdpConnection, CdpTimeoutError, type CdpEvent } from "./cdp-conn.ts";
 import { credentialCookieParams, credentialHeaderNames, credentialSecrets, type OriginCredential } from "./origin-credentials.ts";
 import type { BrowserSessionEnv, SessionDriver } from "./drivers.ts";
 import { pageCall, seedStorageScript, type PageOp } from "./page-helper.ts";
@@ -341,7 +341,7 @@ export function diffSnapshot(oldLines: string[], newLines: string[]): { added: s
 export class BrowserSessionManager {
   readonly store: BrowserSessionStore;
   private readonly live = new Map<string, Live>();
-  private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly locks = createKeyedSerializer();
   /** Sessions whose close is in progress in this object: recovery leaves their owed release to that close. */
   private readonly closing = new Set<string>();
   private readonly now: () => number;
@@ -370,15 +370,8 @@ export class BrowserSessionManager {
   }
 
   /** Serializes the calls of one session (a model may issue parallel calls). */
-  private async locked<T>(id: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.locks.get(id) ?? Promise.resolve();
-    const run = prev.catch(() => {}).then(fn);
-    this.locks.set(id, run);
-    try {
-      return await run;
-    } finally {
-      if (this.locks.get(id) === run) this.locks.delete(id);
-    }
+  private locked<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    return this.locks.run(id, fn);
   }
 
   async open(args: {
