@@ -346,6 +346,7 @@ function harness(): Promise<Harness> {
             AGENT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "AgentDO" },
             VOICE_CALL_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "VoiceCallDO" },
             AGENTCORE_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "AgentCoreDO" },
+            MEDIA_BUCKET: { type: "r2", name: "agentcore-compat-media" },
           },
         },
         dev: { outboundService: { type: "fetcher", handler: fakeAws as never } },
