@@ -206,7 +206,7 @@ function chunkStorageRequests(chunk: ContainerDeltaResponse): number {
     if (put.blob) {
       const ranges = Math.max(1, Math.ceil(put.blob.size / DELTA_BLOB_RANGE_BYTES));
       n += ranges === 1 ? 2 : 2 * ranges + 2;
-    } else if (put.base64 && Math.floor((put.base64.length * 3) / 4) > HOT_BLOB_MAX_BYTES) {
+    } else if ((put.data?.byteLength ?? (put.base64 ? Math.floor((put.base64.length * 3) / 4) : 0)) > HOT_BLOB_MAX_BYTES) {
       n += 1;
     }
   }
