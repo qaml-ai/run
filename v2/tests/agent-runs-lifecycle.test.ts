@@ -1,0 +1,442 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import type { Agent } from "../worker/src/agent/context.ts";
+import { RUN_STALL_AFTER_MS } from "../worker/src/agent/shared.ts";
+import { emptyUsage, type AgentConfig, type Env, type RunRecord } from "../worker/src/types.ts";
+
+const hooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workflows") {
+      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
+    }
+    if (specifier === "cloudflare:workers") {
+      return {
+        shortCircuit: true,
+        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
+      };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const { AgentDO, TenantDO } = await import("../worker/src/index.ts");
+const { enqueueOrRunPi, finalizeFollowers, reportStalledRuns } = await import("../worker/src/agent/runs.ts");
+const { ensureSql } = await import("../worker/src/agent/storage.ts");
+hooks.deregister();
+
+function objectState(t: TestContext) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const sql = {
+    exec(query: string, ...params: SQLInputValue[]) {
+      const trimmed = query.trim();
+      if (!params.length && (/^(CREATE|ALTER)/i.test(trimmed) || trimmed.includes(";"))) {
+        db.exec(query);
+        return { toArray: () => [], rowsWritten: 0, one: () => { throw new Error("no rows"); } };
+      }
+      const stmt = db.prepare(query);
+      const bound = params.map((p) => (p instanceof ArrayBuffer ? new Uint8Array(p) : p));
+      const rows = /\?\d+/.test(query)
+        ? stmt.all(Object.fromEntries(bound.map((value, i) => [String(i + 1), value])))
+        : stmt.all(...bound);
+      const iterator = rows.values();
+      return {
+        next: () => iterator.next(),
+        [Symbol.iterator]: () => iterator,
+        toArray: () => rows,
+        rowsWritten: Number(db.prepare("SELECT changes() AS n").get()!.n),
+        one: () => {
+          assert.equal(rows.length, 1);
+          return rows[0];
+        },
+      };
+    },
+  };
+  const kv = new Map<string, unknown>();
+  const storage = {
+    sql,
+    get: async (k: string) => kv.get(k),
+    put: async (k: string, v: unknown) => kv.set(k, v),
+    list: async (opts?: { prefix?: string }) =>
+      new Map([...kv].filter(([k]) => !opts?.prefix || k.startsWith(opts.prefix))),
+    kv: {
+      get: kv.get.bind(kv),
+      put: kv.set.bind(kv),
+      delete: kv.delete.bind(kv),
+      list: (opts?: { prefix?: string }) =>
+        [...kv.entries()].filter(([k]) => !opts?.prefix || k.startsWith(opts.prefix)),
+    },
+    getAlarm: async () => null,
+    setAlarm: async () => {},
+    deleteAlarm: async () => {},
+    transactionSync<T>(callback: () => T) {
+      db.exec("SAVEPOINT sync_transaction");
+      try {
+        const value = callback();
+        db.exec("RELEASE sync_transaction");
+        return value;
+      } catch (error) {
+        db.exec("ROLLBACK TO sync_transaction");
+        db.exec("RELEASE sync_transaction");
+        throw error;
+      }
+    },
+  };
+  const pending = new Set<Promise<unknown>>();
+  let gate: Promise<unknown> = Promise.resolve();
+  const ctx = {
+    storage,
+    getWebSockets: () => [],
+    blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+      const p = gate.then(fn);
+      gate = p.catch(() => {});
+      return p;
+    },
+    waitUntil(p: Promise<unknown>) {
+      pending.add(p);
+      void p.then(() => pending.delete(p), () => pending.delete(p));
+    },
+  } as unknown as DurableObjectState;
+  return { db, ctx, kv };
+}
+
+function makeAgentConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
+  return {
+    id: "agent-1",
+    tenantId: "tenant-1",
+    key: "agent-key",
+    model: "openai/gpt-4o-mini",
+    systemPrompt: "",
+    builtins: [],
+    tools: [],
+    mcpServers: [],
+    approvalRequired: [],
+    maxSteps: 10,
+    queue: { mode: "queue", windowMs: 0 },
+    sandbox: { instanceType: "standard-2" },
+    limits: {},
+    repoId: "repo-1",
+    branch: "main",
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    ...overrides,
+  } as AgentConfig;
+}
+
+function makeAgent(t: TestContext, env: Env, cfg = makeAgentConfig()) {
+  const { db, ctx, kv } = objectState(t);
+  const instance = new AgentDO(ctx, env);
+  const a = instance as unknown as Agent;
+  ensureSql(a);
+  a.ctx.storage.sql.exec(
+    `INSERT OR REPLACE INTO config (id, config_json, updated_at) VALUES (1, ?1, ?2)`,
+    JSON.stringify(cfg),
+    cfg.updatedAt,
+  );
+  return { instance, a, db, ctx, kv };
+}
+
+function insertRunRow(
+  a: Agent,
+  row: { id: string; status: string; startedAt: number; endedAt?: number | null; batchedInto?: string | null },
+) {
+  a.ctx.storage.sql.exec(
+    `INSERT INTO runs (id, status, while_running, prompt, text, tool_calls_json, files_changed_json, usage_json, max_steps, started_at, ended_at, batched_into)
+       VALUES (?1, ?2, 'queue', 'hi', '', '[]', '[]', ?3, 10, ?4, ?5, ?6)`,
+    row.id,
+    row.status,
+    JSON.stringify(emptyUsage()),
+    row.startedAt,
+    row.endedAt ?? null,
+    row.batchedInto ?? null,
+  );
+}
+
+test("finalizeFollowers emits one failure log on double finalization and preserves terminal state", (t) => {
+  const { a } = makeAgent(t, {} as Env);
+  insertRunRow(a, { id: "primary-1", status: "failed", startedAt: 1_000, endedAt: 2_000 });
+  insertRunRow(a, { id: "follower-1", status: "queued", startedAt: 1_010 });
+  insertRunRow(a, { id: "follower-done", status: "completed", startedAt: 1_005, endedAt: 1_500 });
+  insertRunRow(a, { id: "follower-paused", status: "queued", startedAt: 1_020 });
+
+  const errorCalls: unknown[][] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => errorCalls.push(args));
+
+  const failedPrimary: RunRecord = {
+    id: "primary-1",
+    agentId: "agent-1",
+    idempotencyKey: null,
+    status: "failed",
+    text: "",
+    output: null,
+    batchedInto: null,
+    inputs: [],
+    toolCalls: [],
+    filesChanged: [],
+    usage: emptyUsage(),
+    error: { code: "internal_error", message: "boom" },
+    startedAt: 1_000,
+    endedAt: 2_000,
+  };
+
+  finalizeFollowers(a, failedPrimary, ["follower-1", "follower-done"]);
+  const firstEndedAt = a.ctx.storage.sql
+    .exec<{ ended_at: number | null; status: string }>("SELECT status, ended_at FROM runs WHERE id = ?1", "follower-1")
+    .one();
+  assert.equal(firstEndedAt.status, "failed");
+  assert.ok(typeof firstEndedAt.ended_at === "number");
+
+  // Second finalization call (simulating onRunSettled + executeSingleRunWithLease race) must be a no-op.
+  t.mock.method(Date, "now", () => (firstEndedAt.ended_at ?? 0) + 5_000);
+  finalizeFollowers(a, failedPrimary, ["follower-1", "follower-done"]);
+
+  const afterSecond = a.ctx.storage.sql
+    .exec<{ ended_at: number | null; status: string }>("SELECT status, ended_at FROM runs WHERE id = ?1", "follower-1")
+    .one();
+  assert.equal(afterSecond.ended_at, firstEndedAt.ended_at, "terminal follower ended_at must not be overwritten");
+
+  const doneRow = a.ctx.storage.sql
+    .exec<{ status: string; ended_at: number | null }>("SELECT status, ended_at FROM runs WHERE id = ?1", "follower-done")
+    .one();
+  assert.equal(doneRow.status, "completed");
+  assert.equal(doneRow.ended_at, 1_500);
+
+  const failedLogs = errorCalls.filter(
+    (args) => typeof args[0] === "object" && args[0] !== null && (args[0] as { message?: string }).message === "Agent turn failed",
+  );
+  assert.equal(failedLogs.length, 1, "double finalizeFollowers must log failure once");
+
+  // input_required pause does not overwrite already-terminal followers and transitions queued ones without logging failure.
+  const pausedPrimary: RunRecord = { ...failedPrimary, status: "input_required", error: null, endedAt: undefined };
+  finalizeFollowers(a, pausedPrimary, ["follower-paused", "follower-1"]);
+  assert.equal(
+    a.ctx.storage.sql.exec<{ status: string }>("SELECT status FROM runs WHERE id = ?1", "follower-paused").one().status,
+    "input_required",
+  );
+  assert.equal(
+    a.ctx.storage.sql.exec<{ status: string }>("SELECT status FROM runs WHERE id = ?1", "follower-1").one().status,
+    "failed",
+  );
+  assert.equal(failedLogs.length, 1);
+});
+
+test("reportStalledRuns suppresses queued false positives behind active/parked running primaries, honors read-time pi progress, and keeps stuck-queue detection", (t) => {
+  const { a, db } = makeAgent(t, {} as Env);
+  const now = 10_000_000;
+  const stalls: Array<{ runId?: string; status?: string }> = [];
+  t.mock.method(console, "error", (payload: unknown) => {
+    if (payload && typeof payload === "object" && (payload as { event?: string }).event === "run_stalled") {
+      stalls.push(payload as { runId?: string; status?: string });
+    }
+  });
+
+  // 1) Running primary active in-memory (lastRunActivityAt < 5m ago) suppresses queued false stall (even without pi_entries/pi_tasks tables).
+  insertRunRow(a, { id: "r-active", status: "running", startedAt: now - RUN_STALL_AFTER_MS - 60_000 });
+  insertRunRow(a, { id: "q-behind-active", status: "queued", startedAt: now - RUN_STALL_AFTER_MS - 60_000 });
+  a.lastRunActivityAt.set("r-active", now - 30_000);
+  reportStalledRuns(a, now);
+  assert.equal(stalls.length, 0);
+
+  // 2) Running primary validly parked in parked_waits suppresses queued false stall.
+  a.lastRunActivityAt.clear();
+  a.ctx.storage.sql.exec(
+    "INSERT INTO events (run_id, type, data_json, created_at) VALUES (?1, 'run_started', '{}', ?2)",
+    "r-active",
+    now - RUN_STALL_AFTER_MS - 60_000,
+  );
+  a.mayHaveParkedWaits = true;
+  a.ctx.storage.sql.exec(
+    "INSERT INTO parked_waits (task_id, run_id, kind, until_at) VALUES (1, 'r-active', 'tool', ?1)",
+    now + 60_000,
+  );
+  reportStalledRuns(a, now);
+  assert.equal(stalls.length, 0, "parked running primary must suppress queued false stall");
+
+  // 3) Read-time pi_entries & pi_tasks progress prevents false stall after eviction.
+  a.ctx.storage.sql.exec("DELETE FROM parked_waits");
+  a.mayHaveParkedWaits = false;
+  db.exec("CREATE TABLE pi_entries (id INTEGER PRIMARY KEY, record TEXT NOT NULL)");
+  db.exec("CREATE TABLE pi_tasks (id INTEGER PRIMARY KEY, record TEXT NOT NULL)");
+  db.prepare("INSERT INTO pi_entries (id, record) VALUES (1, ?)").run(
+    JSON.stringify({ kind: "pi.assistant", model: [{ role: "assistant", timestamp: now - 45_000 }] }),
+  );
+  reportStalledRuns(a, now);
+  assert.equal(stalls.length, 0, "recent pi_entries model[0].timestamp must prevent false stall");
+
+  db.exec("DELETE FROM pi_entries");
+  db.prepare("INSERT INTO pi_entries (id, record) VALUES (2, ?)").run(
+    JSON.stringify({ kind: "pi.system", timestamp: now - 40_000 }),
+  );
+  reportStalledRuns(a, now);
+  assert.equal(stalls.length, 0, "recent pi_entries top-level timestamp must prevent false stall");
+
+  db.exec("DELETE FROM pi_entries");
+  db.prepare("INSERT INTO pi_tasks (id, record) VALUES (1, ?)").run(
+    JSON.stringify({ startedAt: now - 20_000 }),
+  );
+  reportStalledRuns(a, now);
+  assert.equal(stalls.length, 0, "recent pi_tasks startedAt must prevent false stall");
+
+  db.exec("DELETE FROM pi_tasks");
+  db.prepare("INSERT INTO pi_tasks (id, record) VALUES (2, ?)").run(
+    JSON.stringify({ startedAt: now - RUN_STALL_AFTER_MS - 30_000, updatedAt: now - 25_000 }),
+  );
+  reportStalledRuns(a, now);
+  assert.equal(stalls.length, 0, "recent pi_tasks updatedAt must prevent false stall");
+
+  // 4) Once running primary has NO recent progress (even stale pi_tasks) and NO valid park, BOTH running primary and queued run report stall.
+  db.exec("DELETE FROM pi_tasks");
+  db.prepare("INSERT INTO pi_tasks (id, record) VALUES (3, ?)").run(
+    JSON.stringify({ startedAt: now - RUN_STALL_AFTER_MS - 30_000 }),
+  );
+  reportStalledRuns(a, now);
+  assert.deepEqual(
+    stalls.map((s) => [s.runId, s.status]),
+    [["r-active", "running"], ["q-behind-active", "queued"]],
+  );
+
+  // 5) Real stuck queue with NO running primary reports stalled queued run even when recent-ish pi_entries exist from a prior run.
+  stalls.length = 0;
+  a.ctx.storage.sql.exec("DELETE FROM runs");
+  db.prepare("INSERT INTO pi_entries (id, record) VALUES (3, ?)").run(
+    JSON.stringify({ kind: "pi.assistant", model: [{ role: "assistant", timestamp: now - 10_000 }] }),
+  );
+  insertRunRow(a, { id: "q-orphan", status: "queued", startedAt: now - RUN_STALL_AFTER_MS - 1_000 });
+  reportStalledRuns(a, now);
+  assert.deepEqual(stalls.map((s) => [s.runId, s.status]), [["q-orphan", "queued"]]);
+});
+
+test("TenantDO.releaseSlot atomically applies RunReport and preserves backwards compatibility", async (t) => {
+  const { ctx } = objectState(t);
+  const env = { DEFAULT_MODEL: "mock/default" } as unknown as Env;
+  const tenant = new TenantDO(ctx, env);
+  await tenant.initTenant({
+    tenantId: "t-rel",
+    name: "Release test",
+    initialCreditsUsd: 5,
+    initialStarterCreditUsd: 0,
+    initialInfraCreditUsd: 5,
+    monthlyCapUsd: 0,
+    keyId: "k1",
+    keyPrefix: "k1",
+    keyHash: "h1",
+  });
+  ctx.storage.sql.exec(
+    `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, created_at, updated_at)
+       VALUES ('ag-1', 'ag-key', 'th', '', 'mock/default', 1000, 1000)`,
+  );
+  await tenant.acquireSlot("run-piggy", "ag-1", 60_000);
+  const at = Date.now();
+  const res = await tenant.releaseSlot("run-piggy", {
+    agentId: "ag-1",
+    report: {
+      runId: "run-piggy",
+      seq: 7,
+      status: "failed",
+      at,
+      errorCode: "model_error",
+      providerError: "upstream_502",
+    },
+  });
+  assert.deepEqual(res, { released: true, reportAckSeq: 7 });
+  assert.equal(ctx.storage.sql.exec("SELECT 1 FROM active_leases WHERE run_id = 'run-piggy'").toArray().length, 0);
+  const idx = ctx.storage.sql
+    .exec<{ last_run_id: string; last_run_status: string; last_run_seq: number; last_run_error_code: string; last_run_provider_error: string }>(
+      "SELECT last_run_id, last_run_status, last_run_seq, last_run_error_code, last_run_provider_error FROM agents_index WHERE id = 'ag-1'",
+    )
+    .one();
+  assert.deepEqual({ ...idx }, {
+    last_run_id: "run-piggy",
+    last_run_status: "failed",
+    last_run_seq: 7,
+    last_run_error_code: "model_error",
+    last_run_provider_error: "upstream_502",
+  });
+  assert.equal(ctx.storage.sql.exec("SELECT 1 FROM agent_run_failures WHERE run_id = 'run-piggy'").toArray().length, 1);
+
+  // Backwards-compatible call without reportOpts.
+  await tenant.acquireSlot("run-plain", "ag-1", 60_000);
+  const plainRes = await tenant.releaseSlot("run-plain");
+  assert.deepEqual(plainRes, { released: true });
+  assert.equal(ctx.storage.sql.exec("SELECT 1 FROM active_leases WHERE run_id = 'run-plain'").toArray().length, 0);
+});
+
+test("enqueueOrRunPi keeps billing hints on immediate starts and strips them when queuedBehind", async (t) => {
+  const tenantStub = {
+    admitAbuseRun: async () => {},
+  };
+  const env = {
+    DEFAULT_MODEL: "openai/gpt-4o-mini",
+    TENANT_DO: { idFromName: (n: string) => n, get: () => tenantStub },
+  } as unknown as Env;
+
+  const cfg = makeAgentConfig();
+  const { a } = makeAgent(t, env, cfg);
+  a.piEngine = {
+    assertRunAdmission: async () => {},
+    supersedePendingInputRuns: async () => [],
+    willPiggybackSlotRelease: () => false,
+  } as never;
+  a.executeSingleRunWithLease = async () => {};
+  a.drainRunQueue = async () => {};
+
+  const billingHint = {
+    balanceUsd: 10,
+    starterCreditUsd: 0,
+    monthlyCapUsd: 0,
+    monthSpendUsd: 0,
+  };
+  await enqueueOrRunPi(
+    a,
+    { prompt: "immediate", wait: false },
+    { runId: "r-imm", preacquiredSlot: true, prefetchedBilling: billingHint, prefetchedBalanceUsd: 10, runAdmitted: true },
+  );
+  assert.ok(a.preRunHints.get("r-imm")?.prefetchedBilling, "immediate run keeps prefetchedBilling");
+  assert.equal(a.preRunHints.get("r-imm")?.prefetchedBalanceUsd, 10);
+
+  // Simulate active open run: queued run (even with explicit model) must drop prefetchedBilling & prefetchedBalanceUsd.
+  insertRunRow(a, { id: "r-running", status: "running", startedAt: Date.now() });
+  await enqueueOrRunPi(
+    a,
+    { prompt: "queued-behind", wait: false },
+    {
+      runId: "r-queued",
+      preacquiredSlot: true,
+      defaultModel: "openai/gpt-4o-mini",
+      prefetchedBilling: billingHint,
+      prefetchedBalanceUsd: 10,
+      runAdmitted: true,
+    },
+  );
+  const queuedHints = a.preRunHints.get("r-queued");
+  assert.ok(queuedHints, "queued run retains non-billing hints");
+  assert.equal(queuedHints.prefetchedBilling, undefined);
+  assert.equal(queuedHints.prefetchedBalanceUsd, undefined);
+  assert.equal(queuedHints.preacquiredSlot, true);
+  assert.equal(queuedHints.defaultModel, "openai/gpt-4o-mini");
+
+  // Also test queuedBehind triggered solely by in-memory activeRunId when default model is requested.
+  const { a: defaultAgent } = makeAgent(t, env, makeAgentConfig({ model: "camelrun/default" }));
+  defaultAgent.piEngine = a.piEngine;
+  defaultAgent.executeSingleRunWithLease = async () => {};
+  defaultAgent.drainRunQueue = async () => {};
+  defaultAgent.activeRunId = "r-mem";
+  await enqueueOrRunPi(
+    defaultAgent,
+    { prompt: "queued-default", wait: false },
+    {
+      runId: "r-default-q",
+      preacquiredSlot: true,
+      defaultModel: "openai/gpt-4o-mini",
+      prefetchedBilling: billingHint,
+      prefetchedBalanceUsd: 10,
+      runAdmitted: true,
+    },
+  );
+  assert.deepEqual(defaultAgent.preRunHints.get("r-default-q"), {
+    runId: "r-default-q",
+    preacquiredSlot: true,
+    refreshSlot: true,
+  });
+});

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { deliverRunReports, enqueueRunReport, RUN_REPORT_SCHEMA, runReportDueAt, type RunReport } from "../worker/src/pi/run-report-outbox.ts";
+import { ackRunReport, deliverRunReports, enqueueRunReport, peekRunReport, RUN_REPORT_SCHEMA, runReportDueAt, type RunReport } from "../worker/src/pi/run-report-outbox.ts";
 import type { Env } from "../worker/src/types.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
@@ -174,4 +174,26 @@ test("a long outage retries the whole backlog together, and a success sends it a
   assert.equal((await flushAt(5000, 3)).full, false);
   assert.deepEqual(calls.at(-1), ["a", "b"]);
   assert.deepEqual(due(), []);
+});
+
+test("peekRunReport and ackRunReport inspect and acknowledge matching sequence only", async t => {
+  const f = setup(async () => {});
+  t.after(() => f.sql.db.close());
+  f.add("run-1");
+  const at = Date.now();
+  assert.equal(peekRunReport(f.sql, "run-1"), null);
+  assert.equal(f.write("run-1", 4, "run_failed", at, { code: "model_error", providerError: "rate_limit" }), true);
+  assert.deepEqual(peekRunReport(f.sql, "run-1"), {
+    runId: "run-1",
+    seq: 4,
+    status: "failed",
+    at,
+    errorCode: "model_error",
+    providerError: "rate_limit",
+  });
+  assert.equal(ackRunReport(f.sql, "run-1", 3), false, "mismatched seq must not delete outbox row");
+  assert.ok(peekRunReport(f.sql, "run-1"));
+  assert.equal(ackRunReport(f.sql, "run-1", 4), true, "matching seq deletes outbox row");
+  assert.equal(peekRunReport(f.sql, "run-1"), null);
+  assert.equal(runReportDueAt(f.sql), null);
 });
