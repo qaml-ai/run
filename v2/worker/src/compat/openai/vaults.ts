@@ -1,53 +1,16 @@
 /**
  * OpenAI Agents API vaults (`/openai/v1/vaults`, `…/credentials`) in the shapes of `openai` 7.66.0
- * (`resources/beta/agents/vaults/`), on the shared vault core (`compat/vaults.ts`), and a session's `vault_ids`.
- *
- * Supported: `static_bearer` credentials (a token bound to one `mcp_server_url`) and `mcp_oauth` credentials (an access
- * token camelRun refreshes with the credential's refresh token, `compat/vault-oauth.ts`), and `environment_variable`
- * credentials (`secret_name`, `secret_value`, `networking`): the session's sandbox gets a placeholder in `secret_name`,
- * and camelRun's egress gateway puts the secret in its place in HTTPS request headers to the credential's
- * `networking.allowed_hosts` only (`lib/egress-secrets.ts`), as OpenAI documents its proxy. Reads never return a
- * token, refresh token, client secret or secret value.
- *
- * Binding, as OpenAI documents it: an MCP tool uses the attached credential its `credential_id` names (it must be bound
- * to the tool's `server_url`), or, without one, the only attached credential whose URL matches; several matches are a
- * 400 asking for `credential_id`. The credential becomes the server's `Authorization: Bearer …` on the session's
- * camelRun agent, replacing a `transport.authorization` the tool may also carry.
+ * (`resources/beta/agents/vaults/`), on `compat/vaults.ts` and `compat/vault-routes.ts`, plus session `vault_ids`.
  */
 import type { Context, Hono } from "hono";
 import { randomId } from "../../crypto.ts";
 import type { Env, McpServerSpec } from "../../types.ts";
 import {
-  bearerHeaders,
-  bindingFingerprint,
-  bindSessionCredentials,
-  createCredential,
-  deleteCredential,
-  deleteVault,
-  getCredential,
-  getVault,
-  listCredentials,
-  listVaults,
-  MAX_SESSION_VAULTS,
-  parseBearerToken,
-  parseExpiresAt,
-  parseMcpServerUrl,
-  parseOAuthCreate,
-  bindSessionEnvCredentials,
-  egressBindingsFor,
-  envBindingFingerprint,
-  parseCredentialNetworking,
-  parseSecretName,
-  renderRefresh,
-  putVault,
-  resolveSessionVaults,
-  updateCredential,
-  vaultOAuthRefs,
-  type CredentialRecord,
-  type OAuthPatch,
-  type VaultRecord,
-  type VaultScope,
+  bearerHeaders, bindingFingerprint, bindSessionCredentials, bindSessionEnvCredentials, egressBindingsFor,
+  envBindingFingerprint, MAX_SESSION_VAULTS, resolveSessionVaults, vaultOAuthRefs, type CredentialRecord,
+  type VaultErrors, type VaultRecord, type VaultScope,
 } from "../vaults.ts";
+import { checkVaultBindingChanged, checkVaultEnvChanged, createVaultScope, registerSharedVaultRoutes, renderCredentialAuth } from "../vault-routes.ts";
 import type { EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import { invalid, notFound, OpenAICompatError } from "./errors.ts";
 import { nowSec, normalizeMetadata, type AgentConfigShape, type Json, type McpSecrets } from "./mapping.ts";
@@ -55,20 +18,14 @@ import type { Ctx } from "./routes.ts";
 
 type C = Context<{ Bindings: Env }>;
 
-export function vaultScope(ctx: Ctx): VaultScope {
-  return {
-    env: ctx.env,
-    tenantId: ctx.auth.tenantId,
-    tenant: ctx.tenant,
-    prefix: "oai",
-    errors: {
-      invalid: (m, param) => invalid(m, param ?? null),
-      notFound: (kind, id) => notFound(kind === "vault" ? "vault" : "credential", id),
-      conflict: (m, param) => new OpenAICompatError(409, "conflict_error", m, "conflict", param ?? null),
-      unavailable: (m) => new OpenAICompatError(503, "server_error", m, "service_unavailable", null),
-    },
-  };
-}
+const OAI_ERRORS: VaultErrors = {
+  invalid: (m, param) => invalid(m, param ?? null),
+  notFound: (kind, id) => notFound(kind === "vault" ? "vault" : "credential", id),
+  conflict: (m, param) => new OpenAICompatError(409, "conflict_error", m, "conflict", param ?? null),
+  unavailable: (m) => new OpenAICompatError(503, "server_error", m, "service_unavailable", null),
+};
+
+export const vaultScope = (ctx: Ctx): VaultScope => createVaultScope(ctx, "oai", OAI_ERRORS);
 
 export function renderVault(v: VaultRecord): Json {
   return { id: v.id, object: "vault", created_at: nowSec(v.created_at), metadata: v.metadata, name: v.name };
@@ -77,74 +34,13 @@ export function renderVault(v: VaultRecord): Json {
 /** `Credential`: the auth's type, URL and (OAuth) its public refresh settings, never a secret. */
 export function renderCredential(c: CredentialRecord): Json {
   return {
-    id: c.id,
-    object: "vault.credential",
-    auth: c.auth_type === "mcp_oauth"
-      ? {
-          type: "mcp_oauth",
-          expires_at: c.oauth?.expires_at ? new Date(c.oauth.expires_at).toISOString() : null,
-          mcp_server_url: c.mcp_server_url,
-          refresh: renderRefresh(c),
-        }
-      : c.auth_type === "environment_variable"
-        ? { type: "environment_variable", secret_name: c.secret_name ?? "", networking: c.networking ?? { type: "limited", allowed_hosts: [] } }
-        : { type: "static_bearer", mcp_server_url: c.mcp_server_url },
-    created_at: nowSec(c.created_at),
-    metadata: c.metadata,
-    name: c.name ?? "",
-    updated_at: nowSec(c.updated_at),
-    vault_id: c.vault_id,
+    id: c.id, object: "vault.credential", auth: renderCredentialAuth(c, { includeInjectionLocation: false }),
+    created_at: nowSec(c.created_at), metadata: c.metadata, name: c.name ?? "", updated_at: nowSec(c.updated_at), vault_id: c.vault_id,
   };
 }
 
-function refuseAuthType(_type: unknown): never {
-  throw invalid("`auth.type` must be static_bearer, mcp_oauth or environment_variable.", "auth.type");
-}
-
-/**
- * `RotateVaultCredentialAuthParamMcpOauth`: a new `access_token` without `expires_at` clears the stored expiry (OpenAI);
- * `expires_at: null` clears it too. `refresh.refresh_token` (null keeps), `refresh.scope` (omit keeps, null clears)
- * and `refresh.token_endpoint_auth.client_secret` (for the credential's own method; null keeps).
- */
-function oauthPatch(s: VaultScope, cred: CredentialRecord, auth: Json): OAuthPatch {
-  const patch: OAuthPatch = {};
-  if (auth.access_token !== undefined && auth.access_token !== null) patch.accessToken = parseBearerToken(s, auth.access_token, "auth.access_token");
-  const exp = parseExpiresAt(s, auth.expires_at, "auth.expires_at", false);
-  if (exp !== undefined) patch.expiresAt = exp;
-  else if (patch.accessToken !== undefined) patch.expiresAt = null;
-  const r = auth.refresh;
-  if (r !== undefined && r !== null) {
-    if (typeof r !== "object" || Array.isArray(r)) throw invalid("`auth.refresh` must be an object.", "auth.refresh");
-    const refresh = r as Json;
-    for (const locked of ["token_endpoint", "client_id", "resource"]) {
-      if (refresh[locked] !== undefined) throw invalid(`\`auth.refresh.${locked}\` cannot be changed; create a new credential.`, `auth.refresh.${locked}`);
-    }
-    if (refresh.refresh_token !== undefined && refresh.refresh_token !== null) patch.refreshToken = parseBearerToken(s, refresh.refresh_token, "auth.refresh.refresh_token");
-    if (refresh.scope !== undefined) {
-      if (refresh.scope !== null && (typeof refresh.scope !== "string" || !refresh.scope || refresh.scope.length > 4096 || /[\r\n\0]/.test(refresh.scope))) {
-        throw invalid("`auth.refresh.scope` must be a non-empty string or null.", "auth.refresh.scope");
-      }
-      patch.scope = refresh.scope as string | null;
-    }
-    const tea = refresh.token_endpoint_auth as Json | undefined | null;
-    if (tea !== undefined && tea !== null) {
-      if (typeof tea !== "object" || Array.isArray(tea) || (tea.type !== "client_secret_basic" && tea.type !== "client_secret_post")) {
-        throw invalid("`auth.refresh.token_endpoint_auth.type` must be client_secret_basic or client_secret_post.", "auth.refresh.token_endpoint_auth.type");
-      }
-      if (cred.oauth?.refresh && tea.type !== cred.oauth.refresh.token_endpoint_auth) {
-        throw invalid(`\`auth.refresh.token_endpoint_auth.type\` must be the credential's method (${cred.oauth.refresh.token_endpoint_auth}).`, "auth.refresh.token_endpoint_auth.type");
-      }
-      if (tea.client_secret !== undefined && tea.client_secret !== null) patch.clientSecret = parseBearerToken(s, tea.client_secret, "auth.refresh.token_endpoint_auth.client_secret");
-    }
-  }
-  return patch;
-}
-
 function vaultName(raw: unknown, param: string, required: boolean): string | null | undefined {
-  if (raw === undefined) {
-    if (required) throw invalid(`\`${param}\` is required.`, param);
-    return undefined;
-  }
+  if (raw === undefined) { if (required) throw invalid(`\`${param}\` is required.`, param); return undefined; }
   if (raw === null && !required) return null;
   const name = typeof raw === "string" ? raw.trim() : "";
   if (!name || new TextEncoder().encode(name).length > 256) throw invalid(`\`${param}\` must be 1 to 256 bytes after trimming.`, param);
@@ -177,171 +73,31 @@ function listOf(data: Json[], hasMore: boolean): Json {
   return { object: "list", data, first_id: (data[0]?.id as string | undefined) ?? null, last_id: (data.at(-1)?.id as string | undefined) ?? null, has_more: hasMore };
 }
 
-/** Reads pages until `limit` items pass `keep` (filters apply after the read). */
-async function filteredPage<T extends { id: string }>(
-  read: (afterId: string | null, limit: number) => Promise<{ items: T[]; next: string | null }>,
-  q: ReturnType<typeof listParams>,
-  keep: (item: T) => boolean,
-): Promise<{ items: T[]; hasMore: boolean }> {
-  const out: T[] = [];
-  let after = q.after;
-  for (let i = 0; i < 20; i++) {
-    const page = await read(after, 100);
-    for (const item of page.items) {
-      if (!keep(item)) continue;
-      if (out.length === q.limit) return { items: out, hasMore: true };
-      out.push(item);
-    }
-    if (!page.next || page.items.length === 0) break;
-    after = page.items.at(-1)!.id;
-  }
-  return { items: out, hasMore: false };
-}
-
-const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-
 export function registerVaultRoutes(
   app: Hono<{ Bindings: Env }>,
   h: (fn: (ctx: Ctx, c: C) => Promise<Response>) => (c: C) => Promise<Response>,
   readBody: (c: C) => Promise<Json>,
 ): void {
-  const json = (data: unknown) => Response.json(data);
-  const vid = (c: C) => {
-    const id = c.req.param("id") ?? "";
-    if (!ID_RE.test(id)) throw notFound("vault", id);
-    return id;
-  };
-  const cid = (c: C) => {
-    const id = c.req.param("cid") ?? "";
-    if (!ID_RE.test(id)) throw notFound("credential", id);
-    return id;
-  };
-
-  app.post("/vaults", h(async (ctx, c) => {
-    const body = await readBody(c);
-    const now = Date.now();
-    const vault: VaultRecord = {
-      id: randomId("vault", 12),
-      name: vaultName(body.name, "name", false) ?? null,
-      metadata: normalizeMetadata(body.metadata),
-      created_at: now,
-      updated_at: now,
-      archived_at: null,
-    };
-    await putVault(vaultScope(ctx), vault);
-    return json(renderVault(vault));
-  }));
-  app.get("/vaults", h(async (ctx, c) => {
-    const q = listParams(c);
-    const s = vaultScope(ctx);
-    const page = await filteredPage(
-      async (afterId, limit) => {
-        const p = await listVaults(s, { afterId, limit, order: q.order });
-        return { items: p.vaults, next: p.next };
-      },
-      q,
-      (v) => matches(v, q),
-    );
-    return json(listOf(page.items.map(renderVault), page.hasMore));
-  }));
-  app.get("/vaults/:id", h(async (ctx, c) => json(renderVault(await getVault(vaultScope(ctx), vid(c))))));
-  app.post("/vaults/:id", h(async (ctx, c) => {
-    const s = vaultScope(ctx);
-    const vault = await getVault(s, vid(c));
-    const body = await readBody(c);
-    const next: VaultRecord = { ...vault, updated_at: Date.now() };
-    const name = vaultName(body.name, "name", false);
-    if (name !== undefined) next.name = name;
-    if (body.metadata !== undefined) next.metadata = normalizeMetadata(body.metadata);
-    await putVault(s, next);
-    return json(renderVault(next));
-  }));
-  app.delete("/vaults/:id", h(async (ctx, c) => {
-    const s = vaultScope(ctx);
-    const vault = await getVault(s, vid(c));
-    await deleteVault(s, vault);
-    return json({ id: vault.id, deleted: true, object: "vault.deleted" });
-  }));
-
-  app.post("/vaults/:id/credentials", h(async (ctx, c) => {
-    const s = vaultScope(ctx);
-    const vault = await getVault(s, vid(c));
-    const body = await readBody(c);
-    const auth = body.auth as Json | undefined;
-    if (!auth || typeof auth !== "object" || Array.isArray(auth)) throw invalid("`auth` is required.", "auth");
-    if (auth.type === "environment_variable") {
-      for (const k of Object.keys(auth)) {
-        if (!["type", "secret_name", "secret_value", "networking"].includes(k)) throw invalid(`Unknown parameter: 'auth.${k}'.`, `auth.${k}`);
-      }
-      const secretName = parseSecretName(s, auth.secret_name, "auth.secret_name");
-      const networking = parseCredentialNetworking(s, auth.networking, "auth.networking", { wildcards: false });
-      const token = parseBearerToken(s, auth.secret_value, "auth.secret_value");
-      // OpenAI's proxy substitutes in request headers only.
-      return json(renderCredential(await createCredential(s, vault, {
-        id: randomId("cred", 12),
-        name: vaultName(body.name, "name", true) as string,
-        metadata: normalizeMetadata(body.metadata),
-        token,
-        env: { secretName, networking, injection: { header: true, body: false } },
-      })));
-    }
-    if (auth.type !== "static_bearer" && auth.type !== "mcp_oauth") refuseAuthType(auth.type);
-    const common = {
-      id: randomId("cred", 12),
-      name: vaultName(body.name, "name", true) as string,
-      metadata: normalizeMetadata(body.metadata),
-      url: parseMcpServerUrl(s, auth.mcp_server_url, "auth.mcp_server_url"),
-    };
-    const cred = auth.type === "mcp_oauth"
-      ? await createCredential(s, vault, { ...common, oauth: parseOAuthCreate(s, auth, { futureExpiry: false }) })
-      : await createCredential(s, vault, { ...common, token: parseBearerToken(s, auth.token, "auth.token") });
-    return json(renderCredential(cred));
-  }));
-  app.get("/vaults/:id/credentials", h(async (ctx, c) => {
-    const s = vaultScope(ctx);
-    const vault = await getVault(s, vid(c));
-    const q = listParams(c);
-    const page = await filteredPage(
-      async (afterId, limit) => {
-        const p = await listCredentials(s, vault.id, { afterId, limit, order: q.order });
-        return { items: p.credentials, next: p.next };
-      },
-      q,
-      (cr) => matches(cr, q),
-    );
-    return json(listOf(page.items.map(renderCredential), page.hasMore));
-  }));
-  app.get("/vaults/:id/credentials/:cid", h(async (ctx, c) => json(renderCredential(await getCredential(vaultScope(ctx), vid(c), cid(c))))));
-  app.post("/vaults/:id/credentials/:cid", h(async (ctx, c) => {
-    const s = vaultScope(ctx);
-    const cred = await getCredential(s, vid(c), cid(c));
-    const body = await readBody(c);
-    const patch: { token?: string; oauth?: OAuthPatch; metadata?: Record<string, string> } = {};
-    if (body.auth !== undefined && body.auth !== null) {
-      const auth = body.auth as Json;
-      if (typeof auth !== "object" || Array.isArray(auth)) throw invalid("`auth` must be an object.", "auth");
-      if (auth.type !== cred.auth_type) {
-        throw invalid(`\`auth.type\` must be the credential's type (${cred.auth_type}).`, "auth.type");
-      }
-      if (cred.auth_type === "mcp_oauth") patch.oauth = oauthPatch(s, cred, auth);
-      else if (cred.auth_type === "environment_variable") {
-        // A rotation replaces the secret only; the name and networking stay (OpenAI: create a new credential).
-        for (const k of Object.keys(auth)) {
-          if (k === "secret_name" || k === "networking") throw invalid(`\`auth.${k}\` cannot be changed; create a new credential.`, `auth.${k}`);
-          if (k !== "type" && k !== "secret_value") throw invalid(`Unknown parameter: 'auth.${k}'.`, `auth.${k}`);
-        }
-        patch.token = parseBearerToken(s, auth.secret_value, "auth.secret_value");
-      } else patch.token = parseBearerToken(s, auth.token, "auth.token");
-    }
-    if (body.metadata !== undefined) patch.metadata = normalizeMetadata(body.metadata);
-    return json(renderCredential(await updateCredential(s, cred, patch)));
-  }));
-  app.delete("/vaults/:id/credentials/:cid", h(async (ctx, c) => {
-    const s = vaultScope(ctx);
-    const cred = await getCredential(s, vid(c), cid(c));
-    await deleteCredential(s, cred);
-    return json({ id: cred.id, deleted: true, object: "vault.credential.deleted" });
-  }));
+  registerSharedVaultRoutes<Ctx>({
+    app, basePath: "/vaults", readRoute: (fn) => h((ctx, c) => fn(c, ctx)), writeRoute: (fn) => h((ctx, c) => fn(c, ctx)),
+    readBody, scope: vaultScope, respond: (_c, data) => Response.json(data),
+    newIds: { vault: () => randomId("vault", 12), credential: () => randomId("cred", 12) },
+    nameField: "name", parseName: vaultName, normalizeMetadata: (raw) => normalizeMetadata(raw),
+    renderVault, renderCredential,
+    renderDeleted: (kind, id) => ({ id, deleted: true, object: kind === "vault" ? "vault.deleted" : "vault.credential.deleted" }),
+    parseListQuery: (c) => {
+      const q = listParams(c);
+      return {
+        limit: q.limit, cursor: q.after, order: q.order, cursorStyle: "id",
+        keep: (item) => matches(item, q), formatPage: (data, _nextCursor, hasMore) => listOf(data, hasMore),
+      };
+    },
+    authOpts: {
+      futureExpiry: false, wildcards: false, quotedErrors: true,
+      oauth: { futureExpiry: false, clearExpiryOnNewToken: true, emptyStringClearsScope: false, enforceAuthMethodMatch: true, quotedErrors: true },
+      strictEnvAuth: true, requireTokenOnUpdate: true, vaultNameRequired: false, credentialNameRequired: true,
+    },
+  });
 }
 
 // ---- Sessions ----
@@ -369,10 +125,7 @@ export function sessionVaultIds(ctx: Ctx, raw: unknown): Promise<string[]> {
 /** OpenAI's limit of vaults on a stored environment (`POST /agents/environments`). */
 export const MAX_ENVIRONMENT_VAULTS = 10;
 
-/**
- * `vault_ids` of `POST /agents/environments`: at most 10 (OpenAI's limit) active vaults of this tenant. An unknown
- * id, or another tenant's (which this tenant cannot see), is a 404; an archived vault a 400.
- */
+/** `vault_ids` of `POST /agents/environments`: at most 10 active vaults of this tenant. */
 export async function environmentVaultIds(ctx: Ctx, raw: unknown): Promise<string[]> {
   if (Array.isArray(raw) && new Set(raw).size > MAX_ENVIRONMENT_VAULTS) {
     throw invalid(`\`vault_ids\` holds at most ${MAX_ENVIRONMENT_VAULTS} vaults on an environment.`, "vault_ids");
@@ -380,18 +133,13 @@ export async function environmentVaultIds(ctx: Ctx, raw: unknown): Promise<strin
   return resolveSessionVaults(vaultScope(ctx), raw, "vault_ids");
 }
 
-/**
- * A session's vaults: its stored environment's (checked again now: one deleted or archived since the environment was
- * created is a 404 or 400 naming `environment.environment_id`) and its own, without repeats, at most
- * `MAX_SESSION_VAULTS` in all. Undefined when there are none.
- */
+/** A session's vaults: its stored environment's (re-checked when `checkInherited`) and its own, at most `MAX_SESSION_VAULTS`. */
 export async function combineSessionVaults(ctx: Ctx, inherited: string[], own: string[], checkInherited: boolean): Promise<SessionVaults | undefined> {
   let envIds = inherited;
   if (inherited.length > 0 && checkInherited) {
     try {
       envIds = await resolveSessionVaults(vaultScope(ctx), inherited, "environment.environment_id");
     } catch (err) {
-      // A vault of the stored environment that is gone: OpenAI's 404, naming the environment.
       if (err instanceof OpenAICompatError && err.status === 404) {
         throw new OpenAICompatError(404, err.type, `${err.message} (a vault of the session's environment)`, err.code, "environment.environment_id");
       }
@@ -409,29 +157,16 @@ export async function combineSessionVaults(ctx: Ctx, inherited: string[], own: s
 function mcpTools(config: AgentConfigShape) {
   return config.tools
     .filter((t) => t.type === "mcp")
-    .map((t) => ({
-      name: t.server_label as string,
-      url: (t.transport as Json).server_url as string,
-      credentialId: (t.credential_id as string | null | undefined) ?? null,
-    }));
+    .map((t) => ({ name: t.server_label as string, url: (t.transport as Json).server_url as string, credentialId: (t.credential_id as string | null | undefined) ?? null }));
 }
 
-/**
- * The MCP credentials of a session's config with its vault credentials applied (a bound tool's `Authorization` is the
- * vault's). `strict` refuses a `credential_id` that is not an attached credential for the tool's URL, and an ambiguous
- * match; when re-resolving before a turn it is false (such a tool then gets no vault credential). Records the binding
- * on `doc.vaults`. The result is used for the agent's config only: it is never sealed into the session document.
- */
+/** The MCP credentials of a session's config with its vault credentials applied, recording the binding on `doc.vaults`. */
 export async function withVaultSecrets(
-  ctx: Ctx,
-  doc: { config: AgentConfigShape; vaults?: SessionVaults },
-  secrets: McpSecrets,
-  strict: boolean,
+  ctx: Ctx, doc: { config: AgentConfigShape; vaults?: SessionVaults }, secrets: McpSecrets, strict: boolean,
 ): Promise<McpSecrets> {
-  const tools = mcpTools(doc.config);
   const ids = doc.vaults?.ids ?? [];
   const s = vaultScope(ctx);
-  const bound = await bindSessionCredentials(s, ids, tools, { rule: "unique", strict, param: "agent.tools" });
+  const bound = await bindSessionCredentials(s, ids, mcpTools(doc.config), { rule: "unique", strict, param: "agent.tools" });
   const oauth = Object.fromEntries([...vaultOAuthRefs(s, bound)].map(([label, ref]) => [label, ref.credentialId]));
   if (doc.vaults) {
     const { oauth: _old, ...rest } = doc.vaults;
@@ -446,10 +181,7 @@ export async function withVaultSecrets(
   return out;
 }
 
-/**
- * The agent body's MCP servers with the `vaultOAuth` reference of each one bound to an `mcp_oauth` credential
- * (`doc.vaults.oauth`, recorded by `withVaultSecrets`), so the agent's MCP client refreshes its token on a 401.
- */
+/** The agent body's MCP servers with the `vaultOAuth` reference of each one bound to an `mcp_oauth` credential. */
 export function withVaultOAuthRefs<T extends { mcpServers: McpServerSpec[] }>(body: T, vaults: SessionVaults | undefined): T {
   const oauth = vaults?.oauth ?? {};
   return {
@@ -458,31 +190,17 @@ export function withVaultOAuthRefs<T extends { mcpServers: McpServerSpec[] }>(bo
   };
 }
 
-/** Whether a session's vault binding changed since it was recorded (a credential rotated, added or deleted). */
-export async function vaultBindingChanged(ctx: Ctx, doc: { config: AgentConfigShape; vaults?: SessionVaults }): Promise<boolean> {
-  if (!doc.vaults?.ids.length) return false;
-  const bound = await bindSessionCredentials(vaultScope(ctx), doc.vaults.ids, mcpTools(doc.config), { rule: "unique", strict: false });
-  return JSON.stringify(bindingFingerprint(bound)) !== JSON.stringify(doc.vaults.bound);
+/** Whether a session's vault binding changed since it was recorded. */
+export function vaultBindingChanged(ctx: Ctx, doc: { config: AgentConfigShape; vaults?: SessionVaults }): Promise<boolean> {
+  return checkVaultBindingChanged(vaultScope(ctx), doc.vaults, mcpTools(doc.config), "unique");
 }
 
-/** What `withVaultEnv` needs of a session document. */
 interface EnvSessionDoc {
   vaults?: SessionVaults;
   environment: { type: string; network?: unknown; env?: Record<string, string> };
 }
 
-/**
- * The session's `environment_variable` credentials as its agent's `egressSecrets` (placeholders kept from `previous`
- * for the same credential), recording the binding on `doc.vaults.env`; null when it has none. OpenAI's rules, `strict`
- * only (a create or update; when re-resolving before a turn a broken name is dropped): each `secret_name` is unique
- * among the attached credentials and is not also in `environment.env`; the environment's network is not `disabled`;
- * a credential with `unrestricted` networking needs `restricted` access with explicit `allowed_domains`.
- */
-export async function withVaultEnv(ctx: Ctx, doc: EnvSessionDoc, previous: readonly EgressSecretBinding[], strict: boolean): Promise<EgressSecretBinding[] | null> {
-  const ids = doc.vaults?.ids ?? [];
-  if (ids.length === 0) return null;
-  const s = vaultScope(ctx);
-  const bound = await bindSessionEnvCredentials(s, ids, { rule: "unique", strict, param: "vault_ids" });
+function filterOpenAIEnv(doc: EnvSessionDoc, bound: Map<string, CredentialRecord>, strict: boolean): void {
   const net = (doc.environment.network ?? { access: "enabled" }) as { access?: string; allowed_domains?: string[] };
   for (const [name, c] of [...bound]) {
     const problem =
@@ -499,14 +217,20 @@ export async function withVaultEnv(ctx: Ctx, doc: EnvSessionDoc, previous: reado
     if (strict) throw invalid(problem[0]!, problem[1]!);
     bound.delete(name);
   }
+}
+
+/** The session's `environment_variable` credentials as its agent's `egressSecrets`, recording `doc.vaults.env`. */
+export async function withVaultEnv(ctx: Ctx, doc: EnvSessionDoc, previous: readonly EgressSecretBinding[], strict: boolean): Promise<EgressSecretBinding[] | null> {
+  const ids = doc.vaults?.ids ?? [];
+  if (ids.length === 0) return null;
+  const s = vaultScope(ctx);
+  const bound = await bindSessionEnvCredentials(s, ids, { rule: "unique", strict, param: "vault_ids" });
+  filterOpenAIEnv(doc, bound, strict);
   if (doc.vaults) doc.vaults = { ...doc.vaults, env: envBindingFingerprint(bound) };
   return bound.size > 0 ? egressBindingsFor(s, bound, previous) : null;
 }
 
-/** Whether the session's environment variable credentials changed since recorded (one added or deleted). */
-export async function vaultEnvChanged(ctx: Ctx, doc: EnvSessionDoc): Promise<boolean> {
-  if (!doc.vaults?.ids.length) return Object.keys(doc.vaults?.env ?? {}).length > 0;
-  const copy: EnvSessionDoc = { vaults: { ...doc.vaults }, environment: doc.environment };
-  await withVaultEnv(ctx, copy, [], false);
-  return JSON.stringify(copy.vaults!.env ?? {}) !== JSON.stringify(doc.vaults.env ?? {});
+/** Whether the session's environment variable credentials changed since recorded. */
+export function vaultEnvChanged(ctx: Ctx, doc: EnvSessionDoc): Promise<boolean> {
+  return checkVaultEnvChanged(vaultScope(ctx), doc.vaults?.ids ?? [], doc.vaults?.env, "unique", (bound) => filterOpenAIEnv(doc, bound, false));
 }
