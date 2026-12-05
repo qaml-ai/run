@@ -9,6 +9,8 @@
  * `/v2` routes (`internal`), so admission, billing, concurrency slots and validation stay in one place. Reads use the
  * Durable Object stubs of the tenant's own objects. Nothing returned here includes MCP credentials.
  */
+import { runStateReader } from "../run-state-reader.ts";
+import type { RunStateRead } from "../../agent/runs.ts";
 import { waitForAgentDeletion, type AgentDeletionStatus } from "../../agent-deletion.ts";
 import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
@@ -779,9 +781,9 @@ function stubOf(ctx: Ctx, doc: SessionDoc) {
   return getAgentStub(ctx.env, doc.camel.agentId);
 }
 
-export async function readState(ctx: Ctx, doc: SessionDoc): Promise<StreamState> {
+export async function readState(ctx: Ctx, doc: SessionDoc, readRuns?: () => Promise<RunStateRead>): Promise<StreamState> {
   const stub = stubOf(ctx, doc);
-  const [runState, pendingRuns] = await Promise.all([stub.getRunState(), stub.getRunsWithPendingInputs()]);
+  const [runState, pendingRuns] = await Promise.all([readRuns ? readRuns() : stub.getRunState(), stub.getRunsWithPendingInputs()]);
   const pending: PendingInput[] = [];
   for (const run of pendingRuns) {
     for (const inp of run.inputs ?? []) {
@@ -1124,6 +1126,8 @@ export async function createSessionDoc(
 
 function streamDeps(ctx: Ctx, doc: SessionDoc) {
   const stub = stubOf(ctx, doc);
+  // The stream re-reads the runs on every lifecycle event: only the changed ones cross the RPC.
+  const readRuns = runStateReader(stub);
   return {
     sessionId: doc.id,
     facadeAgentId: doc.agent_id,
@@ -1135,7 +1139,7 @@ function streamDeps(ctx: Ctx, doc: SessionDoc) {
       const res = await stub.fetch("https://agent.internal/ws", { headers: { Upgrade: "websocket" } });
       return res.status === 101 ? (res.webSocket ?? null) : null;
     },
-    readState: () => readState(ctx, doc),
+    readState: () => readState(ctx, doc, readRuns),
     steered: doc.steered ?? {},
     readHistory: async (opts: { after?: number; before?: number; limit: number }) => {
       const res = await stub.getHistory(opts);
@@ -1149,12 +1153,13 @@ function streamDeps(ctx: Ctx, doc: SessionDoc) {
           list: () => childRows(ctx, doc),
           open: (row: ChildAgentRow) => {
             const child = getAgentStub(ctx.env, row.childAgentId);
+            const readChildRuns = runStateReader(child);
             return {
               connect: async () => {
                 const res = await child.fetch("https://agent.internal/ws", { headers: { Upgrade: "websocket" } });
                 return res.status === 101 ? (res.webSocket ?? null) : null;
               },
-              readRuns: async () => (await child.getRunState()).runs as RunRecord[],
+              readRuns: async () => (await readChildRuns()).runs as RunRecord[],
               readHistory: async (opts: { after?: number; before?: number; limit: number }) => ({
                 messages: (await child.getHistory(opts)).messages as unknown as HistoryMessage[],
               }),

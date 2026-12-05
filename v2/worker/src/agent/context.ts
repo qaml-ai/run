@@ -59,6 +59,8 @@ export interface AgentInternals {
   eventSeqReservedUntil: number;
   eventSeqLoaded: boolean;
   ephemeralEvents: AgentEventRecord[];
+  /** getRunState's change detection (agent/runs.ts). */
+  runChanges: runs.RunChangeTracker;
   readonly lastRunActivityAt: Map<string, number>;
   repoProvisioning?: Promise<{ repoId: string; lineage: string; branch: string }>;
   /** In-flight creations of the agent's own lineage (workspace.createReservedLineage), by lineage id. */
