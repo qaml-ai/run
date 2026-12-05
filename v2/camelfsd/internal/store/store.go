@@ -114,16 +114,6 @@ type CompleteExecParams struct {
 	Receipt    ExecReceipt
 }
 
-type HostRecord struct {
-	HostID          string            `json:"hostId"`
-	Address         string            `json:"address,omitempty"`
-	CapacityVMs     int               `json:"capacityVms"`
-	RunningVMs      int               `json:"runningVms"`
-	Status          string            `json:"status"`
-	Labels          map[string]string `json:"labels,omitempty"`
-	LastHeartbeatAt int64             `json:"lastHeartbeatAt"`
-}
-
 type ObjectStore interface {
 	PutObject(ctx context.Context, lineage string, kind ObjectKind, data []byte) (string, error)
 	GetObject(ctx context.Context, hash string) (ObjectKind, []byte, error)
@@ -152,10 +142,6 @@ type VMStore interface {
 
 	GetExecReceipt(ctx context.Context, vmID, execID string) (*ExecReceipt, error)
 	CompleteExec(ctx context.Context, p CompleteExecParams) error
-
-	UpsertHost(ctx context.Context, h *HostRecord) error
-	GetHost(ctx context.Context, hostID string) (*HostRecord, error)
-	ListHosts(ctx context.Context) ([]*HostRecord, error)
 }
 
 type Store interface {

@@ -109,9 +109,9 @@ func TestPrefetchFetchesTreeInBatchesToDisk(t *testing.T) {
 	if batches < 120/16 || len(singles) != 1 || singles[0] != manifest[len(manifest)-1].BlobHash {
 		t.Fatalf("batches %d, singles %v: small blobs go in batches, a large one alone", batches, singles)
 	}
-	// Everything is on disk, not in memory, and reads need no request.
-	if got := s.blobs.memBytes.Load(); got != 0 {
-		t.Fatalf("%d blob bytes held in memory", got)
+	// Everything is cached on disk, and reads need no request.
+	if got := s.blobs.diskBytes.Load(); got == 0 {
+		t.Fatal("expected prefetched blobs on disk")
 	}
 	before := store.fetches.Load()
 	for _, e := range manifest {

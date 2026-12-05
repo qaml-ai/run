@@ -2,6 +2,7 @@ package cfcontainer
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -16,67 +17,50 @@ import (
 // memory does not grow with what it has read (or prefetched): a read is a pread of that file, served from the page
 // cache when it is hot. Blobs arrive here only from the fetcher, which has already checked them against their hash.
 //
-// A blob the disk cannot take (no directory, ENOSPC) is kept in memory instead, as every fetched blob was before
-// this store; reads never fail because the disk is full.
+// Caching is skipped on write failure (e.g. ENOSPC) rather than falling back to RAM and OOMing the daemon.
 type blobStore struct {
-	dir string // "" keeps every blob in memory
+	dir string
 
 	mu   sync.RWMutex
 	disk map[string]int64 // hash -> size of blobs on disk
-	mem  map[string][]byte
 
 	diskBytes   atomic.Int64
-	memBytes    atomic.Int64
 	diskFailLog sync.Once
 }
 
-func newBlobStore(dir string) *blobStore {
-	b := &blobStore{disk: make(map[string]int64), mem: make(map[string][]byte)}
-	if dir != "" {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			log.Printf("cowfuse: blob cache %s unavailable, blobs stay in memory: %v", dir, err)
-		} else {
-			b.dir = dir
-		}
+func newBlobStore(dir string) (*blobStore, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("blob cache dir is required")
 	}
-	return b
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	return &blobStore{dir: dir, disk: make(map[string]int64)}, nil
 }
 
 func (b *blobStore) path(hash string) string { return filepath.Join(b.dir, hash) }
 
-// has reports whether the blob is held, on disk or in memory.
+// has reports whether the blob is cached on disk.
 func (b *blobStore) has(hash string) bool {
 	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if _, ok := b.disk[hash]; ok {
-		return true
-	}
-	_, ok := b.mem[hash]
+	_, ok := b.disk[hash]
+	b.mu.RUnlock()
 	return ok
 }
 
-// put stores a verified blob. It never fails: a blob the disk does not take stays in memory.
+// put caches a verified blob on disk, skipping caching if the disk write fails.
 func (b *blobStore) put(hash string, data []byte) {
-	if b.has(hash) {
+	if b.has(hash) || !validBlobName(hash) {
 		return
 	}
-	if b.dir != "" && validBlobName(hash) {
-		if err := b.writeFile(hash, data); err == nil {
-			b.mu.Lock()
-			if _, ok := b.disk[hash]; !ok {
-				b.disk[hash] = int64(len(data))
-				b.diskBytes.Add(int64(len(data)))
-			}
-			b.mu.Unlock()
-			return
-		} else {
-			b.diskFailLog.Do(func() { log.Printf("cowfuse: blob cache write failed, keeping blobs in memory: %v", err) })
-		}
+	if err := b.writeFile(hash, data); err != nil {
+		b.diskFailLog.Do(func() { log.Printf("cowfuse: blob cache write failed, skipping cache: %v", err) })
+		return
 	}
 	b.mu.Lock()
-	if _, ok := b.mem[hash]; !ok {
-		b.mem[hash] = data
-		b.memBytes.Add(int64(len(data)))
+	if _, ok := b.disk[hash]; !ok {
+		b.disk[hash] = int64(len(data))
+		b.diskBytes.Add(int64(len(data)))
 	}
 	b.mu.Unlock()
 }
@@ -101,16 +85,9 @@ func (b *blobStore) writeFile(hash string, data []byte) error {
 	return werr
 }
 
-// get returns the whole blob, or ok=false when it is not held.
+// get returns the whole cached blob, or ok=false when it is not cached.
 func (b *blobStore) get(hash string) ([]byte, bool) {
-	b.mu.RLock()
-	data, inMem := b.mem[hash]
-	_, onDisk := b.disk[hash]
-	b.mu.RUnlock()
-	if inMem {
-		return data, true
-	}
-	if !onDisk {
+	if !b.has(hash) {
 		return nil, false
 	}
 	data, err := os.ReadFile(b.path(hash))
@@ -121,19 +98,9 @@ func (b *blobStore) get(hash string) ([]byte, bool) {
 	return data, true
 }
 
-// readAt reads up to len(buf) bytes of the blob at off. ok=false: the blob is not held.
+// readAt reads up to len(buf) bytes of the blob at off. ok=false: the blob is not cached.
 func (b *blobStore) readAt(hash string, buf []byte, off int64) (int, bool) {
-	b.mu.RLock()
-	data, inMem := b.mem[hash]
-	_, onDisk := b.disk[hash]
-	b.mu.RUnlock()
-	if inMem {
-		if off >= int64(len(data)) {
-			return 0, true
-		}
-		return copy(buf, data[off:]), true
-	}
-	if !onDisk {
+	if !b.has(hash) {
 		return 0, false
 	}
 	f, err := os.Open(b.path(hash))
@@ -158,11 +125,8 @@ func (b *blobStore) forget(hash string) {
 	b.mu.Unlock()
 }
 
-// freeBytes is the space left on the store's disk, or -1 when unknown (in memory only).
+// freeBytes is the space left on the store's disk, or -1 when unknown.
 func (b *blobStore) freeBytes() int64 {
-	if b.dir == "" {
-		return -1
-	}
 	var st unix.Statfs_t
 	if err := unix.Statfs(b.dir, &st); err != nil {
 		return -1

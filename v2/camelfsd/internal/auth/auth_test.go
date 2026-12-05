@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -27,7 +26,6 @@ func TestVerifierEd25519AndDevToken(t *testing.T) {
 	v, err := NewVerifier(Config{
 		PublicKeysSpec: spec,
 		DevToken:       "dev-secret-123",
-		HostToken:      "host-secret-456",
 		NowFn:          func() time.Time { return now },
 	})
 	if err != nil {
@@ -106,17 +104,5 @@ func TestVerifierEd25519AndDevToken(t *testing.T) {
 	}
 	if err := devP.Authorize(ScopeVMExec, "lin_any"); err != nil {
 		t.Fatalf("dev principal should allow all scopes & lineages: %v", err)
-	}
-
-	// 6. Host token verification
-	req := httptest.NewRequest("POST", "/v1/hosts/heartbeat", nil)
-	req.Header.Set("Authorization", "Bearer host-secret-456")
-	if err := v.VerifyHostRequest(req); err != nil {
-		t.Fatalf("VerifyHostRequest valid: %v", err)
-	}
-	reqBad := httptest.NewRequest("POST", "/v1/hosts/heartbeat", nil)
-	reqBad.Header.Set("Authorization", "Bearer wrong")
-	if err := v.VerifyHostRequest(reqBad); !apperr.IsCode(err, apperr.CodeUnauthorized) {
-		t.Fatalf("expected unauthorized host token, got %v", err)
 	}
 }
