@@ -133,6 +133,8 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
             CAMELFS_CONTAINER_URL: containerUrl,
             CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
             CAMELFS_VM_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
+            // Test tenants are operator-made (no VM quota counts them): their VMs would otherwise idle 300 s after a command.
+            CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
             DEFAULT_MODEL: "mock/default",
           },
           r2_buckets: [
@@ -315,50 +317,58 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     await camel.close();
   });
 
-  it("boots a VM only for a bash command: never at run start, for a run without bash, or at Managed Agents session creation", async () => {
+  it("prewarms a bash agent's VM at upsert and run start, while its prewarms get used, and never without bash", async () => {
     const { apiKey } = await CamelRun.createTenant({
       baseUrl: workerUrl,
       adminKey: ADMIN_SECRET,
-      name: "cf-vm-cold-tenant",
+      name: "cf-vm-prewarm-tenant",
       initialCreditsUsd: 50,
     });
     const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
-    const repo = await camel.repos.create({ name: "cold-repo" });
-    const coder = await camel.agents.upsert("cf-cold", { model: "mock/default", repoId: repo.repoId, builtins: ["files", "bash"] });
-
-    // A bash agent's turn that never calls bash boots nothing.
-    const r1 = await coder.run("Just say hello");
-    assert.equal(r1.status, "completed");
-    await sleep(1_000);
-    assert.deepEqual(await adminVms(repo.lineage), []);
-
-    // Its first bash command boots one VM, cold.
-    const t1 = Date.now();
-    const r2 = await coder.run(`Now [CALL:bash {"command":"echo cold-shell"}]`);
-    console.log(`cold boot: first bash turn took ${Date.now() - t1} ms`);
-    assert.equal(r2.status, "completed");
-    assert.match(r2.text, /cold-shell/);
-    const vms = await adminVms(repo.lineage);
-    assert.equal(vms.filter((v) => v.state === "running").length, 1, `one VM booted: ${JSON.stringify(vms)}`);
-
-    // Creating a Managed Agents session with bash boots nothing and provisions no repo.
-    const cma = async (path: string, body: unknown) => {
-      const res = await fetch(`${workerUrl}/anthropic/v1${path}`, {
-        method: "POST",
-        headers: { "x-api-key": apiKey, "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      assert.equal(res.status, 200, `${path}: ${res.status}`);
-      return (await res.json()) as { id: string };
+    const waitForVms = async (lineage: string, n: number) => {
+      const deadline = Date.now() + 10_000;
+      let vms: VmRowView[] = [];
+      while (Date.now() < deadline) {
+        vms = await adminVms(lineage);
+        if (vms.length >= n) return vms;
+        await sleep(50);
+      }
+      assert.fail(`expected ${n} VMs on ${lineage}: ${JSON.stringify(vms)}`);
     };
-    const env = await cma("/environments", { name: "e", config: { type: "cloud" } });
-    const agent = await cma("/agents", { name: "coder", model: "mock/echo", tools: [{ type: "agent_toolset_20260401" }] });
-    const session = await cma("/sessions", { agent: agent.id, environment_id: env.id });
+
+    // The upsert boots the VM; the first bash command runs on it without a boot of its own.
+    const repo = await camel.repos.create({ name: "prewarm-repo" });
+    const coder = await camel.agents.upsert("cf-prewarm", { model: "mock/default", repoId: repo.repoId, builtins: ["files", "bash"] });
+    const t1 = Date.now();
+    const r1 = await coder.run(`Now [CALL:bash {"command":"echo warm-shell"}]`);
+    console.log(`prewarm: first bash turn took ${Date.now() - t1} ms (vmBootMs ${r1.usage.vmBootMs ?? 0})`);
+    assert.equal(r1.status, "completed");
+    assert.match(r1.text, /warm-shell/);
+    // vmBootMs counts any wait for the prewarm too; locally the boot is far shorter than this bound.
+    assert.ok((r1.usage.vmBootMs ?? 0) < 2_000, `the command waited ${r1.usage.vmBootMs} ms for a VM`);
+    assert.equal(r1.usage.vmMs > 0, true, "the command is billed VM time; the prewarm is not");
+    const vms = await adminVms(repo.lineage);
+    assert.equal(vms.length, 1, `one VM booted: ${JSON.stringify(vms)}`);
+    assert.equal(vms[0]!.idleTimeoutS, IDLE_TIMEOUT_S, "the command raised the prewarmed VM to the active idle timeout");
+
+    // A bash agent that never runs a command gets two prewarms, then none until it runs one.
+    const idleRepo = await camel.repos.create({ name: "prewarm-idle-repo" });
+    const idle = await camel.agents.upsert("cf-prewarm-idle", { model: "mock/default", repoId: idleRepo.repoId, builtins: ["files", "bash"] });
+    await waitForVms(idleRepo.lineage, 1);
+    await sleep((IDLE_TIMEOUT_S + 2) * 1000); // reaped
+    assert.equal((await idle.run("Just say hello")).status, "completed");
+    await waitForVms(idleRepo.lineage, 2);
+    await sleep((IDLE_TIMEOUT_S + 2) * 1000);
+    assert.equal((await idle.run("Just say hello")).status, "completed");
+    await sleep(1_500);
+    assert.equal((await adminVms(idleRepo.lineage)).length, 2, "a third unused prewarm was skipped");
+
+    // No bash, no VM.
+    const plainRepo = await camel.repos.create({ name: "prewarm-plain-repo" });
+    const plain = await camel.agents.upsert("cf-prewarm-plain", { model: "mock/default", repoId: plainRepo.repoId, builtins: ["files"] });
+    assert.equal((await plain.run("Just say hello")).status, "completed");
     await sleep(1_000);
-    const sessionAgent = (await (await fetch(`${workerUrl}/v2/agents/cma_${session.id}`, {
-      headers: { authorization: `Bearer ${apiKey}` },
-    })).json()) as { repoId?: string | null };
-    assert.ok(!sessionAgent.repoId, "no repo was provisioned, so no VM booted");
+    assert.deepEqual(await adminVms(plainRepo.lineage), []);
 
     await camel.close();
   });

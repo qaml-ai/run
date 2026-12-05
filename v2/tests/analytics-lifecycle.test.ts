@@ -56,13 +56,16 @@ test("agent and terminal analytics follow committed lifecycle changes", async (t
       assert.deepEqual(point.blobs.slice(0, 6), [
         `run_${status}`, "tenant", "agent", "run", status, "azure/gpt-6-luna",
       ]);
-      assert.deepEqual(point.blobs.slice(8), ["test-definition", "byok"]);
+      assert.deepEqual(point.blobs.slice(8, 10), ["test-definition", "byok"]);
+      // The speed columns (analytics.ts SPEED_EVENTS): no command ran, so no boot source and no size.
+      assert.deepEqual(point.blobs.slice(10), ["", "", "", "", "none", ""]);
+      assert.equal(point.doubles.length, 15);
       assert.equal(point.blobs[6], status === "completed" ? "" : status === "failed" ? "model_error" : "cancelled");
       assert.ok(!point.blobs[7]!.includes("private-token"));
       assert.ok(!point.blobs[7]!.includes("person@example.com"));
       assert.equal(point.doubles[0], result.row.ended_at! - result.row.started_at);
       assert.ok(point.doubles[0]! >= 1_500);
-      assert.deepEqual(point.doubles.slice(1), [101, 52, 23, 17, 0.123, 3_000, 2, 2, 0, 0]);
+      assert.deepEqual(point.doubles.slice(1, 11), [101, 52, 23, 17, 0.123, 3_000, 2, 2, 0, 0]);
     });
   }
 
@@ -118,8 +121,9 @@ test("agent and terminal analytics follow committed lifecycle changes", async (t
     assert.equal(point.blobs[0], "run_failed");
     assert.equal(point.blobs[3], "run");
     assert.equal(point.blobs[6], "missing_provider_key");
-    assert.deepEqual(point.doubles, [
+    assert.deepEqual(point.doubles.slice(0, 11), [
       result.row.ended_at! - result.row.started_at, 101, 52, 23, 17, 0.123, 3_000, 2, 2, 0, 0,
     ]);
+    assert.equal(point.doubles.length, 15);
   });
 });

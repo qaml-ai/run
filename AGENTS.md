@@ -26,9 +26,15 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
 - **Repo root**: `npm run typecheck` (console SPA, `packages/cli`, `plugins/`), `npm run test:ui` (console), `npm run test:sdk` (SDK and CLI against the API stub), `npm run test:smoke` (packed tarballs and wheel), `npm run build:console`,
   `npm run test:v2` (= the v2 suite; root `npm test` runs the same).
 - **CI** (`.github/workflows/ci.yml`): `checks` (typecheck and UI tests), `v2-build` (gofmt/vet/go test, console
-  build, typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 4 shards) and the `ci` gate that requires
-  all of them. Docs-only changes skip the heavy jobs except when they change an ingress text module
+  build, typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 4 shards), `conformance` and the `ci`
+  gate that requires all of them. Docs-only changes skip the heavy jobs except when they change an ingress text module
   (`docs/SKILL.md` or `docs/llms-full.txt`).
+- **Vendor conformance** (`conformance/`, `docs/compatibility.md`): the `@anthropic-ai/sdk` and `openai` SDKs' own
+  generated tests, and Anthropic's Terraform provider acceptance tests, run against a local Worker. CI fails when a
+  vendor's pass count drops below `conformance/baseline.json`; the baseline only goes up (`npm run check -- --raise`
+  in `conformance/`). A failure camelRun means to keep is documented in `conformance/gaps.json`. After a facade change,
+  run it on the pool (`scripts/sprite-test --dir conformance --pull results.json -- npm run ci`), copy `results.json`
+  back, `npm run report`, and commit both.
 - **Heavy work runs on the warm sprite pool, not on your machine.** Test files, suites, typecheck, builds and
   `npm ci` go to `scripts/sprite-test`, which leases a warm sprite (`rt-pool-N`, camelai org), sends the exact
   commit and restores node_modules from its cache, so a run starts in seconds. Same flags as `sprite-run`:

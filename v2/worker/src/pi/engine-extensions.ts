@@ -13,14 +13,14 @@ import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-searc
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemode-attachments.ts";
-import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
+import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
 import { getSkillStore, type SkillRecord } from "../skills.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { sendsInstructionsVerbatim, systemPromptExtension } from "./agent-change.ts";
-import { createCamelFsExecutionEnv, createCloudflareImageProcessor } from "./camelfs-env.ts";
+import { createCamelFsExecutionEnv, createCloudflareImageProcessor, prewarmCamelFsVm, prewarmIdleTimeoutS, type CamelFsExecutionEnvOptions } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
 import { createCamelRunOutputGraderExtension, normalizeOutputSchemaRetries } from "./output-grader.ts";
 import { createCamelRunOutcomeGraderExtension, type OutcomeEvaluation } from "./outcome-grader.ts";
@@ -43,6 +43,7 @@ import { concreteModelId, createProviderRequestExtension, type BlockedImagesStor
 import { scrubProviderError } from "./provider-errors.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 import { BG } from "./engine-shared.ts";
+import { vmBootSourceOf } from "./run-speed.ts";
 
 /** How long a bash command waits for its environment's build (packages install once, then every VM boots ready). */
 export const ENVIRONMENT_COMMAND_WAIT_MS = 10 * 60_000;
@@ -167,9 +168,14 @@ export function buildExecutionEnv(t: Engine, opts?: {
     onStandaloneSettlement?: (promise: Promise<void>) => void;
     onBillableMs?: (billableMs: number) => void;
   }) {
+  return createCamelFsExecutionEnv(executionEnvOptions(t, opts));
+}
+
+/** The options of the agent's camelFS execution env (`buildExecutionEnv`), also what a prewarm boots with. */
+function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionEnv>[1]): CamelFsExecutionEnvOptions {
   const cfg = t.host.getConfig();
   const sql = t.host.ctx.storage.sql;
-  return createCamelFsExecutionEnv({
+  return {
     env: t.host.env,
     tenantId: cfg.tenantId,
     agentId: cfg.id,
@@ -217,7 +223,12 @@ export function buildExecutionEnv(t: Engine, opts?: {
       t.host.ctx.waitUntil(pending);
       opts?.onStandaloneSettlement?.(pending);
     },
-    onVmExecStart: (timeoutS) => t.renewConcurrencySlotForCommand(timeoutS),
+    onVmExecStart: (timeoutS) => {
+      // The agent uses bash: its prewarms pay off again (vmPrewarmAllowed).
+      if ((t.host.ctx.storage.kv.get<number>(PREWARM_UNUSED_KEY) ?? 0) > 0) t.host.ctx.storage.kv.put(PREWARM_UNUSED_KEY, 0);
+      markVmWarm(t, t.host.ctx.storage.kv.get<number>(VM_ACTIVE_IDLE_KEY) ?? defaultVmIdleTimeoutS(t.host.env));
+      t.renewConcurrencySlotForCommand(timeoutS);
+    },
     onVmWait: ({ environmentWaitMs, bootMs }) => {
       const tracker = t.getOrRehydrateActiveTracker();
       if (!tracker) return;
@@ -225,7 +236,119 @@ export function buildExecutionEnv(t: Engine, opts?: {
       if (bootMs > 0) tracker.usage.vmBootMs = (tracker.usage.vmBootMs ?? 0) + bootMs;
       t.persistTrackerProgress(tracker);
     },
-  });
+    onVmReady: (bootSource) => {
+      // The run's first command decides (RunUsage.vmBootSource); later commands of the run are warm by then.
+      const tracker = t.getOrRehydrateActiveTracker();
+      if (!tracker || tracker.usage.vmBootSource) return;
+      tracker.usage.vmBootSource = bootSource;
+      t.persistTrackerProgress(tracker);
+    },
+    awaitVmPrewarm: () => t.vmPrewarm ?? Promise.resolve(),
+    takePrewarmBootSource: () => {
+      const source = t.prewarmBootSource;
+      t.prewarmBootSource = null;
+      return source;
+    },
+    onVmActiveIdle: (s) => {
+      if (t.host.ctx.storage.kv.get<number>(VM_ACTIVE_IDLE_KEY) !== s) t.host.ctx.storage.kv.put(VM_ACTIVE_IDLE_KEY, s);
+    },
+  };
+}
+
+/** Prewarms in a row that no command used (AgentDO KV); reset by every command. */
+const PREWARM_UNUSED_KEY = "camelfs:prewarm_unused";
+/** An agent whose last this-many prewarms went unused gets none until it runs a command again. */
+export const PREWARM_MAX_UNUSED = 2;
+
+/** `CAMELFS_PREWARM=off` turns workspace prewarms off; unset or `on` leaves them on. */
+export function vmPrewarmEnabled(env: { CAMELFS_PREWARM?: string }): boolean {
+  return (env.CAMELFS_PREWARM ?? "on").trim().toLowerCase() !== "off";
+}
+
+/** How long the agent's VM stays up after a command, as its lineage last answered (AgentDO KV). */
+export const VM_ACTIVE_IDLE_KEY = "camelfs:vm_active_idle_s";
+/** Until when the agent's VM is known to be up (AgentDO KV: it outlives the isolate between runs). */
+const VM_WARM_UNTIL_KEY = "camelfs:vm_warm_until";
+
+/**
+ * The agent's VM is up for about `idleS` more seconds (a boot or a command just happened): no prewarm needed until then.
+ * Written at most every 10 s (each command calls it).
+ */
+function markVmWarm(t: Engine, idleS: number): void {
+  const until = Date.now() + Math.max(0, idleS - 5) * 1000;
+  if (until <= vmWarmUntil(t) + 10_000) return;
+  t.vmWarmUntil = until;
+  t.host.ctx.storage.kv.put(VM_WARM_UNTIL_KEY, until);
+}
+
+function vmWarmUntil(t: Engine): number {
+  if (!t.vmWarmUntil) t.vmWarmUntil = t.host.ctx.storage.kv.get<number>(VM_WARM_UNTIL_KEY) ?? 0;
+  return t.vmWarmUntil;
+}
+
+/**
+ * Whether a prewarm may start now: a bash agent, prewarms on, none in flight, no VM known to be up, and its recent
+ * prewarms were used.
+ */
+export function vmPrewarmAllowed(t: Engine, cfg: AgentConfig): boolean {
+  if (!(cfg.builtins ?? []).includes("bash")) return false;
+  if (!vmPrewarmEnabled(t.host.env)) return false;
+  if (t.vmPrewarm || Date.now() < vmWarmUntil(t)) return false;
+  return (t.host.ctx.storage.kv.get<number>(PREWARM_UNUSED_KEY) ?? 0) < PREWARM_MAX_UNUSED;
+}
+
+/**
+ * Boots the agent's workspace VM while something else runs (a run's first model call, or the gap after an upsert), so
+ * its first bash command finds it running instead of booting it (1-2 s, and 7-8 s on a host without the image). Only for
+ * bash agents whose recent prewarms were used (vmPrewarmAllowed): an agent whose last PREWARM_MAX_UNUSED prewarms saw no
+ * command gets none until it runs one. A prewarm waits for a pending environment build (as a command would), never
+ * boots without VM credits, and its VM stops PREWARM_IDLE_TIMEOUT_S after the boot unless a command runs on it. Fire-and-forget: a failure is
+ * logged and the command boots as before.
+ *
+ * MONEY: booting is not billed VM time (VM time is billed per command); an unused prewarm is the platform's cost, about
+ * $0.0005 (standard-2: 30 s of memory and disk, plus the boot's CPU).
+ */
+export function prewarmVm(t: Engine, cfg: AgentConfig, trigger: "run" | "upsert"): void {
+  if (!vmPrewarmAllowed(t, cfg)) return;
+  const kv = t.host.ctx.storage.kv;
+  const startedAt = Date.now();
+  const work = (async () => {
+    await t.assertVmComputeCredits(cfg);
+    let environment: VmEnvironment | null;
+    const envWaitAt = Date.now();
+    try {
+      // A pending build is waited for as long as a command would wait: the VM then boots from the snapshot the moment
+      // it exists, while the session's first model call runs, instead of when its first command asks (on production
+      // 2026-12-04 that boot took 5.5-8.5 s after a new environment's build). A command arriving meanwhile waits for
+      // this prewarm and reuses its VM (awaitVmPrewarm), so nothing boots twice.
+      environment = await t.resolveSandboxEnvironment(ENVIRONMENT_COMMAND_WAIT_MS);
+    } catch (err) {
+      // A failed build (or one still pending after the wait) is the command's to report.
+      console.log(JSON.stringify({ event: "camelfs_vm_prewarm_skipped", agentId: cfg.id, trigger, reason: (err as { code?: string })?.code ?? "environment" }));
+      return;
+    }
+    const envWaitMs = Date.now() - envWaitAt;
+    const opts = executionEnvOptions(t);
+    const done = await prewarmCamelFsVm(opts, environment);
+    markVmWarm(t, prewarmIdleTimeoutS(t.host.env));
+    if (!done.reused) t.prewarmBootSource = vmBootSourceOf({ reused: false }, environment);
+    // A VM booted for nothing yet; a command resets the count (onVmExecStart), which then runs after this.
+    if (!done.reused) kv.put(PREWARM_UNUSED_KEY, (kv.get<number>(PREWARM_UNUSED_KEY) ?? 0) + 1);
+    console.log(JSON.stringify({ event: "camelfs_vm_prewarm", agentId: cfg.id, trigger, ...done, ...(envWaitMs >= 50 ? { envWaitMs } : {}), totalMs: Date.now() - startedAt }));
+  })()
+    .catch((err: unknown) => {
+      console.warn(JSON.stringify({
+        event: "camelfs_vm_prewarm_failed",
+        agentId: cfg.id,
+        trigger,
+        error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300),
+      }));
+    })
+    .finally(() => {
+      if (t.vmPrewarm === work) t.vmPrewarm = null;
+    });
+  t.vmPrewarm = work;
+  t.host.ctx.waitUntil(work);
 }
 
 /** The ready environment of this agent's `sandbox` (null: none, the bare image); see readySandboxEnvironment. */

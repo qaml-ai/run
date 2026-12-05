@@ -2,6 +2,11 @@
 
 Clean-slate v2 HTTP + WebSocket protocol served by the Cloudflare Worker (`Hono`) at `/v2/*`.
 
+**Infrastructure as code.** camelRun's Terraform provider (`qaml-ai/camelrun`, in `terraform-provider-camelrun/`)
+manages agents, definitions, skills, repos, webhooks, channels, schedules, API keys and provider keys over this API.
+Anthropic's provider (`anthropics/anthropic`) works against the Claude Managed Agents facade (`/anthropic`). Which to use,
+and how: [docs/guides/terraform.md](../../docs/guides/terraform.md).
+
 ---
 
 ## 1. Authentication
@@ -316,7 +321,9 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     `EROFS` (`Read-only file system`) and from the file tools (`write`, `edit`, `delete_file`, `render_image`,
     screenshots; `repo_restore` and `repo_checkpoint` under any read-only policy) with `workspace_read_only`.
     `/tmp` stays writable and container-local, and with `readOnly` `$HOME` is a scratch directory beside the
-    workspace; neither is ever persisted. A changed policy takes effect at the next command: the VM is replaced, never
+    workspace; neither is ever persisted. Package managers' download caches (`$XDG_CACHE_HOME`, which pip, uv and Go
+    use, and npm's `npm_config_cache`) are a scratch directory beside the workspace under every policy, so they are
+    never committed; an environment's `env` or the agent's own variables can point them elsewhere. A changed policy takes effect at the next command: the VM is replaced, never
     reused. Only the Cloudflare Containers backend mounts read-only workspaces; an external `CAMELFS_URL` backend fails
     the command with `501 workspace_read_only_unsupported`. The owner's own repo API (`/v2/repos/:id/write`) is
     unaffected, except for a write that names the agent as its `holder`. Writes that do not go through the VM's mounts

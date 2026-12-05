@@ -1,6 +1,4 @@
 import { randomId, sha256Hex } from "./crypto.ts";
-import { disposableEmailDomains } from "./data/disposable-email-domains.ts";
-import { localDisposableEmailDomains } from "./data/disposable-email-domains.local.ts";
 import { ApiError, type Env } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 
@@ -16,9 +14,20 @@ function positive(value: string | undefined, fallback: number): number {
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 }
 
-const disposable = new Set([...disposableEmailDomains, ...localDisposableEmailDomains]);
-export function assertSignupEmailAllowed(env: Pick<Env, "DISPOSABLE_DOMAINS_EXTRA" | "DISPOSABLE_EMAIL_BLOCK_ENABLED">, email: string): void {
+/**
+ * The disposable-domain list (about 170 KiB, built into a Set) loads on the first signup check, not when an isolate
+ * starts: every cold Worker and Durable Object isolate used to parse and build it.
+ */
+let disposableDomains: Promise<Set<string>> | null = null;
+function loadDisposableDomains(): Promise<Set<string>> {
+  disposableDomains ??= Promise.all([import("./data/disposable-email-domains.ts"), import("./data/disposable-email-domains.local.ts")])
+    .then(([a, b]) => new Set([...a.disposableEmailDomains, ...b.localDisposableEmailDomains]));
+  return disposableDomains;
+}
+
+export async function assertSignupEmailAllowed(env: Pick<Env, "DISPOSABLE_DOMAINS_EXTRA" | "DISPOSABLE_EMAIL_BLOCK_ENABLED">, email: string): Promise<void> {
   if (env.DISPOSABLE_EMAIL_BLOCK_ENABLED === "false") return;
+  const disposable = await loadDisposableDomains();
   const extra = new Set((env.DISPOSABLE_DOMAINS_EXTRA ?? "").toLowerCase().split(/[\s,]+/).filter(Boolean));
   let domain = email.slice(email.lastIndexOf("@") + 1).toLowerCase().replace(/\.$/, "");
   while (domain.includes(".")) {

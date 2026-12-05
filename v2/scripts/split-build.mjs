@@ -1,0 +1,82 @@
+#!/usr/bin/env node
+/**
+ * Builds the API Worker as separate ES modules (esbuild code splitting) into worker/.split/, for the deployed configs
+ * (`build.command`, with `no_bundle` and `find_additional_modules`). Code behind a dynamic `import()` becomes its own
+ * module, which a cold isolate parses only when it is first used: the compatibility facades, hosted MCP, postal-mime and
+ * the disposable-domain list. One bundle file was parsed whole by every cold isolate
+ * (v2/perf/README.md, v2/docs/COLD_BOOT.md). `--report` prints the chunks and what a cold isolate loads.
+ */
+import { getCloudflarePreset } from "@cloudflare/unenv-preset";
+import { build } from "esbuild";
+import { defineEnv } from "unenv";
+import { readFileSync, rmSync } from "node:fs";
+import { builtinModules } from "node:module";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const V2 = join(dirname(fileURLToPath(import.meta.url)), "..");
+const outdir = join(V2, "worker/.split");
+// Wrangler's own Node.js compatibility (its bundler applies the same preset for nodejs_compat): the npm packages it
+// replaces with unenv's shims (node-fetch, cross-fetch, whatwg-url, ...) are replaced here too. Node's own modules are
+// the runtime's at this compatibility date, so they stay imports.
+// The one compatibility date and flags (v2/docs/COMPATIBILITY_DATE.md), read from the production config.
+const production = readFileSync(join(V2, "worker/wrangler.production.jsonc"), "utf8");
+const compatibilityDate = /"compatibility_date":\s*"([0-9-]+)"/.exec(production)?.[1];
+const compatibilityFlags = JSON.parse(/"compatibility_flags":\s*(\[[^\]]*\])/.exec(production)?.[1] ?? "null");
+if (!compatibilityDate || !Array.isArray(compatibilityFlags)) throw new Error("split-build: no compatibility_date or compatibility_flags in worker/wrangler.production.jsonc");
+const { env: unenv } = defineEnv({
+  presets: [getCloudflarePreset({ compatibilityDate, compatibilityFlags })],
+  npmShims: true,
+});
+const npmShims = Object.fromEntries(Object.entries(unenv.alias).filter(([, to]) => String(to).startsWith("unenv/")));
+if (Object.keys(unenv.inject).length || unenv.polyfill.length) {
+  throw new Error(`split-build: the unenv preset now injects globals or polyfills (${JSON.stringify({ inject: unenv.inject, polyfill: unenv.polyfill })}); add them here`);
+}
+/**
+ * The esbuild build of the deployed Worker: `entryPoints` into `outdir`, split into modules. Exported so a test can
+ * build other entries exactly as the Worker is built (tests/split-build-request-bodies.test.ts).
+ */
+export async function buildSplit({ entryPoints = { index: join(V2, "worker/src/index.ts") }, outdir: out = outdir } = {}) {
+  rmSync(out, { recursive: true, force: true });
+  return build({
+    entryPoints,
+    outdir: out,
+    bundle: true,
+    splitting: true,
+    format: "esm",
+    target: "es2022",
+    minify: true,
+    conditions: ["workerd", "worker", "browser"],
+    mainFields: ["browser", "module", "main"],
+    platform: "neutral",
+    // The runtime's own modules (nodejs_compat provides Node's, with or without the node: prefix).
+    external: ["cloudflare:*", ...builtinModules.flatMap((m) => [m, `node:${m}`])],
+    alias: npmShims,
+    loader: { ".json": "json" },
+    define: { "process.env.NODE_ENV": '"production"' },
+    metafile: true,
+    logLevel: "warning",
+  });
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const result = await buildSplit();
+  if (process.argv.includes("--report")) {
+    const outputs = result.metafile.outputs;
+    const js = Object.entries(outputs).filter(([k]) => k.endsWith(".js"));
+    const entry = js.find(([k]) => k.endsWith("/index.js"));
+    const seen = new Set();
+    let statics = 0;
+    const walk = (k) => {
+      if (seen.has(k)) return;
+      seen.add(k);
+      statics += outputs[k].bytes;
+      for (const i of outputs[k].imports) if (i.kind === "import-statement" && outputs[i.path]) walk(i.path);
+    };
+    if (entry) walk(entry[0]);
+    const shims = Object.keys(result.metafile.inputs).filter((k) => k.includes("node_modules/unenv/"));
+    if (shims.length) console.log(`unenv shims used: ${shims.join(", ")}`);
+    const total = js.reduce((n, [, o]) => n + o.bytes, 0);
+    console.log(`${js.length} modules, ${(total / 1024).toFixed(0)} KiB; a cold isolate loads ${(statics / 1024).toFixed(0)} KiB`);
+}
+}

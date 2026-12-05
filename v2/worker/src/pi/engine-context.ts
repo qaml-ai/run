@@ -51,6 +51,12 @@ export interface EngineInternals {
   readonly activeBillingWork: Set<Promise<unknown>>;
   resolvedSkillsCache: { key: string; skills: SkillRecord[]; expiresAt: number } | null;
   blockedImagesCache: Set<string> | null;
+  /** A workspace VM prewarm in flight (`prewarmVm`), awaited by the next bash command. Never rejects. */
+  vmPrewarm: Promise<void> | null;
+  /** How the last prewarm booted its VM, until its first command reports it (`takePrewarmBootSource`). */
+  prewarmBootSource: import("../types.ts").VmBootSource | null;
+  /** Until when this agent's VM is known to be up (a prewarm or a command); prewarms skip until then. */
+  vmWarmUntil: number;
   historyTablesReady: boolean;
   browserSessionManager: BrowserSessionManager | null;
   /** Kept in the class: it calls the imported `accrueAgentTime` of the same name. */

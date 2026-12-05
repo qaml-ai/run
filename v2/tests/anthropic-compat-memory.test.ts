@@ -228,6 +228,11 @@ describe("Managed Agents compatibility: memory stores", () => {
     assert.equal(updated.description, "Per-user preferences.", "fields left out keep their values");
     assert.deepEqual(updated.metadata, { team: "t1" });
     assert.ok(updated.updated_at >= store.updated_at);
+    // null clears the description, as "" does (Anthropic's Terraform provider sends null when it is removed).
+    const cleared = await client.beta.memoryStores.update(store.id, { description: null });
+    assert.equal(cleared.description, "");
+    assert.equal((await client.beta.memoryStores.retrieve(store.id)).description, "");
+    await client.beta.memoryStores.update(store.id, { description: "Per-user preferences." });
 
     const ids: string[] = [];
     for await (const s of client.beta.memoryStores.list({ limit: 1 })) ids.push(s.id);
@@ -382,7 +387,10 @@ describe("Managed Agents compatibility: memory stores", () => {
     assert.equal((versions.at(-1)!.created_by as { type: string }).type, "api_actor");
     assert.match((versions.at(-1)!.created_by as { api_key_id: string }).api_key_id, /\S/);
     assert.equal(versions.at(-1)!.redacted_at, null);
+    // Absent until a redaction: the SDK types `redacted_by` as an actor, never null.
+    assert.ok(!("redacted_by" in versions.at(-1)!), JSON.stringify(versions.at(-1)));
     const first = await client.beta.memoryStores.memoryVersions.retrieve(versions.at(-1)!.id, { memory_store_id: store.id });
+    assert.ok(!("redacted_by" in first), JSON.stringify(first));
     assert.equal(first.content, "Always use tabs.", "retrieve answers view=full: the content as of that version");
     assert.equal((await client.beta.memoryStores.memoryVersions.retrieve(versions[0]!.id, { memory_store_id: store.id })).content, null);
     const created = await client.beta.memoryStores.memoryVersions.list(store.id, { operation: "created", view: "full" });

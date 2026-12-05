@@ -1,0 +1,21 @@
+{
+  "name": "camelrun-conformance",
+  "private": true,
+  "type": "module",
+  "description": "The vendors' own SDK tests run against a local camelRun Worker: Claude Managed Agents and OpenAI Agents compatibility.",
+  "scripts": {
+    "fetch": "node --experimental-strip-types --disable-warning=ExperimentalWarning vendor.ts fetch ${CONFORMANCE_VENDOR_DIR:-.vendor}",
+    "extract": "node --experimental-strip-types --disable-warning=ExperimentalWarning extract.ts anthropic ${CONFORMANCE_VENDOR_DIR:-.vendor}/anthropic && node --experimental-strip-types --disable-warning=ExperimentalWarning extract.ts openai ${CONFORMANCE_VENDOR_DIR:-.vendor}/openai",
+    "run": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs node --experimental-strip-types --disable-warning=ExperimentalWarning run.ts",
+    "terraform": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs node --experimental-strip-types --disable-warning=ExperimentalWarning terraform.ts ${CONFORMANCE_VENDOR_DIR:-.vendor}/terraform",
+    "report": "node --experimental-strip-types --disable-warning=ExperimentalWarning report.ts",
+    "check": "node --experimental-strip-types --disable-warning=ExperimentalWarning check.ts",
+    "bump": "node --experimental-strip-types --disable-warning=ExperimentalWarning vendor.ts bump",
+    "ci": "npm run fetch && npm run run && npm run terraform && npm run check"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.17.0",
+    "openai": "7.69.0",
+    "typescript": "5.9.3"
+  }
+}

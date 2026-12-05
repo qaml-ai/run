@@ -396,6 +396,8 @@ export async function executeRun(t: Engine, params: {
     });
     if (!started) return failImmediately("cancelled", "Run stopped before Pi accepted the prompt");
     t.provisionRepoEarly(cfg);
+    // The workspace VM boots while the model reads the prompt (gated: bash agents that use it).
+    t.prewarmVm(cfg, "run");
 
     if (t.host.hasEventSubscribers()) {
       await t.startWatchForTracker(tracker);

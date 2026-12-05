@@ -1,8 +1,36 @@
 # Workspace cold boot
 
-A bash agent's first command boots its workspace VM: one Cloudflare Container (`CamelfsContainerDO`) started, its
-daemon checked and the workspace mounted. Every VM boots cold. On the pilot a cold boot took 0.79 s at p50 and 1.14 s at
-p95 on 2026-12-02 (15 boots; limited-network: 0.83 s and 1.18 s); production sees 0.8-1.2 s on our side.
+A bash agent's first command needs its workspace VM: one Cloudflare Container (`CamelfsContainerDO`) started, its
+daemon checked and the workspace mounted. On the pilot a cold boot took 0.79 s at p50 and 1.14 s at p95 on 2026-12-02
+(15 boots). Production over the 7 days to 2026-12-04 saw 1.0 s at p50, 4.5 s at p75 and 8.4 s at p90: about a quarter
+of boots land on a host that has not pulled the image yet and wait 7-8 s for it. A fresh agent's first command ran
+2.4-3.6 s after its run was requested, 10.3 s on such a host.
+
+## Prewarm (2026-12-04)
+
+A bash agent's VM boots while the model makes its first call, so the first command finds it running:
+
+- **When.** When a run starts (`PiAgentEngine.prewarmVm`, next to the repository's early provisioning), and when the
+  agent is upserted without a run (an upsert usually comes just before the run; a Managed Agents session's creation is
+  one). `CAMELFS_PREWARM=off` turns both off.
+- **Gate.** Only agents with the `bash` builtin, with VM credits, and not while an environment build is pending (the
+  command waits for that). An agent whose last `PREWARM_MAX_UNUSED` (2) prewarms booted a VM no command used gets none
+  until it runs a command (`camelfs:prewarm_unused` in the AgentDO's KV, reset by every command). None while one is in
+  flight or the VM is known to be up.
+- **One VM.** The prewarm boots exactly the VM the command would (`vmRequestFor` in `pi/camelfs-env.ts`: the same
+  network, workspace, environment, size and vault policy) and saves its session; a command that starts while the
+  prewarm runs waits for it (`awaitVmPrewarm`) instead of booting a second.
+- **Cost.** A prewarmed VM idles out after `PREWARM_IDLE_TIMEOUT_S` (30 s, or `CAMELFS_VM_IDLE_TIMEOUT_S` when that is
+  shorter) unless a command runs; the first command raises it to the usual idle timeout (the lineage's
+  `active_idle_timeout_s`). An unused prewarm costs the platform about $0.0005 at `standard-2`. Tenants are billed VM
+  time per command as before, never for a prewarm.
+- **Logs.** `camelfs_vm_prewarm` (`trigger` run or upsert, `reused`, `repoMs`, `bootMs`, `totalMs`),
+  `camelfs_vm_prewarm_skipped` and `camelfs_vm_prewarm_failed`. A command that waited for a prewarm still in flight
+  counts that wait in its run's `vmBootMs` (and `prewarmWaitMs` in `camelfs_bash_timing`); one that found its VM up
+  counts none.
+- **Measured** on the pilot (2026-12-04, fresh agents, upsert then run, a mock model answering with bash after 900 ms):
+  first command p50 2.48-2.56 s before, 2.07-2.10 s after; p90 5.6 s before, 2.6 s after (warm hosts). For a new
+  agent the prewarm first creates its repository (0.6-0.9 s) and then boots, so the command still waits part of it.
 
 ## What was removed (2026-12)
 
@@ -16,7 +44,8 @@ Three mechanisms used to hide a slower cold start (2-12 s). Production ran with 
   command resumed it. A resumed turn took 1.1 s against 2.4 s cold, for a paused container held up to 540 s per idle
   period.
 - **Prewarm** (`CAMELFS_PREWARM`, `CAMELFS_VM_PREWARM`): a run's start and a Managed Agents session's creation booted
-  the VM ahead of the first command, often for runs that never used it.
+  the VM ahead of the first command, often for runs that never used it. It is back, gated, since 2026-12-04 (above);
+  `CAMELFS_VM_PREWARM` stays removed.
 
 A VM's container is always the `CamelfsContainerDO` named by its VM id, and serves that one VM. The daemon's `/pause`
 and `/resume` stay: abuse suspension uses them. Setting a removed variable does nothing.
@@ -39,6 +68,38 @@ and `/resume` stay: abuse suspension uses them. Setting a removed variable does 
   result, or `deltaError` naming why it could not collect (reported as the command's `commit.error`). There is no
   fallback to a separate `/collect_delta` for the first chunk; later chunks of a large delta come from it.
 
+## Isolate startup: the Worker as separate modules
+
+Every cold isolate, the front Worker's and each Durable Object's after eviction, parses the Worker's code before it
+runs anything. One 5.6 MB bundle was parsed whole: about 187 ms on a GitHub runner and 310-360 ms on a pool sprite
+(`wrangler check startup`, v2/perf/README.md), most of it parse and compile rather than our top-level code. The
+deployed configs build the Worker with `scripts/split-build.mjs` (esbuild code splitting) into separate ES modules and
+upload them as they are (`no_bundle`, `find_additional_modules`). Whatever sits behind a dynamic `import()` is its own
+module, parsed only when first used: hosted MCP, the
+`/anthropic` and `/openai/v1` facades (`lazyRoute` in `index.ts`), the LangGraph importer, postal-mime and the
+disposable-domain list. A cold isolate loads about 4.5 MB of 5.3 MB. The model provider SDKs stay static: pi-ai's
+`api/*.lazy` wrappers broke the single-bundle builds the tests use (esbuild's lazy init of `models.js`). Keep new rarely used subsystems behind such an
+import; a static import from `index.ts` puts them back on every cold start.
+
+## Idle timeout after a command
+
+A VM stops after its idle timeout. It boots with `CAMELFS_VM_IDLE_TIMEOUT_S` (60 s; a prewarm with 30 s), and its first
+command raises it to its active idle timeout (`vms.active_idle_timeout_s`). For accounts whose VM time no abuse quota
+counts (funded, staff and operator accounts: the TenantDO's admission answers `vmTimeCounted: false`) that is
+`CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S` (300 s, at most 540 for the ref lease and the container's orphan alarm), so a run
+within five minutes finds its VM running (first command about 1.2 s instead of a boot). New and unfunded accounts keep
+60 s: their idle VM time counts toward their daily VM minutes and anomaly checks, which stay as they are. Idle time is
+the platform's cost, up to about $0.0038 per idle period at `standard-2`.
+
+## Keeping a just-used agent resident
+
+A follow-up run's first cost is often not the VM but the AgentDO: the platform evicts an idle object after about
+70-140 s, and re-activating it took 350-600 ms (up to 1.8 s) before `startRun` ran (production, 2026-12-04). When a run
+ends and the agent's VM stays up after its last command longer than 60 s (its active idle timeout, kept in the
+AgentDO's KV as `camelfs:vm_active_idle_s`), the AgentDO pushes the alarm job `camelrun:keep_resident`
+(`agent/maintenance.ts`): a tick every 30 s until that window ends, never more than 6 minutes after the run, deleted
+when the window ends and replaced by the next run's end.
+
 ## Readiness deadline
 
 A starting container has 120 s (`CONTAINER_READY_TIMEOUT_MS` in `worker/src/camelfs/container-do.ts`) to run the
@@ -51,6 +112,15 @@ process runs.
 From 2026-12-02 to 2026-12-03 workspaces could boot from a snapshot of Cloudflare's stock image with our daemon and
 tools installed (`CAMELFS_BASE=snapshot`). It was removed in favour of the one image path: every workspace boots from
 the camelFS image, or from its environment's snapshot.
+
+## Destroy deadline
+
+A container whose start failed (or whose mount failed) is destroyed before the boot reports the failure. Cloudflare's
+`destroy()` has hung for minutes, so every destroy is bounded: `CONTAINER_DESTROY_DEADLINE_MS` (15 s) inside
+`CamelfsContainerDO`, 5 s more for `destroyContainerInstance`'s call into it, and `CONTAINER_PRESTART_DEADLINE_MS`
+(readiness + destroy + 30 s) for a whole prestart. Past a deadline the caller gets `504 container_destroy_timeout` or
+`504 container_start_timeout`, and the container's orphan alarm (itself bounded, and re-armed after a timeout) destroys
+it later. A failed boot's `vm_boot` point is written before the destroy.
 
 ## Measuring
 

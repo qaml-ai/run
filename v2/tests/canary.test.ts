@@ -25,6 +25,8 @@ function harness(overrides: Partial<Env> = {}) {
   const env = {
     CANARY_TENANT_KEY: KEY,
     OPS_ABUSE_ALERT_TENANT_ID: "tnt_ops",
+    // The fresh-agent check has its own tests below.
+    CANARY_FIRST_COMMAND_MINUTES: "off",
     ANALYTICS: { writeDataPoint: (p: { blobs: string[]; doubles: number[] }) => points.push(p) },
     EVENTS_QUEUE: { send: async (m: unknown) => void sent.push(m) },
     ...overrides,
@@ -53,6 +55,14 @@ function worker(fail: Record<string, () => Response> = {}) {
       const nonce = /echo (\S+)`/.exec(String(body!.prompt))![1];
       return Response.json({ status: "completed", text: nonce, toolCalls: [{ name: "bash", ok: true }], usage: { costUsd: 0.004 } });
     }
+    if (request.method === "POST" && /^\/v2\/agents\/canary-first-command-a[0-9a-f]{12}\/runs$/.test(url.pathname)) {
+      const nonce = /echo (\S+)`/.exec(String(body!.prompt))![1];
+      return Response.json({
+        status: "completed", text: nonce, toolCalls: [{ name: "bash", ok: true }], startedAt: Date.now() + 1_000,
+        usage: { costUsd: 0.004, firstToolMs: 4_000, firstTokenMs: 900, vmBootMs: 2_500, vmBootSource: "image", vmMsByInstanceType: { "standard-2": 300 } },
+      });
+    }
+    if (request.method === "DELETE" && url.pathname.startsWith("/v2/agents/canary-first-command-")) return Response.json({ deleted: true });
     if (route === "GET /anthropic/v1/environments") return Response.json({ data: [{ id: "env_1", name: "camelrun-canary" }] });
     if (route === "GET /anthropic/v1/agents") return Response.json({ data: [] });
     if (route === "POST /anthropic/v1/agents") return Response.json({ id: "agent_1", name: "camelrun-canary" });
@@ -238,4 +248,60 @@ test("critical signals page on the first one, whatever log sampling kept", async
   console.error = () => {};
   try { await canary.sendOpsAlert(env, "ops.canary_failed", "canary:x", {}); } finally { console.error = errors; }
   assert.deepEqual(opsPoints.map((p) => [p.blobs[0], p.blobs[6]]), [["critical_signal", "ops_alert_delivery_failed"]]);
+});
+
+test("the fresh-agent check times create to first command, records the speed columns and deletes the agent", async () => {
+  const { env, points } = harness({ CANARY_FIRST_COMMAND_MINUTES: undefined });
+  const w = worker();
+  const results = await canary.runCanary(env, w.call, QUARTER_PAST);
+  const check = results.find((r) => r.check === "first_command")!;
+  assert.ok(check?.ok, JSON.stringify(check));
+  assert.ok(check.speed!.createToFirstCommandMs >= 5_000 && check.speed!.createToFirstCommandMs < 6_000, `${check.speed!.createToFirstCommandMs}`);
+  const put = w.requests.find((r) => r.method === "PUT" && r.path.startsWith("/v2/agents/canary-first-command-"))!;
+  assert.deepEqual(put.body!.builtins, ["bash"]);
+  assert.ok(w.requests.some((r) => r.method === "DELETE" && r.path === put.path), "the fresh agent is deleted");
+  const point = points.find((p) => p.blobs[2] === "canary:first_command")!;
+  assert.equal(point.blobs.length, 16);
+  assert.deepEqual(point.blobs.slice(10), ["", "", "", "", "image", "standard-2"]);
+  assert.equal(point.doubles[11], check.speed!.createToFirstCommandMs);
+  assert.deepEqual(point.doubles.slice(12), [4_000, 2_500, 900]);
+});
+
+test("the fresh-agent check runs every CANARY_FIRST_COMMAND_MINUTES; a bad value fails the check instead of being ignored", async () => {
+  const due = canary.firstCommandDue;
+  assert.equal(due(undefined, QUARTER_PAST), true, "every tick by default");
+  assert.equal(due("30", QUARTER_PAST), false);
+  assert.equal(due("30", Date.parse("2026-12-01T10:30:00Z")), true);
+  assert.equal(due("60", ON_THE_HOUR), true);
+  assert.equal(due("60", QUARTER_PAST), false);
+  assert.equal(due("off", ON_THE_HOUR), false);
+  assert.throws(() => due("10", ON_THE_HOUR), /must be 15, 30, 60 or off/);
+
+  const { env, sent } = harness({ CANARY_FIRST_COMMAND_MINUTES: "5" });
+  const results = await canary.runCanary(env, worker().call, QUARTER_PAST);
+  const check = results.find((r) => r.check === "first_command")!;
+  assert.equal(check.ok, false);
+  assert.equal(check.code, "config_invalid");
+  assert.equal(sent.length, 1, "it alerts");
+});
+
+test("the fresh-agent check fails when the run has no speed numbers, and still deletes the agent", async () => {
+  const { env } = harness({ CANARY_FIRST_COMMAND_MINUTES: "15" });
+  const requests: string[] = [];
+  const w = worker();
+  const call = async (request: Request) => {
+    const url = new URL(request.url);
+    requests.push(`${request.method} ${url.pathname}`);
+    if (request.method === "POST" && url.pathname.startsWith("/v2/agents/canary-first-command-")) {
+      const body = await request.json() as { prompt: string };
+      const nonce = /echo (\S+)`/.exec(body.prompt)![1];
+      return Response.json({ status: "completed", text: nonce, toolCalls: [{ name: "bash", ok: true }], startedAt: Date.now(), usage: { costUsd: 0.004 } });
+    }
+    return w.call(request);
+  };
+  const results = await canary.runCanary(env, call, QUARTER_PAST);
+  const check = results.find((r) => r.check === "first_command")!;
+  assert.equal(check.ok, false);
+  assert.equal(check.code, "speed_missing");
+  assert.ok(requests.some((r) => r.startsWith("DELETE /v2/agents/canary-first-command-")));
 });

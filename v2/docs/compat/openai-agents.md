@@ -3,6 +3,10 @@
 camelRun serves OpenAI's hosted Agents API (beta `agents=v1`, `client.beta.agents` in the `openai` SDKs) at
 `https://run.camelai.com/openai/v1`. A program written for it changes two things:
 
+<!-- conformance:start -->
+**Measured compatibility:** OpenAI Agents API: 72/88 (81.8%). The vendors' own SDK tests (`openai` 7.69.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
+<!-- conformance:end -->
+
 ```ts
 const client = new OpenAI({ baseURL: "https://run.camelai.com/openai/v1", apiKey: process.env.CAMELRUN_API_KEY });
 ```
@@ -79,7 +83,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `GET /agents/sessions`, `GET/DELETE /agents/sessions/{id}` | Supported | `agent_id` and `metadata[key]=value` filters. `has_more` is true exactly when another session follows (see Pages) |
 | `POST /agents/sessions/{id}` (update) | Partial | `agent.{model, reasoning, service_tier, tools}`, `metadata`, `spend_control`, `prompt_cache_options`, `vault_ids` (replaces them; `null` or `[]` clears). Any other parameter, top level or in `agent` (also `agent.instructions`), is `400 unknown_parameter` naming it (`Unknown parameter: 'x'.`), as at OpenAI. `access_programs` is `400 unsupported_parameter` |
 | `POST /agents/sessions/{id}/events` | Partial | `input.message` (text and `input_image`) starts a turn, or steers the running one, also while it waits for function results (Known gaps: Steering). `input.cancel` aborts. `input.tool_result` answers a function call (text, or `input_text` and `input_image` parts). `Idempotency-Key` is honoured (the run's `idempotencyKey`, or a replayed tool result accepted once). MCP and computer-use approval results are 400: camelRun never asks for them |
-| `GET /agents/sessions/{id}/events` | Supported | No replay. Streams turn created/in_progress/completed/failed/cancelled, `item.added`/`item.done`, `content_part.*`, `output_text.delta`/`done`, session `in_progress`/`requires_action`/`idle`/`budget_reached`, `agent.session.subagent.created` and subagents' own turns (see Subagents in the stream). Open for up to 30 minutes |
+| `GET /agents/sessions/{id}/events` | Supported | No replay. Streams turn created/in_progress/completed/failed/cancelled, `item.added`/`item.done` (`item.done` for output items only: an input item such as the user's message, a tool result or another agent's message is `item.added` alone), `content_part.*`, `output_text.delta`/`done`, session `in_progress`/`requires_action`/`idle`/`budget_reached`, `agent.session.subagent.created` and subagents' own turns (see Subagents in the stream). Open for up to 30 minutes |
 | `GET /agents/sessions/{id}/items`, `/turns`, `/turns/{id}`, `/turns/{id}/items` | Supported | Built from history and run records. Imported or older turns are `completed` with `usage: null` |
 | `GET/DELETE /agents/sessions/{id}/artifacts[/{id}]`, `…/content` | Supported | Immutable snapshots of `/workspace/outputs`, published per turn (see Artifacts). `limit`, `after`, `order`, `environment_id`. Downloads up to 25 MiB. Delete removes the artifact; the file stays in the workspace |
 | `GET /agents/sessions/{id}/subagents[/{id}]`, `…/subagents/{id}/items`, `…/subagents/{id}/turns[/{id}[/items]]` | Supported | The session agent's delegated children (see Subagents and traces) |

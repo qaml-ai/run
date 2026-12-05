@@ -81,6 +81,16 @@
       "required": false
     },
     {
+      "name": "boot_source",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "sandbox_size",
+      "type": "string",
+      "required": false
+    },
+    {
       "name": "duration_ms",
       "type": "float64",
       "required": false

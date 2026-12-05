@@ -59,6 +59,12 @@ export interface Env {
   CF_ANALYTICS_API_TOKEN?: string;
   /** The account whose Analytics Engine the analytics alerts query (default camelRun's). */
   CF_ANALYTICS_ACCOUNT_ID?: string;
+  /** The speed alert (`speed.ts`): p90 time to first tool over the last hour, in ms, above which it pages (default 20000). */
+  SPEED_ALERT_FIRST_TOOL_P90_MS?: string;
+  /** The speed alert's minimum runs with a tool call in the hour before a p90 can page (default 5). */
+  SPEED_ALERT_MIN_RUNS?: string;
+  /** The canary's fresh-agent create-to-first-command check: every 15, 30 or 60 minutes, or `off` (default 15). */
+  CANARY_FIRST_COMMAND_MINUTES?: string;
   ANALYTICS?: AnalyticsEngineDataset;
   /** Basin Pipelines stream for the long-term copy of every ANALYTICS point (`analytics.ts`, docs/ANALYTICS_LONG_TERM.md). */
   ANALYTICS_PIPELINE?: import("cloudflare:pipelines").Pipeline<import("./analytics.ts").CamelRunAnalyticsRecord>;
@@ -163,6 +169,10 @@ export interface Env {
   CAMELFS_VM_SIZES?: string;
   /** Idle seconds before a workspace VM is reaped (default 60). */
   CAMELFS_VM_IDLE_TIMEOUT_S?: string;
+  /** Idle seconds for a VM that ran a command, for accounts no VM quota counts (camelfs/lineage-do.ts activeIdleTimeoutFor). */
+  CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S?: string;
+  /** `off` turns workspace VM prewarms off (pi/engine-extensions.ts prewarmVm); unset or `on`: on. */
+  CAMELFS_PREWARM?: string;
   /** Test-only overrides of the lineage DO storage maintenance budgets (bytes). */
   CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES?: string;
   CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES?: string;
@@ -578,7 +588,23 @@ export interface RunUsage {
    * refused request carried no usage, so each counts once in the tokens and cost above.
    */
   reasoningRetries?: number;
+  /**
+   * Speed (`speed.ts`): ms from the run's start to the first tool call it started (`firstToolMs`) and to the first
+   * model output of any kind, text, thinking or a tool call (`firstTokenMs`). Seen through pi's live progress, so
+   * within its 250 ms partial interval. Absent: the run never got there (or ran before 2026-12-04).
+   */
+  firstToolMs?: number;
+  firstTokenMs?: number;
+  /**
+   * How the run's first command got its VM: `image` (a fresh boot from the camelFS image), `snapshot` (a fresh boot
+   * from its sandbox environment's snapshot), `warm` (a VM already running for the agent) or `unknown` (a backend that
+   * does not say). Absent: the run ran no command.
+   */
+  vmBootSource?: VmBootSource;
 }
+
+export const VM_BOOT_SOURCES = ["image", "snapshot", "warm", "unknown"] as const;
+export type VmBootSource = (typeof VM_BOOT_SOURCES)[number];
 
 export interface ToolCallSummary {
   id: string;

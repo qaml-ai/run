@@ -56,11 +56,11 @@ describe("camelRun v2 workspace cold boot", () => {
   const vmsOf = async (lineage: string) =>
     (await admin<{ vms: VmRowView[] }>(`/v2/internal/camelfs/lineages/${encodeURIComponent(lineage)}/vms`)).vms;
 
-  async function bashAgent(name: string) {
+  async function bashAgent(name: string, builtins = ["files", "bash"]) {
     const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name, initialCreditsUsd: 50 });
     const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
     const repo = await camel.repos.create({ name: `${name}-repo` });
-    const agent = await camel.agents.upsert(name, { model: "mock/default", repoId: repo.repoId, builtins: ["files", "bash"] });
+    const agent = await camel.agents.upsert(name, { model: "mock/default", repoId: repo.repoId, builtins });
     return { apiKey, camel, repo, agent };
   }
   async function waitFor<T>(what: string, fn: () => Promise<T | null | undefined | false>, timeoutMs = 20_000): Promise<T> {
@@ -106,6 +106,8 @@ describe("camelRun v2 workspace cold boot", () => {
         CAMELFS_CONTAINER_URL: containers.controlUrl,
         CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
         CAMELFS_VM_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
+        // Test tenants are operator-made (no VM quota counts them): their VMs would otherwise idle 300 s after a command.
+        CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
         DEFAULT_MODEL: "mock/default",
       },
       r2_buckets: [...(baseConfig.r2_buckets ?? []), { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2-cold-test" }],
@@ -167,7 +169,8 @@ describe("camelRun v2 workspace cold boot", () => {
   });
 
   it("boots a limited-network VM cold under its own policy (refused here: the local daemon cannot limit egress)", async () => {
-    const t = await bashAgent("cold-limited");
+    // No bash: its upsert prewarms no VM (held by the agent), so this test's boot is the only one on the ref.
+    const t = await bashAgent("cold-limited", ["files"]);
     const booted = await postJson(`/_test/boot-vm/${encodeURIComponent(t.repo.lineage)}`, { holder: "limited-holder", ref: "refs/heads/main", network: LIMITED });
     assert.equal(booted.status, 501, JSON.stringify(booted.body));
     assert.equal(booted.body.error?.code, "network_policy_unsupported");
@@ -227,6 +230,31 @@ describe("camelRun v2 workspace cold boot", () => {
     assert.equal(rw.body.accessKey, "");
     assert.notEqual(rw.body.vmId, roVm);
     assert.equal((await vmsOf(t.repo.lineage)).find((v) => v.vmId === roVm)?.state, "stopped");
+  });
+
+  it("records each run's speed: boot source, VM boot, time to first tool and first token", { timeout: 120_000 }, async () => {
+    type Speed = { vmBootMs?: number; firstToolMs?: number; firstTokenMs?: number; vmBootSource?: string };
+    const t = await bashAgent("cold-speed");
+    const first = await t.agent.run(`[CALL:bash {"command":"echo speed-ok"}]`);
+    assert.match(first.text, /speed-ok/);
+    const u1 = first.usage as typeof first.usage & Speed;
+    // Its VM booted from the image, by the upsert's prewarm or by the command; the command counts only what it waited.
+    assert.equal(u1.vmBootSource, "image", "a fresh agent's first command boots from the image");
+    assert.ok((u1.vmBootMs ?? 0) >= 0, `vmBootMs ${u1.vmBootMs}`);
+    assert.ok(typeof u1.firstTokenMs === "number" && u1.firstTokenMs >= 0, `firstTokenMs ${u1.firstTokenMs}`);
+    assert.ok(typeof u1.firstToolMs === "number" && u1.firstToolMs >= u1.firstTokenMs!, `firstToolMs ${u1.firstToolMs} after firstTokenMs ${u1.firstTokenMs}`);
+
+    const second = await t.agent.run(`[CALL:bash {"command":"echo again-ok"}]`);
+    assert.match(second.text, /again-ok/);
+    const u2 = second.usage as typeof second.usage & Speed;
+    assert.equal(u2.vmBootSource, "warm", "the next run's command finds the VM running");
+    assert.equal(u2.vmBootMs ?? 0, 0);
+
+    const chat = await t.agent.run("Just say hello.");
+    const u3 = chat.usage as typeof chat.usage & Speed;
+    assert.equal(u3.vmBootSource, undefined, "a run with no command has no boot source");
+    assert.equal(u3.firstToolMs, undefined);
+    assert.ok(typeof u3.firstTokenMs === "number" && u3.firstTokenMs >= 0, `firstTokenMs ${u3.firstTokenMs}`);
   });
 
   it("stops an idle VM at its idle timeout, and the next command boots a new one from the committed files", { timeout: 120_000 }, async () => {

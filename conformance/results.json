@@ -1,0 +1,4106 @@
+{
+ "vendors": {
+  "anthropic": {
+   "label": "Claude Managed Agents API",
+   "sdk": "@anthropic-ai/sdk",
+   "version": "1.17.0",
+   "tag": "sdk-v1.17.0",
+   "commit": "e63850c48d2718df49897f5767f754b91d3d45c2",
+   "totals": {
+    "pass": 149,
+    "fail": 0,
+    "unsupported": 51,
+    "total": 200,
+    "percent": 74.5
+   },
+   "resources": {
+    "agents": {
+     "pass": 8,
+     "fail": 0,
+     "unsupported": 1,
+     "total": 9,
+     "percent": 88.9
+    },
+    "agents.versions": {
+     "pass": 2,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 2,
+     "percent": 100
+    },
+    "deployment_runs": {
+     "pass": 4,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 4,
+     "percent": 100
+    },
+    "deployments": {
+     "pass": 15,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 15,
+     "percent": 100
+    },
+    "dreams": {
+     "pass": 0,
+     "fail": 0,
+     "unsupported": 10,
+     "total": 10,
+     "percent": 0
+    },
+    "environments": {
+     "pass": 10,
+     "fail": 0,
+     "unsupported": 1,
+     "total": 11,
+     "percent": 90.9
+    },
+    "environments.work": {
+     "pass": 0,
+     "fail": 0,
+     "unsupported": 16,
+     "total": 16,
+     "percent": 0
+    },
+    "files": {
+     "pass": 8,
+     "fail": 0,
+     "unsupported": 1,
+     "total": 9,
+     "percent": 88.9
+    },
+    "memory_stores": {
+     "pass": 11,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 11,
+     "percent": 100
+    },
+    "memory_stores.memories": {
+     "pass": 10,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 10,
+     "percent": 100
+    },
+    "memory_stores.memory_versions": {
+     "pass": 4,
+     "fail": 0,
+     "unsupported": 2,
+     "total": 6,
+     "percent": 66.7
+    },
+    "sessions": {
+     "pass": 11,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 11,
+     "percent": 100
+    },
+    "sessions.events": {
+     "pass": 6,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 6,
+     "percent": 100
+    },
+    "sessions.resources": {
+     "pass": 10,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 10,
+     "percent": 100
+    },
+    "sessions.threads": {
+     "pass": 8,
+     "fail": 0,
+     "unsupported": 2,
+     "total": 10,
+     "percent": 80
+    },
+    "skills": {
+     "pass": 8,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 8,
+     "percent": 100
+    },
+    "skills.versions": {
+     "pass": 9,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 9,
+     "percent": 100
+    },
+    "tunnels": {
+     "pass": 0,
+     "fail": 0,
+     "unsupported": 18,
+     "total": 18,
+     "percent": 0
+    },
+    "vaults": {
+     "pass": 11,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 11,
+     "percent": 100
+    },
+    "vaults.credentials": {
+     "pass": 14,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 14,
+     "percent": 100
+    }
+   },
+   "cases": [
+    {
+     "id": "beta.agents.create#create-only-required-params",
+     "method": "beta.agents.create",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "create: only required params",
+     "status": "pass"
+    },
+    {
+     "id": "beta.agents.create#create-required-and-optional-params",
+     "method": "beta.agents.create",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "create: required and optional params",
+     "status": "unsupported",
+     "reason": "Dynamic workflow runs (multiagent.workflows) are not supported; the subagents roster is. (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: multiagent.workflows (dynamic workflow runs). They are on by default on multiagent_20261001, so send \"workflows\": {\"type\": \"disabled\"}; the subagents roster is supported)",
+     "substitutions": [
+      "predefined_agents: agent_011CZkYqphY8vELVzwCUpqiQ → <agent2>",
+      "id: agent_011CZkYqphY8vELVzwCUpqiQ → <agent2>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.agents.retrieve#retrieve",
+     "method": "beta.agents.retrieve",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: agent_011CZkYpogX7uDKUyvBTophP → <agent>"
+     ]
+    },
+    {
+     "id": "beta.agents.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.retrieve",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "retrieve: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: agent_011CZkYpogX7uDKUyvBTophP → <agent>",
+      "version: 0 → 1",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.agents.update#update",
+     "method": "beta.agents.update",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "update",
+     "status": "pass",
+     "substitutions": [
+      "arg: agent_011CZkYpogX7uDKUyvBTophP → <agent>"
+     ]
+    },
+    {
+     "id": "beta.agents.list#list",
+     "method": "beta.agents.list",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 6
+    },
+    {
+     "id": "beta.agents.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.list",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.agents.archive#archive",
+     "method": "beta.agents.archive",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "archive",
+     "status": "pass",
+     "substitutions": [
+      "arg: agent_011CZkYpogX7uDKUyvBTophP → <agent>"
+     ]
+    },
+    {
+     "id": "beta.agents.archive#archive-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.archive",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "archive: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: agent_011CZkYpogX7uDKUyvBTophP → <agent>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.agents.versions.list#list",
+     "method": "beta.agents.versions.list",
+     "resource": "agents.versions",
+     "file": "tests/api-resources/beta/agents/versions.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: agent_011CZkYpogX7uDKUyvBTophP → <agent>"
+     ]
+    },
+    {
+     "id": "beta.agents.versions.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.versions.list",
+     "resource": "agents.versions",
+     "file": "tests/api-resources/beta/agents/versions.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: agent_011CZkYpogX7uDKUyvBTophP → <agent>",
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.deploymentRuns.retrieve#retrieve",
+     "method": "beta.deploymentRuns.retrieve",
+     "resource": "deployment_runs",
+     "file": "tests/api-resources/beta/deployment-runs.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: deployment_run_id → <deployment_run>"
+     ]
+    },
+    {
+     "id": "beta.deploymentRuns.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+     "method": "beta.deploymentRuns.retrieve",
+     "resource": "deployment_runs",
+     "file": "tests/api-resources/beta/deployment-runs.test.ts",
+     "test": "retrieve: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: deployment_run_id → <deployment_run>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.deploymentRuns.list#list",
+     "method": "beta.deploymentRuns.list",
+     "resource": "deployment_runs",
+     "file": "tests/api-resources/beta/deployment-runs.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 3
+    },
+    {
+     "id": "beta.deploymentRuns.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.deploymentRuns.list",
+     "resource": "deployment_runs",
+     "file": "tests/api-resources/beta/deployment-runs.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "deployment_id: deployment_id → <deployment>",
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.deployments.create#create-only-required-params",
+     "method": "beta.deployments.create",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "create: only required params",
+     "status": "pass",
+     "substitutions": [
+      "id: agent_011CZkYpogX7uDKUyvBTophP → <agent>",
+      "environment_id: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>"
+     ]
+    },
+    {
+     "id": "beta.deployments.create#create-required-and-optional-params",
+     "method": "beta.deployments.create",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "id: agent_011CZkYpogX7uDKUyvBTophP → <agent>",
+      "version: 0 → 1",
+      "environment_id: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>",
+      "file_id: file_011CNha8iCJcU1wXNR6q4V8w → <file>",
+      "vault_ids: string → <vault>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.deployments.retrieve#retrieve",
+     "method": "beta.deployments.retrieve",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>"
+     ]
+    },
+    {
+     "id": "beta.deployments.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+     "method": "beta.deployments.retrieve",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "retrieve: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.deployments.update#update",
+     "method": "beta.deployments.update",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "update",
+     "status": "pass",
+     "substitutions": [
+      "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>"
+     ]
+    },
+    {
+     "id": "beta.deployments.list#list",
+     "method": "beta.deployments.list",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 10
+    },
+    {
+     "id": "beta.deployments.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.deployments.list",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "reason": "refused, as the vendor refuses it: Anthropic: `status` and `include_archived` cannot be combined (the SDK's own docs); the example sends both (400 invalid_request_error: status and include_archived cannot be combined)",
+     "substitutions": [
+      "agent_id: agent_id → <agent>",
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.deployments.archive#archive",
+     "method": "beta.deployments.archive",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "archive",
+     "status": "pass",
+     "substitutions": [
+      "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>"
+     ]
+    },
+    {
+     "id": "beta.deployments.archive#archive-request-options-and-params-are-passed-correctly",
+     "method": "beta.deployments.archive",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "archive: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.deployments.pause#pause",
+     "method": "beta.deployments.pause",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "pause",
+     "status": "pass",
+     "substitutions": [
+      "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>"
+     ]
+    },
+    {
+     "id": "beta.deployments.pause#pause-request-options-and-params-are-passed-correctly",
+     "method": "beta.deployments.pause",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "pause: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.deployments.run#run",
+     "method": "beta.deployments.run",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "run",
+     "status": "pass",
+     "substitutions": [
+      "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>"
+     ]
+    },
+    {
+     "id": "beta.deployments.run#run-request-options-and-params-are-passed-correctly",
+     "method": "beta.deployments.run",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "run: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.deployments.unpause#unpause",
+     "method": "beta.deployments.unpause",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "unpause",
+     "status": "pass",
+     "substitutions": [
+      "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>"
+     ]
+    },
+    {
+     "id": "beta.deployments.unpause#unpause-request-options-and-params-are-passed-correctly",
+     "method": "beta.deployments.unpause",
+     "resource": "deployments",
+     "file": "tests/api-resources/beta/deployments.test.ts",
+     "test": "unpause: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.dreams.create#create-only-required-params",
+     "method": "beta.dreams.create",
+     "resource": "dreams",
+     "file": "tests/api-resources/beta/dreams.test.ts",
+     "test": "create: only required params",
+     "status": "unsupported",
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: POST /anthropic/v1/dreams)",
+     "substitutions": [
+      "memory_store_id: x → <memory_store>",
+      "model: \"string\" → \"claude-sonnet-5-5\""
+     ]
+    },
+    {
+     "id": "beta.dreams.create#create-required-and-optional-params",
+     "method": "beta.dreams.create",
+     "resource": "dreams",
+     "file": "tests/api-resources/beta/dreams.test.ts",
+     "test": "create: required and optional params",
+     "status": "unsupported",
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: POST /anthropic/v1/dreams)",
+     "substitutions": [
+      "memory_store_id: x → <memory_store>",
+      "model: \"string\" → \"claude-sonnet-5-5\"",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.dreams.retrieve#retrieve",
+     "method": "beta.dreams.retrieve",
+     "resource": "dreams",
+     "file": "tests/api-resources/beta/dreams.test.ts",
+     "test": "retrieve",
+     "status": "unsupported",
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /anthropic/v1/dreams)"
+    },
+    {
+     "id": "beta.dreams.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+     "method": "beta.dreams.retrieve",
+     "resource": "dreams",
+     "file": "tests/api-resources/beta/dreams.test.ts",
+     "test": "retrieve: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /anthropic/v1/dreams)"
+    },
+    {
+     "id": "beta.dreams.list#list",
+     "method": "beta.dreams.list",
+     "resource": "dreams",
+     "file": "tests/api-resources/beta/dreams.test.ts",
+     "test": "list",
+     "status": "unsupported",
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: GET /anthropic/v1/dreams)"
+    },
+    {
+     "id": "beta.dreams.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.dreams.list",
+     "resource": "dreams",
+     "file": "tests/api-resources/beta/dreams.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: GET /anthropic/v1/dreams)",
+     "substitutions": [
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.dreams.archive#archive",
+     "method": "beta.dreams.archive",
+     "resource": "dreams",
+     "file": "tests/api-resources/beta/dreams.test.ts",
+     "test": "archive",
+     "status": "unsupported",
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /anthropic/v1/dreams)"
+    },
+    {
+     "id": "beta.dreams.archive#archive-request-options-and-params-are-passed-correctly",
+     "method": "beta.dreams.archive",
+     "resource": "dreams",
+     "file": "tests/api-resources/beta/dreams.test.ts",
+     "test": "archive: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /anthropic/v1/dreams)"
+    },
+    {
+     "id": "beta.dreams.cancel#cancel",
+     "method": "beta.dreams.cancel",
+     "resource": "dreams",
+     "file": "tests/api-resources/beta/dreams.test.ts",
+     "test": "cancel",
+     "status": "unsupported",
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /anthropic/v1/dreams)"
+    },
+    {
+     "id": "beta.dreams.cancel#cancel-request-options-and-params-are-passed-correctly",
+     "method": "beta.dreams.cancel",
+     "resource": "dreams",
+     "file": "tests/api-resources/beta/dreams.test.ts",
+     "test": "cancel: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /anthropic/v1/dreams)"
+    },
+    {
+     "id": "beta.environments.create#create-only-required-params",
+     "method": "beta.environments.create",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/environments/environments.test.ts",
+     "test": "create: only required params",
+     "status": "pass"
+    },
+    {
+     "id": "beta.environments.create#create-required-and-optional-params",
+     "method": "beta.environments.create",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/environments/environments.test.ts",
+     "test": "create: required and optional params",
+     "status": "unsupported",
+     "reason": "Ruby gem packages: the sandbox image has no Ruby. (400 invalid_request_error: invalid_request: `config.packages.gem` (string): the sandbox image has no Ruby, which gem packages need)",
+     "substitutions": [
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.environments.retrieve#retrieve",
+     "method": "beta.environments.retrieve",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/environments/environments.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>"
+     ]
+    },
+    {
+     "id": "beta.environments.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+     "method": "beta.environments.retrieve",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/environments/environments.test.ts",
+     "test": "retrieve: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.environments.update#update",
+     "method": "beta.environments.update",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/environments/environments.test.ts",
+     "test": "update",
+     "status": "pass",
+     "substitutions": [
+      "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>"
+     ]
+    },
+    {
+     "id": "beta.environments.list#list",
+     "method": "beta.environments.list",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/environments/environments.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 20
+    },
+    {
+     "id": "beta.environments.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.environments.list",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/environments/environments.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.environments.delete#delete",
+     "method": "beta.environments.delete",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/environments/environments.test.ts",
+     "test": "delete",
+     "status": "pass",
+     "substitutions": [
+      "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>"
+     ]
+    },
+    {
+     "id": "beta.environments.delete#delete-request-options-and-params-are-passed-correctly",
+     "method": "beta.environments.delete",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/environments/environments.test.ts",
+     "test": "delete: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.environments.archive#archive",
+     "method": "beta.environments.archive",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/environments/environments.test.ts",
+     "test": "archive",
+     "status": "pass",
+     "substitutions": [
+      "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>"
+     ]
+    },
+    {
+     "id": "beta.environments.archive#archive-request-options-and-params-are-passed-correctly",
+     "method": "beta.environments.archive",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/environments/environments.test.ts",
+     "test": "archive: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.environments.work.retrieve#retrieve-only-required-params",
+     "method": "beta.environments.work.retrieve",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "retrieve: only required params",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (fixture work could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self_hosted environments (camelRun runs tools in its own containers))"
+    },
+    {
+     "id": "beta.environments.work.retrieve#retrieve-required-and-optional-params",
+     "method": "beta.environments.work.retrieve",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "retrieve: required and optional params",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (fixture work could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self_hosted environments (camelRun runs tools in its own containers))"
+    },
+    {
+     "id": "beta.environments.work.update#update-only-required-params",
+     "method": "beta.environments.work.update",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "update: only required params",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (fixture work could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self_hosted environments (camelRun runs tools in its own containers))"
+    },
+    {
+     "id": "beta.environments.work.update#update-required-and-optional-params",
+     "method": "beta.environments.work.update",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "update: required and optional params",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (fixture work could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self_hosted environments (camelRun runs tools in its own containers))"
+    },
+    {
+     "id": "beta.environments.work.list#list",
+     "method": "beta.environments.work.list",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "list",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self-hosted environment work queues)",
+     "substitutions": [
+      "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>"
+     ]
+    },
+    {
+     "id": "beta.environments.work.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.environments.work.list",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self-hosted environment work queues)",
+     "substitutions": [
+      "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>",
+      "page: \"page\" left out"
+     ]
+    },
+    {
+     "id": "beta.environments.work.ack#ack-only-required-params",
+     "method": "beta.environments.work.ack",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "ack: only required params",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (fixture work could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self_hosted environments (camelRun runs tools in its own containers))"
+    },
+    {
+     "id": "beta.environments.work.ack#ack-required-and-optional-params",
+     "method": "beta.environments.work.ack",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "ack: required and optional params",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (fixture work could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self_hosted environments (camelRun runs tools in its own containers))"
+    },
+    {
+     "id": "beta.environments.work.heartbeat#heartbeat-only-required-params",
+     "method": "beta.environments.work.heartbeat",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "heartbeat: only required params",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (fixture work could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self_hosted environments (camelRun runs tools in its own containers))"
+    },
+    {
+     "id": "beta.environments.work.heartbeat#heartbeat-required-and-optional-params",
+     "method": "beta.environments.work.heartbeat",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "heartbeat: required and optional params",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (fixture work could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self_hosted environments (camelRun runs tools in its own containers))"
+    },
+    {
+     "id": "beta.environments.work.poll#poll",
+     "method": "beta.environments.work.poll",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "poll",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self-hosted environment work queues)",
+     "substitutions": [
+      "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>"
+     ]
+    },
+    {
+     "id": "beta.environments.work.poll#poll-request-options-and-params-are-passed-correctly",
+     "method": "beta.environments.work.poll",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "poll: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self-hosted environment work queues)",
+     "substitutions": [
+      "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>"
+     ]
+    },
+    {
+     "id": "beta.environments.work.stats#stats",
+     "method": "beta.environments.work.stats",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "stats",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self-hosted environment work queues)",
+     "substitutions": [
+      "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>"
+     ]
+    },
+    {
+     "id": "beta.environments.work.stats#stats-request-options-and-params-are-passed-correctly",
+     "method": "beta.environments.work.stats",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "stats: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self-hosted environment work queues)",
+     "substitutions": [
+      "arg: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.environments.work.stop#stop-only-required-params",
+     "method": "beta.environments.work.stop",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "stop: only required params",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (fixture work could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self_hosted environments (camelRun runs tools in its own containers))"
+    },
+    {
+     "id": "beta.environments.work.stop#stop-required-and-optional-params",
+     "method": "beta.environments.work.stop",
+     "resource": "environments.work",
+     "file": "tests/api-resources/beta/environments/work.test.ts",
+     "test": "stop: required and optional params",
+     "status": "unsupported",
+     "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers. (fixture work could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: self_hosted environments (camelRun runs tools in its own containers))"
+    },
+    {
+     "id": "beta.files.list#list",
+     "method": "beta.files.list",
+     "resource": "files",
+     "file": "tests/api-resources/beta/files.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 2
+    },
+    {
+     "id": "beta.files.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.files.list",
+     "resource": "files",
+     "file": "tests/api-resources/beta/files.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "reason": "refused, as the vendor refuses it: Anthropic: `ids` is mutually exclusive with `page` and `limit` (the SDK's own docs); the example sends `ids` with `limit` (400 invalid_request_error: ids cannot be combined with page or limit)",
+     "substitutions": [
+      "page: \"page\" left out",
+      "scope_id: scope_id → <session>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.files.delete#delete",
+     "method": "beta.files.delete",
+     "resource": "files",
+     "file": "tests/api-resources/beta/files.test.ts",
+     "test": "delete",
+     "status": "pass",
+     "substitutions": [
+      "arg: file_id → <file>"
+     ]
+    },
+    {
+     "id": "beta.files.delete#delete-request-options-and-params-are-passed-correctly",
+     "method": "beta.files.delete",
+     "resource": "files",
+     "file": "tests/api-resources/beta/files.test.ts",
+     "test": "delete: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: file_id → <file>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.files.download#download-request-options-and-params-are-passed-correctly",
+     "method": "beta.files.download",
+     "resource": "files",
+     "file": "tests/api-resources/beta/files.test.ts",
+     "test": "download: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "not testable here: Only files an agent wrote can be downloaded (at Anthropic too); the mock model writes none. (400 invalid_request_error: File `<id>` is not downloadable: only files the agent creates can be downloaded, as at Anthropic)",
+     "substitutions": [
+      "arg: file_id → <file>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.files.retrieveMetadata#retrievemetadata",
+     "method": "beta.files.retrieveMetadata",
+     "resource": "files",
+     "file": "tests/api-resources/beta/files.test.ts",
+     "test": "retrieveMetadata",
+     "status": "pass",
+     "substitutions": [
+      "arg: file_id → <file>"
+     ]
+    },
+    {
+     "id": "beta.files.retrieveMetadata#retrievemetadata-request-options-and-params-are-passed-correctly",
+     "method": "beta.files.retrieveMetadata",
+     "resource": "files",
+     "file": "tests/api-resources/beta/files.test.ts",
+     "test": "retrieveMetadata: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: file_id → <file>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.files.upload#upload-only-required-params",
+     "method": "beta.files.upload",
+     "resource": "files",
+     "file": "tests/api-resources/beta/files.test.ts",
+     "test": "upload: only required params",
+     "status": "pass"
+    },
+    {
+     "id": "beta.files.upload#upload-required-and-optional-params",
+     "method": "beta.files.upload",
+     "resource": "files",
+     "file": "tests/api-resources/beta/files.test.ts",
+     "test": "upload: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memories.create#create-only-required-params",
+     "method": "beta.memoryStores.memories.create",
+     "resource": "memory_stores.memories",
+     "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+     "test": "create: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_store_id → <memory_store>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memories.create#create-required-and-optional-params",
+     "method": "beta.memoryStores.memories.create",
+     "resource": "memory_stores.memories",
+     "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_store_id → <memory_store>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memories.retrieve#retrieve-only-required-params",
+     "method": "beta.memoryStores.memories.retrieve",
+     "resource": "memory_stores.memories",
+     "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+     "test": "retrieve: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_id → <memory>",
+      "memory_store_id: memory_store_id → <memory_store>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memories.retrieve#retrieve-required-and-optional-params",
+     "method": "beta.memoryStores.memories.retrieve",
+     "resource": "memory_stores.memories",
+     "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+     "test": "retrieve: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_id → <memory>",
+      "memory_store_id: memory_store_id → <memory_store>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memories.update#update-only-required-params",
+     "method": "beta.memoryStores.memories.update",
+     "resource": "memory_stores.memories",
+     "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+     "test": "update: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_id → <memory>",
+      "memory_store_id: memory_store_id → <memory_store>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memories.update#update-required-and-optional-params",
+     "method": "beta.memoryStores.memories.update",
+     "resource": "memory_stores.memories",
+     "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+     "test": "update: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_id → <memory>",
+      "memory_store_id: memory_store_id → <memory_store>",
+      "content_sha256: \"210b9798eb53baa4e69d31c1071cf03d212b8ad0ca30cf321e0ea82e120aac26\" → \"6c1d6cedf276ea3fd7486a212fd62b32fbb9ecaa4dea70545486737199dd24ed\"",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memories.list#list",
+     "method": "beta.memoryStores.memories.list",
+     "resource": "memory_stores.memories",
+     "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: memory_store_id → <memory_store>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memories.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.memoryStores.memories.list",
+     "resource": "memory_stores.memories",
+     "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: memory_store_id → <memory_store>",
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "path_prefix: \"path_prefix\" → \"/\"",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memories.delete#delete-only-required-params",
+     "method": "beta.memoryStores.memories.delete",
+     "resource": "memory_stores.memories",
+     "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+     "test": "delete: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_id → <memory>",
+      "memory_store_id: memory_store_id → <memory_store>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memories.delete#delete-required-and-optional-params",
+     "method": "beta.memoryStores.memories.delete",
+     "resource": "memory_stores.memories",
+     "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+     "test": "delete: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_id → <memory>",
+      "memory_store_id: memory_store_id → <memory_store>",
+      "expected_content_sha256: \"expected_content_sha256\" → \"6c1d6cedf276ea3fd7486a212fd62b32fbb9ecaa4dea70545486737199dd24ed\"",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.create#create-only-required-params",
+     "method": "beta.memoryStores.create",
+     "resource": "memory_stores",
+     "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+     "test": "create: only required params",
+     "status": "pass"
+    },
+    {
+     "id": "beta.memoryStores.create#create-required-and-optional-params",
+     "method": "beta.memoryStores.create",
+     "resource": "memory_stores",
+     "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.retrieve#retrieve",
+     "method": "beta.memoryStores.retrieve",
+     "resource": "memory_stores",
+     "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_store_id → <memory_store>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+     "method": "beta.memoryStores.retrieve",
+     "resource": "memory_stores",
+     "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+     "test": "retrieve: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_store_id → <memory_store>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.update#update",
+     "method": "beta.memoryStores.update",
+     "resource": "memory_stores",
+     "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+     "test": "update",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_store_id → <memory_store>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.list#list",
+     "method": "beta.memoryStores.list",
+     "resource": "memory_stores",
+     "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 20
+    },
+    {
+     "id": "beta.memoryStores.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.memoryStores.list",
+     "resource": "memory_stores",
+     "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.delete#delete",
+     "method": "beta.memoryStores.delete",
+     "resource": "memory_stores",
+     "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+     "test": "delete",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_store_id → <memory_store>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.delete#delete-request-options-and-params-are-passed-correctly",
+     "method": "beta.memoryStores.delete",
+     "resource": "memory_stores",
+     "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+     "test": "delete: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_store_id → <memory_store>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.archive#archive",
+     "method": "beta.memoryStores.archive",
+     "resource": "memory_stores",
+     "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+     "test": "archive",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_store_id → <memory_store>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.archive#archive-request-options-and-params-are-passed-correctly",
+     "method": "beta.memoryStores.archive",
+     "resource": "memory_stores",
+     "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+     "test": "archive: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_store_id → <memory_store>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memoryVersions.retrieve#retrieve-only-required-params",
+     "method": "beta.memoryStores.memoryVersions.retrieve",
+     "resource": "memory_stores.memory_versions",
+     "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
+     "test": "retrieve: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_version_id → <memory_version>",
+      "memory_store_id: memory_store_id → <memory_store>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memoryVersions.retrieve#retrieve-required-and-optional-params",
+     "method": "beta.memoryStores.memoryVersions.retrieve",
+     "resource": "memory_stores.memory_versions",
+     "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
+     "test": "retrieve: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: memory_version_id → <memory_version>",
+      "memory_store_id: memory_store_id → <memory_store>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memoryVersions.list#list",
+     "method": "beta.memoryStores.memoryVersions.list",
+     "resource": "memory_stores.memory_versions",
+     "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: memory_store_id → <memory_store>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memoryVersions.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.memoryStores.memoryVersions.list",
+     "resource": "memory_stores.memory_versions",
+     "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "arg: memory_store_id → <memory_store>",
+      "limit: 0 → 20",
+      "memory_id: memory_id → <memory>",
+      "page: \"page\" left out",
+      "session_id: session_id → <session>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memoryVersions.redact#redact-only-required-params",
+     "method": "beta.memoryStores.memoryVersions.redact",
+     "resource": "memory_stores.memory_versions",
+     "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
+     "test": "redact: only required params",
+     "status": "unsupported",
+     "reason": "Redacting a memory version: a memory store's history is camelFS commits, which camelRun cannot rewrite. (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: redacting a memory version: a memory store's content history is kept as camelFS commits, which camelRun cannot rewrite, so the content cannot be scrubbed from one version. Delete the memory store to remove its memories and history)",
+     "substitutions": [
+      "arg: memory_version_id → <memory_version>",
+      "memory_store_id: memory_store_id → <memory_store>"
+     ]
+    },
+    {
+     "id": "beta.memoryStores.memoryVersions.redact#redact-required-and-optional-params",
+     "method": "beta.memoryStores.memoryVersions.redact",
+     "resource": "memory_stores.memory_versions",
+     "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
+     "test": "redact: required and optional params",
+     "status": "unsupported",
+     "reason": "Redacting a memory version: a memory store's history is camelFS commits, which camelRun cannot rewrite. (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: redacting a memory version: a memory store's content history is kept as camelFS commits, which camelRun cannot rewrite, so the content cannot be scrubbed from one version. Delete the memory store to remove its memories and history)",
+     "substitutions": [
+      "arg: memory_version_id → <memory_version>",
+      "memory_store_id: memory_store_id → <memory_store>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.events.list#list",
+     "method": "beta.sessions.events.list",
+     "resource": "sessions.events",
+     "file": "tests/api-resources/beta/sessions/events.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 9,
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.events.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.sessions.events.list",
+     "resource": "sessions.events",
+     "file": "tests/api-resources/beta/sessions/events.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.events.send#send-only-required-params",
+     "method": "beta.sessions.events.send",
+     "resource": "sessions.events",
+     "file": "tests/api-resources/beta/sessions/events.test.ts",
+     "test": "send: only required params",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.events.send#send-required-and-optional-params",
+     "method": "beta.sessions.events.send",
+     "resource": "sessions.events",
+     "file": "tests/api-resources/beta/sessions/events.test.ts",
+     "test": "send: required and optional params",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.events.stream#stream",
+     "method": "beta.sessions.events.stream",
+     "resource": "sessions.events",
+     "file": "tests/api-resources/beta/sessions/events.test.ts",
+     "test": "stream",
+     "status": "pass",
+     "checked": 7,
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.events.stream#stream-request-options-and-params-are-passed-correctly",
+     "method": "beta.sessions.events.stream",
+     "resource": "sessions.events",
+     "file": "tests/api-resources/beta/sessions/events.test.ts",
+     "test": "stream: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 9,
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.resources.retrieve#retrieve-only-required-params",
+     "method": "beta.sessions.resources.retrieve",
+     "resource": "sessions.resources",
+     "file": "tests/api-resources/beta/sessions/resources.test.ts",
+     "test": "retrieve: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesrsc_011CZkZBJq5dWxk9fVLNcPht → <session_resource>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.resources.retrieve#retrieve-required-and-optional-params",
+     "method": "beta.sessions.resources.retrieve",
+     "resource": "sessions.resources",
+     "file": "tests/api-resources/beta/sessions/resources.test.ts",
+     "test": "retrieve: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesrsc_011CZkZBJq5dWxk9fVLNcPht → <session_resource>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.resources.update#update-only-required-params",
+     "method": "beta.sessions.resources.update",
+     "resource": "sessions.resources",
+     "file": "tests/api-resources/beta/sessions/resources.test.ts",
+     "test": "update: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesrsc_011CZkZBJq5dWxk9fVLNcPht → <session_resource>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.resources.update#update-required-and-optional-params",
+     "method": "beta.sessions.resources.update",
+     "resource": "sessions.resources",
+     "file": "tests/api-resources/beta/sessions/resources.test.ts",
+     "test": "update: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesrsc_011CZkZBJq5dWxk9fVLNcPht → <session_resource>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.resources.list#list",
+     "method": "beta.sessions.resources.list",
+     "resource": "sessions.resources",
+     "file": "tests/api-resources/beta/sessions/resources.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.resources.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.sessions.resources.list",
+     "resource": "sessions.resources",
+     "file": "tests/api-resources/beta/sessions/resources.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.resources.delete#delete-only-required-params",
+     "method": "beta.sessions.resources.delete",
+     "resource": "sessions.resources",
+     "file": "tests/api-resources/beta/sessions/resources.test.ts",
+     "test": "delete: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesrsc_011CZkZBJq5dWxk9fVLNcPht → <session_resource>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.resources.delete#delete-required-and-optional-params",
+     "method": "beta.sessions.resources.delete",
+     "resource": "sessions.resources",
+     "file": "tests/api-resources/beta/sessions/resources.test.ts",
+     "test": "delete: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesrsc_011CZkZBJq5dWxk9fVLNcPht → <session_resource>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.resources.add#add-only-required-params",
+     "method": "beta.sessions.resources.add",
+     "resource": "sessions.resources",
+     "file": "tests/api-resources/beta/sessions/resources.test.ts",
+     "test": "add: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "file_id: file_011CNha8iCJcU1wXNR6q4V8w → <file>"
+     ]
+    },
+    {
+     "id": "beta.sessions.resources.add#add-required-and-optional-params",
+     "method": "beta.sessions.resources.add",
+     "resource": "sessions.resources",
+     "file": "tests/api-resources/beta/sessions/resources.test.ts",
+     "test": "add: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "file_id: file_011CNha8iCJcU1wXNR6q4V8w → <file>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.create#create-only-required-params",
+     "method": "beta.sessions.create",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+     "test": "create: only required params",
+     "status": "pass",
+     "substitutions": [
+      "agent: agent_011CZkYpogX7uDKUyvBTophP → <agent>",
+      "environment_id: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>"
+     ]
+    },
+    {
+     "id": "beta.sessions.create#create-required-and-optional-params",
+     "method": "beta.sessions.create",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "agent: agent_011CZkYpogX7uDKUyvBTophP → <agent>",
+      "environment_id: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>",
+      "file_id: file_011CNha8iCJcU1wXNR6q4V8w → <file>",
+      "vault_ids: string → <vault>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.retrieve#retrieve",
+     "method": "beta.sessions.retrieve",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+     "method": "beta.sessions.retrieve",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+     "test": "retrieve: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.update#update",
+     "method": "beta.sessions.update",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+     "test": "update",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.list#list",
+     "method": "beta.sessions.list",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 20
+    },
+    {
+     "id": "beta.sessions.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.sessions.list",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "agent_id: agent_id → <agent>",
+      "agent_version: 0 → 1",
+      "deployment_id: deployment_id → <deployment>",
+      "limit: 0 → 20",
+      "memory_store_id: memory_store_id → <memory_store>",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.delete#delete",
+     "method": "beta.sessions.delete",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+     "test": "delete",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.delete#delete-request-options-and-params-are-passed-correctly",
+     "method": "beta.sessions.delete",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+     "test": "delete: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.archive#archive",
+     "method": "beta.sessions.archive",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+     "test": "archive",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.archive#archive-request-options-and-params-are-passed-correctly",
+     "method": "beta.sessions.archive",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+     "test": "archive: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.threads.events.list#list-only-required-params",
+     "method": "beta.sessions.threads.events.list",
+     "resource": "sessions.threads",
+     "file": "tests/api-resources/beta/sessions/threads/events.test.ts",
+     "test": "list: only required params",
+     "status": "pass",
+     "checked": 9,
+     "substitutions": [
+      "arg: sthr_011CZkZVWa6oJjw1rgXZpnBt → <thread>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.threads.events.list#list-required-and-optional-params",
+     "method": "beta.sessions.threads.events.list",
+     "resource": "sessions.threads",
+     "file": "tests/api-resources/beta/sessions/threads/events.test.ts",
+     "test": "list: required and optional params",
+     "status": "pass",
+     "checked": 9,
+     "substitutions": [
+      "arg: sthr_011CZkZVWa6oJjw1rgXZpnBt → <thread>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.threads.events.stream#stream-only-required-params",
+     "method": "beta.sessions.threads.events.stream",
+     "resource": "sessions.threads",
+     "file": "tests/api-resources/beta/sessions/threads/events.test.ts",
+     "test": "stream: only required params",
+     "status": "pass",
+     "checked": 7,
+     "substitutions": [
+      "arg: sthr_011CZkZVWa6oJjw1rgXZpnBt → <thread>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.threads.events.stream#stream-required-and-optional-params",
+     "method": "beta.sessions.threads.events.stream",
+     "resource": "sessions.threads",
+     "file": "tests/api-resources/beta/sessions/threads/events.test.ts",
+     "test": "stream: required and optional params",
+     "status": "pass",
+     "checked": 9,
+     "substitutions": [
+      "arg: sthr_011CZkZVWa6oJjw1rgXZpnBt → <thread>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.threads.retrieve#retrieve-only-required-params",
+     "method": "beta.sessions.threads.retrieve",
+     "resource": "sessions.threads",
+     "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
+     "test": "retrieve: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: sthr_011CZkZVWa6oJjw1rgXZpnBt → <thread>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.threads.retrieve#retrieve-required-and-optional-params",
+     "method": "beta.sessions.threads.retrieve",
+     "resource": "sessions.threads",
+     "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
+     "test": "retrieve: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: sthr_011CZkZVWa6oJjw1rgXZpnBt → <thread>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.threads.list#list",
+     "method": "beta.sessions.threads.list",
+     "resource": "sessions.threads",
+     "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.threads.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.sessions.threads.list",
+     "resource": "sessions.threads",
+     "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.sessions.threads.archive#archive-only-required-params",
+     "method": "beta.sessions.threads.archive",
+     "resource": "sessions.threads",
+     "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
+     "test": "archive: only required params",
+     "status": "unsupported",
+     "reason": "not testable here: Archiving a thread needs a subagent thread (the primary thread cannot be archived, at Anthropic too); the mock model does not spawn subagents. (400 invalid_request_error: The primary thread cannot be archived; archive the session instead)",
+     "substitutions": [
+      "arg: sthr_011CZkZVWa6oJjw1rgXZpnBt → <thread>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
+     ]
+    },
+    {
+     "id": "beta.sessions.threads.archive#archive-required-and-optional-params",
+     "method": "beta.sessions.threads.archive",
+     "resource": "sessions.threads",
+     "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
+     "test": "archive: required and optional params",
+     "status": "unsupported",
+     "reason": "not testable here: Archiving a thread needs a subagent thread (the primary thread cannot be archived, at Anthropic too); the mock model does not spawn subagents. (400 invalid_request_error: The primary thread cannot be archived; archive the session instead)",
+     "substitutions": [
+      "arg: sthr_011CZkZVWa6oJjw1rgXZpnBt → <thread>",
+      "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.skills.create#create-only-required-params",
+     "method": "beta.skills.create",
+     "resource": "skills",
+     "file": "tests/api-resources/beta/skills/skills.test.ts",
+     "test": "create: only required params",
+     "status": "pass",
+     "substitutions": [
+      "file: README.md → conformance-skill/SKILL.md"
+     ]
+    },
+    {
+     "id": "beta.skills.create#create-required-and-optional-params",
+     "method": "beta.skills.create",
+     "resource": "skills",
+     "file": "tests/api-resources/beta/skills/skills.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "file: README.md → conformance-skill/SKILL.md",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.skills.retrieve#retrieve",
+     "method": "beta.skills.retrieve",
+     "resource": "skills",
+     "file": "tests/api-resources/beta/skills/skills.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: skill_id → <skill>"
+     ]
+    },
+    {
+     "id": "beta.skills.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+     "method": "beta.skills.retrieve",
+     "resource": "skills",
+     "file": "tests/api-resources/beta/skills/skills.test.ts",
+     "test": "retrieve: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: skill_id → <skill>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.skills.list#list",
+     "method": "beta.skills.list",
+     "resource": "skills",
+     "file": "tests/api-resources/beta/skills/skills.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 5
+    },
+    {
+     "id": "beta.skills.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.skills.list",
+     "resource": "skills",
+     "file": "tests/api-resources/beta/skills/skills.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "page: \"page\" left out",
+      "source: \"source\" → \"custom\"",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.skills.delete#delete",
+     "method": "beta.skills.delete",
+     "resource": "skills",
+     "file": "tests/api-resources/beta/skills/skills.test.ts",
+     "test": "delete",
+     "status": "pass",
+     "substitutions": [
+      "arg: skill_id → <skill>"
+     ]
+    },
+    {
+     "id": "beta.skills.delete#delete-request-options-and-params-are-passed-correctly",
+     "method": "beta.skills.delete",
+     "resource": "skills",
+     "file": "tests/api-resources/beta/skills/skills.test.ts",
+     "test": "delete: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: skill_id → <skill>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.skills.versions.create#create-only-required-params",
+     "method": "beta.skills.versions.create",
+     "resource": "skills.versions",
+     "file": "tests/api-resources/beta/skills/versions.test.ts",
+     "test": "create: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: skill_id → <skill>",
+      "file: README.md → conformance-skill/SKILL.md"
+     ]
+    },
+    {
+     "id": "beta.skills.versions.create#create-required-and-optional-params",
+     "method": "beta.skills.versions.create",
+     "resource": "skills.versions",
+     "file": "tests/api-resources/beta/skills/versions.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: skill_id → <skill>",
+      "file: README.md → conformance-skill/SKILL.md",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.skills.versions.retrieve#retrieve-only-required-params",
+     "method": "beta.skills.versions.retrieve",
+     "resource": "skills.versions",
+     "file": "tests/api-resources/beta/skills/versions.test.ts",
+     "test": "retrieve: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: version → <skill_version>",
+      "skill_id: skill_id → <skill>"
+     ]
+    },
+    {
+     "id": "beta.skills.versions.retrieve#retrieve-required-and-optional-params",
+     "method": "beta.skills.versions.retrieve",
+     "resource": "skills.versions",
+     "file": "tests/api-resources/beta/skills/versions.test.ts",
+     "test": "retrieve: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: version → <skill_version>",
+      "skill_id: skill_id → <skill>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.skills.versions.list#list",
+     "method": "beta.skills.versions.list",
+     "resource": "skills.versions",
+     "file": "tests/api-resources/beta/skills/versions.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: skill_id → <skill>"
+     ]
+    },
+    {
+     "id": "beta.skills.versions.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.skills.versions.list",
+     "resource": "skills.versions",
+     "file": "tests/api-resources/beta/skills/versions.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: skill_id → <skill>",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.skills.versions.delete#delete-only-required-params",
+     "method": "beta.skills.versions.delete",
+     "resource": "skills.versions",
+     "file": "tests/api-resources/beta/skills/versions.test.ts",
+     "test": "delete: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: version → <skill_version>",
+      "skill_id: skill_id → <skill>"
+     ]
+    },
+    {
+     "id": "beta.skills.versions.delete#delete-required-and-optional-params",
+     "method": "beta.skills.versions.delete",
+     "resource": "skills.versions",
+     "file": "tests/api-resources/beta/skills/versions.test.ts",
+     "test": "delete: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: version → <skill_version>",
+      "skill_id: skill_id → <skill>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.skills.versions.download#download-required-and-optional-params",
+     "method": "beta.skills.versions.download",
+     "resource": "skills.versions",
+     "file": "tests/api-resources/beta/skills/versions.test.ts",
+     "test": "download: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: version → <skill_version>",
+      "skill_id: skill_id → <skill>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.tunnels.certificates.create#create-only-required-params",
+     "method": "beta.tunnels.certificates.create",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+     "test": "create: only required params",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.certificates.create#create-required-and-optional-params",
+     "method": "beta.tunnels.certificates.create",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+     "test": "create: required and optional params",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.certificates.retrieve#retrieve-only-required-params",
+     "method": "beta.tunnels.certificates.retrieve",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+     "test": "retrieve: only required params",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture certificate could not be made: fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.certificates.retrieve#retrieve-required-and-optional-params",
+     "method": "beta.tunnels.certificates.retrieve",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+     "test": "retrieve: required and optional params",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture certificate could not be made: fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.certificates.list#list",
+     "method": "beta.tunnels.certificates.list",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+     "test": "list",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.certificates.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.tunnels.certificates.list",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.certificates.archive#archive-only-required-params",
+     "method": "beta.tunnels.certificates.archive",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+     "test": "archive: only required params",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture certificate could not be made: fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.certificates.archive#archive-required-and-optional-params",
+     "method": "beta.tunnels.certificates.archive",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+     "test": "archive: required and optional params",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture certificate could not be made: fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.create#create",
+     "method": "beta.tunnels.create",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+     "test": "create",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.retrieve#retrieve",
+     "method": "beta.tunnels.retrieve",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+     "test": "retrieve",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+     "method": "beta.tunnels.retrieve",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+     "test": "retrieve: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.list#list",
+     "method": "beta.tunnels.list",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+     "test": "list",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.tunnels.list",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)",
+     "substitutions": [
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.tunnels.archive#archive",
+     "method": "beta.tunnels.archive",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+     "test": "archive",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.archive#archive-request-options-and-params-are-passed-correctly",
+     "method": "beta.tunnels.archive",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+     "test": "archive: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.revealToken#revealtoken",
+     "method": "beta.tunnels.revealToken",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+     "test": "revealToken",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.revealToken#revealtoken-request-options-and-params-are-passed-correctly",
+     "method": "beta.tunnels.revealToken",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+     "test": "revealToken: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.tunnels.rotateToken#rotatetoken",
+     "method": "beta.tunnels.rotateToken",
+     "resource": "tunnels",
+     "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+     "test": "rotateToken",
+     "status": "unsupported",
+     "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking. (fixture tunnel could not be made: 400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels)"
+    },
+    {
+     "id": "beta.vaults.credentials.create#create-only-required-params",
+     "method": "beta.vaults.credentials.create",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "create: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>"
+     ]
+    },
+    {
+     "id": "beta.vaults.credentials.create#create-required-and-optional-params",
+     "method": "beta.vaults.credentials.create",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.vaults.credentials.retrieve#retrieve-only-required-params",
+     "method": "beta.vaults.credentials.retrieve",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "retrieve: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vcrd_011CZkZEMt8gZan2iYPQfSkw → <credential>",
+      "vault_id: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>"
+     ]
+    },
+    {
+     "id": "beta.vaults.credentials.retrieve#retrieve-required-and-optional-params",
+     "method": "beta.vaults.credentials.retrieve",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "retrieve: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vcrd_011CZkZEMt8gZan2iYPQfSkw → <credential>",
+      "vault_id: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.vaults.credentials.update#update-only-required-params",
+     "method": "beta.vaults.credentials.update",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "update: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vcrd_011CZkZEMt8gZan2iYPQfSkw → <credential>",
+      "vault_id: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>"
+     ]
+    },
+    {
+     "id": "beta.vaults.credentials.update#update-required-and-optional-params",
+     "method": "beta.vaults.credentials.update",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "update: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vcrd_011CZkZEMt8gZan2iYPQfSkw → <credential>",
+      "vault_id: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>",
+      "expires_at: \"2019-12-27T18:11:19.117Z\" → \"2030-01-01T00:00:00Z\"",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.vaults.credentials.list#list",
+     "method": "beta.vaults.credentials.list",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>"
+     ]
+    },
+    {
+     "id": "beta.vaults.credentials.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.vaults.credentials.list",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>",
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.vaults.credentials.delete#delete-only-required-params",
+     "method": "beta.vaults.credentials.delete",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "delete: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vcrd_011CZkZEMt8gZan2iYPQfSkw → <credential>",
+      "vault_id: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>"
+     ]
+    },
+    {
+     "id": "beta.vaults.credentials.delete#delete-required-and-optional-params",
+     "method": "beta.vaults.credentials.delete",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "delete: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vcrd_011CZkZEMt8gZan2iYPQfSkw → <credential>",
+      "vault_id: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.vaults.credentials.archive#archive-only-required-params",
+     "method": "beta.vaults.credentials.archive",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "archive: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vcrd_011CZkZEMt8gZan2iYPQfSkw → <credential>",
+      "vault_id: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>"
+     ]
+    },
+    {
+     "id": "beta.vaults.credentials.archive#archive-required-and-optional-params",
+     "method": "beta.vaults.credentials.archive",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "archive: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vcrd_011CZkZEMt8gZan2iYPQfSkw → <credential>",
+      "vault_id: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.vaults.credentials.mcpOAuthValidate#mcpoauthvalidate-only-required-params",
+     "method": "beta.vaults.credentials.mcpOAuthValidate",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "mcpOAuthValidate: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vcrd_011CZkZEMt8gZan2iYPQfSkw → <credential>",
+      "vault_id: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>"
+     ]
+    },
+    {
+     "id": "beta.vaults.credentials.mcpOAuthValidate#mcpoauthvalidate-required-and-optional-params",
+     "method": "beta.vaults.credentials.mcpOAuthValidate",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+     "test": "mcpOAuthValidate: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vcrd_011CZkZEMt8gZan2iYPQfSkw → <credential>",
+      "vault_id: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.vaults.create#create-only-required-params",
+     "method": "beta.vaults.create",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+     "test": "create: only required params",
+     "status": "pass"
+    },
+    {
+     "id": "beta.vaults.create#create-required-and-optional-params",
+     "method": "beta.vaults.create",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.vaults.retrieve#retrieve",
+     "method": "beta.vaults.retrieve",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>"
+     ]
+    },
+    {
+     "id": "beta.vaults.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+     "method": "beta.vaults.retrieve",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+     "test": "retrieve: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.vaults.update#update",
+     "method": "beta.vaults.update",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+     "test": "update",
+     "status": "pass",
+     "substitutions": [
+      "arg: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>"
+     ]
+    },
+    {
+     "id": "beta.vaults.list#list",
+     "method": "beta.vaults.list",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 20
+    },
+    {
+     "id": "beta.vaults.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.vaults.list",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 20,
+     "substitutions": [
+      "limit: 0 → 20",
+      "page: \"page\" left out",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.vaults.delete#delete",
+     "method": "beta.vaults.delete",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+     "test": "delete",
+     "status": "pass",
+     "substitutions": [
+      "arg: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>"
+     ]
+    },
+    {
+     "id": "beta.vaults.delete#delete-request-options-and-params-are-passed-correctly",
+     "method": "beta.vaults.delete",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+     "test": "delete: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    },
+    {
+     "id": "beta.vaults.archive#archive",
+     "method": "beta.vaults.archive",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+     "test": "archive",
+     "status": "pass",
+     "substitutions": [
+      "arg: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>"
+     ]
+    },
+    {
+     "id": "beta.vaults.archive#archive-request-options-and-params-are-passed-correctly",
+     "method": "beta.vaults.archive",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+     "test": "archive: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: vlt_011CZkZDLs7fYzm1hXNPeRjv → <vault>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
+    }
+   ]
+  },
+  "openai": {
+   "label": "OpenAI Agents API",
+   "sdk": "openai",
+   "version": "7.69.0",
+   "tag": "v7.69.0",
+   "commit": "2609a51c1d663468619248d7e0b6d372939bd29f",
+   "totals": {
+    "pass": 72,
+    "fail": 2,
+    "unsupported": 14,
+    "total": 88,
+    "percent": 81.8
+   },
+   "resources": {
+    "agents": {
+     "pass": 8,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 8,
+     "percent": 100
+    },
+    "automations": {
+     "pass": 9,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 9,
+     "percent": 100
+    },
+    "automations.invocations": {
+     "pass": 4,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 4,
+     "percent": 100
+    },
+    "environments": {
+     "pass": 5,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 5,
+     "percent": 100
+    },
+    "environments.files": {
+     "pass": 0,
+     "fail": 0,
+     "unsupported": 3,
+     "total": 3,
+     "percent": 0
+    },
+    "environments.templates": {
+     "pass": 8,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 8,
+     "percent": 100
+    },
+    "sessions": {
+     "pass": 8,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 8,
+     "percent": 100
+    },
+    "sessions.artifacts": {
+     "pass": 2,
+     "fail": 0,
+     "unsupported": 3,
+     "total": 5,
+     "percent": 40
+    },
+    "sessions.events": {
+     "pass": 2,
+     "fail": 2,
+     "unsupported": 0,
+     "total": 4,
+     "percent": 50
+    },
+    "sessions.items": {
+     "pass": 2,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 2,
+     "percent": 100
+    },
+    "sessions.subagents": {
+     "pass": 2,
+     "fail": 0,
+     "unsupported": 8,
+     "total": 10,
+     "percent": 20
+    },
+    "sessions.traces": {
+     "pass": 2,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 2,
+     "percent": 100
+    },
+    "sessions.turns": {
+     "pass": 5,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 5,
+     "percent": 100
+    },
+    "vaults": {
+     "pass": 7,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 7,
+     "percent": 100
+    },
+    "vaults.credentials": {
+     "pass": 8,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 8,
+     "percent": 100
+    }
+   },
+   "cases": [
+    {
+     "id": "beta.agents.create#create-only-required-params",
+     "method": "beta.agents.create",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "create: only required params",
+     "status": "pass",
+     "substitutions": [
+      "model: \"model\" → \"gpt-5.5\""
+     ]
+    },
+    {
+     "id": "beta.agents.create#create-required-and-optional-params",
+     "method": "beta.agents.create",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "model: \"model\" → \"gpt-5.5\""
+     ]
+    },
+    {
+     "id": "beta.agents.retrieve#retrieve",
+     "method": "beta.agents.retrieve",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: agent_id → <agent>"
+     ]
+    },
+    {
+     "id": "beta.agents.update#update",
+     "method": "beta.agents.update",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "update",
+     "status": "pass",
+     "substitutions": [
+      "arg: agent_id → <agent>"
+     ]
+    },
+    {
+     "id": "beta.agents.update#update-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.update",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "update: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: agent_id → <agent>",
+      "model: \"model\" → \"gpt-5.5\""
+     ]
+    },
+    {
+     "id": "beta.agents.list#list",
+     "method": "beta.agents.list",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 6
+    },
+    {
+     "id": "beta.agents.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.list",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "after: \"after\" left out"
+     ]
+    },
+    {
+     "id": "beta.agents.delete#delete",
+     "method": "beta.agents.delete",
+     "resource": "agents",
+     "file": "tests/api-resources/beta/agents/agents.test.ts",
+     "test": "delete",
+     "status": "pass",
+     "substitutions": [
+      "arg: agent_id → <agent>"
+     ]
+    },
+    {
+     "id": "beta.agents.automations.create#create-only-required-params",
+     "method": "beta.agents.automations.create",
+     "resource": "automations",
+     "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+     "test": "create: only required params",
+     "status": "pass",
+     "reason": "refused, as the vendor refuses it: OpenAI: an automation target takes exactly one of `agent` and `agent_id` (400 invalid_request_error: Provide exactly one of `target.agent` and `target.agent_id`.)",
+     "substitutions": [
+      "expression: \"x\" → \"0 9 * * 1-5\"",
+      "timezone: \"x\" → \"UTC\""
+     ]
+    },
+    {
+     "id": "beta.agents.automations.create#create-required-and-optional-params",
+     "method": "beta.agents.automations.create",
+     "resource": "automations",
+     "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "reason": "refused, as the vendor refuses it: OpenAI: an automation target takes exactly one of `agent` and `agent_id` (400 invalid_request_error: Provide exactly one of `target.agent` and `target.agent_id`.)",
+     "substitutions": [
+      "expression: \"x\" → \"0 9 * * 1-5\"",
+      "model: \"model\" → \"gpt-5.5\"",
+      "agent_id: agent_id → <agent>",
+      "vault_ids: string → <vault>",
+      "timezone: \"x\" → \"UTC\""
+     ]
+    },
+    {
+     "id": "beta.agents.automations.retrieve#retrieve",
+     "method": "beta.agents.automations.retrieve",
+     "resource": "automations",
+     "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: automation_id → <automation>"
+     ]
+    },
+    {
+     "id": "beta.agents.automations.update#update",
+     "method": "beta.agents.automations.update",
+     "resource": "automations",
+     "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+     "test": "update",
+     "status": "pass",
+     "substitutions": [
+      "arg: automation_id → <automation>"
+     ]
+    },
+    {
+     "id": "beta.agents.automations.list#list",
+     "method": "beta.agents.automations.list",
+     "resource": "automations",
+     "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 3
+    },
+    {
+     "id": "beta.agents.automations.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.automations.list",
+     "resource": "automations",
+     "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "after: \"after\" left out",
+      "session_id: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.automations.delete#delete",
+     "method": "beta.agents.automations.delete",
+     "resource": "automations",
+     "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+     "test": "delete",
+     "status": "pass",
+     "substitutions": [
+      "arg: automation_id → <automation>"
+     ]
+    },
+    {
+     "id": "beta.agents.automations.pause#pause",
+     "method": "beta.agents.automations.pause",
+     "resource": "automations",
+     "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+     "test": "pause",
+     "status": "pass",
+     "substitutions": [
+      "arg: automation_id → <automation>"
+     ]
+    },
+    {
+     "id": "beta.agents.automations.resume#resume",
+     "method": "beta.agents.automations.resume",
+     "resource": "automations",
+     "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+     "test": "resume",
+     "status": "pass",
+     "substitutions": [
+      "arg: automation_id → <automation>"
+     ]
+    },
+    {
+     "id": "beta.agents.automations.invocations.create#create",
+     "method": "beta.agents.automations.invocations.create",
+     "resource": "automations.invocations",
+     "file": "tests/api-resources/beta/agents/automations/invocations.test.ts",
+     "test": "create",
+     "status": "pass",
+     "substitutions": [
+      "arg: automation_id → <automation>"
+     ]
+    },
+    {
+     "id": "beta.agents.automations.invocations.retrieve#retrieve-only-required-params",
+     "method": "beta.agents.automations.invocations.retrieve",
+     "resource": "automations.invocations",
+     "file": "tests/api-resources/beta/agents/automations/invocations.test.ts",
+     "test": "retrieve: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: invocation_id → <invocation>",
+      "automation_id: automation_id → <automation>"
+     ]
+    },
+    {
+     "id": "beta.agents.automations.invocations.list#list",
+     "method": "beta.agents.automations.invocations.list",
+     "resource": "automations.invocations",
+     "file": "tests/api-resources/beta/agents/automations/invocations.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: automation_id → <automation>"
+     ]
+    },
+    {
+     "id": "beta.agents.automations.invocations.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.automations.invocations.list",
+     "resource": "automations.invocations",
+     "file": "tests/api-resources/beta/agents/automations/invocations.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: automation_id → <automation>",
+      "after: \"after\" left out"
+     ]
+    },
+    {
+     "id": "beta.agents.environments.create#create-only-required-params",
+     "method": "beta.agents.environments.create",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/agents/environments/environments.test.ts",
+     "test": "create: only required params",
+     "status": "pass"
+    },
+    {
+     "id": "beta.agents.environments.create#create-required-and-optional-params",
+     "method": "beta.agents.environments.create",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/agents/environments/environments.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "reason": "refused, as the vendor refuses it: OpenAI: a nonempty `blocked_domains` cannot be combined with a nonempty `allowed_domains` (400 invalid_request_error: `network.blocked_domains` cannot be combined with nonempty `network.allowed_domains`.)",
+     "substitutions": [
+      "environment_template_id: environment_template_id → <environment_template>",
+      "vault_ids: string → <vault>"
+     ]
+    },
+    {
+     "id": "beta.agents.environments.retrieve#retrieve",
+     "method": "beta.agents.environments.retrieve",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/agents/environments/environments.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: environment_id → <environment>"
+     ]
+    },
+    {
+     "id": "beta.agents.environments.list#list",
+     "method": "beta.agents.environments.list",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/agents/environments/environments.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 3
+    },
+    {
+     "id": "beta.agents.environments.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.environments.list",
+     "resource": "environments",
+     "file": "tests/api-resources/beta/agents/environments/environments.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "after: \"after\" left out"
+     ]
+    },
+    {
+     "id": "beta.agents.environments.files.create#create-only-required-params",
+     "method": "beta.agents.environments.files.create",
+     "resource": "environments.files",
+     "file": "tests/api-resources/beta/agents/environments/files.test.ts",
+     "test": "create: only required params",
+     "status": "unsupported",
+     "reason": "Uploading files to a stored environment before a session uses it: camelRun does not prewarm a sandbox for a stored environment. (400 invalid_request_error: `path` must be an absolute path inside /workspace, such as /workspace/data/input.csv.)",
+     "substitutions": [
+      "arg: environment_id → <environment>"
+     ]
+    },
+    {
+     "id": "beta.agents.environments.files.list#list",
+     "method": "beta.agents.environments.files.list",
+     "resource": "environments.files",
+     "file": "tests/api-resources/beta/agents/environments/files.test.ts",
+     "test": "list",
+     "status": "unsupported",
+     "reason": "Uploading files to a stored environment before a session uses it: camelRun does not prewarm a sandbox for a stored environment. (400 invalid_request_error: Environment files on environment '<id>' before a session uses it (camelRun does not prewarm a sandbox for a stored environment: create the session with `environment_id`, then upload to it) is not supported by camelRun's OpenAI Agents API compatibility layer.)",
+     "substitutions": [
+      "arg: environment_id → <environment>"
+     ]
+    },
+    {
+     "id": "beta.agents.environments.files.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.environments.files.list",
+     "resource": "environments.files",
+     "file": "tests/api-resources/beta/agents/environments/files.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "unsupported",
+     "reason": "Uploading files to a stored environment before a session uses it: camelRun does not prewarm a sandbox for a stored environment. (400 invalid_request_error: Environment files on environment '<id>' before a session uses it (camelRun does not prewarm a sandbox for a stored environment: create the session with `environment_id`, then upload to it) is not supported by camelRun's OpenAI Agents API compatibility layer.)",
+     "substitutions": [
+      "arg: environment_id → <environment>",
+      "page: \"page\" left out",
+      "path: \"path\" → \"/workspace/conformance.txt\""
+     ]
+    },
+    {
+     "id": "beta.agents.environments.templates.create#create",
+     "method": "beta.agents.environments.templates.create",
+     "resource": "environments.templates",
+     "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+     "test": "create",
+     "status": "pass"
+    },
+    {
+     "id": "beta.agents.environments.templates.create#create-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.environments.templates.create",
+     "resource": "environments.templates",
+     "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+     "test": "create: request options and params are passed correctly",
+     "status": "pass",
+     "reason": "refused, as the vendor refuses it: the example names a file (`file_id: 'x'`), skill (`skill_id: 'x'`) and packages (`'string'`) that do not exist (400 invalid_request_error: `path` must be an absolute path inside /workspace, such as /workspace/data/input.csv.)"
+    },
+    {
+     "id": "beta.agents.environments.templates.retrieve#retrieve",
+     "method": "beta.agents.environments.templates.retrieve",
+     "resource": "environments.templates",
+     "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: environment_template_id → <environment_template>"
+     ]
+    },
+    {
+     "id": "beta.agents.environments.templates.update#update",
+     "method": "beta.agents.environments.templates.update",
+     "resource": "environments.templates",
+     "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+     "test": "update",
+     "status": "pass",
+     "substitutions": [
+      "arg: environment_template_id → <environment_template>"
+     ]
+    },
+    {
+     "id": "beta.agents.environments.templates.update#update-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.environments.templates.update",
+     "resource": "environments.templates",
+     "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+     "test": "update: request options and params are passed correctly",
+     "status": "pass",
+     "reason": "refused, as the vendor refuses it: the example names a file (`file_id: 'x'`), skill (`skill_id: 'x'`) and packages (`'string'`) that do not exist (400 invalid_request_error: `path` must be an absolute path inside /workspace, such as /workspace/data/input.csv.)",
+     "substitutions": [
+      "arg: environment_template_id → <environment_template>"
+     ]
+    },
+    {
+     "id": "beta.agents.environments.templates.list#list",
+     "method": "beta.agents.environments.templates.list",
+     "resource": "environments.templates",
+     "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 6
+    },
+    {
+     "id": "beta.agents.environments.templates.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.environments.templates.list",
+     "resource": "environments.templates",
+     "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "after: \"after\" left out"
+     ]
+    },
+    {
+     "id": "beta.agents.environments.templates.delete#delete",
+     "method": "beta.agents.environments.templates.delete",
+     "resource": "environments.templates",
+     "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+     "test": "delete",
+     "status": "pass",
+     "substitutions": [
+      "arg: environment_template_id → <environment_template>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.artifacts.retrieve#retrieve-only-required-params",
+     "method": "beta.agents.sessions.artifacts.retrieve",
+     "resource": "sessions.artifacts",
+     "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
+     "test": "retrieve: only required params",
+     "status": "unsupported",
+     "reason": "not testable here: A session artifact exists only after a turn writes one; the conformance run has no model that writes files. (fixture artifact could not be made: Error: the session lists no artifact (an artifact exists only after a turn writes one))"
+    },
+    {
+     "id": "beta.agents.sessions.artifacts.list#list",
+     "method": "beta.agents.sessions.artifacts.list",
+     "resource": "sessions.artifacts",
+     "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "arg: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.artifacts.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.sessions.artifacts.list",
+     "resource": "sessions.artifacts",
+     "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "arg: session_id → <session>",
+      "after: \"after\" left out",
+      "environment_id: environment_id → <environment>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.artifacts.delete#delete-only-required-params",
+     "method": "beta.agents.sessions.artifacts.delete",
+     "resource": "sessions.artifacts",
+     "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
+     "test": "delete: only required params",
+     "status": "unsupported",
+     "reason": "not testable here: A session artifact exists only after a turn writes one; the conformance run has no model that writes files. (fixture artifact could not be made: Error: the session lists no artifact (an artifact exists only after a turn writes one))"
+    },
+    {
+     "id": "beta.agents.sessions.artifacts.content#content-required-and-optional-params",
+     "method": "beta.agents.sessions.artifacts.content",
+     "resource": "sessions.artifacts",
+     "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
+     "test": "content: required and optional params",
+     "status": "unsupported",
+     "reason": "not testable here: A session artifact exists only after a turn writes one; the conformance run has no model that writes files. (fixture artifact could not be made: Error: the session lists no artifact (an artifact exists only after a turn writes one))"
+    },
+    {
+     "id": "beta.agents.sessions.events.create#create-only-required-params",
+     "method": "beta.agents.sessions.events.create",
+     "resource": "sessions.events",
+     "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
+     "test": "create: only required params",
+     "status": "pass",
+     "reason": "refused, as the vendor refuses it: the example answers an approval request (`request_id`) that does not exist (400 invalid_request_error: Unknown approval request: request_id)",
+     "substitutions": [
+      "arg: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.events.create#create-required-and-optional-params",
+     "method": "beta.agents.sessions.events.create",
+     "resource": "sessions.events",
+     "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "reason": "refused, as the vendor refuses it: the example answers an approval request (`request_id`) that does not exist (400 invalid_request_error: Unknown approval request: request_id)",
+     "substitutions": [
+      "arg: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.events.stream#stream",
+     "method": "beta.agents.sessions.events.stream",
+     "resource": "sessions.events",
+     "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
+     "test": "stream",
+     "status": "fail",
+     "checked": 6,
+     "substitutions": [
+      "arg: session_id → <session>"
+     ],
+     "reason": "response does not decode as the SDK's type: [3]: item.role: Type '\"user\"' is not assignable to type '\"assistant\"'."
+    },
+    {
+     "id": "beta.agents.sessions.events.stream#stream-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.sessions.events.stream",
+     "resource": "sessions.events",
+     "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
+     "test": "stream: request options and params are passed correctly",
+     "status": "fail",
+     "checked": 6,
+     "substitutions": [
+      "arg: session_id → <session>"
+     ],
+     "reason": "response does not decode as the SDK's type: [3]: item.role: Type '\"user\"' is not assignable to type '\"assistant\"'."
+    },
+    {
+     "id": "beta.agents.sessions.items.list#list",
+     "method": "beta.agents.sessions.items.list",
+     "resource": "sessions.items",
+     "file": "tests/api-resources/beta/agents/sessions/items.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.items.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.sessions.items.list",
+     "resource": "sessions.items",
+     "file": "tests/api-resources/beta/agents/sessions/items.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: session_id → <session>",
+      "after: \"after\" left out"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.create#create-only-required-params",
+     "method": "beta.agents.sessions.create",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+     "test": "create: only required params",
+     "status": "pass",
+     "reason": "refused, as the vendor refuses it: OpenAI: a session needs `agent_id`, or an inline `agent` with a `model` (400 invalid_request_error: Pass `agent_id` or an inline `agent` with a `model`.)"
+    },
+    {
+     "id": "beta.agents.sessions.create#create-required-and-optional-params",
+     "method": "beta.agents.sessions.create",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "model: \"model\" → \"gpt-5.5\"",
+      "agent_id: agent_id → <agent>",
+      "vault_ids: string → <vault>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.retrieve#retrieve",
+     "method": "beta.agents.sessions.retrieve",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.update#update",
+     "method": "beta.agents.sessions.update",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+     "test": "update",
+     "status": "pass",
+     "substitutions": [
+      "arg: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.update#update-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.sessions.update",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+     "test": "update: request options and params are passed correctly",
+     "status": "pass",
+     "substitutions": [
+      "arg: session_id → <session>",
+      "model: \"model\" → \"gpt-5.5\"",
+      "vault_ids: string → <vault>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.list#list",
+     "method": "beta.agents.sessions.list",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 20
+    },
+    {
+     "id": "beta.agents.sessions.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.sessions.list",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "after: \"after\" left out",
+      "agent_id: agent_id → <agent>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.delete#delete",
+     "method": "beta.agents.sessions.delete",
+     "resource": "sessions",
+     "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+     "test": "delete",
+     "status": "pass",
+     "substitutions": [
+      "arg: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.subagents.items.list#list-only-required-params",
+     "method": "beta.agents.sessions.subagents.items.list",
+     "resource": "sessions.subagents",
+     "file": "tests/api-resources/beta/agents/sessions/subagents/items.test.ts",
+     "test": "list: only required params",
+     "status": "unsupported",
+     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))"
+    },
+    {
+     "id": "beta.agents.sessions.subagents.items.list#list-required-and-optional-params",
+     "method": "beta.agents.sessions.subagents.items.list",
+     "resource": "sessions.subagents",
+     "file": "tests/api-resources/beta/agents/sessions/subagents/items.test.ts",
+     "test": "list: required and optional params",
+     "status": "unsupported",
+     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))"
+    },
+    {
+     "id": "beta.agents.sessions.subagents.retrieve#retrieve-only-required-params",
+     "method": "beta.agents.sessions.subagents.retrieve",
+     "resource": "sessions.subagents",
+     "file": "tests/api-resources/beta/agents/sessions/subagents/subagents.test.ts",
+     "test": "retrieve: only required params",
+     "status": "unsupported",
+     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))"
+    },
+    {
+     "id": "beta.agents.sessions.subagents.list#list",
+     "method": "beta.agents.sessions.subagents.list",
+     "resource": "sessions.subagents",
+     "file": "tests/api-resources/beta/agents/sessions/subagents/subagents.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "arg: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.subagents.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.sessions.subagents.list",
+     "resource": "sessions.subagents",
+     "file": "tests/api-resources/beta/agents/sessions/subagents/subagents.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "arg: session_id → <session>",
+      "after: \"after\" left out"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.subagents.turns.items.list#list-only-required-params",
+     "method": "beta.agents.sessions.subagents.turns.items.list",
+     "resource": "sessions.subagents",
+     "file": "tests/api-resources/beta/agents/sessions/subagents/turns/items.test.ts",
+     "test": "list: only required params",
+     "status": "unsupported",
+     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))",
+     "substitutions": [
+      "arg: turn_id → <turn>",
+      "session_id: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.subagents.turns.items.list#list-required-and-optional-params",
+     "method": "beta.agents.sessions.subagents.turns.items.list",
+     "resource": "sessions.subagents",
+     "file": "tests/api-resources/beta/agents/sessions/subagents/turns/items.test.ts",
+     "test": "list: required and optional params",
+     "status": "unsupported",
+     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))",
+     "substitutions": [
+      "arg: turn_id → <turn>",
+      "session_id: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.subagents.turns.retrieve#retrieve-only-required-params",
+     "method": "beta.agents.sessions.subagents.turns.retrieve",
+     "resource": "sessions.subagents",
+     "file": "tests/api-resources/beta/agents/sessions/subagents/turns/turns.test.ts",
+     "test": "retrieve: only required params",
+     "status": "unsupported",
+     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))",
+     "substitutions": [
+      "arg: turn_id → <turn>",
+      "session_id: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.subagents.turns.list#list-only-required-params",
+     "method": "beta.agents.sessions.subagents.turns.list",
+     "resource": "sessions.subagents",
+     "file": "tests/api-resources/beta/agents/sessions/subagents/turns/turns.test.ts",
+     "test": "list: only required params",
+     "status": "unsupported",
+     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))"
+    },
+    {
+     "id": "beta.agents.sessions.subagents.turns.list#list-required-and-optional-params",
+     "method": "beta.agents.sessions.subagents.turns.list",
+     "resource": "sessions.subagents",
+     "file": "tests/api-resources/beta/agents/sessions/subagents/turns/turns.test.ts",
+     "test": "list: required and optional params",
+     "status": "unsupported",
+     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))"
+    },
+    {
+     "id": "beta.agents.sessions.traces.list#list",
+     "method": "beta.agents.sessions.traces.list",
+     "resource": "sessions.traces",
+     "file": "tests/api-resources/beta/agents/sessions/traces.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "arg: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.traces.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.sessions.traces.list",
+     "resource": "sessions.traces",
+     "file": "tests/api-resources/beta/agents/sessions/traces.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "arg: session_id → <session>",
+      "after: \"after\" left out"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.turns.items.list#list-only-required-params",
+     "method": "beta.agents.sessions.turns.items.list",
+     "resource": "sessions.turns",
+     "file": "tests/api-resources/beta/agents/sessions/turns/items.test.ts",
+     "test": "list: only required params",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: turn_id → <turn>",
+      "session_id: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.turns.items.list#list-required-and-optional-params",
+     "method": "beta.agents.sessions.turns.items.list",
+     "resource": "sessions.turns",
+     "file": "tests/api-resources/beta/agents/sessions/turns/items.test.ts",
+     "test": "list: required and optional params",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: turn_id → <turn>",
+      "session_id: session_id → <session>",
+      "after: \"after\" left out"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.turns.retrieve#retrieve-only-required-params",
+     "method": "beta.agents.sessions.turns.retrieve",
+     "resource": "sessions.turns",
+     "file": "tests/api-resources/beta/agents/sessions/turns/turns.test.ts",
+     "test": "retrieve: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: turn_id → <turn>",
+      "session_id: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.turns.list#list",
+     "method": "beta.agents.sessions.turns.list",
+     "resource": "sessions.turns",
+     "file": "tests/api-resources/beta/agents/sessions/turns/turns.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: session_id → <session>"
+     ]
+    },
+    {
+     "id": "beta.agents.sessions.turns.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.sessions.turns.list",
+     "resource": "sessions.turns",
+     "file": "tests/api-resources/beta/agents/sessions/turns/turns.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: session_id → <session>",
+      "after: \"after\" left out"
+     ]
+    },
+    {
+     "id": "beta.agents.vaults.credentials.create#create-only-required-params",
+     "method": "beta.agents.vaults.credentials.create",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+     "test": "create: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vault_id → <vault>",
+      "mcp_server_url: \"mcp_server_url\" → \"https://mcp.example.com/mcp\""
+     ]
+    },
+    {
+     "id": "beta.agents.vaults.credentials.create#create-required-and-optional-params",
+     "method": "beta.agents.vaults.credentials.create",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+     "test": "create: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: vault_id → <vault>",
+      "mcp_server_url: \"mcp_server_url\" → \"https://mcp.example.com/mcp\"",
+      "expires_at: \"expires_at\" → \"2030-01-01T00:00:00Z\"",
+      "token_endpoint: \"token_endpoint\" → \"https://auth.example.com/oauth/token\"",
+      "resource: \"resource\" → \"https://mcp.example.com/mcp\""
+     ]
+    },
+    {
+     "id": "beta.agents.vaults.credentials.retrieve#retrieve-only-required-params",
+     "method": "beta.agents.vaults.credentials.retrieve",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+     "test": "retrieve: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: credential_id → <credential>",
+      "vault_id: vault_id → <vault>"
+     ]
+    },
+    {
+     "id": "beta.agents.vaults.credentials.update#update-only-required-params",
+     "method": "beta.agents.vaults.credentials.update",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+     "test": "update: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: credential_id → <credential>",
+      "vault_id: vault_id → <vault>"
+     ]
+    },
+    {
+     "id": "beta.agents.vaults.credentials.update#update-required-and-optional-params",
+     "method": "beta.agents.vaults.credentials.update",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+     "test": "update: required and optional params",
+     "status": "pass",
+     "substitutions": [
+      "arg: credential_id → <credential>",
+      "vault_id: vault_id → <vault>",
+      "expires_at: \"expires_at\" → \"2030-01-01T00:00:00Z\""
+     ]
+    },
+    {
+     "id": "beta.agents.vaults.credentials.list#list",
+     "method": "beta.agents.vaults.credentials.list",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: vault_id → <vault>"
+     ]
+    },
+    {
+     "id": "beta.agents.vaults.credentials.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.vaults.credentials.list",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 0,
+     "substitutions": [
+      "arg: vault_id → <vault>",
+      "after: \"after\" left out"
+     ]
+    },
+    {
+     "id": "beta.agents.vaults.credentials.delete#delete-only-required-params",
+     "method": "beta.agents.vaults.credentials.delete",
+     "resource": "vaults.credentials",
+     "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+     "test": "delete: only required params",
+     "status": "pass",
+     "substitutions": [
+      "arg: credential_id → <credential>",
+      "vault_id: vault_id → <vault>"
+     ]
+    },
+    {
+     "id": "beta.agents.vaults.create#create",
+     "method": "beta.agents.vaults.create",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+     "test": "create",
+     "status": "pass"
+    },
+    {
+     "id": "beta.agents.vaults.create#create-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.vaults.create",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+     "test": "create: request options and params are passed correctly",
+     "status": "pass"
+    },
+    {
+     "id": "beta.agents.vaults.retrieve#retrieve",
+     "method": "beta.agents.vaults.retrieve",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+     "test": "retrieve",
+     "status": "pass",
+     "substitutions": [
+      "arg: vault_id → <vault>"
+     ]
+    },
+    {
+     "id": "beta.agents.vaults.update#update",
+     "method": "beta.agents.vaults.update",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+     "test": "update",
+     "status": "pass",
+     "substitutions": [
+      "arg: vault_id → <vault>"
+     ]
+    },
+    {
+     "id": "beta.agents.vaults.list#list",
+     "method": "beta.agents.vaults.list",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+     "test": "list",
+     "status": "pass",
+     "checked": 17
+    },
+    {
+     "id": "beta.agents.vaults.list#list-request-options-and-params-are-passed-correctly",
+     "method": "beta.agents.vaults.list",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+     "test": "list: request options and params are passed correctly",
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "after: \"after\" left out"
+     ]
+    },
+    {
+     "id": "beta.agents.vaults.delete#delete",
+     "method": "beta.agents.vaults.delete",
+     "resource": "vaults",
+     "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+     "test": "delete",
+     "status": "pass",
+     "substitutions": [
+      "arg: vault_id → <vault>"
+     ]
+    }
+   ]
+  },
+  "terraform": {
+   "label": "Anthropic Terraform provider (acceptance tests)",
+   "sdk": "anthropics/anthropic",
+   "version": "0.1.0",
+   "tag": "v0.1.0",
+   "commit": "233e00dea5666a2f6fec5aa607aa6988f7770bcf",
+   "totals": {
+    "pass": 37,
+    "fail": 1,
+    "unsupported": 10,
+    "total": 48,
+    "percent": 77.1
+   },
+   "resources": {
+    "beta_agent": {
+     "pass": 6,
+     "fail": 1,
+     "unsupported": 0,
+     "total": 7,
+     "percent": 85.7
+    },
+    "beta_deployment": {
+     "pass": 2,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 2,
+     "percent": 100
+    },
+    "beta_environment": {
+     "pass": 5,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 5,
+     "percent": 100
+    },
+    "beta_memory": {
+     "pass": 1,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 1,
+     "percent": 100
+    },
+    "beta_memory_store": {
+     "pass": 2,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 2,
+     "percent": 100
+    },
+    "beta_organization_webhook": {
+     "pass": 0,
+     "fail": 0,
+     "unsupported": 1,
+     "total": 1,
+     "percent": 0
+    },
+    "beta_skill": {
+     "pass": 5,
+     "fail": 0,
+     "unsupported": 1,
+     "total": 6,
+     "percent": 83.3
+    },
+    "beta_tunnel": {
+     "pass": 0,
+     "fail": 0,
+     "unsupported": 2,
+     "total": 2,
+     "percent": 0
+    },
+    "beta_tunnel_certificate": {
+     "pass": 0,
+     "fail": 0,
+     "unsupported": 1,
+     "total": 1,
+     "percent": 0
+    },
+    "beta_vault": {
+     "pass": 4,
+     "fail": 0,
+     "unsupported": 4,
+     "total": 8,
+     "percent": 50
+    },
+    "beta_vault_credential": {
+     "pass": 7,
+     "fail": 0,
+     "unsupported": 0,
+     "total": 7,
+     "percent": 100
+    },
+    "skill": {
+     "pass": 5,
+     "fail": 0,
+     "unsupported": 1,
+     "total": 6,
+     "percent": 83.3
+    }
+   },
+   "cases": [
+    {
+     "id": "beta_agent/TestAccAgent_basic",
+     "method": "TestAccAgent_basic",
+     "resource": "beta_agent",
+     "file": "internal/services/beta_agent",
+     "test": "TestAccAgent_basic",
+     "status": "pass"
+    },
+    {
+     "id": "beta_agent/TestAccAgent_clearCollections",
+     "method": "TestAccAgent_clearCollections",
+     "resource": "beta_agent",
+     "file": "internal/services/beta_agent",
+     "test": "TestAccAgent_clearCollections",
+     "status": "pass"
+    },
+    {
+     "id": "beta_agent/TestAccAgent_clearMetadataAndScalars",
+     "method": "TestAccAgent_clearMetadataAndScalars",
+     "resource": "beta_agent",
+     "file": "internal/services/beta_agent",
+     "test": "TestAccAgent_clearMetadataAndScalars",
+     "status": "pass"
+    },
+    {
+     "id": "beta_agent/TestAccAgent_deletionProtection",
+     "method": "TestAccAgent_deletionProtection",
+     "resource": "beta_agent",
+     "file": "internal/services/beta_agent",
+     "test": "TestAccAgent_deletionProtection",
+     "status": "pass"
+    },
+    {
+     "id": "beta_agent/TestAccAgent_import",
+     "method": "TestAccAgent_import",
+     "resource": "beta_agent",
+     "file": "internal/services/beta_agent",
+     "test": "TestAccAgent_import",
+     "status": "pass"
+    },
+    {
+     "id": "beta_agent/TestAccAgent_multiagent",
+     "method": "TestAccAgent_multiagent",
+     "resource": "beta_agent",
+     "file": "internal/services/beta_agent",
+     "test": "TestAccAgent_multiagent",
+     "status": "pass"
+    },
+    {
+     "id": "beta_agent/TestAccAgent_switchToolArm",
+     "method": "TestAccAgent_switchToolArm",
+     "resource": "beta_agent",
+     "file": "internal/services/beta_agent",
+     "test": "TestAccAgent_switchToolArm",
+     "status": "fail",
+     "reason": "After applying this test step, the refresh plan was not empty. - enabled = true -> null; - permission_policy = \"always_allow\" -> null; - enabled = true -> null"
+    },
+    {
+     "id": "beta_deployment/TestAccDeployment_repointAgent",
+     "method": "TestAccDeployment_repointAgent",
+     "resource": "beta_deployment",
+     "file": "internal/services/beta_deployment",
+     "test": "TestAccDeployment_repointAgent",
+     "status": "pass"
+    },
+    {
+     "id": "beta_deployment/TestAccDeployment_scheduledLifecycle",
+     "method": "TestAccDeployment_scheduledLifecycle",
+     "resource": "beta_deployment",
+     "file": "internal/services/beta_deployment",
+     "test": "TestAccDeployment_scheduledLifecycle",
+     "status": "pass"
+    },
+    {
+     "id": "beta_environment/TestAccEnvironment_clearMetadataAndDescription",
+     "method": "TestAccEnvironment_clearMetadataAndDescription",
+     "resource": "beta_environment",
+     "file": "internal/services/beta_environment",
+     "test": "TestAccEnvironment_clearMetadataAndDescription",
+     "status": "pass"
+    },
+    {
+     "id": "beta_environment/TestAccEnvironment_cloudRoundTrip",
+     "method": "TestAccEnvironment_cloudRoundTrip",
+     "resource": "beta_environment",
+     "file": "internal/services/beta_environment",
+     "test": "TestAccEnvironment_cloudRoundTrip",
+     "status": "pass"
+    },
+    {
+     "id": "beta_environment/TestAccEnvironment_deletionProtection",
+     "method": "TestAccEnvironment_deletionProtection",
+     "resource": "beta_environment",
+     "file": "internal/services/beta_environment",
+     "test": "TestAccEnvironment_deletionProtection",
+     "status": "pass"
+    },
+    {
+     "id": "beta_environment/TestAccEnvironment_hostCaseNormalization",
+     "method": "TestAccEnvironment_hostCaseNormalization",
+     "resource": "beta_environment",
+     "file": "internal/services/beta_environment",
+     "test": "TestAccEnvironment_hostCaseNormalization",
+     "status": "pass"
+    },
+    {
+     "id": "beta_environment/TestAccEnvironment_recasedHostPlansOneUpdate",
+     "method": "TestAccEnvironment_recasedHostPlansOneUpdate",
+     "resource": "beta_environment",
+     "file": "internal/services/beta_environment",
+     "test": "TestAccEnvironment_recasedHostPlansOneUpdate",
+     "status": "pass"
+    },
+    {
+     "id": "beta_memory_store/TestAccMemoryStore_clearMetadataAndDescription",
+     "method": "TestAccMemoryStore_clearMetadataAndDescription",
+     "resource": "beta_memory_store",
+     "file": "internal/services/beta_memory_store",
+     "test": "TestAccMemoryStore_clearMetadataAndDescription",
+     "status": "pass"
+    },
+    {
+     "id": "beta_memory_store/TestAccMemoryStore_deletionProtection",
+     "method": "TestAccMemoryStore_deletionProtection",
+     "resource": "beta_memory_store",
+     "file": "internal/services/beta_memory_store",
+     "test": "TestAccMemoryStore_deletionProtection",
+     "status": "pass"
+    },
+    {
+     "id": "beta_memory/TestAccMemory_contentEdit",
+     "method": "TestAccMemory_contentEdit",
+     "resource": "beta_memory",
+     "file": "internal/services/beta_memory",
+     "test": "TestAccMemory_contentEdit",
+     "status": "pass"
+    },
+    {
+     "id": "beta_organization_webhook/TestAccOrganizationWebhook_lifecycle",
+     "method": "TestAccOrganizationWebhook_lifecycle",
+     "resource": "beta_organization_webhook",
+     "file": "internal/services/beta_organization_webhook",
+     "test": "TestAccOrganizationWebhook_lifecycle",
+     "status": "unsupported",
+     "reason": "Organization webhooks are the Admin API (POST /v1/organizations/webhooks); a camelRun account is one organization. (Error running apply: exit status 1 Anthropic API error: 400 Bad Request with anthropic_beta_organization_webhook.test,)"
+    },
+    {
+     "id": "beta_skill/TestAccBetaSkill_deletionProtection",
+     "method": "TestAccBetaSkill_deletionProtection",
+     "resource": "beta_skill",
+     "file": "internal/services/beta_skill",
+     "test": "TestAccBetaSkill_deletionProtection",
+     "status": "pass"
+    },
+    {
+     "id": "beta_skill/TestAccBetaSkill_destroyAfterOutOfBandDelete",
+     "method": "TestAccBetaSkill_destroyAfterOutOfBandDelete",
+     "resource": "beta_skill",
+     "file": "internal/services/beta_skill",
+     "test": "TestAccBetaSkill_destroyAfterOutOfBandDelete",
+     "status": "pass"
+    },
+    {
+     "id": "beta_skill/TestAccBetaSkill_outOfBandVersionIsRepublished",
+     "method": "TestAccBetaSkill_outOfBandVersionIsRepublished",
+     "resource": "beta_skill",
+     "file": "internal/services/beta_skill",
+     "test": "TestAccBetaSkill_outOfBandVersionIsRepublished",
+     "status": "pass"
+    },
+    {
+     "id": "beta_skill/TestAccBetaSkill_renameReplacesAndLayoutIsValidated",
+     "method": "TestAccBetaSkill_renameReplacesAndLayoutIsValidated",
+     "resource": "beta_skill",
+     "file": "internal/services/beta_skill",
+     "test": "TestAccBetaSkill_renameReplacesAndLayoutIsValidated",
+     "status": "pass"
+    },
+    {
+     "id": "beta_skill/TestAccBetaSkill_sourceFiles",
+     "method": "TestAccBetaSkill_sourceFiles",
+     "resource": "beta_skill",
+     "file": "internal/services/beta_skill",
+     "test": "TestAccBetaSkill_sourceFiles",
+     "status": "unsupported",
+     "reason": "Binary skill files: camelRun skills hold UTF-8 text files only. (Error running apply: exit status 1 Anthropic API error: 400 Bad Request with anthropic_beta_skill.test,)"
+    },
+    {
+     "id": "beta_skill/TestAccBetaSkill_versionOnEdit",
+     "method": "TestAccBetaSkill_versionOnEdit",
+     "resource": "beta_skill",
+     "file": "internal/services/beta_skill",
+     "test": "TestAccBetaSkill_versionOnEdit",
+     "status": "pass"
+    },
+    {
+     "id": "beta_tunnel_certificate/TestAccTunnelCertificate_lifecycle",
+     "method": "TestAccTunnelCertificate_lifecycle",
+     "resource": "beta_tunnel_certificate",
+     "file": "internal/services/beta_tunnel_certificate",
+     "test": "TestAccTunnelCertificate_lifecycle",
+     "status": "unsupported",
+     "reason": "skipped by the test: tunnel acceptance tests need TF_ACC_TUNNELS=1, a workload identity federation profile that may manage tunnels and a scratch organization, because destroy archives what they create permanently"
+    },
+    {
+     "id": "beta_tunnel/TestAccTunnel_deletionProtection",
+     "method": "TestAccTunnel_deletionProtection",
+     "resource": "beta_tunnel",
+     "file": "internal/services/beta_tunnel",
+     "test": "TestAccTunnel_deletionProtection",
+     "status": "unsupported",
+     "reason": "skipped by the test: tunnel acceptance tests need TF_ACC_TUNNELS=1, a workload identity federation profile that may manage tunnels and a scratch organization, because destroy archives what they create permanently"
+    },
+    {
+     "id": "beta_tunnel/TestAccTunnel_roundTrip",
+     "method": "TestAccTunnel_roundTrip",
+     "resource": "beta_tunnel",
+     "file": "internal/services/beta_tunnel",
+     "test": "TestAccTunnel_roundTrip",
+     "status": "unsupported",
+     "reason": "skipped by the test: tunnel acceptance tests need TF_ACC_TUNNELS=1, a workload identity federation profile that may manage tunnels and a scratch organization, because destroy archives what they create permanently"
+    },
+    {
+     "id": "beta_vault_credential/TestAccVaultCredential_bearerLifecycle",
+     "method": "TestAccVaultCredential_bearerLifecycle",
+     "resource": "beta_vault_credential",
+     "file": "internal/services/beta_vault_credential",
+     "test": "TestAccVaultCredential_bearerLifecycle",
+     "status": "pass"
+    },
+    {
+     "id": "beta_vault_credential/TestAccVaultCredential_clearMetadata",
+     "method": "TestAccVaultCredential_clearMetadata",
+     "resource": "beta_vault_credential",
+     "file": "internal/services/beta_vault_credential",
+     "test": "TestAccVaultCredential_clearMetadata",
+     "status": "pass"
+    },
+    {
+     "id": "beta_vault_credential/TestAccVaultCredential_clientSecretBasic",
+     "method": "TestAccVaultCredential_clientSecretBasic",
+     "resource": "beta_vault_credential",
+     "file": "internal/services/beta_vault_credential",
+     "test": "TestAccVaultCredential_clientSecretBasic",
+     "status": "pass"
+    },
+    {
+     "id": "beta_vault_credential/TestAccVaultCredential_clientSecretPost",
+     "method": "TestAccVaultCredential_clientSecretPost",
+     "resource": "beta_vault_credential",
+     "file": "internal/services/beta_vault_credential",
+     "test": "TestAccVaultCredential_clientSecretPost",
+     "status": "pass"
+    },
+    {
+     "id": "beta_vault_credential/TestAccVaultCredential_environmentVariableLifecycle",
+     "method": "TestAccVaultCredential_environmentVariableLifecycle",
+     "resource": "beta_vault_credential",
+     "file": "internal/services/beta_vault_credential",
+     "test": "TestAccVaultCredential_environmentVariableLifecycle",
+     "status": "pass"
+    },
+    {
+     "id": "beta_vault_credential/TestAccVaultCredential_refreshPresence",
+     "method": "TestAccVaultCredential_refreshPresence",
+     "resource": "beta_vault_credential",
+     "file": "internal/services/beta_vault_credential",
+     "test": "TestAccVaultCredential_refreshPresence",
+     "status": "pass"
+    },
+    {
+     "id": "beta_vault_credential/TestAccVaultCredential_urlNormalization",
+     "method": "TestAccVaultCredential_urlNormalization",
+     "resource": "beta_vault_credential",
+     "file": "internal/services/beta_vault_credential",
+     "test": "TestAccVaultCredential_urlNormalization",
+     "status": "pass"
+    },
+    {
+     "id": "beta_vault/TestAccProvider_wrongTargetIsRefused",
+     "method": "TestAccProvider_wrongTargetIsRefused",
+     "resource": "beta_vault",
+     "file": "internal/services/beta_vault",
+     "test": "TestAccProvider_wrongTargetIsRefused",
+     "status": "unsupported",
+     "reason": "skipped by the test: this test needs TF_ACC_PROVIDER_SETTINGS to set platform to one of: aws, google_cloud"
+    },
+    {
+     "id": "beta_vault/TestAccVault_clearMetadata",
+     "method": "TestAccVault_clearMetadata",
+     "resource": "beta_vault",
+     "file": "internal/services/beta_vault",
+     "test": "TestAccVault_clearMetadata",
+     "status": "pass"
+    },
+    {
+     "id": "beta_vault/TestAccVault_deletionProtection",
+     "method": "TestAccVault_deletionProtection",
+     "resource": "beta_vault",
+     "file": "internal/services/beta_vault",
+     "test": "TestAccVault_deletionProtection",
+     "status": "pass"
+    },
+    {
+     "id": "beta_vault/TestAccVault_firstPartyAndPlatformBlocks",
+     "method": "TestAccVault_firstPartyAndPlatformBlocks",
+     "resource": "beta_vault",
+     "file": "internal/services/beta_vault",
+     "test": "TestAccVault_firstPartyAndPlatformBlocks",
+     "status": "unsupported",
+     "reason": "skipped by the test: this test needs TF_ACC_PROVIDER_SETTINGS to set platform to one of: aws, google_cloud"
+    },
+    {
+     "id": "beta_vault/TestAccVault_lifecycle",
+     "method": "TestAccVault_lifecycle",
+     "resource": "beta_vault",
+     "file": "internal/services/beta_vault",
+     "test": "TestAccVault_lifecycle",
+     "status": "pass"
+    },
+    {
+     "id": "beta_vault/TestAccVault_platformSwitchIsRefused",
+     "method": "TestAccVault_platformSwitchIsRefused",
+     "resource": "beta_vault",
+     "file": "internal/services/beta_vault",
+     "test": "TestAccVault_platformSwitchIsRefused",
+     "status": "unsupported",
+     "reason": "skipped by the test: this test needs TF_ACC_PROVIDER_SETTINGS to set platform to one of: aws, google_cloud"
+    },
+    {
+     "id": "beta_vault/TestAccVault_targetChangeIsRefused",
+     "method": "TestAccVault_targetChangeIsRefused",
+     "resource": "beta_vault",
+     "file": "internal/services/beta_vault",
+     "test": "TestAccVault_targetChangeIsRefused",
+     "status": "unsupported",
+     "reason": "skipped by the test: this test needs TF_ACC_PROVIDER_SETTINGS to set platform to one of: aws, google_cloud"
+    },
+    {
+     "id": "beta_vault/TestAccVaults_dataSourcePaging",
+     "method": "TestAccVaults_dataSourcePaging",
+     "resource": "beta_vault",
+     "file": "internal/services/beta_vault",
+     "test": "TestAccVaults_dataSourcePaging",
+     "status": "pass"
+    },
+    {
+     "id": "skill/TestAccSkill_deletionProtection",
+     "method": "TestAccSkill_deletionProtection",
+     "resource": "skill",
+     "file": "internal/services/skill",
+     "test": "TestAccSkill_deletionProtection",
+     "status": "pass"
+    },
+    {
+     "id": "skill/TestAccSkill_destroyAfterOutOfBandDelete",
+     "method": "TestAccSkill_destroyAfterOutOfBandDelete",
+     "resource": "skill",
+     "file": "internal/services/skill",
+     "test": "TestAccSkill_destroyAfterOutOfBandDelete",
+     "status": "pass"
+    },
+    {
+     "id": "skill/TestAccSkill_outOfBandVersionIsRepublished",
+     "method": "TestAccSkill_outOfBandVersionIsRepublished",
+     "resource": "skill",
+     "file": "internal/services/skill",
+     "test": "TestAccSkill_outOfBandVersionIsRepublished",
+     "status": "pass"
+    },
+    {
+     "id": "skill/TestAccSkill_renameReplacesAndLayoutIsValidated",
+     "method": "TestAccSkill_renameReplacesAndLayoutIsValidated",
+     "resource": "skill",
+     "file": "internal/services/skill",
+     "test": "TestAccSkill_renameReplacesAndLayoutIsValidated",
+     "status": "pass"
+    },
+    {
+     "id": "skill/TestAccSkill_sourceFiles",
+     "method": "TestAccSkill_sourceFiles",
+     "resource": "skill",
+     "file": "internal/services/skill",
+     "test": "TestAccSkill_sourceFiles",
+     "status": "unsupported",
+     "reason": "Binary skill files: camelRun skills hold UTF-8 text files only. (Error running apply: exit status 1 Anthropic API error: 400 Bad Request with anthropic_skill.test,)"
+    },
+    {
+     "id": "skill/TestAccSkill_versionOnEdit",
+     "method": "TestAccSkill_versionOnEdit",
+     "resource": "skill",
+     "file": "internal/services/skill",
+     "test": "TestAccSkill_versionOnEdit",
+     "status": "pass"
+    }
+   ]
+  }
+ }
+}

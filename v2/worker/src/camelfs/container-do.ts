@@ -1,5 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
+import { DeadlineError, withTimeout } from "../lib/reliable.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
 import { decodeVmLineage, getObject } from "./objects.ts";
 import { hostMatches, sandboxEgress, sandboxEgressKey, sandboxNetworkKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
@@ -76,6 +77,20 @@ const ENV_AWAIT_MAX_MS = 60_000;
  * had not seen it) or 32 s (the image) before our process ran; a 30 s deadline turned them into failures.
  */
 export const CONTAINER_READY_TIMEOUT_MS = 120_000;
+/** The whole readiness wait's bound past CONTAINER_READY_TIMEOUT_MS (its probes' own deadlines fire first). */
+const READY_WAIT_SLACK_MS = 5_000;
+/**
+ * How long one container `destroy()` may take before its caller stops waiting. The platform's destroy has hung for
+ * minutes (2026-12-02: a Workflow step timed out three times at 120 s; 2026-12-04: a failed start's destroy never
+ * returned and wedged its boot, the bash command and the run). Past the deadline the destroy fails with
+ * `504 container_destroy_timeout` and the container's orphan alarm retries it, so nothing waits on the platform forever.
+ */
+export const CONTAINER_DESTROY_DEADLINE_MS = 15_000;
+/**
+ * A caller's bound on a whole `prestart` (bind, start, readiness, and the destroy of a start that failed): longer than
+ * every bound inside it, so it fires only when a platform call never returns (`504 container_start_timeout`).
+ */
+export const CONTAINER_PRESTART_DEADLINE_MS = CONTAINER_READY_TIMEOUT_MS + CONTAINER_DESTROY_DEADLINE_MS + 30_000;
 
 /** A VM's environment: the key it was built under and the snapshot it boots from. */
 export interface VmEnvironment { envKey: string; snapshotId: string }
@@ -302,6 +317,11 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   private blobInterceptorRegistered = false;
   /** The orphan alarm this instance last armed (null: unknown, e.g. after an eviction); see armOrphanAlarm. */
   private orphanAlarmAt: number | null = null;
+  /** CONTAINER_DESTROY_DEADLINE_MS; an instance field so a test can shorten it. */
+  protected destroyDeadlineMs = CONTAINER_DESTROY_DEADLINE_MS;
+  /** CONTAINER_READY_TIMEOUT_MS; an instance field so a test can shorten it. */
+  protected readyTimeoutMs = CONTAINER_READY_TIMEOUT_MS;
+  protected readyWaitSlackMs = READY_WAIT_SLACK_MS;
 
   /**
    * Called by the trusted Worker, never by a request originating inside the container. Binds this container to one VM
@@ -508,7 +528,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     let controlToken = await this.ctx.storage.get<string>("daemon-control-token-v1");
     const protocol = await this.ctx.storage.get<number>("daemon-protocol");
     // A container started by older code (no token, or another daemon protocol) is replaced.
-    if (container.running && (!controlToken || protocol !== DAEMON_PROTOCOL)) await container.destroy();
+    if (container.running && (!controlToken || protocol !== DAEMON_PROTOCOL)) await this.boundedDestroy(container);
     const egress = await this.egress();
     const secrets = await this.egressSecrets();
     const egressKey = egressKeyWithSecrets(sandboxEgressKey(egress), secrets?.bindings);
@@ -516,7 +536,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     const intercepted = egress !== null || secrets !== null;
     // A container started under other egress settings (enableInternet is fixed at start) is replaced.
     if (container.running && (await this.ctx.storage.get<string>(STARTED_EGRESS_KEY) ?? "") !== egressKey) {
-      await container.destroy();
+      await this.boundedDestroy(container);
     }
     // Destroy clears interception. Install after any stop and again after a DO code update.
     // Only the platform supplies this DO's identity; VM requests cannot change it.
@@ -629,7 +649,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     const readyExec = containerWithExtras.exec
       ? (async () => {
         const proc = await containerWithExtras.exec!(probe?.argv ?? READY_PROBE_ARGV, {
-          signal: AbortSignal.timeout(CONTAINER_READY_TIMEOUT_MS),
+          signal: AbortSignal.timeout(this.readyTimeoutMs),
           stdout: "ignore",
           stderr: "ignore",
         });
@@ -646,7 +666,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
 
     const healthz = (async () => {
       const tcp = container.getTcpPort(this.port);
-      const deadline = Date.now() + CONTAINER_READY_TIMEOUT_MS;
+      const deadline = Date.now() + this.readyTimeoutMs;
       let lastErr = "";
       while (Date.now() < deadline && !settled) {
         try {
@@ -683,9 +703,21 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     })();
     healthz.catch(() => {});
 
+    let healthy = false;
+    healthz.then(() => { healthy = true; }, () => {});
     try {
       const both = Promise.all([readyExec, healthz]);
-      await (watch ? Promise.race([both, watch]) : both);
+      // The whole wait is bounded too: the platform's readiness exec has never returned (its abort signal ignored)
+      // while /healthz answered, and Promise.all then waited forever, holding the boot, its bash command and the run
+      // (production 2026-12-04: a prestart pending 10 minutes until its orphan alarm destroyed the container).
+      await withTimeout(untilExited(both, watch), this.readyTimeoutMs + this.readyWaitSlackMs, "container readiness");
+    } catch (err) {
+      if (!(err instanceof DeadlineError)) throw err;
+      throw new ApiError(
+        504,
+        "container_port_timeout",
+        `camelfs-cf-containerd not ready within ${err.ms} ms: the platform's readiness exec ${execReadyMs ? "returned" : "never returned"}, /healthz ${healthy ? "answered" : "did not answer"}`,
+      );
     } finally {
       settled = true;
     }
@@ -726,7 +758,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       }),
     );
     try {
-      await container.destroy();
+      await this.boundedDestroy(container);
     } catch (err) {
       console.error("camelfs container: orphan destroy failed; retrying", err);
       await this.ctx.storage.setAlarm(Date.now() + CONTAINER_ORPHAN_DESTROY_RETRY_MS);
@@ -1047,9 +1079,27 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   }
 
   /** Owner-driven stop. The orphan alarm stays armed until the destroy succeeded. */
+  /** `container.destroy()`, failing with `504 container_destroy_timeout` when the platform has not answered in time. */
+  private async boundedDestroy(container: Container): Promise<void> {
+    try {
+      await withTimeout(() => container.destroy(), this.destroyDeadlineMs, "container destroy");
+    } catch (err) {
+      if (!(err instanceof DeadlineError)) throw err;
+      console.warn(JSON.stringify({ event: "camelfs_container_destroy_timeout", vmId: this.ctx.id.name ?? null, deadlineMs: err.ms }));
+      throw new ApiError(504, "container_destroy_timeout", `The container did not stop within ${err.ms} ms; it is destroyed later`);
+    }
+  }
+
   async destroyContainer(): Promise<void> {
     if (this.ctx.container?.running) {
-      await this.ctx.container.destroy();
+      try {
+        await this.boundedDestroy(this.ctx.container);
+      } catch (err) {
+        // Still running, or still stopping: the orphan alarm destroys it later rather than leave it billed.
+        const at = Date.now() + CONTAINER_ORPHAN_DESTROY_RETRY_MS;
+        await this.ctx.storage.setAlarm(at).then(() => { this.orphanAlarmAt = at; }, () => {});
+        throw err;
+      }
     }
     this.blobInterceptorRegistered = false;
     this.orphanAlarmAt = null;
@@ -1167,6 +1217,7 @@ export async function prestartContainer(
   /** The instance type the VM runs at, always named (the lineage resolves the default): the container is bound to it. */
   size?: VmSize | null,
   secrets?: EgressSecretsProps | null,
+  prestartDeadlineMs = CONTAINER_PRESTART_DEADLINE_MS,
 ): Promise<{ coldStarted: boolean; bootMs: number; execReadyMs: number; hopMs: number; initMs: number } | null> {
   const ns = env.CAMELFS_CONTAINER_DO;
   if (network && (env.CAMELFS_CONTAINER_URL || !ns)) {
@@ -1186,9 +1237,22 @@ export async function prestartContainer(
   // A container DO is new per VM (its id is the VM's), so it runs this code: it binds and echoes the named size and
   // vault variables.
   const egress = secrets?.bindings.length ? secrets : null;
-  const started = size || egress
-    ? await ns.get(ns.idFromName(vmId)).prestart(vmId, network, environment ?? null, size ?? null, egress)
-    : await ns.get(ns.idFromName(vmId)).prestart(vmId, network, environment ?? null);
+  const stub = ns.get(ns.idFromName(vmId));
+  let started: Awaited<ReturnType<CamelfsContainerDO["prestart"]>>;
+  try {
+    // Every step inside is bounded; this bounds a platform call that never returns, so a boot cannot hang its command.
+    // A closure, not the RPC promise: an RPC promise is callable, and withTimeout would call it with an AbortSignal.
+    started = await withTimeout(
+      () => size || egress
+        ? stub.prestart(vmId, network, environment ?? null, size ?? null, egress)
+        : stub.prestart(vmId, network, environment ?? null),
+      prestartDeadlineMs,
+      "container prestart",
+    ) as Awaited<ReturnType<CamelfsContainerDO["prestart"]>>;
+  } catch (err) {
+    if (!(err instanceof DeadlineError)) throw err;
+    throw new ApiError(504, "container_start_timeout", `The workspace container did not start within ${err.ms} ms`);
+  }
   // A container DO from before environments (or sizes, or vault variables) ignores the field and echoes none: refused,
   // never the bare image, another size, or a VM without its gateway.
   assertSandboxPolicyConfirmed("the workspace container", {
@@ -1228,9 +1292,25 @@ async function readDaemonResponseText(res: Response): Promise<string> {
   }
 }
 
-export async function destroyContainerInstance(env: Env, vmId: string): Promise<void> {
+/**
+ * Destroys a VM's container, bounded: the container DO bounds the platform's destroy itself, and this bounds the call
+ * into it too (a container DO from before that bound, or a call that never returns). Past the deadline it fails with
+ * `504 container_destroy_timeout`; the container's orphan alarm destroys it later.
+ */
+export async function destroyContainerInstance(env: Env, vmId: string, deadlineMs = CONTAINER_DESTROY_DEADLINE_MS + 5_000): Promise<void> {
   if (env.CAMELFS_CONTAINER_DO && !env.CAMELFS_CONTAINER_URL) {
     const stub = env.CAMELFS_CONTAINER_DO.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
-    await (stub as unknown as CamelfsContainerDO).destroyContainer();
+    try {
+      // A closure, not the RPC promise: an RPC promise is callable, and withTimeout would call it with an AbortSignal.
+      await withTimeout(() => (stub as unknown as CamelfsContainerDO).destroyContainer(), deadlineMs, "destroy container");
+    } catch (err) {
+      if (!(err instanceof DeadlineError)) throw err;
+      throw new ApiError(504, "container_destroy_timeout", `The container of ${vmId} did not stop within ${deadlineMs} ms; it is destroyed later`);
+    }
   }
+}
+
+/** `work`, or the container's exit if that comes first (`exited` rejects when the container stops). */
+function untilExited<T>(work: Promise<T>, exited: Promise<never> | undefined): Promise<T> {
+  return exited ? Promise.race([work, exited]) : work;
 }

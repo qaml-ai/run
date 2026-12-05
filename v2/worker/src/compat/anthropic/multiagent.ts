@@ -16,7 +16,7 @@
  */
 import { DELEGATE_TOOL_NAMES, delegateHandleId, definitionOfChildKey, type DelegateRoster } from "../../lib/delegate-roster.ts";
 import { invalid, notSupported } from "./errors.ts";
-import { sessionAgentSnapshot, TOOLSET_TYPE, type Json } from "./mapping.ts";
+import { effectiveToolsetConfigs, sessionAgentSnapshot, TOOLSET_TYPE, type Json } from "./mapping.ts";
 
 export const MULTIAGENT_TYPE = "multiagent_20261001";
 export const COORDINATOR_TYPE = "coordinator";
@@ -171,7 +171,7 @@ export function delegationBlocker(agent: Json): string | null {
     if (t.type === "custom") return `custom tool '${String(t.name)}'`;
     const ask = (c: Json) => (c.permission_policy as Json | undefined)?.type === "always_ask";
     if (t.type === TOOLSET_TYPE) {
-      const c = ((t.configs as Json[]) ?? []).find((x) => x.enabled && ask(x));
+      const c = effectiveToolsetConfigs(t).find((x) => x.enabled && ask(x));
       if (c) return `always_ask on '${String(c.name)}'`;
     } else if (t.type === "mcp_toolset") {
       const def = (t.default_config ?? {}) as Json;

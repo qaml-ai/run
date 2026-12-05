@@ -1,4 +1,5 @@
 import type { Pipeline } from "cloudflare:pipelines";
+import type { VmBootSource } from "./types.ts";
 
 export type CamelRunAnalyticsEventName =
   | "run_completed"
@@ -64,6 +65,39 @@ export interface CamelRunAnalyticsEvent {
   itemCount?: number;
   /** Extra doubles after double11, for events with their own phase split (vm_boot; see logVmBoot). At most 9. */
   phaseMs?: number[];
+  /**
+   * Speed (`SPEED_EVENTS` only; RunUsage spreads them in): double12..15 and blob15..16, see recordCamelRunAnalytics.
+   * firstToolMs and firstTokenMs absent: the run never got there (written as -1).
+   */
+  vmBootMs?: number;
+  environmentWaitMs?: number;
+  firstToolMs?: number;
+  firstTokenMs?: number;
+  vmBootSource?: VmBootSource;
+  vmMsByInstanceType?: Partial<Record<string, number>>;
+}
+
+/** Terminal run events, which carry the speed columns (double12..15, blob15..16). */
+export const SPEED_EVENTS: ReadonlySet<CamelRunAnalyticsEventName> = new Set(["run_completed", "run_failed", "run_cancelled"]);
+
+/** blob15 of a run event that ran no command. Never empty, so `blob15 != ''` selects rows with the speed columns. */
+export const NO_VM_BOOT_SOURCE = "none";
+
+/** The instance type that ran most of the run's VM time (blob16), or "" when it ran none. */
+export function runSandboxSize(vmMsByInstanceType: Partial<Record<string, number>> | undefined): string {
+  let best = "";
+  let bestMs = 0;
+  for (const [size, ms] of Object.entries(vmMsByInstanceType ?? {})) {
+    if (typeof ms === "number" && ms > bestMs) {
+      best = size;
+      bestMs = ms;
+    }
+  }
+  return best;
+}
+
+function msOrNone(value: number | undefined): number {
+  return Number.isFinite(value) && value! >= 0 ? value! : -1;
 }
 
 const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatus> = {
@@ -166,6 +200,9 @@ export type CamelRunAnalyticsRecord = {
   stripe_event_type: string;
   stripe_payment_intent_id: string;
   stripe_object_id: string;
+  /** blob15..16: run events (and canary first_command) from schema version 3; "" elsewhere. */
+  boot_source: string;
+  sandbox_size: string;
   duration_ms: number;
   input_tokens: number;
   output_tokens: number;
@@ -177,11 +214,11 @@ export type CamelRunAnalyticsRecord = {
   files_changed_count: number;
   image_count: number;
   agent_ms: number;
-  /** double12..double20 in order (event-specific: run_report_flush itemCount, vm_boot phaseMs). */
+  /** double12..double20 in order (event-specific: run_report_flush itemCount, vm_boot phaseMs, run events' speed). */
   extra: number[];
 };
 
-export const ANALYTICS_RECORD_SCHEMA_VERSION = 2;
+export const ANALYTICS_RECORD_SCHEMA_VERSION = 3;
 
 /** This isolate's long-term copy sends (`analyticsPipelineStats`); failures are also written to Analytics Engine. */
 const pipelineStats = { sent: 0, failed: 0, lastError: "" as string };
@@ -226,7 +263,14 @@ function pipelineOf(target: AnalyticsTarget): Pipeline<CamelRunAnalyticsRecord> 
  *              cacheWriteTokens, costUsd, vmMs, toolCallCount,
  *              filesChangedCount, imageCount, agentMs.
  * double12..20: event-specific. run_report_flush: double12 = itemCount (reports in the call). vm_boot: phaseMs
- *               (see logVmBoot).
+ *               (see logVmBoot). canary_check first_command: phaseMs (see canary.ts firstCommandCheck).
+ *               run_completed, run_failed, run_cancelled (from 2026-12-04, `SPEED_EVENTS`): double12 = vmBootMs,
+ *               double13 = environmentWaitMs, double14 = firstToolMs, double15 = firstTokenMs (ms from the run's
+ *               start; -1 = never reached).
+ * blob15..16 (run events from 2026-12-04, and canary first_command): blob15 = boot source of the run's first command
+ *               (image, snapshot, warm, unknown, or none when it ran no command; never empty, so `blob15 != ''`
+ *               selects the rows that have these columns), blob16 = sandbox size (instance type, "" without a VM).
+ *               blob11..14 are "" on these rows.
  * String limits below are UTF-8 bytes except errorSummary (240 Unicode
  * characters, at most 960 bytes). The first ten blobs total under 1.8 KiB.
  *
@@ -246,6 +290,8 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
   let point: { indexes: string[]; blobs: string[]; doubles: number[] };
   try {
     const tenantId = clipUtf8(input.tenantId, 96);
+    const runSpeed = SPEED_EVENTS.has(input.event);
+    const speed = runSpeed || input.vmBootSource !== undefined;
     point = {
       indexes: [tenantId],
       blobs: [
@@ -264,7 +310,8 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
           clipUtf8(input.stripeWebhook.eventType, 64),
           clipUtf8(input.stripeWebhook.paymentIntentId, 255),
           clipUtf8(input.stripeWebhook.objectId, 255),
-        ] : []),
+        ] : speed ? ["", "", "", ""] : []),
+        ...(speed ? [clipUtf8(input.vmBootSource || NO_VM_BOOT_SOURCE, 32), clipUtf8(runSandboxSize(input.vmMsByInstanceType), 32)] : []),
       ],
       doubles: [
         finite(input.durationMs),
@@ -280,7 +327,9 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
         finite(input.agentMs),
         ...(input.itemCount !== undefined
           ? [finite(input.itemCount)]
-          : (input.phaseMs ?? []).slice(0, 9).map((v) => finite(v))),
+          : runSpeed
+            ? [finite(input.vmBootMs), finite(input.environmentWaitMs), msOrNone(input.firstToolMs), msOrNone(input.firstTokenMs)]
+            : (input.phaseMs ?? []).slice(0, 9).map((v) => finite(v))),
       ],
     };
   } catch {
@@ -297,7 +346,7 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
 /** The Analytics Engine point as a named record (`CamelRunAnalyticsRecord`). */
 export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] }, now = Date.now()): CamelRunAnalyticsRecord {
   const [event, tenant, agent, run, status, model, code, summary, slug, billing,
-    stripeEventId, stripeEventType, stripePaymentIntentId, stripeObjectId] = point.blobs;
+    stripeEventId, stripeEventType, stripePaymentIntentId, stripeObjectId, bootSource, sandboxSize] = point.blobs;
   const d = point.doubles;
   return {
     schema_version: ANALYTICS_RECORD_SCHEMA_VERSION,
@@ -316,6 +365,8 @@ export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] },
     stripe_event_type: stripeEventType ?? "",
     stripe_payment_intent_id: stripePaymentIntentId ?? "",
     stripe_object_id: stripeObjectId ?? "",
+    boot_source: bootSource ?? "",
+    sandbox_size: sandboxSize ?? "",
     duration_ms: d[0] ?? 0,
     input_tokens: d[1] ?? 0,
     output_tokens: d[2] ?? 0,

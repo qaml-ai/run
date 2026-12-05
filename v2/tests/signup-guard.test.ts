@@ -8,17 +8,17 @@ import { unstable_startWorker } from "wrangler";
 import { assertSignupEmailAllowed, authRateLimitIp, verifyTurnstile, signupMode, enforceAuthRateLimit } from "../worker/src/signup-guard.ts";
 import type { Env } from "../worker/src/types.ts";
 
-test("signup configuration and vendored disposable domains", () => {
+test("signup configuration and vendored disposable domains", async () => {
   assert.equal(signupMode({}), "open");
   assert.equal(signupMode({ SIGNUP_MODE: "open" }), "open");
   assert.equal(signupMode({ SIGNUP_MODE: "oauth_only" }), "oauth_only");
   assert.equal(signupMode({ SIGNUP_MODE: "invite" }), "invite");
   assert.equal(signupMode({ SIGNUP_MODE: "invalid" } as unknown as Env), "open");
-  assertSignupEmailAllowed({}, "person@gmail.com");
-  assert.throws(() => assertSignupEmailAllowed({}, "person@mailinator.com"), /Disposable/);
-  assert.throws(() => assertSignupEmailAllowed({}, "person@sub.mailinator.com"), /Disposable/);
-  assert.throws(() => assertSignupEmailAllowed({ DISPOSABLE_DOMAINS_EXTRA: "temporary.example" }, "person@SUB.TEMPORARY.EXAMPLE"), /Disposable/);
-  assertSignupEmailAllowed({ DISPOSABLE_EMAIL_BLOCK_ENABLED: "false" }, "person@mailinator.com");
+  await assertSignupEmailAllowed({}, "person@gmail.com");
+  await assert.rejects(() => assertSignupEmailAllowed({}, "person@mailinator.com"), /Disposable/);
+  await assert.rejects(() => assertSignupEmailAllowed({}, "person@sub.mailinator.com"), /Disposable/);
+  await assert.rejects(() => assertSignupEmailAllowed({ DISPOSABLE_DOMAINS_EXTRA: "temporary.example" }, "person@SUB.TEMPORARY.EXAMPLE"), /Disposable/);
+  await assertSignupEmailAllowed({ DISPOSABLE_EMAIL_BLOCK_ENABLED: "false" }, "person@mailinator.com");
 });
 
 test("Turnstile verifies success, action and hostname and never logs secrets", async t => {

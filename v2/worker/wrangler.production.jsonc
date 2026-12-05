@@ -1,8 +1,14 @@
 {
   "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "camelrun-v2-prod",
-  "main": "src/index.ts",
-  "minify": true,
+  // Built by scripts/split-build.mjs (run from v2/, as deploys and CI do) into separate ES modules: a cold isolate
+  // parses only the modules it uses (v2/docs/COLD_BOOT.md). The source entry is src/index.ts.
+  "main": ".split/index.js",
+  "build": { "command": "node scripts/split-build.mjs" },
+  "no_bundle": true,
+  "find_additional_modules": true,
+  "base_dir": ".split",
+  "rules": [{ "type": "ESModule", "globs": ["**/*.js"], "fallthrough": false }],
   "compatibility_date": "2026-11-05",
   "compatibility_flags": [
     "nodejs_compat",

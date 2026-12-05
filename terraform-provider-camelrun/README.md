@@ -4,10 +4,14 @@ Manage camelRun as code: agents, definitions, skills, repos, webhooks, channels,
 over camelRun's native `/v2` API (`v2/docs/API_V2.md`). Built on HashiCorp's `terraform-plugin-framework`; needs
 Terraform 1.11 or later (write-only attributes).
 
+**Using it:** the user guide, [`docs/guides/terraform.md`](../docs/guides/terraform.md), says when to use this provider
+and when to use Anthropic's (`anthropics/anthropic`, for Claude Managed Agents configurations), and has the
+local-build steps (`dev_overrides`) to use until the provider is on the Terraform Registry.
+
 ```hcl
 terraform {
   required_providers {
-    camelrun = { source = "camelai/camelrun" }
+    camelrun = { source = "qaml-ai/camelrun" }
   }
 }
 
@@ -21,8 +25,8 @@ resource "camelrun_agent" "support" {
 }
 ```
 
-The source address `camelai/camelrun` is a placeholder until the Registry namespace is chosen (see Publishing):
-`RegistryNamespace` in `internal/provider/provider.go`.
+The source address is `qaml-ai/camelrun` (`RegistryNamespace` in `internal/provider/provider.go`), published from
+the `qaml-ai/terraform-provider-camelrun` mirror; see Publishing.
 
 ## Resources and data sources
 
@@ -92,22 +96,29 @@ for `terraform fmt`). CI fails when they are stale.
 
 ## Publishing
 
-Not done yet; nothing in this repository publishes. To ship it to the Terraform Registry:
+The provider is published to the Terraform Registry as `qaml-ai/camelrun`. The Registry reads only a public GitHub
+repository named `terraform-provider-<name>` with the provider at its root, so this directory is mirrored to
+[`qaml-ai/terraform-provider-camelrun`](https://github.com/qaml-ai/terraform-provider-camelrun).
 
-1. **Repository.** The Registry reads only a public GitHub repository named `terraform-provider-camelrun` with the
-   provider at its root. Create it under the organization that will be the namespace (for `camelai/camelrun`, the
-   GitHub organization `camelai`). The monorepo mirrors this directory there with `.github/workflows/terraform-provider-mirror.yml`:
-   set the repository variable `TERRAFORM_PROVIDER_MIRROR_REPO` (`camelai/terraform-provider-camelrun`) and the
-   secret `TERRAFORM_PROVIDER_MIRROR_DEPLOY_KEY` (a deploy key with write access on the mirror). If the organization
-   is not `qaml-ai`, consider changing the module path in `go.mod` to match the mirror (only `go install` cares).
-2. **Namespace.** Sign in to registry.terraform.io with GitHub, and set `RegistryNamespace` in
-   `internal/provider/provider.go` (and `source` in `examples/` and docs) if it is not `camelai`.
-3. **Signing key.** Make a GPG key (RSA or DSA; the Registry does not take ECC): `gpg --full-generate-key`. Add the
-   ASCII-armored public key to the namespace in the Registry (User settings, Signing keys), and the private key and
-   passphrase to the mirror repository as the secrets `GPG_PRIVATE_KEY` and `PASSPHRASE`.
-4. **Release flow.** `.goreleaser.yml` and `.github/workflows/release.yml` (run in the mirror) build every platform,
-   sign the checksums and publish a GitHub release on a `v*` tag. In the monorepo, tag
-   `terraform-provider-camelrun/v0.1.0` and push it: the mirror workflow pushes `v0.1.0` to the mirror, which
-   releases it.
-5. **Register.** In the Registry, Publish, Provider, choose the mirror repository. The Registry installs a webhook
-   and ingests each new release.
+How it is wired (set up 2026-12-04):
+
+- **Mirror.** `.github/workflows/terraform-provider-mirror.yml` in the monorepo pushes this directory's history to the
+  mirror on every change to `main`, using the repository variable `TERRAFORM_PROVIDER_MIRROR_REPO`
+  (`qaml-ai/terraform-provider-camelrun`) and the secret `TERRAFORM_PROVIDER_MIRROR_DEPLOY_KEY` (a write deploy key on
+  the mirror).
+- **Signing.** The mirror holds `GPG_PRIVATE_KEY` and `PASSPHRASE` (RSA 4096, fingerprint
+  `D6C676250014F1C39D2BD24B485E90DF7A657FE0`). The same public key is registered under the `qaml-ai` namespace's
+  signing keys in the Registry. A backup of the key is kept outside the repository by the maintainers.
+- **Release.** `.goreleaser.yml` and `.github/workflows/release.yml` run in the mirror: on a `v*` tag they test, build
+  every platform, sign the checksums and publish a GitHub release, which the Registry ingests through the webhook it
+  installed when the provider was registered.
+
+To release a new version, tag the monorepo and push the tag; the mirror workflow turns
+`terraform-provider-camelrun/vX.Y.Z` into `vX.Y.Z` on the mirror:
+
+```sh
+git tag terraform-provider-camelrun/v0.1.1 origin/main
+git push origin terraform-provider-camelrun/v0.1.1
+```
+
+Versions follow semver; a breaking schema change needs a major version or a state upgrader.

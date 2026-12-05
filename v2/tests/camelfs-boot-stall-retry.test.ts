@@ -1,0 +1,177 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { after, describe, it } from "node:test";
+
+/**
+ * A container start the platform stalls cannot hang a boot, and costs one retry instead of the command
+ * (production 2026-12-04, the agent sandbox benchmark):
+ * - `sess_28f9af075ee1633ec92aacd2`: the platform's readiness exec never returned while the daemon answered /healthz;
+ *   `Promise.all` waited forever, the prestart stayed pending until its orphan alarm destroyed the container 10 minutes
+ *   later and that alarm ran out of wall time 15 minutes after that (a 1501 s boot; the session sat `in_progress`).
+ * - A texlive second session: port 8080 never ready (120 s), then the failed start's destroy hung 241 s (#1557 bounds
+ *   that); the model's own retry of the command booted in 7.7 s. Total 375.8 s.
+ */
+
+const hooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workers") {
+      return {
+        url: `data:text/javascript,${encodeURIComponent(`
+          export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
+          export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
+          export class RpcTarget {}
+        `)}`,
+        shortCircuit: true,
+      };
+    }
+    if (specifier === "cloudflare:workflows") {
+      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+after(() => hooks.deregister());
+
+const { CamelfsContainerDO, DAEMON_PROTOCOL } = await import("../worker/src/camelfs/container-do.ts");
+const { encodeVmId } = await import("../worker/src/camelfs/objects.ts");
+const { isStalledContainerStart, startHedged } = await import("../worker/src/camelfs/boot-retry.ts");
+const { ApiError } = await import("../worker/src/types.ts");
+
+const never = () => new Promise<never>(() => {});
+
+/** A container DO whose container answers /healthz at once but whose readiness exec never returns. */
+function stalledExecContainerDo() {
+  const vmId = encodeVmId("lin_stalled_exec");
+  const id = { name: vmId, toString: () => "container-id", equals: (other: unknown) => other === id };
+  const data = new Map<string, unknown>();
+  const storage = {
+    async get(key: string) { return data.get(key); },
+    async put(key: string | Record<string, unknown>, value?: unknown) {
+      if (typeof key === "string") data.set(key, value);
+      else for (const [k, v] of Object.entries(key)) data.set(k, v);
+    },
+    async delete(key: string) { return data.delete(key); },
+    async setAlarm() {},
+    async deleteAlarm() {},
+    async getAlarm() { return null; },
+  };
+  let destroyed = 0;
+  const container = {
+    running: false,
+    start() { this.running = true; },
+    monitor: () => never(),
+    // The platform never runs (or never reports) the probe, and ignores the abort signal.
+    exec: () => never(),
+    getTcpPort: () => ({
+      fetch: async () => new Response("ok", { headers: { "X-Camelfs-Daemon-Protocol": String(DAEMON_PROTOCOL) } }),
+    }),
+    interceptOutboundHttp: async () => {},
+    async destroy() { destroyed++; this.running = false; },
+  };
+  const ctx = { id, storage, container, exports: { CamelfsBlobGateway: () => ({}) }, waitUntil() {} };
+  const env = { CAMELFS_CONTAINER_DO: { idFromName: (name: string) => (name === vmId ? id : {}) } };
+  const dobj = new CamelfsContainerDO(ctx as never, env as never);
+  Object.assign(dobj as unknown as Record<string, number>, { readyTimeoutMs: 200, readyWaitSlackMs: 100 });
+  return { dobj, vmId, destroyed: () => destroyed };
+}
+
+const ok = <T>(value: T): PromiseSettledResult<T> => ({ status: "fulfilled", value });
+const no = (reason: unknown): PromiseSettledResult<never> => ({ status: "rejected", reason });
+
+describe("camelFS boot: a stalled container start", () => {
+  it("a readiness exec that never returns fails the prestart (504 container_port_timeout) and destroys the container", async () => {
+    const { dobj, vmId, destroyed } = stalledExecContainerDo();
+    const t0 = Date.now();
+    await assert.rejects(dobj.prestart(vmId, null, null), (err: { code?: string; message?: string }) =>
+      err.code === "container_port_timeout" && /readiness exec never returned, \/healthz answered/.test(err.message ?? ""));
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 2_000, `prestart took ${elapsed} ms: the stalled exec held it`);
+    assert.equal(destroyed(), 1, "the container that never became ready is destroyed");
+  });
+
+  it("recognises the stalls production saw, across the RPC (message only) and as ApiErrors", () => {
+    for (const err of [
+      new Error("camelfs-cf-containerd port 8080 not ready after execReady=0ms: The operation was aborted due to timeout"),
+      new Error("camelfs-cf-containerd not ready within 125000 ms: the platform's readiness exec never returned, /healthz answered"),
+      new Error("internal error; reference = oknkiju400tpjtlfi329pdpn"),
+      new Error("Network connection lost."),
+      new ApiError(504, "container_start_timeout", "The workspace container did not start within 165000 ms"),
+      new ApiError(504, "container_port_timeout", "x"),
+    ]) assert.equal(isStalledContainerStart(err), true, String(err));
+    for (const err of [
+      new ApiError(502, "daemon_protocol_mismatch", "camelfs-cf-containerd answered protocol 7; this Worker needs 8"),
+      new ApiError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network"),
+      new ApiError(429, "abuse_vm_limit", "too many VMs"),
+      new Error("Cloudflare container failed to start: snapshot not found"),
+    ]) assert.equal(isStalledContainerStart(err), false, String(err));
+  });
+
+  type Outcome = [PromiseSettledResult<string>, PromiseSettledResult<string>];
+  /** Runs startHedged over scripted attempts: each answers `outcome` after `ms`. Returns what started and was discarded. */
+  async function hedged(script: Array<{ ms: number; outcome: Outcome }>, hedgeAfterMs = 50) {
+    let n = 0;
+    const log: string[] = [];
+    const r = await startHedged(
+      () => `vm_${n}`,
+      async (vmId) => {
+        const step = script[n++]!;
+        log.push(`start ${vmId}`);
+        await new Promise((res) => setTimeout(res, step.ms));
+        return step.outcome;
+      },
+      async (a, why) => { log.push(`discard ${a.vmId} ${why}`); },
+      hedgeAfterMs,
+    );
+    return { r, log, attempts: n };
+  }
+  const stall = (): Outcome => [ok("admitted"), no(new Error("camelfs-cf-containerd port 8080 not ready after execReady=0ms"))];
+  const ready = (): Outcome => [ok("admitted"), ok("ready")];
+
+  it("starts once more on a new VM id after an early stall, discarding the stalled attempt first", async () => {
+    const { r, log } = await hedged([{ ms: 0, outcome: [ok("admitted"), no(new Error("internal error; reference = abc"))] }, { ms: 0, outcome: ready() }]);
+    assert.deepEqual(log, ["start vm_0", "discard vm_0 stalled", "start vm_1"]);
+    assert.equal(r.vmId, "vm_1");
+    assert.equal(r.retried, true);
+    assert.equal(r.started.status, "fulfilled");
+  });
+
+  it("a start not ready by the hedge gets a second container; the first ready wins and the other is discarded", async () => {
+    // The production shape: the first start never becomes ready (it would fail after 120 s), the second is ready in 1 s.
+    const t0 = Date.now();
+    const { r, log } = await hedged([{ ms: 2_000, outcome: stall() }, { ms: 20, outcome: ready() }]);
+    assert.ok(Date.now() - t0 < 1_000, "the boot waited for the stalled start");
+    assert.deepEqual(log, ["start vm_0", "start vm_1", "discard vm_0 lost_race"]);
+    assert.equal(r.vmId, "vm_1");
+    assert.equal(r.hedged, true);
+    assert.equal(r.started.status, "fulfilled");
+
+    // A slow but healthy first start that answers before the second keeps its VM; the second is discarded.
+    const slow = await hedged([{ ms: 80, outcome: ready() }, { ms: 2_000, outcome: ready() }]);
+    assert.equal(slow.r.vmId, "vm_0");
+    assert.equal(slow.r.retried, false);
+    assert.deepEqual(slow.log, ["start vm_0", "start vm_1", "discard vm_1 lost_race"]);
+  });
+
+  it("never more than two attempts; a failure that is not a stall answers at once; a refused hedge waits for the first", async () => {
+    const protocol = await hedged([{ ms: 0, outcome: [ok("a"), no(new ApiError(502, "daemon_protocol_mismatch", "protocol 7"))] }]);
+    assert.equal(protocol.attempts, 1);
+    assert.equal(protocol.r.started.status, "rejected");
+
+    const refused = await hedged([{ ms: 0, outcome: [no(new ApiError(429, "abuse_vm_limit", "no")), no(new Error("Network connection lost."))] }]);
+    assert.equal(refused.attempts, 1, "a refused admission is the answer, never retried");
+
+    const twice = await hedged([{ ms: 0, outcome: stall() }, { ms: 0, outcome: stall() }, { ms: 0, outcome: ready() }]);
+    assert.equal(twice.attempts, 2, "at most one retry");
+    assert.equal(twice.r.started.status, "rejected");
+    assert.deepEqual(twice.log, ["start vm_0", "discard vm_0 stalled", "start vm_1"], "the last attempt is the caller's to report");
+
+    const bothStall = await hedged([{ ms: 100, outcome: stall() }, { ms: 150, outcome: stall() }]);
+    assert.equal(bothStall.attempts, 2);
+    assert.equal(bothStall.r.vmId, "vm_1");
+    assert.deepEqual(bothStall.log, ["start vm_0", "start vm_1", "discard vm_0 stalled"]);
+
+    const limit = await hedged([{ ms: 150, outcome: ready() }, { ms: 0, outcome: [no(new ApiError(429, "abuse_vm_limit", "no")), ok("started")] }]);
+    assert.equal(limit.r.vmId, "vm_0", "the second container's refused admission does not fail the boot");
+    assert.deepEqual(limit.log, ["start vm_0", "start vm_1", "discard vm_1 lost_race"]);
+  });
+});

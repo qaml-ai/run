@@ -205,10 +205,17 @@ export async function resetAbuseUsage(t: Tenant, reason?:string, operator?:strin
   return (await t.ensureAbuseIdentity()).resetUsage(reason,operator);
 }
 
-export async function admitAbuseVm(t: Tenant, id: string, lineage: string): Promise<void> {
-  const deadline=(await t.ensureAbuseIdentity()).admitVm(id,lineage);
-  if(deadline===null) return;
-  await t.scheduleJob(TENANT_ABUSE_JOB,deadline);
+/**
+ * Admits a VM (quotas, suspension). `vmTimeCounted`: the account's VM time counts toward its new-account quota or its
+ * anomaly checks, so its idle VMs stop at the short idle timeout (camelfs/lineage-do.ts activeIdleTimeoutFor).
+ */
+export async function admitAbuseVm(t: Tenant, id: string, lineage: string): Promise<{ vmTimeCounted: boolean }> {
+  const controls=await t.ensureAbuseIdentity();
+  const deadline=controls.admitVm(id,lineage);
+  const status=controls.status();
+  const vmTimeCounted=status.eligible || status.anomalyEligible;
+  if(deadline!==null) await t.scheduleJob(TENANT_ABUSE_JOB,deadline);
+  return { vmTimeCounted };
 }
 
 export async function finishAbuseVm(t: Tenant, id: string, account = true): Promise<void> { t.abuseControls().finishVm(id,account); }

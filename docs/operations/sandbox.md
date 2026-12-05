@@ -32,7 +32,16 @@ WebAssembly (`quickjs-wasi`).
 
 Each VM is a `CamelfsContainerDO` that owns one Cloudflare Container. It's
 built from `v2/camelfsd/Dockerfile.cf-container`: `node:24-trixie-slim` with
-git, Python, build tools and ripgrep. Production starts it at instance type
+git, Python, build tools and ripgrep.
+
+**Image rollouts make hosts cold.** The first boots on a host after a new image
+digest wait for Cloudflare to bring the image there: on the pilot (2026-12-04,
+24 boots right after each rollout) p90 5.7-9 s and up to 13.5 s, against about
+1 s on a host that already has it. That held when only the daemon's few-MB layer
+was new and the ~600 MB base layers were unchanged (a pinned shared base,
+tried and dropped), so the lever is fewer digests: the deploy rolls the image
+out only for changes that reach it, never for camelfsd's tests, test data,
+docs or scripts. Production starts it at instance type
 `standard-2` by default (an agent's `sandbox.instanceType` picks another). A container is locked to one repo lineage.
 
 **Workspace.** The daemon (`camelfs-cf-containerd`) mounts the committed tree

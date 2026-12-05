@@ -222,6 +222,10 @@ npx wrangler deploy -c ingress/wrangler.mine.jsonc --secrets-file ~/camelrun-sec
   it has it. A Workflow whose name is taken in your account fails the deploy: rename it in your config.
 - Durable Object code updates are deferred (`code_update_strategy`): a running object keeps its old code until it
   sleeps, for up to 24 hours. Keep that setting; it is what lets a deploy not kill running agents and containers.
+- Run `wrangler` from `v2/`. The API Worker's config builds it first (`build.command`: `node scripts/split-build.mjs`)
+  into `worker/.split/`, one ES module per lazily loaded part, and uploads those modules as they are (`no_bundle`):
+  a cold isolate parses only the parts it uses. Keep the `main`, `build`, `no_bundle`, `find_additional_modules`,
+  `base_dir` and `rules` lines of the example as they are.
 - `wrangler deploy --dry-run -c <config> --outdir dist/<name>` builds a Worker without uploading it. For the API
   Worker it builds the container image too, so it needs Docker as well, unless you add `--containers-rollout=none`.
 
@@ -327,6 +331,8 @@ All in the example configs; you only change resource names.
 | `CAMELFS_CONTAINER_INSTANCE` | `standard-2` | The default Containers instance type of a workspace (`standard-1` to `standard-4`), for agents that name none. On a fixed machine (a self-hosted or local daemon) it declares that machine's size, which is reported and billed; the self-host configs set `standard-1` |
 | `CAMELFS_VM_SIZES` | off | `on` starts the workspace of an agent with a `sandbox.instanceType` (the OpenAI facade's `container_size` maps onto it) at that Containers instance type, `standard-1` to `standard-4`, chosen per start under the `durable_object` scheduling policy (one container class serves every size). VM time is billed at Cloudflare's cost for the size. Off, the default is accepted and any other size is `501 instance_type_unsupported` (`400 unsupported_parameter` on the OpenAI facade). Leave it off on a self-hosted workerd (Docker containers) |
 | `CAMELFS_VM_IDLE_TIMEOUT_S` | `60` | Idle seconds before a workspace container is stopped |
+| `CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S` | `300` | Idle seconds before a workspace that ran a command is stopped, for accounts whose VM time no new-account quota or anomaly check counts (funded, staff, operator). New and unfunded accounts keep `CAMELFS_VM_IDLE_TIMEOUT_S`. At most 540 |
+| `CAMELFS_PREWARM` | `on` | `on`: a bash agent's workspace boots when its run starts or it is upserted, alongside the model's first call (skipped after 2 prewarms in a row saw no command; an unused one stops after 30 s, at your cost). `off`: the first bash command boots it |
 | `CAMELFS_TEST_HOOKS` | unset | Test only (the E2E suite's own Worker config): `true` lets a test hold a lineage's next checkpoint at a named step or drop its next delta ack. Never set it in a deployment |
 | `CAMELFS_URL` | `http://127.0.0.1:8790` | An external camelfsd, with `CAMELFS_BACKEND=http` (self-hosting) |
 | `AGENTCORE_COMPAT_ENABLED` | on | `false`, `0`, `off` or `no` answers 404 on the AgentCore routes |
@@ -574,7 +580,8 @@ pages for current rates.
 
 - **Idle**: the Workers Paid plan, plus storage: R2 (media, camelFS blobs) and Durable Object SQLite. No container
   runs while no workspace is in use: a workspace stops `CAMELFS_VM_IDLE_TIMEOUT_S` (60) seconds after its last
-  command.
+  command, or `CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S` (300) for funded accounts. Idle time is yours, not the tenant's: at
+  `standard-2` five idle minutes cost about $0.005.
 - **Running**: Workers requests and CPU, Durable Object requests and duration, and Containers while a workspace runs,
   billed for the instance type's memory, CPU and disk (`standard-2` by default; `CAMELFS_CONTAINER_INSTANCE` picks
   another; with `CAMELFS_VM_SIZES=on`, an agent's `sandbox.instanceType` picks its own).

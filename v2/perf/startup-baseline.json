@@ -1,0 +1,12 @@
+{
+  "config": "worker/wrangler.production.jsonc",
+  "runs": 5,
+  "medianMs": 146.6,
+  "tolerance": 0.25,
+  "baseTolerance": 0.05,
+  "baseSlackMs": 8,
+  "ceilingMs": 700,
+  "measuredOn": "github ubuntu-latest (CI v2-perf job)",
+  "measuredAt": "2026-12-04",
+  "commit": "fa9ed7fd5"
+}

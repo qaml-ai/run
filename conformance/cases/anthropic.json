@@ -1,0 +1,2982 @@
+{
+ "vendor": "anthropic",
+ "sdk": "@anthropic-ai/sdk",
+ "version": "1.17.0",
+ "tag": "sdk-v1.17.0",
+ "commit": "e63850c48d2718df49897f5767f754b91d3d45c2",
+ "cases": [
+  {
+   "id": "beta.agents.create#create-only-required-params",
+   "method": "beta.agents.create",
+   "args": [
+    {
+     "model": {
+      "id": "claude-opus-5-5"
+     },
+     "name": "My First Agent"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.agents.create#create-required-and-optional-params",
+   "method": "beta.agents.create",
+   "args": [
+    {
+     "model": {
+      "id": "claude-opus-5-5",
+      "effort": "high",
+      "inference_geo": "inference_geo",
+      "speed": "standard"
+     },
+     "name": "My First Agent",
+     "description": "A general-purpose starter agent.",
+     "execution_identity": {
+      "role_arn": "arn:aws:iam::228601553692:role/T",
+      "type": "aws_role"
+     },
+     "mcp_servers": [
+      {
+       "name": "example-mcp",
+       "type": "url",
+       "url": "https://example-server.modelcontextprotocol.io/sse"
+      }
+     ],
+     "metadata": {
+      "foo": "bar"
+     },
+     "multiagent": {
+      "type": "multiagent_20261001",
+      "advisor": {
+       "type": "disabled"
+      },
+      "subagents": {
+       "type": "enabled",
+       "inline_agents": {
+        "type": "disabled"
+       },
+       "predefined_agents": [
+        "agent_011CZkYqphY8vELVzwCUpqiQ"
+       ]
+      },
+      "workflows": {
+       "type": "enabled",
+       "inline_agents": {
+        "type": "disabled"
+       },
+       "predefined_agents": [
+        {
+         "id": "agent_011CZkYqphY8vELVzwCUpqiQ",
+         "type": "agent",
+         "version": 1
+        }
+       ]
+      }
+     },
+     "skills": [
+      {
+       "skill_id": "xlsx",
+       "type": "anthropic",
+       "version": "1"
+      }
+     ],
+     "system": "You are a general-purpose agent that can research, write code, run commands, and use connected tools to complete the user's task end to end.",
+     "tools": [
+      {
+       "type": "agent_toolset_20260401",
+       "configs": [
+        {
+         "name": "bash",
+         "enabled": true,
+         "permission_policy": {
+          "type": "always_allow"
+         },
+         "type": "bash"
+        }
+       ],
+       "default_config": {
+        "enabled": true,
+        "permission_policy": {
+         "type": "always_allow"
+        }
+       }
+      }
+     ],
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.agents.retrieve#retrieve",
+   "method": "beta.agents.retrieve",
+   "args": [
+    "agent_011CZkYpogX7uDKUyvBTophP"
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.agents.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.retrieve",
+   "args": [
+    "agent_011CZkYpogX7uDKUyvBTophP",
+    {
+     "version": 0,
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "retrieve: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.update#update",
+   "method": "beta.agents.update",
+   "args": [
+    "agent_011CZkYpogX7uDKUyvBTophP",
+    {}
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "update"
+  },
+  {
+   "id": "beta.agents.list#list",
+   "method": "beta.agents.list",
+   "args": [],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.list",
+   "args": [
+    {
+     "created_at[gte]": "2019-12-27T18:11:19.117Z",
+     "created_at[lte]": "2019-12-27T18:11:19.117Z",
+     "include_archived": true,
+     "limit": 0,
+     "page": "page",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.archive#archive",
+   "method": "beta.agents.archive",
+   "args": [
+    "agent_011CZkYpogX7uDKUyvBTophP"
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "archive"
+  },
+  {
+   "id": "beta.agents.archive#archive-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.archive",
+   "args": [
+    "agent_011CZkYpogX7uDKUyvBTophP",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "archive: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.versions.list#list",
+   "method": "beta.agents.versions.list",
+   "args": [
+    "agent_011CZkYpogX7uDKUyvBTophP"
+   ],
+   "file": "tests/api-resources/beta/agents/versions.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.versions.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.versions.list",
+   "args": [
+    "agent_011CZkYpogX7uDKUyvBTophP",
+    {
+     "limit": 0,
+     "page": "page",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/versions.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.deploymentRuns.retrieve#retrieve",
+   "method": "beta.deploymentRuns.retrieve",
+   "args": [
+    "deployment_run_id"
+   ],
+   "file": "tests/api-resources/beta/deployment-runs.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.deploymentRuns.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+   "method": "beta.deploymentRuns.retrieve",
+   "args": [
+    "deployment_run_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/deployment-runs.test.ts",
+   "test": "retrieve: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.deploymentRuns.list#list",
+   "method": "beta.deploymentRuns.list",
+   "args": [],
+   "file": "tests/api-resources/beta/deployment-runs.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.deploymentRuns.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.deploymentRuns.list",
+   "args": [
+    {
+     "created_at[gt]": "2019-12-27T18:11:19.117Z",
+     "created_at[gte]": "2019-12-27T18:11:19.117Z",
+     "created_at[lt]": "2019-12-27T18:11:19.117Z",
+     "created_at[lte]": "2019-12-27T18:11:19.117Z",
+     "deployment_id": "deployment_id",
+     "has_error": true,
+     "limit": 0,
+     "page": "page",
+     "trigger_type": "schedule",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/deployment-runs.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.deployments.create#create-only-required-params",
+   "method": "beta.deployments.create",
+   "args": [
+    {
+     "agent": {
+      "id": "agent_011CZkYpogX7uDKUyvBTophP",
+      "type": "agent"
+     },
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW",
+     "initial_events": [
+      {
+       "content": [
+        {
+         "text": "Compile yesterday's orders into report.md.",
+         "type": "text"
+        }
+       ],
+       "type": "user.message"
+      }
+     ],
+     "name": "Daily order report"
+    }
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.deployments.create#create-required-and-optional-params",
+   "method": "beta.deployments.create",
+   "args": [
+    {
+     "agent": {
+      "id": "agent_011CZkYpogX7uDKUyvBTophP",
+      "type": "agent",
+      "version": 0
+     },
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW",
+     "initial_events": [
+      {
+       "content": [
+        {
+         "text": "Compile yesterday's orders into report.md.",
+         "type": "text"
+        }
+       ],
+       "type": "user.message"
+      }
+     ],
+     "name": "Daily order report",
+     "budget": {
+      "max_list_cost": {
+       "amount": "2500",
+       "currency": "USD"
+      },
+      "type": "limit"
+     },
+     "description": "description",
+     "metadata": {
+      "foo": "string"
+     },
+     "resources": [
+      {
+       "file_id": "file_011CNha8iCJcU1wXNR6q4V8w",
+       "type": "file",
+       "mount_path": "/uploads/receipt.pdf"
+      }
+     ],
+     "schedule": {
+      "expression": "0 9 * * 1-5",
+      "timezone": "America/Los_Angeles",
+      "type": "cron"
+     },
+     "vault_ids": [
+      "string"
+     ],
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.deployments.retrieve#retrieve",
+   "method": "beta.deployments.retrieve",
+   "args": [
+    "depl_011CZkZcDH3vPqd7xnEfwTai"
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.deployments.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+   "method": "beta.deployments.retrieve",
+   "args": [
+    "depl_011CZkZcDH3vPqd7xnEfwTai",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "retrieve: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.deployments.update#update",
+   "method": "beta.deployments.update",
+   "args": [
+    "depl_011CZkZcDH3vPqd7xnEfwTai",
+    {}
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "update"
+  },
+  {
+   "id": "beta.deployments.list#list",
+   "method": "beta.deployments.list",
+   "args": [],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.deployments.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.deployments.list",
+   "args": [
+    {
+     "agent_id": "agent_id",
+     "created_at[gte]": "2019-12-27T18:11:19.117Z",
+     "created_at[lte]": "2019-12-27T18:11:19.117Z",
+     "include_archived": true,
+     "limit": 0,
+     "page": "page",
+     "status": "active",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.deployments.archive#archive",
+   "method": "beta.deployments.archive",
+   "args": [
+    "depl_011CZkZcDH3vPqd7xnEfwTai"
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "archive"
+  },
+  {
+   "id": "beta.deployments.archive#archive-request-options-and-params-are-passed-correctly",
+   "method": "beta.deployments.archive",
+   "args": [
+    "depl_011CZkZcDH3vPqd7xnEfwTai",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "archive: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.deployments.pause#pause",
+   "method": "beta.deployments.pause",
+   "args": [
+    "depl_011CZkZcDH3vPqd7xnEfwTai"
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "pause"
+  },
+  {
+   "id": "beta.deployments.pause#pause-request-options-and-params-are-passed-correctly",
+   "method": "beta.deployments.pause",
+   "args": [
+    "depl_011CZkZcDH3vPqd7xnEfwTai",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "pause: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.deployments.run#run",
+   "method": "beta.deployments.run",
+   "args": [
+    "depl_011CZkZcDH3vPqd7xnEfwTai"
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "run"
+  },
+  {
+   "id": "beta.deployments.run#run-request-options-and-params-are-passed-correctly",
+   "method": "beta.deployments.run",
+   "args": [
+    "depl_011CZkZcDH3vPqd7xnEfwTai",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "run: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.deployments.unpause#unpause",
+   "method": "beta.deployments.unpause",
+   "args": [
+    "depl_011CZkZcDH3vPqd7xnEfwTai"
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "unpause"
+  },
+  {
+   "id": "beta.deployments.unpause#unpause-request-options-and-params-are-passed-correctly",
+   "method": "beta.deployments.unpause",
+   "args": [
+    "depl_011CZkZcDH3vPqd7xnEfwTai",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/deployments.test.ts",
+   "test": "unpause: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.dreams.create#create-only-required-params",
+   "method": "beta.dreams.create",
+   "args": [
+    {
+     "inputs": [
+      {
+       "memory_store_id": "x",
+       "type": "memory_store"
+      }
+     ],
+     "model": "string"
+    }
+   ],
+   "file": "tests/api-resources/beta/dreams.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.dreams.create#create-required-and-optional-params",
+   "method": "beta.dreams.create",
+   "args": [
+    {
+     "inputs": [
+      {
+       "memory_store_id": "x",
+       "type": "memory_store"
+      }
+     ],
+     "model": "string",
+     "instructions": "x",
+     "output_behavior": {
+      "type": "create_new"
+     },
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/dreams.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.dreams.retrieve#retrieve",
+   "method": "beta.dreams.retrieve",
+   "args": [
+    "dream_id"
+   ],
+   "file": "tests/api-resources/beta/dreams.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.dreams.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+   "method": "beta.dreams.retrieve",
+   "args": [
+    "dream_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/dreams.test.ts",
+   "test": "retrieve: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.dreams.list#list",
+   "method": "beta.dreams.list",
+   "args": [],
+   "file": "tests/api-resources/beta/dreams.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.dreams.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.dreams.list",
+   "args": [
+    {
+     "created_at[gt]": "2019-12-27T18:11:19.117Z",
+     "created_at[lt]": "2019-12-27T18:11:19.117Z",
+     "include_archived": true,
+     "limit": 0,
+     "page": "page",
+     "statuses": [
+      "pending"
+     ],
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/dreams.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.dreams.archive#archive",
+   "method": "beta.dreams.archive",
+   "args": [
+    "dream_id"
+   ],
+   "file": "tests/api-resources/beta/dreams.test.ts",
+   "test": "archive"
+  },
+  {
+   "id": "beta.dreams.archive#archive-request-options-and-params-are-passed-correctly",
+   "method": "beta.dreams.archive",
+   "args": [
+    "dream_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/dreams.test.ts",
+   "test": "archive: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.dreams.cancel#cancel",
+   "method": "beta.dreams.cancel",
+   "args": [
+    "dream_id"
+   ],
+   "file": "tests/api-resources/beta/dreams.test.ts",
+   "test": "cancel"
+  },
+  {
+   "id": "beta.dreams.cancel#cancel-request-options-and-params-are-passed-correctly",
+   "method": "beta.dreams.cancel",
+   "args": [
+    "dream_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/dreams.test.ts",
+   "test": "cancel: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.environments.create#create-only-required-params",
+   "method": "beta.environments.create",
+   "args": [
+    {
+     "name": "python-data-analysis"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/environments.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.environments.create#create-required-and-optional-params",
+   "method": "beta.environments.create",
+   "args": [
+    {
+     "name": "python-data-analysis",
+     "config": {
+      "type": "cloud",
+      "networking": {
+       "type": "limited",
+       "allow_mcp_servers": true,
+       "allow_package_managers": true,
+       "allowed_hosts": [
+        "api.example.com"
+       ]
+      },
+      "packages": {
+       "apt": [
+        "string"
+       ],
+       "cargo": [
+        "string"
+       ],
+       "gem": [
+        "string"
+       ],
+       "go": [
+        "string"
+       ],
+       "npm": [
+        "string"
+       ],
+       "pip": [
+        "pandas",
+        "numpy"
+       ],
+       "type": "packages"
+      }
+     },
+     "description": "Python environment with data-analysis packages.",
+     "metadata": {
+      "foo": "string"
+     },
+     "scope": "organization",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/environments.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.environments.retrieve#retrieve",
+   "method": "beta.environments.retrieve",
+   "args": [
+    "env_011CZkZ9X2dpNyB7HsEFoRfW"
+   ],
+   "file": "tests/api-resources/beta/environments/environments.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.environments.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+   "method": "beta.environments.retrieve",
+   "args": [
+    "env_011CZkZ9X2dpNyB7HsEFoRfW",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/environments.test.ts",
+   "test": "retrieve: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.environments.update#update",
+   "method": "beta.environments.update",
+   "args": [
+    "env_011CZkZ9X2dpNyB7HsEFoRfW",
+    {}
+   ],
+   "file": "tests/api-resources/beta/environments/environments.test.ts",
+   "test": "update"
+  },
+  {
+   "id": "beta.environments.list#list",
+   "method": "beta.environments.list",
+   "args": [],
+   "file": "tests/api-resources/beta/environments/environments.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.environments.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.environments.list",
+   "args": [
+    {
+     "include_archived": true,
+     "limit": 1,
+     "page": "page",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/environments.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.environments.delete#delete",
+   "method": "beta.environments.delete",
+   "args": [
+    "env_011CZkZ9X2dpNyB7HsEFoRfW"
+   ],
+   "file": "tests/api-resources/beta/environments/environments.test.ts",
+   "test": "delete"
+  },
+  {
+   "id": "beta.environments.delete#delete-request-options-and-params-are-passed-correctly",
+   "method": "beta.environments.delete",
+   "args": [
+    "env_011CZkZ9X2dpNyB7HsEFoRfW",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/environments.test.ts",
+   "test": "delete: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.environments.archive#archive",
+   "method": "beta.environments.archive",
+   "args": [
+    "env_011CZkZ9X2dpNyB7HsEFoRfW"
+   ],
+   "file": "tests/api-resources/beta/environments/environments.test.ts",
+   "test": "archive"
+  },
+  {
+   "id": "beta.environments.archive#archive-request-options-and-params-are-passed-correctly",
+   "method": "beta.environments.archive",
+   "args": [
+    "env_011CZkZ9X2dpNyB7HsEFoRfW",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/environments.test.ts",
+   "test": "archive: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.environments.work.retrieve#retrieve-only-required-params",
+   "method": "beta.environments.work.retrieve",
+   "args": [
+    "work_id",
+    {
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.environments.work.retrieve#retrieve-required-and-optional-params",
+   "method": "beta.environments.work.retrieve",
+   "args": [
+    "work_id",
+    {
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "retrieve: required and optional params"
+  },
+  {
+   "id": "beta.environments.work.update#update-only-required-params",
+   "method": "beta.environments.work.update",
+   "args": [
+    "work_id",
+    {
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW",
+     "metadata": {
+      "foo": "string"
+     }
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "update: only required params"
+  },
+  {
+   "id": "beta.environments.work.update#update-required-and-optional-params",
+   "method": "beta.environments.work.update",
+   "args": [
+    "work_id",
+    {
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW",
+     "metadata": {
+      "foo": "string"
+     },
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "update: required and optional params"
+  },
+  {
+   "id": "beta.environments.work.list#list",
+   "method": "beta.environments.work.list",
+   "args": [
+    "env_011CZkZ9X2dpNyB7HsEFoRfW"
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.environments.work.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.environments.work.list",
+   "args": [
+    "env_011CZkZ9X2dpNyB7HsEFoRfW",
+    {
+     "limit": 1,
+     "page": "page",
+     "betas": [
+      "computer-use-2024-10-22"
+     ]
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.environments.work.ack#ack-only-required-params",
+   "method": "beta.environments.work.ack",
+   "args": [
+    "work_id",
+    {
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "ack: only required params"
+  },
+  {
+   "id": "beta.environments.work.ack#ack-required-and-optional-params",
+   "method": "beta.environments.work.ack",
+   "args": [
+    "work_id",
+    {
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW",
+     "betas": [
+      "computer-use-2024-10-22"
+     ]
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "ack: required and optional params"
+  },
+  {
+   "id": "beta.environments.work.heartbeat#heartbeat-only-required-params",
+   "method": "beta.environments.work.heartbeat",
+   "args": [
+    "work_id",
+    {
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "heartbeat: only required params"
+  },
+  {
+   "id": "beta.environments.work.heartbeat#heartbeat-required-and-optional-params",
+   "method": "beta.environments.work.heartbeat",
+   "args": [
+    "work_id",
+    {
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW",
+     "desired_ttl_seconds": 0,
+     "expected_last_heartbeat": "expected_last_heartbeat",
+     "betas": [
+      "computer-use-2024-10-22"
+     ]
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "heartbeat: required and optional params"
+  },
+  {
+   "id": "beta.environments.work.poll#poll",
+   "method": "beta.environments.work.poll",
+   "args": [
+    "env_011CZkZ9X2dpNyB7HsEFoRfW"
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "poll"
+  },
+  {
+   "id": "beta.environments.work.poll#poll-request-options-and-params-are-passed-correctly",
+   "method": "beta.environments.work.poll",
+   "args": [
+    "env_011CZkZ9X2dpNyB7HsEFoRfW",
+    {
+     "block_ms": 1,
+     "reclaim_older_than_ms": 1,
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "Anthropic-Worker-ID": "Anthropic-Worker-ID"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "poll: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.environments.work.stats#stats",
+   "method": "beta.environments.work.stats",
+   "args": [
+    "env_011CZkZ9X2dpNyB7HsEFoRfW"
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "stats"
+  },
+  {
+   "id": "beta.environments.work.stats#stats-request-options-and-params-are-passed-correctly",
+   "method": "beta.environments.work.stats",
+   "args": [
+    "env_011CZkZ9X2dpNyB7HsEFoRfW",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "stats: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.environments.work.stop#stop-only-required-params",
+   "method": "beta.environments.work.stop",
+   "args": [
+    "work_id",
+    {
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "stop: only required params"
+  },
+  {
+   "id": "beta.environments.work.stop#stop-required-and-optional-params",
+   "method": "beta.environments.work.stop",
+   "args": [
+    "work_id",
+    {
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW",
+     "force": true,
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/environments/work.test.ts",
+   "test": "stop: required and optional params"
+  },
+  {
+   "id": "beta.files.list#list",
+   "method": "beta.files.list",
+   "args": [],
+   "file": "tests/api-resources/beta/files.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.files.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.files.list",
+   "args": [
+    {
+     "ids": [
+      "string"
+     ],
+     "limit": 1,
+     "page": "page",
+     "scope_id": "scope_id",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/files.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.files.delete#delete",
+   "method": "beta.files.delete",
+   "args": [
+    "file_id"
+   ],
+   "file": "tests/api-resources/beta/files.test.ts",
+   "test": "delete"
+  },
+  {
+   "id": "beta.files.delete#delete-request-options-and-params-are-passed-correctly",
+   "method": "beta.files.delete",
+   "args": [
+    "file_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/files.test.ts",
+   "test": "delete: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.files.download#download-request-options-and-params-are-passed-correctly",
+   "method": "beta.files.download",
+   "args": [
+    "file_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/files.test.ts",
+   "test": "download: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.files.retrieveMetadata#retrievemetadata",
+   "method": "beta.files.retrieveMetadata",
+   "args": [
+    "file_id"
+   ],
+   "file": "tests/api-resources/beta/files.test.ts",
+   "test": "retrieveMetadata"
+  },
+  {
+   "id": "beta.files.retrieveMetadata#retrievemetadata-request-options-and-params-are-passed-correctly",
+   "method": "beta.files.retrieveMetadata",
+   "args": [
+    "file_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/files.test.ts",
+   "test": "retrieveMetadata: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.files.upload#upload-only-required-params",
+   "method": "beta.files.upload",
+   "args": [
+    {
+     "file": {
+      "$file": {
+       "content": "Example data",
+       "name": "README.md"
+      }
+     }
+    }
+   ],
+   "file": "tests/api-resources/beta/files.test.ts",
+   "test": "upload: only required params"
+  },
+  {
+   "id": "beta.files.upload#upload-required-and-optional-params",
+   "method": "beta.files.upload",
+   "args": [
+    {
+     "file": {
+      "$file": {
+       "content": "Example data",
+       "name": "README.md"
+      }
+     },
+     "expires_in_seconds": 3600,
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/files.test.ts",
+   "test": "upload: required and optional params"
+  },
+  {
+   "id": "beta.memoryStores.memories.create#create-only-required-params",
+   "method": "beta.memoryStores.memories.create",
+   "args": [
+    "memory_store_id",
+    {
+     "content": "content",
+     "path": "/P"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.memoryStores.memories.create#create-required-and-optional-params",
+   "method": "beta.memoryStores.memories.create",
+   "args": [
+    "memory_store_id",
+    {
+     "content": "content",
+     "path": "/P",
+     "view": "basic",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.memoryStores.memories.retrieve#retrieve-only-required-params",
+   "method": "beta.memoryStores.memories.retrieve",
+   "args": [
+    "memory_id",
+    {
+     "memory_store_id": "memory_store_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.memoryStores.memories.retrieve#retrieve-required-and-optional-params",
+   "method": "beta.memoryStores.memories.retrieve",
+   "args": [
+    "memory_id",
+    {
+     "memory_store_id": "memory_store_id",
+     "view": "basic",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+   "test": "retrieve: required and optional params"
+  },
+  {
+   "id": "beta.memoryStores.memories.update#update-only-required-params",
+   "method": "beta.memoryStores.memories.update",
+   "args": [
+    "memory_id",
+    {
+     "memory_store_id": "memory_store_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+   "test": "update: only required params"
+  },
+  {
+   "id": "beta.memoryStores.memories.update#update-required-and-optional-params",
+   "method": "beta.memoryStores.memories.update",
+   "args": [
+    "memory_id",
+    {
+     "memory_store_id": "memory_store_id",
+     "view": "basic",
+     "content": "content",
+     "path": "/P",
+     "precondition": {
+      "type": "content_sha256",
+      "content_sha256": "210b9798eb53baa4e69d31c1071cf03d212b8ad0ca30cf321e0ea82e120aac26"
+     },
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+   "test": "update: required and optional params"
+  },
+  {
+   "id": "beta.memoryStores.memories.list#list",
+   "method": "beta.memoryStores.memories.list",
+   "args": [
+    "memory_store_id"
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.memoryStores.memories.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.memoryStores.memories.list",
+   "args": [
+    "memory_store_id",
+    {
+     "depth": 0,
+     "limit": 0,
+     "page": "page",
+     "path_prefix": "path_prefix",
+     "view": "basic",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.memoryStores.memories.delete#delete-only-required-params",
+   "method": "beta.memoryStores.memories.delete",
+   "args": [
+    "memory_id",
+    {
+     "memory_store_id": "memory_store_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+   "test": "delete: only required params"
+  },
+  {
+   "id": "beta.memoryStores.memories.delete#delete-required-and-optional-params",
+   "method": "beta.memoryStores.memories.delete",
+   "args": [
+    "memory_id",
+    {
+     "memory_store_id": "memory_store_id",
+     "expected_content_sha256": "expected_content_sha256",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memories.test.ts",
+   "test": "delete: required and optional params"
+  },
+  {
+   "id": "beta.memoryStores.create#create-only-required-params",
+   "method": "beta.memoryStores.create",
+   "args": [
+    {
+     "name": "x"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.memoryStores.create#create-required-and-optional-params",
+   "method": "beta.memoryStores.create",
+   "args": [
+    {
+     "name": "x",
+     "description": "description",
+     "metadata": {
+      "foo": "string"
+     },
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.memoryStores.retrieve#retrieve",
+   "method": "beta.memoryStores.retrieve",
+   "args": [
+    "memory_store_id"
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.memoryStores.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+   "method": "beta.memoryStores.retrieve",
+   "args": [
+    "memory_store_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+   "test": "retrieve: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.memoryStores.update#update",
+   "method": "beta.memoryStores.update",
+   "args": [
+    "memory_store_id",
+    {}
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+   "test": "update"
+  },
+  {
+   "id": "beta.memoryStores.list#list",
+   "method": "beta.memoryStores.list",
+   "args": [],
+   "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.memoryStores.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.memoryStores.list",
+   "args": [
+    {
+     "created_at[gte]": "2019-12-27T18:11:19.117Z",
+     "created_at[lte]": "2019-12-27T18:11:19.117Z",
+     "include_archived": true,
+     "limit": 0,
+     "page": "page",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.memoryStores.delete#delete",
+   "method": "beta.memoryStores.delete",
+   "args": [
+    "memory_store_id"
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+   "test": "delete"
+  },
+  {
+   "id": "beta.memoryStores.delete#delete-request-options-and-params-are-passed-correctly",
+   "method": "beta.memoryStores.delete",
+   "args": [
+    "memory_store_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+   "test": "delete: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.memoryStores.archive#archive",
+   "method": "beta.memoryStores.archive",
+   "args": [
+    "memory_store_id"
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+   "test": "archive"
+  },
+  {
+   "id": "beta.memoryStores.archive#archive-request-options-and-params-are-passed-correctly",
+   "method": "beta.memoryStores.archive",
+   "args": [
+    "memory_store_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-stores.test.ts",
+   "test": "archive: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.memoryStores.memoryVersions.retrieve#retrieve-only-required-params",
+   "method": "beta.memoryStores.memoryVersions.retrieve",
+   "args": [
+    "memory_version_id",
+    {
+     "memory_store_id": "memory_store_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.memoryStores.memoryVersions.retrieve#retrieve-required-and-optional-params",
+   "method": "beta.memoryStores.memoryVersions.retrieve",
+   "args": [
+    "memory_version_id",
+    {
+     "memory_store_id": "memory_store_id",
+     "view": "basic",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
+   "test": "retrieve: required and optional params"
+  },
+  {
+   "id": "beta.memoryStores.memoryVersions.list#list",
+   "method": "beta.memoryStores.memoryVersions.list",
+   "args": [
+    "memory_store_id"
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.memoryStores.memoryVersions.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.memoryStores.memoryVersions.list",
+   "args": [
+    "memory_store_id",
+    {
+     "api_key_id": "api_key_id",
+     "created_at[gte]": "2019-12-27T18:11:19.117Z",
+     "created_at[lte]": "2019-12-27T18:11:19.117Z",
+     "limit": 0,
+     "memory_id": "memory_id",
+     "operation": "created",
+     "page": "page",
+     "service_account_id": "service_account_id",
+     "session_id": "session_id",
+     "view": "basic",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.memoryStores.memoryVersions.redact#redact-only-required-params",
+   "method": "beta.memoryStores.memoryVersions.redact",
+   "args": [
+    "memory_version_id",
+    {
+     "memory_store_id": "memory_store_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
+   "test": "redact: only required params"
+  },
+  {
+   "id": "beta.memoryStores.memoryVersions.redact#redact-required-and-optional-params",
+   "method": "beta.memoryStores.memoryVersions.redact",
+   "args": [
+    "memory_version_id",
+    {
+     "memory_store_id": "memory_store_id",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
+   "test": "redact: required and optional params"
+  },
+  {
+   "id": "beta.sessions.events.list#list",
+   "method": "beta.sessions.events.list",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7"
+   ],
+   "file": "tests/api-resources/beta/sessions/events.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.sessions.events.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.sessions.events.list",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7",
+    {
+     "created_at[gt]": "2019-12-27T18:11:19.117Z",
+     "created_at[gte]": "2019-12-27T18:11:19.117Z",
+     "created_at[lt]": "2019-12-27T18:11:19.117Z",
+     "created_at[lte]": "2019-12-27T18:11:19.117Z",
+     "limit": 0,
+     "order": "asc",
+     "page": "page",
+     "types": [
+      "user.message"
+     ],
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/events.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.sessions.events.send#send-only-required-params",
+   "method": "beta.sessions.events.send",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7",
+    {
+     "events": [
+      {
+       "content": [
+        {
+         "text": "Where is my order #1234?",
+         "type": "text"
+        }
+       ],
+       "type": "user.message"
+      }
+     ]
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/events.test.ts",
+   "test": "send: only required params"
+  },
+  {
+   "id": "beta.sessions.events.send#send-required-and-optional-params",
+   "method": "beta.sessions.events.send",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7",
+    {
+     "events": [
+      {
+       "content": [
+        {
+         "text": "Where is my order #1234?",
+         "type": "text"
+        }
+       ],
+       "type": "user.message"
+      }
+     ],
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/events.test.ts",
+   "test": "send: required and optional params"
+  },
+  {
+   "id": "beta.sessions.events.stream#stream",
+   "method": "beta.sessions.events.stream",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7"
+   ],
+   "file": "tests/api-resources/beta/sessions/events.test.ts",
+   "test": "stream"
+  },
+  {
+   "id": "beta.sessions.events.stream#stream-request-options-and-params-are-passed-correctly",
+   "method": "beta.sessions.events.stream",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7",
+    {
+     "event_deltas": [
+      "agent.message"
+     ],
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/events.test.ts",
+   "test": "stream: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.sessions.resources.retrieve#retrieve-only-required-params",
+   "method": "beta.sessions.resources.retrieve",
+   "args": [
+    "sesrsc_011CZkZBJq5dWxk9fVLNcPht",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/resources.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.sessions.resources.retrieve#retrieve-required-and-optional-params",
+   "method": "beta.sessions.resources.retrieve",
+   "args": [
+    "sesrsc_011CZkZBJq5dWxk9fVLNcPht",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/resources.test.ts",
+   "test": "retrieve: required and optional params"
+  },
+  {
+   "id": "beta.sessions.resources.update#update-only-required-params",
+   "method": "beta.sessions.resources.update",
+   "args": [
+    "sesrsc_011CZkZBJq5dWxk9fVLNcPht",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7",
+     "authorization_token": "ghp_exampletoken"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/resources.test.ts",
+   "test": "update: only required params"
+  },
+  {
+   "id": "beta.sessions.resources.update#update-required-and-optional-params",
+   "method": "beta.sessions.resources.update",
+   "args": [
+    "sesrsc_011CZkZBJq5dWxk9fVLNcPht",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7",
+     "authorization_token": "ghp_exampletoken",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/resources.test.ts",
+   "test": "update: required and optional params"
+  },
+  {
+   "id": "beta.sessions.resources.list#list",
+   "method": "beta.sessions.resources.list",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7"
+   ],
+   "file": "tests/api-resources/beta/sessions/resources.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.sessions.resources.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.sessions.resources.list",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7",
+    {
+     "limit": 0,
+     "page": "page",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/resources.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.sessions.resources.delete#delete-only-required-params",
+   "method": "beta.sessions.resources.delete",
+   "args": [
+    "sesrsc_011CZkZBJq5dWxk9fVLNcPht",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/resources.test.ts",
+   "test": "delete: only required params"
+  },
+  {
+   "id": "beta.sessions.resources.delete#delete-required-and-optional-params",
+   "method": "beta.sessions.resources.delete",
+   "args": [
+    "sesrsc_011CZkZBJq5dWxk9fVLNcPht",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/resources.test.ts",
+   "test": "delete: required and optional params"
+  },
+  {
+   "id": "beta.sessions.resources.add#add-only-required-params",
+   "method": "beta.sessions.resources.add",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7",
+    {
+     "file_id": "file_011CNha8iCJcU1wXNR6q4V8w",
+     "type": "file"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/resources.test.ts",
+   "test": "add: only required params"
+  },
+  {
+   "id": "beta.sessions.resources.add#add-required-and-optional-params",
+   "method": "beta.sessions.resources.add",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7",
+    {
+     "file_id": "file_011CNha8iCJcU1wXNR6q4V8w",
+     "type": "file",
+     "mount_path": "/uploads/receipt.pdf",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/resources.test.ts",
+   "test": "add: required and optional params"
+  },
+  {
+   "id": "beta.sessions.create#create-only-required-params",
+   "method": "beta.sessions.create",
+   "args": [
+    {
+     "agent": "agent_011CZkYpogX7uDKUyvBTophP",
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.sessions.create#create-required-and-optional-params",
+   "method": "beta.sessions.create",
+   "args": [
+    {
+     "agent": "agent_011CZkYpogX7uDKUyvBTophP",
+     "environment_id": "env_011CZkZ9X2dpNyB7HsEFoRfW",
+     "budget": {
+      "max_list_cost": {
+       "amount": "2500",
+       "currency": "USD"
+      },
+      "type": "limit"
+     },
+     "initial_events": [
+      {
+       "content": [
+        {
+         "text": "Where is my order #1234?",
+         "type": "text"
+        }
+       ],
+       "type": "user.message"
+      }
+     ],
+     "metadata": {
+      "foo": "string"
+     },
+     "resources": [
+      {
+       "file_id": "file_011CNha8iCJcU1wXNR6q4V8w",
+       "type": "file",
+       "mount_path": "/uploads/receipt.pdf"
+      }
+     ],
+     "title": "Order #1234 inquiry",
+     "vault_ids": [
+      "string"
+     ],
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.sessions.retrieve#retrieve",
+   "method": "beta.sessions.retrieve",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7"
+   ],
+   "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.sessions.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+   "method": "beta.sessions.retrieve",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+   "test": "retrieve: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.sessions.update#update",
+   "method": "beta.sessions.update",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7",
+    {}
+   ],
+   "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+   "test": "update"
+  },
+  {
+   "id": "beta.sessions.list#list",
+   "method": "beta.sessions.list",
+   "args": [],
+   "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.sessions.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.sessions.list",
+   "args": [
+    {
+     "agent_id": "agent_id",
+     "agent_version": 0,
+     "created_at[gt]": "2019-12-27T18:11:19.117Z",
+     "created_at[gte]": "2019-12-27T18:11:19.117Z",
+     "created_at[lt]": "2019-12-27T18:11:19.117Z",
+     "created_at[lte]": "2019-12-27T18:11:19.117Z",
+     "deployment_id": "deployment_id",
+     "include_archived": true,
+     "limit": 0,
+     "memory_store_id": "memory_store_id",
+     "order": "asc",
+     "page": "page",
+     "statuses": [
+      "rescheduling"
+     ],
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.sessions.delete#delete",
+   "method": "beta.sessions.delete",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7"
+   ],
+   "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+   "test": "delete"
+  },
+  {
+   "id": "beta.sessions.delete#delete-request-options-and-params-are-passed-correctly",
+   "method": "beta.sessions.delete",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+   "test": "delete: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.sessions.archive#archive",
+   "method": "beta.sessions.archive",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7"
+   ],
+   "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+   "test": "archive"
+  },
+  {
+   "id": "beta.sessions.archive#archive-request-options-and-params-are-passed-correctly",
+   "method": "beta.sessions.archive",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/sessions.test.ts",
+   "test": "archive: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.sessions.threads.events.list#list-only-required-params",
+   "method": "beta.sessions.threads.events.list",
+   "args": [
+    "sthr_011CZkZVWa6oJjw1rgXZpnBt",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/threads/events.test.ts",
+   "test": "list: only required params"
+  },
+  {
+   "id": "beta.sessions.threads.events.list#list-required-and-optional-params",
+   "method": "beta.sessions.threads.events.list",
+   "args": [
+    "sthr_011CZkZVWa6oJjw1rgXZpnBt",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7",
+     "limit": 0,
+     "page": "page",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/threads/events.test.ts",
+   "test": "list: required and optional params"
+  },
+  {
+   "id": "beta.sessions.threads.events.stream#stream-only-required-params",
+   "method": "beta.sessions.threads.events.stream",
+   "args": [
+    "sthr_011CZkZVWa6oJjw1rgXZpnBt",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/threads/events.test.ts",
+   "test": "stream: only required params"
+  },
+  {
+   "id": "beta.sessions.threads.events.stream#stream-required-and-optional-params",
+   "method": "beta.sessions.threads.events.stream",
+   "args": [
+    "sthr_011CZkZVWa6oJjw1rgXZpnBt",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7",
+     "event_deltas": [
+      "agent.message"
+     ],
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/threads/events.test.ts",
+   "test": "stream: required and optional params"
+  },
+  {
+   "id": "beta.sessions.threads.retrieve#retrieve-only-required-params",
+   "method": "beta.sessions.threads.retrieve",
+   "args": [
+    "sthr_011CZkZVWa6oJjw1rgXZpnBt",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.sessions.threads.retrieve#retrieve-required-and-optional-params",
+   "method": "beta.sessions.threads.retrieve",
+   "args": [
+    "sthr_011CZkZVWa6oJjw1rgXZpnBt",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
+   "test": "retrieve: required and optional params"
+  },
+  {
+   "id": "beta.sessions.threads.list#list",
+   "method": "beta.sessions.threads.list",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7"
+   ],
+   "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.sessions.threads.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.sessions.threads.list",
+   "args": [
+    "sesn_011CZkZAtmR3yMPDzynEDxu7",
+    {
+     "limit": 0,
+     "page": "page",
+     "statuses": [
+      "running"
+     ],
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.sessions.threads.archive#archive-only-required-params",
+   "method": "beta.sessions.threads.archive",
+   "args": [
+    "sthr_011CZkZVWa6oJjw1rgXZpnBt",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
+   "test": "archive: only required params"
+  },
+  {
+   "id": "beta.sessions.threads.archive#archive-required-and-optional-params",
+   "method": "beta.sessions.threads.archive",
+   "args": [
+    "sthr_011CZkZVWa6oJjw1rgXZpnBt",
+    {
+     "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
+   "test": "archive: required and optional params"
+  },
+  {
+   "id": "beta.skills.create#create-only-required-params",
+   "method": "beta.skills.create",
+   "args": [
+    {
+     "files": [
+      {
+       "$file": {
+        "content": "Example data",
+        "name": "README.md"
+       }
+      }
+     ]
+    }
+   ],
+   "file": "tests/api-resources/beta/skills/skills.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.skills.create#create-required-and-optional-params",
+   "method": "beta.skills.create",
+   "args": [
+    {
+     "files": [
+      {
+       "$file": {
+        "content": "Example data",
+        "name": "README.md"
+       }
+      }
+     ],
+     "display_name": "display_name",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/skills/skills.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.skills.retrieve#retrieve",
+   "method": "beta.skills.retrieve",
+   "args": [
+    "skill_id"
+   ],
+   "file": "tests/api-resources/beta/skills/skills.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.skills.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+   "method": "beta.skills.retrieve",
+   "args": [
+    "skill_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/skills/skills.test.ts",
+   "test": "retrieve: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.skills.list#list",
+   "method": "beta.skills.list",
+   "args": [],
+   "file": "tests/api-resources/beta/skills/skills.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.skills.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.skills.list",
+   "args": [
+    {
+     "limit": 1,
+     "page": "page",
+     "source": "source",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/skills/skills.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.skills.delete#delete",
+   "method": "beta.skills.delete",
+   "args": [
+    "skill_id"
+   ],
+   "file": "tests/api-resources/beta/skills/skills.test.ts",
+   "test": "delete"
+  },
+  {
+   "id": "beta.skills.delete#delete-request-options-and-params-are-passed-correctly",
+   "method": "beta.skills.delete",
+   "args": [
+    "skill_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/skills/skills.test.ts",
+   "test": "delete: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.skills.versions.create#create-only-required-params",
+   "method": "beta.skills.versions.create",
+   "args": [
+    "skill_id",
+    {
+     "files": [
+      {
+       "$file": {
+        "content": "Example data",
+        "name": "README.md"
+       }
+      }
+     ]
+    }
+   ],
+   "file": "tests/api-resources/beta/skills/versions.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.skills.versions.create#create-required-and-optional-params",
+   "method": "beta.skills.versions.create",
+   "args": [
+    "skill_id",
+    {
+     "files": [
+      {
+       "$file": {
+        "content": "Example data",
+        "name": "README.md"
+       }
+      }
+     ],
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/skills/versions.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.skills.versions.retrieve#retrieve-only-required-params",
+   "method": "beta.skills.versions.retrieve",
+   "args": [
+    "version",
+    {
+     "skill_id": "skill_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/skills/versions.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.skills.versions.retrieve#retrieve-required-and-optional-params",
+   "method": "beta.skills.versions.retrieve",
+   "args": [
+    "version",
+    {
+     "skill_id": "skill_id",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/skills/versions.test.ts",
+   "test": "retrieve: required and optional params"
+  },
+  {
+   "id": "beta.skills.versions.list#list",
+   "method": "beta.skills.versions.list",
+   "args": [
+    "skill_id"
+   ],
+   "file": "tests/api-resources/beta/skills/versions.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.skills.versions.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.skills.versions.list",
+   "args": [
+    "skill_id",
+    {
+     "limit": 1,
+     "page": "page",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/skills/versions.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.skills.versions.delete#delete-only-required-params",
+   "method": "beta.skills.versions.delete",
+   "args": [
+    "version",
+    {
+     "skill_id": "skill_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/skills/versions.test.ts",
+   "test": "delete: only required params"
+  },
+  {
+   "id": "beta.skills.versions.delete#delete-required-and-optional-params",
+   "method": "beta.skills.versions.delete",
+   "args": [
+    "version",
+    {
+     "skill_id": "skill_id",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/skills/versions.test.ts",
+   "test": "delete: required and optional params"
+  },
+  {
+   "id": "beta.skills.versions.download#download-required-and-optional-params",
+   "method": "beta.skills.versions.download",
+   "args": [
+    "version",
+    {
+     "skill_id": "skill_id",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/skills/versions.test.ts",
+   "test": "download: required and optional params"
+  },
+  {
+   "id": "beta.tunnels.certificates.create#create-only-required-params",
+   "method": "beta.tunnels.certificates.create",
+   "args": [
+    "tunnel_id",
+    {
+     "ca_certificate_pem": "ca_certificate_pem"
+    }
+   ],
+   "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.tunnels.certificates.create#create-required-and-optional-params",
+   "method": "beta.tunnels.certificates.create",
+   "args": [
+    "tunnel_id",
+    {
+     "ca_certificate_pem": "ca_certificate_pem",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.tunnels.certificates.retrieve#retrieve-only-required-params",
+   "method": "beta.tunnels.certificates.retrieve",
+   "args": [
+    "certificate_id",
+    {
+     "tunnel_id": "tunnel_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.tunnels.certificates.retrieve#retrieve-required-and-optional-params",
+   "method": "beta.tunnels.certificates.retrieve",
+   "args": [
+    "certificate_id",
+    {
+     "tunnel_id": "tunnel_id",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+   "test": "retrieve: required and optional params"
+  },
+  {
+   "id": "beta.tunnels.certificates.list#list",
+   "method": "beta.tunnels.certificates.list",
+   "args": [
+    "tunnel_id"
+   ],
+   "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.tunnels.certificates.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.tunnels.certificates.list",
+   "args": [
+    "tunnel_id",
+    {
+     "include_archived": true,
+     "limit": 0,
+     "page": "page",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.tunnels.certificates.archive#archive-only-required-params",
+   "method": "beta.tunnels.certificates.archive",
+   "args": [
+    "certificate_id",
+    {
+     "tunnel_id": "tunnel_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+   "test": "archive: only required params"
+  },
+  {
+   "id": "beta.tunnels.certificates.archive#archive-required-and-optional-params",
+   "method": "beta.tunnels.certificates.archive",
+   "args": [
+    "certificate_id",
+    {
+     "tunnel_id": "tunnel_id",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/tunnels/certificates.test.ts",
+   "test": "archive: required and optional params"
+  },
+  {
+   "id": "beta.tunnels.create#create",
+   "method": "beta.tunnels.create",
+   "args": [
+    {}
+   ],
+   "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+   "test": "create"
+  },
+  {
+   "id": "beta.tunnels.retrieve#retrieve",
+   "method": "beta.tunnels.retrieve",
+   "args": [
+    "tunnel_id"
+   ],
+   "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.tunnels.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+   "method": "beta.tunnels.retrieve",
+   "args": [
+    "tunnel_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+   "test": "retrieve: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.tunnels.list#list",
+   "method": "beta.tunnels.list",
+   "args": [],
+   "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.tunnels.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.tunnels.list",
+   "args": [
+    {
+     "include_archived": true,
+     "limit": 0,
+     "page": "page",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.tunnels.archive#archive",
+   "method": "beta.tunnels.archive",
+   "args": [
+    "tunnel_id"
+   ],
+   "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+   "test": "archive"
+  },
+  {
+   "id": "beta.tunnels.archive#archive-request-options-and-params-are-passed-correctly",
+   "method": "beta.tunnels.archive",
+   "args": [
+    "tunnel_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+   "test": "archive: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.tunnels.revealToken#revealtoken",
+   "method": "beta.tunnels.revealToken",
+   "args": [
+    "tunnel_id"
+   ],
+   "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+   "test": "revealToken"
+  },
+  {
+   "id": "beta.tunnels.revealToken#revealtoken-request-options-and-params-are-passed-correctly",
+   "method": "beta.tunnels.revealToken",
+   "args": [
+    "tunnel_id",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+   "test": "revealToken: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.tunnels.rotateToken#rotatetoken",
+   "method": "beta.tunnels.rotateToken",
+   "args": [
+    "tunnel_id",
+    {}
+   ],
+   "file": "tests/api-resources/beta/tunnels/tunnels.test.ts",
+   "test": "rotateToken"
+  },
+  {
+   "id": "beta.vaults.credentials.create#create-only-required-params",
+   "method": "beta.vaults.credentials.create",
+   "args": [
+    "vlt_011CZkZDLs7fYzm1hXNPeRjv",
+    {
+     "auth": {
+      "token": "bearer_exampletoken",
+      "mcp_server_url": "https://example-server.modelcontextprotocol.io/sse",
+      "type": "static_bearer"
+     }
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.vaults.credentials.create#create-required-and-optional-params",
+   "method": "beta.vaults.credentials.create",
+   "args": [
+    "vlt_011CZkZDLs7fYzm1hXNPeRjv",
+    {
+     "auth": {
+      "token": "bearer_exampletoken",
+      "mcp_server_url": "https://example-server.modelcontextprotocol.io/sse",
+      "type": "static_bearer"
+     },
+     "display_name": "Example credential",
+     "metadata": {
+      "environment": "production"
+     },
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.vaults.credentials.retrieve#retrieve-only-required-params",
+   "method": "beta.vaults.credentials.retrieve",
+   "args": [
+    "vcrd_011CZkZEMt8gZan2iYPQfSkw",
+    {
+     "vault_id": "vlt_011CZkZDLs7fYzm1hXNPeRjv"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.vaults.credentials.retrieve#retrieve-required-and-optional-params",
+   "method": "beta.vaults.credentials.retrieve",
+   "args": [
+    "vcrd_011CZkZEMt8gZan2iYPQfSkw",
+    {
+     "vault_id": "vlt_011CZkZDLs7fYzm1hXNPeRjv",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "retrieve: required and optional params"
+  },
+  {
+   "id": "beta.vaults.credentials.update#update-only-required-params",
+   "method": "beta.vaults.credentials.update",
+   "args": [
+    "vcrd_011CZkZEMt8gZan2iYPQfSkw",
+    {
+     "vault_id": "vlt_011CZkZDLs7fYzm1hXNPeRjv"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "update: only required params"
+  },
+  {
+   "id": "beta.vaults.credentials.update#update-required-and-optional-params",
+   "method": "beta.vaults.credentials.update",
+   "args": [
+    "vcrd_011CZkZEMt8gZan2iYPQfSkw",
+    {
+     "vault_id": "vlt_011CZkZDLs7fYzm1hXNPeRjv",
+     "auth": {
+      "type": "mcp_oauth",
+      "access_token": "access_token",
+      "expires_at": "2019-12-27T18:11:19.117Z",
+      "refresh": {
+       "refresh_token": "x",
+       "scope": "scope",
+       "token_endpoint_auth": {
+        "type": "client_secret_basic",
+        "client_secret": "x"
+       }
+      }
+     },
+     "display_name": "Example credential",
+     "metadata": {
+      "environment": "production"
+     },
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "update: required and optional params"
+  },
+  {
+   "id": "beta.vaults.credentials.list#list",
+   "method": "beta.vaults.credentials.list",
+   "args": [
+    "vlt_011CZkZDLs7fYzm1hXNPeRjv"
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.vaults.credentials.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.vaults.credentials.list",
+   "args": [
+    "vlt_011CZkZDLs7fYzm1hXNPeRjv",
+    {
+     "include_archived": true,
+     "limit": 0,
+     "page": "page",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.vaults.credentials.delete#delete-only-required-params",
+   "method": "beta.vaults.credentials.delete",
+   "args": [
+    "vcrd_011CZkZEMt8gZan2iYPQfSkw",
+    {
+     "vault_id": "vlt_011CZkZDLs7fYzm1hXNPeRjv"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "delete: only required params"
+  },
+  {
+   "id": "beta.vaults.credentials.delete#delete-required-and-optional-params",
+   "method": "beta.vaults.credentials.delete",
+   "args": [
+    "vcrd_011CZkZEMt8gZan2iYPQfSkw",
+    {
+     "vault_id": "vlt_011CZkZDLs7fYzm1hXNPeRjv",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "delete: required and optional params"
+  },
+  {
+   "id": "beta.vaults.credentials.archive#archive-only-required-params",
+   "method": "beta.vaults.credentials.archive",
+   "args": [
+    "vcrd_011CZkZEMt8gZan2iYPQfSkw",
+    {
+     "vault_id": "vlt_011CZkZDLs7fYzm1hXNPeRjv"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "archive: only required params"
+  },
+  {
+   "id": "beta.vaults.credentials.archive#archive-required-and-optional-params",
+   "method": "beta.vaults.credentials.archive",
+   "args": [
+    "vcrd_011CZkZEMt8gZan2iYPQfSkw",
+    {
+     "vault_id": "vlt_011CZkZDLs7fYzm1hXNPeRjv",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "archive: required and optional params"
+  },
+  {
+   "id": "beta.vaults.credentials.mcpOAuthValidate#mcpoauthvalidate-only-required-params",
+   "method": "beta.vaults.credentials.mcpOAuthValidate",
+   "args": [
+    "vcrd_011CZkZEMt8gZan2iYPQfSkw",
+    {
+     "vault_id": "vlt_011CZkZDLs7fYzm1hXNPeRjv"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "mcpOAuthValidate: only required params"
+  },
+  {
+   "id": "beta.vaults.credentials.mcpOAuthValidate#mcpoauthvalidate-required-and-optional-params",
+   "method": "beta.vaults.credentials.mcpOAuthValidate",
+   "args": [
+    "vcrd_011CZkZEMt8gZan2iYPQfSkw",
+    {
+     "vault_id": "vlt_011CZkZDLs7fYzm1hXNPeRjv",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/credentials.test.ts",
+   "test": "mcpOAuthValidate: required and optional params"
+  },
+  {
+   "id": "beta.vaults.create#create-only-required-params",
+   "method": "beta.vaults.create",
+   "args": [
+    {
+     "display_name": "Example vault"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.vaults.create#create-required-and-optional-params",
+   "method": "beta.vaults.create",
+   "args": [
+    {
+     "display_name": "Example vault",
+     "metadata": {
+      "environment": "production"
+     },
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.vaults.retrieve#retrieve",
+   "method": "beta.vaults.retrieve",
+   "args": [
+    "vlt_011CZkZDLs7fYzm1hXNPeRjv"
+   ],
+   "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.vaults.retrieve#retrieve-request-options-and-params-are-passed-correctly",
+   "method": "beta.vaults.retrieve",
+   "args": [
+    "vlt_011CZkZDLs7fYzm1hXNPeRjv",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+   "test": "retrieve: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.vaults.update#update",
+   "method": "beta.vaults.update",
+   "args": [
+    "vlt_011CZkZDLs7fYzm1hXNPeRjv",
+    {}
+   ],
+   "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+   "test": "update"
+  },
+  {
+   "id": "beta.vaults.list#list",
+   "method": "beta.vaults.list",
+   "args": [],
+   "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.vaults.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.vaults.list",
+   "args": [
+    {
+     "include_archived": true,
+     "limit": 0,
+     "page": "page",
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.vaults.delete#delete",
+   "method": "beta.vaults.delete",
+   "args": [
+    "vlt_011CZkZDLs7fYzm1hXNPeRjv"
+   ],
+   "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+   "test": "delete"
+  },
+  {
+   "id": "beta.vaults.delete#delete-request-options-and-params-are-passed-correctly",
+   "method": "beta.vaults.delete",
+   "args": [
+    "vlt_011CZkZDLs7fYzm1hXNPeRjv",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+   "test": "delete: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.vaults.archive#archive",
+   "method": "beta.vaults.archive",
+   "args": [
+    "vlt_011CZkZDLs7fYzm1hXNPeRjv"
+   ],
+   "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+   "test": "archive"
+  },
+  {
+   "id": "beta.vaults.archive#archive-request-options-and-params-are-passed-correctly",
+   "method": "beta.vaults.archive",
+   "args": [
+    "vlt_011CZkZDLs7fYzm1hXNPeRjv",
+    {
+     "betas": [
+      "computer-use-2024-10-22"
+     ],
+     "workspace_id": "wrkspc_011CZkZaBF1tNoB5wlCeusgy"
+    }
+   ],
+   "file": "tests/api-resources/beta/vaults/vaults.test.ts",
+   "test": "archive: request options and params are passed correctly"
+  }
+ ]
+}

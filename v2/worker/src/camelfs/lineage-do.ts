@@ -27,6 +27,7 @@ import {
   type VmEnvironment,
 } from "./container-do.ts";
 import { reportEnvironmentRestoreFailed } from "./environments.ts";
+import { startHedged } from "./boot-retry.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "../lib/network-policy.ts";
 import { egressSecretsShellEnv, normalizeEgressSecrets, vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
@@ -98,6 +99,8 @@ interface VmRow {
   vcpus: number;
   memory_mib: number;
   idle_timeout_s: number;
+  /** The idle timeout once a command has run (0: before the column); see BootVmInput.activeIdleTimeoutS. */
+  active_idle_timeout_s?: number;
   created_at: number;
   last_active_at: number;
   lease_expires_at: number;
@@ -193,6 +196,11 @@ export interface BootVmInput {
   vcpus?: number;
   memoryMiB?: number;
   idleTimeoutS?: number;
+  /**
+   * The idle timeout once a command has run on the VM (absent: `idleTimeoutS`). A prewarmed VM idles out quickly while
+   * nothing uses it; its first command raises its timeout to this one. Timeouts only grow while a VM runs.
+   */
+  activeIdleTimeoutS?: number;
   leaseS?: number;
   env?: Record<string, string>;
   /** Egress limits for the VM's container (absent: unrestricted). A running VM under another policy is replaced. */
@@ -302,6 +310,24 @@ export interface CamelFsLineageStorageStats {
  *          quantileExactWeighted(0.5)(double12, _sample_interval) AS start_p50_ms
  *   FROM camelrun_runs_prod WHERE blob1 = 'vm_boot' AND timestamp > NOW() - INTERVAL '1' DAY GROUP BY result
  */
+/**
+ * Idle seconds a VM that ran a command stays up for an account whose VM time no abuse quota counts (funded, staff or
+ * operator accounts): `CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S`, 300 by default, so its next run within five minutes finds it
+ * running. New and unfunded accounts keep the request's (`CAMELFS_VM_IDLE_TIMEOUT_S`, 60): their idle time counts toward
+ * their daily VM minutes. Never below the request's. Costs the platform up to $0.0038 per idle period at standard-2.
+ */
+export function activeIdleTimeoutFor(
+  env: Pick<Env, "CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S">,
+  requested: number,
+  // An admission from a TenantDO before this field (deferred updates) counts as counted: the short timeout.
+  admission: { vmTimeCounted?: boolean } | void | undefined,
+): number {
+  if (!admission || admission.vmTimeCounted !== false) return requested;
+  const n = Number(env.CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S ?? 300);
+  const long = Number.isFinite(n) && n > 0 ? Math.floor(n) : 300;
+  return Math.max(requested, Math.min(long, 540));
+}
+
 export const VM_BOOT_PHASES = [
   "containerStartMs", // double12: prestart RPC (bind + cold start), overlapped with the flush and admission
   "containerBootMs", // double13: container.start to an authenticated /healthz, inside containerStartMs
@@ -610,6 +636,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (!vmColumns.has("size_key")) {
       this.sql.exec(`ALTER TABLE vms ADD COLUMN size_key TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!vmColumns.has("active_idle_timeout_s")) {
+      this.sql.exec(`ALTER TABLE vms ADD COLUMN active_idle_timeout_s INTEGER NOT NULL DEFAULT 0`);
     }
   }
 
@@ -2200,6 +2229,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const vcpus = req.vcpus && req.vcpus > 0 ? req.vcpus : 2;
     const memoryMiB = req.memoryMiB && req.memoryMiB > 0 ? req.memoryMiB : 2048;
     const idleTimeoutS = req.idleTimeoutS && req.idleTimeoutS > 0 ? req.idleTimeoutS : 300;
+    const activeIdleTimeoutS = Math.max(idleTimeoutS, req.activeIdleTimeoutS && req.activeIdleTimeoutS > 0 ? req.activeIdleTimeoutS : 0);
     const leaseS = req.leaseS && req.leaseS > 0 ? req.leaseS : 600;
     const now = Date.now();
     // Phase marks for the camelfs_vm_boot log: where a first bash command's boot time goes.
@@ -2244,15 +2274,18 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         // before handing the same vmId back; a lost VM is marked and replaced by a fresh boot.
         const alive = await this.probeVmSession(existing.vm_id);
         if (alive) {
-          await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(existing.vm_id,meta.lineage);
+          const reuseAdmission = await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(existing.vm_id,meta.lineage);
+          const reuseActiveIdleS = activeIdleTimeoutFor(this.env, activeIdleTimeoutS, reuseAdmission);
           const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
           this.sql.exec(
-            `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ?, idle_timeout_s = ?
+            `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ?,
+               idle_timeout_s = MAX(idle_timeout_s, ?), active_idle_timeout_s = MAX(active_idle_timeout_s, ?)
              WHERE vm_id = ?`,
             lease.epoch,
             lease.expiresAt,
             now,
             idleTimeoutS,
+            reuseActiveIdleS,
             existing.vm_id,
           );
           await this.scheduleReapAlarm();
@@ -2271,6 +2304,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             accessKey: existing.access_key ?? "",
             envKey: existing.env_key ?? "",
             sizeKey,
+            activeIdleTimeoutS: Math.max(reuseActiveIdleS, existing.active_idle_timeout_s ?? 0),
           };
         }
         await this.markVmLost(existing.vm_id, "session missing on reuse probe");
@@ -2306,12 +2340,40 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     marks.leaseMs = Date.now() - parallelAt;
     const kind = network ? "limited" : environment ? "environment" : "cold";
     const bootFrom: VmBootFrom = environment ? "environment" : "image";
-    const vmId = encodeVmId(meta.lineage);
-    const starting = timed("containerStartMs", () => prestartContainer(
-      this.env, vmId, network, environment, effective, egressSecrets ? { tenantId: meta.tenant_id, bindings: egressSecrets } : null,
-    ));
-    const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
-    const [admitted, started] = await Promise.allSettled([admitting, starting]);
+    // A start the platform stalls (never ready, or its container DO reset under it) costs a second container, not the
+    // command (boot-retry.ts): one that stalls early is started again, one still not ready after
+    // CONTAINER_HEDGE_AFTER_MS gets a second beside it and the first ready wins. A given-up attempt's admission is
+    // released and its container destroyed in the background; a stalled one's failure point is written.
+    const tenantStub = getTenantStub(this.env, meta.tenant_id);
+    const { vmId, admitted, started, retried, hedged } = await startHedged(
+      () => encodeVmId(meta.lineage),
+      (id) => Promise.allSettled([
+        timed("admitVmMs", () => tenantStub.admitAbuseVm(id, meta.lineage)),
+        timed("containerStartMs", () => prestartContainer(
+          this.env, id, network, environment, effective, egressSecrets ? { tenantId: meta.tenant_id, bindings: egressSecrets } : null,
+        )),
+      ]),
+      async (attempt, why) => {
+        console.warn(JSON.stringify({ event: "camelfs_vm_boot_discard", vmId: attempt.vmId, why, elapsedMs: Date.now() - parallelAt }));
+        const release = async () => {
+          const d = await attempt.done;
+          if (why === "stalled" && d.started.status === "rejected") {
+            logVmBootFailed(this.env, { vmId: d.vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, d.started.reason);
+          }
+          if (d.admitted.status === "fulfilled") await tenantStub.finishAbuseVm(d.vmId).catch(() => {});
+        };
+        // The container is destroyed now, whether or not its start has answered (a stalled destroy can itself hang).
+        this.ctx.waitUntil(destroyContainerInstance(this.env, attempt.vmId).catch(() => {
+          console.error("camelfs: discarded boot container destruction pending", { vmId: attempt.vmId });
+        }));
+        // A stalled attempt has settled: its admission is released before the retry, so the account's VM limit does
+        // not refuse it. One that lost the race is released when it settles.
+        if (why === "stalled") await release();
+        else this.ctx.waitUntil(release());
+      },
+    );
+    if (retried) marks.retried = 1;
+    if (hedged) marks.hedged = 1;
     marks.parallelMs = Date.now() - parallelAt;
     mark = Date.now();
     if (started.status === "fulfilled" && started.value?.coldStarted) {
@@ -2323,7 +2385,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       marks.containerInitMs = started.value.initMs;
     }
     if (admitted.status === "rejected" || started.status === "rejected") {
-      // A started container is billed until destroyed: destroy it.
+      // The failure is recorded first: nothing after it (a destroy, the lease release) can keep it from being written.
+      if (started.status === "rejected") logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, started.reason);
+      // A started container is billed until destroyed: destroy it (bounded; past the deadline its orphan alarm does).
       await destroyContainerInstance(this.env, vmId).catch(() => {
         console.error("camelfs: failed boot container destruction pending", { vmId });
       });
@@ -2334,7 +2398,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
       await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
       // The admission's refusal says why a VM may not start; report it before a start failure.
-      if (started.status === "rejected") logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, started.reason);
       for (const r of [admitted, started]) if (r.status === "rejected") throw r.reason;
     }
 
@@ -2370,6 +2433,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
       lap("readmitVmMs");
     } catch (err) {
+      logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, err);
       // The container may already be running (mount or probe failed after start): stop it, or it is
       // billed until the platform evicts it. The random vmId suffix means nothing addresses it again.
       try {
@@ -2379,16 +2443,16 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         console.error("camelfs: failed mount destruction pending",{vmId});
       }
       await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
-      logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, err);
       throw err;
     }
 
+    const bootActiveIdleS = activeIdleTimeoutFor(this.env, activeIdleTimeoutS, admitted.status === "fulfilled" ? admitted.value : undefined);
     this.sql.exec(
       `INSERT INTO vms (
          vm_id, ref, holder, lease_epoch, state, head_commit, vcpus, memory_mib,
          idle_timeout_s, created_at, last_active_at, lease_expires_at, total_duration_ms, billed_ms, network_key, access_key, env_key,
-         size_key
-       ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+         size_key, active_idle_timeout_s
+       ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`,
       vmId,
       refName,
       holder,
@@ -2404,6 +2468,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       accessKey,
       envKey,
       effective,
+      bootActiveIdleS,
     );
     await this.scheduleReapAlarm();
     logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder }, marks, Date.now() - requestedAt, kind, bootFrom);
@@ -2421,6 +2486,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       accessKey,
       envKey,
       sizeKey,
+      activeIdleTimeoutS: bootActiveIdleS,
     };
   }
 
@@ -2600,8 +2666,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     // ref leases must outlive it. Otherwise the idle reaper (60 s default) SIGKILLs anything longer.
     // busy_until is the durable form of activeExecs: a reaper on a fresh isolate honours it too.
     const keepAliveUntil = startedAt + timeoutS * 1000 + EXEC_LEASE_GRACE_MS;
+    // A command ran: a prewarmed VM's short idle timeout becomes the active one (activeIdleTimeoutS).
     this.sql.exec(
-      `UPDATE vms SET last_active_at = ?, lease_expires_at = MAX(lease_expires_at, ?), busy_until = MAX(busy_until, ?)
+      `UPDATE vms SET last_active_at = ?, lease_expires_at = MAX(lease_expires_at, ?), busy_until = MAX(busy_until, ?),
+         idle_timeout_s = MAX(idle_timeout_s, active_idle_timeout_s)
        WHERE vm_id = ?`,
       startedAt,
       keepAliveUntil,

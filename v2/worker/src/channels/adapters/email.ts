@@ -1,4 +1,4 @@
-import PostalMime, { type Email } from "postal-mime";
+import type { Email } from "postal-mime";
 import { CHANNEL_CONTRACT, SendError, type ChannelAdapter, type Ctx, type InboundEvent, type Target } from "../contract.ts";
 import { cardToMarkdown, markdownToPlainText } from "../render.ts";
 
@@ -195,6 +195,8 @@ const bytesOf = (content: ArrayBuffer | Uint8Array | string) =>
 const fileName = (name: string | null | undefined, index: number) => (name ?? "").replace(/[/\\\0\r\n]/g, "_").trim().slice(0, 200) || `attachment-${index + 1}`;
 
 export async function parseMail(raw: Uint8Array): Promise<Email> {
+  // postal-mime loads with the first email, not when an isolate starts.
+  const { default: PostalMime } = await import("postal-mime");
   return PostalMime.parse(raw);
 }
 

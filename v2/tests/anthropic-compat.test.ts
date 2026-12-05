@@ -370,8 +370,9 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.match(agent.id, /^agent_01/);
     assert.equal(agent.version, 1);
     const toolset = agent.tools[0] as Anthropic.Beta.Agents.BetaManagedAgentsAgentToolset20260401;
-    assert.equal(toolset.configs.length, 8);
-    assert.deepEqual(toolset.configs.find((c) => c.name === "web_fetch"), { enabled: true, name: "web_fetch", permission_policy: { type: "always_ask" }, type: "web_fetch" });
+    // configs as sent (resolved), not expanded to all eight tools: Anthropic's Terraform provider reads back the list it sent.
+    assert.deepEqual(toolset.configs, [{ enabled: true, name: "web_fetch", permission_policy: { type: "always_ask" }, type: "web_fetch" }]);
+    assert.deepEqual(toolset.default_config, { enabled: false, permission_policy: { type: "always_allow" } });
     agentId = agent.id;
 
     const updated = await client.beta.agents.update(agent.id, { version: 1, system: "You are very terse." });

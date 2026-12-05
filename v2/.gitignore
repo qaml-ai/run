@@ -8,3 +8,5 @@ camelfsd/bin/
 .DS_Store
 .celld/
 .dev.vars
+.perf/
+worker/.split/

@@ -144,6 +144,45 @@ resource "camelrun_agent" "a" {
 	)
 }
 
+// An imported agent has no agent_token in state; the first update after the import gets one from the upsert.
+func TestAccAgentImportThenUpdate(t *testing.T) {
+	key := acctest.RandomWithPrefix("tf-imp")
+	cfg := func(instructions string) string {
+		return fmt.Sprintf(`
+resource "camelrun_agent" "a" {
+  key          = %q
+  model        = "mock/echo"
+  instructions = %q
+}
+`, key, instructions)
+	}
+	// Terraform forgets the agent (a removed block keeps it in camelRun), then imports it and changes it in one apply.
+	forget := `
+removed {
+  from = camelrun_agent.a
+  lifecycle { destroy = false }
+}
+`
+	importIt := fmt.Sprintf(`
+import {
+  to = camelrun_agent.a
+  id = %q
+}
+`, key)
+	accTest(t,
+		resource.TestStep{Config: cfg("One.")},
+		resource.TestStep{Config: forget},
+		resource.TestStep{
+			Config: importIt + cfg("Two."),
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr("camelrun_agent.a", "instructions", "Two."),
+				resource.TestMatchResourceAttr("camelrun_agent.a", "agent_token", regexp.MustCompile(`^agt_tok_`)),
+			),
+		},
+		noDrift(cfg("Two.")),
+	)
+}
+
 func TestAccAgentKeyChangeReplaces(t *testing.T) {
 	a, b := acctest.RandomWithPrefix("tf-rk"), acctest.RandomWithPrefix("tf-rk")
 	cfg := func(key string) string {

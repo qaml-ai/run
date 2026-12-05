@@ -1,0 +1,122 @@
+{
+  "anthropic": {
+    "label": "Claude Managed Agents API",
+    "sdk": "@anthropic-ai/sdk",
+    "version": "1.17.0",
+    "repo": "https://github.com/anthropics/anthropic-sdk-typescript",
+    "tag": "sdk-v1.17.0",
+    "commit": "e63850c48d2718df49897f5767f754b91d3d45c2",
+    "license": "Apache-2.0",
+    "testsDir": "tests/api-resources/beta",
+    "include": [
+      "agents/",
+      "environments/",
+      "sessions/",
+      "vaults/",
+      "memory-stores/",
+      "skills/",
+      "files.test.ts",
+      "deployments.test.ts",
+      "deployment-runs.test.ts",
+      "dreams.test.ts",
+      "tunnels/"
+    ],
+    "exclude": [
+      "skills/multipart-filenames.test.ts"
+    ],
+    "excludeReason": "Out of scope: the Messages, Models, Bedrock, Compliance, Organization and User Profiles beta resources (not Managed Agents), webhooks.test.ts and skills/multipart-filenames.test.ts (client-side helpers that make no request).",
+    "resources": {
+      "beta.agents": "agents",
+      "beta.agents.versions": "agents.versions",
+      "beta.environments": "environments",
+      "beta.environments.work": "environments.work",
+      "beta.sessions": "sessions",
+      "beta.sessions.events": "sessions.events",
+      "beta.sessions.resources": "sessions.resources",
+      "beta.sessions.threads": "sessions.threads",
+      "beta.vaults": "vaults",
+      "beta.vaults.credentials": "vaults.credentials",
+      "beta.memoryStores": "memory_stores",
+      "beta.memoryStores.memories": "memory_stores.memories",
+      "beta.memoryStores.memoryVersions": "memory_stores.memory_versions",
+      "beta.skills": "skills",
+      "beta.skills.versions": "skills.versions",
+      "beta.files": "files",
+      "beta.deployments": "deployments",
+      "beta.deploymentRuns": "deployment_runs",
+      "beta.dreams": "dreams",
+      "beta.tunnels": "tunnels"
+    },
+    "client": {
+      "import": "@anthropic-ai/sdk",
+      "baseURLPath": "/anthropic"
+    }
+  },
+  "openai": {
+    "label": "OpenAI Agents API",
+    "sdk": "openai",
+    "version": "7.69.0",
+    "repo": "https://github.com/openai/openai-node",
+    "tag": "v7.69.0",
+    "commit": "2609a51c1d663468619248d7e0b6d372939bd29f",
+    "license": "Apache-2.0",
+    "testsDir": "tests/api-resources/beta/agents",
+    "include": [
+      ""
+    ],
+    "exclude": [],
+    "excludeReason": "Only `client.beta.agents.*` (the hosted Agents API, beta `agents=v1`) is in scope.",
+    "resources": {
+      "beta.agents": "agents",
+      "beta.agents.environments": "environments",
+      "beta.agents.environments.files": "environments.files",
+      "beta.agents.environments.templates": "environments.templates",
+      "beta.agents.sessions": "sessions",
+      "beta.agents.sessions.artifacts": "sessions.artifacts",
+      "beta.agents.sessions.events": "sessions.events",
+      "beta.agents.sessions.items": "sessions.items",
+      "beta.agents.sessions.traces": "sessions.traces",
+      "beta.agents.sessions.turns": "sessions.turns",
+      "beta.agents.sessions.subagents": "sessions.subagents",
+      "beta.agents.vaults": "vaults",
+      "beta.agents.vaults.credentials": "vaults.credentials",
+      "beta.agents.automations": "automations",
+      "beta.agents.automations.invocations": "automations.invocations"
+    },
+    "client": {
+      "import": "openai",
+      "baseURLPath": "/openai/v1"
+    }
+  },
+  "terraform": {
+    "label": "Anthropic Terraform provider (acceptance tests)",
+    "sdk": "anthropics/anthropic",
+    "version": "0.1.0",
+    "repo": "https://github.com/anthropics/terraform-provider-anthropic",
+    "tag": "v0.1.0",
+    "commit": "233e00dea5666a2f6fec5aa607aa6988f7770bcf",
+    "license": "Apache-2.0",
+    "testsDir": "internal/services",
+    "include": [
+      "beta_agent",
+      "beta_environment",
+      "beta_vault",
+      "beta_vault_credential",
+      "beta_memory_store",
+      "beta_memory",
+      "beta_skill",
+      "skill",
+      "beta_deployment",
+      "beta_organization_webhook",
+      "beta_tunnel",
+      "beta_tunnel_certificate"
+    ],
+    "exclude": [],
+    "excludeReason": "Only the Managed Agents resources' acceptance tests; the provider's organization, RBAC, rate limit, spend limit, compliance, federation, Bedrock and Claude Tag resources are other APIs.",
+    "resources": {},
+    "client": {
+      "import": "",
+      "baseURLPath": "/anthropic"
+    }
+  }
+}

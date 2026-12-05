@@ -204,7 +204,9 @@ export async function createStore(ctx: MemCtx, body: Json): Promise<Json> {
 
 export async function updateStore(ctx: MemCtx, id: string, body: Json): Promise<Json> {
   const name = body.name === undefined || body.name === null ? undefined : storeName(body.name);
-  const description = body.description === undefined || body.description === null ? undefined : storeDescription(body.description);
+  // Left out keeps it; null or "" clears it (to "", as an unset description reads). Anthropic's Terraform provider
+  // clears a removed description with null.
+  const description = body.description === undefined ? undefined : storeDescription(body.description);
   const doc = await loadStoreDoc(ctx, id);
   if (doc.store.archived_at) throw invalid(`Memory store '${id}' is archived and cannot be updated`);
   // Under the store lock: memory writes change the same document (its count).
@@ -543,7 +545,6 @@ function versionOp(
     operation,
     path,
     redacted_at: null,
-    redacted_by: null,
     type: "memory_version",
   };
   return { namespace: NS_MEMVER, id, doc: { version, commit } satisfies VersionDoc, parent: storeId };
@@ -732,6 +733,9 @@ export interface VersionListQuery {
 
 async function versionWithContent(cfs: CamelFsClient, doc: StoreDoc, v: VersionDoc, view: View): Promise<Json> {
   const out = { ...v.version };
+  // `redacted_by` is optional and never null in Anthropic's schema (the SDK types it `BetaManagedAgentsActor`, not
+  // nullable): absent until a redaction. Versions stored with `redacted_by: null` drop it here.
+  if (out.redacted_by == null) delete out.redacted_by;
   if (view !== "full" || !v.commit || out.operation === "deleted" || out.redacted_at) return { ...out, content: null };
   return { ...out, content: await readText(cfs, doc.lineage, v.commit, (out.path as string).slice(1)) };
 }

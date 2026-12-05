@@ -1,6 +1,6 @@
 <div align="center">
 
-# camelRun
+<p><img src="docs/assets/banner.png" alt="camelRun — Open source Claude Managed Agents" width="100%" /></p>
 
 **The open-source runtime for durable AI agents.**
 Claude Managed Agents compatible. Any model. Runs on Cloudflare or on your own servers.
@@ -36,6 +36,10 @@ const agent = await client.beta.agents.create({
   model: "gemini/gemini-4-neon", // or claude-…, openai/…, openrouter/…, your own endpoint
 });
 ```
+
+<!-- conformance:start -->
+**Measured compatibility:** Claude Managed Agents API: 149/200 (74.5%) · OpenAI Agents API: 72/88 (81.8%). The vendors' own SDK tests (`@anthropic-ai/sdk` 1.17.0, `openai` 7.69.0) run against camelRun; [results and gaps](docs/compatibility.md).
+<!-- conformance:end -->
 
 Moving from somewhere else? Import from the [OpenAI Agents API](docs/guides/migrate-from-openai-agents.md),
 [LangGraph and Deep Agents](docs/guides/migrate-from-langgraph-deep-agents.md) or
