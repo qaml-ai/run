@@ -948,17 +948,50 @@ export async function getRun(t: Agent, runId: string, byIdempotencyKey = false):
   return t.materializeRunRecord(runId);
 }
 
-export async function getRunState(t: Agent): Promise<{ cursor: number; activeRunId: string | null; runs: RunRecord[] }> {
+/** What getRunState answers. With `since`: `runs` holds only the window's runs changed since that version (and every
+ * open run, whose live text is not in its row), and `ids` the whole window in order, for the caller to merge. */
+export interface RunStateRead {
+  cursor: number;
+  activeRunId: string | null;
+  runs: RunRecord[];
+  /** This object's run version now, `<generation>:<counter>` (absent from older code: treat the answer as full). */
+  version?: string;
+  /** With a `since` of this generation: the window's run ids, oldest first, open runs last. */
+  ids?: string[];
+}
+
+/**
+ * Change detection for getRunState's `since`, in memory: each window run's row and inputs as last seen (`sig`) and
+ * the counter value when they last differed. Nothing is written to SQLite. A new object (an eviction, a deploy) has a
+ * new generation, so a `since` from before it is answered in full. A run whose row is larger than
+ * RUN_SIG_MAX_CHARS is not kept and counts as changed on every read (sent, as before).
+ */
+export interface RunChangeTracker {
+  generation: string;
+  counter: number;
+  runs: Map<string, { sig: string | null; v: number }>;
+}
+
+export function newRunChangeTracker(): RunChangeTracker {
+  return { generation: crypto.randomUUID().slice(0, 8), counter: 0, runs: new Map() };
+}
+
+const RUN_SIG_MAX_CHARS = 32 * 1024;
+const OPEN_STATUSES = new Set(["queued", "running", "input_required"]);
+
+/**
+ * The run window: the 64 latest ended runs, oldest first, then the open ones. `since` (a `version` this returned
+ * before) returns only runs that changed after it: the OpenAI Agents and Managed Agents streams re-read this on every
+ * lifecycle event, and shipping, parsing and materializing the whole window each time was most of their cost
+ * (docs/perf/worker-profile-2026-12-05.md). Each read still reads every window row and its inputs, and compares them
+ * with what this object saw last; only the comparison is new, so the answer is exact whatever code wrote the rows.
+ */
+export async function getRunState(t: Agent, opts?: { since?: string }): Promise<RunStateRead> {
   t.ensureSql();
   const sql = t.ctx.storage.sql;
-  // Whole rows and every listed run's inputs up front: four queries for up to 64+ runs, where materializing each run by
-  // id read its row and its inputs again (two queries per run). The OpenAI Agents stream reads this on every
-  // lifecycle event (docs/perf/worker-profile-2026-12-05.md).
   type RunRow = NonNullable<ReturnType<typeof readRunRowOrNull>>;
   const open = sql
-    .exec<RunRow>(
-      "SELECT * FROM runs WHERE status IN ('queued', 'running', 'input_required') ORDER BY started_at, rowid",
-    )
+    .exec<RunRow>("SELECT * FROM runs WHERE status IN ('queued', 'running', 'input_required') ORDER BY started_at, rowid")
     .toArray();
   const recent = sql
     .exec<RunRow>(
@@ -970,13 +1003,30 @@ export async function getRunState(t: Agent): Promise<{ cursor: number; activeRun
   const ephemeralCursor = t.ephemeralEvents.length > 0 ? t.ephemeralEvents[t.ephemeralEvents.length - 1]!.seq : 0;
   const cursor = Math.max(sqlCursor, ephemeralCursor);
   const rows = [...recent.reverse(), ...open];
-  let runs: RunRecord[] = [];
-  if (rows.length) {
-    const cfg = t.requireConfig();
-    const inputs = readInputRowsByRun(t, rows.map((row) => row.id));
-    runs = rows.map((row) => t.materializeRunRecordFromRow(row, cfg, inputs.get(row.id)));
+  const inputs = readInputRowsByRun(t, rows.map((row) => row.id));
+  const tracker = t.runChanges;
+  const seen = new Map<string, { sig: string | null; v: number }>();
+  for (const row of rows) {
+    const rowInputs = inputs.get(row.id) ?? [];
+    let sig: string | null = JSON.stringify(row) + JSON.stringify(rowInputs);
+    if (sig.length > RUN_SIG_MAX_CHARS) sig = null;
+    const prev = tracker.runs.get(row.id);
+    seen.set(row.id, prev && sig !== null && prev.sig === sig ? prev : { sig, v: ++tracker.counter });
   }
-  return { cursor, activeRunId: t.activeRunId, runs };
+  tracker.runs = seen;
+  const version = `${tracker.generation}:${tracker.counter}`;
+  const [gen, at] = typeof opts?.since === "string" ? opts.since.split(":") : [];
+  const sinceCounter = Number(at);
+  const delta = gen === tracker.generation && Number.isSafeInteger(sinceCounter);
+  const wanted = delta
+    ? rows.filter((row) => OPEN_STATUSES.has(row.status) || seen.get(row.id)!.v > sinceCounter)
+    : rows;
+  let runs: RunRecord[] = [];
+  if (wanted.length) {
+    const cfg = t.requireConfig();
+    runs = wanted.map((row) => t.materializeRunRecordFromRow(row, cfg, inputs.get(row.id)));
+  }
+  return { cursor, activeRunId: t.activeRunId, runs, version, ...(delta ? { ids: rows.map((row) => row.id) } : {}) };
 }
 
 /**

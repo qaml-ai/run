@@ -27,6 +27,8 @@
  * Writes that start work go through the worker's own `/v2` routes (`internal`) so admission, billing, slots and
  * validation stay in one place. Reads use the Durable Object stubs directly.
  */
+import { runStateReader } from "../run-state-reader.ts";
+import type { RunStateRead } from "../../agent/runs.ts";
 import { waitForAgentDeletion, type AgentDeletionStatus } from "../../agent-deletion.ts";
 import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
@@ -1188,9 +1190,9 @@ interface SessionState {
   activeRunId: string | null;
 }
 
-async function readSessionState(cma: Cma, doc: SessionDoc): Promise<SessionState> {
+async function readSessionState(cma: Cma, doc: SessionDoc, readRuns?: () => Promise<RunStateRead>): Promise<SessionState> {
   const stub = getAgentStub(cma.env, doc.camelAgentId);
-  const [runState, pendingRuns] = await Promise.all([stub.getRunState(), stub.getRunsWithPendingInputs()]);
+  const [runState, pendingRuns] = await Promise.all([readRuns ? readRuns() : stub.getRunState(), stub.getRunsWithPendingInputs()]);
   const pending: PendingInput[] = [];
   for (const run of pendingRuns) {
     for (const inp of run.inputs ?? []) {
@@ -2444,7 +2446,8 @@ async function streamSession(
       if (opts.child) return { logged: [], agent: opts.child.agent, childView: opts.child.view };
       return { logged: fresh.logged, agent: fresh.session.agent as Json, toolRevisions: fresh.toolRevisions, ...(await rosterView(cma, fresh)) };
     },
-    readState: () => readSessionState(cma, doc),
+    // Re-read on every lifecycle event: only the changed runs cross the RPC.
+    readState: (() => { const readRuns = runStateReader(getAgentStub(cma.env, doc.camelAgentId)); return () => readSessionState(cma, doc, readRuns); })(),
     readHistory: (after) => readHistory(cma, doc, after),
     readTail: () => historyTail(cma, doc),
   };
