@@ -15,6 +15,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # apt in a limited-network sandbox: the platform's DNS leaves SRV queries unanswered, and apt's SRV lookup before each
 # mirror waited ~28 s for the resolver to give up (the environment build's apt sets this itself, environment_system.go).
 RUN echo 'Acquire::EnableSrvRecords "false";' > /etc/apt/apt.conf.d/99camelrun-no-srv
+# Python's bytecode goes to the session's cache directory (PYTHONPYCACHEPREFIX, packageCacheEnv), where Python ignores
+# the .pyc files beside the image's sources. Compile the standard library and the system packages once in that layout;
+# each session links them in (seedPycache). compileall returns 1 for the few files that are not valid Python 3 (test
+# fixtures), so the check is that os.py's bytecode is there.
+RUN PYTHONPYCACHEPREFIX=/opt/camelrun/pycache python3 -m compileall -q -j0 /usr/lib/python3/dist-packages /usr/lib/python3.[0-9]* >/dev/null; \
+    PYTHONPYCACHEPREFIX=/opt/camelrun/pycache python3 -c 'import importlib.util, os, sys; p = importlib.util.cache_from_source(os.__file__); assert p.startswith("/opt/camelrun/pycache/") and os.path.isfile(p), p'
 # The Node base image supplies the unprivileged node user/group at UID/GID 1000.
 RUN test "$(id -u node)" = 1000 && test "$(id -g node)" = 1000
 COPY --from=builder /camelfs-cf-containerd /usr/local/bin/camelfs-cf-containerd

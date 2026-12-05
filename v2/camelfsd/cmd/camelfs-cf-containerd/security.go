@@ -189,11 +189,61 @@ func prepareScratchCache(baseDir string) (string, error) {
 // 2026-12-04 `npm install express lodash typescript` ran 20.2 s and its exec 28.3 s, the 8 s between them committing
 // a 35 MB ~/.npm (pip's 29 MB ~/.cache/pip likewise), counted against the workspace's 512 MB upper layer and its
 // storage. XDG_CACHE_HOME covers pip, uv, Go's build cache and most other tools; npm reads only its own setting.
+//
+// PYTHONPYCACHEPREFIX moves Python's bytecode there too. A venv's .pyc files were 39% of its files and 34% of its
+// bytes, and committing them cost 9 s of a 26 s pip commit (docs/perf/sandbox-profile-2026-12-05.md, fix 1c). They
+// are rebuilt on import when missing, so a new VM recompiles only the modules it imports. Python reads and writes
+// bytecode only under the prefix once it is set, so the image's standard library is precompiled into
+// imagePycacheMirror and linked into the prefix (seedPycache); without that every VM recompiled it on first use.
 func packageCacheEnv(dir string) map[string]string {
 	return map[string]string{
-		"XDG_CACHE_HOME":   dir,
-		"npm_config_cache": filepath.Join(dir, "npm"),
+		"XDG_CACHE_HOME":      dir,
+		"npm_config_cache":    filepath.Join(dir, "npm"),
+		"PYTHONPYCACHEPREFIX": pycachePrefix(dir),
 	}
+}
+
+func pycachePrefix(cacheDir string) string { return filepath.Join(cacheDir, "pycache") }
+
+// imagePycacheMirror is the image's Python standard library compiled in PYTHONPYCACHEPREFIX layout
+// (Dockerfile.cf-container). Root-owned and read-only.
+var imagePycacheMirror = "/opt/camelrun/pycache"
+
+// seedPycache hard-links the image's precompiled bytecode into the session's prefix, in directories the tenant owns:
+// Python can then replace a stale file (it writes a new one and renames it over the link) and add new ones, and the
+// image's files stay untouched. It runs before any tenant process of the session exists. Linking about 1,500 files
+// is a few milliseconds; a failure leaves the prefix partly seeded, which only means Python compiles those modules
+// on first import, so it is logged and the mount goes on.
+func seedPycache(mirror, prefix string, owner cfcontainer.FileOwner) (linked int, err error) {
+	if _, err := os.Lstat(mirror); errors.Is(err, os.ErrNotExist) {
+		return 0, nil // an image without the mirror (local development)
+	}
+	err = filepath.WalkDir(mirror, func(src string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(mirror, src)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(prefix, rel)
+		switch {
+		case d.IsDir():
+			if err := os.Mkdir(dst, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+				return err
+			}
+			return os.Lchown(dst, int(owner.UID), int(owner.GID))
+		case d.Type().IsRegular():
+			if err := os.Link(src, dst); err != nil {
+				return err
+			}
+			linked++
+			return nil
+		default:
+			return nil
+		}
+	})
+	return linked, err
 }
 
 // prepareScratchHome makes a tenant-owned HOME next to a read-only workspace.
