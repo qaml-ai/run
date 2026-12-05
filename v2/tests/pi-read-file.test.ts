@@ -16,6 +16,7 @@ import {
 } from "../worker/src/pi/camelfs-env.ts";
 import { getSkillStore } from "../worker/src/skills.ts";
 import type { Env } from "../worker/src/types.ts";
+import { createFakeR2Bucket } from "./helpers/fake-r2.ts";
 
 // Valid 1x1 transparent PNG
 const TINY_PNG_BASE64 =
@@ -101,6 +102,7 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
   const fakeEnv = {
     CAMELFS_URL: `http://127.0.0.1:${addr.port}`,
     CAMELFS_DEV_TOKEN: "test-token",
+    MEDIA_BUCKET: createFakeR2Bucket(),
   } as unknown as Env;
 
   let ensureRepoCalls = 0;
@@ -109,7 +111,7 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
     return { repoId: "repo_1", lineage: "lin_1", branch: "refs/heads/main" };
   };
 
-  // Seed resolved skill for virtual skill lookup
+  // Seed R2 skill store and resolve skill for virtual skill lookup
   const tenantId = "tnt_pi_unit";
   const skillStore = getSkillStore(fakeEnv);
   await skillStore.upsertSkill(tenantId, "camel-bots/sql-storage", {

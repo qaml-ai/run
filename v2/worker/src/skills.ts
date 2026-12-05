@@ -434,13 +434,8 @@ export function matchSkillSelector(slug: string, rawSelector: string): boolean {
   const selector = rawSelector.trim();
   if (!selector) return false;
   if (selector === "*") return true;
-  if (selector.endsWith("/*")) {
-    const prefix = selector.slice(0, -1); // keeps trailing '/'
-    return slug.startsWith(prefix);
-  }
   if (selector.endsWith("*")) {
-    const prefix = selector.slice(0, -1);
-    return slug.startsWith(prefix);
+    return slug.startsWith(selector.slice(0, -1));
   }
   return slug === selector;
 }
@@ -844,7 +839,6 @@ export function searchSkills(
 
 const R2_SKILLS_PREFIX = "skills/";
 const R2_CUSTOM_META_BUDGET_BYTES = 1800; // R2 enforces a 2048-byte limit across all customMetadata keys + values
-const fallbackMemorySkills = new Map<string, Map<string, SkillRecord>>();
 
 function skillObjectKey(tenantId: string, slug: string): string {
   return `${R2_SKILLS_PREFIX}${tenantId}/${slug}.json`;
@@ -971,7 +965,6 @@ function parseSkillRecordJson(raw: string): SkillRecord | null {
 
 /**
  * Tenant-isolated R2 skill storage backed by `env.MEDIA_BUCKET` under `skills/${tenantId}/${slug}.json`.
- * Falls back to an in-memory map ONLY when `MEDIA_BUCKET` is absent in minimal unit test harnesses.
  */
 export class R2SkillStore {
   private readonly bucket: R2Bucket | undefined;
@@ -982,16 +975,19 @@ export class R2SkillStore {
     this.meterEnv = meterEnv;
   }
 
-  private memoryMap(tenantId: string): Map<string, SkillRecord> {
-    let map = fallbackMemorySkills.get(tenantId);
-    if (!map) {
-      map = new Map<string, SkillRecord>();
-      fallbackMemorySkills.set(tenantId, map);
+  private requireBucket(): R2Bucket {
+    if (!this.bucket) {
+      throw new ApiError(501, "media_bucket_unconfigured", "MEDIA_BUCKET R2 binding is not configured");
     }
-    return map;
+    return this.bucket;
+  }
+
+  private writer(tenantId: string, bucket: R2Bucket): R2Bucket {
+    return this.meterEnv ? abuseMeteredBucket(this.meterEnv, tenantId, bucket) : bucket;
   }
 
   async upsertSkill(tenantId: string, slug: string, input: SkillUpsertInput): Promise<SkillSummary> {
+    const bucket = this.requireBucket();
     const normalized = await normalizeAndValidateSkill(slug, input);
     const existing = await this.getSkill(tenantId, normalized.slug);
 
@@ -1013,13 +1009,7 @@ export class R2SkillStore {
       updatedAt: now,
     };
 
-    if (!this.bucket) {
-      this.memoryMap(tenantId).set(record.slug, record);
-      return toSkillSummary(record);
-    }
-
-    const writer = this.meterEnv ? abuseMeteredBucket(this.meterEnv, tenantId, this.bucket) : this.bucket;
-    await writer.put(skillObjectKey(tenantId, record.slug), JSON.stringify(record), {
+    await this.writer(tenantId, bucket).put(skillObjectKey(tenantId, record.slug), JSON.stringify(record), {
       httpMetadata: { contentType: "application/json; charset=utf-8" },
       customMetadata: buildSkillCustomMetadata(record),
     });
@@ -1028,33 +1018,19 @@ export class R2SkillStore {
   }
 
   async getSkill(tenantId: string, slug: string): Promise<SkillRecord | null> {
+    const bucket = this.requireBucket();
     const clean = validateSkillSlug(slug);
-    if (!this.bucket) {
-      return this.memoryMap(tenantId).get(clean) ?? null;
-    }
-    const obj = await this.bucket.get(skillObjectKey(tenantId, clean));
-    if (!obj) return null;
-    return parseSkillRecordJson(await obj.text());
+    const obj = await bucket.get(skillObjectKey(tenantId, clean));
+    return obj ? parseSkillRecordJson(await obj.text()) : null;
   }
 
   async listSkills(
     tenantId: string,
     opts?: { prefix?: string; tag?: string },
   ): Promise<SkillSummary[]> {
+    const bucket = this.requireBucket();
     const prefixFilter = opts?.prefix?.trim() || "";
     const tagFilter = opts?.tag?.trim() || "";
-
-    if (!this.bucket) {
-      const out: SkillSummary[] = [];
-      for (const rec of this.memoryMap(tenantId).values()) {
-        if (prefixFilter && !rec.slug.startsWith(prefixFilter)) continue;
-        if (tagFilter && !rec.tags.includes(tagFilter)) continue;
-        out.push(toSkillSummary(rec));
-      }
-      out.sort((a, b) => compareSlug(a.slug, b.slug));
-      return out;
-    }
-
     const basePrefix = tenantSkillsPrefix(tenantId);
     const listPrefix = prefixFilter && !prefixFilter.includes("..")
       ? `${basePrefix}${prefixFilter.replace(/^\/+/, "")}`
@@ -1063,7 +1039,7 @@ export class R2SkillStore {
     const objects: R2Object[] = [];
     let cursor: string | undefined;
     do {
-      const page = await this.bucket.list({
+      const page = await bucket.list({
         prefix: listPrefix,
         cursor,
         limit: 1000,
@@ -1078,70 +1054,42 @@ export class R2SkillStore {
       jsonObjects.map(async (obj): Promise<SkillSummary | null> => {
         const fromMeta = parseSkillSummaryFromCustomMetadata(obj.customMetadata);
         if (fromMeta) return fromMeta;
-        const bodyObj = await this.bucket!.get(obj.key);
+        const bodyObj = await bucket.get(obj.key);
         if (!bodyObj) return null;
         const rec = parseSkillRecordJson(await bodyObj.text());
         return rec ? toSkillSummary(rec) : null;
       }),
     );
 
-    const out: SkillSummary[] = [];
-    for (const s of summaries) {
-      if (!s) continue;
-      if (prefixFilter && !s.slug.startsWith(prefixFilter)) continue;
-      if (tagFilter && !s.tags.includes(tagFilter)) continue;
-      out.push(s);
-    }
-    out.sort((a, b) => compareSlug(a.slug, b.slug));
-    return out;
+    return summaries
+      .filter((s): s is SkillSummary => s !== null && (!prefixFilter || s.slug.startsWith(prefixFilter)) && (!tagFilter || s.tags.includes(tagFilter)))
+      .sort((a, b) => compareSlug(a.slug, b.slug));
   }
 
   async deleteSkill(tenantId: string, slug: string): Promise<{ deleted: boolean }> {
+    const bucket = this.requireBucket();
     const clean = validateSkillSlug(slug);
-    if (!this.bucket) {
-      return { deleted: this.memoryMap(tenantId).delete(clean) };
-    }
     const key = skillObjectKey(tenantId, clean);
-    const existing = await this.bucket.head(key);
-    if (!existing) {
+    if (!(await bucket.head(key))) {
       return { deleted: false };
     }
-    const writer = this.meterEnv ? abuseMeteredBucket(this.meterEnv, tenantId, this.bucket) : this.bucket;
-    await writer.delete(key);
+    await this.writer(tenantId, bucket).delete(key);
     return { deleted: true };
   }
 
   async resolveSkills(tenantId: string, selectors: string[]): Promise<SkillRecord[]> {
     const cleaned = selectors.map((s) => s.trim()).filter(Boolean);
     if (cleaned.length === 0) return [];
+    this.requireBucket();
 
     const hasGlob = cleaned.some((s) => s.includes("*"));
-    if (!hasGlob) {
-      const uniqueSlugs = [...new Set(cleaned)];
-      const records = await Promise.all(
-        uniqueSlugs.map(async (slug) => {
-          if (!SKILL_SLUG_REGEX.test(slug)) return null;
-          return this.getSkill(tenantId, slug);
-        }),
-      );
-      return records
-        .filter((r): r is SkillRecord => r !== null)
-        .sort((a, b) => compareSlug(a.slug, b.slug));
-    }
-
-    const summaries = await this.listSkills(tenantId);
-    const matched = selectSkillsBySelectors(summaries, cleaned);
-    if (matched.length === 0) return [];
-
-    const records = await Promise.all(matched.map((m) => this.getSkill(tenantId, m.slug)));
-    return records
-      .filter((r): r is SkillRecord => r !== null)
-      .sort((a, b) => compareSlug(a.slug, b.slug));
+    const records = hasGlob
+      ? await Promise.all(selectSkillsBySelectors(await this.listSkills(tenantId), cleaned).map((m) => this.getSkill(tenantId, m.slug)))
+      : await Promise.all([...new Set(cleaned)].map((slug) => (SKILL_SLUG_REGEX.test(slug) ? this.getSkill(tenantId, slug) : null)));
+    return records.filter((r): r is SkillRecord => r !== null).sort((a, b) => compareSlug(a.slug, b.slug));
   }
 }
 
 export function getSkillStore(env: Pick<Env, "MEDIA_BUCKET"> & Partial<Pick<Env, "TENANT_DO">>): R2SkillStore {
-  // Production callers pass the Worker environment. Minimal read-only and unit
-  // harnesses may supply only a bucket.
   return new R2SkillStore(env.MEDIA_BUCKET, env.TENANT_DO ? { TENANT_DO: env.TENANT_DO } : undefined);
 }

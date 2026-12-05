@@ -23,6 +23,7 @@ import {
   createSafeMcpFetch,
 } from "../worker/src/pi/extensions.ts";
 import { getSkillStore } from "../worker/src/skills.ts";
+import { createFakeR2Bucket } from "./helpers/fake-r2.ts";
 import { FakeToolRuntime } from "./helpers/fake-tool-api.ts";
 
 const fakeApi = () => new FakeToolRuntime().api();
@@ -32,49 +33,6 @@ const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "fixture-r6b-admin-secret";
 const VAULT_SECRET = "fixture-r6b-vault-secret-32-bytes!!";
 const DAEMON_TOKEN = "fixture-r6b-camelfs-daemon-token-32b";
-
-function createFakeR2Bucket() {
-  const objects = new Map<string, { body: Uint8Array; customMetadata?: Record<string, string> }>();
-  const enc = new TextEncoder();
-  const dec = new TextDecoder();
-  return {
-    async put(key: string, value: string | Uint8Array | ArrayBuffer, opts?: { customMetadata?: Record<string, string> }) {
-      const body =
-        typeof value === "string"
-          ? enc.encode(value)
-          : value instanceof Uint8Array
-            ? value
-            : new Uint8Array(value);
-      objects.set(key, { body, customMetadata: opts?.customMetadata });
-    },
-    async get(key: string) {
-      const item = objects.get(key);
-      if (!item) return null;
-      return {
-        customMetadata: item.customMetadata,
-        async text() {
-          return dec.decode(item.body);
-        },
-        async json() {
-          return JSON.parse(dec.decode(item.body));
-        },
-        async arrayBuffer() {
-          return item.body.buffer.slice(item.body.byteOffset, item.body.byteOffset + item.body.byteLength);
-        },
-      };
-    },
-    async delete(key: string) {
-      objects.delete(key);
-    },
-    async list(opts?: { prefix?: string }) {
-      const prefix = opts?.prefix ?? "";
-      const list = [...objects.entries()]
-        .filter(([k]) => k.startsWith(prefix))
-        .map(([key, v]) => ({ key, customMetadata: v.customMetadata }));
-      return { objects: list, truncated: false, cursor: undefined };
-    },
-  };
-}
 
 function makeBaseAgentConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
   return {

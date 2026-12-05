@@ -9,6 +9,7 @@ import { unstable_startWorker } from "wrangler";
 import { CamelRun, CamelRunError } from "../sdk/src/index.ts";
 import {
   buildSkillsPromptBlock,
+  getSkillStore,
   normalizeAndValidateSkill,
   parseSkillFrontmatter,
   readSkillFile,
@@ -20,6 +21,8 @@ import {
   validateSkillSlug,
   type SkillRecord,
 } from "../worker/src/skills.ts";
+import { ApiError } from "../worker/src/types.ts";
+import { createFakeR2Bucket } from "./helpers/fake-r2.ts";
 
 describe("skills helpers (unit)", () => {
   it("validates flat and slash-namespaced slugs and rejects traversal/malformed slugs", () => {
@@ -206,6 +209,30 @@ Always use parameterized queries.
     assert.equal(hits.results[0]!.file, "references/sdk.d.ts");
     assert.equal(hits.results[0]!.line, 3);
     assert.ok(hits.results[0]!.snippet.includes("3: export interface SqlStorage {"));
+  });
+
+  it("requires MEDIA_BUCKET instead of falling back to volatile isolate memory, and works over fake R2", async () => {
+    const missing = getSkillStore({ MEDIA_BUCKET: undefined });
+    const isBucketError = (err: unknown) =>
+      err instanceof ApiError && err.status === 501 && err.code === "media_bucket_unconfigured";
+
+    await assert.rejects(() => missing.upsertSkill("t1", "a", { description: "d", markdown: "# m" }), isBucketError);
+    await assert.rejects(() => missing.getSkill("t1", "a"), isBucketError);
+    await assert.rejects(() => missing.listSkills("t1"), isBucketError);
+    await assert.rejects(() => missing.deleteSkill("t1", "a"), isBucketError);
+    await assert.rejects(() => missing.resolveSkills("t1", ["a"]), isBucketError);
+    assert.deepEqual(await missing.resolveSkills("t1", []), []);
+
+    const store = getSkillStore({ MEDIA_BUCKET: createFakeR2Bucket() });
+    await store.upsertSkill("t1", "ops/deploy", {
+      description: "Deploy steps",
+      tags: ["ops"],
+      markdown: "# Deploy\nRun tests.",
+    });
+    assert.equal((await store.listSkills("t1", { tag: "ops" })).length, 1);
+    assert.equal((await store.resolveSkills("t1", ["ops/*"])).length, 1);
+    assert.deepEqual(await store.deleteSkill("t1", "ops/deploy"), { deleted: true });
+    assert.deepEqual(await store.deleteSkill("t1", "ops/deploy"), { deleted: false });
   });
 });
 
