@@ -44,8 +44,7 @@ type DriverExecResult struct {
 	TimedOut bool   `json:"timedOut"`
 }
 
-// Driver abstracts VM execution backends: local persistent bash, Firecracker microVM,
-// and outbound remote compute hosts.
+// Driver abstracts VM execution backends: local persistent bash and outbound remote compute hosts.
 type Driver interface {
 	Start(ctx context.Context, spec StartSpec) (hostID string, err error)
 	Exec(ctx context.Context, req DriverExecRequest) (*DriverExecResult, error)
