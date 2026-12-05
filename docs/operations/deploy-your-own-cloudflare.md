@@ -314,6 +314,7 @@ All in the example configs; you only change resource names.
 | `AI` | Workers AI | API | Web search | Cloudflare Web Search, and the `cloudflare/*` decision models (`env.AI.run`). Missing: `search_not_configured`, `decision_model_unavailable` |
 | `BROWSER` | Browser Run | API | Browser | The browser tools. Missing: `browser_not_configured` |
 | `IMAGES` | Cloudflare Images | API | Images | WebP and GIF to PNG for tool images and SVG. Missing: `image_conversion_unavailable` |
+| `CF_VERSION_METADATA` | Version metadata | API | Optional | `GET /v2/version` reports the Worker version id and its tag. Deploy with `wrangler deploy --tag <commit>` to report the commit. Missing: `/v2/version` reports `null`s |
 | `SVG_RENDERER` | Service `camelrun-v2-svg-renderer` | API | SVG | Missing: `svg_renderer_unavailable` |
 | `ASSETS` | Static assets `console/dist` | ingress | Console | The console app |
 | `V2` | Service, the API Worker | ingress | Required | Everything the ingress forwards |

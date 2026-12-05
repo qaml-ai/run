@@ -195,6 +195,7 @@ import { onDeploymentEvent, type DeploymentLifecycleType, type DeploymentRunEven
 import { cmaDeploymentRunWebhook, cmaDeploymentWebhook } from "./compat/anthropic/webhook-events.ts";
 import { AbuseStopWorkflow, AbuseUnsuspendWorkflow } from "./abuse-workflows.ts";
 import { registerDurableWorkflows } from "./lib/durable-task.ts";
+import { versionInfo } from "./version.ts";
 registerDurableWorkflows({
   agent_deletion: AgentDeletionWorkflow, ops_rollup: OpsRollupWorkflow, openai_automation: OpenAIAutomationWorkflow,
   anthropic_deployment: AnthropicDeploymentWorkflow,
@@ -237,6 +238,7 @@ app.notFound((c) => {
 app.get("/healthz", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
 app.get("/v2", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
 app.get("/v2/health", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
+app.get("/v2/version", (c) => c.json(versionInfo(c.env.CF_VERSION_METADATA), 200, { "Cache-Control": "no-store" }));
 app.get("/v2/health/deep", async (c) => {
   if (!verifyAdminHeader(c.env, c.req.raw)) {
     throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");

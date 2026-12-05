@@ -36,6 +36,8 @@
     "DEFAULT_MODEL": "openrouter/meta/muse-ember"
   },
   "images": { "binding": "IMAGES" },
+  // /v2/version reports this Worker version's id and its deploy tag (the commit; .github/workflows/deploy.yml sets it).
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
   "services": [{ "binding": "SVG_RENDERER", "service": "camelrun-v2-svg-renderer" }],
   // The ops rollup (v2/docs/OPS_ROLLUP.md). The pilot has no cron and reads live (OPS_REPORT_SOURCE); create the D1
   // and POST /v2/admin/ops/rollup to try it.

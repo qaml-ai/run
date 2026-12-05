@@ -274,6 +274,19 @@
       "note": "Cloudflare Images: WebP/GIF to PNG for tool images and SVG rendering"
     },
     {
+      "name": "CF_VERSION_METADATA",
+      "kind": "binding",
+      "binding": "version_metadata",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "version",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Worker version metadata: /v2/version reports the version id and the deploy tag (the commit)"
+    },
+    {
       "name": "SVG_RENDERER",
       "kind": "binding",
       "binding": "service",

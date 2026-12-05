@@ -268,12 +268,13 @@ jobs:
         working-directory: v2
         env:
           DEPLOY_CONTAINERS: ${{ steps.changes.outputs.containers }}
+        # --tag records the commit on the Worker version; GET /v2/version reports it (public benchmarks record it).
         run: |
           if [[ "$DEPLOY_CONTAINERS" == "true" ]]; then
             docker version
-            npx wrangler deploy -c worker/wrangler.production.jsonc
+            npx wrangler deploy -c worker/wrangler.production.jsonc --tag "$SHA"
           else
-            npx wrangler deploy -c worker/wrangler.production.jsonc --containers-rollout=none
+            npx wrangler deploy -c worker/wrangler.production.jsonc --containers-rollout=none --tag "$SHA"
           fi
 
       - name: Install console dependencies

@@ -33,6 +33,8 @@
     "TOOL_IDENTITY_ISSUER": "https://camelrun-v2-chiridion-staging.miguel-85b.workers.dev/v2"
   },
   "images": { "binding": "IMAGES" },
+  // /v2/version reports this Worker version's id and its deploy tag (the commit; .github/workflows/deploy.yml sets it).
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
   "services": [{ "binding": "SVG_RENDERER", "service": "camelrun-v2-svg-renderer" }],
   // The ops rollup (v2/docs/OPS_ROLLUP.md). No cron here: reports read live (OPS_REPORT_SOURCE).
   "d1_databases": [
