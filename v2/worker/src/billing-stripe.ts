@@ -3,6 +3,7 @@ import { authenticateRequest, assertTenantScope } from "./auth.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import type { AutoTopUpAction } from "./auto-top-up.ts";
 import { ApiError, extractApiError, type Env } from "./types.ts";
+import { verifyStripeSignature } from "./stripe-signature.ts";
 
 export const PURPOSE = "agent-runtime-credit";
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -160,23 +161,6 @@ export async function createStripeCheckout(env: Env, request: Request): Promise<
     throw new ApiError(502, "stripe_unavailable", "Unexpected Stripe Checkout response");
   }
   return { url: session.url, amountUsd: creditMicros / 1e6, feeUsd: feeCents / 100, totalUsd: totalCents / 100 };
-}
-
-/** Verify the raw payload, including all v1 signatures during signing-secret rotation. */
-export async function verifyStripeSignature(raw: string, signature: string | null, secret: string, now = Date.now()): Promise<boolean> {
-  const parts = (signature ?? "").split(",").map((part) => part.trim().split("="));
-  const timestamps = parts.filter(([key]) => key === "t");
-  const timestamp = timestamps[0]?.[1] ?? "";
-  if (timestamps.length !== 1 || !/^\d+$/.test(timestamp) || Math.abs(now / 1000 - Number(timestamp)) > 300) return false;
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-  const data = new TextEncoder().encode(`${timestamp}.${raw}`);
-  for (const [kind, hex] of parts) {
-    if (kind !== "v1" || !/^[a-f0-9]{64}$/i.test(hex ?? "")) continue;
-    const bytes = Uint8Array.from(hex.match(/../g)!, (byte) => parseInt(byte, 16));
-    // Web Crypto's HMAC verifier performs the constant-time comparison.
-    if (await crypto.subtle.verify("HMAC", key, bytes, data)) return true;
-  }
-  return false;
 }
 
 function stripeObjectId(value: unknown): string | undefined {

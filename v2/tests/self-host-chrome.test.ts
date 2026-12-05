@@ -84,9 +84,11 @@ describe("self-host BrowserShim sessions on a real Chrome", { skip: CHROME ? fal
     // Its own process group, so teardown can kill everything it started by PID.
     const chrome = spawn(CHROME!, ["--headless", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"], detached: true });
     cleanup("kill Chrome", () => killChrome(chrome));
+    // Chrome's stderr goes into the error if Chrome never prints its endpoint. In CI (2026-12-03/04) this test took 3 to
+    // 31 s when it passed and failed three times waiting here, with nothing to say what Chrome was doing.
+    let err = "";
     const browserWs = await within(
       new Promise<string>((resolve, reject) => {
-        let err = "";
         chrome.stderr!.on("data", (d: Buffer) => {
           err += d.toString();
           const m = /DevTools listening on (ws:\/\/\S+)/.exec(err);
@@ -96,7 +98,9 @@ describe("self-host BrowserShim sessions on a real Chrome", { skip: CHROME ? fal
         chrome.on("exit", (code, signal) => reject(new Error(`chrome exited ${code ?? signal}: ${err}`)));
       }),
       "Chrome's DevTools endpoint",
-    );
+    ).catch((error: unknown) => {
+      throw new Error(`${error instanceof Error ? error.message : String(error)}; Chrome's stderr: ${err.slice(-4000) || "(nothing)"}`, { cause: error });
+    });
     const port = new URL(browserWs).port;
     // Another tenant's tab, in the default context.
     const foreign = await cdp(browserWs, "Target.createTarget", { url: "data:text/html,<title>Someone else's inbox</title>private" });

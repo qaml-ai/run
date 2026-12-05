@@ -64,8 +64,10 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
     await ok(await post("future.unknown", {}, raw => `${signature(raw)},v1=${"0".repeat(64)}`));
     await ok(await post("future.unknown", {}, raw => `t=${Math.floor(Date.now() / 1000)},v1=${"0".repeat(64)},${signature(raw).split(",")[1]}`));
     assert.equal((await post("future.unknown", {}, () => "t=1,v1=bad")).status, 400);
-    assert.equal((await post("future.unknown", {}, raw => signature(raw, Math.floor(Date.now() / 1000) - 301))).status, 400);
-    assert.equal((await post("future.unknown", {}, raw => signature(raw, Math.floor(Date.now() / 1000) + 301))).status, 400);
+    // An hour stale either way: the Worker reads its own clock, so the exact edge of the 300 s window is checked
+    // against a fixed clock in stripe-signature.test.ts (here, +301 s became 300 s whenever the request crossed a second).
+    assert.equal((await post("future.unknown", {}, raw => signature(raw, Math.floor(Date.now() / 1000) - 3600))).status, 400);
+    assert.equal((await post("future.unknown", {}, raw => signature(raw, Math.floor(Date.now() / 1000) + 3600))).status, 400);
     assert.equal((await post("future.unknown", {}, raw => `${signature(raw)}0`)).status, 400);
     assert.equal((await post("future.unknown", {}, undefined, true)).status, 400);
     const raw = "{bad-json";
