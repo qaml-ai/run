@@ -17,7 +17,6 @@ import {
   type SimpleStreamOptions,
   type TextContent,
   type Tool as PiAiTool,
-  type ToolCall,
   type TranscriptContext,
   type Usage,
 } from "@earendil-works/pi-ai";
@@ -28,12 +27,14 @@ import * as openAICodexResponsesModule from "@earendil-works/pi-ai/api/openai-co
 import * as openAICompletionsModule from "@earendil-works/pi-ai/api/openai-completions";
 import * as openAIResponsesModule from "@earendil-works/pi-ai/api/openai-responses";
 
-const anthropicMessagesApi = (): ProviderStreams => anthropicMessagesModule as unknown as ProviderStreams;
-const azureOpenAIResponsesApi = (): ProviderStreams => azureOpenAIResponsesModule as unknown as ProviderStreams;
-const googleGenerativeAIApi = (): ProviderStreams => googleGenerativeAIModule as unknown as ProviderStreams;
-const openAICodexResponsesApi = (): ProviderStreams => openAICodexResponsesModule as unknown as ProviderStreams;
-const openAICompletionsApi = (): ProviderStreams => openAICompletionsModule as unknown as ProviderStreams;
-const openAIResponsesApi = (): ProviderStreams => openAIResponsesModule as unknown as ProviderStreams;
+const API_STREAMS: Record<string, ProviderStreams> = {
+  "anthropic-messages": anthropicMessagesModule as unknown as ProviderStreams,
+  "azure-openai-responses": azureOpenAIResponsesModule as unknown as ProviderStreams,
+  "google-generative-ai": googleGenerativeAIModule as unknown as ProviderStreams,
+  "openai-codex-responses": openAICodexResponsesModule as unknown as ProviderStreams,
+  "openai-completions": openAICompletionsModule as unknown as ProviderStreams,
+  "openai-responses": openAIResponsesModule as unknown as ProviderStreams,
+};
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { AZURE_MODELS } from "@earendil-works/pi-ai/providers/azure.models";
 import { GOOGLE_MODELS } from "@earendil-works/pi-ai/providers/google.models";
@@ -45,19 +46,17 @@ import {
   hook,
   type Extension,
   type GenerationHooks,
-  type JsonObject,
   type ModelRef,
 } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics, type AnalyticsTarget } from "../analytics.ts";
-import { randomId } from "../crypto.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
+import { sleep } from "../lib/reliable.ts";
 import { DEFAULT_VM_SIZE, vmUsdPerSecond, type VmSize } from "../lib/vm-size.ts";
 import { lookupJevCost } from "../decision-classifiers.ts";
 import { catalogThinkingLevelMap, declaredModelCatalogBase, lookupCatalogModel, modelRetiredError, modelRetirement, V2_MODEL_CATALOG, type ModelCostSpec } from "../model-catalog-data.ts";
 import type { TenantDO } from "../tenant-do.ts";
 import {
   ApiError,
-  estimateTokens,
   type Env,
   type LlmToolSchema,
   type ModelStreamChunk,
@@ -77,29 +76,25 @@ import {
 import { makeMarker, parseMarker, type ImageReference } from "./image-request-marker.ts";
 import { streamingFetch } from "./image-request-stream.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
-import { assertMockModelAllowed } from "../lib/runtime-env.ts";
+import { assertMockModelAllowed, isProductionRuntime } from "../lib/runtime-env.ts";
 import { readStoredPiImage } from "./image-storage.ts";
+import { createMockProvider } from "./mock-provider.ts";
 
 function tenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
 }
 
+const PI_AI_CATALOGS: Record<string, Record<string, Model<Api>>> = {
+  azure: AZURE_MODELS as Record<string, Model<Api>>,
+  openai: OPENAI_MODELS as Record<string, Model<Api>>,
+  anthropic: ANTHROPIC_MODELS as Record<string, Model<Api>>,
+  gemini: GOOGLE_MODELS as Record<string, Model<Api>>,
+  "openai-codex": OPENAI_CODEX_MODELS as Record<string, Model<Api>>,
+};
+
 function lookupPiAiModel(resolved: string): Model<Api> | undefined {
   const ref = parsePiModelRef(resolved);
-  switch (ref.provider) {
-    case "azure":
-      return (AZURE_MODELS as Record<string, Model<Api>>)[ref.modelId];
-    case "openai":
-      return (OPENAI_MODELS as Record<string, Model<Api>>)[ref.modelId];
-    case "anthropic":
-      return (ANTHROPIC_MODELS as Record<string, Model<Api>>)[ref.modelId];
-    case "gemini":
-      return (GOOGLE_MODELS as Record<string, Model<Api>>)[ref.modelId];
-    case "openai-codex":
-      return (OPENAI_CODEX_MODELS as Record<string, Model<Api>>)[ref.modelId];
-    default:
-      return undefined;
-  }
+  return PI_AI_CATALOGS[ref.provider]?.[ref.modelId];
 }
 
 /**
@@ -477,6 +472,26 @@ export function getModelContextWindow(rawModel: string): number | null {
   return null;
 }
 
+/** Maps provider aliases in model refs (`google/...`, `openai-responses/...`) to canonical pi provider IDs. */
+const CANONICAL_PROVIDER: Record<string, string> = {
+  google: "gemini",
+  "openai-responses": "openai",
+};
+
+/** Ordered secret lookup keys per canonical provider (direct key first, legacy alias second). */
+const PROVIDER_SECRET_ALIASES: Record<string, readonly string[]> = {
+  gemini: ["gemini", "google"],
+  openai: ["openai", "openai-responses"],
+};
+
+function inferBareProvider(modelId: string): string | undefined {
+  if (modelId.startsWith("claude-")) return "anthropic";
+  if (modelId.startsWith("gemini-") || modelId.startsWith("gemma-")) return "gemini";
+  if (modelId.startsWith("grok-")) return "xai";
+  if (Object.hasOwn(OPENAI_MODELS, modelId)) return "openai";
+  return undefined;
+}
+
 export function getProviderLookupCandidates(
   env: Env,
   rawModel: string,
@@ -488,53 +503,27 @@ export function getProviderLookupCandidates(
   candidates: string[];
 } {
   const model = concreteModelId(rawModel, env);
-
   if (model === "mock" || model.startsWith("mock/")) {
     return { isMock: true, modelId: model, explicitProvider: null, candidates: [] };
   }
 
-  let explicitProvider: string | null = null;
-  let modelId = model;
   const slashIdx = model.indexOf("/");
-  if (slashIdx > 0) {
-    explicitProvider = model.slice(0, slashIdx).toLowerCase();
-    modelId = model.slice(slashIdx + 1);
+  const explicitProvider = slashIdx > 0 ? model.slice(0, slashIdx).toLowerCase() : null;
+  const modelId = slashIdx > 0 ? model.slice(slashIdx + 1) : model;
+
+  if (explicitProvider === "azure" && isUnscopedPlatformAzureModel(modelId, keyScope)) {
+    return { isMock: false, modelId, explicitProvider, candidates: [] };
   }
 
-  if (explicitProvider === "azure") {
-    const candidates = isUnscopedPlatformAzureModel(modelId, keyScope) ? [] : ["azure"];
-    return { isMock: false, modelId, explicitProvider, candidates };
-  }
-  if (explicitProvider === "openai-codex") return { isMock: false, modelId, explicitProvider, candidates: ["openai-codex"] };
-  if (explicitProvider === "custom" || explicitProvider?.startsWith("bedrock-openai-")) {
-    return { isMock: false, modelId, explicitProvider, candidates: [explicitProvider] };
-  }
-
-  const candidates: string[] = [];
-  if (explicitProvider === "anthropic" || (!explicitProvider && modelId.startsWith("claude-"))) {
-    candidates.push("anthropic");
-  } else if (explicitProvider === "google") {
-    candidates.push("google", "gemini");
-  } else if (
-    explicitProvider === "gemini" ||
-    (!explicitProvider && (modelId.startsWith("gemini-") || modelId.startsWith("gemma-")))
-  ) {
-    candidates.push("gemini", "google");
-  } else if (explicitProvider === "openrouter") {
-    candidates.push("openrouter");
-  } else if (explicitProvider === "openai-responses") {
-    candidates.push("openai-responses", "openai");
-  } else if (explicitProvider === "openai") {
-    candidates.push("openai", "openai-responses");
-  } else if (explicitProvider) {
-    candidates.push(explicitProvider);
-  } else if (modelId.startsWith("grok-")) {
-    candidates.push("xai");
-  } else {
-    candidates.push("openai", "openai-responses");
-  }
-
-  return { isMock: false, modelId, explicitProvider, candidates: [...new Set(candidates)] };
+  const canonical = explicitProvider
+    ? (CANONICAL_PROVIDER[explicitProvider] ?? explicitProvider)
+    : (inferBareProvider(modelId) ?? "openai");
+  const base = PROVIDER_SECRET_ALIASES[canonical] ?? [canonical];
+  const candidates =
+    explicitProvider && explicitProvider !== canonical
+      ? [explicitProvider, ...base.filter((p) => p !== explicitProvider)]
+      : [...base];
+  return { isMock: false, modelId, explicitProvider, candidates };
 }
 
 /**
@@ -720,28 +709,16 @@ const OPENAI_COMPAT_DEFAULTS: Record<string, { api: Api; baseUrl: string }> = {
   "kimi-coding": { api: "openai-completions", baseUrl: "https://api.kimi.com/coding/v1" },
 };
 
-const LAZY_APIS: Record<string, () => ProviderStreams> = {
-  "azure-openai-responses": azureOpenAIResponsesApi,
-  "openai-responses": openAIResponsesApi,
-  "openai-completions": openAICompletionsApi,
-  "anthropic-messages": anthropicMessagesApi,
-  "google-generative-ai": googleGenerativeAIApi,
-  "openai-codex-responses": openAICodexResponsesApi,
+const STYLE_TO_API: Record<ProviderApiStyle, Api> = {
+  "openai-chat": "openai-completions",
+  "openai-responses": "openai-responses",
+  "openai-codex": "openai-codex-responses",
+  anthropic: "anthropic-messages",
+  gemini: "google-generative-ai",
 };
 
 function apiForStyle(style: ProviderApiStyle): Api {
-  switch (style) {
-    case "openai-chat":
-      return "openai-completions";
-    case "openai-responses":
-      return "openai-responses";
-    case "openai-codex":
-      return "openai-codex-responses";
-    case "anthropic":
-      return "anthropic-messages";
-    case "gemini":
-      return "google-generative-ai";
-  }
+  return STYLE_TO_API[style];
 }
 
 /**
@@ -782,22 +759,14 @@ export function parsePiModelRef(
   const slashIdx = expanded.indexOf("/");
   if (slashIdx > 0) {
     const rawProvider = expanded.slice(0, slashIdx).toLowerCase();
-    const modelId = expanded.slice(slashIdx + 1);
-    const provider =
-      rawProvider === "google"
-        ? "gemini"
-        : rawProvider === "openai-responses"
-          ? "openai"
-          : rawProvider;
-    return { provider, modelId };
+    return {
+      provider: CANONICAL_PROVIDER[rawProvider] ?? rawProvider,
+      modelId: expanded.slice(slashIdx + 1),
+    };
   }
 
-  if (expanded.startsWith("claude-")) return { provider: "anthropic", modelId: expanded };
-  if (expanded.startsWith("gemini-") || expanded.startsWith("gemma-")) {
-    return { provider: "gemini", modelId: expanded };
-  }
-  if (expanded.startsWith("grok-")) return { provider: "xai", modelId: expanded };
-  if (Object.hasOwn(OPENAI_MODELS, expanded)) return { provider: "openai", modelId: expanded };
+  const provider = inferBareProvider(expanded);
+  if (provider) return { provider, modelId: expanded };
   // A bare id names no provider: never guess one (it used to become openai/<id>).
   throw new ApiError(
     400,
@@ -990,32 +959,6 @@ function requireKnownModel(model: Model<Api> | undefined, provider: string, mode
     `Model '${provider}/${modelId}' is not in the catalog and has no declared context window; declare it in your ` +
       `provider's \`models\` (contextWindow, maxTokens), or pick one from GET /v2/models`,
   );
-}
-
-function createStaticAuth(
-  name: string,
-  apiKey: string | undefined,
-  headers?: Record<string, string>,
-  baseUrl?: string,
-) {
-  const hasHeaders = Boolean(headers && Object.keys(headers).length > 0);
-  const configured = Boolean(apiKey || hasHeaders);
-  return {
-    apiKey: {
-      name,
-      async resolve() {
-        if (!configured) return undefined;
-        return {
-          auth: {
-            ...(apiKey ? { apiKey } : {}),
-            ...(hasHeaders ? { headers } : {}),
-            ...(baseUrl ? { baseUrl } : {}),
-          },
-          source: name,
-        };
-      },
-    },
-  };
 }
 
 function createLazyAuth(
@@ -1252,20 +1195,6 @@ function failedResponseFieldNames(event: unknown): string[] {
     .map(([k]) => k)
     .filter((k) => /^[A-Za-z0-9_]{1,64}$/.test(k))
     .slice(0, 40);
-}
-
-/** Resolves after `ms`, or as soon as `signal` aborts (the next attempt then sees the abort). */
-function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  if (signal?.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    signal?.addEventListener("abort", done, { once: true });
-  });
 }
 
 export function wrapStreamsWithOverrides(
@@ -1549,7 +1478,7 @@ export function wrapStreamsWithOverrides(
               logError(errMsg, true);
               held.length = 0;
               attemptIncluded.length = 0;
-              await abortableDelay(delayMs, options?.signal);
+              await sleep(delayMs, options?.signal);
               continue;
             }
             const willRetry = attempt === 0 && Boolean(imageStorage.blockedImages) &&
@@ -1628,489 +1557,6 @@ export function wrapStreamsWithOverrides(
     stream: (model, context, options) => runWithPoisonedImageRetry("stream", model, context, options),
     streamSimple: (model, context, options) => runWithPoisonedImageRetry("streamSimple", model, context, options),
   };
-}
-
-// ---- Deterministic `mock/*` Provider ----
-
-interface ParsedMockDirective {
-  parallel: boolean;
-  name: string;
-  argsJson: string;
-  args: JsonObject;
-}
-
-function safeParseArgs(jsonStr: string): JsonObject {
-  if (!jsonStr || !jsonStr.trim()) return {};
-  try {
-    const parsed = JSON.parse(jsonStr);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as JsonObject)
-      : { value: parsed };
-  } catch {
-    return { _raw: jsonStr };
-  }
-}
-
-function extractMockDirectives(text: string): ParsedMockDirective[] {
-  const out: ParsedMockDirective[] = [];
-  const regex =
-    /\[(PARALLEL_CALL|CALL):([A-Za-z0-9_.:-]+)(?:\(([\s\S]*?)\)|\s+(\{[\s\S]*?\}))?\]/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
-    const parallel = match[1] === "PARALLEL_CALL";
-    const name = match[2]!;
-    const rawArgs = (match[3] ?? match[4])?.trim() || "{}";
-    out.push({
-      parallel,
-      name,
-      argsJson: rawArgs,
-      args: safeParseArgs(rawArgs),
-    });
-  }
-  return out;
-}
-
-function stripMockDirectives(text: string): string {
-  return text
-    .replace(/\[(PARALLEL_CALL|CALL):([A-Za-z0-9_.:-]+)(?:\([\s\S]*?\)|\s+\{[\s\S]*?\})?\]/g, "")
-    .replace(/\[COST:[^\]]+\]/g, "")
-    .replace(/\[DELAY:\d+\]/g, "")
-    .replace(/\[THINK(?::\d+)?\]/g, "")
-    .trim();
-}
-
-function extractUserMessageText(content: string | readonly (TextContent | { type: string })[]): string {
-  if (typeof content === "string") return content;
-  return content
-    .filter((b): b is TextContent => b.type === "text" && typeof (b as TextContent).text === "string")
-    .map((b) => b.text)
-    .join("\n");
-}
-
-function extractToolResultText(content: readonly (TextContent | { type: string })[]): string {
-  return content
-    .filter((b): b is TextContent => b.type === "text" && typeof (b as TextContent).text === "string")
-    .map((b) => b.text)
-    .join("\n");
-}
-
-function synthesizeFromJsonSchema(schema: Record<string, unknown>, seedText: string): unknown {
-  if (Array.isArray(schema.enum) && schema.enum.length > 0) return schema.enum[0];
-  if ("const" in schema) return schema.const;
-  const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
-  if (type === "object" || schema.properties) {
-    const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
-    const result: Record<string, unknown> = {};
-    for (const [k, propSchema] of Object.entries(props)) {
-      result[k] = synthesizeFromJsonSchema(propSchema, seedText);
-    }
-    return result;
-  }
-  if (type === "array") {
-    const itemSchema = (schema.items ?? { type: "string" }) as Record<string, unknown>;
-    return [synthesizeFromJsonSchema(itemSchema, seedText)];
-  }
-  if (type === "number" || type === "integer") {
-    return typeof schema.minimum === "number" ? schema.minimum : 1;
-  }
-  if (type === "boolean") return true;
-  if (type === "null") return null;
-  return seedText.slice(0, 120) || "ok";
-}
-
-function buildMockAssistantMessage(
-  model: Model<Api>,
-  context: TranscriptContext | PiAiContext,
-  options?: { outputSchema?: Record<string, unknown> | null; mockCostPerCallUsd?: number },
-): AssistantMessage {
-  const messages = context.messages;
-  let turnStartIdx = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]!.role === "user") {
-      turnStartIdx = i;
-      break;
-    }
-  }
-
-  let directiveSourceIdx = turnStartIdx;
-  if (turnStartIdx >= 0) {
-    const latestText = extractUserMessageText(
-      (messages[turnStartIdx] as Extract<(typeof messages)[number], { role: "user" }>).content,
-    );
-    if (!/\[(PARALLEL_CALL|CALL):/.test(latestText)) {
-      for (let i = turnStartIdx - 1; i >= 0; i--) {
-        const msg = messages[i]!;
-        if (msg.role === "assistant") {
-          const hasToolCalls = msg.content.some((c) => c.type === "toolCall");
-          if (!hasToolCalls) break;
-        }
-        if (msg.role === "user") {
-          const next = messages[i + 1];
-          const nextHasCalls =
-            next?.role === "assistant" && next.content.some((c) => c.type === "toolCall");
-          if (!nextHasCalls) break;
-          const txt = extractUserMessageText(msg.content);
-          if (/\[(PARALLEL_CALL|CALL):/.test(txt)) {
-            directiveSourceIdx = i;
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  const latestUserText =
-    turnStartIdx >= 0
-      ? extractUserMessageText(
-          (messages[turnStartIdx] as Extract<(typeof messages)[number], { role: "user" }>).content,
-        )
-      : "";
-  const directiveText =
-    directiveSourceIdx >= 0
-      ? extractUserMessageText(
-          (messages[directiveSourceIdx] as Extract<(typeof messages)[number], { role: "user" }>).content,
-        )
-      : latestUserText;
-
-  let assistantToolStepsAfterDirective = 0;
-  const recentToolResults: string[] = [];
-  if (directiveSourceIdx >= 0) {
-    for (let i = directiveSourceIdx + 1; i < messages.length; i++) {
-      const m = messages[i]!;
-      if (m.role === "assistant" && m.content.some((c) => c.type === "toolCall")) {
-        assistantToolStepsAfterDirective++;
-      } else if (m.role === "toolResult") {
-        const text = extractToolResultText(m.content);
-        if (text) {
-          recentToolResults.push(`${m.toolName}=${text}`);
-        }
-      }
-    }
-  }
-
-  const inputTokens = Math.max(
-    1,
-    messages.reduce((acc, m) => {
-      if (m.role === "user") return acc + estimateTokens(extractUserMessageText(m.content));
-      if (m.role === "toolResult") return acc + estimateTokens(extractToolResultText(m.content));
-      if (m.role === "assistant") {
-        return (
-          acc +
-          estimateTokens(
-            m.content
-              .map((c) => (c.type === "text" ? c.text : c.type === "toolCall" ? c.name : ""))
-              .join(" "),
-          )
-        );
-      }
-      return acc + 10;
-    }, 0),
-  );
-
-  // Allow optional `[COST:0.25]` directive in test prompts for deterministic billing/spend-limit tests
-  const costMatch = latestUserText.match(/\[COST:([0-9]+(?:\.[0-9]+)?)\]/);
-  const explicitCost = costMatch
-    ? Number(costMatch[1])
-    : (options?.mockCostPerCallUsd ?? 0);
-
-  const mkUsage = (outputTokens: number): Usage => ({
-    input: inputTokens,
-    output: outputTokens,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: inputTokens + outputTokens,
-    cost: {
-      input: explicitCost,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      total: explicitCost,
-    },
-  });
-
-  const isSummarizationRequest = messages.some(
-    (m) =>
-      m.role === "system" &&
-      typeof m.content === "string" &&
-      m.content.includes("context summarization assistant"),
-  );
-  if (isSummarizationRequest) {
-    const summaryText = `Summary of prior conversation (${Math.max(1, latestUserText.length)} chars summarized).`;
-    return {
-      role: "assistant",
-      content: [{ type: "text", text: summaryText }],
-      api: model.api,
-      provider: model.provider,
-      model: model.id,
-      usage: mkUsage(12),
-      stopReason: "stop",
-      timestamp: Date.now(),
-    };
-  }
-
-  const directives = extractMockDirectives(directiveText);
-  const availableToolNames = new Set<string>();
-  if ("tools" in context && Array.isArray(context.tools)) {
-    for (const t of context.tools) {
-      if (t?.name) availableToolNames.add(t.name);
-    }
-  }
-  for (const m of messages) {
-    if (m.role === "system") {
-      for (const added of m.toolsAdded ?? []) {
-        if (added?.name) availableToolNames.add(added.name);
-      }
-      for (const removed of m.toolsRemoved ?? []) {
-        if (typeof removed === "string") availableToolNames.delete(removed);
-        else if (removed && typeof removed === "object" && "name" in removed && typeof (removed as { name?: unknown }).name === "string") {
-          availableToolNames.delete((removed as { name: string }).name);
-        }
-      }
-    }
-  }
-
-  if (directives.length > 0) {
-    const parallelDirectives = directives.filter((d) => d.parallel);
-    if (parallelDirectives.length > 0 && assistantToolStepsAfterDirective === 0) {
-      const toolCalls: ToolCall[] = parallelDirectives
-        .filter((d) => availableToolNames.size === 0 || availableToolNames.has(d.name))
-        .map((d) => ({
-          type: "toolCall",
-          id: randomId("mcall", 6),
-          name: d.name,
-          arguments: d.args,
-        }));
-      if (toolCalls.length > 0) {
-        return {
-          role: "assistant",
-          content: toolCalls,
-          api: model.api,
-          provider: model.provider,
-          model: model.id,
-          usage: mkUsage(12 * toolCalls.length),
-          stopReason: "toolUse",
-          timestamp: Date.now(),
-        };
-      }
-    }
-
-    const sequentialDirectives = directives.filter((d) => !d.parallel);
-    if (assistantToolStepsAfterDirective < sequentialDirectives.length) {
-      const nextDirective = sequentialDirectives[assistantToolStepsAfterDirective]!;
-      if (availableToolNames.size === 0 || availableToolNames.has(nextDirective.name)) {
-        const call: ToolCall = {
-          type: "toolCall",
-          id: randomId("mcall", 6),
-          name: nextDirective.name,
-          arguments: nextDirective.args,
-        };
-        return {
-          role: "assistant",
-          content: [call],
-          api: model.api,
-          provider: model.provider,
-          model: model.id,
-          usage: mkUsage(12),
-          stopReason: "toolUse",
-          timestamp: Date.now(),
-        };
-      }
-    }
-  }
-
-  const jsonMatch = latestUserText.match(/\[JSON:(\{[\s\S]*\}|\[[\s\S]*\])\]/);
-  if (jsonMatch?.[1] || options?.outputSchema) {
-    let jsonText: string;
-    if (jsonMatch?.[1]) {
-      jsonText = jsonMatch[1];
-    } else {
-      const seed =
-        recentToolResults.length > 0
-          ? `${latestUserText} (${recentToolResults.join("; ")})`.trim()
-          : stripMockDirectives(latestUserText) || "ok";
-      jsonText = JSON.stringify(synthesizeFromJsonSchema(options!.outputSchema!, seed));
-    }
-    return {
-      role: "assistant",
-      content: [{ type: "text", text: jsonText }],
-      api: model.api,
-      provider: model.provider,
-      model: model.id,
-      usage: mkUsage(estimateTokens(jsonText)),
-      stopReason: "stop",
-      timestamp: Date.now(),
-    };
-  }
-
-  const cleanPrompt = stripMockDirectives(latestUserText);
-  const parts: string[] = [];
-  if (model.id === "echo") {
-    parts.push(cleanPrompt || latestUserText || "echo");
-  } else {
-    parts.push(`[mock/${model.id}] ${cleanPrompt || "acknowledged"}`);
-  }
-  if (recentToolResults.length > 0) {
-    parts.push(`Tools: ${recentToolResults.join(" | ")}`);
-  }
-  const reply = parts.join(" — ");
-  // `[THINK]` (or `[THINK:<ms>]`): the answer starts with a thinking block, as a reasoning model's does.
-  const thinks = /\[THINK(?::\d+)?\]/.test(latestUserText);
-
-  return {
-    role: "assistant",
-    content: thinks
-      ? [{ type: "thinking", thinking: "Mock reasoning." }, { type: "text", text: reply }]
-      : [{ type: "text", text: reply }],
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    usage: mkUsage(estimateTokens(reply)),
-    stopReason: "stop",
-    timestamp: Date.now(),
-  };
-}
-
-/**
- * `[DELAY:<ms>]` in the user message a mock call answers (not a tool result) holds that call's first event for up to
- * 10 s: a model step that takes time, for timing tests on deployments without provider keys.
- */
-function mockDelayMs(context: TranscriptContext | PiAiContext): number {
-  const last = context.messages[context.messages.length - 1];
-  if (!last || last.role !== "user") return 0;
-  const m = /\[DELAY:(\d+)\]/.exec(extractUserMessageText(last.content));
-  return m ? Math.min(Number(m[1]), 10_000) : 0;
-}
-
-/**
- * `[THINK:<ms>]` in the user message a mock call answers: the answer's thinking block streams, then the call holds
- * for up to 5 s before its text, so a live observer sees the thinking partial before any answer text.
- */
-function mockThinkMs(context: TranscriptContext | PiAiContext): number {
-  const last = context.messages[context.messages.length - 1];
-  if (!last || last.role !== "user") return 0;
-  const m = /\[THINK:(\d+)\]/.exec(extractUserMessageText(last.content));
-  return m ? Math.min(Number(m[1]), 5_000) : 0;
-}
-
-function streamMockAssistantMessage(
-  message: AssistantMessage,
-  signal?: AbortSignal,
-  delayMs = 0,
-  thinkMs = 0,
-) {
-  const stream = createAssistantMessageEventStream();
-  const begin = (fn: () => void | Promise<void>) => (delayMs > 0 ? setTimeout(fn, delayMs) : queueMicrotask(() => void fn()));
-  begin(async () => {
-    const partial: AssistantMessage = {
-      ...message,
-      content: [],
-      stopReason: "stop",
-    };
-
-    if (signal?.aborted) {
-      const aborted: AssistantMessage = {
-        ...partial,
-        stopReason: "aborted",
-        errorMessage: "Request was aborted",
-      };
-      stream.push({ type: "error", reason: "aborted", error: aborted });
-      stream.end(aborted);
-      return;
-    }
-
-    stream.push({ type: "start", partial: { ...partial } });
-
-    for (let i = 0; i < message.content.length; i++) {
-      const block = message.content[i]!;
-      if (block.type === "text") {
-        const textBlock: TextContent = { type: "text", text: "" };
-        partial.content = [...partial.content, textBlock];
-        stream.push({ type: "text_start", contentIndex: i, partial: { ...partial } });
-        const chunkSize = Math.max(8, Math.ceil(block.text.length / 3));
-        for (let off = 0; off < block.text.length; off += chunkSize) {
-          const delta = block.text.slice(off, off + chunkSize);
-          textBlock.text += delta;
-          stream.push({ type: "text_delta", contentIndex: i, delta, partial: { ...partial } });
-        }
-        stream.push({ type: "text_end", contentIndex: i, content: block.text, partial: { ...partial } });
-      } else if (block.type === "thinking") {
-        const thinkingBlock = { type: "thinking" as const, thinking: "" };
-        partial.content = [...partial.content, thinkingBlock];
-        stream.push({ type: "thinking_start", contentIndex: i, partial: { ...partial } });
-        thinkingBlock.thinking = block.thinking;
-        stream.push({ type: "thinking_delta", contentIndex: i, delta: block.thinking, partial: { ...partial } });
-        stream.push({ type: "thinking_end", contentIndex: i, content: block.thinking, partial: { ...partial } });
-        if (thinkMs > 0) await new Promise((r) => setTimeout(r, thinkMs));
-      } else if (block.type === "toolCall") {
-        const callBlock: ToolCall = {
-          type: "toolCall",
-          id: block.id,
-          name: block.name,
-          arguments: {},
-        };
-        partial.content = [...partial.content, callBlock];
-        stream.push({ type: "toolcall_start", contentIndex: i, partial: { ...partial } });
-        const json = JSON.stringify(block.arguments);
-        callBlock.arguments = block.arguments;
-        stream.push({ type: "toolcall_delta", contentIndex: i, delta: json, partial: { ...partial } });
-        stream.push({ type: "toolcall_end", contentIndex: i, toolCall: block, partial: { ...partial } });
-      }
-    }
-
-    const doneReason =
-      message.stopReason === "toolUse" || message.stopReason === "length"
-        ? message.stopReason
-        : "stop";
-    stream.push({ type: "done", reason: doneReason, message });
-    stream.end(message);
-  });
-  return stream;
-}
-
-export function createMockProvider(options?: {
-  extraModelIds?: string[];
-  getOutputSchema?: () => Record<string, unknown> | null | undefined;
-  mockCostPerCallUsd?: number;
-}) {
-  const modelIds = new Set(["default", "echo", "fast", "strong", ...(options?.extraModelIds ?? [])]);
-  const models: Model<Api>[] = [...modelIds].map((id) => ({
-    id,
-    name: `Mock (${id})`,
-    api: "openai-responses",
-    provider: "mock",
-    baseUrl: "mock://local",
-    reasoning: false,
-    input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128_000,
-    maxTokens: 16_384,
-  }));
-
-  const mockStreams: ProviderStreams = {
-    stream: (model, context, streamOpts) => {
-      const msg = buildMockAssistantMessage(model, context, {
-        outputSchema: options?.getOutputSchema?.(),
-        mockCostPerCallUsd: options?.mockCostPerCallUsd,
-      });
-      return streamMockAssistantMessage(msg, streamOpts?.signal, mockDelayMs(context), mockThinkMs(context));
-    },
-    streamSimple: (model, context, streamOpts) => {
-      const msg = buildMockAssistantMessage(model, context, {
-        outputSchema: options?.getOutputSchema?.(),
-        mockCostPerCallUsd: options?.mockCostPerCallUsd,
-      });
-      return streamMockAssistantMessage(msg, streamOpts?.signal, mockDelayMs(context), mockThinkMs(context));
-    },
-  };
-
-  return createProvider({
-    id: "mock",
-    name: "Mock",
-    baseUrl: "mock://local",
-    auth: createStaticAuth("Mock", "mock"),
-    models,
-    api: mockStreams,
-  });
 }
 
 // ---- `buildPiModels` Registry Factory ----
@@ -2202,26 +1648,21 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     const cached = secretCache.get(provider);
     if (cached) return cached;
     const promise = (async () => {
-      if (provider === "gemini") {
-        const direct = await lookupSecret("gemini", normScope);
-        return direct ?? (await lookupSecret("google", normScope));
+      for (const key of PROVIDER_SECRET_ALIASES[provider] ?? [provider]) {
+        const secret = await lookupSecret(key, normScope);
+        if (secret) return secret;
       }
-      if (provider === "openai") {
-        const direct = await lookupSecret("openai", normScope);
-        return direct ?? (await lookupSecret("openai-responses", normScope));
-      }
-      return lookupSecret(provider, normScope);
+      return null;
     })();
     secretCache.set(provider, promise);
     return promise;
   };
 
   const eagerSecret = async (provider: string): Promise<ProviderCredentials | null> => {
+    const keys = PROVIDER_SECRET_ALIASES[provider] ?? [provider];
     if (
       requestedRef?.provider === provider ||
-      Object.prototype.hasOwnProperty.call(prefetched, provider) ||
-      (provider === "gemini" && Object.prototype.hasOwnProperty.call(prefetched, "google")) ||
-      (provider === "openai" && Object.prototype.hasOwnProperty.call(prefetched, "openai-responses"))
+      keys.some((k) => Object.prototype.hasOwnProperty.call(prefetched, k))
     ) {
       return getSecret(provider);
     }
@@ -2235,14 +1676,16 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
 
   const models = createModels();
 
-  // 1. Mock provider (registered for tests; a production runtime refuses mock models above)
-  models.setProvider(
-    createMockProvider({
-      extraModelIds: requestedRef?.provider === "mock" ? [requestedRef.modelId] : [],
-      getOutputSchema: options.getOutputSchema,
-      mockCostPerCallUsd: options.mockCostPerCallUsd,
-    }),
-  );
+  // 1. Mock provider (only registered when mock is requested and allowed, or off-production/ALLOW_MOCK_MODELS=1)
+  if (requestedRef?.provider === "mock" || !isProductionRuntime(env) || env.ALLOW_MOCK_MODELS === "1") {
+    models.setProvider(
+      createMockProvider({
+        extraModelIds: requestedRef?.provider === "mock" ? [requestedRef.modelId] : [],
+        getOutputSchema: options.getOutputSchema,
+        mockCostPerCallUsd: options.mockCostPerCallUsd,
+      }),
+    );
+  }
 
   // 2. Azure platform deployments and tenant deployments
   {
@@ -2319,13 +1762,13 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       models: azureCatalogModels,
       api: {
         "azure-openai-responses": wrapStreamsWithOverrides(
-          azureOpenAIResponsesApi(),
+          API_STREAMS["azure-openai-responses"]!,
           resolvePerAzureModel,
           imageStorage,
         ),
-        "openai-responses": wrapStreamsWithOverrides(openAIResponsesApi(), resolvePerAzureModel, imageStorage),
+        "openai-responses": wrapStreamsWithOverrides(API_STREAMS["openai-responses"]!, resolvePerAzureModel, imageStorage),
         "openai-completions": wrapStreamsWithOverrides(
-          openAICompletionsApi(),
+          API_STREAMS["openai-completions"]!,
           resolvePerAzureModel,
           imageStorage,
         ),
@@ -2355,236 +1798,125 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     };
   }
 
-  // 3. OpenAI
-  {
-    const initialByok = await eagerSecret("openai");
-    const defaultBaseUrl = (initialByok?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-    const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "openai-responses";
-    const list: Model<Api>[] = Object.values(OPENAI_MODELS).map((m) => ({
-      ...m,
-      api: initialByok?.apiStyle ? defaultApi : m.api,
-      baseUrl: defaultBaseUrl,
-    }));
-    if (requestedRef?.provider === "openai" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(requireKnownModel(buildFallbackModel("openai", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openai", requestedRef.modelId));
+  // 3-8. Core providers (OpenAI, Anthropic, Gemini, OpenRouter, Codex) + custom BYOK providers
+  const resolveCreds = (
+    providerId: string,
+    fallbackBaseUrl: string,
+    envKey?: string,
+    baseUrlOverride?: string,
+  ) => async () => {
+    const byok = await getSecret(providerId);
+    const apiKey = byok ? byok.apiKey || "" : normScope ? "" : envKey || "";
+    const baseUrl = baseUrlOverride ?? (byok?.baseUrl || fallbackBaseUrl).replace(/\/+$/, "");
+    return { byok, apiKey, baseUrl };
+  };
+
+  interface ProviderSpec {
+    id: string;
+    name?: string;
+    authName?: string;
+    envKey?: string;
+    apis: readonly Api[];
+    catalog?: Record<string, Model<Api>>;
+    allowApiStyle?: boolean;
+    allowHeaderAuth?: boolean;
+    supportsAliases?: boolean;
+    baseUrlOverride?: string;
+    list?: Model<Api>[];
+  }
+
+  const registerProvider = async (spec: ProviderSpec) => {
+    if (spec.id === "openrouter" && requestedRef?.provider === "openrouter") {
+      await warmOpenRouterPrice(`openrouter/${requestedRef.modelId}`);
     }
+    const defaults = OPENAI_COMPAT_DEFAULTS[spec.id];
+    const fallbackBaseUrl = spec.baseUrlOverride ?? defaults?.baseUrl ?? "";
+    const initialByok = spec.list ? null : await eagerSecret(spec.id);
+    const defaultBaseUrl =
+      spec.baseUrlOverride ?? (initialByok?.baseUrl || fallbackBaseUrl).replace(/\/+$/, "");
+    const defaultApi: Api =
+      spec.allowApiStyle !== false && initialByok?.apiStyle
+        ? apiForStyle(initialByok.apiStyle)
+        : (defaults?.api ?? spec.apis[0]!);
+
+    let list = spec.list;
+    if (!list) {
+      list = spec.catalog
+        ? Object.values(spec.catalog).map((m) => ({
+            ...m,
+            ...(spec.id === "gemini" ? { provider: "gemini" } : {}),
+            ...(spec.allowApiStyle !== false && initialByok?.apiStyle ? { api: defaultApi } : {}),
+            baseUrl: defaultBaseUrl,
+          }))
+        : V2_MODEL_CATALOG.filter((m) => m.provider === spec.id).map(
+            (m) => buildFallbackModel(spec.id, m.modelId, defaultApi, defaultBaseUrl)!,
+          );
+      if (requestedRef?.provider === spec.id && !list.some((m) => m.id === requestedRef.modelId)) {
+        list.push(
+          requireKnownModel(
+            buildFallbackModel(
+              spec.id,
+              requestedRef.modelId,
+              defaultApi,
+              defaultBaseUrl,
+              initialByok?.models?.[requestedRef.modelId],
+            ),
+            spec.id,
+            requestedRef.modelId,
+          ),
+        );
+      }
+    }
+
+    const creds = resolveCreds(spec.id, fallbackBaseUrl, spec.envKey, spec.baseUrlOverride);
     const resolveOverride = async (model: Model<Api>) => {
-      const byok = await getSecret("openai");
-      const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.OPENAI_API_KEY || "");
-      const baseUrl = (byok?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
+      const { byok, apiKey, baseUrl } = await creds();
       return {
         apiKey,
         baseUrl,
         headers: byok?.headers,
         deploymentName:
-          byok?.modelAliases && Object.hasOwn(byok.modelAliases, model.id)
+          spec.supportsAliases !== false && byok?.modelAliases && Object.hasOwn(byok.modelAliases, model.id)
             ? byok.modelAliases[model.id]
             : undefined,
       };
     };
-    models.setProvider(
-      createProvider({
-        id: "openai",
-        name: "OpenAI",
-        baseUrl: defaultBaseUrl,
-        auth: createLazyAuth("OpenAI API key", async () => {
-          const byok = await getSecret("openai");
-          const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.OPENAI_API_KEY || "");
-          const baseUrl = (byok?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-          return { apiKey: apiKey || headerAuthPlaceholder(byok), headers: byok?.headers, baseUrl };
-        }),
-        models: list,
-        api: {
-          "openai-responses": wrapStreamsWithOverrides(openAIResponsesApi(), resolveOverride, imageStorage),
-          "openai-completions": wrapStreamsWithOverrides(openAICompletionsApi(), resolveOverride, imageStorage),
-        },
-      }),
-    );
-  }
+    const streamFor = (api: Api) =>
+      wrapStreamsWithOverrides(API_STREAMS[api] ?? API_STREAMS["openai-completions"]!, resolveOverride, imageStorage);
+    const api =
+      spec.apis.length === 1
+        ? streamFor(spec.apis[0]!)
+        : (Object.fromEntries(spec.apis.map((a) => [a, streamFor(a)])) as Partial<Record<Api, ProviderStreams>>);
 
-  // 4. Anthropic
-  {
-    const initialByok = await eagerSecret("anthropic");
-    const defaultBaseUrl = (initialByok?.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
-    const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "anthropic-messages";
-    const list: Model<Api>[] = Object.values(ANTHROPIC_MODELS).map((m) => ({
-      ...m,
-      api: initialByok?.apiStyle ? defaultApi : m.api,
-      baseUrl: defaultBaseUrl,
-    }));
-    if (requestedRef?.provider === "anthropic" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(requireKnownModel(buildFallbackModel("anthropic", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "anthropic", requestedRef.modelId));
-    }
-    const resolveOverride = async (model: Model<Api>) => {
-      const byok = await getSecret("anthropic");
-      const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.ANTHROPIC_API_KEY || "");
-      const baseUrl = (byok?.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
-      return {
-        apiKey,
-        baseUrl,
-        headers: byok?.headers,
-        deploymentName:
-          byok?.modelAliases && Object.hasOwn(byok.modelAliases, model.id)
-            ? byok.modelAliases[model.id]
-            : undefined,
-      };
-    };
     models.setProvider(
       createProvider({
-        id: "anthropic",
-        name: "Anthropic",
+        id: spec.id,
+        name: spec.name ?? spec.id,
         baseUrl: defaultBaseUrl,
-        auth: createLazyAuth("Anthropic API key", async () => {
-          const byok = await getSecret("anthropic");
-          const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.ANTHROPIC_API_KEY || "");
-          const baseUrl = (byok?.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
-          return { apiKey: apiKey || headerAuthPlaceholder(byok), headers: byok?.headers, baseUrl };
-        }),
-        models: list,
-        api: {
-          "anthropic-messages": wrapStreamsWithOverrides(anthropicMessagesApi(), resolveOverride, imageStorage),
-          "openai-completions": wrapStreamsWithOverrides(openAICompletionsApi(), resolveOverride, imageStorage),
-        },
-      }),
-    );
-  }
-
-  // 5. Gemini (Google Generative AI)
-  {
-    const initialByok = await eagerSecret("gemini");
-    const defaultBaseUrl = (
-      initialByok?.baseUrl || "https://generativelanguage.googleapis.com/v1beta"
-    ).replace(/\/+$/, "");
-    const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "google-generative-ai";
-    const list: Model<Api>[] = Object.values(GOOGLE_MODELS).map((m) => ({
-      ...m,
-      provider: "gemini",
-      api: initialByok?.apiStyle ? defaultApi : m.api,
-      baseUrl: defaultBaseUrl,
-    }));
-    if (requestedRef?.provider === "gemini" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(requireKnownModel(buildFallbackModel("gemini", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "gemini", requestedRef.modelId));
-    }
-    const resolveOverride = async (model: Model<Api>) => {
-      const byok = await getSecret("gemini");
-      const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.GEMINI_API_KEY || "");
-      const baseUrl = (
-        byok?.baseUrl || "https://generativelanguage.googleapis.com/v1beta"
-      ).replace(/\/+$/, "");
-      return {
-        apiKey,
-        baseUrl,
-        headers: byok?.headers,
-        deploymentName:
-          byok?.modelAliases && Object.hasOwn(byok.modelAliases, model.id)
-            ? byok.modelAliases[model.id]
-            : undefined,
-      };
-    };
-    models.setProvider(
-      createProvider({
-        id: "gemini",
-        name: "Google Gemini",
-        baseUrl: defaultBaseUrl,
-        auth: createLazyAuth("Gemini API key", async () => {
-          const byok = await getSecret("gemini");
-          const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.GEMINI_API_KEY || "");
-          const baseUrl = (
-            byok?.baseUrl || "https://generativelanguage.googleapis.com/v1beta"
-          ).replace(/\/+$/, "");
-          return { apiKey: apiKey || headerAuthPlaceholder(byok), headers: byok?.headers, baseUrl };
-        }),
-        models: list,
-        api: {
-          "google-generative-ai": wrapStreamsWithOverrides(googleGenerativeAIApi(), resolveOverride, imageStorage),
-          "openai-completions": wrapStreamsWithOverrides(openAICompletionsApi(), resolveOverride, imageStorage),
-        },
-      }),
-    );
-  }
-
-  // 6. OpenRouter (uses lean V2_MODEL_CATALOG + dynamic requested model ID, avoiding 301 KiB openrouter.json bloat)
-  {
-    const initialByok = await eagerSecret("openrouter");
-    if (requestedRef?.provider === "openrouter") await warmOpenRouterPrice(`openrouter/${requestedRef.modelId}`);
-    const defaultBaseUrl = (initialByok?.baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
-    const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "openai-completions";
-    const list: Model<Api>[] = V2_MODEL_CATALOG.filter((m) => m.provider === "openrouter").map(
-      (m) => buildFallbackModel("openrouter", m.modelId, defaultApi, defaultBaseUrl)!,
-    );
-    if (requestedRef?.provider === "openrouter" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(requireKnownModel(buildFallbackModel("openrouter", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openrouter", requestedRef.modelId));
-    }
-    const resolveOverride = async (model: Model<Api>) => {
-      const byok = await getSecret("openrouter");
-      const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.OPENROUTER_API_KEY || "");
-      const baseUrl = (byok?.baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
-      return {
-        apiKey,
-        baseUrl,
-        headers: byok?.headers,
-        deploymentName:
-          byok?.modelAliases && Object.hasOwn(byok.modelAliases, model.id)
-            ? byok.modelAliases[model.id]
-            : undefined,
-      };
-    };
-    models.setProvider(
-      createProvider({
-        id: "openrouter",
-        name: "OpenRouter",
-        baseUrl: defaultBaseUrl,
-        auth: createLazyAuth("OpenRouter API key", async () => {
-          const byok = await getSecret("openrouter");
-          const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.OPENROUTER_API_KEY || "");
-          const baseUrl = (byok?.baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
-          return { apiKey: apiKey || headerAuthPlaceholder(byok), headers: byok?.headers, baseUrl };
-        }),
-        models: list,
-        api: {
-          "openai-completions": wrapStreamsWithOverrides(openAICompletionsApi(), resolveOverride, imageStorage),
-          "anthropic-messages": wrapStreamsWithOverrides(anthropicMessagesApi(), resolveOverride, imageStorage),
-        },
-      }),
-    );
-  }
-
-  // 7. OpenAI Codex (BYOK)
-  {
-    const initialByok = await eagerSecret("openai-codex");
-    const defaultBaseUrl = (initialByok?.baseUrl || "https://chatgpt.com/backend-api").replace(/\/+$/, "");
-    const list: Model<Api>[] = Object.values(OPENAI_CODEX_MODELS).map((m) => ({
-      ...m,
-      baseUrl: defaultBaseUrl,
-    }));
-    if (requestedRef?.provider === "openai-codex" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(requireKnownModel(buildFallbackModel("openai-codex", requestedRef.modelId, "openai-codex-responses", defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openai-codex", requestedRef.modelId));
-    }
-    models.setProvider(
-      createProvider({
-        id: "openai-codex",
-        name: "OpenAI Codex",
-        baseUrl: defaultBaseUrl,
-        auth: createLazyAuth("OpenAI Codex", async () => {
-          const byok = await getSecret("openai-codex");
-          const baseUrl = (byok?.baseUrl || "https://chatgpt.com/backend-api").replace(/\/+$/, "");
-          return { apiKey: byok?.apiKey || undefined, headers: byok?.headers, baseUrl };
-        }),
-        models: list,
-        api: wrapStreamsWithOverrides(openAICodexResponsesApi(), async () => {
-          const byok = await getSecret("openai-codex");
+        auth: createLazyAuth(spec.authName ?? spec.id, async () => {
+          const { byok, apiKey, baseUrl } = await creds();
           return {
-            apiKey: byok?.apiKey || "",
-            baseUrl: (byok?.baseUrl || "https://chatgpt.com/backend-api").replace(/\/+$/, ""),
+            apiKey: apiKey || (spec.allowHeaderAuth !== false ? headerAuthPlaceholder(byok) : undefined),
             headers: byok?.headers,
+            baseUrl,
           };
-        }, imageStorage),
+        }),
+        models: list,
+        api,
       }),
     );
-  }
+  };
 
-  // 8. Custom / OpenAI-compatible BYOK providers (e.g. xai, deepseek, custom, bedrock-openai-*)
-  const coreProviders = new Set(["mock", "azure", "openai", "anthropic", "gemini", "openrouter", "openai-codex"]);
+  const coreSpecs: ProviderSpec[] = [
+    { id: "openai", name: "OpenAI", authName: "OpenAI API key", envKey: env.OPENAI_API_KEY, apis: ["openai-responses", "openai-completions"], catalog: OPENAI_MODELS },
+    { id: "anthropic", name: "Anthropic", authName: "Anthropic API key", envKey: env.ANTHROPIC_API_KEY, apis: ["anthropic-messages", "openai-completions"], catalog: ANTHROPIC_MODELS },
+    { id: "gemini", name: "Google Gemini", authName: "Gemini API key", envKey: env.GEMINI_API_KEY, apis: ["google-generative-ai", "openai-completions"], catalog: GOOGLE_MODELS },
+    { id: "openrouter", name: "OpenRouter", authName: "OpenRouter API key", envKey: env.OPENROUTER_API_KEY, apis: ["openai-completions", "anthropic-messages"] },
+    { id: "openai-codex", name: "OpenAI Codex", authName: "OpenAI Codex", apis: ["openai-codex-responses"], catalog: OPENAI_CODEX_MODELS, allowApiStyle: false, allowHeaderAuth: false, supportsAliases: false },
+  ];
+  for (const spec of coreSpecs) await registerProvider(spec);
+
+  const coreProviders = new Set(["mock", "azure", ...coreSpecs.map((s) => s.id)]);
   const extraProviders = new Set<string>(Object.keys(prefetched));
   if (requestedRef && !coreProviders.has(requestedRef.provider)) {
     extraProviders.add(requestedRef.provider);
@@ -2594,16 +1926,14 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     const byok = await getSecret(providerId);
     const defaults = OPENAI_COMPAT_DEFAULTS[providerId];
     if (!byok && !defaults) continue;
-    const bedrockRuntime = providerId === "amazon-bedrock" && !byok?.apiStyle
-      ? bedrockRuntimeAnthropicBaseUrl(byok?.baseUrl)
-      : null;
+    const bedrockRuntime =
+      providerId === "amazon-bedrock" && !byok?.apiStyle ? bedrockRuntimeAnthropicBaseUrl(byok?.baseUrl) : null;
     const api: Api = byok?.apiStyle
       ? apiForStyle(byok.apiStyle)
       : bedrockRuntime
         ? "anthropic-messages"
         : (defaults?.api ?? "openai-completions");
     const baseUrl = bedrockRuntime ?? (byok?.baseUrl || defaults?.baseUrl || "").replace(/\/+$/, "");
-    const apiFactory = LAZY_APIS[api] ?? openAICompletionsApi;
 
     const modelIds = new Set<string>();
     if (requestedRef?.provider === providerId) modelIds.add(requestedRef.modelId);
@@ -2620,24 +1950,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       }
       return built ? [built] : [];
     });
-    models.setProvider(
-      createProvider({
-        id: providerId,
-        name: providerId,
-        baseUrl,
-        auth: createStaticAuth(providerId, byok?.apiKey || undefined, byok?.headers, baseUrl),
-        models: list,
-        api: wrapStreamsWithOverrides(apiFactory(), (model) => ({
-          apiKey: byok?.apiKey,
-          baseUrl,
-          headers: byok?.headers,
-          deploymentName:
-            byok?.modelAliases && Object.hasOwn(byok.modelAliases, model.id)
-              ? byok.modelAliases[model.id]
-              : undefined,
-        }), imageStorage),
-      }),
-    );
+    await registerProvider({ id: providerId, apis: [api], baseUrlOverride: baseUrl, allowHeaderAuth: false, list });
   }
 
   return Object.assign(models, {
@@ -2915,6 +2228,15 @@ export async function* streamPiModel(
     },
   });
 
+  const throwStreamFailure = (msg: AssistantMessage): never => {
+    if (req.signal?.aborted) {
+      throw req.signal.reason instanceof Error
+        ? req.signal.reason
+        : new DOMException("Request was aborted", "AbortError");
+    }
+    throw modelApiError(msg.errorMessage);
+  };
+
   let finalMessage: AssistantMessage | null = null;
   for await (const ev of eventStream) {
     if (ev.type === "text_delta") {
@@ -2936,12 +2258,7 @@ export async function* streamPiModel(
     } else if (ev.type === "error") {
       // MONEY: usage the provider reported on a failed response is billed before the error (#1441).
       if (hasReportedUsage(ev.error)) yield { type: "metered", ...meteredResponse(ref, ev.error) };
-      if (req.signal?.aborted) {
-        throw req.signal.reason instanceof Error
-          ? req.signal.reason
-          : new DOMException("Request was aborted", "AbortError");
-      }
-      throw modelApiError(ev.error.errorMessage);
+      throwStreamFailure(ev.error);
     }
   }
 
@@ -2950,12 +2267,7 @@ export async function* streamPiModel(
   }
   if (finalMessage.stopReason === "error" || finalMessage.stopReason === "aborted") {
     if (hasReportedUsage(finalMessage)) yield { type: "metered", ...meteredResponse(ref, finalMessage) };
-    if (req.signal?.aborted) {
-      throw req.signal.reason instanceof Error
-        ? req.signal.reason
-        : new DOMException("Request was aborted", "AbortError");
-    }
-    throw modelApiError(finalMessage.errorMessage);
+    throwStreamFailure(finalMessage);
   }
 
   yield { type: "done", stopReason: finalMessage.stopReason, ...meteredResponse(ref, finalMessage) };

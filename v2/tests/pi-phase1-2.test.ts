@@ -412,6 +412,7 @@ test("Phase 2: ExecutionEnv over mock CamelFS + R2 Skills supports read/write/ed
       "references/api.d.ts": "export declare function query(sql: string): unknown[];",
     },
   });
+  const sqlSkill = (await skillStore.getSkill(tenantId, "camel-bots/sql"))!;
 
   const mockCfs = new MockCamelFsClient({
     "src/app.ts": "export const greeting = 'hello';\n",
@@ -432,6 +433,7 @@ test("Phase 2: ExecutionEnv over mock CamelFS + R2 Skills supports read/write/ed
       lineage: "lin_1",
       branch: "refs/heads/main",
     }),
+    getResolvedSkills: async () => [sqlSkill],
     client: mockCfs,
     onFilesChanged: (files) => changedFiles.push(...files),
     onRepoCommit: (repoId, commit) => {

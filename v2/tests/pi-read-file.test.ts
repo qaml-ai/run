@@ -109,15 +109,17 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
     return { repoId: "repo_1", lineage: "lin_1", branch: "refs/heads/main" };
   };
 
-  // Seed fallback store for direct virtual skill lookup
+  // Seed resolved skill for virtual skill lookup
   const tenantId = "tnt_pi_unit";
-  await getSkillStore(fakeEnv).upsertSkill(tenantId, "camel-bots/sql-storage", {
+  const skillStore = getSkillStore(fakeEnv);
+  await skillStore.upsertSkill(tenantId, "camel-bots/sql-storage", {
     description: "SQLite storage rules",
     markdown: "# SQL Storage\nLine 2\nLine 3\nLine 4\n",
     files: {
       "references/sdk.d.ts": "export interface SqlStorage {\n  exec(sql: string): void;\n}\n",
     },
   });
+  const sqlSkill = (await skillStore.getSkill(tenantId, "camel-bots/sql-storage"))!;
 
   const codingExt = createCodingTools();
   const readTool = codingExt.tools!.find((tool) => tool.name === "read")!;
@@ -128,6 +130,7 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
       tenantId,
       agentId: "agt_pi_unit",
       ensureRepo,
+      getResolvedSkills: async () => [sqlSkill],
     });
     const out = await readTool.execute(
       args as never,
