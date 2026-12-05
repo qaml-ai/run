@@ -13,7 +13,8 @@ minutes. Code: `worker/src/ops-rollup.ts`. Schema: `worker/migrations/ops/`. Set
 | growth, usage, revenue, health, acquisition, mcp, activity-trend, product-signals | D1, as of the newest complete slot |
 | tenants | D1 registry, plus the configured operator tenants (`BUILDER_CUTOVER_CREDIT_TENANT_ID`, `APP_RUNTIME_CREDIT_TENANT_IDS`) read live |
 | customer-health, list mode (new customers) | D1, as of the newest hourly slot, for `days`/`limit` of 7/100, 14/100, 30/100, 90/100 and 14/50 (the console's Customers tab and the MCP tool's default); another pair answers `400 ops_window_not_rolled_up` |
-| customer-health with `tenantId`, and the hourly `ops.customer_attention` alert | Live |
+| customer-health with `tenantId` | Live |
+| hourly `ops.customer_attention` alert | Reuses a fresh (<1 hour old) completed D1 customer-health report (`days=14&limit=100`) at `:15` when present; falls back to live |
 | account (one tenant) | That TenantDO, live |
 | The ops MCP tools | The same endpoints, so the same sources |
 
@@ -44,16 +45,19 @@ start. A second start of the same slot joins the first (`created: false`).
 
 Steps:
 
-1. `registry`: `listOpsTenants` from the console accounts DO, into `ops_registry` with the slot and each row's
+1. `registry`: `listOpsTenants` from the console accounts DO, into `ops_registry_slots` with the slot and each row's
    position; the slot row in `ops_rollup_slots` (`running`).
 2. `batch-<n>`: 50 tenants by position, 10 reads in flight. For each, `opsRollupSupport()`; with version 1,
    `getOpsRollup` (one snapshot, the window stats of every rolled-up window, usage rows from a day). An object without
    the method (still on code from before, up to a day under deferred updates) is read with `getOpsSnapshot`
    once per window and counted as `legacy`. A tenant whose read throws is counted as `failed` and keeps its older
-   snapshot; one without a profile is `missing`. Each tenant's writes are one D1 batch (one transaction).
+   snapshot; one without a profile is `missing`. Each tenant's writes go to `ops_slot_snapshots` and
+   `ops_slot_usage_daily` under its own `slot` key in one D1 batch (one transaction), never mutating published rows.
 3. `customer-health-<days>-<limit>`, in the slot at the top of each hour (and in a slot an operator names): the
-   new-customers list (`buildNewCustomers`) for each kept pair, into `ops_customer_health`.
-4. `finish`: the slot's totals and `complete`; snapshots and usage rows older than 730 days are deleted.
+   new-customers list (`buildNewCustomers`) for each kept pair, into `ops_customer_health_slots`.
+4. `finish`: flips the slot to `complete`, promotes snapshots and usage into `ops_tenant_snapshots` and `ops_usage_daily`
+   when no newer complete slot exists, drops historical rows older than 730 days, and prunes RCU slot rows older than
+   the 2 newest complete slots (never deleting `running` slots).
 
 Each step retries 3 times (10 s, exponential). The slot runs 2 + ceil(tenants / 50) steps (5 more on the hour): 1,024 steps (the Workflows
 default limit) is about 51,000 tenants.
@@ -74,19 +78,21 @@ reports comes from the daily rows and the snapshot, for any window.
 
 ## Schema
 
-`worker/migrations/ops/0001_ops_rollup.sql`:
+`worker/migrations/ops/0001_ops_rollup.sql` + `0002_ops_rollup_rcu.sql`:
 
 | Table | Key | Holds |
 | --- | --- | --- |
 | `ops_rollup_slots` | `slot` | `as_of`, start and finish times, `status` (`running`, `complete`), and counts: registered, captured, legacy, missing, failed |
-| `ops_registry` | `tenant_id` | The registry row (`registration_json`, `OpsRegisteredTenant`), the newest slot that saw it, its position, the day its usage was last synced |
-| `ops_tenant_snapshots` | `tenant_id`, `day` | One snapshot per tenant per UTC day (a later slot of the day replaces it): `state_json` (`TenantOpsSnapshot` without `usageDaily` and the window fields), `windows_json` (`{"<days>": OpsWindowStats}`), the slot, `as_of`, `rpc` (`rollup-v1` or `legacy-snapshot`) |
-| `ops_usage_daily` | `tenant_id`, `day`, `model` | TenantDO `usage_daily`: runs, own-key runs, tokens, VM and agent ms, cost |
-| `ops_customer_health` | `days`, `list_limit` | The customer-health new-customers report (`report_json`), its slot and `as_of` |
+| `ops_registry_slots` | `slot`, `tenant_id` | Slot-isolated registry snapshot (`registration_json`, `position`) |
+| `ops_slot_snapshots` | `slot`, `tenant_id` | Slot-isolated per-tenant snapshot (`state_json`, `windows_json`, `day`, `as_of`, `rpc`) |
+| `ops_slot_usage_daily` | `slot`, `tenant_id`, `day`, `model` | Slot-isolated mutable recent `usage_daily` days (coalesced over historical `ops_usage_daily`) |
+| `ops_customer_health_slots` | `slot`, `days`, `list_limit` | Slot-isolated customer-health new-customers report (`report_json`, `as_of`) |
+| `ops_tenant_snapshots` | `tenant_id`, `day` | Historical per-tenant snapshot (fallback when a tenant fails a slot; `MAX(day)` tracks last sync) |
+| `ops_usage_daily` | `tenant_id`, `day`, `model` | Published TenantDO `usage_daily` (historical >7d days + latest published days) |
 
-Reports read the newest `complete` slot (by `as_of`), the registry rows of that slot, each tenant's newest snapshot
-and the usage rows since `as_of` minus the report's lookback. A tenant that left the registry drops out with the
-next slot.
+Reports read the newest `complete` slot (by `as_of`), reading strictly from that slot's immutable RCU rows (coalescing
+`ops_slot_usage_daily` over `ops_usage_daily`, and falling back to `ops_tenant_snapshots` only for tenants whose capture
+failed in that slot). A tenant that left the registry drops out with the next completed slot.
 
 New columns or tables are a new numbered file in `worker/migrations/ops/`, applied with
 `wrangler d1 migrations apply OPS_DB --remote -c worker/wrangler.production.jsonc` (the deploy workflow runs it

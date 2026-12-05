@@ -555,8 +555,19 @@ export async function runCustomerAttentionMonitor(
   now = Date.now(),
   send: typeof sendOpsAlert = sendOpsAlert,
 ): Promise<Array<{ tenantId: string; reasons: AdminAttentionReason[] }>> {
-  if (!env.TENANT_DO || !env.AGENT_DO) return [];
-  const report = await buildNewCustomers(env, ATTENTION_ALERT_DAYS, ATTENTION_ALERT_ACCOUNTS, now, { withBootTimes: false });
+  if (!env.TENANT_DO) return [];
+  let cached: AdminCustomerHealthReport | null = null;
+  if (env.OPS_DB && (env.OPS_REPORT_SOURCE ?? "").trim().toLowerCase() !== "live") {
+    try {
+      const candidate = await loadRollupCustomerHealth(env, ATTENTION_ALERT_DAYS, ATTENTION_ALERT_ACCOUNTS);
+      const asOf = candidate.snapshot ? Date.parse(candidate.snapshot.as_of) : NaN;
+      if (Number.isFinite(asOf) && asOf <= now && now - asOf < 3_600_000) cached = candidate;
+    } catch {
+      // Best-effort reuse: fall back to live buildNewCustomers when no fresh D1 report is ready.
+    }
+  }
+  if (!cached && !env.AGENT_DO) return [];
+  const report = cached ?? await buildNewCustomers(env, ATTENTION_ALERT_DAYS, ATTENTION_ALERT_ACCOUNTS, now, { withBootTimes: false });
   const sent: Array<{ tenantId: string; reasons: AdminAttentionReason[] }> = [];
   if (!opsAlertDestination(env)) {
     // Nothing is claimed, so these alert once a destination is set; until then the loss is an error line.
