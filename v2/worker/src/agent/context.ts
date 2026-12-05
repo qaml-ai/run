@@ -1,5 +1,6 @@
 import type { AgentDO } from "../agent-do.ts";
 import type { AlarmJobs } from "../lib/alarm-jobs.ts";
+import type { SingleFlight } from "../lib/reliable.ts";
 import type { PiAgentEngine } from "../pi/agent-engine.ts";
 import type { AgentConfig, AgentEventRecord, Env, RunRecord, StartRunHints } from "../types.ts";
 import type * as delegation from "./delegation.ts";
@@ -60,6 +61,8 @@ export interface AgentInternals {
   ephemeralEvents: AgentEventRecord[];
   readonly lastRunActivityAt: Map<string, number>;
   repoProvisioning?: Promise<{ repoId: string; lineage: string; branch: string }>;
+  /** In-flight creations of the agent's own lineage (workspace.createReservedLineage), by lineage id. */
+  readonly lineageCreation: SingleFlight<string, { lineage: string; defaultRef: string; commit: string }>;
   piEngine: PiAgentEngine | null;
   periodicRanInAlarm: boolean;
   /** The object's one alarm, shared by pi's wake and camelRun's periodic and maintenance jobs. */
@@ -96,6 +99,7 @@ export interface AgentInternals {
   readSetupDone: Method<typeof workspace.readSetupDone>;
   syncWorkspaceAccess: Method<typeof workspace.syncWorkspaceAccess>;
   resolveAgentRepository: Method<typeof workspace.resolveAgentRepository>;
+  createReservedLineage: Method<typeof workspace.createReservedLineage>;
   nextEventSeq: Method<typeof events.nextEventSeq>;
   dispatchLiveEvent: Method<typeof events.dispatchLiveEvent>;
   broadcastEphemeralEvent: Method<typeof events.broadcastEphemeralEvent>;

@@ -7,6 +7,8 @@ import { ApiError } from "../types.ts";
 import { isRestricted, workspaceAccessKey } from "../lib/workspace-access.ts";
 import { reconcileMemoryMounts, type MemoryMountsState } from "../compat/anthropic/memory.ts";
 import type { WorkspaceSetupResult, WorkspaceSetupStep } from "./shared.ts";
+import { randomId } from "../crypto.ts";
+import { logEvent } from "../lib/reliable.ts";
 
 /**
  * Memory stores mounted into this agent's workspace (a Managed Agents session's `memory_store` resources): set once
@@ -160,9 +162,18 @@ export async function resolveAgentRepository(t: Agent): Promise<{
 
   async function provision(stub: typeof tenantStub) {
     const startedAt = Date.now();
+    // The agent creates its lineage itself, under the id it keeps (createReservedLineage), so a prewarm can boot on
+    // it while the TenantDO records the repo (ensureAgentLineage). The TenantDO only records it.
+    const own = await t.createReservedLineage();
     // One call creates the repo and points the agent's index row at it.
     const created: { repoId: string; lineage: string; defaultRef: string; agentIndexed?: boolean } =
-      await stub.createRepo({ name: `${cfg.key}-repo`, forAgent: { agentId: cfg.id, ...(cfg.branch ? { branch: cfg.branch } : {}) } });
+      await stub.createRepo({
+        name: `${cfg.key}-repo`,
+        existingLineage: own.lineage,
+        defaultRef: own.defaultRef,
+        commit: own.commit,
+        forAgent: { agentId: cfg.id, ...(cfg.branch ? { branch: cfg.branch } : {}) },
+      });
     const branch = cfg.branch || created.defaultRef;
     // A TenantDO from before forAgent (Durable Object updates are deferred up to a day) creates the repo but leaves
     // the agent's index row without it; a later keyed upsert would then detach the workspace (#1444). Without the
@@ -179,4 +190,52 @@ export async function resolveAgentRepository(t: Agent): Promise<{
   } finally {
     t.repoProvisioning = undefined;
   }
+}
+
+/** runtime_kv: the lineage id this agent chose for its repository before the repository existed (ensureAgentLineage). */
+const RESERVED_LINEAGE_KEY = "workspace_lineage_reserved";
+
+export function readReservedLineage(t: Agent): string | null {
+  return t.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = ?1 LIMIT 1`, RESERVED_LINEAGE_KEY).toArray()[0]?.v ?? null;
+}
+
+/**
+ * Creates the lineage the agent's repository will use, under an id the agent picks and keeps (so a retry, a restart
+ * or the repository's own provisioning all land on the same one), straight in the lineage, without the TenantDO.
+ * Idempotent: the lineage answers an existing one as it is. One creation at a time per object.
+ */
+export function createReservedLineage(t: Agent): Promise<{ lineage: string; defaultRef: string; commit: string }> {
+  t.ensureSql();
+  const cfg = t.requireConfig();
+  let lineage = readReservedLineage(t);
+  if (!lineage) {
+    lineage = randomId("lin");
+    t.ctx.storage.sql.exec(`INSERT OR IGNORE INTO runtime_kv (k, v) VALUES (?1, ?2)`, RESERVED_LINEAGE_KEY, lineage);
+    lineage = readReservedLineage(t)!;
+  }
+  const id = lineage;
+  return t.lineageCreation.run(id, async () => {
+    const startedAt = Date.now();
+    const created = await new CamelFsClient(t.env, cfg.tenantId).createLineage(id);
+    logEvent("agent_lineage_created", { agentId: cfg.id, createLineageMs: Date.now() - startedAt });
+    return { lineage: created.lineage, defaultRef: created.defaultRef || "refs/heads/main", commit: created.commit };
+  });
+}
+
+/**
+ * The lineage and branch the agent's workspace VM boots on, without waiting for its repository record: a prewarm
+ * mounts the new lineage's empty workspace while the TenantDO records the repository (`ensureAgentRepository`), and
+ * only what commits (a command's exec, a file write) waits for that. An agent with a repository uses it. The workspace
+ * policy is recorded in the lineage first, as `ensureAgentRepository` does.
+ */
+export async function ensureAgentLineage(t: Agent): Promise<{ lineage: string; branch: string }> {
+  t.ensureSql();
+  const cfg = t.requireConfig();
+  if (cfg.repoId) {
+    const repo = await t.ensureAgentRepository();
+    return { lineage: repo.lineage, branch: repo.branch };
+  }
+  const own = await t.createReservedLineage();
+  await t.syncWorkspaceAccess(own.lineage);
+  return { lineage: own.lineage, branch: cfg.branch || own.defaultRef };
 }

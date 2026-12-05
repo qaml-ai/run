@@ -101,6 +101,13 @@ export class AgentDO extends RuntimeAgentDO {
     return this.ctx.storage.sql;
   }
 
+  /** The agent's own lineage, without camelFS (the fixture has none): one id per agent, as the real one keeps. */
+  private reservedLineage: string | null = null;
+  protected createReservedLineage(): Promise<{ lineage: string; defaultRef: string; commit: string }> {
+    this.reservedLineage ??= `lin_fixture_${crypto.randomUUID()}`;
+    return Promise.resolve({ lineage: this.reservedLineage, defaultRef: "refs/heads/main", commit: "0".repeat(40) });
+  }
+
   /** Records each run start; `hold` keeps it from reaching pi (the isolate is reset there). Files never reach camelFS. */
   private recordStarts(hold: boolean): void {
     const engine = this.engine();

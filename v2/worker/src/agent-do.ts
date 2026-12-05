@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { AlarmJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
+import { singleFlight } from "./lib/reliable.ts";
 import type { ParentDeliveryOutcome, ParentNotification } from "./pi/parent-notify-outbox.ts";
 import { PiAgentEngine, type ForkEntryMeta } from "./pi/agent-engine.ts";
 import type { AgentConfig, AgentEventRecord, CompactOnIdleConfig, Env, QueueMessagePayload, RunRecord, ScheduleRecord, StartRunHints, StartRunInput, StoredMessage } from "./types.ts";
@@ -66,6 +67,7 @@ export class AgentDO extends DurableObject<Env> {
   private ephemeralEvents: AgentEventRecord[] = [];
   private readonly lastRunActivityAt = new Map<string, number>();
   private repoProvisioning?: Promise<{ repoId: string; lineage: string; branch: string }>;
+  private readonly lineageCreation = singleFlight<string, { lineage: string; defaultRef: string; commit: string }>();
   private piEngine: PiAgentEngine | null = null;
   private periodicRanInAlarm = false;
   /** The object's one alarm, shared by pi's wake and camelRun's periodic and maintenance jobs. */
@@ -119,6 +121,8 @@ export class AgentDO extends DurableObject<Env> {
     lineage: string;
     branch: string;
   }> { return workspace.ensureAgentRepository(agent(this)); }
+  protected createReservedLineage(): Promise<{ lineage: string; defaultRef: string; commit: string }> { return workspace.createReservedLineage(agent(this)); }
+  ensureAgentLineage(): Promise<{ lineage: string; branch: string }> { return workspace.ensureAgentLineage(agent(this)); }
   private syncWorkspaceAccess(lineage: string): Promise<void> { return workspace.syncWorkspaceAccess(agent(this), lineage); }
   private resolveAgentRepository(): Promise<{
     repoId: string;

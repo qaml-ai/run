@@ -2,6 +2,7 @@
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import { CamelFsClient } from "../camelfs.ts";
+import { readReservedLineage } from "./workspace.ts";
 import { flushAllSettlements, hasUnreconciledRuns, reconcileUnsettledRuns } from "../pi/settlement-outbox.ts";
 import { ApiError, extractApiError } from "../types.ts";
 import { AGENT_DELETION_VERSION, type AgentDeletionRecord } from "../agent-deletion-record.ts";
@@ -176,10 +177,12 @@ export async function deletionStopVm(t: Agent, vmId: string): Promise<{ v: 1; vm
   if (record.state !== "deleting") return { v: 1, vmId, state: "gone" };
   t.ensureSql();
   const cfg = t.readConfigOrNull();
+  // A VM prewarmed on the agent's own lineage before its repository was recorded (workspace.ensureAgentLineage).
+  const lineage = cfg?.lineage || readReservedLineage(t);
   let state = "gone";
-  if (cfg?.lineage) {
+  if (cfg && lineage) {
     try {
-      state = (await new CamelFsClient(t.env, cfg.tenantId).stopVm(vmId, cfg.lineage)).state;
+      state = (await new CamelFsClient(t.env, cfg.tenantId).stopVm(vmId, lineage)).state;
     } catch (error) {
       const api = extractApiError(error);
       if (!(api?.status === 404 || api?.code === "not_found")) throw error;
@@ -208,6 +211,7 @@ export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }>
     t.piEngine = null;
   }
   await t.flushOwedSettlements();
+  await deleteUnrecordedLineage(t);
   await t.alarmJobs.clearAlarm();
   await t.ctx.storage.deleteAll();
   t.alarmJobs.forget();
@@ -246,4 +250,22 @@ export function resetAfterWipe(t: Agent): void {
   t.ephemeralEvents = [];
   t.lastRunActivityAt.clear();
   t.sqlReady = false;
+}
+
+/**
+ * The lineage the agent created for its repository (workspace.createReservedLineage) when no repository records it
+ * (the agent was deleted between the two): deleted with the agent, since the tenant's owned-repo step cannot see it.
+ * A recorded one is the repository's, deleted (or kept) with it. A lineage already gone is fine; any other failure
+ * throws, and the step is retried before the storage that names it is wiped.
+ */
+async function deleteUnrecordedLineage(t: Agent): Promise<void> {
+  const cfg = t.readConfigOrNull();
+  const lineage = readReservedLineage(t);
+  if (!cfg || !lineage || cfg.repoId) return;
+  try {
+    await new CamelFsClient(t.env, cfg.tenantId).deleteLineage(lineage);
+  } catch (error) {
+    const api = extractApiError(error);
+    if (!(api?.status === 404 || api?.code === "not_found")) throw error;
+  }
 }

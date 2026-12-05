@@ -56,6 +56,7 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       readConfigOrNull: () => t.readConfigOrNull(),
       isDestroying: () => t.destroying,
       ensureAgentRepository: () => t.ensureAgentRepository(),
+      ensureAgentLineage: () => t.ensureAgentLineage(),
       hasWebSocketTool: (name: string) => t.findSocketForTool(name) !== null,
       dispatchWebSocketTool: (name, args, callId, onSocket) =>
         t.dispatchWebSocketTool(name, args, callId, onSocket),

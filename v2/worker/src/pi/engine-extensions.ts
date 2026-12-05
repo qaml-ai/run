@@ -181,6 +181,7 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     agentId: cfg.id,
     tmpEntries: t.tmpEntries,
     ensureRepo: () => t.host.ensureAgentRepository(),
+    ...(t.host.ensureAgentLineage ? { ensureLineage: () => t.host.ensureAgentLineage!() } : {}),
     getNetwork: () => t.host.getConfig().network,
     getEgressSecrets: () => t.host.getConfig().egressSecrets,
     // Read per call: a config change takes effect at the next command (the VM is replaced, never reused).
@@ -328,6 +329,9 @@ export function prewarmVm(t: Engine, cfg: AgentConfig, trigger: "run" | "upsert"
       return;
     }
     const envWaitMs = Date.now() - envWaitAt;
+    // A new agent's repository is recorded while its VM boots on its lineage's empty workspace: the boot waits only
+    // for the lineage, the first command's commit for the repository.
+    t.provisionRepoEarly(cfg);
     const opts = executionEnvOptions(t);
     const done = await prewarmCamelFsVm(opts, environment);
     markVmWarm(t, prewarmIdleTimeoutS(t.host.env));
