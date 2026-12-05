@@ -113,7 +113,7 @@ test("V2-L4: container outbound binding enforces durable lineage ownership witho
     method: "POST",
     body: JSON.stringify({ url: "http://camelfs.internal/objects/batch", method, ...(method === "POST" ? { body: JSON.stringify(body) } : {}) }),
   });
-  const frames = async (res: Response) => {
+  const frames = async (res: { arrayBuffer(): Promise<ArrayBuffer> }) => {
     const buf = Buffer.from(await res.arrayBuffer());
     const out: Array<{ hash: string; served: boolean; text: string }> = [];
     for (let at = 0; at < buf.length;) {
