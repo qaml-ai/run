@@ -46,6 +46,8 @@ export async function buildSplit({ entryPoints = { index: join(V2, "worker/src/i
     format: "esm",
     target: "es2022",
     minify: true,
+    // Source maps for profiling only (scripts/profile-startup.mjs sets SPLIT_SOURCEMAP=1); deploys never set it.
+    sourcemap: process.env.SPLIT_SOURCEMAP === "1" ? "external" : false,
     conditions: ["workerd", "worker", "browser"],
     mainFields: ["browser", "module", "main"],
     platform: "neutral",
