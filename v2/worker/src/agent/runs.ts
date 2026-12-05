@@ -136,19 +136,38 @@ export function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?:
   }
 }
 
-export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnType<Agent["readRunRowOrNull"]>>, cfg: AgentConfig): RunRecord {
+type InputRow = {
+  id: string;
+  run_id: string;
+  tool_call_id: string;
+  kind: "approval" | "question";
+  prompt_json: string;
+  status: PendingInputView["status"];
+  expires_at: number;
+};
+
+const INPUT_COLUMNS = "id, run_id, tool_call_id, kind, prompt_json, status, expires_at";
+
+/**
+ * The inputs of many runs in one query, each run's in rowid order (as `materializeRunRecordFromRow` reads one run's),
+ * so a list of runs is two queries instead of two per run.
+ */
+function readInputRowsByRun(t: Agent, runIds: readonly string[]): Map<string, InputRow[]> {
+  const byRun = new Map<string, InputRow[]>(runIds.map((id) => [id, []]));
+  if (runIds.length === 0) return byRun;
+  const rows = t.ctx.storage.sql
+    .exec<InputRow>(`SELECT ${INPUT_COLUMNS} FROM inputs WHERE run_id IN (SELECT value FROM json_each(?1)) ORDER BY rowid ASC`, JSON.stringify(runIds))
+    .toArray();
+  for (const row of rows) byRun.get(row.run_id)?.push(row);
+  return byRun;
+}
+
+/** `inputRows`: the run's inputs when the caller read them already (`readInputRowsByRun`), else they are read here. */
+export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnType<Agent["readRunRowOrNull"]>>, cfg: AgentConfig, inputRows?: InputRow[]): RunRecord {
   const runId = row.id;
 
-  const inputRows = t.ctx.storage.sql
-    .exec<{
-      id: string;
-      run_id: string;
-      tool_call_id: string;
-      kind: "approval" | "question";
-      prompt_json: string;
-      status: PendingInputView["status"];
-      expires_at: number;
-    }>(`SELECT id, run_id, tool_call_id, kind, prompt_json, status, expires_at FROM inputs WHERE run_id = ?1 ORDER BY rowid ASC`, runId)
+  inputRows ??= t.ctx.storage.sql
+    .exec<InputRow>(`SELECT ${INPUT_COLUMNS} FROM inputs WHERE run_id = ?1 ORDER BY rowid ASC`, runId)
     .toArray();
 
   const inputs: PendingInputView[] = inputRows.map((ir) => ({
@@ -952,25 +971,32 @@ export async function getRun(t: Agent, runId: string, byIdempotencyKey = false):
 export async function getRunState(t: Agent): Promise<{ cursor: number; activeRunId: string | null; runs: RunRecord[] }> {
   t.ensureSql();
   const sql = t.ctx.storage.sql;
+  // Whole rows and every listed run's inputs up front: four queries for up to 64+ runs, where materializing each run by
+  // id read its row and its inputs again (two queries per run). The OpenAI Agents stream reads this on every
+  // lifecycle event (docs/perf/worker-profile-2026-12-05.md).
+  type RunRow = NonNullable<ReturnType<typeof readRunRowOrNull>>;
   const open = sql
-    .exec<{ id: string }>(
-      "SELECT id FROM runs WHERE status IN ('queued', 'running', 'input_required') ORDER BY started_at, rowid",
+    .exec<RunRow>(
+      "SELECT * FROM runs WHERE status IN ('queued', 'running', 'input_required') ORDER BY started_at, rowid",
     )
     .toArray();
   const recent = sql
-    .exec<{ id: string }>(
-      `SELECT id FROM runs WHERE status IN ('completed', 'failed', 'cancelled')
+    .exec<RunRow>(
+      `SELECT * FROM runs WHERE status IN ('completed', 'failed', 'cancelled')
          ORDER BY started_at DESC, rowid DESC LIMIT 64`,
     )
     .toArray();
   const sqlCursor = sql.exec<{ seq: number }>("SELECT coalesce(max(seq), 0) AS seq FROM events").one().seq;
   const ephemeralCursor = t.ephemeralEvents.length > 0 ? t.ephemeralEvents[t.ephemeralEvents.length - 1]!.seq : 0;
   const cursor = Math.max(sqlCursor, ephemeralCursor);
-  return {
-    cursor,
-    activeRunId: t.activeRunId,
-    runs: [...recent.reverse(), ...open].map(({ id }) => t.materializeRunRecord(id)),
-  };
+  const rows = [...recent.reverse(), ...open];
+  let runs: RunRecord[] = [];
+  if (rows.length) {
+    const cfg = t.requireConfig();
+    const inputs = readInputRowsByRun(t, rows.map((row) => row.id));
+    runs = rows.map((row) => t.materializeRunRecordFromRow(row, cfg, inputs.get(row.id)));
+  }
+  return { cursor, activeRunId: t.activeRunId, runs };
 }
 
 /**
