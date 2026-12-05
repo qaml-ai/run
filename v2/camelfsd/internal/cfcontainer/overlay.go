@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/safepath"
 
@@ -236,13 +237,19 @@ func (s *MountSession) CollectDeltaChunk(opts CollectOptions) (*CollectResult, e
 	return res, nil
 }
 
-func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, error) {
-	if !s.overlayMode {
-		return s.Server.CollectDeltaChunk(opts)
-	}
-	s.ovMu.Lock()
-	defer s.ovMu.Unlock()
+// ovItem is one path of a collect: a delete, or a file or symlink to report, read from the upper layer or (lower) from
+// the lower one at sourceRel (a redirected directory's contents).
+type ovItem struct {
+	rel       string
+	del       bool
+	info      fs.FileInfo
+	lower     bool
+	sourceRel string
+}
 
+// ovScanLocked walks the upper layer and works out, against the baseline, every path a collect has to consider, in
+// path order. scanStart is when it started (statcache.go).
+func (s *MountSession) ovScanLocked() (items []ovItem, scanStart time.Time, err error) {
 	upperFiles := make(map[string]fs.FileInfo)
 	upperDirs := make(map[string]struct{})
 	whiteouts := make(map[string]struct{})
@@ -251,10 +258,10 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 	redirectedDirs := make(map[string]string)
 
 	// Taken before any stat: a change after a file's stat stamps a ctime at or after this (statcache.go).
-	scanStart := s.ovNowLocked()
+	scanStart = s.ovNowLocked()
 	root, err := safepath.OpenRoot(s.UpperDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	if root != nil {
 		defer root.Close()
@@ -339,7 +346,7 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return nil, time.Time{}, err
 		}
 	}
 
@@ -354,11 +361,11 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 	var lowerRoot *safepath.Root
 	if len(redirectedDirs) > 0 {
 		if s.lowerDir == "" {
-			return nil, fmt.Errorf("overlay redirect_dir detected without lowerdir")
+			return nil, time.Time{}, fmt.Errorf("overlay redirect_dir detected without lowerdir")
 		}
 		lowerRoot, err = safepath.OpenRoot(s.lowerDir)
 		if err != nil {
-			return nil, fmt.Errorf("open lowerdir for overlay redirect: %w", err)
+			return nil, time.Time{}, fmt.Errorf("open lowerdir for overlay redirect: %w", err)
 		}
 		defer lowerRoot.Close()
 
@@ -428,7 +435,7 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 				return nil
 			})
 			if err != nil {
-				return nil, fmt.Errorf("walk redirected lower %s -> %s: %w", upperDirRel, lowerDirRel, err)
+				return nil, time.Time{}, fmt.Errorf("walk redirected lower %s -> %s: %w", upperDirRel, lowerDirRel, err)
 			}
 		}
 	}
@@ -473,30 +480,86 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 		}
 	}
 
-	type deltaItem struct {
-		rel        string
-		del        bool
-		info       fs.FileInfo
-		sourceRoot *safepath.Root
-		sourceRel  string
-	}
-	items := make([]deltaItem, 0, len(deletePaths)+len(upperFiles)+len(redirectedFiles))
+	items = make([]ovItem, 0, len(deletePaths)+len(upperFiles)+len(redirectedFiles))
 	for rel := range deletePaths {
-		items = append(items, deltaItem{rel: rel, del: true})
+		items = append(items, ovItem{rel: rel, del: true})
 	}
 	for rel, info := range upperFiles {
-		items = append(items, deltaItem{rel: rel, info: info, sourceRoot: root, sourceRel: rel})
+		items = append(items, ovItem{rel: rel, info: info, sourceRel: rel})
 	}
 	for rel, rf := range redirectedFiles {
-		items = append(items, deltaItem{rel: rel, info: rf.info, sourceRoot: lowerRoot, sourceRel: rf.lowerRel})
+		items = append(items, ovItem{rel: rel, info: rf.info, lower: true, sourceRel: rf.lowerRel})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].rel < items[j].rel })
+	return items, scanStart, nil
+}
+
+// ovWalk is the scan of a collect that has chunks left, kept for the next chunk: one walk of the upper layer serves
+// every chunk of a collect instead of one walk per chunk (a pip venv's commit took 15 walks of 3.7k files). It is
+// reused only by the chunk that continues it (AfterPath is its last path), while nothing the scan depends on moved
+// (no ApplyOps, no ack: ovGen), and for at most ovWalkMaxAge. Files are still read when their chunk is built, so a
+// file changed since the scan is reported with its current bytes; one created since then, or changed after the
+// stat the scan kept, is left to the next collect, as a file changed after a collect always is.
+type ovWalk struct {
+	items     []ovItem
+	scanStart time.Time
+	gen       uint64
+	nextAfter string
+	at        time.Time
+}
+
+const ovWalkMaxAge = 2 * time.Minute
+
+func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, error) {
+	if !s.overlayMode {
+		return s.Server.CollectDeltaChunk(opts)
+	}
+	s.ovMu.Lock()
+	defer s.ovMu.Unlock()
+
+	now := s.ovNowLocked()
+	var (
+		items     []ovItem
+		scanStart time.Time
+	)
+	if w := s.ovWalkCache; w != nil && opts.AfterPath != "" && w.nextAfter == opts.AfterPath && w.gen == s.ovGen && now.Sub(w.at) < ovWalkMaxAge && !now.Before(w.at) {
+		items, scanStart = w.items, w.scanStart
+		s.ovWalkReuses++
+	} else {
+		var err error
+		if items, scanStart, err = s.ovScanLocked(); err != nil {
+			s.ovWalkCache = nil
+			return nil, err
+		}
+	}
+	s.ovWalkCache = nil
+
+	root, err := safepath.OpenRoot(s.UpperDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if root != nil {
+		defer root.Close()
+	}
+	var lowerRoot *safepath.Root
+	for _, it := range items {
+		if it.lower && lowerRoot == nil {
+			if lowerRoot, err = safepath.OpenRoot(s.lowerDir); err != nil {
+				return nil, fmt.Errorf("open lowerdir for overlay redirect: %w", err)
+			}
+			defer lowerRoot.Close()
+		}
+	}
 
 	res := &CollectResult{Delta: &WorkspaceDelta{}, DeltaID: newDeltaID()}
 	pend := &pendingDelta{id: res.DeltaID}
 	budget := chunkBudget{opts: opts}
 
 	for _, it := range items {
+		sourceRoot := root
+		if it.lower {
+			sourceRoot = lowerRoot
+		}
 		if budget.skip(it.rel) {
 			continue
 		}
@@ -516,7 +579,7 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 
 		mode := it.info.Mode()
 		if mode&os.ModeSymlink != 0 {
-			target, err := it.sourceRoot.Readlink(it.sourceRel)
+			target, err := sourceRoot.Readlink(it.sourceRel)
 			if err != nil {
 				if isTransientUpperErr(err) {
 					continue
@@ -540,11 +603,11 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 		if mode.IsRegular() {
 			// Only upper files are cached: a file projected from a redirected lower dir has no stable stat here.
 			walkStat, statOK := statKeyOf(it.info)
-			statOK = statOK && it.sourceRoot == root
+			statOK = statOK && !it.lower
 			if statOK && s.ovStatHitLocked(rel, walkStat) {
 				continue // unchanged since its bytes were known to match the baseline
 			}
-			data, readInfo, err := it.sourceRoot.ReadFileLimit(it.sourceRel, MaxDeltaFileBytes)
+			data, readInfo, err := sourceRoot.ReadFileLimit(it.sourceRel, MaxDeltaFileBytes)
 			if err != nil {
 				if isTransientUpperErr(err) {
 					continue
@@ -578,6 +641,9 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 		res.Delta.Deletes = []string{}
 	}
 	s.ovPending.add(pend)
+	if res.HasMore {
+		s.ovWalkCache = &ovWalk{items: items, scanStart: scanStart, gen: s.ovGen, nextAfter: res.NextAfterPath, at: now}
+	}
 	return res, nil
 }
 
@@ -593,6 +659,7 @@ func (s *MountSession) AckDelta(deltaID string) error {
 	if !ok {
 		return ErrDeltaUnknown
 	}
+	s.ovGen++ // the baseline moves: a kept scan's deletes no longer stand
 	for _, u := range pend.updates {
 		if s.ovSeq[u.path] != u.seq {
 			continue
@@ -638,6 +705,7 @@ func (s *MountSession) PendingDeltas() int {
 func (s *MountSession) ovTouchLocked(rel string) {
 	s.ovSeqCounter++
 	s.ovSeq[rel] = s.ovSeqCounter
+	s.ovGen++
 	delete(s.ovStat, rel)
 }
 

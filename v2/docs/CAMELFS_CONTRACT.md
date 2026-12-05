@@ -297,6 +297,9 @@ the other side (no protocol change).
   The cache lives in the daemon's memory: a restarted daemon hashes every file once again. A process that writes
   through a long-lived shared `mmap` of a workspace file without moving its mtime is not seen until the file changes
   otherwise (git has the same limit).
+- One walk of the upper layer serves every chunk of a collect: the daemon keeps the last chunk's scan for the chunk
+  whose `afterPath` continues it, while no ack and no `/apply_ops` moved the baseline, for at most 2 minutes. Files
+  are read when their chunk is built; a file created after the walk is reported by the next collect.
 
 `v2/camelfsd/scripts/readonly-e2e.sh` runs the attack list (writes, `git`, remount, unmount, user-namespace
 remounts, the overlay upper and FUSE lower, the setuid `fusermount3`) in the real image.

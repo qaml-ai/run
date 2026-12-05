@@ -450,6 +450,9 @@ type MountSession struct {
 	ovSeqCounter uint64
 	ovPending    pendingSet
 	ovStat       map[string]statKey // stat of files known to match ovBaseline (statcache.go)
+	ovGen        uint64             // moves with every ack and ApplyOps: what a kept scan (ovWalk) was computed against
+	ovWalkCache  *ovWalk            // the last chunk's scan, for the chunk that continues it
+	ovWalkReuses uint64             // chunks that reused a scan (tests, stats)
 	ovNow        func() time.Time   // scan clock; nil is time.Now (a test hook)
 	ovInspect    *overlayInspect    // optional test hook for whiteouts/opaque dirs without CAP_MKNOD
 
