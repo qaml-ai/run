@@ -25,6 +25,7 @@ with the [Quickstart](../quickstart.md) and [Concepts](../concepts.md) instead.
 - [Tenant isolation](isolation.md)
 - [Sandbox](sandbox.md): the codemode sandbox's layers and limits
 - [CI on the sprite pool](sprite-ci.md): `scripts/sprite-ci` runs every CI job at once on the warm pool (all-or-none leases, camelfsd built once, shards split by measured time), for when GitHub Actions is down
+- [CI: the `next` branch and promotion to `main`](ci-next-branch.md): PRs merge into `next`; `main` fast-forwards only to a green full run; red-tip triage (re-run, bisect, revert PR, flake log), the stall alarm, urgent and break-glass fixes, the repository settings
 - [CI: an LKGR "next" branch, simulated](ci-lkgr-simulation.md): 2026-12-03's merges replayed through a last-known-good branch: full runs, batch sizes, time to main, stalls and reverts against today
 
 ## Code and development

@@ -1,0 +1,92 @@
+# A red CI run on `next` (docs/operations/ci-next-branch.md). One round of targeted runs, all at once: the failing
+# jobs (and, of v2-tests, only the failing files) twice at the red tip, once at the last green commit (main), and once
+# at each commit of the batch before the tip (all of them up to 6, else 6 evenly spaced). Then:
+# - the tip passed once or twice: a flake, logged to the "CI flakes on next" issue (test, commit, runner); the red
+#   run's failed jobs are re-run once if nothing newer is queued, so a green attempt promotes it;
+# - it failed twice, passes at main and first fails at one commit: a revert PR of that commit against next, and a
+#   comment on the culprit's PR;
+# - anything else (fails at main too, a range of untested commits, a pass after a fail): the "CI on next needs a
+#   human" issue.
+name: CI red on next
+run-name: Triage ${{ github.event.workflow_run.head_sha }}
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [next]
+permissions:
+  contents: read
+concurrency:
+  group: ci-red-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+jobs:
+  plan:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.head_branch == 'next' &&
+      github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+      legs: ${{ steps.plan.outputs.legs }}
+      jobs: ${{ steps.plan.outputs.jobs }}
+      tests: ${{ steps.plan.outputs.tests }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RED: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: node scripts/ci/lkgr.mjs plan --red "$RED" --run-id "$RUN_ID"
+      - if: steps.plan.outputs.skip == 'false'
+        uses: actions/upload-artifact@v6
+        with: { name: lkgr-plan, path: lkgr-plan.json }
+
+  target:
+    needs: plan
+    if: needs.plan.outputs.skip == 'false'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJSON(needs.plan.outputs.legs) }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ matrix.leg.ref }}
+      label: ${{ matrix.leg.label }}
+      jobs: ${{ needs.plan.outputs.jobs }}
+      tests: ${{ needs.plan.outputs.tests }}
+
+  decide:
+    needs: [plan, target]
+    if: always() && needs.plan.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v6
+        with: { pattern: 'lkgr-*', path: results }
+      - name: Decide and act
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RED_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: node scripts/ci/lkgr.mjs decide --plan results/lkgr-plan/lkgr-plan.json --results results
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with: { name: lkgr-verdict, path: lkgr-verdict.json, if-no-files-found: ignore }

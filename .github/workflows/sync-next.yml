@@ -1,0 +1,27 @@
+# After a break-glass push to main (docs/operations/ci-next-branch.md), brings main's commit into `next`: a
+# fast-forward when next has nothing main lacks, else a PR merging main into next. Until next contains main,
+# promote.yml refuses to move main. Promotions themselves push with GITHUB_TOKEN and do not start this.
+name: Sync next with main
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: sync-next
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - env: { GH_TOKEN: '${{ github.token }}' }
+        run: node scripts/ci/lkgr.mjs sync

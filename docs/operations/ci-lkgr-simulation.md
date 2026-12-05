@@ -1,7 +1,8 @@
 # CI: an LKGR "next" branch, simulated
 
 A replay of 2026-12-03's merges through a Chromium-style last-known-good-revision (LKGR) branch, to decide whether to
-adopt one. Nothing here is adopted yet; the founder decides. The simulator and its inputs are in
+adopt one. The founder adopted it on 2026-12-05, with the re-run and culprit finder started together and PR CI kept as
+the pre-merge gate; how it runs is in [ci-next-branch.md](ci-next-branch.md). The simulator and its inputs are in
 `docs/operations/ci-lkgr-simulation/`: `node docs/operations/ci-lkgr-simulation/simulate.mjs --day 2026-12-03 --flake 0.07 --break 0.06
 [--together]` reproduces a row below, and the script's header states the model.
 

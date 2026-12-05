@@ -1,0 +1,33 @@
+# The stall alarm for the `next` branch (docs/operations/ci-next-branch.md): opens the issue "Promotion from next to
+# main is stalled" when next has commits main lacks and main has not taken them for more than an hour or more than 2
+# completed CI runs on next. One issue at a time; it closes itself when main catches up.
+name: Promotion stall alarm
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [next]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: lkgr-stall
+  cancel-in-progress: true
+jobs:
+  check:
+    if: github.repository == 'qaml-ai/run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - env: { GH_TOKEN: '${{ github.token }}' }
+        run: node scripts/ci/lkgr.mjs stall
