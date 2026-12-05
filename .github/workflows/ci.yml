@@ -142,6 +142,16 @@ jobs:
           npm run build:self-host
           XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs \
             npx wrangler deploy --dry-run -c worker/wrangler.production.jsonc --outdir dist/worker-prod
+          # The camelfs script and every Durable Object transfer step's config Wrangler must accept
+          # (docs/operations/do-script-split-runbook.md); f3 and f4 are the two committed configs.
+          XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs \
+            npx wrangler deploy --dry-run -c worker/wrangler.production-camelfs.jsonc --outdir dist/worker-prod-camelfs
+          for step in f1 f2 r2 r3; do
+            config=$(node scripts/do-split-configs.mjs --main worker/wrangler.production.jsonc \
+              --camelfs worker/wrangler.production-camelfs.jsonc --step "$step")
+            XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs \
+              npx wrangler deploy --dry-run -c "$config" --outdir "dist/do-split-$step" > /dev/null
+          done
           wasm_count=$(find dist/worker dist/worker-prod -name '*.wasm' | wc -l)
           echo "worker wasm count: $wasm_count"
           test "$wasm_count" -eq 0
