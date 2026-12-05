@@ -136,6 +136,11 @@ interface StagedWorkspaceDelta {
   twoPhase: boolean;
   /** Where the checkpoint's time went (logged as `camelfs_commit_timing`). */
   timing: CommitTiming;
+  /**
+   * The collect stopped before a chunk that would take this batch past MAX_DIRECT_R2_PUTS_PER_COMMIT storage requests.
+   * That chunk is never acked, so the daemon reports its paths again on the next collect.
+   */
+  more?: boolean;
 }
 
 /**
@@ -192,6 +197,20 @@ async function forEachLimit<T>(items: T[], limit: number, fn: (item: T) => Promi
     }
   }));
   if (failures.length > 0) throw failures[0];
+}
+
+/** Storage requests (R2 puts and daemon range reads) staging `chunk` takes at most (stageDeltaChunk). */
+function chunkStorageRequests(chunk: ContainerDeltaResponse): number {
+  let n = 0;
+  for (const put of chunk.puts ?? []) {
+    if (put.blob) {
+      const ranges = Math.max(1, Math.ceil(put.blob.size / DELTA_BLOB_RANGE_BYTES));
+      n += ranges === 1 ? 2 : 2 * ranges + 2;
+    } else if (put.base64 && Math.floor((put.base64.length * 3) / 4) > HOT_BLOB_MAX_BYTES) {
+      n += 1;
+    }
+  }
+  return n;
 }
 
 export interface CamelFsVmRow {
@@ -296,7 +315,8 @@ const DELTA_COLLECT_OPTIONS = {
   maxBlobBytes: DELTA_CHUNK_MAX_BLOB_BYTES,
 };
 // Blobs above HOT_BLOB_MAX_BYTES go straight to R2 (one subrequest each); everything else rides the
-// SQLite outbox. Stay well under the per-invocation subrequest limit (1000).
+// SQLite outbox. One checkpoint batch makes at most this many storage requests (collectWorkspaceDelta ends the batch
+// before a chunk that would pass it; checkpointWorkspace commits the rest in later batches).
 const MAX_DIRECT_R2_PUTS_PER_COMMIT = 800;
 // A running command keeps its VM alive for its own timeout plus this grace before any reaper may act.
 const EXEC_LEASE_GRACE_MS = 120_000;
@@ -308,6 +328,25 @@ const STOP_SYNC_RETRY_MS = 60_000;
 const STOP_SYNC_MAX_FAILURES = 5;
 // A failed async outbox flush retries from the alarm after this delay.
 const OUTBOX_RETRY_MS = 5_000;
+// Most outbox objects (one R2 put each) one flush writes; the rest wait for the next invocation (the alarm, armed at
+// once). An invocation's subrequests are bounded: flushing a whole large workspace in one call (25k files on the pilot,
+// 2026-12-05) failed with "Too many API requests by single Worker invocation", and a fork that flushed first failed
+// after 220 s.
+// With CHECKPOINT_MAX_BATCHES_PER_CALL batches of at most MAX_DIRECT_R2_PUTS_PER_COMMIT each (and a flush after
+// each), one invocation stays near 5,200 storage requests, under the platform's 10,000 subrequests.
+const OUTBOX_FLUSH_MAX_PER_CALL = 500;
+// A fork writes this much of the outbox itself, then answers 503 fork_flush_pending (the client retries) while the
+// alarm writes the rest: the fork's invocation never flushes an unbounded outbox.
+const FORK_FLUSH_MAX_PER_CALL = 2000;
+// Checkpoint batches (each at most MAX_DIRECT_R2_PUTS_PER_COMMIT storage requests) one invocation commits. A larger
+// delta is committed in several commits; what is left after this many stays in the workspace for the next command or,
+// for a stop, the next alarm (the VM keeps running until it is all committed).
+const CHECKPOINT_MAX_BATCHES_PER_CALL = 4;
+// Collected chunks one checkpoint batch stages: the daemon keeps at most 64 collected chunks unacked
+// (camelfsd maxPendingDeltas) and forgets the oldest beyond that, which would fail the batch's commit (delta_unknown).
+const CHECKPOINT_MAX_CHUNKS_PER_BATCH = 48;
+// A stop whose final sync committed part of a large delta continues from the alarm after this delay.
+const STOP_SYNC_CONTINUE_MS = 1_000;
 
 // Storage maintenance. Everything in hot_blobs, meta_objects and exec_receipts is a cache or a
 // receipt reconstructible from (or no longer needed after) R2, so the DO SQLite file must never
@@ -472,6 +511,12 @@ function assertMountableTree(entries: TreeEntry[]): void {
 
 function isNonRetryableSyncError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 413;
+}
+
+/** A Workers platform limit on one invocation (subrequests): the same work succeeds in smaller invocations. */
+function isInvocationLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /Too many API requests by single Worker invocation|Too many subrequests/i.test(msg);
 }
 
 function toBytes(v: unknown): Uint8Array {
@@ -788,15 +833,19 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return { pending: this.countOutbox(), flushed };
   }
 
-  async flushOutboxToR2(): Promise<number> {
+  /**
+   * Writes at most `maxObjects` outbox objects to R2 (oldest first) and answers how many it wrote. Whatever is left
+   * waits for the alarm, armed at once: one invocation never makes an unbounded number of R2 puts.
+   */
+  async flushOutboxToR2(maxObjects = OUTBOX_FLUSH_MAX_PER_CALL): Promise<number> {
     if (this.flushInFlight) {
       return this.flushInFlight;
     }
     const run = (async () => {
       let totalFlushed = 0;
-      for (;;) {
+      while (totalFlushed < maxObjects) {
         const rows = this.sql
-          .exec(`SELECT hash, kind, data FROM r2_outbox ORDER BY created_at ASC LIMIT 18`)
+          .exec(`SELECT hash, kind, data FROM r2_outbox ORDER BY created_at ASC LIMIT ?`, Math.min(18, maxObjects - totalFlushed))
           .toArray() as unknown as Array<{ hash: string; kind: ObjectKind; data: unknown }>;
         if (rows.length === 0) break;
         const items = rows.map((r) => ({
@@ -812,6 +861,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         });
         totalFlushed += items.length;
       }
+      // More than this call's share: the alarm writes the rest, each run in an invocation of its own.
+      if (this.countOutbox() > 0) await this.armAlarmNoLaterThan(Date.now());
       return totalFlushed;
     })();
     this.flushInFlight = run;
@@ -845,6 +896,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   private lastMaintenanceAt(): number {
     return Number(this.ctx.storage.kv.get(LAST_MAINTENANCE_KEY) ?? 0);
+  }
+
+  /** A positive integer env override (tests only), else `dflt`. */
+  private intOverride(v: string | undefined, dflt: number): number {
+    const n = Number(v);
+    return v !== undefined && v !== "" && Number.isInteger(n) && n > 0 ? n : dflt;
   }
 
   /** Budgets are constants in production; the env overrides exist so tests can exercise pruning. */
@@ -1483,9 +1540,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const resolved = await this.resolveCommit(req.atCommit?.trim() || req.sourceRef?.trim() || DEFAULT_REF);
     const treeEntries = await this.getTreeFast(resolved.commit.tree);
 
-    // Ensure all blobs referenced by this lineage are durable in R2 before returning the fork handle.
+    // Every blob this lineage references must be durable in R2 before the fork reads them. A large outbox is written
+    // a bounded share per call (the alarm writes the rest): until it is empty the fork answers 503 fork_flush_pending,
+    // which CamelFsClient.forkLineage retries.
     if (this.countOutbox() > 0) {
-      await this.flushOutboxToR2();
+      await this.flushOutboxToR2(this.intOverride(this.env.CAMELFS_FORK_FLUSH_MAX_PER_CALL, FORK_FLUSH_MAX_PER_CALL));
+      const left = this.countOutbox();
+      if (left > 0) {
+        throw new ApiError(503, "fork_flush_pending", `${left} workspace objects are still being written to storage; retry the fork shortly`);
+      }
     }
 
     const targetStub = getCamelfsLineageStub(this.env, targetLineage);
@@ -2803,7 +2866,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       tree: baseCommitObj.tree,
       filesChanged: [],
     };
-    let staged: StagedWorkspaceDelta | null = null;
     let commitFailure: ApiError | null = null;
 
     // The daemon bounds each stream itself; re-applying the bound here keeps an older image, or a
@@ -2854,19 +2916,23 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             ? new ApiError(e.status && e.status >= 400 ? e.status : 500, e.code, e.message || e.code)
             : new ApiError(502, "exec_delta_missing", "The sandbox answered the command without its workspace changes");
         }
+        const author = (req.commit?.author ?? "").trim() || `agent:${vm.holder}`;
+        const message =
+          (req.commit?.message ?? "").trim() ||
+          `bash: ${req.command.replaceAll("\n", "; ").slice(0, 72)}`;
+        // A large delta is committed in several batches: the first publishes the receipt, each later one brings it up
+        // to date, so a retry of this execId answers what was committed.
         const stageStart = Date.now();
-        staged = await this.collectWorkspaceDelta(vmId, false, execOut.delta);
-        const stageMs = Date.now() - stageStart;
-        commitTiming = { ...staged.timing, chunks: staged.chunks, gapMs: stageStart - execReturnedAt, stageMs, publishMs: 0 };
-        if (staged.updates.length > 0) {
-          const author = (req.commit?.author ?? "").trim() || `agent:${vm.holder}`;
-          const message =
-            (req.commit?.message ?? "").trim() ||
-            `bash: ${req.command.replaceAll("\n", "; ").slice(0, 72)}`;
-          const publishStart = Date.now();
-          commitRes = await this.commitStagedDelta(vmId, author, message, staged, false, recordExec);
-          commitTiming.publishMs = Date.now() - publishStart;
-        }
+        const out = await this.checkpointWorkspace(vmId, author, message, {
+          first: execOut.delta,
+          onCommitted: (commit, batch) => {
+            if (batch === 0) recordExec(commit);
+            else this.updateExecReceiptCommitSync(vmId, execId, commit);
+          },
+        });
+        commitTiming = { ...out.timing, chunks: out.chunks, gapMs: stageStart - execReturnedAt, stageMs: out.stageMs, publishMs: out.publishMs };
+        if (out.commit) commitRes = out.commit;
+        if (out.error) throw out.error;
       } catch (err) {
         // The command ran: its exit status, output and VM time are kept whatever the checkpoint met. A VM lost now
         // (the daemon marked it lost) took its uncommitted changes with it; that is this command's commit error,
@@ -2882,29 +2948,30 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           code: commitFailure.code,
           message: commitFailure.message,
         });
-        commitRes = {
-          changed: false,
-          commit: baseCommit,
-          tree: baseCommitObj.tree,
-          filesChanged: [],
-          error: { code: commitFailure.code, message: commitFailure.message },
-        };
+        // Batches committed before the failure stay committed (and acked); the rest stays in the workspace.
+        commitRes = commitRes.changed
+          ? { ...commitRes, error: { code: commitFailure.code, message: commitFailure.message } }
+          : {
+            changed: false,
+            commit: baseCommit,
+            tree: baseCommitObj.tree,
+            filesChanged: [],
+            error: { code: commitFailure.code, message: commitFailure.message },
+          };
       }
     }
 
     // No commit published the receipt: the command ran all the same (and the VM may have been force-stopped
-    // meanwhile), so it is written now, with its VM time.
+    // meanwhile), so it is written now, with its VM time. After a batch committed and a later one failed, the receipt
+    // holds what was committed and the error.
     if (!response) this.ctx.storage.transactionSync(() => recordExec(commitRes));
-    const result = response as unknown as CamelFsVmExecResult;
+    else if (commitRes.error || commitRes.pending) this.ctx.storage.transactionSync(() => this.updateExecReceiptCommitSync(vmId, execId, commitRes));
+    const result = responseFor(commitRes);
     if (commitTiming) {
       // On the answer only (the receipt was written with the commit): a diagnostic, not part of the command's result.
       const timing = { ...commitTiming, totalMs: Date.now() - execReturnedAt };
       result.commit = { ...result.commit, timing };
       logEvent("camelfs_commit_timing", { vmId, execId, ...timing });
-    }
-
-    if (commitRes.changed && staged) {
-      await this.ackWorkspaceDelta(vmId, staged);
     }
     return result;
   }
@@ -2997,6 +3064,19 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         const chunk = await (ahead ?? collect(afterPath));
         ahead = null;
         staged.timing.collectWaitMs += Date.now() - waitStart;
+        // One batch stays within MAX_DIRECT_R2_PUTS_PER_COMMIT storage requests: a chunk that would pass it waits for
+        // the next batch (checkpointWorkspace), unless it is the batch's first (a chunk is bounded by its own options).
+        // Each staged chunk costs two more requests (its collect and its storage admission), and a batch stages at most
+        // CHECKPOINT_MAX_CHUNKS_PER_BATCH chunks (the daemon forgets unacked chunks past 64). The chunk left out is never
+        // acked, so the daemon reports its paths again on the next collect.
+        if (
+          staged.chunks > 0 && chunk.deltaId &&
+          (directR2Puts + 2 * (staged.chunks + 1) + chunkStorageRequests(chunk) > MAX_DIRECT_R2_PUTS_PER_COMMIT ||
+            staged.chunks + 1 > CHECKPOINT_MAX_CHUNKS_PER_BATCH)
+        ) {
+          staged.more = true;
+          break;
+        }
         staged.timing.daemonCollectMs += chunk.timing?.collectMs ?? 0;
         staged.timing.daemonEncodeMs += chunk.timing?.encodeMs ?? 0;
         staged.chunks++;
@@ -3017,7 +3097,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             ahead.catch(() => {}); // awaited below; a failure while staging must not surface as unhandled
           }
           : undefined;
-        directR2Puts += await this.stageDeltaChunk(vmId, chunk, staged.updates, seen, directR2Puts, preserve, staged.timing, startNext);
+        directR2Puts += await this.stageDeltaChunk(vmId, chunk, staged.updates, seen, preserve, staged.timing, startNext);
         if (nextAfter === null) break;
         afterPath = nextAfter;
       }
@@ -3064,7 +3144,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     chunk: ContainerDeltaResponse,
     updates: TreeUpdate[],
     seen: Set<string>,
-    directR2PutsSoFar: number,
     preserve=false,
     timing: CommitTiming = newCommitTiming(),
     /** Called once this chunk's blobs were read from the daemon (at once when it has none): the next collect may start. */
@@ -3134,13 +3213,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     timing.blobs += blobs.length;
     timing.blobBytes += blobs.reduce((n, b) => n + b.size, 0);
     if (blobs.length === 0) blobsRead?.();
-    if (directR2PutsSoFar + large.length + blobSubrequests > MAX_DIRECT_R2_PUTS_PER_COMMIT) {
-      throw new ApiError(
-        413,
-        "delta_too_large",
-        `workspace delta needs more than ${MAX_DIRECT_R2_PUTS_PER_COMMIT} storage requests for its files over ${HOT_BLOB_MAX_BYTES} bytes; commit them in smaller steps`,
-      );
-    }
+    // No limit here: collectWorkspaceDelta ends a batch before a chunk that would pass MAX_DIRECT_R2_PUTS_PER_COMMIT, and
+    // checkpointWorkspace commits the rest in later batches. (A 413 delta_too_large here was deterministic: the same
+    // delta failed every checkpoint, and the reaper then stopped the VM without its changes.)
     let phase = Date.now();
     await this.admitObjects([...large,...hot,...blobs],preserve);
     timing.admitMs += Date.now() - phase;
@@ -3449,6 +3524,104 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Commits the VM's workspace changes in batches of at most MAX_DIRECT_R2_PUTS_PER_COMMIT storage requests (one commit
+   * each, acked before the next collect, so the next batch starts where it ended), at most
+   * CHECKPOINT_MAX_BATCHES_PER_CALL per call: one invocation's storage requests stay bounded whatever the delta's size.
+   * Answers the last commit with every batch's files (`pending`: changes are left for the next checkpoint) and, when a
+   * batch failed after an earlier one committed, that error (the committed batches stay). A failure before any batch
+   * committed is thrown.
+   */
+  private async checkpointWorkspace(
+    vmId: string,
+    author: string,
+    message: string,
+    opts: {
+      first?: ContainerDeltaResponse;
+      preserve?: () => boolean;
+      onCommitted?: (commit: CamelFsVmExecResult["commit"], batch: number) => void;
+    } = {},
+  ): Promise<{
+    commit: CamelFsVmExecResult["commit"] | null;
+    more: boolean;
+    error?: unknown;
+    /** Every batch's CommitTiming summed, its chunks, and the time spent staging and publishing (camelfs_commit_timing). */
+    timing: CommitTiming;
+    chunks: number;
+    stageMs: number;
+    publishMs: number;
+  }> {
+    const timing = newCommitTiming();
+    let chunks = 0;
+    let stageMs = 0;
+    let publishMs = 0;
+    const done = (r: { commit: CamelFsVmExecResult["commit"] | null; more: boolean; error?: unknown }) => ({ ...r, timing, chunks, stageMs, publishMs });
+    let first = opts.first;
+    let last: CamelFsVmExecResult["commit"] | null = null;
+    const files: string[] = [];
+    let committed = 0;
+    const maxBatches = this.intOverride(this.env.CAMELFS_CHECKPOINT_BATCHES_PER_CALL, CHECKPOINT_MAX_BATCHES_PER_CALL);
+    for (let batch = 0; batch < maxBatches; batch++) {
+      try {
+        const stageStart = Date.now();
+        const staged = await this.collectWorkspaceDelta(vmId, opts.preserve?.() ?? false, first);
+        stageMs += Date.now() - stageStart;
+        first = undefined;
+        chunks += staged.chunks;
+        for (const k of Object.keys(timing) as Array<keyof CommitTiming>) timing[k] += staged.timing[k];
+        if (staged.updates.length > 0) {
+          const n = committed;
+          const withFiles = (c: CamelFsVmExecResult["commit"]): CamelFsVmExecResult["commit"] => ({
+            ...c,
+            filesChanged: [...files, ...c.filesChanged],
+            ...(staged.more ? { pending: true } : {}),
+          });
+          const publishStart = Date.now();
+          const cr = await this.commitStagedDelta(
+            vmId,
+            author,
+            n === 0 ? message : `${message} (part ${n + 1})`,
+            staged,
+            opts.preserve?.() ?? false,
+            opts.onCommitted ? (c) => opts.onCommitted!(withFiles(c), n) : undefined,
+          );
+          publishMs += Date.now() - publishStart;
+          if (cr.changed) {
+            await this.ackWorkspaceDelta(vmId, staged);
+            files.push(...cr.filesChanged);
+            last = { ...cr, filesChanged: [...files] };
+            committed++;
+          }
+        }
+        if (!staged.more) {
+          if (last) delete last.pending;
+          return done({ commit: last, more: false });
+        }
+        if (last) last.pending = true;
+      } catch (err) {
+        if (!last) throw err;
+        return done({ commit: { ...last, pending: true }, more: true, error: err });
+      }
+    }
+    if (last) last.pending = true;
+    return done({ commit: last, more: true });
+  }
+
+  /** Brings an exec's receipt up to date with a later checkpoint batch's commit (checkpointWorkspace). Call inside a transaction. */
+  private updateExecReceiptCommitSync(vmId: string, execId: string, commit: CamelFsVmExecResult["commit"]): void {
+    const row = this.sql
+      .exec<{ response_json: string }>(`SELECT response_json FROM exec_receipts WHERE vm_id = ? AND exec_id = ?`, vmId, execId)
+      .toArray()[0];
+    if (!row) return;
+    const stored = JSON.parse(row.response_json) as CamelFsVmExecResult;
+    this.sql.exec(
+      `UPDATE exec_receipts SET response_json = ? WHERE vm_id = ? AND exec_id = ?`,
+      JSON.stringify({ ...stored, commit }),
+      vmId,
+      execId,
+    );
+  }
+
   /** Tells the daemon the staged chunks are committed so its baseline advances. Best effort. */
   private async ackWorkspaceDelta(vmId: string, staged: StagedWorkspaceDelta): Promise<void> {
     if (!staged.twoPhase || staged.deltaIds.length === 0) return;
@@ -3643,7 +3816,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     } catch(error) {
       const current=this.getVmRow(vmId);
       const code=error instanceof ApiError?error.code:undefined;
-      if(current?.state==="running" && current.abuse_stop_requested && code!=="final_sync_failed" && code!=="vm_recovery_required") {
+      if(current?.state==="running" && current.abuse_stop_requested && code!=="final_sync_failed" && code!=="final_sync_continuing" && code!=="vm_recovery_required") {
         // Pause and destruction failures count too; no automatic stop path may
         // retry an unavailable daemon forever.
         const failures=current.sync_failures+1;
@@ -3671,18 +3844,31 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if(abuse && !await this.pauseVmForAbuse(vmId)) return {vmId,state:"lost",commit:headCommit,unbilledMs:0};
     if (commitWorkspace) {
       try {
-        const staged = await this.collectWorkspaceDelta(vmId,abuse);
-        if (staged.updates.length > 0) {
-          const cr = await this.commitStagedDelta(
+        const out = await this.checkpointWorkspace(vmId, `agent:${vm.holder}`, "vm stop: final workspace sync", {
+          preserve: refreshAbuse,
+        });
+        if (out.commit?.changed) headCommit = out.commit.commit;
+        if (out.more) {
+          // A delta larger than one invocation commits: what is committed stays, and the VM keeps running (with the
+          // rest of its changes) while the alarm commits the next batches. Progress, not a failure: nothing counts
+          // toward STOP_SYNC_MAX_FAILURES, and the VM is never stopped with changes left.
+          const vmNow = this.getVmRow(vmId);
+          const idleMs = (vmNow?.idle_timeout_s ?? vm.idle_timeout_s) > 0 ? (vmNow?.idle_timeout_s ?? vm.idle_timeout_s) * 1000 : 0;
+          this.sql.exec(
+            `UPDATE vms SET last_active_at = ? WHERE vm_id = ? AND state = 'running'`,
+            Date.now() + STOP_SYNC_CONTINUE_MS - idleMs,
             vmId,
-            `agent:${vm.holder}`,
-            "vm stop: final workspace sync",
-            staged,
-            refreshAbuse(),
           );
-          if (cr.changed) headCommit = cr.commit;
+          await this.armAlarmNoLaterThan(Date.now() + STOP_SYNC_CONTINUE_MS);
+          logEvent("camelfs_final_sync_continuing", {
+            vmId,
+            commit: headCommit,
+            ...(out.error ? { error: out.error } : {}),
+          }, { level: "warn" });
+          throw new ApiError(503, "final_sync_continuing", `vm "${vmId}" kept running: its workspace changes are being committed in batches; retry the stop shortly`);
         }
       } catch (err) {
+        if (err instanceof ApiError && err.code === "final_sync_continuing") throw err;
         refreshAbuse();
         if (isVmLostError(err)) {
           // vmDaemon usually performed this cleanup already. Keep the return
@@ -3705,7 +3891,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             // Surface non-retryable 413 directly to explicit stopVm callers without deferring reap timers.
             throw err;
           }
-        } else if ((vm.sync_failures ?? 0) + 1 < STOP_SYNC_MAX_FAILURES || abuse) {
+        } else if ((vm.sync_failures ?? 0) + 1 < STOP_SYNC_MAX_FAILURES || abuse || isInvocationLimitError(err)) {
+          // A platform limit on one invocation (its subrequests) is never a reason to drop the workspace: the VM
+          // keeps running and the stop retries, however many times, with an alert each time it gives up for now.
+          if (isInvocationLimitError(err)) {
+            logEvent("camelfs_final_sync_limit", { vmId, failures: (vm.sync_failures ?? 0) + 1, error: err }, { level: "error" });
+          }
           const retryAt = Date.now() + STOP_SYNC_RETRY_MS;
           this.sql.exec(
             `UPDATE vms SET sync_failures = sync_failures + 1, last_active_at = ?, lease_expires_at = MAX(lease_expires_at, ?)
@@ -3852,8 +4043,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    let outboxFailed = false;
     if (this.countOutbox() > 0) {
       await this.flushOutboxToR2().catch((err) => {
+        outboxFailed = true;
         console.warn("camelfs: alarm outbox flush failed", err instanceof Error ? err.message : String(err));
       });
     }
@@ -3876,6 +4069,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       const idleExpired = vm.idle_timeout_s > 0 && now - vm.last_active_at >= vm.idle_timeout_s * 1000;
       if (vm.abuse_stop_requested || leaseExpired || idleExpired) {
         await this.stopVmInternal(vm.vm_id, true, { reap: true }).catch((err) => {
+          // A stop committing a large delta in batches continues at once (stopVmLocked armed it).
+          if (err instanceof ApiError && err.code === "final_sync_continuing") return;
           console.error("camelfs: reaper stop failed", vm.vm_id, err instanceof Error ? err.message : String(err));
           // The row still looks reapable, so without a backoff the alarm would retry at 1 Hz
           // (one collect_delta round trip per second). The sync-failure path already deferred
@@ -3893,7 +4088,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     await this.scheduleReapAlarm();
     if (this.countOutbox() > 0) {
-      await this.armAlarmNoLaterThan(Date.now() + OUTBOX_RETRY_MS);
+      // A large outbox continues at once (the flush wrote its share); a failed flush waits before it tries again.
+      await this.armAlarmNoLaterThan(Date.now() + (outboxFailed ? OUTBOX_RETRY_MS : 0));
     }
     await this.runStorageMaintenance().catch((err) => {
       console.error("camelfs: storage maintenance failed", err instanceof Error ? err.message : String(err));

@@ -1,13 +1,13 @@
 import { mintCamelfsToken, randomId } from "./crypto.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import { decodeVmLineage, READ_MANY_MAX_PATHS, type WriteDurabilityMode } from "./camelfs/objects.ts";
-import { ApiError, type Env, type RpcStub } from "./types.ts";
+import { ApiError, extractApiError, type Env, type RpcStub } from "./types.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import type { NetworkPolicy } from "./lib/network-policy.ts";
 import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./lib/workspace-access.ts";
 import { vmSizesSupported, type VmSize } from "./lib/vm-size.ts";
-import { FetchError, fetchChecked } from "./lib/reliable.ts";
+import { FetchError, RetryError, fetchChecked, retry } from "./lib/reliable.ts";
 
 export interface CamelFsRefInfo {
   name: string;
@@ -170,6 +170,12 @@ export interface CamelFsVmExecResult {
      * only on the live answer, absent from a replayed receipt and from older lineage DOs.
      */
     timing?: Record<string, number>;
+    /**
+     * Part of the command's changes is committed (this commit) and the rest is still in the live workspace: a delta
+     * larger than one invocation commits is committed in batches, the rest by the next command or the VM's stop
+     * (which keeps the VM running until everything is committed).
+     */
+    pending?: boolean;
   };
 }
 
@@ -201,6 +207,10 @@ export function useCloudflareCamelfsBackend(env: CamelFsClientEnv): boolean {
   if (env.CAMELFS_BACKEND === "http") return false;
   return Boolean(env.CAMELFS_LINEAGE_DO && env.CAMELFS_BUCKET && !env.CAMELFS_URL);
 }
+
+/** How long a fork waits for its source's outbox to reach R2 (CamelfsLineageDO.forkLineage: fork_flush_pending). */
+const FORK_FLUSH_DEADLINE_MS = 15 * 60_000;
+const FORK_FLUSH_MAX_ATTEMPTS = 400;
 
 /** The default bound for one camelfsd call. */
 const DAEMON_TIMEOUT_MS = 5 * 60_000;
@@ -382,7 +392,24 @@ export class CamelFsClient {
     },
   ): Promise<{ lineage: string; ref: string; commit: string; tree: string }> {
     if (this.nativeCloudflare) {
-      return this.lineageStub(lineage).forkLineage({ ...(opts ?? {}), tenantId: this.tenantId });
+      // A source whose outbox holds more than one invocation writes answers 503 fork_flush_pending after writing its
+      // share (its alarm writes on meanwhile): retried until it is written, within FORK_FLUSH_DEADLINE_MS.
+      try {
+        return await retry(
+          () => this.lineageStub(lineage).forkLineage({ ...(opts ?? {}), tenantId: this.tenantId }),
+          {
+            attempts: FORK_FLUSH_MAX_ATTEMPTS,
+            baseMs: 500,
+            maxMs: 5_000,
+            signal: AbortSignal.timeout(FORK_FLUSH_DEADLINE_MS),
+            label: "fork lineage",
+            retryOn: (err) => extractApiError(err)?.code === "fork_flush_pending",
+          },
+        );
+      } catch (err) {
+        // The caller sees the lineage's own error (a 503 fork_flush_pending once the deadline passed), not the wrapper.
+        throw err instanceof RetryError && err.cause !== undefined ? err.cause : err;
+      }
     }
     return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/fork`, {
       lineage: "*",
