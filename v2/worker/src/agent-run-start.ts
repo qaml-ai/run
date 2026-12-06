@@ -1,8 +1,42 @@
 import { getAgentStub } from "./agent/shared.ts";
 import { randomId } from "./crypto.ts";
+import { logEvent, withTimeout } from "./lib/reliable.ts";
 import { DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type RunRecord, type StartRunHints, type StartRunInput } from "./types.ts";
+
+/** Bound for awaiting a preacquired concurrency slot release on an error/refusal path before falling back to the 600 s TTL. */
+export const PREACQUIRED_SLOT_RELEASE_TIMEOUT_MS = 2_000;
+
+/**
+ * Releases a preacquired concurrency slot on an error or refusal path with a short bounded timeout,
+ * preventing isolate eviction from pinning a slot until its 600 s lease TTL expires without hanging
+ * the response on a slow TenantDO. Logs a structured warning on failure/timeout and never throws.
+ */
+export async function releasePreacquiredSlot(
+  tenant: { releaseSlot(runId: string): Promise<unknown> },
+  runId: string,
+  context: { tenantId?: string; reason: string },
+  timeoutMs = PREACQUIRED_SLOT_RELEASE_TIMEOUT_MS,
+): Promise<boolean> {
+  try {
+    // A closure, not the RPC promise: an RPC promise is callable, and withTimeout would call it with an AbortSignal.
+    await withTimeout(() => tenant.releaseSlot(runId), timeoutMs, "release preacquired slot");
+    return true;
+  } catch (err) {
+    logEvent(
+      "preacquired_slot_release_failed",
+      {
+        runId,
+        ...(context.tenantId ? { tenantId: context.tenantId } : {}),
+        reason: context.reason,
+        error: err,
+      },
+      { level: "warn" },
+    );
+    return false;
+  }
+}
 
 /** What `TenantDO.authorizeAndPrepareRun` (or OAuth slot prep) returns that a run start needs. */
 export interface PreparedRun {
@@ -75,7 +109,7 @@ export async function startPreparedRun(
 ): Promise<RunRecord>;
 export async function startPreparedRun(
   env: Env,
-  ctx: Pick<ExecutionContext, "waitUntil">,
+  _ctx: Pick<ExecutionContext, "waitUntil">,
   tenantOrCreds: string | RunCredentials,
   prepOrIdOrKey: PreparedRun | string,
   runIdOrBody: string | StartRunInput | undefined,
@@ -104,7 +138,10 @@ export async function startPreparedRun(
     });
   } catch (err) {
     if (prep.slotAcquired && preacquireRunId) {
-      ctx.waitUntil(getTenantStub(env, tenantId).releaseSlot(preacquireRunId).catch(() => {}));
+      await releasePreacquiredSlot(getTenantStub(env, tenantId), preacquireRunId, {
+        tenantId,
+        reason: "start_run_failed",
+      });
     }
     throw err;
   }

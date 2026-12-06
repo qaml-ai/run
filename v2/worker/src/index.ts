@@ -117,7 +117,7 @@ import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./
 import { bridgeEvents } from "./sse-bridge.ts";
 import { receiveChannelEmail } from "./channels/email-inbound.ts";
 import { anthropicIdentity } from "./compat/anthropic/identity.ts";
-import { startPreparedRun } from "./agent-run-start.ts";
+import { releasePreacquiredSlot, startPreparedRun } from "./agent-run-start.ts";
 import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { registerAutomationInternalFetch } from "./compat/openai/automation-workflow.ts";
 import { concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
@@ -1194,7 +1194,7 @@ export interface UpsertKeyedAgentOptions {
  */
 export async function upsertKeyedAgent(
   env: Env,
-  executionCtx: Pick<ExecutionContext, "waitUntil">,
+  _executionCtx: Pick<ExecutionContext, "waitUntil">,
   creds: Awaited<ReturnType<typeof parseRequestCredentials>>,
   key: string,
   input: AgentUpsertInput,
@@ -1299,13 +1299,14 @@ export async function upsertKeyedAgent(
   // Create-only failures remove a newly created agent so retries can reclaim the key (V2-L22);
   // plain PUT keeps the row unless rejected for an unsupported sandbox before initAgent runs.
   let cleaned = false;
-  const cleanupClaim = async (deleteCreated = false, syncSlot = false) => {
+  const cleanupClaim = async (deleteCreated = false) => {
     if (cleaned) return;
     cleaned = true;
     if (prep.slotAcquired && preacquireRunId) {
-      const release = tenantStub.releaseSlot(preacquireRunId).catch(() => {});
-      if (syncSlot) await release;
-      else executionCtx.waitUntil(release);
+      await releasePreacquiredSlot(tenantStub, preacquireRunId, {
+        tenantId: creds.tenantId,
+        reason: "upsert_agent_failed",
+      });
     }
     if (!deleteCreated || !prep.created) return;
     try {
@@ -1363,7 +1364,7 @@ export async function upsertKeyedAgent(
     // stored config and the environment build all use these.
     const policy = resolveAgentPolicy(env, defCfg, input);
     if (policy.sandbox && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
-      await cleanupClaim(true, true);
+      await cleanupClaim(true);
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
 
@@ -1451,7 +1452,7 @@ export async function upsertKeyedAgent(
         : undefined,
     );
   } catch (err) {
-    await cleanupClaim(Boolean(opts.createOnly), Boolean(opts.createOnly && prep.created));
+    await cleanupClaim(Boolean(opts.createOnly));
     throw err;
   }
   opts.mark?.("init");

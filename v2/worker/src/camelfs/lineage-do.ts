@@ -329,6 +329,14 @@ const STOP_SYNC_RETRY_MS = 60_000;
 const STOP_SYNC_MAX_FAILURES = 5;
 // A failed async outbox flush retries from the alarm after this delay.
 const OUTBOX_RETRY_MS = 5_000;
+// Discarded hedged VM boots: durably queued in `pending_vm_destroys` so an eviction or transient
+// destroy error never orphans a container that was never inserted into `vms`.
+const PENDING_DESTROY_RETRY_BASE_MS = 5_000;
+const PENDING_DESTROY_RETRY_MAX_MS = 60_000;
+const PENDING_DESTROY_MAX_ATTEMPTS = 12;
+// Matches CamelfsContainerDO's CONTAINER_ORPHAN_IDLE_MS (10 min): past this, the container's own orphan alarm owns it.
+const PENDING_DESTROY_MAX_AGE_MS = 10 * 60_000;
+const PENDING_DESTROY_BATCH_LIMIT = 32;
 // Most outbox objects (one R2 put each) one flush writes; the rest wait for the next invocation (the alarm, armed at
 // once). An invocation's subrequests are bounded: flushing a whole large workspace in one call (25k files on the pilot,
 // 2026-12-05) failed with "Too many API requests by single Worker invocation", and a fork that flushed first failed
@@ -511,6 +519,15 @@ function isVmUnavailableError(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 404 || err.status === 410);
 }
 
+function isContainerGoneError(err: unknown): boolean {
+  const api = extractApiError(err);
+  return api !== null && (api.status === 404 || api.status === 410);
+}
+
+function pendingDestroyBackoffMs(attempts: number): number {
+  return Math.min(PENDING_DESTROY_RETRY_MAX_MS, PENDING_DESTROY_RETRY_BASE_MS * 2 ** Math.max(0, Math.min(attempts - 1, 4)));
+}
+
 /**
  * A tree every mount can hold: no file or symlink has a descendant. The daemon refuses to mount anything else
  * (`invalid_tree`), so a head that broke this would stop every later boot of the ref.
@@ -571,6 +588,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly activeExecs = new Map<string, number>();
   /** vmIds whose stop is in progress; a concurrent exec waits for it and then reports vm_stopped. */
   private readonly stopping = new Map<string, Promise<unknown>>();
+  /** vmIds currently running `tryDestroyPendingVm` on this isolate, so an alarm does not overlap an eager destroy. */
+  private readonly pendingDestroysInFlight = new Set<string>();
   /** VMs whose container DO or daemon predates blob uploads: their blobs go through /delta_blob (uploadDeltaBlob). */
   private readonly blobUploadUnsupported = new Set<string>();
   /** VMs whose container DO or daemon predates the binary delta framing: their chunks come as JSON. */
@@ -715,6 +734,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         access_key TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      -- Discarded hedged VM boots whose containers must still be destroyed across isolate eviction
+      -- or transient destroy errors (they were never inserted into vms).
+      CREATE TABLE IF NOT EXISTS pending_vm_destroys (
+        vm_id TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at INTEGER NOT NULL
+      );
     `);
     const metaColumns = new Set(
       (this.sql.exec(`PRAGMA table_info(meta_objects)`).toArray() as unknown as Array<{ name: string }>).map(
@@ -744,6 +772,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS idx_hot_blobs_updated ON hot_blobs (updated_at);
       CREATE INDEX IF NOT EXISTS idx_exec_receipts_created ON exec_receipts (created_at);
       CREATE INDEX IF NOT EXISTS idx_exec_receipt_outputs_created ON exec_receipt_outputs (created_at);
+      CREATE INDEX IF NOT EXISTS idx_pending_vm_destroys_next ON pending_vm_destroys (next_attempt_at);
     `);
     const vmColumns = new Set(
       (this.sql.exec(`PRAGMA table_info(vms)`).toArray() as unknown as Array<{ name: string }>).map((c) => c.name),
@@ -2555,8 +2584,16 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             catchAbuseRelease: true,
           });
         };
+        // Record the discarded container durably before kicking off its background destroy: it was never inserted into
+        // `vms`, so an eviction or transient destroy error would otherwise leave it alive until its idle timeout.
+        const queuedAt = Date.now();
+        const fallbackAt = queuedAt + PENDING_DESTROY_RETRY_BASE_MS;
+        this.enqueuePendingVmDestroy(attempt.vmId, queuedAt, fallbackAt);
+        await this.armAlarmNoLaterThan(fallbackAt).catch((err) => {
+          console.error("camelfs: arm pending vm destroy alarm failed", attempt.vmId, err);
+        });
         // The container is destroyed now, whether or not its start has answered (a stalled destroy can itself hang).
-        this.ctx.waitUntil(this.stopVmContainer(attempt.vmId, "destroy", "discarded boot container destruction pending"));
+        this.ctx.waitUntil(this.tryDestroyPendingVm(attempt.vmId, "discarded boot container destruction pending"));
         // A stalled attempt has settled: its admission is released before the retry, so the account's VM limit does
         // not refuse it. One that lost the race is released when it settles.
         if (why === "stalled") await release();
@@ -2728,6 +2765,74 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     await destroyContainerInstance(this.env, vmId).catch((err) => {
       console.error(`camelfs: ${logLabel}`, vmId, err);
     });
+  }
+
+  private enqueuePendingVmDestroy(vmId: string, now = Date.now(), nextAttemptAt = now + PENDING_DESTROY_RETRY_BASE_MS): void {
+    this.sql.exec(
+      `INSERT OR IGNORE INTO pending_vm_destroys (vm_id, created_at, attempts, next_attempt_at)
+       VALUES (?, ?, 0, ?)`,
+      vmId,
+      now,
+      nextAttemptAt,
+    );
+  }
+
+  private async tryDestroyPendingVm(vmId: string, logLabel: string): Promise<void> {
+    if (this.pendingDestroysInFlight.has(vmId)) return;
+    this.pendingDestroysInFlight.add(vmId);
+    try {
+      await destroyContainerInstance(this.env, vmId);
+      this.sql.exec(`DELETE FROM pending_vm_destroys WHERE vm_id = ?`, vmId);
+    } catch (err) {
+      if (isContainerGoneError(err)) {
+        this.sql.exec(`DELETE FROM pending_vm_destroys WHERE vm_id = ?`, vmId);
+        return;
+      }
+      const now = Date.now();
+      const row = (this.sql
+        .exec(`SELECT created_at, attempts FROM pending_vm_destroys WHERE vm_id = ?`, vmId)
+        .toArray() as unknown as Array<{ created_at: number; attempts: number }>)[0];
+      if (!row) return;
+      const attempts = row.attempts + 1;
+      const ageMs = Math.max(0, now - row.created_at);
+      if (attempts >= PENDING_DESTROY_MAX_ATTEMPTS || ageMs >= PENDING_DESTROY_MAX_AGE_MS) {
+        this.sql.exec(`DELETE FROM pending_vm_destroys WHERE vm_id = ?`, vmId);
+        logEvent("camelfs_pending_vm_destroy_abandoned", {
+          vmId,
+          attempts,
+          ageMs,
+          error: err,
+        }, { level: "warn" });
+        return;
+      }
+      const nextAttemptAt = now + pendingDestroyBackoffMs(attempts);
+      this.sql.exec(
+        `UPDATE pending_vm_destroys SET attempts = ?, next_attempt_at = ? WHERE vm_id = ?`,
+        attempts,
+        nextAttemptAt,
+        vmId,
+      );
+      console.error(`camelfs: ${logLabel}`, vmId, err);
+      await this.armAlarmNoLaterThan(nextAttemptAt).catch(() => {});
+    } finally {
+      this.pendingDestroysInFlight.delete(vmId);
+    }
+  }
+
+  private async drainPendingVmDestroys(now: number): Promise<void> {
+    const due = this.sql
+      .exec(`SELECT vm_id FROM pending_vm_destroys WHERE next_attempt_at <= ? ORDER BY next_attempt_at ASC LIMIT ?`, now, PENDING_DESTROY_BATCH_LIMIT)
+      .toArray() as unknown as Array<{ vm_id: string }>;
+    for (const row of due) {
+      await this.tryDestroyPendingVm(row.vm_id, "retrying discarded boot container destruction");
+    }
+  }
+
+  private nextPendingVmDestroyAt(): number | null {
+    const row = (this.sql
+      .exec(`SELECT MIN(next_attempt_at) AS next_at FROM pending_vm_destroys`)
+      .toArray() as unknown as Array<{ next_at: number | null }>)[0];
+    return typeof row?.next_at === "number" ? row.next_at : null;
   }
 
   private async retireVm(
@@ -4214,7 +4319,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         });
       }
     }
+    await this.drainPendingVmDestroys(now);
     await this.scheduleReapAlarm();
+    const nextPendingDestroy = this.nextPendingVmDestroyAt();
+    if (nextPendingDestroy !== null) {
+      const floor = this.pendingDestroysInFlight.size > 0
+        ? Date.now() + PENDING_DESTROY_RETRY_BASE_MS
+        : Date.now() + 1_000;
+      await this.armAlarmNoLaterThan(Math.max(nextPendingDestroy, floor));
+    }
     if (this.countOutbox() > 0) {
       // A large outbox continues at once (the flush wrote its share); a failed flush waits before it tries again.
       await this.armAlarmNoLaterThan(Date.now() + (outboxFailed ? OUTBOX_RETRY_MS : 0));
