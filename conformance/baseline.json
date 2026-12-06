@@ -5,7 +5,7 @@
     "version": "1.17.0"
   },
   "openai": {
-    "pass": 85,
+    "pass": 88,
     "sdk": "openai",
     "version": "7.69.0"
   },

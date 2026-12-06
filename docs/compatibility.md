@@ -9,7 +9,7 @@ a local camelRun Worker on every CI run (`conformance/`).
 | API | SDK | Pass | Fail | Unsupported | Total | % |
 |---|---|---:|---:|---:|---:|---:|
 | Claude Managed Agents API | `@anthropic-ai/sdk` 1.17.0 | 152 | 0 | 48 | 200 | 76.0% |
-| OpenAI Agents API | `openai` 7.69.0 | 85 | 0 | 3 | 88 | 96.6% |
+| OpenAI Agents API | `openai` 7.69.0 | 88 | 0 | 0 | 88 | 100.0% |
 | Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.1.0 | 38 | 0 | 10 | 48 | 79.2% |
 
 ## How it is measured
@@ -98,7 +98,7 @@ The vendor's own API refuses these examples (its documented rules); camelRun ref
 
 ## OpenAI Agents API
 
-**85/88 cases pass (96.6%)**: 0 fail, 3 unsupported.
+**88/88 cases pass (100.0%)**: 0 fail, 0 unsupported.
 SDK `openai` 7.69.0; cases from [openai/openai-node](https://github.com/openai/openai-node) `tests/api-resources/beta/agents` at `v7.69.0` (`2609a51c1d66`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
@@ -107,7 +107,7 @@ SDK `openai` 7.69.0; cases from [openai/openai-node](https://github.com/openai/o
 | `automations` | 9 | 0 | 0 | 9 | 100.0% |
 | `automations.invocations` | 4 | 0 | 0 | 4 | 100.0% |
 | `environments` | 5 | 0 | 0 | 5 | 100.0% |
-| `environments.files` | 0 | 0 | 3 | 3 | 0.0% |
+| `environments.files` | 3 | 0 | 0 | 3 | 100.0% |
 | `environments.templates` | 8 | 0 | 0 | 8 | 100.0% |
 | `sessions` | 8 | 0 | 0 | 8 | 100.0% |
 | `sessions.artifacts` | 5 | 0 | 0 | 5 | 100.0% |
@@ -125,7 +125,7 @@ None.
 
 ### Unsupported
 
-- Uploading files to a stored environment before a session uses it: camelRun does not prewarm a sandbox for a stored environment: 3 cases: `beta.agents.environments.files.create`, `beta.agents.environments.files.list`.
+None.
 
 ### Passing by refusing an invalid example
 
