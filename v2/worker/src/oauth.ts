@@ -1062,7 +1062,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
       codeChallenge: authReq.codeChallenge,
       resource: authReq.resource,
     };
-    return { authReq, session, csrfBinding };
+    return { authReq, session, csrfBinding, signIn };
   };
 
   app.get("/oauth/authorize", async (c) => {
@@ -1070,7 +1070,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     const params = url.searchParams;
     const prepared = await prepareAuthorize(c, params);
     if (prepared instanceof Response) return prepared;
-    const { authReq, session, csrfBinding } = prepared;
+    const { authReq, session, csrfBinding, signIn } = prepared;
 
     const csrf = await mintCsrfToken(c.env, csrfBinding);
     const destination = escapeHtml(destinationOf(authReq.redirectUri));
@@ -1094,7 +1094,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     const html = renderHtmlPage(
       "Connect",
       `<h1>Connect ${escapeHtml(authReq.client.clientName)}?</h1>
-<p class="muted">Signed in as <strong>${escapeHtml(displayIdentity)}</strong></p>
+<p class="muted">Signed in as <strong>${escapeHtml(displayIdentity)}</strong> · <a href="${escapeHtml(signIn)}">Use another account</a></p>
 <p class="destination">Access goes to<br><strong><code>${destination}</code></strong></p>
 <div class="scopes">${scopes.map((s) => `<span class="scope">${escapeHtml(s)}</span>`).join("")}</div>
 <p>An application calling itself <strong>${escapeHtml(authReq.client.clientName)}</strong> <span class="muted">(unverified)</span> is asking to ${permission}. It acts for this account until you revoke it.</p>
