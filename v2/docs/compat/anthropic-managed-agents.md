@@ -4,7 +4,7 @@ camelRun serves the Claude Managed Agents API (beta `managed-agents-2026-04-01`)
 keeps their code and the official SDK. They change the base URL and the key.
 
 <!-- conformance:start -->
-**Measured compatibility:** Claude Managed Agents API: 150/200 (75.0%). The vendors' own SDK tests (`@anthropic-ai/sdk` 1.17.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
+**Measured compatibility:** Claude Managed Agents API: 152/200 (76.0%). The vendors' own SDK tests (`@anthropic-ai/sdk` 1.17.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
 <!-- conformance:end -->
 
 ## Quickstart: the two-line swap
@@ -727,8 +727,11 @@ session. At most 32 MiB of memory content per import; memories left out are list
 
 Every session has the primary thread `sthr_<session id suffix>`: `GET …/threads/:thread_id` returns it
 (`parent_thread_id: null`, the session's agent, status, stats and usage), and its `…/events` and `…/stream` are the
-session's events and stream. Archiving the primary thread is a 400. A multiagent session also has a child thread per
-agent its coordinator started (below). `GET /v1/sessions/:id/threads` lists the primary thread first, then the child
+session's events and stream. Archiving the primary thread is a 400 (archive the session instead). A multiagent session
+also has a child thread per agent its coordinator started (below); `POST /v1/sessions/:id/threads/:thread_id/archive`
+archives an idle child thread (sets `archived_at` and `status: "terminated"`, freezes `stats.duration_seconds`, emits
+`session.thread_status_terminated` and the `session.thread_terminated` webhook, and refuses later `send_message` calls
+to that child). `GET /v1/sessions/:id/threads` lists the primary thread first, then the child
 threads in the order they were started (`statuses` filters; `limit` and `page` page).
 
 ## Multiagent sessions
@@ -1340,7 +1343,7 @@ are `@anthropic-ai/sdk` 1.14.0's (`depl_…`, `drun_…`); the code is `worker/s
 | `POST/GET /v1/files`, `GET/DELETE /v1/files/:id` | Supported | 32 MB a file; `scope_id`, `ids[]`; uploaded files are not downloadable (as at Anthropic) |
 | `GET /v1/files/:id/content` | Supported | A 400 for uploaded files, as at Anthropic; session outputs (`/mnt/session/outputs/`) download, up to 32 MB |
 | `POST/GET /v1/sessions/:id/resources`, `GET/DELETE …/resources/:id` | Supported | `file` resources; the list includes `memory_store` and `github_repository` resources. Adding a `memory_store` or a `github_repository` is a 400 (create-only, as at Anthropic). `POST …/resources/:id` rotates a GitHub repository's `authorization_token` |
-| `GET /v1/sessions/:id/threads`, `…/threads/:id`, `…/events`, `…/stream` | Supported | The primary thread and a multiagent session's child threads. Archiving a thread is a 400 |
+| `GET /v1/sessions/:id/threads`, `…/threads/:id`, `…/archive`, `…/events`, `…/stream` | Supported | The primary thread and a multiagent session's child threads. Archiving an idle child thread sets `status: "terminated"` and blocks follow-up `send_message` calls; archiving the primary thread or a running child thread is a 400 |
 | `POST/GET /v1/memory_stores`, `GET/POST/DELETE /v1/memory_stores/:id`, `…/archive` | Supported | A camelFS repo per store (Memory stores above) |
 | `POST/GET /v1/memory_stores/:id/memories`, `GET/POST/PATCH/DELETE …/memories/:id` | Supported | Conflicts, preconditions, `path_prefix`, `depth`, `view` |
 | `GET /v1/memory_stores/:id/memory_versions`, `GET …/memory_versions/:id` | Supported | Content read from the commit that wrote each version |

@@ -38,7 +38,7 @@ const agent = await client.beta.agents.create({
 ```
 
 <!-- conformance:start -->
-**Measured compatibility:** Claude Managed Agents API: 150/200 (75.0%) · OpenAI Agents API: 85/88 (96.6%). The vendors' own SDK tests (`@anthropic-ai/sdk` 1.17.0, `openai` 7.69.0) run against camelRun; [results and gaps](docs/compatibility.md).
+**Measured compatibility:** Claude Managed Agents API: 152/200 (76.0%) · OpenAI Agents API: 88/88 (100.0%). The vendors' own SDK tests (`@anthropic-ai/sdk` 1.17.0, `openai` 7.69.0) run against camelRun; [results and gaps](docs/compatibility.md).
 <!-- conformance:end -->
 
 Moving from somewhere else? Import from the [OpenAI Agents API](docs/guides/migrate-from-openai-agents.md),

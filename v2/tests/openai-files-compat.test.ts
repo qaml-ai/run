@@ -495,15 +495,35 @@ describe("the Files API against the Worker", () => {
     await bad(otherOpenai.beta.agents.environments.files.list(envId), OpenAI.NotFoundError, null, "not_found");
     await bad(otherOpenai.beta.agents.environments.files.create(envId, { type: "inline", path: "/workspace/x", data: "" }), OpenAI.NotFoundError, null, "not_found");
 
-    // A stored environment: a 400 before a session uses it, then the one session's workspace.
+    // A stored environment: files uploaded before any session exists are stored in its own repo, listed through the
+    // files API, and copied into every session created from `environment_id` (no sandbox prewarm).
     const stored = await agents.environments.create({ environment: { type: "openai_hosted" } });
-    await bad(agents.environments.files.create(stored.id, { type: "inline", path: "/workspace/x", data: "" }), OpenAI.BadRequestError, "environment_id", "unsupported_parameter");
+    assert.deepEqual(await all(agents.environments.files.list(stored.id)), []);
+    const storedSeed = await agents.environments.files.create(stored.id, { type: "inline", path: "/workspace/seed/config.txt", data: Buffer.from("seed=1\n").toString("base64") });
+    assert.deepEqual(storedSeed as object, { environment_id: stored.id, object: "agent.environment.file", path: "/workspace/seed/config.txt", size_bytes: 7 });
+    const storedUpload = await agents.environments.files.upload(stored.id, {
+      file: (await toFile(Buffer.from("hello-stored"), "stored.txt", { type: "text/plain" })) as never,
+      path: "/workspace/seed/stored.txt",
+    });
+    assert.equal(storedUpload.environmentFile.size_bytes, 12);
+    assert.deepEqual(
+      (await all(agents.environments.files.list(stored.id, { order: "asc", path: "/workspace/seed" }))).map((f) => f.path),
+      ["/workspace/seed/config.txt", "/workspace/seed/stored.txt"],
+    );
+
+    // First session created from `stored.id` receives the stored files before its first turn, and becomes the live target.
     const fromStored = await agents.sessions.create({ agent: { model: "mock/default" } as never, environment: { type: "openai_hosted", environment_id: stored.id } as never });
     await waitFor(() => all(agents.environments.files.list(stored.id)).catch(() => null), (v) => v !== null);
-    await agents.environments.files.create(stored.id, { type: "inline", path: "/workspace/in.txt", data: Buffer.from("x").toString("base64") });
     const fromStoredRepo = (await v2(`/v2/agents/oai_${fromStored.id}`)).body.repoId as string;
+    assert.equal((await v2(`/v2/repos/${fromStoredRepo}/files?path=${encodeURIComponent("seed/config.txt")}`)).body.content, "seed=1\n");
+    assert.equal((await v2(`/v2/repos/${fromStoredRepo}/files?path=${encodeURIComponent("seed/stored.txt")}`)).body.content, "hello-stored");
+    await agents.environments.files.create(stored.id, { type: "inline", path: "/workspace/in.txt", data: Buffer.from("x").toString("base64") });
     assert.equal((await v2(`/v2/repos/${fromStoredRepo}/files?path=in.txt`)).body.content, "x");
-    await agents.sessions.create({ agent: { model: "mock/default" } as never, environment: { type: "openai_hosted", environment_id: stored.id } as never });
+
+    // A second session created from `stored.id` also gets the stored pre-session files, and listing `stored.id` is now a 400.
+    const fromStored2 = await agents.sessions.create({ agent: { model: "mock/default" } as never, environment: { type: "openai_hosted", environment_id: stored.id } as never });
+    const fromStored2Repo = (await v2(`/v2/agents/oai_${fromStored2.id}`)).body.repoId as string;
+    assert.equal((await v2(`/v2/repos/${fromStored2Repo}/files?path=${encodeURIComponent("seed/config.txt")}`)).body.content, "seed=1\n");
     await waitFor(
       () => agents.environments.files.list(stored.id).then(() => null, (e: unknown) => e),
       (e) => e instanceof OpenAI.BadRequestError && (e.error as { code?: string }).code === "unsupported_parameter",

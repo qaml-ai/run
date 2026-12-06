@@ -2820,6 +2820,9 @@ export function createCamelRunDelegateExtension(
           `Unknown child agent '${args.childId}': only child agents created by this agent can be messaged`,
         );
       }
+      if (child.status === "archived") {
+        throw new Error(`Child agent '${args.childId}' is archived and cannot receive messages`);
+      }
       const config = options.getConfig?.() ?? options.config;
       const childSpendLimit = resolveChildSpendLimit(config?.spendLimitUsd);
       const whileRunning = args.whileRunning === "steer" ? "steer" : "queue";

@@ -144,6 +144,7 @@ export class AgentDO extends DurableObject<Env> {
   private mayHaveParkedWaits = true;
   private mayHaveParentNotifications = true;
   listChildAgents(limit = 1000): ReturnType<typeof delegation.listChildAgents> { return delegation.listChildAgents(agent(this), limit); }
+  archiveChildAgent(handleId: string): ReturnType<typeof delegation.archiveChildAgent> { return delegation.archiveChildAgent(agent(this), handleId); }
   deliverChildRunSettled(msg: Parameters<typeof delegation.deliverChildRunSettled>[1]): ReturnType<typeof delegation.deliverChildRunSettled> { return delegation.deliverChildRunSettled(agent(this), msg); }
   appendPassiveNote(text: string, meta?: Record<string, unknown>): Promise<{ ok: true }> { return runs.appendPassiveNote(agent(this), text, meta); }
   getRun(runId: string, byIdempotencyKey = false): Promise<RunRecord> { return runs.getRun(agent(this), runId, byIdempotencyKey); }
