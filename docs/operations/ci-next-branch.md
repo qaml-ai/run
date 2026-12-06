@@ -1,6 +1,7 @@
 # CI: the `next` branch and promotion to `main`
 
-Adopted on 2026-12-05 from the simulation in [ci-lkgr-simulation.md](ci-lkgr-simulation.md). PRs merge into `next`;
+Adopted on 2026-12-05 from the simulation in [ci-lkgr-simulation.md](ci-lkgr-simulation.md) and **live since
+2026-12-06**: `next` exists, is the repository's default branch, and open PRs were retargeted to it. PRs merge into `next`;
 `main` is production and only ever fast-forwards to a `next` commit whose full CI run passed. `deploy.yml` deploys
 `main` as before.
 
@@ -78,7 +79,20 @@ of `main`'s last update and the oldest pending commit. One issue at a time; it c
      that PR with a merge commit. Until `next` contains `main`, `promote.yml` refuses to move `main` (its run fails
      with the reason) and the stall alarm fires.
 
+## Speed: what `next` changes and what it does not
+
+`next` raises **throughput**, not the latency of one change. A single PR still pays its PR CI run plus one full run
+before it reaches `main`, about the same as merging to `main` and waiting for `main`'s CI. What it saves is the
+repetition: on a busy day several merges share one full run on `next` (the simulation estimated about 7× fewer full
+runs), and an agent merges as soon as its own checks pass, without rebasing and re-running behind every other merge.
+To get one urgent fix out faster, use the urgent or break-glass paths above. Shortening PR CI itself (more shards,
+or affected-tests-only runs for small fixes) is the remaining lever.
+
 ## Repository settings
+
+State on 2026-12-06: all four steps are done. The organization setting "Allow GitHub Actions to create and approve
+pull requests" was turned on for `qaml-ai` (it affects every repository in the organization), then the repository
+setting in step 3.
 
 Made by a repository admin when this is rolled out (an agent does not change repository settings):
 

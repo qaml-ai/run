@@ -237,12 +237,6 @@ export function resetAfterWipe(t: Agent): void {
   t.preRunHints.clear();
   t.lastDreamedSeq = 0;
   t.lastIdleCompactedSeq = 0;
-  t.dreamFailures = 0;
-  t.dreamFailedSeq = 0;
-  t.dreamRetryAfter = 0;
-  t.idleCompactionFailures = 0;
-  t.idleCompactionFailedSeq = 0;
-  t.idleCompactionRetryAfter = 0;
   t.lastEventSeq = 0;
   t.eventSeqReservedUntil = 0;
   t.eventSeqLoaded = false;

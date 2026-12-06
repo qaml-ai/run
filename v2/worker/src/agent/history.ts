@@ -4,6 +4,7 @@ import type { Agent } from "./context.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { mintAgentToken, randomId, sealSecret, vaultSecret } from "../crypto.ts";
 import type { ForkPage } from "../pi/agent-engine.ts";
+import { importChunks } from "../pi/migrate.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig, type StoredMessage } from "../types.ts";
@@ -28,27 +29,7 @@ export interface ImportHistoryResult {
   sourceAppend: "appended" | "already_appended" | "skipped_existing_history" | null;
 }
 
-/**
- * Splits messages exactly as `PiAgentEngine.importV1Messages` batches them (100 rows or 2 MB, never before a tool
- * result), so each chunk passed to it commits in one transaction.
- */
-export function importChunks(messages: readonly StoredMessage[]): StoredMessage[][] {
-  const chunks: StoredMessage[][] = [];
-  let current: StoredMessage[] = [];
-  let bytes = 0;
-  for (const msg of messages) {
-    const size = JSON.stringify(msg.content ?? {}).length;
-    if (current.length > 0 && msg.role !== "tool" && (current.length >= 100 || bytes + size > 2 * 1024 * 1024)) {
-      chunks.push(current);
-      current = [];
-      bytes = 0;
-    }
-    current.push(msg);
-    bytes += size;
-  }
-  if (current.length > 0) chunks.push(current);
-  return chunks;
-}
+export { importChunks };
 
 export async function importHistory(t: Agent, body: ImportHistoryBody): Promise<ImportHistoryResult> {
   assertNotDeleting(t);

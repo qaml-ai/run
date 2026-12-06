@@ -30,6 +30,16 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   build, typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 4 shards), `conformance` and the `ci`
   gate that requires all of them. Docs-only changes skip the heavy jobs except when they change an ingress text module
   (`docs/SKILL.md` or `docs/llms-full.txt`).
+- **Onboarding (must pass)**: `v2/tests/onboarding-*.test.ts` (`npm run test:onboarding` in `v2/`) walks a brand-new
+  user end to end against the real Worker and ingress with only the outside world faked: Hosted MCP OAuth as Codex,
+  ChatGPT and Claude do it (discovery on both hosts, registration, PKCE, sign-up at Google or GitHub, consent, tokens,
+  `tools/list`, a first agent and run, refresh, the OAuth errors, repeated authorizations), console and API sign-up
+  to a first run with Turnstile, rate limits, new-tenant quotas, starter credit and disposable-domain rules on, the
+  Managed Agents and OpenAI Agents facades, and spend limits with parallel delegates. CI runs it as its own job,
+  "Onboarding (must pass)", which the `ci` gate requires. Any change touching auth, OAuth, MCP, signup, billing or
+  spend limits runs it on the pool before the push and does not merge while it is red; never skip or loosen one of
+  its assertions to get a change in (a `todo` names the issue it waits for). `scripts/ci/onboarding-canary.mjs`
+  walks the same flows against production every hour (`.github/workflows/onboarding-canary.yml`).
 - **Vendor conformance** (`conformance/`, `docs/compatibility.md`): the `@anthropic-ai/sdk` and `openai` SDKs' own
   generated tests, and Anthropic's Terraform provider acceptance tests, run against a local Worker. CI fails when a
   vendor's pass count drops below `conformance/baseline.json`; the baseline only goes up (`npm run check -- --raise`
@@ -173,4 +183,18 @@ Start here when you pick this repo up on a fresh machine.
   - Dedupe: `const prices = singleFlight<string, Prices>(); await prices.run("all", loadPrices)`.
   - Error codes: `throw apiError("agent_not_found", \`No agent '${id}'\`)` (status from `API_ERROR_CODES`).
   - Logs: `logEvent("outbox_retry", { agentId, attempt, error })` (one JSON line, redacted by `lib/redact.ts`).
+- **Spend limits never fail work early.** A run's or agent's `spendLimitUsd` is checked against spend that actually
+  happened, as it arrives. Do not reserve budget up front, do not hand a child or sibling a share of a parent's
+  budget that someone else is holding, and never start a run with a limit of $0 while real spend is under the limit.
+  Overspending the limit somewhat is accepted; only clear runaway spend (about 2× the limit) is stopped. Why: up-front
+  reservations made parallel `delegate` calls start with a $0 limit and fail before calling a model ("Run spend limit
+  exceeded ($0.000000 >= $0.000000)"), which hit paying customers in December 2026 (#1511, #1651). Account funding
+  (`insufficient_credits`, monthly caps for platform billing) is a separate check and is still enforced.
+- **Onboarding must not break.** Signup, hosted MCP OAuth (discovery, client registration, PKCE, consent, token,
+  `initialize` / `tools/list` / `tools/call`), the first agent and first run, and the spend-limit rule above are
+  covered by tests that must stay green. A change in auth, OAuth, MCP, signup, billing or spend limits adds a test for
+  the case it changes. A bug in these paths is an incident: fix it on `main` through break-glass
+  ([docs/operations/ci-next-branch.md](docs/operations/ci-next-branch.md)).
+- **Issues are read.** An open issue that matches a production failure is worked before new features. A daily
+  triage labels such issues `prod-impact`.
 - Code and docs here are written plainly: short sentences, the facts and the numbers. Match the file you are in.

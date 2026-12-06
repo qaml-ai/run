@@ -14,6 +14,7 @@
     "build:svg-renderer": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs wrangler deploy --dry-run -c svg-renderer/wrangler.jsonc --outdir dist/svg-renderer",
     "build:codemode-sandbox": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs wrangler deploy --dry-run -c codemode-sandbox/wrangler.jsonc --outdir dist/codemode-sandbox",
     "test:go": "cd camelfsd && go test -timeout 4m ./...",
+    "test:onboarding": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs node --experimental-strip-types --disable-warning=ExperimentalWarning --test --test-concurrency=2 'tests/onboarding-*.test.ts'",
     "test:ts": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs node --experimental-strip-types --disable-warning=ExperimentalWarning --test 'tests/*.test.ts'",
     "test": "npm run typecheck && npm run test:go && npm run test:ts",
     "bench:cf": "node scripts/bench-cloudflare.mjs"
