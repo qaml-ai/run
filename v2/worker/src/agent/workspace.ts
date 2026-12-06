@@ -9,6 +9,7 @@ import { reconcileMemoryMounts, type MemoryMountsState } from "../compat/anthrop
 import type { WorkspaceSetupResult, WorkspaceSetupStep } from "./shared.ts";
 import { randomId } from "../crypto.ts";
 import { logEvent } from "../lib/reliable.ts";
+import { trackAuxiliaryWork } from "./maintenance.ts";
 
 /**
  * Memory stores mounted into this agent's workspace (a Managed Agents session's `memory_store` resources): set once
@@ -35,7 +36,7 @@ export function readMemoryMounts(t: Agent): MemoryMountsState | null {
 export async function syncMemoryMounts(t: Agent, reason: "turn_start" | "turn_end"): Promise<{ synced: boolean; saved: number; skipped: number }> {
   t.ensureSql();
   const run = async () => {
-    const state = t.readMemoryMounts();
+    const state = readMemoryMounts(t);
     if (!state) return { synced: false, saved: 0, skipped: 0 };
     if (reason === "turn_start" && t.activeRunId) return { synced: false, saved: 0, skipped: 0 };
     const cfg = t.requireConfig();
@@ -73,16 +74,16 @@ export async function runWorkspaceSetup(t: Agent, steps: WorkspaceSetupStep[]): 
   const run = async (): Promise<{ version: 1; results: WorkspaceSetupResult[] }> => {
     const results: WorkspaceSetupResult[] = [];
     for (const st of steps) {
-      if (t.readSetupDone().has(st.id)) {
+      if (readSetupDone(t).has(st.id)) {
         results.push({ id: st.id, ok: true, done: true, exitCode: 0, stdout: "", stderr: "" });
         continue;
       }
       const timeoutS = Math.max(1, Math.min(Number(st.timeoutS) || 600, 1170));
       try {
-        const out = await t.trackAuxiliaryWork(() => t.ensurePiEngine().executeSetupCommand(st.command, timeoutS));
+        const out = await trackAuxiliaryWork(t, () => t.ensurePiEngine().executeSetupCommand(st.command, timeoutS));
         const ok = out.exitCode === 0;
         if (ok && !t.destroying) {
-          const done = t.readSetupDone();
+          const done = readSetupDone(t);
           done.add(st.id);
           t.ctx.storage.sql.exec(
             `INSERT INTO runtime_kv (k, v) VALUES ('workspace_setup_done', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,

@@ -8,7 +8,11 @@ import { STARTER_CREDIT_MODEL, isStarterCreditModel, type PlatformBilling } from
 import { assertModelNotRetired, getProviderLookupCandidates } from "../model-ids.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../browser.ts";
 import { ApiError, CONSOLE_SESSION_KEY_NAME, SCAN_LOGIN_SESSION_KEY_NAME, accountSettingsPatch, type AccountSettingsPatch, type SetupState } from "../types.ts";
-import { starterOnly } from "./ledger.ts";
+import { applyInfraCreditGrantSync, starterModelSettings, starterOnly } from "./ledger.ts";
+import { abuseControls } from "./abuse.ts";
+import { countBusyAgents } from "./agents.ts";
+import { findSealedProviderRow, insertApiKey } from "./keys.ts";
+import { ensureColumns, ensureSql, neverInitialized } from "./runtime.ts";
 import { type BillingMode, type FirstApiRun, type TenantProfile, type V1MigrationClaim, type V1MigrationNotice, type V1MigrationNoticeEntry, type VerifiedApiKey, isScanLoginTenantId, roundUsd } from "./shared.ts";
 
 export type V1MigrationRow = {
@@ -27,7 +31,7 @@ export function legacyGithubMissingEmail(account: { id: string; tenantId: string
 }
 
 export function readProfileOrNull(t: Tenant): TenantProfile | null {
-  t.ensureSql();
+  ensureSql(t);
   const row = t.ctx.storage.sql
     .exec<{
       tenant_id: string;
@@ -46,7 +50,7 @@ export function readProfileOrNull(t: Tenant): TenantProfile | null {
     }>(`SELECT * FROM tenant_profile WHERE id = 1`)
     .toArray()[0];
   if (!row) return null;
-  if (isScanLoginTenantId(row.tenant_id) && t.scanLoginAccountStatus() === "removed") return null;
+  if (isScanLoginTenantId(row.tenant_id) && scanLoginAccountStatus(t) === "removed") return null;
   t.firstApiKeyRunKnown = row.first_api_key_run_at != null;
   return {
     defaultModel: row.default_model,
@@ -65,7 +69,7 @@ export function readProfileOrNull(t: Tenant): TenantProfile | null {
 }
 
 export function requireProfile(t: Tenant): TenantProfile {
-  const profile = t.readProfileOrNull();
+  const profile = readProfileOrNull(t);
   if (!profile) {
     throw new ApiError(404, "tenant_not_found", "Tenant not found");
   }
@@ -83,7 +87,7 @@ export function recordFirstApiKeyRun(t: Tenant, credential: "agent_token" | Veri
   if (credential !== "agent_token") {
     if (credential.isConsoleSignInKey) return;
     if (credential.isLegacyConsoleKeyCandidate) {
-      const kind = t.legacyKeyIdentityKind ?? t.abuseControls().identityKind();
+      const kind = t.legacyKeyIdentityKind ?? abuseControls(t).identityKind();
       if (kind === null) return;
       t.legacyKeyIdentityKind = kind;
       if (kind === "self_serve") return;
@@ -118,7 +122,7 @@ export async function initTenant(t: Tenant, input: {
     /** `internal` only for a tenant created as kind operator (one of camelAI's own products). */
     billingMode?: BillingMode;
   }): Promise<TenantProfile> {
-  t.ensureSql();
+  ensureSql(t);
   const now = Date.now();
   const initialCredits = Number(input.initialCreditsUsd ?? 0);
   const initialStarterCredit = roundUsd(Number(input.initialStarterCreditUsd ?? 0));
@@ -174,7 +178,7 @@ export async function initTenant(t: Tenant, input: {
       );
     }
     if (initialInfraCredit > 0) {
-      t.applyInfraCreditGrantSync(initialInfraCredit, "initial_infra_grant", "Initial BYOK infra credit", now);
+      applyInfraCreditGrantSync(t, initialInfraCredit, "initial_infra_grant", "Initial BYOK infra credit", now);
     }
     // A tenant created here is new: there is no legacy R2 record to import.
     t.ctx.storage.sql.exec(
@@ -184,16 +188,16 @@ export async function initTenant(t: Tenant, input: {
   });
 
   t.lastKeyTouchAt.set(input.keyId, now);
-  return t.requireProfile();
+  return requireProfile(t);
 }
 
 export async function getSettings(t: Tenant) {
-  const profile = t.requireProfile();
-  const settings = t.starterModelSettings(profile);
-  const starterOnly = t.starterOnly(profile, settings.starterCreditUsd);
-  const defaultModelBlockedByStarterCredit = starterOnly && settings.accountDefaultModel !== null &&
+  const profile = requireProfile(t);
+  const settings = starterModelSettings(t, profile);
+  const isStarterOnly = starterOnly(t, profile, settings.starterCreditUsd);
+  const defaultModelBlockedByStarterCredit = isStarterOnly && settings.accountDefaultModel !== null &&
     settings.defaultModel !== settings.starterCreditModel &&
-    !t.findSealedProviderRow(getProviderLookupCandidates(t.env, settings.defaultModel).candidates);
+    !findSealedProviderRow(t, getProviderLookupCandidates(t.env, settings.defaultModel).candidates);
   const agents = t.ctx.storage.sql.exec<{ followDefault: number; ownModel: number; ownModelInKeySet: number }>(
     `SELECT COUNT(*) FILTER (WHERE model = 'camelrun/default') AS followDefault,
               COUNT(*) FILTER (WHERE model <> 'camelrun/default') AS ownModel,
@@ -208,7 +212,7 @@ export async function getSettings(t: Tenant) {
   return {
     agents,
     defaultModelBlockedByStarterCredit,
-    ...(starterOnly && { starterCreditModel: settings.starterCreditModel }),
+    ...(isStarterOnly && { starterCreditModel: settings.starterCreditModel }),
     defaultModel: settings.accountDefaultModel,
     platformDefaultModel: settings.platformDefaultModel,
     effectiveDefaultModel: settings.defaultModel,
@@ -218,7 +222,7 @@ export async function getSettings(t: Tenant) {
 }
 
 export async function patchSettings(t: Tenant, patch: AccountSettingsPatch) {
-  t.requireProfile();
+  requireProfile(t);
   const { defaultModel, setup } = accountSettingsPatch(patch);
   assertModelNotRetired(defaultModel, t.env);
   t.ctx.storage.transactionSync(() => {
@@ -249,16 +253,16 @@ export async function getMe(t: Tenant): Promise<{
     tier: string;
     busyAgents: { active: number; limit: number };
   }> {
-  const p = t.requireProfile();
+  const p = requireProfile(t);
   return {
     tenantId: p.id,
     tenant: p.id,
-    ...t.starterModelSettings(p),
+    ...starterModelSettings(t, p),
     name: p.name,
     balanceUsd: p.balanceUsd,
     tier: p.tier,
     busyAgents: {
-      active: t.countBusyAgents(),
+      active: countBusyAgents(t),
       limit: p.concurrencyLimit,
     },
   };
@@ -271,15 +275,15 @@ export async function getProfile(t: Tenant): Promise<(TenantProfile & PlatformBi
     accountDefaultModel?: string | null;
     platformDefaultModel?: string;
   }) | null> {
-  if (t.neverInitialized()) return null;
-  const profile = t.readProfileOrNull();
+  if (neverInitialized(t)) return null;
+  const profile = readProfileOrNull(t);
   if (!profile) return null;
-  const settings = t.starterModelSettings(profile);
+  const settings = starterModelSettings(t, profile);
   return {
     ...profile,
     ...settings,
     // A rolled-back Decisions Worker uses this field for its starter/platform routing.
-    defaultModel: t.starterOnly(profile, settings.starterCreditUsd) ? settings.starterCreditModel : settings.platformDefaultModel,
+    defaultModel: starterOnly(t, profile, settings.starterCreditUsd) ? settings.starterCreditModel : settings.platformDefaultModel,
     effectiveDefaultModel: settings.defaultModel,
     monthSpendUsd: t.getMonthSpendUsd(),
   };
@@ -287,7 +291,7 @@ export async function getProfile(t: Tenant): Promise<(TenantProfile & PlatformBi
 
 /** The one-time console notice of what moved from v1 accounts (merged per v1 tenant), until dismissed. */
 export async function recordV1MigrationNotice(t: Tenant, entry: V1MigrationNoticeEntry): Promise<void> {
-  t.requireProfile();
+  requireProfile(t);
   t.ctx.storage.transactionSync(() => {
     const raw = t.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM tenant_kv WHERE k = 'v1_migration_notice'`).toArray()[0]?.v;
     const notice = (raw ? JSON.parse(raw) : { entries: [], dismissedAt: null }) as V1MigrationNotice;
@@ -301,13 +305,13 @@ export async function recordV1MigrationNotice(t: Tenant, entry: V1MigrationNotic
 }
 
 export async function getV1MigrationNotice(t: Tenant): Promise<V1MigrationNotice | null> {
-  t.requireProfile();
+  requireProfile(t);
   const raw = t.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM tenant_kv WHERE k = 'v1_migration_notice'`).toArray()[0]?.v;
   return raw ? (JSON.parse(raw) as V1MigrationNotice) : null;
 }
 
 export async function dismissV1MigrationNotice(t: Tenant): Promise<boolean> {
-  t.requireProfile();
+  requireProfile(t);
   const raw = t.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM tenant_kv WHERE k = 'v1_migration_notice'`).toArray()[0]?.v;
   if (!raw) return false;
   const notice = JSON.parse(raw) as V1MigrationNotice;
@@ -346,25 +350,25 @@ export function scanLoginAccountStatus(t: Tenant): string | undefined {
 }
 
 export function readScanLoginAccount(t: Tenant) {
-  const profile = t.readProfileOrNull();
-  if (!profile || !isScanLoginTenantId(profile.id) || t.scanLoginAccountStatus() !== "active") return null;
+  const profile = readProfileOrNull(t);
+  if (!profile || !isScanLoginTenantId(profile.id) || scanLoginAccountStatus(t) !== "active") return null;
   return { id: profile.id, name: profile.name, createdAt: profile.createdAt };
 }
 
 export async function listScanLoginAccounts(t: Tenant) {
-  const account = t.readScanLoginAccount();
+  const account = readScanLoginAccount(t);
   return { accounts: account ? [account] : [] };
 }
 
 export async function createScanLoginAccount(t: Tenant, tenantId: string) {
-  t.ensureSql();
+  ensureSql(t);
   if (!isScanLoginTenantId(tenantId) || t.ctx.id.toString() !== t.env.TENANT_DO.idFromName(tenantId).toString()) {
     return null;
   }
   return t.ctx.storage.transactionSync(() => {
-    const account = t.readScanLoginAccount();
+    const account = readScanLoginAccount(t);
     if (account) return { account, created: false };
-    if (t.scanLoginAccountStatus() || t.readProfileOrNull()) return null;
+    if (scanLoginAccountStatus(t) || readProfileOrNull(t)) return null;
     const createdAt = Date.now();
     const name = "Scan login";
     const sql = t.ctx.storage.sql;
@@ -381,8 +385,8 @@ export async function createScanLoginAccount(t: Tenant, tenantId: string) {
 }
 
 export async function removeScanLoginAccount(t: Tenant): Promise<boolean> {
-  if (!t.readScanLoginAccount()) return false;
-  t.ensureScanLoginTables();
+  if (!readScanLoginAccount(t)) return false;
+  ensureScanLoginTables(t);
   return t.ctx.storage.transactionSync(() => {
     const sql = t.ctx.storage.sql;
     sql.exec("UPDATE tenant_kv SET v = 'removed' WHERE k = 'scan_login_account'");
@@ -393,8 +397,8 @@ export async function removeScanLoginAccount(t: Tenant): Promise<boolean> {
 }
 
 export async function storeScanLoginToken(t: Tenant, id: string, hash: string): Promise<number | null> {
-  if (!t.readScanLoginAccount()) return null;
-  t.ensureScanLoginTables();
+  if (!readScanLoginAccount(t)) return null;
+  ensureScanLoginTables(t);
   return t.ctx.storage.transactionSync(() => {
     const now = Date.now();
     const expiresAt = now + SCAN_LOGIN_TTL_SECONDS * 1000;
@@ -407,18 +411,18 @@ export async function storeScanLoginToken(t: Tenant, id: string, hash: string): 
 }
 
 export async function revokeScanLoginToken(t: Tenant, id: string): Promise<boolean> {
-  if (!t.readScanLoginAccount()) return false;
-  t.ensureScanLoginTables();
+  if (!readScanLoginAccount(t)) return false;
+  ensureScanLoginTables(t);
   return t.ctx.storage.sql.exec(
     "DELETE FROM scan_login_tokens WHERE id = ?1 RETURNING id", id,
   ).toArray().length > 0;
 }
 
 export async function redeemScanLoginToken(t: Tenant, hash: string, ip: string, requestUrl: string): Promise<string | null> {
-  const account = t.readScanLoginAccount();
+  const account = readScanLoginAccount(t);
   const secret = t.env.CONSOLE_SESSION_SECRET;
   if (!account || !secret) return null;
-  t.ensureScanLoginTables();
+  ensureScanLoginTables(t);
   const sql = t.ctx.storage.sql;
   if (!sql.exec(
     "SELECT 1 FROM scan_login_tokens WHERE token_hash = ?1 AND expires_at > ?2", hash, Date.now(),
@@ -434,12 +438,12 @@ export async function redeemScanLoginToken(t: Tenant, hash: string, ip: string, 
   );
   return t.ctx.storage.transactionSync(() => {
     const now = Date.now();
-    if (!t.readScanLoginAccount()) return null;
+    if (!readScanLoginAccount(t)) return null;
     const redeemed = sql.exec(
       "DELETE FROM scan_login_tokens WHERE token_hash = ?1 AND expires_at > ?2 RETURNING id", hash, now,
     ).toArray();
     if (!redeemed.length) return null;
-    t.insertApiKey({ id: key.id, name: SCAN_LOGIN_SESSION_KEY_NAME, prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+    insertApiKey(t, { id: key.id, name: SCAN_LOGIN_SESSION_KEY_NAME, prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
     sql.exec(
       "INSERT INTO scan_login_audit (account_id, ip, token_hash_prefix, created_at) VALUES (?1, ?2, ?3, ?4)",
       account.id, ip, hash.slice(0, 12), now,
@@ -451,7 +455,7 @@ export async function redeemScanLoginToken(t: Tenant, hash: string, ip: string, 
 // ---- 10. Console Accounts Directory (used on singleton TenantDO "__console_accounts__") ----
 
 export async function hasScanLoginAccountConflict(t: Tenant, tenantId: string): Promise<boolean> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   return t.ctx.storage.sql.exec(
     `SELECT 1 FROM ops_tenants WHERE tenant_id = ?1
        UNION ALL SELECT 1 FROM console_accounts WHERE tenant_id = ?1 LIMIT 1`,
@@ -522,10 +526,7 @@ export function ensureConsoleAccountTables(t: Tenant): void {
         summary_json TEXT
       );
     `);
-  const opsCols = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(ops_tenants)").toArray();
-  if (!opsCols.some(({ name }) => name === "signup_source_json")) {
-    t.ctx.storage.sql.exec("ALTER TABLE ops_tenants ADD COLUMN signup_source_json TEXT");
-  }
+  ensureColumns(t.ctx.storage.sql, "ops_tenants", [["signup_source_json", "TEXT"]]);
   t.consoleAccountsSchemaReady = true;
 }
 
@@ -542,7 +543,7 @@ export async function claimV1Migration(t: Tenant, input: {
     premigratedTo?: string | null;
     leaseMs?: number;
   }): Promise<V1MigrationClaim> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   if (!input.v1Tenant || !input.v2Tenant) throw new ApiError(400, "invalid_request", "v1Tenant and v2Tenant are required");
   const now = Date.now();
   const leaseUntil = now + Math.max(1_000, input.leaseMs ?? 5 * 60_000);
@@ -568,7 +569,7 @@ export async function claimV1Migration(t: Tenant, input: {
 }
 
 export async function completeV1Migration(t: Tenant, input: { v1Tenant: string; v2Tenant: string; summary: unknown }): Promise<boolean> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   const cursor = t.ctx.storage.sql.exec(
     `UPDATE v1_migrations SET state = 'done', at = ?3, lease_until = NULL, summary_json = ?4
        WHERE v1_tenant = ?1 AND v2_tenant = ?2 AND state = 'claiming'`,
@@ -578,7 +579,7 @@ export async function completeV1Migration(t: Tenant, input: { v1Tenant: string; 
 }
 
 export async function releaseV1MigrationLease(t: Tenant, input: { v1Tenant: string; v2Tenant: string }): Promise<void> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   t.ctx.storage.sql.exec(
     `UPDATE v1_migrations SET lease_until = 0 WHERE v1_tenant = ?1 AND v2_tenant = ?2 AND state = 'claiming'`,
     input.v1Tenant, input.v2Tenant,
@@ -586,7 +587,7 @@ export async function releaseV1MigrationLease(t: Tenant, input: { v1Tenant: stri
 }
 
 export async function getV1Migration(t: Tenant, v1Tenant: string): Promise<(V1MigrationClaim & { matchedBy: string | null; summary: unknown }) | null> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   const row = t.ctx.storage.sql.exec<V1MigrationRow>(`SELECT * FROM v1_migrations WHERE v1_tenant = ?1`, v1Tenant).toArray()[0];
   if (!row) return null;
   return {
@@ -596,7 +597,7 @@ export async function getV1Migration(t: Tenant, v1Tenant: string): Promise<(V1Mi
 }
 
 export async function listV1Migrations(t: Tenant): Promise<Array<Omit<V1MigrationClaim, "apply"> & { matchedBy: string | null }>> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   return t.ctx.storage.sql.exec<V1MigrationRow>(`SELECT * FROM v1_migrations ORDER BY at`).toArray().map(row => ({
     v1Tenant: row.v1_tenant, v2Tenant: row.v2_tenant, state: row.state as V1MigrationClaim["state"], at: Number(row.at), matchedBy: row.matched_by,
   }));
@@ -648,13 +649,13 @@ export function consoleOAuthKey(t: Tenant, keys: string[]): string | undefined {
 }
 
 export function saveConsoleIdentityProof(t: Tenant, keys: string[], accountId: string, emails: string[] | undefined): void {
-  const key = t.consoleOAuthKey(keys);
+  const key = consoleOAuthKey(t, keys);
   if (!key || emails === undefined) return;
   t.ctx.storage.sql.exec("INSERT INTO console_identity_proofs(identity_key, account_id, verified_emails) VALUES (?, ?, ?) ON CONFLICT(identity_key) DO UPDATE SET account_id=excluded.account_id, verified_emails=excluded.verified_emails", key, accountId, JSON.stringify(emails));
 }
 
-export function assertConsoleOAuthLink(t: Tenant, account: NonNullable<ReturnType<Tenant["readConsoleAccountById"]>>, keys: string[]): void {
-  const oauthKey = t.consoleOAuthKey(keys);
+export function assertConsoleOAuthLink(t: Tenant, account: NonNullable<ReturnType<typeof readConsoleAccountById>>, keys: string[]): void {
+  const oauthKey = consoleOAuthKey(t, keys);
   if (!oauthKey || !account.passwordHash) return;
   const alreadyLinked = t.ctx.storage.sql.exec(
     "SELECT 1 FROM console_identities WHERE identity_key = ?1 AND account_id = ?2", oauthKey, account.id,
@@ -685,16 +686,16 @@ export function saveConsoleIdentity(t: Tenant, key: string, accountId: string, n
   );
 }
 
-export function findConsoleAccountByIdentityKeys(t: Tenant, keys: string[], verifiedEmails: string[] = []): ReturnType<Tenant["readConsoleAccountById"]> {
+export function findConsoleAccountByIdentityKeys(t: Tenant, keys: string[], verifiedEmails: string[] = []): ReturnType<typeof readConsoleAccountById> {
   // A bound immutable provider ID wins over display aliases and changed emails.
   for (const key of keys.filter(key => key && !key.startsWith("github_login:") && !key.startsWith("email:"))) {
     const ident = t.ctx.storage.sql
       .exec<{ account_id: string }>(`SELECT account_id FROM console_identities WHERE identity_key = ?1 LIMIT 1`, key)
       .toArray()[0];
     if (ident) {
-      const acct = t.readConsoleAccountById(ident.account_id);
+      const acct = readConsoleAccountById(t, ident.account_id);
       if (!acct) continue;
-      t.assertConsoleOAuthLink(acct, keys);
+      assertConsoleOAuthLink(t, acct, keys);
       return acct;
     }
   }
@@ -708,26 +709,26 @@ export function findConsoleAccountByIdentityKeys(t: Tenant, keys: string[], veri
         "SELECT 1 FROM console_identities WHERE account_id = ? AND identity_key LIKE 'github:%' LIMIT 1", row.account_id,
       ).toArray().length > 0;
       if (bound) continue;
-      const account = t.readConsoleAccountById(row.account_id);
+      const account = readConsoleAccountById(t, row.account_id);
       if (!account) continue;
       if (!account.email) throw legacyGithubMissingEmail(account);
       if (!verifiedEmails.includes(account.email.trim().toLowerCase())) {
         throw new ApiError(409, "account_link_required", "This GitHub username belongs to a legacy account. Verify that account's email address on GitHub, or contact support to recover and link the account.");
       }
-      t.assertConsoleOAuthLink(account, keys);
+      assertConsoleOAuthLink(t, account, keys);
       return account;
     }
   }
   for (const key of keys.filter(key => key.startsWith("email:"))) {
     const row = t.ctx.storage.sql.exec<{ account_id: string }>("SELECT account_id FROM console_identities WHERE identity_key = ?", key).toArray()[0];
-    const account = row ? t.readConsoleAccountById(row.account_id) : null;
-    if (account) { t.assertConsoleOAuthLink(account, keys); return account; }
+    const account = row ? readConsoleAccountById(t, row.account_id) : null;
+    if (account) { assertConsoleOAuthLink(t, account, keys); return account; }
   }
   return null;
 }
 
 export async function consoleIdentityInventory(t: Tenant): Promise<{ githubAliasOnlyAccounts: number }> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   const row = t.ctx.storage.sql.exec<{ count: number }>(
     "SELECT COUNT(*) AS count FROM console_accounts a WHERE EXISTS (SELECT 1 FROM console_identities i WHERE i.account_id = a.id AND i.identity_key LIKE 'github_login:%') AND NOT EXISTS (SELECT 1 FROM console_identities i WHERE i.account_id = a.id AND i.identity_key LIKE 'github:%')",
   ).one();
@@ -752,12 +753,12 @@ export async function lookupConsoleAccount(t: Tenant, input: {
     sealedConsoleKey: string | null;
     providerVerifiedEmails?: string[];
   } | null> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   const lookupKeys = input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : [...input.identityKeys];
   if (input.unclaimedGithubLogin && !lookupKeys.some(key => key.startsWith("github_login:"))) lookupKeys.push(`github_login:${input.unclaimedGithubLogin.trim().toLowerCase()}`);
-  const byIdent = t.findConsoleAccountByIdentityKeys(lookupKeys, input.verifiedEmails);
+  const byIdent = findConsoleAccountByIdentityKeys(t, lookupKeys, input.verifiedEmails);
   if (byIdent) {
-    const key = t.consoleOAuthKey(input.identityKeys);
+    const key = consoleOAuthKey(t, input.identityKeys);
     const proof = key ? t.ctx.storage.sql.exec<{ verified_emails: string }>("SELECT verified_emails FROM console_identity_proofs WHERE identity_key = ? AND account_id = ?", key, byIdent.id).toArray()[0] : null;
     return { ...byIdent, ...(proof ? { providerVerifiedEmails: JSON.parse(proof.verified_emails) as string[] } : {}) };
   }
@@ -770,8 +771,8 @@ export async function lookupConsoleAccount(t: Tenant, input: {
           AND (?2 = 0 OR password_hash IS NULL) LIMIT 1`, email, input.rejectPasswordLink ? 1 : 0)
       .toArray()[0];
     if (row) {
-      const account = t.readConsoleAccountById(row.id);
-      if (account) t.assertConsoleOAuthLink(account, input.identityKeys);
+      const account = readConsoleAccountById(t, row.id);
+      if (account) assertConsoleOAuthLink(t, account, input.identityKeys);
       return account;
     }
   }
@@ -803,18 +804,18 @@ export async function saveConsoleAccount(t: Tenant, input: {
     sealedConsoleKey: string | null;
     created: boolean;
   }> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   const now = Date.now();
   return t.ctx.storage.transactionSync(() => {
-    let existing = input.accountId ? t.readConsoleAccountById(input.accountId) : null;
+    let existing = input.accountId ? readConsoleAccountById(t, input.accountId) : null;
     if (!existing) {
-      existing = t.findConsoleAccountByIdentityKeys(input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : input.identityKeys, input.verifiedEmails);
+      existing = findConsoleAccountByIdentityKeys(t, input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : input.identityKeys, input.verifiedEmails);
     }
     if (!existing && input.email) {
       const row = t.ctx.storage.sql
         .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 AND (?2 = 0 OR password_hash IS NULL) LIMIT 1`, input.email, input.rejectPasswordLink ? 1 : 0)
         .toArray()[0];
-      if (row) existing = t.readConsoleAccountById(row.id);
+      if (row) existing = readConsoleAccountById(t, row.id);
     }
 
     if (input.requireNewEmail && existing) {
@@ -824,9 +825,9 @@ export async function saveConsoleAccount(t: Tenant, input: {
       throw new ApiError(409, "account_changed", "This account changed during sign-in. Please sign in again.");
     }
     if (existing) {
-      t.assertConsoleOAuthLink(existing, input.identityKeys);
-      if (input.accountId && t.consoleOAuthKey(input.identityKeys)) {
-        const current = t.findConsoleAccountByIdentityKeys(input.identityKeys, input.verifiedEmails);
+      assertConsoleOAuthLink(t, existing, input.identityKeys);
+      if (input.accountId && consoleOAuthKey(t, input.identityKeys)) {
+        const current = findConsoleAccountByIdentityKeys(t, input.identityKeys, input.verifiedEmails);
         if (!current || current.id !== existing.id) {
           throw new ApiError(409, "identity_changed", "This sign-in identity changed during sign-in. Please sign in again.");
         }
@@ -836,7 +837,7 @@ export async function saveConsoleAccount(t: Tenant, input: {
     const bindsImmutableGithubId = input.identityKeys.some((k) => k.startsWith("github:"));
 
     if (existing) {
-      const oauthKey = t.consoleOAuthKey(input.identityKeys);
+      const oauthKey = consoleOAuthKey(t, input.identityKeys);
       const stableMatch = oauthKey && t.ctx.storage.sql.exec("SELECT 1 FROM console_identities WHERE identity_key = ? AND account_id = ?", oauthKey, existing.id).toArray().length > 0;
       const skippedEmails = new Set<string>();
       const identityKeys = input.identityKeys.filter(key => {
@@ -873,9 +874,9 @@ export async function saveConsoleAccount(t: Tenant, input: {
       );
       for (const key of identityKeys) {
         if (!key) continue;
-        t.saveConsoleIdentity(key, existing.id, now);
+        saveConsoleIdentity(t, key, existing.id, now);
       }
-      t.saveConsoleIdentityProof(input.identityKeys, existing.id, input.verifiedEmails);
+      saveConsoleIdentityProof(t, input.identityKeys, existing.id, input.verifiedEmails);
       if (bindsImmutableGithubId) t.ctx.storage.sql.exec("DELETE FROM console_identities WHERE account_id = ? AND identity_key LIKE 'github_login:%'", existing.id);
       return {
         id: existing.id,
@@ -905,9 +906,9 @@ export async function saveConsoleAccount(t: Tenant, input: {
     );
     for (const key of input.identityKeys) {
       if (!key) continue;
-      t.saveConsoleIdentity(key, accountId, now);
+      saveConsoleIdentity(t, key, accountId, now);
     }
-    t.saveConsoleIdentityProof(input.identityKeys, accountId, input.verifiedEmails);
+    saveConsoleIdentityProof(t, input.identityKeys, accountId, input.verifiedEmails);
     return {
       id: accountId,
       tenantId: input.tenantId,
@@ -931,7 +932,7 @@ export async function linkConsoleAccountToTenant(t: Tenant, input: {
   if (isScanLoginTenantId(input.tenantId)) {
     throw new ApiError(403, "forbidden", "Scan accounts cannot be linked to console identities");
   }
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   const now = Date.now();
   const keys = [...new Set(input.identityKeys.filter(Boolean))];
   return t.ctx.storage.transactionSync(() => {
@@ -992,8 +993,8 @@ export async function linkConsoleAccountToTenant(t: Tenant, input: {
  * before it was recorded. The same row `getSettings` answers `firstApiKeyRunAt` from.
  */
 export async function getFirstApiRun(t: Tenant): Promise<FirstApiRun | null> {
-  t.ensureSql();
-  return t.firstApiRunSync();
+  ensureSql(t);
+  return firstApiRunSync(t);
 }
 
 export function firstApiRunSync(t: Tenant): FirstApiRun | null {

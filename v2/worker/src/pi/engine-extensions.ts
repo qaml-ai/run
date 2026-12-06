@@ -28,6 +28,10 @@ import { readRunOutcome, recordOutcomeEvaluation } from "./run-outcome.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { allowsNoHost, urlHostAllowed } from "../lib/network-policy.ts";
 import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
+import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordFilesChanged, recordWebSearch, renewConcurrencySlotForCommand, reservedDelegatedCostUsd, searchCredentials, toolTracker } from "./engine-billing.ts";
+import { prepareHistoryIndex } from "./engine-history.ts";
+import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
+import { handleInputCancelled, handleInputRequired, raiseCmaThreadCreated } from "./engine-runs.ts";
 import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
 import { executeAsyncWebhookTool, executeClientTool, executeWebSocketTool, type ClientToolInputs, type ParkMarker } from "./custom-tool-parks.ts";
@@ -189,9 +193,9 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     getWorkspaceAccess: () => t.host.getConfig().workspace,
     resolveEnvironment: () => t.resolveSandboxEnvironment(ENVIRONMENT_COMMAND_WAIT_MS),
     getInstanceType: () => t.host.getConfig().instanceType,
-    getResolvedSkills: () => t.getResolvedSkills(),
-    onFilesChanged: (files) => t.recordFilesChanged(files),
-    onRepoCommit: (repoId, commit) => t.updateRepoCommit(cfg.tenantId, repoId, commit),
+    getResolvedSkills: () => getResolvedSkills(t),
+    onFilesChanged: (files) => recordFilesChanged(t, files),
+    onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
     getVmSession: (branch, policyKey) => {
       const row = sql
         .exec<{ vm_id: string; lease_expires_at: number }>(
@@ -229,17 +233,17 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
       // The agent uses bash: its prewarms pay off again (vmPrewarmAllowed).
       if ((t.host.ctx.storage.kv.get<number>(PREWARM_UNUSED_KEY) ?? 0) > 0) t.host.ctx.storage.kv.put(PREWARM_UNUSED_KEY, 0);
       markVmWarm(t, t.host.ctx.storage.kv.get<number>(VM_ACTIVE_IDLE_KEY) ?? defaultVmIdleTimeoutS(t.host.env));
-      t.renewConcurrencySlotForCommand(timeoutS);
+      renewConcurrencySlotForCommand(t, timeoutS);
     },
     onVmWait: ({ environmentWaitMs, bootMs }) => {
-      const tracker = t.getOrRehydrateActiveTracker();
+      const tracker = getOrRehydrateActiveTracker(t);
       if (!tracker) return;
       if (environmentWaitMs > 0) tracker.usage.environmentWaitMs = (tracker.usage.environmentWaitMs ?? 0) + environmentWaitMs;
       if (bootMs > 0) tracker.usage.vmBootMs = (tracker.usage.vmBootMs ?? 0) + bootMs;
-      t.persistTrackerProgress(tracker);
+      persistTrackerProgress(t, tracker);
     },
     onVmCommit: (timing) => {
-      const tracker = t.getOrRehydrateActiveTracker();
+      const tracker = getOrRehydrateActiveTracker(t);
       if (!tracker) return;
       tracker.usage.vmCommitMs = (tracker.usage.vmCommitMs ?? 0) + (timing.totalMs ?? 0);
       const phases = { ...(tracker.usage.vmCommitPhasesMs ?? {}) };
@@ -247,14 +251,14 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
         if (k !== "totalMs" && Number.isFinite(v)) phases[k] = (phases[k] ?? 0) + v;
       }
       tracker.usage.vmCommitPhasesMs = phases;
-      t.persistTrackerProgress(tracker);
+      persistTrackerProgress(t, tracker);
     },
     onVmReady: (bootSource) => {
       // The run's first command decides (RunUsage.vmBootSource); later commands of the run are warm by then.
-      const tracker = t.getOrRehydrateActiveTracker();
+      const tracker = getOrRehydrateActiveTracker(t);
       if (!tracker || tracker.usage.vmBootSource) return;
       tracker.usage.vmBootSource = bootSource;
-      t.persistTrackerProgress(tracker);
+      persistTrackerProgress(t, tracker);
     },
     awaitVmPrewarm: () => t.vmPrewarm ?? Promise.resolve(),
     takePrewarmBootSource: () => {
@@ -343,7 +347,7 @@ export function prewarmVm(t: Engine, cfg: AgentConfig, trigger: "run" | "upsert"
     const envWaitMs = Date.now() - envWaitAt;
     // A new agent's repository is recorded while its VM boots on its lineage's empty workspace: the boot waits only
     // for the lineage, the first command's commit for the repository.
-    t.provisionRepoEarly(cfg);
+    provisionRepoEarly(t, cfg);
     const opts = executionEnvOptions(t);
     const done = await prewarmCamelFsVm(opts, environment);
     markVmWarm(t, prewarmIdleTimeoutS(t.host.env));
@@ -458,11 +462,11 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
         const rules = t.host.getConfig().webTools?.search;
         if (rules?.allowedDomains?.length === 0) throw urlNotAllowed(domainRefusal(rules, "https://example.invalid/")!);
         const plan = resolveSearchPlan(t.host.env, t.host.getConfig().search);
-        const tracker = t.toolTracker();
+        const tracker = toolTracker(t);
         const searched = await webSearch(t.host.env, args, plan, {
           signal: context.abortSignal,
-          admitPlatform: price => t.admitPaidTool(price),
-          credentials: t.searchCredentials(t.host.getConfig()),
+          admitPlatform: price => admitPaidTool(t, price),
+          credentials: searchCredentials(t, t.host.getConfig()),
           ...(rules
             ? {
                 restrict: {
@@ -474,7 +478,7 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
               }
             : {}),
         });
-        t.recordWebSearch(searched, api.callId, tracker);
+        recordWebSearch(t, searched, api.callId, tracker);
         // Results on hosts outside the agent's allowed hosts (or on its blocked hosts) are left out, as in Claude
         // Managed Agents and OpenAI's blocked_domains.
         const outcome = network
@@ -501,7 +505,7 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
   );
 
   const host = t.host;
-  const getActiveRunId = () => t.getOrRehydrateActiveTracker()?.runId;
+  const getActiveRunId = () => getOrRehydrateActiveTracker(t)?.runId;
   const parkMarker: ParkMarker = {
     mark: (info) =>
       host.markParked?.(info.taskId, getActiveRunId() ?? "", info.kind, info.until, {
@@ -514,12 +518,12 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
     api: ToolExecutionApi<import("@earendil-works/chord/json").JsonValue, import("@earendil-works/chord/json").JsonValue>,
     context: import("@earendil-works/chord/context").Context,
   ): ClientToolInputs => ({
-    onInputRequired: (ev) => t.handleInputRequired(ev),
+    onInputRequired: (ev) => handleInputRequired(t, ev),
     onInputExpired: (inputId) => t.handleInputExpired(inputId),
     readAnswer: (inputId) => api.readSignal(HumanInputSignal, inputId, context),
     signalKey: (inputId) => HumanInputSignal.key(inputId),
   });
-  const cancelClientInput = (inputId: string) => t.handleInputCancelled(inputId);
+  const cancelClientInput = (inputId: string) => handleInputCancelled(t, inputId);
   for (const custom of cfg.tools ?? []) {
     const spec = custom;
     tools.push(
@@ -652,8 +656,8 @@ export function buildCodemodeFsGlobals(t: Engine): CodemodeGlobal[] {
     env: t.host.env,
     getConfig: () => t.host.getConfig(),
     ensureAgentRepository: () => t.host.ensureAgentRepository(),
-    onFilesChanged: (files) => t.recordFilesChanged(files),
-    onRepoCommit: (tenantId, repoId, commit) => t.updateRepoCommit(tenantId, repoId, commit),
+    onFilesChanged: (files) => recordFilesChanged(t, files),
+    onRepoCommit: (tenantId, repoId, commit) => updateRepoCommit(t, tenantId, repoId, commit),
   });
 }
 
@@ -663,7 +667,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   if (!snap.extension("camelrun-provider-request")) {
     t.registry.install(
       createProviderRequestExtension({
-        getOutputSchema: () => t.getOrRehydrateActiveTracker()?.outputSchema ?? null,
+        getOutputSchema: () => getOrRehydrateActiveTracker(t)?.outputSchema ?? null,
       }),
     );
   }
@@ -672,7 +676,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(
       createCamelRunOutputGraderExtension({
         getGradingConfig: () => {
-          const tracker = t.getOrRehydrateActiveTracker();
+          const tracker = getOrRehydrateActiveTracker(t);
           if (!tracker?.outputSchema) return null;
           return {
             schema: tracker.outputSchema,
@@ -680,7 +684,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           };
         },
         onGraded: (ev) => {
-          const runId = t.getOrRehydrateActiveTracker()?.runId;
+          const runId = getOrRehydrateActiveTracker(t)?.runId;
           if (runId) t.host.recordAndBroadcastEvent(runId, "output_graded", { runId, ...ev });
         },
       }),
@@ -691,7 +695,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(
       createCamelRunOutcomeGraderExtension({
         getOutcome: () => {
-          const tracker = t.getOrRehydrateActiveTracker();
+          const tracker = getOrRehydrateActiveTracker(t);
           const outcome = tracker ? readRunOutcome(t.host.ctx.storage.sql, tracker.runId) : null;
           return tracker && outcome ? { runId: tracker.runId, spec: outcome } : null;
         },
@@ -700,7 +704,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           t.host.recordAndBroadcastEvent(runId, "outcome_evaluation", { runId, ...evaluation });
         },
         // A grader response is billed to the run like the agent's own responses.
-        onResponse: (message, api) => t.trackBillingWork(t.handleBillingUsage(buildBillingUsageEvent(message, api, "response"))),
+        onResponse: (message, api) => trackBillingWork(t, t.handleBillingUsage(buildBillingUsageEvent(message, api, "response"))),
       }),
     );
   }
@@ -709,16 +713,16 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(
       createCamelRunBillingExtension({
         getSpendLimitUsd: () => {
-          const limit = t.getOrRehydrateActiveTracker()?.spendLimitUsd;
+          const limit = getOrRehydrateActiveTracker(t)?.spendLimitUsd;
           return limit === null || limit === undefined ? undefined : limit;
         },
         getSpentUsd: () => {
-          const tracker = t.getOrRehydrateActiveTracker();
-          if (tracker) t.accrueAgentTime(tracker);
+          const tracker = getOrRehydrateActiveTracker(t);
+          if (tracker) accrueTrackerAgentTime(tracker);
           return tracker ? Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8)) : 0;
         },
         onSpendLimitExceeded: (ev) => {
-          const tracker = t.getOrRehydrateActiveTracker();
+          const tracker = getOrRehydrateActiveTracker(t);
           if (tracker) {
             tracker.spendLimitError = {
               code: "spend_limit_exceeded",
@@ -731,10 +735,10 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           await pi.abortTask(taskId as TaskId, BG).catch(() => {});
         },
         standaloneCompactionBilling: async (provider, modelId) => {
-          if (t.getOrRehydrateActiveTracker()) return undefined;
+          if (getOrRehydrateActiveTracker(t)) return undefined;
           return { isByok: await t.currentModels!.usesTenantKey(provider, modelId) };
         },
-        onUsageRecorded: (ev) => t.trackBillingWork(t.handleBillingUsage(ev)),
+        onUsageRecorded: (ev) => trackBillingWork(t, t.handleBillingUsage(ev)),
         // With the history builtin, a summary says the turns it replaced stay searchable, and names some of them.
         compactionHint: (entries) =>
           t.historyEnabled() ? compactionHistoryHint(docsFromEntries(entries, new Map(), null).docs) : undefined,
@@ -757,8 +761,8 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           if (custom?.client && !custom.url) return Boolean(custom.requiresApproval);
           return Boolean(custom?.requiresApproval) || approvalListMatches(curCfg?.approvalRequired, toolName);
         },
-        onInputRequired: (ev) => t.handleInputRequired(ev),
-        onInputCancelled: (inputId) => t.handleInputCancelled(inputId),
+        onInputRequired: (ev) => handleInputRequired(t, ev),
+        onInputCancelled: (inputId) => handleInputCancelled(t, inputId),
         onInputExpired: (inputId) => t.handleInputExpired(inputId),
       }),
     );
@@ -788,8 +792,8 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         agentId: cfg.id,
         ensureRepo: () => t.host.ensureAgentRepository(),
         getWorkspaceAccess: () => t.host.getConfig().workspace,
-        onFilesChanged: (files) => t.recordFilesChanged(files),
-        onRepoCommit: (repoId, commit) => t.updateRepoCommit(cfg.tenantId, repoId, commit),
+        onFilesChanged: (files) => recordFilesChanged(t, files),
+        onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
       }),
     );
   }
@@ -799,7 +803,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
       createCamelRunSkillsExtension({
         env: t.host.env,
         tenantId: cfg.tenantId,
-        getResolvedSkills: () => t.getResolvedSkills(),
+        getResolvedSkills: () => getResolvedSkills(t),
       }),
     );
   }
@@ -810,7 +814,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           const cfg = t.host.readConfigOrNull();
           return t.historyEnabled() && Boolean(cfg) && !sendsInstructionsVerbatim(cfg!);
         },
-        prepare: () => t.prepareHistoryIndex(),
+        prepare: () => prepareHistoryIndex(t),
       }));
   }
 
@@ -843,13 +847,13 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         agentId: cfg.id,
         ensureRepo: () => t.host.ensureAgentRepository(),
         getWorkspaceAccess: () => t.host.getConfig().workspace,
-        onFilesChanged: (files) => t.recordFilesChanged(files),
-        onRepoCommit: (repoId, commit) => t.updateRepoCommit(cfg.tenantId, repoId, commit),
-        onBrowserUsage: (usage, callId, response) => t.recordBrowserUsage(usage, callId, response),
-        getBrowserProvider: () => t.browserProviderFor(t.host.getConfig()),
+        onFilesChanged: (files) => recordFilesChanged(t, files),
+        onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
+        onBrowserUsage: (usage, callId, response) => recordBrowserUsage(t, usage, callId, response),
+        getBrowserProvider: () => browserProviderFor(t, t.host.getConfig()),
         sessions: {
           getManager: () => t.browserSessions(),
-          getRunId: () => t.toolTracker()?.runId ?? null,
+          getRunId: () => toolTracker(t)?.runId ?? null,
         },
       }),
     );
@@ -860,7 +864,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
       createChannelToolExtension({
         env: t.host.env,
         getConfig: () => t.host.getConfig(),
-        getRunId: () => t.getOrRehydrateActiveTracker()?.runId ?? "",
+        getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
         ensureRepo: () => t.host.ensureAgentRepository(),
       }),
     );
@@ -872,14 +876,14 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
       createCamelRunDelegateExtension({
         env: t.host.env,
         getConfig: () => t.host.getConfig(),
-        getRunId: () => t.getOrRehydrateActiveTracker()?.runId ?? "",
+        getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
         onPark: ({ taskId, kind, until }) => {
-          const runId = t.getOrRehydrateActiveTracker()?.runId;
+          const runId = getOrRehydrateActiveTracker(t)?.runId;
           if (runId) t.host.markParked?.(taskId, runId, kind, until);
         },
         onUnpark: (taskId) => t.host.clearParked?.(taskId),
         getRemainingBudgetUsd: (exceptReservation) => {
-          const tracker = t.getOrRehydrateActiveTracker();
+          const tracker = getOrRehydrateActiveTracker(t);
           if (!tracker) return undefined;
           const limit = tracker.spendLimitUsd;
           if (limit === null || !Number.isFinite(limit) || limit < 0) {
@@ -889,13 +893,13 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           const committed =
             tracker.usage.costUsd +
             tracker.delegatedCostUsd +
-            t.reservedDelegatedCostUsd(tracker) -
+            reservedDelegatedCostUsd(t, tracker) -
             own;
           return Math.max(0, Number((limit - committed).toFixed(8)));
         },
         reserveDelegatedBudgetUsd: (amountUsd, reservationKey) => {
           if (!reservationKey || !Number.isFinite(amountUsd) || amountUsd < 0) return;
-          const tracker = t.getOrRehydrateActiveTracker();
+          const tracker = getOrRehydrateActiveTracker(t);
           if (!tracker) return;
           if (amountUsd === 0) {
             if (!(reservationKey in tracker.reservedDelegatedCosts)) return;
@@ -903,18 +907,18 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           } else {
             tracker.reservedDelegatedCosts[reservationKey] = Number(amountUsd.toFixed(8));
           }
-          t.persistTrackerProgress(tracker);
+          persistTrackerProgress(t, tracker);
         },
         releaseDelegatedBudgetUsd: (reservationKey) => {
           if (!reservationKey) return;
-          const tracker = t.getOrRehydrateActiveTracker();
+          const tracker = getOrRehydrateActiveTracker(t);
           if (!tracker || !(reservationKey in tracker.reservedDelegatedCosts)) return;
           delete tracker.reservedDelegatedCosts[reservationKey];
-          t.persistTrackerProgress(tracker);
+          persistTrackerProgress(t, tracker);
         },
         recordDelegatedSpendUsd: (costUsd, childRunId, opts) => {
           if (!Number.isFinite(costUsd) || costUsd < 0) return;
-          const tracker = t.getOrRehydrateActiveTracker();
+          const tracker = getOrRehydrateActiveTracker(t);
           if (!tracker) return;
           const roundedCost = Number(costUsd.toFixed(8));
           let changed = false;
@@ -946,12 +950,12 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
             changed = true;
           }
           if (changed) {
-            t.persistTrackerProgress(tracker);
+            persistTrackerProgress(t, tracker);
           }
         },
         recordChildAgent: (entry) => {
           const isNew = sql.exec(`SELECT 1 FROM children WHERE id = ?1`, entry.id).toArray().length === 0;
-          if (isNew) t.raiseCmaThreadCreated(entry.id);
+          if (isNew) raiseCmaThreadCreated(t, entry.id);
           sql.exec(
             `INSERT INTO children (id, child_agent_id, child_agent_key, parent_run_id, status, result_json)
                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -997,7 +1001,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         env: t.host.env,
         instanceName: () => `${t.host.getConfig().id}:root`,
         models: false,
-        globals: t.buildCodemodeFsGlobals(),
+        globals: buildCodemodeFsGlobals(t),
       }),
     );
   }
@@ -1014,7 +1018,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   // The web tools' descriptions name their domain lists: a change to those reinstalls the extension too.
   const customFp = JSON.stringify([cfg.tools ?? [], cfg.webTools ?? null]);
   if (customFp !== t.installedCustomFingerprint || !snap.extension("camelrun-custom-and-web")) {
-    t.registry.install(t.buildCustomAndWebExtension(cfg));
+    t.registry.install(buildCustomAndWebExtension(t, cfg));
     t.installedCustomFingerprint = customFp;
   }
 
@@ -1067,17 +1071,17 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Prom
     const mcpExt = await createCamelRunMcpExtension({
       env: t.host.env,
       agent: cfg,
-      getRunId: () => t.getOrRehydrateActiveTracker()?.runId ?? "",
-      getActor: () => t.getOrRehydrateActiveTracker()?.actor,
+      getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
+      getActor: () => getOrRehydrateActiveTracker(t)?.actor,
       getOrigin: () => {
-        const runId = t.getOrRehydrateActiveTracker()?.runId;
+        const runId = getOrRehydrateActiveTracker(t)?.runId;
         return runId ? t.host.runOrigin?.(runId) : undefined;
       },
-      onInputRequired: (ev) => t.handleInputRequired(ev),
+      onInputRequired: (ev) => handleInputRequired(t, ev),
       onInputExpired: (inputId) => t.handleInputExpired(inputId),
       // A redirect to another origin drops the server's credentials: visible, never silent.
       onCredentialsDropped: (event) => {
-        const runId = t.getOrRehydrateActiveTracker()?.runId ?? null;
+        const runId = getOrRehydrateActiveTracker(t)?.runId ?? null;
         t.host.recordAndBroadcastEvent(runId, "run_warning", {
           ...(runId ? { runId } : {}),
           code: "mcp_redirect_credentials_dropped",

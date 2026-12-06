@@ -128,6 +128,18 @@ function stringList(value: unknown, field: string): string[] {
   return [...new Set((value as string[]).map(entry => entry.trim()))];
 }
 
+function withNormalizedLanguage(agentConfig: AgentUpsertInput | undefined): AgentUpsertInput | undefined {
+  return agentConfig?.language !== undefined
+    ? { ...agentConfig, language: languageInput(agentConfig.language) }
+    : agentConfig;
+}
+
+function headersRecord(headers: Headers): Record<string, string> {
+  const out: Record<string, string> = {};
+  headers.forEach((value, key) => { out[key.toLowerCase()] = value; });
+  return out;
+}
+
 function normalizeAccess(adapter: AdapterId, input: ChannelCreateBody["access"], current?: ChannelAccess): ChannelAccess {
   const manifest = getAdapter(adapter).manifest;
   if (adapter === "http") {
@@ -497,10 +509,8 @@ export async function createChannelRecord(
   const tenantStub = getTenantStub(env, tenantId);
   if (resolved.mode === "legacy") {
     if (input.outboundUrl !== undefined && input.outboundUrl !== "") assertSafeWebhookUrl(input.outboundUrl, env);
-    const normalizedInput = input.agentConfig?.language !== undefined
-      ? { ...input, agentConfig: { ...input.agentConfig, language: languageInput(input.agentConfig.language) } }
-      : input;
-    const view = await tenantStub.createRoutedChannel({ ...normalizedInput, kind: resolved.kind });
+    const agentConfig = withNormalizedLanguage(input.agentConfig);
+    const view = await tenantStub.createRoutedChannel({ ...input, ...(agentConfig ? { agentConfig } : {}), kind: resolved.kind });
     return finishResponse(env, view, origin, { ...(resolved.deprecation ? { deprecation: resolved.deprecation } : {}) });
   }
 
@@ -542,11 +552,8 @@ export async function createChannelRecord(
     sealedWebhookSecret: await sealSecret(secret, vaultSecret(env)),
     maskedCredentials: credentials ? maskCredentials(credentials) : {},
   };
-  const normalizedAgentConfig = input.agentConfig?.language !== undefined
-    ? { ...input.agentConfig, language: languageInput(input.agentConfig.language) }
-    : input.agentConfig;
   const view = await tenantStub.createRoutedChannel({
-    id: undefined, kind: adapter, name: input.name, definition: input.definition, agentConfig: normalizedAgentConfig,
+    id: undefined, kind: adapter, name: input.name, definition: input.definition, agentConfig: withNormalizedLanguage(input.agentConfig),
     ...(adapter === "http" ? { outboundUrl: input.outboundUrl, secret: input.secret, webhookSettings: input.webhookSettings } : {}),
     adapterRecord,
     preassignedId: channelId,
@@ -753,12 +760,15 @@ export async function testChannel(env: Env, tenantId: string, channelId: string,
   };
 }
 
-async function inboundTenant(env: Env, channelId: string, authenticatedTenantId?: string): Promise<string> {
+async function inboundChannel(env: Env, channelId: string, authenticatedTenantId?: string) {
   const tenantId = parseChannelTenantId(channelId) ?? authenticatedTenantId ??
     await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).resolveChannelRoute(channelId);
   if (!tenantId) throw new ApiError(404, "channel_not_found", `Channel '${channelId}' not found`);
   if (authenticatedTenantId && tenantId !== authenticatedTenantId) throw new ApiError(403, "forbidden", "Channel belongs to a different tenant");
-  return tenantId;
+  const tenantStub = getTenantStub(env, tenantId);
+  const row = await tenantStub.getChannelInternal(channelId);
+  if (!row) throw new ApiError(404, "channel_not_found", `Channel '${channelId}' not found`);
+  return { tenantId, tenantStub, row };
 }
 
 /**
@@ -772,13 +782,9 @@ export async function handleAdapterInbound(
   request: Request,
   authenticatedTenantId?: string,
 ): Promise<Response | null> {
-  const tenantId = await inboundTenant(env, channelId, authenticatedTenantId);
-  const view = await getTenantStub(env, tenantId).getChannelInternal(channelId);
-  if (!view) throw new ApiError(404, "channel_not_found", `Channel '${channelId}' not found`);
+  const { tenantId, row: view } = await inboundChannel(env, channelId, authenticatedTenantId);
   if (!view.adapter || view.adapter === "http") return null;
-  const headers: Record<string, string> = {};
-  request.headers.forEach((value, key) => { headers[key.toLowerCase()] = value; });
-  const raw: RawRequest = { transport: "webhook", method: request.method, url: request.url, headers, body: rawBody };
+  const raw: RawRequest = { transport: "webhook", method: request.method, url: request.url, headers: headersRecord(request.headers), body: rawBody };
   const response = await getChannelStub(env, channelId).ingest({ tenantId, channelId, request: raw });
   return new Response(response.body ?? null, { status: response.status, headers: response.headers ?? {} });
 }
@@ -796,10 +802,7 @@ export async function handleChannelInbound(
   authenticatedTenantId?: string,
   options?: { wait?: boolean },
 ): Promise<Record<string, unknown>> {
-  const tenantId = await inboundTenant(env, channelId, authenticatedTenantId);
-  const tenantStub = getTenantStub(env, tenantId);
-  const row = await tenantStub.getChannelInternal(channelId);
-  if (!row) throw new ApiError(404, "channel_not_found", `Channel '${channelId}' not found`);
+  const { tenantId, tenantStub, row } = await inboundChannel(env, channelId, authenticatedTenantId);
   if (row.adapter && row.adapter !== "http") {
     throw new ApiError(400, "invalid_request", `This is a ${row.adapter} channel; its platform posts to it`);
   }
@@ -813,10 +816,8 @@ export async function handleChannelInbound(
   // first and runs after, within Slack's 3 seconds.
   const wait = options?.wait ?? true;
   if (env.CHANNEL_DO) {
-    const record: Record<string, string> = {};
-    headers.forEach((value, key) => { record[key.toLowerCase()] = value; });
     return getChannelStub(env, channelId).ingestHttp({
-      tenantId, channelId, rawBody, headers: record, ...(authenticatedTenantId ? { authenticatedTenantId } : {}), wait,
+      tenantId, channelId, rawBody, headers: headersRecord(headers), ...(authenticatedTenantId ? { authenticatedTenantId } : {}), wait,
     });
   }
   return processHttpInbound(env, { ...row, tenantId }, {

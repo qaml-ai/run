@@ -12,6 +12,7 @@ with the [Quickstart](../quickstart.md) and [Concepts](../concepts.md) instead.
 - [Operations MCP server](ops-mcp.md): `/ops/mcp`, the team's operations endpoint: connecting, who may, the reports, audited transcript reads (`transcript`, `account_agents`) and the abuse-control actions
 - [Customer health](customer-health.md): did each customer's agents work: runs, failures by error code, failed tools, boot times and spend per account; the new-customers list, the `ops.customer_attention` alert and the `ops.new_customer` signup and first-API-run alerts
 - [Scan login](scan-login.md) covers provisioning, one-time tokens, and removing access for an authorized scanner.
+- [DO script split runbook](do-script-split-runbook.md): moving CamelfsLineageDO and CamelfsContainerDO to `camelrun-v2-prod-camelfs` (the four-deploy transfer, secrets, verification, the reverse transfer as rollback, the 2026-12-05 rehearsal)
 - [Deploying into your own Cloudflare account](deploy-your-own-cloudflare.md): resources, configs, secrets, deploy order, upgrades, troubleshooting
 - [Self-hosting](self-host.md): running v2 without some or all of Cloudflare's products
 - [Persistence](persistence.md): transcripts, history chunks, journals, retries, idle unload, limits per node and tenant

@@ -1,6 +1,5 @@
 /**
- * CamelRun v2 OAuth 2.1 Authorization Server backed by `env.MEDIA_BUCKET` R2
- * (with an in-memory Map fallback only when `MEDIA_BUCKET` is absent in minimal tests).
+ * CamelRun v2 OAuth 2.1 Authorization Server backed by `env.MEDIA_BUCKET` R2.
  *
  * Implements:
  * - RFC 8414 Authorization Server Metadata (`/.well-known/oauth-authorization-server`)
@@ -39,7 +38,7 @@ import {
 } from "./oauth-issuer.ts";
 import { mapWithConcurrency, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
-import type { Env } from "./types.ts";
+import { ApiError, type Env } from "./types.ts";
 
 export {
   isLegacyV1ClientId,
@@ -74,9 +73,6 @@ const MAX_REGISTER_BYTES = 32 * 1024;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-
-/** Module-level fallback only when `env.MEDIA_BUCKET` is absent in minimal unit tests. */
-const fallbackStore = new Map<string, string>();
 
 const OAUTH_CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -204,59 +200,42 @@ function grantKey(tenantId: string, grantId: string): string {
   return `oauth/grants/${tenantId}/${grantId}.json`;
 }
 
-async function storeGetJson<T>(env: Env, key: string): Promise<T | null> {
-  if (env.MEDIA_BUCKET) {
-    const obj = await env.MEDIA_BUCKET.get(key);
-    if (!obj) return null;
-    try {
-      return (await obj.json()) as T;
-    } catch {
-      return null;
-    }
+function requireMediaBucket(env: Env): R2Bucket {
+  if (!env.MEDIA_BUCKET) {
+    throw new ApiError(501, "media_bucket_unconfigured", "MEDIA_BUCKET R2 binding is not configured");
   }
-  const raw = fallbackStore.get(key);
-  if (!raw) return null;
+  return env.MEDIA_BUCKET;
+}
+
+async function storeGetJson<T>(env: Env, key: string): Promise<T | null> {
+  const obj = await requireMediaBucket(env).get(key);
+  if (!obj) return null;
   try {
-    return JSON.parse(raw) as T;
+    return (await obj.json()) as T;
   } catch {
     return null;
   }
 }
 
 async function storePutJson(env: Env, key: string, value: unknown): Promise<void> {
-  const payload = JSON.stringify(value);
-  if (env.MEDIA_BUCKET) {
-    await env.MEDIA_BUCKET.put(key, payload, {
-      httpMetadata: { contentType: "application/json; charset=utf-8" },
-    });
-    return;
-  }
-  fallbackStore.set(key, payload);
+  await requireMediaBucket(env).put(key, JSON.stringify(value), {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+  });
 }
 
 async function storeDelete(env: Env, key: string): Promise<void> {
-  if (env.MEDIA_BUCKET) {
-    await env.MEDIA_BUCKET.delete(key);
-    return;
-  }
-  fallbackStore.delete(key);
+  await requireMediaBucket(env).delete(key);
 }
 
 async function storeListKeys(env: Env, prefix: string): Promise<string[]> {
-  if (env.MEDIA_BUCKET) {
-    const keys: string[] = [];
-    let cursor: string | undefined;
-    for (;;) {
-      const page = await env.MEDIA_BUCKET.list({ prefix, cursor, limit: 1000 });
-      for (const obj of page.objects) keys.push(obj.key);
-      if (!page.truncated) break;
-      cursor = page.cursor;
-    }
-    return keys;
-  }
+  const bucket = requireMediaBucket(env);
   const keys: string[] = [];
-  for (const key of fallbackStore.keys()) {
-    if (key.startsWith(prefix)) keys.push(key);
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await bucket.list({ prefix, cursor, limit: 1000 });
+    for (const obj of page.objects) keys.push(obj.key);
+    if (!page.truncated) break;
+    cursor = page.cursor;
   }
   return keys;
 }
@@ -470,42 +449,41 @@ export function oauthProtectedResourceDocument(
   };
 }
 
-function csrfSecret(env: Env): string {
-  return vaultSecret(env);
+type CsrfBinding = {
+  tenantId: string;
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  resource: string | null;
+};
+
+function csrfHmac(env: Env, nonce: string, expStr: string, binding: CsrfBinding): Promise<string> {
+  return hmacBase64Url(
+    vaultSecret(env),
+    `oauth-csrf:${nonce}:${expStr}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}:${binding.resource ?? ""}`,
+  );
 }
 
-async function mintCsrfToken(
-  env: Env,
-  binding: { tenantId: string; clientId: string; redirectUri: string; codeChallenge: string; resource: string | null },
-): Promise<{ token: string; nonce: string }> {
+async function mintCsrfToken(env: Env, binding: CsrfBinding): Promise<{ token: string; nonce: string }> {
   const nonce = randomBase64Url(18);
   const exp = String(Date.now() + CSRF_TTL_MS);
-  const mac = await hmacBase64Url(
-    csrfSecret(env),
-    `oauth-csrf:${nonce}:${exp}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}:${binding.resource ?? ""}`,
-  );
-  return { token: `${nonce}.${exp}.${mac}`, nonce };
+  return { token: `${nonce}.${exp}.${await csrfHmac(env, nonce, exp, binding)}`, nonce };
 }
 
 async function verifyCsrfToken(
   env: Env,
   token: string | null,
   cookieNonce: string | undefined,
-  binding: { tenantId: string; clientId: string; redirectUri: string; codeChallenge: string; resource: string | null },
+  binding: CsrfBinding,
 ): Promise<boolean> {
   if (!token) return false;
   const parts = token.split(".");
   if (parts.length !== 3) return false;
   const [nonce, expStr, providedMac] = parts;
-  if (!nonce || !expStr || !providedMac) return false;
   const exp = Number(expStr);
-  if (!Number.isFinite(exp) || exp <= Date.now()) return false;
+  if (!nonce || !expStr || !providedMac || !Number.isFinite(exp) || exp <= Date.now()) return false;
   if (cookieNonce !== undefined && !constantTimeEqual(cookieNonce, nonce)) return false;
-  const expectedMac = await hmacBase64Url(
-    csrfSecret(env),
-    `oauth-csrf:${nonce}:${expStr}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}:${binding.resource ?? ""}`,
-  );
-  return constantTimeEqual(providedMac, expectedMac);
+  return constantTimeEqual(providedMac, await csrfHmac(env, nonce, expStr, binding));
 }
 
 function normalizeScope(raw: string | null | undefined): string {
@@ -720,10 +698,7 @@ async function issueTokensForGrant(
   const accessToken = `${OAUTH_ACCESS_PREFIX}${randomBase64Url(32)}`;
   const refreshToken = `${OAUTH_REFRESH_PREFIX}${randomBase64Url(32)}`;
   const [accessHash, refreshHash] = await Promise.all([sha256Hex(accessToken), sha256Hex(refreshToken)]);
-
-  const accessRecord: OAuthTokenRecord = {
-    kind: "access",
-    tokenHash: accessHash,
+  const shared = {
     tenantId: grant.tenantId,
     grantId: grant.grantId,
     clientId: grant.clientId,
@@ -731,31 +706,15 @@ async function issueTokensForGrant(
     scope: grant.scope,
     resource: grant.resource ?? null,
     createdAt: now,
-    expiresAt: now + ACCESS_TOKEN_MS,
     revokedAt: null,
   };
-  const refreshRecord: OAuthTokenRecord = {
-    kind: "refresh",
-    tokenHash: refreshHash,
-    tenantId: grant.tenantId,
-    grantId: grant.grantId,
-    clientId: grant.clientId,
-    clientKind: grant.clientKind,
-    scope: grant.scope,
-    resource: grant.resource ?? null,
-    createdAt: now,
-    expiresAt: now + REFRESH_TOKEN_MS,
-    usedAt: null,
-    revokedAt: null,
-    successor: null,
-  };
-
-  const updatedGrant: OAuthGrantRecord = { ...grant, usedAt: now };
+  const accessRecord: OAuthTokenRecord = { ...shared, kind: "access", tokenHash: accessHash, expiresAt: now + ACCESS_TOKEN_MS };
+  const refreshRecord: OAuthTokenRecord = { ...shared, kind: "refresh", tokenHash: refreshHash, expiresAt: now + REFRESH_TOKEN_MS, usedAt: null, successor: null };
 
   await Promise.all([
     storePutJson(env, tokenKey(accessHash), accessRecord),
     storePutJson(env, tokenKey(refreshHash), refreshRecord),
-    storePutJson(env, grantKey(grant.tenantId, grant.grantId), updatedGrant),
+    storePutJson(env, grantKey(grant.tenantId, grant.grantId), { ...grant, usedAt: now }),
   ]);
 
   return {
@@ -908,32 +867,38 @@ export async function resolveOAuthAccessToken(
   };
 }
 
-/** Lists all OAuth grant records stored in R2 (for ops MCP & acquisition aggregation). */
-export async function listAllOAuthGrants(env: Env): Promise<OAuthGrantRecord[]> {
-  const keys = await storeListKeys(env, "oauth/grants/");
+async function listOAuthGrantsByPrefix(env: Env, prefix: string): Promise<OAuthGrantRecord[]> {
+  const keys = await storeListKeys(env, prefix);
   if (keys.length === 0) return [];
   const items = await mapWithConcurrency(keys, 20, (key) => storeGetJson<OAuthGrantRecord>(env, key));
   return items.filter((g): g is OAuthGrantRecord => g !== null && typeof g.grantId === "string");
+}
+
+/** Lists all OAuth grant records stored in R2 (for ops MCP & acquisition aggregation). */
+export function listAllOAuthGrants(env: Env): Promise<OAuthGrantRecord[]> {
+  return listOAuthGrantsByPrefix(env, "oauth/grants/");
 }
 
 /** Lists OAuth grant records for a single tenant from R2. */
-export async function listTenantOAuthGrants(env: Env, tenantId: string): Promise<OAuthGrantRecord[]> {
-  const keys = await storeListKeys(env, `oauth/grants/${tenantId}/`);
-  if (keys.length === 0) return [];
-  const items = await mapWithConcurrency(keys, 20, (key) => storeGetJson<OAuthGrantRecord>(env, key));
-  return items.filter((g): g is OAuthGrantRecord => g !== null && typeof g.grantId === "string");
+export function listTenantOAuthGrants(env: Env, tenantId: string): Promise<OAuthGrantRecord[]> {
+  return listOAuthGrantsByPrefix(env, `oauth/grants/${tenantId}/`);
 }
 
-function oauthJsonError(c: Context, err: unknown): Response {
-  if (!(err instanceof OAuthError)) throw err;
-  return c.json(
-    { error: err.code, error_description: err.message },
-    err.status,
-    {
-      ...OAUTH_CORS,
-      ...(err.status === 401 ? { "WWW-Authenticate": 'Basic realm="oauth"' } : {}),
-    },
-  );
+function oauthRoute(
+  fn: (c: Context<{ Bindings: Env }>) => Response | Promise<Response>,
+) {
+  return async (c: Context<{ Bindings: Env }>) => {
+    try {
+      return await fn(c);
+    } catch (err) {
+      if (!(err instanceof OAuthError)) throw err;
+      return c.json(
+        { error: err.code, error_description: err.message },
+        err.status,
+        { ...OAUTH_CORS, ...(err.status === 401 ? { "WWW-Authenticate": 'Basic realm="oauth"' } : {}) },
+      );
+    }
+  };
 }
 
 /** Registers OAuth 2.1 metadata, DCR, authorize, token, and revoke routes on the v2 Worker Hono app. */
@@ -942,165 +907,143 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     c.body(null, 204, { ...OAUTH_CORS, "Access-Control-Max-Age": "86400" });
   const postOnlyNotAllowed = (c: Context) => {
     const headers = { ...OAUTH_CORS, Allow: "POST, OPTIONS" };
-    if (c.req.method === "HEAD") return c.body(null, 405, headers);
-    return c.json(
-      { error: "invalid_request", error_description: `Method ${c.req.method} not allowed; use POST` },
-      405,
-      headers,
-    );
+    return c.req.method === "HEAD"
+      ? c.body(null, 405, headers)
+      : c.json({ error: "invalid_request", error_description: `Method ${c.req.method} not allowed; use POST` }, 405, headers);
   };
+  const oauthPost = (path: string, fn: (c: Context<{ Bindings: Env }>) => Response | Promise<Response>) => {
+    app.options(path, preflight);
+    app.post(path, oauthRoute(fn));
+    app.all(path, postOnlyNotAllowed);
+  };
+  const tokenJson = (c: Context, body: Record<string, unknown>) =>
+    c.json(body, 200, { ...OAUTH_CORS, Pragma: "no-cache" });
+  const revokeGrant = (env: Env, grant: OAuthGrantRecord, revokedAt: number) =>
+    storePutJson(env, grantKey(grant.tenantId, grant.grantId), { ...grant, revokedAt });
 
   // 1. RFC 8414 Authorization Server Metadata
   app.options("/.well-known/oauth-authorization-server", preflight);
-  app.get("/.well-known/oauth-authorization-server", (c) => {
-    const origin = oauthResourceOriginFor(c.req.raw, c.env);
-    return c.json(oauthAuthorizationServerMetadata(origin), 200, {
+  app.get("/.well-known/oauth-authorization-server", (c) =>
+    c.json(oauthAuthorizationServerMetadata(oauthResourceOriginFor(c.req.raw, c.env)), 200, {
       ...OAUTH_CORS,
       "Cache-Control": "public, max-age=300",
-    });
-  });
+    }),
+  );
 
   // 2. RFC 9728 Protected Resource Metadata for root `/mcp`
   for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]) {
     app.options(path, preflight);
-    app.get(path, (c) => {
-      const resourceOrigin = oauthResourceOriginFor(c.req.raw, c.env);
-      const issuer = oauthIssuerFor(c.req.raw, c.env);
-      return c.json(oauthProtectedResourceDocument(`${resourceOrigin}/mcp`, issuer, ["agents"]), 200, {
-        ...OAUTH_CORS,
-        "Cache-Control": "public, max-age=300",
-      });
-    });
+    app.get(path, (c) =>
+      c.json(
+        oauthProtectedResourceDocument(`${oauthResourceOriginFor(c.req.raw, c.env)}/mcp`, oauthIssuerFor(c.req.raw, c.env), ["agents"]),
+        200,
+        { ...OAUTH_CORS, "Cache-Control": "public, max-age=300" },
+      ),
+    );
   }
 
   // 3. RFC 7591 Dynamic Client Registration
-  app.options("/oauth/register", preflight);
-  app.post("/oauth/register", async (c) => {
+  oauthPost("/oauth/register", async (c) => {
+    const text = await readLimitedText(c.req.raw, MAX_REGISTER_BYTES);
+    let body: Record<string, unknown>;
     try {
-      const text = await readLimitedText(c.req.raw, MAX_REGISTER_BYTES);
-      let body: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(text);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not object");
-        body = parsed as Record<string, unknown>;
-      } catch {
-        throw new OAuthError("invalid_client_metadata", "Send the client's metadata as JSON");
-      }
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not object");
+      body = parsed as Record<string, unknown>;
+    } catch {
+      throw new OAuthError("invalid_client_metadata", "Send the client's metadata as JSON");
+    }
 
-      const uris = body.redirect_uris;
-      if (!Array.isArray(uris) || uris.length === 0 || uris.length > 10) {
-        throw new OAuthError("invalid_redirect_uri", "redirect_uris is a list of 1 to 10 URIs");
-      }
-      for (const uri of uris) {
-        if (!validRedirect(uri)) {
-          throw new OAuthError(
-            "invalid_redirect_uri",
-            `Not a redirect URI this server accepts: ${String(uri).slice(0, 200)} (https, http on a loopback address, or an app's own scheme; no fragment)`,
-          );
-        }
-      }
-
-      const method = (body.token_endpoint_auth_method ?? "none") as OAuthAuthMethod;
-      if (!AUTH_METHODS.includes(method)) {
+    const uris = body.redirect_uris;
+    if (!Array.isArray(uris) || uris.length === 0 || uris.length > 10) {
+      throw new OAuthError("invalid_redirect_uri", "redirect_uris is a list of 1 to 10 URIs");
+    }
+    for (const uri of uris) {
+      if (!validRedirect(uri)) {
         throw new OAuthError(
-          "invalid_client_metadata",
-          `token_endpoint_auth_method must be one of ${AUTH_METHODS.join(", ")}`,
+          "invalid_redirect_uri",
+          `Not a redirect URI this server accepts: ${String(uri).slice(0, 200)} (https, http on a loopback address, or an app's own scheme; no fragment)`,
         );
       }
-
-      const grantTypes = Array.isArray(body.grant_types)
-        ? (body.grant_types as unknown[])
-        : ["authorization_code", "refresh_token"];
-      if (grantTypes.some((t) => t !== "authorization_code" && t !== "refresh_token")) {
-        throw new OAuthError("invalid_client_metadata", "grant_types are authorization_code and refresh_token");
-      }
-      if (
-        body.response_types !== undefined &&
-        (!Array.isArray(body.response_types) || body.response_types.some((t) => t !== "code"))
-      ) {
-        throw new OAuthError("invalid_client_metadata", 'response_types must be ["code"]');
-      }
-
-      const clientName =
-        typeof body.client_name === "string" && body.client_name.trim()
-          ? body.client_name.trim().slice(0, 100)
-          : "An MCP client";
-      const clientId = `mcp_${randomHex(16)}`;
-      const clientKind = mcpClientKind(clientName, uris);
-      const clientSecret = method === "none" ? undefined : `mcs_${randomBase64Url(32)}`;
-      const clientSecretHash = clientSecret ? await sha256Hex(clientSecret) : null;
-      const now = Date.now();
-
-      const record: OAuthClientRecord = {
-        clientId,
-        clientName,
-        redirectUris: uris,
-        tokenEndpointAuthMethod: method,
-        clientSecretHash,
-        grantTypes: grantTypes as string[],
-        responseTypes: ["code"],
-        clientKind,
-        createdAt: now,
-      };
-      await storePutJson(c.env, clientKey(clientId), record);
-
-      return c.json(
-        {
-          client_id: clientId,
-          client_id_issued_at: Math.floor(now / 1000),
-          client_name: clientName,
-          redirect_uris: uris,
-          grant_types: grantTypes,
-          response_types: ["code"],
-          token_endpoint_auth_method: method,
-          scope: "agents",
-          ...(clientSecret ? { client_secret: clientSecret, client_secret_expires_at: 0 } : {}),
-        },
-        201,
-        OAUTH_CORS,
-      );
-    } catch (err) {
-      return oauthJsonError(c, err);
     }
+
+    const method = (body.token_endpoint_auth_method ?? "none") as OAuthAuthMethod;
+    if (!AUTH_METHODS.includes(method)) {
+      throw new OAuthError("invalid_client_metadata", `token_endpoint_auth_method must be one of ${AUTH_METHODS.join(", ")}`);
+    }
+
+    const grantTypes = Array.isArray(body.grant_types) ? (body.grant_types as unknown[]) : ["authorization_code", "refresh_token"];
+    if (grantTypes.some((t) => t !== "authorization_code" && t !== "refresh_token")) {
+      throw new OAuthError("invalid_client_metadata", "grant_types are authorization_code and refresh_token");
+    }
+    if (body.response_types !== undefined && (!Array.isArray(body.response_types) || body.response_types.some((t) => t !== "code"))) {
+      throw new OAuthError("invalid_client_metadata", 'response_types must be ["code"]');
+    }
+
+    const clientName =
+      typeof body.client_name === "string" && body.client_name.trim() ? body.client_name.trim().slice(0, 100) : "An MCP client";
+    const clientId = `mcp_${randomHex(16)}`;
+    const clientSecret = method === "none" ? undefined : `mcs_${randomBase64Url(32)}`;
+    const now = Date.now();
+    const record: OAuthClientRecord = {
+      clientId,
+      clientName,
+      redirectUris: uris,
+      tokenEndpointAuthMethod: method,
+      clientSecretHash: clientSecret ? await sha256Hex(clientSecret) : null,
+      grantTypes: grantTypes as string[],
+      responseTypes: ["code"],
+      clientKind: mcpClientKind(clientName, uris),
+      createdAt: now,
+    };
+    await storePutJson(c.env, clientKey(clientId), record);
+
+    return c.json(
+      {
+        client_id: clientId,
+        client_id_issued_at: Math.floor(now / 1000),
+        client_name: clientName,
+        redirect_uris: uris,
+        grant_types: grantTypes,
+        response_types: ["code"],
+        token_endpoint_auth_method: method,
+        scope: "agents",
+        ...(clientSecret ? { client_secret: clientSecret, client_secret_expires_at: 0 } : {}),
+      },
+      201,
+      OAUTH_CORS,
+    );
   });
-  app.all("/oauth/register", postOnlyNotAllowed);
 
   // 4. OAuth 2.1 Authorization & Consent Screen
-  const showAuthorizeError = (c: Context, err: unknown) => {
-    if (!(err instanceof OAuthError)) throw err;
-    if (err.redirect) {
-      return redirectWithOAuthParams(
-        c,
-        err.redirect,
-        oauthAuthorizeIssuerFor(c.req.raw, c.env, err.redirect.clientId),
-        {
-          error: err.code,
-          error_description: err.message,
-        },
-      );
-    }
-    return c.html(
-      renderHtmlPage("Cannot connect", `<h1>Cannot connect this application</h1><p>${escapeHtml(err.message)}</p>`),
-      400,
-      PAGE_HEADERS,
-    );
-  };
-
   // V2-L4: apply the ingress operator policy before either showing consent or
   // issuing a code. An ineligible account needs an explicit way to sign in again.
-  const requireAuthorizeSession = (
-    c: Context<{ Bindings: Env }>,
-    session: OAuthUserSession | null,
-    resource: string | null,
-    params: URLSearchParams,
-  ): Response | null => {
+  const prepareAuthorize = async (c: Context<{ Bindings: Env }>, params: URLSearchParams) => {
+    let authReq: Awaited<ReturnType<typeof validateAuthorizationParams>>;
+    try {
+      authReq = await validateAuthorizationParams(c.env, c.req.raw, params);
+    } catch (err) {
+      if (!(err instanceof OAuthError)) throw err;
+      if (err.redirect) {
+        return redirectWithOAuthParams(
+          c,
+          err.redirect,
+          oauthAuthorizeIssuerFor(c.req.raw, c.env, err.redirect.clientId),
+          { error: err.code, error_description: err.message },
+        );
+      }
+      return c.html(
+        renderHtmlPage("Cannot connect", `<h1>Cannot connect this application</h1><p>${escapeHtml(err.message)}</p>`),
+        400,
+        PAGE_HEADERS,
+      );
+    }
+
+    const session = getVerifiedConsoleSession(c.env, c.req.raw);
     const signIn = `/console/sign-in?next=${encodeURIComponent(`/oauth/authorize?${params.toString()}`)}`;
-    const ops = isOpsMcpResource(resource);
+    const ops = isOpsMcpResource(authReq.resource);
     if (!session || (ops && !session.provider)) {
-      return new Response(null, {
-        status: 302,
-        headers: { Location: signIn, "Cache-Control": "no-store" },
-      });
+      return new Response(null, { status: 302, headers: { Location: signIn, "Cache-Control": "no-store" } });
     }
     if (ops && !session.opsAuthorized) {
       return c.html(
@@ -1112,39 +1055,30 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
         PAGE_HEADERS,
       );
     }
-    return null;
-  };
-
-  app.get("/oauth/authorize", async (c) => {
-    const url = new URL(c.req.url);
-    const params = url.searchParams;
-    let authReq: Awaited<ReturnType<typeof validateAuthorizationParams>>;
-    try {
-      authReq = await validateAuthorizationParams(c.env, c.req.raw, params);
-    } catch (err) {
-      return showAuthorizeError(c, err);
-    }
-
-    const session = getVerifiedConsoleSession(c.env, c.req.raw);
-    const sessionResponse = requireAuthorizeSession(c, session, authReq.resource, params);
-    if (sessionResponse) return sessionResponse;
-    if (!session) throw new Error("Authorization requires a console session");
-
-    const csrf = await mintCsrfToken(c.env, {
+    const csrfBinding: CsrfBinding = {
       tenantId: session.tenantId,
       clientId: authReq.client.clientId,
       redirectUri: authReq.redirectUri,
       codeChallenge: authReq.codeChallenge,
       resource: authReq.resource,
-    });
+    };
+    return { authReq, session, csrfBinding };
+  };
 
+  app.get("/oauth/authorize", async (c) => {
+    const url = new URL(c.req.url);
+    const params = url.searchParams;
+    const prepared = await prepareAuthorize(c, params);
+    if (prepared instanceof Response) return prepared;
+    const { authReq, session, csrfBinding } = prepared;
+
+    const csrf = await mintCsrfToken(c.env, csrfBinding);
     const destination = escapeHtml(destinationOf(authReq.redirectUri));
     const displayIdentity = session.email || session.login || session.name || session.tenantId;
     const scopes = authReq.scope.split(/\s+/).filter(Boolean);
     const hiddenInputs = [...params.entries()]
       .map(([k, v]) => `<input type="hidden" name="${escapeHtml(k)}" value="${escapeHtml(v)}">`)
       .join("");
-
     const isLocalHttp = url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname);
     const csrfCookie = [
       `${CSRF_COOKIE_NAME}=${csrf.nonce}`,
@@ -1154,7 +1088,6 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
       `Max-Age=${Math.floor(CSRF_TTL_MS / 1000)}`,
       ...(isLocalHttp ? [] : ["Secure"]),
     ].join("; ");
-
     const permission = isOpsMcpResource(authReq.resource)
       ? "read operational data across camelRun accounts using your operator access"
       : "manage your camelRun agents and MCP tools";
@@ -1178,27 +1111,24 @@ ${hiddenInputs}
 
     return new Response(html, {
       status: 200,
-      headers: {
-        "Content-Type": "text/html; charset=utf-8",
-        ...PAGE_HEADERS,
-        "Set-Cookie": csrfCookie,
-      },
+      headers: { "Content-Type": "text/html; charset=utf-8", ...PAGE_HEADERS, "Set-Cookie": csrfCookie },
     });
   });
 
   app.post("/oauth/authorize", async (c) => {
     const url = new URL(c.req.url);
     const originHeader = c.req.header("origin");
-    if (originHeader) {
-      const issuerOrigin = oauthIssuerFor(c.req.raw, c.env);
-      const resourceOrigin = oauthResourceOriginFor(c.req.raw, c.env);
-      if (originHeader !== url.origin && originHeader !== issuerOrigin && originHeader !== resourceOrigin) {
-        return c.html(
-          renderHtmlPage("Forbidden", "<h1>Forbidden</h1><p>This form must be submitted from this site.</p>"),
-          403,
-          PAGE_HEADERS,
-        );
-      }
+    if (
+      originHeader &&
+      originHeader !== url.origin &&
+      originHeader !== oauthIssuerFor(c.req.raw, c.env) &&
+      originHeader !== oauthResourceOriginFor(c.req.raw, c.env)
+    ) {
+      return c.html(
+        renderHtmlPage("Forbidden", "<h1>Forbidden</h1><p>This form must be submitted from this site.</p>"),
+        403,
+        PAGE_HEADERS,
+      );
     }
 
     const params = await readFormOrJsonParams(c.req.raw);
@@ -1207,27 +1137,12 @@ ${hiddenInputs}
     params.delete("decision");
     params.delete("csrf_token");
 
-    let authReq: Awaited<ReturnType<typeof validateAuthorizationParams>>;
-    try {
-      authReq = await validateAuthorizationParams(c.env, c.req.raw, params);
-    } catch (err) {
-      return showAuthorizeError(c, err);
-    }
-
-    const session = getVerifiedConsoleSession(c.env, c.req.raw);
-    const sessionResponse = requireAuthorizeSession(c, session, authReq.resource, params);
-    if (sessionResponse) return sessionResponse;
-    if (!session) throw new Error("Authorization requires a console session");
+    const prepared = await prepareAuthorize(c, params);
+    if (prepared instanceof Response) return prepared;
+    const { authReq, session, csrfBinding } = prepared;
 
     const cookies = parseCookies(c.req.header("cookie") ?? null);
-    const csrfOk = await verifyCsrfToken(c.env, csrfToken, cookies[CSRF_COOKIE_NAME], {
-      tenantId: session.tenantId,
-      clientId: authReq.client.clientId,
-      redirectUri: authReq.redirectUri,
-      codeChallenge: authReq.codeChallenge,
-      resource: authReq.resource,
-    });
-    if (!csrfOk) {
+    if (!(await verifyCsrfToken(c.env, csrfToken, cookies[CSRF_COOKIE_NAME], csrfBinding))) {
       return c.html(
         renderHtmlPage("Forbidden", "<h1>Invalid or expired consent form</h1><p>Please restart authorization from the application.</p>"),
         403,
@@ -1237,10 +1152,7 @@ ${hiddenInputs}
 
     const issuer = oauthAuthorizeIssuerFor(c.req.raw, c.env, authReq.client.clientId);
     if (decision !== "allow" && decision !== "approve") {
-      return redirectWithOAuthParams(c, authReq, issuer, {
-        error: "access_denied",
-        error_description: "The user denied access",
-      });
+      return redirectWithOAuthParams(c, authReq, issuer, { error: "access_denied", error_description: "The user denied access" });
     }
 
     const code = `${OAUTH_CODE_PREFIX}${randomBase64Url(32)}`;
@@ -1263,176 +1175,129 @@ ${hiddenInputs}
       expiresAt: now + AUTH_CODE_MS,
     };
     await storePutJson(c.env, codeKey(codeHash), codeRecord);
-
     return redirectWithOAuthParams(c, authReq, issuer, { code });
   });
 
   // 5. OAuth 2.1 Token Endpoint (authorization_code + refresh_token)
-  app.options("/oauth/token", preflight);
-  app.post("/oauth/token", async (c) => {
-    try {
-      const form = await readFormOrJsonParams(c.req.raw);
-      const client = await authenticateOAuthClient(c.env, c.req.raw, form);
-      const grantType = form.get("grant_type");
+  oauthPost("/oauth/token", async (c) => {
+    const form = await readFormOrJsonParams(c.req.raw);
+    const client = await authenticateOAuthClient(c.env, c.req.raw, form);
+    const grantType = form.get("grant_type");
 
-      if (grantType === "authorization_code") {
-        const code = form.get("code") ?? "";
-        if (!code.startsWith(OAUTH_CODE_PREFIX)) {
-          throw new OAuthError("invalid_grant", "The code is unknown, used or expired");
-        }
-        const hash = await sha256Hex(code);
-        const record = await storeGetJson<OAuthCodeRecord>(c.env, codeKey(hash));
-        if (!record || record.expiresAt <= Date.now()) {
-          if (record) await storeDelete(c.env, codeKey(hash));
-          throw new OAuthError("invalid_grant", "The code is unknown, used or expired");
-        }
-        if (record.clientId !== client.clientId) {
-          throw new OAuthError("invalid_grant", "The code was issued to another client");
-        }
-        requireGrantResource(form, record.resource, c.env);
-        const providedRedirect = form.get("redirect_uri") ?? record.redirectUri;
-        if (providedRedirect !== record.redirectUri) {
-          throw new OAuthError("invalid_grant", "redirect_uri differs from the authorization request");
-        }
-
-        const verifier = form.get("code_verifier") ?? "";
-        if (
-          !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) ||
-          !constantTimeEqual(await sha256Base64Url(verifier), record.codeChallenge)
-        ) {
-          throw new OAuthError("invalid_grant", "The code_verifier does not match the code_challenge");
-        }
-
-        // Consume auth code (single-use)
-        await storeDelete(c.env, codeKey(hash));
-
-        // Verify tenant still exists (uses existing TenantDO.getProfile RPC)
-        const profile = await getTenantStub(c.env, record.tenantId).getProfile();
-        if (!profile) {
-          throw new OAuthError("invalid_grant", "The account no longer exists");
-        }
-
-        const now = Date.now();
-        const grant: OAuthGrantRecord = {
-          grantId: `grt_${randomHex(12)}`,
-          tenantId: record.tenantId,
-          clientId: client.clientId,
-          clientName: client.clientName,
-          clientKind: client.clientKind,
-          scope: record.scope,
-          email: record.email,
-          login: record.login,
-          provider: record.provider ?? null,
-          resource: record.resource ?? null,
-          createdAt: now,
-          usedAt: now,
-          revokedAt: null,
-        };
-        const issued = await issueTokensForGrant(c.env, grant);
-        return c.json(issued, 200, { ...OAUTH_CORS, Pragma: "no-cache" });
+    if (grantType === "authorization_code") {
+      const code = form.get("code") ?? "";
+      if (!code.startsWith(OAUTH_CODE_PREFIX)) {
+        throw new OAuthError("invalid_grant", "The code is unknown, used or expired");
+      }
+      const hash = await sha256Hex(code);
+      const record = await storeGetJson<OAuthCodeRecord>(c.env, codeKey(hash));
+      if (!record || record.expiresAt <= Date.now()) {
+        if (record) await storeDelete(c.env, codeKey(hash));
+        throw new OAuthError("invalid_grant", "The code is unknown, used or expired");
+      }
+      if (record.clientId !== client.clientId) {
+        throw new OAuthError("invalid_grant", "The code was issued to another client");
+      }
+      requireGrantResource(form, record.resource, c.env);
+      if ((form.get("redirect_uri") ?? record.redirectUri) !== record.redirectUri) {
+        throw new OAuthError("invalid_grant", "redirect_uri differs from the authorization request");
+      }
+      const verifier = form.get("code_verifier") ?? "";
+      if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || !constantTimeEqual(await sha256Base64Url(verifier), record.codeChallenge)) {
+        throw new OAuthError("invalid_grant", "The code_verifier does not match the code_challenge");
       }
 
-      if (grantType === "refresh_token") {
-        const presented = form.get("refresh_token") ?? "";
-        if (!presented.startsWith(OAUTH_REFRESH_PREFIX)) {
-          throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
-        }
-        const hash = await sha256Hex(presented);
-        const tokenRec = await storeGetJson<OAuthTokenRecord>(c.env, tokenKey(hash));
-        if (!tokenRec || tokenRec.kind !== "refresh" || tokenRec.revokedAt != null) {
-          throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
-        }
-        if (tokenRec.clientId !== client.clientId) {
-          throw new OAuthError("invalid_grant", "The refresh token was issued to another client");
-        }
-        const now = Date.now();
-        if (tokenRec.expiresAt <= now) {
-          throw new OAuthError("invalid_grant", "The refresh token expired; connect again");
-        }
-
-        const grant = await storeGetJson<OAuthGrantRecord>(c.env, grantKey(tokenRec.tenantId, tokenRec.grantId));
-        if (!grant || grant.revokedAt != null) {
-          throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
-        }
-
-        requireGrantResource(form, grant.resource, c.env);
-
-        if (tokenRec.usedAt != null) {
-          if (tokenRec.successor && now - tokenRec.usedAt <= REFRESH_GRACE_MS) {
-            const unsealed = await unsealSuccessor(presented, tokenRec.successor);
-            if (unsealed) {
-              return c.json(unsealed, 200, { ...OAUTH_CORS, Pragma: "no-cache" });
-            }
-          }
-          // Past grace window: refresh token reuse revokes the grant
-          await storePutJson(c.env, grantKey(grant.tenantId, grant.grantId), {
-            ...grant,
-            revokedAt: now,
-          });
-          throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
-        }
-
-        const issued = await issueTokensForGrant(c.env, grant);
-        const sealed = await sealSuccessor(presented, issued);
-        await storePutJson(c.env, tokenKey(hash), {
-          ...tokenRec,
-          usedAt: now,
-          successor: sealed,
-        });
-
-        return c.json(issued, 200, { ...OAUTH_CORS, Pragma: "no-cache" });
+      // Consume auth code (single-use) and verify tenant still exists.
+      await storeDelete(c.env, codeKey(hash));
+      if (!(await getTenantStub(c.env, record.tenantId).getProfile())) {
+        throw new OAuthError("invalid_grant", "The account no longer exists");
       }
 
-      throw new OAuthError("unsupported_grant_type", "grant_type must be authorization_code or refresh_token");
-    } catch (err) {
-      return oauthJsonError(c, err);
+      const now = Date.now();
+      const grant: OAuthGrantRecord = {
+        grantId: `grt_${randomHex(12)}`,
+        tenantId: record.tenantId,
+        clientId: client.clientId,
+        clientName: client.clientName,
+        clientKind: client.clientKind,
+        scope: record.scope,
+        email: record.email,
+        login: record.login,
+        provider: record.provider ?? null,
+        resource: record.resource ?? null,
+        createdAt: now,
+        usedAt: now,
+        revokedAt: null,
+      };
+      return tokenJson(c, await issueTokensForGrant(c.env, grant));
     }
+
+    if (grantType === "refresh_token") {
+      const presented = form.get("refresh_token") ?? "";
+      if (!presented.startsWith(OAUTH_REFRESH_PREFIX)) {
+        throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
+      }
+      const hash = await sha256Hex(presented);
+      const tokenRec = await storeGetJson<OAuthTokenRecord>(c.env, tokenKey(hash));
+      if (!tokenRec || tokenRec.kind !== "refresh" || tokenRec.revokedAt != null) {
+        throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
+      }
+      if (tokenRec.clientId !== client.clientId) {
+        throw new OAuthError("invalid_grant", "The refresh token was issued to another client");
+      }
+      const now = Date.now();
+      if (tokenRec.expiresAt <= now) {
+        throw new OAuthError("invalid_grant", "The refresh token expired; connect again");
+      }
+
+      const grant = await storeGetJson<OAuthGrantRecord>(c.env, grantKey(tokenRec.tenantId, tokenRec.grantId));
+      if (!grant || grant.revokedAt != null) {
+        throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
+      }
+      requireGrantResource(form, grant.resource, c.env);
+
+      if (tokenRec.usedAt != null) {
+        if (tokenRec.successor && now - tokenRec.usedAt <= REFRESH_GRACE_MS) {
+          const unsealed = await unsealSuccessor(presented, tokenRec.successor);
+          if (unsealed) return tokenJson(c, unsealed);
+        }
+        // Past grace window: refresh token reuse revokes the grant
+        await revokeGrant(c.env, grant, now);
+        throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
+      }
+
+      const issued = await issueTokensForGrant(c.env, grant);
+      await storePutJson(c.env, tokenKey(hash), { ...tokenRec, usedAt: now, successor: await sealSuccessor(presented, issued) });
+      return tokenJson(c, issued);
+    }
+
+    throw new OAuthError("unsupported_grant_type", "grant_type must be authorization_code or refresh_token");
   });
-  app.all("/oauth/token", postOnlyNotAllowed);
 
   // 6. RFC 7009 Token Revocation
-  app.options("/oauth/revoke", preflight);
-  app.post("/oauth/revoke", async (c) => {
-    try {
-      const form = await readFormOrJsonParams(c.req.raw);
-      const hasClientCreds =
-        Boolean(form.get("client_id")) || /^Basic\s+/i.test(c.req.header("authorization") ?? "");
-      const authedClient = hasClientCreds ? await authenticateOAuthClient(c.env, c.req.raw, form) : null;
+  oauthPost("/oauth/revoke", async (c) => {
+    const form = await readFormOrJsonParams(c.req.raw);
+    const hasClientCreds = Boolean(form.get("client_id")) || /^Basic\s+/i.test(c.req.header("authorization") ?? "");
+    const authedClient = hasClientCreds ? await authenticateOAuthClient(c.env, c.req.raw, form) : null;
 
-      const token = form.get("token") ?? "";
-      if (token.startsWith(OAUTH_ACCESS_PREFIX) || token.startsWith(OAUTH_REFRESH_PREFIX)) {
-        const hash = await sha256Hex(token);
-        const tokenRec = await storeGetJson<OAuthTokenRecord>(c.env, tokenKey(hash));
-        if (tokenRec) {
-          // If client credentials were provided, verify client ownership; if omitted, only allow revoking public-client tokens.
-          let allowed = false;
-          if (authedClient) {
-            allowed = tokenRec.clientId === authedClient.clientId;
-          } else {
-            const ownerClient = await loadClient(c.env, tokenRec.clientId);
-            allowed = ownerClient?.tokenEndpointAuthMethod === "none";
-          }
-          if (allowed) {
-            const now = Date.now();
-            await storePutJson(c.env, tokenKey(hash), { ...tokenRec, revokedAt: now });
-            const grant = await storeGetJson<OAuthGrantRecord>(
-              c.env,
-              grantKey(tokenRec.tenantId, tokenRec.grantId),
-            );
-            if (grant && grant.revokedAt == null) {
-              await storePutJson(c.env, grantKey(grant.tenantId, grant.grantId), {
-                ...grant,
-                revokedAt: now,
-              });
-            }
-          }
+    const token = form.get("token") ?? "";
+    if (token.startsWith(OAUTH_ACCESS_PREFIX) || token.startsWith(OAUTH_REFRESH_PREFIX)) {
+      const hash = await sha256Hex(token);
+      const tokenRec = await storeGetJson<OAuthTokenRecord>(c.env, tokenKey(hash));
+      if (tokenRec) {
+        // If client credentials were provided, verify client ownership; if omitted, only allow revoking public-client tokens.
+        const allowed = authedClient
+          ? tokenRec.clientId === authedClient.clientId
+          : (await loadClient(c.env, tokenRec.clientId))?.tokenEndpointAuthMethod === "none";
+        if (allowed) {
+          const now = Date.now();
+          await storePutJson(c.env, tokenKey(hash), { ...tokenRec, revokedAt: now });
+          const grant = await storeGetJson<OAuthGrantRecord>(c.env, grantKey(tokenRec.tenantId, tokenRec.grantId));
+          if (grant && grant.revokedAt == null) await revokeGrant(c.env, grant, now);
         }
       }
-
-      return c.body(null, 200, OAUTH_CORS);
-    } catch (err) {
-      return oauthJsonError(c, err);
     }
+
+    return c.body(null, 200, OAUTH_CORS);
   });
-  app.all("/oauth/revoke", postOnlyNotAllowed);
 }

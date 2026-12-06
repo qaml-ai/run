@@ -5,7 +5,8 @@ import { requestsDefaultModel } from "../starter-credit.ts";
 import { concreteModelId } from "../model-ids.ts";
 import type { RunRecord } from "../types.ts";
 import type { OpsHealthRun } from "./shared.ts";
-import type { AgentDO } from "../agent-do.ts";
+import type { getHistory } from "./history.ts";
+import { materializeRunRecord } from "./runs.ts";
 
 export async function getOpsRunStats(t: Agent, fromMs: number, untilMs: number): Promise<{
     responses: number;
@@ -73,7 +74,7 @@ export async function getOpsRunsOverview(t: Agent, limit = 20): Promise<{
     .exec<{ id: string }>("SELECT id FROM runs ORDER BY started_at DESC, rowid DESC LIMIT ?1", Math.max(1, Math.min(100, Math.floor(limit))))
     .toArray();
   const recent = ids.map(({ id }) => {
-    const run = t.materializeRunRecord(id);
+    const run = materializeRunRecord(t, id);
     return {
       id: run.id,
       status: run.status,
@@ -215,7 +216,7 @@ export async function getOpsHealthStats(t: Agent, opts: { since: number; sequenc
 export async function getOpsTranscriptPage(t: Agent, opts: { runId?: string | null; after?: number; limit?: number }): Promise<{
     tenantId: string;
     run: RunRecord | null;
-    messages: Awaited<ReturnType<AgentDO["getHistory"]>>["messages"];
+    messages: Awaited<ReturnType<typeof getHistory>>["messages"];
     nextAfter: number;
     done: boolean;
   }> {
@@ -227,13 +228,13 @@ export async function getOpsTranscriptPage(t: Agent, opts: { runId?: string | nu
     const page = await t.getHistory({ after, limit });
     return { tenantId: cfg.tenantId, run: null, messages: page.messages, nextAfter: page.nextAfter, done: page.messages.length < limit };
   }
-  const run = t.materializeRunRecord(opts.runId);
+  const run = materializeRunRecord(t, opts.runId);
   const baseline = t.ctx.storage.sql
     .exec<{ baseline_entry_id: number | null }>("SELECT baseline_entry_id FROM runs WHERE id = ?1", run.id)
     .toArray()[0]?.baseline_entry_id;
   let cursor = Math.max(after, baseline ?? 0);
   const terminal = run.status === "completed" || run.status === "failed" || run.status === "cancelled";
-  const messages: Awaited<ReturnType<AgentDO["getHistory"]>>["messages"] = [];
+  const messages: Awaited<ReturnType<typeof getHistory>>["messages"] = [];
   const chunk = 200;
   for (let scanned = 0; scanned < 2000; scanned += chunk) {
     const page = await t.getHistory({ after: cursor, limit: chunk });

@@ -16,13 +16,16 @@ import { importLegacyTranscriptToPi, type ImportedEntryMeta, type LegacyCompacti
 import { buildPiModels, agentThinkingLevel, prefetchedCredentialsFor, resolveTenantByokProvider } from "./models.ts";
 import { parsePiModelRef } from "../model-ids.ts";
 import { type ActiveRunTracker, BG } from "./engine-shared.ts";
+import { ensureExtensionsInstalled, getBlockedImagesStore, resolveEnabledTools, warnImagesOmitted } from "./engine-extensions.ts";
+import { hasPiRootConversation, recordEntryMeta } from "./engine-history.ts";
+import { getOrRehydrateActiveTracker, reattachActiveTracker } from "./engine-run-tracker.ts";
 
 export async function ensureStarted(t: Engine): Promise<void> {
   if (!t.harness.isOpen()) await t.harness.pi();
-  else if (t.modelsNeedRefresh) await t.refreshModels(t.host.getConfig());
+  else if (t.modelsNeedRefresh) await refreshModels(t, t.host.getConfig());
   // Rehydrate and attach the active run tracker whenever pi is active or already settled
   // (e.g., alarm wake after DO eviction or sleep/park in the same isolate).
-  await t.reattachActiveTracker();
+  await reattachActiveTracker(t);
 }
 
 export async function dispose(t: Engine): Promise<void> {
@@ -41,7 +44,7 @@ export async function dispose(t: Engine): Promise<void> {
 }
 
 export function buildAgentChange(t: Engine, cfg: AgentConfig, maxTurns?: number): AgentChange {
-  const enabledTools = t.resolveEnabledTools(cfg).map(({ tool }) => tool);
+  const enabledTools = resolveEnabledTools(t, cfg).map(({ tool }) => tool);
 
   const modelRef = parsePiModelRef(cfg.model, t.host.env);
   const resolvedModel = t.currentModels?.getModel(modelRef.provider, modelRef.modelId);
@@ -81,13 +84,13 @@ export function activeRunRow(t: Engine): { id: string; status: string; max_steps
 }
 
 export function activeRunMaxTurns(t: Engine): number | undefined {
-  const row = t.activeRunRow();
+  const row = activeRunRow(t);
   return row && row.max_steps > 0 ? row.max_steps : undefined;
 }
 
 export async function syncConversationConfig(t: Engine, conv: NonNullable<Awaited<ReturnType<Engine["getRootConversation"]>>>, cfg: AgentConfig, maxTurns?: number): Promise<void> {
-  const nextChange = t.buildAgentChange(cfg, maxTurns);
-  const nextFp = t.agentChangeFingerprint(nextChange);
+  const nextChange = buildAgentChange(t, cfg, maxTurns);
+  const nextFp = agentChangeFingerprint(t, nextChange);
   if (nextFp !== t.lastAppliedAgentConfigFp) {
     await conv.configure(nextChange, BG);
     t.lastAppliedAgentConfigFp = nextFp;
@@ -101,19 +104,19 @@ export async function syncConversationConfig(t: Engine, conv: NonNullable<Awaite
 export async function ensureRoot(t: Engine, cfg?: AgentConfig, maxTurns?: number): Promise<{ created: boolean }> {
   await t.ensureStarted();
   const curCfg = cfg ?? t.host.getConfig();
-  await t.ensureExtensionsInstalled(curCfg);
+  await ensureExtensionsInstalled(t, curCfg);
 
-  if (t.rootReady || t.hasPiRootConversation()) {
+  if (t.rootReady || hasPiRootConversation(t)) {
     t.rootReady = true;
     return { created: false };
   }
 
-  const initialChange = t.buildAgentChange(await t.resolveDefaultConfig(curCfg, t.currentModelId), maxTurns);
+  const initialChange = buildAgentChange(t, await t.resolveDefaultConfig(curCfg, t.currentModelId), maxTurns);
   const { created } = await t.harness.root({
     agent: initialChange,
   });
   if (created) {
-    t.lastAppliedAgentConfigFp = t.agentChangeFingerprint(initialChange);
+    t.lastAppliedAgentConfigFp = agentChangeFingerprint(t, initialChange);
   }
 
   t.rootReady = true;
@@ -128,10 +131,10 @@ export async function ensureRoot(t: Engine, cfg?: AgentConfig, maxTurns?: number
 export async function importV1Messages(t: Engine, cfg: AgentConfig, messages: readonly StoredMessage[], opts?: { append?: boolean; compaction?: LegacyCompactionRow | null }): Promise<{ imported: number; alreadyImported: boolean; messageCount: number }> {
   cfg = await t.resolveDefaultConfig(cfg);
   await t.ensureStarted();
-  await t.ensureExtensionsInstalled(cfg);
+  await ensureExtensionsInstalled(t, cfg);
   const modelRef = parsePiModelRef(cfg.model, t.host.env);
 
-  const rootExists = t.rootReady || t.hasPiRootConversation();
+  const rootExists = t.rootReady || hasPiRootConversation(t);
   if (!opts?.append && rootExists) {
     t.rootReady = true;
     const existingCount = (await t.getMessageCount()) ?? 0;
@@ -169,7 +172,7 @@ export async function importV1Messages(t: Engine, cfg: AgentConfig, messages: re
     if (importedMeta.length === 0) return;
     t.host.ctx.storage.transactionSync(() => {
       for (const item of importedMeta) {
-        t.recordEntryMeta(item.entryId, item.runId, item.meta);
+        recordEntryMeta(t, item.entryId, item.runId, item.meta);
       }
     });
   };
@@ -178,7 +181,7 @@ export async function importV1Messages(t: Engine, cfg: AgentConfig, messages: re
   let startIndex = 0;
   if (!rootExists) {
     const firstBatch = batches[0] ?? [];
-    const initialChange = t.buildAgentChange(cfg);
+    const initialChange = buildAgentChange(t, cfg);
     let importedMeta: ImportedEntryMeta[] = [];
     let batchImported = 0;
     const { created } = await t.harness.root({
@@ -198,7 +201,7 @@ export async function importV1Messages(t: Engine, cfg: AgentConfig, messages: re
       },
     });
     if (created) {
-      t.lastAppliedAgentConfigFp = t.agentChangeFingerprint(initialChange);
+      t.lastAppliedAgentConfigFp = agentChangeFingerprint(t, initialChange);
       persistMeta(importedMeta);
       imported += batchImported;
       startIndex = 1;
@@ -262,9 +265,9 @@ export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
       keyScope?: string | null;
       hints?: StartRunHints;
     }): Promise<void> {
-  const tracker = t.getOrRehydrateActiveTracker();
+  const tracker = getOrRehydrateActiveTracker(t);
   if (tracker && !opts) {
-    if (tracker.needsLegacyDefault) await t.pinLegacyModel(tracker, t.host.getConfig());
+    if (tracker.needsLegacyDefault) await pinLegacyModel(t, tracker, t.host.getConfig());
     cfg = { ...cfg, model: tracker.billingModel, keyScope: tracker.billingKeyScope };
   } else {
     cfg = await t.resolveDefaultConfig(cfg, opts?.hints?.defaultModel);
@@ -295,9 +298,9 @@ export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
     rawModel: cfg.model,
     prefetchedCredentials,
     ...(platformPinned ? { credentialLookup: async () => null } : {}),
-    getOutputSchema: () => t.getOrRehydrateActiveTracker()?.outputSchema ?? null,
-    blockedImages: t.getBlockedImagesStore(),
-    onImagesOmitted: (reasons) => t.warnImagesOmitted(reasons),
+    getOutputSchema: () => getOrRehydrateActiveTracker(t)?.outputSchema ?? null,
+    blockedImages: getBlockedImagesStore(t),
+    onImagesOmitted: (reasons) => warnImagesOmitted(t, reasons),
   });
   t.currentModelId = cfg.model;
   t.modelsNeedRefresh = false;

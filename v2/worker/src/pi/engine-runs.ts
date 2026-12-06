@@ -16,6 +16,9 @@ import { hasKnownModelPrice, assertModelCostResolved, resolveTenantByokProvider 
 import { modelRetiredError, parsePiModelRef, retirementOf } from "../model-ids.ts";
 import { cmaSessionIdOfKey, cmaThreadIdOfHandle, emitCmaWebhooks } from "../compat/anthropic/webhook-events.ts";
 import { type ActiveRunRow, type ActiveRunTracker, type PiPendingInputMetadata, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
+import { ensureMcpExtensionReady, provisionRepoEarly } from "./engine-extensions.ts";
+import { buildUserInputWithFiles, pinLegacyModel, refreshModels, syncConversationConfig } from "./engine-models.ts";
+import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, latestRootEntryId, persistTrackerProgress, reattachActiveTracker, rehydrateTracker, runHasParkedWaits, startWatchForTracker } from "./engine-run-tracker.ts";
 
 export function isPiPendingInputMetadata(value: unknown): value is PiPendingInputMetadata {
   return Boolean(
@@ -36,7 +39,7 @@ export const SLOT_RELEASE_JOB_FN = "camelrun_release_slot";
 
 export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent): Promise<void> {
   const tracker = t.activeTracker;
-  const runId = tracker?.runId ?? t.findMostRecentActiveRunId();
+  const runId = tracker?.runId ?? findMostRecentActiveRunId(t);
   if (!runId) return;
 
   const meta: PiPendingInputMetadata = {
@@ -63,9 +66,9 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
   // MONEY: close the running segment (agent time stops while waiting on a human) in the same synchronous block as
   // the status flip: accrue, clear the marker and persist usage first, no await in between.
   if (tracker) {
-    t.accrueAgentTime(tracker);
+    accrueTrackerAgentTime(tracker);
     tracker.agentSegStartedAt = null;
-    t.persistTrackerProgress(tracker);
+    persistTrackerProgress(t, tracker);
   } else {
     closeRunAgentSegmentSql(t.host.ctx.storage.sql, runId);
   }
@@ -76,7 +79,7 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
   let release: Promise<unknown> | undefined;
   if (tracker) {
     tracker.pausedForInput = true;
-    t.persistTrackerProgress(tracker);
+    persistTrackerProgress(t, tracker);
     if (tracker.slotAcquired) {
       tracker.slotAcquired = false;
       const cfg = t.host.getConfig();
@@ -142,7 +145,7 @@ export async function handleInputExpired(t: Engine, inputId: string): Promise<vo
     const paused = sql
       .exec(`SELECT 1 FROM runs WHERE id = ?1 AND status = 'input_required' LIMIT 1`, row.run_id)
       .toArray().length > 0;
-    if (paused) await t.resumeRunAfterInput(row.run_id, inputId, t.host.getConfig());
+    if (paused) await resumeRunAfterInput(t, row.run_id, inputId, t.host.getConfig());
   } catch (error) {
     console.error("input expiry bookkeeping failed", inputId, error);
   }
@@ -284,7 +287,7 @@ export async function executeRun(t: Engine, params: {
       }
     }
 
-    await t.refreshModels(cfg, {
+    await refreshModels(t, cfg, {
       keyScope: effectiveScope,
       hints: { ...(hints ?? {}), prefetchedProvider },
     });
@@ -306,9 +309,9 @@ export async function executeRun(t: Engine, params: {
       }
     }
     await t.ensureRoot(cfg, maxSteps);
-    await t.ensureMcpExtensionReady(cfg);
+    await ensureMcpExtensionReady(t, cfg);
 
-    const { userInput, verifiedFiles } = await t.buildUserInputWithFiles(
+    const { userInput, verifiedFiles } = await buildUserInputWithFiles(t, 
       cfg,
       prompt,
       params.files,
@@ -316,7 +319,7 @@ export async function executeRun(t: Engine, params: {
 
     const conv = await t.getRootConversation();
     if (conv) {
-      await t.syncConversationConfig(conv, cfg, maxSteps);
+      await syncConversationConfig(t, conv, cfg, maxSteps);
     }
 
     const runRow = t.host.ctx.storage.sql
@@ -326,7 +329,7 @@ export async function executeRun(t: Engine, params: {
       )
       .toArray()[0];
 
-    const baselineEntryId = t.latestRootEntryId();
+    const baselineEntryId = latestRootEntryId(t);
     const tracker: ActiveRunTracker = {
       runId,
       billingModel: cfg.model,
@@ -397,12 +400,12 @@ export async function executeRun(t: Engine, params: {
       return true;
     });
     if (!started) return failImmediately("cancelled", "Run stopped before Pi accepted the prompt");
-    t.provisionRepoEarly(cfg);
+    provisionRepoEarly(t, cfg);
     // The workspace VM boots while the model reads the prompt (gated: bash agents that use it).
     t.prewarmVm(cfg, "run");
 
     if (t.host.hasEventSubscribers()) {
-      await t.startWatchForTracker(tracker);
+      await startWatchForTracker(t, tracker);
     }
 
     const entryData: JsonObject = {
@@ -510,7 +513,7 @@ export function raiseCmaThreadCreated(t: Engine, handleId: string): void {
 
 export async function deliverSignal<T>(t: Engine, taskId: number, token: import("@earendil-works/pi-durable").SignalToken<T>, key: string, value: T): Promise<import("@earendil-works/pi-durable").SignalResult> {
   const result = await t.harness.signal(taskId as import("@earendil-works/pi-durable").TaskId, token, key, value);
-  await t.reattachActiveTracker();
+  await reattachActiveTracker(t);
   return result;
 }
 
@@ -542,7 +545,7 @@ export async function supersedePendingInputRuns(t: Engine, actor?: string): Prom
       `UPDATE inputs SET status = 'superseded', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending'`,
       paused.id,
     );
-    await t.stopActiveTrackerForAbort(paused.id);
+    await stopActiveTrackerForAbort(t, paused.id);
   }
 
   await t.ensureStarted();
@@ -551,7 +554,7 @@ export async function supersedePendingInputRuns(t: Engine, actor?: string): Prom
   const closedIds: string[] = [];
   for (const paused of matching) {
     const pendingInputs = pendingByRun.get(paused.id) ?? [];
-    await t.finalizeAbortedInputs(paused.id, pendingInputs, reasonText);
+    await finalizeAbortedInputs(t, paused.id, pendingInputs, reasonText);
     for (const inp of pendingInputs) {
       t.host.recordAndBroadcastEvent(paused.id, "input_resolved", {
         id: inp.id,
@@ -592,14 +595,14 @@ export async function resumeRunAfterInput(t: Engine, runId: string, inputId: str
          FROM runs WHERE id = ?1 LIMIT 1`,
       runId,
     ).one();
-    tracker = t.rehydrateTracker(runRow);
+    tracker = rehydrateTracker(t, runRow);
   }
   tracker = tracker!;
 
   // The slot before anything changes: a 429 here leaves the run paused and its tracker as it was (#1444).
   if (!tracker.slotAcquired) {
     const slot = await tenantStub.acquireSlot(runId, cfg.id, SLOT_LEASE_TTL_MS);
-    if (tracker.needsLegacyDefault) await t.pinLegacyModel(tracker, t.host.getConfig(), slot.defaultModel);
+    if (tracker.needsLegacyDefault) await pinLegacyModel(t, tracker, t.host.getConfig(), slot.defaultModel);
     tracker.slotAcquired = true;
     tracker.slotExpiresAt = Date.now() + SLOT_LEASE_TTL_MS;
   }
@@ -612,7 +615,7 @@ export async function resumeRunAfterInput(t: Engine, runId: string, inputId: str
 
   t.host.setActiveRunId(runId);
   // MONEY: a new running segment opens here (answer or pi-owned expiry) unless a sibling tool is still parked; the marker is durable with the status flip.
-  tracker.agentSegStartedAt = t.runHasParkedWaits(runId) ? null : Date.now();
+  tracker.agentSegStartedAt = runHasParkedWaits(t, runId) ? null : Date.now();
   t.host.ctx.storage.sql.exec(
     `UPDATE runs SET status = 'running', agent_seg_started_at = ?2 WHERE id = ?1`,
     runId,
@@ -674,12 +677,12 @@ export async function respondToInput(t: Engine, inputRow: {
   }
 
   await t.ensureStarted();
-  const tracker = t.getOrRehydrateActiveTracker();
+  const tracker = getOrRehydrateActiveTracker(t);
   if (tracker?.runId !== inputRow.run_id) throw new ApiError(409, "run_changed", "The run owning this input is no longer active");
   const cfg = { ...t.host.getConfig(), model: tracker.billingModel, keyScope: tracker.billingKeyScope };
-  await t.refreshModels(cfg);
+  await refreshModels(t, cfg);
   await t.ensureRoot(cfg);
-  await t.ensureMcpExtensionReady(cfg);
+  await ensureMcpExtensionReady(t, cfg);
 
   // One answer at a time per input: the input stays pending until pi holds the answer (below).
   if (t.answeringInputs.has(inputRow.id)) {
@@ -692,7 +695,7 @@ export async function respondToInput(t: Engine, inputRow: {
 
     // The concurrency slot is taken back first (#1444). At the tenant's limit this throws 429 and the input stays
     // pending, so the same answer can be sent again; nothing is marked resolved that pi never received.
-    await t.resumeRunAfterInput(inputRow.run_id, inputRow.id, cfg);
+    await resumeRunAfterInput(t, inputRow.run_id, inputRow.id, cfg);
 
     const wait = body?.wait !== undefined ? Boolean(body.wait) : true;
     const settlement = wait ? t.host.waitForRunSettlement(inputRow.run_id) : undefined;
@@ -731,7 +734,7 @@ export async function respondToInput(t: Engine, inputRow: {
         status: newStatus,
       });
     }
-    await t.reattachActiveTracker();
+    await reattachActiveTracker(t);
 
     if (!wait) {
       return t.host.materializeRunRecord(inputRow.run_id);
@@ -782,12 +785,12 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
     );
   }
 
-  const stoppedRunId = await t.stopActiveTrackerForAbort();
+  const stoppedRunId = await stopActiveTrackerForAbort(t);
   if (stoppedRunId) cancelledRunIds.push(stoppedRunId);
 
   await t.ensureStarted();
   if (!stoppedRunId) {
-    await t.stopActiveTrackerForAbort();
+    await stopActiveTrackerForAbort(t);
   }
   if (body?.keepQueued && t.activeTracker) {
     await t.harness.abort(t.activeTracker.runId).catch(() => {});
@@ -801,7 +804,7 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
     const hadWatchPromise = Boolean(t.activeTracker?.runId === row.id && t.activeTracker.watchPromise);
     if (!cancelledRunIds.includes(row.id)) cancelledRunIds.push(row.id);
     const pendingInputs = pendingByRun.get(row.id) ?? [];
-    await t.finalizeAbortedInputs(row.id, pendingInputs, reasonText);
+    await finalizeAbortedInputs(t, row.id, pendingInputs, reasonText);
     for (const inp of pendingInputs) {
       t.host.recordAndBroadcastEvent(row.id, "input_resolved", {
         id: inp.id,
