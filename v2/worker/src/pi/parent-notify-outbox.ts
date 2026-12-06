@@ -1,3 +1,5 @@
+import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
+
 /**
  * Child-to-parent delivery outbox of a delegated run.
  *
@@ -48,7 +50,7 @@ export interface ParentNotification {
 export type ParentDeliveryOutcome = "delivered" | "duplicate" | "closed" | "not_found" | "rejected";
 
 export function parentNotifyBackoffMs(attempts: number): number {
-  return Math.min(PARENT_NOTIFY_MAX_BACKOFF_MS, 1_000 * 2 ** Math.min(Math.max(0, attempts), 12));
+  return outboxBackoffMs(attempts, PARENT_NOTIFY_MAX_BACKOFF_MS);
 }
 
 export function enqueueParentNotification(
@@ -122,52 +124,40 @@ export async function deliverDueParentNotifications(
       limit,
     )
     .toArray();
-  const remove = (row: DueRow) =>
-    sql.exec(`DELETE FROM parent_notifications WHERE run_id = ?1 AND parent_task_id = ?2`, row.run_id, row.parent_task_id);
-  for (const row of rows) {
-    sql.exec(
-      `UPDATE parent_notifications SET next_attempt_at = ?1, attempts = attempts + 1 WHERE run_id = ?2 AND parent_task_id = ?3`,
-      now + PARENT_NOTIFY_CLAIM_MS,
-      row.run_id,
-      row.parent_task_id,
-    );
-  }
-  await Promise.all(
-    rows.map(async (row) => {
-      const attempt = row.attempts + 1;
-      try {
-        await deliver({
-          runId: row.run_id,
-          parentTaskId: row.parent_task_id,
-          parentAgentId: row.parent_agent_id,
-          tenantId: row.tenant_id,
-          attempts: attempt,
-          status: row.status,
-          createdAt: row.created_at,
-        });
-        if (!stopping()) remove(row);
-      } catch (error) {
-        if (stopping()) return;
-        if (Date.now() - row.created_at > PARENT_NOTIFY_MAX_AGE_MS) {
-          console.error({ message: "Parent notification dropped after retries", runId: row.run_id, attempt });
-          remove(row);
-          return;
-        }
-        sql.exec(
-          `UPDATE parent_notifications SET next_attempt_at = ?1 WHERE run_id = ?2 AND parent_task_id = ?3`,
-          Date.now() + parentNotifyBackoffMs(attempt),
-          row.run_id,
-          row.parent_task_id,
-        );
-        if (attempt === 6) {
-          console.error({
-            message: "Parent notification delayed",
-            runId: row.run_id,
-            attempt,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
+  await drainSqlOutbox({
+    sql,
+    table: "parent_notifications",
+    keyWhere: "run_id = ? AND parent_task_id = ?",
+    keyParams: (row) => [row.run_id, row.parent_task_id],
+    rows,
+    now,
+    stopping,
+    claimMs: PARENT_NOTIFY_CLAIM_MS,
+    deliver: async (row, attempt) => {
+      await deliver({
+        runId: row.run_id,
+        parentTaskId: row.parent_task_id,
+        parentAgentId: row.parent_agent_id,
+        tenantId: row.tenant_id,
+        attempts: attempt,
+        status: row.status,
+        createdAt: row.created_at,
+      });
+    },
+    onFailure: (row, attempt, error) => {
+      if (Date.now() - row.created_at > PARENT_NOTIFY_MAX_AGE_MS) {
+        console.error({ message: "Parent notification dropped after retries", runId: row.run_id, attempt });
+        return "drop";
       }
-    }),
-  );
+      if (attempt === 6) {
+        console.error({
+          message: "Parent notification delayed",
+          runId: row.run_id,
+          attempt,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return Date.now() + parentNotifyBackoffMs(attempt);
+    },
+  });
 }

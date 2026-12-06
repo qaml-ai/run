@@ -351,36 +351,6 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     t.lastIdleCompactedSeq = Number(idleCompactRow.v) || 0;
   }
 
-  const failureRows = t.ctx.storage.sql
-    .exec<{ k: string; v: string }>(
-      `SELECT k, v FROM runtime_kv WHERE k IN ('maintenance_failure:dream', 'maintenance_failure:idle_compact')`,
-    )
-    .toArray();
-  for (const row of failureRows) {
-    try {
-      const parsed = JSON.parse(row.v) as { seq?: unknown; failures?: unknown; retryAfter?: unknown };
-      const seq = typeof parsed.seq === "number" && Number.isFinite(parsed.seq) && parsed.seq >= 0 ? parsed.seq : null;
-      const failures =
-        typeof parsed.failures === "number" && Number.isFinite(parsed.failures) && parsed.failures >= 0
-          ? parsed.failures
-          : null;
-      const retryAfter =
-        typeof parsed.retryAfter === "number" && Number.isFinite(parsed.retryAfter) && parsed.retryAfter >= 0
-          ? parsed.retryAfter
-          : null;
-      if (seq === null || failures === null || retryAfter === null) continue;
-      if (row.k === "maintenance_failure:dream") {
-        t.dreamFailedSeq = seq;
-        t.dreamFailures = failures;
-        t.dreamRetryAfter = retryAfter;
-      } else if (row.k === "maintenance_failure:idle_compact") {
-        t.idleCompactionFailedSeq = seq;
-        t.idleCompactionFailures = failures;
-        t.idleCompactionRetryAfter = retryAfter;
-      }
-    } catch {}
-  }
-
   // Recover queued runs and any pending channel replies for already-terminal runs persisted before an isolate restart.
   if (t.readConfigOrNull()) {
     t.reconcilePendingChannelReplies();

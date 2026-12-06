@@ -4,7 +4,7 @@ camelRun serves OpenAI's hosted Agents API (beta `agents=v1`, `client.beta.agent
 `https://run.camelai.com/openai/v1`. A program written for it changes two things:
 
 <!-- conformance:start -->
-**Measured compatibility:** OpenAI Agents API: 85/88 (96.6%). The vendors' own SDK tests (`openai` 7.69.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
+**Measured compatibility:** OpenAI Agents API: 88/88 (100.0%). The vendors' own SDK tests (`openai` 7.69.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
 <!-- conformance:end -->
 
 ```ts
@@ -89,7 +89,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `GET /agents/sessions/{id}/subagents[/{id}]`, `…/subagents/{id}/items`, `…/subagents/{id}/turns[/{id}[/items]]` | Supported | The session agent's delegated children (see Subagents and traces) |
 | `GET /agents/sessions/{id}/traces` | Supported | One OTLP JSON trace per root turn that ended, built from camelRun's run, history and child runs |
 | `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy) and up to 10 `vault_ids` (see Vaults). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`). `GET …/{id}` also takes a session's own environment id |
-| `POST/GET /agents/environments/{id}/files` | Supported | Writes into and lists a session's live workspace (see Environment files after creation) |
+| `POST/GET /agents/environments/{id}/files` | Supported | Writes into and lists a stored environment's staged files (copied into each session created from it, without prewarming a sandbox) or a single session's live workspace (see Environment files after creation) |
 | `POST/GET /agents/environments/templates`, `GET/POST/DELETE /agents/environments/templates/{id}` | Partial | `name`, `network`, `packages`, `files`, `env`, `setup_commands`; usable as `environment_template_id` (see Environment templates). Skills, plugins, capability directories and the desktop are 400, as everywhere |
 | `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` and `new_session` targets (see Automations). A manual invocation delivers now |
 | `POST/GET /files`, `GET/DELETE /files/{id}`, `GET /files/{id}/content` | Supported | Purposes `user_data`, `vision`, `assistants`; up to 20 MiB per file; `expires_after`; a `user_data` file's content is a 400, as at OpenAI. See Files API |
@@ -279,10 +279,11 @@ files; inline ones within the 4 MiB request body, uploaded ones up to 128 MiB in
   lists nothing), and `page` (the previous page's `next`; keep `path`, `order` and `limit`). These are the files of the
   workspace as last committed: a turn's changes once it ends.
 - **Which environment.** A session with an inline `environment` has an id of its own (`env_…`), the one to use. A
-  session created with `environment_id` shows the stored environment's id; camelRun gives each such session its own
-  workspace, so that id works here while exactly one session uses it. Before any session uses a stored environment,
-  or once several do, it is a 400 `unsupported_parameter` (`param: environment_id`) saying so: camelRun does not
-  prewarm one sandbox per stored environment. An unknown id, or another tenant's, is OpenAI's 404.
+  stored environment (`POST /agents/environments`) keeps files uploaded before any session uses it in its own camelFS
+  repository (no sandbox is prewarmed), and copies them into every session created with `environment_id` before its
+  first turn. While exactly one session runs in that stored environment, the route reads and writes that session's live
+  workspace; once several sessions share it, it returns `400 unsupported_parameter` (`param: environment_id`). An
+  unknown id, or another tenant's, is OpenAI's 404.
 - **Not shown in `environment.files`.** A session's `environment.files` stays the list it was created with; the list
   route shows what is in the workspace now.
 - Which session an environment id names is recorded (`oai.env_session` documents) when the session is created; the

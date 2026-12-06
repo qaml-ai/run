@@ -2483,11 +2483,11 @@
    "tag": "v7.69.0",
    "commit": "2609a51c1d663468619248d7e0b6d372939bd29f",
    "totals": {
-    "pass": 85,
+    "pass": 88,
     "fail": 0,
-    "unsupported": 3,
+    "unsupported": 0,
     "total": 88,
-    "percent": 96.6
+    "percent": 100
    },
    "resources": {
     "agents": {
@@ -2519,11 +2519,11 @@
      "percent": 100
     },
     "environments.files": {
-     "pass": 0,
+     "pass": 3,
      "fail": 0,
-     "unsupported": 3,
+     "unsupported": 0,
      "total": 3,
-     "percent": 0
+     "percent": 100
     },
     "environments.templates": {
      "pass": 8,
@@ -2857,6 +2857,8 @@
      "reason": "refused, as the vendor refuses it: OpenAI: a nonempty `blocked_domains` cannot be combined with a nonempty `allowed_domains` (400 invalid_request_error: `network.blocked_domains` cannot be combined with nonempty `network.allowed_domains`.)",
      "substitutions": [
       "environment_template_id: environment_template_id → <environment_template>",
+      "file_id: x → <file>",
+      "path: \"x\" → \"/workspace/data/conformance.txt\"",
       "vault_ids: string → <vault>"
      ]
     },
@@ -2898,10 +2900,11 @@
      "resource": "environments.files",
      "file": "tests/api-resources/beta/agents/environments/files.test.ts",
      "test": "create: only required params",
-     "status": "unsupported",
-     "reason": "Uploading files to a stored environment before a session uses it: camelRun does not prewarm a sandbox for a stored environment. (400 invalid_request_error: `path` must be an absolute path inside /workspace, such as /workspace/data/input.csv.)",
+     "status": "pass",
      "substitutions": [
-      "arg: environment_id → <environment>"
+      "arg: environment_id → <environment>",
+      "file_id: x → <file>",
+      "path: \"x\" → \"/workspace/data/conformance.txt\""
      ]
     },
     {
@@ -2910,8 +2913,8 @@
      "resource": "environments.files",
      "file": "tests/api-resources/beta/agents/environments/files.test.ts",
      "test": "list",
-     "status": "unsupported",
-     "reason": "Uploading files to a stored environment before a session uses it: camelRun does not prewarm a sandbox for a stored environment. (400 invalid_request_error: Environment files on environment '<id>' before a session uses it (camelRun does not prewarm a sandbox for a stored environment: create the session with `environment_id`, then upload to it) is not supported by camelRun's OpenAI Agents API compatibility layer.)",
+     "status": "pass",
+     "checked": 1,
      "substitutions": [
       "arg: environment_id → <environment>"
      ]
@@ -2922,12 +2925,12 @@
      "resource": "environments.files",
      "file": "tests/api-resources/beta/agents/environments/files.test.ts",
      "test": "list: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "Uploading files to a stored environment before a session uses it: camelRun does not prewarm a sandbox for a stored environment. (400 invalid_request_error: Environment files on environment '<id>' before a session uses it (camelRun does not prewarm a sandbox for a stored environment: create the session with `environment_id`, then upload to it) is not supported by camelRun's OpenAI Agents API compatibility layer.)",
+     "status": "pass",
+     "checked": 1,
      "substitutions": [
       "arg: environment_id → <environment>",
       "page: \"page\" left out",
-      "path: \"path\" → \"/workspace/conformance.txt\""
+      "path: \"path\" → \"/workspace/data\""
      ]
     },
     {
@@ -2945,7 +2948,11 @@
      "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
      "test": "create: request options and params are passed correctly",
      "status": "pass",
-     "reason": "refused, as the vendor refuses it: the example names a file (`file_id: 'x'`), skill (`skill_id: 'x'`) and packages (`'string'`) that do not exist (400 invalid_request_error: `path` must be an absolute path inside /workspace, such as /workspace/data/input.csv.)"
+     "reason": "refused, as the vendor refuses it: the example names a file (`file_id: 'x'`), skill (`skill_id: 'x'`) and packages (`'string'`) that do not exist (400 invalid_request_error: environment.plugins is not supported by camelRun's OpenAI Agents API compatibility layer.)",
+     "substitutions": [
+      "file_id: x → <file>",
+      "path: \"x\" → \"/workspace/data/conformance.txt\""
+     ]
     },
     {
      "id": "beta.agents.environments.templates.retrieve#retrieve",
@@ -2976,9 +2983,11 @@
      "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
      "test": "update: request options and params are passed correctly",
      "status": "pass",
-     "reason": "refused, as the vendor refuses it: the example names a file (`file_id: 'x'`), skill (`skill_id: 'x'`) and packages (`'string'`) that do not exist (400 invalid_request_error: `path` must be an absolute path inside /workspace, such as /workspace/data/input.csv.)",
+     "reason": "refused, as the vendor refuses it: the example names a file (`file_id: 'x'`), skill (`skill_id: 'x'`) and packages (`'string'`) that do not exist (400 invalid_request_error: environment.plugins is not supported by camelRun's OpenAI Agents API compatibility layer.)",
      "substitutions": [
-      "arg: environment_template_id → <environment_template>"
+      "arg: environment_template_id → <environment_template>",
+      "file_id: x → <file>",
+      "path: \"x\" → \"/workspace/data/conformance.txt\""
      ]
     },
     {

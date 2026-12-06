@@ -2209,13 +2209,14 @@ export interface CamelRunDelegateExtensionOptions {
   /** Static fallback config if `getConfig` is not supplied. */
   config?: AgentConfig;
   getRunId?: () => string;
-  /** Returns the parent run's remaining USD spend budget, or `undefined` when unbounded. */
-  /** The run's budget left after its spend and reservations, not counting the reservation `exceptReservation`. */
-  getRemainingBudgetUsd?: (exceptReservation?: string) => number | undefined;
-  /** Reserves USD budget for an in-flight or unsettled delegated child run. */
-  reserveDelegatedBudgetUsd?: (amountUsd: number, reservationKey: string) => void;
-  /** Releases a previously reserved delegated child budget entry. */
-  releaseDelegatedBudgetUsd?: (reservationKey: string) => void;
+  /**
+   * The parent run's spend limit and its real spend so far (its own usage plus settled child spend), or `undefined`
+   * when the run is unbounded. No budget is held for children in flight, so parallel children never starve each other
+   * (#1511).
+   */
+  getRunBudgetUsd?: () => { limitUsd: number; spentUsd: number } | undefined;
+  /** Child agents of the current parent run whose runs are still in flight (the runaway backstop aborts them). */
+  listRunningChildAgentIds?: () => string[];
   /** Accounts child run spend (delta-aware) against the parent run's spend limit tracker. */
   recordDelegatedSpendUsd?: (
     costUsd: number,
@@ -2363,7 +2364,33 @@ const DELEGATE_WAIT_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 const DELEGATE_TOOLS = new Set<string>(["delegate", "spawn_agent", "send_message", "wait_agent"]);
 const WAIT_AGENT_TIMEOUT_MS = 30_000;
 
-type RunRecordLike = { id?: string; status?: string; usage?: { costUsd?: number }; text?: string; output?: unknown; filesChanged?: unknown };
+type RunRecordLike = {
+  id?: string;
+  status?: string;
+  usage?: { costUsd?: number };
+  text?: string;
+  output?: unknown;
+  filesChanged?: unknown;
+  error?: { code?: string; message?: string } | null;
+};
+
+/**
+ * A child run's result as the parent's tool result. A child that failed or was cancelled is a tool error carrying
+ * the child's error code and message, so the parent model and the run's tool calls see it (never `ok` with a
+ * failed child inside).
+ */
+export function childRunToolResult(rec: RunRecordLike, payload: unknown, childKey: string): ToolExecutionResult {
+  const result = textOutput(payload);
+  if (rec.status !== "failed" && rec.status !== "cancelled") return result;
+  const code = rec.error?.code ?? (rec.status === "cancelled" ? "child_run_cancelled" : "child_run_failed");
+  const message = `Child agent '${childKey}' run ${rec.id ?? ""} ${rec.status}: ${code}: ${rec.error?.message ?? "no error message"}`;
+  return {
+    ...result,
+    isError: true,
+    output: [{ type: "text", text: message }, ...(result.output ?? [])],
+    diagnostics: [{ severity: "error", code, message }],
+  };
+}
 
 /** What a parent stops waiting at: the run ended, or needs input (what `wait_agent` always returned on). */
 function isSettledChildStatus(status: unknown): boolean {
@@ -2395,8 +2422,31 @@ export function createCamelRunDelegateExtension(
     { open: true },
   );
 
-  const resolveChildSpendLimit = (baseLimit?: number, exceptReservation?: string): number | undefined => {
-    const remaining = options.getRemainingBudgetUsd?.(exceptReservation);
+  /** The parent's limit and real spend, when it has a finite limit. */
+  const runBudget = (): { limitUsd: number; spentUsd: number } | undefined => {
+    const budget = options.getRunBudgetUsd?.();
+    if (!budget || !Number.isFinite(budget.limitUsd) || budget.limitUsd < 0) return undefined;
+    const spentUsd = Number.isFinite(budget.spentUsd) && budget.spentUsd > 0 ? budget.spentUsd : 0;
+    return { limitUsd: budget.limitUsd, spentUsd };
+  };
+
+  /**
+   * A child's spend limit (#1511): its own (or its definition's) limit, capped at what the parent has left of its limit
+   * after real spend. Nothing is held back for children in flight, so parallel children each get the parent's real
+   * remaining and together may overshoot the parent's limit. That is accepted: the parent stops on real spend as it
+   * arrives, and `RUNAWAY_SPEND_FACTOR` is the hard backstop. A parent with nothing left refuses to start a child,
+   * naming its limit and spend, instead of starting one with a $0 limit.
+   */
+  const resolveChildSpendLimit = (baseLimit?: number): number | undefined => {
+    const budget = runBudget();
+    const remaining = budget ? Math.max(0, Number((budget.limitUsd - budget.spentUsd).toFixed(8))) : undefined;
+    if (budget && remaining === 0) {
+      throw new ApiError(
+        402,
+        "spend_limit_exceeded",
+        `Parent run spend limit reached ($${budget.spentUsd.toFixed(6)} spent of its $${budget.limitUsd.toFixed(6)} limit); cannot start a child agent run`,
+      );
+    }
     const finiteBase =
       typeof baseLimit === "number" && Number.isFinite(baseLimit) && baseLimit >= 0
         ? baseLimit
@@ -2414,6 +2464,21 @@ export function createCamelRunDelegateExtension(
   const isTerminalChildStatus = (status: unknown): boolean =>
     status === "completed" || status === "failed" || status === "cancelled";
 
+  /**
+   * The runaway backstop (#1511): once the parent's real spend (its own and settled child spend) reaches this multiple
+   * of its limit, every child still in flight is aborted. Below it, concurrent children may overshoot the parent's
+   * limit: a run and its delegates succeeding is preferred to failing them over budget not yet spent.
+   */
+  const RUNAWAY_SPEND_FACTOR = 2;
+
+  const abortRunawayChildren = (): void => {
+    const budget = runBudget();
+    if (!budget || budget.spentUsd < budget.limitUsd * RUNAWAY_SPEND_FACTOR) return;
+    for (const childAgentId of options.listRunningChildAgentIds?.() ?? []) {
+      void getAgentStub(options.env, childAgentId).abortRuns().catch(() => undefined);
+    }
+  };
+
   const recordChildSpend = (
     rec: { id?: string; status?: string; usage?: { costUsd?: number } } | null | undefined,
     terminal?: boolean,
@@ -2423,24 +2488,10 @@ export function createCamelRunDelegateExtension(
     const costUsd = typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost > 0 ? rawCost : 0;
     if (costUsd > 0) {
       options.recordDelegatedSpendUsd?.(costUsd, rec?.id, { terminal: isTerminal });
+      abortRunawayChildren();
     } else if (isTerminal && rec?.id) {
-      // Release any reserved budget for a child run that settled with $0 spend.
+      // Settles the run, and drops a reservation an older version may have persisted for it.
       options.recordDelegatedSpendUsd?.(0, rec.id, { terminal: true });
-      options.releaseDelegatedBudgetUsd?.(rec.id);
-    }
-  };
-
-  const reserveUnsettledChildBudget = (
-    rec: { id?: string; status?: string; usage?: { costUsd?: number } } | null | undefined,
-    childSpendLimit: number | undefined,
-  ): void => {
-    if (childSpendLimit === undefined || !rec?.id || isTerminalChildStatus(rec.status)) return;
-    const rawCost = rec.usage?.costUsd;
-    const alreadySpent =
-      typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost > 0 ? rawCost : 0;
-    const remainingReservation = Math.max(0, Number((childSpendLimit - alreadySpent).toFixed(8)));
-    if (remainingReservation > 0) {
-      options.reserveDelegatedBudgetUsd?.(remainingReservation, rec.id);
     }
   };
 
@@ -2539,17 +2590,11 @@ export function createCamelRunDelegateExtension(
       childBranch = repoRec.defaultRef;
     }
 
-    // A parked delegate's reservation is keyed to its memoized plan (#1444): a rerun after a restart replaces its own
-    // reservation instead of counting it against the budget it hands the child (which left the child $0).
-    const reservationKey = park ? `res_${park.plan.idempotencyKey}` : randomId("res", 6);
-    const childSpendLimit = resolveChildSpendLimit(defCfg?.spendLimitUsd ?? config.spendLimitUsd, park ? reservationKey : undefined);
-    let pendingReservationKey =
-      childSpendLimit !== undefined && childSpendLimit > 0 ? reservationKey : null;
-    if (pendingReservationKey && childSpendLimit !== undefined) {
-      options.reserveDelegatedBudgetUsd?.(childSpendLimit, pendingReservationKey);
-    }
+    // Real spend only (#1511): a rerun after a restart (#1444) and a parallel sibling both see the parent's real
+    // remaining, never one another's unspent budget.
+    const childSpendLimit = resolveChildSpendLimit(defCfg?.spendLimitUsd ?? config.spendLimitUsd);
 
-    try {
+    {
       const childAgent = await upsertChildAgent(env, config.tenantId, childKey, {
         existingId: existingTarget?.id ?? null,
         model,
@@ -2618,20 +2663,8 @@ export function createCamelRunDelegateExtension(
             tenantId: config.tenantId,
           })
         : await childStub.startRun(startBody);
-      if (pendingReservationKey) {
-        options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
-        pendingReservationKey = null;
-      }
-      const isTerminal = isTerminalChildStatus(runRecord.status);
-      recordChildSpend(runRecord, isTerminal);
-      if (!isTerminal) {
-        reserveUnsettledChildBudget(runRecord, childSpendLimit);
-      }
+      recordChildSpend(runRecord, isTerminalChildStatus(runRecord.status));
       return { handleId, childAgentId: childAgent.id, childKey, runRecord, parentRunId };
-    } finally {
-      if (pendingReservationKey) {
-        options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
-      }
     }
   };
 
@@ -2683,7 +2716,7 @@ export function createCamelRunDelegateExtension(
       status: rec.status === "completed" ? "completed" : "failed",
       result: rec,
     });
-    return textOutput({
+    return childRunToolResult(rec, {
       id: started.handleId,
       childAgentId: started.childAgentId,
       childKey: started.childKey,
@@ -2692,7 +2725,8 @@ export function createCamelRunDelegateExtension(
       text: rec.text,
       output: rec.output,
       filesChanged: rec.filesChanged,
-    });
+      ...(rec.error ? { error: rec.error } : {}),
+    }, started.childKey);
   };
 
   const abortChild = async (childAgentId: string): Promise<void> => {
@@ -2826,27 +2860,13 @@ export function createCamelRunDelegateExtension(
       const childSpendLimit = resolveChildSpendLimit(config?.spendLimitUsd);
       const whileRunning = args.whileRunning === "steer" ? "steer" : "queue";
       if (whileRunning === "steer" && childSpendLimit !== undefined) {
-        if (childSpendLimit <= 0) {
-          throw new ApiError(
-            400,
-            "spend_limit_exceeded",
-            "Parent run spend limit exceeded; cannot steer child agent",
-          );
-        }
         throw new ApiError(
           400,
           "invalid_spend_limit",
           "A run with a spend limit must use whileRunning: queue",
         );
       }
-      let pendingReservationKey =
-        whileRunning !== "steer" && childSpendLimit !== undefined && childSpendLimit > 0
-          ? randomId("res", 6)
-          : null;
-      if (pendingReservationKey && childSpendLimit !== undefined) {
-        options.reserveDelegatedBudgetUsd?.(childSpendLimit, pendingReservationKey);
-      }
-      try {
+      {
         const out = await getAgentStub(options.env, child.childAgentId).startRun({
           prompt: args.prompt,
           whileRunning,
@@ -2855,15 +2875,7 @@ export function createCamelRunDelegateExtension(
             ? { spendLimitUsd: childSpendLimit }
             : {}),
         });
-        if (pendingReservationKey) {
-          options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
-          pendingReservationKey = null;
-        }
-        const isTerminal = isTerminalChildStatus(out.status);
-        recordChildSpend(out, isTerminal);
-        if (!isTerminal && !out.batchedInto) {
-          reserveUnsettledChildBudget(out, childSpendLimit);
-        }
+        recordChildSpend(out, isTerminalChildStatus(out.status));
         if (!out.batchedInto) {
           options.recordChildAgent?.({
             id: child.id,
@@ -2880,10 +2892,6 @@ export function createCamelRunDelegateExtension(
           });
         }
         return textOutput(out);
-      } finally {
-        if (pendingReservationKey) {
-          options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
-        }
       }
     },
   });
@@ -2925,7 +2933,7 @@ export function createCamelRunDelegateExtension(
                 : "failed",
           result: rec,
         });
-        return textOutput(rec);
+        return childRunToolResult(rec, rec, child.childAgentKey);
       };
 
       // The run to wait for is fixed on the first call; a wake or rerun reads the same one.
