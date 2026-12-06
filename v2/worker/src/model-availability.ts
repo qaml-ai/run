@@ -1,7 +1,11 @@
-import { modelRetiredError, modelRetirement, type V2ModelCatalogEntry } from "./model-catalog-data.ts";
-import { expandModelAlias, isUnscopedPlatformAzureModel, modelPriceStatus, parsePiModelRef, PLATFORM_AZURE_MODELS } from "./pi/models.ts";
+import type { V2ModelCatalogEntry } from "./model-catalog-data.ts";
+import { modelPriceStatus } from "./pi/models.ts";
+import { isUnscopedPlatformAzureModel, modelRetirement, PLATFORM_AZURE_MODELS } from "./model-ids.ts";
 import { getOpenRouterListing } from "./pi/openrouter-prices.ts";
 import type { Env } from "./types.ts";
+
+// The retirement checks live in model-ids.ts (no catalog), so TenantDO can refuse a retired model without pi/models.ts.
+export { assertModelNotRetired, retirementOf } from "./model-ids.ts";
 
 /**
  * Why a catalogued model cannot be used by this tenant (or key scope) right now:
@@ -117,30 +121,4 @@ export function modelUnavailableReason(
   if (PLATFORM_KEY_REFUSED_IDS.has(m.id)) return "not_offered_by_provider";
   if (modelPriceStatus(m.id) === "unknown") return "unpriced";
   return undefined;
-}
-
-/**
- * The provider retirement of the model `rawModel` names, as a run would resolve it: a virtual alias
- * (`camelrun/fast`) as the model it expands to, a bare `claude-*` id as `anthropic/<id>`, `google/` as `gemini/`.
- */
-export function retirementOf(rawModel: string | null | undefined, env?: Pick<Env, "DEFAULT_MODEL">) {
-  if (typeof rawModel !== "string" || !rawModel.trim()) return undefined;
-  const direct = modelRetirement(rawModel) ?? modelRetirement(expandModelAlias(rawModel.trim(), env));
-  if (direct) return direct;
-  try {
-    const ref = parsePiModelRef(rawModel, env);
-    return modelRetirement(`${ref.provider}/${ref.modelId}`);
-  } catch {
-    // A model with no provider is refused elsewhere, with its own error.
-    return undefined;
-  }
-}
-
-/**
- * Refuses a model its provider retired (`400 model_retired`, naming the replacement). Never substitutes the
- * replacement: the caller must change the model.
- */
-export function assertModelNotRetired(rawModel: string | null | undefined, env?: Pick<Env, "DEFAULT_MODEL">): void {
-  const retirement = retirementOf(rawModel, env);
-  if (retirement) throw modelRetiredError(retirement);
 }

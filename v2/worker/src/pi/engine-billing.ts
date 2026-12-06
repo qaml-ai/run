@@ -11,7 +11,8 @@ import type { SessionBill } from "../browser-session/manager.ts";
 import type { SessionUsageIdentity } from "../browser-session/store.ts";
 import { randomId } from "../crypto.ts";
 import { logSettlementFailure } from "../settlement.ts";
-import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "../tenant-do.ts";
+import { assertByokInfraFunds, platformCreditReserve } from "../tenant/shared.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig, type StartRunHints } from "../types.ts";
 import { deliverDueSettlements, enqueueSettlement, readRunBilling, type OwedSettlement } from "./settlement-outbox.ts";
 import type { VmSize } from "../lib/vm-size.ts";
@@ -449,16 +450,6 @@ export function searchCredentials(t: Engine, cfg: AgentConfig): SearchCredential
     }
     return platform(id);
   };
-}
-
-export function reservedDelegatedCostUsd(t: Engine, tracker: ActiveRunTracker): number {
-  let total = 0;
-  for (const amount of Object.values(tracker.reservedDelegatedCosts)) {
-    if (Number.isFinite(amount) && amount > 0) {
-      total += amount;
-    }
-  }
-  return Number(total.toFixed(8));
 }
 
 export async function assertRunAdmission(t: Engine, cfg: AgentConfig, keyScope: string | null, hints?: StartRunHints): Promise<void> {

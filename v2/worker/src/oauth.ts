@@ -37,7 +37,8 @@ import {
   resolveOAuthAuthorizeIssuer,
 } from "./oauth-issuer.ts";
 import { mapWithConcurrency, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { recordOAuthTokenIssued } from "./funnel-analytics.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env } from "./types.ts";
 
 export {
@@ -1062,7 +1063,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
       codeChallenge: authReq.codeChallenge,
       resource: authReq.resource,
     };
-    return { authReq, session, csrfBinding };
+    return { authReq, session, csrfBinding, signIn };
   };
 
   app.get("/oauth/authorize", async (c) => {
@@ -1070,7 +1071,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     const params = url.searchParams;
     const prepared = await prepareAuthorize(c, params);
     if (prepared instanceof Response) return prepared;
-    const { authReq, session, csrfBinding } = prepared;
+    const { authReq, session, csrfBinding, signIn } = prepared;
 
     const csrf = await mintCsrfToken(c.env, csrfBinding);
     const destination = escapeHtml(destinationOf(authReq.redirectUri));
@@ -1094,7 +1095,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     const html = renderHtmlPage(
       "Connect",
       `<h1>Connect ${escapeHtml(authReq.client.clientName)}?</h1>
-<p class="muted">Signed in as <strong>${escapeHtml(displayIdentity)}</strong></p>
+<p class="muted">Signed in as <strong>${escapeHtml(displayIdentity)}</strong> · <a href="${escapeHtml(signIn)}">Use another account</a></p>
 <p class="destination">Access goes to<br><strong><code>${destination}</code></strong></p>
 <div class="scopes">${scopes.map((s) => `<span class="scope">${escapeHtml(s)}</span>`).join("")}</div>
 <p>An application calling itself <strong>${escapeHtml(authReq.client.clientName)}</strong> <span class="muted">(unverified)</span> is asking to ${permission}. It acts for this account until you revoke it.</p>
@@ -1229,7 +1230,9 @@ ${hiddenInputs}
         usedAt: now,
         revokedAt: null,
       };
-      return tokenJson(c, await issueTokensForGrant(c.env, grant));
+      const issued = await issueTokensForGrant(c.env, grant);
+      recordOAuthTokenIssued(c.env, { tenantId: grant.tenantId, grantId: grant.grantId, clientKind: grant.clientKind, grantType: "authorization_code" });
+      return tokenJson(c, issued);
     }
 
     if (grantType === "refresh_token") {
@@ -1268,6 +1271,7 @@ ${hiddenInputs}
 
       const issued = await issueTokensForGrant(c.env, grant);
       await storePutJson(c.env, tokenKey(hash), { ...tokenRec, usedAt: now, successor: await sealSuccessor(presented, issued) });
+      recordOAuthTokenIssued(c.env, { tenantId: grant.tenantId, grantId: grant.grantId, clientKind: grant.clientKind, grantType: "refresh_token" });
       return tokenJson(c, issued);
     }
 

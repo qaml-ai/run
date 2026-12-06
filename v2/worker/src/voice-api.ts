@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import type { Context } from "hono";
 import { assertAgentAccess, assertScope, assertTenantScope, authenticateRequest, verifyAdminHeader } from "./auth.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type AuthContext, type Env } from "./types.ts";
 import { equalVoiceSecret, getVoiceCallStub } from "./voice-call-do.ts";
 import {

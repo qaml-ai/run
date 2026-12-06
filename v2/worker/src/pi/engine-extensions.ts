@@ -5,19 +5,16 @@ import { requestsDefaultModel } from "../starter-credit.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { createChannelToolExtension } from "../channels/agent-tool.ts";
 import { requireProductionBinding } from "../lib/runtime-env.ts";
-import { Buffer } from "node:buffer";
-import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { defineExtension, defineTool, section, type Extension, type TaskId, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemode-attachments.ts";
-import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath } from "../camelfs.ts";
+import { defaultVmIdleTimeoutS } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
-import { imageHeader } from "../lib/image-header.ts";
 import { getSkillStore, type SkillRecord } from "../skills.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { sendsInstructionsVerbatim, systemPromptExtension } from "./agent-change.ts";
 import { createCamelFsExecutionEnv, createCloudflareImageProcessor, prewarmCamelFsVm, prewarmIdleTimeoutS, type CamelFsExecutionEnvOptions } from "./camelfs-env.ts";
@@ -28,7 +25,7 @@ import { readRunOutcome, recordOutcomeEvaluation } from "./run-outcome.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { allowsNoHost, urlHostAllowed } from "../lib/network-policy.ts";
 import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
-import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordFilesChanged, recordWebSearch, renewConcurrencySlotForCommand, reservedDelegatedCostUsd, searchCredentials, toolTracker } from "./engine-billing.ts";
+import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordFilesChanged, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolTracker } from "./engine-billing.ts";
 import { prepareHistoryIndex } from "./engine-history.ts";
 import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
 import { handleInputCancelled, handleInputRequired, raiseCmaThreadCreated } from "./engine-runs.ts";
@@ -38,12 +35,13 @@ import { executeAsyncWebhookTool, executeClientTool, executeWebSocketTool, type 
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { filterEnabledToolEntries } from "./workflow-guards.ts";
 import { resolveSearchPlan, webSearch } from "./web-search.ts";
-import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, HumanInputSignal } from "./extensions.ts";
+import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
 import { compactionHistoryHint } from "./history-core.ts";
 import { createCamelRunHistoryExtension } from "./history-extension.ts";
 import { docsFromEntries } from "./history-index.ts";
 import { MEMORY_FILE_PROMPT_LINE } from "./dream-core.ts";
-import { concreteModelId, createProviderRequestExtension, type BlockedImagesStore } from "./models.ts";
+import { createProviderRequestExtension, type BlockedImagesStore } from "./models.ts";
+import { concreteModelId } from "../model-ids.ts";
 import { scrubProviderError } from "./provider-errors.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 import { BG } from "./engine-shared.ts";
@@ -53,45 +51,7 @@ import { vmBootSourceOf } from "./run-speed.ts";
 export const ENVIRONMENT_COMMAND_WAIT_MS = 10 * 60_000;
 
 export function formatCustomToolOutput(result: unknown): ToolExecutionResult {
-  if (
-    result &&
-    typeof result === "object" &&
-    "content" in result &&
-    Array.isArray((result as { content: unknown }).content)
-  ) {
-    const rawBlocks = (result as { content: Array<Record<string, unknown>> }).content.filter(
-      (b): b is Record<string, unknown> => Boolean(b && typeof b === "object"),
-    );
-    const blocks: Array<TextContent | ImageContent> = [];
-    const imageDims: string[] = [];
-    for (const b of rawBlocks) {
-      if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
-        const hdr = imageHeader(Buffer.from(b.data, "base64"));
-        if (hdr) imageDims.push(`[image ${hdr.width}×${hdr.height}]`);
-        blocks.push({ type: "image", mimeType: b.mimeType, data: b.data });
-      } else {
-        blocks.push({
-          type: "text",
-          text: typeof b.text === "string" ? b.text : JSON.stringify(b),
-        });
-      }
-    }
-    if (imageDims.length > 0) {
-      const firstTextIdx = blocks.findIndex((b) => b.type === "text");
-      if (firstTextIdx >= 0) {
-        const prev = blocks[firstTextIdx] as TextContent;
-        blocks[firstTextIdx] = { type: "text", text: `${prev.text}\n${imageDims.join("\n")}` };
-      } else {
-        blocks.unshift({ type: "text", text: imageDims.join("\n") });
-      }
-    }
-    return { output: blocks };
-  }
-  const text = typeof result === "string" ? result : JSON.stringify(result ?? null);
-  return {
-    output: [{ type: "text", text }],
-    structuredOutput: JSON.parse(JSON.stringify(result ?? null)),
-  };
+  return formatToolOutput(result, { structuredOutput: true });
 }
 
 export function getBlockedImagesStore(t: Engine): BlockedImagesStore {
@@ -536,10 +496,10 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
         async execute(args, api, context) {
           const curCfg = host.getConfig();
           const runId = getActiveRunId() ?? `run_${api.conversationId}`;
-          let result: unknown;
           const origin = host.runOrigin?.(runId);
+          const payload = { callId: api.callId, agentId: curCfg.id, runId, name: spec.name, args: args ?? {}, ...(origin ? { origin } : {}) };
+          const webhookCtx = { env: host.env, tenantId: curCfg.tenantId, agentId: curCfg.id, runId, signal: context.abortSignal };
           if (spec.url && spec.async) {
-            const payload = { callId: api.callId, agentId: curCfg.id, runId, name: spec.name, args: args ?? {}, ...(origin ? { origin } : {}) };
             return executeAsyncWebhookTool({
               name: spec.name,
               api,
@@ -550,35 +510,14 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
                 url: toolCallbackUrl(host.env, api.callId),
                 token: await signToolCallbackToken(host.env, curCfg, { runId, callId: api.callId }, expiresAtMs),
               }),
-              post: (callback) =>
-                callWebhookTool(
-                  spec,
-                  { ...payload, callback: { ...callback, method: "POST" } },
-                  { env: host.env, tenantId: curCfg.tenantId, agentId: curCfg.id, runId, signal: context.abortSignal },
-                ),
+              post: (callback) => callWebhookTool(spec, { ...payload, callback: { ...callback, method: "POST" } }, webhookCtx),
               format: formatCustomToolOutput,
             });
           }
           if (spec.url) {
-            result = await executeWebhookTool(
-              spec,
-              {
-                callId: api.callId,
-                agentId: curCfg.id,
-                runId,
-                name: spec.name,
-                args: args ?? {},
-                ...(origin ? { origin } : {}),
-              },
-              {
-                env: host.env,
-                tenantId: curCfg.tenantId,
-                agentId: curCfg.id,
-                runId,
-                signal: context.abortSignal,
-              },
-            );
-          } else if (host.hasWebSocketTool(spec.name)) {
+            return formatCustomToolOutput(await executeWebhookTool(spec, payload, webhookCtx));
+          }
+          if (host.hasWebSocketTool(spec.name)) {
             return executeWebSocketTool({
               name: spec.name,
               args: (args ?? {}) as Record<string, unknown>,
@@ -589,7 +528,8 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
               dispatch: (n, a, callId, onSocket) => host.dispatchWebSocketTool(n, a, callId, onSocket),
               format: formatCustomToolOutput,
             });
-          } else if (spec.client) {
+          }
+          if (spec.client) {
             return executeClientTool({
               name: spec.name,
               args: (args ?? {}) as Record<string, unknown>,
@@ -599,13 +539,10 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
               newInputId: () => `inp_${randomId("c", 8)}`,
               format: formatCustomToolOutput,
             });
-          } else {
-            throw new Error(
-              `Tool '${spec.name}' has no webhook url and no connected WebSocket client registered it`,
-            );
           }
-
-          return formatCustomToolOutput(result);
+          throw new Error(
+            `Tool '${spec.name}' has no webhook url and no connected WebSocket client registered it`,
+          );
         },
         async cancel(_args, api) {
           // A client-executed call parked on its input: the input goes with it.
@@ -771,14 +708,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(
       createCamelRunCodingExtension({
         images: t.host.env.IMAGES,
-        readAtCommit: async (rawPath, at) => {
-          const curCfg = t.host.getConfig();
-          const { lineage } = await t.host.ensureAgentRepository();
-          const cfs = new CamelFsClient(t.host.env, curCfg.tenantId);
-          const cleanPath = normalizeRepoPath(rawPath);
-          const res = await cfs.read(lineage, { at, path: cleanPath });
-          return res.content ?? res.base64 ?? "";
-        },
+        envAt: (at) => createCamelFsExecutionEnv({ ...executionEnvOptions(t), at }),
       }),
     );
   }
@@ -881,39 +811,25 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           if (runId) t.host.markParked?.(taskId, runId, kind, until);
         },
         onUnpark: (taskId) => t.host.clearParked?.(taskId),
-        getRemainingBudgetUsd: (exceptReservation) => {
+        // Real spend only (#1511): reservations an older version persisted in the tracker still load, but no longer
+        // count against the budget a child is handed.
+        getRunBudgetUsd: () => {
           const tracker = getOrRehydrateActiveTracker(t);
           if (!tracker) return undefined;
           const limit = tracker.spendLimitUsd;
-          if (limit === null || !Number.isFinite(limit) || limit < 0) {
-            return undefined;
-          }
-          const own = exceptReservation ? (tracker.reservedDelegatedCosts[exceptReservation] ?? 0) : 0;
-          const committed =
-            tracker.usage.costUsd +
-            tracker.delegatedCostUsd +
-            reservedDelegatedCostUsd(t, tracker) -
-            own;
-          return Math.max(0, Number((limit - committed).toFixed(8)));
+          if (limit === null || !Number.isFinite(limit) || limit < 0) return undefined;
+          return { limitUsd: limit, spentUsd: Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8)) };
         },
-        reserveDelegatedBudgetUsd: (amountUsd, reservationKey) => {
-          if (!reservationKey || !Number.isFinite(amountUsd) || amountUsd < 0) return;
-          const tracker = getOrRehydrateActiveTracker(t);
-          if (!tracker) return;
-          if (amountUsd === 0) {
-            if (!(reservationKey in tracker.reservedDelegatedCosts)) return;
-            delete tracker.reservedDelegatedCosts[reservationKey];
-          } else {
-            tracker.reservedDelegatedCosts[reservationKey] = Number(amountUsd.toFixed(8));
-          }
-          persistTrackerProgress(t, tracker);
-        },
-        releaseDelegatedBudgetUsd: (reservationKey) => {
-          if (!reservationKey) return;
-          const tracker = getOrRehydrateActiveTracker(t);
-          if (!tracker || !(reservationKey in tracker.reservedDelegatedCosts)) return;
-          delete tracker.reservedDelegatedCosts[reservationKey];
-          persistTrackerProgress(t, tracker);
+        listRunningChildAgentIds: () => {
+          const runId = getOrRehydrateActiveTracker(t)?.runId;
+          if (!runId) return [];
+          return sql
+            .exec<{ child_agent_id: string }>(
+              `SELECT DISTINCT child_agent_id FROM children WHERE parent_run_id = ?1 AND status = 'running'`,
+              runId,
+            )
+            .toArray()
+            .map((row) => row.child_agent_id);
         },
         recordDelegatedSpendUsd: (costUsd, childRunId, opts) => {
           if (!Number.isFinite(costUsd) || costUsd < 0) return;

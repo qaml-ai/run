@@ -2,13 +2,13 @@
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import { randomId } from "../crypto.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { getChannelStub } from "../channels/stub.ts";
 import type { ChannelRunEvent } from "../channels/types.ts";
 import { ApiError, extractApiError, type AgentConfig, type QueueMessagePayload } from "../types.ts";
 import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverWebhookMessage, OPT_IN_WEBHOOK_EVENTS, WebhookRetryableError, webhookSubscribes } from "../webhooks.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
-import { appWebhookBackoffMs } from "../lib/retry-schedules.ts";
+import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
 import { materializeRunRecordOrNull } from "./runs.ts";
 
 /** Non-required outbox deliveries (run-terminal webhooks, channel replies) are dropped after this many attempts (~25 min). */
@@ -122,6 +122,17 @@ export async function registerChannelReplyOnRunComplete(t: Agent, runId: string,
   return { queued: false };
 }
 
+function enqueueChannelReply(sql: SqlStorage, templateJson: string, replyText: string, now: number): void {
+  const template = JSON.parse(templateJson) as Omit<Extract<QueueMessagePayload, { kind: "channel_reply" }>, "replyText">;
+  const msg: Extract<QueueMessagePayload, { kind: "channel_reply" }> = { ...template, replyText };
+  sql.exec(
+    "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
+    randomId("out", 16),
+    JSON.stringify(msg),
+    now,
+  );
+}
+
 export function flushPendingChannelReplyInTx(t: Agent, runId: string, replyText: string): number {
   if (t.destroying || !t.sqlReady) return 0;
   const sql = t.ctx.storage.sql;
@@ -139,22 +150,8 @@ export function flushPendingChannelReplyInTx(t: Agent, runId: string, replyText:
   const now = Date.now();
   for (const row of rows) {
     const deleted = sql.exec(`DELETE FROM pending_channel_replies WHERE run_id = ?1`, row.run_id);
-    if (deleted.rowsWritten === 0) continue;
-    if (!replyText) continue;
-    const template = JSON.parse(row.message_json) as Omit<
-      Extract<QueueMessagePayload, { kind: "channel_reply" }>,
-      "replyText"
-    >;
-    const msg: Extract<QueueMessagePayload, { kind: "channel_reply" }> = {
-      ...template,
-      replyText,
-    };
-    sql.exec(
-      "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
-      randomId("out", 16),
-      JSON.stringify(msg),
-      now,
-    );
+    if (deleted.rowsWritten === 0 || !replyText) continue;
+    enqueueChannelReply(sql, row.message_json, replyText, now);
     enqueued++;
   }
   return enqueued;
@@ -223,20 +220,7 @@ export function reconcilePendingChannelReplies(t: Agent, scheduleAlarm = true, n
         row.status === "completed" || row.status === "failed" || row.status === "cancelled";
       const replyText = runIsTerminal ? (row.text ?? "") : (row.primary_text ?? "");
       if (!replyText) continue;
-      const template = JSON.parse(row.message_json) as Omit<
-        Extract<QueueMessagePayload, { kind: "channel_reply" }>,
-        "replyText"
-      >;
-      const msg: Extract<QueueMessagePayload, { kind: "channel_reply" }> = {
-        ...template,
-        replyText,
-      };
-      sql.exec(
-        "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
-        randomId("out", 16),
-        JSON.stringify(msg),
-        now,
-      );
+      enqueueChannelReply(sql, row.message_json, replyText, now);
       enqueued++;
     }
   };
@@ -398,57 +382,58 @@ export function noteChannelProgress(t: Agent, runId: string, type: string, data:
 }
 
 export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () => boolean): Promise<void> {
-  const deliveries = t.ctx.storage.sql
+  const sql = t.ctx.storage.sql;
+  const deliveries = sql
     .exec<{ id: string; message_json: string; attempts: number; required: number }>(
       "SELECT id, message_json, attempts, required FROM app_webhook_deliveries WHERE next_attempt_at <= ? ORDER BY next_attempt_at LIMIT 10",
       now,
     )
     .toArray();
-  await Promise.all(
-    deliveries.map(async ({ id, message_json, attempts, required }) => {
-      try {
-        const message = JSON.parse(message_json) as QueueMessagePayload;
-        if (message.kind === "channel_reply") {
-          await deliverChannelReplyMessage(t.env, message);
-        } else if (message.kind === "channel_event") {
-          await getChannelStub(t.env, message.event.channelId).onRunEvent(message.event);
-        } else if (message.kind === "cma_webhook") {
-          await deliverCmaWebhookMessage(t.env, message, attempts + 1);
-        } else {
-          await deliverWebhookMessage(t.env, message, required === 1, attempts + 1);
-        }
-        if (!stopping()) {
-          t.ctx.storage.sql.exec("DELETE FROM app_webhook_deliveries WHERE id = ?", id);
-        }
-      } catch (error) {
-        if (stopping()) return;
-        const delivery = { id, attempt: attempts + 1, code: extractApiError(error)?.code };
-        // required: 1 retries any non-2xx without a cap; 2 (server_errors) retries 5xx/429/transport without a cap
-        // (its other 4xx were final in deliverWebhookMessage); 0 retries 5xx/429/transport up to the cap.
-        if (required === 0 && attempts + 1 >= APP_WEBHOOK_MAX_ATTEMPTS) {
-          console.error({ message: "Outbound delivery dropped after retries", ...delivery });
-          const cfg = t.readConfigOrNull();
-          recordCriticalSignal(t.env.ANALYTICS, "outbound_delivery_dropped", { tenantId: cfg?.tenantId ?? "", agentId: cfg?.id ?? "", detail: `app delivery ${id} after ${delivery.attempt} attempts${delivery.code ? `: ${delivery.code}` : ""}` });
-          t.ctx.storage.sql.exec("DELETE FROM app_webhook_deliveries WHERE id = ?", id);
-          return;
-        }
-        if (attempts === 2) {
-          console.error({ message: "App turn webhook delivery delayed", ...delivery });
-        } else {
-          console.warn({ message: "App turn webhook delivery retry", ...delivery });
-        }
-        const backoffDelay = appWebhookBackoffMs(attempts);
-        const retryAfterMs =
-          error instanceof WebhookRetryableError && error.retryAfterMs !== undefined
-            ? error.retryAfterMs
-            : undefined;
-        const delay = retryAfterMs !== undefined ? Math.max(backoffDelay, retryAfterMs) : backoffDelay;
-        t.ctx.storage.sql.exec(
-          "UPDATE app_webhook_deliveries SET attempts = attempts + 1, next_attempt_at = ? WHERE id = ?",
-          Date.now() + delay,
-          id,
-        );
+  await drainSqlOutbox({
+    sql,
+    table: "app_webhook_deliveries",
+    keyWhere: "id = ?",
+    keyParams: (row) => [row.id],
+    rows: deliveries,
+    now,
+    stopping,
+    deliver: async ({ message_json, required }, attempt) => {
+      const message = JSON.parse(message_json) as QueueMessagePayload;
+      if (message.kind === "channel_reply") {
+        await deliverChannelReplyMessage(t.env, message);
+      } else if (message.kind === "channel_event") {
+        await getChannelStub(t.env, message.event.channelId).onRunEvent(message.event);
+      } else if (message.kind === "cma_webhook") {
+        await deliverCmaWebhookMessage(t.env, message, attempt);
+      } else {
+        await deliverWebhookMessage(t.env, message, required === 1, attempt);
       }
-    }),
-  );
+    },
+    onFailure: ({ id, attempts, required }, attempt, error) => {
+      const delivery = { id, attempt, code: extractApiError(error)?.code };
+      // required: 1 retries any non-2xx without a cap; 2 (server_errors) retries 5xx/429/transport without a cap
+      // (its other 4xx were final in deliverWebhookMessage); 0 retries 5xx/429/transport up to the cap.
+      if (required === 0 && attempt >= APP_WEBHOOK_MAX_ATTEMPTS) {
+        console.error({ message: "Outbound delivery dropped after retries", ...delivery });
+        const cfg = t.readConfigOrNull();
+        recordCriticalSignal(t.env.ANALYTICS, "outbound_delivery_dropped", {
+          tenantId: cfg?.tenantId ?? "",
+          agentId: cfg?.id ?? "",
+          detail: `app delivery ${id} after ${delivery.attempt} attempts${delivery.code ? `: ${delivery.code}` : ""}`,
+        });
+        return "drop";
+      }
+      if (attempts === 2) {
+        console.error({ message: "App turn webhook delivery delayed", ...delivery });
+      } else {
+        console.warn({ message: "App turn webhook delivery retry", ...delivery });
+      }
+      const backoffDelay = outboxBackoffMs(attempts, 256_000);
+      const retryAfterMs =
+        error instanceof WebhookRetryableError && error.retryAfterMs !== undefined
+          ? error.retryAfterMs
+          : undefined;
+      return Date.now() + (retryAfterMs !== undefined ? Math.max(backoffDelay, retryAfterMs) : backoffDelay);
+    },
+  });
 }

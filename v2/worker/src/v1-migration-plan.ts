@@ -3,7 +3,8 @@
 
 import { sha256Hex } from "./crypto.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { lookupCatalogModel, modelRetirement } from "./model-catalog-data.ts";
+import { lookupCatalogModel } from "./model-catalog-data.ts";
+import { modelRetirement } from "./model-ids.ts";
 import type { AgentUpsertInput, BuiltinSuite, Env, McpServerSpec } from "./types.ts";
 
 export const V1_EXPORT_PREFIX = "ops/v1-export/";

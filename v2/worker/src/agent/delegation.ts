@@ -112,6 +112,20 @@ export async function listChildAgents(t: Agent, limit = 1000): Promise<Array<{
 }
 
 /**
+ * Marks a delegated child handle as `archived` in the parent's `children` table so follow-up `send_message` calls
+ * refuse to wake it. Returns whether a row matched.
+ */
+export async function archiveChildAgent(t: Agent, handleId: string): Promise<boolean> {
+  t.ensureSql();
+  const exists = t.ctx.storage.sql
+    .exec<{ id: string }>("SELECT id FROM children WHERE id = ?1 LIMIT 1", handleId)
+    .toArray();
+  if (exists.length === 0) return false;
+  t.ctx.storage.sql.exec("UPDATE children SET status = 'archived' WHERE id = ?1", handleId);
+  return true;
+}
+
+/**
  * Parent side of the outbox: a child run settled, so signal the parked tool call that waits for it.
  *
  * Nothing in pi authenticates a signal, so this does: the message must name this agent's own tenant and a child this

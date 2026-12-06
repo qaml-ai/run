@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { lookupCatalogModel, V2_MODEL_CATALOG, type ModelCostSpec } from "../worker/src/model-catalog-data.ts";
+import { lookupCatalogModel, v2ModelCatalog, type ModelCostSpec } from "../worker/src/model-catalog-data.ts";
 import {
   assertPlatformModelPriced,
   calculatePiCostUsd,
@@ -23,7 +23,7 @@ const DEFAULT_PRICE_COST_1M = 0.5 + 2; // calculatePiCostUsd's silent fallback f
 type SnapshotRow = [id: string, cost: ModelCostSpec];
 
 function currentSnapshot(): SnapshotRow[] {
-  return V2_MODEL_CATALOG.filter((m) => PLATFORM_PROVIDERS.has(m.provider))
+  return v2ModelCatalog().filter((m) => PLATFORM_PROVIDERS.has(m.provider))
     .map((m): SnapshotRow => [m.id, m.cost])
     .sort((a, b) => a[0].localeCompare(b[0]));
 }
@@ -52,7 +52,7 @@ test("platform model prices are pinned: a pi-ai bump that drops or reprices a mo
 });
 
 test("every catalogued platform model resolves to a known, non-default price", () => {
-  for (const m of V2_MODEL_CATALOG) {
+  for (const m of v2ModelCatalog()) {
     const zero = m.cost.input <= 0 && m.cost.output <= 0;
     assert.equal(hasKnownModelPrice(m.id), !zero || modelPriceStatus(m.id) !== "unknown", m.id);
     if (!PLATFORM_PROVIDERS.has(m.provider)) continue;
@@ -116,7 +116,7 @@ test("BYOK, mock, virtual aliases and catalogued models are not blocked by the p
 
 test("guard: no platform model bills $0 unless it is free (an openrouter :free id) or billed from reported cost", () => {
   const offenders: string[] = [];
-  for (const m of V2_MODEL_CATALOG) {
+  for (const m of v2ModelCatalog()) {
     if (!PLATFORM_PROVIDERS.has(m.provider)) continue;
     if (m.cost.input > 0 || m.cost.output > 0) {
       assert.equal(modelPriceStatus(m.id), "priced", m.id);
@@ -162,12 +162,12 @@ test("0-priced and variable OpenRouter routers bill OpenRouter's reported cost, 
   assert.deepEqual(unreported.costPending, { generationId: "gen-123" });
   assert.deepEqual(responseCost("openrouter/openrouter/auto", msg("openrouter/auto", {})), { costUsd: 0, pending: { generationId: null } });
   // A genuinely free :free model stays $0.
-  const freeModel = V2_MODEL_CATALOG.find((m) => m.provider === "openrouter" && m.modelId.endsWith(":free") && m.cost.input === 0);
+  const freeModel = v2ModelCatalog().find((m) => m.provider === "openrouter" && m.modelId.endsWith(":free") && m.cost.input === 0);
   assert.ok(freeModel);
   assert.equal(modelPriceStatus(freeModel.id), "free");
   assert.equal(responseCostUsd(freeModel.id, msg(freeModel.modelId, {})), 0);
   // A 0-priced model off OpenRouter has no cost report to bill from: refused on platform credits.
-  const zeroElsewhere = V2_MODEL_CATALOG.find((m) => m.provider === "gemini" && m.cost.input === 0 && m.cost.output === 0);
+  const zeroElsewhere = v2ModelCatalog().find((m) => m.provider === "gemini" && m.cost.input === 0 && m.cost.output === 0);
   if (zeroElsewhere) {
     assert.equal(modelPriceStatus(zeroElsewhere.id), "unknown", zeroElsewhere.id);
     assert.throws(() => assertPlatformModelPriced(zeroElsewhere.id, false));

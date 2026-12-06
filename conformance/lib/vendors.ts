@@ -190,6 +190,9 @@ const anthropic: Adapter = {
     if (method === "beta.skills.versions.delete" && kind === "skill_version") return "older_skill_version";
     // Only files written by an agent to /mnt/session/outputs/ are downloadable (at Anthropic too).
     if (method === "beta.files.download" && kind === "file") return "output_file";
+    // Archiving a thread needs a child thread (the primary thread cannot be archived, at Anthropic too).
+    if (method === "beta.sessions.threads.archive" && kind === "session") return "multiagent_session";
+    if (method === "beta.sessions.threads.archive" && kind === "thread") return "child_thread";
     return kind;
   },
   fileFor: (method, name) => (method.startsWith("beta.skills.") && !name.endsWith("SKILL.md") ? { content: SKILL_MD, name: "conformance-skill/SKILL.md" } : undefined),
@@ -223,6 +226,29 @@ const anthropic: Adapter = {
       const page = await sdk(fx.client).beta.sessions.threads.list(await fx.get("session"));
       const id = page.data?.[0]?.id;
       if (!id) throw new Error("the session lists no thread");
+      return id;
+    },
+    multiagent_session: async (fx) => {
+      const worker = (await sdk(fx.client).beta.agents.create({ name: "conformance-worker", model: "claude-sonnet-5-5" })).id;
+      const lead = (
+        await sdk(fx.client).beta.agents.create({
+          name: "conformance-lead",
+          model: "claude-sonnet-5-5",
+          multiagent: { type: "multiagent_20261001", subagents: { type: "enabled", predefined_agents: [worker] }, workflows: { type: "disabled" } },
+        })
+      ).id;
+      const session = (await sdk(fx.client).beta.sessions.create({ agent: lead, environment_id: await fx.get("environment") })).id;
+      const slug = `cma_${session}_a0`;
+      await sdk(fx.client).beta.sessions.events.send(session, {
+        events: [{ type: "user.message", content: [{ type: "text", text: `[CALL:delegate {"definition":"${slug}","prompt":"Reply with done."}]` }] }],
+      });
+      await waitFor(async () => (await sdk(fx.client).beta.sessions.retrieve(session)).status === "idle", "the multiagent session to go idle after delegating");
+      return session;
+    },
+    child_thread: async (fx) => {
+      const page = await sdk(fx.client).beta.sessions.threads.list(await fx.get("multiagent_session"));
+      const id = page.data?.find((t: { parent_thread_id?: string | null }) => t.parent_thread_id !== null)?.id;
+      if (!id) throw new Error("the multiagent session lists no child thread");
       return id;
     },
     vault: async (fx) => (await sdk(fx.client).beta.vaults.create({ display_name: "conformance" })).id,
@@ -335,7 +361,7 @@ const openai: Adapter = {
     credential_id: "credential",
   },
   positional: {},
-  keys: { vault_ids: "vault" },
+  keys: { vault_ids: "vault", file_id: "file" },
   formats: {
     model: (v) => (v === "model" || v === "string" || v === "x" ? OPENAI_MODEL : undefined),
     mcp_server_url: url,
@@ -345,7 +371,7 @@ const openai: Adapter = {
     expression: (v) => (v === "x" || v === "expression" || v === "string" ? "0 9 * * 1-5" : undefined),
     expires_at: (v) => (v === "expires_at" ? "2030-01-01T00:00:00Z" : undefined),
     resource: (v) => (v === "resource" ? "https://mcp.example.com/mcp" : undefined),
-    path: (v) => (v === "path" ? "/workspace/conformance.txt" : undefined),
+    path: (v) => (v === "path" ? "/workspace/data" : v === "x" ? "/workspace/data/conformance.txt" : undefined),
     page: (v) => (v === "page" ? DROP : undefined),
     after: (v) => (v === "after" ? DROP : undefined),
     before: (v) => (v === "before" ? DROP : undefined),
@@ -353,6 +379,7 @@ const openai: Adapter = {
   prime: {
     "beta.agents.list": "agent",
     "beta.agents.environments.list": "environment",
+    "beta.agents.environments.files.list": "environment_file",
     "beta.agents.environments.templates.list": "environment_template",
     "beta.agents.sessions.list": "session",
     "beta.agents.sessions.artifacts.list": "artifact",
@@ -380,7 +407,10 @@ const openai: Adapter = {
   },
   recipes: {
     agent: async (fx) => (await sdk(fx.client).beta.agents.create({ model: OPENAI_MODEL, name: "conformance" })).id,
+    file: async (fx) => (await (fx.client as { files: { create: (p: unknown) => Promise<{ id: string }> } }).files.create({ file: await openaiToFile(Buffer.from("conformance\n"), "notes.txt"), purpose: "user_data" })).id,
     environment: async (fx) => (await sdk(fx.client).beta.agents.environments.create({ environment: { type: "openai_hosted" } })).id,
+    environment_file: async (fx) =>
+      (await sdk(fx.client).beta.agents.environments.files.create(await fx.get("environment"), { type: "inline", path: "/workspace/data/conformance.txt", data: Buffer.from("conformance\n").toString("base64") })).path,
     environment_template: async (fx) => (await sdk(fx.client).beta.agents.environments.templates.create({ name: "conformance" })).id,
     session: async (fx) => (await sdk(fx.client).beta.agents.sessions.create({ agent_id: await fx.get("agent"), environment: { type: "none" } })).id,
     vault: async (fx) => (await sdk(fx.client).beta.agents.vaults.create({ name: "conformance" })).id,

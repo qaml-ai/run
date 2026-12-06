@@ -91,7 +91,6 @@ const KNOWN_STATUS_MISMATCHES: Record<string, number[]> = {
   model_unavailable: [409],
   ops_window_not_rolled_up: [503],
   realtime_unpriced: [500],
-  spend_limit_exceeded: [400],
   stripe_unavailable: [502],
 };
 

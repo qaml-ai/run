@@ -51,12 +51,6 @@ export class AgentDO extends DurableObject<Env> {
   private runWaiters = new Map<string, Array<(rec: RunRecord) => void>>();
   private lastDreamedSeq = 0;
   private lastIdleCompactedSeq = 0;
-  private dreamFailures = 0;
-  private dreamFailedSeq = 0;
-  private dreamRetryAfter = 0;
-  private idleCompactionFailures = 0;
-  private idleCompactionFailedSeq = 0;
-  private idleCompactionRetryAfter = 0;
   private lastEventSeq = 0;
   private eventSeqReservedUntil = 0;
   private eventSeqLoaded = false;
@@ -69,7 +63,7 @@ export class AgentDO extends DurableObject<Env> {
   private periodicRanInAlarm = false;
   /** The object's one alarm, shared by pi's wake and camelRun's periodic and maintenance jobs. */
   private readonly alarmJobs = new AlarmJobs(this.ctx.storage, {
-    onDrop: (job, failures, error) => storage.reportAlarmJobFailure(agent(this), "alarm_job_dropped", job, failures, error),
+    onDrop: (job, failures, error) => maintenance.onAlarmJobDropped(agent(this), job, failures, error),
     onRepeatedFailure: (job, failures, error) => storage.reportAlarmJobFailure(agent(this), "alarm_job_failing", job, failures, error),
   });
   private ensurePiEngine(): PiAgentEngine { return storage.ensurePiEngine(agent(this)); }
@@ -116,7 +110,7 @@ export class AgentDO extends DurableObject<Env> {
   protected flushRunReports(): Promise<void> { return runs.flushRunReports(agent(this)); }
   private scheduleNextAlarm(): Promise<void> { return maintenance.scheduleNextAlarm(agent(this)); }
   override alarm(): Promise<void> { return maintenance.alarm(agent(this)); }
-  private runDreamJob(): Promise<void> { return maintenance.runDreamJob(agent(this)); }
+  private runDreamJob(payload?: unknown): Promise<void> { return maintenance.runDreamJob(agent(this), payload); }
   private runIdleCompactionJob(payload: unknown): Promise<void> { return maintenance.runIdleCompactionJob(agent(this), payload); }
   private runPeriodicTasks(): Promise<void> { return maintenance.runPeriodicTasks(agent(this)); }
   initAgent(incoming: lifecycle.InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }): ReturnType<typeof lifecycle.initAgent> { return lifecycle.initAgent(agent(this), incoming, initialRun); }
@@ -144,6 +138,7 @@ export class AgentDO extends DurableObject<Env> {
   private mayHaveParkedWaits = true;
   private mayHaveParentNotifications = true;
   listChildAgents(limit = 1000): ReturnType<typeof delegation.listChildAgents> { return delegation.listChildAgents(agent(this), limit); }
+  archiveChildAgent(handleId: string): ReturnType<typeof delegation.archiveChildAgent> { return delegation.archiveChildAgent(agent(this), handleId); }
   deliverChildRunSettled(msg: Parameters<typeof delegation.deliverChildRunSettled>[1]): ReturnType<typeof delegation.deliverChildRunSettled> { return delegation.deliverChildRunSettled(agent(this), msg); }
   appendPassiveNote(text: string, meta?: Record<string, unknown>): Promise<{ ok: true }> { return runs.appendPassiveNote(agent(this), text, meta); }
   getRun(runId: string, byIdempotencyKey = false): Promise<RunRecord> { return runs.getRun(agent(this), runId, byIdempotencyKey); }

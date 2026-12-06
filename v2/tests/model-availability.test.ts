@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { lookupCatalogModel, V2_MODEL_CATALOG } from "../worker/src/model-catalog-data.ts";
+import { lookupCatalogModel, v2ModelCatalog } from "../worker/src/model-catalog-data.ts";
 import {
   modelUnavailableReason,
   PLATFORM_KEY_REFUSED_IDS,
@@ -29,7 +29,7 @@ const reason = (id: string, env = PLATFORM_ENV, configured: Set<string> = none, 
   modelUnavailableReason(entry(id), env, configured, scope);
 
 test(":batch variants are never offered", () => {
-  const batch = V2_MODEL_CATALOG.filter((m) => m.modelId.endsWith(":batch"));
+  const batch = v2ModelCatalog().filter((m) => m.modelId.endsWith(":batch"));
   assert.ok(batch.length > 0);
   for (const m of batch) assert.equal(modelUnavailableReason(m, PLATFORM_ENV, new Set(["openrouter"]), null), "batch_only");
 });
@@ -61,7 +61,7 @@ test("key reasons: tenant key, platform key missing, key scope, providers the pl
   assert.equal(reason("openai/gpt-5", {} as never, new Set(["openai-responses"])), undefined);
   assert.equal(reason("openai/gpt-5", PLATFORM_ENV, none, "scope-a"), "scope_excludes_platform");
   assert.equal(reason("openai/gpt-5", PLATFORM_ENV, new Set(["openai"]), "scope-a"), undefined);
-  const xai = V2_MODEL_CATALOG.find((m) => m.provider === "xai");
+  const xai = v2ModelCatalog().find((m) => m.provider === "xai");
   assert.ok(xai);
   assert.equal(modelUnavailableReason(xai, PLATFORM_ENV, none, null), "no_tenant_key");
   assert.equal(modelUnavailableReason(xai, PLATFORM_ENV, new Set(["xai"]), null), undefined);
@@ -70,7 +70,7 @@ test("key reasons: tenant key, platform key missing, key scope, providers the pl
 });
 
 test("a 0-priced model only the platform key could serve, with no reported cost to bill from, is unpriced", () => {
-  const zero = V2_MODEL_CATALOG.find((m) => m.provider === "gemini" && m.cost.input === 0 && m.cost.output === 0);
+  const zero = v2ModelCatalog().find((m) => m.provider === "gemini" && m.cost.input === 0 && m.cost.output === 0);
   assert.ok(zero, "the catalog has a 0-priced Gemini model (gemma)");
   assert.equal(modelUnavailableReason(zero, PLATFORM_ENV, none, null), "unpriced");
   assert.equal(modelUnavailableReason(zero, PLATFORM_ENV, new Set(["gemini"]), null), undefined, "BYOK is not billed");
@@ -92,7 +92,7 @@ test("OpenRouter ids missing from the live list are not offered; without a cache
 });
 
 test("guard: every model offered on platform keys has a price to bill", () => {
-  for (const m of V2_MODEL_CATALOG) {
+  for (const m of v2ModelCatalog()) {
     if (modelUnavailableReason(m, PLATFORM_ENV, none, null)) continue;
     assert.notEqual(modelPriceStatus(m.id), "unknown", m.id);
     if (m.cost.input <= 0 && m.cost.output <= 0) {

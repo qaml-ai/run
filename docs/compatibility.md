@@ -8,8 +8,8 @@ a local camelRun Worker on every CI run (`conformance/`).
 
 | API | SDK | Pass | Fail | Unsupported | Total | % |
 |---|---|---:|---:|---:|---:|---:|
-| Claude Managed Agents API | `@anthropic-ai/sdk` 1.17.0 | 150 | 0 | 50 | 200 | 75.0% |
-| OpenAI Agents API | `openai` 7.69.0 | 85 | 0 | 3 | 88 | 96.6% |
+| Claude Managed Agents API | `@anthropic-ai/sdk` 1.17.0 | 152 | 0 | 48 | 200 | 76.0% |
+| OpenAI Agents API | `openai` 7.69.0 | 88 | 0 | 0 | 88 | 100.0% |
 | Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.1.0 | 38 | 0 | 10 | 48 | 79.2% |
 
 ## How it is measured
@@ -48,7 +48,7 @@ Other vendor material:
 
 ## Claude Managed Agents API
 
-**150/200 cases pass (75.0%)**: 0 fail, 50 unsupported.
+**152/200 cases pass (76.0%)**: 0 fail, 48 unsupported.
 SDK `@anthropic-ai/sdk` 1.17.0; cases from [anthropics/anthropic-sdk-typescript](https://github.com/anthropics/anthropic-sdk-typescript) `tests/api-resources/beta` at `sdk-v1.17.0` (`e63850c48d27`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
@@ -67,7 +67,7 @@ SDK `@anthropic-ai/sdk` 1.17.0; cases from [anthropics/anthropic-sdk-typescript]
 | `sessions` | 11 | 0 | 0 | 11 | 100.0% |
 | `sessions.events` | 6 | 0 | 0 | 6 | 100.0% |
 | `sessions.resources` | 10 | 0 | 0 | 10 | 100.0% |
-| `sessions.threads` | 8 | 0 | 2 | 10 | 80.0% |
+| `sessions.threads` | 10 | 0 | 0 | 10 | 100.0% |
 | `skills` | 8 | 0 | 0 | 8 | 100.0% |
 | `skills.versions` | 9 | 0 | 0 | 9 | 100.0% |
 | `tunnels` | 0 | 0 | 18 | 18 | 0.0% |
@@ -85,7 +85,6 @@ None.
 - Ruby gem packages: the sandbox image has no Ruby: 1 case: `beta.environments.create`.
 - Self-hosted environments and their work queues: camelRun runs tools in its own containers: 16 cases: `beta.environments.work.retrieve`, `beta.environments.work.update`, `beta.environments.work.list`, `beta.environments.work.ack`, `beta.environments.work.heartbeat`, `beta.environments.work.poll`, `beta.environments.work.stats`, `beta.environments.work.stop`.
 - Redacting a memory version: a memory store's history is camelFS commits, which camelRun cannot rewrite: 2 cases: `beta.memoryStores.memoryVersions.redact`.
-- Archiving a thread needs a subagent thread (the primary thread cannot be archived, at Anthropic too); the mock model does not spawn subagents: 2 cases: `beta.sessions.threads.archive`.
 - Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking: 18 cases: `beta.tunnels.certificates.create`, `beta.tunnels.certificates.retrieve`, `beta.tunnels.certificates.list`, `beta.tunnels.certificates.archive`, `beta.tunnels.create`, `beta.tunnels.retrieve`, `beta.tunnels.list`, `beta.tunnels.archive`, `beta.tunnels.revealToken`, `beta.tunnels.rotateToken`.
 
 ### Passing by refusing an invalid example
@@ -99,7 +98,7 @@ The vendor's own API refuses these examples (its documented rules); camelRun ref
 
 ## OpenAI Agents API
 
-**85/88 cases pass (96.6%)**: 0 fail, 3 unsupported.
+**88/88 cases pass (100.0%)**: 0 fail, 0 unsupported.
 SDK `openai` 7.69.0; cases from [openai/openai-node](https://github.com/openai/openai-node) `tests/api-resources/beta/agents` at `v7.69.0` (`2609a51c1d66`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
@@ -108,7 +107,7 @@ SDK `openai` 7.69.0; cases from [openai/openai-node](https://github.com/openai/o
 | `automations` | 9 | 0 | 0 | 9 | 100.0% |
 | `automations.invocations` | 4 | 0 | 0 | 4 | 100.0% |
 | `environments` | 5 | 0 | 0 | 5 | 100.0% |
-| `environments.files` | 0 | 0 | 3 | 3 | 0.0% |
+| `environments.files` | 3 | 0 | 0 | 3 | 100.0% |
 | `environments.templates` | 8 | 0 | 0 | 8 | 100.0% |
 | `sessions` | 8 | 0 | 0 | 8 | 100.0% |
 | `sessions.artifacts` | 5 | 0 | 0 | 5 | 100.0% |
@@ -126,7 +125,7 @@ None.
 
 ### Unsupported
 
-- Uploading files to a stored environment before a session uses it: camelRun does not prewarm a sandbox for a stored environment: 3 cases: `beta.agents.environments.files.create`, `beta.agents.environments.files.list`.
+None.
 
 ### Passing by refusing an invalid example
 

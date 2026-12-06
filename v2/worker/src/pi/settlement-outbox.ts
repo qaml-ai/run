@@ -1,8 +1,10 @@
 import { logSettlementFailure, type SettleUsageInput } from "../settlement.ts";
+import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import type { Env } from "../types.ts";
-import { accrueAgentTime, calculateAgentTimeCostUsd, calculateVmCostUsd, concreteModelId } from "./models.ts";
+import { accrueAgentTime, calculateAgentTimeCostUsd, calculateVmCostUsd } from "./models.ts";
+import { concreteModelId } from "../model-ids.ts";
 
 /**
  * AgentDO settlement outbox.
@@ -65,7 +67,7 @@ export const SETTLEMENT_MAX_BACKOFF_MS = 3_600_000;
 export const SETTLEMENT_STUCK_ATTEMPTS = 12;
 
 export function settlementBackoffMs(attempts: number): number {
-  return Math.min(SETTLEMENT_MAX_BACKOFF_MS, 1_000 * 2 ** Math.min(Math.max(0, attempts), SETTLEMENT_MAX_BACKOFF_EXPONENT));
+  return outboxBackoffMs(attempts, SETTLEMENT_MAX_BACKOFF_MS);
 }
 
 /**
@@ -303,40 +305,34 @@ async function deliverSettlementRows(
   now: number,
   stopping: () => boolean,
 ): Promise<void> {
-  if (rows.length === 0) return;
-  for (const row of rows) {
-    sql.exec(
-      "UPDATE settlements SET next_attempt_at = ?1, attempts = attempts + 1 WHERE ref_id = ?2",
-      now + SETTLEMENT_CLAIM_MS,
-      row.ref_id,
-    );
-  }
-  await Promise.all(
-    rows.map(async (row) => {
+  await drainSqlOutbox({
+    sql,
+    table: "settlements",
+    keyWhere: "ref_id = ?",
+    keyParams: (row) => [row.ref_id],
+    rows,
+    now,
+    stopping,
+    claimMs: SETTLEMENT_CLAIM_MS,
+    deliver: (row) => deliverSettlement(env, parseRow(row), sql, stopping),
+    onFailure: (row, attempt, error) => {
       const owed = parseRow(row);
-      const attempt = row.attempts + 1;
-      try {
-        await deliverSettlement(env, owed, sql, stopping);
-        if (!stopping()) sql.exec("DELETE FROM settlements WHERE ref_id = ?1", row.ref_id);
-      } catch (error) {
-        if (stopping()) return;
-        const nextAttemptAt = Date.now() + settlementBackoffMs(attempt);
-        sql.exec("UPDATE settlements SET next_attempt_at = ?1 WHERE ref_id = ?2", nextAttemptAt, row.ref_id);
-        logSettlementFailure({
-          // `attempts` only grows, so the stuck report fires exactly once per row; hourly retries continue.
-          event: attempt === SETTLEMENT_STUCK_ATTEMPTS ? "settlement_stuck" : "settlement_retry_scheduled",
-          source: `agent:${owed.kind}`,
-          tenantId: owed.tenantId,
-          refId: owed.refId,
-          costUsd: owed.input.costUsd,
-          attempt,
-          nextAttemptAt,
-          error,
-          analytics: env.ANALYTICS,
-        });
-      }
-    }),
-  );
+      const nextAttemptAt = Date.now() + settlementBackoffMs(attempt);
+      logSettlementFailure({
+        // `attempts` only grows, so the stuck report fires exactly once per row; hourly retries continue.
+        event: attempt === SETTLEMENT_STUCK_ATTEMPTS ? "settlement_stuck" : "settlement_retry_scheduled",
+        source: `agent:${owed.kind}`,
+        tenantId: owed.tenantId,
+        refId: owed.refId,
+        costUsd: owed.input.costUsd,
+        attempt,
+        nextAttemptAt,
+        error,
+        analytics: env.ANALYTICS,
+      });
+      return nextAttemptAt;
+    },
+  });
 }
 
 /**

@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ImageContent, TextContent } from "@earendil-works/pi-ai";
 import {
   AgentDoc,
   CompactionTask,
@@ -32,10 +32,10 @@ import {
   type Tx,
 } from "@earendil-works/pi-durable";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
+import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import {
   capOversizedToolResults,
   estimateRequestTokens,
-  fitsSingleSummaryRequest,
   summarizeBounded,
   summaryMaxOutputTokens,
 } from "./bounded-compaction.ts";
@@ -95,9 +95,6 @@ import { combineWebTools } from "../lib/web-tool-policy.ts";
 import { ChildRunSettled } from "./park-signals.ts";
 import type {
   AgentConfig,
-  AgentUpsertInput,
-  BuiltinSuite,
-  CompactOnIdleConfig,
   Env,
   McpServerSpec,
   RpcStub,
@@ -105,7 +102,8 @@ import type {
 import { createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
-import { concreteModelId, responseCost, wasReasoningRetried } from "./models.ts";
+import { createProviderRequestHook, responseCost, wasReasoningRetried } from "./models.ts";
+import { concreteModelId } from "../model-ids.ts";
 import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
 
 function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
@@ -118,31 +116,78 @@ function getAgentStub(env: Env, agentId: string): RpcStub<AgentDO> {
 
 // ---- Helpers ----
 
-function textOutput(value: unknown): ToolExecutionResult {
-  if (typeof value === "string") {
-    return { output: [{ type: "text", text: value }] };
-  }
+/** Normalize a tool's return value (string, JSON, or `{ content: [...] }`) to `ToolExecutionResult`, annotating images with `[image W×H]`. */
+export function formatToolOutput(
+  result: unknown,
+  opts?: { structuredOutput?: boolean; isError?: boolean },
+): ToolExecutionResult {
   if (
-    value &&
-    typeof value === "object" &&
-    "content" in value &&
-    Array.isArray((value as { content: unknown }).content)
+    result &&
+    typeof result === "object" &&
+    "content" in result &&
+    Array.isArray((result as { content: unknown }).content)
   ) {
-    const blocks = (value as { content: Array<Record<string, unknown>> }).content
-      .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === "object"))
-      .map((b) => {
-        if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
-          return { type: "image" as const, data: b.data, mimeType: b.mimeType };
-        }
-        return { type: "text" as const, text: typeof b.text === "string" ? b.text : JSON.stringify(b) };
-      });
-    return { output: blocks };
+    const blocks: Array<TextContent | ImageContent> = [];
+    const imageDims: string[] = [];
+    for (const raw of (result as { content: unknown[] }).content) {
+      if (!raw || typeof raw !== "object") continue;
+      const b = raw as Record<string, unknown>;
+      if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
+        const hdr = imageHeader(Buffer.from(b.data, "base64"));
+        if (hdr) imageDims.push(`[image ${hdr.width}×${hdr.height}]`);
+        blocks.push({ type: "image", mimeType: b.mimeType, data: b.data });
+      } else {
+        blocks.push({
+          type: "text",
+          text: typeof b.text === "string" ? b.text : JSON.stringify(b),
+        });
+      }
+    }
+    if (imageDims.length > 0) {
+      const dims = imageDims.join("\n");
+      const firstTextIdx = blocks.findIndex((b) => b.type === "text");
+      if (firstTextIdx >= 0) {
+        const prev = blocks[firstTextIdx] as TextContent;
+        blocks[firstTextIdx] = { type: "text", text: prev.text ? `${prev.text}\n${dims}` : dims };
+      } else {
+        blocks.unshift({ type: "text", text: dims });
+      }
+    }
+    return { output: blocks, ...(opts?.isError ? { isError: true } : {}) };
   }
-  return { output: [{ type: "text", text: JSON.stringify(value ?? null) }] };
+  const text = typeof result === "string" ? result : JSON.stringify(result ?? null);
+  return {
+    output: [{ type: "text", text }],
+    ...(opts?.structuredOutput ? { structuredOutput: toJsonValue(result) } : {}),
+    ...(opts?.isError ? { isError: true } : {}),
+  };
 }
 
 function toJsonValue(value: unknown): JsonValue {
   return JSON.parse(JSON.stringify(value ?? null)) as JsonValue;
+}
+
+async function writeRepoCommit(
+  opts: {
+    cfs: CamelFsClient;
+    repoId: string;
+    lineage: string;
+    branch: string;
+    agentId: string;
+    onFilesChanged?: (files: string[]) => void;
+    onRepoCommit?: (repoId: string, commit: string) => void | Promise<void>;
+  },
+  write: { message: string; puts?: Array<{ path: string; base64: string; mode?: number }>; deletes?: string[] },
+) {
+  const out = await opts.cfs.write(opts.lineage, {
+    ref: opts.branch,
+    holder: opts.agentId,
+    author: `agent:${opts.agentId}`,
+    ...write,
+  });
+  opts.onFilesChanged?.(out.changed);
+  await opts.onRepoCommit?.(opts.repoId, out.commit);
+  return out;
 }
 
 export function createCamelRunImageStorageExtension(tenantId: string, bucket?: R2Bucket): Extension {
@@ -181,8 +226,8 @@ export function createCamelRunImageStorageExtension(tenantId: string, bucket?: R
 
 export interface CamelRunCodingExtensionOptions {
   images?: ImagesBinding;
-  /** Optional historical-commit file reader for `read({ path, at })`. */
-  readAtCommit?: (path: string, at: string) => Promise<string>;
+  /** Optional execution environment factory scoped to a commit/ref for `read({ path, at })`. */
+  envAt?: (at: string) => ExecutionEnv;
 }
 
 function formatBoundedLineRange(
@@ -205,7 +250,7 @@ function formatBoundedLineRange(
     throw new Error(`read: end_line (${requestedEnd}) must be >= start_line (${startLine})`);
   }
   if (totalLines === 0 || startLine > totalLines) {
-    return textOutput({
+    return formatToolOutput({
       path,
       content: "",
       totalLines,
@@ -248,7 +293,7 @@ function formatBoundedLineRange(
     usedBytes += chunkBytes;
     actualEndLine = lineNo;
   }
-  return textOutput({
+  return formatToolOutput({
     path,
     content: formattedLines.join("\n"),
     totalLines,
@@ -291,77 +336,17 @@ export function createCamelRunCodingExtension(
     api: ToolExecutionApi,
     context: Context,
   ) => {
+    const at = args.at?.trim();
+    const env = at && options?.envAt ? options.envAt(at) : api.env;
     if (args.start_line !== undefined || args.end_line !== undefined) {
-      let fullText: string;
-      if (args.at && options?.readAtCommit) {
-        fullText = await options.readAtCommit(args.path, args.at);
-      } else {
-        if (!api.env) throw new Error("No execution environment available");
-        const absRes = await api.env.absolutePath(args.path, context);
-        if (!absRes.ok) throw absRes.error;
-        const readRes = await api.env.readTextFile(absRes.value, context);
-        if (!readRes.ok) throw readRes.error;
-        fullText = readRes.value;
-      }
-      return formatBoundedLineRange(args.path, fullText, args.start_line, args.end_line, args.limit);
+      if (!env) throw new Error("No execution environment available");
+      const absRes = await env.absolutePath(args.path, context);
+      if (!absRes.ok) throw absRes.error;
+      const readRes = await env.readTextFile(absRes.value, context);
+      if (!readRes.ok) throw readRes.error;
+      return formatBoundedLineRange(args.path, readRes.value, args.start_line, args.end_line, args.limit);
     }
-    if (args.at && options?.readAtCommit) {
-      const fullText = await options.readAtCommit(args.path, args.at);
-      const allLines = fullText.split("\n");
-      const totalFileLines = allLines.length;
-      const startLine = args.offset !== undefined ? Math.max(1, Math.floor(args.offset)) : 1;
-      if (startLine > totalFileLines) {
-        return {
-          output: [{ type: "text" as const, text: "" }],
-          diagnostics: [
-            {
-              severity: "info" as const,
-              code: "offset_beyond_eof",
-              message: `Offset ${startLine} is beyond end of file (${totalFileLines} lines total).`,
-            },
-          ],
-        };
-      }
-      const MAX_LINES = 2_000;
-      const MAX_BYTES = 50 * 1024;
-      const maxLines =
-        typeof args.limit === "number" && Number.isFinite(args.limit) && args.limit > 0
-          ? Math.min(Math.floor(args.limit), MAX_LINES)
-          : MAX_LINES;
-      const encoder = new TextEncoder();
-      const keptLines: string[] = [];
-      let usedBytes = 0;
-      let truncatedByBytes = false;
-      const sliceEnd = Math.min(totalFileLines, startLine - 1 + maxLines);
-      for (let i = startLine - 1; i < sliceEnd; i++) {
-        const line = allLines[i]!;
-        const lineBytes = encoder.encode(line).byteLength + (keptLines.length > 0 ? 1 : 0);
-        if (usedBytes + lineBytes > MAX_BYTES) {
-          truncatedByBytes = true;
-          break;
-        }
-        keptLines.push(line);
-        usedBytes += lineBytes;
-      }
-      const endLine = startLine + keptLines.length - 1;
-      const hasMore = startLine - 1 + keptLines.length < totalFileLines;
-      if (!truncatedByBytes && !hasMore) {
-        return { output: [{ type: "text" as const, text: keptLines.join("\n") }] };
-      }
-      const nextOffset = Math.max(startLine, endLine + 1);
-      const limitNote = truncatedByBytes ? " (50.0KB limit)" : "";
-      return {
-        output: [{ type: "text" as const, text: keptLines.join("\n") }],
-        diagnostics: [
-          {
-            severity: "info" as const,
-            code: "truncated",
-            message: `Showing lines ${startLine}-${Math.max(startLine, endLine)} of ${totalFileLines}${limitNote}. Use offset=${nextOffset} to continue.`,
-          },
-        ],
-      };
-    }
-    return base.execute(args as never, api as never, context);
+    return base.execute(args as never, (env === api.env ? api : { ...api, env }) as never, context);
   };
 
   // Use native `wrapTool` to extend `read` with `at` historical reads & `start_line`/`end_line`
@@ -472,7 +457,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
         recursive: args.recursive !== undefined ? args.recursive : true,
         glob: args.glob,
       });
-      return textOutput(out);
+      return formatToolOutput(out);
     },
   });
 
@@ -496,7 +481,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
         pathPrefix: args.pathPrefix,
         maxMatches: args.maxMatches ?? 100,
       });
-      return textOutput(out);
+      return formatToolOutput(out);
     },
   });
 
@@ -511,19 +496,14 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       { open: true },
     ),
     async execute(args) {
-      const { repoId, lineage, branch } = await options.ensureRepo();
+      const repo = await options.ensureRepo();
       const path = normalizeRepoPath(args.path);
       assertWorkspaceWritable(options.getWorkspaceAccess?.(), { deletes: [path] });
-      const out = await getCfs().write(lineage, {
-        ref: branch,
-        holder: options.agentId,
-        author: `agent:${options.agentId}`,
-        message: args.message ?? `delete ${path}`,
-        deletes: [path],
-      });
-      options.onFilesChanged?.(out.changed);
-      await options.onRepoCommit?.(repoId, out.commit);
-      return textOutput(out);
+      const out = await writeRepoCommit(
+        { cfs: getCfs(), ...repo, ...options },
+        { message: args.message ?? `delete ${path}`, deletes: [path] },
+      );
+      return formatToolOutput(out);
     },
   });
 
@@ -550,7 +530,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
         commit: head.commit,
         holder: options.agentId,
       });
-      return textOutput(out);
+      return formatToolOutput(out);
     },
   });
 
@@ -577,7 +557,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
         message: args.message ?? "restore checkpoint",
       });
       await options.onRepoCommit?.(repoId, out.commit);
-      return textOutput(out);
+      return formatToolOutput(out);
     },
   });
 
@@ -596,7 +576,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
         ref: branch,
         limit: args.limit ?? 20,
       });
-      return textOutput(out);
+      return formatToolOutput(out);
     },
   });
 
@@ -626,7 +606,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
         maxBytes: args.maxBytes,
         contextLines: args.contextLines,
       });
-      return textOutput(out);
+      return formatToolOutput(out);
     },
   });
 
@@ -736,15 +716,10 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       }
       recordUsage();
 
-      const out = await cfs.write(lineage, {
-        ref: branch,
-        holder: options.agentId,
-        author: `agent:${options.agentId}`,
-        message: `render ${path}`,
-        puts: [{ path, base64: image.data, mode: 0o644 }],
-      });
-      options.onFilesChanged?.(out.changed);
-      await options.onRepoCommit?.(repoId, out.commit);
+      const out = await writeRepoCommit(
+        { cfs, repoId, lineage, branch, ...options },
+        { message: `render ${path}`, puts: [{ path, base64: image.data, mode: 0o644 }] },
+      );
 
       const fallbackNote = image.fallbackScripts && image.fallbackScripts.length > 0
         ? ` (fallbackScripts: ${image.fallbackScripts.join(", ")})`
@@ -819,7 +794,7 @@ export function createCamelRunSkillsExtension(options: CamelRunSkillsExtensionOp
         start_line: args.start_line,
         end_line: args.end_line,
       });
-      return textOutput(result);
+      return formatToolOutput(result);
     },
   });
 
@@ -842,7 +817,7 @@ export function createCamelRunSkillsExtension(options: CamelRunSkillsExtensionOp
         skill: args.skill,
         max_results: args.max_results,
       });
-      return textOutput(result);
+      return formatToolOutput(result);
     },
   });
 
@@ -1318,6 +1293,21 @@ export function createCamelRunBillingExtension(
     return { exceeded: spentUsd >= spendLimitUsd, spentUsd, spendLimitUsd };
   };
 
+  const emitSpendLimitExceeded = async (
+    api: Pick<HookApi, "conversationId" | "taskId">,
+    spend: { spentUsd: number; spendLimitUsd: number },
+  ) => {
+    await options.onSpendLimitExceeded?.({
+      conversationId: api.conversationId,
+      taskId: api.taskId,
+      spentUsd: spend.spentUsd,
+      spendLimitUsd: spend.spendLimitUsd,
+      code: "run_spend_limit_exceeded",
+    });
+  };
+
+  const providerRequestHook = createProviderRequestHook();
+
   return defineExtension({
     name: "camelrun-billing",
     hooks: [
@@ -1333,13 +1323,7 @@ export function createCamelRunBillingExtension(
             return capped ? { messages: capped } : undefined;
           }
 
-          await options.onSpendLimitExceeded?.({
-            conversationId: api.conversationId,
-            taskId: api.taskId,
-            spentUsd: check.spentUsd,
-            spendLimitUsd: check.spendLimitUsd,
-            code: "run_spend_limit_exceeded",
-          });
+          await emitSpendLimitExceeded(api, check);
 
           if (options.abortTask) {
             // `abortTask` commits the abort mark (which aborts `context.abortSignal`) and then
@@ -1405,22 +1389,14 @@ export function createCamelRunBillingExtension(
                 if (!existing) {
                   totals[usageKey] = JSON.parse(JSON.stringify(u));
                 } else {
-                  existing.input += u.input;
-                  existing.output += u.output;
-                  existing.cacheRead += u.cacheRead;
-                  existing.cacheWrite += u.cacheWrite;
-                  existing.totalTokens += u.totalTokens;
-                  if (u.cacheWrite1h !== undefined) {
-                    existing.cacheWrite1h = (existing.cacheWrite1h ?? 0) + u.cacheWrite1h;
+                  for (const k of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) {
+                    existing[k] += u[k];
                   }
-                  if (u.reasoning !== undefined) {
-                    existing.reasoning = (existing.reasoning ?? 0) + u.reasoning;
+                  if (u.cacheWrite1h !== undefined) existing.cacheWrite1h = (existing.cacheWrite1h ?? 0) + u.cacheWrite1h;
+                  if (u.reasoning !== undefined) existing.reasoning = (existing.reasoning ?? 0) + u.reasoning;
+                  for (const k of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
+                    existing.cost[k] += u.cost[k];
                   }
-                  existing.cost.input += u.cost.input;
-                  existing.cost.output += u.cost.output;
-                  existing.cost.cacheRead += u.cost.cacheRead;
-                  existing.cost.cacheWrite += u.cost.cacheWrite;
-                  existing.cost.total += u.cost.total;
                 }
                 return undefined;
               }, context);
@@ -1428,48 +1404,19 @@ export function createCamelRunBillingExtension(
             await options.onUsageRecorded?.(billingEvent);
           };
 
-          // pi-durable's own summarizer sends everything before the cut in one request. When that request could be
-          // larger than the window (a long or imported thread, huge messages or tool-call arguments), summarize in
-          // bounded chunks instead, on the same model; otherwise leave it to pi (undefined).
           const hint = options.compactionHint?.(compaction.entries) || "";
-          // pi's own summarizer can't carry the hint: with one, camelRun writes the summary.
-          const fitsDefault = !hint && fitsSingleSummaryRequest(compaction.messages, model);
-          // The run's spend limit before every summary request after the first check (a chunk, a retry, pi's own).
-          const assertSpendLeft = async () => {
-            const spend = await checkSpendExceeded(api, context);
-            if (!spend.exceeded) return;
-            await options.onSpendLimitExceeded?.({
-              conversationId: api.conversationId,
-              taskId: api.taskId,
-              spentUsd: spend.spentUsd,
-              spendLimitUsd: spend.spendLimitUsd,
-              code: "run_spend_limit_exceeded",
-            });
-            throw new SpendLimitExceededError(spend.spentUsd, spend.spendLimitUsd);
-          };
           // A hook that throws is reported and skipped by pi, which then runs its own summarizer over the whole
           // history: a failure declines instead, and says so to the caller (idle and manual compaction report it).
           const declineFailed = (err: unknown) => {
-            const spend = err instanceof SpendLimitExceededError;
             options.onCompactionFailed?.({
               conversationId: api.conversationId,
               taskId: api.taskId,
-              reason: spend ? "spend_limit_exceeded" : "summary_failed",
+              reason: err instanceof SpendLimitExceededError ? "spend_limit_exceeded" : "summary_failed",
               message: err instanceof Error ? err.message : String(err),
             });
             return { kind: "decline" as const };
           };
           const bounded = async () => {
-            if (fitsDefault) {
-              // pi's single request fits: it summarizes, unless the responses so far used up the run's limit.
-              if (responses === 0) return undefined;
-              try {
-                await assertSpendLeft();
-              } catch (err) {
-                return declineFailed(err);
-              }
-              return undefined;
-            }
             try {
               const { summary } = await summarizeBounded({
                 models,
@@ -1483,7 +1430,11 @@ export function createCamelRunBillingExtension(
                 onResponse: recordCompactionUsage,
                 // The hook checked before any response; after one, every request checks again.
                 beforeRequest: async () => {
-                  if (responses > 0) await assertSpendLeft();
+                  if (responses === 0) return;
+                  const spend = await checkSpendExceeded(api, context);
+                  if (!spend.exceeded) return;
+                  await emitSpendLimitExceeded(api, spend);
+                  throw new SpendLimitExceededError(spend.spentUsd, spend.spendLimitUsd);
                 },
               });
               return { kind: "summary" as const, summary: summary + hint };
@@ -1494,17 +1445,12 @@ export function createCamelRunBillingExtension(
                 taskId: api.taskId,
                 error: err instanceof Error ? err.message : String(err),
               });
-              // Never pi's one-request summarizer here: its request is larger than the window (`fitsDefault`).
               return declineFailed(err);
             }
           };
 
           // Overflow means the full live prefix already exceeded the model's context window: no prefix attempt.
-          if (compaction.reason === "overflow") {
-            return bounded();
-          }
-
-          if (typeof rt.context !== "function") {
+          if (compaction.reason === "overflow" || typeof rt.context !== "function") {
             return bounded();
           }
 
@@ -1528,12 +1474,7 @@ export function createCamelRunBillingExtension(
             ...liveMessages,
             {
               role: "user" as const,
-              content: [
-                {
-                  type: "text" as const,
-                  text: prompt,
-                },
-              ],
+              content: [{ type: "text" as const, text: prompt }],
               timestamp: api.now(),
             },
           ];
@@ -1552,26 +1493,14 @@ export function createCamelRunBillingExtension(
                 ...(context.telemetry ? { telemetry: context.telemetry } : {}),
                 ...(sessionId !== undefined ? { sessionId } : {}),
                 ...(thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {}),
-                ...(model.provider === "openrouter"
-                  ? {
-                      onPayload: (payload: unknown) => {
-                        if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-                          return undefined;
-                        }
-                        const rec = payload as Record<string, unknown>;
-                        const existingProvider =
-                          rec.provider &&
-                          typeof rec.provider === "object" &&
-                          !Array.isArray(rec.provider)
-                            ? (rec.provider as Record<string, unknown>)
-                            : {};
-                        return {
-                          ...rec,
-                          provider: { ...existingProvider, data_collection: "deny" },
-                        };
-                      },
-                    }
-                  : {}),
+                onPayload: async (payload, payloadModel) => {
+                  const res = await providerRequestHook(
+                    { model: payloadModel, payload } as Parameters<typeof providerRequestHook>[0],
+                    {} as Parameters<typeof providerRequestHook>[1],
+                    {} as Parameters<typeof providerRequestHook>[2],
+                  );
+                  return res && "payload" in res ? res.payload : undefined;
+                },
               },
             );
           } catch (err) {
@@ -1647,37 +1576,6 @@ type SignedMcpCheckpoint = {
   key?: string;
   sealedState?: string;
 };
-
-function formatMcpCallResult(res: unknown): ToolExecutionResult {
-  if (res && typeof res === "object" && Array.isArray((res as { content?: unknown }).content)) {
-    const blocks = (res as { content: Array<Record<string, unknown>> }).content;
-    const hasImages = blocks.some(
-      (b) => b && b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string",
-    );
-    if (hasImages) {
-      const output: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [];
-      const textParts: string[] = [];
-      const imageDims: string[] = [];
-      for (const b of blocks) {
-        if (b.type === "text" && typeof b.text === "string" && b.text) {
-          textParts.push(b.text);
-        } else if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
-          const hdr = imageHeader(Buffer.from(b.data, "base64"));
-          if (hdr) imageDims.push(`[image ${hdr.width}×${hdr.height}]`);
-        }
-      }
-      const headerText = [...textParts, ...imageDims].join("\n").trim();
-      if (headerText) output.push({ type: "text", text: headerText });
-      for (const b of blocks) {
-        if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
-          output.push({ type: "image", mimeType: b.mimeType, data: b.data });
-        }
-      }
-      return { output };
-    }
-  }
-  return textOutput(res);
-}
 
 /**
  * The fetch of an MCP transport: the SSRF guard and the agent's network policy on every redirect hop, at most
@@ -1803,30 +1701,7 @@ async function discoverStandardMcpTools(
                 (args ?? {}) as Record<string, unknown>,
                 { signal: context.abortSignal },
               );
-              const llmContent = toLlmContent(result);
-              const imageDims: string[] = [];
-              for (const block of llmContent) {
-                if (block.type === "image" && typeof block.data === "string") {
-                  const hdr = imageHeader(Buffer.from(block.data, "base64"));
-                  if (hdr) imageDims.push(`[image ${hdr.width}×${hdr.height}]`);
-                }
-              }
-              if (imageDims.length > 0) {
-                const firstTextIdx = llmContent.findIndex((b) => b.type === "text");
-                if (firstTextIdx >= 0) {
-                  const prev = llmContent[firstTextIdx] as { type: "text"; text: string };
-                  llmContent[firstTextIdx] = {
-                    type: "text",
-                    text: `${prev.text}\n${imageDims.join("\n")}`,
-                  };
-                } else {
-                  llmContent.unshift({ type: "text", text: imageDims.join("\n") });
-                }
-              }
-              return {
-                output: llmContent,
-                ...(result.isError ? { isError: true } : {}),
-              };
+              return formatToolOutput({ content: toLlmContent(result) }, { isError: Boolean(result.isError) });
             } finally {
               await callClient.close().catch(() => {});
             }
@@ -1862,31 +1737,7 @@ async function discoverStandardMcpTools(
         // Verify reachability or report discovery failure when streamable transport already failed.
         options.onDiscoveryError?.(server.name, streamableErr);
       }
-      const deferred = server.deferred ?? options.deferByDefault ?? false;
-      return discovered.map((d) =>
-        defineTool({
-          name: d.qualifiedName,
-          description: d.schema.description,
-          parameters: d.schema.parameters as unknown as JsonObject,
-          ...(deferred ? { deferred: true as const } : {}),
-          async execute(args, api, context) {
-            const runId = options.getRunId?.() ?? `run_${api.conversationId}`;
-            const actor = options.getActor?.();
-            const res = await invokeMcpTool(
-              d,
-              (args ?? {}) as Record<string, unknown>,
-              {
-                env: options.env,
-                agent: options.agent,
-                call: { runId, callId: api.callId, actor, origin: options.getOrigin?.() },
-                onCredentialsDropped: options.onCredentialsDropped,
-              },
-              context.abortSignal,
-            );
-            return formatMcpCallResult(res);
-          },
-        }) as unknown as ToolRegistration,
-      );
+      return discovered.map((d) => buildStatelessMcpTool(d, options));
     } catch (fallbackErr) {
       options.onDiscoveryError?.(server.name, fallbackErr);
       return [];
@@ -1905,7 +1756,7 @@ function isVaultOAuthError(err: unknown): boolean {
   return false;
 }
 
-function buildSignedRuntimeMcpTool(
+function buildStatelessMcpTool(
   discovered: DiscoveredMcpTool,
   options: CamelRunMcpExtensionOptions,
 ): ToolRegistration {
@@ -1934,19 +1785,8 @@ function buildSignedRuntimeMcpTool(
           await options.onInputExpired?.(api.checkpoint.inputId);
           return {
             isError: true,
-            output: [
-              {
-                type: "text",
-                text: `MCP input request for '${discovered.qualifiedName}' expired.`,
-              },
-            ],
-            diagnostics: [
-              {
-                severity: "error",
-                code: "input_expired",
-                message: "MCP human input expired",
-              },
-            ],
+            output: [{ type: "text", text: `MCP input request for '${discovered.qualifiedName}' expired.` }],
+            diagnostics: [{ severity: "error", code: "input_expired", message: "MCP human input expired" }],
           };
         }
 
@@ -1956,9 +1796,7 @@ function buildSignedRuntimeMcpTool(
             return {
               isError: true,
               output: [{ type: "text", text: `MCP tool '${discovered.qualifiedName}' denied.` }],
-              diagnostics: [
-                { severity: "error", code: "denied", message: "Approval denied by human" },
-              ],
+              diagnostics: [{ severity: "error", code: "denied", message: "Approval denied by human" }],
             };
           }
           approval = {
@@ -2000,7 +1838,7 @@ function buildSignedRuntimeMcpTool(
           context.abortSignal,
           mcpInput,
         );
-        return formatMcpCallResult(res);
+        return formatToolOutput(res);
       } catch (error) {
         if (!(error instanceof McpInputRequired)) throw error;
 
@@ -2009,64 +1847,35 @@ function buildSignedRuntimeMcpTool(
         const round = api.checkpoint?.inputId ?? "first";
         const inputId = await api.memo(`mcp.inputId:${round}`, `inp_${randomId("mcp", 8)}`, context);
         const expiresAt = await api.memo(`mcp.until:${round}`, api.now() + timeoutMs, context);
-
-        if (error.input.method === "agent-runtime/approval") {
-          if (approval) {
-            throw new Error(`MCP tool '${discovered.qualifiedName}' requested approval again`);
-          }
-          await options.onInputRequired?.({
-            inputId,
-            taskId: api.taskId,
-            conversationId: api.conversationId,
-            toolCallId: api.callId,
-            toolName: discovered.qualifiedName,
-            kind: "approval",
-            prompt: {
-              tool: discovered.qualifiedName,
-              args,
-              message: `Approve execution of tool '${discovered.qualifiedName}'?`,
-            },
-            expiresAt,
-            mcpInput: { mode: "approval", url: discovered.server.url },
-          });
-          return {
-            kind: "sleep",
-            checkpoint: { inputId, mode: "approval" },
-            signals: [HumanInputSignal.key(inputId)],
-            until: expiresAt,
-          };
+        const elicitation = error.input.method === "elicitation/create" ? error.input.params : undefined;
+        const isApproval = !elicitation;
+        if (isApproval && approval) {
+          throw new Error(`MCP tool '${discovered.qualifiedName}' requested approval again`);
         }
-
         const sealedState =
-          error.requestState === undefined
-            ? undefined
-            : await sealSecret(error.requestState, vaultSecret(options.env));
-        const elicitation = error.input.params;
+          !isApproval && error.requestState !== undefined
+            ? await sealSecret(error.requestState, vaultSecret(options.env))
+            : undefined;
+        const mode: SignedMcpCheckpoint["mode"] = elicitation ? elicitation.mode : "approval";
         await options.onInputRequired?.({
           inputId,
           taskId: api.taskId,
           conversationId: api.conversationId,
           toolCallId: api.callId,
           toolName: discovered.qualifiedName,
-          kind: "question",
-          prompt: {
-            tool: discovered.qualifiedName,
-            question: elicitation.message,
-            elicitation,
-          },
+          kind: isApproval ? "approval" : "question",
+          prompt: isApproval
+            ? { tool: discovered.qualifiedName, args, message: `Approve execution of tool '${discovered.qualifiedName}'?` }
+            : { tool: discovered.qualifiedName, question: elicitation.message, elicitation },
           expiresAt,
-          mcpInput: {
-            mode: elicitation.mode,
-            key: error.key,
-            url: discovered.server.url,
-          },
+          mcpInput: { mode, ...(!isApproval ? { key: error.key } : {}), url: discovered.server.url },
         });
         return {
           kind: "sleep",
           checkpoint: {
             inputId,
-            mode: elicitation.mode,
-            key: error.key,
+            mode,
+            ...(!isApproval ? { key: error.key } : {}),
             ...(sealedState !== undefined ? { sealedState } : {}),
           },
           signals: [HumanInputSignal.key(inputId)],
@@ -2103,7 +1912,7 @@ export async function createCamelRunMcpExtension(
 
   const tools: ToolRegistration[] = [
     ...genericToolLists.flat(),
-    ...signedDiscovered.map((d) => buildSignedRuntimeMcpTool(d, options)),
+    ...signedDiscovered.map((d) => buildStatelessMcpTool(d, options)),
   ];
 
   return defineExtension({
@@ -2150,7 +1959,7 @@ export function createCamelRunBrowserExtension(
       async execute(args, api, context) {
         if (sessions) {
           const viaSession = await sessionFormCall(schema.name, (args ?? {}) as Record<string, unknown>, sessions, api.callId);
-          if (viaSession) return textOutput(viaSession);
+          if (viaSession) return formatToolOutput(viaSession);
         }
         const provider = options.getBrowserProvider ? await options.getBrowserProvider() : undefined;
         let response = 0;
@@ -2166,27 +1975,21 @@ export function createCamelRunBrowserExtension(
               const path = normalizeRepoPath(rawPath);
               assertScreenshotPathExtension(path, contentType);
               assertWorkspaceWritable(options.getWorkspaceAccess?.(), { puts: [{ path }] });
-              const { repoId, lineage, branch } = await options.ensureRepo();
-              const cfs = new CamelFsClient(options.env, options.tenantId);
-              const out = await cfs.write(lineage, {
-                ref: branch,
-                holder: options.agentId,
-                author: `agent:${options.agentId}`,
-                message: `browser screenshot ${url.slice(0, 80)} -> ${path}`,
-                puts: [{ path, base64, mode: 0o644 }],
-              });
-              options.onFilesChanged?.(out.changed);
-              await options.onRepoCommit?.(repoId, out.commit);
+              const repo = await options.ensureRepo();
+              await writeRepoCommit(
+                { cfs: new CamelFsClient(options.env, options.tenantId), ...repo, ...options },
+                { message: `browser screenshot ${url.slice(0, 80)} -> ${path}`, puts: [{ path, base64, mode: 0o644 }] },
+              );
               return path;
             },
           },
         );
-        return textOutput(result);
+        return formatToolOutput(result);
       },
     }) as unknown as ToolRegistration,
   );
 
-  if (sessions) tools.push(...sessionToolRegistrations(sessions, textOutput));
+  if (sessions) tools.push(...sessionToolRegistrations(sessions, formatToolOutput));
 
   return defineExtension({
     name: "camelrun-browser",
@@ -2209,13 +2012,14 @@ export interface CamelRunDelegateExtensionOptions {
   /** Static fallback config if `getConfig` is not supplied. */
   config?: AgentConfig;
   getRunId?: () => string;
-  /** Returns the parent run's remaining USD spend budget, or `undefined` when unbounded. */
-  /** The run's budget left after its spend and reservations, not counting the reservation `exceptReservation`. */
-  getRemainingBudgetUsd?: (exceptReservation?: string) => number | undefined;
-  /** Reserves USD budget for an in-flight or unsettled delegated child run. */
-  reserveDelegatedBudgetUsd?: (amountUsd: number, reservationKey: string) => void;
-  /** Releases a previously reserved delegated child budget entry. */
-  releaseDelegatedBudgetUsd?: (reservationKey: string) => void;
+  /**
+   * The parent run's spend limit and its real spend so far (its own usage plus settled child spend), or `undefined`
+   * when the run is unbounded. No budget is held for children in flight, so parallel children never starve each other
+   * (#1511).
+   */
+  getRunBudgetUsd?: () => { limitUsd: number; spentUsd: number } | undefined;
+  /** Child agents of the current parent run whose runs are still in flight (the runaway backstop aborts them). */
+  listRunningChildAgentIds?: () => string[];
   /** Accounts child run spend (delta-aware) against the parent run's spend limit tracker. */
   recordDelegatedSpendUsd?: (
     costUsd: number,
@@ -2257,56 +2061,25 @@ export interface CamelRunDelegateExtensionOptions {
   }) => Promise<unknown>;
 }
 
+type ChildInitInput = Omit<
+  Parameters<ReturnType<typeof getAgentStub>["initAgent"]>[0],
+  "id" | "followsDefault" | "defaultModel"
+> & {
+  model: string;
+  repoId: string | null;
+  branch: string;
+};
+
 async function upsertChildAgent(
   env: Env,
-  tenantId: string,
-  key: string,
-  opts: {
-    existingId?: string | null;
-    model: string;
-    keyScope?: string | null;
-    instructions: string;
-    language?: string | null;
-    builtins: BuiltinSuite[];
-    /** The parent's opt-out of the history tools (a child is on otherwise). */
-    history?: { enabled: false };
-    builtinTools?: string[];
-    network?: AgentConfig["network"];
-    webTools?: AgentConfig["webTools"];
-    workspace?: AgentConfig["workspace"];
-    instanceType?: AgentConfig["instanceType"];
-    /** The parent's vault environment variables: a session's credentials apply to every thread, as at Anthropic. */
-    egressSecrets?: AgentConfig["egressSecrets"];
-    skills?: string[];
-    compactThresholdTokens?: number;
-    compactOnIdle?: Partial<CompactOnIdleConfig> | null;
-    tools?: AgentUpsertInput["tools"];
-    mcpServers?: AgentUpsertInput["mcpServers"];
-    browser?: AgentConfig["browser"];
-    search?: AgentConfig["search"];
-    definitionSlug?: string | null;
-    spendLimitUsd?: number;
-    repoId: string | null;
-    lineage: string | null;
-    branch: string;
-  },
+  tenantStub: ReturnType<typeof getTenantStub>,
+  existingId: string | null,
+  init: ChildInitInput,
 ): Promise<{ id: string; key: string }> {
-  const tenantStub = getTenantStub(env, tenantId);
-  const existingId = opts.existingId !== undefined ? opts.existingId : (await tenantStub.resolveAgent(key))?.id ?? null;
+  const { tenantId, key } = init;
   const id = existingId ?? randomId("agt", 8);
-  const followsDefault = requestsDefaultModel(opts.model);
-  const model = followsDefault ? concreteModelId((await tenantStub.getMe()).defaultModel, env) : opts.model;
-  const indexedModel = followsDefault ? "camelrun/default" : model;
-  // A child never has more egress or write access than its parent.
-  const policy = {
-    network: opts.network ?? null,
-    // Its own web tool lists bound by its parent's (combineWebTools); null clears a stale one.
-    webTools: opts.webTools ?? null,
-    workspace: hasWorkspacePolicy(opts.workspace) ? opts.workspace! : null,
-    // Its VMs start at the parent's instance type (null clears a stale one).
-    instanceType: opts.instanceType ?? null,
-  };
-  const stub = getAgentStub(env, id);
+  const followsDefault = requestsDefaultModel(init.model);
+  const model = followsDefault ? concreteModelId((await tenantStub.getMe()).defaultModel, env) : init.model;
 
   if (!existingId) {
     const { token, tokenHash } = await mintAgentToken(tenantId, id);
@@ -2316,43 +2089,20 @@ async function upsertChildAgent(
       key,
       tokenHash,
       sealedToken,
-      model: indexedModel,
-      keyScope: opts.keyScope,
-      repoId: opts.repoId,
-      branch: opts.branch,
-      definitionSlug: opts.definitionSlug ?? null,
+      model: followsDefault ? "camelrun/default" : model,
+      keyScope: init.keyScope,
+      repoId: init.repoId,
+      branch: init.branch,
+      definitionSlug: init.definition ?? null,
     });
   }
 
-  const result = await stub.initAgent({
+  await getAgentStub(env, id).initAgent({
+    ...init,
     id,
-    tenantId,
-    key,
     model,
     followsDefault,
     defaultModel: followsDefault ? model : undefined,
-    ...(opts.keyScope !== undefined ? { keyScope: opts.keyScope } : {}),
-    instructions: opts.instructions,
-    ...(opts.language !== undefined ? { language: opts.language } : {}),
-    definition: opts.definitionSlug ?? undefined,
-    builtins: opts.builtins,
-    ...(opts.history ? { history: opts.history } : {}),
-    ...(opts.builtinTools ? { builtinTools: opts.builtinTools } : {}),
-    // The parent's network policy (null clears a stale one), and its workspace policy: on the parent's repo a
-    // writable child could change what the parent may not.
-    ...policy,
-    egressSecrets: opts.egressSecrets ?? null,
-    skills: opts.skills,
-    compactThresholdTokens: opts.compactThresholdTokens,
-    compactOnIdle: opts.compactOnIdle,
-    tools: opts.tools,
-    mcpServers: opts.mcpServers,
-    ...(opts.browser ? { browser: opts.browser } : {}),
-    ...(opts.search ? { search: opts.search } : {}),
-    ...(opts.spendLimitUsd !== undefined ? { spendLimitUsd: opts.spendLimitUsd } : {}),
-    repoId: opts.repoId,
-    lineage: opts.lineage,
-    branch: opts.branch,
   });
 
   return { id, key };
@@ -2363,7 +2113,34 @@ const DELEGATE_WAIT_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 const DELEGATE_TOOLS = new Set<string>(["delegate", "spawn_agent", "send_message", "wait_agent"]);
 const WAIT_AGENT_TIMEOUT_MS = 30_000;
 
-type RunRecordLike = { id?: string; status?: string; usage?: { costUsd?: number }; text?: string; output?: unknown; filesChanged?: unknown };
+type RunRecordLike = {
+  id?: string;
+  status?: string;
+  usage?: { costUsd?: number };
+  text?: string;
+  output?: unknown;
+  filesChanged?: unknown;
+  batchedInto?: unknown;
+  error?: { code?: string; message?: string } | null;
+};
+
+/**
+ * A child run's result as the parent's tool result. A child that failed or was cancelled is a tool error carrying
+ * the child's error code and message, so the parent model and the run's tool calls see it (never `ok` with a
+ * failed child inside).
+ */
+export function childRunToolResult(rec: RunRecordLike, payload: unknown, childKey: string): ToolExecutionResult {
+  const result = formatToolOutput(payload);
+  if (rec.status !== "failed" && rec.status !== "cancelled") return result;
+  const code = rec.error?.code ?? (rec.status === "cancelled" ? "child_run_cancelled" : "child_run_failed");
+  const message = `Child agent '${childKey}' run ${rec.id ?? ""} ${rec.status}: ${code}: ${rec.error?.message ?? "no error message"}`;
+  return {
+    ...result,
+    isError: true,
+    output: [{ type: "text", text: message }, ...(result.output ?? [])],
+    diagnostics: [{ severity: "error", code, message }],
+  };
+}
 
 /** What a parent stops waiting at: the run ended, or needs input (what `wait_agent` always returned on). */
 function isSettledChildStatus(status: unknown): boolean {
@@ -2395,8 +2172,40 @@ export function createCamelRunDelegateExtension(
     { open: true },
   );
 
-  const resolveChildSpendLimit = (baseLimit?: number, exceptReservation?: string): number | undefined => {
-    const remaining = options.getRemainingBudgetUsd?.(exceptReservation);
+  const getConfig = () => options.getConfig?.() ?? options.config;
+  const requireConfig = (message = "Agent configuration is not available for delegation") => {
+    const config = getConfig();
+    if (!config) throw new Error(message);
+    return config;
+  };
+  const resolveChildKey = (configKey: string, requested?: string) =>
+    requested?.trim() || `${configKey}__sub_${randomId("c", 4)}`;
+
+  /** The parent's limit and real spend, when it has a finite limit. */
+  const runBudget = (): { limitUsd: number; spentUsd: number } | undefined => {
+    const budget = options.getRunBudgetUsd?.();
+    if (!budget || !Number.isFinite(budget.limitUsd) || budget.limitUsd < 0) return undefined;
+    const spentUsd = Number.isFinite(budget.spentUsd) && budget.spentUsd > 0 ? budget.spentUsd : 0;
+    return { limitUsd: budget.limitUsd, spentUsd };
+  };
+
+  /**
+   * A child's spend limit (#1511): its own (or its definition's) limit, capped at what the parent has left of its limit
+   * after real spend. Nothing is held back for children in flight, so parallel children each get the parent's real
+   * remaining and together may overshoot the parent's limit. That is accepted: the parent stops on real spend as it
+   * arrives, and `RUNAWAY_SPEND_FACTOR` is the hard backstop. A parent with nothing left refuses to start a child,
+   * naming its limit and spend, instead of starting one with a $0 limit.
+   */
+  const resolveChildSpendLimit = (baseLimit?: number): number | undefined => {
+    const budget = runBudget();
+    const remaining = budget ? Math.max(0, Number((budget.limitUsd - budget.spentUsd).toFixed(8))) : undefined;
+    if (budget && remaining === 0) {
+      throw new ApiError(
+        402,
+        "spend_limit_exceeded",
+        `Parent run spend limit reached ($${budget.spentUsd.toFixed(6)} spent of its $${budget.limitUsd.toFixed(6)} limit); cannot start a child agent run`,
+      );
+    }
     const finiteBase =
       typeof baseLimit === "number" && Number.isFinite(baseLimit) && baseLimit >= 0
         ? baseLimit
@@ -2414,6 +2223,21 @@ export function createCamelRunDelegateExtension(
   const isTerminalChildStatus = (status: unknown): boolean =>
     status === "completed" || status === "failed" || status === "cancelled";
 
+  /**
+   * The runaway backstop (#1511): once the parent's real spend (its own and settled child spend) reaches this multiple
+   * of its limit, every child still in flight is aborted. Below it, concurrent children may overshoot the parent's
+   * limit: a run and its delegates succeeding is preferred to failing them over budget not yet spent.
+   */
+  const RUNAWAY_SPEND_FACTOR = 2;
+
+  const abortRunawayChildren = (): void => {
+    const budget = runBudget();
+    if (!budget || budget.spentUsd < budget.limitUsd * RUNAWAY_SPEND_FACTOR) return;
+    for (const childAgentId of options.listRunningChildAgentIds?.() ?? []) {
+      void getAgentStub(options.env, childAgentId).abortRuns().catch(() => undefined);
+    }
+  };
+
   const recordChildSpend = (
     rec: { id?: string; status?: string; usage?: { costUsd?: number } } | null | undefined,
     terminal?: boolean,
@@ -2423,25 +2247,49 @@ export function createCamelRunDelegateExtension(
     const costUsd = typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost > 0 ? rawCost : 0;
     if (costUsd > 0) {
       options.recordDelegatedSpendUsd?.(costUsd, rec?.id, { terminal: isTerminal });
+      abortRunawayChildren();
     } else if (isTerminal && rec?.id) {
-      // Release any reserved budget for a child run that settled with $0 spend.
+      // Settles the run, and drops a reservation an older version may have persisted for it.
       options.recordDelegatedSpendUsd?.(0, rec.id, { terminal: true });
-      options.releaseDelegatedBudgetUsd?.(rec.id);
     }
   };
 
-  const reserveUnsettledChildBudget = (
-    rec: { id?: string; status?: string; usage?: { costUsd?: number } } | null | undefined,
-    childSpendLimit: number | undefined,
+  type ChildHandleRef = { id: string; childAgentId: string; childAgentKey: string };
+
+  const recordChildResult = (
+    child: ChildHandleRef,
+    result: RunRecordLike | null,
+    status?: "completed" | "running" | "failed",
+    spend = false,
   ): void => {
-    if (childSpendLimit === undefined || !rec?.id || isTerminalChildStatus(rec.status)) return;
-    const rawCost = rec.usage?.costUsd;
-    const alreadySpent =
-      typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost > 0 ? rawCost : 0;
-    const remainingReservation = Math.max(0, Number((childSpendLimit - alreadySpent).toFixed(8)));
-    if (remainingReservation > 0) {
-      options.reserveDelegatedBudgetUsd?.(remainingReservation, rec.id);
+    if (spend && result) {
+      recordChildSpend(result, isTerminalChildStatus(result.status));
     }
+    const resolvedStatus =
+      status ??
+      (result?.status === "completed"
+        ? "completed"
+        : result?.status === "failed" || result?.status === "cancelled"
+          ? "failed"
+          : "running");
+    options.recordChildAgent?.({
+      id: child.id,
+      childAgentId: child.childAgentId,
+      childAgentKey: child.childAgentKey,
+      parentRunId: options.getRunId?.() ?? "",
+      status: resolvedStatus,
+      result,
+    });
+  };
+
+  const requireChild = (childId: string, verb: "messaged" | "awaited") => {
+    const child = options.getChildAgent?.(childId);
+    if (!child) {
+      throw new Error(
+        `Unknown child agent '${childId}': only child agents created by this agent can be ${verb}`,
+      );
+    }
+    return child;
   };
 
   type DelegateArgs = {
@@ -2473,32 +2321,28 @@ export function createCamelRunDelegateExtension(
   };
 
   /**
-   * Create (or find) the child agent and start its run. `park` is set for `delegate`: the run starts through
-   * `startDelegatedRun`, which makes the child tell the parent task when the run settles.
-   */
-  /**
    * Under a roster (`AgentConfig.delegateRoster`) the call must name a listed definition, and the child's handle and key
    * come from the run and tool call (`lib/delegate-roster.ts`). Null without a roster.
    */
   const rosterIds = (args: DelegateArgs, callId: string): { handleId: string; childKey: string } | null => {
-    const config = options.getConfig?.() ?? options.config;
-    const roster = config?.delegateRoster;
+    const roster = getConfig()?.delegateRoster;
     if (!roster) return null;
     const def = assertDelegateAllowed(roster, args);
     const handleId = delegateHandleId(options.getRunId?.() ?? "", callId);
     return { handleId, childKey: rosterChildKey(def, handleId) };
   };
 
+  /**
+   * Create (or find) the child agent and start its run. `park` is set for `delegate`: the run starts through
+   * `startDelegatedRun`, which makes the child tell the parent task when the run settles.
+   */
   const startChild = async (
     args: DelegateArgs,
     park?: { plan: DelegatePlan; taskId: number },
     ids?: { handleId: string; childKey: string } | null,
   ) => {
     const { env } = options;
-    const config = options.getConfig?.() ?? options.config;
-    if (!config) {
-      throw new Error("Agent configuration is not available for delegation");
-    }
+    const config = requireConfig();
     // Checked again here: a roster set after the plan was memoized still applies.
     if (config.delegateRoster) assertDelegateAllowed(config.delegateRoster, args);
     const tenantStub = getTenantStub(env, config.tenantId);
@@ -2506,7 +2350,7 @@ export function createCamelRunDelegateExtension(
     const defEntry = defSlug ? await tenantStub.getDefinition(defSlug) : null;
     if (config.delegateRoster && !defEntry) throw new Error(`Agent definition '${defSlug}' no longer exists`);
     const defCfg = defEntry?.config;
-    const childKey = park?.plan.childKey ?? ids?.childKey ?? (args.key?.trim() || `${config.key}__sub_${randomId("c", 4)}`);
+    const childKey = park?.plan.childKey ?? ids?.childKey ?? resolveChildKey(config.key, args.key);
     const existingTarget = await tenantStub.resolveAgent(childKey);
     if (existingTarget) {
       const knownChild =
@@ -2517,14 +2361,10 @@ export function createCamelRunDelegateExtension(
         );
       }
     }
-    const model = args.model ?? defCfg?.model ?? config.model;
-    const instructions = args.instructions ?? defCfg?.instructions ?? config.instructions;
-    const childBuiltins = (defCfg?.builtins ?? config.builtins).filter((b) => b !== "delegate");
 
     let childRepoId = config.repoId;
     let childLineage = config.lineage;
     let childBranch = config.branch;
-
     if (args.forkRepo && config.lineage) {
       const cfs = new CamelFsClient(env, config.tenantId);
       const forked = await cfs.forkLineage(config.lineage, { sourceRef: config.branch });
@@ -2539,100 +2379,81 @@ export function createCamelRunDelegateExtension(
       childBranch = repoRec.defaultRef;
     }
 
-    // A parked delegate's reservation is keyed to its memoized plan (#1444): a rerun after a restart replaces its own
-    // reservation instead of counting it against the budget it hands the child (which left the child $0).
-    const reservationKey = park ? `res_${park.plan.idempotencyKey}` : randomId("res", 6);
-    const childSpendLimit = resolveChildSpendLimit(defCfg?.spendLimitUsd ?? config.spendLimitUsd, park ? reservationKey : undefined);
-    let pendingReservationKey =
-      childSpendLimit !== undefined && childSpendLimit > 0 ? reservationKey : null;
-    if (pendingReservationKey && childSpendLimit !== undefined) {
-      options.reserveDelegatedBudgetUsd?.(childSpendLimit, pendingReservationKey);
+    // Real spend only (#1511): a rerun after a restart (#1444) and a parallel sibling both see the parent's real
+    // remaining, never one another's unspent budget.
+    const childSpendLimit = resolveChildSpendLimit(defCfg?.spendLimitUsd ?? config.spendLimitUsd);
+    const rawBuiltinTools = defCfg?.builtins ? defCfg.builtinTools : config.builtinTools;
+    const builtinTools = rawBuiltinTools?.filter((t) => !DELEGATE_TOOLS.has(t));
+    const webTools = combineWebTools(config.webTools, defCfg?.webTools ?? undefined) ?? null;
+    const workspace = hasWorkspacePolicy(config.workspace)
+      ? config.workspace!
+      : hasWorkspacePolicy(defCfg?.workspace ?? undefined)
+        ? defCfg!.workspace!
+        : null;
+    const language = defCfg?.language !== undefined ? defCfg.language : config.language;
+    const browser = (defCfg?.browser ?? undefined) || config.browser;
+    const search = (defCfg?.search ?? undefined) || config.search;
+
+    const childAgent = await upsertChildAgent(env, tenantStub, existingTarget?.id ?? null, {
+      tenantId: config.tenantId,
+      key: childKey,
+      model: args.model ?? defCfg?.model ?? config.model,
+      keyScope: defCfg?.keyScope !== undefined ? defCfg.keyScope : (config.keyScope ?? null),
+      instructions: args.instructions ?? defCfg?.instructions ?? config.instructions,
+      ...(language !== undefined ? { language } : {}),
+      ...(defEntry?.slug ? { definition: defEntry.slug } : {}),
+      builtins: (defCfg?.builtins ?? config.builtins).filter((b) => b !== "delegate"),
+      // A child keeps its parent's (or its definition's) opt-out of the history tools.
+      ...((defCfg?.history ?? config.history)?.enabled === false ? { history: { enabled: false as const } } : {}),
+      // A definition's own tool list applies with its suites; without suites the child takes the parent's.
+      ...(builtinTools ? { builtinTools } : {}),
+      network: config.network ?? defCfg?.network ?? null,
+      webTools,
+      workspace,
+      instanceType: config.instanceType ?? null,
+      egressSecrets: config.egressSecrets?.length ? config.egressSecrets : null,
+      skills: defCfg?.skills ?? config.skills,
+      compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
+      compactOnIdle:
+        defCfg?.compactOnIdle !== undefined ? defCfg.compactOnIdle : config.compactOnIdle,
+      tools: defCfg?.tools,
+      mcpServers: defCfg?.mcpServers,
+      ...(browser ? { browser } : {}),
+      ...(search ? { search } : {}),
+      ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
+      repoId: childRepoId,
+      lineage: childLineage,
+      branch: childBranch,
+    });
+
+    const handleId = park?.plan.handleId ?? ids?.handleId ?? randomId("sub", 6);
+    const parentRunId = options.getRunId?.() ?? "";
+    if (park) {
+      // Recorded before the run starts: the child's notification is only accepted for an agent in this table,
+      // and a rerun after a crash finds the child it already made.
+      recordChildResult(
+        { id: handleId, childAgentId: childAgent.id, childAgentKey: childKey },
+        null,
+        "running",
+      );
     }
 
-    try {
-      const childAgent = await upsertChildAgent(env, config.tenantId, childKey, {
-        existingId: existingTarget?.id ?? null,
-        model,
-        keyScope: defCfg?.keyScope !== undefined ? defCfg.keyScope : (config.keyScope ?? null),
-        instructions,
-        language: defCfg?.language !== undefined ? defCfg.language : config.language,
-        builtins: childBuiltins,
-        // A child keeps its parent's (or its definition's) opt-out of the history tools.
-        ...((defCfg?.history ?? config.history)?.enabled === false ? { history: { enabled: false as const } } : {}),
-        // A definition's own tool list applies with its suites; without suites the child takes the parent's.
-        ...(defCfg?.builtins
-          ? defCfg.builtinTools ? { builtinTools: defCfg.builtinTools.filter((t) => !DELEGATE_TOOLS.has(t)) } : {}
-          : config.builtinTools ? { builtinTools: config.builtinTools.filter((t) => !DELEGATE_TOOLS.has(t)) } : {}),
-        ...((config.network ?? defCfg?.network) ? { network: (config.network ?? defCfg?.network)! } : {}),
-        // The child's web_search and web_fetch lists are its definition's, bound by the parent's: allowlists intersect,
-        // blocklists add up (as in Claude Managed Agents multiagent sessions).
-        ...(() => {
-          const webTools = combineWebTools(config.webTools, defCfg?.webTools ?? undefined);
-          return webTools ? { webTools } : {};
-        })(),
-        ...(hasWorkspacePolicy(config.workspace) ? { workspace: config.workspace } : hasWorkspacePolicy(defCfg?.workspace ?? undefined) ? { workspace: defCfg!.workspace! } : {}),
-        ...(config.instanceType ? { instanceType: config.instanceType } : {}),
-        ...(config.egressSecrets?.length ? { egressSecrets: config.egressSecrets } : {}),
-        skills: defCfg?.skills ?? config.skills,
-        compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
-        compactOnIdle:
-          defCfg?.compactOnIdle !== undefined ? defCfg.compactOnIdle : config.compactOnIdle,
-        tools: defCfg?.tools,
-        mcpServers: defCfg?.mcpServers,
-        // The child searches and browses where its definition says, else where its parent does.
-        browser: (defCfg?.browser ?? undefined) || config.browser,
-        search: (defCfg?.search ?? undefined) || config.search,
-        definitionSlug: defEntry?.slug ?? null,
-        spendLimitUsd: childSpendLimit,
-        repoId: childRepoId,
-        lineage: childLineage,
-        branch: childBranch,
-      });
-
-      const handleId = park?.plan.handleId ?? ids?.handleId ?? randomId("sub", 6);
-      const parentRunId = options.getRunId?.() ?? "";
-      if (park) {
-        // Recorded before the run starts: the child's notification is only accepted for an agent in this table,
-        // and a rerun after a crash finds the child it already made.
-        options.recordChildAgent?.({
-          id: handleId,
-          childAgentId: childAgent.id,
-          childAgentKey: childKey,
-          parentRunId,
-          status: "running",
-          result: null,
-        });
-      }
-
-      const childStub = getAgentStub(env, childAgent.id);
-      const startBody = {
-        prompt: args.prompt,
-        wait: false,
-        ...(park ? { idempotencyKey: park.plan.idempotencyKey } : {}),
-        ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
-      };
-      const runRecord = park
-        ? await childStub.startDelegatedRun(startBody, {
-            agentId: config.id,
-            taskId: park.taskId,
-            tenantId: config.tenantId,
-          })
-        : await childStub.startRun(startBody);
-      if (pendingReservationKey) {
-        options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
-        pendingReservationKey = null;
-      }
-      const isTerminal = isTerminalChildStatus(runRecord.status);
-      recordChildSpend(runRecord, isTerminal);
-      if (!isTerminal) {
-        reserveUnsettledChildBudget(runRecord, childSpendLimit);
-      }
-      return { handleId, childAgentId: childAgent.id, childKey, runRecord, parentRunId };
-    } finally {
-      if (pendingReservationKey) {
-        options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
-      }
-    }
+    const childStub = getAgentStub(env, childAgent.id);
+    const startBody = {
+      prompt: args.prompt,
+      wait: false,
+      ...(park ? { idempotencyKey: park.plan.idempotencyKey } : {}),
+      ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
+    };
+    const runRecord = park
+      ? await childStub.startDelegatedRun(startBody, {
+          agentId: config.id,
+          taskId: park.taskId,
+          tenantId: config.tenantId,
+        })
+      : await childStub.startRun(startBody);
+    recordChildSpend(runRecord, isTerminalChildStatus(runRecord.status));
+    return { handleId, childAgentId: childAgent.id, childKey, runRecord, parentRunId };
   };
 
   const runDelegation = async (synchronous: boolean, args: DelegateArgs, callId = "") => {
@@ -2640,14 +2461,11 @@ export function createCamelRunDelegateExtension(
       return options.onDelegate({ synchronous, ...args });
     }
     const started = await startChild(args, undefined, rosterIds(args, callId || randomId("call", 6)));
-    options.recordChildAgent?.({
-      id: started.handleId,
-      childAgentId: started.childAgentId,
-      childAgentKey: started.childKey,
-      parentRunId: started.parentRunId,
-      status: started.runRecord.status === "completed" ? "completed" : "running",
-      result: started.runRecord,
-    });
+    recordChildResult(
+      { id: started.handleId, childAgentId: started.childAgentId, childAgentKey: started.childKey },
+      started.runRecord,
+      started.runRecord.status === "completed" ? "completed" : "running",
+    );
     return {
       id: started.handleId,
       childAgentId: started.childAgentId,
@@ -2668,22 +2486,54 @@ export function createCamelRunDelegateExtension(
     options.onUnpark?.(api.taskId);
   };
 
+  const waitForChildSignal = async <C extends JsonValue>(params: {
+    api: ToolExecutionApi<JsonValue, JsonValue>;
+    context: Context;
+    childAgentId: string;
+    runId: string;
+    deadline: number;
+    kind: string;
+    checkpoint: C;
+    beforePark?: () => Promise<RunRecordLike | null>;
+    onSettled: (rec: RunRecordLike) => ToolExecutionResult | Promise<ToolExecutionResult>;
+    onTimeout: (rec: RunRecordLike) => ToolExecutionResult | Promise<ToolExecutionResult>;
+  }): Promise<ToolExecutionResult | ToolPark<C>> => {
+    const { api, context, childAgentId, runId, deadline, kind, checkpoint, beforePark, onSettled, onTimeout } =
+      params;
+    const state = await api.readSignal(ChildRunSettled, runId, context);
+    if (state?.kind === "value") {
+      return onSettled(await fetchChildRun(childAgentId, runId));
+    }
+    if (state?.kind === "expired" || api.wake) {
+      const rec = await fetchChildRun(childAgentId, runId);
+      if (isSettledChildStatus(rec.status)) return onSettled(rec);
+      unparkRow(api);
+      return onTimeout(rec);
+    }
+    const immediate = await beforePark?.();
+    if (immediate) return onSettled(immediate);
+    parkRow(api, kind, deadline);
+    return {
+      kind: "sleep",
+      checkpoint,
+      signals: [ChildRunSettled.key(runId)],
+      until: deadline,
+    };
+  };
+
   const finishDelegate = async (
     api: ToolExecutionApi<JsonValue, JsonValue>,
     started: DelegateStarted,
     rec: RunRecordLike,
   ): Promise<ToolExecutionResult> => {
     unparkRow(api);
-    recordChildSpend(rec, isTerminalChildStatus(rec.status));
-    options.recordChildAgent?.({
-      id: started.handleId,
-      childAgentId: started.childAgentId,
-      childAgentKey: started.childKey,
-      parentRunId: options.getRunId?.() ?? "",
-      status: rec.status === "completed" ? "completed" : "failed",
-      result: rec,
-    });
-    return textOutput({
+    recordChildResult(
+      { id: started.handleId, childAgentId: started.childAgentId, childAgentKey: started.childKey },
+      rec,
+      rec.status === "completed" ? "completed" : "failed",
+      true,
+    );
+    return childRunToolResult(rec, {
       id: started.handleId,
       childAgentId: started.childAgentId,
       childKey: started.childKey,
@@ -2692,7 +2542,8 @@ export function createCamelRunDelegateExtension(
       text: rec.text,
       output: rec.output,
       filesChanged: rec.filesChanged,
-    });
+      ...(rec.error ? { error: rec.error } : {}),
+    }, started.childKey);
   };
 
   const abortChild = async (childAgentId: string): Promise<void> => {
@@ -2710,12 +2561,9 @@ export function createCamelRunDelegateExtension(
     replay: "safe",
     async execute(args, api, context): Promise<ToolExecutionResult | ToolPark<DelegateStarted>> {
       if (options.onDelegate) {
-        return textOutput(await runDelegation(true, args));
+        return formatToolOutput(await runDelegation(true, args));
       }
-      const config = options.getConfig?.() ?? options.config;
-      if (!config) {
-        throw new Error("Agent configuration is not available for delegation");
-      }
+      const config = requireConfig();
       let started = await api.memo<DelegateStarted>("delegate.started", context);
       let deadline = 0;
       if (!started) {
@@ -2724,7 +2572,7 @@ export function createCamelRunDelegateExtension(
           "delegate.plan",
           {
             handleId: ids?.handleId ?? randomId("sub", 6),
-            childKey: ids?.childKey ?? (args.key?.trim() || `${config.key}__sub_${randomId("c", 4)}`),
+            childKey: ids?.childKey ?? resolveChildKey(config.key, args.key),
             idempotencyKey: `delegate:${randomId("idem", 8)}`,
             deadline: api.now() + parkTimeouts.delegate,
           },
@@ -2749,38 +2597,30 @@ export function createCamelRunDelegateExtension(
       } else {
         deadline = (await api.memo<DelegatePlan>("delegate.plan", context))?.deadline ?? api.now();
       }
-      // A signal that arrived before this call parked is kept, so this also answers a child that finished first.
-      const state = await api.readSignal(ChildRunSettled, started.runId, context);
-      if (state?.kind === "value") {
-        return finishDelegate(api, started, await fetchChildRun(started.childAgentId, started.runId));
-      }
-      if (state?.kind === "expired" || api.wake) {
-        // Woke without a value: the deadline, or a lost delivery. The child's own record settles which.
-        const rec = await fetchChildRun(started.childAgentId, started.runId);
-        if (isSettledChildStatus(rec.status)) return finishDelegate(api, started, rec);
-        unparkRow(api);
-        await abortChild(started.childAgentId);
-        options.recordChildAgent?.({
-          id: started.handleId,
-          childAgentId: started.childAgentId,
-          childAgentKey: started.childKey,
-          parentRunId: options.getRunId?.() ?? "",
-          status: "failed",
-          result: rec,
-        });
-        return {
-          isError: true,
-          output: [{ type: "text", text: `Timed out waiting for child agent '${started.childKey}'` }],
-          diagnostics: [{ severity: "error", code: "delegate_timeout", message: "Timed out waiting for the child agent" }],
-        };
-      }
-      parkRow(api, "delegate", deadline);
-      return {
-        kind: "sleep",
-        checkpoint: started,
-        signals: [ChildRunSettled.key(started.runId)],
-        until: deadline,
-      };
+      const current = started;
+      return waitForChildSignal({
+        api,
+        context,
+        childAgentId: current.childAgentId,
+        runId: current.runId,
+        deadline,
+        kind: "delegate",
+        checkpoint: current,
+        onSettled: (rec) => finishDelegate(api, current, rec),
+        onTimeout: async (rec) => {
+          await abortChild(current.childAgentId);
+          recordChildResult(
+            { id: current.handleId, childAgentId: current.childAgentId, childAgentKey: current.childKey },
+            rec,
+            "failed",
+          );
+          return {
+            isError: true,
+            output: [{ type: "text", text: `Timed out waiting for child agent '${current.childKey}'` }],
+            diagnostics: [{ severity: "error", code: "delegate_timeout", message: "Timed out waiting for the child agent" }],
+          };
+        },
+      });
     },
     async cancel(_args, api, context) {
       unparkRow(api);
@@ -2796,7 +2636,7 @@ export function createCamelRunDelegateExtension(
       "Start an asynchronous child agent run (optionally from a named definition) and return its handle.",
     parameters: delegateParams,
     async execute(args, api) {
-      return textOutput(await runDelegation(false, args, api.callId));
+      return formatToolOutput(await runDelegation(false, args, api.callId));
     },
   });
 
@@ -2813,75 +2653,32 @@ export function createCamelRunDelegateExtension(
       { open: true },
     ),
     async execute(args) {
-      const child = options.getChildAgent?.(args.childId);
-      if (!child) {
-        throw new Error(
-          `Unknown child agent '${args.childId}': only child agents created by this agent can be messaged`,
-        );
+      const child = requireChild(args.childId, "messaged");
+      if (child.status === "archived") {
+        throw new Error(`Child agent '${args.childId}' is archived and cannot receive messages`);
       }
-      const config = options.getConfig?.() ?? options.config;
-      const childSpendLimit = resolveChildSpendLimit(config?.spendLimitUsd);
+      const childSpendLimit = resolveChildSpendLimit(getConfig()?.spendLimitUsd);
       const whileRunning = args.whileRunning === "steer" ? "steer" : "queue";
       if (whileRunning === "steer" && childSpendLimit !== undefined) {
-        if (childSpendLimit <= 0) {
-          throw new ApiError(
-            400,
-            "spend_limit_exceeded",
-            "Parent run spend limit exceeded; cannot steer child agent",
-          );
-        }
         throw new ApiError(
           400,
           "invalid_spend_limit",
           "A run with a spend limit must use whileRunning: queue",
         );
       }
-      let pendingReservationKey =
-        whileRunning !== "steer" && childSpendLimit !== undefined && childSpendLimit > 0
-          ? randomId("res", 6)
-          : null;
-      if (pendingReservationKey && childSpendLimit !== undefined) {
-        options.reserveDelegatedBudgetUsd?.(childSpendLimit, pendingReservationKey);
+      const out = await getAgentStub(options.env, child.childAgentId).startRun({
+        prompt: args.prompt,
+        whileRunning,
+        wait: Boolean(args.wait ?? false),
+        ...(childSpendLimit !== undefined && whileRunning !== "steer"
+          ? { spendLimitUsd: childSpendLimit }
+          : {}),
+      });
+      recordChildSpend(out, isTerminalChildStatus(out.status));
+      if (!out.batchedInto) {
+        recordChildResult(child, out);
       }
-      try {
-        const out = await getAgentStub(options.env, child.childAgentId).startRun({
-          prompt: args.prompt,
-          whileRunning,
-          wait: Boolean(args.wait ?? false),
-          ...(childSpendLimit !== undefined && whileRunning !== "steer"
-            ? { spendLimitUsd: childSpendLimit }
-            : {}),
-        });
-        if (pendingReservationKey) {
-          options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
-          pendingReservationKey = null;
-        }
-        const isTerminal = isTerminalChildStatus(out.status);
-        recordChildSpend(out, isTerminal);
-        if (!isTerminal && !out.batchedInto) {
-          reserveUnsettledChildBudget(out, childSpendLimit);
-        }
-        if (!out.batchedInto) {
-          options.recordChildAgent?.({
-            id: child.id,
-            childAgentId: child.childAgentId,
-            childAgentKey: child.childAgentKey,
-            parentRunId: options.getRunId?.() ?? "",
-            status:
-              out.status === "completed"
-                ? "completed"
-                : out.status === "failed" || out.status === "cancelled"
-                  ? "failed"
-                  : "running",
-            result: out,
-          });
-        }
-        return textOutput(out);
-      } finally {
-        if (pendingReservationKey) {
-          options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
-        }
-      }
+      return formatToolOutput(out);
     },
   });
 
@@ -2897,42 +2694,25 @@ export function createCamelRunDelegateExtension(
     parameters: waitAgentSchema(),
     replay: "safe",
     async execute(args, api, context): Promise<ToolExecutionResult | ToolPark<WaitCheckpoint>> {
-      const child = options.getChildAgent?.(args.childId);
-      if (!child) {
-        throw new Error(
-          `Unknown child agent '${args.childId}': only child agents created by this agent can be awaited`,
-        );
-      }
-      const config = options.getConfig?.() ?? options.config;
+      const child = requireChild(args.childId, "awaited");
       const agentId = child.childAgentId;
       const stub = getAgentStub(options.env, agentId);
       const finish = (rec: RunRecordLike): ToolExecutionResult => {
         unparkRow(api);
-        recordChildSpend(rec, isTerminalChildStatus(rec.status));
-        options.recordChildAgent?.({
-          id: child.id,
-          childAgentId: child.childAgentId,
-          childAgentKey: child.childAgentKey,
-          parentRunId: options.getRunId?.() ?? "",
-          status:
-            rec.status === "completed"
-              ? "completed"
-              : rec.status === "input_required"
-                ? "running"
-                : "failed",
-          result: rec,
-        });
-        return textOutput(rec);
+        recordChildResult(
+          child,
+          rec,
+          rec.status === "completed" ? "completed" : rec.status === "input_required" ? "running" : "failed",
+          true,
+        );
+        return childRunToolResult(rec, rec, child.childAgentKey);
       };
 
       // The run to wait for is fixed on the first call; a wake or rerun reads the same one.
       let runId = await api.memo<string>("wait.runId", context);
       if (!runId) {
         const prevRun = child.result as { id?: string } | undefined;
-        runId = args.runId ?? prevRun?.id;
-        if (!runId) {
-          runId = (await stub.getState()).lastRun?.id;
-        }
+        runId = args.runId ?? prevRun?.id ?? (await stub.getState()).lastRun?.id;
         if (!runId) {
           unparkRow(api);
           throw new Error(`Timed out waiting for child agent '${args.childId}'`);
@@ -2940,35 +2720,34 @@ export function createCamelRunDelegateExtension(
         runId = await api.memo<string>("wait.runId", runId, context);
       }
       const deadline = await api.memo<number>("wait.deadline", api.now() + parkTimeouts.waitAgent, context);
+      const resolvedRunId = runId;
 
-      const state = await api.readSignal(ChildRunSettled, runId, context);
-      if (state?.kind === "value") {
-        return finish(await stub.getRun(runId));
-      }
-      if (state?.kind === "expired" || api.wake) {
-        const rec = await stub.getRun(runId);
-        if (isSettledChildStatus(rec.status)) return finish(rec);
-        unparkRow(api);
-        throw new Error(`Timed out waiting for child agent '${args.childId}'`);
-      }
-      if (!config) throw new Error("Agent configuration is not available");
-      const current = await stub.getRun(runId);
-      if (isSettledChildStatus(current.status)) return finish(current);
-      // Register for the run, then park on its signal. The child answers with the current record, so a run that
-      // settled meanwhile returns at once, and one that settles later signals this task: nothing polls.
-      const rec = await stub.watchChildRun(runId, {
-        agentId: config.id,
-        taskId: api.taskId,
-        tenantId: config.tenantId,
+      return waitForChildSignal({
+        api,
+        context,
+        childAgentId: agentId,
+        runId: resolvedRunId,
+        deadline,
+        kind: "wait_agent",
+        checkpoint: { runId: resolvedRunId, childAgentId: agentId },
+        beforePark: async () => {
+          const config = requireConfig("Agent configuration is not available");
+          const current = await fetchChildRun(agentId, resolvedRunId);
+          if (isSettledChildStatus(current.status)) return current;
+          // Register for the run, then park on its signal. The child answers with the current record, so a run that
+          // settled meanwhile returns at once, and one that settles later signals this task: nothing polls.
+          const rec = await stub.watchChildRun(resolvedRunId, {
+            agentId: config.id,
+            taskId: api.taskId,
+            tenantId: config.tenantId,
+          });
+          return isSettledChildStatus(rec.status) ? rec : null;
+        },
+        onSettled: finish,
+        onTimeout: () => {
+          throw new Error(`Timed out waiting for child agent '${args.childId}'`);
+        },
       });
-      if (isSettledChildStatus(rec.status)) return finish(rec);
-      parkRow(api, "wait_agent", deadline);
-      return {
-        kind: "sleep",
-        checkpoint: { runId, childAgentId: agentId },
-        signals: [ChildRunSettled.key(runId)],
-        until: deadline,
-      };
     },
   });
 

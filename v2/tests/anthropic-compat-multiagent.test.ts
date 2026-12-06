@@ -317,7 +317,51 @@ describe("Claude Managed Agents compatibility: multiagent", () => {
     assert.deepEqual(task.content, [{ type: "text", text: "uppercase red" }]);
     assert.ok(own.every((e) => !e.session_thread_id || e.session_thread_id === tid));
     await assert.rejects(client.beta.sessions.threads.retrieve("sthr_0000000000000000", { session_id: session.id }), Anthropic.NotFoundError);
-    await assert.rejects(client.beta.sessions.threads.archive(tid, { session_id: session.id }), (e: unknown) => e instanceof Anthropic.BadRequestError && /archiving a child thread/.test(e.message));
+    await assert.rejects(
+      client.beta.sessions.threads.archive(primary, { session_id: session.id }),
+      (e: unknown) => e instanceof Anthropic.BadRequestError && /primary thread cannot be archived/.test(e.message),
+    );
+
+    // Archiving a child thread marks it terminated, freezes duration_seconds, emits session.thread_status_terminated,
+    // is idempotent, and prevents follow-up send_message calls to that child.
+    const archived = (await client.beta.sessions.threads.archive(tid, { session_id: session.id })) as unknown as Record<string, unknown>;
+    assert.equal(archived.id, tid);
+    assert.equal(archived.status, "terminated");
+    assert.equal(typeof archived.archived_at, "string");
+    const archivedAgain = (await client.beta.sessions.threads.archive(tid, { session_id: session.id })) as unknown as Record<string, unknown>;
+    assert.equal(archivedAgain.archived_at, archived.archived_at);
+    assert.equal(archivedAgain.status, "terminated");
+
+    const terminatedOnly: Array<Record<string, unknown>> = [];
+    for await (const t of client.beta.sessions.threads.list(session.id, { statuses: ["terminated"] }) as AsyncIterable<Record<string, unknown>>) terminatedOnly.push(t);
+    assert.deepEqual(terminatedOnly.map((t) => t.id), [tid]);
+
+    const ownAfterArchive: Ev[] = [];
+    for await (const ev of client.beta.sessions.threads.events.list(tid, { session_id: session.id }) as AsyncIterable<Ev>) ownAfterArchive.push(ev);
+    const termEvent = ownAfterArchive.find((e) => e.type === "session.thread_status_terminated");
+    assert.ok(termEvent, `expected session.thread_status_terminated in child thread events: ${JSON.stringify(ownAfterArchive)}`);
+    assert.equal(termEvent.session_thread_id, tid);
+    assert.equal(termEvent.agent_name, "Researcher");
+
+    const primaryAfterArchive: Ev[] = [];
+    for await (const ev of client.beta.sessions.events.list(session.id) as AsyncIterable<Ev>) primaryAfterArchive.push(ev);
+    assert.ok(
+      primaryAfterArchive.some((e) => e.type === "session.thread_status_terminated" && e.session_thread_id === tid),
+      `expected session.thread_status_terminated in primary session events`,
+    );
+
+    // Follow-up send_message to the archived child is refused by the tool and does not wake the child.
+    const handle = `sub_${tid.replace(/^sthr_/, "")}`;
+    await client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.message", content: [{ type: "text", text: `Follow up [CALL:send_message {"childId":"${handle}","prompt":"still there?"}]` }] }],
+    });
+    for (let i = 0; i < 100; i++) {
+      if ((await client.beta.sessions.retrieve(session.id)).status === "idle") break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const ownAfterSend: Ev[] = [];
+    for await (const ev of client.beta.sessions.threads.events.list(tid, { session_id: session.id }) as AsyncIterable<Ev>) ownAfterSend.push(ev);
+    assert.equal(ownAfterSend.length, ownAfterArchive.length, "send_message to an archived child thread must not start a new child run");
 
     // The coordinator cannot start an agent outside its roster.
     await client.beta.sessions.events.send(session.id, {

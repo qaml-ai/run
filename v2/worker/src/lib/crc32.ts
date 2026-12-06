@@ -1,9 +1,9 @@
-import * as zlib from "node:zlib";
-
 /**
- * CRC-32 (IEEE), as PNG chunks use. workerd's `node:zlib` has a native `crc32`; runtimes whose
- * `node:zlib` lacks it (celld implements only the synchronous gzip and deflate functions) get this
- * table-driven copy, which returns the same value.
+ * CRC-32 (IEEE), as PNG chunks use. workerd's `node:zlib` has a native `crc32`, looked up on the first call through
+ * `process.getBuiltinModule` (no static `node:zlib` import: loading that module costs every cold isolate that imports
+ * this file ~10 ms of startup, measured 2026-12-06). Runtimes without it (no `getBuiltinModule`, or a `node:zlib`
+ * without `crc32`: celld implements only the synchronous gzip and deflate functions) get this table-driven copy,
+ * which returns the same value.
  */
 const TABLE = (() => {
   const table = new Uint32Array(256);
@@ -21,7 +21,14 @@ function crc32Table(bytes: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-const native = (zlib as { crc32?: (data: Uint8Array) => number }).crc32;
+type Crc32 = (bytes: Uint8Array) => number;
 
-export const crc32: (bytes: Uint8Array) => number = typeof native === "function" ? (bytes) => native(bytes) : crc32Table;
+let impl: Crc32 | undefined;
+
+function resolveCrc32(): Crc32 {
+  const native = (typeof process === "undefined" ? undefined : process.getBuiltinModule?.("node:zlib"))?.crc32;
+  return typeof native === "function" ? (bytes) => native(bytes) : crc32Table;
+}
+
+export const crc32: Crc32 = (bytes) => (impl ??= resolveCrc32())(bytes);
 export { crc32Table as crc32Portable };

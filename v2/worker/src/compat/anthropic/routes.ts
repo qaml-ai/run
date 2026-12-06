@@ -33,7 +33,7 @@ import { waitForAgentDeletion, type AgentDeletionStatus } from "../../agent-dele
 import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
 import { routePath } from "hono/route";
-import { getAgentStub, type WorkspaceSetupResult } from "../../agent-do.ts";
+import { getAgentStub, type WorkspaceSetupResult } from "../../agent/shared.ts";
 import { startPreparedRun } from "../../agent-run-start.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
 import { randomId } from "../../crypto.ts";
@@ -45,8 +45,9 @@ import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../../lib/sandb
 import { deniedWritePath, type WorkspaceAccess } from "../../lib/workspace-access.ts";
 import { parseDomainEntry } from "../../lib/web-tool-policy.ts";
 import { CamelFsClient, useCloudflareCamelfsBackend } from "../../camelfs.ts";
-import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
-import { getTenantStub } from "../../tenant-do.ts";
+import { hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
+import { DEFAULT_MODEL_ID } from "../../model-ids.ts";
+import { getTenantStub, isMissingRpcMethod } from "../../tenant-rpc.ts";
 import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type McpServerSpec, type RunFile, type RunRecord } from "../../types.ts";
 import {
   hostMatches,
@@ -211,6 +212,8 @@ interface SessionDoc extends Json {
   policy?: number;
   /** A multiagent session's roster: one camelRun definition per entry (`multiagent.ts`). */
   roster?: SessionRosterEntry[];
+  /** Archived child threads of a multiagent session: child handle (`sub_…`) → ISO timestamp (`archived_at`). */
+  archivedThreads?: Record<string, string>;
   /**
    * An imported session whose environment was not in camelRun (not found at Anthropic): its networking and packages
    * are unknown, so it takes no new messages (`resolveImportedEnvironment`) until the environment is imported, when
@@ -2068,22 +2071,31 @@ async function threadOf(cma: Cma, doc: SessionDoc, tid: string | undefined): Pro
   return childThread(cma, doc, row);
 }
 
+/** Logged events scoped to a single child thread (e.g. `session.thread_status_terminated`). */
+function childLogged(doc: SessionDoc, threadId: string): LoggedEvent[] {
+  return doc.logged.filter((e) => e.type === "session.thread_status_terminated" && e.session_thread_id === threadId);
+}
+
 /** A child thread (`BetaManagedAgentsSessionThread`), from its camelRun agent's runs. */
 async function renderChildThread(cma: Cma, doc: SessionDoc, child: ChildThread): Promise<Json> {
   const pseudo: SessionDoc = { ...doc, camelAgentId: child.row.childAgentId, camelKey: child.row.childAgentKey, logged: [] };
   const [state, info] = await Promise.all([readSessionState(cma, pseudo), getAgentStub(cma.env, child.row.childAgentId).getState()]);
   const created = info.createdAt ?? Date.parse(doc.session.created_at as string);
+  const archivedAt = doc.archivedThreads?.[child.row.id] ?? null;
+  const archivedMs = archivedAt ? Date.parse(archivedAt) : null;
+  const endMs = archivedMs ?? Date.now();
+  const updatedMs = Math.max(info.updatedAt ?? created, archivedMs ?? 0);
   return {
     id: child.view.threadId,
     agent: child.agent,
-    archived_at: null,
+    archived_at: archivedAt,
     created_at: new Date(created).toISOString(),
     parent_thread_id: child.view.parentThreadId,
     session_id: doc.session.id,
-    stats: { active_seconds: sessionActiveSeconds(state.runs), duration_seconds: Math.round((Date.now() - created) / 1000), startup_seconds: 0 },
-    status: isActive(state) ? "running" : "idle",
+    stats: { active_seconds: sessionActiveSeconds(state.runs), duration_seconds: Math.max(0, Math.round((endMs - created) / 1000)), startup_seconds: 0 },
+    status: archivedAt ? "terminated" : isActive(state) ? "running" : "idle",
     type: "session_thread",
-    updated_at: new Date(info.updatedAt ?? created).toISOString(),
+    updated_at: new Date(updatedMs).toISOString(),
     usage: sumUsage(state.runs),
     workflow_run_id: null,
   };
@@ -2098,7 +2110,7 @@ async function childThreadEvents(cma: Cma, doc: SessionDoc, child: ChildThread):
     history: messages,
     runs: state.runs,
     pending: state.pending,
-    logged: [],
+    logged: childLogged(doc, child.view.threadId),
     agent: child.agent,
     sessionId: doc.session.id as string,
     messageIds: "prev",
@@ -2441,7 +2453,7 @@ async function streamSession(
     readDoc: async () => {
       const fresh = (await cma.tenant.compatGet(NS_SESSION, sessionId)) as SessionDoc | null;
       if (!fresh) return null;
-      if (opts.child) return { logged: [], agent: opts.child.agent, childView: opts.child.view };
+      if (opts.child) return { logged: childLogged(fresh, opts.child.view.threadId), agent: opts.child.agent, childView: opts.child.view };
       return { logged: fresh.logged, agent: fresh.session.agent as Json, toolRevisions: fresh.toolRevisions, ...(await rosterView(cma, fresh)) };
     },
     // Re-read on every lifecycle event: only the changed runs cross the RPC.
@@ -2456,7 +2468,7 @@ async function streamSession(
       messageIds,
       sinceMs,
       doc: opts.child
-        ? { logged: [], agent: opts.child.agent, childView: opts.child.view }
+        ? { logged: childLogged(doc, opts.child.view.threadId), agent: opts.child.agent, childView: opts.child.view }
         : { logged: doc.logged, agent: doc.session.agent as Json, toolRevisions: doc.toolRevisions, ...(await rosterView(cma, doc)) },
       seen,
     }),
@@ -3346,8 +3358,33 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const doc = await loadSession(cma, pid(c, "Session"));
     const child = await threadOf(cma, doc, c.req.param("tid"));
     if (!child) throw invalid("The primary thread cannot be archived; archive the session instead");
-    // camelRun keeps a delegated child for the coordinator's follow-ups; there is no archived state to give it yet.
-    throw notSupported("archiving a child thread (camelRun keeps delegated agents until the session is deleted)");
+    if (!doc.archivedThreads?.[child.row.id]) {
+      const pseudo: SessionDoc = { ...doc, camelAgentId: child.row.childAgentId, camelKey: child.row.childAgentKey, logged: [] };
+      const childState = await readSessionState(cma, pseudo);
+      if (isActive(childState)) {
+        throw invalid("Running session threads cannot be archived; send a user.interrupt event for the thread first");
+      }
+      const now = new Date().toISOString();
+      doc.archivedThreads = { ...(doc.archivedThreads ?? {}), [child.row.id]: now };
+      doc.logged.push({
+        id: newId("sesn").replace(/^sesn_/, "sevt_xt"),
+        agent_name: String(child.agent.name),
+        processed_at: now,
+        session_thread_id: child.view.threadId,
+        type: "session.thread_status_terminated",
+      });
+      doc.logged = doc.logged.slice(-MAX_LOGGED_EVENTS);
+      await saveSession(cma, doc);
+      await getAgentStub(cma.env, doc.camelAgentId).archiveChildAgent(child.row.id).catch((err) => {
+        if (!isMissingRpcMethod(err, "archiveChildAgent")) throw err;
+      });
+      cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
+      cma.exec.waitUntil(getAgentStub(cma.env, child.row.childAgentId).notifyCompatWatchers().catch(() => 0));
+      emitCmaWebhooksLater(cma.env, cma.exec, cma.auth.tenantId, [
+        { type: "session.thread_terminated", id: doc.session.id as string, extra: { session_thread_id: child.view.threadId } },
+      ]);
+    }
+    return c.json(await renderChildThread(cma, doc, child));
   }));
   app.get("/v1/sessions/:id/threads/:tid/events", route(READ, async (c, cma) => {
     const doc = await loadSession(cma, pid(c, "Session"));

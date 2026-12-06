@@ -110,6 +110,7 @@ import {
   recordSignupSourceOnce,
 } from "./ops-metadata.ts";
 import { requestsDefaultModel, SELF_SERVE_STARTER_CREDIT_USD } from "./starter-credit.ts";
+import { recordAccountSignedUp, recordSignupRefused, type SignupCreditOutcome } from "./funnel-analytics.ts";
 import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } from "./stateless-run.ts";
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
@@ -118,7 +119,7 @@ import { anthropicIdentity } from "./compat/anthropic/identity.ts";
 import { startPreparedRun } from "./agent-run-start.ts";
 import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { registerAutomationInternalFetch } from "./compat/openai/automation-workflow.ts";
-import { concreteModelId, DEFAULT_MODEL_ID } from "./pi/models.ts";
+import { concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
@@ -2223,6 +2224,11 @@ async function selfServeSignupCredits(env: Env, email: string, tenantId: string)
   };
 }
 
+function signupCreditOutcome(v1Excluded: boolean, credits: { initialStarterCreditUsd?: number }): SignupCreditOutcome {
+  if (v1Excluded) return "v1_excluded";
+  return (credits.initialStarterCreditUsd ?? 0) > 0 ? "starter_credit" : "no_starter_credit";
+}
+
 async function ensureTenantConsoleKey(
   env: Env,
   tenantId: string,
@@ -2319,15 +2325,20 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   }
   const existing = byProvider ?? await accountsStub.lookupConsoleAccount({ identityKeys, email, verifiedEmails, unclaimedGithubLogin, rejectPasswordLink: true });
   if (!existing) {
-    if (!email || body.emailVerified !== true) {
-      throw new ApiError(403, "verified_email_required", "Sign up with a GitHub or Google account with a verified primary email address.");
+    try {
+      if (!email || body.emailVerified !== true) {
+        throw new ApiError(403, "verified_email_required", "Sign up with a GitHub or Google account with a verified primary email address.");
+      }
+      const context = consoleAuthContext(body.authContext);
+      // No Turnstile here: GitHub and Google run their own bot checks when the account is created, and this path
+      // already requires the provider's verified email. Turnstile guards the email and password forms only.
+      await enforceAuthRateLimit(c.env, { kind: "signup", ...context });
+      await assertSignupEmailAllowed(c.env, email);
+      if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `oauth:${email}`);
+    } catch (error) {
+      recordSignupRefused(c.env, provider, error);
+      throw error;
     }
-    const context = consoleAuthContext(body.authContext);
-    // No Turnstile here: GitHub and Google run their own bot checks when the account is created, and this path
-    // already requires the provider's verified email. Turnstile guards the email and password forms only.
-    await enforceAuthRateLimit(c.env, { kind: "signup", ...context });
-    await assertSignupEmailAllowed(c.env, email);
-    if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `oauth:${email}`);
   }
   // v1 accounts this verified sign-in proves (docs/V1_MIGRATION.md). Read before creating a tenant: a sign-in that
   // matches an excluded v1 account gets no starter grant. A new tenant is not created without that answer.
@@ -2350,12 +2361,13 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
     // console's retry redoes the whole thing. Nothing here is swallowed.
     await recordSignupSourceOnce(c.env, tenantId, signupSource);
   }
+  const signupCredits = grantSignupCredit ? await selfServeSignupCredits(c.env, email!, tenantId) : {};
   const consoleKey = await ensureTenantConsoleKey(
     c.env,
     tenantId,
     displayName,
     existing?.sealedConsoleKey ?? null,
-    grantSignupCredit ? await selfServeSignupCredits(c.env, email!, tenantId) : {},
+    signupCredits,
   );
   if (!existing || (email && body.emailVerified === true)) {
     await getTenantStub(c.env, tenantId).configureAbuseIdentity({
@@ -2406,6 +2418,11 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
     login: saved.login,
     ...(saved.created && signupSource ? { signupSource } : {}),
   });
+  if (!existing && saved.created) {
+    recordAccountSignedUp(c.env, {
+      tenantId: saved.tenantId, provider, credit: signupCreditOutcome(v1Excluded, signupCredits), ref: signupSource?.ref,
+    });
+  }
   let v1Migration: V1ClaimOutcome[] = [];
   if (v1Matches.length) {
     try {
@@ -2431,6 +2448,17 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
 }));
 
 app.post("/v2/admin/console/password-signup", adminRoute(async (c) => {
+  // Every refusal before the tenant is claimed is a `signup_refused` point (funnel-analytics.ts).
+  const stage = { claimed: false };
+  try {
+    return await passwordSignup(c, stage);
+  } catch (error) {
+    if (!stage.claimed) recordSignupRefused(c.env, "email", error);
+    throw error;
+  }
+}));
+
+async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: boolean }): Promise<Response> {
   if (signupMode(c.env) === "oauth_only") {
     throw new ApiError(403, "oauth_signup_required", "Create your account with GitHub or Google. Existing accounts can still sign in with email and password.");
   }
@@ -2479,18 +2507,14 @@ app.post("/v2/admin/console/password-signup", adminRoute(async (c) => {
   if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `email:${email}`);
   const { hash, salt } = await hashPassword(password);
   const tenantId = await claimSignupTenant(c.env, { kind: "password", email }, randomId("tnt", 8));
+  stage.claimed = true;
   if (signupSource) {
     // Recorded before the account exists: a failure fails this sign-up before anything is committed, and the
     // console's retry redoes the whole thing. Nothing here is swallowed.
     await recordSignupSourceOnce(c.env, tenantId, signupSource);
   }
-  const { apiKey, sealedConsoleKey } = await ensureTenantConsoleKey(
-    c.env,
-    tenantId,
-    name || email,
-    null,
-    v1Excluded ? {} : await selfServeSignupCredits(c.env, email, tenantId),
-  );
+  const signupCredits = v1Excluded ? {} : await selfServeSignupCredits(c.env, email, tenantId);
+  const { apiKey, sealedConsoleKey } = await ensureTenantConsoleKey(c.env, tenantId, name || email, null, signupCredits);
   await getTenantStub(c.env, tenantId).configureAbuseIdentity({ kind: "self_serve", email, verified: false, provider: "password" });
   const saved = await accountsStub.saveConsoleAccount({
     tenantId,
@@ -2512,6 +2536,9 @@ app.post("/v2/admin/console/password-signup", adminRoute(async (c) => {
     login: saved.login,
     ...(signupSource ? { signupSource } : {}),
   });
+  recordAccountSignedUp(c.env, {
+    tenantId: saved.tenantId, provider: "email", credit: signupCreditOutcome(v1Excluded, signupCredits), ref: signupSource?.ref,
+  });
   return c.json(
     {
       tenantId: saved.tenantId,
@@ -2523,7 +2550,7 @@ app.post("/v2/admin/console/password-signup", adminRoute(async (c) => {
     },
     201,
   );
-}));
+}
 
 app.post("/v2/admin/console/password-login", adminRoute(async (c) => {
   const body = await readOptionalJson<{ email?: unknown; password?: unknown; authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown }; turnstileToken?: unknown }>(c);

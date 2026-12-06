@@ -303,7 +303,13 @@ test("ops authorization clears both session cookie paths whenever the issuer req
       assert.equal(response.status, 302, `${name}: ${method}`);
       assert.equal(response.headers.get("location"), signInPath, `${name}: ${method}`);
       assert.equal(response.headers.get("cache-control"), "no-store");
-      const cleared = response.headers.getSetCookie();
+      const setCookies = response.headers.getSetCookie();
+      // Besides clearing the session, the ingress remembers this authorize request (sealed, /console/auth only) so
+      // the sign-in it is sent to resumes consent (oauth-pending-authorize.test.ts).
+      const pending = setCookies.filter(value => value.startsWith("cr_oauth_pending="));
+      assert.equal(pending.length, 1, `${name}: ${method}`);
+      assert.match(pending[0]!, /; Path=\/console\/auth; HttpOnly; SameSite=Lax; Max-Age=900/);
+      const cleared = setCookies.filter(value => !value.startsWith("cr_oauth_pending="));
       assert.equal(cleared.length, 2, `${name}: ${method}`);
       assert.ok(cleared.every(value => value.startsWith("cr_console=;") && /(?:^|; )Max-Age=0(?:;|$)/.test(value)));
       assert.deepEqual(cleared.map(value => /(?:^|; )Path=([^;]+)/.exec(value)?.[1]).sort(), ["/", "/console"]);

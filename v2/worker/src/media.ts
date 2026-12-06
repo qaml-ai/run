@@ -6,7 +6,8 @@ import { EGRESS_DEADLINES, readResponseBytesBounded, ResponseTooLargeError, with
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
 import { MEDIA_SIGNED_URL_TTL_SECONDS, verifyMediaUrlSignature } from "./svg-render.ts";
 import { settleUsageNow } from "./settlement.ts";
-import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
+import { platformCreditReserve } from "./tenant/shared.ts";
 import { assertMockModelAllowed, isMockModel, requireProductionBinding, testOverrideUrl } from "./lib/runtime-env.ts";
 import { ApiError, jsonResponse, type Env } from "./types.ts";
 
