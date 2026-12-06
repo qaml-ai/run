@@ -1,7 +1,6 @@
 import { assertMockModelAllowed, isMockModel } from "./lib/runtime-env.ts";
-import { assertModelNotRetired } from "./model-ids.ts";
+import { assertModelNotRetired, expandModelAlias } from "./model-ids.ts";
 import { listV2Models } from "./models.ts";
-import { expandModelAlias } from "./model-ids.ts";
 import type { TenantDO } from "./tenant-do.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { accountSettingsPatch, ApiError, type Env } from "./types.ts";

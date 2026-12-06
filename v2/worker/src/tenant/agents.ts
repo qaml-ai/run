@@ -6,8 +6,7 @@ import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeade
 import { languageInput } from "../lib/language.ts";
 import { assertScope, canReceiveAgentToken } from "../lib/scopes.ts";
 import { requestsDefaultModel, type PlatformBilling } from "../starter-credit.ts";
-import { concreteModelId, getProviderLookupCandidates } from "../model-ids.ts";
-import { assertModelNotRetired } from "../model-ids.ts";
+import { assertModelNotRetired, concreteModelId, getProviderLookupCandidates } from "../model-ids.ts";
 import { foldAgentKey, prefixRangeEnd } from "../lib/agent-key-prefix.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../browser.ts";
 import { ApiError, extractApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput, type AuthContext, type ProviderCredentials } from "../types.ts";

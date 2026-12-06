@@ -10,13 +10,12 @@ import {
   resolveTenantByokProvider,
   streamPiModel,
 } from "./pi/models.ts";
-import { concreteModelId, parsePiModelRef } from "./model-ids.ts";
+import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
 import { canonicalJevModel, classifyWithJev, decisionModelSpec, type JevResult } from "./decision-classifiers.ts";
 import { modelErrorFromProvider } from "./pi/provider-errors.ts";
 import { assertMockModelAllowed } from "./lib/runtime-env.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
 import { settleUsageNow } from "./settlement.ts";
-import { assertModelNotRetired } from "./model-ids.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, estimateTokens, extractApiError, type Env, type ProviderCredentials } from "./types.ts";

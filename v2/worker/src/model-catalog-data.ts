@@ -1,6 +1,7 @@
-// First-party provider catalogs are derived directly from `@earendil-works/pi-ai` at module load time.
-// Only OpenRouter (compact tuple table avoiding the 307 KiB openrouter.json) and custom/legacy entries
-// not present in `@earendil-works/pi-ai` live in static data below.
+// First-party provider catalogs ship as CompactModelRow tuples in pi-ai-catalog.generated.ts
+// (regenerate with `node scripts/gen-pi-ai-catalog.mjs` after a pi-ai bump). The catalog is built
+// on first use via lazy(). Only OpenRouter (already compact) and custom/legacy entries not present
+// in `@earendil-works/pi-ai` live in static data below.
 
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { lazy } from "./lib/lazy.ts";

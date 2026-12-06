@@ -9,8 +9,9 @@
 
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
+import ts from "typescript";
 
 const SRC = join(import.meta.dirname, "..", "worker", "src");
 
@@ -27,24 +28,82 @@ function sources(): Array<{ file: string; text: string }> {
   return out;
 }
 
-/** Specifiers this file imports or re-exports at runtime (not `import type` / `export type`, not all-`type` lists). */
-function runtimeImports(text: string): string[] {
-  const out: string[] = [];
-  for (const m of text.matchAll(/^(import|export)\s+(?!type\b)([^;]*?)\s+from\s+"([^"]+)";/gms)) {
-    const list = /^\{([^}]*)\}$/.exec(m[2]!.trim());
-    if (list && list[1]!.split(",").map((s) => s.trim()).filter(Boolean).every((s) => s.startsWith("type "))) continue;
-    out.push(m[3]!);
+function namedBindingsAreAllTypeOnly(bindings: ts.NamedImports | ts.NamedExports): boolean {
+  return bindings.elements.length > 0 && bindings.elements.every((el) => el.isTypeOnly);
+}
+
+function isRuntimeImportDeclaration(node: ts.ImportDeclaration): boolean {
+  const clause = node.importClause;
+  if (!clause) return true; // side-effect import
+  if (clause.isTypeOnly) return false;
+  if (clause.name) return true; // default import
+  if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) return true;
+  if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+    return !namedBindingsAreAllTypeOnly(clause.namedBindings);
   }
-  for (const m of text.matchAll(/^import\s+"([^"]+)";/gm)) out.push(m[1]!);
+  return true;
+}
+
+function isRuntimeExportDeclaration(node: ts.ExportDeclaration): boolean {
+  if (!node.moduleSpecifier) return false;
+  if (node.isTypeOnly) return false;
+  if (node.exportClause && ts.isNamedExports(node.exportClause) && namedBindingsAreAllTypeOnly(node.exportClause)) {
+    return false;
+  }
+  return true;
+}
+
+function specifierOf(node: ts.ImportDeclaration | ts.ExportDeclaration | ts.CallExpression): string | undefined {
+  const expr = ts.isCallExpression(node) ? node.arguments[0] : node.moduleSpecifier;
+  return expr && ts.isStringLiteralLike(expr) ? expr.text : undefined;
+}
+
+/** Specifiers this file imports or re-exports at runtime, including dynamic `import("...")`. */
+function runtimeImports(text: string, fileName: string): string[] {
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const out: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isImportDeclaration(node) && isRuntimeImportDeclaration(node)) {
+      const spec = specifierOf(node);
+      if (spec) out.push(spec);
+    } else if (ts.isExportDeclaration(node) && isRuntimeExportDeclaration(node)) {
+      const spec = specifierOf(node);
+      if (spec) out.push(spec);
+    } else if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword
+    ) {
+      const spec = specifierOf(node);
+      if (spec) out.push(spec);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
   return out;
+}
+
+function normalizeSpecifier(spec: string): string {
+  return spec.replace(/\.js$/, ".ts");
+}
+
+function resolveRelative(fromFile: string, spec: string): string {
+  const normalized = normalizeSpecifier(spec);
+  let resolved = join(dirname(fromFile), normalized).split("\\").join("/");
+  if (resolved.startsWith("./")) resolved = resolved.slice(2);
+  if (!resolved.endsWith(".ts") && !resolved.endsWith(".json")) resolved += ".ts";
+  return resolved;
+}
+
+function isDoImplementation(spec: string): boolean {
+  return /(^|\/)(tenant|agent)-do\.(ts|js)$/.test(spec);
 }
 
 test("only the Worker entry imports tenant-do.ts or agent-do.ts at runtime", () => {
   const offenders: string[] = [];
   for (const { file, text } of sources()) {
     if (file === "index.ts") continue;
-    for (const spec of runtimeImports(text)) {
-      if (/(^|\/)(tenant|agent)-do\.ts$/.test(spec)) offenders.push(`${file} imports ${spec}`);
+    for (const spec of runtimeImports(text, file)) {
+      if (isDoImplementation(spec)) offenders.push(`${file} imports ${spec}`);
     }
   }
   assert.deepEqual(offenders, [], "import stubs from tenant-rpc.ts / agent/shared.ts, helpers and types from tenant/shared.ts");
@@ -58,9 +117,9 @@ test("model-ids.ts reaches neither the model catalog nor pi-ai at runtime", () =
     if (seen.has(file)) return;
     seen.add(file);
     assert.ok(allowed.has(file), `model-ids.ts reaches ${file} at runtime`);
-    for (const spec of runtimeImports(all.get(file)!)) {
+    for (const spec of runtimeImports(all.get(file)!, file)) {
       assert.ok(spec.startsWith("."), `${file} imports the package ${spec} at runtime`);
-      visit(join(file, "..", spec).split("\\").join("/").replace(/^\.\//, ""));
+      visit(resolveRelative(file, spec));
     }
   };
   visit("model-ids.ts");

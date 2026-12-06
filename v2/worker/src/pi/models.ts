@@ -55,12 +55,10 @@ import { DEFAULT_VM_SIZE, vmUsdPerSecond, type VmSize } from "../lib/vm-size.ts"
 import { lookupJevCost } from "../decision-classifiers.ts";
 import { catalogThinkingLevelMap, declaredModelCatalogBase, lookupCatalogModel, v2ModelCatalog, type ModelCostSpec } from "../model-catalog-data.ts";
 import {
-  CANONICAL_PROVIDER,
   concreteModelId,
   DEFAULT_MODEL_ID,
   expandModelAlias,
   getProviderLookupCandidates,
-  inferBareProvider,
   isUnscopedPlatformAzureModel,
   modelRetiredError,
   modelRetirement,
