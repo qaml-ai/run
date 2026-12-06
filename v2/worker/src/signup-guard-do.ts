@@ -1,15 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import { ApiError, type Env } from "./types.ts";
 import type { SignupInvite } from "./signup-guard.ts";
-import { claimIsolateFirst } from "./lib/isolate-first.ts";
 
 /** V2-L5. Each rate-limit dimension has its own object. Invite administration and
  * atomic signup reservations use separate shared directories. SQLite, not
  * isolate memory, arbitrates admission.
  */
 export class SignupGuardDO extends DurableObject<Env> {
-  /** lib/isolate-first.ts: counted so a camelFS object in an isolate this object warmed is not reported cold. */
-  protected readonly claimedIsolateFirst = claimIsolateFirst();
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec(`

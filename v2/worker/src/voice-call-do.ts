@@ -39,7 +39,6 @@ import {
   type VoiceCallUpdate,
   type VoiceTranscriptInput,
 } from "./voice/schema.ts";
-import { claimIsolateFirst } from "./lib/isolate-first.ts";
 
 type Ending = { reason: string; detail?: string };
 type ToolAnswer = { ok: true } | { reply: string } | { error: string };
@@ -182,8 +181,6 @@ function computeVoiceCost(
 }
 
 export class VoiceCallDO extends DurableObject<Env> {
-  /** lib/isolate-first.ts: counted so a camelFS object in an isolate this object warmed is not reported cold. */
-  protected readonly claimedIsolateFirst = claimIsolateFirst();
   private readonly serial = createSerializer().run;
   private sideband?: Sideband;
   private readonly answers = new Map<number, PromiseWithResolvers<ToolAnswer>>();

@@ -1,8 +1,11 @@
-// Whether a Durable Object is the first one this Worker isolate constructed: its first call then paid for loading the
-// script (a cold isolate), not only for constructing the object. Every Durable Object class claims it in its
-// constructor, so an isolate that first served, say, an AgentDO does not count a later CamelfsLineageDO as cold.
-// The camelFS objects report it (`isolateFirst`, `objectFirst`) on their activations and VM boots, to measure the
-// share of calls that hit a cold object before and after camelFS moved into its own script (camelrun-v2-prod-camelfs).
+// Whether a camelFS Lineage or Container Durable Object is the first one this Worker isolate constructed: its first
+// call then paid for loading the script (a cold isolate), not only for constructing the object. Only those two classes
+// claim and report it (`isolateFirst`, `objectFirst`) on their activations and VM boots, to measure the share of calls
+// that hit a cold object before and after camelFS moved into its own script (camelrun-v2-prod-camelfs).
+//
+// Before the split, an isolate first warmed by another class (for example AgentDO) can make a later Lineage or
+// Container look isolate-first even though the script was already loaded. After the split they run in their own
+// Worker, so the claim is exact for that script.
 
 let claimed = false;
 
