@@ -24,7 +24,7 @@ import {
 } from "../worker/src/pi/extensions.ts";
 import { getSkillStore } from "../worker/src/skills.ts";
 import { createFakeR2Bucket } from "./helpers/fake-r2.ts";
-import { FakeToolRuntime } from "./helpers/fake-tool-api.ts";
+import { FakeToolRuntime, runOnce } from "./helpers/fake-tool-api.ts";
 
 const fakeApi = () => new FakeToolRuntime().api();
 import { ApiError, type AgentConfig, type Env } from "../worker/src/types.ts";
@@ -616,7 +616,7 @@ test("Fix 4 (unit): delegate, spawn_agent, send_message, and wait_agent propagat
     env,
     getConfig: () => makeBaseAgentConfig({ builtins: ["delegate"], spendLimitUsd: 2.0 }),
     getRunId: () => "run_parent_1",
-    getRemainingBudgetUsd: () => Math.max(0, Number((parentLimitUsd - parentSpentUsd).toFixed(8))),
+    getRunBudgetUsd: () => ({ limitUsd: parentLimitUsd, spentUsd: parentSpentUsd }),
     recordDelegatedSpendUsd: (costUsd, childRunId) => {
       if (childRunId && accountedChildRuns.has(childRunId)) return;
       if (childRunId) accountedChildRuns.add(childRunId);
@@ -681,7 +681,8 @@ test("Fix 4 (unit): delegate, spawn_agent, send_message, and wait_agent propagat
   assert.equal(startRunCalls.at(-1)?.spendLimitUsd, 0.04);
   assert.equal(parentSpentUsd, 1.0);
 
-  // 5. Once remaining budget is 0, steering is rejected and queued delegation passes spendLimitUsd: 0
+  // 5. Once the parent's real spend reaches its limit, steering is rejected, and a delegation is refused before any child
+  // is made, naming the parent's limit and spend (#1511): never a child started with a $0 limit.
   await assert.rejects(
     () =>
       sendTool.execute(
@@ -691,32 +692,66 @@ test("Fix 4 (unit): delegate, spawn_agent, send_message, and wait_agent propagat
       ),
     (err: unknown) => err instanceof ApiError && err.code === "spend_limit_exceeded",
   );
-  await delegateTool.execute({ prompt: "after cap" } as never, fakeApi(), BACKGROUND_CONTEXT);
-  assert.equal(startRunCalls.at(-1)?.spendLimitUsd, 0);
+  const startsBefore = startRunCalls.length;
+  await assert.rejects(
+    () => delegateTool.execute({ prompt: "after cap" } as never, fakeApi(), BACKGROUND_CONTEXT),
+    (err: unknown) =>
+      err instanceof ApiError &&
+      err.code === "spend_limit_exceeded" &&
+      err.message.includes("$1.000000 spent of its $1.000000 limit"),
+  );
+  assert.equal(startRunCalls.length, startsBefore, "no child run starts once the parent's limit is spent");
 });
 
-test("R7 (unit): async spawn_agent budget reservation, resumed child delta accounting, and send_message steer/handle guards", async () => {
-  const startRunCalls: Array<Record<string, unknown>> = [];
-  const recordedChildren = new Map<
-    string,
-    { id: string; childAgentId: string; childAgentKey: string; status: string; result: unknown }
-  >();
-  const parentLimitUsd = 1.0;
-  const parentSelfSpentUsd = 0.2;
-  let delegatedCostUsd = 0;
-  const delegatedRunCosts: Record<string, number> = {};
-  const reservedDelegatedCosts: Record<string, number> = {};
+/**
+ * The parent side of the delegate budget as the engine wires it (`pi/engine-extensions.ts`), over stub child agents:
+ * the parent's limit and real spend (#1511, no reservations), delta-aware child spend, and the children table.
+ * `legacyReservations` stands for reservations an older version persisted in the tracker: they load but never count.
+ */
+function delegateBudgetHarness(opts: { limitUsd: number; selfSpentUsd: number; legacyReservations?: Record<string, number> }) {
+  const startCalls: Array<{ agentId: string; prompt: unknown; spendLimitUsd: unknown }> = [];
+  const aborted: string[] = [];
+  const runs = new Map<string, { id: string; status: string; text?: string; usage: { costUsd: number } }>();
+  const runAgent = new Map<string, string>();
+  const children = new Map<string, { id: string; childAgentId: string; childAgentKey: string; status: string; result: unknown }>();
+  const tracker = {
+    delegatedCostUsd: 0,
+    delegatedRunCosts: {} as Record<string, number>,
+    reservedDelegatedCosts: { ...(opts.legacyReservations ?? {}) },
+  };
   let runCounter = 0;
 
-  const reservedTotal = (): number =>
-    Number(Object.values(reservedDelegatedCosts).reduce((a, b) => a + b, 0).toFixed(8));
-
-  const definitions = new Map<string, { slug: string; config: Record<string, unknown> }>([
-    ["half-def", { slug: "half-def", config: { model: "mock/default", spendLimitUsd: 0.5 } }],
-  ]);
+  const agentStub = (agentId: string) => {
+    const start = async (input: Record<string, unknown>) => {
+      startCalls.push({ agentId, prompt: input.prompt, spendLimitUsd: input.spendLimitUsd });
+      const id = `run_1511_${++runCounter}`;
+      const rec = { id, status: "running", usage: { costUsd: 0 } };
+      runs.set(id, rec);
+      runAgent.set(id, agentId);
+      return { ...rec };
+    };
+    return {
+      async initAgent(incoming: Record<string, unknown>) {
+        return { config: incoming, created: true };
+      },
+      startRun: start,
+      startDelegatedRun: start,
+      async getRun(runId: string) {
+        const rec = runs.get(runId);
+        return rec ? { ...rec } : null;
+      },
+      async abortRuns() {
+        aborted.push(agentId);
+        for (const [runId, rec] of runs) {
+          if (runAgent.get(runId) === agentId && rec.status === "running") rec.status = "cancelled";
+        }
+        return { aborted: 1 };
+      },
+    };
+  };
   const tenantStub = {
-    async getDefinition(slug: string) {
-      return definitions.get(slug) ?? null;
+    async getDefinition() {
+      return null;
     },
     async resolveAgent() {
       return null;
@@ -724,178 +759,158 @@ test("R7 (unit): async spawn_agent budget reservation, resumed child delta accou
     async upsertAgentIndex() {},
     async updateAgentModel() {},
   };
-
-  let failNextStartRun = false;
-  const runRecordsById = new Map<string, Record<string, unknown>>();
-  const agentStub = {
-    async initAgent(incoming: Record<string, unknown>) {
-      return { config: incoming, created: true };
-    },
-    async startRun(input: Record<string, unknown>) {
-      startRunCalls.push(input);
-      if (failNextStartRun) {
-        failNextStartRun = false;
-        throw new Error("simulated startRun failure");
-      }
-      runCounter++;
-      const id = `run_r7_${runCounter}`;
-      const rec = {
-        id,
-        status: input.wait ? "completed" : "running",
-        text: input.wait ? "sync done" : "",
-        output: null,
-        filesChanged: [],
-        usage: { inputTokens: 10, outputTokens: 5, costUsd: input.wait ? 0.05 : 0, vmMs: 0 },
-      };
-      runRecordsById.set(id, rec);
-      return rec;
-    },
-    async getRun(runId: string) {
-      return runRecordsById.get(runId) ?? null;
-    },
-  };
-
   const env = {
     VAULT_SECRET,
     TENANT_DO: { idFromName: (n: string) => n, get: () => tenantStub },
-    AGENT_DO: { idFromName: (n: string) => n, get: () => agentStub },
+    AGENT_DO: { idFromName: (n: string) => n, get: (id: string) => agentStub(id) },
   } as unknown as Env;
 
   const ext = createCamelRunDelegateExtension({
     env,
-    getConfig: () => makeBaseAgentConfig({ builtins: ["delegate"], spendLimitUsd: 2.0 }),
-    getRunId: () => "run_parent_r7",
-    getRemainingBudgetUsd: () =>
-      Math.max(0, Number((parentLimitUsd - parentSelfSpentUsd - delegatedCostUsd - reservedTotal()).toFixed(8))),
-    reserveDelegatedBudgetUsd: (amountUsd, key) => {
-      if (amountUsd === 0) delete reservedDelegatedCosts[key];
-      else reservedDelegatedCosts[key] = Number(amountUsd.toFixed(8));
-    },
-    releaseDelegatedBudgetUsd: (key) => {
-      delete reservedDelegatedCosts[key];
-    },
-    recordDelegatedSpendUsd: (costUsd, childRunId, opts) => {
+    getConfig: () => makeBaseAgentConfig({ builtins: ["delegate"], spendLimitUsd: 10 }),
+    getRunId: () => "run_parent_1511",
+    getRunBudgetUsd: () => ({
+      limitUsd: opts.limitUsd,
+      spentUsd: Number((opts.selfSpentUsd + tracker.delegatedCostUsd).toFixed(8)),
+    }),
+    listRunningChildAgentIds: () => [
+      ...new Set([...children.values()].filter((c) => c.status === "running").map((c) => c.childAgentId)),
+    ],
+    recordDelegatedSpendUsd: (costUsd, childRunId, o) => {
       const rounded = Number(costUsd.toFixed(8));
-      if (childRunId) {
-        const prev = delegatedRunCosts[childRunId] ?? 0;
-        const delta = rounded > prev ? Number((rounded - prev).toFixed(8)) : 0;
-        if (delta > 0) {
-          delegatedRunCosts[childRunId] = rounded;
-          delegatedCostUsd = Number((delegatedCostUsd + delta).toFixed(8));
-        }
-        if (opts?.terminal) {
-          delete reservedDelegatedCosts[childRunId];
-        } else if (delta > 0 && childRunId in reservedDelegatedCosts) {
-          const nextRes = Number(Math.max(0, reservedDelegatedCosts[childRunId]! - delta).toFixed(8));
-          if (nextRes > 0) reservedDelegatedCosts[childRunId] = nextRes;
-          else delete reservedDelegatedCosts[childRunId];
-        }
-      } else if (rounded > 0) {
-        delegatedCostUsd = Number((delegatedCostUsd + rounded).toFixed(8));
+      if (!childRunId) return;
+      const prev = tracker.delegatedRunCosts[childRunId] ?? 0;
+      const delta = rounded > prev ? Number((rounded - prev).toFixed(8)) : 0;
+      if (delta > 0) {
+        tracker.delegatedRunCosts[childRunId] = rounded;
+        tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + delta).toFixed(8));
       }
+      if (o?.terminal) delete tracker.reservedDelegatedCosts[childRunId];
     },
     recordChildAgent: (entry) => {
-      recordedChildren.set(entry.id, entry);
-      recordedChildren.set(entry.childAgentId, entry);
+      children.set(entry.id, entry);
     },
-    getChildAgent: (id) => recordedChildren.get(id) ?? null,
+    getChildAgent: (id) => children.get(id) ?? [...children.values()].find((c) => c.childAgentId === id) ?? null,
   });
+  const tool = (name: string) => ext.tools!.find((t) => t.name === name)!;
+  /** Settles a child run at `costUsd` (as its record will read when the parent wakes). */
+  const settle = (runId: string, status: string, costUsd: number) => {
+    runs.set(runId, { id: runId, status, text: `${status} ${runId}`, usage: { costUsd } });
+  };
+  return { ext, tool, startCalls, aborted, runs, tracker, settle };
+}
 
-  const spawnTool = ext.tools!.find((t) => t.name === "spawn_agent")!;
-  const sendTool = ext.tools!.find((t) => t.name === "send_message")!;
-  const waitTool = ext.tools!.find((t) => t.name === "wait_agent")!;
+/** Wakes a parked delegate call: the child's record (already settled by the test) decides its result. */
+async function wakeDelegate(tool: { execute: unknown }, rt: FakeToolRuntime, park: Record<string, unknown>) {
+  rt.checkpoint = park.checkpoint;
+  rt.wake = { reason: "woken" };
+  return runOnce(tool as never, { prompt: "" }, rt);
+}
 
-  // 1. Concurrent spawn_agent calls reserve budget immediately so aggregate child limits stay <= remaining ($0.80)
-  const [spawn1Out, spawn2Out] = (await Promise.all([
-    spawnTool.execute({ prompt: "async 1", definition: "half-def" } as never, {} as never, BACKGROUND_CONTEXT),
-    spawnTool.execute({ prompt: "async 2", definition: "half-def" } as never, {} as never, BACKGROUND_CONTEXT),
-  ])) as unknown as [
-    { output: Array<{ type: string; text?: string }> },
-    { output: Array<{ type: string; text?: string }> },
-  ];
-  const s1 = JSON.parse(spawn1Out.output[0]!.text!) as { id: string; runId: string };
-  const s2 = JSON.parse(spawn2Out.output[0]!.text!) as { id: string; runId: string };
+for (const limitUsd of [10, 1]) test(`#1511 (unit): parallel delegates under a $${limitUsd} parent all start with its real remaining, and all succeed`, async () => {
+  // A reservation an older version persisted (DO version skew) loads, and no longer counts against anyone.
+  const h = delegateBudgetHarness({ limitUsd, selfSpentUsd: 0.001, legacyReservations: { res_old: limitUsd * 0.95 } });
+  const delegate = h.tool("delegate");
+  const rts = [1, 2, 3, 4, 5].map((taskId) => new FakeToolRuntime(taskId));
+  const parks = await Promise.all(rts.map((rt, i) => runOnce(delegate as never, { prompt: `part ${i}` }, rt)));
 
-  // Each spawn reserves in call order, but their startRun calls may land in either order (token minting in
-  // upsertChildAgent is async crypto): find each child's call by its prompt.
-  const startedWith = (prompt: string) => startRunCalls.find((call) => call.prompt === prompt)?.spendLimitUsd;
-  assert.equal(startedWith("async 1"), 0.5, "first async child should get $0.50");
-  assert.equal(startedWith("async 2"), 0.3, "second async child must only get remaining $0.30");
-  assert.equal(reservedTotal(), 0.8, "both async children must be reserved");
+  // Every child started, each capped at the parent's real remaining (limit - $0.001): none got $0 from a sibling.
+  assert.deepEqual(parks.map((p) => p.kind), ["sleep", "sleep", "sleep", "sleep", "sleep"]);
+  assert.equal(h.startCalls.length, 5);
+  for (const call of h.startCalls) {
+    assert.equal(call.spendLimitUsd, Number((limitUsd - 0.001).toFixed(8)), `child ${String(call.prompt)}`);
+  }
 
-  // 2. Child 1 pauses at input_required ($0.12 spent) -> accounted & reservation reduced to $0.38
-  runRecordsById.set(s1.runId, {
-    id: s1.runId,
-    status: "input_required",
-    usage: { costUsd: 0.12 },
-  });
-  await waitTool.execute({ childId: s1.id } as never, fakeApi(), BACKGROUND_CONTEXT);
-  assert.equal(delegatedCostUsd, 0.12);
-  assert.equal(reservedDelegatedCosts[s1.runId], 0.38);
+  // Each spends a little and completes; the parent accounts it all, and every delegate returns success.
+  const results = [];
+  for (const [i, park] of parks.entries()) {
+    const runId = (park.checkpoint as { runId: string }).runId;
+    h.settle(runId, "completed", 0.002);
+    results.push(await wakeDelegate(delegate, rts[i]!, park));
+  }
+  for (const res of results) {
+    assert.notEqual((res as { isError?: boolean }).isError, true);
+    const out = JSON.parse((res as { output: Array<{ text: string }> }).output[0]!.text) as { status: string };
+    assert.equal(out.status, "completed");
+  }
+  assert.equal(h.tracker.delegatedCostUsd, 0.01);
+  assert.equal(h.aborted.length, 0, "spend far below the limit aborts nothing");
 
-  // 3. Child 1 resumes and completes at $0.27 -> extra $0.15 delta is accounted (NOT discarded!) and reservation released
-  runRecordsById.set(s1.runId, {
-    id: s1.runId,
-    status: "completed",
-    text: "resumed done",
-    usage: { costUsd: 0.27 },
-  });
-  await waitTool.execute({ childId: s1.id } as never, fakeApi(), BACKGROUND_CONTEXT);
-  assert.equal(delegatedCostUsd, 0.27, "resumed child spend delta (+0.15) must be accounted");
-  assert.equal(reservedDelegatedCosts[s1.runId], undefined, "terminal wait_agent must release reservation");
+  // The next child gets what is really left: limit - $0.001 - $0.01.
+  await runOnce(delegate as never, { prompt: "after" }, new FakeToolRuntime(9));
+  assert.equal(h.startCalls.at(-1)?.spendLimitUsd, Number((limitUsd - 0.011).toFixed(8)));
+});
 
-  // 4. Child 2 fails with $0 -> reservation released cleanly
-  runRecordsById.set(s2.runId, {
-    id: s2.runId,
-    status: "failed",
-    usage: { costUsd: 0 },
-  });
-  await waitTool.execute({ childId: s2.id } as never, fakeApi(), BACKGROUND_CONTEXT);
-  assert.equal(reservedTotal(), 0);
+test("#1511 (unit): runaway combined spend aborts children still in flight, and an exhausted parent starts none", async () => {
+  const h = delegateBudgetHarness({ limitUsd: 1, selfSpentUsd: 0 });
+  const delegate = h.tool("delegate");
+  const rts = [1, 2, 3].map((taskId) => new FakeToolRuntime(taskId));
+  const parks = await Promise.all(rts.map((rt, i) => runOnce(delegate as never, { prompt: `big ${i}` }, rt)));
+  for (const call of h.startCalls) assert.equal(call.spendLimitUsd, 1);
+  const runIds = parks.map((p) => (p.checkpoint as { runId: string }).runId);
+  const childOf = (i: number) => h.startCalls[i]!.agentId;
 
-  // 5. Failed spawn_agent releases its temporary reservation cleanly
-  failNextStartRun = true;
+  // Overshooting the parent's $1 is accepted: $1.10 of real spend aborts nobody.
+  h.settle(runIds[0]!, "completed", 1.1);
+  await wakeDelegate(delegate, rts[0]!, parks[0]!);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.aborted.length, 0);
+
+  // Runaway: real spend reaches 2x the parent's limit ($2.10 >= $2), so the child still in flight is aborted.
+  h.settle(runIds[1]!, "completed", 1);
+  await wakeDelegate(delegate, rts[1]!, parks[1]!);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(h.aborted.includes(childOf(2)), `the in-flight child is aborted: ${JSON.stringify(h.aborted)}`);
+  assert.ok(!h.aborted.includes(childOf(0)), "a child that already settled is not aborted again");
+  assert.equal(h.runs.get(runIds[2]!)?.status, "cancelled");
+  const last = await wakeDelegate(delegate, rts[2]!, parks[2]!);
+  assert.equal(JSON.parse((last as { output: Array<{ text: string }> }).output[0]!.text).status, "cancelled");
+
+  // The parent's limit is spent: a new child is refused before it is made, naming the parent's limit and spend.
+  const starts = h.startCalls.length;
   await assert.rejects(
-    () => spawnTool.execute({ prompt: "will fail", definition: "half-def" } as never, {} as never, BACKGROUND_CONTEXT),
-    /simulated startRun failure/,
+    () => runOnce(delegate as never, { prompt: "more" }, new FakeToolRuntime(8)),
+    (err: unknown) =>
+      err instanceof ApiError &&
+      err.code === "spend_limit_exceeded" &&
+      err.message.includes("$2.100000 spent of its $1.000000 limit"),
   );
-  assert.equal(reservedTotal(), 0, "failed spawn_agent must not leak reserved budget");
+  assert.equal(h.startCalls.length, starts);
+});
 
-  // 6. send_message rejects whileRunning='steer' whenever a spend limit applies (even when remaining > 0)
+test("#1511 (unit): async spawn_agent children, a resumed child's spend deltas, and send_message all use real spend", async () => {
+  const h = delegateBudgetHarness({ limitUsd: 1, selfSpentUsd: 0.2 });
+  const spawn = h.tool("spawn_agent");
+  const wait = h.tool("wait_agent");
+  const send = h.tool("send_message");
+  const [o1, o2] = (await Promise.all([
+    spawn.execute({ prompt: "async 1" } as never, {} as never, BACKGROUND_CONTEXT),
+    spawn.execute({ prompt: "async 2" } as never, {} as never, BACKGROUND_CONTEXT),
+  ])) as unknown as Array<{ output: Array<{ text: string }> }>;
+  const s1 = JSON.parse(o1!.output[0]!.text) as { id: string; runId: string };
+  const s2 = JSON.parse(o2!.output[0]!.text) as { id: string; runId: string };
+  // Both get the parent's real remaining ($0.80); neither is cut by the other.
+  assert.deepEqual(h.startCalls.map((c) => c.spendLimitUsd), [0.8, 0.8]);
+  assert.deepEqual(h.tracker.reservedDelegatedCosts, {}, "nothing is reserved");
+
+  // Child 1 pauses at input_required ($0.12), then resumes and completes at $0.27: both deltas are accounted.
+  h.settle(s1.runId, "input_required", 0.12);
+  await wait.execute({ childId: s1.id } as never, fakeApi(), BACKGROUND_CONTEXT);
+  assert.equal(h.tracker.delegatedCostUsd, 0.12);
+  h.settle(s1.runId, "completed", 0.27);
+  await wait.execute({ childId: s1.id } as never, fakeApi(), BACKGROUND_CONTEXT);
+  assert.equal(h.tracker.delegatedCostUsd, 0.27);
+  h.settle(s2.runId, "failed", 0);
+  await wait.execute({ childId: s2.id } as never, fakeApi(), BACKGROUND_CONTEXT);
+
+  // send_message rejects steering under a spend limit, and a queued follow-up gets $1 - $0.20 - $0.27.
   await assert.rejects(
-    () =>
-      sendTool.execute(
-        { childId: s1.id, prompt: "try steer", whileRunning: "steer" } as never,
-        {} as never,
-        BACKGROUND_CONTEXT,
-      ),
+    () => send.execute({ childId: s1.id, prompt: "steer", whileRunning: "steer" } as never, {} as never, BACKGROUND_CONTEXT),
     (err: unknown) => err instanceof ApiError && err.code === "invalid_spend_limit",
   );
-
-  // 7. Async send_message updates children.result_json so wait_agent({ childId }) awaits the NEW run
-  const sendOut = (await sendTool.execute(
-    { childId: s1.id, prompt: "follow-up async", whileRunning: "queue", wait: false } as never,
-    {} as never,
-    BACKGROUND_CONTEXT,
-  )) as { output: Array<{ type: string; text?: string }> };
-  const followUp = JSON.parse(sendOut.output[0]!.text!) as { id: string };
-  assert.notEqual(followUp.id, s1.runId);
-  assert.equal(reservedDelegatedCosts[followUp.id], 0.53, "remaining budget ($1.00 - $0.20 - $0.27 = $0.53) reserved");
-  runRecordsById.set(followUp.id, {
-    id: followUp.id,
-    status: "completed",
-    text: "follow-up finished",
-    usage: { costUsd: 0.1 },
-  });
-  const waitedFollowUpOut = (await waitTool.execute(
-    { childId: s1.id } as never, fakeApi(),
-    BACKGROUND_CONTEXT,
-  )) as { output: Array<{ type: string; text?: string }> };
-  const waitedFollowUp = JSON.parse(waitedFollowUpOut.output[0]!.text!) as { id: string; text: string };
-  assert.equal(waitedFollowUp.id, followUp.id, "wait_agent without runId must await the new send_message run");
-  assert.equal(waitedFollowUp.text, "follow-up finished");
-  assert.equal(delegatedCostUsd, 0.37);
-  assert.equal(reservedTotal(), 0);
+  await send.execute({ childId: s1.id, prompt: "follow-up", whileRunning: "queue" } as never, {} as never, BACKGROUND_CONTEXT);
+  assert.equal(h.startCalls.at(-1)?.spendLimitUsd, 0.53);
+  assert.deepEqual(h.tracker.reservedDelegatedCosts, {});
 });
 
 // ============================================================================
