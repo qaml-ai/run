@@ -97,6 +97,8 @@ jobs:
       - run: npm run test:ui
       - name: The next-branch scripts (promote, triage, stall) against local git fixtures
         run: if [[ -f scripts/ci/lkgr.test.mjs ]]; then node --test scripts/ci/lkgr.test.mjs; fi
+      - name: The production onboarding canary's checks and issue text
+        run: node --test scripts/ci/onboarding-canary.test.mjs
 
   v2-build:
     needs: changes
@@ -201,7 +203,9 @@ jobs:
             if (( ${#files[@]} == 0 )); then echo "None of the targeted test files is at this commit."; exit 0; fi
             shard=()
           else
-            files=(v2/tests/*.test.ts)
+            # The onboarding group runs in its own job (onboarding, below), so it is named on every PR.
+            files=()
+            for f in v2/tests/*.test.ts; do [[ "$f" == v2/tests/onboarding-* ]] || files+=("$f"); done
             shard=(--test-shard=${{ matrix.shard }}/4)
           fi
           # Names each failing file in $LKGR_FAILED_FILES, for the red-tip triage on next.
@@ -220,6 +224,38 @@ jobs:
           path: ${{ runner.temp }}/failed-files.txt
           if-no-files-found: ignore
           overwrite: true
+
+  # Must pass (AGENTS.md): new-user onboarding end to end. Hosted MCP OAuth as Codex, ChatGPT and Claude do it,
+  # console and API sign-up to a first run, the compatibility facades, and spend limits. Its own job so a PR that
+  # breaks sign-up shows it by name; the full suite's shards leave these files to it.
+  onboarding:
+    name: Onboarding (must pass)
+    needs: changes
+    if: contains(needs.changes.outputs.jobs, ' v2-tests ') && !inputs.tests
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with: { ref: '${{ inputs.ref }}' }
+      - uses: ./.github/actions/node-dependencies
+      - uses: actions/cache@v5
+        id: v2-deps
+        with:
+          path: v2/node_modules
+          key: v2-node-modules-${{ runner.os }}-${{ runner.arch }}-24-${{ hashFiles('v2/package-lock.json', 'v2/package.json') }}
+      - if: steps.v2-deps.outputs.cache-hit != 'true'
+        name: Install v2 dependencies
+        working-directory: v2
+        run: npm ci --no-audit --no-fund
+      - name: Onboarding tests
+        working-directory: v2
+        run: |
+          shopt -s nullglob
+          files=(tests/onboarding-*.test.ts)
+          if (( ${#files[@]} < 5 )); then echo "::error::The onboarding group is missing files (found ${#files[@]}: ${files[*]})."; exit 1; fi
+          XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs \
+            node --experimental-strip-types --disable-warning=ExperimentalWarning \
+            --test --test-concurrency=2 --test-timeout=300000 --test-force-exit "${files[@]}"
 
   v2-perf:
     needs: changes
@@ -345,7 +381,7 @@ jobs:
     name: CI success
     timeout-minutes: 5
     if: always()
-    needs: [changes, checks, v2-build, v2-perf, v2-tests, terraform-provider, conformance]
+    needs: [changes, checks, v2-build, v2-perf, v2-tests, onboarding, terraform-provider, conformance]
     runs-on: ubuntu-latest
     steps:
       # A targeted run (ci-red.yml) reports its result as an artifact for the triage to read.
