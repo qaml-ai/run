@@ -30,7 +30,53 @@ export interface LocalWorker {
   dispose: () => Promise<void>;
 }
 
-/** A Messages API that answers every request with one short streamed text reply. */
+/** Extract `[CALL:name {...}]` tool-call directives from a user message, handling nested JSON objects. */
+function parseToolCalls(text: string): Array<{ name: string; input: Record<string, unknown> }> {
+  const out: Array<{ name: string; input: Record<string, unknown> }> = [];
+  const prefix = /\[CALL:([A-Za-z0-9_.:-]+)\s+/g;
+  let m: RegExpExecArray | null;
+  while ((m = prefix.exec(text)) !== null) {
+    const start = m.index + m[0].length;
+    if (text[start] !== "{") continue;
+    let depth = 0;
+    let inString = false;
+    let escape = false;
+    let end = -1;
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i]!;
+      if (inString) {
+        if (escape) escape = false;
+        else if (ch === "\\") escape = true;
+        else if (ch === '"') inString = false;
+      } else if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth++;
+      } else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    if (end < 0 || text[end] !== "]") continue;
+    try {
+      const parsed = JSON.parse(text.slice(start, end)) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        out.push({ name: m[1]!, input: parsed as Record<string, unknown> });
+      }
+    } catch {}
+    prefix.lastIndex = end + 1;
+  }
+  return out;
+}
+
+/**
+ * A fake model server speaking both the Anthropic Messages API (`/v1/messages`) and OpenAI Chat Completions
+ * (`/chat/completions`). Answers every request with one short streamed text reply, or with tool calls when the
+ * latest user message carries `[CALL:<tool> <json>]` directives (and no tool result yet).
+ */
 function fakeMessagesApi(): { server: Server; calls: () => number } {
   let calls = 0;
   const server = createServer((req: IncomingMessage, res) => {
@@ -38,14 +84,84 @@ function fakeMessagesApi(): { server: Server; calls: () => number } {
     req.on("data", (c) => chunks.push(c as Buffer));
     req.on("end", () => {
       calls++;
-      let model = "claude-sonnet-5-5";
+      const isOpenAIChat = (req.url ?? "").includes("/chat/completions");
+      let model = isOpenAIChat ? "gpt-5.5" : "claude-sonnet-5-5";
+      let toolCalls: Array<{ name: string; input: Record<string, unknown> }> = [];
       try {
-        model = String((JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { model?: string }).model ?? model);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
+          model?: string;
+          messages?: Array<{ role?: string; content?: string | Array<{ type?: string; text?: string }> }>;
+        };
+        if (body.model) model = String(body.model);
+        // Ignore trailing mid-conversation system/output_config messages sent by the Anthropic SDK.
+        const last = [...(body.messages ?? [])].reverse().find((m) => m?.role !== "system");
+        if (last?.role === "user") {
+          const blocks = Array.isArray(last.content) ? last.content : null;
+          const hasToolResult = blocks?.some((b) => b?.type === "tool_result") ?? false;
+          if (!hasToolResult) {
+            const text =
+              typeof last.content === "string"
+                ? last.content
+                : (blocks ?? []).filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text!).join("\n");
+            toolCalls = parseToolCalls(text);
+          }
+        }
       } catch {}
-      const ev = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
       res.writeHead(200, { "content-type": "text/event-stream" });
+      if (isOpenAIChat) {
+        const chunk = (data: unknown) => `data: ${JSON.stringify(data)}\n\n`;
+        const base = { id: `chatcmpl_conformance_${calls}`, object: "chat.completion.chunk", created: 1700000000, model };
+        if (toolCalls.length > 0) {
+          res.end(
+            chunk({
+              ...base,
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: "assistant",
+                    tool_calls: toolCalls.map((tc, i) => ({
+                      index: i,
+                      id: `call_conformance_${calls}_${i}`,
+                      type: "function",
+                      function: { name: tc.name, arguments: JSON.stringify(tc.input) },
+                    })),
+                  },
+                  finish_reason: null,
+                },
+              ],
+            }) +
+              chunk({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } }) +
+              "data: [DONE]\n\n",
+          );
+          return;
+        }
+        res.end(
+          chunk({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "Done." }, finish_reason: null }] }) +
+            chunk({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }) +
+            "data: [DONE]\n\n",
+        );
+        return;
+      }
+      const ev = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+      if (toolCalls.length > 0) {
+        res.end(
+          ev("message_start", { type: "message_start", message: { id: `msg_conformance_${calls}`, type: "message", role: "assistant", content: [], model, stop_reason: null, usage: { input_tokens: 10, output_tokens: 0 } } }) +
+            toolCalls
+              .map(
+                (tc, i) =>
+                  ev("content_block_start", { type: "content_block_start", index: i, content_block: { type: "tool_use", id: `toolu_conformance_${calls}_${i}`, name: tc.name, input: {} } }) +
+                  ev("content_block_delta", { type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: JSON.stringify(tc.input) } }) +
+                  ev("content_block_stop", { type: "content_block_stop", index: i }),
+              )
+              .join("") +
+            ev("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 10 } }) +
+            ev("message_stop", { type: "message_stop" }),
+        );
+        return;
+      }
       res.end(
-        ev("message_start", { type: "message_start", message: { id: "msg_conformance", type: "message", role: "assistant", content: [], model, stop_reason: null, usage: { input_tokens: 10, output_tokens: 0 } } }) +
+        ev("message_start", { type: "message_start", message: { id: `msg_conformance_${calls}`, type: "message", role: "assistant", content: [], model, stop_reason: null, usage: { input_tokens: 10, output_tokens: 0 } } }) +
           ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
           ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Done." } }) +
           ev("content_block_stop", { type: "content_block_stop", index: 0 }) +
@@ -122,11 +238,11 @@ export async function startLocalWorker(): Promise<LocalWorker> {
       body: JSON.stringify({ apiKey: "sk-ant-conformance-fake", baseUrl: fakeUrl }),
     });
     if (!put.ok) throw new Error(`set anthropic provider key: ${put.status} ${await put.text()}`);
-    // And an OpenAI key whose endpoint is the same fake (spoken as the Messages API), so `gpt-5.5` turns run too.
+    // And an OpenAI key whose endpoint is the same fake (spoken as Chat Completions), so `gpt-5.5` turns run too.
     const putOpenAI = await fetch(`${origin}/v2/providers/openai`, {
       method: "PUT",
       headers: auth,
-      body: JSON.stringify({ apiKey: "sk-openai-conformance-fake", baseUrl: fakeUrl, apiStyle: "anthropic" }),
+      body: JSON.stringify({ apiKey: "sk-openai-conformance-fake", baseUrl: fakeUrl, apiStyle: "openai-chat" }),
     });
     if (!putOpenAI.ok) throw new Error(`set openai provider key: ${putOpenAI.status} ${await putOpenAI.text()}`);
     const me = (await (await fetch(`${origin}/v2/me`, { headers: auth })).json()) as { anthropicWorkspaceId?: string; anthropicOrganizationId?: string };
