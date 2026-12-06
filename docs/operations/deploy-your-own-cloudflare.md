@@ -18,6 +18,7 @@ missing, so the [settings reference](#settings-reference) below is complete for 
 | `camelrun-v2-svg-renderer` | `v2/svg-renderer/wrangler.example.jsonc` | Renders SVG to PNG. Bound by the API Worker as `SVG_RENDERER` |
 | `camelrun-v2` | `v2/worker/wrangler.example.jsonc` | The API (`/v2`), every Durable Object, and the camelFS workspace container |
 | `camelrun-v2-ingress` | `v2/ingress/wrangler.example.jsonc` | The console, `/ops`, OAuth, `/mcp` and the compatibility APIs (`/anthropic`, `/openai`, `/agentcore`). Optional: the API works without it |
+| `camelrun-v2-ops-mcp` | `v2/ops-mcp/wrangler.example.jsonc` | The operator MCP servers at `/ops/mcp` and `/ops/scan-login/mcp`. No route and no secrets: the ingress authorizes each request and calls it over its `OPS_MCP` binding. Optional: without it those two routes answer `503` |
 
 The example configs match production (`wrangler.production.jsonc` and the others) in everything but names, routes
 and camelAI's own settings; the config test keeps them that way. `v2/scan-login-edge/` is camelAI's security-scanner
@@ -127,7 +128,8 @@ Then, in each `wrangler.mine.jsonc`:
   examples: nobody is admitted to `/ops` or treated as staff by email domain. Set them to your own domains, or list
   people in `OPS_ALLOWED_EMAILS` / `OPS_ALLOWED_GITHUB` (see [Console and ops](#console-and-ops)).
 - **Names.** If you rename a Worker, update whoever binds it: `CODEMODE_SANDBOX`'s `script_name` and
-  `SVG_RENDERER`'s `service` in the API Worker, and `V2`'s `service` in the ingress. The container's `name` is the
+  `SVG_RENDERER`'s `service` in the API Worker, `V2`'s `service` in the ingress and the ops-mcp Worker, and
+  `OPS_MCP`'s `service` in the ingress. The container's `name` is the
   API Worker's name. If you rename a bucket, queue or dataset, change `bucket_name` (also `FONT_BUCKET` in the SVG
   renderer, which shares the media bucket), `queue` (producer and consumer) or `dataset`.
 - **`DEFAULT_MODEL`.** The built-in default, `azure/gpt-6-luna`, needs camelAI's Azure deployments. The example
@@ -201,7 +203,8 @@ or changes the secrets in the file; it never deletes others.
 
 ## Deploy
 
-Deploy in this order: the API Worker binds the first two, and the ingress binds the API Worker.
+Deploy in this order: the API Worker binds the first two, the ops-mcp Worker binds the API Worker, and the ingress
+binds both.
 
 ```sh
 cd v2
@@ -209,7 +212,8 @@ npx wrangler deploy -c codemode-sandbox/wrangler.mine.jsonc
 npx wrangler deploy -c svg-renderer/wrangler.mine.jsonc
 node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/check-worker-config.ts worker/wrangler.mine.jsonc
 docker version >/dev/null && npx wrangler deploy -c worker/wrangler.mine.jsonc --secrets-file ~/camelrun-secrets/worker.json
-(cd .. && npm ci && npm run build:console)      # the ingress serves console/dist
+npx wrangler deploy -c ops-mcp/wrangler.mine.jsonc
+(cd .. && npm ci && npm run build:console)      # the ingress serves console/dist, with /SKILL.md and /llms-full.txt
 npx wrangler deploy -c ingress/wrangler.mine.jsonc --secrets-file ~/camelrun-secrets/ingress.json
 ```
 
@@ -316,8 +320,9 @@ All in the example configs; you only change resource names.
 | `IMAGES` | Cloudflare Images | API | Images | WebP and GIF to PNG for tool images and SVG. Missing: `image_conversion_unavailable` |
 | `CF_VERSION_METADATA` | Version metadata | API | Optional | `GET /v2/version` reports the Worker version id and its tag. Deploy with `wrangler deploy --tag <commit>` to report the commit. Missing: `/v2/version` reports `null`s |
 | `SVG_RENDERER` | Service `camelrun-v2-svg-renderer` | API | SVG | Missing: `svg_renderer_unavailable` |
-| `ASSETS` | Static assets `console/dist` | ingress | Console | The console app |
-| `V2` | Service, the API Worker | ingress | Required | Everything the ingress forwards |
+| `ASSETS` | Static assets `console/dist` | ingress | Console | The console app, the ops dashboard and the onboarding documents (`/SKILL.md`, `/llms-full.txt`) |
+| `V2` | Service, the API Worker | ingress, ops-mcp | Required | Everything the ingress forwards, and the ops reports and actions the ops-mcp Worker calls |
+| `OPS_MCP` | Service `camelrun-v2-ops-mcp` | ingress | Ops MCP | `/ops/mcp` and `/ops/scan-login/mcp`. The ingress authorizes the request, then calls this Worker with the operator and the credential it forwards to the API Worker. Missing: those routes answer `503` (`ops_mcp_unconfigured`) |
 
 ### Core settings
 

@@ -80,6 +80,9 @@ is a four-deploy Durable Object transfer: `docs/operations/do-script-split-runbo
 (`ingress/`, on `run.camelai.com/*` and `agents.camelai.dev/*`) forwards `/v2`, the
 compatibility APIs, and `/mcp` (v2 Hosted MCP) to that Worker. Ingress serves the
 console and `/ops` and answers `410 V1_OPERATION_RETIRED` on `/v1` and `/clients`.
+The operator MCP servers (`/ops/mcp`, `/ops/scan-login/mcp`) run in `camelrun-v2-ops-mcp`
+(`ops-mcp/`, no route): ingress authorizes those requests and calls it over its
+`OPS_MCP` service binding, so the ingress bundle carries no MCP SDK, zod or ajv.
 The Node/Postgres/ECS v1 backend and its AWS load balancer were deleted on 2026-11-21.
 
 Create the production R2 buckets (`camelrun-v2-prod-media`,

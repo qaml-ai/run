@@ -166,15 +166,19 @@ initialize and call tools over POST; there is no persistent MCP session or backg
 is repeated on every request. Authenticated GET and DELETE requests return 405. Notifications return 202.
 Tool errors retain the backend response body and are marked as MCP errors.
 
-Implementation: `v2/ingress/ops-mcp.ts`, called from the authenticated branch of `v2/ingress/ops.ts`.
+Implementation: `v2/ops-mcp/ops-mcp.ts` in its own Worker, `camelrun-v2-ops-mcp` (no route, no secrets). The
+authenticated branch of `v2/ingress/ops.ts` calls it over the ingress's `OPS_MCP` service binding with the operator,
+whether mutations are allowed, and the admin key to forward (`v2/ops-mcp/rpc.ts`). Keeping it out of the ingress keeps
+the MCP SDK, zod and ajv off every ingress cold start.
 Report handlers live in `v2/worker/src/ops-api.ts`; their shared types and window constants are in
 `shared/ops-types.ts`. The existing GET handlers may perform their normal internal housekeeping, such as pruning
 expired leases or backfilling aggregates. Abuse-control mutations use their own named tools and authorization check.
 
 To add a report, add its GET handler first, then its fixed tool name, typed inputs and description in
-`v2/ingress/ops-mcp.ts`. Update `v2/tests/ops-mcp-ingress.test.ts` to verify the allowlist, forwarded path and headers.
+`v2/ops-mcp/ops-mcp.ts`. Update `v2/tests/ops-mcp-ingress.test.ts` to verify the allowlist, forwarded path and headers.
 Do not derive tools automatically from every backend route.
-`v2/tests/ops-mcp-worker.test.ts` also checks the bundled ingress in workerd with the ingress compatibility flags.
+`v2/tests/ops-mcp-worker.test.ts` also runs the bundled ingress and ops-mcp Workers in workerd over the real service
+binding, and fails if the ingress bundle pulls in the MCP SDK, zod or ajv again.
 The locked local runtime supports dates through `2026-11-10`, so this test reports that date alongside the
 ingress date (`2026-11-19`); it cannot verify the newer date's behavior.
 

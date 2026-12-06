@@ -15,6 +15,7 @@ import type {
 } from "../../shared/ops-types.ts";
 import { openConsoleSession, sealConsoleSession, type SessionPayload } from "../ingress/console.ts";
 import ingressWorker from "../ingress/index.ts";
+import { withOpsMcp } from "./helpers/ops-mcp.ts";
 import { mcpClientKind } from "../worker/src/mcp-client-kind.ts";
 import { isLegacyV1ClientId, resolveOAuthAuthorizeIssuer } from "../worker/src/oauth-issuer.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
@@ -126,7 +127,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   t.after(() => worker.dispose());
 
   // Wire v2 ingress in front of the real Miniflare worker
-  const ingressEnv = {
+  const ingressEnv = withOpsMcp({
     ...CAMELAI_INGRESS, V2: {
       fetch: async (req: Request) => {
         const res = await worker.fetch(req.url, {
@@ -145,7 +146,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
     ASSETS: {
       fetch: async () => new Response("<!doctype html><html><body>console</body></html>", { status: 200, headers: { "content-type": "text/html" } }),
     },
-  };
+  });
 
   const ingressFetch = (path: string, init?: RequestInit) =>
     ingressWorker.fetch(new Request(`${ORIGIN}${path}`, init), ingressEnv);

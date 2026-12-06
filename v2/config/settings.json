@@ -318,6 +318,7 @@
       "binding": "service",
       "workers": [
         "ingress",
+        "ops-mcp",
         "scan-login-edge"
       ],
       "required": "required",
@@ -325,6 +326,19 @@
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
       "note": "Service binding to the API Worker"
+    },
+    {
+      "name": "OPS_MCP",
+      "kind": "binding",
+      "binding": "service",
+      "workers": [
+        "ingress"
+      ],
+      "required": "feature",
+      "feature": "ops",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Service binding to the ops-mcp Worker, which serves /ops/mcp and /ops/scan-login/mcp after the ingress authorizes them. Missing: those routes answer 503 ops_mcp_unconfigured"
     },
     {
       "name": "ADMIN_SECRET",
