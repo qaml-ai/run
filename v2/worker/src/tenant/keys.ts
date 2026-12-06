@@ -7,6 +7,8 @@ import { mintTenantApiKey, openSecret, sealSecret, vaultSecret } from "../crypto
 import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
 import { CONSOLE_SESSION_KEY_NAME, isConsoleSignInKeyName, type DeclaredModelSpec, type ProviderApiStyle, type ProviderCredentials } from "../types.ts";
 import type { ApiKeyView, SealedProviderRow, TenantProfile, VerifiedApiKey } from "./shared.ts";
+import { readProfileOrNull, requireProfile } from "./accounts.ts";
+import { neverInitialized } from "./runtime.ts";
 
 // Before #1327, self-serve console signups used the default key that initTenant created at the profile's timestamp.
 export const LEGACY_CONSOLE_KEY_CUTOFF = Date.UTC(2026, 11, 2);
@@ -33,7 +35,7 @@ export function activeApiKeySync(t: Tenant, column: "key_hash" | "id", value: st
 }
 
 export function verifyApiKeySync(t: Tenant, profile: TenantProfile, keyHash: string): VerifiedApiKey | null {
-  const row = t.activeApiKeySync("key_hash", keyHash);
+  const row = activeApiKeySync(t, "key_hash", keyHash);
   if (!row) return null;
   const now = Date.now();
   const lastTouched = t.lastKeyTouchAt.get(row.id) ?? row.lastUsedAt ?? 0;
@@ -62,10 +64,10 @@ export function verifyApiKeySync(t: Tenant, profile: TenantProfile, keyHash: str
 }
 
 export async function verifyApiKey(t: Tenant, keyHash: string): Promise<{ tenantId: string; keyId: string; scopes: string[] } | null> {
-  if (t.neverInitialized()) return null;
-  const profile = t.readProfileOrNull();
+  if (neverInitialized(t)) return null;
+  const profile = readProfileOrNull(t);
   if (!profile) return null;
-  return t.verifyApiKeySync(profile, keyHash)?.auth ?? null;
+  return verifyApiKeySync(t, profile, keyHash)?.auth ?? null;
 }
 
 export function verifyAgentTokenSync(t: Tenant, profile: TenantProfile, agentId: string, tokenHash: string): { tenantId: string; agentId: string } | null {
@@ -86,10 +88,10 @@ export function verifyAgentTokenSync(t: Tenant, profile: TenantProfile, agentId:
 }
 
 export async function verifyAgentToken(t: Tenant, agentId: string, tokenHash: string): Promise<{ tenantId: string; agentId: string } | null> {
-  if (t.neverInitialized()) return null;
-  const profile = t.readProfileOrNull();
+  if (neverInitialized(t)) return null;
+  const profile = readProfileOrNull(t);
   if (!profile) return null;
-  return t.verifyAgentTokenSync(profile, agentId, tokenHash);
+  return verifyAgentTokenSync(t, profile, agentId, tokenHash);
 }
 
 export function insertApiKey(t: Tenant, input: {
@@ -120,9 +122,9 @@ export function insertApiKey(t: Tenant, input: {
   };
 }
 
-export async function createApiKey(t: Tenant, input: Parameters<Tenant["insertApiKey"]>[0]): Promise<ApiKeyView> {
-  t.requireProfile();
-  const key = t.insertApiKey(input);
+export async function createApiKey(t: Tenant, input: Parameters<typeof insertApiKey>[1]): Promise<ApiKeyView> {
+  requireProfile(t);
+  const key = insertApiKey(t, input);
   t.lastKeyTouchAt.set(input.id, key.createdAt);
   return key;
 }
@@ -159,7 +161,7 @@ export async function ensureConsoleSessionKey(t: Tenant, tenantId: string, name:
 }
 
 export async function listApiKeys(t: Tenant): Promise<ApiKeyView[]> {
-  t.requireProfile();
+  requireProfile(t);
   const rows = t.ctx.storage.sql
     .exec<{
       id: string;
@@ -181,7 +183,7 @@ export async function listApiKeys(t: Tenant): Promise<ApiKeyView[]> {
 }
 
 export async function deleteApiKey(t: Tenant, keyId: string): Promise<boolean> {
-  t.requireProfile();
+  requireProfile(t);
   const existing = t.ctx.storage.sql
     .exec<{ id: string }>(`SELECT id FROM api_keys WHERE id = ?1 LIMIT 1`, keyId)
     .toArray();
@@ -205,7 +207,7 @@ export async function setProviderSecret(t: Tenant, provider: string, apiKey: str
     modelAliases?: Record<string, string>;
     updated: true;
   }> {
-  t.requireProfile();
+  requireProfile(t);
   const norm = provider.toLowerCase();
   const scope = options?.scope?.trim() || null;
   const sealed = apiKey ? await sealSecret(apiKey, vaultSecret(t.env)) : "";
@@ -275,9 +277,9 @@ export async function setProviderSecret(t: Tenant, provider: string, apiKey: str
 }
 
 export async function getProviderSecret(t: Tenant, provider: string, scope?: string | null): Promise<ProviderCredentials | null> {
-  if (!t.readProfileOrNull()) return null;
-  const row = t.findSealedProviderRow([provider], scope);
-  return row && await t.openProviderCredentials(row);
+  if (!readProfileOrNull(t)) return null;
+  const row = findSealedProviderRow(t, [provider], scope);
+  return row && await openProviderCredentials(t, row);
 }
 
 export async function openProviderCredentials(t: Tenant, row: SealedProviderRow): Promise<ProviderCredentials> {
@@ -306,7 +308,7 @@ export async function listProviders(t: Tenant, scope?: string | null): Promise<
       updatedAt: number;
     }>
   > {
-  t.requireProfile();
+  requireProfile(t);
   const normScope = scope?.trim() || null;
   const rows = normScope
     ? t.ctx.storage.sql
@@ -331,7 +333,7 @@ export async function listProviders(t: Tenant, scope?: string | null): Promise<
 }
 
 export async function deleteProvider(t: Tenant, provider: string, scope?: string | null): Promise<void> {
-  t.requireProfile();
+  requireProfile(t);
   const normScope = scope?.trim() || null;
   if (normScope) {
     t.ctx.storage.sql.exec(
@@ -348,7 +350,7 @@ export async function deleteProvider(t: Tenant, provider: string, scope?: string
 }
 
 export async function deleteKeyScope(t: Tenant, scope: string): Promise<void> {
-  t.requireProfile();
+  requireProfile(t);
   const normScope = scope.trim();
   if (!normScope) return;
   t.ctx.storage.sql.exec(`DELETE FROM scoped_provider_keys WHERE scope = ?1`, normScope);

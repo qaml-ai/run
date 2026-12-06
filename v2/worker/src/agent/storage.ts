@@ -1,7 +1,12 @@
 // AgentDO schema (ensureSql), config, the pi engine and alarm-job failure reporting.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
-import { scheduleKeepResident } from "./maintenance.ts";
+import { drainParentNotifications, parkedWaitsExist } from "./delegation.ts";
+import { activeRunStreamsToChannel, enqueueAppWebhook, flushPendingChannelReply, flushPendingChannelReplyInTx } from "./delivery.ts";
+import { broadcastEphemeralEvent, dispatchWebSocketTool, findSocketForTool } from "./events.ts";
+import { failRunsForCrashLoop, scheduleKeepResident, startAlarmJobs } from "./maintenance.ts";
+import { finalizeFollowers, followerIdsFor, materializeRunRecord, materializeRunRecordOrNull, notifyRunWaiters, waitForRunSettlement } from "./runs.ts";
+import { readMemoryMounts } from "./workspace.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
 import { PARENT_NOTIFY_SCHEMA } from "../pi/parent-notify-outbox.ts";
@@ -57,39 +62,39 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       isDestroying: () => t.destroying,
       ensureAgentRepository: () => t.ensureAgentRepository(),
       ensureAgentLineage: () => t.ensureAgentLineage(),
-      hasWebSocketTool: (name: string) => t.findSocketForTool(name) !== null,
+      hasWebSocketTool: (name: string) => findSocketForTool(t, name) !== null,
       dispatchWebSocketTool: (name, args, callId, onSocket) =>
-        t.dispatchWebSocketTool(name, args, callId, onSocket),
+        dispatchWebSocketTool(t, name, args, callId, onSocket),
       recordAndBroadcastEvent: (runId, type, data) =>
         t.recordAndBroadcastEvent(runId, type, data),
       broadcastEphemeralEvent: (runId, type, data) =>
-        t.broadcastEphemeralEvent(runId, type, data),
+        broadcastEphemeralEvent(t, runId, type, data),
       flushRunReports: () => t.flushRunReports(),
-      hasEventSubscribers: () => t.ctx.getWebSockets().length > 0 || t.activeRunStreamsToChannel(),
+      hasEventSubscribers: () => t.ctx.getWebSockets().length > 0 || activeRunStreamsToChannel(t),
       enqueueAppWebhook: (tenantId, eventType, payload, options) =>
-        t.enqueueAppWebhook(tenantId, eventType, payload, options?.retry ?? true, false, options?.eventId, options?.outlivesAgent === true),
+        enqueueAppWebhook(t, tenantId, eventType, payload, options?.retry ?? true, false, options?.eventId, options?.outlivesAgent === true),
       scheduleNextAlarm: () => t.scheduleNextAlarm(),
-      materializeRunRecord: (runId) => t.materializeRunRecord(runId),
+      materializeRunRecord: (runId) => materializeRunRecord(t, runId),
       recordTerminalRunAnalytics: (runId) => t.recordTerminalRunAnalytics(runId),
-      waitForRunSettlement: (runId) => t.waitForRunSettlement(runId),
-      notifyRunWaiters: (runId) => t.notifyRunWaiters(runId),
+      waitForRunSettlement: (runId) => waitForRunSettlement(t, runId),
+      notifyRunWaiters: (runId) => notifyRunWaiters(t, runId),
       setActiveRunId: (runId) => {
         t.activeRunId = runId;
       },
       getActiveRunId: () => t.activeRunId,
       onRunTerminalInTx: (runId, replyText) => {
-        t.flushPendingChannelReplyInTx(runId, replyText);
+        flushPendingChannelReplyInTx(t, runId, replyText);
       },
       onRunInputRequired: (runId) => {
         if (t.destroying || !t.sqlReady) return;
-        const rec = t.materializeRunRecordOrNull(runId);
+        const rec = materializeRunRecordOrNull(t, runId);
         if (!rec || rec.status !== "input_required") return;
-        const followerIds = t.followerIdsFor(runId);
+        const followerIds = followerIdsFor(t, runId);
         if (followerIds.length > 0) {
-          t.finalizeFollowers(rec, followerIds);
+          finalizeFollowers(t, rec, followerIds);
           for (const fid of followerIds) {
-            t.flushPendingChannelReply(fid, rec.text);
-            t.notifyRunWaiters(fid);
+            flushPendingChannelReply(t, fid, rec.text);
+            notifyRunWaiters(t, fid);
           }
         }
       },
@@ -100,20 +105,20 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
         t.ensurePiEngine().harness.noteRunSettled();
         // Ephemeral browser sessions of the run close; its browser tokens leave every session.
         t.ctx.waitUntil(t.ensurePiEngine().browserSessions().onRunSettled(runId).catch(() => {}));
-        const rec = t.materializeRunRecordOrNull(runId);
+        const rec = materializeRunRecordOrNull(t, runId);
         if (rec) {
-          t.flushPendingChannelReply(runId, rec.text);
-          const followerIds = t.followerIdsFor(runId);
+          flushPendingChannelReply(t, runId, rec.text);
+          const followerIds = followerIdsFor(t, runId);
           if (followerIds.length > 0) {
-            t.finalizeFollowers(rec, followerIds);
+            finalizeFollowers(t, rec, followerIds);
             for (const fid of followerIds) {
-              t.flushPendingChannelReply(fid, rec.text);
-              t.notifyRunWaiters(fid);
+              flushPendingChannelReply(t, fid, rec.text);
+              notifyRunWaiters(t, fid);
             }
           }
         }
         if (!t.destroying && t.sqlReady) {
-          if (t.parkedWaitsExist()) {
+          if (parkedWaitsExist(t)) {
             // Rows still parked go with the run; tombstones of answered calls stay as long as a callback's token can.
             t.ctx.storage.sql.exec(
               `DELETE FROM parked_waits WHERE (run_id = ?1 AND until_at >= 0) OR (until_at < 0 AND until_at > ?2)`,
@@ -122,9 +127,9 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
             );
           }
           t.ctx.waitUntil(t.drainRunQueue());
-          t.ctx.waitUntil(t.drainParentNotifications());
+          t.ctx.waitUntil(drainParentNotifications(t));
           // A Managed Agents session's memory stores: the turn's writes go to the stores (compat/anthropic/memory.ts).
-          if (t.readMemoryMounts()) {
+          if (readMemoryMounts(t)) {
             t.ctx.waitUntil(t.alarmJobs.push({ id: MEMORY_SYNC_JOB, fn: MEMORY_SYNC_JOB, time: Date.now(), retry: "retry" }).catch(() => {}));
           }
         }
@@ -139,7 +144,7 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
         t.piEngine?.syncAgentTimeToParks(runId);
       },
       clearParked: (taskId, answered) => {
-        if (!t.parkedWaitsExist()) return;
+        if (!parkedWaitsExist(t)) return;
         const parkedRunId = t.ctx.storage.sql
           .exec<{ run_id: string }>(`SELECT run_id FROM parked_waits WHERE task_id = ?1`, taskId)
           .toArray()[0]?.run_id;
@@ -158,7 +163,7 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
         if (parkedRunId) t.piEngine?.syncAgentTimeToParks(parkedRunId);
       },
       runWorkflow: (body) => t.executeWorkflowInternal(body, true),
-      failRunsForCrashLoop: (strikes) => t.failRunsForCrashLoop(strikes),
+      failRunsForCrashLoop: (strikes) => failRunsForCrashLoop(t, strikes),
     });
   }
   return t.piEngine;
@@ -293,75 +298,44 @@ export function ensureSql(t: Agent): void {
   t.ctx.storage.sql.exec(RUN_REPORT_SCHEMA);
   t.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
   t.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
-  const configColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(config)").toArray();
-  if (!configColumns.some((column) => column.name === "headers_sealed_by")) {
-    // `headerSealState` of config_json: the key ids that sealed its header values, "plain" while any is plain,
-    // "" none. NULL: written by code from before sealing (V2-L16), not yet checked.
-    t.ctx.storage.sql.exec("ALTER TABLE config ADD COLUMN headers_sealed_by TEXT");
+function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<readonly [name: string, definition: string]>): Set<string> {
+  const existing = new Set(sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((c) => c.name));
+  const added = new Set<string>();
+  for (const [name, def] of specs) {
+    if (!existing.has(name)) {
+      sql.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${def}`);
+      added.add(name);
+    }
   }
-  const vmSessionColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(vm_session)").toArray();
-  if (!vmSessionColumns.some((column) => column.name === "policy_key")) {
-    // `sandboxPolicyKey` of the policy the cached VM was booted under ("": unrestricted and writable).
-    t.ctx.storage.sql.exec("ALTER TABLE vm_session ADD COLUMN policy_key TEXT NOT NULL DEFAULT ''");
-  }
-  const scheduleColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(schedules)").toArray();
-  if (!scheduleColumns.some((column) => column.name === "time_zone")) {
-    t.ctx.storage.sql.exec("ALTER TABLE schedules ADD COLUMN time_zone TEXT");
-  }
-  const deliveryColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(app_webhook_deliveries)").toArray();
-  if (!deliveryColumns.some((column) => column.name === "required")) {
-    t.ctx.storage.sql.exec("ALTER TABLE app_webhook_deliveries ADD COLUMN required INTEGER NOT NULL DEFAULT 1");
-  }
-  const runColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(runs)").toArray();
-  if (!runColumns.some((column) => column.name === "spend_limit_usd")) {
-    t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN spend_limit_usd REAL");
-  }
-  if (!runColumns.some((column) => column.name === "actor")) {
-    t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN actor TEXT");
-  }
-  if (!runColumns.some((column) => column.name === "session_budget_usd")) {
-    // A Managed Agents session's cumulative budget (startSessionRun): the run's limit is recomputed from it when the
-    // run starts (runSpendLimit), so a turn queued behind another one sees what that one spent (#1439).
-    t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN session_budget_usd REAL");
-  }
-  if (!runColumns.some((column) => column.name === "origin_json")) {
-    t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN origin_json TEXT");
-  }
-  if (!runColumns.some((column) => column.name === "baseline_entry_id")) {
-    t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN baseline_entry_id INTEGER");
-  }
-  if (!runColumns.some((column) => column.name === "pi_progress_json")) {
-    t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN pi_progress_json TEXT");
-  }
-  if (!runColumns.some((column) => column.name === "output_schema_retries")) {
-    t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN output_schema_retries INTEGER");
-  }
-  if (!runColumns.some((column) => column.name === "output_grade_json")) {
-    t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN output_grade_json TEXT");
-  }
-  if (!runColumns.some((column) => column.name === "outcome_json")) {
-    t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN outcome_json TEXT");
-  }
-  if (!runColumns.some((column) => column.name === "billing_model")) {
-    t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN billing_model TEXT");
-  }
-  if (!runColumns.some((column) => column.name === "billing_key_scope")) {
-    t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN billing_key_scope TEXT");
+  return added;
+}
+
+  ensureColumns(t.ctx.storage.sql, "config", [["headers_sealed_by", "TEXT"]]);
+  ensureColumns(t.ctx.storage.sql, "vm_session", [["policy_key", "TEXT NOT NULL DEFAULT ''"]]);
+  ensureColumns(t.ctx.storage.sql, "schedules", [["time_zone", "TEXT"]]);
+  ensureColumns(t.ctx.storage.sql, "app_webhook_deliveries", [["required", "INTEGER NOT NULL DEFAULT 1"]]);
+  const addedRunsCols = ensureColumns(t.ctx.storage.sql, "runs", [
+    ["spend_limit_usd", "REAL"],
+    ["actor", "TEXT"],
+    ["session_budget_usd", "REAL"],
+    ["origin_json", "TEXT"],
+    ["baseline_entry_id", "INTEGER"],
+    ["pi_progress_json", "TEXT"],
+    ["output_schema_retries", "INTEGER"],
+    ["output_grade_json", "TEXT"],
+    ["outcome_json", "TEXT"],
+    ["billing_model", "TEXT"],
+    ["billing_key_scope", "TEXT"],
+    ["agent_seg_started_at", "INTEGER"],
+  ]);
+  if (addedRunsCols.has("billing_key_scope")) {
     t.ctx.storage.sql.exec(`UPDATE runs SET billing_key_scope = (SELECT json_extract(config_json, '$.keyScope') FROM config WHERE id = 1)
         WHERE status IN ('queued', 'running', 'input_required')`);
   }
-  if (!runColumns.some((column) => column.name === "agent_seg_started_at")) {
-    t.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN agent_seg_started_at INTEGER");
-  }
   ensureRunSettlementColumn(t.ctx.storage.sql);
-  const metaColumns = t.ctx.storage.sql
-    .exec<{ name: string }>("PRAGMA table_info(pi_entry_meta)")
-    .toArray();
-  if (!metaColumns.some((column) => column.name === "repo_commit")) {
-    t.ctx.storage.sql.exec("ALTER TABLE pi_entry_meta ADD COLUMN repo_commit TEXT");
-  }
+  ensureColumns(t.ctx.storage.sql, "pi_entry_meta", [["repo_commit", "TEXT"]]);
   t.sqlReady = true;
-  t.startAlarmJobs();
+  startAlarmJobs(t);
 
   const dreamRow = t.ctx.storage.sql
     .exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'last_dreamed_seq' LIMIT 1`)

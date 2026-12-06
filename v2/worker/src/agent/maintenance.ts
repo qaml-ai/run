@@ -16,6 +16,12 @@ import { getTenantStub } from "../tenant-do.ts";
 import { withTimeout } from "../lib/reliable.ts";
 import { ApiError, DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS, extractApiError, type AgentConfig } from "../types.ts";
 import { MEMORY_SYNC_JOB, PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, RUN_WATCH_INTERVAL_MS } from "./shared.ts";
+import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist } from "./delegation.ts";
+import { deliverDueAppWebhooks } from "./delivery.ts";
+import { finalizeFollowers, followerIdsFor, materializeRunRecord, notifyRunWaiters, reportStalledRuns, watchableRuns } from "./runs.ts";
+
+const MAINTENANCE_FAILURE_BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000] as const;
+const MAINTENANCE_MAX_FAILURES = 5;
 
 /**
  * A local tool over the hibernatable WebSocket may run as long as an MCP call. The pending call is
@@ -91,7 +97,7 @@ export async function scheduleNextAlarm(t: Agent): Promise<void> {
   // for due periodic work on each tick, so the run watch needs no job of its own. When pi goes idle it
   // calls back here, and the watch takes over for a run still open.
   // The job lookup is in memory; the watchable runs are two or three queries, needed only when pi is idle.
-  if (!t.alarmJobs.get(PI_ACTIVE_JOB) && t.watchableRuns().length > 0) {
+  if (!t.alarmJobs.get(PI_ACTIVE_JOB) && watchableRuns(t).length > 0) {
     candidates.push((Math.floor(now / RUN_WATCH_INTERVAL_MS) + 1) * RUN_WATCH_INTERVAL_MS);
   }
 
@@ -103,10 +109,10 @@ export async function scheduleNextAlarm(t: Agent): Promise<void> {
   if (due.settlementDue !== null) candidates.push(due.settlementDue);
   // A terminal run with no charge-owed row yet is reconciled by the next tick (each tick stamps a batch).
   if (due.unreconciledRuns) candidates.push(now + 1_000);
-  const parentNotifyDue = t.parentNotificationsExist() ? parentNotificationDueAt(t.ctx.storage.sql) : null;
+  const parentNotifyDue = parentNotificationsExist(t) ? parentNotificationDueAt(t.ctx.storage.sql) : null;
   if (parentNotifyDue !== null) candidates.push(parentNotifyDue);
   // A parked run's watch resumes after its deadline, so a wake that never comes is still reported.
-  const parkedDue = t.parkedWaitsExist()
+  const parkedDue = parkedWaitsExist(t)
     ? t.ctx.storage.sql
         .exec<{ until_at: number }>(`SELECT until_at FROM parked_waits WHERE until_at > 0 ORDER BY until_at LIMIT 1`)
         .toArray()[0]?.until_at
@@ -200,8 +206,8 @@ export async function hasDuePeriodicWork(t: Agent, now: number, cfg: AgentConfig
   if (t.hasReconcilablePendingChannelReplies()) return true;
   if (sql.exec("SELECT 1 FROM run_reports WHERE next_attempt_at <= ? LIMIT 1", now).toArray().length) return true;
   if (hasDueSettlement(sql, now)) return true;
-  if (t.parentNotificationsExist() && hasDueParentNotification(sql, now)) return true;
-  if (t.watchableRuns().some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) {
+  if (parentNotificationsExist(t) && hasDueParentNotification(sql, now)) return true;
+  if (watchableRuns(t).some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) {
     return true;
   }
   if (
@@ -262,7 +268,7 @@ export function startAlarmJobs(t: Agent): void {
     .toArray().length > 0;
   if (!migrated) {
     try {
-      t.migrateLegacyJobs();
+      migrateLegacyJobs(t);
     } catch (error) {
       // Not marked: the next isolate tries again. A stray legacy alarm still runs periodic work.
       console.error("alarm jobs: carrying over cf_agents_jobs failed", error);
@@ -333,7 +339,7 @@ export async function alarm(t: Agent): Promise<void> {
     if (t.destroying || t.storageGeneration !== generation) return;
   }
 
-  const ran = await t.alarmJobs.runDue((job) => t.runAlarmJob(job, generation));
+  const ran = await t.alarmJobs.runDue((job) => runAlarmJob(t, job, generation));
   if (t.destroying || t.storageGeneration !== generation) return;
 
   // On an alarm for other jobs (such as pi's recovery tick), only run periodic maintenance if
@@ -341,7 +347,7 @@ export async function alarm(t: Agent): Promise<void> {
   // as before: it re-arms whatever is owed.
   if (
     !t.periodicRanInAlarm &&
-    (ran.length === 0 || (await t.hasDuePeriodicWork(Date.now(), cfg)))
+    (ran.length === 0 || (await hasDuePeriodicWork(t, Date.now(), cfg)))
   ) {
     await t.runPeriodicTasks();
   }
@@ -387,11 +393,11 @@ export async function failRunsForCrashLoop(t: Agent, strikes: number): Promise<v
     if (cfg) {
       void getTenantStub(t.env, cfg.tenantId).releaseSlot(id).catch(() => {});
     }
-    const rec = t.materializeRunRecord(id);
-    const followerIds = t.followerIdsFor(id);
-    t.finalizeFollowers(rec, followerIds);
-    t.notifyRunWaiters(id);
-    for (const fid of followerIds) t.notifyRunWaiters(fid);
+    const rec = materializeRunRecord(t, id);
+    const followerIds = followerIdsFor(t, id);
+    finalizeFollowers(t, rec, followerIds);
+    notifyRunWaiters(t, id);
+    for (const fid of followerIds) notifyRunWaiters(t, fid);
   }
   t.activeRunId = null;
 }
@@ -540,23 +546,89 @@ export function clearMaintenanceFailure(t: Agent, kind: "dream" | "idle_compact"
   }
 }
 
+function recordMaintenanceFailure(
+  t: Agent,
+  kind: "dream" | "idle_compact",
+  agentId: string,
+  seq: number | null,
+  err: unknown,
+): void {
+  const error = err instanceof Error ? err.message : String(err);
+  const label = kind === "dream" ? "Dream consolidation" : "Idle alarm compaction";
+  if (seq === null) {
+    if (kind === "dream") t.dreamRetryAfter = Date.now() + 15 * 60_000;
+    else t.idleCompactionRetryAfter = Date.now() + 15 * 60_000;
+    persistMaintenanceFailure(t, kind);
+    console.warn(`${label} job errored`, { agentId, retryInMs: 15 * 60_000, error });
+    return;
+  }
+  if (kind === "dream") {
+    if (t.dreamFailedSeq !== seq) {
+      t.dreamFailures = 0;
+      t.dreamFailedSeq = seq;
+    }
+    t.dreamFailures += 1;
+    if (t.dreamFailures >= MAINTENANCE_MAX_FAILURES) {
+      setMaintenanceMarker(t, "last_dreamed_seq", seq);
+      clearMaintenanceFailure(t, "dream");
+      console.warn(`${label} skipped for seq after repeated failures`, {
+        agentId,
+        seq,
+        failures: MAINTENANCE_MAX_FAILURES,
+        error,
+      });
+      return;
+    }
+    const delay = MAINTENANCE_FAILURE_BACKOFF_MS[Math.min(t.dreamFailures - 1, MAINTENANCE_FAILURE_BACKOFF_MS.length - 1)]!;
+    t.dreamRetryAfter = Date.now() + delay;
+    persistMaintenanceFailure(t, "dream");
+    console.warn(`${label} job errored`, { agentId, failures: t.dreamFailures, retryInMs: delay, error });
+    return;
+  }
+  if (t.idleCompactionFailedSeq !== seq) {
+    t.idleCompactionFailures = 0;
+    t.idleCompactionFailedSeq = seq;
+  }
+  t.idleCompactionFailures += 1;
+  if (t.idleCompactionFailures >= MAINTENANCE_MAX_FAILURES) {
+    setMaintenanceMarker(t, "last_idle_compacted_seq", seq);
+    clearMaintenanceFailure(t, "idle_compact");
+    console.warn(`${label} skipped for seq after repeated failures`, {
+      agentId,
+      seq,
+      failures: MAINTENANCE_MAX_FAILURES,
+      error,
+    });
+    return;
+  }
+  const delay = MAINTENANCE_FAILURE_BACKOFF_MS[Math.min(t.idleCompactionFailures - 1, MAINTENANCE_FAILURE_BACKOFF_MS.length - 1)]!;
+  t.idleCompactionRetryAfter = Date.now() + delay;
+  persistMaintenanceFailure(t, "idle_compact");
+  console.warn("Idle alarm compaction errored", {
+    agentId,
+    failures: t.idleCompactionFailures,
+    retryInMs: delay,
+    error,
+  });
+}
+
 export async function runDreamJob(t: Agent): Promise<void> {
   if (t.destroying) return;
   const cfg = t.readConfigOrNull();
   if (!cfg || !cfg.dreaming?.enabled) return;
-  if (t.activeRunId || t.hasQueuedRun()) {
-    await t.pushMaintenanceJob("camelrun:dream", "camelrun_dream", undefined, Date.now() + MAINTENANCE_BUSY_RETRY_MS);
+  if (t.activeRunId || hasQueuedRun(t)) {
+    await pushMaintenanceJob(t, "camelrun:dream", "camelrun_dream", undefined, Date.now() + MAINTENANCE_BUSY_RETRY_MS);
     return;
   }
   const latest = await t.ensurePiEngine().getLatestMessageMeta();
   if (t.destroying) return;
   try {
-    await t.trackAuxiliaryWork(() => t.ensurePiEngine().consolidateDream());
-    t.clearMaintenanceFailure("dream");
-    if (latest && !t.destroying) t.setMaintenanceMarker("last_dreamed_seq", latest.seq);
+    await trackAuxiliaryWork(t, () => t.ensurePiEngine().consolidateDream());
+    clearMaintenanceFailure(t, "dream");
+    if (latest && !t.destroying) setMaintenanceMarker(t, "last_dreamed_seq", latest.seq);
   } catch (err) {
     if (!t.destroying) {
-      t.recordMaintenanceFailure("dream", cfg.id, latest ? latest.seq : null, err);
+      recordMaintenanceFailure(t, "dream", cfg.id, latest ? latest.seq : null, err);
     }
   } finally {
     if (!t.destroying) await t.scheduleNextAlarm().catch(() => {});
@@ -571,17 +643,17 @@ export async function runIdleCompactionJob(t: Agent, payload: unknown): Promise<
   const latestAt = Number(p?.latestAt);
   const latestSeq = Number(p?.latestSeq);
   if (!Number.isFinite(latestAt)) return;
-  if (t.activeRunId || t.hasQueuedRun()) {
-    await t.pushMaintenanceJob("camelrun:idle-compact", "camelrun_idle_compact", payload, Date.now() + MAINTENANCE_BUSY_RETRY_MS);
+  if (t.activeRunId || hasQueuedRun(t)) {
+    await pushMaintenanceJob(t, "camelrun:idle-compact", "camelrun_idle_compact", payload, Date.now() + MAINTENANCE_BUSY_RETRY_MS);
     return;
   }
   try {
-    await t.trackAuxiliaryWork(() => t.ensurePiEngine().runIdleCompaction(cfg, latestAt));
-    t.clearMaintenanceFailure("idle_compact");
-    if (Number.isFinite(latestSeq) && !t.destroying) t.setMaintenanceMarker("last_idle_compacted_seq", latestSeq);
+    await trackAuxiliaryWork(t, () => t.ensurePiEngine().runIdleCompaction(cfg, latestAt));
+    clearMaintenanceFailure(t, "idle_compact");
+    if (Number.isFinite(latestSeq) && !t.destroying) setMaintenanceMarker(t, "last_idle_compacted_seq", latestSeq);
   } catch (err) {
     if (!t.destroying) {
-      t.recordMaintenanceFailure("idle_compact", cfg.id, Number.isFinite(latestSeq) ? latestSeq : null, err);
+      recordMaintenanceFailure(t, "idle_compact", cfg.id, Number.isFinite(latestSeq) ? latestSeq : null, err);
     }
   } finally {
     if (!t.destroying) await t.scheduleNextAlarm().catch(() => {});
@@ -608,7 +680,7 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
       .toArray();
     for (const inp of expiredInputs) t.expirePendingInputRow(inp);
 
-    t.reportStalledRuns(now);
+    reportStalledRuns(t, now);
     t.ctx.waitUntil(t.drainRunQueue());
 
     // 2. Clean up expired VM session leases
@@ -688,7 +760,7 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
         !((latestMsg.seq === t.dreamFailedSeq || t.dreamFailedSeq === 0) && now < t.dreamRetryAfter)
       ) {
         // The marker advances inside the job, only on success.
-        await t.pushMaintenanceJob("camelrun:dream", "camelrun_dream");
+        await pushMaintenanceJob(t, "camelrun:dream", "camelrun_dream");
         if (stopping()) return;
       }
     }
@@ -711,14 +783,14 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
       ) {
         const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
         if (state.activeTokens >= minTokens) {
-          await t.pushMaintenanceJob("camelrun:idle-compact", "camelrun_idle_compact", {
+          await pushMaintenanceJob(t, "camelrun:idle-compact", "camelrun_idle_compact", {
             latestAt: state.latestAt,
             latestSeq: state.latestSeq,
           });
           if (stopping()) return;
         } else {
           // Below the threshold there is nothing to run; remember we looked at this seq.
-          t.setMaintenanceMarker("last_idle_compacted_seq", state.latestSeq);
+          setMaintenanceMarker(t, "last_idle_compacted_seq", state.latestSeq);
         }
       }
     }
@@ -733,10 +805,10 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
     if (stopping()) return;
     await t.flushRunReports();
     if (stopping()) return;
-    await t.drainParentNotifications(now);
+    await drainParentNotifications(t, now);
     if (stopping()) return;
     t.reconcilePendingChannelReplies(false, now);
-    await t.deliverDueAppWebhooks(now, stopping);
+    await deliverDueAppWebhooks(t, now, stopping);
   } finally {
     if (!stopping()) await t.scheduleNextAlarm();
   }
@@ -752,7 +824,7 @@ export async function triggerDream(t: Agent): Promise<{
     throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
   }
   t.ensureSql();
-  return t.trackAuxiliaryWork(() => t.ensurePiEngine().consolidateDream());
+  return trackAuxiliaryWork(t, () => t.ensurePiEngine().consolidateDream());
 }
 
 export async function waitForAllBillableWork(t: Agent): Promise<void> {

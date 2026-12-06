@@ -9,6 +9,7 @@ import { ApiError, extractApiError, type AgentConfig, type QueueMessagePayload }
 import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverWebhookMessage, OPT_IN_WEBHOOK_EVENTS, WebhookRetryableError, webhookSubscribes } from "../webhooks.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { appWebhookBackoffMs } from "../lib/retry-schedules.ts";
+import { materializeRunRecordOrNull } from "./runs.ts";
 
 /** Non-required outbox deliveries (run-terminal webhooks, channel replies) are dropped after this many attempts (~25 min). */
 export const APP_WEBHOOK_MAX_ATTEMPTS = 12;
@@ -102,7 +103,7 @@ export async function enqueueOutboundDelivery(t: Agent, message: QueueMessagePay
  */
 export async function registerChannelReplyOnRunComplete(t: Agent, runId: string, template: Omit<Extract<QueueMessagePayload, { kind: "channel_reply" }>, "replyText">): Promise<{ queued: boolean }> {
   t.ensureSql();
-  const existing = t.materializeRunRecordOrNull(runId);
+  const existing = materializeRunRecordOrNull(t, runId);
   if (
     existing &&
     (existing.status === "completed" || existing.status === "failed" || existing.status === "cancelled")
@@ -160,7 +161,7 @@ export function flushPendingChannelReplyInTx(t: Agent, runId: string, replyText:
 }
 
 export function flushPendingChannelReply(t: Agent, runId: string, replyText: string): void {
-  const enqueued = t.flushPendingChannelReplyInTx(runId, replyText);
+  const enqueued = flushPendingChannelReplyInTx(t, runId, replyText);
   if (enqueued > 0) {
     t.ctx.waitUntil(t.scheduleNextAlarm());
   }
@@ -293,14 +294,14 @@ export async function watchRunForChannel(t: Agent, runId: string, watcher: { cha
        ON CONFLICT(run_id) DO NOTHING`,
     runId, watcher.channelId, watcher.tenantId, Date.now(),
   );
-  const record = t.materializeRunRecordOrNull(runId);
+  const record = materializeRunRecordOrNull(t, runId);
   if (!record) return { status: "unknown" };
   if (record.status === "completed" || record.status === "failed" || record.status === "cancelled") {
-    t.queueChannelRunEvent(runId, `run_${record.status}`, { text: record.text, error: record.error });
+    queueChannelRunEvent(t, runId, `run_${record.status}`, { text: record.text, error: record.error });
   } else if (record.status === "input_required") {
     const input = record.inputs.find(entry => entry.status === "pending");
     if (input) {
-      t.queueChannelRunEvent(runId, "input_required", { inputId: input.id, kind: input.kind, prompt: input.prompt as Record<string, unknown> });
+      queueChannelRunEvent(t, runId, "input_required", { inputId: input.id, kind: input.kind, prompt: input.prompt as Record<string, unknown> });
     }
   }
   return { status: record.status };
@@ -332,7 +333,7 @@ export function channelWatchesFor(t: Agent, runId: string): Array<{ run_id: stri
 /** A watched run paused or ended: one durable `channel_event` per watcher. */
 export function queueChannelRunEvent(t: Agent, runId: string, type: string, data: Record<string, unknown>): void {
   if (t.destroying) return;
-  const watches = t.channelWatchesFor(runId);
+  const watches = channelWatchesFor(t, runId);
   if (watches.length === 0) return;
   const cfg = t.readConfigOrNull();
   if (!cfg) return;
@@ -371,7 +372,7 @@ export function noteChannelProgress(t: Agent, runId: string, type: string, data:
   if (!t.mayHaveChannelWatches) return;
   let state = t.channelProgress.get(runId);
   if (!state) {
-    if (t.channelWatchesFor(runId).length === 0) return;
+    if (channelWatchesFor(t, runId).length === 0) return;
     state = { text: "", lastPush: 0, timer: false };
     t.channelProgress.set(runId, state);
   }
@@ -387,7 +388,7 @@ export function noteChannelProgress(t: Agent, runId: string, type: string, data:
     current.lastPush = Date.now();
     const status = current.status;
     current.status = undefined;
-    for (const watch of t.channelWatchesFor(runId)) {
+    for (const watch of channelWatchesFor(t, runId)) {
       await getChannelStub(t.env, watch.channel_id)
         .onRunProgress({ runId: watch.run_id, text: current.text, ...(status && !current.text ? { status } : {}) })
         .catch(() => {});

@@ -51,7 +51,7 @@ export async function reserveVoiceCall(t: Tenant, input: {
     provider: string;
     limit: number;
   }): Promise<{ ok: true } | { ok: false; liveCount: number }> {
-  t.ensureVoiceTables();
+  ensureVoiceTables(t);
   return t.ctx.storage.transactionSync(() => {
     const live = t.ctx.storage.sql
       .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM voice_calls WHERE state != 'ended'`)
@@ -78,7 +78,7 @@ export async function updateVoiceCallIndex(t: Tenant, input: {
     state: string;
     providerCall?: string | null;
   }): Promise<void> {
-  t.ensureVoiceTables();
+  ensureVoiceTables(t);
   t.ctx.storage.sql.exec(
     `UPDATE voice_calls
        SET state = ?2,
@@ -93,7 +93,7 @@ export async function updateVoiceCallIndex(t: Tenant, input: {
 }
 
 export async function listVoiceCallIds(t: Tenant, input: { state?: "live" | "ended" | null; limit: number }): Promise<string[]> {
-  t.ensureVoiceTables();
+  ensureVoiceTables(t);
   const limit = Math.max(1, Math.min(100, Math.trunc(input.limit || 50)));
   const rows = input.state === "ended"
     ? t.ctx.storage.sql
@@ -119,7 +119,7 @@ export async function listVoiceCallIds(t: Tenant, input: { state?: "live" | "end
 }
 
 export async function getElevenLabsWebhook(t: Tenant, keyHash: string): Promise<{ webhookId: string; sealedSecret: string } | null> {
-  t.ensureVoiceTables();
+  ensureVoiceTables(t);
   const row = t.ctx.storage.sql
     .exec<{ webhook_id: string; sealed_secret: string }>(
       `SELECT webhook_id, sealed_secret FROM elevenlabs_call_webhooks WHERE key_hash = ?1 LIMIT 1`,
@@ -134,7 +134,7 @@ export async function putElevenLabsWebhook(t: Tenant, input: {
     webhookId: string;
     sealedSecret: string;
   }): Promise<{ webhookId: string; sealedSecret: string }> {
-  t.ensureVoiceTables();
+  ensureVoiceTables(t);
   return t.ctx.storage.transactionSync(() => {
     const existing = t.ctx.storage.sql
       .exec<{ webhook_id: string; sealed_secret: string }>(
@@ -160,7 +160,7 @@ export async function findElevenLabsAgent(t: Tenant, input: {
     model: string;
     personaHash: string;
   }): Promise<{ agentId: string; sealedToolSecret: string } | null> {
-  t.ensureVoiceTables();
+  ensureVoiceTables(t);
   const row = t.ctx.storage.sql
     .exec<{ agent_id: string; sealed_tool_secret: string }>(
       `SELECT agent_id, sealed_tool_secret FROM elevenlabs_call_agents
@@ -186,7 +186,7 @@ export async function putElevenLabsAgent(t: Tenant, input: {
     agentId: string;
     sealedToolSecret: string;
   }): Promise<{ agentId: string; sealedToolSecret: string }> {
-  t.ensureVoiceTables();
+  ensureVoiceTables(t);
   return t.ctx.storage.transactionSync(() => {
     const existing = t.ctx.storage.sql
       .exec<{ agent_id: string; sealed_tool_secret: string }>(
@@ -214,7 +214,7 @@ export async function putElevenLabsAgent(t: Tenant, input: {
 }
 
 export async function getElevenLabsAgentById(t: Tenant, agentId: string): Promise<{ keyHash: string; sealedToolSecret: string } | null> {
-  t.ensureVoiceTables();
+  ensureVoiceTables(t);
   const row = t.ctx.storage.sql
     .exec<{ key_hash: string; sealed_tool_secret: string }>(
       `SELECT key_hash, sealed_tool_secret FROM elevenlabs_call_agents WHERE agent_id = ?1 LIMIT 1`,
@@ -225,7 +225,7 @@ export async function getElevenLabsAgentById(t: Tenant, agentId: string): Promis
 }
 
 export async function deleteElevenLabsAgent(t: Tenant, agentId: string): Promise<boolean> {
-  t.ensureVoiceTables();
+  ensureVoiceTables(t);
   const existing = t.ctx.storage.sql
     .exec<{ agent_id: string }>(`SELECT agent_id FROM elevenlabs_call_agents WHERE agent_id = ?1 LIMIT 1`, agentId)
     .toArray();
@@ -249,7 +249,7 @@ export async function listElevenLabsCache(t: Tenant): Promise<{
       createdAt: number;
     }>;
   }> {
-  t.ensureVoiceTables();
+  ensureVoiceTables(t);
   const agents = t.ctx.storage.sql
     .exec<{
       agent_id: string;
@@ -291,7 +291,7 @@ export async function clearElevenLabsCache(t: Tenant, filter?: {
     model?: string;
     includeWebhooks?: boolean;
   }): Promise<{ deletedAgents: number; deletedWebhooks: number }> {
-  t.ensureVoiceTables();
+  ensureVoiceTables(t);
   return t.ctx.storage.transactionSync(() => {
     let deletedAgents = 0;
     if (filter?.agentId) {
@@ -331,7 +331,7 @@ export async function upsertElevenLabsConversation(t: Tenant, input: {
     tenantId: string;
     state: string;
   }): Promise<void> {
-  t.ensureVoiceTables();
+  ensureVoiceTables(t);
   t.ctx.storage.sql.exec(
     `INSERT INTO elevenlabs_conversations (provider_call, call_id, tenant_id, state, updated_at)
        VALUES (?1, ?2, ?3, ?4, ?5)
@@ -345,7 +345,7 @@ export async function upsertElevenLabsConversation(t: Tenant, input: {
 }
 
 export async function findElevenLabsConversation(t: Tenant, providerCall: string, liveOnly = false): Promise<{ callId: string; tenantId: string; state: string } | null> {
-  t.ensureVoiceTables();
+  ensureVoiceTables(t);
   const row = liveOnly
     ? t.ctx.storage.sql
         .exec<{ call_id: string; tenant_id: string; state: string }>(

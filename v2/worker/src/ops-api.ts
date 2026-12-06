@@ -1,4 +1,4 @@
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import { isMockModel } from "./lib/runtime-env.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
@@ -340,8 +340,31 @@ export async function collectReportTenants(
   };
 }
 
-function reportJson<T extends object>(report: T, snapshot: AdminSnapshotInfo): T & { snapshot: AdminSnapshotInfo } {
-  return { ...report, snapshot };
+const opsReportJson = <T extends object>(c: Context, report: T, snapshot: AdminSnapshotInfo) =>
+  c.json({ ...report, snapshot }, 200, reportHeaders(snapshot));
+
+function warnOpsError(event: string, err: unknown, extra?: Record<string, string>): void {
+  console.warn(JSON.stringify({ event, ...extra, error: err instanceof Error ? err.message : String(err) }));
+}
+
+function loadOAuthGrantsOrEmpty(env: Env, tenantId?: string): Promise<OAuthGrantRecord[]> {
+  const p = tenantId ? listTenantOAuthGrants(env, tenantId) : listAllOAuthGrants(env);
+  return p.catch((err) => {
+    if (!(err instanceof ApiError && err.code === "media_bucket_unconfigured")) {
+      warnOpsError("ops_oauth_grants_load_failed", err, tenantId ? { tenantId } : undefined);
+    }
+    return [];
+  });
+}
+
+async function collectReportWithGrants(c: Context<{ Bindings: Env }>, lookbackDays: number, windowDays?: number) {
+  const [{ tenants, snapshot, now }, liveGrants, archive] = await Promise.all([
+    collectReportTenants(c.env, lookbackDays, windowDays, c.req.query("source")),
+    loadOAuthGrantsOrEmpty(c.env),
+    loadV1OpsHistory(c.env),
+  ]);
+  const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
+  return { tenants, snapshot, now, archive, liveRegs, grants: mergeV1OAuthGrants(liveGrants, archive, liveRegs) };
 }
 
 const reportHeaders = (snapshot: AdminSnapshotInfo) => ({
@@ -365,9 +388,6 @@ export function buildGrowth(tenants: HydratedTenant[], rawDays: string, now = Da
   const win = parseAdminWindow(rawDays, now);
   const dates = windowDates(win.from, win.days);
   const dateSet = new Set(dates);
-  const prevStartStr = utcDate(win.previousFrom);
-  const startStr = utcDate(win.from);
-  const endStr = utcDate(win.until - DAY_MS);
 
   const counted = tenants.filter((t) => t.counted);
   const today = startOfUtcDay(now);
@@ -504,11 +524,6 @@ export function buildGrowth(tenants: HydratedTenant[], rawDays: string, now = Da
     row.accounts = counted.filter((t) => t.createdAt < endOfDayMs).length;
     return row;
   });
-
-  // Unused string vars guard
-  void prevStartStr;
-  void startStr;
-  void endStr;
 
   return {
     schema_version: 1,
@@ -764,35 +779,20 @@ export function buildUsage(
     }
 
     // Configured models across ALL live agents (from SQL GROUP BY, with fallback for unrecycled DOs)
-    if (Array.isArray(t.snapshot.configuredModels)) {
-      for (const cm of t.snapshot.configuredModels) {
-        const m = cm.model || "unknown";
-        let entry = cfgModelStats.get(m);
-        if (!entry) {
-          entry = { agents: 0, accounts: new Set(), ssAgents: 0, ssAccounts: new Set() };
-          cfgModelStats.set(m, entry);
-        }
-        entry.agents += cm.count;
-        entry.accounts.add(t.reg.tenantId);
-        if (isCounted) {
-          entry.ssAgents += cm.count;
-          entry.ssAccounts.add(t.reg.tenantId);
-        }
+    const cfgList = Array.isArray(t.snapshot.configuredModels)
+      ? t.snapshot.configuredModels.map((cm) => [cm.model || "unknown", cm.count] as const)
+      : t.snapshot.agents.map((a) => [a.model || "unknown", 1] as const);
+    for (const [m, count] of cfgList) {
+      let entry = cfgModelStats.get(m);
+      if (!entry) {
+        entry = { agents: 0, accounts: new Set(), ssAgents: 0, ssAccounts: new Set() };
+        cfgModelStats.set(m, entry);
       }
-    } else {
-      for (const agent of t.snapshot.agents) {
-        const m = agent.model || "unknown";
-        let entry = cfgModelStats.get(m);
-        if (!entry) {
-          entry = { agents: 0, accounts: new Set(), ssAgents: 0, ssAccounts: new Set() };
-          cfgModelStats.set(m, entry);
-        }
-        entry.agents++;
-        entry.accounts.add(t.reg.tenantId);
-        if (isCounted) {
-          entry.ssAgents++;
-          entry.ssAccounts.add(t.reg.tenantId);
-        }
+      entry.agents += count;
+      entry.accounts.add(t.reg.tenantId);
+      if (isCounted) {
+        entry.ssAgents += count;
+        entry.ssAccounts.add(t.reg.tenantId);
       }
     }
 
@@ -1743,7 +1743,10 @@ export async function buildAccountDetail(
   const [registryResult, archive] = await Promise.all([
     getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants()
       .then((tenants) => ({ tenants, available: true }))
-      .catch(() => ({ tenants: [] as OpsRegisteredTenant[], available: false })),
+      .catch((err) => {
+        warnOpsError("ops_registry_lookup_failed", err, { tenantId });
+        return { tenants: [] as OpsRegisteredTenant[], available: false };
+      }),
     loadV1OpsHistory(env),
   ]);
   const registry = registryResult.tenants;
@@ -1762,7 +1765,7 @@ export async function buildAccountDetail(
     ? [null, [] as OAuthGrantRecord[], null] as const
     : await Promise.all([
         getTenantStub(env, tenantId).getOpsSnapshot(lookbackDays, snapshotOpts),
-        listTenantOAuthGrants(env, tenantId).catch(() => [] as OAuthGrantRecord[]),
+        loadOAuthGrantsOrEmpty(env, tenantId),
         getTenantStub(env, tenantId).getInfraCredit(),
       ]);
   const abuse = live ? await getTenantStub(env, tenantId).getAbuseStatus() : null;
@@ -1852,8 +1855,14 @@ export async function buildAccountDetail(
       const stub = getAgentStub(env, entry.id);
       const [state, schedRes, runStats] = await Promise.all([
         stub.getState(),
-        stub.listSchedules().catch(() => ({ schedules: [] })),
-        stub.getOpsRunStats(win.from, win.until).catch(() => null),
+        stub.listSchedules().catch((err) => {
+          warnOpsError("ops_agent_schedules_failed", err, { tenantId, agentId: entry.id });
+          return { schedules: [] };
+        }),
+        stub.getOpsRunStats(win.from, win.until).catch((err) => {
+          warnOpsError("ops_agent_run_stats_failed", err, { tenantId, agentId: entry.id });
+          return null;
+        }),
       ]);
       const schedCount = schedRes.schedules.length;
       totalSchedules += schedCount;
@@ -2072,10 +2081,35 @@ export function buildActivityTrend(
   };
 }
 
-function requireAdmin(env: Env, request: Request): void {
-  if (!verifyAdminHeader(env, request)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+async function readOptionalJson<T extends Record<string, unknown> = Record<string, unknown>>(c: Context): Promise<T> {
+  const text = await c.req.text();
+  if (!text.trim()) return {} as T;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new ApiError(400, "invalid_request", "Request body must be valid JSON");
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
+  }
+  return parsed as T;
+}
+
+const opsViewer = (c: Context) => c.req.header("x-ops-viewer")?.trim() || "operator";
+
+async function safeGetProfile(env: Env, tenantId: string) {
+  return getTenantStub(env, tenantId).getProfile().catch((err) => {
+    warnOpsError("ops_tenant_profile_failed", err, { tenantId });
+    return null;
+  });
+}
+
+async function requireOpsTenant(env: Env, rawTenantId: unknown) {
+  const tenantId = operatorTenantId(rawTenantId);
+  const tenant = getTenantStub(env, tenantId);
+  if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
+  return { tenantId, tenant };
 }
 
 function operatorTenantId(raw: unknown): string {
@@ -2113,12 +2147,33 @@ export async function recordOpsTenantRegistration(
 ): Promise<void> {
   try {
     await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).registerOpsTenant(input);
-  } catch {
+  } catch (err) {
     // Non-critical ops index update; never fail the primary tenant/auth write path.
+    warnOpsError("ops_tenant_registration_failed", err, { tenantId: input.tenantId });
   }
 }
 
 export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
+  app.use("/v2/admin/ops/*", async (c, next) => {
+    if (c.req.method === "OPTIONS") return next();
+    if (c.req.path === "/v2/admin/ops/account/auto-top-up/unlock" && c.env.STRIPE_AUTO_TOP_UP !== "on") {
+      return c.notFound();
+    }
+    if (!verifyAdminHeader(c.env, c.req.raw)) {
+      throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+    }
+    await next();
+    if (!c.res.headers.has("Cache-Control")) {
+      try {
+        c.res.headers.set("Cache-Control", "no-store");
+      } catch {
+        const headers = new Headers(c.res.headers);
+        headers.set("Cache-Control", "no-store");
+        c.res = new Response(c.res.body, { status: c.res.status, statusText: c.res.statusText, headers });
+      }
+    }
+  });
+
   // Audited, redacted transcript reads and run outcomes (`ops-transcripts.ts`).
   registerOpsTranscriptRoutes(app);
   registerCustomerHealthRoutes(app);
@@ -2127,112 +2182,90 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   // V2-L3: ingress owns the operator allowlist; this admin-only bridge uses the
   // same token resolver as hosted MCP and returns only its verified identity.
   app.get("/v2/admin/ops/oauth-identity", async (c) => {
-    requireAdmin(c.env, c.req.raw);
     const bearer = /^Bearer\s+(\S+)$/i.exec(c.req.header("authorization") ?? "")?.[1];
     const identity = bearer ? await resolveOAuthAccessToken(
       c.env, bearer, c.executionCtx, `${oauthResourceOriginFor(c.req.raw, c.env)}/ops/mcp`,
     ) : null;
     if (!identity || !(await getTenantStub(c.env, identity.tenantId).getProfile())) {
-      return c.json({ error: "invalid_token" }, 401, { "Cache-Control": "no-store" });
+      return c.json({ error: "invalid_token" }, 401);
     }
     return c.json({
       tenantId: identity.tenantId,
       email: identity.email,
       login: identity.login,
       provider: identity.provider,
-    }, 200, { "Cache-Control": "no-store" });
+    });
   });
 
-  app.get("/v2/admin/ops/me", (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const viewer = c.req.header("x-ops-viewer")?.trim() || "admin";
-    return c.json({ viewer }, 200, { "Cache-Control": "no-store" });
-  });
+  app.get("/v2/admin/ops/me", (c) =>
+    c.json({ viewer: c.req.header("x-ops-viewer")?.trim() || "admin" }));
 
-  app.get("/v2/admin/ops/invites", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    return c.json({ invites: await listSignupInvites(c.env) }, 200, { "Cache-Control": "no-store" });
-  });
+  app.get("/v2/admin/ops/invites", async (c) =>
+    c.json({ invites: await listSignupInvites(c.env) }));
 
   app.post("/v2/admin/ops/invites", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { expiresInHours?: unknown; uses?: unknown; note?: unknown };
-    const expiresInHours = body.expiresInHours;
-    const uses = body.uses;
+    const body = await readOptionalJson<{ expiresInHours?: unknown; uses?: unknown; note?: unknown }>(c);
+    const { expiresInHours, uses, note } = body;
     if (expiresInHours !== undefined && (typeof expiresInHours !== "number" || !Number.isFinite(expiresInHours) || expiresInHours <= 0)) {
       throw new ApiError(400, "invalid_request", "`expiresInHours` must be a positive number");
     }
     if (uses !== undefined && (typeof uses !== "number" || !Number.isSafeInteger(uses) || uses < 1)) {
       throw new ApiError(400, "invalid_request", "`uses` must be a positive integer");
     }
-    if (body.note !== undefined && typeof body.note !== "string") {
+    if (note !== undefined && typeof note !== "string") {
       throw new ApiError(400, "invalid_request", "`note` must be a string");
     }
-    const invite = await mintSignupInvite(c.env, {
-      expiresInHours, uses, note: body.note,
-    }, c.req.header("x-ops-viewer")?.trim() || "operator");
-    return c.json({ invite }, 201, { "Cache-Control": "no-store" });
+    const invite = await mintSignupInvite(c.env, { expiresInHours, uses, note }, opsViewer(c));
+    return c.json({ invite }, 201);
   });
 
   app.post("/v2/admin/ops/invites/revoke", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { id?: unknown };
+    const body = await readOptionalJson<{ id?: unknown }>(c);
     if (typeof body.id !== "string" || !body.id.trim()) {
       throw new ApiError(400, "invalid_request", "`id` must identify an invite");
     }
-    const result = await revokeSignupInvite(c.env, body.id.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
-    return c.json({ ok: true, result }, 200, { "Cache-Control": "no-store" });
+    return c.json({ ok: true, result: await revokeSignupInvite(c.env, body.id.trim(), opsViewer(c)) });
   });
 
   app.post("/v2/admin/ops/account/auto-top-up/unlock", async c => {
-    if (c.env.STRIPE_AUTO_TOP_UP !== "on") return c.notFound();
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
-    const tenant = getTenantStub(c.env, operatorTenantId(body?.tenantId));
+    const body = await readOptionalJson(c);
+    const tenant = getTenantStub(c.env, operatorTenantId(body.tenantId));
     if (typeof body.reason !== "string" || !body.reason.trim()) throw new ApiError(400, "invalid_request", "Give a reason for unlocking auto top-up.");
     if (!Number.isSafeInteger(body.revision) || (body.revision as number) < 0) {
       throw new ApiError(400, "invalid_request", "Give the auto top-up revision you read, so a replayed unlock can't clear a newer lock.");
     }
-    const state = await tenant.unlockAutoTopUp(c.req.header("x-ops-viewer")?.trim() || "operator", body.reason.trim(),
+    const state = await tenant.unlockAutoTopUp(opsViewer(c), body.reason.trim(),
       typeof body.attemptId === "string" ? body.attemptId : undefined, body.revision as number);
     return state === null ? c.notFound() : c.json(state);
   });
 
   app.post("/v2/admin/ops/account/suspend", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; tenant?: unknown; reason?: unknown };
-    const tenantId = operatorTenantId(body.tenantId ?? body.tenant);
+    const body = await readOptionalJson<{ tenantId?: unknown; tenant?: unknown; reason?: unknown }>(c);
     if (typeof body.reason !== "string" || !body.reason.trim()) {
       throw new ApiError(400, "invalid_request", "Give a reason for suspending the account");
     }
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const {vmsStopping=[],vmLookupFailures=0,workflow=null,...abuse} = await tenant.suspendAbuse(body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
+    const { tenantId, tenant } = await requireOpsTenant(c.env, body.tenantId ?? body.tenant);
+    const { vmsStopping = [], vmLookupFailures = 0, workflow = null, ...abuse } = await tenant.suspendAbuse(body.reason.trim(), opsViewer(c));
     // The VMs stop in a Workflow: `workflow` names it (instanceId, status), and account/abuse-workflow reports its progress.
-    return c.json({ ok: true, tenantId, abuse, vmsStopping, vmLookupFailures, workflow }, 200, { "Cache-Control": "no-store" });
+    return c.json({ ok: true, tenantId, abuse, vmsStopping, vmLookupFailures, workflow });
   });
 
   app.post("/v2/admin/ops/account/unsuspend", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; reason?: unknown };
-    const tenantId = operatorTenantId(body.tenantId);
+    const body = await readOptionalJson<{ tenantId?: unknown; reason?: unknown }>(c);
     if (typeof body.reason !== "string" || !body.reason.trim()) {
       throw new ApiError(400, "invalid_request", "Give a reason for restoring access");
     }
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const {vmRecovery=[],workflow=null,...abuse} = await tenant.unsuspendAbuse(body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
-    return c.json({ ok: true, tenantId, abuse, vmRecovery, workflow }, 200, { "Cache-Control": "no-store" });
+    const { tenantId, tenant } = await requireOpsTenant(c.env, body.tenantId);
+    const { vmRecovery = [], workflow = null, ...abuse } = await tenant.unsuspendAbuse(body.reason.trim(), opsViewer(c));
+    return c.json({ ok: true, tenantId, abuse, vmRecovery, workflow });
   });
 
   /** One abuse Workflow (a suspension's VM stop or an operator recovery): its record, per-VM outcomes and engine state. */
   app.get("/v2/admin/ops/account/abuse-workflow", async (c) => {
-    requireAdmin(c.env, c.req.raw);
     const tenantId = operatorTenantId(c.req.query("tenantId"));
     const instanceId = c.req.query("instanceId")?.trim();
     if (!instanceId) throw new ApiError(400, "invalid_request", "Give the workflow's instanceId");
-    const tenant = getTenantStub(c.env, tenantId);
-    const record = await tenant.getAbuseWorkflow(instanceId);
+    const record = await getTenantStub(c.env, tenantId).getAbuseWorkflow(instanceId);
     if (!record) throw new ApiError(404, "abuse_workflow_not_found", "No abuse workflow with this instance ID for the account");
     let instance: DurableTaskStatus | null = null;
     if (isDurableTaskEngine(record.engine)) {
@@ -2241,13 +2274,11 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const status = record.finishedAt !== null ? (record.outcomes?.every((vm) => vm.ok) ? "completed" : "completed_with_failures")
       : !isDurableTaskEngine(record.engine) ? "not_configured"
       : instance?.state === "errored" || instance?.state === "terminated" ? "failed" : "running";
-    return c.json({ ok: true, tenantId, status, record, instance }, 200, { "Cache-Control": "no-store" });
+    return c.json({ ok: true, tenantId, status, record, instance });
   });
 
   app.post("/v2/admin/ops/account/abuse-quota", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
-    const tenantId = operatorTenantId(body.tenantId);
+    const body = await readOptionalJson(c);
     const values: { vmMinutesPerDay?: number; r2Bytes?: number; runsPerDay?: number } = {};
     for (const key of ["vmMinutesPerDay", "r2Bytes", "runsPerDay"] as const) {
       const value = body[key];
@@ -2258,122 +2289,94 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       values[key] = value;
     }
     if (Object.keys(values).length === 0) throw new ApiError(400, "invalid_request", "Provide at least one quota to raise");
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const abuse = await tenant.raiseAbuseQuota(values, c.req.header("x-ops-viewer")?.trim() || "operator");
-    return c.json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
+    const { tenantId, tenant } = await requireOpsTenant(c.env, body.tenantId);
+    return c.json({ ok: true, tenantId, abuse: await tenant.raiseAbuseQuota(values, opsViewer(c)) });
   });
 
   // Charges whose amount is read from the provider afterwards (OpenRouter's generation record). An unresolved one
   // pauses its model for the tenant (model_cost_unresolved) until it settles here or by itself.
   app.get("/v2/admin/ops/account/pending-costs", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const tenantId = operatorTenantId(c.req.query("tenantId"));
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    return c.json({ tenantId, pendingCosts: await tenant.listPendingCosts() }, 200, { "Cache-Control": "no-store" });
+    const { tenantId, tenant } = await requireOpsTenant(c.env, c.req.query("tenantId"));
+    return c.json({ tenantId, pendingCosts: await tenant.listPendingCosts() });
   });
 
   app.post("/v2/admin/ops/account/pending-cost", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; refId?: unknown; action?: unknown; costUsd?: unknown; reason?: unknown };
-    const tenantId = operatorTenantId(body.tenantId);
+    const body = await readOptionalJson<{ tenantId?: unknown; refId?: unknown; action?: unknown; costUsd?: unknown; reason?: unknown }>(c);
     if (typeof body.refId !== "string" || !body.refId.trim()) throw new ApiError(400, "invalid_request", "`refId` must name a pending charge");
     if (body.action !== "settle" && body.action !== "clear") throw new ApiError(400, "invalid_request", "`action` must be settle or clear");
     if (typeof body.reason !== "string" || !body.reason.trim()) throw new ApiError(400, "invalid_request", "Give a reason");
     if (body.action === "settle" && (typeof body.costUsd !== "number" || !Number.isFinite(body.costUsd) || body.costUsd < 0)) {
       throw new ApiError(400, "invalid_request", "`costUsd` must be a non-negative number to settle");
     }
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
+    const { tenantId, tenant } = await requireOpsTenant(c.env, body.tenantId);
     const result = await tenant.operatorResolvePendingCost({
       refId: body.refId.trim(),
       action: body.action,
       ...(typeof body.costUsd === "number" ? { costUsd: body.costUsd } : {}),
       reason: body.reason.trim(),
-      operator: c.req.header("x-ops-viewer")?.trim() || "operator",
+      operator: opsViewer(c),
     });
-    return c.json({ ok: true, tenantId, result }, 200, { "Cache-Control": "no-store" });
+    return c.json({ ok: true, tenantId, result });
   });
 
   app.post("/v2/admin/ops/account/reset-usage", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; reason?: unknown };
-    const tenantId = operatorTenantId(body.tenantId);
+    const body = await readOptionalJson<{ tenantId?: unknown; reason?: unknown }>(c);
     if (typeof body.reason !== "string" || !body.reason.trim()) throw new ApiError(400, "invalid_request", "Give a reason for resetting usage");
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const abuse = await tenant.resetAbuseUsage(body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
-    return c.json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
+    const { tenantId, tenant } = await requireOpsTenant(c.env, body.tenantId);
+    return c.json({ ok: true, tenantId, abuse: await tenant.resetAbuseUsage(body.reason.trim(), opsViewer(c)) });
   });
 
   app.post("/v2/admin/ops/account/force-retire", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; vmId?: unknown; reason?: unknown; confirm?: unknown };
-    const tenantId = operatorTenantId(body.tenantId);
+    const body = await readOptionalJson<{ tenantId?: unknown; vmId?: unknown; reason?: unknown; confirm?: unknown }>(c);
     if (typeof body.vmId !== "string" || !body.vmId.trim() || typeof body.reason !== "string" || !body.reason.trim() || body.confirm !== true) {
       throw new ApiError(400, "invalid_request", "Provide vmId, a reason and confirm:true; force retirement may discard uncheckpointed VM data");
     }
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const result = await tenant.forceRetireAbuseVm(body.vmId.trim(), body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
-    return c.json({ ok: true, tenantId, result }, 200, { "Cache-Control": "no-store" });
+    const { tenantId, tenant } = await requireOpsTenant(c.env, body.tenantId);
+    return c.json({ ok: true, tenantId, result: await tenant.forceRetireAbuseVm(body.vmId.trim(), body.reason.trim(), opsViewer(c)) });
   });
 
-  app.get("/v2/admin/ops/legacy-github-inventory", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const result = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).consoleIdentityInventory();
-    return c.json(result, 200, { "Cache-Control": "no-store" });
-  });
+  app.get("/v2/admin/ops/legacy-github-inventory", async (c) =>
+    c.json(await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).consoleIdentityInventory()));
 
   app.post("/v2/admin/ops/account/storage-inventory", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown };
-    const tenantId = operatorTenantId(body.tenantId);
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
+    const body = await readOptionalJson<{ tenantId?: unknown }>(c);
+    const { tenantId, tenant } = await requireOpsTenant(c.env, body.tenantId);
     const result = await tenant.inventoryAbuseStorage();
     console.info(JSON.stringify({
-      event: "tenant_abuse_storage_inventory", tenantId,
-      operator: c.req.header("x-ops-viewer")?.trim() || "operator",
+      event: "tenant_abuse_storage_inventory", tenantId, operator: opsViewer(c),
       done: result.done, phase: result.phase, objects: result.objects, bytes: result.bytes,
     }));
-    return c.json(result, 200, { "Cache-Control": "no-store" });
+    return c.json(result);
   });
 
   // The ops rollup (ops-rollup.ts): start a slot now, run one again, or read a slot's state.
   app.post("/v2/admin/ops/rollup", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = (await c.req.json().catch(() => ({}))) as { slot?: unknown; rerun?: unknown };
+    const body = await readOptionalJson<{ slot?: unknown; rerun?: unknown }>(c);
     if (body.slot !== undefined && typeof body.slot !== "string") {
-      return c.json({ error: "invalid_request", message: "`slot` must be a string" }, 400, { "Cache-Control": "no-store" });
+      return c.json({ error: "invalid_request", message: "`slot` must be a string" }, 400);
     }
     if (body.rerun === true) {
       if (typeof body.slot !== "string") {
-        return c.json({ error: "invalid_request", message: "`rerun` needs the `slot` to run again" }, 400, { "Cache-Control": "no-store" });
+        return c.json({ error: "invalid_request", message: "`rerun` needs the `slot` to run again" }, 400);
       }
       const row = await readRollupSlot(c.env, body.slot);
-      if (!row) return c.json({ error: "slot_not_found" }, 404, { "Cache-Control": "no-store" });
+      if (!row) return c.json({ error: "slot_not_found" }, 404);
       // The same slot and clock under a new instance id: every write is an upsert, so the rows end the same.
-      const started = await startOpsRollup(c.env, { slot: row.slot, asOf: row.as_of, instanceSuffix: `rerun-${Date.now()}` });
-      return c.json({ ok: true, ...started }, 202, { "Cache-Control": "no-store" });
+      return c.json({ ok: true, ...(await startOpsRollup(c.env, { slot: row.slot, asOf: row.as_of, instanceSuffix: `rerun-${Date.now()}` })) }, 202);
     }
-    const started = await startOpsRollup(c.env, { slot: body.slot as string | undefined });
-    return c.json({ ok: true, ...started }, 202, { "Cache-Control": "no-store" });
+    return c.json({ ok: true, ...(await startOpsRollup(c.env, { slot: body.slot as string | undefined })) }, 202);
   });
 
   app.get("/v2/admin/ops/rollup", async (c) => {
-    requireAdmin(c.env, c.req.raw);
     const slotName = c.req.query("slot");
     const instance = c.req.query("instance");
     const slot = slotName ? await readRollupSlot(c.env, slotName) : await readLatestRollupSlot(c.env);
     const id = instance ?? (slot ? await durableTaskId("ops-rollup", slot.slot) : null);
     const workflow = id ? await durableTask<OpsRollupParams>(c.env, "ops_rollup").status(id) : null;
-    return c.json({ slot, workflow }, 200, { "Cache-Control": "no-store" });
+    return c.json({ slot, workflow });
   });
 
   app.get("/v2/admin/ops/tenants", async (c) => {
-    requireAdmin(c.env, c.req.raw);
     let snapshot: AdminSnapshotInfo | undefined;
     let registered: OpsRegisteredTenant[];
     const source = c.req.query("source");
@@ -2386,16 +2389,13 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const seen = new Set(registered.map((t) => t.tenantId));
     const extraIds = [
       ...(c.env.BUILDER_CUTOVER_CREDIT_TENANT_ID ? [c.env.BUILDER_CUTOVER_CREDIT_TENANT_ID.trim()] : []),
-      ...(c.env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      ...(c.env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "").split(",").map((s) => s.trim()).filter(Boolean),
     ];
     const tenants = [...registered];
     for (const id of extraIds) {
       if (!id || seen.has(id)) continue;
       seen.add(id);
-      const profile = await getTenantStub(c.env, id).getProfile().catch(() => null);
+      const profile = await safeGetProfile(c.env, id);
       tenants.push({
         tenantId: id,
         name: profile?.name ?? null,
@@ -2415,36 +2415,21 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   });
 
   app.post("/v2/admin/ops/register-tenant", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = (await c.req.json().catch(() => ({}))) as {
-      tenantId?: unknown;
-      name?: unknown;
-      kind?: unknown;
-      signIn?: unknown;
-      email?: unknown;
-      login?: unknown;
-      tenants?: Array<{
-        tenantId?: unknown;
-        name?: unknown;
-        kind?: unknown;
-        signIn?: unknown;
-        email?: unknown;
-        login?: unknown;
-      }>;
-    };
-
+    type RegisterItem = { tenantId?: unknown; name?: unknown; kind?: unknown; signIn?: unknown; email?: unknown; login?: unknown };
+    const body = await readOptionalJson<RegisterItem & { tenants?: RegisterItem[] }>(c);
     const items = Array.isArray(body.tenants) ? body.tenants : [body];
     if (items.length === 0) {
       throw new ApiError(400, "invalid_request", "Provide `tenantId` or a non-empty `tenants` array");
     }
 
+    const viewer = opsViewer(c);
     const registered: OpsRegisteredTenant[] = [];
     for (const item of items) {
       const tenantId = typeof item.tenantId === "string" ? item.tenantId.trim() : "";
       if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
         throw new ApiError(400, "invalid_request", "Each entry requires a valid `tenantId`");
       }
-      const profile = await getTenantStub(c.env, tenantId).getProfile().catch(() => null);
+      const profile = await safeGetProfile(c.env, tenantId);
       const kind =
         item.kind === "self_serve" || item.kind === "operator_made" || item.kind === "operator"
           ? item.kind
@@ -2464,118 +2449,84 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
         login: typeof item.login === "string" && item.login.trim() ? item.login.trim() : null,
         createdAt: profile?.createdAt,
       });
-      if(profile && (kind==="operator" || kind==="operator_made")) {
-        await getTenantStub(c.env,tenantId).markAbuseOperator(kind,c.req.header("x-ops-viewer")?.trim()||"operator");
+      if (profile && (kind === "operator" || kind === "operator_made")) {
+        await getTenantStub(c.env, tenantId).markAbuseOperator(kind, viewer);
       }
       // Registering a tenant as one of our own products is the explicit switch to internal billing.
       if (profile && kind === "operator" && profile.billingMode !== "internal") {
         await getTenantStub(c.env, tenantId).updateTenantLimits({
-          billingMode: "internal", audit: { actor: c.req.header("x-ops-viewer")?.trim() || "operator", reason: "registered as kind operator" },
+          billingMode: "internal", audit: { actor: viewer, reason: "registered as kind operator" },
         });
       }
       registered.push(saved);
     }
 
-    return c.json(
-      Array.isArray(body.tenants) ? { ok: true, registered } : { ok: true, tenant: registered[0] },
-      200,
-      { "Cache-Control": "no-store" },
-    );
+    return c.json(Array.isArray(body.tenants) ? { ok: true, registered } : { ok: true, tenant: registered[0] });
   });
 
   app.get("/v2/admin/ops/growth", async (c) => {
-    requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
     const { tenants, snapshot, now } = await collectReportTenants(c.env, Math.max(Number(days) * 2, ADMIN_COHORT_WEEKS * 7 + 14), undefined, c.req.query("source"));
-    return c.json(reportJson(buildGrowth(tenants, days, now), snapshot), 200, reportHeaders(snapshot));
+    return opsReportJson(c, buildGrowth(tenants, days, now), snapshot);
   });
 
   app.get("/v2/admin/ops/acquisition", async (c) => {
-    requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
-    const [{ tenants, snapshot, now }, liveGrants, r2Sources, archive] = await Promise.all([
-      collectReportTenants(c.env, Math.max(Number(days), 90), undefined, c.req.query("source")),
-      listAllOAuthGrants(c.env).catch(() => [] as OAuthGrantRecord[]),
+    const [{ tenants, snapshot, now, archive, liveRegs, grants }, r2Sources] = await Promise.all([
+      collectReportWithGrants(c, Math.max(Number(days), 90)),
       loadAllSignupSources(c.env),
-      loadV1OpsHistory(c.env),
     ]);
-    const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
     const sources = mergeV1SignupSources(r2Sources, archive, liveRegs);
-    const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
-    return c.json(reportJson(buildAcquisition(tenants, grants, days, sources, now), snapshot), 200, reportHeaders(snapshot));
+    return opsReportJson(c, buildAcquisition(tenants, grants, days, sources, now), snapshot);
   });
 
   app.get("/v2/admin/ops/usage", async (c) => {
-    requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
-    const [{ tenants, snapshot, now }, liveGrants, archive] = await Promise.all([
-      collectReportTenants(c.env, Number(days) * 2 + 2, parseAdminWindow(days).days, c.req.query("source")),
-      listAllOAuthGrants(c.env).catch(() => [] as OAuthGrantRecord[]),
-      loadV1OpsHistory(c.env),
-    ]);
-    const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
-    const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
-    return c.json(reportJson(buildUsage(tenants, grants, days, now), snapshot), 200, reportHeaders(snapshot));
+    const { tenants, snapshot, now, grants } = await collectReportWithGrants(c, Number(days) * 2 + 2, parseAdminWindow(days).days);
+    return opsReportJson(c, buildUsage(tenants, grants, days, now), snapshot);
   });
 
   app.get("/v2/admin/ops/revenue", async (c) => {
-    requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
     const { tenants, snapshot, now } = await collectReportTenants(c.env, Math.max(Number(days) * 2, 370), undefined, c.req.query("source"));
-    return c.json(reportJson(buildRevenue(tenants, days, now), snapshot), 200, reportHeaders(snapshot));
+    return opsReportJson(c, buildRevenue(tenants, days, now), snapshot);
   });
 
   app.get("/v2/admin/ops/health", async (c) => {
-    requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
     const { tenants, registeredCount, failedCount, snapshot, now } = await collectReportTenants(c.env, Math.max(Number(days) * 2, 70), undefined, c.req.query("source"));
-    const report = await buildHealth(c.env, tenants, registeredCount, failedCount, days, now);
-    return c.json(reportJson(report, snapshot), 200, reportHeaders(snapshot));
+    return opsReportJson(c, await buildHealth(c.env, tenants, registeredCount, failedCount, days, now), snapshot);
   });
 
   // Live from Analytics Engine, not the rollup: the speed section of the health report alone (speed.ts).
-  app.get("/v2/admin/ops/speed", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    return c.json({ schema_version: 1, generated_at: new Date().toISOString(), speed: await speedReportOrThrow(c.env) }, 200, { "Cache-Control": "no-store" });
-  });
+  app.get("/v2/admin/ops/speed", async (c) =>
+    c.json({ schema_version: 1, generated_at: new Date().toISOString(), speed: await speedReportOrThrow(c.env) }));
 
   app.get("/v2/admin/ops/mcp", async (c) => {
-    requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
-    const [{ tenants, snapshot, now }, liveGrants, archive] = await Promise.all([
-      collectReportTenants(c.env, Math.max(Number(days), 90), undefined, c.req.query("source")),
-      listAllOAuthGrants(c.env).catch(() => [] as OAuthGrantRecord[]),
-      loadV1OpsHistory(c.env),
-    ]);
-    const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
-    const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
-    return c.json(reportJson(buildMcp(tenants, grants, days, now), snapshot), 200, reportHeaders(snapshot));
+    const { tenants, snapshot, now, grants } = await collectReportWithGrants(c, Math.max(Number(days), 90));
+    return opsReportJson(c, buildMcp(tenants, grants, days, now), snapshot);
   });
 
   app.get("/v2/admin/ops/account", async (c) => {
-    requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
     const tenant = c.req.query("tenant") ?? "";
     if (!/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenant)) {
-      return c.json({ error: "tenant must be an account id" }, 400, { "Cache-Control": "no-store" });
+      return c.json({ error: "tenant must be an account id" }, 400);
     }
     const detail = await buildAccountDetail(c.env, tenant, days);
-    if (!detail) {
-      return c.json({ error: "account_not_found" }, 404, { "Cache-Control": "no-store" });
-    }
-    return c.json(detail, 200, { "Cache-Control": "no-store" });
+    return detail ? c.json(detail) : c.json({ error: "account_not_found" }, 404);
   });
 
   app.post("/v2/admin/ops/account/credits", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = (await c.req.json().catch(() => ({}))) as {
+    const body = await readOptionalJson<{
       tenantId?: unknown;
       amountUsd?: unknown;
       note?: unknown;
       refId?: unknown;
       kind?: unknown;
       creditType?: unknown;
-    };
+    }>(c);
     const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
     if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
       throw new ApiError(400, "invalid_request", "`tenantId` is required");
@@ -2586,7 +2537,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     }
     const creditType = body.creditType === "infra" ? "infra" : "platform";
     const kind = body.kind === "grant" ? "grant" : "topup";
-    const viewer = c.req.header("x-ops-viewer")?.trim() || "operator";
+    const viewer = opsViewer(c);
     const refId =
       typeof body.refId === "string" && body.refId.trim()
         ? body.refId.trim()
@@ -2594,36 +2545,15 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     if (refId.startsWith("stripe:")) {
       throw new ApiError(400, "invalid_credit_ref", "Stripe references are reserved for verified payments");
     }
-    const note =
-      typeof body.note === "string" && body.note.trim()
-        ? `${body.note.trim()} (by ${viewer})`
-        : `Operator adjustment by ${viewer}`;
-
-    const audit = { actor: viewer, reason: typeof body.note === "string" && body.note.trim() ? body.note.trim() : null };
+    const rawNote = typeof body.note === "string" && body.note.trim() ? body.note.trim() : null;
+    const note = rawNote ? `${rawNote} (by ${viewer})` : `Operator adjustment by ${viewer}`;
+    const audit = { actor: viewer, reason: rawNote };
     if (creditType === "infra") {
       const rec = await getTenantStub(c.env, tenantId).grantInfraCredit({ amountUsd, refId, note, audit });
-      return c.json(
-        {
-          ok: true,
-          tenantId,
-          creditType: "infra",
-          infraCreditUsd: rec.remainingUsd,
-          grantedUsd: rec.grantedUsd,
-          refId,
-        },
-        200,
-        { "Cache-Control": "no-store" },
-      );
+      return c.json({ ok: true, tenantId, creditType: "infra", infraCreditUsd: rec.remainingUsd, grantedUsd: rec.grantedUsd, refId });
     }
-
-    const out = await getTenantStub(c.env, tenantId).addCredits({
-      amountUsd,
-      refId,
-      note,
-      kind,
-      audit,
-    });
-    return c.json({ ok: true, tenantId, balanceUsd: out.balanceUsd, refId }, 200, { "Cache-Control": "no-store" });
+    const out = await getTenantStub(c.env, tenantId).addCredits({ amountUsd, refId, note, kind, audit });
+    return c.json({ ok: true, tenantId, balanceUsd: out.balanceUsd, refId });
   });
 
   /**
@@ -2634,8 +2564,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
    * `reason`. `dryRun: true` answers the effects only (`effect` for funding, `browserEffect` for the browser cap).
    */
   app.patch("/v2/admin/ops/account", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = (await c.req.json().catch(() => ({}))) as {
+    const body = await readOptionalJson<{
       tenantId?: unknown;
       tier?: unknown;
       monthlyCapUsd?: unknown;
@@ -2648,7 +2577,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       confirm?: unknown;
       dryRun?: unknown;
       reason?: unknown;
-    };
+    }>(c);
     const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
     if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
       throw new ApiError(400, "invalid_request", "`tenantId` is required");
@@ -2699,12 +2628,12 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       ? browserLimitEffect(await tenant.openBrowserSessions(), browserSessionLimit)
       : null;
     if (body.dryRun === true) {
-      return c.json({ ok: true, dryRun: true, effect, browserEffect, ...(headroom ? { headroom } : {}) }, 200, { "Cache-Control": "no-store" });
+      return c.json({ ok: true, dryRun: true, effect, browserEffect, ...(headroom ? { headroom } : {}) });
     }
     const needsConfirmation = effect?.requiresConfirmation === true || browserEffect?.requiresConfirmation === true;
     if (needsConfirmation && !confirm) {
       const message = [effect, browserEffect].filter((e) => e?.requiresConfirmation).map((e) => e!.message).join(" ");
-      return c.json({ error: { code: "confirmation_required", message }, effect, browserEffect, ...(headroom ? { headroom } : {}) }, 409, { "Cache-Control": "no-store" });
+      return c.json({ error: { code: "confirmation_required", message }, effect, browserEffect, ...(headroom ? { headroom } : {}) }, 409);
     }
 
     const updated = await tenant.updateTenantLimits({
@@ -2716,57 +2645,23 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       name: typeof body.name === "string" ? body.name : undefined,
       billingMode,
       hardMonthlyCap,
-      audit: { actor: c.req.header("x-ops-viewer")?.trim() || "operator", reason: confirm && needsConfirmation ? `confirmed: ${reason}` : reason },
+      audit: { actor: opsViewer(c), reason: confirm && needsConfirmation ? `confirmed: ${reason}` : reason },
     });
-    return c.json({ ok: true, profile: updated, ...(effect ? { effect } : {}), ...(browserEffect ? { browserEffect } : {}) }, 200, { "Cache-Control": "no-store" });
-  });
-
-  /**
-   * Marks every registered kind-operator tenant (and every configured first-party tenant) internal. The registry's
-   * kind is an explicit record, so this infers nothing. `apply: true` writes; without it the answer is the plan.
-   */
-  app.post("/v2/admin/ops/internal-billing/backfill", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = (await c.req.json().catch(() => ({}))) as { apply?: unknown };
-    const actor = c.req.header("x-ops-viewer")?.trim() || "operator";
-    const registered = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();
-    const ids = new Set(registered.filter((t) => t.kind === "operator").map((t) => t.tenantId));
-    for (const id of [c.env.BUILDER_CUTOVER_CREDIT_TENANT_ID?.trim() ?? "", ...(c.env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "").split(",").map((v) => v.trim())]) {
-      if (id) ids.add(id);
-    }
-    const plan: Array<{ tenantId: string; from: string; changed: boolean }> = [];
-    for (const id of ids) {
-      const profile = await getTenantStub(c.env, id).getProfile().catch(() => null);
-      if (!profile) continue;
-      const from = profile.billingMode ?? "prepaid";
-      if (from !== "internal" && body.apply === true) {
-        await getTenantStub(c.env, id).updateTenantLimits({ billingMode: "internal", audit: { actor, reason: "internal billing backfill: registered kind operator" } });
-      }
-      plan.push({ tenantId: id, from, changed: from !== "internal" && body.apply === true });
-    }
-    return c.json({ ok: true, applied: body.apply === true, tenants: plan }, 200, { "Cache-Control": "no-store" });
+    return c.json({ ok: true, profile: updated, ...(effect ? { effect } : {}), ...(browserEffect ? { browserEffect } : {}) });
   });
 
   app.get("/v2/admin/ops/product-signals", async (c) => {
-    requireAdmin(c.env, c.req.raw);
     const timeZone = c.req.query("time_zone") ?? ADMIN_TIME_ZONE;
     const { tenants, snapshot, now } = await collectReportTenants(c.env, 370, undefined, c.req.query("source"));
     const today = dateInTimeZone(now, timeZone);
-    const start = c.req.query("start_date") ?? today;
-    const end = c.req.query("end_date") ?? today;
-    return c.json(reportJson(buildSignals(tenants, start, end, timeZone, now), snapshot), 200, reportHeaders(snapshot));
+    return opsReportJson(c, buildSignals(tenants, c.req.query("start_date") ?? today, c.req.query("end_date") ?? today, timeZone, now), snapshot);
   });
 
   app.get("/v2/admin/ops/activity-trend", async (c) => {
-    requireAdmin(c.env, c.req.raw);
     const days = Number(c.req.query("days") ?? ADMIN_TREND_DAYS);
-    const endDate = c.req.query("end_date") ?? undefined;
     const { tenants, snapshot, now } = await collectReportTenants(c.env, ADMIN_TREND_MAX_DAYS + 7, undefined, c.req.query("source"));
-    return c.json(reportJson(buildActivityTrend(tenants, days, endDate, now), snapshot), 200, reportHeaders(snapshot));
+    return opsReportJson(c, buildActivityTrend(tenants, days, c.req.query("end_date") ?? undefined, now), snapshot);
   });
 
-  app.post("/v2/admin/ops/report", (c) => {
-    requireAdmin(c.env, c.req.raw);
-    return c.json({ error: "report_not_configured" }, 503, { "Cache-Control": "no-store" });
-  });
+  app.post("/v2/admin/ops/report", (c) => c.json({ error: "report_not_configured" }, 503));
 }

@@ -4,6 +4,7 @@ import type { Agent } from "./context.ts";
 import { randomId } from "../crypto.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../schedules.ts";
 import { ApiError, type ScheduleRecord } from "../types.ts";
+import { assertNotDeleting } from "./deletion.ts";
 
 export async function listSchedules(t: Agent): Promise<{ schedules: ScheduleRecord[] }> {
   t.ensureSql();
@@ -40,7 +41,7 @@ export async function createSchedule(t: Agent, body: {
     enabled?: boolean;
     prompt: string;
   }): Promise<ScheduleRecord> {
-  t.assertNotDeleting();
+  assertNotDeleting(t);
   t.ensureSql();
   if (!body.prompt?.trim()) {
     throw new ApiError(400, "invalid_request", "`prompt` is required for schedule");
