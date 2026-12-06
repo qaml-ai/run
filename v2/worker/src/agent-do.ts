@@ -118,6 +118,8 @@ export class AgentDO extends DurableObject<Env> {
   updateSpendLimitIfIdle(scope: { tenantId: string; agentId: string }, spendLimitUsd: number, expectedSpendLimitUsd: number) { return lifecycle.updateSpendLimitIfIdle(agent(this), scope, spendLimitUsd, expectedSpendLimitUsd); }
   seedFork(payload: Parameters<typeof lifecycle.seedFork>[1]): Promise<{ seeded: true }> { return lifecycle.seedFork(agent(this), payload); }
   importHistory(body: history.ImportHistoryBody): Promise<history.ImportHistoryResult> { return history.importHistory(agent(this), body); }
+  searchTranscript(args: Parameters<typeof history.searchTranscript>[1]): ReturnType<typeof history.searchTranscript> { return history.searchTranscript(agent(this), args); }
+  readTranscript(args: Parameters<typeof history.readTranscript>[1]): ReturnType<typeof history.readTranscript> { return history.readTranscript(agent(this), args); }
   getRunActors(): Promise<{ runs: number; actors: Array<string | null> }> { return history.getRunActors(agent(this)); }
   getOpsRunStats(fromMs: number, untilMs: number): ReturnType<typeof ops.getOpsRunStats> { return ops.getOpsRunStats(agent(this), fromMs, untilMs); }
   getState(defaultModel?: string): ReturnType<typeof lifecycle.getState> { return lifecycle.getState(agent(this), defaultModel); }

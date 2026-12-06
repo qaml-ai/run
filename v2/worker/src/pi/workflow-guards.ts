@@ -24,7 +24,7 @@ export function filterEnabledToolEntries<
   T extends { extension: { name: string }; tool: { name: string; deferred?: boolean } },
 >(
   registeredTools: readonly T[],
-  cfg: Pick<AgentConfig, "builtins" | "tools" | "skills" | "mcpServers" | "builtinTools"> & Partial<Pick<AgentConfig, "channel" | "history" | "memoryStores">>,
+  cfg: Pick<AgentConfig, "builtins" | "tools" | "skills" | "mcpServers" | "builtinTools"> & Partial<Pick<AgentConfig, "channel" | "history" | "memoryStores" | "historyStores">>,
   opts: { hasCodemodeSandbox: boolean },
 ): T[] {
   const builtins = new Set(cfg.builtins ?? []);
@@ -46,6 +46,8 @@ export function filterEnabledToolEntries<
       (extension.name === "camelrun-history" && cfg.history?.enabled !== false) ||
       // Attached memory stores give the agent memory_list/read/write/delete tools.
       (extension.name === "camelrun-memory" && (cfg.memoryStores?.length ?? 0) > 0) ||
+      // Attached history stores give the agent cross-session history_store_search/read tools.
+      (extension.name === "camelrun-history-stores" && (cfg.historyStores?.length ?? 0) > 0) ||
       (builtin(name) && enabledBySuite(extension.name, name, builtins, opts)),
   );
   const hasDeferredTools = baseEnabled.some(({ tool }) => tool.deferred === true);

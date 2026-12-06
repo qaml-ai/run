@@ -180,6 +180,7 @@ const anthropic: Adapter = {
     "beta.files.list": "file",
     "beta.deployments.list": "deployment",
     "beta.deploymentRuns.list": "deployment_run",
+    "beta.dreams.list": "dream",
   },
   kindFor: (method, argsJson, kind) => {
     if (kind === "credential" && (method.endsWith(".mcpOAuthValidate") || argsJson.includes('"mcp_oauth"'))) return "oauth_credential";
@@ -193,6 +194,9 @@ const anthropic: Adapter = {
     // Archiving a thread needs a child thread (the primary thread cannot be archived, at Anthropic too).
     if (method === "beta.sessions.threads.archive" && kind === "session") return "multiagent_session";
     if (method === "beta.sessions.threads.archive" && kind === "thread") return "child_thread";
+    // Archiving a dream requires a terminal status (completed/failed/canceled); canceling requires pending/running/canceled.
+    if (method === "beta.dreams.archive" && kind === "dream") return "completed_dream";
+    if (method === "beta.dreams.cancel" && kind === "dream") return "cancelable_dream";
     return kind;
   },
   fileFor: (method, name) => (method.startsWith("beta.skills.") && !name.endsWith("SKILL.md") ? { content: SKILL_MD, name: "conformance-skill/SKILL.md" } : undefined),
@@ -320,6 +324,21 @@ const anthropic: Adapter = {
       return run.id;
     },
     dream: async (fx) => (await sdk(fx.client).beta.dreams.create({ inputs: [{ type: "memory_store", memory_store_id: await fx.get("memory_store") }], model: "claude-sonnet-5-5" })).id,
+    completed_dream: async (fx) => {
+      const id = (await sdk(fx.client).beta.dreams.create({ inputs: [{ type: "memory_store", memory_store_id: await fx.get("memory_store") }], model: "claude-sonnet-5-5" })).id;
+      await waitFor(async () => ["completed", "failed", "canceled"].includes((await sdk(fx.client).beta.dreams.retrieve(id)).status), "the dream to finish before archiving");
+      return id;
+    },
+    cancelable_dream: async (fx) => {
+      await fx.get("memory");
+      return (
+        await sdk(fx.client).beta.dreams.create({
+          inputs: [{ type: "memory_store", memory_store_id: await fx.get("memory_store") }],
+          model: "claude-sonnet-5-5",
+          instructions: "[DELAY:1500]",
+        })
+      ).id;
+    },
     work: async (fx) => {
       const env = await sdk(fx.client).beta.environments.create({ name: `conformance-self-hosted-${Math.random().toString(36).slice(2, 8)}`, config: { type: "self_hosted" } });
       const agent = await fx.get("agent");
@@ -395,6 +414,8 @@ const openai: Adapter = {
     "beta.agents.vaults.credentials.list": "credential",
     "beta.agents.memoryStores.list": "memory_store",
     "beta.agents.memoryStores.notes.list": "memory_note",
+    "beta.agents.historyStores.list": "history_store",
+    "beta.agents.historyStores.sessions.list": "history_store_session",
     "beta.agents.automations.list": "automation",
     "beta.agents.automations.invocations.list": "invocation",
   },
@@ -425,6 +446,13 @@ const openai: Adapter = {
     memory_note: async (fx) =>
       (await sdk(fx.client).beta.agents.memoryStores.notes.create(await fx.get("memory_store"), { path: "notes/conformance.md", content: "conformance" })).id,
     history_store: async (fx) => (await sdk(fx.client).beta.agents.historyStores.create({ name: "conformance" })).id,
+    history_store_session: async (fx) =>
+      (
+        await sdk(fx.client).beta.agents.sessions.create({
+          agent: { model: OPENAI_MODEL, tools: [{ type: "history", store_id: await fx.get("history_store") }] },
+          environment: { type: "none" },
+        })
+      ).id,
     vault: async (fx) => (await sdk(fx.client).beta.agents.vaults.create({ name: "conformance" })).id,
     credential: async (fx) =>
       (await sdk(fx.client).beta.agents.vaults.credentials.create(await fx.get("vault"), { name: "conformance", auth: { type: "static_bearer", token: "conformance-token", mcp_server_url: "https://mcp.example.com/mcp" } })).id,

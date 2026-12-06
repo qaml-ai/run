@@ -456,6 +456,8 @@ export interface AgentConfig {
   skills?: string[];
   /** Core memory stores attached to this agent; gives the agent memory_list/read/write/delete tools. */
   memoryStores?: AgentMemoryStoreBinding[];
+  /** Core history stores attached to this agent; gives the agent cross-session history_store_search/read tools. */
+  historyStores?: string[];
   queue: QueueModeConfig;
   repoId: string | null;
   lineage: string | null;
@@ -525,6 +527,8 @@ export interface AgentUpsertInput {
   skills?: string[];
   /** Core memory stores attached to this agent (store id string or `{ storeId, access?, instructions? }`); `null` clears. */
   memoryStores?: AgentMemoryStoreInput[] | null;
+  /** Core history store ids attached to this agent; `null` clears. */
+  historyStores?: string[] | null;
   queue?: Partial<QueueModeConfig>;
   repoId?: string | null;
   branch?: string;

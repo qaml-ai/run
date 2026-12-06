@@ -7,11 +7,11 @@
    "tag": "sdk-v1.17.0",
    "commit": "e63850c48d2718df49897f5767f754b91d3d45c2",
    "totals": {
-    "pass": 152,
+    "pass": 162,
     "fail": 0,
-    "unsupported": 48,
+    "unsupported": 38,
     "total": 200,
-    "percent": 76
+    "percent": 81
    },
    "resources": {
     "agents": {
@@ -43,11 +43,11 @@
      "percent": 100
     },
     "dreams": {
-     "pass": 0,
+     "pass": 10,
      "fail": 0,
-     "unsupported": 10,
+     "unsupported": 0,
      "total": 10,
-     "percent": 0
+     "percent": 100
     },
     "environments": {
      "pass": 10,
@@ -517,8 +517,7 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "create: only required params",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: POST /v1/dreams)",
+     "status": "pass",
      "substitutions": [
       "memory_store_id: x → <memory_store>",
       "model: \"string\" → \"claude-sonnet-5-5\""
@@ -530,8 +529,7 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "create: required and optional params",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: POST /v1/dreams)",
+     "status": "pass",
      "substitutions": [
       "memory_store_id: x → <memory_store>",
       "model: \"string\" → \"claude-sonnet-5-5\"",
@@ -544,8 +542,10 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "retrieve",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
+     "status": "pass",
+     "substitutions": [
+      "arg: dream_id → <dream>"
+     ]
     },
     {
      "id": "beta.dreams.retrieve#retrieve-request-options-and-params-are-passed-correctly",
@@ -553,8 +553,11 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "retrieve: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
+     "status": "pass",
+     "substitutions": [
+      "arg: dream_id → <dream>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
     },
     {
      "id": "beta.dreams.list#list",
@@ -562,8 +565,8 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "list",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: GET /v1/dreams)"
+     "status": "pass",
+     "checked": 5
     },
     {
      "id": "beta.dreams.list#list-request-options-and-params-are-passed-correctly",
@@ -571,8 +574,8 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "list: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: GET /v1/dreams)",
+     "status": "pass",
+     "checked": 0,
      "substitutions": [
       "limit: 0 → 20",
       "page: \"page\" left out",
@@ -585,8 +588,10 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "archive",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
+     "status": "pass",
+     "substitutions": [
+      "arg: dream_id → <dream>"
+     ]
     },
     {
      "id": "beta.dreams.archive#archive-request-options-and-params-are-passed-correctly",
@@ -594,8 +599,11 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "archive: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
+     "status": "pass",
+     "substitutions": [
+      "arg: dream_id → <dream>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
     },
     {
      "id": "beta.dreams.cancel#cancel",
@@ -603,8 +611,10 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "cancel",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
+     "status": "pass",
+     "substitutions": [
+      "arg: dream_id → <dream>"
+     ]
     },
     {
      "id": "beta.dreams.cancel#cancel-request-options-and-params-are-passed-correctly",
@@ -612,8 +622,11 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "cancel: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
+     "status": "pass",
+     "substitutions": [
+      "arg: dream_id → <dream>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
     },
     {
      "id": "beta.environments.create#create-only-required-params",
@@ -2483,11 +2496,11 @@
    "tag": "v7.71.0",
    "commit": "25a69e7b316de4f171dfbd941cb01f0185a74d53",
    "totals": {
-    "pass": 99,
+    "pass": 107,
     "fail": 0,
-    "unsupported": 8,
+    "unsupported": 0,
     "total": 107,
-    "percent": 92.5
+    "percent": 100
    },
    "resources": {
     "agents": {
@@ -2533,18 +2546,18 @@
      "percent": 100
     },
     "history_stores": {
-     "pass": 0,
+     "pass": 6,
      "fail": 0,
-     "unsupported": 6,
+     "unsupported": 0,
      "total": 6,
-     "percent": 0
+     "percent": 100
     },
     "history_stores.sessions": {
-     "pass": 0,
+     "pass": 2,
      "fail": 0,
-     "unsupported": 2,
+     "unsupported": 0,
      "total": 2,
-     "percent": 0
+     "percent": 100
     },
     "memory_stores": {
      "pass": 5,
@@ -3056,8 +3069,7 @@
      "resource": "history_stores",
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "create",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass"
     },
     {
      "id": "beta.agents.historyStores.retrieve#retrieve",
@@ -3065,8 +3077,10 @@
      "resource": "history_stores",
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "retrieve",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (fixture history_store could not be made: 404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass",
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.historyStores.update#update",
@@ -3074,8 +3088,10 @@
      "resource": "history_stores",
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "update",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (fixture history_store could not be made: 404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass",
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.historyStores.list#list",
@@ -3083,8 +3099,8 @@
      "resource": "history_stores",
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "list",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass",
+     "checked": 4
     },
     {
      "id": "beta.agents.historyStores.list#list-request-options-and-params-are-passed-correctly",
@@ -3092,8 +3108,8 @@
      "resource": "history_stores",
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "list: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 not_found_error: No agent found with id 'history_stores'.)",
+     "status": "pass",
+     "checked": 1,
      "substitutions": [
       "page: \"page\" left out"
      ]
@@ -3104,8 +3120,10 @@
      "resource": "history_stores",
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "delete",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (fixture history_store could not be made: 404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass",
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.historyStores.sessions.list#list",
@@ -3113,8 +3131,11 @@
      "resource": "history_stores.sessions",
      "file": "tests/api-resources/beta/agents/history-stores/sessions.test.ts",
      "test": "list",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (fixture history_store could not be made: 404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.historyStores.sessions.list#list-request-options-and-params-are-passed-correctly",
@@ -3122,8 +3143,12 @@
      "resource": "history_stores.sessions",
      "file": "tests/api-resources/beta/agents/history-stores/sessions.test.ts",
      "test": "list: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (fixture history_store could not be made: 404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: store_id → <memory_store>",
+      "page: \"page\" left out"
+     ]
     },
     {
      "id": "beta.agents.memoryStores.create#create",

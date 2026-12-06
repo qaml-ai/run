@@ -10,7 +10,7 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, normalizeCompactOnIdleConfig, type AgentConfig, type CompactOnIdleConfig, type RunRecord, type StartRunHints, type StartRunInput } from "../types.ts";
 import { hasWorkspacePolicy, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
-import { normalizeHistoryConfig, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
+import { normalizeHistoryConfig, normalizeHistoryStoreIds, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { noteConfigEdit } from "./followup.ts";
@@ -18,11 +18,13 @@ import { assertNotDeleting } from "./deletion.ts";
 import { materializeRunRecord, reportedActiveRunId } from "./runs.ts";
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 
-export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets" | "history" | "memoryStores">> & {
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets" | "history" | "memoryStores" | "historyStores">> & {
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
   history?: { enabled?: boolean } | null;
   /** Attached core memory stores; `null` or `[]` clears them. */
   memoryStores?: AgentConfig["memoryStores"] | null;
+  /** Attached core history stores; `null` or `[]` clears them. */
+  historyStores?: AgentConfig["historyStores"] | null;
   /** The facades' vault environment variables (`lib/egress-secrets.ts`); `null` removes them. */
   egressSecrets?: AgentConfig["egressSecrets"] | null;
   /** `null` returns to the bare image. */
@@ -116,6 +118,13 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
           ? normalizeMemoryStoreBindings(incoming.memoryStores)
           : existing?.memoryStores;
       return stores && stores.length > 0 ? { memoryStores: stores } : {};
+    })()),
+    ...((() => {
+      const histStores =
+        incoming.historyStores !== undefined
+          ? normalizeHistoryStoreIds(incoming.historyStores)
+          : existing?.historyStores;
+      return histStores && histStores.length > 0 ? { historyStores: histStores } : {};
     })()),
     queue: {
       mode: incoming.queue?.mode ?? existing?.queue.mode ?? "each",
@@ -422,6 +431,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     dreaming: cfg.dreaming,
     history: { enabled: cfg.history?.enabled !== false },
     ...(cfg.memoryStores?.length ? { memoryStores: cfg.memoryStores } : {}),
+    ...(cfg.historyStores?.length ? { historyStores: cfg.historyStores } : {}),
     ...(cfg.browser ? { browser: cfg.browser } : {}),
     ...(cfg.search ? { search: cfg.search } : {}),
     ...(hasWorkspacePolicy(cfg.workspace) ? { workspace: cfg.workspace } : {}),

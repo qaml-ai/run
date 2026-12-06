@@ -161,3 +161,28 @@ export function normalizeMemoryStoreBindings(raw: unknown): AgentMemoryStoreBind
   }
   return out;
 }
+
+/** `historyStores`: up to 8 history store ids (`hist_...`); `null` or `[]` clears them. */
+export function normalizeHistoryStoreIds(raw: unknown): string[] {
+  if (raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > 8) {
+    throw new ApiError(400, "invalid_request", "`historyStores` must be an array of at most 8 history store ids, or null");
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      throw new ApiError(400, "invalid_request", "`historyStores` entries must be history store id strings");
+    }
+    const id = item.trim();
+    if (!/^hist_[A-Za-z0-9]{1,64}$/.test(id)) {
+      throw new ApiError(400, "invalid_request", `Invalid history store id '${id.slice(0, 64)}'`);
+    }
+    if (seen.has(id)) {
+      throw new ApiError(400, "invalid_request", `Duplicate history store id '${id}'`);
+    }
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}

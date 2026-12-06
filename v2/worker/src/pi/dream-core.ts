@@ -84,6 +84,41 @@ export function cleanMemoryDoc(text: string): string {
   return (fenced ? fenced[1]! : t).trim();
 }
 
+/** Maximum number of chunked model calls per dream pass. */
+export const DREAM_MAX_CHUNKS = 8;
+
+/** System prompt for a dream job consolidating inputs into a core memory store. */
+export function dreamMemoryStoreSystemPrompt(instructions?: string | null): string {
+  const base = `You consolidate notes and past conversation transcripts into a clean, organized long-term memory document for a memory store.
+
+You receive the current consolidated memory document (if any) and the next chunk of source material (existing memories and/or conversation turns). Merge, deduplicate, resolve contradictions (keeping the newest fact and noting earlier values with dates), and answer with the complete updated Markdown document — no preamble.
+
+Keep what will matter later:
+- specific facts, names, numbers, amounts, and absolute dates
+- user preferences, decisions, commitments, and lessons learned
+- project or repository knowledge
+
+Skip small talk, redundant drafts, and secrets.`;
+  const extra = typeof instructions === "string" && instructions.trim() ? `\n\nAdditional instructions:\n${instructions.trim()}` : "";
+  return `${base}${extra}`;
+}
+
+export function dreamMemoryStoreUserPrompt(
+  existingMemory: string,
+  chunk: readonly string[],
+  part: number,
+  parts: number,
+  more: boolean,
+): string {
+  return [
+    existingMemory.trim()
+      ? `Current consolidated memory:\n<memory>\n${existingMemory.trim()}\n</memory>`
+      : "There is no consolidated memory yet.",
+    `Source material, part ${part} of ${parts}${more ? " (truncated at pass limit)" : ""}:\n<sources>\n${chunk.join("\n\n")}\n</sources>`,
+    "Answer with the complete updated consolidated Markdown memory document.",
+  ].join("\n\n");
+}
+
 /** The system prompt line telling the agent its memory file exists (constant text: prompt-cache stable). */
 export const MEMORY_FILE_PROMPT_LINE =
   "Long-term memory: /workspace/MEMORY.md holds notes consolidated from your earlier conversations. Read it when the user refers to past conversations or facts you do not see in context.";
