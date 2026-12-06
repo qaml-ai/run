@@ -72,8 +72,14 @@ export function createBrowserSessionManager(d: BrowserSessionEngineDeps): Browse
     usageIdentity: d.usageIdentity,
     async scheduleReap(at) {
       const existing = d.alarmJobs.get(BROWSER_REAP_JOB);
-      if (existing && existing.time <= at && existing.time > Date.now()) return;
-      await d.alarmJobs.push({ id: BROWSER_REAP_JOB, fn: BROWSER_REAP_JOB, time: at, retry: "best-effort" });
+      if (existing && existing.retry === "retry" && existing.time <= at) {
+        if (existing.time > Date.now()) return;
+        if (at <= Date.now()) {
+          await d.alarmJobs.rearm();
+          return;
+        }
+      }
+      await d.alarmJobs.push({ id: BROWSER_REAP_JOB, fn: BROWSER_REAP_JOB, time: at, retry: "retry" });
     },
     async readWorkspaceFile(rawPath) {
       const path = normalizeRepoPath(rawPath);
