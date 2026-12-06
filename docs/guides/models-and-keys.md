@@ -107,9 +107,14 @@ starter credit.
 ## Your own keys and credit
 
 A run on your own provider key (BYOK) costs nothing in model tokens from camelRun, but it still uses
-camelRun's infrastructure: agent time ($0.05 per running hour) and VM compute. That is paid from your
-balance, or from infra credit first when you have it. A BYOK run therefore needs a balance or infra credit above
-$0 to start, like a run on the platform's keys; with neither, it is refused with `insufficient_credits`.
+camelRun's infrastructure: agent time ($0.05 per running hour) and VM compute. That is paid from infra credit
+first, then from starter credit, then from your balance. Starter credit pays for this on every provider (your own
+OpenRouter, Anthropic, OpenAI, Gemini, Bedrock and so on), so a new account can try any model on its own key without
+adding credit. A BYOK run needs a balance, infra credit or starter credit above $0 to start; with none, it is refused
+with `insufficient_credits`.
+
+On the platform's keys, starter credit pays only for the starter model (`azure/gpt-6-luna`). Other models there,
+including `:free` models on the platform's OpenRouter, need credit you add; the refusal says so and points to BYOK.
 See [pricing](../pricing.md).
 
 ## Choosing a model
