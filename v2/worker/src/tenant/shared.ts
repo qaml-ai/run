@@ -491,12 +491,15 @@ export async function assertByokInfraFunds(env: Env, tenantId: string, balanceUs
   if (balance > 0) return;
   const infra = await stub.getInfraCredit().catch(() => null);
   if ((infra?.remainingUsd ?? 0) > 0) return;
-  // Internal (operator) tenants are never refused for funding; the profile is read only on this refusal path.
-  if (isInternalBilling(await stub.getProfile(), !!platformCreditReserve(env, tenantId))) return;
+  // The profile is read only past the cash and infra checks. Starter credit funds BYOK agent time and VM on every
+  // provider (the model is on the tenant's own key); internal (operator) tenants are never refused for funding.
+  const profile = await stub.getProfile();
+  if ((profile?.starterCreditUsd ?? 0) > 0) return;
+  if (isInternalBilling(profile, !!platformCreditReserve(env, tenantId))) return;
   const error = new ApiError(
     402,
     "insufficient_credits",
-    "Tenant balance and infra credit are exhausted. Runs on your own provider key still pay for agent time and VM compute: top up credits.",
+    "Tenant balance, starter credit and infra credit are exhausted. Runs on your own provider key still pay for agent time and VM compute: top up credits.",
   );
   await reportFundingBlocked(env, error, { tenantId, billing: "byok", surface: "byok_infra" });
   throw error;

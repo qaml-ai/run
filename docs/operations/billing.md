@@ -160,6 +160,10 @@ Every v2 tenant has a billing mode in its `TenantDO` (`tenant_profile.billing_mo
 - **prepaid** (every self-serve and `operator_made` tenant, and the default): platform-billed work needs a positive
   balance (or Luna starter credit for `azure/gpt-6-luna`) and headroom under the monthly cap. Otherwise it is refused
   with 402 `insufficient_credits` or `monthly_cap_exceeded`. Nothing about this changed, and nothing falls back.
+  Our hosted OpenRouter is platform-billed too, `:free` models included: starter credit does not pay for them.
+  BYOK work (the tenant's own key, any provider) pays the platform only for agent time and VM. It is admitted while
+  the tenant has cash, infra credit or starter credit, and settlement draws infra credit first, then starter credit,
+  then cash (clamped at zero). The platform refusal names this free path.
 - **internal** (camelAI's own products: camelAI, Camel Bots and its canary and cohorts): usage is metered and settled
   exactly as for prepaid tenants (the ledger, `usage_daily`, ops cost reports and the per-run `spendLimitUsd` callers
   pass), but funding never refuses work. There is no balance check and no `insufficient_credits`. The monthly cap is
