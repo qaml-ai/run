@@ -100,5 +100,7 @@ console account index in `TenantDO` and the `SignupGuardDO` instances.
 
 When CI passes on `main`, `.github/workflows/deploy.yml` deploys, among the Workers that changed, the SVG
 renderer, the codemode sandbox, the production Worker (with its container image
-when that changed), then the console and ingress, and runs a smoke check. `main` is production. See
-[AGENTS.md](../../AGENTS.md).
+when that changed), then the console and ingress, and runs a smoke check. A `plan` job decides what ships; when nothing
+does (a superseded or no-op commit) the `deploy` job shows as skipped. `GET /v2/version` `.commit` is the commit the
+production Worker runs. `main` is production. See [AGENTS.md](../../AGENTS.md) and
+[ci-next-branch.md](ci-next-branch.md#deploys-and-how-to-tell-whether-one-shipped).
