@@ -162,7 +162,9 @@ Every published number is one or the other, and a figure never mixes them.
 ## The packages file
 
 `packages-1000.txt` is the top 1,000 npm packages by last-month downloads, pinned to the version that was `latest` when
-it was generated (date in its header), without packages over 20 MB unpacked. Candidates come from `npm-high-impact`'s
+it was generated (date in its header), without packages over 20 MB unpacked (none were, on 2026-12-06) and without
+the old packages whose registry manifest has no `dist.unpackedSize`/`dist.fileCount` (39, listed in the header): they
+cannot be graded. Candidates come from `npm-high-impact`'s
 most-downloaded list, ranked by `api.npmjs.org` download counts; versions and sizes from `registry.npmjs.org`.
 `node generate-packages.mjs` rebuilds it (public reads only; it paces itself under api.npmjs.org's rate limit and
 takes several minutes). Commit the result so reruns audit the same workload.
