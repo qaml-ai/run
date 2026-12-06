@@ -251,7 +251,11 @@ const adminOnly = async (c: Context<{ Bindings: Env }>, next: () => Promise<void
   return next();
 };
 
-async function readOptionalJson<T extends Record<string, unknown> = Record<string, unknown>>(c: Context): Promise<T> {
+function param(c: Context, name: string): string {
+  return c.req.param(name) ?? "";
+}
+
+async function readOptionalJson<T extends object = Record<string, unknown>>(c: Context): Promise<T> {
   const text = await c.req.text();
   if (!text.trim()) return {} as T;
   let parsed: unknown;
@@ -358,9 +362,9 @@ for (const [path, resource] of [
 for (const path of [
   "/.well-known/oauth-protected-resource/v2/agents/:idOrKey/mcp",
   "/v2/.well-known/oauth-protected-resource/agents/:idOrKey/mcp",
-]) {
+] as const) {
   app.on(["GET", "OPTIONS"], path, (c) =>
-    mcpProtectedResourceMetadata(c.req.raw, c.env, `/v2/agents/${encodeURIComponent(c.req.param("idOrKey"))}/mcp`),
+    mcpProtectedResourceMetadata(c.req.raw, c.env, `/v2/agents/${encodeURIComponent(param(c, "idOrKey"))}/mcp`),
   );
 }
 
@@ -467,7 +471,7 @@ app.get("/v2/tokens", tenantRoute(["tokens:read", "tokens:write", "admin"], { di
 }));
 
 app.delete("/v2/tokens/:id", tenantRoute(["tokens:write", "admin"], { disallowOAuth: true }, async (c, auth) => {
-  const id = c.req.param("id");
+  const id = param(c, "id");
   if (auth.kind === "tenant" && auth.keyId === id) {
     throw new ApiError(409, "cannot_revoke_active_key", "Cannot revoke the API key authenticating this request.");
   }
@@ -631,7 +635,7 @@ for (const base of ["/v2/providers", "/v2/key-scopes/:scope/providers"]) {
 }
 
 app.delete("/v2/key-scopes/:scope", tenantRoute(async (c, auth) => {
-  await getTenantStub(c.env, auth.tenantId).deleteKeyScope(c.req.param("scope").trim());
+  await getTenantStub(c.env, auth.tenantId).deleteKeyScope(param(c, "scope").trim());
   return c.json({ deleted: true });
 }));
 
@@ -1489,7 +1493,7 @@ function agentRoute(
   opts?: { allowQueryToken?: boolean; allowAdmin?: boolean },
 ) {
   return async (c: Context<{ Bindings: Env }>) => {
-    const target = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), operation, opts?.allowQueryToken, opts?.allowAdmin);
+    const target = await getAgentTarget(c.env, c.req.raw, param(c, "idOrKey"), operation, opts?.allowQueryToken, opts?.allowAdmin);
     return fn(c, target);
   };
 }
@@ -1636,7 +1640,7 @@ app.post("/v2/agents/:idOrKey/runs", (c) => startAgentRun(c.req.raw, c.env, c.ex
 app.get("/v2/agents/:idOrKey/runs", agentRoute("read", async (c, { stub }) => c.json(await stub.getRunState())));
 
 app.get("/v2/agents/:idOrKey/runs/:runId", agentRoute("read", async (c, { stub }) =>
-  c.json(await stub.getRun(c.req.param("runId"), c.req.query("by") === "idempotency-key")),
+  c.json(await stub.getRun(param(c, "runId"), c.req.query("by") === "idempotency-key")),
 ));
 
 app.post("/v2/agents/:idOrKey/abort", agentRoute("run", async (c, { stub }) =>
@@ -1756,7 +1760,7 @@ app.post("/v2/agents/:idOrKey/inputs/:inputId", agentRoute("input", async (c, { 
   if (body.actor !== undefined && auth.kind !== "tenant") {
     throw new ApiError(403, "forbidden", "A tenant credential is required to set the input actor");
   }
-  return c.json(await stub.respondToInput(c.req.param("inputId"), body, auth.kind === "tenant"));
+  return c.json(await stub.respondToInput(param(c, "inputId"), body, auth.kind === "tenant"));
 }));
 
 app.get("/v2/agents/:idOrKey/inputs", agentRoute("read", async (c, { stub }) =>
@@ -1780,7 +1784,7 @@ app.post("/v2/agents/:idOrKey/schedules", agentRoute("admin", async (c, { stub }
 app.get("/v2/agents/:idOrKey/schedules", agentRoute("read", async (c, { stub }) => c.json(await stub.listSchedules())));
 
 app.delete("/v2/agents/:idOrKey/schedules/:scheduleId", agentRoute("admin", async (c, { stub }) =>
-  c.json(await stub.deleteSchedule(c.req.param("scheduleId"))),
+  c.json(await stub.deleteSchedule(param(c, "scheduleId"))),
 ));
 
 app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { stub }) => {
@@ -1795,7 +1799,7 @@ app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { stub }) 
 }));
 
 app.get("/v2/agents/:idOrKey/workflows/:workflowId", agentRoute("read", async (c, { stub }) =>
-  c.json(await stub.getWorkflow(c.req.param("workflowId"))),
+  c.json(await stub.getWorkflow(param(c, "workflowId"))),
 ));
 
 app.post("/v2/agents/:idOrKey/dream", agentRoute("run", async (c, { stub }) => c.json(await stub.triggerDream())));
@@ -1926,28 +1930,28 @@ app.get("/v2/channels", tenantRoute("*", { allowAdmin: true }, async (c, auth) =
 ));
 
 app.get("/v2/channels/:id", tenantRoute("*", { allowAdmin: true }, async (c, auth) =>
-  c.json(await getChannelRecord(c.env, auth.tenantId, c.req.param("id"), c.req.raw)),
+  c.json(await getChannelRecord(c.env, auth.tenantId, param(c, "id"), c.req.raw)),
 ));
 
 app.patch("/v2/channels/:id", tenantRoute("*", { allowAdmin: true }, async (c, auth) => {
   const body = (await c.req.json()) as ChannelCreateBody & { status?: "active" | "disabled" };
-  return c.json(await updateChannelRecord(c.env, auth.tenantId, c.req.param("id"), body, c.req.raw));
+  return c.json(await updateChannelRecord(c.env, auth.tenantId, param(c, "id"), body, c.req.raw));
 }));
 
 app.delete("/v2/channels/:id", tenantRoute("*", { allowAdmin: true }, async (c, auth) => {
-  const result = await deleteChannelRecord(c.env, auth.tenantId, c.req.param("id"));
+  const result = await deleteChannelRecord(c.env, auth.tenantId, param(c, "id"));
   if (!result.deleted) throw new ApiError(404, "not_found", "Channel not found");
   return c.json(result);
 }));
 
 app.post("/v2/channels/:id/pair", tenantRoute("*", { allowAdmin: true }, async (c, auth) =>
-  c.json(await pairChannel(c.env, auth.tenantId, c.req.param("id")), 201),
+  c.json(await pairChannel(c.env, auth.tenantId, param(c, "id")), 201),
 ));
 
 app.get("/v2/channels/:id/events", tenantRoute("*", { allowAdmin: true }, async (c, auth) => {
   const limit = Number(c.req.query("limit") ?? "100");
   const before = c.req.query("before");
-  return c.json(await channelEvents(c.env, auth.tenantId, c.req.param("id"), {
+  return c.json(await channelEvents(c.env, auth.tenantId, param(c, "id"), {
     limit: Number.isFinite(limit) ? limit : 100,
     ...(before && /^\d+$/.test(before) ? { before: Number(before) } : {}),
   }));
@@ -1955,7 +1959,7 @@ app.get("/v2/channels/:id/events", tenantRoute("*", { allowAdmin: true }, async 
 
 app.post("/v2/channels/:id/test", tenantRoute("*", { allowAdmin: true }, async (c, auth) => {
   const body = await readOptionalJson<{ text?: unknown }>(c);
-  return c.json(await testChannel(c.env, auth.tenantId, c.req.param("id"), body.text));
+  return c.json(await testChannel(c.env, auth.tenantId, param(c, "id"), body.text));
 }));
 
 const MAX_CHANNEL_WEBHOOK_BYTES = 1024 * 1024; // 1 MiB
@@ -2067,7 +2071,7 @@ for (const [method, path, handler] of [
   app.on(method, path, tenantRoute((c, auth) => handler(c.env, auth.tenantId, c.req.raw)));
 }
 
-app.delete("/v2/media/:id", tenantRoute((c, auth) => handleMediaDeleteRequest(c.env, auth.tenantId, c.req.param("id"))));
+app.delete("/v2/media/:id", tenantRoute((c, auth) => handleMediaDeleteRequest(c.env, auth.tenantId, param(c, "id"))));
 
 app.post("/v2/images/render", tenantRoute(async (c, auth) => {
   const body = await readSvgRequest(c.req.raw);
@@ -2170,15 +2174,15 @@ app.get("/v2/webhooks", tenantRoute(async (c, auth) =>
 
 app.patch("/v2/webhooks/:id", tenantRoute(async (c, auth) => {
   const body = await c.req.json().catch(() => null);
-  return c.json(await updateWebhookRecord(c.env, auth.tenantId, c.req.param("id"), body));
+  return c.json(await updateWebhookRecord(c.env, auth.tenantId, param(c, "id"), body));
 }));
 
 app.post("/v2/webhooks/:id/test", tenantRoute(async (c, auth) =>
-  c.json({ delivery: await sendWebhookTest(c.env, auth.tenantId, c.req.param("id")) }),
+  c.json({ delivery: await sendWebhookTest(c.env, auth.tenantId, param(c, "id")) }),
 ));
 
 app.delete("/v2/webhooks/:id", tenantRoute(async (c, auth) => {
-  const deleted = await deleteWebhookRecord(c.env, auth.tenantId, c.req.param("id"));
+  const deleted = await deleteWebhookRecord(c.env, auth.tenantId, param(c, "id"));
   if (!deleted) {
     throw new ApiError(404, "not_found", "Webhook not found");
   }
