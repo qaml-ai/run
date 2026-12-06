@@ -9,7 +9,7 @@ import { startPreparedRun, type RunCredentials } from "./agent-run-start.ts";
 import { assertTenantScope, hasScope, parseRequestCredentials } from "./auth.ts";
 import { DEFAULT_BILLING_LIMIT, MAX_BILLING_LIMIT, readBillingView } from "./billing-activity.ts";
 import { CamelFsClient } from "./camelfs.ts";
-import { mcpCredentialOf, recordMcpRequest, type McpCredential } from "./funnel-analytics.ts";
+import { mcpCredentialOf, recordMcpAnswer, type McpCredential } from "./funnel-analytics.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultSecret } from "./crypto.ts";
 import { resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
@@ -485,10 +485,16 @@ async function authenticateMcpRequest(
 }
 
 /** The `mcp_request` point of a request that failed authentication (or was not a POST): no tenant, no method. */
-function recordMcpRefusal(env: Env, request: Request, surface: "tenant" | "agent", response: Response): void {
+function recordMcpRefusal(
+  env: Env,
+  ctx: Pick<ExecutionContext, "waitUntil">,
+  request: Request,
+  surface: "tenant" | "agent",
+  response: Response,
+): void {
   if (request.method === "OPTIONS") return;
-  recordMcpRequest(env, {
-    tenantId: "", surface, credential: mcpCredentialOf(request, OAUTH_ACCESS_PREFIX), messages: [], status: response.status,
+  recordMcpAnswer(env, ctx, request, response, {
+    tenantId: "", surface, credential: mcpCredentialOf(request, OAUTH_ACCESS_PREFIX), messages: [],
   });
 }
 
@@ -864,14 +870,14 @@ export async function serveHostedTenantMcp(
 ): Promise<Response> {
   const authed = await authenticateMcpRequest(request, env, ctx);
   if (!authed.ok) {
-    recordMcpRefusal(env, request, "tenant", authed.response);
+    recordMcpRefusal(env, ctx, request, "tenant", authed.response);
     return authed.response;
   }
   const shouldStream = authed.messages.some((m) => m?.method === "tools/call" && m?.params?._meta?.progressToken !== undefined);
   const response = await handleStatelessTransport(request, createTenantMcpServer(env, ctx, authed), authed.body, shouldStream, {});
-  recordMcpRequest(env, {
+  recordMcpAnswer(env, ctx, request, response, {
     tenantId: authed.auth.tenantId, surface: "tenant", credential: authed.credential, clientKind: authed.clientKind,
-    messages: authed.messages, status: response.status,
+    messages: authed.messages,
   });
   return response;
 }
@@ -1564,7 +1570,7 @@ export async function servePerAgentMcp(
 ): Promise<Response> {
   const authed = await authenticateMcpRequest(request, env, ctx, idOrKey);
   if (!authed.ok) {
-    recordMcpRefusal(env, request, "agent", authed.response);
+    recordMcpRefusal(env, ctx, request, "agent", authed.response);
     return authed.response;
   }
   const { publicOrigin, auth, runCreds, agentId, trustedResponder, body, messages } = authed;
@@ -1698,8 +1704,8 @@ export async function servePerAgentMcp(
     messages.some((m) => m?.method === "tools/call"),
     initialize && sessionId ? { "Mcp-Session-Id": sessionId } : {},
   );
-  recordMcpRequest(env, {
-    tenantId: auth.tenantId, surface: "agent", credential: authed.credential, clientKind: authed.clientKind, messages, status: response.status,
+  recordMcpAnswer(env, ctx, request, response, {
+    tenantId: auth.tenantId, surface: "agent", credential: authed.credential, clientKind: authed.clientKind, messages,
   });
   return response;
 }
