@@ -174,9 +174,49 @@ WHERE blob1 = 'vm_boot' AND blob5 != 'failed' AND timestamp > NOW() - INTERVAL '
 GROUP BY boot_from
 ```
 
+### Cold objects
+
+From 2026-12-06 the camelFS Durable Objects say whether a call hit a cold object (`worker/src/lib/isolate-first.ts`),
+to compare before and after camelFS moved into its own Worker script (`camelrun-v2-prod-camelfs`):
+
+- A `vm_boot` point has `blob17` isolateFirst (`true`: the boot was the first call of the first camelFS Durable Object
+  its isolate constructed, so it paid for loading the script) and `blob18` objectFirst (`true`: the boot was its
+  Lineage object's first call). `blob11`..`blob16` are empty on these points. `camelfs_vm_boot` and
+  `camelfs_vm_boot_failed` log the same two fields.
+- Every construction of a Lineage or Container object writes a `camelfs_do_activation` point: `blob3` the class
+  (`lineage` or `container`), `blob17` isolateFirst, `blob18` `true`. No tenant, lineage or object id.
+
+Only the Lineage and Container classes claim the isolate in their constructors. Before the split, an isolate an
+`AgentDO` (or another non-camelFS class) already warmed can still count a later Lineage or Container object as cold.
+After the split they run in `camelrun-v2-prod-camelfs`, so the claim is exact for that script. objectFirst is "began
+within 5 ms of the object's construction" (a Worker's clock does not move between the constructor and the first call it
+delivers).
+
+```sql
+-- Boots that hit a cold object or isolate
+SELECT blob5 AS kind, sum(_sample_interval) AS boots,
+       sum(if(blob18 = 'true', _sample_interval, 0)) / sum(_sample_interval) AS cold_object,
+       sum(if(blob17 = 'true', _sample_interval, 0)) / sum(_sample_interval) AS cold_isolate,
+       quantileExactWeighted(0.5)(double1, _sample_interval) AS total_p50
+FROM camelrun_runs_prod
+WHERE blob1 = 'vm_boot' AND blob17 != '' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY kind;
+
+-- Activations per class and how many loaded the script
+SELECT blob3 AS class, sum(_sample_interval) AS activations,
+       sum(if(blob17 = 'true', _sample_interval, 0)) AS cold_isolate
+FROM camelrun_runs_prod
+WHERE blob1 = 'camelfs_do_activation' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY class
+```
+
+The share of all calls (reads included) that hit a cold object is the activations over the class's requests, which
+GraphQL Analytics counts per namespace (`durableObjectsInvocationsAdaptiveGroups`, the query in the script-split
+runbook); the namespace ids stay the same across the move.
+
 From `wrangler tail camelrun-v2-prod --format json`:
 
-- `camelfs_vm_boot`: per boot or reuse, `totalMs` and its phases;
+- `camelfs_vm_boot`: per boot or reuse, `totalMs`, its phases, `isolateFirst` and `objectFirst`;
 - `camelfs_container_start`: each container start (`bootMs`, `execReadyMs`, `healthzMs`);
 - `camelfs_exec_vm_wait`: how long a command waited for its repository and VM (`repoMs`, `bootMs`).
 

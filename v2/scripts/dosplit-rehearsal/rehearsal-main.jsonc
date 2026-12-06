@@ -1,0 +1,38 @@
+{
+  // The source ("main") Worker of the DO transfer rehearsal, in its END state (see scripts/do-split-configs.mjs). A
+  // throwaway: workers.dev only, no routes, deleted after the rehearsal. Placeholders __SUFFIX__ and __IMAGE__ are
+  // filled by rehearse.sh.
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "dosplit-rehearsal-main-__SUFFIX__",
+  "main": ".split-main/index.js",
+  "build": { "command": "node scripts/split-build.mjs --entry scripts/dosplit-rehearsal/front.ts --outdir scripts/dosplit-rehearsal/.split-main" },
+  "no_bundle": true,
+  "find_additional_modules": true,
+  "base_dir": ".split-main",
+  "rules": [{ "type": "ESModule", "globs": ["**/*.js"], "fallthrough": false }],
+  "compatibility_date": "2026-11-05",
+  "compatibility_flags": ["nodejs_compat", "enhanced_error_serialization"],
+  "vars": {
+    "CAMELFS_BACKEND": "cloudflare",
+    "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    "AUTO_SUSPEND_ENABLED": "false"
+  },
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
+  "r2_buckets": [{ "binding": "CAMELFS_BUCKET", "bucket_name": "dosplit-rehearsal-__SUFFIX__" }],
+  "durable_objects": {
+    "code_update_strategy": { "mode": "deferred", "max_delay": 86400 },
+    "bindings": [
+      { "name": "TENANT_DO", "class_name": "TenantDO" },
+      { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO", "script_name": "dosplit-rehearsal-camelfs-__SUFFIX__" },
+      { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO", "script_name": "dosplit-rehearsal-camelfs-__SUFFIX__" }
+    ]
+  },
+  "exports": {
+    "TenantDO": { "type": "durable-object", "storage": "sqlite" },
+    "CamelfsLineageDO": { "type": "durable-object", "state": "transferred", "transferred_to": "dosplit-rehearsal-camelfs-__SUFFIX__" },
+    "CamelfsContainerDO": { "type": "durable-object", "state": "transferred", "transferred_to": "dosplit-rehearsal-camelfs-__SUFFIX__" }
+  },
+  "account_id": "85bbd288051330fb51ee1c86031a299b",
+  "workers_dev": true,
+  "preview_urls": false
+}

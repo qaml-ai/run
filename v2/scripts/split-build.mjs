@@ -62,7 +62,10 @@ export async function buildSplit({ entryPoints = { index: join(V2, "worker/src/i
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  const result = await buildSplit();
+  // `--entry worker/src/entry-camelfs.ts --outdir worker/.split-camelfs`: another script of the DO split prototype
+  // (docs/perf/do-script-split-2026-12-05.md). Default: the API Worker.
+  const arg = (name) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? join(V2, process.argv[i + 1]) : undefined; };
+  const result = await buildSplit({ ...(arg("entry") ? { entryPoints: { index: arg("entry") } } : {}), ...(arg("outdir") ? { outdir: arg("outdir") } : {}) });
   if (process.argv.includes("--report")) {
     const outputs = result.metafile.outputs;
     const js = Object.entries(outputs).filter(([k]) => k.endsWith(".js"));
