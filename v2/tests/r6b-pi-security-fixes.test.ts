@@ -863,11 +863,11 @@ test("#1511 (unit): runaway combined spend aborts children still in flight, and 
   assert.ok(h.aborted.includes(childOf(2)), `the in-flight child is aborted: ${JSON.stringify(h.aborted)}`);
   assert.ok(!h.aborted.includes(childOf(0)), "a child that already settled is not aborted again");
   assert.equal(h.runs.get(runIds[2]!)?.status, "cancelled");
-  const last = await wakeDelegate(delegate, rts[2]!, parks[2]!);
-  const lastBlocks = (last as { isError?: boolean; output: Array<{ text: string }> });
-  assert.equal(lastBlocks.isError, true);
-  assert.match(lastBlocks.output[0]!.text, /^Child agent '.+' run .* cancelled: child_run_cancelled:/);
-  assert.equal(JSON.parse(lastBlocks.output[1]!.text).status, "cancelled");
+  // A cancelled child is a tool error (#1657): first the error line, then the child's record.
+  const last = (await wakeDelegate(delegate, rts[2]!, parks[2]!)) as { isError?: boolean; output: Array<{ text: string }> };
+  assert.equal(last.isError, true);
+  assert.match(last.output[0]!.text, /^Child agent '.+' run .+ cancelled: /);
+  assert.equal(JSON.parse(last.output.at(-1)!.text).status, "cancelled");
 
   // The parent's limit is spent: a new child is refused before it is made, naming the parent's limit and spend.
   const starts = h.startCalls.length;

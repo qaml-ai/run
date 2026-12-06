@@ -13,8 +13,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { startOnboardingStack, type Stack } from "./helpers/onboarding.ts";
 
-/** Pending the spend-limit fix that closes #1511; remove when it merges. Node runs a todo test and reports it. */
-const PENDING_1511 = { todo: "pending the #1511 spend-limit fix (parallel delegates start with $0)" };
 
 /** A tool call's JSON arguments with brackets escaped, so the parent's mock directives do not eat the child's. */
 function args(value: Record<string, unknown>): string {
@@ -56,7 +54,7 @@ test("onboarding: spend limits prefer overspend over failing, and still stop run
   const stack = await startOnboardingStack(t);
 
   for (const children of [3, 5]) {
-    await t.test(`${children} parallel delegates under a parent limit all start and succeed`, PENDING_1511, async () => {
+    await t.test(`${children} parallel delegates under a parent limit all start and succeed`, async () => {
       const key = await payingAccount(stack, `parallel-${children}`);
       await parentAgent(stack, key, `fan-out-${children}`);
       const calls = Array.from({ length: children }, (_, i) =>
