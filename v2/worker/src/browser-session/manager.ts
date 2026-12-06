@@ -11,12 +11,20 @@
  * Nothing here switches provider or engine, or invents a result: an action the engine cannot do is
  * `browser_engine_unsupported`, a ref the page no longer has is `browser_stale_ref`.
  */
-import { Buffer } from "node:buffer";
-import { assertSafeBrowserUrl, BROWSER_PRICE_USD_PER_HOUR, BROWSER_PRICE_USD_PER_HOUR_BEFORE_RATE_CAPTURE, BROWSER_LIMITS, type BrowserEngine, type BrowserProviderId, type BrowserUsage } from "../browser.ts";
+import {
+  assertSafeBrowserUrl,
+  BROWSER_PRICE_USD_PER_HOUR,
+  BROWSER_PRICE_USD_PER_HOUR_BEFORE_RATE_CAPTURE,
+  BROWSER_LIMITS,
+  decodeValidatedImage,
+  fitsInlineImageBudget,
+  overInlineBudgetNote,
+  type BrowserEngine,
+  type BrowserProviderId,
+  type BrowserUsage,
+} from "../browser.ts";
 import { openSecret, randomId, sealSecret, vaultSecret } from "../crypto.ts";
 import { CDP_PAGE_SCRIPTS, CdpClosedError, CdpCommandError, CdpConnection, CdpTimeoutError, type CdpEvent } from "../lib/cdp.ts";
-import { imageHeader, imageIntact } from "../lib/image-header.ts";
-import { FILE_LIMITS } from "../lib/limits.ts";
 import { createKeyedSerializer } from "../lib/reliable.ts";
 import { ApiError } from "../types.ts";
 import { credentialCookieParams, credentialHeaderNames, credentialSecrets, type OriginCredential } from "./origin-credentials.ts";
@@ -369,6 +377,14 @@ export class BrowserSessionManager {
     return s.evaluate ?? s.provider === "cdp";
   }
 
+  private async bestEffort(event: string, fn: () => unknown, fields?: Record<string, unknown>): Promise<void> {
+    try {
+      await fn();
+    } catch (err) {
+      console.warn(JSON.stringify({ event, ...fields, error: err instanceof Error ? err.message : String(err) }));
+    }
+  }
+
   /** Serializes the calls of one session (a model may issue parallel calls). */
   private locked<T>(id: string, fn: () => Promise<T>): Promise<T> {
     return this.locks.run(id, fn);
@@ -458,11 +474,7 @@ export class BrowserSessionManager {
     const now = this.now();
     // From here a browser and a lease exist: a failure before the row holds them must not leave them behind.
     const abandon = async (err: unknown): Promise<never> => {
-      try {
-        await driver.release(remoteId);
-      } catch (releaseErr) {
-        console.warn(JSON.stringify({ event: "browser_session_release_failed", sessionId: id, error: releaseErr instanceof Error ? releaseErr.message : String(releaseErr) }));
-      }
+      await this.bestEffort("browser_session_release_failed", () => driver.release(remoteId), { sessionId: id });
       if (capped) await this.releaseTenantLease(id);
       throw err;
     };
@@ -526,7 +538,7 @@ export class BrowserSessionManager {
       });
     } catch (err) {
       // A session that failed to start does not stay open (or billed) behind the error.
-      await this.close(id, "open_failed", { saveProfile: false }).catch(() => {});
+      await this.bestEffort("browser_session_close_failed", () => this.close(id, "open_failed", { saveProfile: false }), { sessionId: id, reason: "open_failed" });
       throw err;
     }
   }
@@ -551,12 +563,8 @@ export class BrowserSessionManager {
   }
 
   private async releaseTenantLease(id: string): Promise<void> {
-    try {
-      await this.host.tenantSessions?.release(id);
-    } catch (err) {
-      // The lease lapses by itself shortly after the session's maximum lifetime.
-      console.warn(JSON.stringify({ event: "browser_tenant_lease_release_failed", sessionId: id, error: err instanceof Error ? err.message : String(err) }));
-    }
+    // The lease lapses by itself shortly after the session's maximum lifetime.
+    await this.bestEffort("browser_tenant_lease_release_failed", () => this.host.tenantSessions?.release(id), { sessionId: id });
   }
 
   /**
@@ -716,19 +724,14 @@ export class BrowserSessionManager {
     this.closing.add(id);
     try {
       if (owesRelease) await this.releaseTenantLease(id);
-      try {
-        await live?.driver.release(row.remoteId);
-      } catch (err) {
-        console.warn(JSON.stringify({ event: "browser_session_release_failed", sessionId: id, error: err instanceof Error ? err.message : String(err) }));
-      }
-      if (!live) {
-        try {
-          const driver = await this.host.driver(row.provider, row.engine);
+      await this.bestEffort(
+        "browser_session_release_failed",
+        async () => {
+          const driver = live?.driver ?? (await this.host.driver(row.provider, row.engine));
           await driver.release(row.remoteId);
-        } catch {
-          // the browser closes itself after its keep-alive
-        }
-      }
+        },
+        { sessionId: id },
+      );
       // The billed time ends once the browser was told to close, as Browser Run's record of the session does. The owed
       // record is checked in the same synchronous step as the bill, which replaces it: one bill, whoever gets there.
       if (!owesRelease || this.releaseStillOwed(id)) {
@@ -821,12 +824,11 @@ export class BrowserSessionManager {
       // A close a restart interrupted (#1443). Its own close, still running in this object, finishes it instead.
       if (this.closing.has(key)) return;
       if (countsAgainstTenantCap(row)) await this.releaseTenantLease(row.id);
-      try {
-        const driver = await this.host.driver(row.provider, row.engine);
-        await driver.release(row.remoteId);
-      } catch {
-        // the browser closes itself after its keep-alive (at most `maxIdleMs` after its last command)
-      }
+      await this.bestEffort(
+        "browser_session_release_failed",
+        async () => (await this.host.driver(row.provider, row.engine)).release(row.remoteId),
+        { sessionId: row.id },
+      );
       // MONEY: billed to now, when the browser was told to close, but never past the keep-alive that closed it by itself.
       // The bill replaces the owed record in the same synchronous step that checks it, so recovery run twice bills once.
       if (!this.releaseStillOwed(key)) return;
@@ -875,12 +877,12 @@ export class BrowserSessionManager {
   async onRunSettled(runId: string): Promise<void> {
     for (const row of this.store.listOpen()) {
       if (row.ephemeral && row.runId === runId) {
-        await this.close(row.id, "run_ended").catch(() => {});
+        await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "run_ended"), { sessionId: row.id, runId });
         continue;
       }
       const live = this.live.get(row.id);
       if (live && live.credRunId === runId) {
-        await this.locked(row.id, () => this.applyCredentials(row.id, live, null)).catch(() => {});
+        await this.bestEffort("browser_session_credentials_failed", () => this.locked(row.id, () => this.applyCredentials(row.id, live, null)), { sessionId: row.id, runId });
       }
       // Between turns the object holds no socket: the next call reconnects (Chromium) or rebuilds (Kitesurf, cdp).
       if (this.live.has(row.id) && !this.locks.has(row.id)) this.dropLive(row.id);
@@ -889,9 +891,11 @@ export class BrowserSessionManager {
   }
 
   async closeAll(reason: string): Promise<void> {
-    for (const row of this.store.listOpen()) await this.close(row.id, reason).catch(() => {});
+    for (const row of this.store.listOpen()) {
+      await this.bestEffort("browser_session_close_failed", () => this.close(row.id, reason), { sessionId: row.id, reason });
+    }
     for (const bill of this.store.duePendingBills(Number.MAX_SAFE_INTEGER)) {
-      await this.settlePending(bill.sessionId, bill.input as PendingBillInput, SESSION_LIMITS.pendingBillAttempts).catch(() => {});
+      await this.bestEffort("browser_session_settle_failed", () => this.settlePending(bill.sessionId, bill.input as PendingBillInput, SESSION_LIMITS.pendingBillAttempts), { sessionId: bill.sessionId });
     }
   }
 
@@ -900,15 +904,17 @@ export class BrowserSessionManager {
     const now = this.now();
     for (const row of this.store.listOpen()) {
       if (row.createdAt + SESSION_LIMITS.maxLifetimeMs <= now) {
-        await this.close(row.id, "max_lifetime").catch(() => {});
+        await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "max_lifetime"), { sessionId: row.id, reason: "max_lifetime" });
         continue;
       }
       const live = this.live.get(row.id);
       const lastUsed = Math.max(row.lastUsedAt, live?.lastUsedAt ?? 0);
-      if (lastUsed + row.idleMs <= now) await this.close(row.id, "idle_timeout").catch(() => {});
+      if (lastUsed + row.idleMs <= now) {
+        await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "idle_timeout"), { sessionId: row.id, reason: "idle_timeout" });
+      }
     }
     for (const bill of this.store.duePendingBills(now)) {
-      await this.settlePending(bill.sessionId, bill.input as PendingBillInput, bill.attempts).catch(() => {});
+      await this.bestEffort("browser_session_settle_failed", () => this.settlePending(bill.sessionId, bill.input as PendingBillInput, bill.attempts), { sessionId: bill.sessionId });
     }
     this.store.deleteExpiredClosed(now);
     return this.store.nextDueAt(SESSION_LIMITS.maxLifetimeMs);
@@ -916,7 +922,7 @@ export class BrowserSessionManager {
 
   private async armReap(): Promise<void> {
     const at = this.store.nextDueAt(SESSION_LIMITS.maxLifetimeMs);
-    if (at !== null) await this.host.scheduleReap(Math.max(at, this.now() + 1_000)).catch(() => {});
+    if (at !== null) await this.bestEffort("browser_reap_schedule_failed", () => this.host.scheduleReap(Math.max(at, this.now() + 1_000)));
   }
 
   // ---------------------------------------------------------------- run credentials and profiles
@@ -2110,20 +2116,18 @@ export class BrowserSessionManager {
         params.captureBeyondViewport = true;
       }
       const shot = await this.cmd(live, "Page.captureScreenshot", params, { sid: this.sid(live), action: "screenshot", timeoutMs: 30_000 });
-      if (typeof shot.data !== "string" || !shot.data) throw new ApiError(502, "browser_invalid_image", "browser_invalid_image: the browser returned no screenshot");
-      const buf = Buffer.from(shot.data, "base64");
-      if (buf.byteLength > BROWSER_LIMITS.maxScreenshotBytes) throw new ApiError(413, "browser_image_too_large", `browser_image_too_large: the screenshot is ${buf.byteLength} bytes (limit ${BROWSER_LIMITS.maxScreenshotBytes}); use a smaller viewport, jpeg, or an element ref`);
-      const header = imageHeader(buf);
-      if (!header || !header.width || !header.height || !["image/png", "image/jpeg", "image/webp"].includes(header.mimeType) || !imageIntact(buf, header.mimeType)) {
-        throw new ApiError(502, "browser_invalid_image", "browser_invalid_image: the browser returned an invalid image");
-      }
+      const image = decodeValidatedImage(
+        typeof shot.data === "string" ? shot.data : "",
+        "browser_invalid_image: the browser",
+        (bytes) => `browser_image_too_large: the screenshot is ${bytes} bytes (limit ${BROWSER_LIMITS.maxScreenshotBytes}); use a smaller viewport, jpeg, or an element ref`,
+      );
       let saved: string | undefined;
-      if (typeof args.path === "string" && args.path.trim()) saved = await this.host.writeWorkspaceFile(args.path.trim(), shot.data, `browser screenshot ${row.url ?? ""}`.slice(0, 120));
-      const inline = shot.data.length <= FILE_LIMITS.requestImageBase64Bytes;
-      const notes = inline ? [] : [`The screenshot (${buf.byteLength} bytes) is over the inline image budget, so it is not attached${saved ? `; it is saved at ${saved}` : "; pass path to save it, or capture a smaller area"}.`];
+      if (typeof args.path === "string" && args.path.trim()) saved = await this.host.writeWorkspaceFile(args.path.trim(), image.base64, `browser screenshot ${row.url ?? ""}`.slice(0, 120));
+      const inline = fitsInlineImageBudget(image.base64);
+      const notes = inline ? [] : [overInlineBudgetNote(image.size, saved)];
       return {
-        summary: `Screenshot ${header.width}x${header.height} ${header.mimeType}${args.ref ? ` of ${args.ref}` : args.fullPage ? " of the full page" : " of the viewport"}${saved ? `, saved to ${saved}` : ""}.`,
-        ...(inline ? { image: { mimeType: header.mimeType as "image/png" | "image/jpeg" | "image/webp", base64: shot.data, width: header.width, height: header.height } } : {}),
+        summary: `Screenshot ${image.width}x${image.height} ${image.contentType}${args.ref ? ` of ${args.ref}` : args.fullPage ? " of the full page" : " of the viewport"}${saved ? `, saved to ${saved}` : ""}.`,
+        ...(inline ? { image: { mimeType: image.contentType, base64: image.base64, width: image.width, height: image.height } } : {}),
         snapshot: "none",
         settle: false,
         notes,
