@@ -8,9 +8,9 @@ a local camelRun Worker on every CI run (`conformance/`).
 
 | API | SDK | Pass | Fail | Unsupported | Total | % |
 |---|---|---:|---:|---:|---:|---:|
-| Claude Managed Agents API | `@anthropic-ai/sdk` 1.17.0 | 149 | 0 | 51 | 200 | 74.5% |
-| OpenAI Agents API | `openai` 7.69.0 | 72 | 2 | 14 | 88 | 81.8% |
-| Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.1.0 | 37 | 1 | 10 | 48 | 77.1% |
+| Claude Managed Agents API | `@anthropic-ai/sdk` 1.17.0 | 152 | 0 | 48 | 200 | 76.0% |
+| OpenAI Agents API | `openai` 7.69.0 | 85 | 0 | 3 | 88 | 96.6% |
+| Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.1.0 | 38 | 0 | 10 | 48 | 79.2% |
 
 ## How it is measured
 
@@ -48,7 +48,7 @@ Other vendor material:
 
 ## Claude Managed Agents API
 
-**149/200 cases pass (74.5%)**: 0 fail, 51 unsupported.
+**152/200 cases pass (76.0%)**: 0 fail, 48 unsupported.
 SDK `@anthropic-ai/sdk` 1.17.0; cases from [anthropics/anthropic-sdk-typescript](https://github.com/anthropics/anthropic-sdk-typescript) `tests/api-resources/beta` at `sdk-v1.17.0` (`e63850c48d27`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
@@ -60,14 +60,14 @@ SDK `@anthropic-ai/sdk` 1.17.0; cases from [anthropics/anthropic-sdk-typescript]
 | `dreams` | 0 | 0 | 10 | 10 | 0.0% |
 | `environments` | 10 | 0 | 1 | 11 | 90.9% |
 | `environments.work` | 0 | 0 | 16 | 16 | 0.0% |
-| `files` | 8 | 0 | 1 | 9 | 88.9% |
+| `files` | 9 | 0 | 0 | 9 | 100.0% |
 | `memory_stores` | 11 | 0 | 0 | 11 | 100.0% |
 | `memory_stores.memories` | 10 | 0 | 0 | 10 | 100.0% |
 | `memory_stores.memory_versions` | 4 | 0 | 2 | 6 | 66.7% |
 | `sessions` | 11 | 0 | 0 | 11 | 100.0% |
 | `sessions.events` | 6 | 0 | 0 | 6 | 100.0% |
 | `sessions.resources` | 10 | 0 | 0 | 10 | 100.0% |
-| `sessions.threads` | 8 | 0 | 2 | 10 | 80.0% |
+| `sessions.threads` | 10 | 0 | 0 | 10 | 100.0% |
 | `skills` | 8 | 0 | 0 | 8 | 100.0% |
 | `skills.versions` | 9 | 0 | 0 | 9 | 100.0% |
 | `tunnels` | 0 | 0 | 18 | 18 | 0.0% |
@@ -84,9 +84,7 @@ None.
 - Dreams (memory store consolidation jobs) are not implemented: 10 cases: `beta.dreams.create`, `beta.dreams.retrieve`, `beta.dreams.list`, `beta.dreams.archive`, `beta.dreams.cancel`.
 - Ruby gem packages: the sandbox image has no Ruby: 1 case: `beta.environments.create`.
 - Self-hosted environments and their work queues: camelRun runs tools in its own containers: 16 cases: `beta.environments.work.retrieve`, `beta.environments.work.update`, `beta.environments.work.list`, `beta.environments.work.ack`, `beta.environments.work.heartbeat`, `beta.environments.work.poll`, `beta.environments.work.stats`, `beta.environments.work.stop`.
-- Only files an agent wrote can be downloaded (at Anthropic too); the mock model writes none: 1 case: `beta.files.download`.
 - Redacting a memory version: a memory store's history is camelFS commits, which camelRun cannot rewrite: 2 cases: `beta.memoryStores.memoryVersions.redact`.
-- Archiving a thread needs a subagent thread (the primary thread cannot be archived, at Anthropic too); the mock model does not spawn subagents: 2 cases: `beta.sessions.threads.archive`.
 - Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking: 18 cases: `beta.tunnels.certificates.create`, `beta.tunnels.certificates.retrieve`, `beta.tunnels.certificates.list`, `beta.tunnels.certificates.archive`, `beta.tunnels.create`, `beta.tunnels.retrieve`, `beta.tunnels.list`, `beta.tunnels.archive`, `beta.tunnels.revealToken`, `beta.tunnels.rotateToken`.
 
 ### Passing by refusing an invalid example
@@ -100,7 +98,7 @@ The vendor's own API refuses these examples (its documented rules); camelRun ref
 
 ## OpenAI Agents API
 
-**72/88 cases pass (81.8%)**: 2 fail, 14 unsupported.
+**85/88 cases pass (96.6%)**: 0 fail, 3 unsupported.
 SDK `openai` 7.69.0; cases from [openai/openai-node](https://github.com/openai/openai-node) `tests/api-resources/beta/agents` at `v7.69.0` (`2609a51c1d66`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
@@ -112,10 +110,10 @@ SDK `openai` 7.69.0; cases from [openai/openai-node](https://github.com/openai/o
 | `environments.files` | 0 | 0 | 3 | 3 | 0.0% |
 | `environments.templates` | 8 | 0 | 0 | 8 | 100.0% |
 | `sessions` | 8 | 0 | 0 | 8 | 100.0% |
-| `sessions.artifacts` | 2 | 0 | 3 | 5 | 40.0% |
-| `sessions.events` | 2 | 2 | 0 | 4 | 50.0% |
+| `sessions.artifacts` | 5 | 0 | 0 | 5 | 100.0% |
+| `sessions.events` | 4 | 0 | 0 | 4 | 100.0% |
 | `sessions.items` | 2 | 0 | 0 | 2 | 100.0% |
-| `sessions.subagents` | 2 | 0 | 8 | 10 | 20.0% |
+| `sessions.subagents` | 10 | 0 | 0 | 10 | 100.0% |
 | `sessions.traces` | 2 | 0 | 0 | 2 | 100.0% |
 | `sessions.turns` | 5 | 0 | 0 | 5 | 100.0% |
 | `vaults` | 7 | 0 | 0 | 7 | 100.0% |
@@ -123,14 +121,11 @@ SDK `openai` 7.69.0; cases from [openai/openai-node](https://github.com/openai/o
 
 ### Failing
 
-- `beta.agents.sessions.events.stream#stream`: response does not decode as the SDK's type: [3]: item.role: Type '"user"' is not assignable to type '"assistant"'.
-- `beta.agents.sessions.events.stream#stream-request-options-and-params-are-passed-correctly`: response does not decode as the SDK's type: [3]: item.role: Type '"user"' is not assignable to type '"assistant"'.
+None.
 
 ### Unsupported
 
 - Uploading files to a stored environment before a session uses it: camelRun does not prewarm a sandbox for a stored environment: 3 cases: `beta.agents.environments.files.create`, `beta.agents.environments.files.list`.
-- A session artifact exists only after a turn writes one; the conformance run has no model that writes files: 3 cases: `beta.agents.sessions.artifacts.retrieve`, `beta.agents.sessions.artifacts.delete`, `beta.agents.sessions.artifacts.content`.
-- A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does: 8 cases: `beta.agents.sessions.subagents.items.list`, `beta.agents.sessions.subagents.retrieve`, `beta.agents.sessions.subagents.turns.items.list`, `beta.agents.sessions.subagents.turns.retrieve`, `beta.agents.sessions.subagents.turns.list`.
 
 ### Passing by refusing an invalid example
 
@@ -145,16 +140,16 @@ The vendor's own API refuses these examples (its documented rules); camelRun ref
 - `beta.agents.sessions.events.create#create-required-and-optional-params`: the example answers an approval request (`request_id`) that does not exist.
 - `beta.agents.sessions.create#create-only-required-params`: OpenAI: a session needs `agent_id`, or an inline `agent` with a `model`.
 
-9 passing list or stream cases returned no items, so only the page envelope was decoded: `beta.agents.automations.list#list-request-options-and-params-are-passed-correctly`, `beta.agents.sessions.artifacts.list#list`, `beta.agents.sessions.artifacts.list#list-request-options-and-params-are-passed-correctly`, `beta.agents.sessions.list#list-request-options-and-params-are-passed-correctly`, `beta.agents.sessions.subagents.list#list`, `beta.agents.sessions.subagents.list#list-request-options-and-params-are-passed-correctly`, `beta.agents.sessions.traces.list#list`, `beta.agents.sessions.traces.list#list-request-options-and-params-are-passed-correctly`, `beta.agents.vaults.credentials.list#list-request-options-and-params-are-passed-correctly`.
+3 passing list or stream cases returned no items, so only the page envelope was decoded: `beta.agents.automations.list#list-request-options-and-params-are-passed-correctly`, `beta.agents.sessions.list#list-request-options-and-params-are-passed-correctly`, `beta.agents.vaults.credentials.list#list-request-options-and-params-are-passed-correctly`.
 
 ## Anthropic Terraform provider (acceptance tests)
 
-**37/48 cases pass (77.1%)**: 1 fail, 10 unsupported.
+**38/48 cases pass (79.2%)**: 0 fail, 10 unsupported.
 SDK `anthropics/anthropic` 0.1.0; cases from [anthropics/terraform-provider-anthropic](https://github.com/anthropics/terraform-provider-anthropic) `internal/services` at `v0.1.0` (`233e00dea566`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
 |---|---:|---:|---:|---:|---:|
-| `beta_agent` | 6 | 1 | 0 | 7 | 85.7% |
+| `beta_agent` | 7 | 0 | 0 | 7 | 100.0% |
 | `beta_deployment` | 2 | 0 | 0 | 2 | 100.0% |
 | `beta_environment` | 5 | 0 | 0 | 5 | 100.0% |
 | `beta_memory` | 1 | 0 | 0 | 1 | 100.0% |
@@ -169,7 +164,7 @@ SDK `anthropics/anthropic` 0.1.0; cases from [anthropics/terraform-provider-anth
 
 ### Failing
 
-- `beta_agent/TestAccAgent_switchToolArm`: After applying this test step, the refresh plan was not empty. - enabled = true -> null; - permission_policy = "always_allow" -> null; - enabled = true -> null
+None.
 
 ### Unsupported
 

@@ -376,6 +376,7 @@ export class AgentDO extends DurableObject<Env> {
     status: string;
     result: unknown;
   }>> { return delegation.listChildAgents(agent(this), limit); }
+  archiveChildAgent(handleId: string): Promise<boolean> { return delegation.archiveChildAgent(agent(this), handleId); }
   deliverChildRunSettled(msg: {
     tenantId: string;
     parentTaskId: number;

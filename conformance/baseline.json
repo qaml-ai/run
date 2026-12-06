@@ -1,16 +1,16 @@
 {
   "anthropic": {
-    "pass": 149,
+    "pass": 152,
     "sdk": "@anthropic-ai/sdk",
     "version": "1.17.0"
   },
   "openai": {
-    "pass": 72,
+    "pass": 85,
     "sdk": "openai",
     "version": "7.69.0"
   },
   "terraform": {
-    "pass": 37,
+    "pass": 38,
     "sdk": "anthropics/anthropic",
     "version": "0.1.0"
   }

@@ -188,6 +188,11 @@ const anthropic: Adapter = {
     if (method === "beta.sessions.resources.update" && kind === "session") return "github_session";
     // Deleting a version, not the skill's only one.
     if (method === "beta.skills.versions.delete" && kind === "skill_version") return "older_skill_version";
+    // Only files written by an agent to /mnt/session/outputs/ are downloadable (at Anthropic too).
+    if (method === "beta.files.download" && kind === "file") return "output_file";
+    // Archiving a thread needs a child thread (the primary thread cannot be archived, at Anthropic too).
+    if (method === "beta.sessions.threads.archive" && kind === "session") return "multiagent_session";
+    if (method === "beta.sessions.threads.archive" && kind === "thread") return "child_thread";
     return kind;
   },
   fileFor: (method, name) => (method.startsWith("beta.skills.") && !name.endsWith("SKILL.md") ? { content: SKILL_MD, name: "conformance-skill/SKILL.md" } : undefined),
@@ -204,11 +209,46 @@ const anthropic: Adapter = {
       return session;
     },
     file: async (fx) => (await sdk(fx.client).beta.files.upload({ file: await anthropicToFile(Buffer.from("conformance\n"), "notes.txt") })).id,
+    output_file: async (fx) => {
+      const agent = (await sdk(fx.client).beta.agents.create({ name: "conformance-writer", model: "claude-sonnet-5-5", tools: [{ type: "agent_toolset_20260401" }] })).id;
+      const session = (await sdk(fx.client).beta.sessions.create({ agent, environment_id: await fx.get("environment") })).id;
+      await sdk(fx.client).beta.sessions.events.send(session, {
+        events: [{ type: "user.message", content: [{ type: "text", text: '[CALL:write {"path":"/mnt/session/outputs/conformance.txt","content":"conformance output\\n"}]' }] }],
+      });
+      await waitFor(async () => (await sdk(fx.client).beta.sessions.retrieve(session)).status === "idle", "the session to go idle after writing an output file");
+      const page = await sdk(fx.client).beta.files.list({ scope_id: session });
+      const id = page.data?.find((f: { downloadable?: boolean }) => f.downloadable)?.id;
+      if (!id) throw new Error("the session lists no downloadable output file");
+      return id;
+    },
     session_resource: async (fx) => (await sdk(fx.client).beta.sessions.resources.add(await fx.get("session"), { type: "file", file_id: await fx.get("file") })).id,
     thread: async (fx) => {
       const page = await sdk(fx.client).beta.sessions.threads.list(await fx.get("session"));
       const id = page.data?.[0]?.id;
       if (!id) throw new Error("the session lists no thread");
+      return id;
+    },
+    multiagent_session: async (fx) => {
+      const worker = (await sdk(fx.client).beta.agents.create({ name: "conformance-worker", model: "claude-sonnet-5-5" })).id;
+      const lead = (
+        await sdk(fx.client).beta.agents.create({
+          name: "conformance-lead",
+          model: "claude-sonnet-5-5",
+          multiagent: { type: "multiagent_20261001", subagents: { type: "enabled", predefined_agents: [worker] }, workflows: { type: "disabled" } },
+        })
+      ).id;
+      const session = (await sdk(fx.client).beta.sessions.create({ agent: lead, environment_id: await fx.get("environment") })).id;
+      const slug = `cma_${session}_a0`;
+      await sdk(fx.client).beta.sessions.events.send(session, {
+        events: [{ type: "user.message", content: [{ type: "text", text: `[CALL:delegate {"definition":"${slug}","prompt":"Reply with done."}]` }] }],
+      });
+      await waitFor(async () => (await sdk(fx.client).beta.sessions.retrieve(session)).status === "idle", "the multiagent session to go idle after delegating");
+      return session;
+    },
+    child_thread: async (fx) => {
+      const page = await sdk(fx.client).beta.sessions.threads.list(await fx.get("multiagent_session"));
+      const id = page.data?.find((t: { parent_thread_id?: string | null }) => t.parent_thread_id !== null)?.id;
+      if (!id) throw new Error("the multiagent session lists no child thread");
       return id;
     },
     vault: async (fx) => (await sdk(fx.client).beta.vaults.create({ display_name: "conformance" })).id,
@@ -341,7 +381,10 @@ const openai: Adapter = {
     "beta.agents.environments.list": "environment",
     "beta.agents.environments.templates.list": "environment_template",
     "beta.agents.sessions.list": "session",
+    "beta.agents.sessions.artifacts.list": "artifact",
     "beta.agents.sessions.items.list": "turn",
+    "beta.agents.sessions.subagents.list": "subagent",
+    "beta.agents.sessions.traces.list": "turn",
     "beta.agents.sessions.turns.list": "turn",
     "beta.agents.sessions.turns.items.list": "turn",
     "beta.agents.vaults.list": "vault",
@@ -349,7 +392,18 @@ const openai: Adapter = {
     "beta.agents.automations.list": "automation",
     "beta.agents.automations.invocations.list": "invocation",
   },
-  kindFor: (method, argsJson, kind) => (kind === "credential" && argsJson.includes('"mcp_oauth"') ? "oauth_credential" : kind),
+  kindFor: (method, argsJson, kind) => {
+    if (kind === "credential" && argsJson.includes('"mcp_oauth"')) return "oauth_credential";
+    if (method.startsWith("beta.agents.sessions.artifacts.")) {
+      if (kind === "session") return "artifact_session";
+      if (kind === "environment") return "artifact_environment";
+    }
+    if (method.startsWith("beta.agents.sessions.subagents.")) {
+      if (kind === "session") return "subagent_session";
+      if (kind === "turn") return "subagent_turn";
+    }
+    return kind;
+  },
   recipes: {
     agent: async (fx) => (await sdk(fx.client).beta.agents.create({ model: OPENAI_MODEL, name: "conformance" })).id,
     environment: async (fx) => (await sdk(fx.client).beta.agents.environments.create({ environment: { type: "openai_hosted" } })).id,
@@ -390,21 +444,57 @@ const openai: Adapter = {
     turn: async (fx) => {
       const session = await fx.get("session");
       await sdk(fx.client).beta.agents.sessions.events.create(session, { events: [{ type: "agent.session.input.message", input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }] }] });
+      await waitFor(async () => (await sdk(fx.client).beta.agents.sessions.retrieve(session)).status === "idle", "the session to go idle after a turn");
       const page = await sdk(fx.client).beta.agents.sessions.turns.list(session);
       const id = page.data?.[0]?.id;
       if (!id) throw new Error("the session lists no turn");
       return id;
     },
+    subagent_session: async (fx) => {
+      const agent = (await sdk(fx.client).beta.agents.create({ model: OPENAI_MODEL, name: "conformance-multi", multi_agent: { enabled: true, max_concurrent_subagents: 2 } })).id;
+      const session = (
+        await sdk(fx.client).beta.agents.sessions.create({
+          agent_id: agent,
+          environment: { type: "none" },
+          input: '[CALL:delegate {"prompt":"Reply with done."}]',
+        })
+      ).id;
+      await waitFor(async () => (await sdk(fx.client).beta.agents.sessions.retrieve(session)).status === "idle", "the session to go idle after delegating to a subagent");
+      return session;
+    },
     subagent: async (fx) => {
-      const page = await sdk(fx.client).beta.agents.sessions.subagents.list(await fx.get("session"));
+      const page = await sdk(fx.client).beta.agents.sessions.subagents.list(await fx.get("subagent_session"));
       const id = page.data?.[0]?.id;
-      if (!id) throw new Error("the session lists no subagent (a subagent exists only after a multi-agent turn spawns one)");
+      if (!id) throw new Error("the session lists no subagent after delegating");
+      return id;
+    },
+    subagent_turn: async (fx) => {
+      const page = await sdk(fx.client).beta.agents.sessions.subagents.turns.list(await fx.get("subagent"), { session_id: await fx.get("subagent_session") });
+      const id = page.data?.[0]?.id;
+      if (!id) throw new Error("the subagent lists no turn");
+      return id;
+    },
+    artifact_session: async (fx) => {
+      const session = (
+        await sdk(fx.client).beta.agents.sessions.create({
+          agent_id: await fx.get("agent"),
+          environment: { type: "openai_hosted" },
+          input: '[CALL:write {"path":"/workspace/outputs/conformance.txt","content":"conformance artifact\\n"}]',
+        })
+      ).id;
+      await waitFor(async () => (await sdk(fx.client).beta.agents.sessions.retrieve(session)).status === "idle", "the session to go idle after writing an artifact");
+      return session;
+    },
+    artifact_environment: async (fx) => {
+      const session = await sdk(fx.client).beta.agents.sessions.retrieve(await fx.get("artifact_session"));
+      const id = session.environment?.id;
+      if (!id) throw new Error("the artifact session has no environment id");
       return id;
     },
     artifact: async (fx) => {
-      const page = await sdk(fx.client).beta.agents.sessions.artifacts.list(await fx.get("session"));
+      const page = await sdk(fx.client).beta.agents.sessions.artifacts.list(await fx.get("artifact_session"));
       const id = page.data?.[0]?.id;
-      if (!id) throw new Error("the session lists no artifact (an artifact exists only after a turn writes one)");
+      if (!id) throw new Error("the session lists no artifact after writing /workspace/outputs/conformance.txt");
       return id;
     },
   },
