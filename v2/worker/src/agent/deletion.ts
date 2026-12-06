@@ -9,6 +9,7 @@ import { flushAllSettlements, hasUnreconciledRuns, reconcileUnsettledRuns } from
 import { ApiError, extractApiError } from "../types.ts";
 import type { AgentDeletionRecord } from "../agent-deletion-record.ts";
 import { waitForAllBillableWork } from "./maintenance.ts";
+import { flushOutlivingWebhooks } from "./delivery.ts";
 import { releaseUnusedPreacquiredHint } from "./runs.ts";
 
 export function assertNotDeleting(t: Agent): void {
@@ -115,6 +116,8 @@ export async function deletionCloseSessions(t: Agent): Promise<{ v: 1; cancelled
   t.ensureSql();
   const { cancelledRunIds } = await t.abortRuns();
   await t.ensurePiEngine().browserSessions().closeAll("agent_deleted");
+  // Ensure any outlivesAgent webhook raised while closing sessions is durably persisted before returning.
+  await flushOutlivingWebhooks(t);
   return { v: 1, cancelledRunIds };
 }
 
@@ -210,6 +213,7 @@ export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }>
     t.piEngine = null;
   }
   await flushOwedSettlements(t);
+  await flushOutlivingWebhooks(t);
   await deleteUnrecordedLineage(t);
   await t.alarmJobs.clearAlarm();
   await t.ctx.storage.deleteAll();
@@ -242,6 +246,7 @@ export function resetAfterWipe(t: Agent): void {
   t.eventSeqLoaded = false;
   t.ephemeralEvents = [];
   t.lastRunActivityAt.clear();
+  t.outlivingWebhookWork.clear();
   t.sqlReady = false;
 }
 

@@ -11,7 +11,7 @@ import type { FundingHeadroom } from "./funding-guard.ts";
 import { AlarmJobs } from "./lib/alarm-jobs.ts";
 import type { VaultOAuthTokenRequest, VaultOAuthTokenResult } from "./compat/vault-oauth.ts";
 import type { SkillRecord, SkillSummary, SkillUpsertInput } from "./skills.ts";
-import type { AccountSettingsPatch, AgentUpsertInput, Env, ProviderCredentials } from "./types.ts";
+import type { AccountSettingsPatch, AgentUpsertInput, Env, ProviderCredentials, QueueMessagePayload } from "./types.ts";
 import type { AgentIndexEntry, AgentListEntry, AgentListOptions, AgentListPage, ApiKeyView, ChannelCreateInput, ChannelInternalRecord, ChannelView, FirstApiRun, OpsAuditEntry, OpsRegisteredTenant, OpsRollupCapture, OpsRollupWindow, PrepareAgentParams, PreparedAgent, RepoRecord, TenantProfile, V1MigrationClaim, V1MigrationNotice, V1MigrationNoticeEntry, VerifiedApiKey, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant/shared.ts";
 import type { Tenant } from "./tenant/context.ts";
 import * as abuse from "./tenant/abuse.ts";
@@ -28,7 +28,7 @@ import * as runtime from "./tenant/runtime.ts";
 import * as voice from "./tenant/voice.ts";
 
 export { getTenantStub } from "./tenant-rpc.ts";
-export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type WebhookView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
+export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type WebhookView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
 export type { ReleaseSlotReportOpts, ReleaseSlotResult } from "./tenant/agents.ts";
 export { PENDING_COST_UNRESOLVED_ATTEMPTS } from "./tenant/ledger.ts";
 export { legacyGithubMissingEmail } from "./tenant/accounts.ts";
@@ -227,6 +227,7 @@ export class TenantDO extends DurableObject<Env> {
   getCmaWebhookTarget(id: string): Promise<cmaWebhooks.CmaWebhookTarget | null> { return cmaEndpoints.getCmaWebhookTarget(tenant(this), id); }
   recordCmaWebhookDelivery(result: WebhookDeliveryResult, disableReason?: string): Promise<void> { return cmaEndpoints.recordCmaWebhookDelivery(tenant(this), result, disableReason); }
   emitCmaWebhooks(events: CmaWebhookEvent[]): Promise<number> { return cmaEndpoints.emitCmaWebhooks(tenant(this), events); }
+  enqueueWebhookDelivery(message: Extract<QueueMessagePayload, { kind: "webhook" }>, required: boolean | "server_errors" = "server_errors"): Promise<{ id: string }> { return cmaEndpoints.enqueueWebhookDelivery(tenant(this), message, required); }
   createRoutedChannel(input: ChannelCreateInput): Promise<ChannelView> { return channels.createRoutedChannel(tenant(this), input); }
   deleteRoutedChannel(channelId: string): Promise<boolean> { return channels.deleteRoutedChannel(tenant(this), channelId); }
   createChannel(input: ChannelCreateInput): Promise<ChannelView> { return channels.createChannel(tenant(this), input); }

@@ -144,10 +144,10 @@ export interface SharedVaultRoutesOpts<T> {
     mergeMetadata?: boolean; credentialNameRequired: boolean; allowCredentialNameUpdate?: boolean;
   };
   hooks?: {
-    onVaultCreated?: (ctx: T, vault: VaultRecord) => void | Promise<void>;
-    onVaultDelete?: (ctx: T, s: VaultScope, vault: VaultRecord) => Promise<(() => void) | void>;
-    onCredentialCreated?: (ctx: T, cred: CredentialRecord) => void | Promise<void>;
-    onCredentialDeleted?: (ctx: T, cred: CredentialRecord) => void | Promise<void>;
+    onVaultCreated?: (ctx: T, vault: VaultRecord) => void | Promise<unknown>;
+    onVaultDelete?: (ctx: T, s: VaultScope, vault: VaultRecord) => Promise<(() => void | Promise<unknown>) | void>;
+    onCredentialCreated?: (ctx: T, cred: CredentialRecord) => void | Promise<unknown>;
+    onCredentialDeleted?: (ctx: T, cred: CredentialRecord) => void | Promise<unknown>;
   };
 }
 
@@ -258,7 +258,7 @@ export function registerSharedVaultRoutes<T>(opts: SharedVaultRoutesOpts<T>): vo
     const vault = await getVault(s, vaultParamId(c, s, "id", "vault"));
     const afterDelete = await opts.hooks?.onVaultDelete?.(ctx, s, vault);
     await deleteVault(s, vault);
-    afterDelete?.();
+    await afterDelete?.();
     return reply(c, opts.renderDeleted("vault", vault.id));
   }));
   app.post(p("/:id/credentials"), writeRoute(async (c, ctx) => {
