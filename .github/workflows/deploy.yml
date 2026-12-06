@@ -1,4 +1,7 @@
 name: Deploy
+# The run's title is the commit it deploys. A `workflow_run` run's own head_branch and head_sha are the default branch's
+# (`next`) because GitHub runs it from there; it deploys main's commit from the CI run that triggered it, which only this
+# title and the plan job's summary show. "Find last successful deployment" parses this title: keep the format.
 run-name: Deploy ${{ github.event.workflow_run.head_sha || github.sha }}
 
 on:
@@ -38,27 +41,33 @@ permissions:
   actions: read
 
 jobs:
-  deploy:
+  # Decides what (if anything) ships. A superseded or no-op commit ends here and the deploy job shows as skipped, in the
+  # UI and in the API (`gh run view <id> --json jobs`), instead of a green job whose steps were all skipped.
+  plan:
     if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    environment:
-      name: production
-      url: https://run.camelai.com
+    timeout-minutes: 5
     env:
       SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || '85bbd288051330fb51ee1c86031a299b' }}
-      XDG_CONFIG_HOME: /tmp/xdg
-      WRANGLER_LOG_PATH: .wrangler/logs
     defaults:
       run:
         shell: bash
+    outputs:
+      sha: ${{ steps.changes.outputs.sha }}
+      deploy: ${{ steps.changes.outputs.deploy }}
+      deploy_all: ${{ steps.changes.outputs.deploy_all }}
+      worker: ${{ steps.changes.outputs.worker }}
+      containers: ${{ steps.changes.outputs.containers }}
+      ingress: ${{ steps.changes.outputs.ingress }}
+      svg_renderer: ${{ steps.changes.outputs.svg_renderer }}
+      codemode_sandbox: ${{ steps.changes.outputs.codemode_sandbox }}
     steps:
-      - name: Check deployment credentials
+      # Production is main. A hand-run Deploy from any other ref would ship a commit that never passed main's gate.
+      - name: Check deploy ref
+        if: github.event_name == 'workflow_dispatch'
         run: |
-          if [[ -z "$CLOUDFLARE_API_TOKEN" ]]; then
-            echo "::error::CLOUDFLARE_API_TOKEN is empty. Set it in Settings > Environments > production."
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Deploy only ships main. Run it with --ref main (got $GITHUB_REF)."
             exit 1
           fi
 
@@ -72,27 +81,28 @@ jobs:
         uses: actions/github-script@v8
         with:
           script: |
+            // No branch filter: a `workflow_run` deploy's head_branch is the default branch (`next`), a dispatched
+            // one's is main. The title names the deployed commit either way.
             const { data } = await github.rest.actions.listWorkflowRuns({
               ...context.repo,
               workflow_id: 'deploy.yml',
-              branch: 'main',
               status: 'success',
-              per_page: 30,
+              per_page: 50,
             });
             for (const run of data.workflow_runs) {
               if (run.id === context.runId) continue;
               // Skip pre-Workers historical runs before calling listJobsForWorkflowRun.
               const match = /^Deploy ([0-9a-f]{40})$/.exec(run.display_title || '');
               if (!match) continue;
-              // A stale or docs-only run succeeds without deploying. Keep the
-              // last real deployment as the baseline, even across many skips.
+              // A superseded or no-op run succeeds with its deploy job skipped. Keep the last real deployment
+              // (its deploy job's smoke check passed) as the baseline, even across many skips.
               const { data: jobData } = await github.rest.actions.listJobsForWorkflowRun({
                 ...context.repo,
                 run_id: run.id,
                 filter: 'latest',
                 per_page: 30,
               });
-              const deployed = jobData.jobs.some(job => job.steps?.some(step =>
+              const deployed = jobData.jobs.some(job => job.name === 'deploy' && job.steps?.some(step =>
                 step.name === 'Smoke check production' && step.conclusion === 'success'));
               if (!deployed) continue;
               core.info(`Last successful deployment: ${match[1]} (run ${run.id})`);
@@ -121,9 +131,12 @@ jobs:
           ingress=false
           svg_renderer=false
           codemode_sandbox=false
+          reason=""
           write_outputs() {
+            if [[ "$skip" == "true" ]]; then deploy=false; else deploy=true; fi
             {
-              echo "skip=$skip"
+              echo "sha=$SHA"
+              echo "deploy=$deploy"
               echo "any=$any"
               echo "deploy_all=$deploy_all"
               echo "worker=$worker"
@@ -132,6 +145,21 @@ jobs:
               echo "svg_renderer=$svg_renderer"
               echo "codemode_sandbox=$codemode_sandbox"
             } >> "$GITHUB_OUTPUT"
+            {
+              if [[ "$deploy" == "true" ]]; then
+                echo "### Deploying \`$SHA\`"
+                echo
+                echo "worker=$worker containers=$containers ingress=$ingress svg_renderer=$svg_renderer codemode_sandbox=$codemode_sandbox"
+              else
+                echo "### Not deploying \`$SHA\`"
+                echo
+                echo "$reason"
+                echo
+                echo "The deploy job is skipped; production is unchanged by this run."
+              fi
+              echo
+              echo "Check what production runs: \`curl -s https://run.camelai.com/v2/version | jq -r .commit\`"
+            } >> "$GITHUB_STEP_SUMMARY"
           }
 
           # A CI-triggered deploy for a commit main has already moved past is superseded: the newer commit's own
@@ -141,7 +169,8 @@ jobs:
             git fetch --quiet origin main
             main_head=$(git rev-parse origin/main)
             if [[ "$SHA" != "$main_head" ]] && git merge-base --is-ancestor "$SHA" "$main_head"; then
-              echo "::notice::main has moved on to $main_head; skipping superseded deploy of $SHA"
+              reason="main has moved on to $main_head; skipping superseded deploy of $SHA"
+              echo "::notice::$reason"
               skip=true
               write_outputs
               exit 0
@@ -154,7 +183,8 @@ jobs:
           fi
           if [[ "$EVENT_NAME" == "workflow_run" && "$has_base" == "true" && "$SHA" != "$LAST_DEPLOYED_SHA" ]] \
             && git merge-base --is-ancestor "$SHA" "$LAST_DEPLOYED_SHA"; then
-            echo "::notice::Production already runs $LAST_DEPLOYED_SHA, which includes $SHA; skipping stale deploy"
+            reason="Production already runs $LAST_DEPLOYED_SHA, which includes $SHA; skipping stale deploy"
+            echo "::notice::$reason"
             skip=true
             write_outputs
             exit 0
@@ -201,38 +231,66 @@ jobs:
           if [[ "$worker" == "true" || "$containers" == "true" || "$ingress" == "true" || "$svg_renderer" == "true" || "$codemode_sandbox" == "true" ]]; then
             any=true
           else
-            echo "::notice::No deployable changes or force inputs; skipping production deployment."
+            reason="No deployable changes or force inputs; skipping production deployment."
+            echo "::notice::$reason"
             skip=true
           fi
           echo "Deploy selection: worker=$worker containers=$containers ingress=$ingress svg_renderer=$svg_renderer codemode_sandbox=$codemode_sandbox"
           write_outputs
 
+  deploy:
+    needs: plan
+    if: needs.plan.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production
+      url: https://run.camelai.com
+    env:
+      # main's commit from the triggering CI run (or main's head when dispatched), never the default branch's.
+      SHA: ${{ needs.plan.outputs.sha }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || '85bbd288051330fb51ee1c86031a299b' }}
+      XDG_CONFIG_HOME: /tmp/xdg
+      WRANGLER_LOG_PATH: .wrangler/logs
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check deployment credentials
+        run: |
+          if [[ -z "$CLOUDFLARE_API_TOKEN" ]]; then
+            echo "::error::CLOUDFLARE_API_TOKEN is empty. Set it in Settings > Environments > production."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SHA }}
+
       - uses: actions/setup-node@v6
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.any == 'true'
         with:
           node-version: 24
 
       - uses: actions/cache@v5
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.any == 'true'
         id: v2-deps
         with:
           path: v2/node_modules
           key: v2-node-modules-${{ runner.os }}-${{ runner.arch }}-24-${{ hashFiles('v2/package-lock.json', 'v2/package.json') }}
 
       - name: Install v2 dependencies
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.any == 'true' && steps.v2-deps.outputs.cache-hit != 'true'
+        if: steps.v2-deps.outputs.cache-hit != 'true'
         run: npm --prefix v2 ci --prefer-offline --no-audit --no-fund
 
       # Fails before anything ships when a Worker about to deploy lacks a required secret or var
       # (production.<worker>.required in v2/config/settings.json); a pending one is a warning on the run.
       - name: Check Worker config
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.any == 'true'
         working-directory: v2
         env:
-          WORKER: ${{ steps.changes.outputs.worker }}
-          INGRESS: ${{ steps.changes.outputs.ingress }}
-          SVG_RENDERER: ${{ steps.changes.outputs.svg_renderer }}
-          CODEMODE_SANDBOX: ${{ steps.changes.outputs.codemode_sandbox }}
+          WORKER: ${{ needs.plan.outputs.worker }}
+          INGRESS: ${{ needs.plan.outputs.ingress }}
+          SVG_RENDERER: ${{ needs.plan.outputs.svg_renderer }}
+          CODEMODE_SANDBOX: ${{ needs.plan.outputs.codemode_sandbox }}
         run: |
           workers=()
           [[ "$WORKER" == "true" ]] && workers+=(camelrun-v2-prod-camelfs camelrun-v2-prod)
@@ -243,24 +301,24 @@ jobs:
             scripts/check-deployed-config.ts "${workers[@]}"
 
       - name: Deploy SVG renderer
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.svg_renderer == 'true'
+        if: needs.plan.outputs.svg_renderer == 'true'
         working-directory: v2
         run: npx wrangler deploy -c svg-renderer/wrangler.jsonc
 
       - name: Deploy codemode sandbox
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.codemode_sandbox == 'true'
+        if: needs.plan.outputs.codemode_sandbox == 'true'
         working-directory: v2
         run: npx wrangler deploy -c codemode-sandbox/wrangler.jsonc
 
       - name: Check production Worker config
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.worker == 'true'
+        if: needs.plan.outputs.worker == 'true'
         working-directory: v2
         run: node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/check-worker-config.ts worker/wrangler.production.jsonc worker/wrangler.production-camelfs.jsonc
 
       # The ops rollup's D1 (v2/docs/OPS_ROLLUP.md): apply new migrations before the Worker that reads them.
       # Applied migrations are skipped, so this is a no-op on most deploys.
       - name: Apply ops D1 migrations
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.worker == 'true'
+        if: needs.plan.outputs.worker == 'true'
         working-directory: v2
         run: npx wrangler d1 migrations apply OPS_DB --remote -c worker/wrangler.production.jsonc
 
@@ -269,10 +327,10 @@ jobs:
       # stay expand/contract either way. It carries the workspace container: a camelfsd change builds the image from
       # the Dockerfile and rolls it out; otherwise the deployed image stays (--containers-rollout=none).
       - name: Deploy camelfs Worker
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.worker == 'true'
+        if: needs.plan.outputs.worker == 'true'
         working-directory: v2
         env:
-          DEPLOY_CONTAINERS: ${{ steps.changes.outputs.containers }}
+          DEPLOY_CONTAINERS: ${{ needs.plan.outputs.containers }}
         run: |
           if [[ "$DEPLOY_CONTAINERS" == "true" ]]; then
             docker version
@@ -284,26 +342,25 @@ jobs:
           fi
 
       - name: Deploy production Worker
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.worker == 'true'
+        if: needs.plan.outputs.worker == 'true'
         working-directory: v2
         # --tag records the commit on the Worker version; GET /v2/version reports it (public benchmarks record it).
         run: npx wrangler deploy -c worker/wrangler.production.jsonc --tag "$SHA"
 
       - name: Install console dependencies
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.ingress == 'true'
+        if: needs.plan.outputs.ingress == 'true'
         run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Build console SPA
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.ingress == 'true'
+        if: needs.plan.outputs.ingress == 'true'
         run: npm run build:console
 
       - name: Deploy ingress
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.ingress == 'true'
+        if: needs.plan.outputs.ingress == 'true'
         working-directory: v2
         run: npx wrangler deploy -c ingress/wrangler.jsonc
 
       - name: Smoke check production
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.any == 'true'
         run: |
           for attempt in {1..6}; do
             echo "Production health check attempt $attempt/6"
