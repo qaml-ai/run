@@ -246,9 +246,9 @@ function requireAdmin(c: Context<{ Bindings: Env }>) {
   }
 }
 
-const adminOnly = async (c: Context<{ Bindings: Env }>, next: () => Promise<void>) => {
-  if (c.req.method !== "OPTIONS") requireAdmin(c);
-  return next();
+const adminRoute = (fn: (c: Context<{ Bindings: Env }>) => Response | Promise<Response>) => (c: Context<{ Bindings: Env }>) => {
+  requireAdmin(c);
+  return fn(c);
 };
 
 function param(c: Context, name: string): string {
@@ -298,17 +298,15 @@ app.get("/healthz", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
 app.get("/v2", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
 app.get("/v2/health", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
 app.get("/v2/version", (c) => c.json(versionInfo(c.env.CF_VERSION_METADATA), 200, { "Cache-Control": "no-store" }));
-app.get("/v2/health/deep", async (c) => {
-  requireAdmin(c);
+app.get("/v2/health/deep", adminRoute(async (c) => {
   const report = await deepHealth(c.env, { refresh: c.req.query("refresh") === "1" });
   return c.json(report, report.ok ? 200 : 503, { "Cache-Control": "no-store" });
-});
+}));
 app.get("/v2/.well-known/jwks.json", (c) => c.json(toolIdentityKeys(c.env), 200, { "Cache-Control": "public, max-age=60" }));
 
 // ---- Internal Native Cloudflare camelFS Admin Endpoints ----
-app.use("/v2/internal/camelfs/lineages/*", adminOnly);
-app.get("/v2/internal/camelfs/lineages/:lineage/outbox", async (c) => {
-  const lineage = c.req.param("lineage");
+app.get("/v2/internal/camelfs/lineages/:lineage/outbox", adminRoute(async (c) => {
+  const lineage = param(c, "lineage");
   const flush = c.req.query("flush") === "1" || c.req.query("flush") === "true";
   const verifyR2Hash = c.req.query("verifyR2Hash") ?? "";
   const status = await getCamelfsLineageStub(c.env, lineage).outboxStatus({ flush });
@@ -318,22 +316,22 @@ app.get("/v2/internal/camelfs/lineages/:lineage/outbox", async (c) => {
     r2Exists = head !== null;
   }
   return c.json({ ...status, r2Exists });
-});
+}));
 
-app.get("/v2/internal/camelfs/lineages/:lineage/vms", async (c) => {
+app.get("/v2/internal/camelfs/lineages/:lineage/vms", adminRoute(async (c) => {
   const limit = Number(c.req.query("limit") ?? "") || undefined;
-  return c.json({ vms: await getCamelfsLineageStub(c.env, c.req.param("lineage")).listVms({ limit }) });
-});
+  return c.json({ vms: await getCamelfsLineageStub(c.env, param(c, "lineage")).listVms({ limit }) });
+}));
 
-app.get("/v2/internal/camelfs/lineages/:lineage/storage", async (c) => {
-  const stub = getCamelfsLineageStub(c.env, c.req.param("lineage"));
+app.get("/v2/internal/camelfs/lineages/:lineage/storage", adminRoute(async (c) => {
+  const stub = getCamelfsLineageStub(c.env, param(c, "lineage"));
   const prune = c.req.query("prune") === "1" || c.req.query("prune") === "true";
   const maintenance = prune ? await stub.runStorageMaintenance({ force: true }) : null;
   return c.json({ ...(await stub.storageStats()), maintenance });
-});
+}));
 
-app.get("/v2/internal/camelfs/lineages/:lineage/verify", async (c) => {
-  const lineage = c.req.param("lineage");
+app.get("/v2/internal/camelfs/lineages/:lineage/verify", adminRoute(async (c) => {
+  const lineage = param(c, "lineage");
   const path = c.req.query("path") ?? "";
   const at = c.req.query("at") || "refs/heads/main";
   const stub = getCamelfsLineageStub(c.env, lineage);
@@ -341,7 +339,7 @@ app.get("/v2/internal/camelfs/lineages/:lineage/verify", async (c) => {
   const ls = await stub.ls({ at, path: "", recursive: true });
   const file = path ? await stub.read({ at, path }) : null;
   return c.json({ lineage, refs: refs.refs, entryCount: ls.entries.length, entries: ls.entries.slice(0, 20), file });
-});
+}));
 
 // ---- 0. Hosted MCP & OAuth 2.1 Authorization Server Endpoints ----
 
@@ -370,8 +368,7 @@ for (const path of [
 
 // ---- 1. Tenants, Keys, Providers, Billing & Definitions (Per-Tenant TenantDO RPC) ----
 
-const createTenantHandler = async (c: Context<{ Bindings: Env }>) => {
-  requireAdmin(c);
+const createTenantHandler = adminRoute(async (c) => {
   const body = await readOptionalJson<{
     name?: string;
     initialCreditsUsd?: number;
@@ -411,7 +408,7 @@ const createTenantHandler = async (c: Context<{ Bindings: Env }>) => {
   });
 
   return c.json({ tenantId: profile.id, name: profile.name, apiKey: minted.token, balanceUsd: profile.balanceUsd }, 201);
-};
+});
 
 app.post("/v2/tenants", createTenantHandler);
 app.post("/v2/admin/tenants", createTenantHandler);
@@ -2269,16 +2266,14 @@ function extractSignupSource(body: { signupSource?: unknown; ref?: unknown; from
   return rawSource ? normalizeSignupSource(rawSource) : null;
 }
 
-app.use("/v2/admin/console/*", adminOnly);
-
-app.post("/v2/admin/console/auth-config", async (c) => {
+app.post("/v2/admin/console/auth-config", adminRoute(async (c) => {
   return c.json({
     signupMode: signupMode(c.env),
     turnstileSiteKey: c.env.TURNSTILE_SITE_KEY && c.env.TURNSTILE_SECRET ? c.env.TURNSTILE_SITE_KEY : null,
   });
-});
+}));
 
-app.post("/v2/admin/console/oauth-login", async (c) => {
+app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   const body = await readOptionalJson<{
     provider?: unknown;
     emailVerified?: unknown;
@@ -2433,9 +2428,9 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
       ? { previouslyVerifiedEmails: byProvider.providerVerifiedEmails }
       : {}),
   });
-});
+}));
 
-app.post("/v2/admin/console/password-signup", async (c) => {
+app.post("/v2/admin/console/password-signup", adminRoute(async (c) => {
   if (signupMode(c.env) === "oauth_only") {
     throw new ApiError(403, "oauth_signup_required", "Create your account with GitHub or Google. Existing accounts can still sign in with email and password.");
   }
@@ -2528,9 +2523,9 @@ app.post("/v2/admin/console/password-signup", async (c) => {
     },
     201,
   );
-});
+}));
 
-app.post("/v2/admin/console/password-login", async (c) => {
+app.post("/v2/admin/console/password-login", adminRoute(async (c) => {
   const body = await readOptionalJson<{ email?: unknown; password?: unknown; authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown }; turnstileToken?: unknown }>(c);
   const email = normalizeConsoleEmail(body.email);
   const context = consoleAuthContext(body.authContext);
@@ -2577,9 +2572,9 @@ app.post("/v2/admin/console/password-login", async (c) => {
     login: existing.login ?? existing.email,
     name: existing.name,
   });
-});
+}));
 
-app.post("/v2/admin/console/link", async (c) => {
+app.post("/v2/admin/console/link", adminRoute(async (c) => {
   const body = await readOptionalJson<{
     tenantId?: unknown;
     email?: unknown;
@@ -2633,7 +2628,7 @@ app.post("/v2/admin/console/link", async (c) => {
     createdAt: targetProfile.createdAt,
   });
   return c.json({ ok: true, ...linked });
-});
+}));
 
 // ---- v1 account migration (worker/src/v1-migration.ts, docs/V1_MIGRATION.md) ----
 
@@ -2643,7 +2638,7 @@ function selfFetcher(c: { env: Env; executionCtx: Parameters<typeof app.fetch>[2
 
 // "Link a previous camelRun account": the console proves another provider identity while signed in; the same claim
 // runs into the signed-in tenant. Only stable provider ids and provider-verified emails match, never a username.
-app.post("/v2/admin/console/v1-link", async (c) => {
+app.post("/v2/admin/console/v1-link", adminRoute(async (c) => {
   if (!v1MigrationEnabled(c.env)) throw new ApiError(409, "v1_migration_off", "Linking previous camelRun accounts is not enabled on this deployment.");
   const body = await readOptionalJson<{ tenantId?: unknown; provider?: unknown; externalId?: unknown; verifiedEmails?: unknown }>(c);
   const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
@@ -2660,7 +2655,7 @@ app.post("/v2/admin/console/v1-link", async (c) => {
   // Excluded accounts look the same as no match to the person.
   const visible = outcomes.filter(outcome => outcome.result !== "excluded");
   return c.json({ matched: visible.length, results: visible.map(outcome => outcome.result) });
-});
+}));
 
 app.get("/v2/me/v1-migration", tenantRoute(async (c, auth) => {
   const notice = await getTenantStub(c.env, auth.tenantId).getV1MigrationNotice();
@@ -2677,11 +2672,9 @@ async function v1MigrationTarget(env: Env, keys: string[]): Promise<string | nul
   return account?.tenantId ?? null;
 }
 
-app.use("/v2/admin/ops/v1-migration/*", adminOnly);
-
 // Dry run: what claiming this v1 account would migrate, and into which v2 tenant. Changes nothing.
-app.get("/v2/admin/ops/v1-migration/:v1tenant", async (c) => {
-  const v1Tenant = c.req.param("v1tenant");
+app.get("/v2/admin/ops/v1-migration/:v1tenant", adminRoute(async (c) => {
+  const v1Tenant = param(c, "v1tenant");
   const record = await loadV1ExportTenant(c.env, v1Tenant);
   if (!record) throw new ApiError(404, "not_found", `No v1 export for '${v1Tenant}'`);
   const claim = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).getV1Migration(v1Tenant);
@@ -2693,12 +2686,12 @@ app.get("/v2/admin/ops/v1-migration/:v1tenant", async (c) => {
     existingV2Tenant: await v1MigrationTarget(c.env, v1ProactiveIdentityKeys(record)),
     plan: await planV1Migration(record, c.env),
   }, 200, { "Cache-Control": "no-store" });
-});
+}));
 
 // Runs the claim for a named v1 account: into `v2TenantId`, else the v2 account its provider identity already
 // signs in to, else a new tenant linked to that identity (so the owner's first sign-in lands in it).
-app.post("/v2/admin/ops/v1-migration/:v1tenant", async (c) => {
-  const v1Tenant = c.req.param("v1tenant");
+app.post("/v2/admin/ops/v1-migration/:v1tenant", adminRoute(async (c) => {
+  const v1Tenant = param(c, "v1tenant");
   const body = await readOptionalJson<{ v2TenantId?: unknown }>(c);
   const record = await loadV1ExportTenant(c.env, v1Tenant);
   if (!record) throw new ApiError(404, "not_found", `No v1 export for '${v1Tenant}'`);
@@ -2732,7 +2725,7 @@ app.post("/v2/admin/ops/v1-migration/:v1tenant", async (c) => {
     fetchSelf: selfFetcher(c),
   });
   return c.json({ v1Tenant, v2Tenant, created, outcomes });
-});
+}));
 
 registerOpsRoutes(app);
 
