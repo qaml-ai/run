@@ -689,9 +689,12 @@ Anthropic they attach at creation only. The session's resource is Managed Agents
   before anything runs: a container on a daemon from before it (protocol 6) is replaced, and a mount that does not
   echo `memoryDir` is refused with `503 sandbox_policy_unconfirmed`, never run with the store only below
   `/workspace`. An agent object on code from before it is refused the same way when the session is created (sandbox
-  policy 5). The agent's instructions get a section naming each store, its `mount_path`, access, description and
-  instructions. On a camelfs backend other than Cloudflare Containers (an external `CAMELFS_URL`, which cannot link
-  `/mnt/session` either) there is no link: the stores are only below `/workspace`, and the instructions say so.
+  policy 5). The agent's instructions get a section naming each store, its `mount_path`, store id, access, description and
+  instructions. Sessions with `memory_store` resources also receive the direct `memory_list`, `memory_read`,
+  `memory_write`, and `memory_delete` tools bound to the same stores (honoring `read_only` / `read_write` and
+  attributing writes to `session_actor`); sessions without `memory_store` resources do not get those tools. On a camelfs
+  backend other than Cloudflare Containers (an external `CAMELFS_URL`, which cannot link `/mnt/session` either) there
+  is no link: the stores are only below `/workspace`, and the instructions say so.
 - **Read-only is enforced.** A `read_only` store's directory is a read-only path of the session's workspace
   (`workspace.readOnlyPaths`, `lib/workspace-access.ts`): the sandbox mounts it read-only, so nothing the agent runs,
   `bash` included, can change it by either path (`/mnt/memory/<slug>/…` is a link into the same read-only mount, and

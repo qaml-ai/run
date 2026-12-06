@@ -2964,11 +2964,17 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // session agent and on each roster definition (vault credentials apply to every thread, as at Anthropic).
     const vaultIds = await sessionVaultIds(cma, body.vault_ids);
     const rosterBound: Record<string, string> = {};
+    const memoryStores = mounts.map((m) => ({
+      storeId: m.storeId,
+      access: m.readOnly ? ("read_only" as const) : ("read_write" as const),
+      ...(m.resource.instructions ? { instructions: String(m.resource.instructions) } : {}),
+    }));
     const config: AgentUpsertInput = {
       ...camelConfigFor(snapshot, { model: route, skills: skillSlugs }),
       ...(network ? { network } : {}),
       ...(workspace ? { workspace } : {}),
       ...(sandbox ? { sandbox } : {}),
+      ...(memoryStores.length > 0 ? { memoryStores } : {}),
     };
     let roster: SessionRosterEntry[] | undefined;
     if (delegates(snapshot.multiagent as Json | null)) {

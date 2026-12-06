@@ -533,9 +533,111 @@ describe("Managed Agents compatibility: memory stores", () => {
       { sessionDir: true, memoryDir: true },
       "only read_write stores: the workspace stays writable",
     );
-    // A session without memory stores gets no /mnt/memory.
+    // A session without memory stores gets no /mnt/memory and no memoryStores binding.
     const bare = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
-    assert.deepEqual((await v2(`/v2/agents/cma_${bare.id}`)).body.workspace, { sessionDir: true }, "no stores: no memoryDir");
+    const bareState = (await v2(`/v2/agents/cma_${bare.id}`)).body;
+    assert.deepEqual(bareState.workspace, { sessionDir: true }, "no stores: no memoryDir");
+    assert.equal(bareState.memoryStores, undefined, "no stores: no memoryStores binding");
+  });
+
+  it("gives CMA sessions with memory_store resources direct memory_* tools, honoring read_only/read_write, and withholds them otherwise", async () => {
+    const rw = await client.beta.memoryStores.create({ name: "Direct Notes" });
+    const ro = await client.beta.memoryStores.create({ name: "Direct Guide" });
+    await client.beta.memoryStores.memories.create(rw.id, { path: "/prefs.md", content: "Use tabs." });
+    await client.beta.memoryStores.memories.create(ro.id, { path: "/guide.md", content: "Write short sentences." });
+
+    const session = await client.beta.sessions.create({
+      agent: agentId,
+      environment_id: envId,
+      resources: [
+        { type: "memory_store", memory_store_id: rw.id, instructions: "Prefer direct tools." },
+        { type: "memory_store", memory_store_id: ro.id, access: "read_only" },
+      ],
+    });
+    const state = (await v2(`/v2/agents/cma_${session.id}`)).body;
+    assert.deepEqual(state.memoryStores, [
+      { storeId: rw.id, access: "read_write", instructions: "Prefer direct tools." },
+      { storeId: ro.id, access: "read_only" },
+    ]);
+    assert.match(state.instructions as string, new RegExp(`Store ID: ${rw.id}`));
+    assert.match(state.instructions as string, new RegExp(`Store ID: ${ro.id}`));
+
+    const turnFor = (sid: string) => async (text: string) => {
+      const stream = await client.beta.sessions.events.stream(sid);
+      await client.beta.sessions.events.send(sid, { events: [{ type: "user.message", content: [{ type: "text", text }] }] });
+      return readUntilIdle(stream as never);
+    };
+    const toolResult = (events: StreamEvent[]) => {
+      const r = events.find((e) => e.type === "agent.tool_result") as { is_error?: boolean; content?: Array<{ text?: string }> } | undefined;
+      assert.ok(r, JSON.stringify(events.map((e) => e.type)));
+      return { isError: r.is_error === true, text: (r.content ?? []).map((c) => c.text ?? "").join("") };
+    };
+    const turn = turnFor(session.id);
+
+    // memory_list and memory_read work on both read_write and read_only stores.
+    const listRw = toolResult(await turn(`[CALL:memory_list {"storeId":"${rw.id}"}]`));
+    assert.equal(listRw.isError, false, listRw.text);
+    assert.match(listRw.text, /\/prefs\.md/);
+
+    const listRo = toolResult(await turn(`[CALL:memory_list {"storeId":"${ro.id}"}]`));
+    assert.equal(listRo.isError, false, listRo.text);
+    assert.match(listRo.text, /\/guide\.md/);
+
+    const readRw = toolResult(await turn(`[CALL:memory_read {"storeId":"${rw.id}","path":"/prefs.md"}]`));
+    assert.equal(readRw.isError, false, readRw.text);
+    assert.match(readRw.text, /Use tabs\./);
+
+    const readRo = toolResult(await turn(`[CALL:memory_read {"storeId":"${ro.id}","path":"/guide.md"}]`));
+    assert.equal(readRo.isError, false, readRo.text);
+    assert.match(readRo.text, /Write short sentences\./);
+
+    // memory_write on the read_write store persists directly with session_actor attribution and syncs into the mount.
+    const wrote = toolResult(await turn(`[CALL:memory_write {"storeId":"${rw.id}","path":"/direct.md","content":"Saved directly."}]`));
+    assert.equal(wrote.isError, false, wrote.text);
+    const created = (await client.beta.memoryStores.memories.list(rw.id, { view: "full" })).data.find((m) => m.path === "/direct.md") as
+      | Anthropic.Beta.MemoryStores.BetaManagedAgentsMemory
+      | undefined;
+    assert.equal(created?.content, "Saved directly.");
+    const repoId = state.repoId as string;
+    await until("direct memory_write to sync into workspace mount", async () => (await readRepo(repoId, "mnt/memory/direct-notes/direct.md")).body?.content === "Saved directly.");
+
+    // memory_delete on the read_write store removes the memory and attributes versions to the CMA session.
+    const deleted = toolResult(await turn(`[CALL:memory_delete {"storeId":"${rw.id}","path":"/direct.md"}]`));
+    assert.equal(deleted.isError, false, deleted.text);
+    assert.ok(!(await client.beta.memoryStores.memories.list(rw.id)).data.some((m) => m.path === "/direct.md"));
+    const versions = (await client.beta.memoryStores.memoryVersions.list(rw.id, { session_id: session.id })).data;
+    assert.deepEqual(
+      versions.map((v) => [v.operation, v.path, v.created_by]),
+      [
+        ["deleted", "/direct.md", { type: "session_actor", session_id: session.id }],
+        ["created", "/direct.md", { type: "session_actor", session_id: session.id }],
+      ],
+    );
+
+    // memory_write and memory_delete on the read_only store are refused and leave the store unchanged.
+    const refusedWrite = toolResult(await turn(`[CALL:memory_write {"storeId":"${ro.id}","path":"/hack.md","content":"nope"}]`));
+    assert.equal(refusedWrite.isError, true, refusedWrite.text);
+    assert.match(refusedWrite.text, /read_only/);
+
+    const refusedDelete = toolResult(await turn(`[CALL:memory_delete {"storeId":"${ro.id}","path":"/guide.md"}]`));
+    assert.equal(refusedDelete.isError, true, refusedDelete.text);
+    assert.match(refusedDelete.text, /read_only/);
+
+    assert.deepEqual(
+      (await client.beta.memoryStores.memories.list(ro.id, { view: "full" })).data.map((m) => [m.path, (m as { content?: string }).content]),
+      [["/guide.md", "Write short sentences."]],
+    );
+
+    // A session without memory_store resources does not receive memory_* tools in its model tool list.
+    const bare = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
+    const bareState = (await v2(`/v2/agents/cma_${bare.id}`)).body;
+    assert.equal(bareState.memoryStores, undefined);
+    const bareEvents = await turnFor(bare.id)('[CALL:memory_list {}]');
+    assert.equal(
+      bareEvents.some((e) => e.type === "agent.tool_use" || e.type === "agent.tool_result"),
+      false,
+      "memory_list must not be registered when no memory_store resources are attached",
+    );
   });
 
   it("refuses what Managed Agents refuses, and what camelRun cannot do, at attach time", async () => {
