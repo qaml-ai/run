@@ -2255,14 +2255,6 @@ export function createCamelRunDelegateExtension(
 
   type ChildHandleRef = { id: string; childAgentId: string; childAgentKey: string };
 
-  /** Runs a child start and accounts its spend so far (#1511: nothing is reserved for a child in flight). */
-  const withChildSpend = async <T>(run: () => Promise<T>, getRecord: (out: T) => RunRecordLike): Promise<T> => {
-    const out = await run();
-    const rec = getRecord(out);
-    recordChildSpend(rec, isTerminalChildStatus(rec.status));
-    return out;
-  };
-
   const recordChildResult = (
     child: ChildHandleRef,
     result: RunRecordLike | null,
@@ -2401,70 +2393,66 @@ export function createCamelRunDelegateExtension(
     const browser = (defCfg?.browser ?? undefined) || config.browser;
     const search = (defCfg?.search ?? undefined) || config.search;
 
-    return withChildSpend(
-      async () => {
-        const childAgent = await upsertChildAgent(env, tenantStub, existingTarget?.id ?? null, {
+    const childAgent = await upsertChildAgent(env, tenantStub, existingTarget?.id ?? null, {
+      tenantId: config.tenantId,
+      key: childKey,
+      model: args.model ?? defCfg?.model ?? config.model,
+      keyScope: defCfg?.keyScope !== undefined ? defCfg.keyScope : (config.keyScope ?? null),
+      instructions: args.instructions ?? defCfg?.instructions ?? config.instructions,
+      ...(language !== undefined ? { language } : {}),
+      ...(defEntry?.slug ? { definition: defEntry.slug } : {}),
+      builtins: (defCfg?.builtins ?? config.builtins).filter((b) => b !== "delegate"),
+      // A child keeps its parent's (or its definition's) opt-out of the history tools.
+      ...((defCfg?.history ?? config.history)?.enabled === false ? { history: { enabled: false as const } } : {}),
+      // A definition's own tool list applies with its suites; without suites the child takes the parent's.
+      ...(builtinTools ? { builtinTools } : {}),
+      network: config.network ?? defCfg?.network ?? null,
+      webTools,
+      workspace,
+      instanceType: config.instanceType ?? null,
+      egressSecrets: config.egressSecrets?.length ? config.egressSecrets : null,
+      skills: defCfg?.skills ?? config.skills,
+      compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
+      compactOnIdle:
+        defCfg?.compactOnIdle !== undefined ? defCfg.compactOnIdle : config.compactOnIdle,
+      tools: defCfg?.tools,
+      mcpServers: defCfg?.mcpServers,
+      ...(browser ? { browser } : {}),
+      ...(search ? { search } : {}),
+      ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
+      repoId: childRepoId,
+      lineage: childLineage,
+      branch: childBranch,
+    });
+
+    const handleId = park?.plan.handleId ?? ids?.handleId ?? randomId("sub", 6);
+    const parentRunId = options.getRunId?.() ?? "";
+    if (park) {
+      // Recorded before the run starts: the child's notification is only accepted for an agent in this table,
+      // and a rerun after a crash finds the child it already made.
+      recordChildResult(
+        { id: handleId, childAgentId: childAgent.id, childAgentKey: childKey },
+        null,
+        "running",
+      );
+    }
+
+    const childStub = getAgentStub(env, childAgent.id);
+    const startBody = {
+      prompt: args.prompt,
+      wait: false,
+      ...(park ? { idempotencyKey: park.plan.idempotencyKey } : {}),
+      ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
+    };
+    const runRecord = park
+      ? await childStub.startDelegatedRun(startBody, {
+          agentId: config.id,
+          taskId: park.taskId,
           tenantId: config.tenantId,
-          key: childKey,
-          model: args.model ?? defCfg?.model ?? config.model,
-          keyScope: defCfg?.keyScope !== undefined ? defCfg.keyScope : (config.keyScope ?? null),
-          instructions: args.instructions ?? defCfg?.instructions ?? config.instructions,
-          ...(language !== undefined ? { language } : {}),
-          ...(defEntry?.slug ? { definition: defEntry.slug } : {}),
-          builtins: (defCfg?.builtins ?? config.builtins).filter((b) => b !== "delegate"),
-          // A child keeps its parent's (or its definition's) opt-out of the history tools.
-          ...((defCfg?.history ?? config.history)?.enabled === false ? { history: { enabled: false as const } } : {}),
-          // A definition's own tool list applies with its suites; without suites the child takes the parent's.
-          ...(builtinTools ? { builtinTools } : {}),
-          network: config.network ?? defCfg?.network ?? null,
-          webTools,
-          workspace,
-          instanceType: config.instanceType ?? null,
-          egressSecrets: config.egressSecrets?.length ? config.egressSecrets : null,
-          skills: defCfg?.skills ?? config.skills,
-          compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
-          compactOnIdle:
-            defCfg?.compactOnIdle !== undefined ? defCfg.compactOnIdle : config.compactOnIdle,
-          tools: defCfg?.tools,
-          mcpServers: defCfg?.mcpServers,
-          ...(browser ? { browser } : {}),
-          ...(search ? { search } : {}),
-          ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
-          repoId: childRepoId,
-          lineage: childLineage,
-          branch: childBranch,
-        });
-
-        const handleId = park?.plan.handleId ?? ids?.handleId ?? randomId("sub", 6);
-        const parentRunId = options.getRunId?.() ?? "";
-        if (park) {
-          // Recorded before the run starts: the child's notification is only accepted for an agent in this table,
-          // and a rerun after a crash finds the child it already made.
-          recordChildResult(
-            { id: handleId, childAgentId: childAgent.id, childAgentKey: childKey },
-            null,
-            "running",
-          );
-        }
-
-        const childStub = getAgentStub(env, childAgent.id);
-        const startBody = {
-          prompt: args.prompt,
-          wait: false,
-          ...(park ? { idempotencyKey: park.plan.idempotencyKey } : {}),
-          ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
-        };
-        const runRecord = park
-          ? await childStub.startDelegatedRun(startBody, {
-              agentId: config.id,
-              taskId: park.taskId,
-              tenantId: config.tenantId,
-            })
-          : await childStub.startRun(startBody);
-        return { handleId, childAgentId: childAgent.id, childKey, runRecord, parentRunId };
-      },
-      (out) => out.runRecord,
-    );
+        })
+      : await childStub.startRun(startBody);
+    recordChildSpend(runRecord, isTerminalChildStatus(runRecord.status));
+    return { handleId, childAgentId: childAgent.id, childKey, runRecord, parentRunId };
   };
 
   const runDelegation = async (synchronous: boolean, args: DelegateArgs, callId = "") => {
@@ -2677,18 +2665,15 @@ export function createCamelRunDelegateExtension(
           "A run with a spend limit must use whileRunning: queue",
         );
       }
-      const out = await withChildSpend(
-        () =>
-          getAgentStub(options.env, child.childAgentId).startRun({
-            prompt: args.prompt,
-            whileRunning,
-            wait: Boolean(args.wait ?? false),
-            ...(childSpendLimit !== undefined && whileRunning !== "steer"
-              ? { spendLimitUsd: childSpendLimit }
-              : {}),
-          }),
-        (rec) => rec,
-      );
+      const out = await getAgentStub(options.env, child.childAgentId).startRun({
+        prompt: args.prompt,
+        whileRunning,
+        wait: Boolean(args.wait ?? false),
+        ...(childSpendLimit !== undefined && whileRunning !== "steer"
+          ? { spendLimitUsd: childSpendLimit }
+          : {}),
+      });
+      recordChildSpend(out, isTerminalChildStatus(out.status));
       if (!out.batchedInto) {
         recordChildResult(child, out);
       }

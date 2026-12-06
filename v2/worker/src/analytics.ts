@@ -57,7 +57,24 @@ export type CamelRunAnalyticsEventName =
    * One point per object activation; the share of a class's calls that hit a cold object is these points over the
    * class's requests (Durable Object invocations in GraphQL Analytics). No tenant, lineage or object id.
    */
-  | "camelfs_do_activation";
+  | "camelfs_do_activation"
+  /**
+   * New-account funnel (`funnel-analytics.ts`). account_signed_up: a new self-serve account, agentId
+   * `signup:<google|github|email>`, errorCode the starter-credit outcome, definitionSlug the signup ref slug.
+   * signup_refused: a console signup refused before an account existed (tenantId ""), errorCode the API error code,
+   * status and double12 the HTTP status.
+   */
+  | "account_signed_up"
+  | "signup_refused"
+  /** Tokens issued at /oauth/token: agentId `mcp_client:<kind>`, runId the grant ID, errorCode the grant_type. */
+  | "oauth_token_issued"
+  /**
+   * One hosted MCP JSON-RPC message (`/mcp`, `/v2/mcp`, `/v2/agents/:id/mcp`): agentId `mcp:tenant` or `mcp:agent`,
+   * runId the method ("" when authentication failed before the body was read), model the tool name of a tools/call,
+   * status and double12 the HTTP status, errorCode the credential (oauth, api_key, agent_token, bearer, none),
+   * definitionSlug the OAuth client kind. tenantId "" when unauthenticated. No arguments or results.
+   */
+  | "mcp_request";
 
 export type CamelRunAnalyticsStatus =
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
@@ -80,6 +97,8 @@ export interface CamelRunAnalyticsEvent {
   errorSummary?: string;
   definitionSlug?: string;
   billingMode?: "byok" | "platform" | "";
+  /** mcp_request only: the MCP protocol version, in blob10 (where run events keep billingMode). */
+  protocolVersion?: string;
   /** Stripe reconciliation points use AE blobs 11–14 for the event ID, type, PaymentIntent ID and refund/dispute ID. */
   stripeWebhook?: { eventId?: string; eventType: string; paymentIntentId?: string; objectId?: string };
   durationMs?: number;
@@ -166,6 +185,10 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   compat_import_gap: "needs_action",
   run_followup: "accepted",
   camelfs_do_activation: "created",
+  account_signed_up: "created",
+  signup_refused: "blocked",
+  oauth_token_issued: "created",
+  mcp_request: "200",
 };
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */
@@ -308,14 +331,14 @@ function pipelineOf(target: AnalyticsTarget): Pipeline<CamelRunAnalyticsRecord> 
  * Fixed Analytics Engine schema. Keep these positions stable for SQL queries.
  * index1: tenantId (96 UTF-8 bytes).
  * blob1..10: event, tenantId, agentId, runId, status, model, errorCode,
- *            sanitized errorSummary, definitionSlug, billingMode.
+ *            sanitized errorSummary, definitionSlug, billingMode (mcp_request: the protocol version).
  * blob11..14 (Stripe webhooks only): event ID, event type, PaymentIntent ID, refund or dispute ID.
  * double1..11: durationMs, inputTokens, outputTokens, cacheReadTokens,
  *              cacheWriteTokens, costUsd, vmMs, toolCallCount,
  *              filesChangedCount, imageCount, agentMs.
  * double12..20: event-specific. run_report_flush: double12 = itemCount (reports in the call). vm_boot: phaseMs
  *               (see logVmBoot). canary_check first_command: phaseMs (see canary.ts firstCommandCheck).
- *               compat_request: double12 = HTTP status. compat_import_gap: double12 = itemCount.
+ *               compat_request, mcp_request, signup_refused: double12 = HTTP status. compat_import_gap: double12 = itemCount.
  *               run_followup: phaseMs (similarity, then 0/1 flags; see agent/followup.ts).
  *               run_completed, run_failed, run_cancelled (from 2026-12-04, `SPEED_EVENTS`): double12 = vmBootMs,
  *               double13 = environmentWaitMs, double14 = firstToolMs, double15 = firstTokenMs (ms from the run's
@@ -359,7 +382,7 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
         clipUtf8(input.errorCode, 64),
         sanitizeAnalyticsError(input.errorSummary),
         clipUtf8(input.definitionSlug, 96),
-        clipUtf8(input.billingMode, 32),
+        clipUtf8(input.billingMode ?? input.protocolVersion, 32),
         ...(input.stripeWebhook ? [
           clipUtf8(input.stripeWebhook.eventId, 255),
           clipUtf8(input.stripeWebhook.eventType, 64),

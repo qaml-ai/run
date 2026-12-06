@@ -515,6 +515,47 @@ Bots tenant, any of these holds a day after the rollout:
   Object's soft limit (on 2026-12-01 the busiest tenant peaked at 32 runs a minute, about 3 calls a second);
 - failed report calls other than `missing_method` above 1% of report calls.
 
+## Hosted MCP requests
+
+Every request to Hosted MCP (`/mcp`, `/v2/mcp`, `/v2/agents/:idOrKey/mcp`) writes one `mcp_request` point per
+JSON-RPC message (at most 20 for a batch) to `camelrun_runs_prod` (`worker/src/funnel-analytics.ts`). A request that
+failed authentication, or had no body, is one point with no tenant and no method:
+
+| Column | `mcp_request` |
+| --- | --- |
+| `index1`, `blob2` | tenant the credential verified; `""` when it did not (a 401) |
+| `blob3` | `mcp:tenant` or `mcp:agent` |
+| `blob4` | JSON-RPC method (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`, ...), `response` for a client's reply, `other` for a method we do not list, `""` for none |
+| `blob5`, `double12` | HTTP status (text, number) |
+| `blob6` | the tool of a `tools/call` (`other` when it is not one of our names) |
+| `blob7` | the credential: `oauth`, `api_key`, `agent_token`, `bearer` (unknown kind) or `none` |
+| `blob8` | what went wrong for that message: `<JSON-RPC code> <the MCP SDK's sentence>` (`-32000 Bad Request: Unsupported protocol version: …`), the OAuth error and description (`invalid_token …`), `tool:<camelRun code>` for a tool that answered `isError` (never its text), `http_<status>` for an error with no JSON body, else `""` |
+| `blob9` | the OAuth client kind: `chatgpt`, `codex`, `claude`, `other`, or `""` |
+| `blob10` | the `MCP-Protocol-Version` header, else `init:<version>` an `initialize` asked for |
+
+It never holds params, tool arguments, results, tokens or content. The JSON answer is read from a clone after the
+response is sent; a streamed answer is never read (its `blob8` is `""`).
+
+What clients were refused over the last week:
+
+```sql
+SELECT blob9 AS client, blob7 AS credential, blob4 AS method, blob5 AS status, blob8 AS detail, blob10 AS protocol,
+  SUM(_sample_interval) AS messages, COUNT(DISTINCT index1) AS tenants
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '7' DAY AND blob1 = 'mcp_request' AND (double12 >= 400 OR blob8 != '')
+GROUP BY client, credential, method, status, detail, protocol
+ORDER BY messages DESC LIMIT 50
+```
+
+What new accounts did after connecting, by tenant:
+
+```sql
+SELECT index1 AS tenant, blob9 AS client, blob6 AS tool, blob8 AS detail, SUM(_sample_interval) AS calls
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '7' DAY AND blob1 = 'mcp_request' AND blob4 = 'tools/call'
+GROUP BY tenant, client, tool, detail ORDER BY tenant, calls DESC LIMIT 200
+```
+
 ## Vendor facade requests
 
 Every request to the Claude Managed Agents facade (`/anthropic`) and the OpenAI Agents facade (`/openai/v1`) writes
