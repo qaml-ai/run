@@ -6,7 +6,29 @@ import * as cmaWebhooks from "../compat/anthropic/webhook-store.ts";
 import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
 import { foldAgentKey } from "../lib/agent-key-prefix.ts";
 import type { AlarmJob, AlarmJobOutcome } from "../lib/alarm-jobs.ts";
+import { abuseAlarm } from "./abuse.ts";
+import { readProfileOrNull } from "./accounts.ts";
+import { adoptLegacyAutomationSchedules, fireCompatTimers } from "./compat.ts";
+import { resolvePendingCosts } from "./ledger.ts";
+import { ensureOpsAggregates } from "./ops.ts";
 import { TENANT_ABUSE_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, type TenantAlarmJobId } from "./shared.ts";
+
+/** Adds any missing columns to `table` in one `PRAGMA table_info`, returning the column names that were added. */
+export function ensureColumns(
+  sql: SqlStorage,
+  table: string,
+  columns: ReadonlyArray<readonly [name: string, definition: string]>,
+): Set<string> {
+  const existing = new Set(sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((c) => c.name));
+  const added = new Set<string>();
+  for (const [name, definition] of columns) {
+    if (!existing.has(name)) {
+      sql.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+      added.add(name);
+    }
+  }
+  return added;
+}
 
 /**
  * Where #1510's TenantDO kept the first API-key run (KV, `{ at, credential, runId }`) before it moved to
@@ -242,87 +264,59 @@ export function ensureSql(t: Tenant): void {
         v TEXT NOT NULL
       );
     `);
+  const sql = t.ctx.storage.sql;
   // V2-L12: keep only the latest delivery on each existing endpoint.
-  const webhookColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(webhooks)").toArray();
-  for (const [column, type] of [
+  ensureColumns(sql, "webhooks", [
     ["last_delivery_json", "TEXT"],
     ["last_delivery_at", "INTEGER"],
     ["last_success_at", "INTEGER"],
     ["consecutive_failures", "INTEGER NOT NULL DEFAULT 0"],
-  ]) {
-    if (!webhookColumns.some(({ name }) => name === column)) {
-      t.ctx.storage.sql.exec(`ALTER TABLE webhooks ADD COLUMN ${column} ${type}`);
-    }
-  }
-  cmaWebhooks.ensureCmaWebhookSchema(t.ctx.storage.sql);
+  ]);
+  cmaWebhooks.ensureCmaWebhookSchema(sql);
   // `headerSealState` of each stored config (V2-L16): the key ids that sealed its MCP and webhook header values,
   // "plain" while any is plain, "" none. NULL: written by code from before sealing, not yet checked.
-  const definitionColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(definitions)").toArray();
-  if (!definitionColumns.some(({ name }) => name === "headers_sealed_by")) {
-    t.ctx.storage.sql.exec("ALTER TABLE definitions ADD COLUMN headers_sealed_by TEXT");
-  }
-  const channelColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(channels)").toArray();
-  if (!channelColumns.some(({ name }) => name === "headers_sealed_by")) {
-    t.ctx.storage.sql.exec("ALTER TABLE channels ADD COLUMN headers_sealed_by TEXT");
-  }
-  if (!channelColumns.some(({ name }) => name === "webhook_settings_json")) {
-    t.ctx.storage.sql.exec("ALTER TABLE channels ADD COLUMN webhook_settings_json TEXT");
-  }
+  ensureColumns(sql, "definitions", [["headers_sealed_by", "TEXT"]]);
   // Adapter channels (2026-12-01). Legacy rows keep these null. agent_id: a channel that answers as an existing
   // agent (2026-12-02, #1388).
-  for (const column of ["adapter", "adapter_json", "sealed_credentials", "sealed_webhook_secret", "status", "status_reason", "agent_id"]) {
-    if (!channelColumns.some(({ name }) => name === column)) {
-      t.ctx.storage.sql.exec(`ALTER TABLE channels ADD COLUMN ${column} TEXT`);
-    }
-  }
-  const providerColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(provider_keys)").toArray();
-  if (!providerColumns.some(({ name }) => name === "model_aliases_json")) {
-    t.ctx.storage.sql.exec("ALTER TABLE provider_keys ADD COLUMN model_aliases_json TEXT");
-  }
-  if (!providerColumns.some(({ name }) => name === "sealed_headers_json")) {
-    t.ctx.storage.sql.exec("ALTER TABLE provider_keys ADD COLUMN sealed_headers_json TEXT");
-  }
-  if (!providerColumns.some(({ name }) => name === "api_style")) {
-    t.ctx.storage.sql.exec("ALTER TABLE provider_keys ADD COLUMN api_style TEXT");
-  }
-  if (!providerColumns.some(({ name }) => name === "model_specs_json")) {
-    t.ctx.storage.sql.exec("ALTER TABLE provider_keys ADD COLUMN model_specs_json TEXT");
-  }
-  const scopedColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(scoped_provider_keys)").toArray();
-  if (!scopedColumns.some(({ name }) => name === "model_specs_json")) {
-    t.ctx.storage.sql.exec("ALTER TABLE scoped_provider_keys ADD COLUMN model_specs_json TEXT");
-  }
+  ensureColumns(sql, "channels", [
+    ["headers_sealed_by", "TEXT"],
+    ["webhook_settings_json", "TEXT"],
+    ["adapter", "TEXT"],
+    ["adapter_json", "TEXT"],
+    ["sealed_credentials", "TEXT"],
+    ["sealed_webhook_secret", "TEXT"],
+    ["status", "TEXT"],
+    ["status_reason", "TEXT"],
+    ["agent_id", "TEXT"],
+  ]);
+  ensureColumns(sql, "provider_keys", [
+    ["model_aliases_json", "TEXT"],
+    ["sealed_headers_json", "TEXT"],
+    ["api_style", "TEXT"],
+    ["model_specs_json", "TEXT"],
+  ]);
+  ensureColumns(sql, "scoped_provider_keys", [["model_specs_json", "TEXT"]]);
   // The agent a repo was provisioned for (`createRepo({ forAgent })`): its deletion deletes the repo when nothing else
   // uses it. Repos from before the column, and repos a caller created, have none and are never deleted with an agent.
-  const repoColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(repos)").toArray();
-  if (!repoColumns.some(({ name }) => name === "owner_agent_id")) {
-    t.ctx.storage.sql.exec("ALTER TABLE repos ADD COLUMN owner_agent_id TEXT");
-  }
+  ensureColumns(sql, "repos", [["owner_agent_id", "TEXT"]]);
   // A repo row removed with its agent, its lineage not yet deleted (a retried step finishes it).
-  t.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS repo_lineage_deletions (
+  sql.exec(`CREATE TABLE IF NOT EXISTS repo_lineage_deletions (
       lineage TEXT PRIMARY KEY, repo_id TEXT NOT NULL, agent_id TEXT NOT NULL, created_at INTEGER NOT NULL
     )`);
-  const agentColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(agents_index)").toArray();
-  if (!agentColumns.some(({ name }) => name === "model_revision")) {
-    t.ctx.storage.sql.exec("ALTER TABLE agents_index ADD COLUMN model_revision INTEGER NOT NULL DEFAULT 0");
-  }
-  if (!agentColumns.some(({ name }) => name === "key_scope")) {
-    t.ctx.storage.sql.exec("ALTER TABLE agents_index ADD COLUMN key_scope TEXT");
-  }
-  if (!agentColumns.some(({ name }) => name === "features_json")) {
-    t.ctx.storage.sql.exec("ALTER TABLE agents_index ADD COLUMN features_json TEXT");
-  }
-  for (const [column, type] of [
-    ["last_run_id", "TEXT"], ["last_run_status", "TEXT"], ["last_run_at", "INTEGER"],
-    ["last_run_error_code", "TEXT"], ["last_run_provider_error", "TEXT"], ["last_run_seq", "INTEGER NOT NULL DEFAULT 0"],
-  ]) {
-    if (!agentColumns.some(({ name }) => name === column)) {
-      t.ctx.storage.sql.exec(`ALTER TABLE agents_index ADD COLUMN ${column} ${type}`);
-    }
-  }
-  t.ensureAgentKeyFolded(agentColumns.some(({ name }) => name === "agent_key_lc"));
+  ensureColumns(sql, "agents_index", [
+    ["model_revision", "INTEGER NOT NULL DEFAULT 0"],
+    ["key_scope", "TEXT"],
+    ["features_json", "TEXT"],
+    ["last_run_id", "TEXT"],
+    ["last_run_status", "TEXT"],
+    ["last_run_at", "INTEGER"],
+    ["last_run_error_code", "TEXT"],
+    ["last_run_provider_error", "TEXT"],
+    ["last_run_seq", "INTEGER NOT NULL DEFAULT 0"],
+    ["agent_key_lc", "TEXT"],
+  ]);
+  ensureAgentKeyFolded(t);
   // V2-L13: start attributing new settlements at table creation. Old usage remains unattributed.
-  const sql = t.ctx.storage.sql;
   if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'usage_agent_daily'").toArray().length) {
     t.ctx.storage.transactionSync(() => {
       sql.exec(`CREATE TABLE IF NOT EXISTS usage_agent_daily (
@@ -340,48 +334,24 @@ export function ensureSql(t: Tenant): void {
   // before it gets it too: built once, one written row per existing row. Then one written row when a settlement
   // starts a row and one when pruning removes it. A revert must keep readUsageByAgent's `GROUP BY +agent_id`.
   sql.exec("CREATE INDEX IF NOT EXISTS idx_usage_agent_daily_agent_day ON usage_agent_daily (agent_id, day)");
-  const usageColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(usage_daily)").toArray();
-  if (!usageColumns.some(({ name }) => name === "cache_read_tokens")) {
-    t.ctx.storage.sql.exec("ALTER TABLE usage_daily ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0");
-  }
-  if (!usageColumns.some(({ name }) => name === "own_key_runs")) {
-    t.ctx.storage.sql.exec("ALTER TABLE usage_daily ADD COLUMN own_key_runs INTEGER NOT NULL DEFAULT 0");
-  }
-  if (!usageColumns.some(({ name }) => name === "agent_ms")) {
-    t.ctx.storage.sql.exec("ALTER TABLE usage_daily ADD COLUMN agent_ms INTEGER NOT NULL DEFAULT 0");
-  }
-  const profileColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(tenant_profile)").toArray();
-  if (!profileColumns.some(({ name }) => name === "default_model")) {
-    t.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN default_model TEXT");
-  }
+  ensureColumns(sql, "usage_daily", [
+    ["cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"],
+    ["own_key_runs", "INTEGER NOT NULL DEFAULT 0"],
+    ["agent_ms", "INTEGER NOT NULL DEFAULT 0"],
+  ]);
   // Internal billing (2026-12-01): existing tenants stay prepaid until an operator marks them.
-  if (!profileColumns.some(({ name }) => name === "billing_mode")) {
-    t.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN billing_mode TEXT NOT NULL DEFAULT 'prepaid'");
-  }
-  if (!profileColumns.some(({ name }) => name === "hard_monthly_cap")) {
-    t.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN hard_monthly_cap INTEGER NOT NULL DEFAULT 0");
-  }
-  if (!profileColumns.some(({ name }) => name === "limits_updated_at")) {
-    t.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN limits_updated_at INTEGER");
-  }
-  // #1445: a facade timer whose handler threw is retried at `retry_at`; its `due_at` (the occurrence) stays.
-  const timerColumns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(compat_timers)").toArray();
-  if (!timerColumns.some(({ name }) => name === "retry_at")) {
-    t.ctx.storage.sql.exec("ALTER TABLE compat_timers ADD COLUMN retry_at INTEGER");
-  }
-  t.adoptLegacyAutomationSchedules();
   // Browser billing (2026-12-02): null is the default cap (BROWSER_TENANT_SESSION_LIMIT_DEFAULT).
-  if (!profileColumns.some(({ name }) => name === "browser_session_limit")) {
-    t.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN browser_session_limit INTEGER");
-  }
-  // Get started (2026-12-02, V2-L20): when a run was first started with an API key or agent token. No backfill.
-  if (!profileColumns.some(({ name }) => name === "first_api_key_run_at")) {
-    t.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN first_api_key_run_at INTEGER");
-  }
-  // Which credential that first run used ('api_key' or 'agent_token'), for the ops new-customer alert.
-  if (!profileColumns.some(({ name }) => name === "first_api_key_run_credential")) {
-    t.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN first_api_key_run_credential TEXT");
-  }
+  // Get started (2026-12-02, V2-L20): first_api_key_run_at/credential (no backfill) and setup_state ('skipped' | 'done').
+  ensureColumns(sql, "tenant_profile", [
+    ["default_model", "TEXT"],
+    ["billing_mode", "TEXT NOT NULL DEFAULT 'prepaid'"],
+    ["hard_monthly_cap", "INTEGER NOT NULL DEFAULT 0"],
+    ["limits_updated_at", "INTEGER"],
+    ["browser_session_limit", "INTEGER"],
+    ["first_api_key_run_at", "INTEGER"],
+    ["first_api_key_run_credential", "TEXT"],
+    ["setup_state", "TEXT"],
+  ]);
   // An object that ran #1510's code alone kept the mark in KV: move it into the column once (the column wins when
   // both are set; an object runs one code version at a time and never goes back, so nothing writes the KV again).
   // `kv?`: SQLite-backed objects always have it; some unit-test storages don't.
@@ -389,18 +359,17 @@ export function ensureSql(t: Tenant): void {
   if (legacyMark) {
     if (typeof legacyMark.at === "number" && Number.isFinite(legacyMark.at)) {
       const credential = legacyMark.credential === "api_key" || legacyMark.credential === "agent_token" ? legacyMark.credential : null;
-      t.ctx.storage.sql.exec(
+      sql.exec(
         `UPDATE tenant_profile SET first_api_key_run_at = ?1, first_api_key_run_credential = ?2
            WHERE id = 1 AND first_api_key_run_at IS NULL`, legacyMark.at, credential,
       );
     }
     t.ctx.storage.kv.delete(LEGACY_FIRST_API_RUN_KV);
   }
-  // Get started (2026-12-02, V2-L20): 'skipped' or 'done' (PATCH /v2/settings), null before or once cleared.
-  if (!profileColumns.some(({ name }) => name === "setup_state")) {
-    t.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN setup_state TEXT");
-  }
-  t.ctx.storage.sql.exec(`
+  // #1445: a facade timer whose handler threw is retried at `retry_at`; its `due_at` (the occurrence) stays.
+  ensureColumns(sql, "compat_timers", [["retry_at", "INTEGER"]]);
+  adoptLegacyAutomationSchedules(t);
+  sql.exec(`
       CREATE TABLE IF NOT EXISTS ops_audit (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         at INTEGER NOT NULL,
@@ -416,7 +385,7 @@ export function ensureSql(t: Tenant): void {
         last_at INTEGER NOT NULL
       );
     `);
-  t.ensureOpsAggregates();
+  ensureOpsAggregates(t);
   t.schemaReady = true;
 }
 
@@ -428,9 +397,8 @@ export function ensureSql(t: Tenant): void {
  * after a rollback fills the rows the older code inserted without it. Folding runs in JavaScript, not SQLite's
  * lower() (ASCII only), so a backfilled row folds as a newly inserted one does.
  */
-export function ensureAgentKeyFolded(t: Tenant, hasColumn: boolean): void {
+export function ensureAgentKeyFolded(t: Tenant): void {
   const sql = t.ctx.storage.sql;
-  if (!hasColumn) sql.exec("ALTER TABLE agents_index ADD COLUMN agent_key_lc TEXT");
   sql.exec("CREATE INDEX IF NOT EXISTS idx_agents_key_lc ON agents_index(agent_key_lc)");
   const unfolded = sql.exec<{ id: string; agent_key: string }>(
     "SELECT id, agent_key FROM agents_index WHERE agent_key_lc IS NULL",
@@ -479,10 +447,10 @@ export async function alarm(t: Tenant): Promise<void> {
   t.alarmJobs.noteAlarmFired();
   // An alarm set by hand before the jobs existed (the release before 2026-12-02) finds no job rows: run both once,
   // as that alarm did; each reschedules itself if it has more to do.
-  if(t.alarmJobs.list().length===0 && t.readProfileOrNull()) {
+  if(t.alarmJobs.list().length===0 && readProfileOrNull(t)) {
     for(const id of TENANT_ALARM_JOBS) t.alarmJobs.pushSync({id,fn:id,time:Date.now(),retry:"retry"});
   }
-  await t.alarmJobs.runDue((job)=>t.runAlarmJob(job));
+  await t.alarmJobs.runDue((job)=>runAlarmJob(t, job));
 }
 
 export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutcome> {
@@ -490,10 +458,10 @@ export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutc
   t.runningJobs.set(id,null);
   let next:number|null;
   try {
-    if(id===TENANT_ABUSE_JOB) next=await t.abuseAlarm();
+    if(id===TENANT_ABUSE_JOB) next=await abuseAlarm(t);
     else if (id === AUTO_TOP_UP_JOB) next = await t.autoTopUp.run();
-    else if(id===TENANT_PENDING_COSTS_JOB) next=await t.resolvePendingCosts();
-    else if(id===TENANT_COMPAT_TIMERS_JOB) next=await t.fireCompatTimers();
+    else if(id===TENANT_PENDING_COSTS_JOB) next=await resolvePendingCosts(t);
+    else if(id===TENANT_COMPAT_TIMERS_JOB) next=await fireCompatTimers(t);
     else {
       console.error(JSON.stringify({ event: "tenant_alarm_job_unknown", jobId: job.id, fn: job.fn }));
       next=null;
