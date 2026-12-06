@@ -51,13 +51,6 @@
       ]
     },
     {
-      "kind": "harness",
-      "reason": "Only files an agent wrote can be downloaded (at Anthropic too); the mock model writes none.",
-      "cases": [
-        "beta.files.download"
-      ]
-    },
-    {
       "kind": "vendor-rejects",
       "reason": "Anthropic: `ids` is mutually exclusive with `page` and `limit` (the SDK's own docs); the example sends `ids` with `limit`",
       "cases": [
@@ -70,34 +63,9 @@
       "cases": [
         "beta.deployments.list#list-request-options-and-params-are-passed-correctly"
       ]
-    },
-    {
-      "kind": "camelrun",
-      "reason": "Downloading a skill version: camelRun keeps a skill's files as a /v2 skill (GET /v2/skills/<slug>).",
-      "cases": [
-        "beta.skills.versions.download"
-      ]
     }
   ],
   "openai": [
-    {
-      "kind": "harness",
-      "reason": "A session artifact exists only after a turn writes one; the conformance run has no model that writes files.",
-      "cases": [
-        "beta.agents.sessions.artifacts.retrieve",
-        "beta.agents.sessions.artifacts.delete",
-        "beta.agents.sessions.artifacts.content"
-      ]
-    },
-    {
-      "kind": "harness",
-      "reason": "A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does.",
-      "cases": [
-        "beta.agents.sessions.subagents.retrieve",
-        "beta.agents.sessions.subagents.items.list",
-        "beta.agents.sessions.subagents.turns.*"
-      ]
-    },
     {
       "kind": "vendor-rejects",
       "reason": "the example answers an approval request (`request_id`) that does not exist",

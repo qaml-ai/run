@@ -17,7 +17,7 @@ import {
   type EgressSecretsProps,
 } from "../lib/egress-secrets.ts";
 import { resolveEgressCredentials } from "../compat/vaults.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, installsPackages, systemPackages, type SandboxEnvBuildPhase, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, vmSizesSupported, vmStartInstance, type VmSize } from "../lib/vm-size.ts";
 

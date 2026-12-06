@@ -367,7 +367,8 @@
       "name": "VAULT_SECRET",
       "kind": "secret",
       "workers": [
-        "api"
+        "api",
+        "camelfs"
       ],
       "required": "required",
       "feature": "core",
@@ -378,6 +379,10 @@
         "api": {
           "required": true,
           "source": "AWS Secrets Manager camelrun/v2/production/worker (us-west-2)"
+        },
+        "camelfs": {
+          "required": true,
+          "source": "the same value as camelrun-v2-prod's (AWS Secrets Manager camelrun/v2/production/worker (us-west-2))"
         }
       }
     },
@@ -424,7 +429,8 @@
       "name": "CAMELFS_SIGNING_KEY",
       "kind": "secret",
       "workers": [
-        "api"
+        "api",
+        "camelfs"
       ],
       "required": "self-host",
       "feature": "workspaces",
@@ -435,6 +441,10 @@
         "api": {
           "required": true,
           "source": "AWS Secrets Manager camelrun/v2/production/worker (us-west-2)"
+        },
+        "camelfs": {
+          "required": true,
+          "source": "the same value as camelrun-v2-prod's (AWS Secrets Manager camelrun/v2/production/worker (us-west-2))"
         }
       }
     },
@@ -1593,7 +1603,8 @@
       "name": "BUILDER_CUTOVER_CREDIT_TENANT_ID",
       "kind": "var",
       "workers": [
-        "api"
+        "api",
+        "camelfs"
       ],
       "required": "internal",
       "feature": "first-party",
@@ -1604,6 +1615,10 @@
         "api": {
           "required": true,
           "source": "Cloudflare dashboard var (keep_vars)"
+        },
+        "camelfs": {
+          "required": true,
+          "source": "the same value as camelrun-v2-prod's (Cloudflare dashboard var (keep_vars))"
         }
       }
     },
@@ -1611,7 +1626,8 @@
       "name": "APP_RUNTIME_CREDIT_TENANT_IDS",
       "kind": "var",
       "workers": [
-        "api"
+        "api",
+        "camelfs"
       ],
       "required": "internal",
       "feature": "first-party",
@@ -1622,6 +1638,10 @@
         "api": {
           "required": true,
           "source": "Cloudflare dashboard var (keep_vars)"
+        },
+        "camelfs": {
+          "required": true,
+          "source": "the same value as camelrun-v2-prod's (Cloudflare dashboard var (keep_vars))"
         }
       }
     },

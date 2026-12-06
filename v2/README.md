@@ -72,7 +72,11 @@ pass now. `GET
 
 ## Production v2 route
 
-`worker/wrangler.production.jsonc` deploys `camelrun-v2-prod`. The ingress Worker
+`worker/wrangler.production.jsonc` deploys `camelrun-v2-prod`. camelFS's two Durable Objects
+(`CamelfsLineageDO`, `CamelfsContainerDO`) and the workspace container run in a second script,
+`camelrun-v2-prod-camelfs` (`worker/wrangler.production-camelfs.jsonc`, entry `worker/src/entry-camelfs.ts`), so their
+cold isolates load ~260 KiB instead of ~4.3 MB. The deploy ships it first. Moving the classes between the two scripts
+is a four-deploy Durable Object transfer: `docs/operations/do-script-split-runbook.md`. The ingress Worker
 (`ingress/`, on `run.camelai.com/*` and `agents.camelai.dev/*`) forwards `/v2`, the
 compatibility APIs, and `/mcp` (v2 Hosted MCP) to that Worker. Ingress serves the
 console and `/ops` and answers `410 V1_OPERATION_RETIRED` on `/v1` and `/clients`.
@@ -125,6 +129,7 @@ Build and check the release with the v2 package's pinned Wrangler:
 ```sh
 cd v2
 npm exec -- wrangler deploy --dry-run -c worker/wrangler.production.jsonc --outdir dist/production-worker
+npm exec -- wrangler deploy --dry-run -c worker/wrangler.production-camelfs.jsonc --outdir dist/production-camelfs
 ```
 
 Run the filesystem and VM smoke against the candidate container image

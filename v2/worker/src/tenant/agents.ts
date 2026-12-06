@@ -12,6 +12,13 @@ import { foldAgentKey, prefixRangeEnd } from "../lib/agent-key-prefix.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../browser.ts";
 import { ApiError, extractApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput, type AuthContext, type ProviderCredentials } from "../types.ts";
 import { type AgentIndexEntry, type AgentListEntry, type AgentListOptions, type AgentListPage, type PrepareAgentParams, type PreparedAgent, type SealedProviderRow, type TenantProfile, type VerifiedApiKey, extractAgentFeatureKeys, parsePaginationCursor } from "./shared.ts";
+import { ensureAbuseIdentity } from "./abuse.ts";
+import { readProfileOrNull, recordFirstApiKeyRun, requireProfile } from "./accounts.ts";
+import { compatPutSync } from "./compat.ts";
+import { findSealedProviderRow, openProviderCredentials, verifyAgentTokenSync, verifyApiKeySync } from "./keys.ts";
+import { starterModelSettings } from "./ledger.ts";
+import { readAgentFailures24h, readAgentStatusCounts } from "./ops.ts";
+import { ensureSql, neverInitialized } from "./runtime.ts";
 
 export const MAX_SLOT_RENEW_TTL_MS = 30 * 60_000;
 
@@ -22,7 +29,7 @@ export function pruneExpiredLeases(t: Tenant, now = Date.now()): void {
 }
 
 export function countBusyAgents(t: Tenant, now = Date.now()): number {
-  t.pruneExpiredLeases(now);
+  pruneExpiredLeases(t, now);
   const rows = t.ctx.storage.sql
     .exec<{ cnt: number }>(`SELECT COUNT(DISTINCT agent_id) AS cnt FROM active_leases`)
     .toArray();
@@ -33,7 +40,7 @@ export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId:
   const limit = profile?.concurrencyLimit ?? 25;
   const balanceUsd = profile?.balanceUsd ?? 0;
   const now = Date.now();
-  t.pruneExpiredLeases(now);
+  pruneExpiredLeases(t, now);
 
   const existingAgentLease = t.ctx.storage.sql
     .exec<{ run_id: string }>(
@@ -42,7 +49,7 @@ export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId:
     )
     .toArray();
 
-  const currentActive = t.countBusyAgents(now);
+  const currentActive = countBusyAgents(t, now);
   if (existingAgentLease.length === 0 && currentActive >= limit) {
     throw new ApiError(
       429,
@@ -65,7 +72,7 @@ export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId:
   return {
     acquired: true,
     balanceUsd,
-    active: t.countBusyAgents(now),
+    active: countBusyAgents(t, now),
     limit,
   };
 }
@@ -75,18 +82,18 @@ export async function acquireSlot(t: Tenant, runId: string, agentId: string, ttl
     prefetchedProvider?: { model: string; keyScope: string | null; credentials: ProviderCredentials | null };
   }> {
   try {
-    (await t.ensureAbuseIdentity()).assertAdmission();
+    (await ensureAbuseIdentity(t)).assertAdmission();
   } catch(error) {
     const api=extractApiError(error);
     if(api && api.status>=400 && api.status<500) throw error;
-    console.warn({event:"abuse_admission_fail_open",tenantId:t.readProfileOrNull()?.id,method:"acquireSlot"});
+    console.warn({event:"abuse_admission_fail_open",tenantId:readProfileOrNull(t)?.id,method:"acquireSlot"});
   }
-  const profile = t.readProfileOrNull();
-  const defaultModel = profile ? t.starterModelSettings(profile).defaultModel : concreteModelId("camelrun/default", t.env);
+  const profile = readProfileOrNull(t);
+  const defaultModel = profile ? starterModelSettings(t, profile).defaultModel : concreteModelId("camelrun/default", t.env);
   // A delayed turn needs the credential for its scope at execution time. Read it with the lease.
-  const prefetchedProvider = prefetchDefaultFor && await t.prefetchProvider(defaultModel, prefetchDefaultFor.keyScope);
+  const prefetchedProvider = prefetchDefaultFor && await prefetchProvider(t, defaultModel, prefetchDefaultFor.keyScope);
   return {
-    ...t.acquireSlotSync(profile, runId, agentId, ttlMs),
+    ...acquireSlotSync(t, profile, runId, agentId, ttlMs),
     defaultModel,
     ...(prefetchedProvider && { prefetchedProvider }),
   };
@@ -99,7 +106,7 @@ export async function acquireSlot(t: Tenant, runId: string, agentId: string, ttl
  * not stop it) and re-inserts a lease the pruner already dropped.
  */
 export async function renewSlot(t: Tenant, runId: string, agentId: string, ttlMs = 600_000): Promise<{ expiresAt: number }> {
-  t.ensureSql();
+  ensureSql(t);
   const now = Date.now();
   const tomb = t.ctx.storage.kv.get<number>(`slot_released:${runId}`);
   if (tomb !== undefined && tomb > now) return { expiresAt: now }; // released: a late renew must not resurrect it
@@ -131,9 +138,9 @@ export async function releaseSlot(
   runId: string,
   reportOpts?: ReleaseSlotReportOpts,
 ): Promise<ReleaseSlotResult> {
-  t.ensureSql();
+  ensureSql(t);
   const now = Date.now();
-  const canApplyReport = Boolean(reportOpts && !t.neverInitialized() && t.readProfileOrNull());
+  const canApplyReport = Boolean(reportOpts && !neverInitialized(t) && readProfileOrNull(t));
   let reportAckSeq: number | undefined;
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, runId);
@@ -160,16 +167,16 @@ export async function releaseSlot(
  * release never arrives; every close releases it, and deleting the agent drops all of its leases.
  */
 export async function acquireBrowserSessionLease(t: Tenant, agentId: string, sessionId: string, ttlMs: number): Promise<{ ok: boolean; open: number; limit: number }> {
-  t.ensureSql();
-  const limit = t.readProfileOrNull()?.browserSessionLimit ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT;
+  ensureSql(t);
+  const limit = readProfileOrNull(t)?.browserSessionLimit ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT;
   const now = Date.now();
   t.ctx.storage.sql.exec(`DELETE FROM browser_session_leases WHERE expires_at <= ?1`, now);
   const held = t.ctx.storage.sql
     .exec(`SELECT 1 FROM browser_session_leases WHERE agent_id = ?1 AND session_id = ?2`, agentId, sessionId)
     .toArray().length > 0;
-  const open = t.openBrowserSessionCount();
+  const open = openBrowserSessionCount(t);
   if (!held && open >= limit) {
-    console.info(JSON.stringify({ event: "browser_session_limit", tenantId: t.readProfileOrNull()?.id, agentId, open, limit }));
+    console.info(JSON.stringify({ event: "browser_session_limit", tenantId: readProfileOrNull(t)?.id, agentId, open, limit }));
     return { ok: false, open, limit };
   }
   t.ctx.storage.sql.exec(
@@ -177,19 +184,19 @@ export async function acquireBrowserSessionLease(t: Tenant, agentId: string, ses
        ON CONFLICT(agent_id, session_id) DO UPDATE SET expires_at = excluded.expires_at`,
     agentId, sessionId, now, now + Math.max(0, ttlMs),
   );
-  return { ok: true, open: t.openBrowserSessionCount(), limit };
+  return { ok: true, open: openBrowserSessionCount(t), limit };
 }
 
 export async function releaseBrowserSessionLease(t: Tenant, agentId: string, sessionId: string): Promise<void> {
-  t.ensureSql();
+  ensureSql(t);
   t.ctx.storage.sql.exec(`DELETE FROM browser_session_leases WHERE agent_id = ?1 AND session_id = ?2`, agentId, sessionId);
 }
 
 /** The tenant's open Chromium sessions (unexpired leases), across its agents. */
 export async function openBrowserSessions(t: Tenant): Promise<{ open: number; limit: number }> {
-  t.ensureSql();
+  ensureSql(t);
   t.ctx.storage.sql.exec(`DELETE FROM browser_session_leases WHERE expires_at <= ?1`, Date.now());
-  return { open: t.openBrowserSessionCount(), limit: t.readProfileOrNull()?.browserSessionLimit ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT };
+  return { open: openBrowserSessionCount(t), limit: readProfileOrNull(t)?.browserSessionLimit ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT };
 }
 
 export function openBrowserSessionCount(t: Tenant): number {
@@ -218,7 +225,7 @@ export async function claimTextRun(t: Tenant, key: string): Promise<void> {
 }
 
 export async function checkRateLimit(t: Tenant, bucketKey = "api", cost = 1): Promise<void> {
-  const profile = t.readProfileOrNull();
+  const profile = readProfileOrNull(t);
   const capacity = Math.max(10, profile?.rateLimitRpm ?? 600);
   const refillPerMs = capacity / 60_000;
   const now = Date.now();
@@ -277,10 +284,10 @@ export function normalizeDefinitionConfig(t: Tenant, config: AgentUpsertInput): 
 }
 
 export async function upsertDefinition(t: Tenant, slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
-  t.requireProfile();
-  const normalizedConfig = t.normalizeDefinitionConfig(config);
+  requireProfile(t);
+  const normalizedConfig = normalizeDefinitionConfig(t, config);
   // Stored with its header values sealed; the result carries them as given.
-  const stored = await sealConfigHeaders(t.env, t.requireProfile().id, normalizedConfig);
+  const stored = await sealConfigHeaders(t.env, requireProfile(t).id, normalizedConfig);
   const now = Date.now();
   t.ctx.storage.sql.exec(
     `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by)
@@ -292,7 +299,7 @@ export async function upsertDefinition(t: Tenant, slug: string, config: AgentUps
     now,
     headerSealState(stored),
   );
-  return { slug, config: await openConfigHeaders(t.env, t.requireProfile().id, stored), updatedAt: now };
+  return { slug, config: await openConfigHeaders(t.env, requireProfile(t).id, stored), updatedAt: now };
 }
 
 /**
@@ -301,7 +308,7 @@ export async function upsertDefinition(t: Tenant, slug: string, config: AgentUps
  * first (lazy migration, V2-L16), unless a write changed it meanwhile.
  */
 export async function definitionForRpc(t: Tenant, row: { slug: string; config_json: string; updated_at: number }): Promise<AgentUpsertInput> {
-  const tenantId = t.requireProfile().id;
+  const tenantId = requireProfile(t).id;
   const config = JSON.parse(row.config_json) as AgentUpsertInput;
   if (needsHeaderSealing(t.env, config)) {
     const sealed = await sealConfigHeaders(t.env, tenantId, config);
@@ -318,9 +325,9 @@ export async function definitionForRpc(t: Tenant, row: { slug: string; config_js
 
 /** `PUT /v2/definitions/:slug` with `If-None-Match: *` (V2-L22): an existing slug is `412 definition_exists`. */
 export async function createDefinition(t: Tenant, slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
-  t.requireProfile();
-  const normalizedConfig = t.normalizeDefinitionConfig(config);
-  const stored = await sealConfigHeaders(t.env, t.requireProfile().id, normalizedConfig);
+  requireProfile(t);
+  const normalizedConfig = normalizeDefinitionConfig(t, config);
+  const stored = await sealConfigHeaders(t.env, requireProfile(t).id, normalizedConfig);
   // The check and the insert run with no await between them, so two create-only PUTs for one slug get one 412.
   const existing = t.ctx.storage.sql.exec(`SELECT 1 FROM definitions WHERE slug = ?1 LIMIT 1`, slug).toArray();
   if (existing.length) throw new ApiError(412, "definition_exists", `Definition '${slug}' already exists`);
@@ -332,7 +339,7 @@ export async function createDefinition(t: Tenant, slug: string, config: AgentUps
     now,
     headerSealState(stored),
   );
-  return { slug, config: await openConfigHeaders(t.env, t.requireProfile().id, stored), updatedAt: now };
+  return { slug, config: await openConfigHeaders(t.env, requireProfile(t).id, stored), updatedAt: now };
 }
 
 export async function getDefinition(t: Tenant, slug: string): Promise<{
@@ -341,7 +348,7 @@ export async function getDefinition(t: Tenant, slug: string): Promise<{
     createdAt: number;
     updatedAt: number;
   } | null> {
-  if (!t.readProfileOrNull()) return null;
+  if (!readProfileOrNull(t)) return null;
   const row = t.ctx.storage.sql
     .exec<{ slug: string; config_json: string; created_at: number; updated_at: number }>(
       `SELECT slug, config_json, created_at, updated_at FROM definitions WHERE slug = ?1 LIMIT 1`,
@@ -351,7 +358,7 @@ export async function getDefinition(t: Tenant, slug: string): Promise<{
   if (!row) return null;
   return {
     slug: row.slug,
-    config: await t.definitionForRpc(row),
+    config: await definitionForRpc(t, row),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -360,7 +367,7 @@ export async function getDefinition(t: Tenant, slug: string): Promise<{
 export async function listDefinitions(t: Tenant): Promise<
     Array<{ slug: string; config: AgentUpsertInput; createdAt: number; updatedAt: number }>
   > {
-  t.requireProfile();
+  requireProfile(t);
   const rows = t.ctx.storage.sql
     .exec<{ slug: string; config_json: string; created_at: number; updated_at: number }>(
       `SELECT slug, config_json, created_at, updated_at FROM definitions ORDER BY slug ASC`,
@@ -368,14 +375,14 @@ export async function listDefinitions(t: Tenant): Promise<
     .toArray();
   return Promise.all(rows.map(async (r) => ({
     slug: r.slug,
-    config: await t.definitionForRpc(r),
+    config: await definitionForRpc(t, r),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   })));
 }
 
 export async function deleteDefinition(t: Tenant, slug: string): Promise<boolean> {
-  t.requireProfile();
+  requireProfile(t);
   const existing = t.ctx.storage.sql
     .exec<{ slug: string }>(`SELECT slug FROM definitions WHERE slug = ?1 LIMIT 1`, slug)
     .toArray();
@@ -421,9 +428,9 @@ export function resolveAgentSync(t: Tenant, profile: TenantProfile, idOrKey: str
 }
 
 export async function resolveAgent(t: Tenant, idOrKey: string): Promise<AgentIndexEntry | null> {
-  const profile = t.readProfileOrNull();
+  const profile = readProfileOrNull(t);
   if (!profile) return null;
-  return t.resolveAgentSync(profile, idOrKey);
+  return resolveAgentSync(t, profile, idOrKey);
 }
 
 /**
@@ -432,7 +439,7 @@ export async function resolveAgent(t: Tenant, idOrKey: string): Promise<AgentInd
  * inside one `transactionSync()`, plus pre-reads provider secret if `preacquireRunId` is set.
  */
 export async function authorizeAndPrepareAgent(t: Tenant, params: PrepareAgentParams): Promise<PreparedAgent> {
-  return t.prepareAgentUpsert(params, false);
+  return prepareAgentUpsert(t, params, false);
 }
 
 /**
@@ -441,17 +448,17 @@ export async function authorizeAndPrepareAgent(t: Tenant, params: PrepareAgentPa
  * so a Worker never asks an older TenantDO for create-only and gets an upsert.
  */
 export async function authorizeAndPrepareNewAgent(t: Tenant, params: PrepareAgentParams): Promise<PreparedAgent> {
-  return t.prepareAgentUpsert(params, true);
+  return prepareAgentUpsert(t, params, true);
 }
 
 export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, createOnly: boolean): Promise<PreparedAgent> {
-  const profile = t.neverInitialized() ? null : t.readProfileOrNull();
+  const profile = neverInitialized(t) ? null : readProfileOrNull(t);
   if (!profile) {
     throw new ApiError(401, "unauthorized", "Invalid API key");
   }
 
   if (params.credKind === "agent") {
-    const ok = t.verifyAgentTokenSync(
+    const ok = verifyAgentTokenSync(t, 
       profile,
       params.agentIdFromToken ?? "",
       params.tokenHash ?? "",
@@ -468,7 +475,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
   let allowAgentToken = true;
   let verifiedKey: VerifiedApiKey | null = null;
   if (params.credKind !== "admin") {
-    verifiedKey = t.verifyApiKeySync(profile, params.tokenHash ?? "");
+    verifiedKey = verifyApiKeySync(t, profile, params.tokenHash ?? "");
     if (!verifiedKey) {
       throw new ApiError(401, "unauthorized", "Invalid API key");
     }
@@ -480,7 +487,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     allowAgentToken = canReceiveAgentToken(callerAuth);
   }
 
-  const settings = t.starterModelSettings(profile, params.defaultModel);
+  const settings = starterModelSettings(t, profile, params.defaultModel);
   const txResult = t.ctx.storage.transactionSync(() => {
     let defCfg: AgentUpsertInput | null = null;
     if (params.input.definition) {
@@ -500,7 +507,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       defCfg = JSON.parse(defRow.config_json) as AgentUpsertInput;
     }
 
-    const existing = t.resolveAgentSync(profile, params.key);
+    const existing = resolveAgentSync(t, profile, params.key);
     if (createOnly && existing) throw new ApiError(412, "agent_exists", `Agent '${params.key}' already exists`);
     const created = !existing;
     if (created && !params.input.model && defCfg?.modelNeedsChoosing) {
@@ -597,18 +604,18 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     if (params.compatPut) {
       if (!created) throw new ApiError(409, "agent_exists", `Agent '${params.key}' already exists`);
       const c = params.compatPut;
-      t.compatPutSync(c.namespace, c.id, { ...c.doc, [c.agentIdField]: agentId }, c.parent);
+      compatPutSync(t, c.namespace, c.id, { ...c.doc, [c.agentIdField]: agentId }, c.parent);
     }
 
     let slotAcquired = false;
     let sealedProviderRow: SealedProviderRow | null = null;
 
     if (params.preacquireRunId) {
-      t.acquireSlotSync(profile, params.preacquireRunId, agentId);
+      acquireSlotSync(t, profile, params.preacquireRunId, agentId);
       slotAcquired = true;
       const lookup = getProviderLookupCandidates(t.env, concrete, keyScope);
       if (!lookup.isMock) {
-        sealedProviderRow = t.findSealedProviderRow(lookup.candidates, keyScope);
+        sealedProviderRow = findSealedProviderRow(t, lookup.candidates, keyScope);
       }
     }
 
@@ -629,7 +636,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       concrete,
     };
   });
-  if (txResult.slotAcquired && verifiedKey) t.recordFirstApiKeyRun(verifiedKey);
+  if (txResult.slotAcquired && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
 
   let prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
   if (params.preacquireRunId) {
@@ -637,7 +644,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     prefetchedProvider = {
       model: txResult.concrete,
       keyScope: txResult.keyScope,
-      credentials: row && await t.openProviderCredentials(row),
+      credentials: row && await openProviderCredentials(t, row),
     };
   }
 
@@ -674,28 +681,32 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
  * verifies credentials, enforces operation ACL, resolves agentId, optionally
  * pre-acquires a concurrency slot, and loads provider credentials in one TenantDO call.
  */
-export async function authorizeAndPrepareRun(t: Tenant, params: {
-    credKind: "tenant" | "agent" | "admin";
-    tokenHash?: string;
-    agentIdFromToken?: string;
-    idOrKey: string;
-    defaultModel: string;
-    keyScopeOverride?: string | null;
-    operation?: "read" | "run" | "input" | "admin";
-    includeProviderCredentials?: boolean;
-    preacquireRunId?: string;
-  }): Promise<{
-    auth: AuthContext;
-    agentId: string;
-    balanceUsd: number;
-    billing?: PlatformBilling;
-    slotAcquired: boolean;
-    prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
-    /** The run `preacquireRunId` is admitted (abuse controls), so the agent does not call `admitAbuseRun` again. */
-    runAdmitted?: true;
-    defaultModel?: string;
-  }> {
-  const profile = t.neverInitialized() ? null : t.readProfileOrNull();
+export interface AuthorizeAndPrepareRunParams {
+  credKind: "tenant" | "agent" | "admin";
+  tokenHash?: string;
+  agentIdFromToken?: string;
+  idOrKey: string;
+  defaultModel: string;
+  keyScopeOverride?: string | null;
+  operation?: "read" | "run" | "input" | "admin";
+  includeProviderCredentials?: boolean;
+  preacquireRunId?: string;
+}
+
+export interface AuthorizeAndPrepareRunResult {
+  auth: AuthContext;
+  agentId: string;
+  balanceUsd: number;
+  billing?: PlatformBilling;
+  slotAcquired: boolean;
+  prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
+  /** The run `preacquireRunId` is admitted (abuse controls), so the agent does not call `admitAbuseRun` again. */
+  runAdmitted?: true;
+  defaultModel?: string;
+}
+
+export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrepareRunParams): Promise<AuthorizeAndPrepareRunResult> {
+  const profile = neverInitialized(t) ? null : readProfileOrNull(t);
   if (!profile) {
     throw new ApiError(
       401,
@@ -710,14 +721,14 @@ export async function authorizeAndPrepareRun(t: Tenant, params: {
     // The HTTP boundary verifies the admin secret before making this RPC.
     auth = { kind: "admin", tenantId: profile.id, scopes: ["*"] };
   } else if (params.credKind === "tenant") {
-    verifiedKey = t.verifyApiKeySync(profile, params.tokenHash ?? "");
+    verifiedKey = verifyApiKeySync(t, profile, params.tokenHash ?? "");
     if (!verifiedKey) throw new ApiError(401, "unauthorized", "Invalid API key");
     auth = { kind: "tenant", ...verifiedKey.auth };
     if (params.operation) {
       assertScope(auth, `agent:${params.operation}`);
     }
   } else {
-    const verified = t.verifyAgentTokenSync(
+    const verified = verifyAgentTokenSync(t, 
       profile,
       params.agentIdFromToken ?? "",
       params.tokenHash ?? "",
@@ -742,12 +753,12 @@ export async function authorizeAndPrepareRun(t: Tenant, params: {
   let keyScope: string | null = null;
 
   if (auth.kind === "agent" && auth.agentId === params.idOrKey) {
-    const row = t.resolveAgentSync(profile, auth.agentId);
+    const row = resolveAgentSync(t, profile, auth.agentId);
     agentId = auth.agentId;
     model = row?.model ?? params.defaultModel;
     keyScope = row?.keyScope ?? null;
   } else {
-    const row = t.resolveAgentSync(profile, params.idOrKey);
+    const row = resolveAgentSync(t, profile, params.idOrKey);
     if (!row) {
       throw new ApiError(404, "agent_not_found", `Agent '${params.idOrKey}' not found`);
     }
@@ -758,7 +769,7 @@ export async function authorizeAndPrepareRun(t: Tenant, params: {
     model = row.model;
     keyScope = row.keyScope ?? null;
   }
-  const settings = t.starterModelSettings(profile, params.defaultModel);
+  const settings = starterModelSettings(t, profile, params.defaultModel);
   if (requestsDefaultModel(model)) model = settings.defaultModel;
   if (params.keyScopeOverride !== undefined) {
     keyScope = params.keyScopeOverride?.trim() || null;
@@ -768,20 +779,20 @@ export async function authorizeAndPrepareRun(t: Tenant, params: {
   // the slot: a refused run must not hold one.
   let runAdmitted = false;
   if (params.operation === "run" && params.preacquireRunId) {
-    (await t.ensureAbuseIdentity()).admitRun(params.preacquireRunId);
+    (await ensureAbuseIdentity(t)).admitRun(params.preacquireRunId);
     runAdmitted = true;
   }
   let slotAcquired = false;
   if (params.preacquireRunId) {
-    t.acquireSlotSync(profile, params.preacquireRunId, agentId);
-    if (runAdmitted && auth.kind === "agent") t.recordFirstApiKeyRun("agent_token");
-    else if (runAdmitted && verifiedKey) t.recordFirstApiKeyRun(verifiedKey);
+    acquireSlotSync(t, profile, params.preacquireRunId, agentId);
+    if (runAdmitted && auth.kind === "agent") recordFirstApiKeyRun(t, "agent_token");
+    else if (runAdmitted && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
     slotAcquired = true;
   }
 
   const wantProvider = params.includeProviderCredentials ?? Boolean(params.preacquireRunId);
   const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
-  const prefetchedProvider = wantProvider ? await t.prefetchProvider(concrete, keyScope) : undefined;
+  const prefetchedProvider = wantProvider ? await prefetchProvider(t, concrete, keyScope) : undefined;
 
   return {
     auth,
@@ -801,8 +812,8 @@ export async function authorizeAndPrepareRun(t: Tenant, params: {
 
 export async function prefetchProvider(t: Tenant, model: string, keyScope: string | null) {
   const lookup = getProviderLookupCandidates(t.env, model, keyScope);
-  const row = lookup.isMock ? null : t.findSealedProviderRow(lookup.candidates, keyScope);
-  return { model, keyScope, credentials: row && await t.openProviderCredentials(row) };
+  const row = lookup.isMock ? null : findSealedProviderRow(t, lookup.candidates, keyScope);
+  return { model, keyScope, credentials: row && await openProviderCredentials(t, row) };
 }
 
 export async function upsertAgentIndex(t: Tenant, entry: {
@@ -816,7 +827,7 @@ export async function upsertAgentIndex(t: Tenant, entry: {
     branch: string;
     definitionSlug: string | null;
   }): Promise<void> {
-  t.requireProfile();
+  requireProfile(t);
   const now = Date.now();
   t.ctx.storage.sql.exec(
     `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, created_at, updated_at, agent_key_lc)
@@ -844,7 +855,7 @@ export async function upsertAgentIndex(t: Tenant, entry: {
 }
 
 export async function updateAgentModel(t: Tenant, agentId: string, model: string, revision: number, keyScope?: string | null): Promise<void> {
-  t.requireProfile();
+  requireProfile(t);
   if (keyScope !== undefined) {
     t.ctx.storage.sql.exec(
       "UPDATE agents_index SET model = ?1, model_revision = ?2, key_scope = ?3 WHERE id = ?4 AND model_revision <= ?2",
@@ -864,7 +875,7 @@ export async function updateAgentModel(t: Tenant, agentId: string, model: string
 }
 
 export async function updateAgentRepo(t: Tenant, agentId: string, repoId: string | null, branch: string): Promise<void> {
-  if (!t.readProfileOrNull()) return;
+  if (!readProfileOrNull(t)) return;
   t.ctx.storage.sql.exec(
     `UPDATE agents_index SET repo_id = ?1, branch = ?2, updated_at = ?3 WHERE id = ?4`,
     repoId,
@@ -909,7 +920,7 @@ function applyRunReportsSync(t: Tenant, agentId: string, reports: RunReport[], n
 }
 
 export async function reportRunStates(t: Tenant, agentId: string, reports: RunReport[]): Promise<void> {
-  if (!Array.isArray(reports) || !reports.length || reports.length > 50 || t.neverInitialized() || !t.readProfileOrNull()) return;
+  if (!Array.isArray(reports) || !reports.length || reports.length > 50 || neverInitialized(t) || !readProfileOrNull(t)) return;
   const validReports = reports.filter(isRunReport);
   if (!validReports.length) return;
   t.ctx.storage.transactionSync(() => {
@@ -918,9 +929,9 @@ export async function reportRunStates(t: Tenant, agentId: string, reports: RunRe
 }
 
 export async function listAgents(t: Tenant, opts?: AgentListOptions): Promise<AgentListEntry[] | AgentListPage> {
-  const { defaultModel } = t.starterModelSettings(t.requireProfile());
+  const { defaultModel } = starterModelSettings(t, requireProfile(t));
   const now = Date.now();
-  t.pruneExpiredLeases(now);
+  pruneExpiredLeases(t, now);
   const activeRows = t.ctx.storage.sql
     .exec<{ agent_id: string }>(`SELECT DISTINCT agent_id FROM active_leases WHERE expires_at > ?1`, now)
     .toArray();
@@ -1022,7 +1033,7 @@ export async function listAgents(t: Tenant, opts?: AgentListOptions): Promise<Ag
     .toArray();
 
   // Include the account-wide failure counts even on filtered pages (V2-L19).
-  const { counts, failures24h } = t.readAgentFailures24h();
+  const { counts, failures24h } = readAgentFailures24h(t);
   const agents = rows.map(row => ({ ...mapRow(row), failedRuns24h: counts.get(row.id) ?? 0 }));
   const nextOffset = offset + agents.length;
   return {
@@ -1035,11 +1046,11 @@ export async function listAgents(t: Tenant, opts?: AgentListOptions): Promise<Ag
 
 export async function listAgentsView(t: Tenant) {
   const agents = await t.listAgents();
-  const { counts, failures24h } = t.readAgentFailures24h();
+  const { counts, failures24h } = readAgentFailures24h(t);
   return {
     agents: agents.map(agent => ({ ...agent, failedRuns24h: counts.get(agent.id) ?? 0 })),
     failures24h,
-    counts: t.readAgentStatusCounts(),
+    counts: readAgentStatusCounts(t),
   };
 }
 
@@ -1048,8 +1059,8 @@ export async function listAgentsView(t: Tenant) {
  * (agent-deletion.ts), so no channel sends turns to an agent that refuses them, and again when its index entry goes.
  */
 export async function disableAgentChannels(t: Tenant, agentId: string): Promise<void> {
-  if (!t.readProfileOrNull()) return;
-  t.disableAgentChannelsSync(agentId);
+  if (!readProfileOrNull(t)) return;
+  disableAgentChannelsSync(t, agentId);
 }
 
 export function disableAgentChannelsSync(t: Tenant, agentId: string): void {
@@ -1057,13 +1068,13 @@ export function disableAgentChannelsSync(t: Tenant, agentId: string): void {
 }
 
 export async function deleteAgentIndex(t: Tenant, agentId: string): Promise<void> {
-  if (!t.readProfileOrNull()) return;
+  if (!readProfileOrNull(t)) return;
   t.ctx.storage.transactionSync(() => {
     const sql = t.ctx.storage.sql;
     sql.exec("DELETE FROM agents_index WHERE id = ?", agentId);
     sql.exec("DELETE FROM agent_run_failures WHERE agent_id = ?", agentId);
     // A channel that answered as this agent stops, and says why (#1388). Its ChannelDO learns it at its next message.
-    t.disableAgentChannelsSync(agentId);
+    disableAgentChannelsSync(t, agentId);
     // The agent's browser sessions were closed. Drop any lease whose release never arrived.
     sql.exec("DELETE FROM browser_session_leases WHERE agent_id = ?", agentId);
   });

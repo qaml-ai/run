@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseJsonc } from "../scripts/check-worker-config.ts";
+import { stepConfig } from "../scripts/do-split-configs.mjs";
 
 const v2 = fileURLToPath(new URL("..", import.meta.url));
 const repo = join(v2, "..");
@@ -116,7 +117,7 @@ function section(markdown: string, anchor: string): string | undefined {
 
 const BINDING_LISTS = ["services", "analytics_engine_datasets", "r2_buckets", "kv_namespaces", "d1_databases", "hyperdrive", "vectorize", "workflows", "send_email", "dispatch_namespaces", "mtls_certificates", "secrets_store_secrets", "pipelines"];
 const BINDING_OBJECTS = ["ai", "browser", "images", "assets", "version_metadata"];
-const NOT_BINDINGS = new Set(["$schema", "name", "main", "minify", "compatibility_date", "compatibility_flags", "vars", "account_id", "keep_vars", "workers_dev", "preview_urls", "routes", "route", "observability", "migrations", "containers", "rules", "no_bundle", "find_additional_modules", "base_dir", "limits", "logpush", "placement", "triggers", "build", "dev", "upload_source_maps", "tail_consumers", "durable_objects", "queues"]);
+const NOT_BINDINGS = new Set(["$schema", "name", "main", "minify", "compatibility_date", "compatibility_flags", "vars", "account_id", "keep_vars", "workers_dev", "preview_urls", "routes", "route", "observability", "migrations", "exports", "containers", "rules", "no_bundle", "find_additional_modules", "base_dir", "limits", "logpush", "placement", "triggers", "build", "dev", "upload_source_maps", "tail_consumers", "durable_objects", "queues"]);
 
 /** Var names and binding names a wrangler config declares; throws on a top-level key this test does not know. */
 export function declaredNames(config: Record<string, unknown>, file: string): { vars: string[]; bindings: string[] } {
@@ -224,17 +225,28 @@ describe("example configs (wrangler.example.jsonc) match production", () => {
   for (const [example, production] of pairs) {
     it(`${example} has ${production}'s runtime, bindings, Durable Objects, migrations, containers and vars`, () => {
       const ex = configOf(example);
-      const prod = configOf(production);
+      // Production runs camelFS's Durable Objects in a second script (wrangler.production-camelfs.jsonc) and declares
+      // its classes with `exports`; the example is one script with `migrations`. It is compared with production as one
+      // script: the DO transfer's f1 config (scripts/do-split-configs.mjs), and by its classes, not their declaration.
+      const split = production === "worker/wrangler.production.jsonc";
+      const prod = split ? stepConfig("f1", configOf(production), configOf("worker/wrangler.production-camelfs.jsonc")).config : configOf(production);
       assert.equal(ex.account_id, undefined, `${example} must not name an account`);
-      for (const key of ["main", "compatibility_date", "compatibility_flags", "migrations", "rules", "limits", "assets"]) {
+      for (const key of ["main", "compatibility_date", "compatibility_flags", ...(split ? [] : ["migrations"]), "rules", "limits", "assets"]) {
         assert.deepEqual(ex[key], prod[key], `${example}: ${key} differs from ${production}`);
+      }
+      if (split) {
+        const migrated = ((ex.migrations ?? []) as Array<{ new_sqlite_classes?: string[] }>).flatMap((m) => m.new_sqlite_classes ?? []).sort();
+        const live = Object.entries((prod.exports ?? {}) as Record<string, { type?: string; state?: string; storage?: string }>)
+          .filter(([, e]) => e.type === "durable-object" && (e.state ?? "created") === "created" && e.storage === "sqlite").map(([c]) => c).sort();
+        assert.deepEqual(migrated, live, `${example}: its migrated classes differ from ${production}'s Durable Object classes`);
       }
       assert.deepEqual(declaredNames(ex, example).bindings.sort(), declaredNames(prod, production).bindings.sort(), `${example}: bindings differ`);
       const dos = (c: Record<string, unknown>) => (c.durable_objects as { bindings?: unknown[]; code_update_strategy?: unknown } | undefined);
       assert.deepEqual(dos(ex)?.bindings, dos(prod)?.bindings, `${example}: durable_objects.bindings differ`);
       assert.deepEqual(dos(ex)?.code_update_strategy, dos(prod)?.code_update_strategy, `${example}: code_update_strategy differs`);
+      // Not the name, nor the image: production pins the deployed image by digest (the example builds the Dockerfile).
       const containers = (c: Record<string, unknown>) =>
-        ((c.containers ?? []) as Array<Record<string, unknown>>).map(({ name: _name, ...rest }) => rest);
+        ((c.containers ?? []) as Array<Record<string, unknown>>).map(({ name: _name, images: _images, ...rest }) => rest);
       assert.deepEqual(containers(ex), containers(prod), `${example}: containers differ (other than name)`);
       // Every production var an operator outside camelAI needs is in the example (camelAI-only ones are not).
       const exVars = Object.keys((ex.vars ?? {}) as object);
