@@ -1052,10 +1052,10 @@
       "note": "Turnstile widget site key (public)",
       "production": {
         "api": {
-          "pending": "set on 2026-12-01; make required once signup depends on Turnstile"
+          "required": true
         },
         "ingress": {
-          "pending": "set on 2026-12-01; make required once signup depends on Turnstile"
+          "required": true
         }
       }
     },
@@ -1073,10 +1073,10 @@
       "note": "Turnstile widget secret; without both keys challenges are skipped (logged turnstile_unconfigured)",
       "production": {
         "api": {
-          "pending": "set on 2026-12-01; make required once signup depends on Turnstile"
+          "required": true
         },
         "ingress": {
-          "pending": "set on 2026-12-01; make required once signup depends on Turnstile"
+          "required": true
         }
       }
     },

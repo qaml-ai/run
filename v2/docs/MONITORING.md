@@ -40,7 +40,6 @@ Production on 2026-12-01 has every required name. These are pending: they warn n
 | prod | `EXA_API_KEY` | missing (account out of credit); search falls through to Brave | the Exa account has credit again |
 | prod | `CONSOLE_SESSION_SECRET` | missing: scan login on this Worker stays off although `SCAN_LOGIN_*` are set | scan login is meant to work |
 | prod | `GEMINI_API_KEY` | set | `gemini/*` is offered on platform credit |
-| prod, ingress | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET` | set | signup depends on Turnstile |
 
 Set but unread (remove when convenient): prod `CAMELFS_INTERNAL_SECRET`, `CAMELFS_SELF_URL`, `DEFAULT_AGENT_ENGINE`,
 `CAMELFS_URL` (test-only); ingress `LEGACY_*` (9 vars), `SCAN_LOGIN_IPS`, `SCAN_LOGIN_SECRET`.
