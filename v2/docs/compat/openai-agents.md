@@ -4,7 +4,7 @@ camelRun serves OpenAI's hosted Agents API (beta `agents=v1`, `client.beta.agent
 `https://run.camelai.com/openai/v1`. A program written for it changes two things:
 
 <!-- conformance:start -->
-**Measured compatibility:** OpenAI Agents API: 72/88 (81.8%). The vendors' own SDK tests (`openai` 7.69.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
+**Measured compatibility:** OpenAI Agents API: 85/88 (96.6%). The vendors' own SDK tests (`openai` 7.69.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
 <!-- conformance:end -->
 
 ```ts
