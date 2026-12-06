@@ -18,7 +18,7 @@ import {
   type CoreHistoryStore,
   type HistoryCtx,
 } from "./history-stores.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type AuthContext, type Env } from "./types.ts";
 
 type C = Context<{ Bindings: Env }>;
