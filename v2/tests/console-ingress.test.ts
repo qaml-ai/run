@@ -841,3 +841,49 @@ test("malformed cr_oauth_next cookie (%ZZ) on GitHub and Google callbacks does n
   assert.equal(googleRes.status, 302);
   assert.match(googleRes.headers.get("location") ?? "", /^\/console\/sign-in\?error=/);
 });
+
+test("a stale provider callback leaves the newer sign-in's cookies alone and lets a signed-in browser continue", async () => {
+  const ASSETS = createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } });
+  const env = {
+    ASSETS,
+    CONSOLE_SESSION_SECRET: SESSION_SECRET,
+    ADMIN_SECRET,
+    GITHUB_CLIENT_ID: "gh_id",
+    GITHUB_CLIENT_SECRET: "gh_sec",
+    GOOGLE_CLIENT_ID: "goog_id",
+    GOOGLE_CLIENT_SECRET: "goog_sec",
+    ...CAMELAI_INGRESS, V2: { fetch: async () => Response.json({ ok: true }) },
+  };
+  const next = "/oauth/authorize?client_id=mcp_x&state=s";
+  const nextCookie = `cr_oauth_next=${encodeURIComponent(next)}`;
+
+  for (const [path, stateCookie] of [
+    ["/console/auth/callback", "cr_oauth_state=newer"],
+    ["/console/auth/google/callback", "cr_google_oauth=newer.nonce.verifier"],
+  ] as const) {
+    // An older attempt finishing after a newer one started (a second tab, a re-run `codex mcp login`).
+    const stale = await worker.fetch(
+      new Request(`https://run.camelai.com${path}?code=c&state=older`, { headers: { Cookie: `${stateCookie}; ${nextCookie}` } }),
+      env,
+    );
+    assert.equal(stale.status, 302);
+    const location = new URL(stale.headers.get("location")!, "https://run.camelai.com");
+    assert.equal(location.pathname, "/console/sign-in");
+    assert.equal(location.searchParams.get("next"), next);
+    assert.deepEqual(getSetCookies(stale), [], "the newer flow's state, next and signup cookies stay");
+
+    // The back button after a finished sign-in: no flow cookies left, but the browser is signed in.
+    const session = await sealConsoleSession({ tenantId: "tnt_1", apiKey: "cr_live_tnt_1.a_b", exp: Date.now() + 60_000 }, SESSION_SECRET);
+    const signedIn = await worker.fetch(
+      new Request(`https://run.camelai.com${path}?code=c&state=older`, { headers: { Cookie: `cr_console=${session}` } }),
+      env,
+    );
+    assert.equal(signedIn.status, 302);
+    assert.equal(signedIn.headers.get("location"), "/console/");
+    const signedInWithNext = await worker.fetch(
+      new Request(`https://run.camelai.com${path}?code=c&state=older`, { headers: { Cookie: `cr_console=${session}; ${stateCookie}; ${nextCookie}` } }),
+      env,
+    );
+    assert.equal(signedInWithNext.headers.get("location"), next);
+  }
+});

@@ -44,12 +44,14 @@ const SIGNUP_COOKIE = "cr_oauth_signup";
  * Google account, a fresh sign-in after leaving the page, email) resumes the consent screen instead of the dashboard.
  */
 const PENDING_AUTHORIZE_COOKIE = "cr_oauth_pending";
-const PENDING_AUTHORIZE_TTL_SECONDS = 15 * 60;
+// As long as a provider sign-in may take (OAUTH_STATE_TTL_SECONDS): a consent must outlive the sign-in it resumes.
+const PENDING_AUTHORIZE_TTL_SECONDS = 30 * 60;
 const PENDING_AUTHORIZE_PATH = "/console/auth";
 /** Browsers drop cookies over ~4 KB; an authorize request too long to remember just keeps the old behaviour. */
 const PENDING_AUTHORIZE_MAX_VALUE = 3800;
 const CONSOLE_HEADER = "x-agent-runtime-console";
-const OAUTH_STATE_TTL_SECONDS = 600;
+// Long enough to create a Google or GitHub account (and pass its 2FA) in the middle of a sign-in.
+const OAUTH_STATE_TTL_SECONDS = 1800;
 const GOOGLE_DEFAULT_ISSUER = "https://accounts.google.com";
 
 const encoder = new TextEncoder();
@@ -187,7 +189,7 @@ function authorizeNext(raw: string | undefined): string | undefined {
 }
 
 /**
- * Sealed (AES-GCM, so neither readable nor forgeable by a sibling host), HttpOnly, 15 minutes, and only ever an
+ * Sealed (AES-GCM, so neither readable nor forgeable by a sibling host), HttpOnly, 30 minutes, and only ever an
  * `/oauth/authorize?…` path on this origin. `/oauth/authorize` validates the client, redirect URI and PKCE again and
  * still asks for consent, so resuming never grants anything by itself. Null when it cannot be stored.
  */
@@ -439,6 +441,20 @@ function failAuthRedirect(message: string, setCookies: string[] = [], next?: str
   return redirectWithCookies(`/console/sign-in?${query}`, setCookies);
 }
 
+/**
+ * A provider callback whose `state` is not this browser's current flow: the back button, a second tab, an older
+ * attempt finishing after a newer one started (re-running `codex mcp login`, double-clicking Continue with Google),
+ * or a flow older than the state cookie. It must not touch the newer flow's cookies (provider state, `next`, signup,
+ * and the pending MCP/OAuth consent), or that flow fails as well. A browser that is already signed in carries on to
+ * where it was going instead of seeing a sign-in error; one that isn't keeps the consent it was on the way to.
+ */
+async function staleOAuthCallback(request: Request, env: ConsoleEnv, next: string | undefined): Promise<Response> {
+  const resume = next ?? await openPendingAuthorize(parseCookies(request.headers.get("cookie")), env.CONSOLE_SESSION_SECRET!);
+  const session = await readConsoleSessionFromRequest(request, env);
+  if (session) return redirectWithCookies(resume ?? "/console/");
+  return failAuthRedirect("Sign-in expired or was tampered with; try again", [], resume);
+}
+
 class GitHubVerificationUnavailable extends Error {}
 
 async function fetchGitHubJson<T>(url: string, headers: Record<string, string>, description: string): Promise<T> {
@@ -645,7 +661,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const signupContext = await openOAuthSignup(reqCookies[SIGNUP_COOKIE], env.CONSOLE_SESSION_SECRET!, "github", state);
 
     if (!state || !expected || !constantTimeEqual(state, expected)) {
-      return failAuthRedirect("Sign-in expired or was tampered with; try again", clear, next);
+      return staleOAuthCallback(request, env, next);
     }
     if (!code) {
       return failAuthRedirect("GitHub sign-in was cancelled", clear, next);
@@ -825,7 +841,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const signupContext = await openOAuthSignup(reqCookies[SIGNUP_COOKIE], env.CONSOLE_SESSION_SECRET!, "google", state);
 
     if (!state || !expected || !nonce || !verifier || !constantTimeEqual(state, expected)) {
-      return failAuthRedirect("Sign-in expired or was tampered with; try again", clear, next);
+      return staleOAuthCallback(request, env, next);
     }
     if (!code) {
       return failAuthRedirect("Google sign-in was cancelled", clear, next);
