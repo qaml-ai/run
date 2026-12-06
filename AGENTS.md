@@ -6,7 +6,7 @@ Cloudflare Containers. The agent loop is pi-durable (`@earendil-works/pi-*` from
 and workspace shells) runs natively on Cloudflare since 2026-11-25. The Node/Postgres/ECS v1 backend was deleted on
 2026-11-21. Main is production, and PRs go to `next`: `main` only fast-forwards to a `next` commit whose full CI run
 passed (`promote.yml`), and then `.github/workflows/deploy.yml` deploys the v2 Workers (`camelrun-v2-prod`, ingress,
-svg-renderer, codemode-sandbox) and, when changed, the camelFS container image. Every commit on next must be
+ops-mcp, svg-renderer, codemode-sandbox) and, when changed, the camelFS container image. Every commit on next must be
 deployable. Test before merging. See [docs/operations/ci-next-branch.md](docs/operations/ci-next-branch.md).
 
 ## Build and test

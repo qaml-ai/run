@@ -8,5 +8,5 @@ route and no secrets. `/SKILL.md` and `/llms-full.txt` are now static assets in 
 two documents, the ingress bundle is much smaller and every cold ingress request starts sooner.
 
 Config changes: a new Worker, `camelrun-v2-ops-mcp` (`v2/ops-mcp/wrangler.example.jsonc`, binding `V2` to the API
-Worker), deployed before the ingress; the ingress gains the `OPS_MCP` service binding and drops its Text module rule.
+Worker), which `.github/workflows/deploy.yml` deploys before the ingress (force input `deploy_ops_mcp`); the ingress gains the `OPS_MCP` service binding and drops its Text module rule.
 Without `OPS_MCP`, `/ops/mcp` and `/ops/scan-login/mcp` answer `503` (`ops_mcp_unconfigured`).
