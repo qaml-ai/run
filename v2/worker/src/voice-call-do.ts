@@ -10,7 +10,7 @@ import { getAgentStub } from "./agent/shared.ts";
 import { logSettlementFailure } from "./settlement.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { platformCreditReserve } from "./tenant/shared.ts";
-import { ApiError, type Env, type RpcStub } from "./types.ts";
+import { ApiError, extractApiError, type Env, type RpcStub, type RunRecord } from "./types.ts";
 import { enqueueWebhookEvent } from "./webhooks.ts";
 import {
   elevenlabsCalls,
@@ -43,7 +43,22 @@ import {
 
 type Ending = { reason: string; detail?: string };
 type ToolAnswer = { ok: true } | { reply: string } | { error: string };
-type Ask = { n: number; started: number; request: string; tool?: string; pending: boolean };
+type Ask = {
+  n: number;
+  started: number;
+  request: string;
+  tool?: string;
+  pending: boolean;
+  agentRunId?: string;
+  accountedCostUsd?: number;
+};
+type AskRunSnapshot = {
+  runId?: string;
+  terminal: boolean;
+  outcome?: "ok" | "error";
+  reply: string;
+  costUsd: number;
+};
 type VoiceCharge = {
   key: string;
   startedAt: number;
@@ -133,6 +148,8 @@ export const NOTE_MS = 10_000;
 export const NOTE_RETRY_MS = 15_000;
 export const ENDING_RETRY_MS = 10_000;
 export const CHARGE_RETRY_MS = 10_000;
+export const ASK_RECOVERY_MS = 10_000;
+export const ASK_WATCHDOG_MS = 15_000;
 export const ALARM_ERROR_RETRY_MS = 15_000;
 const MAX_ENDED_NOTE_RETRIES = 3;
 const ELEVEN_SETTLEMENT_KEYS = ["eleven-charge", "eleven-reconcile-charge", "eleven-reconcile-refund"] as const;
@@ -182,11 +199,43 @@ function computeVoiceCost(
   );
 }
 
+function snapshotAskRun(run: { id?: string; status?: string; text?: string; usage?: { costUsd?: unknown } }): AskRunSnapshot {
+  const rawCost = Number(run.usage?.costUsd ?? 0);
+  const costUsd = Number.isFinite(rawCost) && rawCost > 0 ? rawCost : 0;
+  if (run.status === "completed") {
+    return {
+      runId: run.id,
+      terminal: true,
+      outcome: "ok",
+      reply: (run.text ?? "").slice(0, 4000).trim(),
+      costUsd,
+    };
+  }
+  if (run.status === "failed" || run.status === "cancelled" || run.status === "input_required") {
+    return {
+      runId: run.id,
+      terminal: true,
+      outcome: "error",
+      reply: "",
+      costUsd,
+    };
+  }
+  return {
+    runId: run.id,
+    terminal: false,
+    reply: "",
+    costUsd,
+  };
+}
+
 export class VoiceCallDO extends DurableObject<Env> {
   private readonly serial = createSerializer().run;
   private sideband?: Sideband;
   private readonly answers = new Map<number, PromiseWithResolvers<ToolAnswer>>();
   private readonly running = new Map<number, AbortController>();
+  private readonly responseStarts = new Map<string, number>();
+  private pendingChargeWrites = 0;
+  private chargeWriteSeq = 0;
 
   private background(fn: () => Promise<unknown>): void {
     this.ctx.waitUntil(this.serial(fn).catch(() => console.error("voice_call_operation_failed")));
@@ -578,27 +627,46 @@ export class VoiceCallDO extends DurableObject<Env> {
 
   private sidebandEvents(): SidebandEvents {
     return {
-      responseStarted: (id) =>
-        this.background(async () => {
-          await this.ctx.storage.put(`response-start:${id}`, Date.now());
-        }),
-      responseDone: (id, outcome) =>
-        this.background(async () => {
-          const row = await this.readRow();
-          const at = Date.now();
-          await this.persistAndSettle(
-            row,
-            `charge:${id}`,
-            async () => ({
-              key: `voice_realtime:${row.call.id}:${id}`,
-              startedAt: (await this.ctx.storage.get<number>(`response-start:${id}`)) ?? at,
-              at,
-              usage: outcome.usage,
-              audioSeconds: outcome.usage.outputAudio / 20,
-            }),
-            (rec) => this.commitSettlement(row, `charge:${id}`, rec),
-          );
-        }),
+      responseStarted: (id) => {
+        const at = Date.now();
+        this.responseStarts.set(id, at);
+        this.ctx.waitUntil(
+          this.ctx.storage.put(`response-start:${id}`, at).catch(() => console.error("voice_call_operation_failed")),
+        );
+      },
+      responseDone: (id, outcome) => {
+        const at = Date.now();
+        const memStartedAt = this.responseStarts.get(id);
+        this.pendingChargeWrites++;
+        this.chargeWriteSeq++;
+        const persist = (async () => {
+          try {
+            return await this.persistResponseCharge(id, outcome.usage, at, memStartedAt);
+          } finally {
+            this.pendingChargeWrites--;
+          }
+        })();
+        this.ctx.waitUntil(
+          persist
+            .then((persisted) => {
+              if (!persisted) return;
+              return this.serial(async () => {
+                const row = await this.ctx.storage.get<Row>("call");
+                if (!row) return;
+                const chargeKey = `charge:${id}`;
+                const charge = await this.ctx.storage.get<VoiceCharge>(chargeKey);
+                if (!charge) return;
+                try {
+                  await this.commitSettlement(row, chargeKey, charge);
+                } catch (error) {
+                  await this.arm(row).catch(() => {});
+                  throw error;
+                }
+              });
+            })
+            .catch(() => console.error("voice_call_operation_failed")),
+        );
+      },
       heard: (id, text, seconds) =>
         this.background(async () => {
           const row = await this.readRow();
@@ -828,6 +896,47 @@ export class VoiceCallDO extends DurableObject<Env> {
     row.elevenDeadlineSettled = opts.deadlineSettled;
   }
 
+  private async ensureAlarmBy(deadline: number): Promise<void> {
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > deadline) {
+      await this.ctx.storage.setAlarm(deadline);
+    }
+  }
+
+  private async persistResponseCharge(
+    id: string,
+    usage: RealtimeUsage,
+    at: number,
+    memStartedAt?: number,
+  ): Promise<boolean> {
+    const chargeKey = `charge:${id}`;
+    const responseKey = `response:${id}`;
+    const startKey = `response-start:${id}`;
+    const [settled, existing, row, storedStartAt] = await Promise.all([
+      this.ctx.storage.get(responseKey),
+      this.ctx.storage.get<VoiceCharge>(chargeKey),
+      this.ctx.storage.get<Row>("call"),
+      memStartedAt !== undefined ? Promise.resolve(memStartedAt) : this.ctx.storage.get<number>(startKey),
+    ]);
+    if (settled) {
+      this.responseStarts.delete(id);
+      return false;
+    }
+    if (!existing) {
+      if (!row) return false;
+      const record: VoiceCharge = {
+        key: `voice_realtime:${row.call.id}:${id}`,
+        startedAt: storedStartAt ?? at,
+        at,
+        usage,
+        audioSeconds: usage.outputAudio / 20,
+      };
+      await this.ctx.storage.put(chargeKey, record);
+    }
+    await this.ensureAlarmBy(at + CHARGE_RETRY_MS);
+    return true;
+  }
+
   private async persistAndSettle<T>(
     row: Row,
     storageKey: string,
@@ -854,6 +963,7 @@ export class VoiceCallDO extends DurableObject<Env> {
         this.syncTotalCost(row);
         await this.ctx.storage.put({ call: row, [`response:${id}`]: true });
       }
+      this.responseStarts.delete(id);
       await this.ctx.storage.delete([storageKey, `response-start:${id}`]);
       if (await this.endIfBudgetReached(row)) return;
       await this.arm(row);
@@ -1069,7 +1179,6 @@ export class VoiceCallDO extends DurableObject<Env> {
     const ask: Ask = { n, started, request: cleaned, tool, pending: false };
     await this.ctx.storage.put({ call: row, [`ask:${n}`]: ask });
     if (answer) this.answers.set(n, answer);
-    await this.arm(row);
     if (!cleaned) {
       await this.reply(row, n, "empty", "");
       return;
@@ -1084,80 +1193,248 @@ export class VoiceCallDO extends DurableObject<Env> {
     }
     const controller = new AbortController();
     this.running.set(n, controller);
+    await this.arm(row);
     const recent = row.lines.length ? `[Recent voice transcript]\n${row.lines.join("\n")}\n\n` : "";
     const prompt = recent + askPrompt(cleaned);
 
+    this.launchAskDriver(
+      {
+        v2AgentId: row.v2AgentId,
+        callId: row.call.id,
+        n,
+        started,
+        prompt,
+        actor: row.trustedActor === false ? undefined : row.call.subject,
+        keyScope: row.options.keyScope,
+        spendLimitUsd: remainingBudget,
+      },
+      controller,
+    );
+  }
+
+  private launchAskDriver(
+    input: {
+      v2AgentId: string;
+      callId: string;
+      n: number;
+      started: number;
+      prompt?: string;
+      agentRunId?: string;
+      actor?: string;
+      keyScope?: string;
+      spendLimitUsd?: number;
+      initialAccountedCostUsd?: number;
+    },
+    controller: AbortController,
+  ): void {
     this.ctx.waitUntil(
-      this.runAgentAsk(
-        {
-          v2AgentId: row.v2AgentId,
-          callId: row.call.id,
-          n,
-          prompt,
-          actor: row.trustedActor === false ? undefined : row.call.subject,
-          keyScope: row.options.keyScope,
-          spendLimitUsd: remainingBudget,
-        },
-        controller.signal,
-      )
-        .then((result) =>
-          this.serial(async () => {
+      this.runAgentAsk(input, controller.signal)
+        .then((result) => {
+          if (!result) {
+            return this.serial(async () => {
+              if (this.running.get(input.n) === controller) {
+                this.running.delete(input.n);
+              }
+              const current = await this.ctx.storage.get<Row>("call");
+              if (current) await this.arm(current);
+            });
+          }
+          return this.serial(async () => {
             const current = await this.ctx.storage.get<Row>("call");
             if (!current) return;
-            if (result.costUsd > 0) {
-              this.migrateLegacyCostBreakdown(current);
-              if (current.call.provider !== "elevenlabs" && current.speechCostUsd === undefined) {
-                current.speechCostUsd = this.priorSpeechCostUsd(current);
-              }
-              current.agentCostUsd = this.roundUsd((current.agentCostUsd ?? 0) + result.costUsd);
-              this.syncTotalCost(current);
-              this.tightenElevenBudgetDeadline(current);
-              await this.ctx.storage.put("call", current);
-              await this.arm(current);
-            }
-            await this.reply(current, n, result.outcome, result.reply);
-            await this.endIfBudgetReached(current);
-          }),
-        )
-        .catch(() => console.error("voice_call_ask_failed")),
+            await this.settleAsk(current, input.n, result.outcome, result.reply, {
+              agentRunId: result.agentRunId,
+              costUsd: result.costUsd,
+            });
+          });
+        })
+        .catch(() => console.error("voice_call_ask_failed"))
+        .finally(() => {
+          if (this.running.get(input.n) === controller) {
+            this.running.delete(input.n);
+          }
+        }),
+    );
+  }
+
+  private async applyAskProgress(
+    row: Row,
+    n: number,
+    update: { agentRunId?: string; costUsd?: number },
+  ): Promise<Ask | undefined> {
+    const key = `ask:${n}`;
+    const ask = await this.ctx.storage.get<Ask>(key);
+    if (!ask) return undefined;
+    let askChanged = false;
+    let rowChanged = false;
+    const nextAsk: Ask = { ...ask };
+
+    if (update.agentRunId && nextAsk.agentRunId !== update.agentRunId) {
+      nextAsk.agentRunId = update.agentRunId;
+      askChanged = true;
+    }
+
+    const observedCost =
+      update.costUsd !== undefined && Number.isFinite(update.costUsd) && update.costUsd > 0
+        ? this.roundUsd(update.costUsd)
+        : 0;
+    const prevAccounted = nextAsk.accountedCostUsd ?? 0;
+    if (observedCost > prevAccounted) {
+      const delta = this.roundUsd(observedCost - prevAccounted);
+      if (delta > 0) {
+        this.migrateLegacyCostBreakdown(row);
+        if (row.call.provider !== "elevenlabs" && row.speechCostUsd === undefined) {
+          row.speechCostUsd = this.priorSpeechCostUsd(row);
+        }
+        row.agentCostUsd = this.roundUsd((row.agentCostUsd ?? 0) + delta);
+        this.syncTotalCost(row);
+        this.tightenElevenBudgetDeadline(row);
+        nextAsk.accountedCostUsd = this.roundUsd(prevAccounted + delta);
+        askChanged = true;
+        rowChanged = true;
+      }
+    }
+
+    if (rowChanged) {
+      await this.ctx.storage.put({ call: row, [key]: nextAsk });
+      await this.arm(row);
+    } else if (askChanged) {
+      await this.ctx.storage.put(key, nextAsk);
+    }
+    return nextAsk;
+  }
+
+  private async settleAsk(
+    row: Row,
+    n: number,
+    outcome: "ok" | "error" | "timeout",
+    reply: string,
+    update?: { agentRunId?: string; costUsd?: number },
+  ): Promise<void> {
+    const ask = update ? await this.applyAskProgress(row, n, update) : await this.ctx.storage.get<Ask>(`ask:${n}`);
+    if (!ask) return;
+    await this.reply(row, n, outcome, reply);
+    await this.endIfBudgetReached(row);
+  }
+
+  private async lookupAskRun(
+    row: Row,
+    ask: Ask,
+  ): Promise<{ kind: "found"; run: RunRecord } | { kind: "not_found" } | { kind: "error" }> {
+    const stub = getAgentStub(this.env, row.v2AgentId);
+    const idempotencyKey = `voice-ask:${row.call.id}:${ask.n}`;
+    try {
+      const run = ask.agentRunId
+        ? await stub.getRun(ask.agentRunId)
+        : await stub.getRun(idempotencyKey, true);
+      return { kind: "found", run };
+    } catch (error) {
+      const apiErr = extractApiError(error);
+      if (apiErr?.code === "run_not_found" || apiErr?.status === 404) {
+        return { kind: "not_found" };
+      }
+      return { kind: "error" };
+    }
+  }
+
+  private resumeAskPoller(row: Row, ask: Ask, agentRunId: string): void {
+    if (this.running.has(ask.n)) return;
+    const controller = new AbortController();
+    this.running.set(ask.n, controller);
+    this.launchAskDriver(
+      {
+        v2AgentId: row.v2AgentId,
+        callId: row.call.id,
+        n: ask.n,
+        started: ask.started,
+        agentRunId,
+        initialAccountedCostUsd: ask.accountedCostUsd ?? 0,
+      },
+      controller,
     );
   }
 
   private async runAgentAsk(
     input: {
-      v2AgentId: string; callId: string; n: number; prompt: string;
-      actor?: string; keyScope?: string; spendLimitUsd?: number;
+      v2AgentId: string;
+      callId: string;
+      n: number;
+      started: number;
+      prompt?: string;
+      agentRunId?: string;
+      actor?: string;
+      keyScope?: string;
+      spendLimitUsd?: number;
+      initialAccountedCostUsd?: number;
     },
     signal: AbortSignal,
-  ): Promise<{ outcome: "ok" | "error" | "timeout"; reply: string; costUsd: number }> {
+  ): Promise<{ outcome: "ok" | "error" | "timeout"; reply: string; costUsd: number; agentRunId?: string } | null> {
+    const stub = getAgentStub(this.env, input.v2AgentId);
+    let runId = input.agentRunId;
+    let lastReportedCost = input.initialAccountedCostUsd ?? 0;
+    let current: RunRecord;
     try {
-      const stub = getAgentStub(this.env, input.v2AgentId);
-      let current = await stub.startRun({
-        prompt: input.prompt,
-        ...(input.actor !== undefined ? { actor: input.actor } : {}),
-        idempotencyKey: `voice-ask:${input.callId}:${input.n}`,
-        whileRunning: "queue",
-        wait: false,
-        ...(input.spendLimitUsd !== undefined ? { spendLimitUsd: input.spendLimitUsd } : {}),
-        ...(input.keyScope ? { keyScope: input.keyScope } : {}),
-      });
-      const deadline = Date.now() + LATE_MS;
-      while (Date.now() < deadline && !signal.aborted) {
-        const costUsd = Number(current.usage?.costUsd ?? 0);
-        if (current.status === "completed") {
-          return { outcome: "ok", reply: (current.text ?? "").slice(0, 4000).trim(), costUsd };
-        }
-        if (current.status === "failed" || current.status === "cancelled" || current.status === "input_required") {
-          return { outcome: "error", reply: "", costUsd };
-        }
-        await new Promise((resolve) => setTimeout(resolve, 400));
-        if (signal.aborted) break;
-        current = await stub.getRun(current.id);
+      if (runId) {
+        current = await stub.getRun(runId);
+      } else {
+        current = await stub.startRun({
+          prompt: input.prompt ?? "",
+          ...(input.actor !== undefined ? { actor: input.actor } : {}),
+          idempotencyKey: `voice-ask:${input.callId}:${input.n}`,
+          whileRunning: "queue",
+          wait: false,
+          ...(input.spendLimitUsd !== undefined ? { spendLimitUsd: input.spendLimitUsd } : {}),
+          ...(input.keyScope ? { keyScope: input.keyScope } : {}),
+        });
+        runId = current.id;
       }
-      return { outcome: "timeout", reply: "", costUsd: Number(current.usage?.costUsd ?? 0) };
     } catch {
+      if (runId) return null;
       return { outcome: signal.aborted ? "timeout" : "error", reply: "", costUsd: 0 };
     }
+
+    let snap = snapshotAskRun(current);
+    if (snap.terminal) {
+      return { outcome: snap.outcome!, reply: snap.reply, costUsd: snap.costUsd, agentRunId: runId };
+    }
+
+    if (!input.agentRunId || snap.costUsd > lastReportedCost) {
+      lastReportedCost = Math.max(lastReportedCost, snap.costUsd);
+      await this.serial(async () => {
+        const row = await this.ctx.storage.get<Row>("call");
+        if (!row) return;
+        await this.applyAskProgress(row, input.n, { agentRunId: runId, costUsd: snap.costUsd });
+        await this.endIfBudgetReached(row);
+      });
+    }
+
+    const deadline = input.started + LATE_MS;
+    let pollErrors = 0;
+    while (Date.now() < deadline && !signal.aborted) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      if (signal.aborted) break;
+      try {
+        current = await stub.getRun(runId);
+        pollErrors = 0;
+      } catch {
+        if (++pollErrors >= 3) return null;
+        continue;
+      }
+      snap = snapshotAskRun(current);
+      if (snap.terminal) {
+        return { outcome: snap.outcome!, reply: snap.reply, costUsd: snap.costUsd, agentRunId: runId };
+      }
+      if (snap.costUsd > lastReportedCost) {
+        lastReportedCost = snap.costUsd;
+        await this.serial(async () => {
+          const row = await this.ctx.storage.get<Row>("call");
+          if (!row) return;
+          await this.applyAskProgress(row, input.n, { agentRunId: runId, costUsd: snap.costUsd });
+          await this.endIfBudgetReached(row);
+        });
+      }
+    }
+    return { outcome: "timeout", reply: "", costUsd: snap.costUsd, agentRunId: runId };
   }
 
   private async reply(
@@ -1195,7 +1472,7 @@ export class VoiceCallDO extends DurableObject<Env> {
         ms: Date.now() - ask.started,
         late: ask.pending,
         replyChars: reply.length,
-        ...(ask.pending && !ask.tool && outcome !== "timeout" ? { reply: ok ? said : ASK_FAILED } : {}),
+        ...((ask.pending || !answer) && !ask.tool && outcome !== "timeout" ? { reply: ok ? said : ASK_FAILED } : {}),
       });
     } else {
       answer?.resolve({ error: ASK_FAILED });
@@ -1207,6 +1484,7 @@ export class VoiceCallDO extends DurableObject<Env> {
   private async arm(row: Row): Promise<void> {
     const { state, expiresAt } = row.call;
     const now = Date.now();
+    const chargeSeqBefore = this.chargeWriteSeq;
     const current = await this.ctx.storage.getAlarm();
     const next = [row.noteAt ?? Infinity];
     if (state === "live" || state === "connecting") next.push(expiresAt);
@@ -1223,11 +1501,17 @@ export class VoiceCallDO extends DurableObject<Env> {
     }
     for (const ask of (await this.ctx.storage.list<Ask>({ prefix: "ask:" })).values()) {
       next.push(ask.started + (ask.pending ? LATE_MS : PENDING_MS));
+      const pollMs = this.running.has(ask.n) ? ASK_WATCHDOG_MS : ASK_RECOVERY_MS;
+      const askPollAt =
+        current !== null && current > now && current <= now + pollMs
+          ? current
+          : now + pollMs;
+      next.push(askPollAt);
     }
-    if (
-      (await this.ctx.storage.list({ prefix: "charge:", limit: 1 })).size ||
-      (await Promise.all(ELEVEN_SETTLEMENT_KEYS.map((k) => this.ctx.storage.get(k)))).some((v) => v !== undefined)
-    ) {
+    const hasStoredCharges =
+      (await this.ctx.storage.list({ prefix: "charge:", limit: 1 })).size > 0 ||
+      (await Promise.all(ELEVEN_SETTLEMENT_KEYS.map((k) => this.ctx.storage.get(k)))).some((v) => v !== undefined);
+    if (hasStoredCharges || this.pendingChargeWrites > 0 || this.chargeWriteSeq !== chargeSeqBefore) {
       next.push(now + CHARGE_RETRY_MS);
     }
     const at = Math.min(...next);
@@ -1295,6 +1579,76 @@ export class VoiceCallDO extends DurableObject<Env> {
     return pendingElevenCharge;
   }
 
+  private async markAskPending(key: string, ask: Ask): Promise<Ask> {
+    const updated: Ask = { ...ask, pending: true };
+    await this.ctx.storage.put(key, updated);
+    this.answers.get(ask.n)?.resolve({ reply: PENDING });
+    if (ask.tool) {
+      this.sideband?.toolResult(ask.tool, JSON.stringify({ pending: PENDING }));
+      this.sideband?.respond();
+    }
+    return updated;
+  }
+
+  private async sweepAsks(row: Row, now: number): Promise<void> {
+    for (const [key, storedAsk] of await this.ctx.storage.list<Ask>({ prefix: "ask:" })) {
+      let ask = storedAsk;
+      const expired = now >= ask.started + LATE_MS;
+      const callEnded = row.call.state === "ended";
+
+      if (!this.running.has(ask.n)) {
+        const lookup = await this.lookupAskRun(row, ask);
+        if (lookup.kind === "found") {
+          const snap = snapshotAskRun(lookup.run);
+          const updated = await this.applyAskProgress(row, ask.n, {
+            agentRunId: snap.runId,
+            costUsd: snap.costUsd,
+          });
+          if (!updated) continue;
+          ask = updated;
+          if (snap.terminal) {
+            await this.reply(row, ask.n, snap.outcome!, snap.reply);
+            await this.endIfBudgetReached(row);
+            continue;
+          }
+          await this.endIfBudgetReached(row);
+          if (expired || row.call.state === "ended") {
+            await this.reply(row, ask.n, "timeout", "");
+            continue;
+          }
+          if (!ask.pending && now >= ask.started + PENDING_MS) {
+            ask = await this.markAskPending(key, ask);
+          }
+          const runId = snap.runId ?? ask.agentRunId;
+          if (runId && row.call.state === "live" && (row.call.provider !== "openai" || Boolean(this.sideband))) {
+            this.resumeAskPoller(row, ask, runId);
+          }
+          continue;
+        }
+        if (lookup.kind === "not_found") {
+          if (expired || callEnded) {
+            await this.reply(row, ask.n, "timeout", "");
+            continue;
+          }
+          if (now >= ask.started + ASK_RECOVERY_MS) {
+            await this.reply(row, ask.n, "error", "");
+            continue;
+          }
+          if (!ask.pending && now >= ask.started + PENDING_MS) {
+            await this.markAskPending(key, ask);
+          }
+          continue;
+        }
+      }
+
+      if (expired || callEnded) {
+        await this.reply(row, ask.n, "timeout", "");
+      } else if (!ask.pending && now >= ask.started + PENDING_MS) {
+        await this.markAskPending(key, ask);
+      }
+    }
+  }
+
   private async sweep(): Promise<void> {
     const row = await this.ctx.storage.get<Row>("call");
     if (!row) return;
@@ -1305,18 +1659,7 @@ export class VoiceCallDO extends DurableObject<Env> {
       await this.flushNotes(row);
       await this.ctx.storage.put("call", row);
     }
-    for (const [key, ask] of await this.ctx.storage.list<Ask>({ prefix: "ask:" })) {
-      if (now >= ask.started + LATE_MS || row.call.state === "ended") {
-        await this.reply(row, ask.n, "timeout", "");
-      } else if (!ask.pending && now >= ask.started + PENDING_MS) {
-        await this.ctx.storage.put(key, { ...ask, pending: true });
-        this.answers.get(ask.n)?.resolve({ reply: PENDING });
-        if (ask.tool) {
-          this.sideband?.toolResult(ask.tool, JSON.stringify({ pending: PENDING }));
-          this.sideband?.respond();
-        }
-      }
-    }
+    await this.sweepAsks(row, now);
     const pendingElevenCharge = await this.sweepSettlements(row);
     if (row.call.state === "live" && row.call.provider === "openai" && !this.sideband && row.call.expiresAt > now) {
       hangupAttempted = true;
