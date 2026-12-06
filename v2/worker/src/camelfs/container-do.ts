@@ -1581,6 +1581,7 @@ async function readDaemonResponseText(res: Response): Promise<string> {
  * `504 container_destroy_timeout`; the container's orphan alarm destroys it later.
  */
 export async function destroyContainerInstance(env: Env, vmId: string, deadlineMs = CONTAINER_DESTROY_DEADLINE_MS + 5_000): Promise<void> {
+  if (!env.CAMELFS_CONTAINER_DO && lineageBindingPending(env)) throw bindingPendingError("lineage");
   if (env.CAMELFS_CONTAINER_DO && !env.CAMELFS_CONTAINER_URL) {
     const stub = env.CAMELFS_CONTAINER_DO.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
     try {

@@ -30,7 +30,7 @@ const hooks = registerHooks({
 });
 after(() => hooks.deregister());
 
-const { CamelfsContainerDO, callContainerDaemon, prestartContainer } = await import("../worker/src/camelfs/container-do.ts");
+const { CamelfsContainerDO, callContainerDaemon, destroyContainerInstance, prestartContainer } = await import("../worker/src/camelfs/container-do.ts");
 const { CamelfsLineageDO } = await import("../worker/src/camelfs/lineage-do.ts");
 const { encodeVmId } = await import("../worker/src/camelfs/objects.ts");
 const { CamelFsClient } = await import("../worker/src/camelfs.ts");
@@ -165,6 +165,12 @@ describe("camelFS transfer window: other RPC entry points and waitUntil", () => 
     assert.equal(aborts.length, 1, "one reset per object even when several methods refuse");
   });
 
+  it("destroyContainerInstance answers camelfs_binding_pending instead of silently skipping", async () => {
+    await assert.rejects(destroyContainerInstance({} as never, encodeVmId("lin_transfer")), isPending);
+    // A deployment without containers still binds CAMELFS_LINEAGE_DO, so this stays a no-op.
+    await destroyContainerInstance({ CAMELFS_LINEAGE_DO: {} } as never, encodeVmId("lin_transfer"));
+  });
+
   it("a Lineage object without its binding also refuses fork, stop, abuse, and alarm", async () => {
     const aborts: string[] = [];
     const waited: Promise<unknown>[] = [];
@@ -180,6 +186,8 @@ describe("camelFS transfer window: other RPC entry points and waitUntil", () => 
     };
     const call = (name: string, ...args: unknown[]) =>
       (CamelfsLineageDO.prototype as unknown as Record<string, (this: unknown, ...a: unknown[]) => unknown>)[name].call(self, ...args);
+    await assert.rejects(() => Promise.resolve(call("deleteLineage")), isPending);
+    await assert.rejects(() => Promise.resolve(call("forceRetireVm", "vm_1")), isPending);
     await assert.rejects(() => Promise.resolve(call("forkLineage", {})), isPending);
     await assert.rejects(() => Promise.resolve(call("stopVm", "vm_1")), isPending);
     await assert.rejects(() => Promise.resolve(call("stopVmForAbuse", "vm_1")), isPending);

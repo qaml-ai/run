@@ -5,7 +5,7 @@ import { isSuspensionEnforced, suspensionError } from "../abuse-controls.ts";
 import { randomId } from "../crypto.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { activationOf, newActivation, type Activation } from "../lib/isolate-first.ts";
-import { lineageBindingPending, refuseBindingPending } from "./transfer-window.ts";
+import { BINDING_PENDING_CODE, isBindingPending, lineageBindingPending, refuseBindingPending } from "./transfer-window.ts";
 import { ApiError, extractApiError, type Env, type RpcStub } from "../types.ts";
 import type {
   CamelFsCommitInfo,
@@ -487,7 +487,7 @@ type VmBootFrom = "image" | "environment";
  * (`blob7`) and what it started from (`blob6`), so boot failure rates compare between the image and environments.
  */
 function logVmBootFailed(env: Env, boot: VmBootRef, totalMs: number, bootFrom: VmBootFrom, err: unknown): void {
-  const code = extractApiError(err)?.code ?? "error";
+  const code = extractApiError(err)?.code ?? (isBindingPending(err) ? BINDING_PENDING_CODE : "error");
   console.warn(JSON.stringify({ event: "camelfs_vm_boot_failed", vmId: boot.vmId, bootFrom, code, ...boot.activation, totalMs }));
   recordCamelRunAnalytics(env, {
     event: "vm_boot",
@@ -1476,6 +1476,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   async deleteLineage(): Promise<{ deleted: boolean }> {
+    if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "deleteLineage");
     this.requireLineage();
     const runningVms = this.sql
       .exec(`SELECT vm_id FROM vms WHERE state = 'running'`)
@@ -3885,6 +3886,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   /** Explicit operator-only escape hatch after a checkpoint cannot be recovered. */
   async forceRetireVm(vmId: string): Promise<void> {
+    if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "forceRetireVm");
     const inProgress = this.stopping.get(vmId);
     if (inProgress) await inProgress.catch(() => {});
     await this.retireVm(vmId, {
