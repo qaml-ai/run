@@ -30,17 +30,24 @@ test("only Lineage and Container Durable Object classes claim isolateFirst", asy
     }
   };
   walk(root);
-  const required = new Set(["CamelfsLineageDO", "CamelfsContainerDO"]);
+  const requiredClasses = new Set(["CamelfsLineageDO", "CamelfsContainerDO"]);
+  const requiredFiles = ["camelfs/container-do.ts", "camelfs/lineage-do.ts"];
   const found = new Set<string>();
   const missing: string[] = [];
+  const unexpected: string[] = [];
   for (const file of files) {
+    const rel = file.slice(root.length);
+    if (rel === "lib/isolate-first.ts") continue;
     const text = readFileSync(file, "utf8");
-    for (const m of text.matchAll(/export class (\w+) extends DurableObject\b/g)) {
-      if (!required.has(m[1])) continue;
+    const claims = /claimIsolateFirst\(|newActivation\(/.test(text);
+    if (claims && !requiredFiles.includes(rel)) unexpected.push(rel);
+    for (const m of text.matchAll(/export class (\w+) extends DurableObject(?:<[^>]*>)?/g)) {
+      if (!requiredClasses.has(m[1])) continue;
       found.add(m[1]);
-      if (!/claimIsolateFirst\(\)|newActivation\(\)/.test(text)) missing.push(`${file.slice(root.length)}: ${m[1]}`);
+      if (!claims) missing.push(`${rel}: ${m[1]}`);
     }
   }
   assert.deepEqual([...missing], []);
-  assert.deepEqual([...required].sort(), [...found].sort());
+  assert.deepEqual([...unexpected].sort(), []);
+  assert.deepEqual([...requiredClasses].sort(), [...found].sort());
 });

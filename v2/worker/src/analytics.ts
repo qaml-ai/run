@@ -53,7 +53,7 @@ export type CamelRunAnalyticsEventName =
   | "run_followup"
   /**
    * A camelFS Durable Object constructed (`lib/isolate-first.ts`): agentId is the class (`lineage` or `container`),
-   * blob17 isolateFirst (`true` when it was the first object this isolate constructed: its first call loaded the script).
+   * blob17 isolateFirst (`true` when it was the first camelFS object this isolate constructed: its first call loaded the script).
    * One point per object activation; the share of a class's calls that hit a cold object is these points over the
    * class's requests (Durable Object invocations in GraphQL Analytics). No tenant, lineage or object id.
    */

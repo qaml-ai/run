@@ -57,36 +57,60 @@ function containerDo(env: Record<string, unknown>) {
     async getAlarm() { return null; },
   };
   const aborts: string[] = [];
+  const waited: Promise<unknown>[] = [];
   const ctx = {
     id,
     storage,
     container: { running: false },
     exports: {},
-    waitUntil() {},
-    abort(reason: string) { aborts.push(reason); throw new Error("aborted"); },
+    waitUntil(p?: Promise<unknown>) { if (p) waited.push(p); },
+    abort(reason: string) { aborts.push(reason); throw new Error(`camelfs_binding_pending: aborted`); },
   };
   const dobj = new CamelfsContainerDO(ctx as never, env as never);
-  return { dobj, vmId, aborts, data };
+  return { dobj, vmId, aborts, waited, data };
 }
 
 /** The receiving side of bootOrReuseVm only: everything after the binding check is stubbed. */
 function lineageThis(env: Record<string, unknown>) {
   const aborts: string[] = [];
+  const waited: Promise<unknown>[] = [];
   const self = {
     env,
-    ctx: { abort(reason: string) { aborts.push(reason); throw new Error("aborted"); } },
+    ctx: {
+      waitUntil(p?: Promise<unknown>) { if (p) waited.push(p); },
+      abort(reason: string) { aborts.push(reason); throw new Error(`camelfs_binding_pending: aborted`); },
+    },
     bindingPending: {},
     requireLineage() { return { lineage: "lin_transfer", tenant_id: "ten_1" }; },
     async asRefBoot(_ref: string, fn: () => Promise<unknown>) { return fn(); },
     async bootOrReuseVmOnRef() { return { vmId: "vm_booted", reused: false }; },
   };
   const boot = () => (CamelfsLineageDO.prototype.bootOrReuseVm as (this: unknown, req: unknown) => Promise<{ vmId: string }>).call(self, { ref: "refs/heads/main", holder: "h" });
-  return { self, aborts, boot };
+  return { self, aborts, waited, boot };
 }
 
 describe("camelFS transfer window: the receiving objects", () => {
   it("registers camelfs_binding_pending as a retryable 503", () => {
     assert.deepEqual(API_ERROR_CODES.camelfs_binding_pending, { status: 503, retryable: true });
+  });
+
+  it("isBindingPending also matches a ctx.abort error whose message names the code", () => {
+    assert.equal(tw.isBindingPending(tw.bindingPendingError("lineage")), true);
+    assert.equal(tw.isBindingPending(new Error("camelfs_binding_pending: lineage object reset to pick up the newest Worker version")), true);
+    assert.equal(tw.isBindingPending(new Error("Durable Object reset: camelfs_binding_pending: container object reset")), true);
+    assert.equal(tw.isBindingPending(new Error("aborted")), false);
+    assert.equal(tw.isBindingPending(new Error("something else")), false);
+  });
+
+  it("retryWhileBindingPending retries a ctx.abort-shaped error and then succeeds", async () => {
+    let attempts = 0;
+    const result = await tw.retryWhileBindingPending(async () => {
+      attempts++;
+      if (attempts === 1) throw new Error("camelfs_binding_pending: lineage object reset to pick up the newest Worker version");
+      return "ok";
+    }, { sleep: async () => {}, now: (() => { let t = 0; return () => (t += 1); })() });
+    assert.equal(result, "ok");
+    assert.equal(attempts, 2);
   });
 
   it("a Container object without its binding answers 503 camelfs_binding_pending, binds nothing, and resets once", async () => {
@@ -117,6 +141,54 @@ describe("camelFS transfer window: the receiving objects", () => {
   it("the shared container helpers answer camelfs_binding_pending, not a 501 or compute_not_configured, on such a Lineage", async () => {
     await assert.rejects(prestartContainer({} as never, encodeVmId("lin_a"), { allowedHosts: ["example.com"] }, null, null, null), isPending);
     await assert.rejects(callContainerDaemon({} as never, encodeVmId("lin_a"), "/stats", "GET"), isPending);
+  });
+});
+
+describe("camelFS transfer window: other RPC entry points and waitUntil", () => {
+  it("registers the delayed abort with ctx.waitUntil so the timer outlives the 503", async () => {
+    const { dobj, aborts, waited } = containerDo({});
+    await assert.rejects(dobj.initializeLineage(encodeVmId("lin_transfer")), isPending);
+    assert.equal(waited.length, 1, "abort is held with waitUntil");
+    assert.equal(aborts.length, 0, "the reset waits for the answer to go out");
+    await waited[0];
+    assert.equal(aborts.length, 1);
+  });
+
+  it("a Container object without its binding also refuses proxy, blob reads, and environment holder calls", async () => {
+    const { dobj, aborts } = containerDo({});
+    await assert.rejects(dobj.proxy("/stats", "GET"), isPending);
+    await assert.rejects(dobj.proxyBytes("/blob", "GET"), isPending);
+    await assert.rejects(dobj.readBlob("a".repeat(64)), isPending);
+    await assert.rejects(dobj.readBlobs(["a".repeat(64)]), isPending);
+    await assert.rejects(dobj.environmentStatus("ten_1", "env-" + "a".repeat(32)), isPending);
+    await sleep(tw.ABORT_DELAY_MS + 50);
+    assert.equal(aborts.length, 1, "one reset per object even when several methods refuse");
+  });
+
+  it("a Lineage object without its binding also refuses fork, stop, abuse, and alarm", async () => {
+    const aborts: string[] = [];
+    const waited: Promise<unknown>[] = [];
+    const self = {
+      env: {},
+      ctx: {
+        waitUntil(p?: Promise<unknown>) { if (p) waited.push(p); },
+        abort(reason: string) { aborts.push(reason); throw new Error(`camelfs_binding_pending: aborted`); },
+      },
+      bindingPending: {},
+      requireLineage() { return { lineage: "lin_transfer", tenant_id: "ten_1" }; },
+      getVmRow() { return { vm_id: "vm_1", state: "running" }; },
+    };
+    const call = (name: string, ...args: unknown[]) =>
+      (CamelfsLineageDO.prototype as unknown as Record<string, (this: unknown, ...a: unknown[]) => unknown>)[name].call(self, ...args);
+    await assert.rejects(() => Promise.resolve(call("forkLineage", {})), isPending);
+    await assert.rejects(() => Promise.resolve(call("stopVm", "vm_1")), isPending);
+    await assert.rejects(() => Promise.resolve(call("stopVmForAbuse", "vm_1")), isPending);
+    await assert.rejects(() => Promise.resolve(call("resumeVmAfterAbuse", "vm_1")), isPending);
+    await assert.rejects(() => Promise.resolve(call("readVmAbuseStats", "vm_1", true)), isPending);
+    await assert.rejects(() => Promise.resolve(call("alarm")), isPending);
+    await sleep(tw.ABORT_DELAY_MS + 50);
+    assert.equal(aborts.length, 1);
+    assert.equal(waited.length, 1);
   });
 });
 

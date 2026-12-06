@@ -22,7 +22,7 @@ export function resetIsolateFirstForTest(): void {
 
 /** What a Durable Object knows about its own activation: set in its constructor. */
 export interface Activation {
-  /** The object was the first one constructed in this isolate. */
+  /** The object was the first camelFS object constructed in this isolate. */
   isolateFirst: boolean;
   /** Date.now() in the constructor. */
   at: number;

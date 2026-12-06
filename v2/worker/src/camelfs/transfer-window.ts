@@ -36,7 +36,11 @@ export function bindingPendingError(kind: "lineage" | "container"): ApiError {
 }
 
 export function isBindingPending(err: unknown): boolean {
-  return extractApiError(err)?.code === BINDING_PENDING_CODE;
+  if (extractApiError(err)?.code === BINDING_PENDING_CODE) return true;
+  // ctx.abort() surfaces to other in-flight RPCs as a plain Error whose message is the abort reason
+  // (no .status / .code), so the API would otherwise stop retrying.
+  const message = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return message.includes(`${BINDING_PENDING_CODE}:`);
 }
 
 /** Delay before the reset, so the 503 reaches the caller first (an abort fails the calls in flight on the object). */
@@ -48,7 +52,7 @@ export const ABORT_DELAY_MS = 50;
  * One reset per object instance.
  */
 export function refuseBindingPending(
-  ctx: Pick<DurableObjectState, "abort">,
+  ctx: Pick<DurableObjectState, "abort" | "waitUntil">,
   kind: "lineage" | "container",
   state: { abortScheduled?: boolean },
   where: string,
@@ -57,13 +61,22 @@ export function refuseBindingPending(
   if (!state.abortScheduled) {
     state.abortScheduled = true;
     logEvent("camelfs_binding_pending", { kind, where }, { level: "warn" });
-    schedule(() => {
-      try {
-        ctx.abort(`camelfs_binding_pending: ${kind} object reset to pick up the newest Worker version`);
-      } catch {
-        // abort() throws to unwind its caller; here nothing is left to unwind.
-      }
-    }, ABORT_DELAY_MS);
+    // waitUntil keeps the timer alive after this RPC's IoContext would otherwise end (the 503
+    // is thrown synchronously below). Without it, workerd can cancel the timer and the object
+    // stays on the step-2 isolate until the retry budget expires.
+    ctx.waitUntil(
+      new Promise<void>((resolve) => {
+        schedule(() => {
+          try {
+            ctx.abort(`camelfs_binding_pending: ${kind} object reset to pick up the newest Worker version`);
+          } catch {
+            // abort() throws to unwind its caller; here nothing is left to unwind.
+          } finally {
+            resolve();
+          }
+        }, ABORT_DELAY_MS);
+      }),
+    );
   }
   throw bindingPendingError(kind);
 }

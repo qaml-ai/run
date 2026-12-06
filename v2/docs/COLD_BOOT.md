@@ -179,17 +179,18 @@ GROUP BY boot_from
 From 2026-12-06 the camelFS Durable Objects say whether a call hit a cold object (`worker/src/lib/isolate-first.ts`),
 to compare before and after camelFS moved into its own Worker script (`camelrun-v2-prod-camelfs`):
 
-- A `vm_boot` point has `blob17` isolateFirst (`true`: the boot was the first call of the first Durable Object its
-  isolate constructed, so it paid for loading the script) and `blob18` objectFirst (`true`: the boot was its Lineage
-  object's first call). `blob11`..`blob16` are empty on these points. `camelfs_vm_boot` and `camelfs_vm_boot_failed`
-  log the same two fields.
+- A `vm_boot` point has `blob17` isolateFirst (`true`: the boot was the first call of the first camelFS Durable Object
+  its isolate constructed, so it paid for loading the script) and `blob18` objectFirst (`true`: the boot was its
+  Lineage object's first call). `blob11`..`blob16` are empty on these points. `camelfs_vm_boot` and
+  `camelfs_vm_boot_failed` log the same two fields.
 - Every construction of a Lineage or Container object writes a `camelfs_do_activation` point: `blob3` the class
   (`lineage` or `container`), `blob17` isolateFirst, `blob18` `true`. No tenant, lineage or object id.
 
 Only the Lineage and Container classes claim the isolate in their constructors. Before the split, an isolate an
-`AgentDO` (or another non-camelFS class) already warmed can still count a later Lineage object as cold. After the
-split they run in `camelrun-v2-prod-camelfs`, so the claim is exact for that script. objectFirst is "began within 5 ms
-of the object's construction" (a Worker's clock does not move between the constructor and the first call it delivers).
+`AgentDO` (or another non-camelFS class) already warmed can still count a later Lineage or Container object as cold.
+After the split they run in `camelrun-v2-prod-camelfs`, so the claim is exact for that script. objectFirst is "began
+within 5 ms of the object's construction" (a Worker's clock does not move between the constructor and the first call it
+delivers).
 
 ```sql
 -- Boots that hit a cold object or isolate

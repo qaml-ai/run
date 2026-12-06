@@ -577,6 +577,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   }
 
   async readBlob(hash: string): Promise<Response> {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "readBlob");
     const missing = () => new Response(null, { status: 404, headers: BLOB_HEADERS });
     if (!/^[a-f0-9]{64}$/.test(hash)) return missing();
     const lineage = await this.ctx.storage.get<string>("blob-lineage-v1");
@@ -621,6 +622,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
 
   /** The batch form of `readBlob` (BLOB_BATCH_PATH): one lineage call, then R2 for what the lineage does not hold. */
   async readBlobs(hashes: string[]): Promise<Response> {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "readBlobs");
     hashes = hashes.slice(0, BLOB_BATCH_MAX_HASHES).filter((h) => /^[a-f0-9]{64}$/.test(h));
     const served: Array<Uint8Array | null> = hashes.map(() => null);
     const lineage = await this.ctx.storage.get<string>("blob-lineage-v1");
@@ -926,6 +928,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    * the instance is not billed until the platform evicts it.
    */
   async alarm(): Promise<void> {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "alarm");
     this.orphanAlarmAt = null;
     const role = await this.ctx.storage.get(ROLE_KEY);
     if (role === "environment" && (await this.environmentAlarm())) return;
@@ -954,6 +957,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   private envWaiters = new Set<() => void>();
 
   private assertHolder(tenantId: string, envKey: string): void {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "assertHolder");
     const ns = this.env.CAMELFS_CONTAINER_DO;
     if (!ns || !/^env-[0-9a-f]{32}$/.test(envKey) || !this.ctx.id.equals(ns.idFromName(environmentHolderName(tenantId, envKey)))) {
       throw new ApiError(400, "invalid_environment", "Environment identity does not match this holder");
@@ -1237,6 +1241,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     bootMs: number;
     execReadyMs: number;
   }> {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "proxy");
     const bound = Math.min(Math.max(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, 1_000), PROXY_MAX_TIMEOUT_MS);
     // Alarms interleave with an awaited call, so the watchdog must outlast this call's own bound.
     await this.armOrphanAlarm(bound + 60_000);
@@ -1263,6 +1268,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     body?: string,
     timeoutMs?: number,
   ): Promise<{ status: number; contentType: string; bytes: Uint8Array }> {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "proxyBytes");
     const bound = Math.min(Math.max(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, 1_000), PROXY_MAX_TIMEOUT_MS);
     await this.armOrphanAlarm(bound + 60_000);
     const { container, controlToken } = await this.ensureStarted();

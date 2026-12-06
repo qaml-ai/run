@@ -6,7 +6,7 @@ import { randomId } from "../crypto.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { activationOf, newActivation, type Activation } from "../lib/isolate-first.ts";
 import { lineageBindingPending, refuseBindingPending } from "./transfer-window.ts";
-import { ApiError, type Env, type RpcStub } from "../types.ts";
+import { ApiError, extractApiError, type Env, type RpcStub } from "../types.ts";
 import type {
   CamelFsCommitInfo,
   CamelFsGrepResponse,
@@ -487,7 +487,7 @@ type VmBootFrom = "image" | "environment";
  * (`blob7`) and what it started from (`blob6`), so boot failure rates compare between the image and environments.
  */
 function logVmBootFailed(env: Env, boot: VmBootRef, totalMs: number, bootFrom: VmBootFrom, err: unknown): void {
-  const code = err instanceof ApiError ? err.code : "error";
+  const code = extractApiError(err)?.code ?? "error";
   console.warn(JSON.stringify({ event: "camelfs_vm_boot_failed", vmId: boot.vmId, bootFrom, code, ...boot.activation, totalMs }));
   recordCamelRunAnalytics(env, {
     event: "vm_boot",
@@ -1514,6 +1514,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     atCommit?: string;
     tenantId?: string;
   }): Promise<{ lineage: string; ref: string; commit: string; tree: string }> {
+    if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "forkLineage");
     const meta = this.requireLineage();
     const targetLineage = (req.targetLineage ?? "").trim() || randomId("lin");
     if (targetLineage.includes("/")) {
@@ -3812,6 +3813,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   private async readVmAbuseStats(vmId:string,cleanup:boolean):Promise<{stopped:boolean;egressBytes?:number;recoveryRequired?:boolean}> {
+    if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "readVmAbuseStats");
     const vm=this.getVmRow(vmId);
     // Admission precedes /mount. A missing row can be a cold boot still in flight.
     if(!vm) return {stopped:false};
@@ -3857,6 +3859,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   /** Operator recovery keeps the workspace and resumes paused commands. */
   async resumeVmAfterAbuse(vmId:string):Promise<void> {
+    if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "resumeVmAfterAbuse");
     const inProgress=this.stopping.get(vmId);
     if(inProgress) { await inProgress.catch(()=>{}); return this.resumeVmAfterAbuse(vmId); }
     this.resuming.add(vmId);
@@ -3895,12 +3898,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   async stopVmForAbuse(vmId:string):Promise<void> {
+    if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "stopVmForAbuse");
     // A cold boot may not have published its row. The admission is still durable in TenantDO.
     if(!this.getVmRow(vmId)) { await destroyContainerInstance(this.env,vmId); return; }
     await this.stopVmInternal(vmId,true,{force:true,abuse:true});
   }
 
   async stopVm(vmId: string): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
+    if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "stopVm");
     this.requireLineage();
     return this.stopVmInternal(vmId, true);
   }
@@ -3917,6 +3922,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     commitWorkspace: boolean,
     opts?: { force?: boolean; reap?: boolean; abuse?: boolean },
   ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
+    if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "stopVmInternal");
     const vm = this.getVmRow(vmId);
     if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
     if (vm.state !== "running") {
@@ -4162,6 +4168,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "alarm");
     let outboxFailed = false;
     if (this.countOutbox() > 0) {
       await this.flushOutboxToR2().catch((err) => {
