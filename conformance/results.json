@@ -518,7 +518,7 @@
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "create: only required params",
      "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: POST /anthropic/v1/dreams)",
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: POST /v1/dreams)",
      "substitutions": [
       "memory_store_id: x → <memory_store>",
       "model: \"string\" → \"claude-sonnet-5-5\""
@@ -531,7 +531,7 @@
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "create: required and optional params",
      "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: POST /anthropic/v1/dreams)",
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: POST /v1/dreams)",
      "substitutions": [
       "memory_store_id: x → <memory_store>",
       "model: \"string\" → \"claude-sonnet-5-5\"",
@@ -545,7 +545,7 @@
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "retrieve",
      "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /anthropic/v1/dreams)"
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
     },
     {
      "id": "beta.dreams.retrieve#retrieve-request-options-and-params-are-passed-correctly",
@@ -554,7 +554,7 @@
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "retrieve: request options and params are passed correctly",
      "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /anthropic/v1/dreams)"
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
     },
     {
      "id": "beta.dreams.list#list",
@@ -563,7 +563,7 @@
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "list",
      "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: GET /anthropic/v1/dreams)"
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: GET /v1/dreams)"
     },
     {
      "id": "beta.dreams.list#list-request-options-and-params-are-passed-correctly",
@@ -572,7 +572,7 @@
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "list: request options and params are passed correctly",
      "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: GET /anthropic/v1/dreams)",
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: GET /v1/dreams)",
      "substitutions": [
       "limit: 0 → 20",
       "page: \"page\" left out",
@@ -586,7 +586,7 @@
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "archive",
      "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /anthropic/v1/dreams)"
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
     },
     {
      "id": "beta.dreams.archive#archive-request-options-and-params-are-passed-correctly",
@@ -595,7 +595,7 @@
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "archive: request options and params are passed correctly",
      "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /anthropic/v1/dreams)"
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
     },
     {
      "id": "beta.dreams.cancel#cancel",
@@ -604,7 +604,7 @@
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "cancel",
      "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /anthropic/v1/dreams)"
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
     },
     {
      "id": "beta.dreams.cancel#cancel-request-options-and-params-are-passed-correctly",
@@ -613,7 +613,7 @@
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "cancel: request options and params are passed correctly",
      "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /anthropic/v1/dreams)"
+     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
     },
     {
      "id": "beta.environments.create#create-only-required-params",
@@ -2486,11 +2486,11 @@
    "tag": "v7.69.0",
    "commit": "2609a51c1d663468619248d7e0b6d372939bd29f",
    "totals": {
-    "pass": 72,
-    "fail": 2,
+    "pass": 74,
+    "fail": 0,
     "unsupported": 14,
     "total": 88,
-    "percent": 81.8
+    "percent": 84.1
    },
    "resources": {
     "agents": {
@@ -2550,11 +2550,11 @@
      "percent": 40
     },
     "sessions.events": {
-     "pass": 2,
-     "fail": 2,
+     "pass": 4,
+     "fail": 0,
      "unsupported": 0,
      "total": 4,
-     "percent": 50
+     "percent": 100
     },
     "sessions.items": {
      "pass": 2,
@@ -3099,12 +3099,11 @@
      "resource": "sessions.events",
      "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
      "test": "stream",
-     "status": "fail",
-     "checked": 6,
+     "status": "pass",
+     "checked": 5,
      "substitutions": [
       "arg: session_id → <session>"
-     ],
-     "reason": "response does not decode as the SDK's type: [3]: item.role: Type '\"user\"' is not assignable to type '\"assistant\"'."
+     ]
     },
     {
      "id": "beta.agents.sessions.events.stream#stream-request-options-and-params-are-passed-correctly",
@@ -3112,12 +3111,11 @@
      "resource": "sessions.events",
      "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
      "test": "stream: request options and params are passed correctly",
-     "status": "fail",
-     "checked": 6,
+     "status": "pass",
+     "checked": 5,
      "substitutions": [
       "arg: session_id → <session>"
-     ],
-     "reason": "response does not decode as the SDK's type: [3]: item.role: Type '\"user\"' is not assignable to type '\"assistant\"'."
+     ]
     },
     {
      "id": "beta.agents.sessions.items.list#list",
@@ -3612,19 +3610,19 @@
    "tag": "v0.1.0",
    "commit": "233e00dea5666a2f6fec5aa607aa6988f7770bcf",
    "totals": {
-    "pass": 37,
-    "fail": 1,
+    "pass": 38,
+    "fail": 0,
     "unsupported": 10,
     "total": 48,
-    "percent": 77.1
+    "percent": 79.2
    },
    "resources": {
     "beta_agent": {
-     "pass": 6,
-     "fail": 1,
+     "pass": 7,
+     "fail": 0,
      "unsupported": 0,
      "total": 7,
-     "percent": 85.7
+     "percent": 100
     },
     "beta_deployment": {
      "pass": 2,
@@ -3759,8 +3757,7 @@
      "resource": "beta_agent",
      "file": "internal/services/beta_agent",
      "test": "TestAccAgent_switchToolArm",
-     "status": "fail",
-     "reason": "After applying this test step, the refresh plan was not empty. - enabled = true -> null; - permission_policy = \"always_allow\" -> null; - enabled = true -> null"
+     "status": "pass"
     },
     {
      "id": "beta_deployment/TestAccDeployment_repointAgent",
