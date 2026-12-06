@@ -9,6 +9,9 @@ import { ensureHistoryTables, type HistorySql } from "./history-core.ts";
 import { catchUpHistoryIndex, historyDocReader, type EntryPager } from "./history-index.ts";
 import { CamelRunUserEntry, copyPiEntriesToConversation, isUserContentEntry, type MappedHistoryResult } from "./migrate.ts";
 import { type ActiveRunTracker, BG, type ForkEntryMeta, type ForkPlan } from "./engine-shared.ts";
+import { ensureExtensionsInstalled } from "./engine-extensions.ts";
+import { agentChangeFingerprint, buildAgentChange, refreshModels } from "./engine-models.ts";
+import { getOrRehydrateActiveTracker } from "./engine-run-tracker.ts";
 
 export function assistantToolCallIds(entry: EntryRecord): Set<string> | null {
   const msg = entry.model?.[0];
@@ -53,12 +56,12 @@ export function historySql(t: Engine): HistorySql {
 export async function indexHistory(t: Engine, budgetMs: number) {
   await t.ensureStarted();
   const conv = await t.getRootConversation();
-  const sql = t.historySql();
+  const sql = historySql(t);
   if (!conv) return { indexed: 0, scannedThrough: 0, newest: 0, done: true };
   return catchUpHistoryIndex({
     sql,
     transaction: (fn) => t.host.ctx.storage.transactionSync(fn),
-    entries: t.historyPager(conv),
+    entries: historyPager(t, conv),
     budgetMs,
   });
 }
@@ -67,15 +70,15 @@ export async function indexHistory(t: Engine, budgetMs: number) {
 export async function prepareHistoryIndex(t: Engine) {
   const result = await t.indexHistory(20_000);
   const conv = await t.getRootConversation();
-  const sql = t.historySql();
+  const sql = historySql(t);
   if (!conv) throw new Error("history_unavailable: the agent has no conversation yet");
   return {
     sql,
-    read: historyDocReader(sql, t.historyPager(conv)),
+    read: historyDocReader(sql, historyPager(t, conv)),
     coverage: {
       scannedThrough: result.scannedThrough,
       newest: result.newest,
-      currentRunId: t.getOrRehydrateActiveTracker()?.runId ?? null,
+      currentRunId: getOrRehydrateActiveTracker(t)?.runId ?? null,
     },
   };
 }
@@ -111,7 +114,7 @@ export async function recordRunRepoCommit(t: Engine, tracker: ActiveRunTracker, 
       )?.commit || null;
   }
   if (commit) {
-    t.recordEntryMeta(targetEntryId, tracker.runId, undefined, commit);
+    recordEntryMeta(t, targetEntryId, tracker.runId, undefined, commit);
   }
 }
 
@@ -141,7 +144,7 @@ export async function getHistory(t: Engine, opts?: {
     /** Adds assistant model usage and stop reason (see `readPiHistoryPage`). */
     usage?: boolean;
   }): Promise<MappedHistoryResult | null> {
-  if (!t.rootReady && !t.hasPiRootConversation()) {
+  if (!t.rootReady && !hasPiRootConversation(t)) {
     return null;
   }
   const sql = t.host.ctx.storage.sql;
@@ -153,7 +156,7 @@ export async function getHistory(t: Engine, opts?: {
 }
 
 export async function getMessageCount(t: Engine): Promise<number | null> {
-  if (!t.rootReady && !t.hasPiRootConversation()) {
+  if (!t.rootReady && !hasPiRootConversation(t)) {
     return null;
   }
   try {
@@ -324,9 +327,9 @@ export async function seedForkEntries(t: Engine, cfg: AgentConfig, entries: Entr
   if (page.first) {
     cfg = await t.resolveDefaultConfig(cfg);
     sql.exec(`DELETE FROM fork_seed_idmap`);
-    await t.refreshModels(cfg);
-    await t.ensureExtensionsInstalled(cfg);
-    const initialChange = t.buildAgentChange(cfg);
+    await refreshModels(t, cfg);
+    await ensureExtensionsInstalled(t, cfg);
+    const initialChange = buildAgentChange(t, cfg);
     await t.harness.root({
       agent: initialChange,
       init: async (tx, convId) => {
@@ -335,7 +338,7 @@ export async function seedForkEntries(t: Engine, cfg: AgentConfig, entries: Entr
         }
       },
     });
-    t.lastAppliedAgentConfigFp = t.agentChangeFingerprint(initialChange);
+    t.lastAppliedAgentConfigFp = agentChangeFingerprint(t, initialChange);
     t.rootReady = true;
   } else if (entries.length > 0) {
     const pi = await t.harness.pi();
@@ -354,7 +357,7 @@ export async function seedForkEntries(t: Engine, cfg: AgentConfig, entries: Entr
     for (const m of entryMeta ?? []) {
       const mappedId = idMap.get(m.entryId);
       if (mappedId !== undefined) {
-        t.recordEntryMeta(mappedId, m.runId, m.meta, m.repoCommit);
+        recordEntryMeta(t, mappedId, m.runId, m.meta, m.repoCommit);
       }
     }
     if (page.last) sql.exec(`DROP TABLE IF EXISTS fork_seed_idmap`);
@@ -384,7 +387,7 @@ export async function appendPassiveNote(t: Engine, text: string, meta?: Record<s
 }
 
 export async function getLatestMessageMeta(t: Engine): Promise<{ seq: number; createdAt: number } | null> {
-  if (!t.rootReady && !t.hasPiRootConversation()) return null;
+  if (!t.rootReady && !hasPiRootConversation(t)) return null;
   await t.ensureStarted();
   const conv = await t.getRootConversation();
   if (!conv) return null;

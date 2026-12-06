@@ -7,6 +7,9 @@ import { ClientToolResult, WebhookToolCallback } from "../pi/park-signals.ts";
 import { boundedToolAnswer } from "../pi/custom-tool-parks.ts";
 import { ApiError, toApiErrorResponse, type AgentEventRecord } from "../types.ts";
 import { cmaSessionIdOfKey, cmaSessionRunEvents, emitCmaWebhooks } from "../compat/anthropic/webhook-events.ts";
+import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist } from "./delegation.ts";
+import { enqueueAppWebhook, noteChannelProgress, queueChannelRunEvent } from "./delivery.ts";
+import { ensureWatchingActiveRun, logRunLifecycle, runActor } from "./runs.ts";
 
 /** The hibernatable-socket tag of compatibility-API streams that take `notice` frames (`notifyCompatWatchers`). */
 export const COMPAT_WATCH_TAG = "compat-watch";
@@ -79,7 +82,7 @@ export function dispatchLiveEvent(t: Agent, record: AgentEventRecord): void {
 
 export function broadcastEphemeralEvent(t: Agent, runId: string | null, type: string, data: Record<string, unknown>): AgentEventRecord {
   const now = Date.now();
-  const seq = t.nextEventSeq();
+  const seq = nextEventSeq(t);
   const record: AgentEventRecord = {
     seq,
     runId,
@@ -99,17 +102,17 @@ export function broadcastEphemeralEvent(t: Agent, runId: string | null, type: st
     }
     if (RUN_LIFECYCLE_EVENTS.has(type)) {
       const code = (data.error as { code?: unknown } | undefined)?.code ?? data.code;
-      t.logRunLifecycle(runId, type, typeof code === "string" ? code : undefined);
+      logRunLifecycle(t, runId, type, typeof code === "string" ? code : undefined);
     }
   }
-  t.dispatchLiveEvent(record);
-  if (runId) t.noteChannelProgress(runId, type, data);
+  dispatchLiveEvent(t, record);
+  if (runId) noteChannelProgress(t, runId, type, data);
   return record;
 }
 
 export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: string, data: Record<string, unknown>): AgentEventRecord {
   const now = Date.now();
-  const seq = t.nextEventSeq();
+  const seq = nextEventSeq(t);
   const dataJson = JSON.stringify(data);
   t.ctx.storage.sql.exec(
     `INSERT INTO events (seq, run_id, type, data_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
@@ -139,23 +142,23 @@ export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: st
   }
   if (runId && RUN_LIFECYCLE_EVENTS.has(type)) {
     const code = (data.error as { code?: unknown } | undefined)?.code ?? data.code;
-    t.logRunLifecycle(runId, type, typeof code === "string" ? code : undefined);
+    logRunLifecycle(t, runId, type, typeof code === "string" ? code : undefined);
   }
 
-  t.dispatchLiveEvent(record);
-  if (runId && CHANNEL_NOTIFY_EVENTS.has(type)) t.queueChannelRunEvent(runId, type, data);
+  dispatchLiveEvent(t, record);
+  if (runId && CHANNEL_NOTIFY_EVENTS.has(type)) queueChannelRunEvent(t, runId, type, data);
 
-  if (runId && PARENT_NOTIFY_EVENTS.has(type) && t.parentNotificationsExist()) {
+  if (runId && PARENT_NOTIFY_EVENTS.has(type) && parentNotificationsExist(t)) {
     // A parent may be parked on this run. The status row is written around this event, so look a tick later.
-    t.ctx.waitUntil(Promise.resolve().then(() => t.drainParentNotifications()));
+    t.ctx.waitUntil(Promise.resolve().then(() => drainParentNotifications(t)));
   }
 
   const actor = runId && ["run_started", "run_resumed", "run_completed", "run_failed", "run_cancelled", "input_required"].includes(type)
-    ? t.runActor(runId)
+    ? runActor(t, runId)
     : undefined;
   if (actor) {
     const cfg = t.requireConfig();
-    t.enqueueAppWebhook(cfg.tenantId, type === "input_required" ? "run.input_required" : `run.${type.slice(4)}`, {
+    enqueueAppWebhook(t, cfg.tenantId, type === "input_required" ? "run.input_required" : `run.${type.slice(4)}`, {
       agentId: cfg.id,
       agentKey: cfg.key,
       runId,
@@ -181,10 +184,10 @@ export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: st
             ? `run.${type.slice(4)}`
             : `agent.${type}`;
       // Durable outbox, not a swallowed Queue send: the run already ran and was billed.
-      t.enqueueAppWebhook(cfg.tenantId, webhookType, { agentId: cfg.id, agentKey: cfg.key, runId, ...data }, false);
+      enqueueAppWebhook(t, cfg.tenantId, webhookType, { agentId: cfg.id, agentKey: cfg.key, runId, ...data }, false);
     }
   }
-  if (runId) t.raiseCmaSessionWebhooks(runId, type, data);
+  if (runId) raiseCmaSessionWebhooks(t, runId, type, data);
 
   return record;
 }
@@ -231,7 +234,7 @@ export function findSocketForTool(t: Agent, toolName: string): WebSocket | null 
  * the answer arrives in `webSocketMessage` and is delivered to the parked tool call as a signal.
  */
 export function dispatchWebSocketTool(t: Agent, name: string, args: Record<string, unknown>, callId: string, onSocket: (socketId: string) => void): void {
-  const ws = t.findSocketForTool(name);
+  const ws = findSocketForTool(t, name);
   if (!ws) {
     throw new Error(`No connected WebSocket registered tool '${name}'`);
   }
@@ -258,7 +261,7 @@ export async function deliverToolCallback(t: Agent, msg: {
   const cfg = t.readConfigOrNull();
   if (!cfg || t.destroying) return "not_found";
   if (msg.tenantId !== cfg.tenantId) return "rejected";
-  const row = t.parkedWaitsExist()
+  const row = parkedWaitsExist(t)
     ? t.ctx.storage.sql
         .exec<{ task_id: number; run_id: string; until_at: number }>(
           `SELECT task_id, run_id, until_at FROM parked_waits WHERE kind = 'webhook_tool' AND call_id = ?1`,
@@ -291,7 +294,7 @@ export async function deliverClientToolAnswers(t: Agent, rows: Array<{ task_id: 
 }
 
 export function failParkedToolCallsOfSocket(t: Agent, ws: WebSocket, reason: string): Promise<void> {
-  if (!t.parkedWaitsExist()) return Promise.resolve();
+  if (!parkedWaitsExist(t)) return Promise.resolve();
   let id: string | undefined;
   try {
     id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
@@ -311,7 +314,7 @@ export function failParkedToolCallsOfSocket(t: Agent, ws: WebSocket, reason: str
         return false;
       }
     });
-  return t.deliverClientToolAnswers(rows, () => ({ ok: false, error: reason, at: Date.now() }));
+  return deliverClientToolAnswers(t, rows, () => ({ ok: false, error: reason, at: Date.now() }));
 }
 
 export async function webSocketMessage(t: Agent, ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -349,7 +352,7 @@ export async function webSocketMessage(t: Agent, ws: WebSocket, message: string 
 
   if (msgType === "tool_result") {
     const callId = typeof parsed.callId === "string" ? parsed.callId : "";
-    const row = t.parkedWaitsExist()
+    const row = parkedWaitsExist(t)
       ? t.ctx.storage.sql
           .exec<{ task_id: number; call_id: string; detail: string | null }>(
             `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id = ?1 AND until_at > 0`,
@@ -386,13 +389,13 @@ export async function webSocketMessage(t: Agent, ws: WebSocket, message: string 
       { result: parsed.result, error: parsed.error },
       Date.now(),
     );
-    await t.deliverClientToolAnswers([row], () => answer);
+    await deliverClientToolAnswers(t, [row], () => answer);
     return;
   }
 }
 
 export async function webSocketClose(t: Agent, ws: WebSocket, code: number, reason: string, _wasClean: boolean): Promise<void> {
-  await t.failParkedToolCallsOfSocket(ws, `Tool WebSocket closed (${code}): ${reason || "disconnected"}`);
+  await failParkedToolCallsOfSocket(t, ws, `Tool WebSocket closed (${code}): ${reason || "disconnected"}`);
   try {
     ws.close(code, reason);
   } catch {
@@ -401,7 +404,7 @@ export async function webSocketClose(t: Agent, ws: WebSocket, code: number, reas
 }
 
 export async function webSocketError(t: Agent, ws: WebSocket, error: unknown): Promise<void> {
-  await t.failParkedToolCallsOfSocket(
+  await failParkedToolCallsOfSocket(t, 
     ws,
     error instanceof Error ? error.message : "WebSocket error during tool call",
   );
@@ -472,7 +475,7 @@ export async function getEvents(t: Agent, opts?: {
     runId?: string | null;
   }): Promise<{ events: AgentEventRecord[]; nextAfter: number }> {
   t.ensureSql();
-  t.ensureWatchingActiveRun();
+  ensureWatchingActiveRun(t);
   if (opts?.after === "latest") {
     const row = opts.runId
       ? t.ctx.storage.sql
@@ -490,7 +493,7 @@ export async function getEvents(t: Agent, opts?: {
     return { events: [], nextAfter: Math.max(row.seq ?? 0, ephemeralMax) };
   }
   const after = Math.max(0, Number(opts?.after ?? 0));
-  const events = t.fetchStoredEvents(after, opts?.runId ?? null);
+  const events = fetchStoredEvents(t, after, opts?.runId ?? null);
   const nextAfter = events.length > 0 ? events[events.length - 1]!.seq : after;
   return { events, nextAfter };
 }
@@ -518,7 +521,7 @@ export async function fetch(t: Agent, request: Request): Promise<Response> {
       server.serializeAttachment({
         tools: [],
       } satisfies WsAttachment);
-      t.ensureWatchingActiveRun();
+      ensureWatchingActiveRun(t);
       return new Response(null, { status: 101, webSocket: client });
     }
 

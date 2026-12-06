@@ -9,6 +9,24 @@ import { getTenantStub } from "../tenant-do.ts";
 import { ApiError, type AgentConfig, type StoredMessage } from "../types.ts";
 import { startAgentDeletion } from "../agent-deletion.ts";
 import { type SourceImportProgress, getAgentStub } from "./shared.ts";
+import { assertNotDeleting } from "./deletion.ts";
+import { trackAuxiliaryWork } from "./maintenance.ts";
+import { configForRpc } from "./storage.ts";
+
+export interface ImportHistoryBody {
+  messages?: StoredMessage[];
+  append?: boolean;
+  compaction?: { id: string; upToSeq: number; summary: string; createdAt: number } | null;
+  appendFromAgentId?: string | null;
+}
+
+export interface ImportHistoryResult {
+  imported: number;
+  appendedFromSource: number;
+  alreadyImported: boolean;
+  messageCount: number;
+  sourceAppend: "appended" | "already_appended" | "skipped_existing_history" | null;
+}
 
 /**
  * Splits messages exactly as `PiAgentEngine.importV1Messages` batches them (100 rows or 2 MB, never before a tool
@@ -32,19 +50,8 @@ export function importChunks(messages: readonly StoredMessage[]): StoredMessage[
   return chunks;
 }
 
-export async function importHistory(t: Agent, body: {
-    messages?: StoredMessage[];
-    append?: boolean;
-    compaction?: { id: string; upToSeq: number; summary: string; createdAt: number } | null;
-    appendFromAgentId?: string | null;
-  }): Promise<{
-    imported: number;
-    appendedFromSource: number;
-    alreadyImported: boolean;
-    messageCount: number;
-    sourceAppend: "appended" | "already_appended" | "skipped_existing_history" | null;
-  }> {
-  t.assertNotDeleting();
+export async function importHistory(t: Agent, body: ImportHistoryBody): Promise<ImportHistoryResult> {
+  assertNotDeleting(t);
   t.ensureSql();
   const cfg = t.requireConfig();
   const pending =
@@ -60,7 +67,7 @@ export async function importHistory(t: Agent, body: {
   }
   t.importingHistory = true;
   try {
-    return await t.importHistoryLocked(cfg, body);
+    return await importHistoryLocked(t, cfg, body);
   } finally {
     t.importingHistory = false;
   }
@@ -72,18 +79,7 @@ export async function importHistory(t: Agent, body: {
  * appended and the destination message count after it; `done` when the whole source is in. A retry finishes a
  * pending append from where it stopped and never appends a done one again.
  */
-export async function importHistoryLocked(t: Agent, cfg: AgentConfig, body: {
-      messages?: StoredMessage[];
-      append?: boolean;
-      compaction?: { id: string; upToSeq: number; summary: string; createdAt: number } | null;
-      appendFromAgentId?: string | null;
-    }): Promise<{
-    imported: number;
-    appendedFromSource: number;
-    alreadyImported: boolean;
-    messageCount: number;
-    sourceAppend: "appended" | "already_appended" | "skipped_existing_history" | null;
-  }> {
+export async function importHistoryLocked(t: Agent, cfg: AgentConfig, body: ImportHistoryBody): Promise<ImportHistoryResult> {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const engine = t.ensurePiEngine();
 
@@ -99,7 +95,7 @@ export async function importHistoryLocked(t: Agent, cfg: AgentConfig, body: {
   }
 
   const sourceKey = sourceId ? `import_source:${sourceId}` : null;
-  let progress = sourceKey ? t.readSourceImport(sourceKey) : null;
+  let progress = sourceKey ? readSourceImport(t, sourceKey) : null;
   const sourceOnly = messages.length === 0 && !body.compaction;
   if (sourceKey && !progress) {
     // This call writes fresh history (an empty agent, append: true or a source-only call), so it owns the source
@@ -107,7 +103,7 @@ export async function importHistoryLocked(t: Agent, cfg: AgentConfig, body: {
     const existing = (await engine.getMessageCount()) ?? 0;
     if (sourceOnly || body.append || existing === 0) {
       progress = { state: "pending", lastSeq: null, compacted: false, count: null };
-      t.writeSourceImport(sourceKey, progress);
+      writeSourceImport(t, sourceKey, progress);
     }
   }
 
@@ -133,7 +129,7 @@ export async function importHistoryLocked(t: Agent, cfg: AgentConfig, body: {
     } else if (progress.state === "done") {
       sourceAppend = "already_appended";
     } else {
-      const out = await t.appendSourceHistory(cfg, sourceId, sourceKey, progress, messageCount);
+      const out = await appendSourceHistory(t, cfg, sourceId, sourceKey, progress, messageCount);
       appendedFromSource = out.imported;
       messageCount = out.messageCount;
       sourceAppend = "appended";
@@ -214,7 +210,7 @@ export async function appendSourceHistory(t: Agent, cfg: AgentConfig, sourceId: 
   let imported = 0;
   let messageCount = currentCount;
   const state: SourceImportProgress = { ...progress, count: currentCount };
-  t.writeSourceImport(key, state);
+  writeSourceImport(t, key, state);
   const remaining = state.lastSeq === null ? collected : collected.filter((m) => m.seq > state.lastSeq!);
   const commit = async (chunk: StoredMessage[], compaction: { id: string; upToSeq: number; summary: string; createdAt: number } | null) => {
     const res = await engine.importV1Messages(cfg, chunk, { append: true, compaction });
@@ -223,7 +219,7 @@ export async function appendSourceHistory(t: Agent, cfg: AgentConfig, sourceId: 
     if (chunk.length) state.lastSeq = chunk[chunk.length - 1]!.seq;
     if (compaction) state.compacted = true;
     state.count = res.messageCount;
-    t.writeSourceImport(key, state);
+    writeSourceImport(t, key, state);
   };
   if (collected.length > 0) {
     const upTo = sourceCompaction?.upToSeq;
@@ -244,7 +240,7 @@ export async function appendSourceHistory(t: Agent, cfg: AgentConfig, sourceId: 
       for (const chunk of importChunks(remaining.filter((m) => m.seq > sourceCompaction!.upToSeq))) await commit(chunk, null);
     }
   }
-  t.writeSourceImport(key, { ...state, state: "done" });
+  writeSourceImport(t, key, { ...state, state: "done" });
   return { imported, messageCount };
 }
 
@@ -281,7 +277,7 @@ export async function compactHistory(t: Agent, body?: {
     throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
   }
   t.ensureSql();
-  return t.trackAuxiliaryWork(() => t.ensurePiEngine().compactHistory(body));
+  return trackAuxiliaryWork(t, () => t.ensurePiEngine().compactHistory(body));
 }
 
 export async function resetContext(t: Agent, body?: {
@@ -309,7 +305,7 @@ export async function forkAgent(t: Agent, body?: {
     commit: string;
     forkedFrom: { agentId: string; atSeq: number; atCommit?: string };
   }> {
-  t.assertNotDeleting();
+  assertNotDeleting(t);
   t.ensureSql();
   const sourceCfg = t.requireConfig();
   const tenantStub = getTenantStub(t.env, sourceCfg.tenantId);
@@ -388,7 +384,7 @@ export async function forkAgent(t: Agent, body?: {
 
   // Header values travel opened (the child may still run code from before sealing) and the child seals its own.
   const forkedConfig: AgentConfig = {
-    ...(await t.configForRpc(sourceCfg)),
+    ...(await configForRpc(t, sourceCfg)),
     model,
     id: newAgentId,
     key: newKey,
