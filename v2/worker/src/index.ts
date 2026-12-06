@@ -35,7 +35,8 @@ import { readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { normalizeApprovalRequired, normalizeBuiltinTools, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
+import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
+import { registerMemoryStoreRoutes } from "./memory-store-routes.ts";
 import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
@@ -828,6 +829,9 @@ app.delete("/v2/skills/:slug{.+}", tenantRoute(async (c, auth) => {
   return c.json({ ok: true, deleted: res.deleted });
 }));
 
+// ---- 1c. Core Memory Stores (`/v2/memory-stores`) ----
+registerMemoryStoreRoutes(app, tenantRoute);
+
 // ---- 2. Repos (`/v2/repos`) ----
 
 type RepoTarget = {
@@ -1207,6 +1211,11 @@ export async function upsertKeyedAgent(
   if (input.skills !== undefined) {
     input.skills = normalizeSkillSelectors(input.skills);
   }
+  const normalizedMemoryStores =
+    input.memoryStores !== undefined ? normalizeMemoryStoreBindings(input.memoryStores) : undefined;
+  if (normalizedMemoryStores !== undefined) {
+    input.memoryStores = normalizedMemoryStores;
+  }
   if (input.approvalRequired !== undefined) {
     input.approvalRequired = normalizeApprovalRequired(input.approvalRequired);
   }
@@ -1378,6 +1387,11 @@ export async function upsertKeyedAgent(
         builtins: input.builtins ?? defCfg?.builtins,
         ...policy,
         skills: input.skills !== undefined ? input.skills : defCfg?.skills,
+        ...(normalizedMemoryStores !== undefined
+          ? { memoryStores: normalizedMemoryStores }
+          : defCfg?.memoryStores !== undefined
+            ? { memoryStores: normalizeMemoryStoreBindings(defCfg.memoryStores) }
+            : {}),
         queue: queueCfg,
         repoId: prep.repoId,
         lineage: prep.lineage,
