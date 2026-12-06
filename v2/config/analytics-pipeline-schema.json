@@ -91,6 +91,16 @@
       "required": false
     },
     {
+      "name": "isolate_first",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "object_first",
+      "type": "string",
+      "required": false
+    },
+    {
       "name": "duration_ms",
       "type": "float64",
       "required": false

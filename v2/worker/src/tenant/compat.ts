@@ -6,7 +6,9 @@ import { hasScope } from "../lib/scopes.ts";
 import { refreshVaultCredential, type VaultOAuthTokenRequest, type VaultOAuthTokenResult } from "../compat/vault-oauth.ts";
 import { ApiError, type AuthContext } from "../types.ts";
 import { TENANT_COMPAT_TIMERS_JOB } from "./shared.ts";
-import type { TenantDO } from "../tenant-do.ts";
+import { readProfileOrNull, requireProfile } from "./accounts.ts";
+import type { AuthorizeAndPrepareRunResult } from "./agents.ts";
+import { scheduleJob } from "./runtime.ts";
 
 /** One facade document (an agent version, an environment, a session) and how many one namespace may hold. */
 export const COMPAT_DOC_MAX_BYTES = 512 * 1024;
@@ -18,7 +20,7 @@ export const COMPAT_DOCS_PER_NAMESPACE = 100_000;
 
 /** Sets (or, with null, removes) a facade timer, and arms the alarm for it. A change clears a pending retry. */
 export async function compatTimerSet(t: Tenant, namespace: string, id: string, dueAt: number | null): Promise<void> {
-  t.requireProfile();
+  requireProfile(t);
   const sql = t.ctx.storage.sql;
   if (dueAt === null) {
     sql.exec(`DELETE FROM compat_timers WHERE namespace = ?1 AND id = ?2`, namespace, id);
@@ -32,12 +34,12 @@ export async function compatTimerSet(t: Tenant, namespace: string, id: string, d
     id,
     Math.floor(dueAt),
   );
-  await t.scheduleJob(TENANT_COMPAT_TIMERS_JOB, t.nextCompatTimerAt() ?? Date.now());
+  await scheduleJob(t, TENANT_COMPAT_TIMERS_JOB, nextCompatTimerAt(t) ?? Date.now());
 }
 
 /** When a facade timer is due next, or null (for tests and ops). */
 export async function compatTimerGet(t: Tenant, namespace: string, id: string): Promise<number | null> {
-  if (!t.readProfileOrNull()) return null;
+  if (!readProfileOrNull(t)) return null;
   return t.ctx.storage.sql
     .exec<{ due_at: number }>(`SELECT due_at FROM compat_timers WHERE namespace = ?1 AND id = ?2`, namespace, id)
     .toArray()[0]?.due_at ?? null;
@@ -66,7 +68,7 @@ export function adoptLegacyAutomationSchedules(t: Tenant): void {
           AND json_extract(doc_json, '$.camel.scheduleId') IS NOT NULL`,
     Date.now(),
   ).rowsWritten;
-  if (adopted > 0) t.ctx.waitUntil(t.scheduleJob(TENANT_COMPAT_TIMERS_JOB, Date.now()).catch(() => {}));
+  if (adopted > 0) t.ctx.waitUntil(scheduleJob(t, TENANT_COMPAT_TIMERS_JOB, Date.now()).catch(() => {}));
 }
 
 /**
@@ -77,7 +79,7 @@ export function adoptLegacyAutomationSchedules(t: Tenant): void {
  * Returns when the job is due next, or null.
  */
 export async function fireCompatTimers(t: Tenant): Promise<number | null> {
-  if (!t.readProfileOrNull()) return null;
+  if (!readProfileOrNull(t)) return null;
   const sql = t.ctx.storage.sql;
   const due = sql
     .exec<{ namespace: string; id: string; due_at: number }>(
@@ -87,7 +89,7 @@ export async function fireCompatTimers(t: Tenant): Promise<number | null> {
       COMPAT_TIMERS_PER_ALARM,
     )
     .toArray();
-  const tenantId = t.requireProfile().id;
+  const tenantId = requireProfile(t).id;
   const exec = { waitUntil: (p: Promise<unknown>) => t.ctx.waitUntil(p), passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
   for (const row of due) {
     const handler = compatTimerHandler(row.namespace);
@@ -129,7 +131,7 @@ export async function fireCompatTimers(t: Tenant): Promise<number | null> {
       );
     }
   }
-  return t.nextCompatTimerAt();
+  return nextCompatTimerAt(t);
 }
 
 // ---- 4a. Compatibility-layer documents (the `/anthropic/v1/*` and `/openai/v1/*` facades' objects) ----
@@ -140,8 +142,8 @@ export async function fireCompatTimers(t: Tenant): Promise<number | null> {
 // both facades' vault credentials are sealed the same way (worker/src/compat/vaults.ts).
 
 export async function compatPut(t: Tenant, namespace: string, id: string, doc: Record<string, unknown>, parent?: string | null, opts?: { ifAbsent?: boolean; createdAt?: number }): Promise<{ createdAt: number; updatedAt: number; written: boolean }> {
-  t.requireProfile();
-  return t.compatPutSync(namespace, id, doc, parent, opts);
+  requireProfile(t);
+  return compatPutSync(t, namespace, id, doc, parent, opts);
 }
 
 export function compatPutSync(t: Tenant, namespace: string, id: string, doc: Record<string, unknown>, parent?: string | null, opts?: { ifAbsent?: boolean; createdAt?: number }): { createdAt: number; updatedAt: number; written: boolean } {
@@ -183,8 +185,8 @@ export function compatPutSync(t: Tenant, namespace: string, id: string, doc: Rec
  * and the OAuth refresh write through this, so neither overwrites the other's tokens). False when it changed or is gone.
  */
 export async function vaultCredentialCas(t: Tenant, namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string): Promise<boolean> {
-  t.requireProfile();
-  return t.vaultCredentialCasSync(namespace, id, expectedUpdatedAt, credential, parent);
+  requireProfile(t);
+  return vaultCredentialCasSync(t, namespace, id, expectedUpdatedAt, credential, parent);
 }
 
 export function vaultCredentialCasSync(t: Tenant, namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string | null): boolean {
@@ -195,7 +197,7 @@ export function vaultCredentialCasSync(t: Tenant, namespace: string, id: string,
   if (!row) return false;
   const stored = (JSON.parse(row.doc_json) as { credential?: { updated_at?: unknown } }).credential;
   if (!stored || stored.updated_at !== expectedUpdatedAt) return false;
-  t.compatPutSync(namespace, id, { credential }, parent ?? row.parent);
+  compatPutSync(t, namespace, id, { credential }, parent ?? row.parent);
   return true;
 }
 
@@ -204,7 +206,7 @@ export function vaultCredentialCasSync(t: Tenant, namespace: string, id: string,
  * credential share one refresh, so a rotating refresh token is spent once.
  */
 export async function vaultOAuthToken(t: Tenant, req: VaultOAuthTokenRequest): Promise<VaultOAuthTokenResult> {
-  const profile = t.requireProfile();
+  const profile = requireProfile(t);
   if (req.tenantId !== profile.id) throw new ApiError(403, "forbidden", "vaultOAuthToken: another account's credential");
   const key = `${req.facade}:${req.credentialId}`;
   const running = t.vaultOAuthInFlight.get(key);
@@ -216,7 +218,7 @@ export async function vaultOAuthToken(t: Tenant, req: VaultOAuthTokenRequest): P
         const row = t.ctx.storage.sql.exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2`, ns, id).toArray()[0];
         return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
       },
-      cas: (ns, id, expected, credential) => t.vaultCredentialCasSync(ns, id, expected, credential, null),
+      cas: (ns, id, expected, credential) => vaultCredentialCasSync(t, ns, id, expected, credential, null),
       // Managed Agents vaults only (`cma`): `vault_credential.refresh_failed`.
       onRefreshRefused: req.facade === "cma"
         ? (cred) => t.ctx.waitUntil(t.emitCmaWebhooks([{ type: "vault_credential.refresh_failed", id: cred.id, extra: { vault_id: cred.vault_id } }]).catch(() => 0))
@@ -229,7 +231,7 @@ export async function vaultOAuthToken(t: Tenant, req: VaultOAuthTokenRequest): P
 }
 
 export async function compatGet(t: Tenant, namespace: string, id: string): Promise<Record<string, unknown> | null> {
-  if (!t.readProfileOrNull()) return null;
+  if (!readProfileOrNull(t)) return null;
   const row = t.ctx.storage.sql
     .exec<{ doc_json: string }>(
       `SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1`,
@@ -245,7 +247,7 @@ export async function compatGet(t: Tenant, namespace: string, id: string): Promi
  * of the last document of the previous page (OpenAI's cursor pages), and an unknown one is an empty page.
  */
 export async function compatList(t: Tenant, namespace: string, opts?: { parent?: string | null; limit?: number; after?: string; afterId?: string | null; order?: "asc" | "desc" }): Promise<{ docs: Array<Record<string, unknown>>; next: string | null }> {
-  t.requireProfile();
+  requireProfile(t);
   const limit = Math.min(Math.max(Math.floor(opts?.limit ?? 20), 1), 1000);
   const desc = opts?.order === "desc";
   let afterTs = NaN;
@@ -293,7 +295,7 @@ export async function compatList(t: Tenant, namespace: string, opts?: { parent?:
 }
 
 export async function compatDelete(t: Tenant, namespace: string, id: string): Promise<boolean> {
-  t.requireProfile();
+  requireProfile(t);
   // A document's timer goes with it.
   t.ctx.storage.sql.exec(`DELETE FROM compat_timers WHERE namespace = ?1 AND id = ?2`, namespace, id);
   return t.ctx.storage.sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, namespace, id).rowsWritten > 0;
@@ -301,7 +303,7 @@ export async function compatDelete(t: Tenant, namespace: string, id: string): Pr
 
 /** Several documents of one namespace in one call, in the order of `ids` (null where absent). At most 1000. */
 export async function compatGetMany(t: Tenant, namespace: string, ids: string[]): Promise<Array<Record<string, unknown> | null>> {
-  if (!t.readProfileOrNull()) return ids.map(() => null);
+  if (!readProfileOrNull(t)) return ids.map(() => null);
   if (ids.length > 1000) throw new ApiError(400, "invalid_request", "compatGetMany: at most 1000 ids");
   const sql = t.ctx.storage.sql;
   return ids.map((id) => {
@@ -312,10 +314,10 @@ export async function compatGetMany(t: Tenant, namespace: string, ids: string[])
 
 /** Writes and deletes documents in one transaction (a memory store's index after one camelFS commit). */
 export async function compatBatch(t: Tenant, ops: Array<{ namespace: string; id: string; doc?: Record<string, unknown> | null; parent?: string | null }>): Promise<void> {
-  t.requireProfile();
+  requireProfile(t);
   t.ctx.storage.transactionSync(() => {
     for (const op of ops) {
-      if (op.doc) t.compatPutSync(op.namespace, op.id, op.doc, op.parent);
+      if (op.doc) compatPutSync(t, op.namespace, op.id, op.doc, op.parent);
       else t.ctx.storage.sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, op.namespace, op.id);
     }
   });
@@ -341,7 +343,7 @@ export async function compatDeleteSkillVersion(t: Tenant, params: {
     | { status: "not_found" }
     | { status: "last_version" }
   > {
-  t.requireProfile();
+  requireProfile(t);
   const sql = t.ctx.storage.sql;
   const read = (namespace: string, id: string) => {
     const row = sql.exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1`, namespace, id).toArray()[0];
@@ -369,7 +371,7 @@ export async function compatDeleteSkillVersion(t: Tenant, params: {
         )
         .one();
       nextSkill = { ...skillDoc, skill: { ...skill, latest_version_id: newest.id, updated_at: params.now } };
-      t.compatPutSync(params.skillNamespace, params.skillId, nextSkill);
+      compatPutSync(t, params.skillNamespace, params.skillId, nextSkill);
     }
     return { status: "deleted" as const, version: versionDoc, skill: nextSkill };
   });
@@ -377,7 +379,7 @@ export async function compatDeleteSkillVersion(t: Tenant, params: {
 
 /** Deletes every document of `namespace` whose parent is `parent` (a deleted memory store's memories). */
 export async function compatDeleteByParent(t: Tenant, namespace: string, parent: string): Promise<number> {
-  t.requireProfile();
+  requireProfile(t);
   return t.ctx.storage.sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND parent = ?2`, namespace, parent).rowsWritten;
 }
 
@@ -388,36 +390,40 @@ export async function compatDeleteByParent(t: Tenant, namespace: string, parent:
  * `authorizeAndPrepareRun` once per operation, in order, as the facade's internal `/v2` calls did. The run is
  * prepared only when the document at `run.requireDoc` exists, so a missing session never takes a slot.
  */
-export async function compatAuthorize(t: Tenant, params: {
-    tokenHash: string;
-    scope: string | readonly string[];
-    docs?: Array<{ namespace: string; id: string }>;
-    providers?: boolean;
-    claim?: { namespace: string; id: string };
-    run?: {
-      requireDoc: number;
-      idOrKey: string;
-      defaultModel: string;
-      operations: Array<"read" | "run" | "input">;
-      includeProviderCredentials?: boolean;
-      preacquireRunId?: string;
-    };
-  }): Promise<{
-    auth: AuthContext;
-    scopeDenied?: true;
-    docs: Array<Record<string, unknown> | null>;
-    providers?: Array<{ provider: string }>;
-    providersFailed?: true;
-    claimed?: Record<string, unknown> | null;
-    run?: Awaited<ReturnType<TenantDO["authorizeAndPrepareRun"]>>;
-  }> {
+export interface CompatAuthorizeParams {
+  tokenHash: string;
+  scope: string | readonly string[];
+  docs?: Array<{ namespace: string; id: string }>;
+  providers?: boolean;
+  claim?: { namespace: string; id: string };
+  run?: {
+    requireDoc: number;
+    idOrKey: string;
+    defaultModel: string;
+    operations: Array<"read" | "run" | "input">;
+    includeProviderCredentials?: boolean;
+    preacquireRunId?: string;
+  };
+}
+
+export interface CompatAuthorizeResult {
+  auth: AuthContext;
+  scopeDenied?: true;
+  docs: Array<Record<string, unknown> | null>;
+  providers?: Array<{ provider: string }>;
+  providersFailed?: true;
+  claimed?: Record<string, unknown> | null;
+  run?: AuthorizeAndPrepareRunResult;
+}
+
+export async function compatAuthorize(t: Tenant, params: CompatAuthorizeParams): Promise<CompatAuthorizeResult> {
   const verified = await t.verifyApiKey(params.tokenHash);
   if (!verified) throw new ApiError(401, "unauthorized", "Invalid API key");
   const auth: AuthContext = { kind: "tenant", tenantId: verified.tenantId, keyId: verified.keyId, scopes: verified.scopes };
   if (!hasScope(auth, params.scope)) return { auth, scopeDenied: true, docs: [] };
   const docs: Array<Record<string, unknown> | null> = [];
   for (const d of params.docs ?? []) docs.push(await t.compatGet(d.namespace, d.id));
-  const out: Awaited<ReturnType<TenantDO["compatAuthorize"]>> = { auth, docs };
+  const out: CompatAuthorizeResult = { auth, docs };
   if (params.providers) {
     try {
       out.providers = (await t.listProviders()).map((p) => ({ provider: p.provider }));

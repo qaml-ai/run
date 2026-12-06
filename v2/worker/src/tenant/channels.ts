@@ -8,6 +8,8 @@ import { mintChannelId, parseChannelTenantId, randomId, sealSecret, vaultSecret 
 import { configJsonNeedsSealing, configJsonSealState, sealConfigJson } from "../lib/tool-header-seal.ts";
 import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings } from "../types.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, type ChannelAdapterRecord, type ChannelCreateInput, type ChannelInternalRecord, type ChannelRow, type ChannelView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type WebhookTargetRow, type WebhookView, type WebhookViewRow, adapterJsonOf } from "./shared.ts";
+import { ensureConsoleAccountTables, readProfileOrNull, requireProfile } from "./accounts.ts";
+import { neverInitialized } from "./runtime.ts";
 
 /** A stored `events_json` through `storedWebhookEvents`; JSON that does not parse is unusable too (V2-L20). */
 export function readWebhookEvents(json: string): string[] | null {
@@ -86,7 +88,7 @@ export async function createWebhook(t: Tenant, input: {
     events?: unknown;
     secret?: string;
   }): Promise<WebhookView & { secret: string }> {
-  t.requireProfile();
+  requireProfile(t);
   const events = parseWebhookEvents(input.events);
   const id = randomId("wh", 8);
   const secret = input.secret?.trim() || randomId("whsec", 16);
@@ -120,14 +122,14 @@ export function webhookView(t: Tenant, r: WebhookViewRow): WebhookView {
 }
 
 export async function listWebhooks(t: Tenant): Promise<WebhookView[]> {
-  t.requireProfile();
+  requireProfile(t);
   return t.ctx.storage.sql.exec<WebhookViewRow>(
     `SELECT ${webhookViewColumns} FROM webhooks ORDER BY created_at DESC`,
-  ).toArray().map(row => t.webhookView(row));
+  ).toArray().map(row => webhookView(t, row));
 }
 
 export async function updateWebhook(t: Tenant, webhookId: string, patch: WebhookPatch): Promise<WebhookView | null> {
-  t.requireProfile();
+  requireProfile(t);
   if (typeof webhookId !== "string") throw new ApiError(400, "invalid_request", "Webhook id must be a string");
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
     throw new ApiError(400, "invalid_request", "Send a JSON object with url, events or enabled");
@@ -160,11 +162,11 @@ export async function updateWebhook(t: Tenant, webhookId: string, patch: Webhook
   const row = sql.exec<WebhookViewRow>(
     `UPDATE webhooks SET ${updates.join(", ")} WHERE id = ? RETURNING ${webhookViewColumns}`, ...bindings, webhookId,
   ).one();
-  return t.webhookView(row);
+  return webhookView(t, row);
 }
 
 export async function recordWebhookDeliveries(t: Tenant, results: WebhookDeliveryResult[]): Promise<void> {
-  if (!Array.isArray(results) || !results.length || t.neverInitialized() || !t.readProfileOrNull()) return;
+  if (!Array.isArray(results) || !results.length || neverInitialized(t) || !readProfileOrNull(t)) return;
   t.ctx.storage.transactionSync(() => {
     for (const result of results.slice(0, 100)) {
       if (!result || typeof result !== "object") continue;
@@ -202,7 +204,7 @@ export function webhookTarget(t: Tenant, r: WebhookTargetRow, events: string[]):
 }
 
 export async function listEnabledWebhookTargets(t: Tenant): Promise<WebhookTargetRecord[]> {
-  const profile = t.readProfileOrNull();
+  const profile = readProfileOrNull(t);
   if (!profile) return [];
   const rows = t.ctx.storage.sql.exec<WebhookTargetRow>(
     `SELECT ${webhookTargetColumns} FROM webhooks WHERE enabled = 1`,
@@ -215,22 +217,22 @@ export async function listEnabledWebhookTargets(t: Tenant): Promise<WebhookTarge
       console.warn({ message: "Webhook skipped: its events are not a list of event types", webhookId: r.id, tenantId: profile.id });
       continue;
     }
-    targets.push(t.webhookTarget(r, events));
+    targets.push(webhookTarget(t, r, events));
   }
   return targets;
 }
 
 /** One webhook, paused or not, for `POST /v2/webhooks/:id/test`. A test ignores `events`, so unusable ones are []. */
 export async function getWebhookTarget(t: Tenant, webhookId: string): Promise<(WebhookTargetRecord & { enabled: boolean }) | null> {
-  t.requireProfile();
+  requireProfile(t);
   const row = t.ctx.storage.sql.exec<WebhookTargetRow & { enabled: number }>(
     `SELECT ${webhookTargetColumns}, enabled FROM webhooks WHERE id = ?`, webhookId,
   ).toArray()[0];
-  return row ? { ...t.webhookTarget(row, readWebhookEvents(row.events_json) ?? []), enabled: Boolean(row.enabled) } : null;
+  return row ? { ...webhookTarget(t, row, readWebhookEvents(row.events_json) ?? []), enabled: Boolean(row.enabled) } : null;
 }
 
 export async function deleteWebhook(t: Tenant, webhookId: string): Promise<boolean> {
-  t.requireProfile();
+  requireProfile(t);
   const existing = t.ctx.storage.sql
     .exec<{ id: string }>(`SELECT id FROM webhooks WHERE id = ?1 LIMIT 1`, webhookId)
     .toArray();
@@ -247,8 +249,8 @@ export function serializeChannelMutation<T>(t: Tenant, operation: () => Promise<
 }
 
 export async function createRoutedChannel(t: Tenant, input: ChannelCreateInput): Promise<ChannelView> {
-  return t.serializeChannelMutation(async () => {
-    const profile = t.requireProfile();
+  return serializeChannelMutation(t, async () => {
+    const profile = requireProfile(t);
     if (input.id !== undefined) {
       if (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id)) {
         throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
@@ -262,8 +264,8 @@ export async function createRoutedChannel(t: Tenant, input: ChannelCreateInput):
 }
 
 export async function deleteRoutedChannel(t: Tenant, channelId: string): Promise<boolean> {
-  return t.serializeChannelMutation(async () => {
-    const profile = t.requireProfile();
+  return serializeChannelMutation(t, async () => {
+    const profile = requireProfile(t);
     const deleted = await t.deleteChannel(channelId);
     if (!parseChannelTenantId(channelId)) {
       // Retry registry cleanup even if a previous attempt already removed the row.
@@ -274,7 +276,7 @@ export async function deleteRoutedChannel(t: Tenant, channelId: string): Promise
 }
 
 export async function createChannel(t: Tenant, input: ChannelCreateInput): Promise<ChannelView> {
-  const profile = t.requireProfile();
+  const profile = requireProfile(t);
   if (input.id !== undefined && (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id))) {
     throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
   }
@@ -346,7 +348,7 @@ export async function createChannel(t: Tenant, input: ChannelCreateInput): Promi
     configJsonSealState(agentConfigJson),
     input.agentId ?? null,
   );
-  const row = t.readChannelRow(id);
+  const row = readChannelRow(t, id);
   return channelViewOf(row!);
 }
 
@@ -356,7 +358,7 @@ export function readChannelRow(t: Tenant, channelId: string): ChannelRow | null 
 
 /** The row, with a pre-sealing agent config sealed in place first (lazy migration, V2-L16). */
 export async function readSealedChannelRow(t: Tenant, channelId: string, tenantId: string): Promise<ChannelRow | null> {
-  const row = t.readChannelRow(channelId);
+  const row = readChannelRow(t, channelId);
   if (!row || !configJsonNeedsSealing(t.env, row.agent_config_json)) return row;
   const sealed = await sealConfigJson(t.env, tenantId, row.agent_config_json);
   t.ctx.storage.sql.exec(
@@ -366,11 +368,11 @@ export async function readSealedChannelRow(t: Tenant, channelId: string, tenantI
     configJsonSealState(sealed),
     row.agent_config_json,
   );
-  return t.readChannelRow(channelId);
+  return readChannelRow(t, channelId);
 }
 
 export async function listChannels(t: Tenant): Promise<ChannelView[]> {
-  t.requireProfile();
+  requireProfile(t);
   const rows = t.ctx.storage.sql
     .exec(`SELECT * FROM channels ORDER BY created_at DESC`)
     .toArray() as unknown as ChannelRow[];
@@ -378,18 +380,18 @@ export async function listChannels(t: Tenant): Promise<ChannelView[]> {
 }
 
 export async function getChannel(t: Tenant, channelId: string): Promise<ChannelView | null> {
-  t.requireProfile();
-  const row = t.readChannelRow(channelId);
+  requireProfile(t);
+  const row = readChannelRow(t, channelId);
   return row ? channelViewOf(row) : null;
 }
 
 export async function getChannelInternal(t: Tenant, channelId: string): Promise<ChannelInternalRecord | null> {
   // Reached before authentication (channel ingress and its Authorization-signature check), with a tenant id taken
   // from the channel id: a made-up tenant must not get a schema.
-  if (t.neverInitialized()) return null;
-  const profile = t.readProfileOrNull();
+  if (neverInitialized(t)) return null;
+  const profile = readProfileOrNull(t);
   if (!profile) return null;
-  const row = await t.readSealedChannelRow(channelId, profile.id);
+  const row = await readSealedChannelRow(t, channelId, profile.id);
   if (!row) return null;
   return {
     ...channelViewOf(row),
@@ -401,10 +403,10 @@ export async function getChannelInternal(t: Tenant, channelId: string): Promise<
 
 /** What a ChannelDO runs on: the row with its sealed values, as one snapshot. */
 export async function getChannelRuntime(t: Tenant, channelId: string): Promise<ChannelRuntimeConfig | null> {
-  if (t.neverInitialized()) return null;
-  const profile = t.readProfileOrNull();
+  if (neverInitialized(t)) return null;
+  const profile = readProfileOrNull(t);
   if (!profile) return null;
-  const row = await t.readSealedChannelRow(channelId, profile.id);
+  const row = await readSealedChannelRow(t, channelId, profile.id);
   return row ? channelRuntimeOf(row, profile.id) : null;
 }
 
@@ -418,8 +420,8 @@ export async function updateChannel(t: Tenant, channelId: string, patch: {
     agentConfig?: AgentUpsertInput;
     adapterRecord?: ChannelAdapterRecord;
   }): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> {
-  const profile = t.requireProfile();
-  const row = await t.readSealedChannelRow(channelId, profile.id);
+  const profile = requireProfile(t);
+  const row = await readSealedChannelRow(t, channelId, profile.id);
   if (!row) return null;
   const agentConfigJson = patch.agentConfig !== undefined
     ? await sealConfigJson(t.env, profile.id, JSON.stringify(patch.agentConfig))
@@ -439,26 +441,26 @@ export async function updateChannel(t: Tenant, channelId: string, patch: {
     patch.adapterRecord ? patch.adapterRecord.statusReason ?? null : row.status_reason,
     configJsonSealState(agentConfigJson),
   );
-  const updated = t.readChannelRow(channelId)!;
+  const updated = readChannelRow(t, channelId)!;
   return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
 }
 
 /** A new signing secret for an http channel, sealed by the Worker. The old one stops verifying at once. */
 export async function replaceChannelSecret(t: Tenant, channelId: string, sealedSecret: string): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> {
-  const profile = t.requireProfile();
+  const profile = requireProfile(t);
   if (typeof sealedSecret !== "string" || !sealedSecret) throw new ApiError(400, "invalid_request", "sealedSecret must be a non-empty string");
-  const row = t.readChannelRow(channelId);
+  const row = readChannelRow(t, channelId);
   if (!row) return null;
   if (row.kind !== "http") throw new ApiError(400, "invalid_request", "secret can't be changed; create a new channel");
   t.ctx.storage.sql.exec("UPDATE channels SET sealed_secret = ?2 WHERE id = ?1", channelId, sealedSecret);
-  const updated = t.readChannelRow(channelId)!;
+  const updated = readChannelRow(t, channelId)!;
   return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
 }
 
 /** Pairing in the ChannelDO names the owner; it is kept here so updates and a fresh ChannelDO know it. */
 export async function setChannelOwner(t: Tenant, channelId: string, owner: string | null): Promise<void> {
-  t.requireProfile();
-  const row = t.readChannelRow(channelId);
+  requireProfile(t);
+  const row = readChannelRow(t, channelId);
   if (!row?.adapter_json) return;
   const json = JSON.parse(row.adapter_json) as ReturnType<typeof adapterJsonOf>;
   json.access = { ...json.access, ...(owner ? { owner } : {}) };
@@ -467,7 +469,7 @@ export async function setChannelOwner(t: Tenant, channelId: string, owner: strin
 }
 
 export async function setChannelStatus(t: Tenant, channelId: string, status: ChannelRuntimeConfig["status"], reason: string | null): Promise<void> {
-  t.requireProfile();
+  requireProfile(t);
   t.ctx.storage.sql.exec(`UPDATE channels SET status = ?2, status_reason = ?3 WHERE id = ?1 AND adapter IS NOT NULL`, channelId, status, reason);
 }
 
@@ -476,8 +478,8 @@ export async function setChannelStatus(t: Tenant, channelId: string, status: Cha
  * clears the definition and the agentConfig overlay, which no longer apply; going back sets the given definition.
  */
 export async function setChannelAgent(t: Tenant, channelId: string, agentId: string | null, definition?: string | null): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> {
-  const profile = t.requireProfile();
-  const row = t.readChannelRow(channelId);
+  const profile = requireProfile(t);
+  const row = readChannelRow(t, channelId);
   if (!row) return null;
   if (!row.adapter) throw new ApiError(400, "invalid_request", "agent is for adapter channels; this is a legacy channel");
   if (agentId !== null) {
@@ -491,12 +493,12 @@ export async function setChannelAgent(t: Tenant, channelId: string, agentId: str
       "UPDATE channels SET agent_id = NULL, definition_slug = ?2 WHERE id = ?1", channelId, definition ?? row.definition_slug,
     );
   }
-  const updated = t.readChannelRow(channelId)!;
+  const updated = readChannelRow(t, channelId)!;
   return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
 }
 
 export async function deleteChannel(t: Tenant, channelId: string): Promise<boolean> {
-  t.requireProfile();
+  requireProfile(t);
   const existing = t.ctx.storage.sql
     .exec<{ id: string }>(`SELECT id FROM channels WHERE id = ?1 LIMIT 1`, channelId)
     .toArray();
@@ -507,7 +509,7 @@ export async function deleteChannel(t: Tenant, channelId: string): Promise<boole
 }
 
 export async function claimChannelDelivery(t: Tenant, channelId: string, deliveryKey: string): Promise<boolean> {
-  t.requireProfile();
+  requireProfile(t);
   const now = Date.now();
   // JSON tuple encoding keeps arbitrary caller keys isolated by channel.
   const key = JSON.stringify([channelId, deliveryKey]);
@@ -522,12 +524,12 @@ export async function claimChannelDelivery(t: Tenant, channelId: string, deliver
 }
 
 export async function releaseChannelDelivery(t: Tenant, channelId: string, deliveryKey: string): Promise<void> {
-  t.requireProfile();
+  requireProfile(t);
   t.ctx.storage.sql.exec(`DELETE FROM channel_deliveries WHERE delivery_key = ?1`, JSON.stringify([channelId, deliveryKey]));
 }
 
 export async function registerChannelRoute(t: Tenant, channelId: string, tenantId: string): Promise<{ created: boolean }> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   if (!/^ch_[a-f0-9]{20}$/.test(channelId) || !tenantId) {
     throw new ApiError(400, "invalid_request", "A legacy channel id and tenant id are required");
   }
@@ -550,7 +552,7 @@ export async function registerChannelRoute(t: Tenant, channelId: string, tenantI
 }
 
 export async function resolveChannelRoute(t: Tenant, channelId: string): Promise<string | null> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   const row = t.ctx.storage.sql.exec<{ tenant_id: string }>(
     `SELECT tenant_id FROM channel_routes WHERE channel_id = ?1`, channelId,
   ).toArray()[0];
@@ -559,7 +561,7 @@ export async function resolveChannelRoute(t: Tenant, channelId: string): Promise
 
 /** Email channels: an address belongs to one channel, across every tenant (the registry lives here). */
 export async function registerChannelEmailRoute(t: Tenant, address: string, channelId: string, tenantId: string): Promise<void> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   const value = address.trim().toLowerCase();
   t.ctx.storage.transactionSync(() => {
     const existing = t.ctx.storage.sql.exec<{ channel_id: string }>(
@@ -578,7 +580,7 @@ export async function registerChannelEmailRoute(t: Tenant, address: string, chan
 }
 
 export async function resolveChannelEmailRoute(t: Tenant, address: string): Promise<{ channelId: string; tenantId: string } | null> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   const row = t.ctx.storage.sql.exec<{ channel_id: string; tenant_id: string }>(
     `SELECT channel_id, tenant_id FROM channel_email_routes WHERE address = ?1`, address.trim().toLowerCase(),
   ).toArray()[0];
@@ -586,14 +588,14 @@ export async function resolveChannelEmailRoute(t: Tenant, address: string): Prom
 }
 
 export async function deleteChannelEmailRoutes(t: Tenant, channelId: string, tenantId: string): Promise<number> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   return t.ctx.storage.sql.exec(
     `DELETE FROM channel_email_routes WHERE channel_id = ?1 AND tenant_id = ?2 RETURNING address`, channelId, tenantId,
   ).toArray().length;
 }
 
 export async function deleteChannelRoute(t: Tenant, channelId: string, tenantId?: string): Promise<boolean> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   return t.ctx.storage.sql.exec(
     `DELETE FROM channel_routes WHERE channel_id = ?1 AND (?2 IS NULL OR tenant_id = ?2) RETURNING channel_id`,
     channelId, tenantId ?? null,

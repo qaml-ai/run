@@ -1,6 +1,9 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
 import { DeadlineError, FetchError, fetchChecked, readBodyCapped, withTimeout } from "../lib/reliable.ts";
+import { recordCamelRunAnalytics } from "../analytics.ts";
+import { claimIsolateFirst } from "../lib/isolate-first.ts";
+import { bindingPendingError, containerBindingPending, lineageBindingPending, refuseBindingPending } from "./transfer-window.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
 import { decodeVmLineage, getObject, objectKey, storeVerifiedBlob } from "./objects.ts";
 import { hostMatches, sandboxEgress, sandboxEgressKey, sandboxNetworkKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
@@ -14,7 +17,7 @@ import {
   type EgressSecretsProps,
 } from "../lib/egress-secrets.ts";
 import { resolveEgressCredentials } from "../compat/vaults.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, installsPackages, systemPackages, type SandboxEnvBuildPhase, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, vmSizesSupported, vmStartInstance, type VmSize } from "../lib/vm-size.ts";
 
@@ -358,6 +361,14 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   /** CONTAINER_READY_TIMEOUT_MS; an instance field so a test can shorten it. */
   protected readyTimeoutMs = CONTAINER_READY_TIMEOUT_MS;
   protected readyWaitSlackMs = READY_WAIT_SLACK_MS;
+  /** transfer-window.ts: whether this object already scheduled its reset. */
+  private readonly bindingPending: { abortScheduled?: boolean } = {};
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    // One point per activation (lib/isolate-first.ts): whether this container object was its isolate's first.
+    recordCamelRunAnalytics(env, { event: "camelfs_do_activation", tenantId: "", agentId: "container", isolateFirst: claimIsolateFirst(), objectFirst: true });
+  }
 
   /**
    * Called by the trusted Worker, never by a request originating inside the container. Binds this container to one VM
@@ -371,6 +382,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     size?: VmSize | null,
     secrets?: EgressSecretsProps | null,
   ): Promise<{ egressKey: string; envKey: string; sizeKey: string }> {
+    // Woken on a version without its bindings (a script transfer between steps 3 and 4): refused before anything is
+    // bound, and reset so the next call wakes on the newest version (transfer-window.ts).
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "initializeLineage");
     const ns = this.env.CAMELFS_CONTAINER_DO;
     const lineage = decodeVmLineage(vmId);
     if (!lineage || !ns || !this.ctx.id.equals(ns.idFromName(vmId))) {
@@ -563,6 +577,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   }
 
   async readBlob(hash: string): Promise<Response> {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "readBlob");
     const missing = () => new Response(null, { status: 404, headers: BLOB_HEADERS });
     if (!/^[a-f0-9]{64}$/.test(hash)) return missing();
     const lineage = await this.ctx.storage.get<string>("blob-lineage-v1");
@@ -607,6 +622,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
 
   /** The batch form of `readBlob` (BLOB_BATCH_PATH): one lineage call, then R2 for what the lineage does not hold. */
   async readBlobs(hashes: string[]): Promise<Response> {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "readBlobs");
     hashes = hashes.slice(0, BLOB_BATCH_MAX_HASHES).filter((h) => /^[a-f0-9]{64}$/.test(h));
     const served: Array<Uint8Array | null> = hashes.map(() => null);
     const lineage = await this.ctx.storage.get<string>("blob-lineage-v1");
@@ -912,6 +928,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    * the instance is not billed until the platform evicts it.
    */
   async alarm(): Promise<void> {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "alarm");
     this.orphanAlarmAt = null;
     const role = await this.ctx.storage.get(ROLE_KEY);
     if (role === "environment" && (await this.environmentAlarm())) return;
@@ -940,6 +957,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   private envWaiters = new Set<() => void>();
 
   private assertHolder(tenantId: string, envKey: string): void {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "assertHolder");
     const ns = this.env.CAMELFS_CONTAINER_DO;
     if (!ns || !/^env-[0-9a-f]{32}$/.test(envKey) || !this.ctx.id.equals(ns.idFromName(environmentHolderName(tenantId, envKey)))) {
       throw new ApiError(400, "invalid_environment", "Environment identity does not match this holder");
@@ -1223,6 +1241,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     bootMs: number;
     execReadyMs: number;
   }> {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "proxy");
     const bound = Math.min(Math.max(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, 1_000), PROXY_MAX_TIMEOUT_MS);
     // Alarms interleave with an awaited call, so the watchdog must outlast this call's own bound.
     await this.armOrphanAlarm(bound + 60_000);
@@ -1249,6 +1268,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     body?: string,
     timeoutMs?: number,
   ): Promise<{ status: number; contentType: string; bytes: Uint8Array }> {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "proxyBytes");
     const bound = Math.min(Math.max(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, 1_000), PROXY_MAX_TIMEOUT_MS);
     await this.armOrphanAlarm(bound + 60_000);
     const { container, controlToken } = await this.ensureStarted();
@@ -1325,6 +1345,8 @@ export async function callContainerDaemon<T>(
   let text: string;
 
   const containerStub = env.CAMELFS_CONTAINER_DO?.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
+  // Lineage code on a version without its bindings (transfer-window.ts): retryable, not a 501 or 503 misconfiguration.
+  if (!containerStub && lineageBindingPending(env)) throw bindingPendingError("lineage");
   if (mount?.network && (env.CAMELFS_CONTAINER_URL || !containerStub)) {
     // A local daemon override or a missing container binding has no egress control: refuse, never run unrestricted.
     throw new ApiError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
@@ -1400,6 +1422,9 @@ export async function prestartContainer(
   prestartDeadlineMs = CONTAINER_PRESTART_DEADLINE_MS,
 ): Promise<{ coldStarted: boolean; bootMs: number; execReadyMs: number; hopMs: number; initMs: number } | null> {
   const ns = env.CAMELFS_CONTAINER_DO;
+  // Lineage code on a version without its bindings (transfer-window.ts): retryable, not a 501 or a boot without a
+  // container.
+  if (!ns && lineageBindingPending(env)) throw bindingPendingError("lineage");
   if (network && (env.CAMELFS_CONTAINER_URL || !ns)) {
     throw new ApiError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
   }
@@ -1488,6 +1513,7 @@ export async function callContainerDaemonBytes(
   let contentType: string;
   let bytes: Uint8Array;
   const containerStub = env.CAMELFS_CONTAINER_DO?.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
+  if (!containerStub && lineageBindingPending(env)) throw bindingPendingError("lineage");
   if (env.CAMELFS_CONTAINER_URL) {
     if (!env.CAMELFS_CONTAINER_TOKEN) {
       throw new ApiError(503, "container_auth_missing", "CAMELFS_CONTAINER_TOKEN is required for the local daemon override");
@@ -1555,6 +1581,7 @@ async function readDaemonResponseText(res: Response): Promise<string> {
  * `504 container_destroy_timeout`; the container's orphan alarm destroys it later.
  */
 export async function destroyContainerInstance(env: Env, vmId: string, deadlineMs = CONTAINER_DESTROY_DEADLINE_MS + 5_000): Promise<void> {
+  if (!env.CAMELFS_CONTAINER_DO && lineageBindingPending(env)) throw bindingPendingError("lineage");
   if (env.CAMELFS_CONTAINER_DO && !env.CAMELFS_CONTAINER_URL) {
     const stub = env.CAMELFS_CONTAINER_DO.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
     try {

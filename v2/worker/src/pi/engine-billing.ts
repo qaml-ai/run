@@ -19,6 +19,9 @@ import { platformSearchCredentials, WebSearchError, type SearchCredentialResolve
 import type { BillingUsageEvent } from "./extensions.ts";
 import { assertPlatformModelPriced, calculateVmCostUsd, assertModelCostResolved, resolveTenantByokProvider } from "./models.ts";
 import { type ActiveRunTracker, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
+import { updateRepoCommit } from "./engine-extensions.ts";
+import { pinLegacyModel } from "./engine-models.ts";
+import { getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
 
 // Mirrors camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S (PROXY_MAX 20 min - 30 s grace): a command can never run longer, so a lease never needs more.
 export const MAX_COMMAND_LEASE_TIMEOUT_S = 1170;
@@ -26,10 +29,10 @@ export const MAX_COMMAND_LEASE_TIMEOUT_S = 1170;
 export const SLOT_RENEW_INTERVAL_MS = 120_000;
 
 export function recordFilesChanged(t: Engine, files: string[]): void {
-  const tracker = t.getOrRehydrateActiveTracker();
+  const tracker = getOrRehydrateActiveTracker(t);
   if (!tracker) return;
   for (const f of files) tracker.filesChanged.add(f);
-  t.persistTrackerProgress(tracker);
+  persistTrackerProgress(t, tracker);
 }
 
 /**
@@ -60,19 +63,19 @@ export function renewConcurrencySlotIfDue(t: Engine, tracker: ActiveRunTracker, 
 
 /** A bash command is about to run for up to timeoutS: the lease must outlive it. */
 export function renewConcurrencySlotForCommand(t: Engine, timeoutS: number): void {
-  const tracker = t.getOrRehydrateActiveTracker();
+  const tracker = getOrRehydrateActiveTracker(t);
   if (!tracker) return;
   const boundedS = Math.min(Math.max(Number.isFinite(timeoutS) ? timeoutS : 60, 1), MAX_COMMAND_LEASE_TIMEOUT_S);
-  t.renewConcurrencySlotIfDue(tracker, Date.now() + boundedS * 1000 + SLOT_RENEW_INTERVAL_MS);
+  renewConcurrencySlotIfDue(t, tracker, Date.now() + boundedS * 1000 + SLOT_RENEW_INTERVAL_MS);
 }
 
 /** MONEY: a command's VM time, at the price of the instance type it ran at (lib/vm-size.ts, Cloudflare's cost). */
 export async function recordVmBillableMs(t: Engine, billableMs: number, size: VmSize, standaloneByok?: boolean, standaloneModel?: string): Promise<void> {
   if (!Number.isFinite(billableMs) || billableMs <= 0) return;
-  const tracker = t.getOrRehydrateActiveTracker();
+  const tracker = getOrRehydrateActiveTracker(t);
   const cfg = t.host.readConfigOrNull();
   if (!cfg) return;
-  if (tracker?.needsLegacyDefault) await t.pinLegacyModel(tracker, cfg);
+  if (tracker?.needsLegacyDefault) await pinLegacyModel(t, tracker, cfg);
   const model = tracker?.billingModel ?? standaloneModel ?? (await t.resolveDefaultConfig(cfg)).model;
   const addedCost = calculateVmCostUsd(billableMs, size);
   if (!tracker) {
@@ -95,14 +98,14 @@ export async function recordVmBillableMs(t: Engine, billableMs: number, size: Vm
         ...(standaloneByok ? { byok: true } : {}),
       },
     };
-    return t.owe(owed);
+    return owe(t, owed);
   }
-  t.renewConcurrencySlotIfDue(tracker);
+  renewConcurrencySlotIfDue(t, tracker);
   tracker.usage.vmMs += billableMs;
   tracker.usage.vmUsd = Number(((tracker.usage.vmUsd ?? 0) + addedCost).toFixed(8));
   tracker.usage.vmMsByInstanceType = { ...tracker.usage.vmMsByInstanceType, [size]: (tracker.usage.vmMsByInstanceType?.[size] ?? 0) + billableMs };
   tracker.usage.costUsd = Number((tracker.usage.costUsd + addedCost).toFixed(8));
-  t.persistTrackerProgress(tracker);
+  persistTrackerProgress(t, tracker);
 }
 
 /**
@@ -154,7 +157,7 @@ export function recordWebSearch(t: Engine, outcome: Pick<SearchOutcome, "provide
     return;
   }
   if (tracker) {
-    t.enqueueToolUsageEvent(cfg, tracker, `search_${callId ? encodeURIComponent(callId) : randomId("call", 8)}`, {
+    enqueueToolUsageEvent(t, cfg, tracker, `search_${callId ? encodeURIComponent(callId) : randomId("call", 8)}`, {
       kind: "search",
       model: `web_search:${provider}`,
       provider,
@@ -171,7 +174,7 @@ export function recordWebSearch(t: Engine, outcome: Pick<SearchOutcome, "provide
     // On the tenant's own key: counted, never billed.
     if (!tracker) return;
     tracker.usage.webSearches = (tracker.usage.webSearches ?? 0) + 1;
-    t.persistTrackerProgress(tracker);
+    persistTrackerProgress(t, tracker);
     return;
   }
   const owedSeparately = !tracker || tracker.usage.byok === true;
@@ -192,14 +195,14 @@ export function recordWebSearch(t: Engine, outcome: Pick<SearchOutcome, "provide
         ...(tracker?.actor ? { actor: tracker.actor } : {}),
       },
     };
-    t.host.ctx.waitUntil(t.owe(owed));
+    t.host.ctx.waitUntil(owe(t, owed));
   }
   if (!tracker) return;
   tracker.usage.webSearches = (tracker.usage.webSearches ?? 0) + 1;
   tracker.usage.webSearchUsd = Number(((tracker.usage.webSearchUsd ?? 0) + priceUsd).toFixed(8));
   tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
-  t.renewConcurrencySlotIfDue(tracker);
-  t.persistTrackerProgress(tracker);
+  renewConcurrencySlotIfDue(t, tracker);
+  persistTrackerProgress(t, tracker);
 }
 
 /**
@@ -215,7 +218,7 @@ export function recordWebSearch(t: Engine, outcome: Pick<SearchOutcome, "provide
 export function recordBrowserUsage(t: Engine, usage: BrowserUsage, callId: string, response = 0, session?: SessionBill): void {
   const cfg = t.host.readConfigOrNull();
   if (!cfg) return;
-  const active = t.toolTracker();
+  const active = toolTracker(t);
   // Fold session time into its owning run when it closes there. A later close settles separately
   // using the opening run's durable funding identity.
   const tracker = session
@@ -246,9 +249,9 @@ export function recordBrowserUsage(t: Engine, usage: BrowserUsage, callId: strin
     callId,
   };
   if (session) {
-    t.enqueueSessionUsageEvent(cfg, session, fields);
+    enqueueSessionUsageEvent(t, cfg, session, fields);
   } else if (tracker) {
-    t.enqueueToolUsageEvent(cfg, tracker, `browser_${callId ? encodeURIComponent(callId) : randomId("call", 8)}_${response}`, fields);
+    enqueueToolUsageEvent(t, cfg, tracker, `browser_${callId ? encodeURIComponent(callId) : randomId("call", 8)}_${response}`, fields);
   }
   if (priceUsd > 0 && (!tracker || tracker.usage.byok === true)) {
     const owner = session?.ownerRunId ? readRunBilling(t.host.ctx.storage.sql, session.ownerRunId) : null;
@@ -268,7 +271,7 @@ export function recordBrowserUsage(t: Engine, usage: BrowserUsage, callId: strin
         ...(tracker?.actor ? { actor: tracker.actor } : {}),
       },
     };
-    t.host.ctx.waitUntil(t.owe(owed));
+    t.host.ctx.waitUntil(owe(t, owed));
   }
   if (!tracker) return;
   tracker.usage.browserCalls = (tracker.usage.browserCalls ?? 0) + 1;
@@ -277,8 +280,8 @@ export function recordBrowserUsage(t: Engine, usage: BrowserUsage, callId: strin
     tracker.usage.browserUsd = Number(((tracker.usage.browserUsd ?? 0) + priceUsd).toFixed(8));
     tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
   }
-  t.renewConcurrencySlotIfDue(tracker);
-  t.persistTrackerProgress(tracker);
+  renewConcurrencySlotIfDue(t, tracker);
+  persistTrackerProgress(t, tracker);
 }
 
 /**
@@ -317,7 +320,7 @@ export function enqueueSessionUsageEvent(t: Engine, cfg: AgentConfig, session: S
 
 /** The event identity a session opened in `runId` keeps (see `SessionUsageIdentity`): null without the run's actor. */
 export function sessionUsageIdentity(t: Engine, runId: string | null): SessionUsageIdentity | null {
-  const tracker = t.toolTracker();
+  const tracker = toolTracker(t);
   if (!runId || !tracker || tracker.runId !== runId || !tracker.actor) return null;
   const context = t.host.readConfigOrNull()?.toolIdentity?.context;
   return {
@@ -328,17 +331,17 @@ export function sessionUsageIdentity(t: Engine, runId: string | null): SessionUs
 }
 
 export function toolTracker(t: Engine): ActiveRunTracker | null {
-  return t.standaloneTool.getStore() ? null : t.getOrRehydrateActiveTracker();
+  return t.standaloneTool.getStore() ? null : getOrRehydrateActiveTracker(t);
 }
 
 export function toolKeyScope(t: Engine, cfg: AgentConfig): string | null {
-  const tracker = t.toolTracker();
+  const tracker = toolTracker(t);
   return tracker ? tracker.billingKeyScope : cfg.keyScope ?? null;
 }
 
 export async function admitPaidTool(t: Engine, priceUsd = 0): Promise<void> {
   const cfg = t.host.getConfig();
-  const tracker = t.toolTracker();
+  const tracker = toolTracker(t);
   const profile = await getTenantStub(t.host.env, cfg.tenantId).getProfile();
   const billingModel = tracker?.usage.byok ? undefined : tracker?.billingModel;
   await withFundingReport(t.host.env, { tenantId: cfg.tenantId, model: billingModel, billing: tracker?.usage.byok ? "byok" : "platform", surface: "tool" }, () => {
@@ -362,17 +365,17 @@ export async function browserProviderFor(t: Engine, cfg: AgentConfig): Promise<B
     return {
       ...provider,
       quickAction: async (action, payload, engine, opts) => {
-        if (engine !== "cdp" && BROWSER_PRICE_USD_PER_HOUR[engine] > 0) await t.admitPaidTool();
+        if (engine !== "cdp" && BROWSER_PRICE_USD_PER_HOUR[engine] > 0) await admitPaidTool(t);
         return provider.quickAction(action, payload, engine, opts);
       },
     };
   }
-  return cdpBrowserProvider(await t.cdpEndpointFor(cfg));
+  return cdpBrowserProvider(await cdpEndpointFor(t, cfg));
 }
 
 /** The tenant's `cdp` provider record as an endpoint (the key scope's when the run has one), or a specific error. */
 export async function cdpEndpointFor(t: Engine, cfg: AgentConfig): Promise<ReturnType<typeof cdpEndpointFromRecord>> {
-  const scope = t.toolKeyScope(cfg);
+  const scope = toolKeyScope(t, cfg);
   let cred;
   try {
     cred = await getTenantStub(t.host.env, cfg.tenantId).getProviderSecret("cdp", scope);
@@ -399,14 +402,14 @@ export function browserSessions(t: Engine): BrowserSessionManager {
     sql: t.host.ctx.storage.sql,
     alarmJobs: t.host.alarmJobs,
     getConfig: () => t.host.getConfig(),
-    keyScope: () => t.toolKeyScope(t.host.getConfig()),
-    admitPaidBrowser: () => t.admitPaidTool(),
-    cdpEndpoint: () => t.cdpEndpointFor(t.host.getConfig()),
-    onUsage: (usage, ref, bill) => t.recordBrowserUsage(usage, ref, 0, bill),
-    usageIdentity: (runId) => t.sessionUsageIdentity(runId),
+    keyScope: () => toolKeyScope(t, t.host.getConfig()),
+    admitPaidBrowser: () => admitPaidTool(t),
+    cdpEndpoint: () => cdpEndpointFor(t, t.host.getConfig()),
+    onUsage: (usage, ref, bill) => recordBrowserUsage(t, usage, ref, 0, bill),
+    usageIdentity: (runId) => sessionUsageIdentity(t, runId),
     ensureRepo: () => t.host.ensureAgentRepository(),
-    onFilesChanged: (files) => t.recordFilesChanged(files),
-    onRepoCommit: (tenantId, repoId, commit) => t.updateRepoCommit(tenantId, repoId, commit),
+    onFilesChanged: (files) => recordFilesChanged(t, files),
+    onRepoCommit: (tenantId, repoId, commit) => updateRepoCommit(t, tenantId, repoId, commit),
   });
   return t.browserSessionManager;
 }
@@ -419,7 +422,7 @@ export function browserSessions(t: Engine): BrowserSessionManager {
  */
 export function searchCredentials(t: Engine, cfg: AgentConfig): SearchCredentialResolver {
   const env = t.host.env;
-  const scope = t.toolKeyScope(cfg);
+  const scope = toolKeyScope(t, cfg);
   const platform = platformSearchCredentials(env);
   return async (id) => {
     let rec;
@@ -541,7 +544,7 @@ export async function assertVmComputeCredits(t: Engine, cfg: AgentConfig) {
  * outbox; TenantDO reads the exact cost afterwards, or alerts and pauses the model. Never billed at a guess.
  */
 export async function owePendingCost(t: Engine, cfg: AgentConfig, ev: BillingUsageEvent, key: string, actor?: string): Promise<void> {
-  await t.owe({
+  await owe(t, {
     refId: `cost:${cfg.id}:${key}`,
     tenantId: cfg.tenantId,
     kind: "pending_cost",
@@ -561,7 +564,7 @@ export async function owePendingCost(t: Engine, cfg: AgentConfig, ev: BillingUsa
 }
 
 export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Promise<void> {
-  const tracker = ev.standaloneCompaction ? null : t.getOrRehydrateActiveTracker();
+  const tracker = ev.standaloneCompaction ? null : getOrRehydrateActiveTracker(t);
   // MONEY: a compaction task can make several paid responses; each settles under its own id. The first keeps the id
   // a task's only response always had, so a settlement queued before this change is still the same one (#1440).
   const response = ev.responseIndex ? `:${ev.responseIndex}` : "";
@@ -571,9 +574,9 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
     const cfg = t.host.getConfig();
     const { isByok } = ev.standaloneCompaction;
     const costUsd = isByok ? 0 : ev.costUsd;
-    if ((ev.costPending || ev.costUnknown) && !isByok) await t.owePendingCost(cfg, ev, `compaction:${ev.taskId}${response}`);
+    if ((ev.costPending || ev.costUnknown) && !isByok) await owePendingCost(t, cfg, ev, `compaction:${ev.taskId}${response}`);
     // MONEY: the charge-owed row is the durable record; delivery to TenantDO may fail and is retried.
-    await t.owe({
+    await owe(t, {
       refId: `compaction:${cfg.id}:${ev.taskId}${response}`,
       tenantId: cfg.tenantId,
       kind: "compaction",
@@ -593,7 +596,7 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
     return;
   }
   const cfg = t.host.getConfig();
-  t.renewConcurrencySlotIfDue(tracker);
+  renewConcurrencySlotIfDue(t, tracker);
   tracker.usage.inputTokens += ev.inputTokens;
   tracker.usage.outputTokens += ev.outputTokens;
   tracker.usage.cacheReadTokens = (tracker.usage.cacheReadTokens ?? 0) + ev.cacheReadTokens;
@@ -603,12 +606,12 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
   tracker.usage.costUsd = Number((tracker.usage.costUsd + ev.costUsd).toFixed(8));
   if (ev.reasoningRetried) tracker.usage.reasoningRetries = (tracker.usage.reasoningRetries ?? 0) + 1;
   if ((ev.costPending || ev.costUnknown) && !tracker.usage.byok) {
-    await t.owePendingCost(cfg, ev, `${tracker.runId}:${ev.taskId}${response}`, tracker.actor);
+    await owePendingCost(t, cfg, ev, `${tracker.runId}:${ev.taskId}${response}`, tracker.actor);
   }
 
   if (tracker.actor) {
     t.host.ctx.storage.transactionSync(() => {
-      t.persistTrackerProgress(tracker);
+      persistTrackerProgress(t, tracker);
       t.host.enqueueAppWebhook(cfg.tenantId, "usage.recorded", {
         agentId: cfg.id,
         runId: tracker.runId,
@@ -624,7 +627,7 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
     });
     void t.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
   } else {
-    t.persistTrackerProgress(tracker);
+    persistTrackerProgress(t, tracker);
   }
 }
 
@@ -633,10 +636,10 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
  * attempted right away. The row survives a failed delivery for the periodic retry.
  */
 export function owe(t: Engine, owed: OwedSettlement): Promise<void> {
-  return t.trackBillingWork(
+  return trackBillingWork(t, 
     (async () => {
       enqueueSettlement(t.host.ctx.storage.sql, owed);
-      await t.flushSettlement(owed.refId);
+      await flushSettlement(t, owed.refId);
       if (!t.host.isDestroying()) {
         await t.host.scheduleNextAlarm().catch(() => {});
       }

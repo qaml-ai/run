@@ -8,6 +8,8 @@ import { runFollowupEnabled } from "../run-followup.ts";
 import { flushAllSettlements, hasUnreconciledRuns, reconcileUnsettledRuns } from "../pi/settlement-outbox.ts";
 import { ApiError, extractApiError } from "../types.ts";
 import type { AgentDeletionRecord } from "../agent-deletion-record.ts";
+import { waitForAllBillableWork } from "./maintenance.ts";
+import { releaseUnusedPreacquiredHint } from "./runs.ts";
 
 export function assertNotDeleting(t: Agent): void {
   if (t.destroying) throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
@@ -63,7 +65,7 @@ export function writeDeletion(t: Agent, record: AgentDeletionRecord): void {
 }
 
 export function requireDeletion(t: Agent): AgentDeletionRecord {
-  const record = t.readDeletion();
+  const record = readDeletion(t);
   if (!record) throw new ApiError(409, "agent_not_deleting", "This agent has no deletion in progress");
   return record;
 }
@@ -74,7 +76,7 @@ export function requireDeletion(t: Agent): AgentDeletionRecord {
  * the first marker. The deletion Workflow does the rest.
  */
 export async function beginDeletion(t: Agent, input: { v: 1; tenantId: string; agentId: string; instanceId: string; requestedAt: number; keepRepo?: boolean }): Promise<AgentDeletionRecord> {
-  const existing = t.readDeletion();
+  const existing = readDeletion(t);
   if (existing) {
     if (existing.tenantId !== input.tenantId) throw new ApiError(404, "not_found", "Agent not found");
     return existing;
@@ -91,7 +93,7 @@ export async function beginDeletion(t: Agent, input: { v: 1; tenantId: string; a
   // Allowlisted tenants only: the last finished runs are classified before the history goes (a delete soon after a
   // run is the `deleted` signal). Runs still active are cancelled by the deletion and left out.
   if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live", deletedAt: input.requestedAt });
-  t.writeDeletion(record);
+  writeDeletion(t, record);
   t.destroying = true;
   // Active runs stop now; the first step cancels again and waits for them.
   t.ctx.waitUntil(t.abortRuns().catch((error) => {
@@ -102,12 +104,12 @@ export async function beginDeletion(t: Agent, input: { v: 1; tenantId: string; a
 
 /** What a status read needs: the marker, without creating any table on an object that never existed. */
 export async function getDeletion(t: Agent): Promise<AgentDeletionRecord | null> {
-  return t.readDeletion();
+  return readDeletion(t);
 }
 
 /** Step 1: runs cancelled, browser sessions closed (their browser time is owed before the flush). Errors propagate. */
 export async function deletionCloseSessions(t: Agent): Promise<{ v: 1; cancelledRunIds: string[] }> {
-  const record = t.requireDeletion();
+  const record = requireDeletion(t);
   if (record.state !== "deleting") return { v: 1, cancelledRunIds: [] };
   t.destroying = true;
   t.ensureSql();
@@ -121,10 +123,10 @@ export async function deletionCloseSessions(t: Agent): Promise<{ v: 1; cancelled
  * `503 settlement_pending` while any cannot be delivered; the Workflow retries it until it can. Nothing is dropped.
  */
 export async function flushOwedSettlements(t: Agent): Promise<void> {
-  await t.waitForAllBillableWork();
+  await waitForAllBillableWork(t);
   const cfg = t.readConfigOrNull();
   if (cfg) {
-    for (const hint of t.preRunHints.values()) t.releaseUnusedPreacquiredHint(cfg.tenantId, hint);
+    for (const hint of t.preRunHints.values()) releaseUnusedPreacquiredHint(t, cfg.tenantId, hint);
     const billing = {
       tenantId: cfg.tenantId,
       agentId: cfg.id,
@@ -147,18 +149,18 @@ export async function flushOwedSettlements(t: Agent): Promise<void> {
 
 /** Step 2. */
 export async function deletionFlushSettlements(t: Agent): Promise<{ v: 1; flushed: true }> {
-  const record = t.requireDeletion();
+  const record = requireDeletion(t);
   if (record.state === "deleting") {
     t.destroying = true;
     t.ensureSql();
-    await t.flushOwedSettlements();
+    await flushOwedSettlements(t);
   }
   return { v: 1, flushed: true };
 }
 
 /** Step 3a: the VMs to stop, as concrete ids. */
 export async function deletionListVms(t: Agent): Promise<{ v: 1; vmIds: string[] }> {
-  const record = t.requireDeletion();
+  const record = requireDeletion(t);
   if (record.state !== "deleting") return { v: 1, vmIds: [] };
   t.ensureSql();
   const vmIds = t.ctx.storage.sql.exec<{ vm_id: string }>("SELECT DISTINCT vm_id FROM vm_session ORDER BY vm_id").toArray().map((r) => r.vm_id);
@@ -170,7 +172,7 @@ export async function deletionListVms(t: Agent): Promise<{ v: 1; vmIds: string[]
  * failure, or a VM still running a command, throws so the Workflow retries it and reports the error.
  */
 export async function deletionStopVm(t: Agent, vmId: string): Promise<{ v: 1; vmId: string; state: string }> {
-  const record = t.requireDeletion();
+  const record = requireDeletion(t);
   if (record.state !== "deleting") return { v: 1, vmId, state: "gone" };
   t.ensureSql();
   const cfg = t.readConfigOrNull();
@@ -197,7 +199,7 @@ export async function deletionStopVm(t: Agent, vmId: string): Promise<{ v: 1; vm
  * as a tombstone: it answers status reads and keeps this id refused forever. Idempotent.
  */
 export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }> {
-  const record = t.requireDeletion();
+  const record = requireDeletion(t);
   if (record.wipedAt !== null) return { v: 1, wipedAt: record.wipedAt };
   t.destroying = true;
   t.ensureSql();
@@ -207,24 +209,24 @@ export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }>
     });
     t.piEngine = null;
   }
-  await t.flushOwedSettlements();
+  await flushOwedSettlements(t);
   await deleteUnrecordedLineage(t);
   await t.alarmJobs.clearAlarm();
   await t.ctx.storage.deleteAll();
   t.alarmJobs.forget();
-  t.resetAfterWipe();
+  resetAfterWipe(t);
   const wipedAt = Date.now();
-  t.writeDeletion({ ...record, state: "wiped", wipedAt });
+  writeDeletion(t, { ...record, state: "wiped", wipedAt });
   return { v: 1, wipedAt };
 }
 
 /** Step 6 (after the tenant index entry is gone): the tombstone says the deletion finished. */
 export async function deletionFinish(t: Agent): Promise<{ v: 1; completedAt: number }> {
-  const record = t.requireDeletion();
+  const record = requireDeletion(t);
   if (record.completedAt !== null) return { v: 1, completedAt: record.completedAt };
   if (record.wipedAt === null) throw new ApiError(409, "agent_not_wiped", "The agent's storage has not been wiped yet");
   const completedAt = Date.now();
-  t.writeDeletion({ ...record, state: "deleted", completedAt });
+  writeDeletion(t, { ...record, state: "deleted", completedAt });
   return { v: 1, completedAt };
 }
 

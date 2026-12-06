@@ -18,24 +18,16 @@ import { BLOCK_ALERT_INTERVAL_MS, computeFundingHeadroom, fundingWarnings, isCon
 import { isProductionRuntime } from "../lib/runtime-env.ts";
 import { ApiError } from "../types.ts";
 import { TENANT_PENDING_COSTS_JOB, type TenantProfile, platformCreditReserve, roundUsd } from "./shared.ts";
-import type { TenantDO } from "../tenant-do.ts";
+import { abuseControls } from "./abuse.ts";
+import { readProfileOrNull, requireProfile } from "./accounts.ts";
+import { resolveAgentSync } from "./agents.ts";
+import { activeApiKeySync } from "./keys.ts";
+import { recordOpsAuditSync } from "./ops.ts";
+import { ensureSql, neverInitialized, scheduleJob } from "./runtime.ts";
+import { ensureVoiceTables } from "./voice.ts";
 
 /** Failed generation-cost lookups (about 4 minutes of backoff) before a pending cost is unresolved and its model paused. */
 export const PENDING_COST_UNRESOLVED_ATTEMPTS = 7;
-
-/**
- * Pruning `usage` ledger rows is OFF by default: GET /v2/billing pages a tenant's whole ledger
- * regardless of age, so pruning would take old usage rows out of its history. Turn it on
- * once customer-visible history is served from the aggregates (or a retention is agreed); the
- * totals, per-agent counts and usage_daily never depend on a pruned row either way.
- */
-export const LEDGER_USAGE_PRUNE_ENABLED = false;
-
-/** `usage` ledger rows older than this are pruned when LEDGER_USAGE_PRUNE_ENABLED; funding rows never are. */
-export const LEDGER_USAGE_RETENTION_MS = 90 * 86_400_000;
-
-/** Rows one prune pass deletes; getOpsSnapshot runs one pass, so a backlog drains over ops loads. */
-export const LEDGER_PRUNE_BATCH_ROWS = 5_000;
 
 /** Longest `lookbackDays` getOpsSnapshot accepts (730); daily aggregates past it are pruned. */
 export const OPS_DAILY_RETENTION_DAYS = 730;
@@ -50,11 +42,11 @@ export async function disputeAutoTopUp(t: Tenant) { return t.autoTopUp.dispute()
 
 export async function unlockAutoTopUp(t: Tenant, actor: string, reason: string, attemptId: string | undefined, revision: number) {
   if (t.env.STRIPE_AUTO_TOP_UP !== "on") return null;
-  t.requireProfile();
+  requireProfile(t);
   const cleared = t.ctx.storage.transactionSync(() => {
     const { locked, clearedAttempt } = t.autoTopUp.unlock(revision, attemptId);
     const action = "auto_top_up_unlock";
-    t.recordOpsAuditSync([{ action, field: "locked", oldValue: locked, newValue: 0 },
+    recordOpsAuditSync(t, [{ action, field: "locked", oldValue: locked, newValue: 0 },
       ...(clearedAttempt ? [{ action, field: "unknown_attempt", oldValue: clearedAttempt, newValue: null }] : [])], actor, reason);
     return clearedAttempt;
   });
@@ -63,25 +55,10 @@ export async function unlockAutoTopUp(t: Tenant, actor: string, reason: string, 
 }
 
 /**
- * Drops `usage` ledger rows older than LEDGER_USAGE_RETENTION_MS in one bounded batch, and
- * agent_actors_daily days past the longest ops lookback. The balance is `tenant_profile.balance_usd`,
- * kept per charge; the kind totals and per-agent counts live in the aggregates; usage_daily keeps the
- * per-day cost. A pruned row is needed by none of them. Funding rows (topup, purchase, grant, refund)
- * are never pruned: they are few and the ops ledger lists them. Settlement replays are deduplicated
- * on ref_id, so retention must outlast any retry window: 90 days does, by far.
+ * Drops `agent_actors_daily`, `agent_usage_daily`, and `usage_agent_daily` rows past the ops/usage retention windows.
  */
 export function pruneUsageLedger(t: Tenant, now: number): void {
   const sql = t.ctx.storage.sql;
-  if (LEDGER_USAGE_PRUNE_ENABLED) {
-    const before = now - LEDGER_USAGE_RETENTION_MS;
-    sql.exec(
-      `DELETE FROM credit_ledger WHERE rowid IN (
-           SELECT rowid FROM credit_ledger WHERE kind = 'usage' AND created_at < ?1 ORDER BY created_at ASC LIMIT ?2
-         )`,
-      before,
-      LEDGER_PRUNE_BATCH_ROWS,
-    );
-  }
   const oldestDay = new Date(now - OPS_DAILY_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10);
   sql.exec(`DELETE FROM agent_actors_daily WHERE day < ?1`, oldestDay);
   sql.exec(`DELETE FROM agent_usage_daily WHERE day < ?1`, oldestDay);
@@ -100,7 +77,7 @@ export function readStarterCredit(t: Tenant) {
 }
 
 export function getMonthSpendUsd(t: Tenant, now = Date.now()): number {
-  t.ensureSql();
+  ensureSql(t);
   const firstDay = new Date(now).toISOString().slice(0, 7) + "-01";
   return roundUsd(t.ctx.storage.sql.exec<{ total: number }>(
     "SELECT COALESCE(SUM(cost_usd), 0) AS total FROM usage_daily WHERE day >= ?1", firstDay,
@@ -112,13 +89,13 @@ export function starterOnly(t: Tenant, profile: TenantProfile, starterCreditUsd:
 }
 
 export function starterModelSettings(t: Tenant, profile: TenantProfile, workerDefault = t.env.DEFAULT_MODEL) {
-  const starter = t.readStarterCredit();
+  const starter = readStarterCredit(t);
   const starterCreditUsd = starter?.remainingUsd ?? 0;
   const starterCreditModel = starter?.allowedModel ?? STARTER_CREDIT_MODEL;
   const platformDefaultModel = expandModelAlias("camelrun/default", { DEFAULT_MODEL: workerDefault });
   const defaultModel = profile.defaultModel
     ? expandModelAlias(profile.defaultModel, { DEFAULT_MODEL: workerDefault })
-    : t.starterOnly(profile, starterCreditUsd) ? starterCreditModel : platformDefaultModel;
+    : starterOnly(t, profile, starterCreditUsd) ? starterCreditModel : platformDefaultModel;
   return { starterCreditUsd, starterCreditModel, defaultModel, accountDefaultModel: profile.defaultModel, platformDefaultModel };
 }
 
@@ -152,8 +129,8 @@ export async function owePendingCost(t: Tenant, input: {
     agentId?: string;
     actor?: string;
   }): Promise<{ queued: true }> {
-  t.requireProfile();
-  t.ensurePendingCostTable();
+  requireProfile(t);
+  ensurePendingCostTable(t);
   const now = Date.now();
   t.ctx.storage.sql.exec(
     `INSERT OR IGNORE INTO pending_costs (ref_id, model, generation_id, input_json, created_at, next_attempt_at, attempts, unresolved_at)
@@ -165,14 +142,14 @@ export async function owePendingCost(t: Tenant, input: {
     now,
     input.generationId ? null : now,
   );
-  if (!input.generationId) t.alertUnresolvedCost(input.refId, input.model, "no generation id");
-  await t.scheduleJob(TENANT_PENDING_COSTS_JOB, now + 1_000);
+  if (!input.generationId) alertUnresolvedCost(t, input.refId, input.model, "no generation id");
+  await scheduleJob(t, TENANT_PENDING_COSTS_JOB, now + 1_000);
   return { queued: true };
 }
 
 /** Refuse a model while a charge for it could not be resolved (see owePendingCost). */
 export async function assertModelCostResolved(t: Tenant, model: string): Promise<void> {
-  t.ensurePendingCostTable();
+  ensurePendingCostTable(t);
   const row = t.ctx.storage.sql
     .exec<{ ref_id: string }>("SELECT ref_id FROM pending_costs WHERE model = ?1 AND unresolved_at IS NOT NULL LIMIT 1", model)
     .toArray()[0];
@@ -186,7 +163,7 @@ export async function assertModelCostResolved(t: Tenant, model: string): Promise
 }
 
 export function alertUnresolvedCost(t: Tenant, refId: string, model: string, reason: string): void {
-  const tenantId = t.readProfileOrNull()?.id ?? "";
+  const tenantId = readProfileOrNull(t)?.id ?? "";
   console.error(JSON.stringify({ event: "model_cost_unresolved", tenantId, refId, model, reason }));
   if (t.env.ANALYTICS) {
     try {
@@ -199,8 +176,8 @@ export function alertUnresolvedCost(t: Tenant, refId: string, model: string, rea
 
 /** Settles the pending costs that are due; returns when the next lookup is due, or null when none waits. */
 export async function resolvePendingCosts(t: Tenant): Promise<number | null> {
-  if (!t.readProfileOrNull()) return null;
-  t.ensurePendingCostTable();
+  if (!readProfileOrNull(t)) return null;
+  ensurePendingCostTable(t);
   const now = Date.now();
   const due = t.ctx.storage.sql
     .exec<{ ref_id: string; model: string; generation_id: string | null; input_json: string; attempts: number; unresolved_at: number | null }>(
@@ -230,13 +207,13 @@ export async function resolvePendingCosts(t: Tenant): Promise<number | null> {
       continue;
     }
     const attempts = row.attempts + 1;
-    const next = now + Math.min(3_600_000, t.pendingCostRetryBaseMs() * 2 ** Math.min(attempts, 11));
+    const next = now + Math.min(3_600_000, pendingCostRetryBaseMs(t) * 2 ** Math.min(attempts, 11));
     const unresolved = row.unresolved_at === null && attempts >= PENDING_COST_UNRESOLVED_ATTEMPTS;
     t.ctx.storage.sql.exec(
       "UPDATE pending_costs SET attempts = ?1, next_attempt_at = ?2, unresolved_at = CASE WHEN ?3 = 1 THEN ?4 ELSE unresolved_at END WHERE ref_id = ?5",
       attempts, next, unresolved ? 1 : 0, now, row.ref_id,
     );
-    if (unresolved) t.alertUnresolvedCost(row.ref_id, row.model, `generation ${row.generation_id} has no cost after ${attempts} lookups`);
+    if (unresolved) alertUnresolvedCost(t, row.ref_id, row.model, `generation ${row.generation_id} has no cost after ${attempts} lookups`);
   }
   const nextDue = t.ctx.storage.sql
     .exec<{ at: number | null }>("SELECT MIN(next_attempt_at) AS at FROM pending_costs WHERE generation_id IS NOT NULL")
@@ -254,8 +231,8 @@ export function pendingCostRetryBaseMs(t: Tenant): number {
 export async function listPendingCosts(t: Tenant): Promise<Array<{
     refId: string; model: string; generationId: string | null; createdAt: number; attempts: number; unresolvedAt: number | null;
   }>> {
-  t.requireProfile();
-  t.ensurePendingCostTable();
+  requireProfile(t);
+  ensurePendingCostTable(t);
   return t.ctx.storage.sql
     .exec<{ ref_id: string; model: string; generation_id: string | null; created_at: number; attempts: number; unresolved_at: number | null }>(
       "SELECT ref_id, model, generation_id, created_at, attempts, unresolved_at FROM pending_costs ORDER BY created_at",
@@ -276,8 +253,8 @@ export async function operatorResolvePendingCost(t: Tenant, input: {
     reason: string;
     operator: string;
   }): Promise<{ refId: string; action: "settle" | "clear"; costUsd: number | null }> {
-  const profile = t.requireProfile();
-  t.ensurePendingCostTable();
+  const profile = requireProfile(t);
+  ensurePendingCostTable(t);
   t.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pending_cost_audit (
       id INTEGER PRIMARY KEY AUTOINCREMENT, ref_id TEXT NOT NULL, model TEXT NOT NULL, action TEXT NOT NULL,
       cost_usd REAL, reason TEXT NOT NULL, operator TEXT NOT NULL, at INTEGER NOT NULL
@@ -347,7 +324,7 @@ export function billingSummarySync(t: Tenant): {
       costUsd: number;
     }>;
   } {
-  const p = t.requireProfile();
+  const p = requireProfile(t);
   const now = Date.now();
   t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE expires_at <= ?1`, now);
   const busyRow = t.ctx.storage.sql
@@ -372,7 +349,7 @@ export function billingSummarySync(t: Tenant): {
     balanceUsd: p.balanceUsd,
     monthlyCapUsd: p.monthlyCapUsd,
     monthSpendUsd,
-    ...t.starterModelSettings(p),
+    ...starterModelSettings(t, p),
     tier: p.tier,
     rateLimitRpm: p.rateLimitRpm,
     busyAgents: {
@@ -397,8 +374,8 @@ export async function getBillingPage(t: Tenant, input: { limit: number; cursor?:
   const limit = validateBillingLimit(input.limit);
   const before = decodeBillingCursor(input.cursor);
   return {
-    ...t.billingSummarySync(),
-    ...readBillingActivity(t.ctx.storage.sql, { limit, before }, () => t.ensureVoiceTables()),
+    ...billingSummarySync(t),
+    ...readBillingActivity(t.ctx.storage.sql, { limit, before }, () => ensureVoiceTables(t)),
   };
 }
 
@@ -407,16 +384,16 @@ export function selfServeCap(t: Tenant, profile: TenantProfile) {
 }
 
 export async function getBillingControls(t: Tenant) {
-  return { monthlyCapControl: monthlyCapControl(t.selfServeCap(t.requireProfile())) };
+  return { monthlyCapControl: monthlyCapControl(selfServeCap(t, requireProfile(t))) };
 }
 
 // V2-L24. The key, spend and audit are checked or written before the first await.
 export async function applyBillingPatch(t: Tenant, body: unknown, keyId: string) {
-  const profile = t.readProfileOrNull();
-  const key = profile && t.activeApiKeySync("id", keyId);
+  const profile = readProfileOrNull(t);
+  const key = profile && activeApiKeySync(t, "id", keyId);
   if (!profile || !key) throw new ApiError(401, "unauthorized", "Invalid API key");
   assertScope({ kind: "tenant", tenantId: profile.id, scopes: key.scopes }, "billing:write");
-  if (!t.selfServeCap(profile)) throw billingError("cap_managed_by_camelrun");
+  if (!selfServeCap(t, profile)) throw billingError("cap_managed_by_camelrun");
   const { monthlyCapUsd, confirm } = billingPatch(body);
   const previous = profile.monthlyCapUsd;
   return t.ctx.storage.transactionSync(() => {
@@ -428,7 +405,7 @@ export async function applyBillingPatch(t: Tenant, body: unknown, keyId: string)
       }
 
       t.ctx.storage.sql.exec("UPDATE tenant_profile SET monthly_cap_usd=?, limits_updated_at=? WHERE id=1", monthlyCapUsd, now);
-      t.recordOpsAuditSync([{ action: "self_serve", field: "monthly_cap_usd", oldValue: previous, newValue: monthlyCapUsd }],
+      recordOpsAuditSync(t, [{ action: "self_serve", field: "monthly_cap_usd", oldValue: previous, newValue: monthlyCapUsd }],
         `api_key:${key.prefix}`, null);
     }
     return { monthlyCapUsd, monthlyCapControl: monthlyCapControl(true) };
@@ -436,24 +413,24 @@ export async function applyBillingPatch(t: Tenant, body: unknown, keyId: string)
 }
 
 export async function getUsageDays(t: Tenant, days = 30) {
-  t.requireProfile();
+  requireProfile(t);
   return readUsageDays(t.ctx.storage.sql, days);
 }
 
 export async function getUsageByAgent(t: Tenant, days: number, limit: number) {
-  t.requireProfile();
+  requireProfile(t);
   return readUsageByAgent(t.ctx.storage.sql, days, limit);
 }
 
 export async function getAgentUsageDays(t: Tenant, idOrKey: string, days: number) {
-  const profile = t.requireProfile();
-  const agentId = t.resolveAgentSync(profile, idOrKey)?.id ?? (idOrKey.startsWith("agt_") ? idOrKey : null);
+  const profile = requireProfile(t);
+  const agentId = resolveAgentSync(t, profile, idOrKey)?.id ?? (idOrKey.startsWith("agt_") ? idOrKey : null);
   if (!agentId) throw new ApiError(404, "agent_not_found", `Agent '${idOrKey}' not found`);
   return readUsageDays(t.ctx.storage.sql, days, agentId);
 }
 
 export async function prepareStripeCheckout(t: Tenant, input: { requestId: string; live: boolean; creditMicros: number; billingUrl: string }): Promise<{ orderId: string; billingUrl: string }> {
-  t.requireProfile();
+  requireProfile(t);
   return t.ctx.storage.transactionSync(() => {
     const sql = t.ctx.storage.sql;
     sql.exec(`INSERT OR IGNORE INTO stripe_checkout_orders (request_id, live, order_id, credit_micros, billing_url, created_at)
@@ -469,7 +446,7 @@ export async function prepareStripeCheckout(t: Tenant, input: { requestId: strin
 }
 
 export async function reverseStripeCredit(t: Tenant, input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number; automatic?: boolean }): Promise<{ balanceUsd: number }> {
-  t.requireProfile();
+  requireProfile(t);
   const sql = t.ctx.storage.sql;
   const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
   if (!paid) {
@@ -494,24 +471,26 @@ export async function reverseStripeCredit(t: Tenant, input: { paymentIntent: str
     sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, debitMicros / 1e6);
     if (input.automatic) t.autoTopUp.turnOff("refunded");
   });
-  return { balanceUsd: t.requireProfile().balanceUsd };
+  return { balanceUsd: requireProfile(t).balanceUsd };
 }
 
-export async function addCredits(t: Tenant, input: {
-    amountUsd: number;
-    refId: string;
-    autoTopUpCustomer?: string | null;
-    note?: string;
-    kind?: "topup" | "grant";
-    /** An operator's adjustment: recorded in ops_audit with the balance before and after. */
-    audit?: { actor: string; reason?: string | null };
-  }): Promise<{ balanceUsd: number }> {
-  t.ctx.storage.transactionSync(() => t.addCreditsSync(input));
-  return { balanceUsd: t.requireProfile().balanceUsd };
+export interface AddCreditsInput {
+  amountUsd: number;
+  refId: string;
+  autoTopUpCustomer?: string | null;
+  note?: string;
+  kind?: "topup" | "grant";
+  /** An operator's adjustment: recorded in ops_audit with the balance before and after. */
+  audit?: { actor: string; reason?: string | null };
 }
 
-export function addCreditsSync(t: Tenant, input: Parameters<TenantDO["addCredits"]>[0]) {
-  const profile = t.requireProfile();
+export async function addCredits(t: Tenant, input: AddCreditsInput): Promise<{ balanceUsd: number }> {
+  t.ctx.storage.transactionSync(() => addCreditsSync(t, input));
+  return { balanceUsd: requireProfile(t).balanceUsd };
+}
+
+export function addCreditsSync(t: Tenant, input: AddCreditsInput) {
+  const profile = requireProfile(t);
   const refId = input.refId.trim();
   if (input.autoTopUpCustomer !== undefined) t.autoTopUp.assertCreditCustomer(input.autoTopUpCustomer, refId);
   const kind = input.kind === "grant" ? "grant" : "topup";
@@ -544,7 +523,7 @@ export function addCreditsSync(t: Tenant, input: Parameters<TenantDO["addCredits
       input.amountUsd,
     );
     if (input.audit) {
-      t.recordOpsAuditSync([{
+      recordOpsAuditSync(t, [{
         action: `credit_${kind}`, field: "balance_usd", oldValue: profile.balanceUsd, newValue: roundUsd(profile.balanceUsd + input.amountUsd),
       }], input.audit.actor, input.audit.reason ?? `${input.amountUsd > 0 ? "+" : ""}${input.amountUsd} USD (${refId})`);
     }
@@ -567,7 +546,7 @@ export async function correctUsageCharge(t: Tenant, input: {
     agentId?: string;
     note?: string;
   }): Promise<{ creditedUsd: number; balanceUsd: number }> {
-  t.requireProfile();
+  requireProfile(t);
   if (!Number.isFinite(input.amountUsd) || input.amountUsd < 0) {
     throw new ApiError(400, "invalid_amount", "A usage correction must be a non-negative amount");
   }
@@ -599,7 +578,7 @@ export async function correctUsageCharge(t: Tenant, input: {
     }
     return credit;
   });
-  return { creditedUsd, balanceUsd: t.requireProfile().balanceUsd };
+  return { creditedUsd, balanceUsd: requireProfile(t).balanceUsd };
 }
 
 /**
@@ -614,7 +593,7 @@ export async function applyV1MigrationCredits(t: Tenant, input: { v1Tenant: stri
     grantSkipped: "v2_starter_credit" | "cap_reached" | null;
     balanceUsd: number;
   }> {
-  t.requireProfile();
+  requireProfile(t);
   const paidRef = `v1-migrate:${input.v1Tenant}:paid`;
   const grantRef = `v1-migrate:${input.v1Tenant}:grant`;
   const money = (value: number) => (Number.isFinite(value) && value > 0 ? Math.floor(value * 1_000_000) / 1_000_000 : 0);
@@ -655,7 +634,7 @@ export async function applyV1MigrationCredits(t: Tenant, input: { v1Tenant: stri
     }
     return { paidUsd, grantUsd, grantSkipped };
   });
-  return { ...result, balanceUsd: t.requireProfile().balanceUsd };
+  return { ...result, balanceUsd: requireProfile(t).balanceUsd };
 }
 
 // ---- Infra credit (BYOK VM time) ----
@@ -665,7 +644,7 @@ export async function applyV1MigrationCredits(t: Tenant, input: { v1Tenant: stri
 // runs lost decrements and a transient read error turned covered cost into a platform charge.
 
 export function readInfraCreditSync(t: Tenant): InfraCreditRecord | null {
-  const profile = t.readProfileOrNull();
+  const profile = readProfileOrNull(t);
   const row = t.ctx.storage.sql
     .exec<{ granted_usd: number; used_usd: number; note: string | null; created_at: number; updated_at: number }>(
       `SELECT granted_usd, used_usd, note, created_at, updated_at FROM infra_credit WHERE id = 1`,
@@ -724,7 +703,7 @@ export function applyInfraCreditGrantSync(t: Tenant, amountUsd: number, refId: s
  * instead of silently starting the tenant at $0.
  */
 export async function ensureInfraCreditImported(t: Tenant, tenantId: string): Promise<void> {
-  t.ensureSql();
+  ensureSql(t);
   const done = t.ctx.storage.sql
     .exec(`SELECT 1 FROM tenant_kv WHERE k = 'infra_credit_imported' LIMIT 1`)
     .toArray();
@@ -776,10 +755,10 @@ export async function ensureInfraCreditImported(t: Tenant, tenantId: string): Pr
 }
 
 export async function getInfraCredit(t: Tenant): Promise<InfraCreditRecord | null> {
-  const profile = t.readProfileOrNull();
+  const profile = readProfileOrNull(t);
   if (!profile) return null;
-  await t.ensureInfraCreditImported(profile.id);
-  return t.readInfraCreditSync();
+  await ensureInfraCreditImported(t, profile.id);
+  return readInfraCreditSync(t);
 }
 
 export async function grantInfraCredit(t: Tenant, input: {
@@ -788,7 +767,7 @@ export async function grantInfraCredit(t: Tenant, input: {
     note?: string | null;
     audit?: { actor: string; reason?: string | null };
   }): Promise<InfraCreditRecord> {
-  const profile = t.requireProfile();
+  const profile = requireProfile(t);
   const amountUsd = roundUsd(Number(input.amountUsd));
   if (!Number.isFinite(amountUsd) || amountUsd === 0) {
     throw new ApiError(400, "invalid_request", "`amountUsd` must be a non-zero number");
@@ -797,18 +776,18 @@ export async function grantInfraCredit(t: Tenant, input: {
   if (!refId) {
     throw new ApiError(400, "invalid_request", "`refId` is required");
   }
-  await t.ensureInfraCreditImported(profile.id);
+  await ensureInfraCreditImported(t, profile.id);
   const now = Date.now();
   t.ctx.storage.transactionSync(() => {
-    const before = t.readInfraCreditSync()?.remainingUsd ?? 0;
-    t.applyInfraCreditGrantSync(amountUsd, refId, input.note ?? null, now);
-    const after = t.readInfraCreditSync()?.remainingUsd ?? 0;
+    const before = readInfraCreditSync(t)?.remainingUsd ?? 0;
+    applyInfraCreditGrantSync(t, amountUsd, refId, input.note ?? null, now);
+    const after = readInfraCreditSync(t)?.remainingUsd ?? 0;
     if (input.audit && after !== before) {
-      t.recordOpsAuditSync([{ action: "infra_credit_grant", field: "infra_credit_usd", oldValue: before, newValue: after }],
+      recordOpsAuditSync(t, [{ action: "infra_credit_grant", field: "infra_credit_usd", oldValue: before, newValue: after }],
         input.audit.actor, input.audit.reason ?? `${amountUsd} USD (${refId})`, now);
     }
   });
-  return t.readInfraCreditSync()!;
+  return readInfraCreditSync(t)!;
 }
 
 export async function settleUsage(t: Tenant, input: {
@@ -835,7 +814,7 @@ export async function settleUsage(t: Tenant, input: {
     /** Individual model responses; auxiliary metering passes zero. Omitted by legacy callers. */
     responseCount?: number;
   }): Promise<{ settled: true; infraCoveredUsd?: number }> {
-  const profile = t.readProfileOrNull();
+  const profile = readProfileOrNull(t);
   if (!profile) {
     // A charge addressed to a tenant that never ran initTenant (or was deleted) has nowhere to land. Acknowledge
     // it so outboxes do not retry forever, but say so.
@@ -870,7 +849,7 @@ export async function settleUsage(t: Tenant, input: {
   if (isByok && rawCharge > 0) {
     // The legacy R2 record must be in SQLite before infra credit is consumed; a failed read throws and the
     // outbox retries the whole settlement.
-    await t.ensureInfraCreditImported(profile.id);
+    await ensureInfraCreditImported(t, profile.id);
   }
 
   let infraCoveredUsd = 0;
@@ -880,7 +859,7 @@ export async function settleUsage(t: Tenant, input: {
                UNION ALL SELECT 1 FROM starter_credit_refs WHERE kind = 'usage' AND ref_id = ?1 LIMIT 1`, input.refId)
       .toArray();
     if (existing.length === 0) {
-      const currentProfile = t.readProfileOrNull();
+      const currentProfile = readProfileOrNull(t);
       if (!currentProfile) return;
       const currentBalance = currentProfile.balanceUsd;
       // MONEY: Record the infra-credit draw, the usage charge, and any internal reserve grant atomically.
@@ -889,7 +868,7 @@ export async function settleUsage(t: Tenant, input: {
       let platformDue = rawCharge;
       let starterCoveredUsd = 0;
       if (!isByok && rawCharge > 0 && isStarterCreditModel(input.model)) {
-        const starter = t.readStarterCredit();
+        const starter = readStarterCredit(t);
         if (starter) {
           starterCoveredUsd = roundUsd(Math.min(starter.remainingUsd, rawCharge));
           if (starterCoveredUsd > 0) {
@@ -908,7 +887,7 @@ export async function settleUsage(t: Tenant, input: {
           .exec(`SELECT 1 FROM infra_credit_refs WHERE ref_id = ?1 LIMIT 1`, input.refId)
           .toArray();
         if (alreadyDrawn.length === 0) {
-          infraCoveredUsd = roundUsd(Math.min(t.infraCreditRemainingSync(), rawCharge));
+          infraCoveredUsd = roundUsd(Math.min(infraCreditRemainingSync(t), rawCharge));
           if (infraCoveredUsd > 0) {
             t.ctx.storage.sql.exec(
               `UPDATE infra_credit SET used_usd = used_usd + ?1, updated_at = ?2 WHERE id = 1`,
@@ -982,14 +961,14 @@ export async function settleUsage(t: Tenant, input: {
 export function isOperatorTenantSync(t: Tenant, profile: TenantProfile, operatorHint = false): boolean {
   if (operatorHint || profile.billingMode === "internal" || isConfiguredFirstPartyTenant(t.env, profile.id)) return true;
   try {
-    return t.abuseControls().identityKind() === "operator";
+    return abuseControls(t).identityKind() === "operator";
   } catch {
     return false;
   }
 }
 
 export function fundingHeadroomSync(t: Tenant, operatorHint = false, now = Date.now()): FundingHeadroom {
-  const profile = t.requireProfile();
+  const profile = requireProfile(t);
   const today = new Date(now).toISOString().slice(0, 10);
   const weekAgo = new Date(now - 7 * 86_400_000).toISOString().slice(0, 10);
   const spend = t.ctx.storage.sql.exec<{ today: number; week: number }>(
@@ -1001,7 +980,7 @@ export function fundingHeadroomSync(t: Tenant, operatorHint = false, now = Date.
     tenantId: profile.id,
     billingMode: profile.billingMode,
     configuredFirstParty: isConfiguredFirstPartyTenant(t.env, profile.id),
-    operator: t.isOperatorTenantSync(profile, operatorHint),
+    operator: isOperatorTenantSync(t, profile, operatorHint),
     hardMonthlyCap: profile.hardMonthlyCap,
     balanceUsd: profile.balanceUsd,
     monthlyCapUsd: profile.monthlyCapUsd,
@@ -1014,8 +993,8 @@ export function fundingHeadroomSync(t: Tenant, operatorHint = false, now = Date.
 
 /** Balance, cap and spend headroom at the trailing 7-day rate; null for a tenant that was never created. */
 export async function getFundingHeadroom(t: Tenant, options: { operator?: boolean; now?: number } = {}): Promise<FundingHeadroom | null> {
-  if (t.neverInitialized() || !t.readProfileOrNull()) return null;
-  return t.fundingHeadroomSync(options.operator, options.now);
+  if (neverInitialized(t) || !readProfileOrNull(t)) return null;
+  return fundingHeadroomSync(t, options.operator, options.now);
 }
 
 /** True once per `key` per interval (or ever, for intervalMs Infinity): the alert dedupe. */
@@ -1035,7 +1014,7 @@ export function claimFundingAlertSync(t: Tenant, key: string, now: number, inter
  * and never twice for the same `fingerprint` (the evidence: reasons and failure counts). Claims both when true.
  */
 export async function claimCustomerAttentionAlert(t: Tenant, input: { fingerprint: string; now?: number; intervalMs: number }): Promise<boolean> {
-  t.ensureSql();
+  ensureSql(t);
   const now = input.now ?? Date.now();
   const evidenceKey = `customer_attention_fp:${input.fingerprint.slice(0, 200)}`;
   const rows = t.ctx.storage.sql.exec<{ key: string; last_at: number }>(
@@ -1044,17 +1023,17 @@ export async function claimCustomerAttentionAlert(t: Tenant, input: { fingerprin
   if (rows.some((row) => row.key === evidenceKey)) return false;
   const last = rows.find((row) => row.key === "customer_attention");
   if (last && now - Number(last.last_at) < input.intervalMs) return false;
-  t.claimFundingAlertSync("customer_attention", now, 0);
-  t.claimFundingAlertSync(evidenceKey, now, Infinity);
+  claimFundingAlertSync(t, "customer_attention", now, 0);
+  claimFundingAlertSync(t, evidenceKey, now, Infinity);
   return true;
 }
 
 /** The monitor's check: warnings for an operator tenant, each sent once (per month or day, by its key). */
 export async function checkFundingAlerts(t: Tenant, options: { operator?: boolean; now?: number } = {}): Promise<FundingHeadroom | null> {
-  if (t.neverInitialized() || !t.readProfileOrNull()) return null;
+  if (neverInitialized(t) || !readProfileOrNull(t)) return null;
   const now = options.now ?? Date.now();
-  const headroom = t.fundingHeadroomSync(options.operator, now);
-  const due = fundingWarnings(headroom, now).filter((w) => t.claimFundingAlertSync(w.key, now, Infinity));
+  const headroom = fundingHeadroomSync(t, options.operator, now);
+  const due = fundingWarnings(headroom, now).filter((w) => claimFundingAlertSync(t, w.key, now, Infinity));
   if (due.length) {
     await sendOpsAlert(t.env, "ops.funding_warning", `funding_warning:${headroom.tenantId}:${due.map((w) => w.key).join(",")}`, {
       tenantId: headroom.tenantId, warnings: due.map(({ kind, detail }) => ({ kind, detail })), headroom,
@@ -1078,10 +1057,10 @@ export async function noteFundingBlocked(t: Tenant, input: { tenantId: string; c
     billingMode: input.billing,
   });
   console.warn(JSON.stringify({ event: "funding_blocked", tenantId: input.tenantId, code: input.code, model: input.model ?? null, billing: input.billing, surface: input.surface }));
-  if (t.neverInitialized() || !t.readProfileOrNull()) return { alerted: false };
+  if (neverInitialized(t) || !readProfileOrNull(t)) return { alerted: false };
   const now = Date.now();
-  const headroom = t.fundingHeadroomSync(false, now);
-  if (!headroom.operator || !t.claimFundingAlertSync("blocked", now, BLOCK_ALERT_INTERVAL_MS)) return { alerted: false };
+  const headroom = fundingHeadroomSync(t, false, now);
+  if (!headroom.operator || !claimFundingAlertSync(t, "blocked", now, BLOCK_ALERT_INTERVAL_MS)) return { alerted: false };
   await sendOpsAlert(t.env, "ops.funding_blocked", `funding_blocked:${input.tenantId}:${Math.floor(now / BLOCK_ALERT_INTERVAL_MS)}`, {
     tenantId: input.tenantId, code: input.code, message: input.message, model: input.model ?? null, billing: input.billing,
     surface: input.surface, headroom,
