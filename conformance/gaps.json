@@ -95,6 +95,20 @@
         "beta.agents.environments.templates.create#create-request-options-and-params-are-passed-correctly",
         "beta.agents.environments.templates.update#update-request-options-and-params-are-passed-correctly"
       ]
+    },
+    {
+      "kind": "camelrun",
+      "reason": "OpenAI memory stores and notes (added in openai 7.70.0) are not implemented yet.",
+      "cases": [
+        "beta.agents.memoryStores.*"
+      ]
+    },
+    {
+      "kind": "camelrun",
+      "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet.",
+      "cases": [
+        "beta.agents.historyStores.*"
+      ]
     }
   ],
   "terraform": [
