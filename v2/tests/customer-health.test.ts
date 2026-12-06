@@ -19,7 +19,9 @@ const hooks = registerHooks({
 });
 const ch = await import("../worker/src/customer-health.ts");
 const nca = await import("../worker/src/new-customer-alerts.ts");
-const { opsAlertCheck } = await import("../worker/src/ops-api.ts");
+const { opsAlertCheck, probeOpsAlertReceivers } = await import("../worker/src/ops-api.ts");
+const { deliverWebhookMessage, OPS_ALERT_NO_RECEIVER } = await import("../worker/src/webhooks.ts");
+const { OPS_ALERT_EVENT_TYPES } = await import("../worker/src/ops-alert-events.ts");
 const { TenantDO } = await import("../worker/src/tenant-do.ts");
 hooks.deregister();
 
@@ -343,10 +345,69 @@ test("struggling accounts: never succeeded, mostly failing, and activity droppin
 
 // ---- Alert destination ----
 
+function opsTenantEnv(profile: unknown, hooks: Array<{ id: string; url: string; events: string[]; sealedSecret: string }>) {
+  const stub = { getProfile: async () => profile, listEnabledWebhookTargets: async () => hooks };
+  return { OPS_ABUSE_ALERT_TENANT_ID: " tnt_ops ", TENANT_DO: { idFromName: (n: string) => n, get: (n: string) => {
+    assert.equal(n, "tnt_ops");
+    return stub;
+  } } } as unknown as Env;
+}
+
+test("the ops alert check fails until the configured tenant exists and its webhooks subscribe to every ops alert", async () => {
+  const env = { OPS_ABUSE_ALERT_TENANT_ID: "tnt_ops" };
+  assert.equal(await probeOpsAlertReceivers({} as Env), null);
+
+  const missingTenant = await probeOpsAlertReceivers(opsTenantEnv(null, []));
+  assert.deepEqual(missingTenant, { tenantExists: false, webhookEvents: [] });
+  assert.equal(opsAlertCheck(env, missingTenant).status, "bad");
+  assert.match(opsAlertCheck(env, missingTenant).detail, /tnt_ops, which is not a tenant/);
+
+  const noHooks = await probeOpsAlertReceivers(opsTenantEnv({ id: "tnt_ops" }, []));
+  assert.equal(opsAlertCheck(env, noHooks).status, "bad");
+  assert.equal(opsAlertCheck(env, noHooks).value, "No webhook");
+  assert.equal(opsAlertCheck(env, { tenantExists: true, webhookEvents: [["run.completed"]] }).status, "bad", "a webhook for other events is no receiver");
+
+  const partial = opsAlertCheck(env, { tenantExists: true, webhookEvents: [["ops.new_customer", "ops.customer_attention"]] });
+  assert.equal(partial.status, "warn");
+  assert.equal(partial.value, `2 / ${OPS_ALERT_EVENT_TYPES.length} types`);
+  assert.match(partial.detail, /ops\.canary_failed/);
+  assert.doesNotMatch(partial.detail, /ops\.new_customer[,.]/);
+
+  const all = await probeOpsAlertReceivers(opsTenantEnv({ id: "tnt_ops" }, [{ id: "wh_1", url: "https://alerts.example.com/", events: ["*"], sealedSecret: "x" }]));
+  assert.equal(opsAlertCheck(env, all).status, "ok");
+  assert.equal(opsAlertCheck(env, { tenantExists: true, webhookEvents: [[...OPS_ALERT_EVENT_TYPES]] }).status, "ok");
+  assert.equal(opsAlertCheck(env, { tenantExists: true, webhookEvents: [undefined] }).status, "ok", "a webhook stored without events gets every event");
+
+  const unreadable = opsTenantEnv(null, []);
+  (unreadable.TENANT_DO as unknown as { get: () => unknown }).get = () => { throw new Error("DO unavailable"); };
+  const failed = await probeOpsAlertReceivers(unreadable);
+  assert.equal(opsAlertCheck(env, failed).status, "warn");
+  assert.match(opsAlertCheck(env, failed).detail, /DO unavailable/);
+});
+
+test("an ops alert that no webhook of the ops tenant subscribes to logs ops_alert_undelivered", async (t) => {
+  const logged: string[] = [];
+  t.mock.method(console, "error", (line: unknown) => { logged.push(String(line)); });
+  const message = (eventType: string, tenantId = "tnt_ops") => ({ kind: "webhook" as const, tenantId, eventType, eventId: "e1", createdAt: NOW, payload: {} });
+
+  await deliverWebhookMessage(opsTenantEnv({ id: "tnt_ops" }, []), message("ops.new_customer"), true);
+  assert.deepEqual(logged.map((line) => JSON.parse(line)), [{ event: "ops_alert_undelivered", eventType: "ops.new_customer", eventId: "e1", reason: OPS_ALERT_NO_RECEIVER }]);
+
+  logged.length = 0;
+  await deliverWebhookMessage(opsTenantEnv({ id: "tnt_ops" }, [{ id: "wh_1", url: "https://alerts.example.com/", events: ["ops.canary_failed"], sealedSecret: "x" }]),
+    message("tenant.suspended"), true);
+  assert.equal(logged.length, 1, "subscribed to other ops alerts only");
+
+  logged.length = 0;
+  await deliverWebhookMessage(opsTenantEnv({ id: "tnt_ops" }, []), message("run.completed"), true);
+  assert.deepEqual(logged, [], "not an ops alert");
+});
+
+
 test("a missing alert destination is a bad health check, and the attention monitor claims nothing and logs the loss", async () => {
-  assert.equal(opsAlertCheck({}).status, "bad");
-  assert.match(opsAlertCheck({}).detail, /OPS_ABUSE_ALERT_TENANT_ID is not set/);
-  assert.equal(opsAlertCheck({ OPS_ABUSE_ALERT_TENANT_ID: "tnt_ops" }).status, "ok");
+  assert.equal(opsAlertCheck({}, null).status, "bad");
+  assert.match(opsAlertCheck({}, null).detail, /OPS_ABUSE_ALERT_TENANT_ID is not set/);
+  assert.equal(opsAlertCheck({ OPS_ABUSE_ALERT_TENANT_ID: "tnt_ops" }, { tenantExists: true, webhookEvents: [["*"]] }).status, "ok");
 
   const registry = [{ tenantId: "tnt_fail", kind: "self_serve", login: "newdev", email: null, name: null, signIn: "github", createdAt: NOW - 2 * DAY, updatedAt: NOW }];
   let claimed = 0;

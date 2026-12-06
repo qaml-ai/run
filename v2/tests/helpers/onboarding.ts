@@ -9,6 +9,8 @@
  * - Azure OpenAI Luna (the production default model, `azure/gpt-6-luna`): a Responses stream that echoes the prompt
  *   and reports token usage, so a brand-new tenant's first run is billed against its real starter credit.
  * - Cloudflare Turnstile siteverify (through the Worker's outbound service): `turnstile.pass` is the browser's token.
+ * - A tenant's own provider keys (BYOK): an OpenRouter-style Chat Completions stream under `byok.openrouterBaseUrl`
+ *   and an Anthropic Messages stream under `byok.anthropicBaseUrl`, for accounts that add those as `baseUrl`.
  */
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
@@ -78,6 +80,8 @@ export interface Stack {
   };
   turnstile: { calls: number; failNext: boolean };
   luna: { calls: number; failWith: number | null };
+  /** Fake upstreams for a tenant's own provider keys; `calls` counts each one's model requests. */
+  byok: { openrouterBaseUrl: string; anthropicBaseUrl: string; calls: { openrouter: number; anthropic: number } };
   /** Outbound requests the Worker made to hosts the stack does not fake. Each test asserts this stays empty. */
   unexpectedOutbound: string[];
 }
@@ -155,6 +159,39 @@ function lunaStream(text: string): string {
   );
 }
 
+function chatCompletionsStream(model: string, text: string): string {
+  const chunk = (data: Record<string, unknown>) => `data: ${JSON.stringify({ id: "chatcmpl-onb", object: "chat.completion.chunk", created: 0, model, ...data })}\n\n`;
+  return (
+    chunk({ choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] }) +
+    chunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 300, completion_tokens: 30, total_tokens: 330 } }) +
+    "data: [DONE]\n\n"
+  );
+}
+
+function anthropicStream(text: string): string {
+  const ev = (type: string, data: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+  return (
+    ev("message_start", { message: { id: "msg_onb_byok", type: "message", role: "assistant", content: [], model: "claude-byok", stop_reason: null, usage: { input_tokens: 300, output_tokens: 0 } } }) +
+    ev("content_block_start", { index: 0, content_block: { type: "text", text: "" } }) +
+    ev("content_block_delta", { index: 0, delta: { type: "text_delta", text } }) +
+    ev("content_block_stop", { index: 0 }) +
+    ev("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 30 } }) +
+    ev("message_stop", {})
+  );
+}
+
+/** The last user text in a Chat Completions or Anthropic Messages request body. */
+function lastChatUserText(body: Record<string, unknown>): string {
+  const messages = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.role !== "user") continue;
+    if (typeof m.content === "string") return m.content;
+    if (Array.isArray(m.content)) return (m.content as Array<{ text?: string }>).map((c) => c.text ?? "").join(" ");
+  }
+  return "";
+}
+
 /** The last user text in a Responses request body. */
 function lastUserText(body: Record<string, unknown>): string {
   const input = Array.isArray(body.input) ? (body.input as Array<Record<string, unknown>>) : [];
@@ -180,6 +217,7 @@ export async function startOnboardingStack(t: TestContext, options: { vars?: Rec
     idp: { googleAuthorizations: 0 },
     luna: { calls: 0, failWith: null as number | null },
     turnstile: { calls: 0, failNext: false },
+    byok: { openrouter: 0, anthropic: 0 },
   };
   let base = "";
 
@@ -247,6 +285,20 @@ export async function startOnboardingStack(t: TestContext, options: { vars?: Rec
       res.writeHead(200, { "content-type": "text/event-stream" });
       return res.end(lunaStream(`luna ok: ${prompt.slice(0, 200)}`));
     }
+    // A tenant's own OpenRouter key (Chat Completions) and Anthropic key (Messages)
+    if (url.pathname === "/byok-openrouter/chat/completions" || url.pathname === "/byok-anthropic/v1/messages") {
+      const openrouter = url.pathname.startsWith("/byok-openrouter");
+      const auth = openrouter ? req.headers.authorization : req.headers["x-api-key"];
+      const key = openrouter ? "Bearer sk-or-tenant-own-key" : "sk-ant-tenant-own-key";
+      if (auth !== key) return json(401, { error: { message: `fake BYOK upstream: wrong key ${String(auth).slice(0, 20)}` } });
+      stackState.byok[openrouter ? "openrouter" : "anthropic"]++;
+      const parsed = JSON.parse(body || "{}") as Record<string, unknown>;
+      const prompt = lastChatUserText(parsed);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      return res.end(openrouter
+        ? chatCompletionsStream(String(parsed.model ?? ""), `byok openrouter ok: ${prompt.slice(0, 200)}`)
+        : anthropicStream(`byok anthropic ok: ${prompt.slice(0, 200)}`));
+    }
     json(404, { error: "not faked", path: url.pathname });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -311,6 +363,7 @@ export default {
       // Production has platform keys for these; a new account's request must be refused for credit, not for a key.
       ANTHROPIC_API_KEY: "anthropic-platform-key-test-only",
       OPENAI_API_KEY: "openai-platform-key-test-only",
+      OPENROUTER_API_KEY: "openrouter-platform-key-test-only",
       ADMIN_SECRET,
       VAULT_SECRET,
       OPS_REPORT_SOURCE: "live",
@@ -438,6 +491,7 @@ export default {
     },
     turnstile: stackState.turnstile,
     luna: stackState.luna,
+    byok: { openrouterBaseUrl: `${base}/byok-openrouter`, anthropicBaseUrl: `${base}/byok-anthropic`, calls: stackState.byok },
     unexpectedOutbound,
   };
   return stack;

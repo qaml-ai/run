@@ -279,7 +279,7 @@ Manage durable agents, definitions, skills, schedules, CamelFS repositories, and
 
 - An agent is durable and keyed: the same key refers to the same agent and its conversation history until deleted. Agent tools accept either the agent's key or its id (agt_...).
 - Use start_agent to create an agent and send its first message in one call, upsert_agent to create or update an agent, configure_agent to patch specific settings, fork_agent to branch an agent's history/repo, and send_message to run a prompt (or pass wait: false and check progress with get_run).
-- Omit model in upsert_agent or upsert_definition to use the account default (whoami shows defaultModel and any starterCreditUsd/starterCreditModel; starter credit covers azure/gpt-6-luna with no payment upfront).
+- Omit model in upsert_agent or upsert_definition to use the account default (whoami shows defaultModel and any starterCreditUsd/starterCreditModel; starter credit covers azure/gpt-6-luna on platform keys with no payment upfront; with the account's own provider key for any provider, starter credit covers agent time and VM for any model).
 - If a run pauses with status "input_required", inspect pending items with list_inputs and call answer_input with the inputId to resume the turn.
 - Use list_schedules, add_schedule, and delete_schedule to manage cron, interval, or one-shot wake-ups.
 - Use list_repos (paginated), list_files, read_file, write_file, and grep_files to inspect and edit versioned CamelFS repositories, and read_docs for concise API/MCP reference.`;
@@ -1082,7 +1082,7 @@ function createTenantMcpServer(
     { scope: "billing:read", disallowOAuth: true, skipCap: true });
 
   register("list_models", "List models",
-    "List available LLM models with provider, reasoning support, max tokens, pricing, and availability for this account. Note: starter credit on new accounts covers only starterCreditModel from whoami; omit model in upsert_agent to use the account default.",
+    "List available LLM models with provider, reasoning support, max tokens, pricing, and availability for this account. Note: on platform keys, starter credit on new accounts covers only starterCreditModel from whoami (with the account's own provider key it covers agent time and VM for any model); omit model in upsert_agent to use the account default.",
     {
       available: z.boolean().optional()
         .describe("Only models available to this account (default true); false adds the rest, each with its unavailableReason"),

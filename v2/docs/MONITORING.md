@@ -40,7 +40,6 @@ Production on 2026-12-01 has every required name. These are pending: they warn n
 | prod | `EXA_API_KEY` | missing (account out of credit); search falls through to Brave | the Exa account has credit again |
 | prod | `CONSOLE_SESSION_SECRET` | missing: scan login on this Worker stays off although `SCAN_LOGIN_*` are set | scan login is meant to work |
 | prod | `GEMINI_API_KEY` | set | `gemini/*` is offered on platform credit |
-| prod, ingress | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET` | set | signup depends on Turnstile |
 
 Set but unread (remove when convenient): prod `CAMELFS_INTERNAL_SECRET`, `CAMELFS_SELF_URL`, `DEFAULT_AGENT_ENGINE`,
 `CAMELFS_URL` (test-only); ingress `LEGACY_*` (9 vars), `SCAN_LOGIN_IPS`, `SCAN_LOGIN_SECRET`.
@@ -201,9 +200,12 @@ lost (a failed secret write, 30 days without a run, or a revoked grant). Stop it
 
 Canary and analytics alerts go where abuse alerts go: the webhooks of the ops alert tenant (`OPS_ABUSE_ALERT_TENANT_ID`),
 delivered through the events queue with retries and signed like every camelRun webhook (`X-CamelRun-Signature`). Each
-alert is also a `console.error` JSON line with `event: "ops_alert"` in Workers Logs. Without `OPS_ABUSE_ALERT_TENANT_ID`
-each alert also logs `ops_alert_undelivered`, and the ops `health` report's `ops_alerts` check is `bad`: an alert with no
-receiver is an error, never a quiet drop.
+alert is also a `console.error` JSON line with `event: "ops_alert"` in Workers Logs. Without `OPS_ABUSE_ALERT_TENANT_ID`,
+or when it names no tenant, or when none of that tenant's enabled webhooks subscribes to the alert's type, each alert
+also logs `ops_alert_undelivered`: an alert with no receiver is an error, never a quiet drop. The ops `health` report's
+`ops_alerts` check reads the tenant and its webhooks: `bad` when the variable is unset, the tenant does not exist or no
+enabled webhook subscribes to any ops alert; `warn` naming the types no webhook subscribes to; `ok` when every type in
+`OPS_ALERT_EVENT_TYPES` (`worker/src/ops-alert-events.ts`) has a receiver.
 
 ### Events queue retries and the dead-letter queue
 
@@ -240,13 +242,14 @@ GROUP BY tenant, what ORDER BY n DESC LIMIT 50
 curl -fsS -X POST https://run.camelai.com/v2/admin/tenants -H "X-Admin-Key: $ADMIN_SECRET" \
   -H 'content-type: application/json' -d '{"name":"camelrun-ops-alerts","kind":"operator","initialCreditsUsd":0}' \
   > "$TMPDIR/ops.json"
-# 2. Subscribe the receiver (a PagerDuty/Opsgenie/Slack-workflow webhook URL, or a camelRun channel) to the alerts.
+# 2. Subscribe the receiver (a PagerDuty/Opsgenie/Slack-workflow webhook URL) to every event: leave `events` out.
+#    The tenant gets nothing but ops alerts, and new alert types then arrive without another change.
 curl -fsS -X POST https://run.camelai.com/v2/webhooks -H "Authorization: Bearer $(jq -r .apiKey "$TMPDIR/ops.json")" \
-  -H 'content-type: application/json' \
-  -d '{"url":"https://<receiver>","events":["ops.canary_failed","ops.analytics_alert","ops.funding_blocked","ops.funding_warning","ops.customer_attention","ops.new_customer","ops.new_customer_digest","tenant.suspension_detected","tenant.suspended","tenant.vm_recovery_required"]}'
+  -H 'content-type: application/json' -d '{"url":"https://<receiver>"}'
 # 3. Point the Worker at it (a dashboard var, kept by keep_vars), then remove the temp file.
 #    Dashboard: Workers > camelrun-v2-prod > Settings > Variables > OPS_ABUSE_ALERT_TENANT_ID = <tenantId>
 rm -f "$TMPDIR/ops.json"
+# 4. Check: the ops `health` report's `ops_alerts` check is `ok`, and POST /v2/webhooks/<id>/test reaches the receiver.
 ```
 
 The receiver gets camelRun's envelope (`{ id, type, tenantId, createdAt, data }`), not a Slack message. Slack's

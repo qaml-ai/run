@@ -82,7 +82,7 @@ test("onboarding: first agent and session through the Claude Managed Agents and 
       (error: unknown) => error as { status?: number; message?: string },
     );
     assert.equal(refusal.status, 402, String(refusal.message));
-    assert.match(String(refusal.message), /insufficient_credits.*BYOK/);
+    assert.match(String(refusal.message), /insufficient_credits.*add your own provider key \(BYOK\); your starter credit still covers agent time and VM/);
     assert.equal(await v2AgentCount(stack, apiKey), agentsBefore, "a refused session create leaves no agent behind");
     // With its own Anthropic key (BYOK) the account can run Claude: the same session create succeeds (no message is
     // sent, so nothing reaches the key's host).

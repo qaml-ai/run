@@ -3,9 +3,10 @@
  * could be admitted, so a brand-new account learns at session create (402 `insufficient_credits`, the same refusal the
  * run would give) that its model needs credit or its own key, not on the first message after everything was set up.
  *
- * The rule is the run's own (`pi/engine-runs.ts`, `stateless-run.ts`): a model on the tenant's own provider key (BYOK)
- * is not checked here (its admission is agent time and VM, which signup infra credit and starter credit pay for); a
- * platform-billed model needs cash, or starter credit when it is the starter credit's model (`assertPlatformFunds`).
+ * The rule is the run's own admission (`pi/engine-runs.ts`, `stateless-run.ts`), with the same functions: a model on the
+ * tenant's own provider key (BYOK) needs cash, infra credit or starter credit for agent time and VM
+ * (`assertByokInfraFunds`, starter credit funding BYOK on every provider); a platform-billed model needs cash, or
+ * starter credit when it is the starter credit's model (`assertPlatformFunds`).
  * Mock models and the configured first-party reserve tenants are never refused.
  */
 import { withFundingReport } from "./funding-guard.ts";
@@ -13,7 +14,7 @@ import { isMockModel } from "./lib/runtime-env.ts";
 import { concreteModelId } from "./model-ids.ts";
 import { resolveTenantByokProvider } from "./pi/models.ts";
 import { assertPlatformFunds } from "./starter-credit.ts";
-import { platformCreditReserve } from "./tenant/shared.ts";
+import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import type { Env } from "./types.ts";
 
@@ -30,6 +31,6 @@ export async function assertSetupFunding(
     resolveTenantByokProvider(env, tenantId, model, undefined, opts.keyScope ?? null),
     getTenantStub(env, tenantId).getProfile(),
   ]);
-  if (isByok) return;
+  if (isByok) return assertByokInfraFunds(env, tenantId, billing?.balanceUsd);
   await withFundingReport(env, { tenantId, model, billing: "platform", surface: opts.surface }, () => assertPlatformFunds(billing, model));
 }

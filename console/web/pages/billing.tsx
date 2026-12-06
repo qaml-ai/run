@@ -241,7 +241,8 @@ function StarterTip({ model }: { model: string }) {
   return (
     <InfoTip label="About starter credit">
       New accounts get starter credit to try camelRun. It pays for model calls and running time of agents on{" "}
-      <span className="font-mono">{model}</span>; other included models need credit you add.
+      <span className="font-mono">{model}</span>. Other models on our keys need credit you add; with your own provider key, starter
+      credit pays for running time of agents on any model.
     </InfoTip>
   );
 }

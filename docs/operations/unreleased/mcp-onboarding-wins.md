@@ -18,7 +18,8 @@
 On the Claude Managed Agents and OpenAI Agents facades, creating a session on a model the account cannot pay for (no
 balance, not the starter credit's model, no provider key of its own for it) is now refused at session create with the
 run's own `402 insufficient_credits`, before the session or its agent exists. It used to be created and fail on the
-first message. A model on the account's own provider key (BYOK) is not refused here. An OpenAI Agents session create
+first message. A model on the account's own provider key (BYOK) is admitted as its run would be: with cash, infra
+credit or starter credit for agent time and VM. An OpenAI Agents session create
 whose first turn cannot start no longer leaves its camelRun agent behind.
 
 OpenAI Agents `POST /agents/sessions` still requires `environment` (`400` when it is missing): the OpenAI SDK's own
