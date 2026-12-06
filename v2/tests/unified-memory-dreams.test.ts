@@ -1,0 +1,887 @@
+/**
+ * Unified agent memory (`MEMORY.md` as a mounted view of an agent's lazy implicit default memory store)
+ * and one-behavior checkpointed branch-edit-merge dreaming E2E + unit tests.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import { CamelRun } from "../sdk/src/index.ts";
+import {
+  fromCmaDreamStatus,
+  renderCmaDreamInputs,
+  toCmaDreamStatus,
+} from "../worker/src/compat/anthropic/dreams.ts";
+import {
+  MEMORY_FILE_PROMPT_LINE,
+  parseDreamBranchEdits,
+  parseDreamConflictResolutions,
+} from "../worker/src/pi/dream-core.ts";
+
+const ADMIN_SECRET = "test-admin-unified-dreams";
+const VAULT_SECRET = "test-vault-unified-dreams-32-bytes!";
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createNetServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, timeoutMs = 20_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let last: T;
+  for (;;) {
+    last = await fn();
+    if (pred(last)) return last;
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for condition; last=${JSON.stringify(last)}`);
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+}
+
+describe("Unified memory & dreams unit checks", () => {
+  it("parseDreamBranchEdits supports plain Markdown and structured multi-file blocks", () => {
+    const single = parseDreamBranchEdits("```markdown\n# Memory\n- fact A\n```");
+    assert.deepEqual(single, {
+      puts: [{ path: "/MEMORY.md", content: "# Memory\n- fact A\n" }],
+      deletes: [],
+    });
+
+    const multi = parseDreamBranchEdits(
+      [
+        "<!-- FILE: /MEMORY.md -->",
+        "# Index",
+        "- See /wiki/auth.md",
+        "<!-- END FILE -->",
+        "<!-- FILE: /wiki/auth.md -->",
+        "# Auth",
+        "- Uses OAuth PKCE",
+        "<!-- END FILE -->",
+        "<!-- DELETE: /stale/old.md -->",
+      ].join("\n"),
+    );
+    assert.deepEqual(multi, {
+      puts: [
+        { path: "/MEMORY.md", content: "# Index\n- See /wiki/auth.md\n" },
+        { path: "/wiki/auth.md", content: "# Auth\n- Uses OAuth PKCE\n" },
+      ],
+      deletes: ["/stale/old.md"],
+    });
+  });
+
+  it("parseDreamConflictResolutions redirects plain Markdown to single non-MEMORY conflicting path", () => {
+    const res = parseDreamConflictResolutions("# Resolved Guide\n- merged fact", ["/wiki/guide.md"]);
+    assert.deepEqual(res, {
+      puts: [{ path: "/wiki/guide.md", content: "# Resolved Guide\n- merged fact\n" }],
+      deletes: [],
+    });
+  });
+
+  it("CMA adapter translates cancelled <-> canceled and never mis-labels history_store as memory_store", () => {
+    assert.equal(toCmaDreamStatus("cancelled"), "canceled");
+    assert.equal(fromCmaDreamStatus("canceled"), "cancelled");
+    assert.throws(() => fromCmaDreamStatus("cancelled"));
+
+    const rendered = renderCmaDreamInputs([
+      { type: "memory_store", memoryStoreId: "memstore_1" },
+      { type: "history_store", historyStoreId: "hist_1" },
+      { type: "sessions", agentIds: ["agt_2", "agt_1"] },
+    ]);
+    assert.deepEqual(rendered, [
+      { type: "memory_store", memory_store_id: "memstore_1" },
+      { type: "history_store", history_store_id: "hist_1" },
+      { type: "sessions", session_ids: ["agt_1", "agt_2"] },
+    ]);
+    assert.equal(
+      rendered.filter((i) => i.type === "memory_store").length,
+      1,
+      "history_store must never be rendered as memory_store",
+    );
+  });
+});
+
+describe("Unified agent memory & one-behavior branch-edit-merge dreams (E2E)", { timeout: 180_000 }, () => {
+  let tempDir: string;
+  let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
+  let workerUrl: string;
+  let llmServer: Server;
+  let tenantKey: string;
+  const llmRequests: Array<{ instructions: string; userText: string; raw: string }> = [];
+
+  const req = async (path: string, init: RequestInit = {}, key = tenantKey) => {
+    const res = await fetch(`${workerUrl}${path}`, {
+      ...init,
+      headers: {
+        authorization: `Bearer ${key}`,
+        "content-type": "application/json",
+        ...(init.headers as Record<string, string> | undefined),
+      },
+    });
+    return { status: res.status, body: (await res.json()) as Record<string, any> };
+  };
+
+  const cma = async (path: string, init: RequestInit = {}, key = tenantKey) => {
+    const res = await fetch(`${workerUrl}/anthropic${path}`, {
+      ...init,
+      headers: {
+        "x-api-key": key,
+        "anthropic-beta": "dreaming-2026-04-21",
+        "content-type": "application/json",
+        ...(init.headers as Record<string, string> | undefined),
+      },
+    });
+    return { status: res.status, body: (await res.json()) as Record<string, any> };
+  };
+
+  before(async () => {
+    const responsesSse = (text: string) =>
+      [
+        `event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } })}\n\n`,
+        `event: response.content_part.added\ndata: ${JSON.stringify({ type: "response.content_part.added", item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } })}\n\n`,
+        `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: text })}\n\n`,
+        `event: response.output_text.done\ndata: ${JSON.stringify({ type: "response.output_text.done", item_id: "msg_1", output_index: 0, content_index: 0, text })}\n\n`,
+        `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] } })}\n\n`,
+        `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_1", status: "completed", usage: { input_tokens: 400, output_tokens: 100, total_tokens: 500, input_tokens_details: { cached_tokens: 0 } } } })}\n\n`,
+      ].join("");
+
+    const anthropicSse = (text: string) => {
+      const ev = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+      return (
+        ev("message_start", { type: "message_start", message: { id: "msg_cma", type: "message", role: "assistant", content: [], model: "claude-sonnet-5-5", stop_reason: null, usage: { input_tokens: 100, output_tokens: 0 } } }) +
+        ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
+        ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }) +
+        ev("content_block_stop", { type: "content_block_stop", index: 0 }) +
+        ev("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 20 } }) +
+        ev("message_stop", { type: "message_stop" })
+      );
+    };
+
+    llmServer = createServer(async (reqIn, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of reqIn) chunks.push(c as Buffer);
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const u = new URL(reqIn.url ?? "/", "http://127.0.0.1");
+      const body = raw ? (JSON.parse(raw) as Record<string, any>) : {};
+      const instructions = typeof body.instructions === "string"
+        ? body.instructions
+        : typeof body.system === "string"
+          ? body.system
+          : JSON.stringify(body.system ?? "");
+      const userText = JSON.stringify(body.input ?? body.messages ?? "");
+      llmRequests.push({ instructions, userText, raw });
+
+      const delayMatch = /\[DELAY:(\d{1,4})\]/.exec(raw);
+      const delayMs = delayMatch ? Math.min(4000, Number(delayMatch[1])) : 0;
+
+      const reply = () => {
+        let answer: string;
+        if (raw.includes("resolving a merge conflict")) {
+          answer = [
+            "<!-- FILE: /MEMORY.md -->",
+            "# Merged Memory",
+            "- resolved-from-conflict: kept live main + dream insight",
+            "<!-- END FILE -->",
+          ].join("\n");
+        } else if (raw.includes("[MULTIFILE]")) {
+          answer = [
+            "<!-- FILE: /MEMORY.md -->",
+            "# Memory Index",
+            "- See /wiki/architecture.md",
+            "<!-- END FILE -->",
+            "<!-- FILE: /wiki/architecture.md -->",
+            "# Architecture",
+            "- Unified store backed by camelFS",
+            "<!-- END FILE -->",
+          ].join("\n");
+        } else if (raw.includes("[DREAM_CONFLICT_EDIT]")) {
+          answer = "# Dream Branch Memory\n- dream-side fact";
+        } else {
+          answer = `# Consolidated Memory\n- pass #${llmRequests.length}`;
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        if (u.pathname.includes("/messages")) {
+          res.end(anthropicSse(answer));
+        } else {
+          res.end(responsesSse(answer));
+        }
+      };
+
+      if (delayMs > 0) setTimeout(reply, delayMs);
+      else reply();
+    });
+    await new Promise<void>((resolve) => llmServer.listen(0, "127.0.0.1", resolve));
+    const llmPort = (llmServer.address() as { port: number }).port;
+    const llmUrl = `http://127.0.0.1:${llmPort}`;
+
+    tempDir = mkdtempSync(join(tmpdir(), "camelrun-unified-dreams-"));
+    const configPath = join(tempDir, "wrangler.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        name: "camelrun-unified-dreams-test",
+        main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
+        compatibility_date: "2026-11-05",
+        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+        vars: {
+          DURABLE_TASK_ENGINE: "cloudflare_workflows",
+          ADMIN_SECRET,
+          VAULT_SECRET,
+          CAMELFS_URL: "",
+          CAMELFS_VM_PREWARM: "off",
+          DEFAULT_MODEL: "azure/gpt-6.2-sol",
+          AZURE_OPENAI_SOL_ENDPOINT: llmUrl,
+          AZURE_OPENAI_SOL_API_KEY: "fixture-azure-key",
+          ANTHROPIC_API_KEY: "fixture-anthropic-key",
+          ANTHROPIC_BASE_URL: llmUrl,
+        },
+        r2_buckets: [
+          { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
+          { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
+        ],
+        durable_objects: {
+          bindings: [
+            { name: "TENANT_DO", class_name: "TenantDO" },
+            { name: "AGENT_DO", class_name: "AgentDO" },
+            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+            { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
+          ],
+        },
+        workflows: [
+          { name: "unified-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" },
+        ],
+        migrations: [
+          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+          { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
+        ],
+      }),
+    );
+
+    const port = await getFreePort();
+    worker = await unstable_startWorker({
+      config: configPath,
+      dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none" },
+    });
+    workerUrl = `http://127.0.0.1:${port}`;
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      try {
+        if ((await fetch(`${workerUrl}/healthz`)).ok) break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    const tenant = await CamelRun.createTenant({
+      baseUrl: workerUrl,
+      adminKey: ADMIN_SECRET,
+      name: "unified-dream-tenant",
+      initialCreditsUsd: 50,
+    });
+    tenantKey = tenant.apiKey;
+  });
+
+  after(async () => {
+    await worker?.dispose();
+    llmServer?.closeAllConnections?.();
+    llmServer?.close();
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("lazy default store creation, MEMORY.md mount view, same write path, sharing, and MEMORY_FILE_PROMPT_LINE", async () => {
+    const put = await req("/v2/agents/lazy-agent", {
+      method: "PUT",
+      body: JSON.stringify({ model: "azure/gpt-6.2-sol", instructions: "Helper.", builtins: ["files"] }),
+    });
+    assert.equal(put.status, 201, JSON.stringify(put.body));
+
+    // Before first use: no default store exists yet.
+    const stateBefore = await req("/v2/agents/lazy-agent");
+    assert.equal(stateBefore.status, 200);
+    assert.equal(stateBefore.body.defaultMemoryStoreId, undefined, "default store must be lazy");
+    const aliasBefore = await req("/v2/memory-stores/agent:lazy-agent");
+    assert.equal(aliasBefore.status, 404, "alias must 404 before lazy first use");
+
+    // Import one message and trigger dream -> creates default store lazily & mounts /workspace/MEMORY.md.
+    await req("/v2/agents/lazy-agent/import-history", {
+      method: "POST",
+      body: JSON.stringify({
+        messages: [
+          { seq: 1, runId: "r1", role: "user", content: { text: "My dog is named Comet." }, tokensEst: 10, createdAt: Date.UTC(2026, 11, 1) },
+        ],
+      }),
+    });
+    const dream = await req("/v2/agents/lazy-agent/dream", { method: "POST", body: "{}" });
+    assert.equal(dream.status, 200, JSON.stringify(dream.body));
+    assert.ok(dream.body.storeId?.startsWith("memstore_"), "dream returns concrete default store id");
+    assert.ok(dream.body.dreamId?.startsWith("drm_"), "dream returns dreamId");
+    const defaultStoreId = dream.body.storeId as string;
+
+    const stateAfter = await req("/v2/agents/lazy-agent");
+    assert.equal(stateAfter.body.defaultMemoryStoreId, defaultStoreId);
+
+    // Alias resolves to the exact same store.
+    const aliasAfter = await req("/v2/memory-stores/agent:lazy-agent");
+    assert.equal(aliasAfter.status, 200);
+    assert.equal(aliasAfter.body.store.id, defaultStoreId);
+
+    // `/MEMORY.md` in default store matches `/workspace/MEMORY.md` in agent's workspace repo.
+    const storeList = await req(`/v2/memory-stores/${defaultStoreId}/memories?includeContent=true`);
+    const storeMem = storeList.body.memories.find((m: any) => m.path === "/MEMORY.md");
+    assert.ok(storeMem, "store holds /MEMORY.md");
+    const repoRead = await req(`/v2/repos/${stateAfter.body.repoId}/files?path=MEMORY.md`);
+    assert.equal(repoRead.status, 200, JSON.stringify(repoRead.body));
+    assert.equal(repoRead.body.content.trim(), storeMem.content.trim(), "/workspace/MEMORY.md matches store /MEMORY.md");
+
+    // Verify MEMORY_FILE_PROMPT_LINE is injected on the next run.
+    const callsBefore = llmRequests.length;
+    const run = await req("/v2/agents/lazy-agent/runs", {
+      method: "POST",
+      body: JSON.stringify({ prompt: "What is my dog's name?", wait: true }),
+    });
+    assert.equal(run.status, 200, JSON.stringify(run.body));
+    const runPrompt = llmRequests[callsBefore]!.raw;
+    assert.ok(runPrompt.includes(MEMORY_FILE_PROMPT_LINE.slice(0, 60)), "system prompt keeps MEMORY_FILE_PROMPT_LINE");
+
+    // Out-of-band update to /MEMORY.md in the store syncs into /workspace/MEMORY.md on turn_start!
+    const patched = await req(`/v2/memory-stores/${defaultStoreId}/memories/${storeMem.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ content: "# Updated via Store API\n- dog: Comet (beagle)\n" }),
+    });
+    assert.equal(patched.status, 200, JSON.stringify(patched.body));
+    await req("/v2/agents/lazy-agent/runs", {
+      method: "POST",
+      body: JSON.stringify({ prompt: "Check memory.", wait: true }),
+    });
+    const repoAfterSync = await req(`/v2/repos/${stateAfter.body.repoId}/files?path=MEMORY.md`);
+    assert.match(repoAfterSync.body.content, /dog: Comet \(beagle\)/, "store update synced to /workspace/MEMORY.md on turn_start");
+
+    // Sharing memory: another agent attaches `agent:lazy-agent` read_only and resolves to the concrete storeId.
+    const readerPut = await req("/v2/agents/reader-agent", {
+      method: "PUT",
+      body: JSON.stringify({
+        model: "mock/default",
+        memoryStores: [{ storeId: "agent:lazy-agent", access: "read_only" }],
+      }),
+    });
+    assert.equal(readerPut.status, 201, JSON.stringify(readerPut.body));
+    const readerState = await req("/v2/agents/reader-agent");
+    assert.equal(readerState.body.memoryStores[0].storeId, defaultStoreId);
+    assert.equal(readerState.body.memoryStores[0].access, "read_only");
+
+    // Same write path: attach the default store read_write on the agent itself and call `memory_write` on /MEMORY.md
+    // -> immediately updates /workspace/MEMORY.md on the single-file mount!
+    const rwPut = await req("/v2/agents/lazy-agent", {
+      method: "PUT",
+      body: JSON.stringify({
+        model: "mock/default",
+        builtins: ["files"],
+        memoryStores: [{ storeId: "agent:lazy-agent", access: "read_write" }],
+      }),
+    });
+    assert.equal(rwPut.status, 200, JSON.stringify(rwPut.body));
+    const toolRun = await req("/v2/agents/lazy-agent/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        prompt: `[CALL:memory_write {"path":"/MEMORY.md","content":"# Tool-Written Memory\\n- unified-single-path-ok\\n"}]`,
+        wait: true,
+      }),
+    });
+    assert.equal(toolRun.status, 200, JSON.stringify(toolRun.body));
+    const wsAfterTool = await req(`/v2/repos/${stateAfter.body.repoId}/files?path=MEMORY.md`);
+    assert.equal(wsAfterTool.status, 200, JSON.stringify(wsAfterTool.body));
+    assert.match(wsAfterTool.body.content, /unified-single-path-ok/, "memory_write immediately updates /workspace/MEMORY.md mount");
+    const storeAfterTool = await req(`/v2/memory-stores/${defaultStoreId}/memories?includeContent=true`);
+    const memAfterTool = storeAfterTool.body.memories.find((m: any) => m.path === "/MEMORY.md");
+    assert.match(memAfterTool.content, /unified-single-path-ok/, "store holds the same content as /workspace/MEMORY.md");
+  });
+
+  it("idempotent first-touch import of pre-existing /workspace/MEMORY.md (including re-run)", async () => {
+    const put = await req("/v2/agents/legacy-agent", {
+      method: "PUT",
+      body: JSON.stringify({ model: "azure/gpt-6.2-sol", builtins: ["files"] }),
+    });
+    assert.equal(put.status, 201);
+
+    // Seed a legacy /workspace/MEMORY.md directly in the agent's workspace repo BEFORE any default store exists.
+    const repoCreate = await req("/v2/repos", {
+      method: "POST",
+      body: JSON.stringify({ name: "legacy-ws-repo" }),
+    });
+    assert.equal(repoCreate.status, 201);
+    const repoId = repoCreate.body.repoId as string;
+    const writeLegacy = await req(`/v2/repos/${repoId}/write`, {
+      method: "POST",
+      body: JSON.stringify({
+        ref: "refs/heads/main",
+        message: "legacy memory",
+        puts: [{ path: "MEMORY.md", content: "# Legacy Memory\n- cherished production fact\n" }],
+      }),
+    });
+    assert.equal(writeLegacy.status, 200, JSON.stringify(writeLegacy.body));
+
+    const bindRepo = await req("/v2/agents/legacy-agent", {
+      method: "PUT",
+      body: JSON.stringify({ model: "azure/gpt-6.2-sol", builtins: ["files"], repoId }),
+    });
+    assert.equal(bindRepo.status, 200);
+
+    // First touch: attach `agent:legacy-agent` on another agent (or trigger dream with 0 new messages) -> imports legacy MEMORY.md!
+    const triggerFirstTouch = await req("/v2/agents/legacy-agent/dream", { method: "POST", body: "{}" });
+    assert.equal(triggerFirstTouch.status, 200, JSON.stringify(triggerFirstTouch.body));
+    const storeId = triggerFirstTouch.body.storeId as string;
+    assert.match(triggerFirstTouch.body.summary, /cherished production fact/, "legacy MEMORY.md imported without loss");
+
+    const mems1 = await req(`/v2/memory-stores/${storeId}/memories?includeContent=true`);
+    const mem1 = mems1.body.memories.find((m: any) => m.path === "/MEMORY.md");
+    assert.match(mem1.content, /cherished production fact/);
+
+    // Update store /MEMORY.md, then re-run dream (0 new messages) -> idempotent, does NOT re-import stale workspace content!
+    await req(`/v2/memory-stores/${storeId}/memories/${mem1.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ content: "# Newer Store Memory\n- updated after migration\n" }),
+    });
+    const secondTouch = await req("/v2/agents/legacy-agent/dream", { method: "POST", body: "{}" });
+    assert.equal(secondTouch.status, 200);
+    assert.match(secondTouch.body.summary, /updated after migration/, "re-run must be idempotent and never clobber store updates");
+  });
+
+  it("fork isolation: forked agent gets its own default store from fork snapshot and never mutates parent", async () => {
+    await req("/v2/agents/fork-parent", {
+      method: "PUT",
+      body: JSON.stringify({ model: "azure/gpt-6.2-sol", builtins: ["files"] }),
+    });
+    await req("/v2/agents/fork-parent/import-history", {
+      method: "POST",
+      body: JSON.stringify({
+        messages: [
+          { seq: 1, runId: "r1", role: "user", content: { text: "Parent baseline fact." }, tokensEst: 10, createdAt: Date.UTC(2026, 11, 1) },
+        ],
+      }),
+    });
+    const parentDream = await req("/v2/agents/fork-parent/dream", { method: "POST", body: "{}" });
+    assert.equal(parentDream.status, 200);
+    const parentStoreId = parentDream.body.storeId as string;
+
+    // Set known content on parent store & sync into parent workspace.
+    const parentMems = await req(`/v2/memory-stores/${parentStoreId}/memories?includeContent=true`);
+    const pm = parentMems.body.memories.find((m: any) => m.path === "/MEMORY.md");
+    await req(`/v2/memory-stores/${parentStoreId}/memories/${pm.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ content: "# Parent Snapshot V1\n" }),
+    });
+    await req("/v2/agents/fork-parent/runs", { method: "POST", body: JSON.stringify({ prompt: "sync", wait: true }) });
+
+    // Fork parent -> child.
+    const forked = await req("/v2/agents/fork-parent/fork", {
+      method: "POST",
+      body: JSON.stringify({ key: "fork-child" }),
+    });
+    assert.equal(forked.status, 200, JSON.stringify(forked.body));
+
+    // Mutate parent store AFTER fork.
+    await req(`/v2/memory-stores/${parentStoreId}/memories/${pm.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ content: "# Parent Future V2\n" }),
+    });
+
+    // Child first touch imports its forked snapshot V1 into its OWN new store!
+    const childDream = await req("/v2/agents/fork-child/dream", { method: "POST", body: "{}" });
+    assert.equal(childDream.status, 200, JSON.stringify(childDream.body));
+    const childStoreId = childDream.body.storeId as string;
+    assert.notEqual(childStoreId, parentStoreId, "forked child must get its own isolated default memory store");
+
+    // Parent store still holds V2 (unmodified by child).
+    const parentMemAfter = await req(`/v2/memory-stores/${parentStoreId}/memories/${pm.id}`);
+    assert.match(parentMemAfter.body.memory.content, /Parent Future V2/);
+  });
+
+  it("branch-edit-merge dream job: multi-file output, audit trail, zero CMA leaks, and watermark skip", async () => {
+    const createdStore = await req("/v2/memory-stores", {
+      method: "POST",
+      body: JSON.stringify({ name: "branch-merge-store" }),
+    });
+    assert.equal(createdStore.status, 201);
+    const storeId = createdStore.body.store.id as string;
+    await req(`/v2/memory-stores/${storeId}/memories`, {
+      method: "POST",
+      body: JSON.stringify({ path: "/notes/raw.md", content: "Raw note 1" }),
+    });
+    await req(`/v2/memory-stores/${storeId}/memories`, {
+      method: "POST",
+      body: JSON.stringify({ path: "/notes/raw2.md", content: "Raw note 2" }),
+    });
+
+    const jobRes = await req("/v2/dreams", {
+      method: "POST",
+      body: JSON.stringify({
+        inputs: [{ type: "memory_store", memoryStoreId: storeId }],
+        targetStoreId: storeId,
+        model: "azure/gpt-6.2-sol",
+        instructions: "[MULTIFILE] organize into /MEMORY.md and /wiki/architecture.md",
+      }),
+    });
+    assert.equal(jobRes.status, 201, JSON.stringify(jobRes.body));
+    const dreamId = jobRes.body.dream.id as string;
+
+    // Verify zero CMA fields leak on /v2/dreams.
+    for (const forbidden of ["modelDisplayId", "modelSpeed", "sessionIds", "outputBehavior", "outputs"]) {
+      assert.equal(jobRes.body.dream[forbidden], undefined, `/v2/dreams must not leak ${forbidden}`);
+    }
+
+    const done = await waitFor(
+      async () => (await req(`/v2/dreams/${dreamId}`)).body.dream,
+      (d) => d.status === "completed" || d.status === "failed",
+    );
+    assert.equal(done.status, "completed", JSON.stringify(done));
+    assert.equal(done.branchRef, `refs/dreams/${dreamId}`);
+    assert.ok(done.baseCommit, "baseCommit recorded");
+    assert.ok(done.dreamHead, "dreamHead recorded");
+    assert.ok(done.mergeCommit, "mergeCommit recorded");
+    assert.equal(done.chunks, 1);
+
+    // Multi-file output landed in target store.
+    const mems = await req(`/v2/memory-stores/${storeId}/memories?includeContent=true`);
+    const paths = mems.body.memories.map((m: any) => m.path).sort();
+    assert.ok(paths.includes("/MEMORY.md"), `expected /MEMORY.md in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("/wiki/architecture.md"), `expected /wiki/architecture.md in ${JSON.stringify(paths)}`);
+
+    // Version audit trail attributes the merge to dream_actor.
+    const versions = await req(`/v2/memory-stores/${storeId}/versions`);
+    const dreamVer = versions.body.versions.find((v: any) => v.createdBy?.type === "dream_actor" && v.createdBy?.dream_id === dreamId);
+    assert.ok(dreamVer, `expected dream_actor version in ${JSON.stringify(versions.body.versions)}`);
+
+    // Watermark: immediately dreaming the same store again with no new notes skips all seen notes (chunks === 0).
+    const pass2Res = await req("/v2/dreams", {
+      method: "POST",
+      body: JSON.stringify({
+        inputs: [{ type: "memory_store", memoryStoreId: storeId }],
+        targetStoreId: storeId,
+        model: "azure/gpt-6.2-sol",
+      }),
+    });
+    assert.equal(pass2Res.status, 201);
+    const pass2Done = await waitFor(
+      async () => (await req(`/v2/dreams/${pass2Res.body.dream.id}`)).body.dream,
+      (d) => d.status === "completed" || d.status === "failed",
+    );
+    assert.equal(pass2Done.status, "completed");
+    assert.equal(pass2Done.chunks, 0, "watermark must skip already-consolidated notes");
+
+    // Add a 3rd note -> Pass 3 folds ONLY the new note!
+    await req(`/v2/memory-stores/${storeId}/memories`, {
+      method: "POST",
+      body: JSON.stringify({ path: "/notes/raw3.md", content: "UNIQUE_NEW_NOTE_3" }),
+    });
+    const callsBefore3 = llmRequests.length;
+    const pass3Res = await req("/v2/dreams", {
+      method: "POST",
+      body: JSON.stringify({
+        inputs: [{ type: "memory_store", memoryStoreId: storeId }],
+        targetStoreId: storeId,
+        model: "azure/gpt-6.2-sol",
+      }),
+    });
+    const pass3Done = await waitFor(
+      async () => (await req(`/v2/dreams/${pass3Res.body.dream.id}`)).body.dream,
+      (d) => d.status === "completed" || d.status === "failed",
+    );
+    assert.equal(pass3Done.status, "completed");
+    assert.equal(pass3Done.chunks, 1);
+    const prompt3 = llmRequests[callsBefore3]!.userText;
+    assert.match(prompt3, /UNIQUE_NEW_NOTE_3/);
+    assert.doesNotMatch(prompt3, /Raw note 1/, "already-consolidated note must not be resent");
+  });
+
+  it("dreamer resolves merge conflicts on concurrent main edits while preserving non-conflicting sibling edits", async () => {
+    const storeRes = await req("/v2/memory-stores", {
+      method: "POST",
+      body: JSON.stringify({ name: "conflict-store" }),
+    });
+    const storeId = storeRes.body.store.id as string;
+    const baseMem = await req(`/v2/memory-stores/${storeId}/memories`, {
+      method: "POST",
+      body: JSON.stringify({ path: "/MEMORY.md", content: "# Base Memory\n- initial\n" }),
+    });
+    await req(`/v2/memory-stores/${storeId}/memories`, {
+      method: "POST",
+      body: JSON.stringify({ path: "/notes/in.md", content: "New dream fact" }),
+    });
+
+    const callsBefore = llmRequests.length;
+    const jobRes = await req("/v2/dreams", {
+      method: "POST",
+      body: JSON.stringify({
+        inputs: [{ type: "memory_store", memoryStoreId: storeId }],
+        targetStoreId: storeId,
+        model: "azure/gpt-6.2-sol",
+        instructions: "[DREAM_CONFLICT_EDIT] [DELAY:500]",
+      }),
+    });
+    assert.equal(jobRes.status, 201);
+    const dreamId = jobRes.body.dream.id as string;
+
+    // Wait until the dream has branched and started its delayed LLM call, then concurrently edit /MEMORY.md on main!
+    await waitFor(
+      async () => (await req(`/v2/dreams/${dreamId}`)).body.dream,
+      (d) => d.status === "running" && Boolean(d.baseCommit),
+    );
+    const livePatch = await req(`/v2/memory-stores/${storeId}/memories/${baseMem.body.memory.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ content: "# Live Main Memory\n- concurrent live edit\n" }),
+    });
+    assert.equal(livePatch.status, 200, "live main must remain unlocked during dream LLM call");
+    const liveSibling = await req(`/v2/memory-stores/${storeId}/memories`, {
+      method: "POST",
+      body: JSON.stringify({ path: "/live_sibling.md", content: "Concurrent sibling note" }),
+    });
+    assert.equal(liveSibling.status, 201);
+
+    const done = await waitFor(
+      async () => (await req(`/v2/dreams/${dreamId}`)).body.dream,
+      (d) => d.status === "completed" || d.status === "failed",
+    );
+    assert.equal(done.status, "completed", JSON.stringify(done));
+
+    // Confirm conflict resolution prompt saw base, main, and dream!
+    const conflictReq = llmRequests.slice(callsBefore).find((r) => r.raw.includes("resolving a merge conflict"));
+    assert.ok(conflictReq, "dreamer must have been invoked to resolve the merge conflict");
+    assert.match(conflictReq.raw, /Base Memory/);
+    assert.match(conflictReq.raw, /concurrent live edit/);
+    assert.match(conflictReq.raw, /dream-side fact/);
+
+    // Verify resolved /MEMORY.md AND preserved concurrent /live_sibling.md!
+    const mems = await req(`/v2/memory-stores/${storeId}/memories?includeContent=true`);
+    const finalMem = mems.body.memories.find((m: any) => m.path === "/MEMORY.md");
+    const sibling = mems.body.memories.find((m: any) => m.path === "/live_sibling.md");
+    assert.match(finalMem.content, /resolved-from-conflict/);
+    assert.equal(sibling?.content, "Concurrent sibling note", "non-conflicting concurrent main edit must survive merge");
+  });
+
+  it("full pagination: consolidates >20 memory-store notes and >100 agent messages without silent truncation", async () => {
+    // 1. 25 memories in one store (exceeds old 20-note truncation bug).
+    const storeRes = await req("/v2/memory-stores", {
+      method: "POST",
+      body: JSON.stringify({ name: "paginated-notes-store" }),
+    });
+    const storeId = storeRes.body.store.id as string;
+    for (let i = 1; i <= 25; i++) {
+      const pad = String(i).padStart(2, "0");
+      const r = await req(`/v2/memory-stores/${storeId}/memories`, {
+        method: "POST",
+        body: JSON.stringify({ path: `/notes/n${pad}.md`, content: `NOTE_MARKER_${pad}` }),
+      });
+      assert.equal(r.status, 201);
+    }
+
+    const callsBeforeStore = llmRequests.length;
+    const job1 = await req("/v2/dreams", {
+      method: "POST",
+      body: JSON.stringify({
+        inputs: [{ type: "memory_store", memoryStoreId: storeId }],
+        targetStoreId: storeId,
+        model: "azure/gpt-6.2-sol",
+      }),
+    });
+    assert.equal(job1.status, 201);
+    const done1 = await waitFor(
+      async () => (await req(`/v2/dreams/${job1.body.dream.id}`)).body.dream,
+      (d) => d.status === "completed" || d.status === "failed",
+    );
+    assert.equal(done1.status, "completed");
+    const storePrompts = llmRequests.slice(callsBeforeStore).map((r) => r.userText).join("\n");
+    assert.match(storePrompts, /NOTE_MARKER_01/);
+    assert.match(storePrompts, /NOTE_MARKER_25/, "25th note must not be silently truncated at 20");
+
+    // 2. 130 messages in one agent (exceeds old 100-message truncation bug).
+    const agt = await req("/v2/agents/paginated-hist-agent", {
+      method: "PUT",
+      body: JSON.stringify({ model: "azure/gpt-6.2-sol" }),
+    });
+    assert.equal(agt.status, 201);
+    const messages = Array.from({ length: 130 }, (_, i) => ({
+      seq: i + 1,
+      runId: `r_${Math.floor(i / 2)}`,
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: { text: i === 129 ? "MSG_MARKER_130_TAIL" : `turn ${i + 1}` },
+      tokensEst: 10,
+      createdAt: Date.UTC(2026, 11, 1) + i * 1000,
+    }));
+    await req("/v2/agents/paginated-hist-agent/import-history", {
+      method: "POST",
+      body: JSON.stringify({ messages: messages.slice(0, 100), append: false }),
+    });
+    await req("/v2/agents/paginated-hist-agent/import-history", {
+      method: "POST",
+      body: JSON.stringify({ messages: messages.slice(100), append: true }),
+    });
+
+    const targetStore = (await req("/v2/memory-stores", { method: "POST", body: JSON.stringify({ name: "hist-target" }) })).body.store.id as string;
+    const callsBeforeHist = llmRequests.length;
+    const job2 = await req("/v2/dreams", {
+      method: "POST",
+      body: JSON.stringify({
+        inputs: [{ type: "sessions", agentIds: [agt.body.id] }],
+        targetStoreId: targetStore,
+        model: "azure/gpt-6.2-sol",
+      }),
+    });
+    assert.equal(job2.status, 201, JSON.stringify(job2.body));
+    const done2 = await waitFor(
+      async () => (await req(`/v2/dreams/${job2.body.dream.id}`)).body.dream,
+      (d) => d.status === "completed" || d.status === "failed",
+    );
+    assert.equal(done2.status, "completed");
+    const histPrompts = llmRequests.slice(callsBeforeHist).map((r) => r.userText).join("\n");
+    assert.match(histPrompts, /MSG_MARKER_130_TAIL/, "130th message must not be silently truncated at 100");
+  });
+
+  it("cancel uses canonical 'cancelled' in core, 'canceled' in CMA, and rejects history_store honestly", async () => {
+    // Reject history_store honestly with 400.
+    const badHist = await req("/v2/dreams", {
+      method: "POST",
+      body: JSON.stringify({
+        inputs: [{ type: "history_store", historyStoreId: "hist_does_not_exist" }],
+        model: "azure/gpt-6.2-sol",
+      }),
+    });
+    assert.equal(badHist.status, 400);
+
+    const storeId = (await req("/v2/memory-stores", { method: "POST", body: JSON.stringify({ name: "cancel-store" }) })).body.store.id as string;
+    await req(`/v2/memory-stores/${storeId}/memories`, {
+      method: "POST",
+      body: JSON.stringify({ path: "/a.md", content: "hello" }),
+    });
+
+    // Core cancel -> status: "cancelled"
+    const coreCreated = await req("/v2/dreams", {
+      method: "POST",
+      body: JSON.stringify({
+        inputs: [{ type: "memory_store", memoryStoreId: storeId }],
+        targetStoreId: storeId,
+        model: "azure/gpt-6.2-sol",
+        instructions: "[DELAY:2500]",
+      }),
+    });
+    assert.equal(coreCreated.status, 201);
+    const coreId = coreCreated.body.dream.id as string;
+    const coreCancel = await req(`/v2/dreams/${coreId}/cancel`, { method: "POST" });
+    assert.equal(coreCancel.status, 200);
+    assert.equal(coreCancel.body.dream.status, "cancelled");
+    const coreArchive = await req(`/v2/dreams/${coreId}/archive`, { method: "POST" });
+    assert.equal(coreArchive.status, 200);
+    assert.ok(coreArchive.body.dream.archivedAt);
+
+    // CMA create / retrieve / list / cancel -> status: "canceled"
+    const cmaCreated = await cma("/v1/dreams", {
+      method: "POST",
+      body: JSON.stringify({
+        inputs: [{ type: "memory_store", memory_store_id: storeId }],
+        model: "claude-sonnet-5-5",
+        instructions: "[DELAY:2500]",
+        output_behavior: { type: "create_new" },
+      }),
+    });
+    assert.equal(cmaCreated.status, 200, JSON.stringify(cmaCreated.body));
+    assert.equal(cmaCreated.body.type, "dream");
+    assert.equal(cmaCreated.body.model.id, "claude-sonnet-5-5");
+    assert.equal(cmaCreated.body.output_behavior.type, "create_new");
+
+    const cmaCancel = await cma(`/v1/dreams/${cmaCreated.body.id}/cancel`, { method: "POST" });
+    assert.equal(cmaCancel.status, 200, JSON.stringify(cmaCancel.body));
+    assert.equal(cmaCancel.body.status, "canceled");
+
+    // Verify core GET on that same CMA-created dream reports canonical "cancelled" and zero CMA wire fields!
+    const coreView = await req(`/v2/dreams/${cmaCreated.body.id}`);
+    assert.equal(coreView.status, 200);
+    assert.equal(coreView.body.dream.status, "cancelled");
+    assert.equal(coreView.body.dream.modelDisplayId, undefined);
+    assert.equal(coreView.body.dream.outputBehavior, undefined);
+
+    // CMA list filter by `statuses=canceled` finds it!
+    const cmaList = await cma("/v1/dreams?statuses=canceled");
+    assert.equal(cmaList.status, 200);
+    assert.ok(cmaList.body.data.some((d: any) => d.id === cmaCreated.body.id && d.status === "canceled"));
+  });
+
+  it("shared-store deletion guard: deletes unshared default store on agent deletion, keeps it when another agent attaches it", async () => {
+    const waitDeleted = async (agentId: string) =>
+      waitFor(
+        async () => (await req(`/v2/agents/${agentId}/deletion`)).body,
+        (d) => d.status === "deleted" || d.status === "failed",
+        30_000,
+      );
+
+    // 1. Unshared default store: materialized on first dream, then deleted when owner agent is deleted.
+    const soloRes = await req("/v2/agents/solo-del-agent", {
+      method: "PUT",
+      body: JSON.stringify({ model: "azure/gpt-6.2-sol" }),
+    });
+    assert.equal(soloRes.status, 201);
+    const soloId = soloRes.body.id as string;
+    await req("/v2/agents/solo-del-agent/import-history", {
+      method: "POST",
+      body: JSON.stringify({
+        messages: [{ seq: 1, runId: "r_solo", role: "user", content: { text: "solo note" }, tokensEst: 5, createdAt: Date.now() }],
+      }),
+    });
+    const soloDream = await req("/v2/agents/solo-del-agent/dream", { method: "POST" });
+    assert.equal(soloDream.status, 200, JSON.stringify(soloDream.body));
+    const soloStoreRes = await req(`/v2/memory-stores/agent:${soloId}`);
+    assert.equal(soloStoreRes.status, 200, JSON.stringify(soloStoreRes.body));
+    const soloStoreId = soloStoreRes.body.store.id as string;
+
+    const delSolo = await req(`/v2/agents/${soloId}`, { method: "DELETE" });
+    assert.equal(delSolo.status, 202, JSON.stringify(delSolo.body));
+    const soloDone = await waitDeleted(soloId);
+    assert.equal(soloDone.status, "deleted", JSON.stringify(soloDone));
+
+    const soloStoreAfter = await req(`/v2/memory-stores/${soloStoreId}`);
+    assert.equal(soloStoreAfter.status, 404, "unshared default store must be deleted with its owner agent");
+
+    // 2. Shared default store: kept when another agent attaches it via agent:<ownerId> alias.
+    const ownerRes = await req("/v2/agents/shared-owner-agent", {
+      method: "PUT",
+      body: JSON.stringify({ model: "azure/gpt-6.2-sol" }),
+    });
+    assert.equal(ownerRes.status, 201);
+    const ownerId = ownerRes.body.id as string;
+    const readerRes = await req("/v2/agents/shared-reader-agent", {
+      method: "PUT",
+      body: JSON.stringify({
+        model: "azure/gpt-6.2-sol",
+        memoryStores: [{ storeId: `agent:${ownerId}`, access: "read_only" }],
+      }),
+    });
+    assert.equal(readerRes.status, 201, JSON.stringify(readerRes.body));
+    const ownerStoreRes = await req(`/v2/memory-stores/agent:${ownerId}`);
+    assert.equal(ownerStoreRes.status, 200, JSON.stringify(ownerStoreRes.body));
+    const sharedStoreId = ownerStoreRes.body.store.id as string;
+    const seeded = await req(`/v2/memory-stores/${sharedStoreId}/memories`, {
+      method: "POST",
+      body: JSON.stringify({ path: "/MEMORY.md", content: "# Shared Knowledge\n- survives owner deletion\n" }),
+    });
+    assert.equal(seeded.status, 201);
+
+    const delOwner = await req(`/v2/agents/${ownerId}`, { method: "DELETE" });
+    assert.equal(delOwner.status, 202, JSON.stringify(delOwner.body));
+    const ownerDone = await waitDeleted(ownerId);
+    assert.equal(ownerDone.status, "deleted", JSON.stringify(ownerDone));
+
+    // Shared store and its content survive owner deletion!
+    const sharedStoreAfter = await req(`/v2/memory-stores/${sharedStoreId}`);
+    assert.equal(sharedStoreAfter.status, 200, "shared default store must survive owner deletion while another agent attaches it");
+    const memAfter = await req(`/v2/memory-stores/${sharedStoreId}/memories?includeContent=true`);
+    assert.match(memAfter.body.memories[0]?.content ?? "", /survives owner deletion/);
+  });
+});

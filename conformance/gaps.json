@@ -16,13 +16,6 @@
     },
     {
       "kind": "camelrun",
-      "reason": "Dreams (memory store consolidation jobs) are not implemented.",
-      "cases": [
-        "beta.dreams.*"
-      ]
-    },
-    {
-      "kind": "camelrun",
       "reason": "Redacting a memory version: a memory store's history is camelFS commits, which camelRun cannot rewrite.",
       "cases": [
         "beta.memoryStores.memoryVersions.redact"

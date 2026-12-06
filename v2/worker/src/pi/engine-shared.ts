@@ -61,6 +61,18 @@ export interface PiAgentHost {
   ensureAgentLineage?(): Promise<{ lineage: string; branch: string }>;
   /** Keeps mounted workspace memory directories in sync with direct `memory_write`/`memory_delete` tool mutations. */
   onMemoryToolMutation?(mutation: MemoryMountMutation): Promise<void>;
+  /** Unified checkpointed dream runner (`agent/dreams.ts`). */
+  runAgentDreamNow?(): Promise<{
+    ok: boolean;
+    path: string;
+    commit: string;
+    summary: string;
+    chunks: number;
+    consolidatedThrough: number;
+    remaining: boolean;
+    dreamId: string;
+    storeId: string;
+  }>;
   hasWebSocketTool(name: string): boolean;
   /** Sends a tool call to the client socket that registered `name`; `onSocket` runs first with that socket's id. */
   dispatchWebSocketTool(

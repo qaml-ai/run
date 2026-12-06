@@ -339,6 +339,8 @@ export interface HistoryConfig {
 export interface DreamingConfig {
   enabled: boolean;
   idleSeconds: number;
+  instructions?: string;
+  budgetUsd?: number;
 }
 
 export interface CompactOnIdleConfig {

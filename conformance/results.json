@@ -7,11 +7,11 @@
    "tag": "sdk-v1.17.0",
    "commit": "e63850c48d2718df49897f5767f754b91d3d45c2",
    "totals": {
-    "pass": 152,
+    "pass": 162,
     "fail": 0,
-    "unsupported": 48,
+    "unsupported": 38,
     "total": 200,
-    "percent": 76
+    "percent": 81
    },
    "resources": {
     "agents": {
@@ -43,11 +43,11 @@
      "percent": 100
     },
     "dreams": {
-     "pass": 0,
+     "pass": 10,
      "fail": 0,
-     "unsupported": 10,
+     "unsupported": 0,
      "total": 10,
-     "percent": 0
+     "percent": 100
     },
     "environments": {
      "pass": 10,
@@ -517,8 +517,7 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "create: only required params",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: POST /v1/dreams)",
+     "status": "pass",
      "substitutions": [
       "memory_store_id: x → <memory_store>",
       "model: \"string\" → \"claude-sonnet-5-5\""
@@ -530,8 +529,7 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "create: required and optional params",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: POST /v1/dreams)",
+     "status": "pass",
      "substitutions": [
       "memory_store_id: x → <memory_store>",
       "model: \"string\" → \"claude-sonnet-5-5\"",
@@ -544,8 +542,10 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "retrieve",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
+     "status": "pass",
+     "substitutions": [
+      "arg: dream_id → <dream>"
+     ]
     },
     {
      "id": "beta.dreams.retrieve#retrieve-request-options-and-params-are-passed-correctly",
@@ -553,8 +553,11 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "retrieve: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
+     "status": "pass",
+     "substitutions": [
+      "arg: dream_id → <dream>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
     },
     {
      "id": "beta.dreams.list#list",
@@ -562,8 +565,8 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "list",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: GET /v1/dreams)"
+     "status": "pass",
+     "checked": 5
     },
     {
      "id": "beta.dreams.list#list-request-options-and-params-are-passed-correctly",
@@ -571,8 +574,8 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "list: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (404 not_found_error: Route not found: GET /v1/dreams)",
+     "status": "pass",
+     "checked": 0,
      "substitutions": [
       "limit: 0 → 20",
       "page: \"page\" left out",
@@ -585,8 +588,10 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "archive",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
+     "status": "pass",
+     "substitutions": [
+      "arg: dream_id → <dream>"
+     ]
     },
     {
      "id": "beta.dreams.archive#archive-request-options-and-params-are-passed-correctly",
@@ -594,8 +599,11 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "archive: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
+     "status": "pass",
+     "substitutions": [
+      "arg: dream_id → <dream>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
     },
     {
      "id": "beta.dreams.cancel#cancel",
@@ -603,8 +611,10 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "cancel",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
+     "status": "pass",
+     "substitutions": [
+      "arg: dream_id → <dream>"
+     ]
     },
     {
      "id": "beta.dreams.cancel#cancel-request-options-and-params-are-passed-correctly",
@@ -612,8 +622,11 @@
      "resource": "dreams",
      "file": "tests/api-resources/beta/dreams.test.ts",
      "test": "cancel: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "Dreams (memory store consolidation jobs) are not implemented. (fixture dream could not be made: 404 not_found_error: Route not found: POST /v1/dreams)"
+     "status": "pass",
+     "substitutions": [
+      "arg: dream_id → <dream>",
+      "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
+     ]
     },
     {
      "id": "beta.environments.create#create-only-required-params",

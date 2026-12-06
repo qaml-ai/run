@@ -9,7 +9,8 @@ import { parentNotificationDueAt } from "../pi/parent-notify-outbox.ts";
 import { SLOT_RELEASE_JOB_FN } from "../pi/agent-engine.ts";
 import { VM_ACTIVE_IDLE_KEY } from "../pi/engine-extensions.ts";
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "../pi/harness-host.ts";
-import { deliverDueSettlements, closeRunAgentSegmentSql, reconcileUnsettledRuns } from "../pi/settlement-outbox.ts";
+import { deliverDueSettlements, closeRunAgentSegmentSql, reconcileUnsettledRuns, settlementDueAt } from "../pi/settlement-outbox.ts";
+import { DREAM_SETTLEMENT_JOB, DREAM_SETTLEMENT_JOB_FN, DREAM_STEP_JOB_FN, drainDreamRunnerSettlements, runDreamStepJob, startIdleAgentDream } from "./dreams.ts";
 import { computeNextScheduleDue } from "../schedules.ts";
 import { readAlarmSources } from "./alarm-sources.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
@@ -269,9 +270,30 @@ export async function alarm(t: Agent): Promise<void> {
   if (t.destroying) return;
   t.ensureSql();
   const cfg = t.readConfigOrNull();
-  if (!cfg) return;
-
   const generation = t.storageGeneration;
+  if (!cfg) {
+    // Unconfigured AgentDO (e.g. internal `dream-runner:<tenantId>`): still execute durable alarm jobs and drain settlements.
+    await t.alarmJobs.runDue((job) => runAlarmJob(t, job, generation));
+    if (t.destroying || t.storageGeneration !== generation) return;
+    await deliverDueSettlements(
+      t.env,
+      t.ctx.storage.sql,
+      Date.now(),
+      () => t.destroying || t.storageGeneration !== generation,
+    );
+    if (t.destroying || t.storageGeneration !== generation) return;
+    const due = settlementDueAt(t.ctx.storage.sql);
+    if (due !== null) {
+      await t.alarmJobs.push({
+        id: DREAM_SETTLEMENT_JOB,
+        fn: DREAM_SETTLEMENT_JOB_FN,
+        time: Math.max(Date.now() + 250, due),
+        retry: "retry",
+      });
+    }
+    return;
+  }
+
   t.periodicRanInAlarm = false;
 
   // A run still open in camelRun's tables needs its settlement watcher, which opening the engine
@@ -373,6 +395,10 @@ export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): 
     case "camelrun_dream":
       await t.runDreamJob(job.payload);
       return;
+    case DREAM_STEP_JOB_FN:
+      return await runDreamStepJob(t, job.payload);
+    case DREAM_SETTLEMENT_JOB_FN:
+      return await drainDreamRunnerSettlements(t);
     case "camelrun_idle_compact":
       await t.runIdleCompactionJob(job.payload);
       return;
@@ -481,10 +507,9 @@ export async function runDreamJob(t: Agent, payload?: unknown): Promise<void> {
   }
   const latest = await t.ensurePiEngine().getLatestMessageMeta();
   if (t.destroying) return;
-  await trackAuxiliaryWork(t, () => t.ensurePiEngine().consolidateDream());
+  const latestSeq = latest?.seq ?? payloadSeq(payload) ?? undefined;
+  await trackAuxiliaryWork(t, () => startIdleAgentDream(t, latestSeq));
   if (t.destroying) return;
-  const latestSeq = latest?.seq ?? payloadSeq(payload);
-  if (latestSeq !== null) setMaintenanceMarker(t, "last_dreamed_seq", latestSeq);
   await t.scheduleNextAlarm().catch(() => {});
 }
 
@@ -658,12 +683,7 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
   }
 }
 
-export async function triggerDream(t: Agent): Promise<{
-    ok: boolean;
-    path: string;
-    commit: string;
-    summary: string;
-  }> {
+export async function triggerDream(t: Agent): ReturnType<ReturnType<Agent["ensurePiEngine"]>["consolidateDream"]> {
   if (t.destroying) {
     throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
   }

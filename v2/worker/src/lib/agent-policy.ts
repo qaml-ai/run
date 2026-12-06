@@ -150,7 +150,7 @@ export function normalizeMemoryStoreBindings(raw: unknown): AgentMemoryStoreBind
     } else {
       throw new ApiError(400, "invalid_request", "`memoryStores` entries must be store id strings or `{ storeId, access?, instructions? }` objects");
     }
-    if (!/^memstore_[A-Za-z0-9]{1,64}$/.test(storeId)) {
+    if (!/^(?:memstore_[A-Za-z0-9]{1,64}|agent:[A-Za-z0-9._:-]{1,128})$/.test(storeId)) {
       throw new ApiError(400, "invalid_request", `Invalid memory store id '${storeId.slice(0, 64)}'`);
     }
     if (seen.has(storeId)) {

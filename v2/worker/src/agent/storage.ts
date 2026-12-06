@@ -4,6 +4,7 @@ import type { Agent } from "./context.ts";
 import { drainParentNotifications, parkedWaitsExist } from "./delegation.ts";
 import { activeRunStreamsToChannel, enqueueAppWebhook, flushPendingChannelReply, flushPendingChannelReplyInTx } from "./delivery.ts";
 import { broadcastEphemeralEvent, dispatchWebSocketTool, findSocketForTool } from "./events.ts";
+import { runAgentDreamNow } from "./dreams.ts";
 import { failRunsForCrashLoop, scheduleKeepResident, startAlarmJobs } from "./maintenance.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, materializeRunRecordOrNull, notifyRunWaiters, waitForRunSettlement } from "./runs.ts";
 import { applyMemoryMountMutation, readMemoryMounts } from "./workspace.ts";
@@ -63,6 +64,7 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       ensureAgentRepository: () => t.ensureAgentRepository(),
       ensureAgentLineage: () => t.ensureAgentLineage(),
       onMemoryToolMutation: (mutation) => applyMemoryMountMutation(t, mutation),
+      runAgentDreamNow: () => runAgentDreamNow(t),
       hasWebSocketTool: (name: string) => findSocketForTool(t, name) !== null,
       dispatchWebSocketTool: (name, args, callId, onSocket) =>
         dispatchWebSocketTool(t, name, args, callId, onSocket),
