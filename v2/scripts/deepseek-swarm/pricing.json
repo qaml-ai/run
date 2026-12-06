@@ -1,0 +1,38 @@
+{
+  "comment": "Published list prices used by comparison.mjs for COMPUTED figures only. USD. Token rates are per 1M tokens. Every entry names its source, the date it was checked and a verify flag: verify=true means a figure was not confirmed on the vendor's own page on checkedAt and must be re-checked before anything is published.",
+  "entries": {
+    "cma-sonnet-5-5": {
+      "label": "Claude Managed Agents + Claude Sonnet 5.5",
+      "kind": "managed-agents",
+      "tokens": { "input": 2.0, "cacheWrite5m": 2.5, "cacheRead": 0.1, "output": 10.0 },
+      "runtimeUsdPerSessionHour": 0.08,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing (Model pricing table; Claude Managed Agents pricing > Session runtime)",
+      "checkedAt": "2026-12-06",
+      "verify": false,
+      "notes": "Cache hits on Sonnet 5.5 are 0.05x input ($0.10). Runtime accrues only while the session is `running`."
+    },
+    "cma-haiku-5-5": {
+      "label": "Claude Managed Agents + Claude Haiku 5.5",
+      "kind": "managed-agents",
+      "tokens": { "input": 0.1, "cacheWrite5m": 0.125, "cacheRead": 0.01, "output": 0.5 },
+      "longContext": { "overPromptTokens": 100000, "tokens": { "input": 0.5, "cacheWrite5m": 0.625, "cacheRead": 0.05, "output": 2.5 } },
+      "runtimeUsdPerSessionHour": 0.08,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing (Model pricing table, Haiku 5.5 rows; Claude Managed Agents pricing > Session runtime)",
+      "checkedAt": "2026-12-06",
+      "verify": false,
+      "notes": "Priced at the <=100K-prompt tier: one audit's prompts are far below 100K tokens each. Haiku 5.5 is close to DeepSeek per token; the comparison shows it, it does not hide it."
+    },
+    "e2b-sonnet-5-5": {
+      "label": "E2B sandboxes + Claude Sonnet 5.5 tokens",
+      "kind": "sandbox-plus-tokens",
+      "tokens": { "input": 2.0, "cacheWrite5m": 2.5, "cacheRead": 0.1, "output": 10.0 },
+      "sandbox": { "vcpu": 2, "memoryGiB": 0.5, "usdPerVcpuSecond": 0.000014, "usdPerGiBSecond": 0.0000045 },
+      "plan": { "name": "Pro", "usdPerMonth": 150, "maxConcurrentSandboxes": 100, "concurrencyAddOns": [ { "maxConcurrentSandboxes": 600, "usdPerMonth": 650 }, { "maxConcurrentSandboxes": 1100, "usdPerMonth": 1150 } ] },
+      "limits": { "sandboxCreatesPerSecond": 5, "sandboxCreatesPerSecondVerify": true },
+      "source": "https://e2b.dev/pricing (compute rates, default sandbox 2 vCPU / 512 MiB, Pro plan and concurrency add-ons); Sonnet 5.5 tokens from https://platform.claude.com/docs/en/about-claude/pricing",
+      "checkedAt": "2026-12-06",
+      "verify": true,
+      "notes": "The 5 sandbox creates/s limit is not on the pricing page (from the design doc); verify it in E2B's docs before publishing. Plan fees are monthly and shown apart from the per-run figure. Model calls go to Anthropic directly, so no Managed Agents runtime fee."
+    }
+  }
+}
