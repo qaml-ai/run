@@ -12,7 +12,7 @@ import {
   scopeGrants,
 } from "./lib/scopes.ts";
 import { OAUTH_ACCESS_PREFIX, resolveOAuthAccessToken } from "./oauth.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type AuthContext, type Env } from "./types.ts";
 
 export { assertCanMintScopes, assertScope, canReceiveAgentToken, hasScope, scopeGrants };

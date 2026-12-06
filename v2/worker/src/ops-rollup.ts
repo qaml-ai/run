@@ -23,14 +23,8 @@ import {
 import { buildNewCustomers } from "./customer-health.ts";
 import { durableTask, durableTaskId } from "./lib/durable-task.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
-import {
-  getTenantStub,
-  type OpsRegisteredTenant,
-  type OpsRollupCapture,
-  type OpsRollupWindow,
-  type OpsWindowStats,
-  type TenantOpsSnapshot,
-} from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
+import type { OpsRegisteredTenant, OpsRollupCapture, OpsRollupWindow, OpsWindowStats, TenantOpsSnapshot } from "./tenant/shared.ts";
 import type { OpsHistoryTenant } from "./ops-v1-history.ts";
 import { ApiError, type Env } from "./types.ts";
 

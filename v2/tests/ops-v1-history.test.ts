@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { doStubUrl } from "./helpers/do-stub-hooks.ts";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { Hono } from "hono";
@@ -23,13 +24,13 @@ import {
 // This keeps these tests local without loading the unrelated agent engine.
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if ((specifier === "./agent-do.ts" || specifier === "./tenant-do.ts") && context.parentURL?.includes("/worker/src/")) {
-      const agent = specifier === "./agent-do.ts";
+    for (const agent of [true, false]) {
       const source = `export function ${agent ? "getAgentStub" : "getTenantStub"}(env, id) {
         const ns = env.${agent ? "AGENT_DO" : "TENANT_DO"};
         return ns.get(ns.idFromName(id));
       }`;
-      return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
+      const url = doStubUrl(agent ? "agent" : "tenant", specifier, context.parentURL, source);
+      if (url) return { url, shortCircuit: true };
     }
     return nextResolve(specifier, context);
   },

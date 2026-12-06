@@ -18,7 +18,7 @@
  */
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
-import { modelRetirement } from "../../model-catalog-data.ts";
+import { modelRetirement } from "../../model-ids.ts";
 import { invalid, notFound } from "./errors.ts";
 
 /** The UUIDv5 namespace of camelRun organization ids (a fixed random UUID; changing it changes every id). */

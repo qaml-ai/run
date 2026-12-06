@@ -16,12 +16,13 @@ import type {
   AdminCustomerHealth,
   AdminCustomerHealthReport,
 } from "../../../shared/ops-types.ts";
-import { getAgentStub, type OpsHealthRun } from "./agent-do.ts";
+import { getAgentStub, type OpsHealthRun } from "./agent/shared.ts";
 import { ANALYTICS_DATASET, DEFAULT_ACCOUNT_ID, OPS_ALERT_NOT_CONFIGURED, opsAlertDestination, sendOpsAlert } from "./canary.ts";
 import { isConfiguredFirstPartyTenant } from "./funding-guard.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
 import { getStaffDomains, isStaffAccount } from "./ops-metadata.ts";
-import { getTenantStub, type OpsRegisteredTenant } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
+import type { OpsRegisteredTenant } from "./tenant/shared.ts";
 import { ApiError, type Env } from "./types.ts";
 import { loadRollupCustomerHealth, opsReportSource } from "./ops-rollup.ts";
 import { readSilentFailureRate } from "./run-followup-ops.ts";

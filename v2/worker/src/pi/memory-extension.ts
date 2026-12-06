@@ -19,7 +19,7 @@ import {
   type CoreMemoryPrefix,
   type MemoryCtx,
 } from "../memory-stores.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import type { AgentMemoryStoreBinding, Env } from "../types.ts";
 
 export interface CamelRunMemoryExtensionOptions {

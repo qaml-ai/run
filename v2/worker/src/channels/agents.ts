@@ -1,11 +1,11 @@
-import { getAgentStub } from "../agent-do.ts";
+import { getAgentStub } from "../agent/shared.ts";
 import { resolveAgentPolicy } from "../lib/agent-policy.ts";
 import { openConfigHeaders } from "../lib/tool-header-seal.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultSecret } from "../crypto.ts";
 import { languageInput } from "../lib/language.ts";
-import { concreteModelId } from "../pi/models.ts";
+import { concreteModelId } from "../model-ids.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import type { AgentUpsertInput, Env } from "../types.ts";
 
 /** What agent provisioning needs to know about a channel. */

@@ -26,13 +26,14 @@
  * addition (the Console's delete); the rest is the vendor's API.
  */
 import type { Context, Hono } from "hono";
-import { getAgentStub } from "../../agent-do.ts";
+import { getAgentStub } from "../../agent/shared.ts";
 import { mintTenantApiKey, openSecret, sealSecret, vaultSecret } from "../../crypto.ts";
 import { durableTask, durableTaskId } from "../../lib/durable-task.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
 import { reportFundingBlocked } from "../../funding-guard.ts";
 import { monthlyCapEnforced } from "../../starter-credit.ts";
-import { getTenantStub, platformCreditReserve } from "../../tenant-do.ts";
+import { getTenantStub } from "../../tenant-rpc.ts";
+import { platformCreditReserve } from "../../tenant/shared.ts";
 import { ApiError, type AuthContext, type Env } from "../../types.ts";
 import { emitDeploymentEvent, type DeploymentLifecycleType, type DeploymentRunEventType } from "./deployment-events.ts";
 import { CompatError, invalid, notFound } from "./errors.ts";

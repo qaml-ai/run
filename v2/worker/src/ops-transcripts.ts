@@ -8,11 +8,11 @@
  */
 import type { Hono } from "hono";
 import { maskSecrets } from "../../../shared/ops-types.ts";
-import { getAgentStub } from "./agent-do.ts";
+import { getAgentStub } from "./agent/shared.ts";
 import { redactSecretText } from "./analytics.ts";
 import { verifyAdminHeader } from "./auth.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type RunRecord } from "./types.ts";
 
 /** Characters of one tool result's output returned before the truncation marker. */

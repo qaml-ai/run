@@ -3,7 +3,7 @@ import { testOverrideUrl } from "../lib/runtime-env.ts";
 import { elevenlabsLanguage } from "../lib/language.ts";
 import { redactDetail } from "../lib/voice-socket.ts";
 import { openSecret, sealSecret, vaultSecret } from "../crypto.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import type { Env } from "../types.ts";
 import { ASK_AGENT, STAY_SILENT } from "./prompts.ts";
 

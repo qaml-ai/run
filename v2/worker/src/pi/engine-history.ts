@@ -2,7 +2,7 @@
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
 import { AssistantEntry, ROOT_CONVERSATION_ID, ToolResultEntry, type Conversation, type EntryId, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { ensurePiHistoryIndexes, readPiHistoryPage } from "./history.ts";
 import { ensureHistoryTables, historyRead, historySearchStructured, type HistoryCoverage, type HistorySearchHit, type HistorySql } from "./history-core.ts";

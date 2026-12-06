@@ -53,7 +53,31 @@ import { FILE_LIMITS } from "../lib/limits.ts";
 import { sleep } from "../lib/reliable.ts";
 import { DEFAULT_VM_SIZE, vmUsdPerSecond, type VmSize } from "../lib/vm-size.ts";
 import { lookupJevCost } from "../decision-classifiers.ts";
-import { catalogThinkingLevelMap, declaredModelCatalogBase, lookupCatalogModel, modelRetiredError, modelRetirement, V2_MODEL_CATALOG, type ModelCostSpec } from "../model-catalog-data.ts";
+import { catalogThinkingLevelMap, declaredModelCatalogBase, lookupCatalogModel, v2ModelCatalog, type ModelCostSpec } from "../model-catalog-data.ts";
+import {
+  concreteModelId,
+  DEFAULT_MODEL_ID,
+  expandModelAlias,
+  getProviderLookupCandidates,
+  isUnscopedPlatformAzureModel,
+  modelRetiredError,
+  modelRetirement,
+  parsePiModelRef,
+  PLATFORM_AZURE_MODELS,
+  PROVIDER_SECRET_ALIASES,
+  VIRTUAL_MODEL_ALIASES,
+} from "../model-ids.ts";
+
+// Model ids live in model-ids.ts (no catalog, no pi-ai); these names stay importable from here.
+export {
+  concreteModelId,
+  DEFAULT_MODEL_ID,
+  expandModelAlias,
+  getProviderLookupCandidates,
+  isUnscopedPlatformAzureModel,
+  parsePiModelRef,
+  PLATFORM_AZURE_MODELS,
+};
 import type { TenantDO } from "../tenant-do.ts";
 import {
   ApiError,
@@ -233,7 +257,7 @@ export function accrueAgentTime(
  * Pure cost calculation helper (zero `cloudflare:workers` runtime imports) matching
  * CamelRun v2's tiered pricing, cache-read, and cache-write pricing rules.
  * Prefers bundled `pi-ai` model metadata via `calculateCost()` before falling back
- * to `V2_MODEL_CATALOG`.
+ * to `v2ModelCatalog()`.
  */
 export function calculatePiCostUsd(
   model: string,
@@ -312,7 +336,7 @@ export function calculatePiCostUsd(
 }
 
 /**
- * True when the model has a real price: pi-ai's bundled metadata or `V2_MODEL_CATALOG`. `mock` is free by design.
+ * True when the model has a real price: pi-ai's bundled metadata or `v2ModelCatalog()`. `mock` is free by design.
  * `calculatePiCostUsd` still falls back to $0.50/$2 per Mtok for anything else, which is fine for BYOK (billed $0)
  * but a billing hole on the platform key, so platform-billed admission uses `assertPlatformModelPriced`.
  */
@@ -432,13 +456,7 @@ export function assertPlatformModelPriced(rawModel: string, isByok: boolean, env
   );
 }
 
-export const PLATFORM_AZURE_MODELS = new Set(["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"]);
-export const DEFAULT_MODEL_ID = "azure/gpt-6-luna";
 export const calculateCostUsd = calculatePiCostUsd;
-
-export function isUnscopedPlatformAzureModel(modelId: string, keyScope?: string | null): boolean {
-  return !keyScope?.trim() && PLATFORM_AZURE_MODELS.has(modelId);
-}
 
 export function addModelUsage(
   usage: RunUsage,
@@ -470,60 +488,6 @@ export function getModelContextWindow(rawModel: string): number | null {
   const dynamicEntry = lookupDynamicOpenRouter(resolved);
   if (dynamicEntry) return dynamicEntry.contextWindow;
   return null;
-}
-
-/** Maps provider aliases in model refs (`google/...`, `openai-responses/...`) to canonical pi provider IDs. */
-const CANONICAL_PROVIDER: Record<string, string> = {
-  google: "gemini",
-  "openai-responses": "openai",
-};
-
-/** Ordered secret lookup keys per canonical provider (direct key first, legacy alias second). */
-const PROVIDER_SECRET_ALIASES: Record<string, readonly string[]> = {
-  gemini: ["gemini", "google"],
-  openai: ["openai", "openai-responses"],
-};
-
-function inferBareProvider(modelId: string): string | undefined {
-  if (modelId.startsWith("claude-")) return "anthropic";
-  if (modelId.startsWith("gemini-") || modelId.startsWith("gemma-")) return "gemini";
-  if (modelId.startsWith("grok-")) return "xai";
-  if (Object.hasOwn(OPENAI_MODELS, modelId)) return "openai";
-  return undefined;
-}
-
-export function getProviderLookupCandidates(
-  env: Env,
-  rawModel: string,
-  keyScope?: string | null,
-): {
-  isMock: boolean;
-  modelId: string;
-  explicitProvider: string | null;
-  candidates: string[];
-} {
-  const model = concreteModelId(rawModel, env);
-  if (model === "mock" || model.startsWith("mock/")) {
-    return { isMock: true, modelId: model, explicitProvider: null, candidates: [] };
-  }
-
-  const slashIdx = model.indexOf("/");
-  const explicitProvider = slashIdx > 0 ? model.slice(0, slashIdx).toLowerCase() : null;
-  const modelId = slashIdx > 0 ? model.slice(slashIdx + 1) : model;
-
-  if (explicitProvider === "azure" && isUnscopedPlatformAzureModel(modelId, keyScope)) {
-    return { isMock: false, modelId, explicitProvider, candidates: [] };
-  }
-
-  const canonical = explicitProvider
-    ? (CANONICAL_PROVIDER[explicitProvider] ?? explicitProvider)
-    : (inferBareProvider(modelId) ?? "openai");
-  const base = PROVIDER_SECRET_ALIASES[canonical] ?? [canonical];
-  const candidates =
-    explicitProvider && explicitProvider !== canonical
-      ? [explicitProvider, ...base.filter((p) => p !== explicitProvider)]
-      : [...base];
-  return { isMock: false, modelId, explicitProvider, candidates };
 }
 
 /**
@@ -644,31 +608,6 @@ async function resolveTenantByokProviderInner(
 }
 
 /**
- * A virtual model's real id. `camelrun/default` is the runtime's configured default (env.DEFAULT_MODEL, else
- * DEFAULT_MODEL_ID), the same model an agent that names none gets; the others are fixed.
- */
-export function expandModelAlias(rawModel: string, env?: Pick<Env, "DEFAULT_MODEL">): string {
-  if (rawModel === "camelrun/default") {
-    const configured = env?.DEFAULT_MODEL?.trim();
-    const target = configured && configured !== "camelrun/default" ? configured : DEFAULT_MODEL_ID;
-    return VIRTUAL_MODEL_ALIASES[target] ?? target;
-  }
-  return VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
-}
-
-const VIRTUAL_MODEL_ALIASES: Record<string, string> = {
-  "camelrun/default": DEFAULT_MODEL_ID,
-  "camelrun/fast": "openrouter/meta/muse-ember",
-  "camelrun/strong": "openrouter/google/gemini-4-carbon",
-  // Only camelrun/* and the bare name: a provider/ id is never aliased to another provider.
-  "muse-ember": "openrouter/meta/muse-ember",
-};
-
-export function concreteModelId(rawModel: string | undefined, env?: Pick<Env, "DEFAULT_MODEL">): string {
-  return expandModelAlias((rawModel || env?.DEFAULT_MODEL || DEFAULT_MODEL_ID).trim(), env);
-}
-
-/**
  * An `amazon-bedrock` record with no `apiStyle` whose `baseUrl` is a region's bedrock-runtime root
  * (`https://bedrock-runtime.<region>.amazonaws.com`, the v1 docs' record): Bedrock's Anthropic Messages API on that
  * host, `<root>/anthropic` (`POST …/anthropic/v1/messages`, the Bedrock API key as `x-api-key`), which takes Claude's
@@ -741,38 +680,6 @@ export function modelImageInput(
   const spec = declared?.[ref.provider]?.[ref.modelId];
   if (spec) return (spec.input ?? declaredModelCatalogBase(ref.provider, ref.modelId)?.input ?? ["text"]).includes("image");
   return null;
-}
-
-export function parsePiModelRef(
-  rawModel: string | undefined,
-  env?: Pick<Env, "DEFAULT_MODEL">,
-): ModelRef {
-  const expanded = concreteModelId(rawModel, env);
-
-  if (expanded === "mock" || expanded.startsWith("mock/")) {
-    return {
-      provider: "mock",
-      modelId: expanded === "mock" ? "default" : expanded.slice("mock/".length) || "default",
-    };
-  }
-
-  const slashIdx = expanded.indexOf("/");
-  if (slashIdx > 0) {
-    const rawProvider = expanded.slice(0, slashIdx).toLowerCase();
-    return {
-      provider: CANONICAL_PROVIDER[rawProvider] ?? rawProvider,
-      modelId: expanded.slice(slashIdx + 1),
-    };
-  }
-
-  const provider = inferBareProvider(expanded);
-  if (provider) return { provider, modelId: expanded };
-  // A bare id names no provider: never guess one (it used to become openai/<id>).
-  throw new ApiError(
-    400,
-    "model_provider_required",
-    `Model '${expanded}' names no provider; use provider/model-id, e.g. openai/${expanded} (see GET /v2/models)`,
-  );
 }
 
 export interface ResolvedAzureEndpoint {
@@ -1848,7 +1755,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
             ...(spec.allowApiStyle !== false && initialByok?.apiStyle ? { api: defaultApi } : {}),
             baseUrl: defaultBaseUrl,
           }))
-        : V2_MODEL_CATALOG.filter((m) => m.provider === spec.id).map(
+        : v2ModelCatalog().filter((m) => m.provider === spec.id).map(
             (m) => buildFallbackModel(spec.id, m.modelId, defaultApi, defaultBaseUrl)!,
           );
       if (requestedRef?.provider === spec.id && !list.some((m) => m.id === requestedRef.modelId)) {
@@ -1938,7 +1845,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     const modelIds = new Set<string>();
     if (requestedRef?.provider === providerId) modelIds.add(requestedRef.modelId);
     for (const alias of Object.keys(byok?.modelAliases ?? {})) modelIds.add(alias);
-    for (const cat of V2_MODEL_CATALOG) {
+    for (const cat of v2ModelCatalog()) {
       if (cat.provider === providerId) modelIds.add(cat.modelId);
     }
 
