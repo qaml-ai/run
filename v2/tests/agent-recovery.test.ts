@@ -11,8 +11,8 @@ import { CamelRun, CamelRunError } from "../sdk/src/index.ts";
 /**
  * Agent recovery after an eviction or restart (#1444): a workspace stays attached across a TenantDO from before
  * `createRepo({ forAgent })`, an answer refused a slot stays pending, a cancelled queued turn's lease is released also
- * across a restart, a batch keeps its followers across a restart, and a replayed delegation hands its child the budget
- * the parent reserved for it. The fixture is `fixtures/agent-recovery-worker.ts`; a restart is `ctx.abort()`.
+ * across a restart, a batch keeps its followers across a restart, and a replayed delegation hands its child the parent's
+ * real remaining budget. Parallel delegations (#1511) all start with the parent's real remaining and succeed. The fixture is `fixtures/agent-recovery-worker.ts`; a restart is `ctx.abort()`.
  */
 
 const ADMIN_SECRET = "test-admin-secret-agent-recovery";
@@ -188,7 +188,7 @@ describe("agent recovery (#1444)", () => {
     }
   });
 
-  it("gives a replayed delegation's child the budget reserved for it", { timeout: 60_000 }, async () => {
+  it("gives a replayed delegation's child the parent's real remaining budget", { timeout: 60_000 }, async () => {
     const { camel, tenant, agent } = await setup("recovery-delegate");
     try {
       const parent = await camel.agents.upsert("parent-1444", { model: "mock/default", builtins: ["delegate"] });
@@ -196,11 +196,8 @@ describe("agent recovery (#1444)", () => {
       await tenant("hold", { key });
       const run = await parent.submit(`Delegate [CALL:delegate {"prompt":"Child work","key":"child-1444"}]`, { spendLimitUsd: 1 });
       await eventually(async () => (await tenant<number>("hold-calls", { key })) >= 1, "the delegation did not reach child creation");
-      const reserved = reservations((await agent<RunRow[]>(parent.id, "runs")).find((row) => row.id === run.id));
-      // What is left of the parent's $1 after its own (mock-priced) model call.
-      const [reservedUsd, ...more] = Object.values(reserved);
-      assert.equal(more.length, 0);
-      assert.ok(reservedUsd! > 0.99 && reservedUsd! <= 1, `the parent reserves the rest of its $1 for the child: ${reservedUsd}`);
+      // Nothing is reserved for the child in flight (#1511): it is handed the parent's real remaining.
+      assert.deepEqual(reservations((await agent<RunRow[]>(parent.id, "runs")).find((row) => row.id === run.id)), {});
 
       await agent(parent.id, "reset");
       await tenant("unhold", { key });
@@ -211,14 +208,79 @@ describe("agent recovery (#1444)", () => {
       const child = await tenant<{ id: string } | null>("agent", { key: "child-1444" });
       assert.ok(child, "the replay must create the child");
       const childRuns = await agent<RunRow[]>(child.id, "runs");
-      // One child run, with (about) the budget reserved for it: the replay may meter a few more micro-dollars of the
-      // parent's mock usage first, so exact cents are not asserted (#1444 asks for a sensible, non-zero budget).
+      // One child run, with what is left of the parent's $1 after its own (mock-priced) model calls: the replay may
+      // meter a few more micro-dollars first, so exact cents are not asserted (#1444 asks for a sensible, non-zero budget).
       assert.equal(childRuns.length, 1);
       const childLimit = childRuns[0]!.spend_limit_usd ?? 0;
-      assert.ok(Math.abs(childLimit - reservedUsd!) < 1e-5, `child limit ${childLimit}, reserved ${reservedUsd}`);
+      assert.ok(childLimit > 0.99 && childLimit <= 1, `child limit ${childLimit}`);
       const parentRow = (await agent<RunRow[]>(parent.id, "runs")).find((row) => row.id === run.id);
-      assert.deepEqual(reservations(parentRow), {}, "no reservation outlives the delegation");
+      assert.deepEqual(reservations(parentRow), {}, "no reservation is held for a delegation");
       assert.equal(parentRow?.status, "completed");
+    } finally {
+      await camel.close();
+    }
+  });
+
+  /** `[PARALLEL_CALL:delegate …]` directives for `n` children; `[` keeps a child's mock tags out of the parent's. */
+  const parallelDelegates = (tag: string, n: number, childTags: string) =>
+    Array.from({ length: n }, (_, i) =>
+      `[PARALLEL_CALL:delegate {"prompt":"${childTags.replaceAll("[", "\\u005b")} ${tag} part ${i}","key":"${tag}-child-${i}"}]`,
+    ).join(" ");
+
+  async function childRunsOf(tenant: <T>(action: string, body?: Record<string, unknown>) => Promise<T>,
+    agent: <T>(agentId: string, action: string, body?: Record<string, unknown>) => Promise<T>, tag: string, n: number) {
+    const out: RunRow[] = [];
+    for (let i = 0; i < n; i++) {
+      const child = await tenant<{ id: string } | null>("agent", { key: `${tag}-child-${i}` });
+      assert.ok(child, `child ${i} was made`);
+      out.push(...await agent<RunRow[]>(child.id, "runs"));
+    }
+    return out;
+  }
+
+  for (const limitUsd of [10, 1]) {
+    it(`runs 3 parallel delegates under a $${limitUsd} parent: all start and succeed (#1511)`, { timeout: 60_000 }, async () => {
+      const tag = `par${limitUsd}`;
+      const { camel, tenant, agent } = await setup(`recovery-${tag}`);
+      try {
+        const parent = await camel.agents.upsert(`${tag}-parent`, { model: "mock/default", builtins: ["delegate"] });
+        // Each child takes a while, so all three are in flight together: the first must not starve its siblings.
+        const run = await parent.submit(`Fan out ${parallelDelegates(tag, 3, "[DELAY:1500]")}`, { spendLimitUsd: limitUsd });
+        await eventually(async () => ["completed", "failed", "cancelled"].includes((await parent.getRun(run.id)).status),
+          "the parent did not finish", 45_000);
+        const done = await parent.getRun(run.id);
+        assert.equal(done.status, "completed", JSON.stringify(done.error));
+        const childRuns = await childRunsOf(tenant, agent, tag, 3);
+        assert.equal(childRuns.length, 3);
+        for (const row of childRuns) {
+          assert.equal(row.status, "completed", `child run ${row.id}`);
+          // Never a $0 limit while the parent's real spend is under its limit: each gets about all of it.
+          assert.ok((row.spend_limit_usd ?? 0) > limitUsd - 0.01, `child limit ${row.spend_limit_usd}`);
+        }
+      } finally {
+        await camel.close();
+      }
+    });
+  }
+
+  it("stops the parent once its delegates' combined real spend passes its limit (#1511)", { timeout: 60_000 }, async () => {
+    const tag = "over";
+    const { camel, tenant, agent } = await setup("recovery-over");
+    try {
+      const parent = await camel.agents.upsert(`${tag}-parent`, { model: "mock/default", builtins: ["delegate"] });
+      // Three children each spend $0.50 under a $1 parent: each starts with $1 and succeeds (overshoot is accepted), and
+      // the parent, at $1.50 of real spend, is stopped at its next model call.
+      const run = await parent.submit(`Fan out ${parallelDelegates(tag, 3, "[COST:0.5]")}`, { spendLimitUsd: 1 });
+      await eventually(async () => ["completed", "failed", "cancelled"].includes((await parent.getRun(run.id)).status),
+        "the parent did not finish", 45_000);
+      const done = await parent.getRun(run.id);
+      assert.equal(done.status, "failed");
+      assert.equal((done.error as { code?: string } | undefined)?.code, "spend_limit_exceeded", JSON.stringify(done.error));
+      const childRuns = await childRunsOf(tenant, agent, tag, 3);
+      for (const row of childRuns) {
+        assert.equal(row.status, "completed", `child run ${row.id}`);
+        assert.ok((row.spend_limit_usd ?? 0) > 0.99, `child limit ${row.spend_limit_usd}`);
+      }
     } finally {
       await camel.close();
     }

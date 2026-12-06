@@ -150,7 +150,11 @@ describe("delegate parks instead of holding the parent's invocation", () => {
     const rt = new FakeToolRuntime();
     const res = await runOnce(h.tool("delegate"), { prompt: "go" }, rt);
     assert.equal(res.kind, undefined);
-    assert.equal(JSON.parse(text(res)).status, "failed");
+    // A failed child is a failed delegate call: the child's error first, then its record.
+    assert.equal((res as { isError?: boolean }).isError, true);
+    const blocks = (res as { output: Array<{ text: string }> }).output;
+    assert.match(blocks[0]!.text, /^Child agent '.+' run .* failed: /);
+    assert.equal(JSON.parse(blocks[1]!.text).status, "failed");
     assert.equal(h.parks.length, 0);
   });
 

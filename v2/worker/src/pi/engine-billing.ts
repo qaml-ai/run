@@ -451,16 +451,6 @@ export function searchCredentials(t: Engine, cfg: AgentConfig): SearchCredential
   };
 }
 
-export function reservedDelegatedCostUsd(t: Engine, tracker: ActiveRunTracker): number {
-  let total = 0;
-  for (const amount of Object.values(tracker.reservedDelegatedCosts)) {
-    if (Number.isFinite(amount) && amount > 0) {
-      total += amount;
-    }
-  }
-  return Number(total.toFixed(8));
-}
-
 export async function assertRunAdmission(t: Engine, cfg: AgentConfig, keyScope: string | null, hints?: StartRunHints): Promise<void> {
   // Channel deliveries have no prepare RPC. Read their default and admission balance together.
   const profile = requestsDefaultModel(cfg.model) && !hints?.defaultModel && !hints?.prefetchedBilling
