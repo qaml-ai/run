@@ -329,6 +329,16 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
         tools.push({ type: "memory", store_id: storeId });
         return;
       }
+      case "history": {
+        const storeId = t.store_id;
+        if (typeof storeId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(storeId)) {
+          throw invalid("`store_id` must be a history store id.", `${at}.store_id`);
+        }
+        if (names.has(`history:${storeId}`)) throw invalid(`Duplicate history store '${storeId}'.`, `${at}.store_id`);
+        names.add(`history:${storeId}`);
+        tools.push({ type: "history", store_id: storeId });
+        return;
+      }
       case "computer_use":
         throw unsupported("The computer_use tool", at);
       case "automations":
@@ -694,12 +704,21 @@ export interface CamelAgentBody extends Json {
   webTools?: WebToolsPolicy | null;
   sandbox?: SandboxEnvironment & { instanceType?: VmSize };
   memoryStores?: Array<{ storeId: string; access: "read_write" }>;
+  historyStores?: string[];
 }
 
 export function memoryStoreIdsFromTools(tools: readonly Json[]): string[] {
   const out: string[] = [];
   for (const t of tools) {
     if (t.type === "memory" && typeof t.store_id === "string" && t.store_id) out.push(t.store_id);
+  }
+  return out;
+}
+
+export function historyStoreIdsFromTools(tools: readonly Json[]): string[] {
+  const out: string[] = [];
+  for (const t of tools) {
+    if (t.type === "history" && typeof t.store_id === "string" && t.store_id) out.push(t.store_id);
   }
   return out;
 }
@@ -731,6 +750,7 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
   const tools: Json[] = [];
   const mcpServers: McpServerSpec[] = [];
   const memoryStores: Array<{ storeId: string; access: "read_write" }> = [];
+  const historyStores: string[] = [];
   let webTools: WebToolsPolicy | null = null;
   for (const t of cfg.tools) {
     if (t.type === "function") {
@@ -752,6 +772,8 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
       });
     } else if (t.type === "memory" && typeof t.store_id === "string" && /^memstore_[A-Za-z0-9]{1,64}$/.test(t.store_id)) {
       memoryStores.push({ storeId: t.store_id, access: "read_write" });
+    } else if (t.type === "history" && typeof t.store_id === "string" && /^hist_[A-Za-z0-9]{1,64}$/.test(t.store_id)) {
+      historyStores.push(t.store_id);
     } else if (t.type === "web_search" && t.mode !== "disabled") {
       builtins.add("web_search");
       builtins.add("web_fetch");
@@ -778,6 +800,7 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
     ...(effort ? { thinkingLevel: THINKING[effort] ?? "medium" } : {}),
     ...(network ? { network } : {}),
     ...(memoryStores.length > 0 ? { memoryStores } : {}),
+    ...(historyStores.length > 0 ? { historyStores } : {}),
     // Always sent: null clears lists an earlier agent update set.
     webTools,
   };

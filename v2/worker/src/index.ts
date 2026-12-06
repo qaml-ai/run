@@ -35,7 +35,9 @@ import { readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
+import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeHistoryStoreIds, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
+import { attachAgentToHistoryStore } from "./history-stores.ts";
+import { registerHistoryStoreRoutes } from "./history-store-routes.ts";
 import { registerMemoryStoreRoutes } from "./memory-store-routes.ts";
 import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
@@ -831,6 +833,9 @@ app.delete("/v2/skills/:slug{.+}", tenantRoute(async (c, auth) => {
 // ---- 1c. Core Memory Stores (`/v2/memory-stores`) ----
 registerMemoryStoreRoutes(app, tenantRoute);
 
+// ---- 1d. Core History Stores (`/v2/history-stores`) ----
+registerHistoryStoreRoutes(app, tenantRoute);
+
 // ---- 2. Repos (`/v2/repos`) ----
 
 type RepoTarget = {
@@ -1215,6 +1220,11 @@ export async function upsertKeyedAgent(
   if (normalizedMemoryStores !== undefined) {
     input.memoryStores = normalizedMemoryStores;
   }
+  const normalizedHistoryStores =
+    input.historyStores !== undefined ? normalizeHistoryStoreIds(input.historyStores) : undefined;
+  if (normalizedHistoryStores !== undefined) {
+    input.historyStores = normalizedHistoryStores;
+  }
   if (input.approvalRequired !== undefined) {
     input.approvalRequired = normalizeApprovalRequired(input.approvalRequired);
   }
@@ -1391,6 +1401,11 @@ export async function upsertKeyedAgent(
           : defCfg?.memoryStores !== undefined
             ? { memoryStores: normalizeMemoryStoreBindings(defCfg.memoryStores) }
             : {}),
+        ...(normalizedHistoryStores !== undefined
+          ? { historyStores: normalizedHistoryStores }
+          : defCfg?.historyStores !== undefined
+            ? { historyStores: normalizeHistoryStoreIds(defCfg.historyStores) }
+            : {}),
         queue: queueCfg,
         repoId: prep.repoId,
         lineage: prep.lineage,
@@ -1454,6 +1469,12 @@ export async function upsertKeyedAgent(
     throw err;
   }
   opts.mark?.("init");
+  if ((initResult.config.historyStores?.length ?? 0) > 0 && !opts.compatPut) {
+    const hCtx = { env, tenantId: initResult.config.tenantId, tenant: tenantStub };
+    for (const storeId of initResult.config.historyStores!) {
+      await attachAgentToHistoryStore(hCtx, storeId, { agentId: initResult.config.id, agentKey: initResult.config.key }).catch(() => {});
+    }
+  }
   // The environment builds once per account and image; saving the agent starts it (and retries a failed build).
   const sandboxStatus = initResult.config.sandbox
     ? await ensureSandboxEnvironment(env, initResult.config.tenantId, initResult.config.sandbox, initResult.config.network, { retry: input.sandbox !== undefined })
