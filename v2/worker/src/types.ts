@@ -321,6 +321,15 @@ export interface QueueModeConfig {
 }
 
 /** A core memory store attached to an agent (`pi/memory-extension.ts`). */
+export type AgentHistoryStoreAccess = "read_write" | "read_only";
+
+export interface AgentHistoryStoreBinding {
+  storeId: string;
+  access: AgentHistoryStoreAccess;
+}
+
+export type AgentHistoryStoreInput = string | { storeId: string; access?: AgentHistoryStoreAccess };
+
 export interface AgentMemoryStoreBinding {
   storeId: string;
   access: "read_write" | "read_only";
@@ -456,8 +465,8 @@ export interface AgentConfig {
   skills?: string[];
   /** Core memory stores attached to this agent; gives the agent memory_list/read/write/delete tools. */
   memoryStores?: AgentMemoryStoreBinding[];
-  /** Core history stores attached to this agent; gives the agent cross-session history_store_search/read tools. */
-  historyStores?: string[];
+  /** Core history stores attached to this agent (`read_write` enrolls + searches; `read_only` searches without enrolling). */
+  historyStores?: AgentHistoryStoreBinding[];
   queue: QueueModeConfig;
   repoId: string | null;
   lineage: string | null;
@@ -527,8 +536,8 @@ export interface AgentUpsertInput {
   skills?: string[];
   /** Core memory stores attached to this agent (store id string or `{ storeId, access?, instructions? }`); `null` clears. */
   memoryStores?: AgentMemoryStoreInput[] | null;
-  /** Core history store ids attached to this agent; `null` clears. */
-  historyStores?: string[] | null;
+  /** Core history stores attached to this agent (store id string or `{ storeId, access? }`); `null` clears. */
+  historyStores?: AgentHistoryStoreInput[] | null;
   queue?: Partial<QueueModeConfig>;
   repoId?: string | null;
   branch?: string;

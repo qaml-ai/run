@@ -704,7 +704,7 @@ export interface CamelAgentBody extends Json {
   webTools?: WebToolsPolicy | null;
   sandbox?: SandboxEnvironment & { instanceType?: VmSize };
   memoryStores?: Array<{ storeId: string; access: "read_write" }>;
-  historyStores?: string[];
+  historyStores?: Array<{ storeId: string; access: "read_write" }>;
 }
 
 export function memoryStoreIdsFromTools(tools: readonly Json[]): string[] {
@@ -750,7 +750,7 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
   const tools: Json[] = [];
   const mcpServers: McpServerSpec[] = [];
   const memoryStores: Array<{ storeId: string; access: "read_write" }> = [];
-  const historyStores: string[] = [];
+  const historyStores: Array<{ storeId: string; access: "read_write" }> = [];
   let webTools: WebToolsPolicy | null = null;
   for (const t of cfg.tools) {
     if (t.type === "function") {
@@ -773,7 +773,7 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
     } else if (t.type === "memory" && typeof t.store_id === "string" && /^memstore_[A-Za-z0-9]{1,64}$/.test(t.store_id)) {
       memoryStores.push({ storeId: t.store_id, access: "read_write" });
     } else if (t.type === "history" && typeof t.store_id === "string" && /^hist_[A-Za-z0-9]{1,64}$/.test(t.store_id)) {
-      historyStores.push(t.store_id);
+      historyStores.push({ storeId: t.store_id, access: "read_write" });
     } else if (t.type === "web_search" && t.mode !== "disabled") {
       builtins.add("web_search");
       builtins.add("web_fetch");

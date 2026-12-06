@@ -38,7 +38,6 @@ import { resolveSearchPlan, webSearch } from "./web-search.ts";
 import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
 import { compactionHistoryHint } from "./history-core.ts";
 import { createCamelRunHistoryExtension } from "./history-extension.ts";
-import { createCamelRunHistoryStoreExtension } from "./history-store-extension.ts";
 import { createCamelRunMemoryExtension } from "./memory-extension.ts";
 import { docsFromEntries } from "./history-index.ts";
 import { MEMORY_FILE_PROMPT_LINE } from "./dream-core.ts";
@@ -743,9 +742,15 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(createCamelRunHistoryExtension({
         promptLine: () => {
           const cfg = t.host.readConfigOrNull();
-          return t.historyEnabled() && Boolean(cfg) && !sendsInstructionsVerbatim(cfg!);
+          return (t.historyEnabled() || (cfg?.historyStores?.length ?? 0) > 0) && Boolean(cfg) && !sendsInstructionsVerbatim(cfg!);
         },
         prepare: () => prepareHistoryIndex(t),
+        env: t.host.env,
+        getHistoryStores: () => t.host.readConfigOrNull()?.historyStores ?? [],
+        getContext: () => {
+          const cur = t.host.getConfig();
+          return { tenantId: cur.tenantId, agentId: cur.id };
+        },
       }));
   }
 
@@ -765,23 +770,6 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         promptLine: () => {
           const cur = t.host.readConfigOrNull();
           return Boolean(cur && (cur.memoryStores?.length ?? 0) > 0 && !sendsInstructionsVerbatim(cur));
-        },
-      }),
-    );
-  }
-
-  if (!snap.extension("camelrun-history-stores")) {
-    t.registry.install(
-      createCamelRunHistoryStoreExtension({
-        env: t.host.env,
-        getStoreIds: () => t.host.readConfigOrNull()?.historyStores ?? [],
-        getContext: () => {
-          const cur = t.host.getConfig();
-          return { tenantId: cur.tenantId, agentId: cur.id };
-        },
-        promptLine: () => {
-          const cur = t.host.readConfigOrNull();
-          return Boolean(cur && (cur.historyStores?.length ?? 0) > 0 && !sendsInstructionsVerbatim(cur));
         },
       }),
     );

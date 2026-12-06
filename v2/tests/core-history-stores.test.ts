@@ -1,7 +1,8 @@
 /**
  * Core history stores E2E:
  * - Native v2 API (`/v2/history-stores*`): store CRUD, agent attach/detach, cross-session FTS5 search & read, tenant isolation.
- * - Agent-loop cross-session tools (`history_store_search`, `history_store_read`) recalling facts from another agent's transcript.
+ * - `AgentConfig.historyStores`: `read_write` vs `read_only` attach, 404 validation on missing store IDs, detach on config change and agent deletion.
+ * - Unified agent-loop history tools (`history_search`, `history_read`, `history_list` with `scope`/`storeId`/`agentId`).
  * - Thin OpenAI view (`/openai/v1/agents/history_stores*`, `.sessions`, `{ type: "history", store_id }` binding) over the same core store.
  */
 import assert from "node:assert/strict";
@@ -29,7 +30,7 @@ async function getFreePort(): Promise<number> {
   });
 }
 
-describe("Core history stores (v2 API, cross-session FTS5 tools, and OpenAI view)", () => {
+describe("Core history stores (v2 API, folded FTS5 tools, lifecycle, and OpenAI view)", () => {
   let tempDir: string;
   let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
   let workerUrl: string;
@@ -89,6 +90,13 @@ describe("Core history stores (v2 API, cross-session FTS5 tools, and OpenAI view
             { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
           ],
         },
+        workflows: [
+          {
+            name: "core-history-agent-deletion",
+            binding: "AGENT_DELETION_WORKFLOW",
+            class_name: "AgentDeletionWorkflow",
+          },
+        ],
         migrations: [
           { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
           { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
@@ -120,7 +128,7 @@ describe("Core history stores (v2 API, cross-session FTS5 tools, and OpenAI view
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("supports v2 history stores, cross-session FTS5 search/read, and agent history_store_search tools", async () => {
+  it("validates missing store IDs (404), separates read_write vs read_only membership, and detaches on config change and agent delete", async () => {
     const created = await req("/v2/history-stores", {
       method: "POST",
       body: JSON.stringify({ name: "Engineering Sessions", metadata: { team: "core" } }),
@@ -132,7 +140,16 @@ describe("Core history stores (v2 API, cross-session FTS5 tools, and OpenAI view
     // Tenant isolation
     assert.equal((await req(`/v2/history-stores/${storeId}`, { method: "GET" }, otherKey)).status, 404);
 
-    // Agent A attached to the store records a unique fact in its transcript
+    // Missing store id on native PUT /v2/agents/:key returns 404 and does not create a stray agent.
+    const missingPut = await req("/v2/agents/hist-bad-store", {
+      method: "PUT",
+      body: JSON.stringify({ model: "mock/default", instructions: "Echo.", historyStores: ["hist_doesnotexist"] }),
+    });
+    assert.equal(missingPut.status, 404);
+    assert.equal(missingPut.body.code, "history_store_not_found");
+    assert.equal((await req("/v2/agents/hist-bad-store")).status, 404);
+
+    // Read-write attach (string shorthand defaults to read_write) enrolls Agent A as a member.
     const agA = await req("/v2/agents/hist-agent-a", {
       method: "PUT",
       body: JSON.stringify({ model: "mock/default", instructions: "Echo.", historyStores: [storeId] }),
@@ -140,6 +157,31 @@ describe("Core history stores (v2 API, cross-session FTS5 tools, and OpenAI view
     assert.equal(agA.status, 201);
     const agentAId = agA.body.id as string;
 
+    const stateA = await req("/v2/agents/hist-agent-a");
+    assert.deepEqual(stateA.body.historyStores, [{ storeId, access: "read_write" }]);
+
+    // Read-only attach does NOT enroll Analyst as a member, but lets it search/read the store.
+    const analyst = await req("/v2/agents/hist-analyst", {
+      method: "PUT",
+      body: JSON.stringify({
+        model: "mock/default",
+        instructions: "Search history.",
+        historyStores: [{ storeId, access: "read_only" }],
+      }),
+    });
+    assert.equal(analyst.status, 201);
+    const analystId = analyst.body.id as string;
+    assert.deepEqual((await req("/v2/agents/hist-analyst")).body.historyStores, [{ storeId, access: "read_only" }]);
+
+    // Only Agent A is enrolled in the store (Analyst is read_only, not a member).
+    const members1 = await req(`/v2/history-stores/${storeId}/agents`);
+    assert.equal(members1.status, 200);
+    assert.deepEqual(
+      members1.body.agents.map((m: any) => m.agentId),
+      [agentAId],
+    );
+
+    // Record distinct facts in Agent A and Analyst transcripts.
     const runA = await req("/v2/agents/hist-agent-a/runs", {
       method: "POST",
       body: JSON.stringify({ prompt: "The secret codename for the Q4 launch is ZEPHYR-4291.", wait: true }),
@@ -147,7 +189,13 @@ describe("Core history stores (v2 API, cross-session FTS5 tools, and OpenAI view
     assert.equal(runA.status, 200);
     assert.equal(runA.body.status, "completed");
 
-    // Search via v2 API finds Agent A's turn via FTS5
+    const runAnalystSeed = await req("/v2/agents/hist-analyst/runs", {
+      method: "POST",
+      body: JSON.stringify({ prompt: "My own local analyst note is QUARTZ-9901.", wait: true }),
+    });
+    assert.equal(runAnalystSeed.status, 200);
+
+    // v2 API search finds Agent A's turn (and NOT Analyst's turn, since Analyst is read_only).
     const search = await req(`/v2/history-stores/${storeId}/search`, {
       method: "POST",
       body: JSON.stringify({ query: "ZEPHYR-4291" }),
@@ -156,41 +204,149 @@ describe("Core history stores (v2 API, cross-session FTS5 tools, and OpenAI view
     assert.ok(search.body.hits.length >= 1);
     assert.equal(search.body.hits[0].agentId, agentAId);
     assert.match(search.body.hits[0].snippet, /ZEPHYR-4291/);
+    const hitPos = search.body.hits[0].position as number;
 
-    // Read verbatim turns via v2 API
+    const searchQuartz = await req(`/v2/history-stores/${storeId}/search`, {
+      method: "POST",
+      body: JSON.stringify({ query: "QUARTZ-9901" }),
+    });
+    assert.equal(searchQuartz.status, 200);
+    assert.equal(searchQuartz.body.hits.length, 0);
+
+    // Read verbatim turns via v2 API.
     const read = await req(`/v2/history-stores/${storeId}/read`, {
       method: "POST",
-      body: JSON.stringify({ agentId: agentAId, position: search.body.hits[0].position, limit: 5 }),
+      body: JSON.stringify({ agentId: agentAId, position: hitPos, limit: 5 }),
     });
     assert.equal(read.status, 200);
     assert.match(read.body.text, /ZEPHYR-4291/);
 
-    // Agent B attached to the same history store uses history_store_search tool to recall Agent A's transcript
-    const agB = await req("/v2/agents/hist-agent-b", {
-      method: "PUT",
-      body: JSON.stringify({ model: "mock/default", instructions: "Use history store tools.", historyStores: [storeId] }),
-    });
-    assert.equal(agB.status, 201);
-
-    const runB = await req("/v2/agents/hist-agent-b/runs", {
+    // Read-only Analyst uses folded history_search (scope="stores" & storeId), history_read, and history_list.
+    const runSearchStores = await req("/v2/agents/hist-analyst/runs", {
       method: "POST",
-      body: JSON.stringify({ prompt: '[CALL:history_store_search {"query":"ZEPHYR-4291"}]', wait: true }),
+      body: JSON.stringify({
+        prompt: `[CALL:history_search {"query":"ZEPHYR-4291","storeId":"${storeId}"}]`,
+        wait: true,
+      }),
     });
-    assert.equal(runB.status, 200);
-    assert.equal(runB.body.status, "completed");
+    assert.equal(runSearchStores.status, 200);
+    const analystHist1 = JSON.stringify((await req("/v2/agents/hist-analyst/history")).body);
+    assert.match(analystHist1, /ZEPHYR-4291/);
+    assert.match(analystHist1, new RegExp(`store ${storeId} · agent ${agentAId}`));
 
-    const histB = await req("/v2/agents/hist-agent-b/history");
-    const serialized = JSON.stringify(histB.body);
-    assert.match(serialized, /ZEPHYR-4291/);
-    assert.match(serialized, new RegExp(agentAId));
+    // Folded history_read reads Agent A's verbatim turns in aligned plain-text format.
+    const runReadStore = await req("/v2/agents/hist-analyst/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        prompt: `[CALL:history_read {"storeId":"${storeId}","agentId":"${agentAId}","position":${hitPos},"limit":4}]`,
+        wait: true,
+      }),
+    });
+    assert.equal(runReadStore.status, 200);
+    const analystHist2 = JSON.stringify((await req("/v2/agents/hist-analyst/history")).body);
+    assert.match(analystHist2, new RegExp(`Store ${storeId} · agent ${agentAId}`));
 
-    // Detach and delete
-    assert.equal((await req(`/v2/history-stores/${storeId}/agents/${agentAId}`, { method: "DELETE" })).status, 200);
+    // Folded history_list with scope="stores" lists attached stores and member agents.
+    const runListStores = await req("/v2/agents/hist-analyst/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        prompt: '[CALL:history_list {"scope":"stores"}]',
+        wait: true,
+      }),
+    });
+    assert.equal(runListStores.status, 200);
+    const analystHist3 = JSON.stringify((await req("/v2/agents/hist-analyst/history")).body);
+    assert.match(analystHist3, new RegExp(`store ${storeId} \\(read_only\\)`));
+    assert.match(analystHist3, new RegExp(`agent ${agentAId}`));
+
+    // Folded history_search with scope="all" searches both self and store.
+    const runSearchAll = await req("/v2/agents/hist-analyst/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        prompt: '[CALL:history_search {"query":"QUARTZ-9901 ZEPHYR-4291","scope":"all"}]',
+        wait: true,
+      }),
+    });
+    assert.equal(runSearchAll.status, 200);
+    const analystHist4 = JSON.stringify((await req("/v2/agents/hist-analyst/history")).body);
+    assert.match(analystHist4, /self · position/);
+
+    // Old duplicate tool name history_store_search is no longer registered (mock/default does not invoke unregistered tools).
+    const runOldTool = await req("/v2/agents/hist-analyst/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        prompt: '[CALL:history_store_search {"query":"ZEPHYR-4291"}]',
+        wait: true,
+      }),
+    });
+    assert.equal(runOldTool.status, 200);
+    assert.equal(runOldTool.body.toolCallCount ?? 0, 0);
+
+    // Agent A calling history_search with scope="stores" excludes itself by default (no self-echo).
+    const runSelfExclude = await req("/v2/agents/hist-agent-a/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        prompt: '[CALL:history_search {"query":"ZEPHYR-4291","scope":"stores"}]',
+        wait: true,
+      }),
+    });
+    assert.equal(runSelfExclude.status, 200);
+    const histA = JSON.stringify((await req("/v2/agents/hist-agent-a/history")).body);
+    assert.match(histA, /No messages match \\"ZEPHYR-4291\\" across 0 agents/);
+
+    // Config detach: clearing historyStores on Agent A detaches it from core.histstore_member.
+    const clearA = await req("/v2/agents/hist-agent-a", {
+      method: "PUT",
+      body: JSON.stringify({ historyStores: null }),
+    });
+    assert.equal(clearA.status, 200);
+    assert.equal((await req("/v2/agents/hist-agent-a")).body.historyStores, undefined);
+    const membersAfterClear = await req(`/v2/history-stores/${storeId}/agents`);
+    assert.deepEqual(membersAfterClear.body.agents, []);
+
+    // Re-attach Agent A as read_write, then downgrade to read_only -> detaches membership!
+    assert.equal(
+      (await req("/v2/agents/hist-agent-a", {
+        method: "PUT",
+        body: JSON.stringify({ historyStores: [{ storeId, access: "read_write" }] }),
+      })).status,
+      200,
+    );
+    assert.equal((await req(`/v2/history-stores/${storeId}/agents`)).body.agents.length, 1);
+
+    assert.equal(
+      (await req("/v2/agents/hist-agent-a", {
+        method: "PUT",
+        body: JSON.stringify({ historyStores: [{ storeId, access: "read_only" }] }),
+      })).status,
+      200,
+    );
+    assert.deepEqual((await req(`/v2/history-stores/${storeId}/agents`)).body.agents, []);
+
+    // Agent delete: attach a fresh agent read_write, delete the agent -> detached immediately (no ghost member rows).
+    const agDel = await req("/v2/agents/hist-agent-delete-me", {
+      method: "PUT",
+      body: JSON.stringify({ model: "mock/default", instructions: "Temp.", historyStores: [storeId] }),
+    });
+    assert.equal(agDel.status, 201);
+    const agDelId = agDel.body.id as string;
+    assert.deepEqual(
+      (await req(`/v2/history-stores/${storeId}/agents`)).body.agents.map((m: any) => m.agentId),
+      [agDelId],
+    );
+
+    const delRes = await req(`/v2/agents/${agDelId}`, { method: "DELETE" });
+    assert.ok(delRes.status === 200 || delRes.status === 202, JSON.stringify(delRes));
+    const membersAfterDelete = await req(`/v2/history-stores/${storeId}/agents`);
+    assert.deepEqual(membersAfterDelete.body.agents, [], "deleted agent must leave no ghost member rows");
+
+    // Clean up store (and verify Analyst id was never enrolled)
+    assert.notEqual(analystId, agDelId);
     assert.equal((await req(`/v2/history-stores/${storeId}`, { method: "DELETE" })).status, 200);
     assert.equal((await req(`/v2/history-stores/${storeId}`)).status, 404);
   });
 
-  it("exposes OpenAI history_stores and sessions as a thin view over the core history store", async () => {
+  it("exposes OpenAI history_stores and sessions as a thin view over the core history store (using generic externalId in core)", async () => {
     const store = await oai("/agents/history_stores", {
       method: "POST",
       body: JSON.stringify({ name: "OpenAI Shared History", metadata: { env: "test" } }),
@@ -226,6 +382,13 @@ describe("Core history stores (v2 API, cross-session FTS5 tools, and OpenAI view
     assert.equal(sess.status, 200);
     const sessionId = sess.body.id as string;
 
+    // Core member row uses generic `externalId` (no OpenAI `sessionId` leaked into core).
+    const v2Members = await req(`/v2/history-stores/${storeId}/agents`);
+    assert.equal(v2Members.status, 200);
+    assert.equal(v2Members.body.agents.length, 1);
+    assert.equal(v2Members.body.agents[0].externalId, sessionId);
+    assert.equal(v2Members.body.agents[0].sessionId, undefined);
+
     // OpenAI sessions listing returns the live AgentSession
     const listed = await oai(`/agents/history_stores/${storeId}/sessions?limit=10`);
     assert.equal(listed.status, 200);
@@ -239,13 +402,13 @@ describe("Core history stores (v2 API, cross-session FTS5 tools, and OpenAI view
         method: "POST",
         body: JSON.stringify({ query: "ORION-77" }),
       });
-      if (s.status === 200 && s.body.hits.some((h: any) => h.sessionId === sessionId)) {
+      if (s.status === 200 && s.body.hits.some((h: any) => h.externalId === sessionId && h.sessionId === undefined)) {
         hitFound = true;
         break;
       }
       await new Promise((r) => setTimeout(r, 150));
     }
-    assert.equal(hitFound, true, "v2 core search should find turns from an OpenAI session in the same history store");
+    assert.equal(hitFound, true, "v2 core search should find turns from an OpenAI session via generic externalId");
 
     // Update and delete via OpenAI view
     const updated = await oai(`/agents/history_stores/${storeId}`, {

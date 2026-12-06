@@ -38,7 +38,7 @@ with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/
 | `tool_search` | The `tool_search` builtin |
 | `programmatic_tool_calling` | The `codemode` builtin |
 | `memory` tool (`store_id`) | Attaches the core memory store to the session agent (`memoryStores`), giving the model `memory_list`, `memory_read`, `memory_write`, and `memory_delete` tools |
-| `history` tool (`store_id`) | Attaches the session to the core history store (`historyStores`), indexing its transcript for `GET /agents/history_stores/{id}/sessions` and giving the model `history_store_search` and `history_store_read` tools across sessions |
+| `history` tool (`store_id`) | Attaches the session to the core history store (`historyStores` with `read_write` access), indexing its transcript for `GET /agents/history_stores/{id}/sessions` and enabling cross-session search via `history_search`, `history_read`, and `history_list` (`scope: "stores" \| "all"` / `storeId`) |
 | `multi_agent.enabled` | The `delegate` builtin. Its children are the session's subagents (see Subagents and traces) |
 | `environment: none` | No sandbox tools |
 | `environment: openai_hosted` | The `files` and `bash` builtins, in camelRun's sandbox. Inline `files` are written into the workspace |

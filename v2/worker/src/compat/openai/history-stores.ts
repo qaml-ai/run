@@ -4,7 +4,7 @@
  * Thin view over the core history store primitive (`v2/worker/src/history-stores.ts`):
  * - Maps store CRUD and session listing onto core history store documents (`core.histstore`, `core.histstore_member`).
  * - Attaches sessions referencing `{ type: "history", store_id }` into the core store so cross-session FTS5 search
- *   works both from OpenAI agent loops (`history_store_search` / `history_store_read`) and `/v2/history-stores`.
+ *   works both from OpenAI agent loops (`history_search` / `history_read` / `history_list`) and `/v2/history-stores`.
  */
 import { Buffer } from "node:buffer";
 import type { Context, Hono } from "hono";
@@ -106,7 +106,11 @@ export async function indexSessionHistoryStores(
   member: { agentId: string; agentKey: string; sessionId: string },
 ): Promise<void> {
   for (const storeId of storeIds) {
-    await core.attachAgentToHistoryStore(histCtx(ctx), storeId, member).catch(() => {});
+    await core.attachAgentToHistoryStore(histCtx(ctx), storeId, {
+      agentId: member.agentId,
+      agentKey: member.agentKey,
+      externalId: member.sessionId,
+    }).catch(() => {});
   }
 }
 
@@ -192,8 +196,8 @@ export function registerHistoryStoreRoutes(
     const sessions = (
       await Promise.all(
         out.members
-          .filter((m) => Boolean(m.sessionId))
-          .map((m) => renderSessionById(ctx, m.sessionId!)),
+          .filter((m) => Boolean(m.externalId))
+          .map((m) => renderSessionById(ctx, m.externalId!)),
       )
     ).filter((s): s is Json => s !== null);
     const lastId = out.members[out.members.length - 1]?.id;

@@ -48,7 +48,7 @@ function formatMember(m: CoreHistoryMember): Json {
     storeId: m.storeId,
     agentId: m.agentId,
     agentKey: m.agentKey,
-    ...(m.sessionId ? { sessionId: m.sessionId } : {}),
+    ...(m.externalId ? { externalId: m.externalId } : {}),
     attachedAt: m.attachedAt,
   };
 }
@@ -152,7 +152,7 @@ export function registerHistoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantR
       attachAgentToHistoryStore(ctx, c.req.param("storeId")!, {
         agentId: resolved.id,
         agentKey: resolved.key,
-        ...(typeof body.sessionId === "string" && body.sessionId.trim() ? { sessionId: body.sessionId.trim() } : {}),
+        ...(typeof body.externalId === "string" && body.externalId.trim() ? { externalId: body.externalId.trim() } : {}),
       }),
     );
     return c.json({ member: formatMember(member) }, 201);

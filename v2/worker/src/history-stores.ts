@@ -3,7 +3,7 @@
  *
  * Shared primitive behind:
  * - Native v2 API (`/v2/history-stores*`)
- * - Agent-loop cross-session history tools (`pi/history-store-extension.ts`)
+ * - Agent-loop cross-session history tools (folded into `pi/history-extension.ts`)
  * - OpenAI Agents adapter (`compat/openai/history-stores.ts`)
  *
  * A history store groups a tenant's agents/sessions so callers and agents can search and read verbatim turns across
@@ -109,7 +109,7 @@ export interface CoreHistoryMember {
   storeId: string;
   agentId: string;
   agentKey: string;
-  sessionId?: string;
+  externalId?: string;
   attachedAt: string;
 }
 
@@ -127,6 +127,8 @@ interface StoredHistoryMember extends Json {
   storeId: string;
   agentId: string;
   agentKey: string;
+  externalId?: string;
+  /** Legacy field name from earlier drafts; read-only fallback when present. */
   sessionId?: string;
   attachedAt: string;
 }
@@ -143,12 +145,13 @@ function toCoreStore(doc: StoredHistoryStore): CoreHistoryStore {
 }
 
 function toCoreMember(doc: StoredHistoryMember): CoreHistoryMember {
+  const externalId = doc.externalId ?? doc.sessionId;
   return {
     id: doc.id,
     storeId: doc.storeId,
     agentId: doc.agentId,
     agentKey: doc.agentKey,
-    ...(doc.sessionId ? { sessionId: doc.sessionId } : {}),
+    ...(externalId ? { externalId } : {}),
     attachedAt: doc.attachedAt,
   };
 }
@@ -172,6 +175,12 @@ export async function getHistoryStore(ctx: HistoryCtx, id: string): Promise<Core
   const store = await getHistoryStoreOrNull(ctx, id);
   if (!store) throw notFoundErr("history_store", id);
   return store;
+}
+
+export async function assertHistoryStoresExist(ctx: HistoryCtx, storeIds: readonly string[]): Promise<void> {
+  for (const id of storeIds) {
+    await getHistoryStore(ctx, id);
+  }
 }
 
 export async function createHistoryStore(
@@ -263,7 +272,7 @@ const memberDocId = (storeId: string, agentId: string) => `${storeId}:${agentId}
 export async function attachAgentToHistoryStore(
   ctx: HistoryCtx,
   storeId: string,
-  member: { agentId: string; agentKey: string; sessionId?: string },
+  member: { agentId: string; agentKey: string; externalId?: string },
 ): Promise<CoreHistoryMember> {
   await getHistoryStore(ctx, storeId);
   const id = memberDocId(storeId, member.agentId);
@@ -272,7 +281,7 @@ export async function attachAgentToHistoryStore(
     storeId,
     agentId: member.agentId,
     agentKey: member.agentKey,
-    ...(member.sessionId ? { sessionId: member.sessionId } : {}),
+    ...(member.externalId ? { externalId: member.externalId } : {}),
     attachedAt: new Date().toISOString(),
   };
   await ctx.tenant.compatPut(NS_HISTSTORE_MEMBER, id, doc, storeId);
@@ -286,6 +295,11 @@ export async function detachAgentFromHistoryStore(ctx: HistoryCtx, storeId: stri
   if (!existing) throw notFoundErr("member", agentId);
   await ctx.tenant.compatDelete(NS_HISTSTORE_MEMBER, id);
   return { agentId };
+}
+
+/** Idempotent detach used when updating agent config: removes the membership row if present without failing if store/member is already gone. */
+export async function detachAgentFromHistoryStoreIfPresent(ctx: HistoryCtx, storeId: string, agentId: string): Promise<void> {
+  await ctx.tenant.compatDelete(NS_HISTSTORE_MEMBER, memberDocId(storeId, agentId));
 }
 
 export async function listHistoryStoreMembers(
@@ -313,7 +327,7 @@ export interface CrossSessionSearchHit extends HistorySearchHit {
   storeId: string;
   agentId: string;
   agentKey: string;
-  sessionId?: string;
+  externalId?: string;
 }
 
 export interface CrossSessionSearchQuery {
@@ -360,7 +374,7 @@ export async function searchHistoryStore(
               storeId,
               agentId: m.agentId,
               agentKey: m.agentKey,
-              ...(m.sessionId ? { sessionId: m.sessionId } : {}),
+              ...(m.externalId ? { externalId: m.externalId } : {}),
             });
           }
         } catch (err) {
@@ -381,15 +395,16 @@ export async function readHistoryStoreAgent(
   storeId: string,
   agentId: string,
   args: { position?: number; runId?: string; before?: number; limit?: number; maxCharsPerMessage?: number },
-): Promise<{ agentId: string; agentKey: string; sessionId?: string; text: string }> {
+): Promise<{ agentId: string; agentKey: string; externalId?: string; text: string }> {
   await getHistoryStore(ctx, storeId);
-  const member = (await ctx.tenant.compatGet(NS_HISTSTORE_MEMBER, memberDocId(storeId, agentId))) as StoredHistoryMember | null;
-  if (!member) throw notFoundErr("member", agentId);
+  const raw = (await ctx.tenant.compatGet(NS_HISTSTORE_MEMBER, memberDocId(storeId, agentId))) as StoredHistoryMember | null;
+  if (!raw) throw notFoundErr("member", agentId);
+  const member = toCoreMember(raw);
   const text = await getAgentStub(ctx.env, member.agentId).readTranscript(args);
   return {
     agentId: member.agentId,
     agentKey: member.agentKey,
-    ...(member.sessionId ? { sessionId: member.sessionId } : {}),
+    ...(member.externalId ? { externalId: member.externalId } : {}),
     text,
   };
 }

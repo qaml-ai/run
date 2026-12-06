@@ -10,7 +10,7 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, normalizeCompactOnIdleConfig, type AgentConfig, type CompactOnIdleConfig, type RunRecord, type StartRunHints, type StartRunInput } from "../types.ts";
 import { hasWorkspacePolicy, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
-import { normalizeHistoryConfig, normalizeHistoryStoreIds, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
+import { normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { noteConfigEdit } from "./followup.ts";
@@ -70,6 +70,9 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     incoming.compactOnIdle !== undefined
       ? normalizeCompactOnIdleConfig(incoming.compactOnIdle)
       : existing?.compactOnIdle;
+  const previousHistoryStores = existing?.historyStores?.length
+    ? normalizeHistoryStoreBindings(existing.historyStores)
+    : [];
   const merged: AgentConfig = {
     id: incoming.id,
     tenantId: incoming.tenantId,
@@ -122,9 +125,9 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     ...((() => {
       const histStores =
         incoming.historyStores !== undefined
-          ? normalizeHistoryStoreIds(incoming.historyStores)
-          : existing?.historyStores;
-      return histStores && histStores.length > 0 ? { historyStores: histStores } : {};
+          ? normalizeHistoryStoreBindings(incoming.historyStores)
+          : previousHistoryStores;
+      return histStores.length > 0 ? { historyStores: histStores } : {};
     })()),
     queue: {
       mode: incoming.queue?.mode ?? existing?.queue.mode ?? "each",
@@ -234,14 +237,14 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       );
     }
     const run = await t.enqueueOrRunPi(initialRun.input, initialRun.hints);
-    return { config: await configForRpc(t, merged), created: !existing, run };
+    return { config: await configForRpc(t, merged), created: !existing, previousHistoryStores, run };
   }
 
   await indexSync;
   if (existing) {
     await t.scheduleNextAlarm();
   }
-  return { config: await configForRpc(t, merged), created: !existing };
+  return { config: await configForRpc(t, merged), created: !existing, previousHistoryStores };
 }
 
 export async function syncIndexedModel(t: Agent, config: AgentConfig): Promise<void> {

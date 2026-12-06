@@ -201,6 +201,7 @@ export class TenantDO extends DurableObject<Env> {
   listAgents(opts?: AgentListOptions): Promise<AgentListEntry[] | AgentListPage> { return agents.listAgents(tenant(this), opts); }
   listAgentsView() { return agents.listAgentsView(tenant(this)); }
   disableAgentChannels(agentId: string): Promise<void> { return agents.disableAgentChannels(tenant(this), agentId); }
+  detachAgentHistoryStores(agentId: string): Promise<void> { return agents.detachAgentHistoryStores(tenant(this), agentId); }
   deleteAgentIndex(agentId: string): Promise<void> { return agents.deleteAgentIndex(tenant(this), agentId); }
   createRepo(body?: Parameters<typeof repos.createRepo>[1]): Promise<RepoRecord> { return repos.createRepo(tenant(this), body); }
 

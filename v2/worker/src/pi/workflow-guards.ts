@@ -42,12 +42,10 @@ export function filterEnabledToolEntries<
       ((name === "read_skill" || name === "search_skills") && hasSkills) ||
       // Every agent of an adapter channel can post on its channel (worker/src/channels/agent-tool.ts).
       (extension.name === "camelrun-channel" && Boolean(cfg.channel)) ||
-      // The history tools are every agent's, unless opted out (`builtins: ["history"]` is accepted and changes nothing).
-      (extension.name === "camelrun-history" && cfg.history?.enabled !== false) ||
+      // The history tools are every agent's unless opted out, and always enabled when historyStores are attached.
+      (extension.name === "camelrun-history" && (cfg.history?.enabled !== false || (cfg.historyStores?.length ?? 0) > 0)) ||
       // Attached memory stores give the agent memory_list/read/write/delete tools.
       (extension.name === "camelrun-memory" && (cfg.memoryStores?.length ?? 0) > 0) ||
-      // Attached history stores give the agent cross-session history_store_search/read tools.
-      (extension.name === "camelrun-history-stores" && (cfg.historyStores?.length ?? 0) > 0) ||
       (builtin(name) && enabledBySuite(extension.name, name, builtins, opts)),
   );
   const hasDeferredTools = baseEnabled.some(({ tool }) => tool.deferred === true);
