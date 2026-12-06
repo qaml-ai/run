@@ -147,14 +147,11 @@
         "name": "VOICE_CALL_DO",
         "class_name": "VoiceCallDO"
       },
-      {
-        "name": "CAMELFS_LINEAGE_DO",
-        "class_name": "CamelfsLineageDO"
-      },
-      {
-        "name": "CAMELFS_CONTAINER_DO",
-        "class_name": "CamelfsContainerDO"
-      },
+      // camelFS runs in its own Worker script, camelrun-v2-prod-camelfs (wrangler.production-camelfs.jsonc), so a cold
+      // Lineage or Container isolate loads ~260 KiB instead of this script's ~4.3 MB
+      // (docs/operations/do-script-split-runbook.md). Deploy that script first, then this one.
+      { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO", "script_name": "camelrun-v2-prod-camelfs" },
+      { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO", "script_name": "camelrun-v2-prod-camelfs" },
       {
         "name": "CODEMODE_SANDBOX",
         "class_name": "CodemodeSandbox",
@@ -162,43 +159,20 @@
       }
     ]
   },
-  "containers": [
-    {
-      "name": "camelrun-v2-prod",
-      "class_name": "CamelfsContainerDO",
-      "scheduling_policy": "durable_object",
-      "images": {
-        "camelfs": {
-          "dockerfile": "../camelfsd/Dockerfile.cf-container"
-        }
-      }
-    }
-  ],
-  "migrations": [
-    {
-      "tag": "v1",
-      "new_sqlite_classes": [
-        "TenantDO",
-        "AgentDO"
-      ]
-    },
-    {
-      "tag": "v2",
-      "new_sqlite_classes": [
-        "VoiceCallDO"
-      ]
-    },
-    {
-      "tag": "v3",
-      "new_sqlite_classes": [
-        "CamelfsLineageDO",
-        "CamelfsContainerDO"
-      ]
-    },
-    { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] },
-    { "tag": "agentcore-compat-v1", "new_sqlite_classes": ["AgentCoreDO"] },
-    { "tag": "channels-v1", "new_sqlite_classes": ["ChannelDO"] }
-  ],
+  // Durable Object classes, declaratively (`exports`; `migrations` until 2026-12, which a script cannot go back to).
+  // CamelfsLineageDO and CamelfsContainerDO were transferred to camelrun-v2-prod-camelfs: their tombstones stay, and
+  // so does their class code in src/index.ts, which a rollback (the reverse transfer) needs. Never a "deleted" state.
+  // The container application (camelrun-v2-prod) moved with the CamelfsContainerDO namespace.
+  "exports": {
+    "TenantDO": { "type": "durable-object", "storage": "sqlite" },
+    "AgentDO": { "type": "durable-object", "storage": "sqlite" },
+    "VoiceCallDO": { "type": "durable-object", "storage": "sqlite" },
+    "SignupGuardDO": { "type": "durable-object", "storage": "sqlite" },
+    "AgentCoreDO": { "type": "durable-object", "storage": "sqlite" },
+    "ChannelDO": { "type": "durable-object", "storage": "sqlite" },
+    "CamelfsLineageDO": { "type": "durable-object", "state": "transferred", "transferred_to": "camelrun-v2-prod-camelfs" },
+    "CamelfsContainerDO": { "type": "durable-object", "state": "transferred", "transferred_to": "camelrun-v2-prod-camelfs" }
+  },
   "account_id": "85bbd288051330fb51ee1c86031a299b",
   // The canary and analytics alerts (src/canary.ts, v2/docs/MONITORING.md). Inert until CANARY_TENANT_KEY or
   // CF_ANALYTICS_API_TOKEN is set.
