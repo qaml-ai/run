@@ -100,7 +100,7 @@ async function googleSignIn(env: Awaited<ReturnType<typeof makeEnv>>["env"], goo
   );
 }
 
-test("a sign-in that lost `next` still resumes MCP consent, once, and only within 15 minutes", async t => {
+test("a sign-in that lost `next` still resumes MCP consent, once, and only within 30 minutes", async t => {
   const { env, google } = await makeEnv(t, toSignIn);
 
   // 1. Codex opens /oauth/authorize; the ingress sends the browser to sign in and remembers the request.
@@ -109,7 +109,7 @@ test("a sign-in that lost `next` still resumes MCP consent, once, and only withi
   assert.match(authorize.headers.get("location")!, /^\/console\/sign-in\?next=/);
   const pending = cookieNamed(authorize, "cr_oauth_pending");
   assert.ok(pending, "authorize must set the pending cookie");
-  assert.match(pending, /; Path=\/console\/auth; HttpOnly; SameSite=Lax; Max-Age=900; Secure$/);
+  assert.match(pending, /; Path=\/console\/auth; HttpOnly; SameSite=Lax; Max-Age=1800; Secure$/);
   assert.doesNotMatch(pending, /client_id|mcp_codex|code_challenge/, "sealed, not readable");
 
   // 2. The user leaves the sign-in page and signs in with Google from scratch (no `next`): consent, not the dashboard.
@@ -130,9 +130,9 @@ test("a sign-in that lost `next` still resumes MCP consent, once, and only withi
   const forged = await googleSignIn(env, google, tampered);
   assert.equal(forged.headers.get("location"), "/console/");
 
-  // 5. After 15 minutes the pending request has expired.
+  // 5. After 30 minutes the pending request has expired.
   const realNow = Date.now();
-  t.mock.method(Date, "now", () => realNow + 15 * 60_000 + 1_000);
+  t.mock.method(Date, "now", () => realNow + 30 * 60_000 + 1_000);
   const expired = await googleSignIn(env, google, pair(pending));
   assert.equal(expired.headers.get("location"), "/console/");
 });
@@ -195,4 +195,43 @@ test("only a same-origin /oauth/authorize request can be remembered", async () =
   }
   assert.equal(await pendingAuthorizeCookie(`/oauth/authorize?state=${"s".repeat(4000)}`, env, url), null, "too long for a cookie");
   assert.equal(await pendingAuthorizeCookie(AUTHORIZE, {}, url), null, "no secret, nothing remembered");
+});
+
+test("a stale provider callback keeps the pending consent and the newer sign-in, and resumes the consent", async t => {
+  const { env, google } = await makeEnv(t, toSignIn);
+  const authorize = await worker.fetch(new Request(`https://run.camelai.com${AUTHORIZE}`), env);
+  const pending = pair(cookieNamed(authorize, "cr_oauth_pending"));
+
+  // A newer Google sign-in is in flight; an older attempt's callback (back button, second tab) arrives first.
+  const start = await worker.fetch(new Request("https://run.camelai.com/console/auth/google"), env);
+  const auth = new URL(start.headers.get("location")!);
+  google.nonce = auth.searchParams.get("nonce")!;
+  const flow = [pair(cookieNamed(start, "cr_google_oauth")), pair(cookieNamed(start, "cr_oauth_signup")), pending].join("; ");
+  const stale = await worker.fetch(
+    new Request("https://run.camelai.com/console/auth/google/callback?code=old&state=older", { headers: { Cookie: flow } }),
+    env,
+  );
+  assert.equal(stale.status, 302);
+  const location = new URL(stale.headers.get("location")!, "https://run.camelai.com");
+  assert.equal(location.pathname, "/console/sign-in");
+  assert.equal(location.searchParams.get("next"), AUTHORIZE, "the error keeps the consent it was on the way to");
+  assert.deepEqual(setCookies(stale), [], "provider state, signup and pending cookies all stay");
+
+  // The newer sign-in then finishes and resumes consent.
+  const fresh = await worker.fetch(
+    new Request(`https://run.camelai.com/console/auth/google/callback?code=c&state=${encodeURIComponent(auth.searchParams.get("state")!)}`, {
+      headers: { Cookie: flow },
+    }),
+    env,
+  );
+  assert.equal(fresh.headers.get("location"), AUTHORIZE);
+
+  // A browser that is already signed in goes straight back to the consent.
+  const session = pair(cookieNamed(fresh, "cr_console"));
+  const signedIn = await worker.fetch(
+    new Request("https://run.camelai.com/console/auth/google/callback?code=old&state=older", { headers: { Cookie: `${session}; ${pending}` } }),
+    env,
+  );
+  assert.equal(signedIn.headers.get("location"), AUTHORIZE);
+  assert.deepEqual(setCookies(signedIn), []);
 });
