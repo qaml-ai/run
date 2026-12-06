@@ -6,7 +6,7 @@ import { activeRunStreamsToChannel, enqueueAppWebhook, flushPendingChannelReply,
 import { broadcastEphemeralEvent, dispatchWebSocketTool, findSocketForTool } from "./events.ts";
 import { failRunsForCrashLoop, scheduleKeepResident, startAlarmJobs } from "./maintenance.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, materializeRunRecordOrNull, notifyRunWaiters, waitForRunSettlement } from "./runs.ts";
-import { readMemoryMounts } from "./workspace.ts";
+import { applyMemoryMountMutation, readMemoryMounts } from "./workspace.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
 import { PARENT_NOTIFY_SCHEMA } from "../pi/parent-notify-outbox.ts";
@@ -62,6 +62,7 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       isDestroying: () => t.destroying,
       ensureAgentRepository: () => t.ensureAgentRepository(),
       ensureAgentLineage: () => t.ensureAgentLineage(),
+      onMemoryToolMutation: (mutation) => applyMemoryMountMutation(t, mutation),
       hasWebSocketTool: (name: string) => findSocketForTool(t, name) !== null,
       dispatchWebSocketTool: (name, args, callId, onSocket) =>
         dispatchWebSocketTool(t, name, args, callId, onSocket),

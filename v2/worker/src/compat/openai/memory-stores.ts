@@ -20,7 +20,7 @@ type C = Context<{ Bindings: Env }>;
 const STORE_FIELDS = new Set(["name", "metadata"]);
 const NOTE_CREATE_FIELDS = new Set(["path", "content"]);
 const NOTE_UPDATE_FIELDS = new Set(["content", "expected_revision"]);
-const MAX_NOTE_CONTENT_BYTES = 256 * 1024;
+const MAX_NOTE_CONTENT_BYTES = core.MAX_MEMORY_BYTES;
 
 function toEpochSec(iso: string): number {
   const ms = Date.parse(iso);
