@@ -6,7 +6,7 @@ These controls address V2-L5 and V2-L6. They run in the v2 Worker and SQLite Dur
 
 `SIGNUP_MODE` defaults to `open`, including the committed production and pilot configurations. Password signup creates an account immediately with `verified: false`. OAuth signup requires GitHub's verified primary email or Google's verified email claim. Existing password accounts can still sign in.
 
-Eligible GitHub, Google and email/password signups receive $1 in starter credit for platform-billed `azure/gpt-6-luna` runs and decisions. Password signups receive it immediately. The grant is separate from cash and the BYOK infrastructure allowance. V1 migration exclusions still apply.
+Eligible GitHub, Google and email/password signups receive $1 in starter credit. On platform keys it pays only for `azure/gpt-6-luna` runs and decisions; on the tenant's own provider key (BYOK, any provider) it pays for agent time and VM once the BYOK infrastructure allowance is used. Password signups receive it immediately. The grant is separate from cash and the BYOK infrastructure allowance. V1 migration exclusions still apply.
 
 Each normalized email (trimmed and lowercased) qualifies once across sign-in methods. Signup checks prior console accounts and reserves the grant for one tenant before creating it. A verified OAuth owner can still create a separate account after a password preclaim. Concurrent signups and retries share the same grant reservation.
 
