@@ -754,7 +754,11 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         getBindings: () => t.host.readConfigOrNull()?.memoryStores ?? [],
         getContext: () => {
           const cur = t.host.getConfig();
-          return { tenantId: cur.tenantId, agentId: cur.id };
+          return {
+            tenantId: cur.tenantId,
+            agentId: cur.id,
+            ...(cur.key.startsWith("cma_") ? { sessionId: cur.key.slice("cma_".length) } : {}),
+          };
         },
         promptLine: () => {
           const cur = t.host.readConfigOrNull();

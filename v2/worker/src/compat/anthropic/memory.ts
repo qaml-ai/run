@@ -373,21 +373,23 @@ export async function mountMemoryStores(
 export function memoryNote(resources: Json[], linked: boolean): string {
   const lines = resources.map((r) => {
     const parts = [`- ${String(r.name)}: ${linked ? "" : "/workspace"}${String(r.mount_path)}/ (${String(r.access)})`];
+    if (r.memory_store_id) parts.push(`  Store ID: ${String(r.memory_store_id)}`);
     if (r.description) parts.push(`  Description: ${String(r.description)}`);
     if (r.instructions) parts.push(`  Instructions: ${String(r.instructions)}`);
     return parts.join("\n");
   });
   const where = linked
     ? "Memory stores are attached to this session, each a directory under /mnt/memory/ (the same files are in your " +
-      "workspace at /workspace/mnt/memory/<name>/). Read and write them with your file tools or the shell. "
+      "workspace at /workspace/mnt/memory/<name>/). Read and write them with your file tools, the shell, or the " +
+      "direct memory_list, memory_read, memory_write, and memory_delete tools. "
     : "Memory stores are attached to this session. Managed Agents mounts them under /mnt/memory/; here each one is a directory " +
       "in your workspace at /workspace/mnt/memory/<name>/ (the same path below /workspace). Read and write them with your " +
-      "file tools. ";
+      "file tools or the direct memory_list, memory_read, memory_write, and memory_delete tools. ";
   return [
     where +
       "A memory is a UTF-8 text file of at most 100 kB; other files are not kept. Changes in a read_write store " +
-      "are saved to the store when your turn ends; changes others made to the store appear here when a turn starts. " +
-      "Never store secrets in them.",
+      "are saved to the store when your turn ends (direct memory_write/memory_delete tools persist immediately); " +
+      "changes others made to the store appear here when a turn starts. Never store secrets in them.",
     ...lines,
   ].join("\n");
 }
