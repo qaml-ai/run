@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Light load on the rehearsal's source Worker during the transfer: reads of every seeded lineage (hashes checked
 against the seed), small writes and a command in the running container. One JSON line per request to stdout.
-  REHEARSAL_TOKEN=... python3 -I load.py <base-url> <seed.json> <vm.json> [reads/s]"""
+  REHEARSAL_TOKEN=... [BOOT_EVERY=3 BOOT_PREFIX=b1] python3 -I load.py <base-url> <seed.json> <vm.json> [reads/s]
+BOOT_EVERY > 0 also boots a new VM on a new workspace every BOOT_EVERY seconds (kind "boot") and stops it."""
 import json, os, sys, threading, time, urllib.request, urllib.error
 
 base, seed_path, vm_path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -64,7 +65,30 @@ def execs():
         emit({"t": t0, "kind": "exec", "ms": round(ms, 1), "status": status, "ok": status == 200 and (data.get("r") or {}).get("exitCode") == 0, "err": data.get("error"), "msg": data.get("message"), "uptime": out.strip() if isinstance(out, str) else None})
         time.sleep(5)
 
-threads = [threading.Thread(target=f, daemon=True) for f in (reads, writes, execs)]
+def boots():
+    # A new VM on a new workspace every BOOT_EVERY seconds: each one's Lineage object and Container object are new, so
+    # they wake on the newest version of the script that owns their class (the f3-f4 window's failure case). The VM is
+    # stopped right after, so containers do not pile up.
+    every = float(os.environ.get("BOOT_EVERY", "0"))
+    if every <= 0:
+        return
+    prefix = os.environ.get("BOOT_PREFIX", "boot")
+    n = 0
+    while not stop:
+        n += 1
+        lineage = f"{prefix}-{int(time.time())}-{n}"
+        t0, ms, status, data = call("boot", f"/seed?lineage={lineage}&commits=1&files=1")
+        if status == 200:
+            t0b, msb, status, data = call("boot", f"/vm/ensure?lineage={lineage}")
+            ms += msb
+        ok = status == 200 and bool((data.get("vm") or {}).get("vmId"))
+        emit({"t": t0, "kind": "boot", "ms": round(ms, 1), "status": status, "ok": ok, "err": None if ok else data.get("error"), "msg": None if ok else data.get("message"), "lineage": lineage})
+        if ok:
+            vm = data["vm"]["vmId"]
+            threading.Thread(target=call, args=("stop", f"/vm/stop?lineage={lineage}&vm={vm}"), daemon=True).start()
+        time.sleep(max(0, every - ms / 1000))
+
+threads = [threading.Thread(target=f, daemon=True) for f in (reads, writes, execs, boots)]
 for t in threads:
     t.start()
 try:

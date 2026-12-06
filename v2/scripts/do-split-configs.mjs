@@ -12,6 +12,7 @@
  * Steps (Cloudflare's four-deploy `exports` transfer, forward and reverse):
  *   f1 main     `migrations` -> `exports`: the two classes live in main, local bindings, the container application.
  *   f2 camelfs  `expecting-transfer` from main and the container application; no binding to the two classes yet.
+ *   f2-via-main, f2-via-main-lineage   variants of f2 that bind the classes through main (rehearsal only, see the step).
  *   f3 main     `transferred` tombstones to camelfs, bindings to camelfs, no containers entry (= the committed main).
  *   f4 camelfs  live classes, local bindings, the container application (= the committed camelfs).
  *   r2 main     rollback: `expecting-transfer` from camelfs and the container application; Lineage still bound to
@@ -131,6 +132,27 @@ export function stepConfig(step, main, camelfs) {
           durable_objects: { ...camelfs.durable_objects, bindings: camelfs.durable_objects.bindings.filter((b) => !(b.class_name in MOVED)) },
         },
       };
+    case "f2-via-main":
+    case "f2-via-main-lineage":
+      // Variants of f2 (docs/perf/do-split-binding-rehearsal-2026-12-06.md): the receiving version binds the two
+      // classes through main (script_name), which owns them until f3, instead of leaving them out, so an object that
+      // first wakes between f3 and f4 can still reach the other class if the bindings follow the namespace to its new
+      // owner. Wrangler refuses `f2-via-main` as it stands: it will not attach a container to a class whose binding
+      // names another script (it finds the binding by class name, so another binding name does not help).
+      // `f2-via-main-lineage` binds only CAMELFS_LINEAGE_DO through main and is what Wrangler deploys; the rehearsal
+      // then adds CAMELFS_CONTAINER_DO through main with the script settings API (rehearse.sh container-via-main).
+      return {
+        script: "camelfs",
+        config: {
+          ...camelfs,
+          exports: withExports(camelfs, () => ({ type: "durable-object", state: "expecting-transfer", storage: "sqlite", transfer_from: main.name })),
+          durable_objects: {
+            ...camelfs.durable_objects,
+            bindings: bindingsWith(camelfs, pointAt(main.name)).bindings
+              .filter((b) => step === "f2-via-main" || b.class_name !== "CamelfsContainerDO"),
+          },
+        },
+      };
     case "f3":
       return { script: "main", config: main };
     case "f4":
@@ -184,7 +206,7 @@ export function stepConfig(step, main, camelfs) {
         },
       };
     default:
-      throw new Error(`unknown step ${step} (f1 f2 f3 f4 r2 r3 r4 cancel image-build)`);
+      throw new Error(`unknown step ${step} (f1 f2 f2-via-main f2-via-main-lineage f3 f4 r2 r3 r4 cancel image-build)`);
   }
 }
 
@@ -197,7 +219,7 @@ function main(argv) {
   const camelfsPath = arg("camelfs");
   const step = arg("step");
   if (!mainPath || !camelfsPath || !step) {
-    console.error("usage: node scripts/do-split-configs.mjs --main <main.jsonc> --camelfs <camelfs.jsonc> --step f1|f2|f3|f4|r2|r3|r4|cancel|image-build [--print]");
+    console.error("usage: node scripts/do-split-configs.mjs --main <main.jsonc> --camelfs <camelfs.jsonc> --step f1|f2|f2-via-main|f2-via-main-lineage|f3|f4|r2|r3|r4|cancel|image-build [--print]");
     return 2;
   }
   const mainConfig = parseJsonc(readFileSync(mainPath, "utf8"));

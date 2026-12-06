@@ -87,6 +87,14 @@ export default {
           return json(await fs.getVm(url.searchParams.get("vm") ?? "", lineage));
         case "/vm/stop":
           return json(await fs.stopVm(url.searchParams.get("vm") ?? "", lineage));
+        case "/r2/purge": {
+          // Teardown: deletes up to 1,000 of the rehearsal bucket's objects per call (the bucket must be empty to delete).
+          const bucket = env.CAMELFS_BUCKET!;
+          const listed = await bucket.list({ limit: 1000 });
+          const keys = listed.objects.map((o) => o.key);
+          if (keys.length) await bucket.delete(keys);
+          return json({ deleted: keys.length, more: listed.truncated });
+        }
         case "/tenant-calls": {
           const stub = env.TENANT_DO.get(env.TENANT_DO.idFromName(TENANT)) as unknown as { calls(): Promise<Record<string, number>> };
           return json(await stub.calls());

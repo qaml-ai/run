@@ -33,7 +33,7 @@ describe("DO script split configs", () => {
   });
 
   it("no step deletes a namespace, and the old class code stays a tombstone", () => {
-    for (const step of ["f1", "f2", "f3", "f4", "r2", "r3", "r4", "cancel", "image-build"]) {
+    for (const step of ["f1", "f2", "f2-via-main", "f2-via-main-lineage", "f3", "f4", "r2", "r3", "r4", "cancel", "image-build"]) {
       const { config } = stepConfig(step, main, camelfs);
       for (const [cls, entry] of Object.entries(config.exports ?? {}) as Array<[string, { state?: string }]>) {
         assert.notEqual(entry.state, "deleted", `${step}: ${cls}`);
@@ -67,6 +67,26 @@ describe("DO script split configs", () => {
     assert.equal(binding(f2.config, "TenantDO")?.script_name, "camelrun-v2-prod");
     assert.deepEqual(stepConfig("f3", main, camelfs), { script: "main", config: main });
     assert.deepEqual(stepConfig("f4", main, camelfs), { script: "camelfs", config: camelfs });
+  });
+
+  it("f2-via-main binds both classes through main; f2-via-main-lineage only the Lineage; f2 is unchanged", () => {
+    const f2 = stepConfig("f2", main, camelfs).config;
+    for (const step of ["f2-via-main", "f2-via-main-lineage"]) {
+      const { script, config } = stepConfig(step, main, camelfs);
+      assert.equal(script, "camelfs");
+      // Everything but the two bindings is f2's: the receiving entries, the container application, TenantDO.
+      assert.deepEqual(config.exports, f2.exports);
+      assert.deepEqual(config.containers, f2.containers);
+      assert.deepEqual(binding(config, "TenantDO"), binding(f2, "TenantDO"));
+      assert.deepEqual(binding(config, "CamelfsLineageDO"), { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO", script_name: "camelrun-v2-prod" });
+    }
+    assert.deepEqual(binding(stepConfig("f2-via-main", main, camelfs).config, "CamelfsContainerDO"),
+      { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO", script_name: "camelrun-v2-prod" });
+    assert.equal(binding(stepConfig("f2-via-main-lineage", main, camelfs).config, "CamelfsContainerDO"), undefined,
+      "Wrangler refuses a container on a class bound to another script");
+    // The committed configs are not touched.
+    assert.equal(binding(camelfs, "CamelfsLineageDO")?.script_name, undefined);
+    assert.deepEqual(bindings(f2).map((b) => b.name), ["TENANT_DO"]);
   });
 
   it("the reverse transfer: r2 receives in main, r3 commits in camelfs, r4 = f1", () => {

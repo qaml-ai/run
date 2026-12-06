@@ -118,6 +118,13 @@ Expect `Transferred (committed): CamelfsContainerDO → camelrun-v2-prod-camelfs
 
 ### Step 4: camelfs binds the classes (immediately after step 3)
 
+**Only if step 3 printed `Transferred (committed)` for both classes.** If step 3 failed, do not run step 4. A step-4
+deploy without a committed transfer creates new, empty namespaces for both classes in the camelfs script, and no
+transfer into it works after that (rehearsal 2026-12-06, `docs/perf/do-split-binding-rehearsal-2026-12-06.md`). Between
+steps 2 and 3, change nothing on `camelrun-v2-prod-camelfs` except through these deploys. For example, a settings or
+binding edit through the API makes a new version without the `expecting-transfer` entries, and step 3 then fails with
+`transferred_pending_not_found`.
+
 ```sh
 npx wrangler deploy -c worker/wrangler.production-camelfs.jsonc --tag "$SHA"
 ```
