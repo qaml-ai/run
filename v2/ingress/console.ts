@@ -39,6 +39,15 @@ const GOOGLE_STATE_COOKIE = "cr_google_oauth";
 const NEXT_COOKIE = "cr_oauth_next";
 const SOURCE_COOKIE = "cr_oauth_source";
 const SIGNUP_COOKIE = "cr_oauth_signup";
+/**
+ * The MCP/OAuth authorize request that sent this browser to sign in. Any later sign-in in this browser (another
+ * Google account, a fresh sign-in after leaving the page, email) resumes the consent screen instead of the dashboard.
+ */
+const PENDING_AUTHORIZE_COOKIE = "cr_oauth_pending";
+const PENDING_AUTHORIZE_TTL_SECONDS = 15 * 60;
+const PENDING_AUTHORIZE_PATH = "/console/auth";
+/** Browsers drop cookies over ~4 KB; an authorize request too long to remember just keeps the old behaviour. */
+const PENDING_AUTHORIZE_MAX_VALUE = 3800;
 const CONSOLE_HEADER = "x-agent-runtime-console";
 const OAUTH_STATE_TTL_SECONDS = 600;
 const GOOGLE_DEFAULT_ISSUER = "https://accounts.google.com";
@@ -134,14 +143,14 @@ async function finishV1Link(
   return redirectWithCookies(`/console/account?v1link=${status}`, clear);
 }
 
-async function sealOAuthSignup(context: OAuthSignupContext, secret: string): Promise<string> {
+async function sealCookieJson(value: unknown, secret: string): Promise<string> {
   const key = await deriveSessionKey(secret);
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, encoder.encode(JSON.stringify(context)));
+  const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, encoder.encode(JSON.stringify(value)));
   return `v2.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(cipher))}`;
 }
 
-async function openOAuthSignup(raw: string | undefined, secret: string, provider: "github" | "google", state: string): Promise<OAuthSignupContext | null> {
+async function openCookieJson<T>(raw: string | undefined, secret: string): Promise<T | null> {
   if (!raw) return null;
   try {
     const [version, iv, cipher] = raw.split(".");
@@ -150,12 +159,55 @@ async function openOAuthSignup(raw: string | undefined, secret: string, provider
       { name: "AES-GCM", iv: fromBase64Url(iv) as BufferSource },
       await deriveSessionKey(secret), fromBase64Url(cipher) as BufferSource,
     );
-    const context = JSON.parse(decoder.decode(plain)) as OAuthSignupContext;
-    if (context.type !== "oauth_signup" || context.provider !== provider || context.state !== state || context.exp <= Date.now()) return null;
-    return context;
+    return JSON.parse(decoder.decode(plain)) as T;
   } catch {
     return null;
   }
+}
+
+function sealOAuthSignup(context: OAuthSignupContext, secret: string): Promise<string> {
+  return sealCookieJson(context, secret);
+}
+
+async function openOAuthSignup(raw: string | undefined, secret: string, provider: "github" | "google", state: string): Promise<OAuthSignupContext | null> {
+  const context = await openCookieJson<OAuthSignupContext>(raw, secret);
+  if (!context || context.type !== "oauth_signup" || context.provider !== provider || context.state !== state || context.exp <= Date.now()) return null;
+  return context;
+}
+
+interface PendingAuthorize {
+  type: "oauth_pending_authorize";
+  next: string;
+  exp: number;
+}
+
+function authorizeNext(raw: string | undefined): string | undefined {
+  const next = safeNextPath(raw);
+  return next?.startsWith("/oauth/authorize?") ? next : undefined;
+}
+
+/**
+ * Sealed (AES-GCM, so neither readable nor forgeable by a sibling host), HttpOnly, 15 minutes, and only ever an
+ * `/oauth/authorize?…` path on this origin. `/oauth/authorize` validates the client, redirect URI and PKCE again and
+ * still asks for consent, so resuming never grants anything by itself. Null when it cannot be stored.
+ */
+export async function pendingAuthorizeCookie(next: string | null | undefined, env: Pick<ConsoleEnv, "CONSOLE_SESSION_SECRET">, url: URL): Promise<string | null> {
+  const resume = authorizeNext(next ?? undefined);
+  if (!resume || !env.CONSOLE_SESSION_SECRET) return null;
+  const pending: PendingAuthorize = { type: "oauth_pending_authorize", next: resume, exp: Date.now() + PENDING_AUTHORIZE_TTL_SECONDS * 1000 };
+  const sealed = await sealCookieJson(pending, env.CONSOLE_SESSION_SECRET);
+  if (sealed.length > PENDING_AUTHORIZE_MAX_VALUE) return null;
+  return buildCookie(PENDING_AUTHORIZE_COOKIE, sealed, url, PENDING_AUTHORIZE_TTL_SECONDS, PENDING_AUTHORIZE_PATH);
+}
+
+export function clearPendingAuthorizeCookie(url: URL): string {
+  return buildCookie(PENDING_AUTHORIZE_COOKIE, "", url, 0, PENDING_AUTHORIZE_PATH);
+}
+
+async function openPendingAuthorize(reqCookies: Record<string, string>, secret: string): Promise<string | undefined> {
+  const pending = await openCookieJson<PendingAuthorize>(reqCookies[PENDING_AUTHORIZE_COOKIE], secret);
+  if (!pending || pending.type !== "oauth_pending_authorize" || typeof pending.exp !== "number" || pending.exp <= Date.now()) return undefined;
+  return authorizeNext(typeof pending.next === "string" ? pending.next : undefined);
 }
 
 function authContext(request: Request, url: URL) {
@@ -366,6 +418,13 @@ function jsonError(status: number, code: string, message: string, extraHeaders?:
     { error: { code, message } },
     { status, headers: { "Cache-Control": "no-store", ...(extraHeaders ?? {}) } },
   );
+}
+
+function signedInHeaders(sessionCookie: string, url: URL): Headers {
+  const headers = new Headers({ "Cache-Control": "no-store" });
+  headers.append("Set-Cookie", sessionCookie);
+  headers.append("Set-Cookie", clearPendingAuthorizeCookie(url));
+  return headers;
 }
 
 function redirectWithCookies(location: string, setCookies: string[] = []): Response {
@@ -591,6 +650,9 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (!code) {
       return failAuthRedirect("GitHub sign-in was cancelled", clear, next);
     }
+    // Where a successful sign-in goes: the explicit `next`, else a pending MCP/OAuth consent this browser started.
+    const resume = next ?? await openPendingAuthorize(reqCookies, env.CONSOLE_SESSION_SECRET!);
+    const signedIn = [...clear, clearPendingAuthorizeCookie(url)];
 
     try {
       const webBase = env.GITHUB_WEB_URL ?? "https://github.com";
@@ -655,7 +717,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         const prior = await openConsoleSession(reqCookies[COOKIE_NAME]!, env.CONSOLE_SESSION_SECRET!);
         if (prior?.tenantId === acct.data.tenantId && prior.provider === "github" && prior.identityVerified === true) {
           // Keep the still-valid proof and its original expiry during the outage.
-          return redirectWithCookies(next ?? "/console/", [...clear, buildCookie(COOKIE_NAME, reqCookies[COOKIE_NAME]!, url, Math.max(1, Math.floor((prior.exp - Date.now()) / 1000)), "/")]);
+          return redirectWithCookies(resume ?? "/console/", [...signedIn, buildCookie(COOKIE_NAME, reqCookies[COOKIE_NAME]!, url, Math.max(1, Math.floor((prior.exp - Date.now()) / 1000)), "/")]);
         }
       }
       const sessionVerifiedEmails = emailVerificationUnavailable && acct.data.existingByProvider
@@ -677,12 +739,12 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         env.CONSOLE_SESSION_SECRET!,
         url,
       );
-      const nextUrl = next ? new URL(next, url.origin) : null;
+      const nextUrl = resume ? new URL(resume, url.origin) : null;
       if (emailVerificationUnavailable && sessionVerifiedEmails.length === 0 && (nextUrl?.pathname.startsWith("/ops") || nextUrl?.searchParams.get("resource")?.endsWith("/ops/mcp"))) {
-        return failAuthRedirect("Signed in to the console. GitHub email verification is temporarily unavailable; retry sign-in shortly for operator access.", [...clear, sessionCookie], next);
+        return failAuthRedirect("Signed in to the console. GitHub email verification is temporarily unavailable; retry sign-in shortly for operator access.", [...signedIn, sessionCookie], resume);
       }
-      return redirectWithCookies(next ?? "/console/", [
-        ...clear,
+      return redirectWithCookies(resume ?? "/console/", [
+        ...signedIn,
         sessionCookie,
       ]);
     } catch (caught) {
@@ -768,6 +830,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (!code) {
       return failAuthRedirect("Google sign-in was cancelled", clear, next);
     }
+    // Where a successful sign-in goes: the explicit `next`, else a pending MCP/OAuth consent this browser started.
+    const resume = next ?? await openPendingAuthorize(reqCookies, env.CONSOLE_SESSION_SECRET!);
 
     try {
       const issuer = env.GOOGLE_ISSUER ?? GOOGLE_DEFAULT_ISSUER;
@@ -846,8 +910,9 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         env.CONSOLE_SESSION_SECRET!,
         url,
       );
-      return redirectWithCookies(next ?? "/console/", [
+      return redirectWithCookies(resume ?? "/console/", [
         ...clear,
+        clearPendingAuthorizeCookie(url),
         sessionCookie,
       ]);
     } catch (caught) {
@@ -873,7 +938,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (!acct.ok) {
       return jsonError(acct.status === 401 ? 401 : acct.status, acct.code, acct.message);
     }
-    const next = typeof body?.next === "string" ? safeNextPath(body.next) : undefined;
+    const next = (typeof body?.next === "string" ? safeNextPath(body.next) : undefined)
+      ?? await openPendingAuthorize(parseCookies(request.headers.get("cookie")), env.CONSOLE_SESSION_SECRET!);
     const sessionCookie = await createConsoleSessionCookie(
       {
         tenantId: acct.data.tenantId,
@@ -889,10 +955,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     return Response.json(
       { ok: true, tenant: acct.data.tenantId, ...(next ? { next } : {}) },
       {
-        headers: {
-          "Cache-Control": "no-store",
-          "Set-Cookie": sessionCookie,
-        },
+        headers: signedInHeaders(sessionCookie, url),
       },
     );
   }
@@ -931,7 +994,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (!acct.ok) {
       return jsonError(acct.status, acct.code, acct.message);
     }
-    const next = typeof body?.next === "string" ? safeNextPath(body.next) : undefined;
+    const next = (typeof body?.next === "string" ? safeNextPath(body.next) : undefined)
+      ?? await openPendingAuthorize(parseCookies(request.headers.get("cookie")), env.CONSOLE_SESSION_SECRET!);
     const sessionCookie = await createConsoleSessionCookie(
       {
         tenantId: acct.data.tenantId,
@@ -948,10 +1012,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       { ok: true, tenant: acct.data.tenantId, ...(next ? { next } : {}) },
       {
         status: 201,
-        headers: {
-          "Cache-Control": "no-store",
-          "Set-Cookie": sessionCookie,
-        },
+        headers: signedInHeaders(sessionCookie, url),
       },
     );
   }
@@ -963,6 +1024,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     }
     const headers = new Headers({ "Cache-Control": "no-store" });
     for (const c of clearSessionCookies(url)) headers.append("Set-Cookie", c);
+    // Signing out abandons a half-finished MCP/OAuth connection too.
+    headers.append("Set-Cookie", clearPendingAuthorizeCookie(url));
     return Response.json({ ok: true }, { headers });
   }
 

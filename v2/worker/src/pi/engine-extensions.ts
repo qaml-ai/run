@@ -25,7 +25,7 @@ import { readRunOutcome, recordOutcomeEvaluation } from "./run-outcome.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { allowsNoHost, urlHostAllowed } from "../lib/network-policy.ts";
 import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
-import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordFilesChanged, recordWebSearch, renewConcurrencySlotForCommand, reservedDelegatedCostUsd, searchCredentials, toolTracker } from "./engine-billing.ts";
+import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordFilesChanged, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolTracker } from "./engine-billing.ts";
 import { prepareHistoryIndex } from "./engine-history.ts";
 import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
 import { handleInputCancelled, handleInputRequired, raiseCmaThreadCreated } from "./engine-runs.ts";
@@ -828,39 +828,25 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           if (runId) t.host.markParked?.(taskId, runId, kind, until);
         },
         onUnpark: (taskId) => t.host.clearParked?.(taskId),
-        getRemainingBudgetUsd: (exceptReservation) => {
+        // Real spend only (#1511): reservations an older version persisted in the tracker still load, but no longer
+        // count against the budget a child is handed.
+        getRunBudgetUsd: () => {
           const tracker = getOrRehydrateActiveTracker(t);
           if (!tracker) return undefined;
           const limit = tracker.spendLimitUsd;
-          if (limit === null || !Number.isFinite(limit) || limit < 0) {
-            return undefined;
-          }
-          const own = exceptReservation ? (tracker.reservedDelegatedCosts[exceptReservation] ?? 0) : 0;
-          const committed =
-            tracker.usage.costUsd +
-            tracker.delegatedCostUsd +
-            reservedDelegatedCostUsd(t, tracker) -
-            own;
-          return Math.max(0, Number((limit - committed).toFixed(8)));
+          if (limit === null || !Number.isFinite(limit) || limit < 0) return undefined;
+          return { limitUsd: limit, spentUsd: Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8)) };
         },
-        reserveDelegatedBudgetUsd: (amountUsd, reservationKey) => {
-          if (!reservationKey || !Number.isFinite(amountUsd) || amountUsd < 0) return;
-          const tracker = getOrRehydrateActiveTracker(t);
-          if (!tracker) return;
-          if (amountUsd === 0) {
-            if (!(reservationKey in tracker.reservedDelegatedCosts)) return;
-            delete tracker.reservedDelegatedCosts[reservationKey];
-          } else {
-            tracker.reservedDelegatedCosts[reservationKey] = Number(amountUsd.toFixed(8));
-          }
-          persistTrackerProgress(t, tracker);
-        },
-        releaseDelegatedBudgetUsd: (reservationKey) => {
-          if (!reservationKey) return;
-          const tracker = getOrRehydrateActiveTracker(t);
-          if (!tracker || !(reservationKey in tracker.reservedDelegatedCosts)) return;
-          delete tracker.reservedDelegatedCosts[reservationKey];
-          persistTrackerProgress(t, tracker);
+        listRunningChildAgentIds: () => {
+          const runId = getOrRehydrateActiveTracker(t)?.runId;
+          if (!runId) return [];
+          return sql
+            .exec<{ child_agent_id: string }>(
+              `SELECT DISTINCT child_agent_id FROM children WHERE parent_run_id = ?1 AND status = 'running'`,
+              runId,
+            )
+            .toArray()
+            .map((row) => row.child_agent_id);
         },
         recordDelegatedSpendUsd: (costUsd, childRunId, opts) => {
           if (!Number.isFinite(costUsd) || costUsd < 0) return;

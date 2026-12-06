@@ -139,7 +139,10 @@ export interface ActiveRunTracker {
   delegatedCostUsd: number;
   /** Per-child-run USD spend already accounted into delegatedCostUsd (tracks deltas across resumed child runs). */
   delegatedRunCosts: Record<string, number>;
-  /** Per-child-run reserved USD budget for in-flight or unsettled delegated child runs. */
+  /**
+   * Legacy (#1511): USD an older version reserved for in-flight child runs. Still loaded and persisted, so progress
+   * from either version reads back, but it no longer counts against any budget; settled child runs drop their entry.
+   */
   reservedDelegatedCosts: Record<string, number>;
   filesChanged: Set<string>;
   toolCalls: ToolCallSummary[];
