@@ -12,7 +12,7 @@ import {
 import { checkVaultBindingChanged, checkVaultEnvChanged, createVaultScope, registerSharedVaultRoutes, renderCredentialAuth, vaultParamId } from "../vault-routes.ts";
 import type { EgressSecretBinding, InjectionLocation } from "../../lib/egress-secrets.ts";
 import { CompatError, invalid, notFound } from "./errors.ts";
-import { emitCmaWebhooksLater, type CmaWebhookEvent } from "./webhook-events.ts";
+import { emitCmaWebhooks, type CmaWebhookEvent } from "./webhook-events.ts";
 import { newId, normalizeMetadata, type Json } from "./mapping.ts";
 import { askVaultOAuthToken, probeMcpServer } from "../vault-oauth.ts";
 import { openSecretBound, vaultSecret } from "../../crypto.ts";
@@ -22,7 +22,7 @@ type C = Context<{ Bindings: Env }>;
 /** What a vault route needs of the facade's request context (`Cma` in routes.ts). */
 export interface VaultCtx { env: Env; auth: AuthContext; tenant: TenantStub; exec?: { waitUntil(p: Promise<unknown>): void } }
 
-const vaultHook = (cma: VaultCtx, events: CmaWebhookEvent[]) => emitCmaWebhooksLater(cma.env, cma.exec, cma.auth.tenantId, events);
+const vaultHook = (cma: VaultCtx, events: CmaWebhookEvent[]) => emitCmaWebhooks(cma.env, cma.auth.tenantId, events);
 const credentialEvent = (type: CmaWebhookEvent["type"], cred: CredentialRecord): CmaWebhookEvent => ({ type, id: cred.id, extra: { vault_id: cred.vault_id } });
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
 
@@ -134,14 +134,14 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
     if (vault.archived_at) return c.json(renderVault(vault));
     const creds = await vaultCredentials(s, vault.id, true);
     const archived = await archiveVault(s, vault);
-    vaultHook(cma, [{ type: "vault.archived", id: vault.id }, ...creds.map((cr) => credentialEvent("vault_credential.archived", cr))]);
+    await vaultHook(cma, [{ type: "vault.archived", id: vault.id }, ...creds.map((cr) => credentialEvent("vault_credential.archived", cr))]);
     return c.json(renderVault(archived));
   }));
   app.post("/v1/vaults/:id/credentials/:cid/archive", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);
     const cred = await getCredential(s, vaultParamId(c, s, "id", "vault"), vaultParamId(c, s, "cid", "credential"));
     const archived = await archiveCredential(s, cred);
-    if (!cred.archived_at) vaultHook(cma, [credentialEvent("vault_credential.archived", cred)]);
+    if (!cred.archived_at) await vaultHook(cma, [credentialEvent("vault_credential.archived", cred)]);
     return c.json(renderCredential(archived));
   }));
   app.post("/v1/vaults/:id/credentials/:cid/mcp_oauth_validate", route(WRITE, async (c, cma) => {

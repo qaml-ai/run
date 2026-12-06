@@ -15,9 +15,10 @@ import { readAlarmSources } from "./alarm-sources.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { withTimeout } from "../lib/reliable.ts";
 import { ApiError, DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS, extractApiError, type AgentConfig } from "../types.ts";
-import { MEMORY_SYNC_JOB, PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, RUN_WATCH_INTERVAL_MS } from "./shared.ts";
+import { INDEX_MODEL_SYNC_FN, MEMORY_SYNC_JOB, PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, RUN_WATCH_INTERVAL_MS } from "./shared.ts";
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist } from "./delegation.ts";
 import { deliverDueAppWebhooks } from "./delivery.ts";
+import { syncIndexedModel } from "./lifecycle.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, notifyRunWaiters, reportStalledRuns, watchableRuns } from "./runs.ts";
 import { reportAlarmJobFailure } from "./storage.ts";
 
@@ -431,6 +432,20 @@ export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): 
       // Idle browser sessions close, pending session bills retry (browser-session/manager.ts).
       const next = await t.ensurePiEngine().browserSessions().reap();
       return next !== null ? { rescheduleAt: Math.max(next, Date.now() + 1_000) } : undefined;
+    }
+    case INDEX_MODEL_SYNC_FN: {
+      const cfg = t.readConfigOrNull();
+      if (!cfg) return;
+      await syncIndexedModel(t, cfg);
+      const latest = t.readConfigOrNull();
+      if (
+        latest &&
+        latest.updatedAt > cfg.updatedAt &&
+        (latest.model !== cfg.model || (latest.keyScope ?? null) !== (cfg.keyScope ?? null))
+      ) {
+        return { rescheduleAt: Date.now() };
+      }
+      return;
     }
   }
   console.warn(`alarm job ${job.id}: unknown fn ${job.fn}; dropping it`);

@@ -640,6 +640,82 @@ describe("Managed Agents compatibility: memory stores", () => {
     );
   });
 
+  it("coordinates direct memory_* tools and /mnt/memory turn-end sync so neither clobbers the other in the same turn", async () => {
+    const store = await client.beta.memoryStores.create({ name: "Coordinated Notes" });
+    await client.beta.memoryStores.memories.create(store.id, { path: "/prefs.md", content: "initial" });
+    await client.beta.memoryStores.memories.create(store.id, { path: "/ephemeral.md", content: "temp" });
+
+    const session = await client.beta.sessions.create({
+      agent: agentId,
+      environment_id: envId,
+      resources: [{ type: "memory_store", memory_store_id: store.id }],
+    });
+    const repoId = (await v2(`/v2/agents/cma_${session.id}`)).body.repoId as string;
+
+    const turn = async (text: string) => {
+      const stream = await client.beta.sessions.events.stream(session.id);
+      await client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text }] }] });
+      return readUntilIdle(stream as never);
+    };
+    const toolResults = (events: StreamEvent[]) =>
+      events
+        .filter((e) => e.type === "agent.tool_result")
+        .map((r) => ({
+          isError: (r as { is_error?: boolean }).is_error === true,
+          text: ((r as { content?: Array<{ text?: string }> }).content ?? []).map((c) => c.text ?? "").join(""),
+        }));
+
+    // 1. File write followed by memory_write on the same path in ONE turn:
+    //    - Immediate workspace read in the same turn sees the tool write ("tool-wins").
+    //    - Turn-end reconcileMemoryMounts does NOT clobber the tool write back to "file-first".
+    const ev1 = await turn(
+      [
+        '[CALL:write {"path":"/mnt/memory/coordinated-notes/clash.md","content":"file-first"}]',
+        `[CALL:memory_write {"storeId":"${store.id}","path":"/clash.md","content":"tool-wins"}]`,
+        '[CALL:read {"path":"/mnt/memory/coordinated-notes/clash.md"}]',
+      ].join("\n"),
+    );
+    const res1 = toolResults(ev1);
+    assert.equal(res1.length, 3, JSON.stringify(res1));
+    assert.equal(res1[0]!.isError, false, res1[0]!.text);
+    assert.equal(res1[1]!.isError, false, res1[1]!.text);
+    assert.equal(res1[2]!.isError, false, res1[2]!.text);
+    assert.match(res1[2]!.text, /tool-wins/, "same-turn file read must see direct memory_write immediately");
+
+    // Also make an independent file write in turn 2 to confirm turn 1's reconcile settled cleanly without clobbering /clash.md.
+    await turn(
+      [
+        // memory_write first, then file write reverting /prefs.md back to pre-turn "initial", plus sibling file + tool writes.
+        `[CALL:memory_write {"storeId":"${store.id}","path":"/prefs.md","content":"tool-intermediate"}]`,
+        '[CALL:write {"path":"/mnt/memory/coordinated-notes/prefs.md","content":"initial"}]',
+        '[CALL:write {"path":"/mnt/memory/coordinated-notes/sibling-file.md","content":"from-file"}]',
+        `[CALL:memory_write {"storeId":"${store.id}","path":"/sibling-tool.md","content":"from-tool"}]`,
+        // File edit then memory_delete on /ephemeral.md in the same turn -> must stay deleted, never resurrected.
+        '[CALL:write {"path":"/mnt/memory/coordinated-notes/ephemeral.md","content":"edited-before-delete"}]',
+        `[CALL:memory_delete {"storeId":"${store.id}","path":"/ephemeral.md"}]`,
+      ].join("\n"),
+    );
+
+    // Wait for turn-end reconcile to push sibling-file.md into the store, then assert every single path's final truth!
+    await until("turn-end sync to push sibling-file.md", async () =>
+      (await client.beta.memoryStores.memories.list(store.id, { view: "full" })).data.some((m) => m.path === "/sibling-file.md"),
+    );
+
+    const all = (await client.beta.memoryStores.memories.list(store.id, { view: "full" })).data as Array<{ path: string; content: string }>;
+    const byPath = new Map(all.map((m) => [m.path, m.content]));
+    assert.equal(byPath.get("/clash.md"), "tool-wins", "turn-end sync must not clobber memory_write");
+    assert.equal(byPath.get("/prefs.md"), "initial", "later file write in same turn wins over earlier memory_write even when matching pre-turn content");
+    assert.equal(byPath.get("/sibling-file.md"), "from-file", "independent file write survives alongside memory_write");
+    assert.equal(byPath.get("/sibling-tool.md"), "from-tool", "independent memory_write survives alongside file write");
+    assert.equal(byPath.has("/ephemeral.md"), false, "memory_delete after file edit in same turn must not be resurrected");
+
+    assert.equal((await readRepo(repoId, "mnt/memory/coordinated-notes/clash.md")).body.content, "tool-wins");
+    assert.equal((await readRepo(repoId, "mnt/memory/coordinated-notes/prefs.md")).body.content, "initial");
+    assert.equal((await readRepo(repoId, "mnt/memory/coordinated-notes/sibling-file.md")).body.content, "from-file");
+    assert.equal((await readRepo(repoId, "mnt/memory/coordinated-notes/sibling-tool.md")).body.content, "from-tool");
+    assert.equal((await readRepo(repoId, "mnt/memory/coordinated-notes/ephemeral.md")).status, 404);
+  });
+
   it("refuses what Managed Agents refuses, and what camelRun cannot do, at attach time", async () => {
     const store = await client.beta.memoryStores.create({ name: "Same" });
     const twin = await client.beta.memoryStores.create({ name: "same!" });

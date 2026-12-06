@@ -47,6 +47,12 @@ export interface WorkspaceSetupResult {
 /** The alarm job that writes a Managed Agents session's turn to its memory stores (`syncMemoryMounts`). */
 export const MEMORY_SYNC_JOB = "camelrun_memory_sync";
 
+/** The alarm job that retries syncing `AgentDO.config` model/keyScope to `TenantDO.agents_index`. */
+export const INDEX_MODEL_SYNC_JOB = "camelrun:index_model_sync";
+export const INDEX_MODEL_SYNC_FN = "camelrun_index_model_sync";
+/** Delay before the fallback alarm retries an in-flight or failed eager model index sync. */
+export const INDEX_MODEL_SYNC_FALLBACK_MS = 5_000;
+
 export const isParentWaitSettled = (status: string): boolean =>
   status === "completed" || status === "failed" || status === "cancelled" || status === "input_required";
 

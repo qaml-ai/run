@@ -4,7 +4,8 @@ import type { Agent } from "./context.ts";
 import { ChildRunSettled } from "../pi/park-signals.ts";
 import { deliverDueParentNotifications, enqueueParentNotification, hasParentNotifications, type ParentDeliveryOutcome, type ParentNotification } from "../pi/parent-notify-outbox.ts";
 import { ApiError, type RunRecord } from "../types.ts";
-import { cmaSessionIdOfKey, cmaThreadIdOfHandle, emitCmaWebhooks } from "../compat/anthropic/webhook-events.ts";
+import { cmaSessionIdOfKey, cmaThreadIdOfHandle } from "../compat/anthropic/webhook-events.ts";
+import { armDeliveryAlarmAndDrain, enqueueCmaWebhooksInTx } from "./delivery.ts";
 import { getAgentStub, isParentWaitSettled } from "./shared.ts";
 import { materializeRunRecord } from "./runs.ts";
 
@@ -161,9 +162,11 @@ export async function deliverChildRunSettled(t: Agent, msg: {
       .exec<{ id: string }>(`SELECT id FROM children WHERE child_agent_id = ?1 ORDER BY rowid DESC LIMIT 1`, msg.childAgentId)
       .toArray()[0]?.id;
     if (handle) {
-      t.ctx.waitUntil(emitCmaWebhooks(t.env, cfg.tenantId, [
+      if (enqueueCmaWebhooksInTx(t, cfg.tenantId, [
         { type: "session.thread_idled", id: sessionId, extra: { session_thread_id: cmaThreadIdOfHandle(handle) } },
-      ]));
+      ])) {
+        await armDeliveryAlarmAndDrain(t);
+      }
     }
   }
   return result === "invalid" ? "rejected" : result;

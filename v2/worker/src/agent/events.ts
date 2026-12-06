@@ -6,9 +6,9 @@ import { randomId } from "../crypto.ts";
 import { ClientToolResult, WebhookToolCallback } from "../pi/park-signals.ts";
 import { boundedToolAnswer } from "../pi/custom-tool-parks.ts";
 import { ApiError, toApiErrorResponse, type AgentEventRecord } from "../types.ts";
-import { cmaSessionIdOfKey, cmaSessionRunEvents, emitCmaWebhooks } from "../compat/anthropic/webhook-events.ts";
+import { cmaSessionIdOfKey, cmaSessionRunEvents } from "../compat/anthropic/webhook-events.ts";
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist } from "./delegation.ts";
-import { enqueueAppWebhook, noteChannelProgress, queueChannelRunEvent } from "./delivery.ts";
+import { enqueueAppWebhook, enqueueCmaWebhooksInTx, kickDeliveryAlarmAndDrain, noteChannelProgress, queueChannelRunEvent } from "./delivery.ts";
 import { ensureWatchingActiveRun, logRunLifecycle, runActor } from "./runs.ts";
 
 /** The hibernatable-socket tag of compatibility-API streams that take `notice` frames (`notifyCompatWatchers`). */
@@ -167,7 +167,6 @@ export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: st
       ...(type === "run_completed" ? { text: data.text } : {}),
       ...(type === "run_failed" ? { error: data.error ?? { code: data.code, message: data.message } } : {}),
     }, true, true);
-    t.ctx.waitUntil(t.scheduleNextAlarm());
   } else if (
     type === "run_completed" ||
     type === "run_failed" ||
@@ -198,20 +197,38 @@ export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: st
  * (a later run refused at the same budget raises none; a changed budget arms it again), as at Anthropic.
  */
 export function raiseCmaSessionWebhooks(t: Agent, runId: string, type: string, data: Record<string, unknown>): void {
+  if (t.destroying || !t.sqlReady) return;
   const cfg = t.readConfigOrNull();
   const sessionId = cmaSessionIdOfKey(cfg?.key);
   if (!cfg || !sessionId) return;
   let { events, budgetReached } = cmaSessionRunEvents(sessionId, type, data);
   if (!events.length) return;
+  const sql = t.ctx.storage.sql;
+  let budgetMark: string | null = null;
   if (budgetReached) {
-    const sql = t.ctx.storage.sql;
     const budget = sql.exec<{ b: number | null }>("SELECT session_budget_usd AS b FROM runs WHERE id = ?1", runId).toArray()[0]?.b;
     const mark = budget == null ? "run" : String(budget);
     const prev = sql.exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = 'cma_webhook_budget_reached'").toArray()[0]?.v;
     if (prev === mark) events = events.filter((e) => e.type !== "session.budget_reached");
-    else sql.exec("INSERT INTO runtime_kv (k, v) VALUES ('cma_webhook_budget_reached', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v", mark);
+    else budgetMark = mark;
   }
-  t.ctx.waitUntil(emitCmaWebhooks(t.env, cfg.tenantId, events));
+  if (!events.length) return;
+  // Commit the outbox row and budget_reached dedupe marker atomically so the marker is never written unless
+  // the event is durably queued.
+  const write = (): boolean => {
+    const queued = enqueueCmaWebhooksInTx(t, cfg.tenantId, events);
+    if (queued && budgetMark !== null) {
+      sql.exec(
+        "INSERT INTO runtime_kv (k, v) VALUES ('cma_webhook_budget_reached', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        budgetMark,
+      );
+    }
+    return queued;
+  };
+  const queued = typeof t.ctx.storage.transactionSync === "function"
+    ? t.ctx.storage.transactionSync(write)
+    : write();
+  if (queued) kickDeliveryAlarmAndDrain(t);
 }
 
 export function findSocketForTool(t: Agent, toolName: string): WebSocket | null {

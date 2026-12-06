@@ -268,7 +268,7 @@ export interface RefreshDeps {
   fetcher?: Fetcher;
   now?: () => number;
   /** The token endpoint refused the refresh (the credential is marked for re-authorization): Managed Agents' webhook. */
-  onRefreshRefused?: (credential: { id: string; vault_id: string }) => void;
+  onRefreshRefused?: (credential: { id: string; vault_id: string }) => void | Promise<void>;
 }
 
 /** The minimal credential shape this module reads and writes (the full record is `CredentialRecord`). */
@@ -360,7 +360,7 @@ export async function refreshVaultCredential(deps: RefreshDeps, req: VaultOAuthT
     };
     deps.cas(ns, cred.id, cred.updated_at, next);
   }
-  if (refused) deps.onRefreshRefused?.({ id: cred.id, vault_id: cred.vault_id });
+  if (refused) await deps.onRefreshRefused?.({ id: cred.id, vault_id: cred.vault_id });
   return fail(refused ? "mcp_oauth_reauth_required" : "mcp_oauth_refresh_failed", cred.id, result.reason, { status: result.status, http_response: result.http });
 }
 
