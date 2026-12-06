@@ -214,6 +214,33 @@ npx wrangler deploy -c "$(step r4)" --tag "$SHA"   # main binds again; run strai
 - In the transfer itself, objects awake at a commit keep running the version they started on; new objects get the
   receiving script's version. The f3–f4 and r2–r4 windows above are the only gaps found.
 
+## Production transfer (2026-12-06)
+
+Four full `wrangler deploy`s of commit `6b87c2d06` (the PR head with main at `e81ad06df` merged in), with the configs
+from `scripts/do-split-configs.mjs`. Production deploys were paused (Deploy workflow disabled) throughout.
+
+| Step | UTC | Result |
+|---|---|---|
+| f1 main `migrations` → `exports` | 18:35:45 | main version `5565f572` |
+| f2 camelfs announces the transfer | 18:36:04 | the expected "container settings not fully applied" error; the four required secrets/vars present on `camelrun-v2-prod-camelfs` |
+| f3 main commits the transfer | 18:36:26–35 | main version `d75ef82a`; `Transferred (committed)` for both classes |
+| f4 camelfs binds the classes | done 18:36:39 | camelfs version `6ca9496b` |
+
+- The f3–f4 window was ~4 s (21 s in the rehearsal).
+- Namespaces `00277979d5be4ecbb7d106a55ae0f66a` (Lineage) and `5832dcc4c4934d4f98227d95162b5d3d` (Container) are now
+  owned by `camelrun-v2-prod-camelfs`. The container application kept its id, and the image digest
+  (`sha256:850f79c820b1…`) did not change.
+- Afterwards: health 200, 0 Worker errors and 0 Durable Object errors.
+
+Differences from the plan:
+- Step f1 needed no extra commit: it is derived from the committed end state, and f3 and f4 deployed the committed
+  `wrangler.production.jsonc` and `wrangler.production-camelfs.jsonc` verbatim, so the merge deploys what production
+  already runs.
+- "After step 4" says to rebase-merge the PR, but PRs in this repository are squash-merged. The squashed commit has the
+  same tree, so the first CI deploy after the merge redeploys the same configs. Because the PR changes
+  `v2/package.json`, that deploy also redeploys ingress, the SVG renderer and the codemode sandbox (unchanged code). It
+  does not roll out a container image (no `v2/camelfsd/` change).
+
 ## Rehearsal (2026-12-05)
 
 Throwaway Workers `dosplit-rehearsal-main-r12052152` (the real camelfs classes, a stand-in `TenantDO` and an HTTP
