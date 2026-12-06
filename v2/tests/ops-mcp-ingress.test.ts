@@ -764,6 +764,11 @@ test("ops MCP authorizes in the ingress and hands the ops-mcp Worker only the op
     { url: ENDPOINT, viewer: "operator@camelai.com", canMutate: false, adminKey: ADMIN_SECRET },
   ]);
 
+  // Wrong origin or method is rejected in the ingress; the binding is never called and no admin key is sent.
+  assert.equal((await post({ ...env, OPS_MCP: binding }, { "X-Admin-Key": ADMIN_SECRET, Origin: "https://unrelated.invalid" })).status, 403);
+  assert.equal((await ingressWorker.fetch(new Request(ENDPOINT, { method: "GET", headers: { "X-Admin-Key": ADMIN_SECRET } }), { ...env, OPS_MCP: binding })).status, 405);
+  assert.equal(seen.length, 2);
+
   // No binding: a specific 503. A failing binding: a retryable 503 that does not echo its error.
   const missing = await post(env, { "X-Admin-Key": ADMIN_SECRET });
   assert.equal(missing.status, 503);

@@ -54,6 +54,10 @@ test("scan admin MCP reaches the runtime through the ingress service binding", {
     compatibility_date: string;
     compatibility_flags?: string[];
   };
+  const opsMcpConfig = parseJsonc(readFileSync(join(root, "ops-mcp/wrangler.jsonc"), "utf8")) as {
+    compatibility_date: string;
+    compatibility_flags?: string[];
+  };
   const ingressDate = ingressConfig.compatibility_date;
 
   const runtimeName = "scan-admin-runtime-test";
@@ -92,7 +96,8 @@ test("scan admin MCP reaches the runtime through the ingress service binding", {
       // camelrun-v2-ops-mcp serves the MCP protocol after the ingress checked the bearer.
       { config: {
         name: "scan-admin-ops-mcp-test",
-        compatibilityDate: ingressDate,
+        compatibilityDate: opsMcpConfig.compatibility_date,
+        compatibilityFlags: opsMcpConfig.compatibility_flags ?? [],
         manifest: {
           mainModule: "ops-mcp.js",
           modules: { "ops-mcp.js": { type: "esm", contents: readFileSync(opsMcpBundle, "utf8") } },

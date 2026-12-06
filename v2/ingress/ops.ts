@@ -415,6 +415,16 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
     // Reading MCP reports remains available without a browser CSRF header. Tools which
     // change state separately check this capability before dispatching any mutation.
     if (isMcp) {
+      const requestOrigin = request.headers.get("Origin");
+      if (requestOrigin !== null && requestOrigin !== url.origin) {
+        return Response.json({ error: "cross_site" }, { status: 403, headers: { "Cache-Control": "no-store" } });
+      }
+      if (request.method !== "POST") {
+        return Response.json({ error: "method_not_allowed" }, {
+          status: 405,
+          headers: { Allow: "POST", "Cache-Control": "no-store" },
+        });
+      }
       if (!env.OPS_MCP) {
         return Response.json({ error: "ops_mcp_unconfigured" }, { status: 503, headers: { "Cache-Control": "no-store" } });
       }
