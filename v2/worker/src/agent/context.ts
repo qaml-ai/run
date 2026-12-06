@@ -43,12 +43,6 @@ export interface AgentInternals {
   runWaiters: Map<string, Array<(rec: RunRecord) => void>>;
   lastDreamedSeq: number;
   lastIdleCompactedSeq: number;
-  dreamFailures: number;
-  dreamFailedSeq: number;
-  dreamRetryAfter: number;
-  idleCompactionFailures: number;
-  idleCompactionFailedSeq: number;
-  idleCompactionRetryAfter: number;
   lastEventSeq: number;
   eventSeqReservedUntil: number;
   eventSeqLoaded: boolean;

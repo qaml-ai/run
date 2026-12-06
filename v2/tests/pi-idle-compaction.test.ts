@@ -770,13 +770,12 @@ export class AgentDO extends RuntimeAgentDO {
     attempts: number,
     simulateEviction = false,
     real = false,
-  ): Promise<{ alarm: number | null; lastIdleCompactedSeq: number | null; retryAfter: number; failureRow: string | null }> {
+  ): Promise<{ alarm: number | null; lastIdleCompactedSeq: number | null; job: { time: number; errors: number } | null }> {
     const self = this as any;
     if (simulateEviction) {
       self.sqlReady = false;
-      self.idleCompactionFailures = 0;
-      self.idleCompactionFailedSeq = 0;
-      self.idleCompactionRetryAfter = 0;
+      self.lastIdleCompactedSeq = 0;
+      self.alarmJobs.forget();
       self.ensureSql();
     }
     const engine = self.ensurePiEngine();
@@ -787,17 +786,51 @@ export class AgentDO extends RuntimeAgentDO {
     };
     try {
       for (let i = 0; i < attempts; i++) {
-        await self.runIdleCompactionJob({ latestAt: state.latestAt, latestSeq: state.latestSeq });
+        if (!self.alarmJobs.get("camelrun:idle-compact")) {
+          await self.alarmJobs.push({
+            id: "camelrun:idle-compact",
+            fn: "camelrun_idle_compact",
+            time: Date.now() - 1,
+            payload: { latestAt: state.latestAt, latestSeq: state.latestSeq },
+            retry: "best-effort",
+          });
+          await self.scheduleNextAlarm();
+        } else {
+          this.ctx.storage.sql.exec(
+            "UPDATE camelrun_alarm_jobs SET time = ?1 WHERE id = 'camelrun:idle-compact'",
+            Date.now() - 1,
+          );
+          self.alarmJobs.forget();
+        }
+        await this.alarm();
       }
     } finally {
       engine.runIdleCompaction = orig;
     }
-    const failureRow =
+    const job =
       this.ctx.storage.sql
-        .exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = 'maintenance_failure:idle_compact' LIMIT 1")
-        .toArray()[0]?.v ?? null;
+        .exec<{ time: number; errors: number }>(
+          "SELECT time, errors FROM camelrun_alarm_jobs WHERE id = 'camelrun:idle-compact' LIMIT 1",
+        )
+        .toArray()[0] ?? null;
     const inspected = await this.inspectIdleAlarm();
-    return { ...inspected, retryAfter: self.idleCompactionRetryAfter, failureRow };
+    return { ...inspected, job };
+  }
+
+  async runPeriodicCheck(): Promise<{ alarm: number | null; job: { time: number; errors: number } | null; periodicJob: { time: number } | null }> {
+    const self = this as any;
+    await self.runPeriodicTasks();
+    const job =
+      this.ctx.storage.sql
+        .exec<{ time: number; errors: number }>(
+          "SELECT time, errors FROM camelrun_alarm_jobs WHERE id = 'camelrun:idle-compact' LIMIT 1",
+        )
+        .toArray()[0] ?? null;
+    const periodicJob =
+      this.ctx.storage.sql
+        .exec<{ time: number }>("SELECT time FROM camelrun_alarm_jobs WHERE id = 'camelrun:periodic' LIMIT 1")
+        .toArray()[0] ?? null;
+    return { alarm: await this.ctx.storage.getAlarm(), job, periodicJob };
   }
 }
 
@@ -819,12 +852,12 @@ export default {
       const stub = env.AGENT_DO.get(env.AGENT_DO.idFromName(agentId));
       return Response.json(await stub.simulateCompactionFailures(count, evict, real));
     }
-    const match = url.pathname.match(/^\\/_test\\/agent\\/([^/]+)\\/(inspect|alarm)$/);
+    const match = url.pathname.match(/^\\/_test\\/agent\\/([^/]+)\\/(inspect|alarm|periodic)$/);
     if (match) {
       const agentId = decodeURIComponent(match[1]!);
       const action = match[2]!;
       const stub = env.AGENT_DO.get(env.AGENT_DO.idFromName(agentId));
-      const data = action === "alarm" ? await stub.triggerAlarmNow() : await stub.inspectIdleAlarm();
+      const data = action === "alarm" ? await stub.triggerAlarmNow() : action === "periodic" ? await stub.runPeriodicCheck() : await stub.inspectIdleAlarm();
       return Response.json(data);
     }
     return app.fetch(request, env, ctx);
@@ -1371,10 +1404,10 @@ export default {
   });
 
   // =========================================================================
-  // 6. Repeated idle-compaction errors back off exponentially instead of
-  //    spinning every 250ms, and stop retrying a poison seq after 5 failures.
+  // 6. Repeated idle-compaction errors back off exponentially via AlarmJobs
+  //    instead of spinning every 250ms, and stop retrying a poison seq after 5 failures.
   // =========================================================================
-  await t.test("6. failing idle compaction backs off >=60s and skips poison seq after 5 failures", async () => {
+  await t.test("6. failing idle compaction backs off via AlarmJobs and skips poison seq after 5 failures", async () => {
     const upsert = await api("/v2/agents/idle-backoff", {
       method: "PUT",
       body: JSON.stringify({
@@ -1390,33 +1423,48 @@ export default {
     });
     assert.equal(r1.status, 200);
 
-    // First failure: alarm must back off >= 60s (never 250ms spin), marker stays unset, and failure state persists.
+    // First failure: AlarmJobs backs off 30s (never 250ms spin), marker stays unset, and durable errors=1 persists.
     const started = Date.now();
     const first = (await (
       await mf.dispatchFetch(`http://worker.test/_test/agent/${encodeURIComponent(agentId)}/fail-compact?attempts=1`)
-    ).json()) as { alarm: number | null; lastIdleCompactedSeq: number | null; retryAfter: number; failureRow: string | null };
+    ).json()) as { alarm: number | null; lastIdleCompactedSeq: number | null; job: { time: number; errors: number } | null };
     assert.equal(first.lastIdleCompactedSeq, null);
-    assert.ok(first.alarm !== null && first.alarm >= started + 55_000, `expected >=60s alarm backoff, got alarm=${first.alarm} now=${started}`);
-    assert.ok(first.failureRow, "expected maintenance_failure:idle_compact persisted in runtime_kv");
-    assert.equal((JSON.parse(first.failureRow) as { failures: number }).failures, 1);
+    assert.ok(first.job, "expected camelrun:idle-compact persisted in camelrun_alarm_jobs");
+    assert.equal(first.job.errors, 1);
+    assert.ok(
+      first.alarm !== null && first.alarm >= started + 25_000 && first.alarm <= started + 45_000,
+      `expected ~30s 1st AlarmJobs backoff, got alarm=${first.alarm} now=${started}`,
+    );
 
-    // Simulate DO eviction between alarms, then 2nd failure: backoff escalates to 5m (not reset to 60s).
+    // Even after idleSeconds elapses, runPeriodicTasks + scheduleNextAlarm must NOT re-push (resetting errors) or arm camelrun:periodic.
+    await sleep(1_100);
+    const antiSpin = (await (
+      await mf.dispatchFetch(`http://worker.test/_test/agent/${encodeURIComponent(agentId)}/periodic`)
+    ).json()) as { alarm: number | null; job: { time: number; errors: number } | null; periodicJob: { time: number } | null };
+    assert.equal(antiSpin.periodicJob, null, "scheduleNextAlarm must not arm camelrun:periodic while camelrun:idle-compact owns matching seq");
+    assert.equal(antiSpin.job?.errors, 1, "runPeriodicTasks must not re-push camelrun:idle-compact and reset errors=0");
+    assert.equal(antiSpin.alarm, first.alarm, "alarm backoff time must stay untouched");
+
+    // Simulate DO eviction between alarms, then 2nd failure: AlarmJobs backoff escalates to 60s (30s * 2^1).
     const evictedStarted = Date.now();
     const second = (await (
       await mf.dispatchFetch(`http://worker.test/_test/agent/${encodeURIComponent(agentId)}/fail-compact?attempts=1&evict=1`)
-    ).json()) as { alarm: number | null; lastIdleCompactedSeq: number | null; retryAfter: number; failureRow: string | null };
+    ).json()) as { alarm: number | null; lastIdleCompactedSeq: number | null; job: { time: number; errors: number } | null };
     assert.equal(second.lastIdleCompactedSeq, null);
-    assert.ok(second.failureRow, "expected maintenance_failure:idle_compact updated in runtime_kv");
-    assert.equal((JSON.parse(second.failureRow) as { failures: number }).failures, 2);
-    assert.ok(second.alarm !== null && second.alarm >= evictedStarted + 290_000, `expected >=5m 2nd backoff after eviction, got alarm=${second.alarm} now=${evictedStarted}`);
+    assert.ok(second.job, "expected camelrun:idle-compact updated in camelrun_alarm_jobs");
+    assert.equal(second.job.errors, 2);
+    assert.ok(
+      second.alarm !== null && second.alarm >= evictedStarted + 55_000 && second.alarm <= evictedStarted + 75_000,
+      `expected ~60s 2nd AlarmJobs backoff after eviction, got alarm=${second.alarm} now=${evictedStarted}`,
+    );
 
-    // 3 more consecutive failures (5 total): advances last_idle_compacted_seq and clears failureRow.
+    // 3 more consecutive failures (5 total): advances last_idle_compacted_seq and deletes camelrun:idle-compact.
     const fifth = (await (
       await mf.dispatchFetch(`http://worker.test/_test/agent/${encodeURIComponent(agentId)}/fail-compact?attempts=3`)
-    ).json()) as { alarm: number | null; lastIdleCompactedSeq: number | null; retryAfter: number; failureRow: string | null };
+    ).json()) as { alarm: number | null; lastIdleCompactedSeq: number | null; job: { time: number; errors: number } | null };
     assert.ok(fifth.lastIdleCompactedSeq !== null && fifth.lastIdleCompactedSeq > 0, "5th failure must mark seq handled to stop spin loop");
-    assert.equal(fifth.failureRow, null, "expected maintenance_failure:idle_compact deleted after poison seq skipped");
-    assert.equal(fifth.retryAfter, 0);
+    assert.equal(fifth.job, null, "expected camelrun:idle-compact deleted after poison seq skipped");
+    assert.equal(fifth.alarm, null);
   });
 
   await t.test("6b. a failed summary is an error: idle compaction retries its sequence, manual compaction answers 502, a no-op still succeeds (#1440)", async () => {
@@ -1439,11 +1487,11 @@ export default {
       const started = Date.now();
       const idle = (await (
         await mf.dispatchFetch(`http://worker.test/_test/agent/${encodeURIComponent(agentId)}/fail-compact?attempts=1&real=1`)
-      ).json()) as { alarm: number | null; lastIdleCompactedSeq: number | null; failureRow: string | null };
+      ).json()) as { alarm: number | null; lastIdleCompactedSeq: number | null; job: { time: number; errors: number } | null };
       assert.equal(idle.lastIdleCompactedSeq, null, "the sequence is not marked handled");
-      assert.ok(idle.failureRow, "the failure is recorded for the maintenance backoff");
-      assert.equal((JSON.parse(idle.failureRow) as { failures: number }).failures, 1);
-      assert.ok(idle.alarm !== null && idle.alarm >= started + 55_000, `retried after the backoff, alarm=${idle.alarm}`);
+      assert.ok(idle.job, "the failure is recorded on the alarm job for backoff");
+      assert.equal(idle.job.errors, 1);
+      assert.ok(idle.alarm !== null && idle.alarm >= started + 25_000, `retried after the backoff, alarm=${idle.alarm}`);
 
       // The same failure from POST /compact is an error, not 200 with an empty summary.
       const manual = await api("/v2/agents/idle-model-fails/compact", { method: "POST", body: JSON.stringify({}) });
