@@ -500,6 +500,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
     "list_agents",
     "get_agent",
     "upsert_agent",
+    "start_agent",
     "configure_agent",
     "fork_agent",
     "delete_agent",

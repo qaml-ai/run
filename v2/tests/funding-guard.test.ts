@@ -277,6 +277,30 @@ test("capChangeEffect and computeFundingHeadroom name what a cap would refuse", 
   assert.equal(capChangeEffect(fresh, { monthlyCapUsd: 5 }, false, false, now).requiresConfirmation, false, "real headroom, no rate: no confirm");
 });
 
+test("funding status counts the starter credit: a new account on it is ok, not '$0.00, refused'", () => {
+  const now = Date.parse("2026-12-10T12:00:00Z");
+  const base = {
+    tenantId: "tnt_new", billingMode: "prepaid" as const, configuredFirstParty: false, operator: false, hardMonthlyCap: false,
+    balanceUsd: 0, monthlyCapUsd: 0, monthSpendUsd: 0, todaySpendUsd: 0, trailingDailyUsd: 0, now,
+  };
+  const fresh = computeFundingHeadroom({ ...base, starterCreditUsd: 1, starterCreditModel: "azure/gpt-6-luna" });
+  assert.equal(fresh.status, "ok");
+  assert.deepEqual(fresh.reasons, []);
+  assert.equal(fresh.starterCreditUsd, 1);
+  assert.equal(fresh.funding, "starter credit $1.00 (default model azure/gpt-6-luna only); balance $0.00");
+  const spent = computeFundingHeadroom({ ...base, starterCreditUsd: 0, starterCreditModel: "azure/gpt-6-luna" });
+  assert.equal(spent.status, "warn");
+  assert.equal(spent.funding, "balance $0.00, refused");
+  assert.match(spent.reasons.join(" "), /refused with insufficient_credits/);
+  const paying = computeFundingHeadroom({ ...base, balanceUsd: 5, starterCreditUsd: 0.25, starterCreditModel: "azure/gpt-6-luna" });
+  assert.equal(paying.funding, "balance $5.00 + starter credit $0.25 (default model azure/gpt-6-luna only)");
+  const operator = computeFundingHeadroom({ ...base, operator: true, starterCreditUsd: 1, starterCreditModel: "azure/gpt-6-luna" });
+  assert.equal(operator.status, "blocked", "an operator tenant on prepaid with no cash still pages");
+  assert.match(operator.reasons.join(" "), /only the starter credit \$1\.00/);
+  const internal = computeFundingHeadroom({ ...base, billingMode: "internal", starterCreditUsd: 1 });
+  assert.equal(internal.funding, "internal billing (never refused for balance)");
+});
+
 test("an agent run refused at admission (before any run row) writes funding_blocked", async t => {
   const { env, points, alerts, ctx } = await setup(t, { cash: 0 });
   const engine = new PiAgentEngine({ ctx, env, alarmJobs: {}, isDestroying: () => false, scheduleNextAlarm: () => {}, failRunsForCrashLoop: () => {} } as never);

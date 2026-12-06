@@ -34,6 +34,13 @@ async function newAccount(stack: Stack, email: string, ip: string): Promise<stri
   return ((await minted.json()) as { token: string }).token;
 }
 
+/** How many v2 agents the account has (each facade session runs on one). */
+async function v2AgentCount(stack: Stack, apiKey: string): Promise<number> {
+  const res = await stack.ingress("/v2/agents?limit=1", { headers: { Authorization: `Bearer ${apiKey}` } });
+  assert.equal(res.status, 200, await res.clone().text());
+  return ((await res.json()) as { total: number }).total;
+}
+
 async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, what: string, ms = 60_000): Promise<T> {
   const deadline = Date.now() + ms;
   let last: T;
@@ -65,23 +72,27 @@ test("onboarding: first agent and session through the Claude Managed Agents and 
     const reply = events.find((e) => e.type === "agent.message")!;
     assert.match(JSON.stringify(reply.content), /luna ok: .*hello from managed agents/);
 
-    // Claude on platform credit needs credit the starter grant does not give: refused with a 402 that says what to
-    // do (production has the platform Anthropic key, so it is credit, not a missing key), before any work starts.
+    // Claude on platform credit needs credit the starter grant does not give: the session create is refused with the
+    // run's own 402, saying what to do (production has the platform Anthropic key, so it is credit, not a missing key),
+    // before the session or its agent exists, not on the first message.
     const claude = await client.beta.agents.create({ name: "claude-agent", model: "claude-haiku-5-5", system: "x" } as never);
-    let refusal: { status?: number; message?: string } | null = null;
-    try {
-      const s = await client.beta.sessions.create({ agent: claude.id, environment_id: environment.id } as never);
-      await client.beta.sessions.events.send(s.id, { events: [{ type: "user.message", content: [{ type: "text", text: "hi" }] }] } as never);
-      const evs = await until(async () => ((await client.beta.sessions.events.list(s.id, { limit: 1000 } as never)).data ?? []) as unknown as Array<Record<string, any>>,
-        (list) => list.some((e) => e.type === "session.error" || e.type === "agent.message"), "claude without credit");
-      const failed = evs.find((e) => e.type === "session.error");
-      assert.ok(failed, `a session.error explains the refusal: ${JSON.stringify(evs.map((e) => e.type))}`);
-      refusal = { status: 402, message: JSON.stringify(failed.error) };
-    } catch (error) {
-      refusal = error as { status?: number; message?: string };
-    }
-    assert.equal(refusal?.status, 402, String(refusal?.message));
-    assert.match(String(refusal?.message), /insufficient_credits.*add your own provider key \(BYOK\); your starter credit still covers agent time and VM/);
+    const agentsBefore = await v2AgentCount(stack, apiKey);
+    const refusal = await client.beta.sessions.create({ agent: claude.id, environment_id: environment.id } as never).then(
+      (s) => assert.fail(`session ${JSON.stringify(s)} was created for a model the account cannot pay for`),
+      (error: unknown) => error as { status?: number; message?: string },
+    );
+    assert.equal(refusal.status, 402, String(refusal.message));
+    assert.match(String(refusal.message), /insufficient_credits.*add your own provider key \(BYOK\); your starter credit still covers agent time and VM/);
+    assert.equal(await v2AgentCount(stack, apiKey), agentsBefore, "a refused session create leaves no agent behind");
+    // With its own Anthropic key (BYOK) the account can run Claude: the same session create succeeds (no message is
+    // sent, so nothing reaches the key's host).
+    const byok = await stack.ingress("/v2/providers/anthropic", {
+      method: "PUT", headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ apiKey: "sk-ant-onboarding-byok", baseUrl: "https://byok-anthropic.invalid" }),
+    });
+    assert.ok(byok.status === 200 || byok.status === 201, await byok.clone().text());
+    const byokSession = await client.beta.sessions.create({ agent: claude.id, environment_id: environment.id } as never);
+    assert.match(byokSession.id, /^sesn_/);
     assert.equal(stack.unexpectedOutbound.length, 0, stack.unexpectedOutbound.join("\n"));
   });
 
@@ -100,14 +111,21 @@ test("onboarding: first agent and session through the Claude Managed Agents and 
     assert.equal(last.role, "assistant", JSON.stringify(items));
     assert.match(last.content[0].text, /luna ok: .*hello from openai agents/);
 
-    // An OpenAI model on platform credit with only the starter grant: refused with a reason.
+    // An OpenAI model on platform credit with only the starter grant: the session create is refused with a 402 and a
+    // reason, and leaves no session and no agent behind (with or without a first input).
     const gpt = await agents.create({ model: "gpt-5.5", name: "gpt-agent" });
-    const refused = await agents.sessions.create({ agent_id: gpt.id, environment: { type: "none" }, input: "hi" }).then(
-      async (s) => ({ session: await until(() => agents.sessions.retrieve(s.id), (x) => (x.status as string) !== "running" && (x.status as string) !== "queued", "gpt without credit"), error: null as unknown }),
-      (error: unknown) => ({ session: null, error }),
-    );
-    const text = JSON.stringify(refused.error ?? refused.session);
-    assert.match(text, /insufficient_credits|Add credits/, text);
+    const agentsBefore = await v2AgentCount(stack, apiKey);
+    const sessionsBefore = (await agents.sessions.list()).data.length;
+    for (const input of ["hi", undefined]) {
+      const refused = await agents.sessions.create({ agent_id: gpt.id, environment: { type: "none" }, ...(input ? { input } : {}) }).then(
+        (s) => assert.fail(`session ${s.id} was created for a model the account cannot pay for`),
+        (error: unknown) => error as { status?: number; message?: string },
+      );
+      assert.equal(refused.status, 402, String(refused.message));
+      assert.match(String(refused.message), /Add credits|BYOK/, String(refused.message));
+    }
+    assert.equal(await v2AgentCount(stack, apiKey), agentsBefore, "a refused session create leaves no agent behind");
+    assert.equal((await agents.sessions.list()).data.length, sessionsBefore, "nor a session");
     assert.equal(stack.unexpectedOutbound.length, 0, stack.unexpectedOutbound.join("\n"));
   });
 });

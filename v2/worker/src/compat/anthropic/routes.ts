@@ -143,6 +143,7 @@ import { bindingOf, prefixBinding, registerVaultRoutes, sessionVaultIds, vaultBi
 import { MAX_EGRESS_SECRETS, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
 import { ensureSandboxEnvironment } from "../../camelfs/environments.ts";
+import { assertSetupFunding } from "../../setup-funding.ts";
 
 export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
 
@@ -2975,7 +2976,10 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       ...(sandbox ? { sandbox } : {}),
       ...(memoryStores.length > 0 ? { memoryStores } : {}),
     };
-    let roster: SessionRosterEntry[] | undefined;
+    // A model this account cannot pay for (no cash, not the starter credit's model, no key of its own) is refused now,
+    // with the run's own 402, before the session, its agent or anything else exists.
+    await assertSetupFunding(cma.env, cma.auth.tenantId, String(config.model ?? ""), { surface: "cma_session_create", keyScope: config.keyScope ?? null });
+      let roster: SessionRosterEntry[] | undefined;
     if (delegates(snapshot.multiagent as Json | null)) {
       if (sandbox) {
         throw notSupported(

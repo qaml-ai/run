@@ -17,6 +17,7 @@ import { Hono, type Context } from "hono";
 import { routePath } from "hono/route";
 import { noteCompatError, noteCompatTenant, recordCompatRequest } from "../request-analytics.ts";
 import { getAgentStub } from "../../agent/shared.ts";
+import { assertSetupFunding } from "../../setup-funding.ts";
 import { MAX_PARKED_RESULT_BYTES } from "../../pi/custom-tool-parks.ts";
 import { CamelFsClient } from "../../camelfs.ts";
 import { modelImageInput } from "../../pi/models.ts";
@@ -2000,6 +2001,8 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
     const existing = (await docGet(ctx, KIND_SESSION, idemId)) as SessionDoc | null;
     if (existing) return replay(existing);
   }
+  // A model this account cannot pay for is refused before the session or its agent exists (`setup-funding.ts`).
+  await assertSetupFunding(c.env, creds.tenantId, camelModel(doc.config.model), { surface: "openai_session_create" });
   const camelAgentId = spare ?? freshAgentId;
   doc.camel.agentId = camelAgentId;
   const format = doc.config.text.format;
@@ -2035,7 +2038,8 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
       throw new OpenAICompatError(503, "server_error", "An earlier create with this Idempotency-Key failed and is still being removed. Retry shortly.", "idempotent_create_in_progress");
     }
     // The document is written with the agent's index row: if the agent's object refused its config or its first turn,
-    // the session does not exist.
+    // the session does not exist, and neither does the agent indexed for it (its key is this session's own).
+    if (api?.code !== "agent_exists") await v2(ctx, "DELETE", `/v2/agents/${encodeURIComponent(doc.camel.key)}`).catch(() => {});
     await tenant.compatDelete(ns(KIND_SESSION), doc.id).catch(() => false);
     if (api?.code === "agent_exists") throw new OpenAICompatError(409, "conflict_error", `Session '${doc.id}' already exists.`, "session_exists");
     throw err;
@@ -2102,6 +2106,7 @@ async function createSessionSlow(ctx: Ctx, c: C): Promise<Response> {
       });
     }
   }
+  await assertSetupFunding(ctx.env, ctx.auth.tenantId, camelModel(draft.config.model), { surface: "openai_session_create" });
   const doc = await createSessionDoc(ctx, body, idemId ? { id: idemId } : undefined);
   let files: RunFile[] = [];
   try {
@@ -2130,7 +2135,13 @@ async function createSessionSlow(ctx: Ctx, c: C): Promise<Response> {
     });
   }
   if (prompt !== null) {
-    await startTurn(ctx, doc, await readState(ctx, doc), prompt, idem, files);
+    try {
+      await startTurn(ctx, doc, await readState(ctx, doc), prompt, idem, files);
+    } catch (err) {
+      // A first turn that cannot start: the session and its agent do not exist.
+      await removeSession(ctx, doc);
+      throw err;
+    }
     await saveSession(ctx, doc);
   }
   return Response.json(renderSession(doc, await readState(ctx, doc)));
