@@ -39,7 +39,8 @@ export function monthlyCapEnforced(billing: PlatformBilling | null | undefined, 
 /**
  * Only call for platform-billed work. Media and voice omit model to require cash.
  *
- * Prepaid tenants need cash (or Luna starter credit) and headroom under their monthly cap. Internal tenants
+ * Prepaid tenants need cash (or, for Luna only, starter credit; BYOK runs use starter credit for agent time and VM,
+ * see `assertByokInfraFunds`) and headroom under their monthly cap. Internal tenants
  * (`isInternalBilling`) are never refused for balance, and their cap only alerts unless an operator made it hard.
  */
 export function assertPlatformFunds(billing: PlatformBilling | null, model?: string, configuredFirstParty = false): number {
@@ -55,6 +56,16 @@ export function assertPlatformFunds(billing: PlatformBilling | null, model?: str
   const starter = billing?.starterCreditUsd ?? 0;
   const available = cash + (isStarterCreditModel(model) ? starter : 0);
   if (available > 0) return Math.min(available, monthlyRemaining);
-  const reason = starter > 0 ? `Starter credit covers only ${STARTER_CREDIT_MODEL}.` : "Tenant balance is exhausted.";
-  throw new ApiError(402, "insufficient_credits", `${reason} Add credits or configure a BYOK provider key.`);
+  throw new ApiError(402, "insufficient_credits", starter > 0
+    ? starterCreditRefusal()
+    : "Tenant balance is exhausted. Add credits or configure a BYOK provider key.");
+}
+
+/**
+ * The refusal for a platform-billed model other than Luna while only starter credit is left. It names the free
+ * path: on the tenant's own provider key (any provider) the starter credit still pays for agent time and VM.
+ */
+export function starterCreditRefusal(): string {
+  return `Starter credit covers ${STARTER_CREDIT_MODEL} on our keys. To use other models free of model charges, ` +
+    "add your own provider key (BYOK); your starter credit still covers agent time and VM. Or add credits to use this model on our keys.";
 }

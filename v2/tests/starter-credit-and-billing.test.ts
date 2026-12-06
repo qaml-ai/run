@@ -574,7 +574,7 @@ test("a starter account can use its explicit default with BYOK and spend starter
   });
   const run = () => agent.startRun({ prompt: "hello", wait: true });
   await assert.rejects(run, (error: unknown) => error instanceof ApiError && error.code === "insufficient_credits"
-    && error.message.includes(`Starter credit covers only ${STARTER_CREDIT_MODEL}`));
+    && error.message.includes(`Starter credit covers ${STARTER_CREDIT_MODEL} on our keys`));
   assert.equal(upstream.mock.callCount(), 0);
 
   const settle = t.mock.method(tenant, "settleUsage");
@@ -736,6 +736,26 @@ test("BYOK draws infra credit, OpenRouter draws cash, and platform Luna spills o
   assert.equal(billing.recent.find(row => row.refId === "luna")?.amountUsd, -0.5);
 });
 
+test("BYOK on any provider draws starter credit after infra credit, then cash, never below zero", async t => {
+  const { db, tenant, settle } = await setup(t);
+  // Infra credit spent: starter credit funds BYOK agent time and VM for any model on the tenant's own key.
+  await tenant.grantInfraCredit({ amountUsd: -5, refId: "spend-infra", note: null });
+  assert.equal((await tenant.getInfraCredit())?.remainingUsd, 0);
+  await settle("or", 0.25, "openrouter/anthropic/claude-haiku-5.5", true);
+  await settle("or", 0.25, "openrouter/anthropic/claude-haiku-5.5", true);
+  await settle("ant", 0.5, "anthropic/claude-sonnet-5-5", true);
+  let billing = await tenant.getBillingPage({ limit: 50 });
+  assert.equal(billing.starterCreditUsd, 0.25);
+  assert.equal(billing.balanceUsd, 0);
+  assert.equal(billing.monthSpendUsd, 0.75, "starter-covered BYOK infra is metered as spend");
+  // Exhausting the starter credit clamps at zero cash: BYOK never drives the balance negative.
+  await settle("bedrock", 1, "bedrock/anthropic.claude-sonnet-5-5", true);
+  billing = await tenant.getBillingPage({ limit: 50 });
+  assert.equal(billing.starterCreditUsd, 0);
+  assert.equal(billing.balanceUsd, 0);
+  assert.equal(db.prepare("SELECT SUM(amount_usd) AS drawn FROM starter_credit_refs WHERE kind='usage'").get()?.drawn, 1);
+});
+
 test("billing includes every recent model and sums only the current UTC month", async t => {
   const { db, tenant } = await setup(t);
   t.mock.method(Date, "now", () => Date.UTC(2026, 2, 1));
@@ -764,7 +784,7 @@ test("agent spend keeps starter and BYOK cash semantics and leaves pre-split usa
   const agentId = "agt_billing";
   const input = { agentId, inputTokens: 13, outputTokens: 3, cacheReadTokens: 2, vmMs: 5, agentMs: 7 };
   await tenant.settleUsage({ ...input, refId: "starter", model: STARTER_CREDIT_MODEL, costUsd: 0.75 });
-  // $10 of infra, with $5 in infra credit and only $2 in cash.
+  // $10 of infra, with $5 in infra credit, the $0.25 of starter credit Luna left, and only $2 in cash.
   const byok = { ...input, refId: "byok", model: "own/key", costUsd: 10, byok: true };
   await tenant.settleUsage(byok);
   await tenant.settleUsage(byok);
@@ -774,9 +794,9 @@ test("agent spend keeps starter and BYOK cash semantics and leaves pre-split usa
   assert.equal(otherAgents, null);
   assert.deepEqual(unattributed, { cost: 0.45, responses: 3, input: 0, output: 0, vmMs: 0, agentMs: 0 });
   assert.equal(agents.length, 1);
-  assert.equal(agents[0].cost, 2.75);
+  assert.equal(agents[0].cost, 3);
   assert.deepEqual(agents[0].models.map(m => [m.model, m.kind, m.cost]), [
-    ["own/key", "turn", 2], [STARTER_CREDIT_MODEL, "turn", 0.75], ["image:free", "image", 0],
+    ["own/key", "turn", 2.25], [STARTER_CREDIT_MODEL, "turn", 0.75], ["image:free", "image", 0],
   ]);
   assert.deepEqual(await tenant.getAgentUsageDays(agentId, 1), (await tenant.getUsageDays(1)).filter(row => row.model !== "legacy"));
 });
