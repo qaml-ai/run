@@ -2483,11 +2483,11 @@
    "tag": "v7.71.0",
    "commit": "25a69e7b316de4f171dfbd941cb01f0185a74d53",
    "totals": {
-    "pass": 88,
+    "pass": 99,
     "fail": 0,
-    "unsupported": 19,
+    "unsupported": 8,
     "total": 107,
-    "percent": 82.2
+    "percent": 92.5
    },
    "resources": {
     "agents": {
@@ -2547,18 +2547,18 @@
      "percent": 0
     },
     "memory_stores": {
-     "pass": 0,
+     "pass": 5,
      "fail": 0,
-     "unsupported": 5,
+     "unsupported": 0,
      "total": 5,
-     "percent": 0
+     "percent": 100
     },
     "memory_stores.notes": {
-     "pass": 0,
+     "pass": 6,
      "fail": 0,
-     "unsupported": 6,
+     "unsupported": 0,
      "total": 6,
-     "percent": 0
+     "percent": 100
     },
     "sessions": {
      "pass": 8,
@@ -3066,7 +3066,10 @@
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "retrieve",
      "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: GET /agents/history_stores/store_id. camelRun serves the OpenAI Agents API (beta agents=v1) here.)"
+     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: GET /agents/history_stores/<id>. camelRun serves the OpenAI Agents API (beta agents=v1) here.)",
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.historyStores.update#update",
@@ -3075,7 +3078,10 @@
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "update",
      "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: POST /agents/history_stores/store_id. camelRun serves the OpenAI Agents API (beta agents=v1) here.)"
+     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: POST /agents/history_stores/<id>. camelRun serves the OpenAI Agents API (beta agents=v1) here.)",
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.historyStores.list#list",
@@ -3105,7 +3111,10 @@
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "delete",
      "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: DELETE /agents/history_stores/store_id. camelRun serves the OpenAI Agents API (beta agents=v1) here.)"
+     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: DELETE /agents/history_stores/<id>. camelRun serves the OpenAI Agents API (beta agents=v1) here.)",
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.historyStores.sessions.list#list",
@@ -3114,7 +3123,10 @@
      "file": "tests/api-resources/beta/agents/history-stores/sessions.test.ts",
      "test": "list",
      "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: GET /agents/history_stores/store_id/sessions. camelRun serves the OpenAI Agents API (beta agents=v1) here.)"
+     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: GET /agents/history_stores/<id>/sessions. camelRun serves the OpenAI Agents API (beta agents=v1) here.)",
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.historyStores.sessions.list#list-request-options-and-params-are-passed-correctly",
@@ -3123,8 +3135,9 @@
      "file": "tests/api-resources/beta/agents/history-stores/sessions.test.ts",
      "test": "list: request options and params are passed correctly",
      "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: GET /agents/history_stores/store_id/sessions. camelRun serves the OpenAI Agents API (beta agents=v1) here.)",
+     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: GET /agents/history_stores/<id>/sessions. camelRun serves the OpenAI Agents API (beta agents=v1) here.)",
      "substitutions": [
+      "arg: store_id → <memory_store>",
       "page: \"page\" left out"
      ]
     },
@@ -3134,8 +3147,7 @@
      "resource": "memory_stores",
      "file": "tests/api-resources/beta/agents/memory-stores/memory-stores.test.ts",
      "test": "create",
-     "status": "unsupported",
-     "reason": "OpenAI memory stores and notes (added in openai 7.70.0) are not implemented yet. (404 not_found_error: No agent found with id 'memory_stores'.)"
+     "status": "pass"
     },
     {
      "id": "beta.agents.memoryStores.retrieve#retrieve",
@@ -3143,8 +3155,10 @@
      "resource": "memory_stores",
      "file": "tests/api-resources/beta/agents/memory-stores/memory-stores.test.ts",
      "test": "retrieve",
-     "status": "unsupported",
-     "reason": "OpenAI memory stores and notes (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: GET /agents/memory_stores/store_id. camelRun serves the OpenAI Agents API (beta agents=v1) here.)"
+     "status": "pass",
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.memoryStores.update#update",
@@ -3152,8 +3166,10 @@
      "resource": "memory_stores",
      "file": "tests/api-resources/beta/agents/memory-stores/memory-stores.test.ts",
      "test": "update",
-     "status": "unsupported",
-     "reason": "OpenAI memory stores and notes (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: POST /agents/memory_stores/store_id. camelRun serves the OpenAI Agents API (beta agents=v1) here.)"
+     "status": "pass",
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.memoryStores.list#list",
@@ -3161,8 +3177,8 @@
      "resource": "memory_stores",
      "file": "tests/api-resources/beta/agents/memory-stores/memory-stores.test.ts",
      "test": "list",
-     "status": "unsupported",
-     "reason": "OpenAI memory stores and notes (added in openai 7.70.0) are not implemented yet. (404 not_found_error: No agent found with id 'memory_stores'.)"
+     "status": "pass",
+     "checked": 9
     },
     {
      "id": "beta.agents.memoryStores.list#list-request-options-and-params-are-passed-correctly",
@@ -3170,8 +3186,8 @@
      "resource": "memory_stores",
      "file": "tests/api-resources/beta/agents/memory-stores/memory-stores.test.ts",
      "test": "list: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "OpenAI memory stores and notes (added in openai 7.70.0) are not implemented yet. (404 not_found_error: No agent found with id 'memory_stores'.)",
+     "status": "pass",
+     "checked": 1,
      "substitutions": [
       "page: \"page\" left out"
      ]
@@ -3182,9 +3198,9 @@
      "resource": "memory_stores.notes",
      "file": "tests/api-resources/beta/agents/memory-stores/notes.test.ts",
      "test": "create: only required params",
-     "status": "unsupported",
-     "reason": "OpenAI memory stores and notes (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: POST /agents/memory_stores/store_id/notes. camelRun serves the OpenAI Agents API (beta agents=v1) here.)",
+     "status": "pass",
      "substitutions": [
+      "arg: store_id → <memory_store>",
       "path: \"path\" → \"/workspace/data\""
      ]
     },
@@ -3194,8 +3210,11 @@
      "resource": "memory_stores.notes",
      "file": "tests/api-resources/beta/agents/memory-stores/notes.test.ts",
      "test": "retrieve: only required params",
-     "status": "unsupported",
-     "reason": "OpenAI memory stores and notes (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: GET /agents/memory_stores/store_id/notes/note_id. camelRun serves the OpenAI Agents API (beta agents=v1) here.)"
+     "status": "pass",
+     "substitutions": [
+      "arg: note_id → <memory_note>",
+      "store_id: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.memoryStores.notes.update#update-only-required-params",
@@ -3203,8 +3222,12 @@
      "resource": "memory_stores.notes",
      "file": "tests/api-resources/beta/agents/memory-stores/notes.test.ts",
      "test": "update: only required params",
-     "status": "unsupported",
-     "reason": "OpenAI memory stores and notes (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: POST /agents/memory_stores/store_id/notes/note_id. camelRun serves the OpenAI Agents API (beta agents=v1) here.)"
+     "status": "pass",
+     "substitutions": [
+      "arg: note_id → <memory_note>",
+      "store_id: store_id → <memory_store>",
+      "expected_revision: 0 → 1"
+     ]
     },
     {
      "id": "beta.agents.memoryStores.notes.list#list",
@@ -3212,8 +3235,11 @@
      "resource": "memory_stores.notes",
      "file": "tests/api-resources/beta/agents/memory-stores/notes.test.ts",
      "test": "list",
-     "status": "unsupported",
-     "reason": "OpenAI memory stores and notes (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: GET /agents/memory_stores/store_id/notes. camelRun serves the OpenAI Agents API (beta agents=v1) here.)"
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.memoryStores.notes.list#list-request-options-and-params-are-passed-correctly",
@@ -3221,9 +3247,10 @@
      "resource": "memory_stores.notes",
      "file": "tests/api-resources/beta/agents/memory-stores/notes.test.ts",
      "test": "list: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "OpenAI memory stores and notes (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: GET /agents/memory_stores/store_id/notes. camelRun serves the OpenAI Agents API (beta agents=v1) here.)",
+     "status": "pass",
+     "checked": 1,
      "substitutions": [
+      "arg: store_id → <memory_store>",
       "after: \"after\" left out"
      ]
     },
@@ -3233,8 +3260,12 @@
      "resource": "memory_stores.notes",
      "file": "tests/api-resources/beta/agents/memory-stores/notes.test.ts",
      "test": "delete: only required params",
-     "status": "unsupported",
-     "reason": "OpenAI memory stores and notes (added in openai 7.70.0) are not implemented yet. (404 invalid_request_error: Unknown route: DELETE /agents/memory_stores/store_id/notes/note_id. camelRun serves the OpenAI Agents API (beta agents=v1) here.)"
+     "status": "pass",
+     "substitutions": [
+      "arg: note_id → <memory_note>",
+      "store_id: store_id → <memory_store>",
+      "expected_revision: 0 → 1"
+     ]
     },
     {
      "id": "beta.agents.sessions.artifacts.retrieve#retrieve-only-required-params",

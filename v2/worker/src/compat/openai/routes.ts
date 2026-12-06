@@ -36,6 +36,7 @@ import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, uns
 import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFile, readFileBytes, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
 import { importFromOpenAI } from "./importer.ts";
 import { expandEnvironmentTemplate, registerTemplateRoutes } from "./templates.ts";
+import { registerMemoryStoreRoutes } from "./memory-stores.ts";
 import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultEnv, withVaultOAuthRefs, withVaultSecrets, type SessionVaults } from "./vaults.ts";
 import { egressSecretsKey, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import {
@@ -2349,6 +2350,8 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     const page = await docList(ctx, KIND_AGENT, q);
     return json(listOf(page.docs.map((d) => renderAgent(d as AgentDoc)), page.hasMore));
   }));
+  // Before `/agents/:id`, which would otherwise treat `memory_stores` as an agent id.
+  registerMemoryStoreRoutes(app, h, readBody, listOf);
   // -- Environments --
   app.post("/agents/environments", h(async (ctx, c) => {
     const body = await readBody(c);

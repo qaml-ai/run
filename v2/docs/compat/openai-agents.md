@@ -4,7 +4,7 @@ camelRun serves OpenAI's hosted Agents API (beta `agents=v1`, `client.beta.agent
 `https://run.camelai.com/openai/v1`. A program written for it changes two things:
 
 <!-- conformance:start -->
-**Measured compatibility:** OpenAI Agents API: 88/107 (82.2%). The vendors' own SDK tests (`openai` 7.71.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
+**Measured compatibility:** OpenAI Agents API: 99/107 (92.5%). The vendors' own SDK tests (`openai` 7.71.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
 <!-- conformance:end -->
 
 ```ts
@@ -91,6 +91,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy) and up to 10 `vault_ids` (see Vaults). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`). `GET …/{id}` also takes a session's own environment id |
 | `POST/GET /agents/environments/{id}/files` | Supported | Writes into and lists a stored environment's staged files (copied into each session created from it, without prewarming a sandbox) or a single session's live workspace (see Environment files after creation) |
 | `POST/GET /agents/environments/templates`, `GET/POST/DELETE /agents/environments/templates/{id}` | Partial | `name`, `network`, `packages`, `files`, `env`, `setup_commands`; usable as `environment_template_id` (see Environment templates). Skills, plugins, capability directories and the desktop are 400, as everywhere |
+| `POST/GET /agents/memory_stores`, `GET/POST /agents/memory_stores/{id}`, `…/notes[/{note_id}]` | Supported | Per-store camelFS repository for note contents, TenantDO metadata, token pages on stores, cursor pages on notes, optimistic concurrency (`expected_revision`) |
 | `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` and `new_session` targets (see Automations). A manual invocation delivers now |
 | `POST/GET /files`, `GET/DELETE /files/{id}`, `GET /files/{id}/content` | Supported | Purposes `user_data`, `vision`, `assistants`; up to 20 MiB per file; `expires_after`; a `user_data` file's content is a 400, as at OpenAI. See Files API |
 | `POST/GET /vaults`, `GET/POST/DELETE /vaults/{id}`, `…/credentials[/{id}]` | Partial | `static_bearer`, `mcp_oauth` (refreshed by camelRun) and `environment_variable` credentials (see Vaults) |

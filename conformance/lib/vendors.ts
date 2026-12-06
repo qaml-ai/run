@@ -359,6 +359,8 @@ const openai: Adapter = {
     turn_id: "turn",
     vault_id: "vault",
     credential_id: "credential",
+    store_id: "memory_store",
+    note_id: "memory_note",
   },
   positional: {},
   keys: { vault_ids: "vault", file_id: "file" },
@@ -372,6 +374,7 @@ const openai: Adapter = {
     expires_at: (v) => (v === "expires_at" ? "2030-01-01T00:00:00Z" : undefined),
     resource: (v) => (v === "resource" ? "https://mcp.example.com/mcp" : undefined),
     path: (v) => (v === "path" ? "/workspace/data" : v === "x" ? "/workspace/data/conformance.txt" : undefined),
+    expected_revision: (v) => (v === 0 ? 1 : undefined),
     page: (v) => (v === "page" ? DROP : undefined),
     after: (v) => (v === "after" ? DROP : undefined),
     before: (v) => (v === "before" ? DROP : undefined),
@@ -381,6 +384,8 @@ const openai: Adapter = {
     "beta.agents.environments.list": "environment",
     "beta.agents.environments.files.list": "environment_file",
     "beta.agents.environments.templates.list": "environment_template",
+    "beta.agents.memoryStores.list": "memory_store",
+    "beta.agents.memoryStores.notes.list": "memory_note",
     "beta.agents.sessions.list": "session",
     "beta.agents.sessions.artifacts.list": "artifact",
     "beta.agents.sessions.items.list": "turn",
@@ -412,6 +417,9 @@ const openai: Adapter = {
     environment_file: async (fx) =>
       (await sdk(fx.client).beta.agents.environments.files.create(await fx.get("environment"), { type: "inline", path: "/workspace/data/conformance.txt", data: Buffer.from("conformance\n").toString("base64") })).path,
     environment_template: async (fx) => (await sdk(fx.client).beta.agents.environments.templates.create({ name: "conformance" })).id,
+    memory_store: async (fx) => (await sdk(fx.client).beta.agents.memoryStores.create({ name: "conformance" })).id,
+    memory_note: async (fx) =>
+      (await sdk(fx.client).beta.agents.memoryStores.notes.create(await fx.get("memory_store"), { path: "conformance/note.md", content: "conformance note" })).id,
     session: async (fx) => (await sdk(fx.client).beta.agents.sessions.create({ agent_id: await fx.get("agent"), environment: { type: "none" } })).id,
     vault: async (fx) => (await sdk(fx.client).beta.agents.vaults.create({ name: "conformance" })).id,
     credential: async (fx) =>
