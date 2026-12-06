@@ -15,6 +15,10 @@ import { cleanMemoryDoc, DREAM_SYSTEM_PROMPT, dreamChunkBudgetChars, dreamChunks
 import { isUserContentEntry, mapPiHistoryMessage, unwrapCompactionSummary, wrapCompactionSummary } from "./migrate.ts";
 import { completePiModel, getModelContextWindow, parsePiModelRef, prefetchedCredentialsFor } from "./models.ts";
 import { BG } from "./engine-shared.ts";
+import { assertPlatformLlmCredits, owe, owePendingCost } from "./engine-billing.ts";
+import { hasPiRootConversation } from "./engine-history.ts";
+import { activeRunMaxTurns, activeRunRow, refreshModels, syncConversationConfig } from "./engine-models.ts";
+import { getOrRehydrateActiveTracker } from "./engine-run-tracker.ts";
 
 /** Chunks (model requests) one dream folds at most; the rest of the history waits for the next pass. */
 export const DREAM_MAX_CHUNKS = 8;
@@ -23,7 +27,7 @@ const isContentEntry = (e: EntryRecord) =>
   isUserContentEntry(e) || AssistantEntry.is(e) || ToolResultEntry.is(e);
 
 export async function getIdleCompactionState(t: Engine, _cfg?: AgentConfig): Promise<{ latestSeq: number; latestAt: number; activeTokens: number } | null> {
-  if (!t.rootReady && !t.hasPiRootConversation()) return null;
+  if (!t.rootReady && !hasPiRootConversation(t)) return null;
   await t.ensureStarted();
   const conv = await t.getRootConversation();
   if (!conv) return null;
@@ -54,7 +58,7 @@ async function runCompactionTask(
   try {
     const taskId = await conv.compact(undefined, BG);
     const settled = await pi.waitForTask(taskId, BG);
-    const failure = t.compactionFailure(Number(taskId), settled.state);
+    const failure = compactionFailure(t, Number(taskId), settled.state);
     if (failure) opts.onFailure(failure);
     if (settled.state.status !== "terminal" || settled.state.outcome.status !== "completed") return null;
 
@@ -103,10 +107,10 @@ async function runCompactionTask(
 export async function runIdleCompaction(t: Engine, cfg: AgentConfig, latestAt: number): Promise<boolean> {
   const idleCfg = cfg.compactOnIdle;
   if (!idleCfg?.enabled) return false;
-  cfg = await t.resolveDefaultConfig(cfg, t.getOrRehydrateActiveTracker()?.billingModel);
+  cfg = await t.resolveDefaultConfig(cfg, getOrRehydrateActiveTracker(t)?.billingModel);
 
   await t.ensureStarted();
-  await t.refreshModels(cfg);
+  await refreshModels(t, cfg);
   await t.ensureRoot(cfg);
   // Idle compaction only summarizes existing conversation history via the LLM and never invokes MCP tools
   // (matching `compactHistory()`), so MCP discovery stays lazy on run/input/tool calls and unreachable or
@@ -115,7 +119,7 @@ export async function runIdleCompaction(t: Engine, cfg: AgentConfig, latestAt: n
   const conv = await t.getRootConversation();
   if (!conv) return false;
 
-  await t.syncConversationConfig(conv, cfg, t.activeRunMaxTurns());
+  await syncConversationConfig(t, conv, cfg, activeRunMaxTurns(t));
 
   const view = await conv.context(BG);
   const start = view.head === undefined ? 0 : 1;
@@ -144,7 +148,7 @@ export async function runIdleCompaction(t: Engine, cfg: AgentConfig, latestAt: n
     firstNonSystemEntryTokens !== null ? estimatedActiveTokens - firstNonSystemEntryTokens : 0;
   if (tailTokensAfterOldest <= 0) return false;
 
-  await t.assertPlatformLlmCredits(cfg);
+  await assertPlatformLlmCredits(t, cfg);
 
   const res = await runCompactionTask(t, conv, {
     keepRecentTokens: Math.min(keepRecentTokens, tailTokensAfterOldest),
@@ -184,8 +188,8 @@ export async function compactHistory(t: Engine, body?: {
     summary?: string;
     keepLast?: number;
   }): Promise<{ summary: string; upToSeq: number; compactedCount: number }> {
-  const cfg = await t.resolveDefaultConfig(t.host.getConfig(), t.getOrRehydrateActiveTracker()?.billingModel);
-  await t.refreshModels(cfg);
+  const cfg = await t.resolveDefaultConfig(t.host.getConfig(), getOrRehydrateActiveTracker(t)?.billingModel);
+  await refreshModels(t, cfg);
   await t.ensureRoot(cfg);
 
   const conv = await t.getRootConversation();
@@ -227,7 +231,7 @@ export async function compactHistory(t: Engine, body?: {
 
   if (contentEntries.length === 0) return { summary: "", upToSeq: 0, compactedCount: 0 };
 
-  if (t.activeRunRow()) {
+  if (activeRunRow(t)) {
     throw new ApiError(
       409,
       "agent_busy",
@@ -235,8 +239,8 @@ export async function compactHistory(t: Engine, body?: {
     );
   }
 
-  await t.syncConversationConfig(conv, cfg, t.activeRunMaxTurns());
-  await t.assertPlatformLlmCredits(cfg);
+  await syncConversationConfig(t, conv, cfg, activeRunMaxTurns(t));
+  await assertPlatformLlmCredits(t, cfg);
 
   // Run native pi-durable CompactionTask, computing keepRecentTokens from `keepLast`
   const keepRecentTokens = keepLast > 0
@@ -299,7 +303,7 @@ export async function consolidateDream(t: Engine): Promise<{
   const cfg = await t.resolveDefaultConfig(t.host.getConfig());
   // Before the model call: a read-only MEMORY.md would be refused by the lineage after it was paid for.
   assertWorkspaceWritable(cfg.workspace, { puts: [{ path: "MEMORY.md" }] });
-  const { isByok, prefetchedProvider } = await t.assertPlatformLlmCredits(cfg);
+  const { isByok, prefetchedProvider } = await assertPlatformLlmCredits(t, cfg);
   const { repoId, lineage, branch } = await t.host.ensureAgentRepository();
   const cfs = new CamelFsClient(t.host.env, cfg.tenantId);
 
@@ -381,7 +385,7 @@ export async function consolidateDream(t: Engine): Promise<{
       ],
     });
     // MONEY: each chunk's charge is recorded as soon as its call returns, before the next call or the write.
-    await t.oweDreamCompletion(cfg, completion, isByok);
+    await oweDreamCompletion(t, cfg, completion, isByok);
     const next = cleanMemoryDoc(completion.text);
     if (!next) {
       throw new ApiError(502, "dream_empty", "The model answered an empty MEMORY.md; nothing was written");
@@ -434,14 +438,14 @@ export function memoryFileWritten(t: Engine): boolean {
 export async function oweDreamCompletion(t: Engine, cfg: AgentConfig, completion: Awaited<ReturnType<typeof completePiModel>>, isByok: boolean): Promise<void> {
   const dreamCostUsd = isByok ? 0 : completion.costUsd;
   if ((completion.costPending || completion.costUnknown) && !isByok) {
-    await t.owePendingCost(
+    await owePendingCost(t, 
       cfg,
       { provider: completion.message.provider, model: completion.message.model, costPending: completion.costPending } as BillingUsageEvent,
       `dream:${randomId("drm", 8)}`,
     );
   }
   if (completion.inputTokens > 0 || completion.outputTokens > 0 || dreamCostUsd > 0) {
-    await t.owe({
+    await owe(t, {
       refId: `dream:${cfg.id}:${randomId("drm", 8)}`,
       tenantId: cfg.tenantId,
       kind: "dream",

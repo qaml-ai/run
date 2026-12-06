@@ -9,17 +9,19 @@ import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } fr
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { ApiError, extractApiError } from "../types.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, TENANT_ABUSE_JOB, isScanLoginTenantId } from "./shared.ts";
+import { ensureConsoleAccountTables, readProfileOrNull, requireProfile, scanLoginAccountStatus } from "./accounts.ts";
+import { ensureSql, neverInitialized, scheduleJob } from "./runtime.ts";
 
 export function abuseControls(t: Tenant): TenantAbuseControls {
-  t.ensureSql();
-  return t.abuseState ??= new TenantAbuseControls(t.ctx.storage, t.env, () => t.requireProfile());
+  ensureSql(t);
+  return t.abuseState ??= new TenantAbuseControls(t.ctx.storage, t.env, () => requireProfile(t));
 }
 
 export async function ensureAbuseIdentity(t: Tenant): Promise<TenantAbuseControls> {
-  const controls=t.abuseControls();
+  const controls=abuseControls(t);
   if(!controls.hasIdentity()) {
-    const tenantId = t.requireProfile().id;
-    if (isScanLoginTenantId(tenantId) && t.scanLoginAccountStatus() === "active") {
+    const tenantId = requireProfile(t).id;
+    if (isScanLoginTenantId(tenantId) && scanLoginAccountStatus(t) === "active") {
       // Dedicated scan accounts stay out of the signup directory and use normal new-tenant admission.
       controls.configure({ kind: "self_serve", email: null, verified: false, provider: null });
     } else {
@@ -29,13 +31,13 @@ export async function ensureAbuseIdentity(t: Tenant): Promise<TenantAbuseControl
     }
   }
   controls.expireStorageReservations();
-  await t.scheduleAbuseStorageMaintenance(controls);
+  await scheduleAbuseStorageMaintenance(t, controls);
   return controls;
 }
 
 export async function scheduleAbuseStorageMaintenance(t: Tenant, controls:TenantAbuseControls): Promise<void> {
-  const next=t.abuseStorageMaintenanceAt(controls);
-  if(next!==null) await t.scheduleJob(TENANT_ABUSE_JOB,next);
+  const next=abuseStorageMaintenanceAt(t, controls);
+  if(next!==null) await scheduleJob(t, TENANT_ABUSE_JOB,next);
 }
 
 export function abuseStorageMaintenanceAt(t: Tenant, controls:TenantAbuseControls): number|null {
@@ -50,12 +52,12 @@ export function abuseStorageMaintenanceAt(t: Tenant, controls:TenantAbuseControl
  * operator through the admin API, as the ops account report classifies it), e.g. the production smoke probe.
  */
 export async function mockModelsAllowed(t: Tenant): Promise<boolean> {
-  if(!t.readProfileOrNull()) return false;
-  return (await t.ensureAbuseIdentity()).identityKind()==="operator_made";
+  if(!readProfileOrNull(t)) return false;
+  return (await ensureAbuseIdentity(t)).identityKind()==="operator_made";
 }
 
 export async function getAbuseRegistration(t: Tenant, tenantId:string): Promise<AbuseIdentity|null|undefined> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   const row=t.ctx.storage.sql.exec<{kind:string;email:string|null;sign_in:string|null}>("SELECT kind,email,sign_in FROM ops_tenants WHERE tenant_id=?",tenantId).toArray()[0];
   if(!row) return null;
   return {kind:row.kind==="self_serve"?"self_serve":"operator_made",email:row.email,verified:false,provider:row.sign_in==="github"?"github":row.sign_in==="google"?"google":row.sign_in==="email"?"password":null};
@@ -64,15 +66,15 @@ export async function getAbuseRegistration(t: Tenant, tenantId:string): Promise<
 /** Advances a bounded inventory page. Safe to retry after an interrupted operator request. */
 export async function inventoryAbuseStorage(t: Tenant): Promise<{done:boolean;phase:string;objects:number;bytes:number;skipped:number;status:AbuseStatus}> {
   if(t.abuseInventoryStep) return t.abuseInventoryStep;
-  const step=t.inventoryAbuseStorageStep();
+  const step=inventoryAbuseStorageStep(t);
   t.abuseInventoryStep=step;
   try { return await step; }
   finally { if(t.abuseInventoryStep===step) t.abuseInventoryStep=undefined; }
 }
 
 export async function inventoryAbuseStorageStep(t: Tenant): Promise<{done:boolean;phase:string;objects:number;bytes:number;skipped:number;status:AbuseStatus}> {
-  const controls=await t.ensureAbuseIdentity();
-  const tenantId=t.requireProfile().id;
+  const controls=await ensureAbuseIdentity(t);
+  const tenantId=requireProfile(t).id;
   type Cursor={phase:"media"|"repos"|"complete";media?:string;repoAfter?:string;lineage?:{phase:"discover"|"objects";after?:string};skipped?:number};
   const state=t.ctx.storage.kv.get<Cursor>("abuse-storage-inventory")??{phase:"media" as const};
   let objects:Array<{key:string;bytes:number}>=[];
@@ -111,98 +113,98 @@ export async function inventoryAbuseStorageStep(t: Tenant): Promise<{done:boolea
 export async function configureAbuseIdentity(t: Tenant, input: AbuseIdentity): Promise<void> {
   // Legacy accounts have registry metadata but no abuse state yet. Read that
   // classification before applying fresh provider proof or changing the registry.
-  const controls = input.existingOnly ? await t.ensureAbuseIdentity() : t.abuseControls();
+  const controls = input.existingOnly ? await ensureAbuseIdentity(t) : abuseControls(t);
   controls.configure(input);
 }
 
-export async function getAbuseStatus(t: Tenant): Promise<AbuseStatus> { return (await t.ensureAbuseIdentity()).status(); }
+export async function getAbuseStatus(t: Tenant): Promise<AbuseStatus> { return (await ensureAbuseIdentity(t)).status(); }
 
 export async function markAbuseOperator(t: Tenant, kind:"operator"|"operator_made", operator?:string): Promise<AbuseStatus> {
   if(kind!=="operator" && kind!=="operator_made") throw new ApiError(400,"invalid_request","An operator kind is required");
-  return (await t.ensureAbuseIdentity()).markOperator(kind,operator);
+  return (await ensureAbuseIdentity(t)).markOperator(kind,operator);
 }
 
-export async function assertAbuseAdmission(t: Tenant): Promise<void> { (await t.ensureAbuseIdentity()).assertAdmission(); }
+export async function assertAbuseAdmission(t: Tenant): Promise<void> { (await ensureAbuseIdentity(t)).assertAdmission(); }
 
 /** Credential gate for OAuth callers; API keys and agent tokens check inside verification. */
 export async function assertAccountAccess(t: Tenant): Promise<void> {
-  if (t.neverInitialized()) return;
+  if (neverInitialized(t)) return;
   assertNotManuallySuspended(t.ctx.storage.sql);
 }
 
-export async function admitAbuseRun(t: Tenant, id: string): Promise<void> { (await t.ensureAbuseIdentity()).admitRun(id); }
+export async function admitAbuseRun(t: Tenant, id: string): Promise<void> { (await ensureAbuseIdentity(t)).admitRun(id); }
 
 export async function admitAbuseStorage(t: Tenant, objects: Array<{key:string;bytes:number}>): Promise<void> {
-  (await t.ensureAbuseIdentity()).admitStorage(objects);
+  (await ensureAbuseIdentity(t)).admitStorage(objects);
 }
 
 export async function preserveAbuseStorage(t: Tenant, objects:Array<{key:string;bytes:number}>): Promise<void> {
-  t.abuseControls().preserveStorage(objects);
+  abuseControls(t).preserveStorage(objects);
 }
 
 export async function beginAbuseStorageWrite(t: Tenant, key:string, bytes:number): Promise<string> {
-  const controls=await t.ensureAbuseIdentity();
+  const controls=await ensureAbuseIdentity(t);
   const token=controls.beginStorageWrite(key,bytes);
-  if(token) await t.scheduleAbuseStorageMaintenance(controls);
+  if(token) await scheduleAbuseStorageMaintenance(t, controls);
   return token;
 }
 
 export async function beginAbuseStorageWrites(t: Tenant, objects:Array<{key:string;bytes:number}>): Promise<string[]> {
-  const controls=await t.ensureAbuseIdentity();
+  const controls=await ensureAbuseIdentity(t);
   if(!controls.status().eligible) return [];
   const tokens=t.ctx.storage.transactionSync(()=>objects.map(object=>controls.beginStorageWrite(object.key,object.bytes)));
-  if(tokens.length) await t.scheduleAbuseStorageMaintenance(controls);
+  if(tokens.length) await scheduleAbuseStorageMaintenance(t, controls);
   return tokens;
 }
 
 export async function finishAbuseStorageWrites(t: Tenant, tokens:string[]): Promise<void> {
   if(!tokens.length) return;
-  const controls=t.abuseControls();
+  const controls=abuseControls(t);
   t.ctx.storage.transactionSync(()=>{ for(const token of tokens) if(token) controls.finishStorageWrite(token); });
 }
 
 export async function cancelAbuseStorageWrites(t: Tenant, tokens:string[]): Promise<void> {
   if(!tokens.length) return;
-  const controls=t.abuseControls();
+  const controls=abuseControls(t);
   t.ctx.storage.transactionSync(()=>{ for(const token of tokens) if(token) controls.cancelStorageWrite(token); });
 }
 
 export async function beginAbuseStorageDelete(t: Tenant, key:string): Promise<string> {
-  const controls=await t.ensureAbuseIdentity();
+  const controls=await ensureAbuseIdentity(t);
   const token=controls.beginStorageDelete(key);
-  if(token) await t.scheduleAbuseStorageMaintenance(controls);
+  if(token) await scheduleAbuseStorageMaintenance(t, controls);
   return token;
 }
 
 export async function getAbuseStorageReconciliation(t: Tenant, key:string): Promise<{revision:number;pending:boolean}> {
-  return t.abuseControls().storageReconciliation(key);
+  return abuseControls(t).storageReconciliation(key);
 }
 
 export async function reconcileAbuseStorage(t: Tenant, key:string, revision:number, bytes:number): Promise<boolean> {
-  return t.abuseControls().reconcileStorage(key,revision,bytes);
+  return abuseControls(t).reconcileStorage(key,revision,bytes);
 }
 
 export async function finishAbuseStorageWrite(t: Tenant, token:string): Promise<void> {
   if(!token) return;
-  t.abuseControls().finishStorageWrite(token);
+  abuseControls(t).finishStorageWrite(token);
 }
 
 export async function cancelAbuseStorageWrite(t: Tenant, token:string): Promise<void> {
   if(!token) return;
-  t.abuseControls().cancelStorageWrite(token);
+  abuseControls(t).cancelStorageWrite(token);
 }
 
 export async function failAbuseStorageWrite(t: Tenant, token:string): Promise<void> {
   if(!token) return;
-  t.abuseControls().failStorageWrite(token);
+  abuseControls(t).failStorageWrite(token);
 }
 
 export async function recordAbuseStorageSize(t: Tenant, key:string, bytes:number): Promise<void> {
-  t.abuseControls().recordStorageSize(key,bytes);
+  abuseControls(t).recordStorageSize(key,bytes);
 }
 
 export async function resetAbuseUsage(t: Tenant, reason?:string, operator?:string): Promise<AbuseStatus> {
-  return (await t.ensureAbuseIdentity()).resetUsage(reason,operator);
+  return (await ensureAbuseIdentity(t)).resetUsage(reason,operator);
 }
 
 /**
@@ -210,18 +212,18 @@ export async function resetAbuseUsage(t: Tenant, reason?:string, operator?:strin
  * anomaly checks, so its idle VMs stop at the short idle timeout (camelfs/lineage-do.ts activeIdleTimeoutFor).
  */
 export async function admitAbuseVm(t: Tenant, id: string, lineage: string): Promise<{ vmTimeCounted: boolean }> {
-  const controls=await t.ensureAbuseIdentity();
+  const controls=await ensureAbuseIdentity(t);
   const deadline=controls.admitVm(id,lineage);
   const status=controls.status();
   const vmTimeCounted=status.eligible || status.anomalyEligible;
-  if(deadline!==null) await t.scheduleJob(TENANT_ABUSE_JOB,deadline);
+  if(deadline!==null) await scheduleJob(t, TENANT_ABUSE_JOB,deadline);
   return { vmTimeCounted };
 }
 
-export async function finishAbuseVm(t: Tenant, id: string, account = true): Promise<void> { t.abuseControls().finishVm(id,account); }
+export async function finishAbuseVm(t: Tenant, id: string, account = true): Promise<void> { abuseControls(t).finishVm(id,account); }
 
 export async function sampleAbuseVm(t: Tenant, id:string, egressBytes?:number): Promise<AbuseStatus> {
-  return (await t.ensureAbuseIdentity()).sampleVm(id,egressBytes);
+  return (await ensureAbuseIdentity(t)).sampleVm(id,egressBytes);
 }
 
 /**
@@ -232,7 +234,7 @@ export async function sampleAbuseVm(t: Tenant, id:string, egressBytes?:number): 
 export async function suspendAbuse(t: Tenant, reason:string, operator?:string): Promise<AbuseSuspendResult> {
   const note=typeof reason==="string"?reason.trim():"";
   if(!note) throw new ApiError(400,"invalid_request","Give a reason for suspending the account");
-  const controls=await t.ensureAbuseIdentity();
+  const controls=await ensureAbuseIdentity(t);
   controls.suspendManually(note,operator);
   t.autoTopUp.turnOff("suspended",true);
   // Exempt accounts register no VMs at admission. Register every running VM so the alarm stops it.
@@ -247,14 +249,14 @@ export async function suspendAbuse(t: Tenant, reason:string, operator?:string): 
     } catch(error) {
       if(extractApiError(error)?.status===404) continue;
       vmLookupFailures++;
-      console.error(JSON.stringify({event:"tenant_operator_suspend_vm_lookup_failed",tenantId:t.requireProfile().id}));
+      console.error(JSON.stringify({event:"tenant_operator_suspend_vm_lookup_failed",tenantId:requireProfile(t).id}));
     }
   }
   const vms=controls.vms();
   const vmsStopping=vms.map(vm=>vm.id);
   // The VMs stop in the Workflow abuse-stop-<tenant>-<event>, each with its final checkpoint; the alarm keeps sampling.
-  const workflow=vms.length?await t.startAbuseStop(t.latestAbuseEventId("operator_suspended")??crypto.randomUUID(),vms.map(vm=>({vmId:vm.id,lineage:vm.lineage}))):null;
-  if(vmsStopping.length) await t.scheduleJob(TENANT_ABUSE_JOB,Date.now()+60_000);
+  const workflow=vms.length?await startAbuseStop(t, latestAbuseEventId(t, "operator_suspended")??crypto.randomUUID(),vms.map(vm=>({vmId:vm.id,lineage:vm.lineage}))):null;
+  if(vmsStopping.length) await scheduleJob(t, TENANT_ABUSE_JOB,Date.now()+60_000);
   return {...controls.status(),vmsStopping,vmLookupFailures,workflow};
 }
 
@@ -264,20 +266,20 @@ export async function suspendAbuse(t: Tenant, reason:string, operator?:string): 
  * alarm stops nothing while it runs). A second call while one runs joins it.
  */
 export async function unsuspendAbuse(t: Tenant, reason?:string, operator?:string): Promise<AbuseUnsuspendResult> {
-  const controls=await t.ensureAbuseIdentity();
-  const running=t.runningAbuseRecovery();
-  if(running) return {...controls.status(),vmRecovery:[],workflow:t.abuseWorkflowRef(running.instance_id,"unsuspend","joined")};
+  const controls=await ensureAbuseIdentity(t);
+  const running=runningAbuseRecovery(t);
+  if(running) return {...controls.status(),vmRecovery:[],workflow:abuseWorkflowRef(t, running.instance_id,"unsuspend","joined")};
   const vms=controls.vms().map(vm=>({vmId:vm.id,lineage:vm.lineage}));
   if(!vms.length) return {...controls.unsuspend(reason,operator),vmRecovery:[],workflow:null};
   // No inline fallback: without the Workflow the operator is told, and nothing changes.
   const task=durableTask<AbuseUnsuspendParams>(t.env,"abuse_unsuspend");
-  const tenantId=t.requireProfile().id;
-  const n=(t.ensureAbuseWorkflowTable().exec<{n:number}>("SELECT COALESCE(MAX(n),0) AS n FROM abuse_workflows WHERE kind='unsuspend'").one().n)+1;
+  const tenantId=requireProfile(t).id;
+  const n=(ensureAbuseWorkflowTable(t).exec<{n:number}>("SELECT COALESCE(MAX(n),0) AS n FROM abuse_workflows WHERE kind='unsuspend'").one().n)+1;
   const instanceId=await durableTaskId("abuse-unsuspend",tenantId,n);
   t.ctx.storage.sql.exec("INSERT INTO abuse_workflows(instance_id,kind,event_id,n,vms_json,reason,operator,started_at) VALUES(?,?,?,?,?,?,?,?)",
     instanceId,"unsuspend",null,n,JSON.stringify(vms),reason??null,operator??null,Date.now());
   const started=await task.start(instanceId,{v:1,tenantId,n,vms});
-  return {...controls.status(),vmRecovery:[],workflow:t.abuseWorkflowRef(instanceId,"unsuspend",started.created?"started":"joined")};
+  return {...controls.status(),vmRecovery:[],workflow:abuseWorkflowRef(t, instanceId,"unsuspend",started.created?"started":"joined")};
 }
 
 // ---- Abuse Workflows (abuse-workflows.ts): the steps call these ----
@@ -290,11 +292,11 @@ export function ensureAbuseWorkflowTable(t: Tenant): SqlStorage {
 }
 
 export function abuseWorkflowRef(t: Tenant, instanceId:string, kind:"stop"|"unsuspend", status:AbuseWorkflowRef["status"]): AbuseWorkflowRef {
-  return {instanceId,kind,status,statusPath:`/v2/admin/ops/account/abuse-workflow?tenantId=${encodeURIComponent(t.requireProfile().id)}&instanceId=${encodeURIComponent(instanceId)}`};
+  return {instanceId,kind,status,statusPath:`/v2/admin/ops/account/abuse-workflow?tenantId=${encodeURIComponent(requireProfile(t).id)}&instanceId=${encodeURIComponent(instanceId)}`};
 }
 
 export function runningAbuseRecovery(t: Tenant): {instance_id:string}|null {
-  return t.ensureAbuseWorkflowTable().exec<{instance_id:string}>("SELECT instance_id FROM abuse_workflows WHERE kind='unsuspend' AND finished_at IS NULL ORDER BY started_at DESC LIMIT 1").toArray()[0]??null;
+  return ensureAbuseWorkflowTable(t).exec<{instance_id:string}>("SELECT instance_id FROM abuse_workflows WHERE kind='unsuspend' AND finished_at IS NULL ORDER BY started_at DESC LIMIT 1").toArray()[0]??null;
 }
 
 export function latestAbuseEventId(t: Tenant, ...kinds:string[]): string|null {
@@ -306,8 +308,8 @@ export function latestAbuseEventId(t: Tenant, ...kinds:string[]): string|null {
  * to it; VMs of an event whose instance exists without them get an instance of their own (…-<vmId>).
  */
 export async function startAbuseStop(t: Tenant, eventId:string, vms:AbuseWorkflowVm[]): Promise<AbuseWorkflowRef|null> {
-  const sql=t.ensureAbuseWorkflowTable();
-  const tenantId=t.requireProfile().id;
+  const sql=ensureAbuseWorkflowTable(t);
+  const tenantId=requireProfile(t).id;
   const covered=new Set<string>();
   for(const row of sql.exec<{vms_json:string}>("SELECT vms_json FROM abuse_workflows WHERE kind='stop' AND finished_at IS NULL").toArray()) {
     for(const vm of JSON.parse(row.vms_json) as AbuseWorkflowVm[]) covered.add(vm.vmId);
@@ -320,27 +322,27 @@ export async function startAbuseStop(t: Tenant, eventId:string, vms:AbuseWorkflo
   if(!isDurableTaskEngine(engine)) {
     // Reported, never stopped inline: the operator sees not_configured and /v2/health/deep names the problem.
     console.error(JSON.stringify({event:"abuse_stop_workflows_not_configured",tenantId,vms:todo.length,engine}));
-    return t.abuseWorkflowRef(instanceId,"stop","not_configured");
+    return abuseWorkflowRef(t, instanceId,"stop","not_configured");
   }
   sql.exec("INSERT OR IGNORE INTO abuse_workflows(instance_id,kind,event_id,vms_json,started_at) VALUES(?,?,?,?,?)",instanceId,"stop",eventId,JSON.stringify(todo),Date.now());
   const started=await durableTask<AbuseStopParams>(t.env,"abuse_stop").start(instanceId,{v:1,tenantId,eventId,vms:todo});
-  return t.abuseWorkflowRef(instanceId,"stop",started.created?"started":"joined");
+  return abuseWorkflowRef(t, instanceId,"stop",started.created?"started":"joined");
 }
 
 /** Stop step: the VM is stopped with its checkpoint, and no longer held for the tenant. */
 export async function abuseWorkflowVmStopped(t: Tenant, vmId:string): Promise<void> {
-  (await t.ensureAbuseIdentity()).finishVm(vmId);
+  (await ensureAbuseIdentity(t)).finishVm(vmId);
 }
 
 /** Resume step: the VM runs again; its recovery requirement goes. */
 export async function abuseWorkflowVmResumed(t: Tenant, vmId:string): Promise<void> {
-  const controls=await t.ensureAbuseIdentity();
+  const controls=await ensureAbuseIdentity(t);
   controls.clearVmRecovery(vmId);
 }
 
 /** A VM whose step failed for good: an operator resumes or force-retires it (and the alert says so). */
 export async function abuseWorkflowVmNeedsRecovery(t: Tenant, vmId:string, reason:string): Promise<void> {
-  (await t.ensureAbuseIdentity()).requireVmRecovery(vmId,reason);
+  (await ensureAbuseIdentity(t)).requireVmRecovery(vmId,reason);
 }
 
 /**
@@ -348,10 +350,10 @@ export async function abuseWorkflowVmNeedsRecovery(t: Tenant, vmId:string, reaso
  * alarm if it cannot be sent now). Idempotent: a retried step finds it finished.
  */
 export async function abuseWorkflowFinished(t: Tenant, instanceId:string, outcomes:AbuseVmOutcome[]): Promise<void> {
-  const sql=t.ensureAbuseWorkflowTable();
+  const sql=ensureAbuseWorkflowTable(t);
   const row=sql.exec<{kind:string;reason:string|null;operator:string|null;finished_at:number|null}>("SELECT kind,reason,operator,finished_at FROM abuse_workflows WHERE instance_id=?",instanceId).toArray()[0];
   if(!row || row.finished_at!==null) return;
-  const controls=await t.ensureAbuseIdentity();
+  const controls=await ensureAbuseIdentity(t);
   const failed=outcomes.filter(vm=>!vm.ok);
   t.ctx.storage.transactionSync(()=>{
     sql.exec("UPDATE abuse_workflows SET finished_at=?,outcomes_json=? WHERE instance_id=?",Date.now(),JSON.stringify(outcomes),instanceId);
@@ -362,18 +364,18 @@ export async function abuseWorkflowFinished(t: Tenant, instanceId:string, outcom
       row.kind==="stop"?"vms_stopped":"vms_resumed",summary.slice(0,1000),row.operator);
   });
   // Earliest wins: the alarm delivers what could not be sent now, and rechecks failed VMs a minute out.
-  await t.deliverAbuseAlerts();
-  await t.scheduleJob(TENANT_ABUSE_JOB,Date.now()+(failed.length?60_000:1_000));
+  await deliverAbuseAlerts(t);
+  await scheduleJob(t, TENANT_ABUSE_JOB,Date.now()+(failed.length?60_000:1_000));
 }
 
 /** The abuse Workflows still running, newest first. */
 export async function listOpenAbuseWorkflows(t: Tenant, kind?:"stop"|"unsuspend"): Promise<string[]> {
-  return t.ensureAbuseWorkflowTable().exec<{instance_id:string}>("SELECT instance_id FROM abuse_workflows WHERE finished_at IS NULL AND (?1 IS NULL OR kind=?1) ORDER BY started_at DESC",kind??null).toArray().map(r=>r.instance_id);
+  return ensureAbuseWorkflowTable(t).exec<{instance_id:string}>("SELECT instance_id FROM abuse_workflows WHERE finished_at IS NULL AND (?1 IS NULL OR kind=?1) ORDER BY started_at DESC",kind??null).toArray().map(r=>r.instance_id);
 }
 
 /** One abuse Workflow's record (ops status tool and console), or null. */
 export async function getAbuseWorkflow(t: Tenant, instanceId:string): Promise<AbuseWorkflowRecord|null> {
-  const row=t.ensureAbuseWorkflowTable().exec<{instance_id:string;kind:string;event_id:string|null;vms_json:string;started_at:number;finished_at:number|null;outcomes_json:string|null}>(
+  const row=ensureAbuseWorkflowTable(t).exec<{instance_id:string;kind:string;event_id:string|null;vms_json:string;started_at:number;finished_at:number|null;outcomes_json:string|null}>(
     "SELECT instance_id,kind,event_id,vms_json,started_at,finished_at,outcomes_json FROM abuse_workflows WHERE instance_id=?",instanceId).toArray()[0];
   if(!row) return null;
   return {
@@ -393,20 +395,20 @@ export async function deliverAbuseAlerts(t: Tenant): Promise<boolean> {
   const types:Record<string,string>={would_suspend:"tenant.suspension_detected",vm_recovery_required:"tenant.vm_recovery_required",vms_stopped:"tenant.vms_stopped",vms_resumed:"tenant.vms_resumed",suspended:"tenant.suspended"};
   for(const event of pending) {
     try {
-      const message={kind:"webhook" as const,tenantId:t.env.OPS_ABUSE_ALERT_TENANT_ID,eventType:types[event.kind]??"tenant.suspended",eventId:event.id,createdAt:event.at,payload:{tenantId:t.requireProfile().id,reason:event.reason}};
+      const message={kind:"webhook" as const,tenantId:t.env.OPS_ABUSE_ALERT_TENANT_ID,eventType:types[event.kind]??"tenant.suspended",eventId:event.id,createdAt:event.at,payload:{tenantId:requireProfile(t).id,reason:event.reason}};
       if(t.env.EVENTS_QUEUE) await t.env.EVENTS_QUEUE.send(message);
       else await deliverWebhookMessage(t.env,message,true);
       t.ctx.storage.sql.exec("INSERT OR IGNORE INTO abuse_alert_deliveries(id) VALUES(?)",event.id);
     } catch {
-      console.error(JSON.stringify({event:"abuse_alert_delivery_failed",tenantId:t.requireProfile().id}));
-      recordCriticalSignal(t.env.ANALYTICS,"abuse_alert_delivery_failed",{tenantId:t.requireProfile().id,detail:`${event.kind} ${event.id}`});
+      console.error(JSON.stringify({event:"abuse_alert_delivery_failed",tenantId:requireProfile(t).id}));
+      recordCriticalSignal(t.env.ANALYTICS,"abuse_alert_delivery_failed",{tenantId:requireProfile(t).id,detail:`${event.kind} ${event.id}`});
     }
   }
   return t.ctx.storage.sql.exec(`SELECT 1 FROM abuse_events WHERE kind IN ${kinds} AND id NOT IN (SELECT id FROM abuse_alert_deliveries) LIMIT 1`).toArray().length>0;
 }
 
 export async function forceRetireAbuseVm(t: Tenant, vmId:string, reason:string, operator?:string): Promise<AbuseStatus> {
-  const controls=await t.ensureAbuseIdentity();
+  const controls=await ensureAbuseIdentity(t);
   const vm=controls.vms().find(candidate=>candidate.id===vmId);
   if(!vm) throw new ApiError(404,"not_found","No tracked VM with this ID belongs to the tenant");
   const namespace=t.env.CAMELFS_LINEAGE_DO;
@@ -418,18 +420,18 @@ export async function forceRetireAbuseVm(t: Tenant, vmId:string, reason:string, 
 }
 
 export async function raiseAbuseQuota(t: Tenant, input:Partial<AbuseQuotas>, operator?:string): Promise<AbuseStatus> {
-  return (await t.ensureAbuseIdentity()).raiseQuota(input,operator);
+  return (await ensureAbuseIdentity(t)).raiseQuota(input,operator);
 }
 
 /** The abuse maintenance job: checks tracked VMs, reconciles storage, delivers alerts. Returns when it is due next. */
 export async function abuseAlarm(t: Tenant): Promise<number|null> {
   // A recovery Workflow is resuming VMs: stop nothing under it.
-  try { if(t.readProfileOrNull() && t.runningAbuseRecovery()) return Date.now()+5_000; } catch {}
+  try { if(readProfileOrNull(t) && runningAbuseRecovery(t)) return Date.now()+5_000; } catch {}
   let controls:TenantAbuseControls;
   try {
-    t.ensureSql();
-    if (t.scanLoginAccountStatus() === "removed") return null;
-    controls=await t.ensureAbuseIdentity();
+    ensureSql(t);
+    if (scanLoginAccountStatus(t) === "removed") return null;
+    controls=await ensureAbuseIdentity(t);
   }
   catch {
     console.warn({event:"abuse_alarm_unavailable"});
@@ -457,7 +459,7 @@ export async function abuseAlarm(t: Tenant): Promise<number|null> {
           : await lineage.getVmAbuseStats(vm.id);
       } catch(error) { probeError=error; }
       // A recovery started while this probe was out: stop nothing under it.
-      if(t.runningAbuseRecovery()) return Date.now()+5_000;
+      if(runningAbuseRecovery(t)) return Date.now()+5_000;
       // Remove a confirmed lost VM before computing elapsed usage or anomalies. The
       // unobserved interval may include downtime and must not trigger suspension.
       if(sample?.stopped) { controls.finishVm(vm.id,false); continue; }
@@ -486,7 +488,7 @@ export async function abuseAlarm(t: Tenant): Promise<number|null> {
       const api=extractApiError(error);
       if(api?.code==="vm_recovery_required") controls.requireVmRecovery(vm.id,api.message);
       // Keep the durable VM row and retry; an unavailable container must not escape enforcement.
-      console.error(JSON.stringify({event:"tenant_abuse_vm_check_failed",tenantId:t.requireProfile().id,vmId:vm.id}));
+      console.error(JSON.stringify({event:"tenant_abuse_vm_check_failed",tenantId:requireProfile(t).id,vmId:vm.id}));
     }
   }
   for(const key of controls.storageReconciliationKeys()) {
@@ -497,21 +499,21 @@ export async function abuseAlarm(t: Tenant): Promise<number|null> {
       if(snapshot.pending) continue;
       const object=await bucket.head(key);
       controls.reconcileStorage(key,snapshot.revision,object?.size??0);
-    } catch { console.warn({event:"abuse_expired_write_reconciliation_failed",tenantId:t.requireProfile().id}); }
+    } catch { console.warn({event:"abuse_expired_write_reconciliation_failed",tenantId:requireProfile(t).id}); }
   }
-  if(toStop.length && t.runningAbuseRecovery()) return Date.now()+5_000;
+  if(toStop.length && runningAbuseRecovery(t)) return Date.now()+5_000;
   // One stop per event: the suspension's, else today's quota stop.
   const suspendedVms=toStop.filter(vm=>vm.suspended).map(({vmId,lineage})=>({vmId,lineage}));
   const quotaVms=toStop.filter(vm=>!vm.suspended).map(({vmId,lineage})=>({vmId,lineage}));
   try {
-    if(suspendedVms.length) await t.startAbuseStop(t.latestAbuseEventId("suspended","operator_suspended")??`suspension-${new Date().toISOString().slice(0,10)}`,suspendedVms);
-    if(quotaVms.length) await t.startAbuseStop(`vm-quota-${new Date().toISOString().slice(0,10)}`,quotaVms);
+    if(suspendedVms.length) await startAbuseStop(t, latestAbuseEventId(t, "suspended","operator_suspended")??`suspension-${new Date().toISOString().slice(0,10)}`,suspendedVms);
+    if(quotaVms.length) await startAbuseStop(t, `vm-quota-${new Date().toISOString().slice(0,10)}`,quotaVms);
   } catch(error) {
-    console.error(JSON.stringify({event:"abuse_stop_start_failed",tenantId:t.requireProfile().id,error:error instanceof Error?error.message.slice(0,300):String(error)}));
+    console.error(JSON.stringify({event:"abuse_stop_start_failed",tenantId:requireProfile(t).id,error:error instanceof Error?error.message.slice(0,300):String(error)}));
   }
-  const pendingAlerts=await t.deliverAbuseAlerts();
+  const pendingAlerts=await deliverAbuseAlerts(t);
   const activeVms=controls.vms();
-  let next=t.abuseStorageMaintenanceAt(controls);
+  let next=abuseStorageMaintenanceAt(t, controls);
   if(activeVms.length || pendingAlerts || controls.storageReconciliationKeys(1).length) {
     const deadlines=activeVms.map(vm=>vm.reserved_until).filter(at=>at>Date.now());
     const check=Math.min(Date.now()+60_000,...deadlines);

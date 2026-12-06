@@ -6,6 +6,7 @@ import { deliverDueParentNotifications, enqueueParentNotification, hasParentNoti
 import { ApiError, type RunRecord } from "../types.ts";
 import { cmaSessionIdOfKey, cmaThreadIdOfHandle, emitCmaWebhooks } from "../compat/anthropic/webhook-events.ts";
 import { getAgentStub, isParentWaitSettled } from "./shared.ts";
+import { materializeRunRecord } from "./runs.ts";
 
 /** Register `parent` for a run this agent already has (`wait_agent`): returns the run's current record. */
 export async function watchChildRun(t: Agent, runId: string, parent: { agentId: string; taskId: number; tenantId: string }): Promise<RunRecord> {
@@ -14,9 +15,9 @@ export async function watchChildRun(t: Agent, runId: string, parent: { agentId: 
   if (parent.tenantId !== cfg.tenantId) {
     throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only watch runs within its own tenant");
   }
-  const rec = t.materializeRunRecord(runId);
+  const rec = materializeRunRecord(t, runId);
   // A run that already settled is answered by this return value; nothing will signal the parent.
-  if (!isParentWaitSettled(rec.status)) t.watchRunForParent(rec.id, parent, cfg.tenantId);
+  if (!isParentWaitSettled(rec.status)) watchRunForParent(t, rec.id, parent, cfg.tenantId);
   return rec;
 }
 
@@ -29,7 +30,7 @@ export function watchRunForParent(t: Agent, runId: string, parent: { agentId: st
     tenantId,
   });
   // The run may already be settled: deliver now, and keep an alarm for the retry.
-  t.ctx.waitUntil(t.drainParentNotifications());
+  t.ctx.waitUntil(drainParentNotifications(t));
   t.ctx.waitUntil(t.scheduleNextAlarm());
 }
 
@@ -50,13 +51,13 @@ export function parentNotificationsExist(t: Agent): boolean {
 export function drainParentNotifications(t: Agent, now = Date.now()): Promise<void> {
   if (t.destroying || !t.sqlReady) return Promise.resolve();
   if (t.parentNotifyDrain) return t.parentNotifyDrain;
-  if (!t.parentNotificationsExist()) return Promise.resolve();
+  if (!parentNotificationsExist(t)) return Promise.resolve();
   const generation = t.storageGeneration;
   const stopping = () => t.destroying || t.storageGeneration !== generation;
   const work = deliverDueParentNotifications(
     t.ctx.storage.sql,
     now,
-    (row) => t.deliverParentNotification(row),
+    (row) => deliverParentNotification(t, row),
     stopping,
   )
     .catch((error) => {
