@@ -1,7 +1,6 @@
 // PiAgentEngine idle and manual compaction, context reset, dreams.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
-import type { TextContent } from "@earendil-works/pi-ai";
 import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { AssistantEntry, CompactionEntry, ToolResultEntry, type Cursor, type EntryId, type EntryRecord, type SubmissionId } from "@earendil-works/pi-durable";
 import { CamelFsClient } from "../camelfs.ts";
@@ -12,7 +11,7 @@ import { ApiError, DEFAULT_COMPACT_ON_IDLE_KEEP_RECENT_TOKENS, type AgentConfig 
 import type { BillingUsageEvent } from "./extensions.ts";
 import { estimateRequestTokens } from "./bounded-compaction.ts";
 import { cleanMemoryDoc, DREAM_SYSTEM_PROMPT, dreamChunkBudgetChars, dreamChunks, dreamItemLine, dreamUserPrompt } from "./dream-core.ts";
-import { isUserContentEntry, mapPiHistoryMessage, unwrapCompactionSummary, wrapCompactionSummary } from "./migrate.ts";
+import { extractTextContent, isUserContentEntry, mapPiHistoryMessage, unwrapCompactionSummary, wrapCompactionSummary } from "./migrate.ts";
 import { completePiModel, getModelContextWindow, parsePiModelRef, prefetchedCredentialsFor } from "./models.ts";
 import { BG } from "./engine-shared.ts";
 import { assertPlatformLlmCredits, owe, owePendingCost } from "./engine-billing.ts";
@@ -43,16 +42,29 @@ export async function getIdleCompactionState(t: Engine, _cfg?: AgentConfig): Pro
   };
 }
 
+async function prepareCompaction(t: Engine, rawCfg: AgentConfig) {
+  const cfg = await t.resolveDefaultConfig(rawCfg, getOrRehydrateActiveTracker(t)?.billingModel);
+  await t.ensureStarted();
+  await refreshModels(t, cfg);
+  await t.ensureRoot(cfg);
+  return { cfg, conv: await t.getRootConversation() };
+}
+
 async function runCompactionTask(
   t: Engine,
   conv: NonNullable<Awaited<ReturnType<Engine["getRootConversation"]>>>,
+  cfg: AgentConfig,
   opts: {
     keepRecentTokens: number;
     contentEntries: readonly EntryRecord[];
     minEntryId?: number;
+    requireCompacted?: boolean;
+    eventData?: Record<string, unknown>;
     onFailure: (failure: { reason: string; message: string }) => never;
   },
 ): Promise<{ summary: string; upToSeq: number; compactedCount: number } | null> {
+  await syncConversationConfig(t, conv, cfg, activeRunMaxTurns(t));
+  await assertPlatformLlmCredits(t, cfg);
   const pi = await t.harness.pi();
   await conv.configure({ compaction: { enabled: true, keepRecentTokens: opts.keepRecentTokens } }, BG);
   try {
@@ -87,39 +99,29 @@ async function runCompactionTask(
     }
 
     const msg = compEntry.model?.[0];
-    const rawText =
-      msg && msg.role === "user"
-        ? typeof msg.content === "string"
-          ? msg.content
-          : msg.content
-              .filter((c): c is TextContent => c.type === "text")
-              .map((c) => c.text)
-              .join("\n")
-        : "";
+    const rawText = msg && msg.role === "user" ? extractTextContent(msg.content) : "";
     const upToSeq = Number(compEntry.head ?? compEntry.id);
     const compactedCount = opts.contentEntries.filter((e) => Number(e.id) < upToSeq).length;
+    if (opts.requireCompacted && compactedCount <= 0) return null;
+    t.host.recordAndBroadcastEvent(null, "context_compacted", {
+      upToSeq,
+      compactedCount,
+      ...opts.eventData,
+    });
     return { summary: unwrapCompactionSummary(rawText), upToSeq, compactedCount };
   } finally {
     await conv.configure({ compaction: null }, BG).catch(() => {});
   }
 }
 
-export async function runIdleCompaction(t: Engine, cfg: AgentConfig, latestAt: number): Promise<boolean> {
-  const idleCfg = cfg.compactOnIdle;
+export async function runIdleCompaction(t: Engine, rawCfg: AgentConfig, latestAt: number): Promise<boolean> {
+  const idleCfg = rawCfg.compactOnIdle;
   if (!idleCfg?.enabled) return false;
-  cfg = await t.resolveDefaultConfig(cfg, getOrRehydrateActiveTracker(t)?.billingModel);
-
-  await t.ensureStarted();
-  await refreshModels(t, cfg);
-  await t.ensureRoot(cfg);
   // Idle compaction only summarizes existing conversation history via the LLM and never invokes MCP tools
   // (matching `compactHistory()`), so MCP discovery stays lazy on run/input/tool calls and unreachable or
   // revoked MCP servers cannot break idle compaction.
-
-  const conv = await t.getRootConversation();
+  const { cfg, conv } = await prepareCompaction(t, rawCfg);
   if (!conv) return false;
-
-  await syncConversationConfig(t, conv, cfg, activeRunMaxTurns(t));
 
   const view = await conv.context(BG);
   const start = view.head === undefined ? 0 : 1;
@@ -148,26 +150,22 @@ export async function runIdleCompaction(t: Engine, cfg: AgentConfig, latestAt: n
     firstNonSystemEntryTokens !== null ? estimatedActiveTokens - firstNonSystemEntryTokens : 0;
   if (tailTokensAfterOldest <= 0) return false;
 
-  await assertPlatformLlmCredits(t, cfg);
-
-  const res = await runCompactionTask(t, conv, {
-    keepRecentTokens: Math.min(keepRecentTokens, tailTokensAfterOldest),
-    contentEntries,
-    minEntryId: view.head ? Number(view.head.id) : 0,
-    onFailure: (failure) => {
-      // A failed summary is an error for the maintenance backoff (retried, then skipped), not a no-op (#1440).
-      throw new Error(`Idle compaction failed (${failure.reason}): ${failure.message}`);
-    },
-  });
-  if (!res || res.compactedCount <= 0) return false;
-
-  t.host.recordAndBroadcastEvent(null, "context_compacted", {
-    upToSeq: res.upToSeq,
-    compactedCount: res.compactedCount,
-    reason: "idle",
-    idleSeconds: Math.max(0, Math.round((Date.now() - latestAt) / 1000)),
-  });
-  return true;
+  return Boolean(
+    await runCompactionTask(t, conv, cfg, {
+      keepRecentTokens: Math.min(keepRecentTokens, tailTokensAfterOldest),
+      contentEntries,
+      minEntryId: view.head ? Number(view.head.id) : 0,
+      requireCompacted: true,
+      eventData: {
+        reason: "idle",
+        idleSeconds: Math.max(0, Math.round((Date.now() - latestAt) / 1000)),
+      },
+      onFailure: (failure) => {
+        // A failed summary is an error for the maintenance backoff (retried, then skipped), not a no-op (#1440).
+        throw new Error(`Idle compaction failed (${failure.reason}): ${failure.message}`);
+      },
+    }),
+  );
 }
 
 /**
@@ -188,11 +186,7 @@ export async function compactHistory(t: Engine, body?: {
     summary?: string;
     keepLast?: number;
   }): Promise<{ summary: string; upToSeq: number; compactedCount: number }> {
-  const cfg = await t.resolveDefaultConfig(t.host.getConfig(), getOrRehydrateActiveTracker(t)?.billingModel);
-  await refreshModels(t, cfg);
-  await t.ensureRoot(cfg);
-
-  const conv = await t.getRootConversation();
+  const { cfg, conv } = await prepareCompaction(t, t.host.getConfig());
   if (!conv) return { summary: "", upToSeq: 0, compactedCount: 0 };
 
   const contentEntries = (await t.harness.messages()).filter(isContentEntry);
@@ -239,9 +233,6 @@ export async function compactHistory(t: Engine, body?: {
     );
   }
 
-  await syncConversationConfig(t, conv, cfg, activeRunMaxTurns(t));
-  await assertPlatformLlmCredits(t, cfg);
-
   // Run native pi-durable CompactionTask, computing keepRecentTokens from `keepLast`
   const keepRecentTokens = keepLast > 0
     ? contentEntries
@@ -249,26 +240,21 @@ export async function compactHistory(t: Engine, body?: {
         .reduce((sum, e) => sum + (e.model ?? []).reduce((s, m) => s + estimateMessageTokens(m), 0), 0)
     : 0;
 
-  const res = await runCompactionTask(t, conv, {
-    keepRecentTokens,
-    contentEntries,
-    onFailure: (failure) => {
-      // The reason only: a provider's error text stays in the logs.
-      console.warn("Manual compaction failed", { agentId: cfg.id, reason: failure.reason, error: failure.message });
-      throw new ApiError(
-        502,
-        "compaction_failed",
-        `Compaction failed: the model did not produce a summary (${failure.reason}); nothing was compacted`,
-      );
-    },
-  });
-  if (!res) return { summary: "", upToSeq: 0, compactedCount: 0 };
-
-  t.host.recordAndBroadcastEvent(null, "context_compacted", {
-    upToSeq: res.upToSeq,
-    compactedCount: res.compactedCount,
-  });
-  return res;
+  return (
+    (await runCompactionTask(t, conv, cfg, {
+      keepRecentTokens,
+      contentEntries,
+      onFailure: (failure) => {
+        // The reason only: a provider's error text stays in the logs.
+        console.warn("Manual compaction failed", { agentId: cfg.id, reason: failure.reason, error: failure.message });
+        throw new ApiError(
+          502,
+          "compaction_failed",
+          `Compaction failed: the model did not produce a summary (${failure.reason}); nothing was compacted`,
+        );
+      },
+    })) ?? { summary: "", upToSeq: 0, compactedCount: 0 }
+  );
 }
 
 export async function resetContext(t: Engine, body?: {
