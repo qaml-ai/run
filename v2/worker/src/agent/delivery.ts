@@ -2,12 +2,14 @@
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import { randomId } from "../crypto.ts";
-import { getTenantStub } from "../tenant-rpc.ts";
+import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { getChannelStub } from "../channels/stub.ts";
 import type { ChannelRunEvent } from "../channels/types.ts";
+import type { CmaWebhookEvent } from "../compat/anthropic/webhook-events.ts";
 import { ApiError, extractApiError, type AgentConfig, type QueueMessagePayload } from "../types.ts";
-import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverWebhookMessage, OPT_IN_WEBHOOK_EVENTS, WebhookRetryableError, webhookSubscribes } from "../webhooks.ts";
+import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverWebhookMessage, WebhookRetryableError } from "../webhooks.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
+import { retry } from "../lib/reliable.ts";
 import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
 import { materializeRunRecordOrNull } from "./runs.ts";
 
@@ -16,6 +18,101 @@ export const APP_WEBHOOK_MAX_ATTEMPTS = 12;
 
 /** How often a channel turn's streaming text is pushed to its ChannelDO. */
 export const CHANNEL_PROGRESS_INTERVAL_MS = 900;
+
+type AgentOutboxMessage =
+  | QueueMessagePayload
+  | { kind: "cma_webhook_emit"; tenantId: string; events: CmaWebhookEvent[] };
+
+/** Fast-path outbox drain; the armed DO alarm is always the durable backstop. */
+export function drainDueAppWebhooksNow(t: Agent): Promise<void> {
+  if (t.destroying || !t.sqlReady) return Promise.resolve();
+  const generation = t.storageGeneration;
+  const stopping = () => t.destroying || t.storageGeneration !== generation;
+  return deliverDueAppWebhooks(t, Date.now(), stopping)
+    .then((processed) => {
+      if (processed > 0 && !stopping()) return t.scheduleNextAlarm().catch(() => {});
+    })
+    .catch((error) => {
+      console.warn("App webhook fast-path drain failed", error instanceof Error ? error.message : String(error));
+    });
+}
+
+/**
+ * Arms the periodic alarm BEFORE starting the optional fast-path drain. Async callers MUST await this
+ * before returning so the durable alarm is set prior to any `waitUntil` work.
+ */
+export async function armDeliveryAlarmAndDrain(t: Agent): Promise<void> {
+  if (t.destroying || !t.sqlReady) return;
+  await t.scheduleNextAlarm();
+  if (t.destroying || !t.sqlReady) return;
+  t.ctx.waitUntil(drainDueAppWebhooksNow(t));
+}
+
+/**
+ * Sync counterpart of `armDeliveryAlarmAndDrain` (safe inside `transactionSync`): starts `scheduleNextAlarm()`
+ * (read-only up to its first await) so the alarm is armed after the transaction commits, and only then runs
+ * the optional fast-path drain.
+ */
+export function kickDeliveryAlarmAndDrain(t: Agent): void {
+  if (t.destroying || !t.sqlReady) return;
+  const work = t.scheduleNextAlarm().then(() => drainDueAppWebhooksNow(t));
+  t.ctx.waitUntil(
+    work.catch((error) => {
+      console.warn("Delivery alarm/drain failed", error instanceof Error ? error.message : String(error));
+    }),
+  );
+}
+
+function enqueueOutlivingWebhook(
+  t: Agent,
+  event: Extract<QueueMessagePayload, { kind: "webhook" }>,
+  required: boolean | "server_errors",
+): void {
+  const work = retry(
+    async () => {
+      if (t.env.EVENTS_QUEUE) {
+        await t.env.EVENTS_QUEUE.send(event);
+        return;
+      }
+      await getTenantStub(t.env, event.tenantId).enqueueWebhookDelivery(event, required);
+    },
+    { attempts: 3, baseMs: 100, maxMs: 1_000, retryOn: () => true, label: "outliving webhook persist" },
+  ).catch((error) => {
+    console.error({
+      message: "Webhook event failed to persist at agent deletion",
+      tenantId: event.tenantId,
+      eventType: event.eventType,
+      eventId: event.eventId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    recordCriticalSignal(t.env.ANALYTICS, "outbound_delivery_dropped", {
+      tenantId: event.tenantId,
+      agentId: t.readConfigOrNull()?.id ?? "",
+      detail: `webhook ${event.eventType} ${event.eventId}: durable persist failed at agent deletion`,
+    });
+    throw error;
+  });
+  t.outlivingWebhookWork.add(work);
+  // Remove only on success; a rejection stays in the set so flushOutlivingWebhooks observes and propagates it.
+  void work.then(() => {
+    t.outlivingWebhookWork.delete(work);
+  }, () => {});
+  t.ctx.waitUntil(work.catch(() => {}));
+}
+
+/**
+ * Awaits every outliving webhook handoff started while this agent is deleting. Re-throws any failure so
+ * `deletionCloseSessions` / `deletionWipe` does not proceed to `deleteAll()` until every event is durable.
+ */
+export async function flushOutlivingWebhooks(t: Agent): Promise<void> {
+  while (t.outlivingWebhookWork.size > 0) {
+    const pending = [...t.outlivingWebhookWork];
+    for (const item of pending) t.outlivingWebhookWork.delete(item);
+    const settled = await Promise.allSettled(pending);
+    const rejected = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+    if (rejected) throw rejected.reason;
+  }
+}
 
 /**
  * Queues a webhook event on this agent's durable outbox. `required` deliveries (app turn
@@ -27,62 +124,56 @@ export const CHANNEL_PROGRESS_INTERVAL_MS = 900;
  * `eventId`, when given, is the event's stable id (the envelope's `id` and `X-CamelRun-Delivery`): enqueueing the
  * same id again while it is still in the outbox adds nothing, and a receiver deduplicates a redelivery by it.
  */
-export function enqueueAppWebhook(t: Agent, tenantId: string, eventType: string, payload: Record<string, unknown>, required: boolean | "server_errors" = true, hasAppSubscription = false, eventId?: string, outlivesAgent = false): void {
+export function enqueueAppWebhook(t: Agent, tenantId: string, eventType: string, payload: Record<string, unknown>, required: boolean | "server_errors" = true, _hasAppSubscription = false, eventId?: string, outlivesAgent = false): void {
   const event: Extract<QueueMessagePayload, { kind: "webhook" }> = {
     kind: "webhook", tenantId, eventType, eventId: eventId ?? randomId("evt", 16), createdAt: Date.now(), payload,
   };
   if (outlivesAgent && t.destroying) {
     // Raised by the agent's deletion (a browser session's time billed as it closes): the outbox is wiped with the
-    // agent, so the event goes to the events queue (retried there; a 4xx is final), or is delivered now without one.
-    t.ctx.waitUntil(
-      (t.env.EVENTS_QUEUE ? t.env.EVENTS_QUEUE.send(event) : deliverWebhookMessage(t.env, event, required === true)).catch((error) => {
-        console.error({ message: "Webhook event dropped", tenantId, eventType, eventId: event.eventId, error: error instanceof Error ? error.message : String(error) });
-        recordCriticalSignal(t.env.ANALYTICS, "outbound_delivery_dropped", { tenantId, agentId: t.readConfigOrNull()?.id ?? "", detail: `webhook ${eventType} ${event.eventId}: enqueue failed at agent deletion` });
-      }),
-    );
+    // agent, so persist durably to EVENTS_QUEUE or TenantDO's webhook outbox before deletion proceeds.
+    enqueueOutlivingWebhook(t, event, required);
     return;
   }
-  const insert = () => {
-    t.ctx.storage.sql.exec(
-      "INSERT OR IGNORE INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, ?)",
-      event.eventId, JSON.stringify(event), event.createdAt, required === "server_errors" ? 2 : required ? 1 : 0,
-    );
-  };
-  if (hasAppSubscription) {
-    // An app turn webhook has a destination by construction: committed synchronously, at least once.
-    insert();
-    return;
-  }
-  // Tenant-webhook events: with no enabled webhook there is nothing to deliver, so skip the outbox
-  // rows and alarm pushes entirely. With one, the row is committed (and the alarm armed) at least once.
-  t.ctx.waitUntil(
-    // The stub lookup runs inside the chain so a synchronous throw (missing binding) takes the
-    // fail-open path below instead of escaping the event recorder.
-    Promise.resolve()
-      .then(() => getTenantStub(t.env, tenantId).listEnabledWebhookTargets())
-      .then(async (hooks) => {
-        if (hooks.length === 0 || t.destroying || !t.sqlReady) return;
-        // An opt-in event type has no row unless an endpoint names it.
-        if (OPT_IN_WEBHOOK_EVENTS.has(eventType) && !hooks.some((hook) => webhookSubscribes(hook.events, eventType))) return;
-        insert();
-        await t.scheduleNextAlarm();
-      })
-      .catch((error) => {
-        // The destination lookup failed: fail open and enqueue, so delivery is never silently lost.
-        console.warn("Webhook destination lookup failed; enqueueing", {
-          tenantId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        if (t.destroying || !t.sqlReady) return;
-        insert();
-        return t.scheduleNextAlarm();
-      }),
+  if (t.destroying || !t.sqlReady) return;
+  // Commit synchronously in the caller's transaction; enabled targets and opt-in subscriptions are filtered at drain time.
+  t.ctx.storage.sql.exec(
+    "INSERT OR IGNORE INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, ?)",
+    event.eventId, JSON.stringify(event), event.createdAt, required === "server_errors" ? 2 : required ? 1 : 0,
   );
+  kickDeliveryAlarmAndDrain(t);
+}
+
+/**
+ * Persists Managed Agents webhook events synchronously onto this agent's durable outbox (safe inside
+ * `transactionSync`). Assigns each unkeyed event a stable key so retries of `TenantDO.emitCmaWebhooks` produce
+ * the same `whe_` event id and deduplicate cleanly. Caller must arm the alarm after the transaction commits.
+ */
+export function enqueueCmaWebhooksInTx(t: Agent, tenantId: string, events: CmaWebhookEvent[]): boolean {
+  if (!events.length || t.destroying || !t.sqlReady) return false;
+  const now = Date.now();
+  const id = randomId("cma", 16);
+  const keyed: CmaWebhookEvent[] = events.map((event, index) =>
+    event.key ? event : { ...event, key: `${id}:${index}` },
+  );
+  const message: AgentOutboxMessage = { kind: "cma_webhook_emit", tenantId, events: keyed };
+  t.ctx.storage.sql.exec(
+    "INSERT OR IGNORE INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
+    id,
+    JSON.stringify(message),
+    now,
+  );
+  return true;
+}
+
+export function enqueueCmaWebhooks(t: Agent, tenantId: string, events: CmaWebhookEvent[]): void {
+  if (enqueueCmaWebhooksInTx(t, tenantId, events)) {
+    kickDeliveryAlarmAndDrain(t);
+  }
 }
 
 /**
  * Durable hand-off for an outbound message produced on another path (a channel reply): the row
- * is committed before the caller returns, and the outbox delivers it with retries. Replaces a
+ * is committed and the alarm armed before the caller returns, and the outbox delivers it with retries. Replaces a
  * `EVENTS_QUEUE.send(...).catch(() => {})` whose failure dropped the reply silently.
  */
 export async function enqueueOutboundDelivery(t: Agent, message: QueueMessagePayload): Promise<{ id: string }> {
@@ -92,7 +183,7 @@ export async function enqueueOutboundDelivery(t: Agent, message: QueueMessagePay
     "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
     id, JSON.stringify(message), Date.now(),
   );
-  t.ctx.waitUntil(t.scheduleNextAlarm());
+  await armDeliveryAlarmAndDrain(t);
   return { id };
 }
 
@@ -160,7 +251,7 @@ export function flushPendingChannelReplyInTx(t: Agent, runId: string, replyText:
 export function flushPendingChannelReply(t: Agent, runId: string, replyText: string): void {
   const enqueued = flushPendingChannelReplyInTx(t, runId, replyText);
   if (enqueued > 0) {
-    t.ctx.waitUntil(t.scheduleNextAlarm());
+    kickDeliveryAlarmAndDrain(t);
   }
 }
 
@@ -230,7 +321,7 @@ export function reconcilePendingChannelReplies(t: Agent, scheduleAlarm = true, n
     moveRows();
   }
   if (enqueued > 0 && scheduleAlarm) {
-    t.ctx.waitUntil(t.scheduleNextAlarm());
+    kickDeliveryAlarmAndDrain(t);
   }
   return enqueued;
 }
@@ -281,11 +372,13 @@ export async function watchRunForChannel(t: Agent, runId: string, watcher: { cha
   const record = materializeRunRecordOrNull(t, runId);
   if (!record) return { status: "unknown" };
   if (record.status === "completed" || record.status === "failed" || record.status === "cancelled") {
-    queueChannelRunEvent(t, runId, `run_${record.status}`, { text: record.text, error: record.error });
+    if (queueChannelRunEvent(t, runId, `run_${record.status}`, { text: record.text, error: record.error }, false)) {
+      await armDeliveryAlarmAndDrain(t);
+    }
   } else if (record.status === "input_required") {
     const input = record.inputs.find(entry => entry.status === "pending");
-    if (input) {
-      queueChannelRunEvent(t, runId, "input_required", { inputId: input.id, kind: input.kind, prompt: input.prompt as Record<string, unknown> });
+    if (input && queueChannelRunEvent(t, runId, "input_required", { inputId: input.id, kind: input.kind, prompt: input.prompt as Record<string, unknown> }, false)) {
+      await armDeliveryAlarmAndDrain(t);
     }
   }
   return { status: record.status };
@@ -315,12 +408,12 @@ export function channelWatchesFor(t: Agent, runId: string): Array<{ run_id: stri
 }
 
 /** A watched run paused or ended: one durable `channel_event` per watcher. */
-export function queueChannelRunEvent(t: Agent, runId: string, type: string, data: Record<string, unknown>): void {
-  if (t.destroying) return;
+export function queueChannelRunEvent(t: Agent, runId: string, type: string, data: Record<string, unknown>, scheduleAlarm = true): boolean {
+  if (t.destroying) return false;
   const watches = channelWatchesFor(t, runId);
-  if (watches.length === 0) return;
+  if (watches.length === 0) return false;
   const cfg = t.readConfigOrNull();
-  if (!cfg) return;
+  if (!cfg) return false;
   const terminal = type !== "input_required";
   const now = Date.now();
   for (const watch of watches) {
@@ -347,7 +440,8 @@ export function queueChannelRunEvent(t: Agent, runId: string, type: string, data
     if (terminal) t.ctx.storage.sql.exec("DELETE FROM channel_run_watches WHERE run_id = ?1", watch.run_id);
   }
   if (terminal) t.channelProgress.delete(runId);
-  t.ctx.waitUntil(t.scheduleNextAlarm());
+  if (scheduleAlarm) kickDeliveryAlarmAndDrain(t);
+  return true;
 }
 
 /** Streaming text and tool status for watched runs: coalesced in memory, pushed at most about once a second. */
@@ -381,7 +475,7 @@ export function noteChannelProgress(t: Agent, runId: string, type: string, data:
   t.ctx.waitUntil(new Promise<void>(resolve => setTimeout(() => { void push().finally(resolve); }, wait)));
 }
 
-export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () => boolean): Promise<void> {
+export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () => boolean): Promise<number> {
   const sql = t.ctx.storage.sql;
   const deliveries = sql
     .exec<{ id: string; message_json: string; attempts: number; required: number }>(
@@ -389,6 +483,7 @@ export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () 
       now,
     )
     .toArray();
+  if (deliveries.length === 0) return 0;
   await drainSqlOutbox({
     sql,
     table: "app_webhook_deliveries",
@@ -398,11 +493,18 @@ export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () 
     now,
     stopping,
     deliver: async ({ message_json, required }, attempt) => {
-      const message = JSON.parse(message_json) as QueueMessagePayload;
+      const message = JSON.parse(message_json) as AgentOutboxMessage;
       if (message.kind === "channel_reply") {
         await deliverChannelReplyMessage(t.env, message);
       } else if (message.kind === "channel_event") {
         await getChannelStub(t.env, message.event.channelId).onRunEvent(message.event);
+      } else if (message.kind === "cma_webhook_emit") {
+        try {
+          await getTenantStub(t.env, message.tenantId).emitCmaWebhooks(message.events);
+        } catch (error) {
+          if (isMissingRpcMethod(error, "emitCmaWebhooks")) return;
+          throw error;
+        }
       } else if (message.kind === "cma_webhook") {
         await deliverCmaWebhookMessage(t.env, message, attempt);
       } else {
@@ -436,4 +538,5 @@ export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () 
       return Date.now() + (retryAfterMs !== undefined ? Math.max(backoffDelay, retryAfterMs) : backoffDelay);
     },
   });
+  return deliveries.length;
 }
