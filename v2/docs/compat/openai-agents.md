@@ -4,7 +4,7 @@ camelRun serves OpenAI's hosted Agents API (beta `agents=v1`, `client.beta.agent
 `https://run.camelai.com/openai/v1`. A program written for it changes two things:
 
 <!-- conformance:start -->
-**Measured compatibility:** OpenAI Agents API: 88/88 (100.0%). The vendors' own SDK tests (`openai` 7.69.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
+**Measured compatibility:** OpenAI Agents API: 99/107 (92.5%). The vendors' own SDK tests (`openai` 7.71.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
 <!-- conformance:end -->
 
 ```ts
@@ -37,6 +37,7 @@ with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/
 | `web_search` | The `web_search` and `web_fetch` builtins. `allowed_domains` (up to 100; a `http://`/`https://` prefix and a trailing `/` are removed; each domain covers its subdomains, as OpenAI's web search filters do; paths, ports, wildcards and IPs are a 400; `[]` or `null` is unrestricted) limit the search results and every page `web_fetch` opens, redirect hops included (`url_not_allowed`). `location` localizes the search by `country` on the exa, brave and parallel providers; `city`, `region` and `timezone` are not used by any camelRun provider, and each search result's `userLocation` names the fields that were not. `context_size` and `mode: cached` are stored and not applied |
 | `tool_search` | The `tool_search` builtin |
 | `programmatic_tool_calling` | The `codemode` builtin |
+| `memory` tool (`store_id`) | Attaches the core memory store to the session agent (`memoryStores`), giving the model `memory_list`, `memory_read`, `memory_write`, and `memory_delete` tools |
 | `multi_agent.enabled` | The `delegate` builtin. Its children are the session's subagents (see Subagents and traces) |
 | `environment: none` | No sandbox tools |
 | `environment: openai_hosted` | The `files` and `bash` builtins, in camelRun's sandbox. Inline `files` are written into the workspace |
@@ -88,6 +89,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `GET/DELETE /agents/sessions/{id}/artifacts[/{id}]`, `…/content` | Supported | Immutable snapshots of `/workspace/outputs`, published per turn (see Artifacts). `limit`, `after`, `order`, `environment_id`. Downloads up to 25 MiB. Delete removes the artifact; the file stays in the workspace |
 | `GET /agents/sessions/{id}/subagents[/{id}]`, `…/subagents/{id}/items`, `…/subagents/{id}/turns[/{id}[/items]]` | Supported | The session agent's delegated children (see Subagents and traces) |
 | `GET /agents/sessions/{id}/traces` | Supported | One OTLP JSON trace per root turn that ended, built from camelRun's run, history and child runs |
+| `POST/GET /agents/memory_stores`, `GET/POST /agents/memory_stores/{id}`, `.../notes[/{noteId}]` | Supported | Thin view over camelRun core memory stores (`v2/worker/src/memory-stores.ts`), backed by camelFS repos and optimistic concurrency (`expected_revision`) |
 | `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy) and up to 10 `vault_ids` (see Vaults). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`). `GET …/{id}` also takes a session's own environment id |
 | `POST/GET /agents/environments/{id}/files` | Supported | Writes into and lists a stored environment's staged files (copied into each session created from it, without prewarming a sandbox) or a single session's live workspace (see Environment files after creation) |
 | `POST/GET /agents/environments/templates`, `GET/POST/DELETE /agents/environments/templates/{id}` | Partial | `name`, `network`, `packages`, `files`, `env`, `setup_commands`; usable as `environment_template_id` (see Environment templates). Skills, plugins, capability directories and the desktop are 400, as everywhere |

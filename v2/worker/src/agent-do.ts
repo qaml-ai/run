@@ -5,7 +5,7 @@ import { PiAgentEngine } from "./pi/agent-engine.ts";
 import type { AgentConfig, AgentEventRecord, Env, QueueMessagePayload, RunRecord, ScheduleRecord, StartRunHints, StartRunInput } from "./types.ts";
 import type { WorkflowRecord } from "./workflows.ts";
 import type { AgentDeletionRecord } from "./agent-deletion-record.ts";
-import type { MemoryMountsState } from "./compat/anthropic/memory.ts";
+import type { MemoryMountsState } from "./memory-stores.ts";
 import type { WorkspaceSetupResult, WorkspaceSetupStep } from "./agent/shared.ts";
 import type { Agent } from "./agent/context.ts";
 import * as delegation from "./agent/delegation.ts";

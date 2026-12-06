@@ -1,9 +1,9 @@
 {
  "vendor": "openai",
  "sdk": "openai",
- "version": "7.69.0",
- "tag": "v7.69.0",
- "commit": "2609a51c1d663468619248d7e0b6d372939bd29f",
+ "version": "7.71.0",
+ "tag": "v7.71.0",
+ "commit": "25a69e7b316de4f171dfbd941cb01f0185a74d53",
  "cases": [
   {
    "id": "beta.agents.create#create-only-required-params",
@@ -738,6 +738,205 @@
    ],
    "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
    "test": "delete"
+  },
+  {
+   "id": "beta.agents.historyStores.create#create",
+   "method": "beta.agents.historyStores.create",
+   "args": [
+    {}
+   ],
+   "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
+   "test": "create"
+  },
+  {
+   "id": "beta.agents.historyStores.retrieve#retrieve",
+   "method": "beta.agents.historyStores.retrieve",
+   "args": [
+    "store_id"
+   ],
+   "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.agents.historyStores.update#update",
+   "method": "beta.agents.historyStores.update",
+   "args": [
+    "store_id",
+    {}
+   ],
+   "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
+   "test": "update"
+  },
+  {
+   "id": "beta.agents.historyStores.list#list",
+   "method": "beta.agents.historyStores.list",
+   "args": [],
+   "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.historyStores.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.historyStores.list",
+   "args": [
+    {
+     "limit": 1,
+     "page": "page"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.historyStores.delete#delete",
+   "method": "beta.agents.historyStores.delete",
+   "args": [
+    "store_id"
+   ],
+   "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
+   "test": "delete"
+  },
+  {
+   "id": "beta.agents.historyStores.sessions.list#list",
+   "method": "beta.agents.historyStores.sessions.list",
+   "args": [
+    "store_id"
+   ],
+   "file": "tests/api-resources/beta/agents/history-stores/sessions.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.historyStores.sessions.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.historyStores.sessions.list",
+   "args": [
+    "store_id",
+    {
+     "limit": 1,
+     "page": "page"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/history-stores/sessions.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.memoryStores.create#create",
+   "method": "beta.agents.memoryStores.create",
+   "args": [
+    {}
+   ],
+   "file": "tests/api-resources/beta/agents/memory-stores/memory-stores.test.ts",
+   "test": "create"
+  },
+  {
+   "id": "beta.agents.memoryStores.retrieve#retrieve",
+   "method": "beta.agents.memoryStores.retrieve",
+   "args": [
+    "store_id"
+   ],
+   "file": "tests/api-resources/beta/agents/memory-stores/memory-stores.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.agents.memoryStores.update#update",
+   "method": "beta.agents.memoryStores.update",
+   "args": [
+    "store_id",
+    {}
+   ],
+   "file": "tests/api-resources/beta/agents/memory-stores/memory-stores.test.ts",
+   "test": "update"
+  },
+  {
+   "id": "beta.agents.memoryStores.list#list",
+   "method": "beta.agents.memoryStores.list",
+   "args": [],
+   "file": "tests/api-resources/beta/agents/memory-stores/memory-stores.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.memoryStores.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.memoryStores.list",
+   "args": [
+    {
+     "limit": 1,
+     "page": "page"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/memory-stores/memory-stores.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.memoryStores.notes.create#create-only-required-params",
+   "method": "beta.agents.memoryStores.notes.create",
+   "args": [
+    "store_id",
+    {
+     "content": "content",
+     "path": "path"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/memory-stores/notes.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.agents.memoryStores.notes.retrieve#retrieve-only-required-params",
+   "method": "beta.agents.memoryStores.notes.retrieve",
+   "args": [
+    "note_id",
+    {
+     "store_id": "store_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/memory-stores/notes.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.agents.memoryStores.notes.update#update-only-required-params",
+   "method": "beta.agents.memoryStores.notes.update",
+   "args": [
+    "note_id",
+    {
+     "store_id": "store_id",
+     "content": "content",
+     "expected_revision": 0
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/memory-stores/notes.test.ts",
+   "test": "update: only required params"
+  },
+  {
+   "id": "beta.agents.memoryStores.notes.list#list",
+   "method": "beta.agents.memoryStores.notes.list",
+   "args": [
+    "store_id"
+   ],
+   "file": "tests/api-resources/beta/agents/memory-stores/notes.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.memoryStores.notes.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.memoryStores.notes.list",
+   "args": [
+    "store_id",
+    {
+     "after": "after",
+     "limit": 1
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/memory-stores/notes.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.memoryStores.notes.delete#delete-only-required-params",
+   "method": "beta.agents.memoryStores.notes.delete",
+   "args": [
+    "note_id",
+    {
+     "store_id": "store_id",
+     "expected_revision": 0
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/memory-stores/notes.test.ts",
+   "test": "delete: only required params"
   },
   {
    "id": "beta.agents.sessions.artifacts.retrieve#retrieve-only-required-params",
