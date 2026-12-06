@@ -8,6 +8,7 @@ import type { WebhookDelivery, WebhookDeliveryResult, WebhookPatch, WebhookTarge
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type QueueMessagePayload } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
+import { isOpsAlertEvent } from "./ops-alert-events.ts";
 
 export type { WebhookView };
 
@@ -325,6 +326,12 @@ export async function deliverWebhookMessage(
   const tenant = getTenantStub(env, item.tenantId);
   // Re-read on every attempt: a webhook paused since the event was raised gets neither it nor its retries (V2-L19).
   const hooks = await tenant.listEnabledWebhookTargets();
+  if (isOpsAlertEvent(item.eventType) && item.tenantId === env.OPS_ABUSE_ALERT_TENANT_ID?.trim()
+    && !hooks.some((hook) => webhookSubscribes(hook.events, item.eventType))) {
+    // An ops alert with no receiver is an error, never a quiet drop: the tenant is missing, or none of its enabled
+    // webhooks subscribes to this type. The ops `health` report's `ops_alerts` check says which.
+    console.error(JSON.stringify({ event: "ops_alert_undelivered", eventType: item.eventType, eventId: item.eventId, reason: OPS_ALERT_NO_RECEIVER }));
+  }
   if (hooks.length === 0) return;
 
   const envelope = webhookEnvelope(item);
@@ -369,6 +376,8 @@ export async function deliverWebhookMessage(
   if (recordable.length) await recordDeliveries(tenant, item, recordable);
   if (first) throw first.error;
 }
+
+export const OPS_ALERT_NO_RECEIVER = "No enabled webhook of the ops alert tenant (OPS_ABUSE_ALERT_TENANT_ID) subscribes to this event";
 
 /** How often a webhook that keeps working has its success recorded (V2-L12). */
 export const WEBHOOK_SUCCESS_RECORD_MS = 60_000;
