@@ -6,11 +6,12 @@ import { randomId } from "../crypto.ts";
 import { compareSlug, normalizeAndValidateSkill, selectSkillsBySelectors, type SkillRecord, type SkillSummary, type SkillUpsertInput } from "../skills.ts";
 import { ApiError, extractApiError } from "../types.ts";
 import { type RepoRecord, parsePaginationCursor } from "./shared.ts";
+import { readProfileOrNull, requireProfile } from "./accounts.ts";
 
 // ---- 4b. Tenant-Scoped Skills ----
 
 export async function upsertSkill(t: Tenant, slug: string, input: SkillUpsertInput): Promise<SkillSummary> {
-  t.requireProfile();
+  requireProfile(t);
   const normalized = await normalizeAndValidateSkill(slug, input);
   const now = Date.now();
   const tagsJson = JSON.stringify(normalized.tags);
@@ -87,7 +88,7 @@ export async function upsertSkill(t: Tenant, slug: string, input: SkillUpsertInp
 }
 
 export async function listSkills(t: Tenant, opts?: { prefix?: string; tag?: string }): Promise<SkillSummary[]> {
-  t.requireProfile();
+  requireProfile(t);
   const rows = t.ctx.storage.sql
     .exec<{
       slug: string;
@@ -130,7 +131,7 @@ export async function listSkills(t: Tenant, opts?: { prefix?: string; tag?: stri
 }
 
 export async function getSkill(t: Tenant, slug: string): Promise<SkillRecord | null> {
-  if (!t.readProfileOrNull()) return null;
+  if (!readProfileOrNull(t)) return null;
   const clean = slug.trim();
   if (!clean) return null;
   const row = t.ctx.storage.sql
@@ -167,7 +168,7 @@ export async function getSkill(t: Tenant, slug: string): Promise<SkillRecord | n
 }
 
 export async function deleteSkill(t: Tenant, slug: string): Promise<{ deleted: boolean }> {
-  t.requireProfile();
+  requireProfile(t);
   const clean = slug.trim();
   if (!clean) return { deleted: false };
   const existing = t.ctx.storage.sql
@@ -179,7 +180,7 @@ export async function deleteSkill(t: Tenant, slug: string): Promise<{ deleted: b
 }
 
 export async function resolveSkills(t: Tenant, selectors: string[]): Promise<SkillRecord[]> {
-  if (!t.readProfileOrNull()) return [];
+  if (!readProfileOrNull(t)) return [];
   if (!Array.isArray(selectors) || selectors.length === 0) return [];
   const cleaned = selectors.map((s) => (typeof s === "string" ? s.trim() : "")).filter(Boolean);
   if (cleaned.length === 0) return [];
@@ -228,7 +229,7 @@ export async function createRepo(t: Tenant, body?: {
     /** Also points this agent at the new repo (what `updateAgentRepo` does), in the same call; `branch` defaults to the repo's. */
     forAgent?: { agentId: string; branch?: string };
   }): Promise<RepoRecord> {
-  const profile = t.requireProfile();
+  const profile = requireProfile(t);
   const repoId = body?.repoId || randomId("repo", 8);
   const name = body?.name?.trim() || repoId;
   const createdAt = Date.now();
@@ -291,7 +292,7 @@ export async function listRepos(t: Tenant, opts?: {
     cursor?: string;
     prefix?: string;
   }): Promise<RepoRecord[] | { repos: RepoRecord[]; nextCursor?: string; total: number }> {
-  t.requireProfile();
+  requireProfile(t);
   type RepoRow = {
     id: string;
     name: string;
@@ -355,7 +356,7 @@ export async function listRepos(t: Tenant, opts?: {
 }
 
 export async function getRepo(t: Tenant, repoId: string): Promise<RepoRecord> {
-  t.requireProfile();
+  requireProfile(t);
   const row = t.ctx.storage.sql
     .exec<{
       id: string;
@@ -382,7 +383,7 @@ export async function getRepo(t: Tenant, repoId: string): Promise<RepoRecord> {
 }
 
 export async function updateRepoCommit(t: Tenant, repoId: string, commit: string): Promise<void> {
-  if (!t.readProfileOrNull() || !commit) return;
+  if (!readProfileOrNull(t) || !commit) return;
   t.ctx.storage.sql.exec(
     `UPDATE repos SET commit_hash = ?1 WHERE id = ?2`,
     commit,
@@ -402,7 +403,7 @@ export async function deleteAgentOwnedRepos(t: Tenant, agentId: string): Promise
     deleted: string[];
     kept: Array<{ repoId: string; reason: string }>;
   }> {
-  const profile = t.readProfileOrNull();
+  const profile = readProfileOrNull(t);
   if (!profile) return { v: 1, deleted: [], kept: [] };
   const sql = t.ctx.storage.sql;
   const kept: Array<{ repoId: string; reason: string }> = [];
@@ -452,7 +453,7 @@ export async function deleteAgentOwnedRepos(t: Tenant, agentId: string): Promise
 }
 
 export async function deleteRepo(t: Tenant, repoId: string): Promise<{ deleted: true }> {
-  const profile = t.requireProfile();
+  const profile = requireProfile(t);
   const repo = await t.getRepo(repoId);
   const cfs = new CamelFsClient(t.env, profile.id);
   try {

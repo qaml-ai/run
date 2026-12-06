@@ -15,43 +15,47 @@ import { normalizeHistoryConfig } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { noteConfigEdit } from "./followup.ts";
-import { reportedActiveRunId } from "./runs.ts";
+import { assertNotDeleting } from "./deletion.ts";
+import { materializeRunRecord, reportedActiveRunId } from "./runs.ts";
+import { configForRpc, sealStoredHeaders } from "./storage.ts";
+
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets" | "history">> & {
+  /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
+  history?: { enabled?: boolean } | null;
+  /** The facades' vault environment variables (`lib/egress-secrets.ts`); `null` removes them. */
+  egressSecrets?: AgentConfig["egressSecrets"] | null;
+  /** `null` returns to the bare image. */
+  sandbox?: AgentConfig["sandbox"] | null;
+  /** `null` returns to the deployment's default instance type. */
+  instanceType?: AgentConfig["instanceType"] | null;
+  /** `null` clears the roster. */
+  delegateRoster?: AgentConfig["delegateRoster"] | null;
+  builtinTools?: string[] | null;
+  network?: AgentConfig["network"] | null;
+  /** `null` clears the per-tool web options. */
+  webTools?: AgentConfig["webTools"] | null;
+  browser?: AgentConfig["browser"] | null;
+  search?: AgentConfig["search"] | null;
+  /** `null` makes the workspace writable again. */
+  workspace?: AgentConfig["workspace"] | null;
+  id: string;
+  tenantId: string;
+  key: string;
+  initialModel?: string;
+  /** Older objects store the concrete model supplied alongside this flag. */
+  followsDefault?: boolean;
+  defaultModel?: string;
+  compactOnIdle?: Partial<CompactOnIdleConfig> | null;
+  toolIdentity?: AgentConfig["toolIdentity"] | null;
+};
 
 // ---- Native Durable Object RPC Methods ----
 
-export async function initAgent(t: Agent, incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets" | "history">> & {
-      /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
-      history?: { enabled?: boolean } | null;
-      /** The facades' vault environment variables (`lib/egress-secrets.ts`); `null` removes them. */
-      egressSecrets?: AgentConfig["egressSecrets"] | null;
-      /** `null` returns to the bare image. */
-      sandbox?: AgentConfig["sandbox"] | null;
-      /** `null` returns to the deployment's default instance type. */
-      instanceType?: AgentConfig["instanceType"] | null;
-      /** `null` clears the roster. */
-      delegateRoster?: AgentConfig["delegateRoster"] | null;
-      builtinTools?: string[] | null;
-      network?: AgentConfig["network"] | null;
-      /** `null` clears the per-tool web options. */
-      webTools?: AgentConfig["webTools"] | null;
-      browser?: AgentConfig["browser"] | null;
-      search?: AgentConfig["search"] | null;
-      /** `null` makes the workspace writable again. */
-      workspace?: AgentConfig["workspace"] | null;
-      id: string;
-      tenantId: string;
-      key: string;
-      initialModel?: string;
-      /** Older objects store the concrete model supplied alongside this flag. */
-      followsDefault?: boolean;
-      defaultModel?: string;
-      compactOnIdle?: Partial<CompactOnIdleConfig> | null;
-      toolIdentity?: AgentConfig["toolIdentity"] | null;
-    }, initialRun?: { input: StartRunInput; hints?: StartRunHints }): Promise<{ config: AgentConfig; created: boolean; run?: RunRecord }> {
-  t.assertNotDeleting();
+export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }): Promise<{ config: AgentConfig; created: boolean; run?: RunRecord }> {
+  assertNotDeleting(t);
   t.ensureSql();
   // Headers are sealed before the config is read, so nothing awaits between the read and the write below.
-  await t.sealStoredHeaders();
+  await sealStoredHeaders(t);
   incoming = await sealConfigHeaders(t.env, incoming.tenantId, incoming);
   const existing = t.readConfigOrNull();
   const requestedModel = incoming.model ?? (existing ? undefined : incoming.initialModel);
@@ -201,7 +205,7 @@ export async function initAgent(t: Agent, incoming: Partial<Omit<AgentConfig, "c
   if (!initialRun) t.ensurePiEngine().prewarmVm(merged, "upsert");
   const indexSync =
     existing && (incoming.model !== undefined || incoming.keyScope !== undefined)
-      ? t.syncIndexedModel(merged)
+      ? syncIndexedModel(t, merged)
       : undefined;
 
   if (initialRun) {
@@ -213,14 +217,14 @@ export async function initAgent(t: Agent, incoming: Partial<Omit<AgentConfig, "c
       );
     }
     const run = await t.enqueueOrRunPi(initialRun.input, initialRun.hints);
-    return { config: await t.configForRpc(merged), created: !existing, run };
+    return { config: await configForRpc(t, merged), created: !existing, run };
   }
 
   await indexSync;
   if (existing) {
     await t.scheduleNextAlarm();
   }
-  return { config: await t.configForRpc(merged), created: !existing };
+  return { config: await configForRpc(t, merged), created: !existing };
 }
 
 export async function syncIndexedModel(t: Agent, config: AgentConfig): Promise<void> {
@@ -233,7 +237,7 @@ export async function syncIndexedModel(t: Agent, config: AgentConfig): Promise<v
 }
 
 export async function updateModelIfIdle(t: Agent, concreteModel: string, expectedModel: string, keyScope?: string | null, followsDefault?: boolean): Promise<{ model: string; keyScope?: string | null; changed: boolean }> {
-  t.assertNotDeleting();
+  assertNotDeleting(t);
   t.ensureSql();
   assertModelNotRetired(concreteModel, t.env);
   let cfg = t.requireConfig();
@@ -251,7 +255,7 @@ export async function updateModelIfIdle(t: Agent, concreteModel: string, expecte
       if (!providers.some(({ provider }) => lookup.candidates.includes(provider))) {
         // An older index row can miss this agent's key scope. Heal it from the live config before refusing, so the
         // list and the account's counts stop offering a switch that this check refuses.
-        await t.syncIndexedModel(cfg).catch(() => {});
+        await syncIndexedModel(t, cfg).catch(() => {});
         throw new ApiError(409, "model_unavailable",
           `Model key set '${nextScope}' has no ${lookup.explicitProvider ?? lookup.candidates[0]} key, so this agent can't follow the account default (${concreteModel}).`,
           { unavailableReason: "no_tenant_key" });
@@ -259,7 +263,7 @@ export async function updateModelIfIdle(t: Agent, concreteModel: string, expecte
     }
   }
   if (cfg.model === model && (cfg.keyScope ?? null) === nextScope) {
-    await t.syncIndexedModel(cfg);
+    await syncIndexedModel(t, cfg);
     return { model, ...(nextScope ? { keyScope: nextScope } : {}), changed: false };
   }
   if (cfg.model !== expectedModel) {
@@ -275,7 +279,7 @@ export async function updateModelIfIdle(t: Agent, concreteModel: string, expecte
   const updated: AgentConfig = { ...cfg, model, keyScope: nextScope, updatedAt: Date.now() };
   t.writeConfig(updated);
   t.piEngine?.invalidateModel();
-  await t.syncIndexedModel(updated);
+  await syncIndexedModel(t, updated);
   return { model, ...(nextScope ? { keyScope: nextScope } : {}), changed: true };
 }
 
@@ -332,7 +336,7 @@ export async function seedFork(t: Agent, payload: {
     entryMeta?: ForkEntryMeta[];
     page?: { first: boolean; last: boolean };
   }): Promise<{ seeded: true }> {
-  t.assertNotDeleting();
+  assertNotDeleting(t);
   t.ensureSql();
   const cfg: AgentConfig = { ...(await sealConfigHeaders(t.env, payload.config.tenantId, payload.config)), engine: "pi" };
   const page = payload.page ?? { first: true, last: true };
@@ -361,10 +365,10 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
   > {
   t.ensureSql();
   t.requireConfig();
-  await t.sealStoredHeaders();
+  await sealStoredHeaders(t);
   const stored = t.requireConfig();
   // Header values opened for the caller (it redacts them for API responses, or writes them back).
-  const opened = await t.configForRpc(stored);
+  const opened = await configForRpc(t, stored);
   const cfg = { ...stored, tools: opened.tools, mcpServers: opened.mcpServers };
   const activeRunId = reportedActiveRunId(t);
   const latestRunRow = t.ctx.storage.sql
@@ -421,7 +425,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     status: activeRunId ? "running" : "idle",
     activeRunId,
     messageCount,
-    lastRun: latestRunRow ? t.materializeRunRecord(latestRunRow.id) : null,
+    lastRun: latestRunRow ? materializeRunRecord(t, latestRunRow.id) : null,
     createdAt: cfg.createdAt,
     updatedAt: cfg.updatedAt,
   };

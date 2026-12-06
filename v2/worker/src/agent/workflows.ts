@@ -4,6 +4,13 @@ import type { Agent } from "./context.ts";
 import { randomId } from "../crypto.ts";
 import { ApiError } from "../types.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary, type WorkflowRecord } from "../workflows.ts";
+import { trackAuxiliaryWork } from "./maintenance.ts";
+
+export interface RunWorkflowBody {
+  code: string;
+  idempotencyKey?: string;
+  wait?: boolean;
+}
 
 /** A stored workflow record (`workflow_runs.record_json`) stays well under the 2 MB DO SQLite row limit. */
 export const WORKFLOW_RECORD_MAX_CHARS = 1_000_000;
@@ -13,11 +20,7 @@ export const WORKFLOW_RECORD_MAX_CHARS = 1_000_000;
  * `running` record, read later with `getWorkflow`; a `running` workflow under the same `idempotencyKey` is returned
  * instead of starting a second one. Otherwise (the default) the call answers when the script ends.
  */
-export async function runWorkflow(t: Agent, body: {
-    code: string;
-    idempotencyKey?: string;
-    wait?: boolean;
-  }): Promise<WorkflowRecord> {
+export async function runWorkflow(t: Agent, body: RunWorkflowBody): Promise<WorkflowRecord> {
   if (body.wait !== undefined && typeof body.wait !== "boolean") {
     throw new ApiError(400, "invalid_request", "`wait` must be a boolean");
   }
@@ -34,7 +37,7 @@ export async function runWorkflow(t: Agent, body: {
       )
       .toArray()[0];
     if (running) {
-      const existing = t.readWorkflowRecord(running.id);
+      const existing = readWorkflowRecord(t, running.id);
       if (existing?.status === "running") return existing;
     }
   }
@@ -55,7 +58,7 @@ export async function runWorkflow(t: Agent, body: {
 /** `GET /v2/agents/:id/workflows/:workflowId`: a workflow's record, `running` until its script ends. */
 export async function getWorkflow(t: Agent, workflowId: string): Promise<WorkflowRecord> {
   t.ensureSql();
-  const record = t.readWorkflowRecord(workflowId);
+  const record = readWorkflowRecord(t, workflowId);
   if (!record) throw new ApiError(404, "workflow_not_found", "No workflow with that id on this agent");
   return record;
 }
@@ -80,7 +83,7 @@ export function readWorkflowRecord(t: Agent, workflowId: string): WorkflowRecord
         message: "The agent restarted while this workflow ran; run it again (with the same idempotencyKey, finished steps replay from the cache)",
       },
     };
-    t.writeWorkflowRecord(interrupted);
+    writeWorkflowRecord(t, interrupted);
     return interrupted;
   }
   return record;
@@ -115,11 +118,7 @@ export function writeWorkflowRecord(t: Agent, record: WorkflowRecord): void {
   );
 }
 
-export async function executeWorkflowInternal(t: Agent, body: {
-      code: string;
-      idempotencyKey?: string;
-      wait?: boolean;
-    }, insideActiveRun: boolean, onStarted?: (record: WorkflowRecord) => void): Promise<WorkflowRecord> {
+export async function executeWorkflowInternal(t: Agent, body: RunWorkflowBody, insideActiveRun: boolean, onStarted?: (record: WorkflowRecord) => void): Promise<WorkflowRecord> {
   if (t.destroying) {
     throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
   }
@@ -148,19 +147,19 @@ export async function executeWorkflowInternal(t: Agent, body: {
     endedAt: null,
   };
   t.activeWorkflows.add(workflowId);
-  t.writeWorkflowRecord(runningRecord);
+  writeWorkflowRecord(t, runningRecord);
   onStarted?.(runningRecord);
 
   const settle = (summary: WorkflowExecutionSummary): WorkflowRecord => {
     const record: WorkflowRecord = { ...summary, startedAt, endedAt: Date.now() };
     t.activeWorkflows.delete(workflowId);
-    if (!t.destroying) t.writeWorkflowRecord(record);
+    if (!t.destroying) writeWorkflowRecord(t, record);
     return record;
   };
   const fail = (err: unknown): never => {
     t.activeWorkflows.delete(workflowId);
     if (!t.destroying) {
-      t.writeWorkflowRecord({
+      writeWorkflowRecord(t, {
         ...runningRecord,
         status: "failed",
         endedAt: Date.now(),
@@ -173,7 +172,7 @@ export async function executeWorkflowInternal(t: Agent, body: {
     throw err;
   };
 
-  return t.trackAuxiliaryWork(() => executeAgentWorkflow(
+  return trackAuxiliaryWork(t, () => executeAgentWorkflow(
     workflowId,
     scope,
     body.code,
