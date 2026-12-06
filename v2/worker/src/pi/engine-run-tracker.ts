@@ -11,7 +11,8 @@ import { extractApiError, type RunErrorShape, type RunUsage, type ToolCallSummar
 import { buildOutputGrade, normalizeOutputSchemaRetries, countCorrections, parseStructuredAnswer, type OutputGrade } from "./output-grader.ts";
 import { readRunOutcome } from "./run-outcome.ts";
 import { ackRunReport, peekRunReport } from "./run-report-outbox.ts";
-import { enqueueSettlement, reconcileUnsettledRuns } from "./settlement-outbox.ts";
+import { enqueueSettlement, reconcileUnsettledRuns, SETTLEMENT_CLAIM_MS } from "./settlement-outbox.ts";
+import { PI_ACTIVE_JOB } from "./harness-host.ts";
 import { CamelRunUserEntry } from "./migrate.ts";
 import { accrueAgentTime } from "./models.ts";
 import { concreteModelId } from "../model-ids.ts";
@@ -883,7 +884,25 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
         return;
       }
       // MONEY: finishTrackedRun wrote the charge-owed row with the terminal state (on every branch above).
-      // Deliver it now; a failure leaves the row for the periodic retry armed by scheduleNextAlarm below.
+      // Ensure a durable alarm is armed before attempting the fast-path flush so eviction mid-flush
+      // cannot strand the settlement row unarmed (pi may have already cancelled PI_ACTIVE_JOB via onIdle).
+      if (!t.host.isDestroying()) {
+        const now = Date.now();
+        const activeWake = t.host.alarmJobs.get(PI_ACTIVE_JOB);
+        const periodic = t.host.alarmJobs.get("camelrun:periodic");
+        const hasNearAlarm =
+          Boolean(activeWake) ||
+          (periodic !== undefined && periodic.time > now && periodic.time <= now + SETTLEMENT_CLAIM_MS);
+        if (!hasNearAlarm) {
+          await t.host.scheduleNextAlarm().catch((error: unknown) => {
+            console.error("scheduleNextAlarm failed before settlement flush", tracker.runId, error instanceof Error ? error.message : String(error));
+          });
+        } else {
+          await t.host.alarmJobs.rearm().catch((error: unknown) => {
+            console.error("alarmJobs.rearm failed before settlement flush", tracker.runId, error instanceof Error ? error.message : String(error));
+          });
+        }
+      }
       await flushSettlement(t, `run:${tracker.runId}`);
       if (tracker.slotAcquired) {
         tracker.slotAcquired = false;
@@ -914,10 +933,15 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
       if (t.host.getActiveRunId() === tracker.runId) {
         t.host.setActiveRunId(null);
       }
-      if (!t.host.isDestroying()) {
-        await t.host.scheduleNextAlarm().catch(() => {});
-      }
       t.host.onRunSettled?.(tracker.runId);
+      if (!t.host.isDestroying()) {
+        await t.host.scheduleNextAlarm().catch((error: unknown) => {
+          console.error("scheduleNextAlarm failed after run settled", tracker.runId, error instanceof Error ? error.message : String(error));
+        });
+        await t.host.alarmJobs.rearm().catch((error: unknown) => {
+          console.error("alarmJobs.rearm failed after run settled", tracker.runId, error instanceof Error ? error.message : String(error));
+        });
+      }
       t.host.notifyRunWaiters(tracker.runId);
       // The history builtin's index follows each run (a tool call catches up whatever this misses).
       if (!t.host.isDestroying() && t.historyEnabled()) {
@@ -961,9 +985,16 @@ export async function reconcileTerminalRuns(t: Engine): Promise<void> {
     });
     return;
   }
+  if (enqueued.length > 0 && !t.host.isDestroying()) {
+    await t.host.scheduleNextAlarm().catch((error: unknown) => {
+      console.error("scheduleNextAlarm failed before reconciled settlement flush", error instanceof Error ? error.message : String(error));
+    });
+  }
   for (const refId of enqueued) await flushSettlement(t, refId);
   if (enqueued.length > 0 && !t.host.isDestroying()) {
-    await t.host.scheduleNextAlarm().catch(() => {});
+    await t.host.scheduleNextAlarm().catch((error: unknown) => {
+      console.error("scheduleNextAlarm failed after reconciled settlement flush", error instanceof Error ? error.message : String(error));
+    });
   }
 }
 

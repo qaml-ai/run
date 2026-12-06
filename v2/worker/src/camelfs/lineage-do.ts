@@ -603,6 +603,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     recordCamelRunAnalytics(env, { event: "camelfs_do_activation", tenantId: "", agentId: "lineage", isolateFirst: this.activation.isolateFirst, objectFirst: true });
     this.sql = ctx.storage.sql;
     this.initSchema();
+    if (this.countOutbox() > 0) {
+      this.ctx.waitUntil(
+        (async () => {
+          if (this.countOutbox() > 0) {
+            await this.armAlarmNoLaterThan(Date.now() + OUTBOX_RETRY_MS);
+          }
+        })().catch((err) => {
+          console.error("camelfs: constructor outbox alarm arm failed", err instanceof Error ? err.message : String(err));
+        }),
+      );
+    }
   }
 
   private get bucket(): R2Bucket {
@@ -929,11 +940,55 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   private triggerAsyncOutboxFlush(): void {
     this.scheduleMaintenanceAlarm();
+    // Pre-arm the alarm before starting the fast-path flush so an eviction mid-flush still wakes
+    // the DO to archive pending r2_outbox rows. Once the fast-path flush drains the outbox cleanly,
+    // clear our safety-net alarm (restoring any earlier/prior alarm) so healthy writes do not cause
+    // a spurious alarm wake 5 s later.
     this.ctx.waitUntil(
-      this.flushOutboxToR2().catch(async (err) => {
-        console.warn("camelfs: outbox flush failed; retrying from alarm", err instanceof Error ? err.message : String(err));
-        await this.armAlarmNoLaterThan(Date.now() + OUTBOX_RETRY_MS).catch(() => {});
-      }),
+      (async () => {
+        const prearmAt = Date.now() + OUTBOX_RETRY_MS;
+        let prearmed = false;
+        let previousAlarm: number | null = null;
+        try {
+          previousAlarm = await this.ctx.storage.getAlarm();
+          if (previousAlarm === null || previousAlarm > prearmAt) {
+            await this.ctx.storage.setAlarm(prearmAt);
+            prearmed = true;
+          }
+        } catch (err) {
+          console.error("camelfs: outbox alarm pre-arm failed", err instanceof Error ? err.message : String(err));
+        }
+        await this.flushOutboxToR2()
+          .then(async () => {
+            if (!prearmed || this.countOutbox() > 0) return;
+            const current = await this.ctx.storage.getAlarm().catch(() => null);
+            if (current !== prearmAt || this.countOutbox() > 0) return;
+            if (previousAlarm !== null) {
+              await this.ctx.storage.setAlarm(previousAlarm).catch((err) => {
+                console.error("camelfs: restore prior alarm after outbox drain failed", err instanceof Error ? err.message : String(err));
+              });
+            } else {
+              await this.ctx.storage.deleteAlarm().catch((err) => {
+                console.error("camelfs: clear drained outbox alarm failed", err instanceof Error ? err.message : String(err));
+              });
+            }
+            await this.scheduleReapAlarm().catch((err) => {
+              console.error("camelfs: schedule reap alarm after outbox drain failed", err instanceof Error ? err.message : String(err));
+            });
+            this.scheduleMaintenanceAlarm();
+            if (this.countOutbox() > 0) {
+              await this.armAlarmNoLaterThan(Date.now() + OUTBOX_RETRY_MS).catch((err) => {
+                console.error("camelfs: re-arm outbox alarm failed", err instanceof Error ? err.message : String(err));
+              });
+            }
+          })
+          .catch(async (err) => {
+            console.warn("camelfs: outbox flush failed; retrying from alarm", err instanceof Error ? err.message : String(err));
+            await this.armAlarmNoLaterThan(Date.now() + OUTBOX_RETRY_MS).catch((armErr) => {
+              console.error("camelfs: outbox retry alarm arm failed", armErr instanceof Error ? armErr.message : String(armErr));
+            });
+          });
+      })(),
     );
   }
 

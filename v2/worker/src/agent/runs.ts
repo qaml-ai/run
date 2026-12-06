@@ -20,7 +20,7 @@ import { ApiError, emptyUsage, extractApiError, type AgentConfig, type Env, type
 import { needsHeaderSealing } from "../lib/tool-header-seal.ts";
 import { readWatchableRuns } from "./alarm-sources.ts";
 import { PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
-import { drainParentNotifications, parkedWaitsExist, watchRunForParent } from "./delegation.ts";
+import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist, watchRunForParent } from "./delegation.ts";
 import { broadcastEphemeralEvent } from "./events.ts";
 import { assertNotForkSeeding, sealStoredHeaders } from "./storage.ts";
 
@@ -923,8 +923,18 @@ export function queueRunReport(t: Agent, runId: string, seq: number, event: stri
   t.firstRunReportSeq ??= seq;
   // Terminal reports for a run holding a concurrency slot piggyback on TenantDO.releaseSlot().
   if (TERMINAL_RUN_REPORT_EVENTS.has(event) && t.piEngine?.willPiggybackSlotRelease?.(runId)) return;
-  // The event can be inside transactionSync. Read the committed outbox on the next tick.
-  t.ctx.waitUntil(Promise.resolve().then(() => t.flushRunReports()));
+  // The event can be inside transactionSync. Pre-arm the alarm on the next tick before reading the
+  // committed outbox so eviction mid-flush does not strand the report unarmed.
+  t.ctx.waitUntil(
+    Promise.resolve().then(async () => {
+      if (!t.destroying && t.sqlReady) {
+        await t.scheduleNextAlarm().catch((err: unknown) => {
+          console.error("scheduleNextAlarm failed before run report flush", runId, err instanceof Error ? err.message : String(err));
+        });
+      }
+      await t.flushRunReports();
+    }),
+  );
 }
 
 export function flushRunReports(t: Agent): Promise<void> {
@@ -1164,7 +1174,6 @@ export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; superse
   const res = await t.ensurePiEngine().abortRuns(body);
   // A cancelled turn's admission hint goes too; its lease release is an alarm job (SLOT_RELEASE_JOB_FN).
   for (const runId of res.cancelledRunIds) t.preRunHints.delete(runId);
-  t.ctx.waitUntil(drainParentNotifications(t));
   for (const runId of res.cancelledRunIds) {
     const followers = followerIdsFor(t, runId);
     if (followers.length > 0) {
@@ -1172,9 +1181,22 @@ export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; superse
       for (const fid of followers) notifyRunWaiters(t, fid);
     }
   }
+  const hasParentNotifications = parentNotificationsExist(t);
+  if (!t.destroying && (body?.keepQueued || hasParentNotifications)) {
+    await t.scheduleNextAlarm().catch((error: unknown) => {
+      console.error("scheduleNextAlarm failed in abortRuns", error instanceof Error ? error.message : String(error));
+    });
+  }
+  if (!t.destroying) {
+    await t.alarmJobs.rearm().catch((error: unknown) => {
+      console.error("alarmJobs.rearm failed in abortRuns", error instanceof Error ? error.message : String(error));
+    });
+  }
+  if (hasParentNotifications) {
+    t.ctx.waitUntil(drainParentNotifications(t));
+  }
   if (body?.keepQueued && !t.destroying) {
     t.ctx.waitUntil(t.drainRunQueue());
-    void t.scheduleNextAlarm();
   }
   return res;
 }

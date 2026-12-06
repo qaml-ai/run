@@ -130,7 +130,12 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
           t.ctx.waitUntil(drainParentNotifications(t));
           // A Managed Agents session's memory stores: the turn's writes go to the stores (compat/anthropic/memory.ts).
           if (readMemoryMounts(t)) {
-            t.ctx.waitUntil(t.alarmJobs.push({ id: MEMORY_SYNC_JOB, fn: MEMORY_SYNC_JOB, time: Date.now(), retry: "retry" }).catch(() => {}));
+            t.alarmJobs.pushSync({ id: MEMORY_SYNC_JOB, fn: MEMORY_SYNC_JOB, time: Date.now(), retry: "retry" });
+            t.ctx.waitUntil(
+              t.alarmJobs.rearm().catch((error: unknown) => {
+                console.error("memory sync alarm rearm failed", error instanceof Error ? error.message : String(error));
+              }),
+            );
           }
         }
       },

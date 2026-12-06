@@ -387,6 +387,11 @@ export function ensureSql(t: Tenant): void {
     `);
   ensureOpsAggregates(t);
   t.schemaReady = true;
+  if (t.runningJobs.size === 0 && typeof t.ctx.storage.getAlarm === "function") {
+    t.ctx.waitUntil(t.alarmJobs.start().catch((error: unknown) => {
+      console.error("tenant alarm jobs: re-arm on start failed", error);
+    }));
+  }
 }
 
 /**
