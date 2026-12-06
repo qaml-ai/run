@@ -77,6 +77,7 @@ describe("Core history stores (v2 API, folded FTS5 tools, lifecycle, and OpenAI 
           CAMELFS_URL: "",
           CAMELFS_VM_PREWARM: "off",
           DEFAULT_MODEL: "mock/default",
+          DURABLE_TASK_ENGINE: "cloudflare_workflows",
         },
         r2_buckets: [
           { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
@@ -146,7 +147,7 @@ describe("Core history stores (v2 API, folded FTS5 tools, lifecycle, and OpenAI 
       body: JSON.stringify({ model: "mock/default", instructions: "Echo.", historyStores: ["hist_doesnotexist"] }),
     });
     assert.equal(missingPut.status, 404);
-    assert.equal(missingPut.body.code, "history_store_not_found");
+    assert.equal(missingPut.body.error?.code ?? missingPut.body.code, "history_store_not_found");
     assert.equal((await req("/v2/agents/hist-bad-store")).status, 404);
 
     // Read-write attach (string shorthand defaults to read_write) enrolls Agent A as a member.
