@@ -2,7 +2,7 @@
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import { randomId } from "../crypto.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { getChannelStub } from "../channels/stub.ts";
 import type { ChannelRunEvent } from "../channels/types.ts";
 import { ApiError, extractApiError, type AgentConfig, type QueueMessagePayload } from "../types.ts";

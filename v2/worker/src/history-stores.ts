@@ -9,10 +9,10 @@
  * A history store groups a tenant's agents/sessions so callers and agents can search and read verbatim turns across
  * sessions, reusing each AgentDO's existing contentless FTS5 index (`pi/history-core.ts`, `agent/history.ts`).
  */
-import { getAgentStub } from "./agent-do.ts";
+import { getAgentStub } from "./agent/shared.ts";
 import { validateStoreDescription, validateStoreMetadata, validateStoreName } from "./memory-stores.ts";
 import { HistoryToolError, type HistorySearchHit } from "./pi/history-core.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import type { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env } from "./types.ts";
 
 type Json = Record<string, unknown>;

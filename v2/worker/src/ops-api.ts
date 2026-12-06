@@ -56,7 +56,7 @@ import {
   type AdminUsageDay,
   type AdminUsageKind,
 } from "../../../shared/ops-types.ts";
-import { getAgentStub } from "./agent-do.ts";
+import { getAgentStub } from "./agent/shared.ts";
 import { verifyAdminHeader } from "./auth.ts";
 import { listAllOAuthGrants, listTenantOAuthGrants, oauthResourceOriginFor, resolveOAuthAccessToken, type OAuthGrantRecord } from "./oauth.ts";
 import {
@@ -67,7 +67,8 @@ import {
   type SignupSource,
   type StoredSignupSource,
 } from "./ops-metadata.ts";
-import { getTenantStub, type OpsRegisteredTenant, type TenantOpsSnapshot } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
+import type { OpsRegisteredTenant, TenantOpsSnapshot } from "./tenant/shared.ts";
 import {
   createV1OpsTenantMatcher,
   findLiveV1OpsTenant,

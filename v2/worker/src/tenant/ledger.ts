@@ -9,7 +9,7 @@ import { randomId } from "../crypto.ts";
 import { assertScope } from "../lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "../ops-metadata.ts";
 import { STARTER_CREDIT_MODEL, isInternalBilling, isStarterCreditModel } from "../starter-credit.ts";
-import { expandModelAlias } from "../pi/models.ts";
+import { expandModelAlias } from "../model-ids.ts";
 import { fetchOpenRouterGenerationCost } from "../pi/openrouter-generation.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { sendOpsAlert } from "../canary.ts";

@@ -6,7 +6,7 @@ import { mintAgentToken, randomId, sealSecret, vaultSecret } from "../crypto.ts"
 import type { ForkPage } from "../pi/agent-engine.ts";
 import { importChunks } from "../pi/migrate.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig, type StoredMessage } from "../types.ts";
 import { startAgentDeletion } from "../agent-deletion.ts";
 import { type SourceImportProgress, getAgentStub } from "./shared.ts";

@@ -2,7 +2,7 @@
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import { concreteModelId } from "../pi/models.ts";
+import { concreteModelId } from "../model-ids.ts";
 import type { RunRecord } from "../types.ts";
 import type { OpsHealthRun } from "./shared.ts";
 import type { getHistory } from "./history.ts";

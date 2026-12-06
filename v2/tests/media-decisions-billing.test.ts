@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
+import { doStubUrl } from "./helpers/do-stub-hooks.ts";
 import test from "node:test";
 import { ApiError, type Env, type ProviderCredentials } from "../worker/src/types.ts";
 
@@ -8,21 +9,17 @@ import { ApiError, type Env, type ProviderCredentials } from "../worker/src/type
 // so media.ts and decisions.ts execute end-to-end against a real local HTTP mock upstream without workerd.
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier.endsWith("/tenant-do.ts") && context.parentURL?.includes("/worker/src/")) {
-      return {
-        url: `data:text/javascript,${encodeURIComponent(`
-          export function getTenantStub(env) { return env.testTenant; }
-          export async function assertByokInfraFunds() {}
-          export function platformCreditReserve(env, tenantId) {
-            if (tenantId === env.BUILDER_CUTOVER_CREDIT_TENANT_ID) {
-              return { prefix: "builder-cutover-reserve:", note: "reserve", code: "builder_credit_reserve" };
-            }
-            return null;
-          }
-        `)}`,
-        shortCircuit: true,
-      };
-    }
+    const tenant = doStubUrl("tenant", specifier, context.parentURL, `
+      export function getTenantStub(env) { return env.testTenant; }
+      export async function assertByokInfraFunds() {}
+      export function platformCreditReserve(env, tenantId) {
+        if (tenantId === env.BUILDER_CUTOVER_CREDIT_TENANT_ID) {
+          return { prefix: "builder-cutover-reserve:", note: "reserve", code: "builder_credit_reserve" };
+        }
+        return null;
+      }
+    `);
+    if (tenant) return { url: tenant, shortCircuit: true };
     return nextResolve(specifier, context);
   },
 });

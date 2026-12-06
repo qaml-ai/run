@@ -9,7 +9,7 @@ import { approvalListMatches } from "../../lib/approval.ts";
 export { REDACTED, redactUrl };
 import { invalid, notSupported } from "./errors.ts";
 import { canonicalDomain, domainEntryProblem, pickUserLocation, userLocationProblem } from "../../lib/web-tool-policy.ts";
-import { modelRetiredError, modelRetirement } from "../../model-catalog-data.ts";
+import { modelRetiredError, modelRetirement } from "../../model-ids.ts";
 import { placeSessionUpdates } from "./session-updated.ts";
 import { assertDelegateAllowed, DELEGATE_TOOL_NAMES, delegateHandleId, type DelegateRoster } from "../../lib/delegate-roster.ts";
 import { childThreadId, entryOfChild, type ChildRow, type SessionRosterEntry } from "./multiagent.ts";

@@ -13,7 +13,7 @@ import {
   type CrossSessionSearchHit,
   type HistoryCtx,
 } from "../history-stores.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import type { Env } from "../types.ts";
 import { HistoryToolError } from "./history-core.ts";
 

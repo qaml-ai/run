@@ -25,7 +25,8 @@ import { OPS_ALERT_NOT_CONFIGURED, opsAlertDestination, sendOpsAlert } from "./c
 import { exclusionOf } from "./customer-health.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
 import { getStaffDomains } from "./ops-metadata.ts";
-import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub, type FirstApiRun, type OpsRegisteredTenant } from "./tenant-do.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant } from "./tenant/shared.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import type { Env } from "./types.ts";
 
 const DAY_MS = 86_400_000;
