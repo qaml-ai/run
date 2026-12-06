@@ -150,6 +150,53 @@ Top up: `curl -fsS -X POST https://run.camelai.com/v2/billing/credits -H "X-Admi
 Stop it: `npx wrangler secret delete CANARY_TENANT_KEY -c worker/wrangler.production.jsonc`. Exclude the canary
 tenant (`index1`) from product queries; its runs are real runs.
 
+## Onboarding canary
+
+The Worker's cron canary above runs inside the Worker, so it never sees the ingress, OAuth or sign-in. A GitHub
+workflow fills that gap: `.github/workflows/onboarding-canary.yml` runs `scripts/ci/onboarding-canary.mjs` at minute 17
+of every hour against `https://run.camelai.com`, from outside, as the canary account. Its checks:
+
+| Check | What it walks |
+|---|---|
+| `discovery` | `POST /mcp` without a token is 401 with `resource_metadata`; RFC 9728 and RFC 8414 documents on run.camelai.com and agents.camelai.dev |
+| `registration` | RFC 7591 registration with ChatGPT's redirect URI (one client record an hour) |
+| `authorize` | a signed-out authorize lands on `/console/sign-in` with the request kept; sign-in offers Google and sign-up; the Google start redirects to accounts.google.com |
+| `oauth_refresh` | the stored refresh token rotates; the new one is saved to the repository secret before it is used |
+| `mcp_tools` | `initialize` and `tools/list` with the OAuth token, the first-session tools present |
+| `mcp_first_run` | `tools/call upsert_agent` and `send_message` (wait) on the default model, a reply |
+| `api_first_run` | with `CANARY_TENANT_KEY`: create an agent, run it, read the reply, delete the agent |
+
+A failed check opens the issue "Production onboarding canary is failing", or comments on the open one; a green run
+closes it. The issue has check names, statuses and messages with tokens and email addresses removed, nothing else.
+Cost: two `azure/gpt-6-luna` turns an hour (`spendLimitUsd: 0.05` each), well under $1 a month. The same flows run
+before every merge as the "Onboarding (must pass)" CI job (`v2/tests/onboarding-*.test.ts`); the canary catches what
+only production has: DNS and routes, real Google, secrets, Turnstile keys and deployed config.
+
+### Set up the onboarding canary (a human, once)
+
+Create these repository Actions secrets on `qaml-ai/run` (Settings, Secrets and variables, Actions). Until all four
+exist every run fails with `Missing secrets: ...` naming the ones it lacks.
+
+1. `CANARY_TENANT_KEY`: the canary tenant's API key from "Set up the canary tenant" above (the same key the Worker uses;
+   `aws secretsmanager get-secret-value --secret-id camelrun/v2/production/canary --query SecretString --output text |
+   gh secret set CANARY_TENANT_KEY -R qaml-ai/run`). It needs the default `*` scopes (MCP and agents).
+2. `CANARY_SECRETS_TOKEN`: a fine-grained personal access token limited to `qaml-ai/run` with the "Secrets" repository
+   permission set to read and write, and nothing else. Each run uses it to store the rotated refresh token. Keep a copy
+   in 1Password; it expires when its owner set it to, and the canary then fails at `oauth_refresh`.
+3. `CANARY_MCP_CLIENT_ID` and `CANARY_MCP_REFRESH_TOKEN`: from your machine, `gh auth login` first, then
+   `node scripts/ci/onboarding-canary.mjs bootstrap`. It registers an OAuth client with a loopback redirect, prints an
+   authorize URL, and waits on `127.0.0.1:51999`. Open the URL in a private window, sign in as the canary account (a
+   Google account made for it, for example `camelrun-canary@camelai.com`, whose console account is the canary tenant;
+   never a person's account) and approve. The script exchanges the code and writes both secrets with `gh secret set`;
+   it prints neither.
+
+Step 3 signs up a second, self-serve canary account (the canary tenant from the cron canary has no console sign-in).
+Exclude it from customer counts and fund it: register it as kind `operator`
+(`POST /v2/admin/ops/register-tenant` with `{"tenantId":"<its id>","kind":"operator"}`; the id is in the ops
+dashboard under its email) and add $5 with `POST /v2/admin/ops/account/credits`, which lasts years at two Luna turns an
+hour. Its $1 starter credit covers Luna until then. Rerun step 3 whenever the issue says the refresh token was
+lost (a failed secret write, 30 days without a run, or a revoked grant). Stop it by disabling the workflow.
+
 ## Alerts
 
 Canary and analytics alerts go where abuse alerts go: the webhooks of the ops alert tenant (`OPS_ABUSE_ALERT_TENANT_ID`),
