@@ -327,22 +327,43 @@ export async function failRunsForCrashLoop(t: Agent, strikes: number): Promise<v
     errorCode: error.code,
     errorSummary: `${strikes} consecutive recoveries ended with the isolate dying`,
   });
+  let slotReleaseScheduled = false;
   for (const { id } of runs) {
-    // MONEY: crash-loop failure is a terminal path written as raw SQL: close the open agent-time segment first.
-    closeRunAgentSegmentSql(sql, id);
-    const failed = sql.exec(
-      `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('running', 'input_required')`,
-      JSON.stringify(error),
-      Date.now(),
-      id,
-    );
+    const now = Date.now();
+    let failed: { rowsWritten: number };
+    try {
+      failed = t.ctx.storage.transactionSync(() => {
+        // MONEY: crash-loop failure is a terminal path written as raw SQL: close the open agent-time segment first.
+        closeRunAgentSegmentSql(sql, id, now);
+        const res = sql.exec(
+          `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('running', 'input_required')`,
+          JSON.stringify(error),
+          now,
+          id,
+        );
+        if (!res.rowsWritten) return res;
+        sql.exec(`UPDATE inputs SET status = 'cancelled', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending'`, id);
+        if (cfg) {
+          // Record the concurrency-slot release atomically with the crash-loop failure so it survives eviction
+          // and transient TenantDO errors (same durable pattern as abortRuns).
+          t.alarmJobs.pushSync({
+            id: `${SLOT_RELEASE_JOB_FN}:${id}`,
+            fn: SLOT_RELEASE_JOB_FN,
+            time: now,
+            payload: { runId: id },
+            retry: "retry",
+          });
+        }
+        return res;
+      });
+    } catch (err) {
+      t.alarmJobs.forget();
+      throw err;
+    }
     if (!failed.rowsWritten) continue;
-    sql.exec(`UPDATE inputs SET status = 'cancelled', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending'`, id);
+    if (cfg) slotReleaseScheduled = true;
     t.recordAndBroadcastEvent(id, "run_failed", { runId: id, error });
     t.recordTerminalRunAnalytics(id);
-    if (cfg) {
-      void getTenantStub(t.env, cfg.tenantId).releaseSlot(id).catch(() => {});
-    }
     const rec = materializeRunRecord(t, id);
     const followerIds = followerIdsFor(t, id);
     finalizeFollowers(t, rec, followerIds);
@@ -350,6 +371,9 @@ export async function failRunsForCrashLoop(t: Agent, strikes: number): Promise<v
     for (const fid of followerIds) notifyRunWaiters(t, fid);
   }
   t.activeRunId = null;
+  if (slotReleaseScheduled) {
+    await t.alarmJobs.rearm();
+  }
 }
 
 export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): Promise<AlarmJobOutcome> {
