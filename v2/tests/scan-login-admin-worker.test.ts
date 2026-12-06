@@ -43,11 +43,13 @@ test("scan admin MCP reaches the runtime through the ingress service binding", {
   });
 
   const ingressBundle = join(dir, "ingress.js");
-  execFileSync(join(root, "node_modules/.bin/esbuild"), [
-    join(root, "ingress/worker.ts"), "--bundle", "--format=esm", "--platform=browser",
-    "--loader:.md=text", "--loader:.txt=text",
-    "--conditions=workerd,worker,browser", "--target=es2024", "--minify", `--outfile=${ingressBundle}`,
-  ], { cwd: root, stdio: "pipe" });
+  const opsMcpBundle = join(dir, "ops-mcp.js");
+  for (const [entry, outfile] of [["ingress/worker.ts", ingressBundle], ["ops-mcp/worker.ts", opsMcpBundle]]) {
+    execFileSync(join(root, "node_modules/.bin/esbuild"), [
+      join(root, entry!), "--bundle", "--format=esm", "--platform=browser", "--external:cloudflare:workers",
+      "--conditions=workerd,worker,browser", "--target=es2024", "--minify", `--outfile=${outfile}`,
+    ], { cwd: root, stdio: "pipe" });
+  }
   const ingressConfig = parseJsonc(readFileSync(join(root, "ingress/wrangler.jsonc"), "utf8")) as {
     compatibility_date: string;
     compatibility_flags?: string[];
@@ -84,7 +86,18 @@ test("scan admin MCP reaches the runtime through the ingress service binding", {
           SCAN_LOGIN_ADMIN_TOKEN: textBinding(adminToken),
           PUBLIC_HOSTNAMES: textBinding(CAMELAI_HOSTS),
           V2: { type: "worker", worker: runtimeName },
+          OPS_MCP: { type: "worker", worker: "scan-admin-ops-mcp-test" },
         },
+      } },
+      // camelrun-v2-ops-mcp serves the MCP protocol after the ingress checked the bearer.
+      { config: {
+        name: "scan-admin-ops-mcp-test",
+        compatibilityDate: ingressDate,
+        manifest: {
+          mainModule: "ops-mcp.js",
+          modules: { "ops-mcp.js": { type: "esm", contents: readFileSync(opsMcpBundle, "utf8") } },
+        },
+        env: { V2: { type: "worker", worker: runtimeName } },
       } },
       { config: {
         name: runtimeName,

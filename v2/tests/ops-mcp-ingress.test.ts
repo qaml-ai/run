@@ -4,9 +4,13 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
-import worker, { type Env } from "../ingress/index.ts";
+import ingressWorker, { type Env } from "../ingress/index.ts";
 import { sealConsoleSession, type SessionPayload } from "../ingress/console.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
+import { withOpsMcp } from "./helpers/ops-mcp.ts";
+
+// The ingress with OPS_MCP bound to the ops-mcp Worker's handlers (tests/ops-mcp-worker.test.ts: the real binding).
+const worker = { fetch: (request: Request, env: Env) => ingressWorker.fetch(request, withOpsMcp(env)) };
 
 const ENDPOINT = "https://run.camelai.com/ops/mcp";
 const ADMIN_SECRET = "test-mcp-admin-secret-0123456789abcdef";
@@ -731,4 +735,43 @@ test("ops MCP cookie mutations require the browser CSRF header while reads still
     assert.equal(calls.length, index + 1);
     assert.equal(calls[index]!.headers.get("x-ops-viewer"), "operator@camelai.com");
   }
+});
+
+test("ops MCP authorizes in the ingress and hands the ops-mcp Worker only the operator, mutation right and admin key", async () => {
+  const { env } = environment();
+  const seen: Array<{ url: string; viewer: string; canMutate: boolean; adminKey: string }> = [];
+  const binding = {
+    async opsMcp(request: Request, context: { viewer: string; canMutate: boolean; adminKey: string }) {
+      seen.push({ url: request.url, ...context });
+      return Response.json({ ok: true });
+    },
+    async scanLoginMcp(): Promise<Response> { throw new Error("not used"); },
+  };
+  const post = (environment: Env, headers: Record<string, string>) => ingressWorker.fetch(new Request(ENDPOINT, {
+    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: "{}",
+  }), environment);
+
+  // Unauthenticated and non-operator requests never reach the binding.
+  assert.equal((await post({ ...env, OPS_MCP: binding }, {})).status, 401);
+  assert.equal((await post({ ...env, OPS_MCP: binding }, { Cookie: await sessionCookie("someone@example.com") })).status, 403);
+  assert.equal(seen.length, 0);
+
+  // The admin key may mutate; a cookie session without the console header may only read.
+  assert.equal((await post({ ...env, OPS_MCP: binding }, { "X-Admin-Key": ADMIN_SECRET, "X-Ops-Viewer": "script" })).status, 200);
+  assert.equal((await post({ ...env, OPS_MCP: binding }, { Cookie: await sessionCookie("operator@camelai.com") })).status, 200);
+  assert.deepEqual(seen, [
+    { url: ENDPOINT, viewer: "script", canMutate: true, adminKey: ADMIN_SECRET },
+    { url: ENDPOINT, viewer: "operator@camelai.com", canMutate: false, adminKey: ADMIN_SECRET },
+  ]);
+
+  // No binding: a specific 503. A failing binding: a retryable 503 that does not echo its error.
+  const missing = await post(env, { "X-Admin-Key": ADMIN_SECRET });
+  assert.equal(missing.status, 503);
+  assert.deepEqual(await missing.json(), { error: "ops_mcp_unconfigured" });
+  const failing = await post({ ...env, OPS_MCP: { ...binding, async opsMcp() { throw new Error(`boom ${ADMIN_SECRET}`); } } }, { "X-Admin-Key": ADMIN_SECRET });
+  assert.equal(failing.status, 503);
+  assert.equal(failing.headers.get("retry-after"), "5");
+  const text = await failing.text();
+  assert.deepEqual(JSON.parse(text), { error: "ops_mcp_unavailable" });
+  assert.ok(!text.includes(ADMIN_SECRET));
 });

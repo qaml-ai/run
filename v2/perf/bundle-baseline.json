@@ -11,8 +11,14 @@
     },
     "ingress": {
       "config": "ingress/wrangler.jsonc",
-      "rawKiB": 915.27,
-      "gzipKiB": 233.38,
+      "rawKiB": 60.62,
+      "gzipKiB": 19.36,
+      "ceilingGzipKiB": 1024
+    },
+    "ops-mcp": {
+      "config": "ops-mcp/wrangler.jsonc",
+      "rawKiB": 774.99,
+      "gzipKiB": 184.47,
       "ceilingGzipKiB": 1024
     },
     "svg-renderer": {

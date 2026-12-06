@@ -58,15 +58,21 @@ function legacyRetired(): Response {
   );
 }
 
-// V2-L8: Wrangler packages the repository documents as Worker text modules.
-async function onboardingDocument(pathname: string, method: string): Promise<Response> {
+// V2-L8: the repository documents docs/SKILL.md and docs/llms-full.txt. `npm run build:console` copies them into
+// console/dist (console/vite.config.ts), so they ship as static assets instead of text modules in this bundle.
+async function onboardingDocument(request: Request, env: Env, pathname: string): Promise<Response> {
   const skill = pathname === "/SKILL.md";
-  let body = null;
-  if (method === "GET") {
-    const document = skill ? await import("../../docs/SKILL.md") : await import("../../docs/llms-full.txt");
-    body = document.default;
+  const asset = env.ASSETS
+    ? await env.ASSETS.fetch(new Request(new URL(pathname, request.url), { method: request.method }))
+    : null;
+  if (!asset?.ok) {
+    // A console build without the documents is a broken deploy, not a missing page.
+    return Response.json(
+      { error: { code: "onboarding_document_unavailable", message: `${pathname} is not in the ingress assets (npm run build:console)` } },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
   }
-  return new Response(body, {
+  return new Response(request.method === "HEAD" ? null : asset.body, {
     headers: {
       "Content-Type": skill ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8",
       "Cache-Control": "public, max-age=300",
@@ -169,7 +175,7 @@ export default {
         if (pathname === "/") return Response.redirect("https://camelai.com/run", 302);
         if (pathname === "/docs" || pathname.startsWith("/docs/")) return Response.redirect("https://camelai.com/docs/camelrun/overview", 302);
         if (pathname === "/llms.txt") return Response.redirect("https://camelai.com/docs/llms.txt", 302);
-        if (pathname === "/SKILL.md" || pathname === "/llms-full.txt") return onboardingDocument(pathname, request.method);
+        if (pathname === "/SKILL.md" || pathname === "/llms-full.txt") return onboardingDocument(request, env, pathname);
         if (pathname === "/robots.txt") return new Response("User-agent: *\nAllow: /\n", { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
         if (pathname === "/health" || pathname === "/healthz") {
           return env.V2.fetch(new Request(new URL("/v2/health", request.url), request));

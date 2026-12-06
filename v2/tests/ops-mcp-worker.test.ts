@@ -12,22 +12,36 @@ import { parseJsonc } from "../scripts/check-worker-config.ts";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ADMIN_SECRET = "test-ops-mcp-worker-secret";
 
-test("ops MCP runs in workerd with the ingress compatibility flags", async (t) => {
+test("ops MCP runs in workerd behind the ingress over the OPS_MCP service binding", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "camelrun-ops-mcp-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bundle = join(dir, "ingress.js");
-  execFileSync(join(ROOT, "node_modules/.bin/esbuild"), [
-    join(ROOT, "ingress/worker.ts"), "--bundle", "--format=esm", "--platform=browser",
-    "--loader:.md=text", "--loader:.txt=text",
-    "--conditions=workerd,worker,browser", "--target=es2024", "--minify", `--outfile=${bundle}`,
+  const opsMcpBundle = join(dir, "ops-mcp.js");
+  const metafile = join(dir, "ingress-meta.json");
+  const esbuild = (entry: string, outfile: string, extra: string[] = []) => execFileSync(join(ROOT, "node_modules/.bin/esbuild"), [
+    join(ROOT, entry), "--bundle", "--format=esm", "--platform=browser", "--external:cloudflare:workers",
+    "--conditions=workerd,worker,browser", "--target=es2024", "--minify", `--outfile=${outfile}`, ...extra,
   ], { cwd: ROOT, stdio: "pipe" });
+  esbuild("ingress/worker.ts", bundle, [`--metafile=${metafile}`]);
+  esbuild("ops-mcp/worker.ts", opsMcpBundle);
+
+  // The point of the split: the ingress bundle carries no MCP SDK, zod, ajv, MCP handlers or bundled documents.
+  const inputs = Object.keys((JSON.parse(readFileSync(metafile, "utf8")) as { inputs: Record<string, unknown> }).inputs);
+  const heavy = inputs.filter((path) =>
+    /node_modules\/(zod|ajv|ajv-formats|@modelcontextprotocol)\//.test(path) || /(^|\/)ops-mcp\//.test(path) || /docs\/(SKILL\.md|llms-full\.txt)$/.test(path));
+  assert.deepEqual(heavy, [], "camelrun-v2-ingress must reach these only through OPS_MCP or ASSETS");
 
   const ingressConfig = parseJsonc(readFileSync(join(ROOT, "ingress/wrangler.jsonc"), "utf8")) as {
     compatibility_date: string;
     compatibility_flags?: string[];
   };
-  // The ingress's own date and flags (including no nodejs_compat): every config shares one date (config-docs test).
+  const opsMcpConfig = parseJsonc(readFileSync(join(ROOT, "ops-mcp/wrangler.jsonc"), "utf8")) as {
+    compatibility_date: string;
+    compatibility_flags?: string[];
+  };
+  // Each Worker's own flags (neither has nodejs_compat); every config shares one date (config-docs test).
   const compatibilityDate = ingressConfig.compatibility_date;
+  assert.equal(opsMcpConfig.compatibility_date, compatibilityDate);
   const mf = new Miniflare({
     workers: [
       {
@@ -43,7 +57,21 @@ test("ops MCP runs in workerd with the ingress compatibility flags", async (t) =
             ADMIN_SECRET: { type: "text", value: ADMIN_SECRET },
             PUBLIC_HOSTNAMES: { type: "text", value: CAMELAI_HOSTS },
             V2: { type: "worker", worker: "ops-mcp-backend-stub" },
+            OPS_MCP: { type: "worker", worker: "ops-mcp-worker-test" },
           },
+        },
+      },
+      {
+        config: {
+          // camelrun-v2-ops-mcp: no secrets; it only sees what the ingress passes over RPC.
+          name: "ops-mcp-worker-test",
+          compatibilityDate,
+          compatibilityFlags: opsMcpConfig.compatibility_flags ?? [],
+          manifest: {
+            mainModule: "ops-mcp.js",
+            modules: { "ops-mcp.js": { type: "esm", contents: readFileSync(opsMcpBundle, "utf8") } },
+          },
+          env: { V2: { type: "worker", worker: "ops-mcp-backend-stub" } },
         },
       },
       {
