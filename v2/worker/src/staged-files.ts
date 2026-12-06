@@ -7,7 +7,7 @@
  */
 import { Buffer } from "node:buffer";
 import { CamelFsClient } from "./camelfs.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import type { getTenantStub } from "./tenant-rpc.ts";
 import { extractApiError, type Env } from "./types.ts";
 
 export interface StagedFilesRepo {
