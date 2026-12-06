@@ -976,6 +976,7 @@ export function fundingHeadroomSync(t: Tenant, operatorHint = false, now = Date.
               COALESCE(SUM(CASE WHEN day >= ?2 AND day < ?1 THEN cost_usd END), 0) AS week
        FROM usage_daily WHERE day >= ?2`, today, weekAgo,
   ).one();
+  const starter = readStarterCredit(t);
   return computeFundingHeadroom({
     tenantId: profile.id,
     billingMode: profile.billingMode,
@@ -983,6 +984,8 @@ export function fundingHeadroomSync(t: Tenant, operatorHint = false, now = Date.
     operator: isOperatorTenantSync(t, profile, operatorHint),
     hardMonthlyCap: profile.hardMonthlyCap,
     balanceUsd: profile.balanceUsd,
+    starterCreditUsd: starter?.remainingUsd ?? 0,
+    ...(starter ? { starterCreditModel: starter.allowedModel } : {}),
     monthlyCapUsd: profile.monthlyCapUsd,
     monthSpendUsd: t.getMonthSpendUsd(now),
     todaySpendUsd: Number(spend.today),
