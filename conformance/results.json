@@ -7,11 +7,11 @@
    "tag": "sdk-v1.17.0",
    "commit": "e63850c48d2718df49897f5767f754b91d3d45c2",
    "totals": {
-    "pass": 150,
+    "pass": 152,
     "fail": 0,
-    "unsupported": 50,
+    "unsupported": 48,
     "total": 200,
-    "percent": 75
+    "percent": 76
    },
    "resources": {
     "agents": {
@@ -113,11 +113,11 @@
      "percent": 100
     },
     "sessions.threads": {
-     "pass": 8,
+     "pass": 10,
      "fail": 0,
-     "unsupported": 2,
+     "unsupported": 0,
      "total": 10,
-     "percent": 80
+     "percent": 100
     },
     "skills": {
      "pass": 8,
@@ -1784,8 +1784,7 @@
      "resource": "sessions.threads",
      "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
      "test": "archive: only required params",
-     "status": "unsupported",
-     "reason": "not testable here: Archiving a thread needs a subagent thread (the primary thread cannot be archived, at Anthropic too); the mock model does not spawn subagents. (400 invalid_request_error: The primary thread cannot be archived; archive the session instead)",
+     "status": "pass",
      "substitutions": [
       "arg: sthr_011CZkZVWa6oJjw1rgXZpnBt → <thread>",
       "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
@@ -1797,8 +1796,7 @@
      "resource": "sessions.threads",
      "file": "tests/api-resources/beta/sessions/threads/threads.test.ts",
      "test": "archive: required and optional params",
-     "status": "unsupported",
-     "reason": "not testable here: Archiving a thread needs a subagent thread (the primary thread cannot be archived, at Anthropic too); the mock model does not spawn subagents. (400 invalid_request_error: The primary thread cannot be archived; archive the session instead)",
+     "status": "pass",
      "substitutions": [
       "arg: sthr_011CZkZVWa6oJjw1rgXZpnBt → <thread>",
       "session_id: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",

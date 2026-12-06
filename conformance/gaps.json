@@ -44,13 +44,6 @@
       ]
     },
     {
-      "kind": "harness",
-      "reason": "Archiving a thread needs a subagent thread (the primary thread cannot be archived, at Anthropic too); the mock model does not spawn subagents.",
-      "cases": [
-        "beta.sessions.threads.archive"
-      ]
-    },
-    {
       "kind": "vendor-rejects",
       "reason": "Anthropic: `ids` is mutually exclusive with `page` and `limit` (the SDK's own docs); the example sends `ids` with `limit`",
       "cases": [

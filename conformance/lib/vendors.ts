@@ -190,6 +190,9 @@ const anthropic: Adapter = {
     if (method === "beta.skills.versions.delete" && kind === "skill_version") return "older_skill_version";
     // Only files written by an agent to /mnt/session/outputs/ are downloadable (at Anthropic too).
     if (method === "beta.files.download" && kind === "file") return "output_file";
+    // Archiving a thread needs a child thread (the primary thread cannot be archived, at Anthropic too).
+    if (method === "beta.sessions.threads.archive" && kind === "session") return "multiagent_session";
+    if (method === "beta.sessions.threads.archive" && kind === "thread") return "child_thread";
     return kind;
   },
   fileFor: (method, name) => (method.startsWith("beta.skills.") && !name.endsWith("SKILL.md") ? { content: SKILL_MD, name: "conformance-skill/SKILL.md" } : undefined),
@@ -223,6 +226,29 @@ const anthropic: Adapter = {
       const page = await sdk(fx.client).beta.sessions.threads.list(await fx.get("session"));
       const id = page.data?.[0]?.id;
       if (!id) throw new Error("the session lists no thread");
+      return id;
+    },
+    multiagent_session: async (fx) => {
+      const worker = (await sdk(fx.client).beta.agents.create({ name: "conformance-worker", model: "claude-sonnet-5-5" })).id;
+      const lead = (
+        await sdk(fx.client).beta.agents.create({
+          name: "conformance-lead",
+          model: "claude-sonnet-5-5",
+          multiagent: { type: "multiagent_20261001", subagents: { type: "enabled", predefined_agents: [worker] }, workflows: { type: "disabled" } },
+        })
+      ).id;
+      const session = (await sdk(fx.client).beta.sessions.create({ agent: lead, environment_id: await fx.get("environment") })).id;
+      const slug = `cma_${session}_a0`;
+      await sdk(fx.client).beta.sessions.events.send(session, {
+        events: [{ type: "user.message", content: [{ type: "text", text: `[CALL:delegate {"definition":"${slug}","prompt":"Reply with done."}]` }] }],
+      });
+      await waitFor(async () => (await sdk(fx.client).beta.sessions.retrieve(session)).status === "idle", "the multiagent session to go idle after delegating");
+      return session;
+    },
+    child_thread: async (fx) => {
+      const page = await sdk(fx.client).beta.sessions.threads.list(await fx.get("multiagent_session"));
+      const id = page.data?.find((t: { parent_thread_id?: string | null }) => t.parent_thread_id !== null)?.id;
+      if (!id) throw new Error("the multiagent session lists no child thread");
       return id;
     },
     vault: async (fx) => (await sdk(fx.client).beta.vaults.create({ display_name: "conformance" })).id,
