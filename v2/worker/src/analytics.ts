@@ -57,7 +57,24 @@ export type CamelRunAnalyticsEventName =
    * One point per object activation; the share of a class's calls that hit a cold object is these points over the
    * class's requests (Durable Object invocations in GraphQL Analytics). No tenant, lineage or object id.
    */
-  | "camelfs_do_activation";
+  | "camelfs_do_activation"
+  /**
+   * New-account funnel (`funnel-analytics.ts`). account_signed_up: a new self-serve account, agentId
+   * `signup:<google|github|email>`, errorCode the starter-credit outcome, definitionSlug the signup ref slug.
+   * signup_refused: a console signup refused before an account existed (tenantId ""), errorCode the API error code,
+   * status and double12 the HTTP status.
+   */
+  | "account_signed_up"
+  | "signup_refused"
+  /** Tokens issued at /oauth/token: agentId `mcp_client:<kind>`, runId the grant ID, errorCode the grant_type. */
+  | "oauth_token_issued"
+  /**
+   * One hosted MCP JSON-RPC message (`/mcp`, `/v2/mcp`, `/v2/agents/:id/mcp`): agentId `mcp:tenant` or `mcp:agent`,
+   * runId the method ("" when authentication failed before the body was read), model the tool name of a tools/call,
+   * status and double12 the HTTP status, errorCode the credential (oauth, api_key, agent_token, bearer, none),
+   * definitionSlug the OAuth client kind. tenantId "" when unauthenticated. No arguments or results.
+   */
+  | "mcp_request";
 
 export type CamelRunAnalyticsStatus =
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
@@ -166,6 +183,10 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   compat_import_gap: "needs_action",
   run_followup: "accepted",
   camelfs_do_activation: "created",
+  account_signed_up: "created",
+  signup_refused: "blocked",
+  oauth_token_issued: "created",
+  mcp_request: "200",
 };
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */
@@ -315,7 +336,7 @@ function pipelineOf(target: AnalyticsTarget): Pipeline<CamelRunAnalyticsRecord> 
  *              filesChangedCount, imageCount, agentMs.
  * double12..20: event-specific. run_report_flush: double12 = itemCount (reports in the call). vm_boot: phaseMs
  *               (see logVmBoot). canary_check first_command: phaseMs (see canary.ts firstCommandCheck).
- *               compat_request: double12 = HTTP status. compat_import_gap: double12 = itemCount.
+ *               compat_request, mcp_request, signup_refused: double12 = HTTP status. compat_import_gap: double12 = itemCount.
  *               run_followup: phaseMs (similarity, then 0/1 flags; see agent/followup.ts).
  *               run_completed, run_failed, run_cancelled (from 2026-12-04, `SPEED_EVENTS`): double12 = vmBootMs,
  *               double13 = environmentWaitMs, double14 = firstToolMs, double15 = firstTokenMs (ms from the run's

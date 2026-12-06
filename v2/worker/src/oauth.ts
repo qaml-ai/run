@@ -37,6 +37,7 @@ import {
   resolveOAuthAuthorizeIssuer,
 } from "./oauth-issuer.ts";
 import { mapWithConcurrency, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
+import { recordOAuthTokenIssued } from "./funnel-analytics.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import { ApiError, type Env } from "./types.ts";
 
@@ -1229,7 +1230,9 @@ ${hiddenInputs}
         usedAt: now,
         revokedAt: null,
       };
-      return tokenJson(c, await issueTokensForGrant(c.env, grant));
+      const issued = await issueTokensForGrant(c.env, grant);
+      recordOAuthTokenIssued(c.env, { tenantId: grant.tenantId, grantId: grant.grantId, clientKind: grant.clientKind, grantType: "authorization_code" });
+      return tokenJson(c, issued);
     }
 
     if (grantType === "refresh_token") {
@@ -1268,6 +1271,7 @@ ${hiddenInputs}
 
       const issued = await issueTokensForGrant(c.env, grant);
       await storePutJson(c.env, tokenKey(hash), { ...tokenRec, usedAt: now, successor: await sealSuccessor(presented, issued) });
+      recordOAuthTokenIssued(c.env, { tenantId: grant.tenantId, grantId: grant.grantId, clientKind: grant.clientKind, grantType: "refresh_token" });
       return tokenJson(c, issued);
     }
 
