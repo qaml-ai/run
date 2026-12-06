@@ -12,7 +12,7 @@ import { ApiError, type AgentConfig, type RunFile, type StartRunHints, type Stor
 import { agentChangeFingerprint as computeAgentChangeFingerprint, buildAgentChangePayload, sendsInstructionsVerbatim } from "./agent-change.ts";
 import { createCloudflareImageProcessor } from "./camelfs-env.ts";
 import { persistPiImage, storedPiImage } from "./image-storage.ts";
-import { importLegacyTranscriptToPi, type ImportedEntryMeta, type LegacyCompactionRow } from "./migrate.ts";
+import { importChunks, importLegacyTranscriptToPi, type ImportedEntryMeta, type LegacyCompactionRow } from "./migrate.ts";
 import { buildPiModels, agentThinkingLevel, parsePiModelRef, prefetchedCredentialsFor, resolveTenantByokProvider } from "./models.ts";
 import { type ActiveRunTracker, BG } from "./engine-shared.ts";
 import { ensureExtensionsInstalled, getBlockedImagesStore, resolveEnabledTools, warnImagesOmitted } from "./engine-extensions.ts";
@@ -142,30 +142,7 @@ export async function importV1Messages(t: Engine, cfg: AgentConfig, messages: re
     }
   }
 
-  const MAX_BATCH_ROWS = 100;
-  const MAX_BATCH_BYTES = 2 * 1024 * 1024;
-  const batches: StoredMessage[][] = [];
-  let currentBatch: StoredMessage[] = [];
-  let currentBytes = 0;
-
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i]!;
-    const msgBytes = JSON.stringify(msg.content ?? {}).length;
-    const shouldFlush =
-      currentBatch.length > 0 &&
-      msg.role !== "tool" &&
-      (currentBatch.length >= MAX_BATCH_ROWS || currentBytes + msgBytes > MAX_BATCH_BYTES);
-    if (shouldFlush) {
-      batches.push(currentBatch);
-      currentBatch = [];
-      currentBytes = 0;
-    }
-    currentBatch.push(msg);
-    currentBytes += msgBytes;
-  }
-  if (currentBatch.length > 0) {
-    batches.push(currentBatch);
-  }
+  const batches = importChunks(messages);
 
   const persistMeta = (importedMeta: ImportedEntryMeta[]) => {
     if (importedMeta.length === 0) return;
@@ -177,72 +154,51 @@ export async function importV1Messages(t: Engine, cfg: AgentConfig, messages: re
   };
 
   let imported = 0;
+  const commitBatch = async (
+    batch: readonly StoredMessage[],
+    compaction: LegacyCompactionRow | null,
+    createRoot: boolean,
+  ): Promise<boolean> => {
+    let res: Awaited<ReturnType<typeof importLegacyTranscriptToPi>> | undefined;
+    if (createRoot) {
+      const initialChange = buildAgentChange(t, cfg);
+      const { created } = await t.harness.root({
+        agent: initialChange,
+        init: async (tx, convId) => {
+          if (batch.length > 0 || compaction) {
+            res = await importLegacyTranscriptToPi(tx, convId, compaction, batch, modelRef);
+          }
+        },
+      });
+      if (!created) return false;
+      t.lastAppliedAgentConfigFp = agentChangeFingerprint(t, initialChange);
+    } else {
+      const pi = await t.harness.pi();
+      await pi.commit(async (tx) => {
+        res = await importLegacyTranscriptToPi(tx, ROOT_CONVERSATION_ID, compaction, batch, modelRef);
+      }, BG);
+    }
+    if (res) {
+      persistMeta(res.importedMeta);
+      imported += res.importedEntries;
+    }
+    return true;
+  };
+
   let startIndex = 0;
   if (!rootExists) {
-    const firstBatch = batches[0] ?? [];
-    const initialChange = buildAgentChange(t, cfg);
-    let importedMeta: ImportedEntryMeta[] = [];
-    let batchImported = 0;
-    const { created } = await t.harness.root({
-      agent: initialChange,
-      init: async (tx, convId) => {
-        if (firstBatch.length > 0 || opts?.compaction) {
-          const res = await importLegacyTranscriptToPi(
-            tx,
-            convId,
-            opts?.compaction ?? null,
-            firstBatch,
-            modelRef,
-          );
-          importedMeta = res.importedMeta;
-          batchImported = res.importedEntries;
-        }
-      },
-    });
-    if (created) {
-      t.lastAppliedAgentConfigFp = agentChangeFingerprint(t, initialChange);
-      persistMeta(importedMeta);
-      imported += batchImported;
+    if (await commitBatch(batches[0] ?? [], opts?.compaction ?? null, true)) {
       startIndex = 1;
     }
-    t.rootReady = true;
-  } else {
-    t.rootReady = true;
   }
+  t.rootReady = true;
 
   if (startIndex < batches.length) {
-    const pi = await t.harness.pi();
     for (let i = startIndex; i < batches.length; i++) {
-      const batch = batches[i]!;
-      if (batch.length === 0) continue;
-      let importedMeta: ImportedEntryMeta[] = [];
-      let batchImported = 0;
-      await pi.commit(async (tx) => {
-        const res = await importLegacyTranscriptToPi(
-          tx,
-          ROOT_CONVERSATION_ID,
-          i === 0 ? (opts?.compaction ?? null) : null,
-          batch,
-          modelRef,
-        );
-        importedMeta = res.importedMeta;
-        batchImported = res.importedEntries;
-      }, BG);
-      persistMeta(importedMeta);
-      imported += batchImported;
+      await commitBatch(batches[i]!, i === 0 ? (opts?.compaction ?? null) : null, false);
     }
   } else if (startIndex === 0 && opts?.compaction) {
-    const pi = await t.harness.pi();
-    await pi.commit(async (tx) => {
-      const res = await importLegacyTranscriptToPi(
-        tx,
-        ROOT_CONVERSATION_ID,
-        opts.compaction ?? null,
-        [],
-        modelRef,
-      );
-      imported += res.importedEntries;
-    }, BG);
+    await commitBatch([], opts.compaction, false);
   }
 
   const messageCount = (await t.getMessageCount()) ?? imported;

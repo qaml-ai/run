@@ -78,6 +78,35 @@ export interface ImportedEntryMeta {
   meta?: Record<string, unknown>;
 }
 
+const MAX_IMPORT_BATCH_ROWS = 100;
+const MAX_IMPORT_BATCH_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Splits messages into commit-sized chunks (at most 100 rows or 2 MB, never splitting before a tool result),
+ * so each chunk commits atomically in one transaction without breaking tool-call/result pairs.
+ */
+export function importChunks(messages: readonly StoredMessage[]): StoredMessage[][] {
+  const chunks: StoredMessage[][] = [];
+  let current: StoredMessage[] = [];
+  let bytes = 0;
+  for (const msg of messages) {
+    const size = JSON.stringify(msg.content ?? {}).length;
+    if (
+      current.length > 0 &&
+      msg.role !== "tool" &&
+      (current.length >= MAX_IMPORT_BATCH_ROWS || bytes + size > MAX_IMPORT_BATCH_BYTES)
+    ) {
+      chunks.push(current);
+      current = [];
+      bytes = 0;
+    }
+    current.push(msg);
+    bytes += size;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
 const MAX_TOOL_CALL_ARGS_JSON_LENGTH = 512 * 1024;
 const TRUNCATED_TOOL_CALL_PREVIEW_LENGTH = 4_000;
 
@@ -210,29 +239,9 @@ export async function importLegacyTranscriptToPi(
 
     if (msg.role === "assistant") {
       const rawCalls = msg.content.toolCalls ?? [];
-      if (rawCalls.length === 0) {
-        const text = (msg.content.text ?? "").toWellFormed();
-        const assistantMsg: AssistantMessage = {
-          role: "assistant",
-          content: [{ type: "text", text }],
-          api: "openai-responses",
-          provider: modelRef.provider,
-          model: modelRef.modelId,
-          usage: ZERO_USAGE,
-          stopReason: "stop",
-          timestamp: msg.createdAt || Date.now(),
-        };
-        const appended = await tx.appendEntry(AssistantEntry, conversationId, {
-          model: [assistantMsg],
-        });
-        recordMeta(appended.id, msg);
-        importedEntries++;
-        continue;
-      }
-
       const pendingCallIds = new Set(rawCalls.map((c) => c.id));
       const pairedResults: StoredMessage[] = [];
-      while (legacyMessages[i + 1]?.role === "tool") {
+      while (rawCalls.length > 0 && legacyMessages[i + 1]?.role === "tool") {
         const resMsg = legacyMessages[++i]!;
         if (resMsg.seq > maxLegacySeq) maxLegacySeq = resMsg.seq;
         const callId = resMsg.content.toolCallId;
@@ -246,8 +255,8 @@ export async function importLegacyTranscriptToPi(
 
       const pairedCalls = rawCalls.filter((c) => !pendingCallIds.has(c.id));
       const contentBlocks: (TextContent | ToolCall)[] = [];
-      if (msg.content.text) {
-        contentBlocks.push({ type: "text", text: msg.content.text.toWellFormed() });
+      if (msg.content.text || rawCalls.length === 0) {
+        contentBlocks.push({ type: "text", text: (msg.content.text ?? "").toWellFormed() });
       }
       for (const tc of pairedCalls) {
         contentBlocks.push({
@@ -366,19 +375,10 @@ export async function copyPiEntriesToConversation(
   return numIdMap;
 }
 
-function extractTextFromUserContent(
+export function extractTextContent(
   content: string | readonly (TextContent | ImageContent)[],
 ): string {
   if (typeof content === "string") return content;
-  return content
-    .filter((b): b is TextContent => b.type === "text" && typeof b.text === "string")
-    .map((b) => b.text)
-    .join("\n");
-}
-
-function extractTextFromToolContent(
-  content: readonly (TextContent | ImageContent)[],
-): string {
   return content
     .filter((b): b is TextContent => b.type === "text" && typeof b.text === "string")
     .map((b) => b.text)
@@ -410,7 +410,7 @@ export interface PiEntryMetadata {
 export function mapPiHistoryCompaction(entry: EntryRecord): MappedHistoryResult["compaction"] {
   const seq = Number(entry.id);
   const msg = entry.model?.[0];
-  const text = msg?.role === "user" ? extractTextFromUserContent(msg.content) : "";
+  const text = msg?.role === "user" ? extractTextContent(msg.content) : "";
   if (CompactionEntry.is(entry)) {
     return {
       id: `cmp_${seq}`,
@@ -434,7 +434,7 @@ export function mapPiHistoryMessage(
   if (isUserContentEntry(entry)) {
     const msg = entry.model?.[0];
     if (!msg || msg.role !== "user") return null;
-    const text = extractTextFromUserContent(msg.content);
+    const text = extractTextContent(msg.content);
     const nativeData = CamelRunUserEntry.is(entry)
       ? (entry.data as CamelRunUserEntryData | undefined)
       : undefined;
@@ -512,7 +512,7 @@ export function mapPiHistoryMessage(
     const msg = entry.model?.[0];
     if (!msg || msg.role !== "toolResult") return null;
     const hasMeta = Boolean(em?.meta && Object.keys(em.meta).length > 0);
-    const text = extractTextFromToolContent(msg.content);
+    const text = extractTextContent(msg.content);
     const imageBlocks = msg.content.filter(
       (b): b is ImageContent => b.type === "image" && typeof b.mimeType === "string",
     );
