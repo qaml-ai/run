@@ -2,7 +2,6 @@
   "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "camelrun-v2-ingress",
   "main": "worker.ts",
-  "rules": [{ "type": "Text", "globs": ["**/SKILL.md", "**/llms-full.txt"], "fallthrough": true }],
   "minify": true,
   "compatibility_date": "2026-11-05",
   "account_id": "85bbd288051330fb51ee1c86031a299b",
@@ -27,7 +26,9 @@
     "AGENT_OPENAI_APPS_CHALLENGE": "8liuU-ssUCf_3dL5uoPfU5P6xv0BEL6PtFmtm0Ni7Nw"
   },
   "services": [
-    { "binding": "V2", "service": "camelrun-v2-prod" }
+    { "binding": "V2", "service": "camelrun-v2-prod" },
+    // /ops/mcp and /ops/scan-login/mcp: authorized here, served by ops-mcp/ (deploy it first).
+    { "binding": "OPS_MCP", "service": "camelrun-v2-ops-mcp" }
   ],
   "routes": [
     { "pattern": "run.camelai.com/*", "zone_name": "camelai.com" },

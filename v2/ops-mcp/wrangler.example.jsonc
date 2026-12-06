@@ -1,0 +1,21 @@
+{
+  // The operator MCP servers (/ops/mcp, /ops/scan-login/mcp) for a deployment in your own Cloudflare account.
+  // Copy it to wrangler.<yours>.jsonc. It has no routes and no secrets: the ingress authorizes each request and calls
+  // it over its OPS_MCP service binding. Deploy it before the ingress.
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "camelrun-v2-ops-mcp",
+  "main": "worker.ts",
+  "minify": true,
+  "compatibility_date": "2026-11-05",
+  "workers_dev": false,
+  "preview_urls": false,
+  "services": [
+    { "binding": "V2", "service": "camelrun-v2" }
+  ],
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": { "enabled": true, "head_sampling_rate": 1, "invocation_logs": true },
+    "traces": { "enabled": false }
+  }
+}

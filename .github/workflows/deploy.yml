@@ -31,6 +31,10 @@ on:
         description: Force deploy camelrun-v2-codemode-sandbox
         type: boolean
         default: false
+      deploy_ops_mcp:
+        description: Force deploy camelrun-v2-ops-mcp (the /ops/mcp and /ops/scan-login/mcp servers)
+        type: boolean
+        default: false
 
 concurrency:
   group: deploy-production
@@ -61,6 +65,7 @@ jobs:
       ingress: ${{ steps.changes.outputs.ingress }}
       svg_renderer: ${{ steps.changes.outputs.svg_renderer }}
       codemode_sandbox: ${{ steps.changes.outputs.codemode_sandbox }}
+      ops_mcp: ${{ steps.changes.outputs.ops_mcp }}
     steps:
       # Production is main. A hand-run Deploy from any other ref would ship a commit that never passed main's gate.
       - name: Check deploy ref
@@ -122,6 +127,7 @@ jobs:
           FORCE_INGRESS: ${{ inputs.deploy_ingress == true }}
           FORCE_SVG_RENDERER: ${{ inputs.deploy_svg_renderer == true }}
           FORCE_CODEMODE_SANDBOX: ${{ inputs.deploy_codemode_sandbox == true }}
+          FORCE_OPS_MCP: ${{ inputs.deploy_ops_mcp == true }}
         run: |
           skip=false
           any=false
@@ -131,6 +137,7 @@ jobs:
           ingress=false
           svg_renderer=false
           codemode_sandbox=false
+          ops_mcp=false
           reason=""
           write_outputs() {
             if [[ "$skip" == "true" ]]; then deploy=false; else deploy=true; fi
@@ -144,12 +151,13 @@ jobs:
               echo "ingress=$ingress"
               echo "svg_renderer=$svg_renderer"
               echo "codemode_sandbox=$codemode_sandbox"
+              echo "ops_mcp=$ops_mcp"
             } >> "$GITHUB_OUTPUT"
             {
               if [[ "$deploy" == "true" ]]; then
                 echo "### Deploying \`$SHA\`"
                 echo
-                echo "worker=$worker containers=$containers ingress=$ingress svg_renderer=$svg_renderer codemode_sandbox=$codemode_sandbox"
+                echo "worker=$worker containers=$containers ingress=$ingress svg_renderer=$svg_renderer codemode_sandbox=$codemode_sandbox ops_mcp=$ops_mcp"
               else
                 echo "### Not deploying \`$SHA\`"
                 echo
@@ -228,14 +236,20 @@ jobs:
             || grep -Eq '^(v2/ingress/|console/|packages/|(v2/)?package(-lock)?\.json$|docs/(SKILL\.md|llms-full\.txt)$)' <<< "$files"; then
             ingress=true
           fi
-          if [[ "$worker" == "true" || "$containers" == "true" || "$ingress" == "true" || "$svg_renderer" == "true" || "$codemode_sandbox" == "true" ]]; then
+          # camelrun-v2-ops-mcp serves /ops/mcp and /ops/scan-login/mcp behind the ingress (ops-mcp/wrangler.jsonc).
+          # The ingress reaches it over its OPS_MCP service binding; it calls camelrun-v2-prod over V2.
+          if [[ "$deploy_all" == "true" || "$FORCE_OPS_MCP" == "true" ]] \
+            || grep -Eq '^(v2/ops-mcp/|v2/shared/|shared/|v2/package(-lock)?\.json$)' <<< "$files"; then
+            ops_mcp=true
+          fi
+          if [[ "$worker" == "true" || "$containers" == "true" || "$ingress" == "true" || "$svg_renderer" == "true" || "$codemode_sandbox" == "true" || "$ops_mcp" == "true" ]]; then
             any=true
           else
             reason="No deployable changes or force inputs; skipping production deployment."
             echo "::notice::$reason"
             skip=true
           fi
-          echo "Deploy selection: worker=$worker containers=$containers ingress=$ingress svg_renderer=$svg_renderer codemode_sandbox=$codemode_sandbox"
+          echo "Deploy selection: worker=$worker containers=$containers ingress=$ingress svg_renderer=$svg_renderer codemode_sandbox=$codemode_sandbox ops_mcp=$ops_mcp"
           write_outputs
 
   deploy:
@@ -291,12 +305,14 @@ jobs:
           INGRESS: ${{ needs.plan.outputs.ingress }}
           SVG_RENDERER: ${{ needs.plan.outputs.svg_renderer }}
           CODEMODE_SANDBOX: ${{ needs.plan.outputs.codemode_sandbox }}
+          OPS_MCP: ${{ needs.plan.outputs.ops_mcp }}
         run: |
           workers=()
           [[ "$WORKER" == "true" ]] && workers+=(camelrun-v2-prod-camelfs camelrun-v2-prod)
           [[ "$INGRESS" == "true" ]] && workers+=(camelrun-v2-ingress)
           [[ "$SVG_RENDERER" == "true" ]] && workers+=(camelrun-v2-svg-renderer)
           [[ "$CODEMODE_SANDBOX" == "true" ]] && workers+=(camelrun-v2-codemode-sandbox)
+          [[ "$OPS_MCP" == "true" ]] && workers+=(camelrun-v2-ops-mcp)
           node --experimental-strip-types --disable-warning=ExperimentalWarning \
             scripts/check-deployed-config.ts "${workers[@]}"
 
@@ -346,6 +362,13 @@ jobs:
         working-directory: v2
         # --tag records the commit on the Worker version; GET /v2/version reports it (public benchmarks record it).
         run: npx wrangler deploy -c worker/wrangler.production.jsonc --tag "$SHA"
+
+      # Before the ingress: its OPS_MCP service binding needs this Worker, or /ops/mcp and /ops/scan-login/mcp answer
+      # 503. No routes of its own (workers_dev false); the ingress keeps the public URLs.
+      - name: Deploy ops MCP
+        if: needs.plan.outputs.ops_mcp == 'true'
+        working-directory: v2
+        run: npx wrangler deploy -c ops-mcp/wrangler.jsonc
 
       - name: Install console dependencies
         if: needs.plan.outputs.ingress == 'true'

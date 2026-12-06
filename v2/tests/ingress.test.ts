@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
 import { test } from "node:test";
 import worker from "../ingress/index.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
@@ -82,28 +81,27 @@ test("returns HTTP 410 V1_OPERATION_RETIRED for retired legacy API paths on API 
   assert.equal(origin.mock.callCount(), 0);
 });
 
-test("serves the bundled v2 onboarding documents on both API hosts", async (t) => {
+test("serves the v2 onboarding documents from the console assets on both API hosts", async (t) => {
   const docs = [
     { path: "/SKILL.md", type: "text/markdown" },
     { path: "/llms-full.txt", type: "text/plain" },
   ];
-  const sources = new Map(docs.map(({ path }) => {
-    const file = new URL(`../../docs${path}`, import.meta.url);
-    return [file.href, readFileSync(file, "utf8")];
-  }));
-  // Wrangler handles these text imports in the deployed Worker.
-  const hooks = registerHooks({
-    load(url, context, nextLoad) {
-      const content = sources.get(url);
-      if (content === undefined) return nextLoad(url, context);
-      return { format: "module", shortCircuit: true, source: `export default ${JSON.stringify(content)};` };
+  const sources = new Map(docs.map(({ path }) => [path, readFileSync(new URL(`../../docs${path}`, import.meta.url), "utf8")]));
+  // npm run build:console copies docs/SKILL.md and docs/llms-full.txt into console/dist (console/vite.config.ts).
+  const assetRequests: string[] = [];
+  const ASSETS = {
+    async fetch(request: Request) {
+      const { pathname } = new URL(request.url);
+      assetRequests.push(`${request.method} ${pathname}`);
+      const body = sources.get(pathname);
+      if (body === undefined) return new Response("not found", { status: 404 });
+      return new Response(request.method === "HEAD" ? null : body, { headers: { "Content-Type": "application/octet-stream", ETag: "\"x\"" } });
     },
-  });
-  t.after(() => hooks.deregister());
+  };
 
   const origin = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 599 }));
   const native = t.mock.fn(async (_request: Request) => new Response(null));
-  const env = { ...CAMELAI_INGRESS, V2: { fetch: native } };
+  const env = { ...CAMELAI_INGRESS, V2: { fetch: native }, ASSETS };
   for (const host of ["run.camelai.com", "agents.camelai.dev"]) {
     for (const { path, type } of docs) {
       for (const method of ["GET", "HEAD"]) {
@@ -111,11 +109,20 @@ test("serves the bundled v2 onboarding documents on both API hosts", async (t) =
         assert.equal(response.status, 200);
         assert.equal(response.headers.get("content-type"), `${type}; charset=utf-8`);
         assert.equal(response.headers.get("cache-control"), "public, max-age=300");
-        const source = sources.get(new URL(`../../docs${path}`, import.meta.url).href);
-        assert.equal(await response.text(), method === "GET" ? source : "");
+        assert.equal(await response.text(), method === "GET" ? sources.get(path) : "");
       }
       assert.equal((await worker.fetch(new Request(`https://${host}${path}`, { method: "POST" }), env)).status, 404);
     }
+  }
+  assert.equal(assetRequests.length, 8);
+  assert.ok(assetRequests.every((r) => /^(GET|HEAD) \/(SKILL\.md|llms-full\.txt)$/.test(r)), assetRequests.join(", "));
+
+  // A console build without the documents (or no ASSETS binding) is a broken deploy: say so, never a blank 200.
+  for (const broken of [{ ...env, ASSETS: { fetch: async () => new Response("not found", { status: 404 }) } }, { ...CAMELAI_INGRESS, V2: { fetch: native } }]) {
+    const response = await worker.fetch(new Request("https://run.camelai.com/SKILL.md"), broken);
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal((await response.json() as { error: { code: string } }).error.code, "onboarding_document_unavailable");
   }
   assert.equal(native.mock.callCount(), 0);
   assert.equal(origin.mock.callCount(), 0);

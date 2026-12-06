@@ -96,7 +96,8 @@ Standard error envelope:
     `?cursor=` for the next page; `null` means there is no more. An entry recorded while you page lands on a new first
     page, so a cursor never repeats or skips one. A bad `limit` is `400 invalid_request`; an empty or altered
     `cursor` is `400 invalid_cursor`. Hosted MCP `get_billing` takes the same `limit` and `cursor` and returns the
-    same ledger page. Only REST includes the optional `monthlyCapControl` field.
+    same ledger page (for API keys: an OAuth session, which consented to managing agents and not billing, does not
+    list it; its `whoami` shows the balance). Only REST includes the optional `monthlyCapControl` field.
   - A `usage` entry charged to an agent has `agentId` and `agentKey`, the agent's key now (`null` once it is deleted):
     its model calls, workflow VMs, web searches, browser time, compaction, dreaming and voice calls, past entries
     included. When the response has `nextCursor` (a string or `null`), an entry without `agentId` has no agent on

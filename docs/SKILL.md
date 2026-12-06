@@ -74,6 +74,9 @@ with CamelRun() as client:
 
 ### Hosted MCP
 
+First time: `start_agent({ key: "quickstart", message: "What is a durable agent?" })` creates the agent on the
+account default model (paid by the starter credit) and returns its first reply in one call. Step by step:
+
 1. `upsert_agent({ key: "quickstart", model: "azure/gpt-6-luna", instructions: "Answer in one sentence." })`
 2. `send_message({ agent: "quickstart", message: "What is a durable agent?" })`
 3. If the run is still queued or running, call `get_run({ agent: "quickstart", runId })` with the returned `runId`. For tool and workflow details, call `read_docs({ topic: "mcp" })`.
