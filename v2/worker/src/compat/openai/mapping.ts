@@ -14,7 +14,7 @@ import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.
 import type { VmSize } from "../../lib/vm-size.ts";
 import { canonicalDomain, domainEntryProblem, pickUserLocation, validTimeZone, type WebToolsPolicy } from "../../lib/web-tool-policy.ts";
 import type { McpServerSpec, RunRecord, RunUsage } from "../../types.ts";
-import { invalid, unsupported } from "./errors.ts";
+import { invalid, OpenAICompatError, unsupported } from "./errors.ts";
 import { modelRetiredError, modelRetirement } from "../../model-catalog-data.ts";
 
 export type Json = Record<string, unknown>;
@@ -317,6 +317,19 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
           request_metadata: meta,
           required: t.required === true,
         });
+        return;
+      }
+      case "history": {
+        for (const k of Object.keys(t)) {
+          if (k !== "type" && k !== "store_id") {
+            throw new OpenAICompatError(400, "invalid_request_error", `Unknown parameter: '${at}.${k}'.`, "unknown_parameter", `${at}.${k}`);
+          }
+        }
+        const storeId = t.store_id === undefined || t.store_id === null ? null : typeof t.store_id === "string" && t.store_id.length > 0 ? t.store_id : null;
+        if (t.store_id !== undefined && t.store_id !== null && storeId === null) {
+          throw invalid("`store_id` must be a non-empty string or null.", `${at}.store_id`);
+        }
+        tools.push({ type: "history", store_id: storeId });
         return;
       }
       case "computer_use":

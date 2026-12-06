@@ -37,6 +37,7 @@ import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpire
 import { importFromOpenAI } from "./importer.ts";
 import { expandEnvironmentTemplate, registerTemplateRoutes } from "./templates.ts";
 import { registerMemoryStoreRoutes } from "./memory-stores.ts";
+import { indexSessionHistoryStores, registerHistoryStoreRoutes, verifyHistoryStoreRefs } from "./history-stores.ts";
 import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultEnv, withVaultOAuthRefs, withVaultSecrets, type SessionVaults } from "./vaults.ts";
 import { egressSecretsKey, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import {
@@ -1162,6 +1163,7 @@ async function buildSessionDoc(
   // A stored agent saved before its model was retired: the session is refused (model_retired, with the
   // replacement) before it exists, not created to fail on its first turn.
   requireModel(config.model, body.agent_id !== undefined ? "agent_id" : "agent.model");
+  await verifyHistoryStoreRefs(ctx, config.tools);
   const id = opts?.id ?? randomId("sess", 12);
   const now = opts?.createdAtMs ?? Date.now();
   const doc: SessionDoc = {
@@ -2083,6 +2085,7 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
   }
   // Which session the environment id names (environment files), off the response's path.
   ctx.exec.waitUntil(indexSessionEnvironment(ctx, doc).catch(() => {}));
+  await indexSessionHistoryStores(ctx, doc);
   const headers = { "Server-Timing": timing.header() };
   if (streamed) {
     return sessionEventStream(streamDeps(ctx, doc), {
@@ -2143,6 +2146,7 @@ async function createSessionSlow(ctx: Ctx, c: C): Promise<Response> {
     throw err;
   }
   ctx.exec.waitUntil(indexSessionEnvironment(ctx, doc).catch(() => {}));
+  await indexSessionHistoryStores(ctx, doc);
   if (body.stream === true) {
     return sessionEventStream(streamDeps(ctx, doc), {
       signal: c.req.raw.signal,
@@ -2350,8 +2354,13 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     const page = await docList(ctx, KIND_AGENT, q);
     return json(listOf(page.docs.map((d) => renderAgent(d as AgentDoc)), page.hasMore));
   }));
-  // Before `/agents/:id`, which would otherwise treat `memory_stores` as an agent id.
+  // Before `/agents/:id`, which would otherwise treat `memory_stores` or `history_stores` as an agent id.
   registerMemoryStoreRoutes(app, h, readBody, listOf);
+  registerHistoryStoreRoutes(app, h, readBody, async (ctx, sessionId) => {
+    const doc = (await docGet(ctx, KIND_SESSION, sessionId)) as SessionDoc | null;
+    if (!doc) return null;
+    return renderSession(doc, await readState(ctx, doc));
+  });
   // -- Environments --
   app.post("/agents/environments", h(async (ctx, c) => {
     const body = await readBody(c);

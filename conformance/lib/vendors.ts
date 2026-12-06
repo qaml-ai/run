@@ -384,6 +384,8 @@ const openai: Adapter = {
     "beta.agents.environments.list": "environment",
     "beta.agents.environments.files.list": "environment_file",
     "beta.agents.environments.templates.list": "environment_template",
+    "beta.agents.historyStores.list": "history_store",
+    "beta.agents.historyStores.sessions.list": "history_store_session",
     "beta.agents.memoryStores.list": "memory_store",
     "beta.agents.memoryStores.notes.list": "memory_note",
     "beta.agents.sessions.list": "session",
@@ -400,6 +402,7 @@ const openai: Adapter = {
   },
   kindFor: (method, argsJson, kind) => {
     if (kind === "credential" && argsJson.includes('"mcp_oauth"')) return "oauth_credential";
+    if (method.startsWith("beta.agents.historyStores.") && kind === "memory_store") return "history_store";
     if (method.startsWith("beta.agents.sessions.artifacts.")) {
       if (kind === "session") return "artifact_session";
       if (kind === "environment") return "artifact_environment";
@@ -417,6 +420,16 @@ const openai: Adapter = {
     environment_file: async (fx) =>
       (await sdk(fx.client).beta.agents.environments.files.create(await fx.get("environment"), { type: "inline", path: "/workspace/data/conformance.txt", data: Buffer.from("conformance\n").toString("base64") })).path,
     environment_template: async (fx) => (await sdk(fx.client).beta.agents.environments.templates.create({ name: "conformance" })).id,
+    history_store: async (fx) => (await sdk(fx.client).beta.agents.historyStores.create({ name: "conformance" })).id,
+    history_store_session: async (fx) => {
+      const storeId = await fx.get("history_store");
+      return (
+        await sdk(fx.client).beta.agents.sessions.create({
+          agent: { model: OPENAI_MODEL, tools: [{ type: "history", store_id: storeId }] },
+          environment: { type: "none" },
+        })
+      ).id;
+    },
     memory_store: async (fx) => (await sdk(fx.client).beta.agents.memoryStores.create({ name: "conformance" })).id,
     memory_note: async (fx) =>
       (await sdk(fx.client).beta.agents.memoryStores.notes.create(await fx.get("memory_store"), { path: "conformance/note.md", content: "conformance note" })).id,
