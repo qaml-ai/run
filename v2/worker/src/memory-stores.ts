@@ -35,7 +35,7 @@ export const NS_MEMORY = "cma.memory";
 export const NS_MEMPATH = "cma.mempath";
 export const NS_MEMVER = "cma.memver";
 
-export const MAX_MEMORY_BYTES = 102_400;
+export const MAX_MEMORY_BYTES = 256 * 1024;
 export const MAX_MEMORIES_PER_STORE = 10_000;
 export const MAX_STORES_PER_SESSION = 8;
 /** Where a mounted store's directory lives in an agent's workspace (repo-relative), below `/workspace`. */
@@ -1012,9 +1012,10 @@ export async function deleteMemory(
   memoryId: string,
   opts: DeleteMemoryOptions,
   actor: MemoryActor,
-): Promise<{ id: string }> {
+): Promise<{ id: string; path: string }> {
   const wantSha = opts.expectedSha256 === undefined ? undefined : validateSha256(opts.expectedSha256, "expected_content_sha256");
   const wantRev = opts.expectedRevision === undefined ? undefined : validateRevision(opts.expectedRevision);
+  let deletedPath = "";
   await withFreshStore(ctx, storeId, null, async (fresh, cfs, holder) => {
     const entry = await loadEntryById(ctx, storeId, memoryId);
     if (wantSha !== undefined && entry.memory.content_sha256 !== wantSha) {
@@ -1026,9 +1027,10 @@ export async function deleteMemory(
         param: "expected_revision",
       });
     }
+    deletedPath = entry.memory.path;
     await applyChanges(ctx, cfs, fresh, holder, [{ op: "delete", entry }], actor, `delete ${entry.memory.path}`);
   });
-  return { id: memoryId };
+  return { id: memoryId, path: deletedPath };
 }
 
 export async function deleteMemoryByPath(
@@ -1377,12 +1379,29 @@ export interface MemoryMount {
   baseCommit: string;
   storeCommit: string;
   gone?: boolean;
+  /**
+   * Store-relative paths mutated in this turn by direct `memory_write` / `memory_delete` tools, mapped to the
+   * workspace file hash written by the tool (or `null` when deleted). Acts as the per-path baseline for turn-end
+   * `reconcileMemoryMounts` so tool writes are neither clobbered nor prevent subsequent file edits in the same turn.
+   */
+  toolHashes?: Record<string, string | null>;
+  /**
+   * Fallback when a workspace branch lease prevented reflecting a direct tool mutation into the workspace immediately:
+   * records the workspace hash observed at tool time so turn-end sync skips pushing that stale file over the tool write.
+   */
+  toolProtectedHashes?: Record<string, string | null>;
 }
 
 export interface MemoryMountsState {
   sessionId: string;
   mounts: MemoryMount[];
+  /** Optional per-session size cap for workspace mount sync (defaults to core `MAX_MEMORY_BYTES`). */
+  maxMemoryBytes?: number;
 }
+
+export type MemoryMountMutation =
+  | { storeId: string; path: string; op: "write"; content: string }
+  | { storeId: string; path: string; op: "delete" };
 
 export interface AgentRepo {
   lineage: string;
@@ -1487,11 +1506,16 @@ export async function mountMemoryStores(
   repo: AgentRepo,
   sessionId: string,
   mounts: PreparedMount[],
+  opts?: { maxMemoryBytes?: number },
 ): Promise<MemoryMountsState> {
   const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
   const docs = await ctx.tenant.compatGetMany(NS_MEMSTORE, mounts.map((m) => m.storeId));
   let head = await agentHead(cfs, repo);
-  const state: MemoryMountsState = { sessionId, mounts: [] };
+  const state: MemoryMountsState = {
+    sessionId,
+    mounts: [],
+    ...(opts?.maxMemoryBytes ? { maxMemoryBytes: opts.maxMemoryBytes } : {}),
+  };
   const commits: string[] = [];
   for (const [i, m] of mounts.entries()) {
     const doc = docs[i] as StoreDoc | null;
@@ -1506,6 +1530,64 @@ export async function mountMemoryStores(
     commits.push(tree.commit);
   }
   mounts.forEach((m, i) => state.mounts.push({ storeId: m.storeId, prefix: m.prefix, readOnly: m.readOnly, baseCommit: head, storeCommit: commits[i]! }));
+  return state;
+}
+
+/**
+ * Reflects a direct `memory_write` or `memory_delete` tool mutation into the session's workspace mount immediately
+ * and records its resulting file hash on the mount state. That keeps file/shell reads consistent within the same
+ * turn and prevents `reconcileMemoryMounts` at turn end from clobbering the tool write (or resurrecting a delete)
+ * while still preserving any independent or subsequent workspace edits made in the same turn.
+ */
+export async function applyMountToolMutation(
+  ctx: MemoryCtx,
+  repo: AgentRepo,
+  state: MemoryMountsState,
+  mutation: MemoryMountMutation,
+): Promise<MemoryMountsState> {
+  const mount = state.mounts.find((m) => m.storeId === mutation.storeId && !m.gone && !m.readOnly);
+  if (!mount) return state;
+  const rel = mutation.path.replace(/^\/+/, "");
+  if (!rel) return state;
+  const wsPath = `${mount.prefix}/${rel}`;
+  const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
+  const head = await agentHead(cfs, repo);
+  const prevFiles = await filesUnder(cfs, repo.lineage, head, mount.prefix);
+
+  try {
+    if (mutation.op === "write") {
+      const nextHead = await writeAgent(
+        ctx,
+        cfs,
+        repo,
+        true,
+        head,
+        [{ path: wsPath, content: mutation.content }],
+        [],
+        `memory_write ${mutation.path}`,
+      );
+      const afterFiles = await filesUnder(cfs, repo.lineage, nextHead, mount.prefix);
+      mount.toolHashes = { ...(mount.toolHashes ?? {}), [rel]: afterFiles.get(rel) ?? null };
+    } else {
+      if (prevFiles.has(rel)) {
+        try {
+          await writeAgent(ctx, cfs, repo, true, head, [], [wsPath], `memory_delete ${mutation.path}`);
+        } catch (err) {
+          if ((err as { status?: number }).status !== 404) throw err;
+        }
+      }
+      mount.toolHashes = { ...(mount.toolHashes ?? {}), [rel]: null };
+    }
+    if (mount.toolProtectedHashes && Object.prototype.hasOwnProperty.call(mount.toolProtectedHashes, rel)) {
+      delete mount.toolProtectedHashes[rel];
+      if (Object.keys(mount.toolProtectedHashes).length === 0) delete mount.toolProtectedHashes;
+    }
+  } catch (err) {
+    if ((err as { code?: string }).code !== "ref_leased") throw err;
+    // A running sandbox VM holds the branch lease right now: protect the store's tool write from being overwritten
+    // by the untouched pre-tool workspace file when turn_end reconcile runs after the VM releases its lease.
+    mount.toolProtectedHashes = { ...(mount.toolProtectedHashes ?? {}), [rel]: prevFiles.get(rel) ?? null };
+  }
   return state;
 }
 
@@ -1527,7 +1609,11 @@ export async function reconcileMemoryMounts(
   if (live.length === 0) return result;
   let head = await agentHead(cfs, repo);
   const docs = await ctx.tenant.compatGetMany(NS_MEMSTORE, live.map((m) => m.storeId));
-  if (opts.onlyIfStale && live.every((m) => m.baseCommit === head)) {
+  const maxMountBytes = state.maxMemoryBytes ?? MAX_MEMORY_BYTES;
+  const hasToolState = live.some(
+    (m) => Object.keys(m.toolHashes ?? {}).length > 0 || Object.keys(m.toolProtectedHashes ?? {}).length > 0,
+  );
+  if (opts.onlyIfStale && !hasToolState && live.every((m) => m.baseCommit === head)) {
     const heads = await Promise.all(
       live.map(async (m, i) => {
         const doc = docs[i] as StoreDoc | null;
@@ -1546,7 +1632,18 @@ export async function reconcileMemoryMounts(
     }
     const now = await filesUnder(cfs, repo.lineage, head, m.prefix);
     const before = m.baseCommit === head ? now : await filesUnder(cfs, repo.lineage, m.baseCommit, m.prefix);
-    const changed = [...new Set([...now.keys(), ...before.keys()])].filter((k) => now.get(k) !== before.get(k)).sort();
+    const toolHashes = m.toolHashes ?? {};
+    const toolProtected = m.toolProtectedHashes ?? {};
+    const baselineHash = (k: string) =>
+      Object.prototype.hasOwnProperty.call(toolHashes, k) ? (toolHashes[k] ?? undefined) : before.get(k);
+    const changed = [...new Set([...now.keys(), ...before.keys(), ...Object.keys(toolHashes)])]
+      .filter((k) => {
+        if (Object.prototype.hasOwnProperty.call(toolProtected, k) && now.get(k) === (toolProtected[k] ?? undefined)) {
+          return false;
+        }
+        return now.get(k) !== baselineHash(k);
+      })
+      .sort();
     const pushed = await withStoreLock(cfs, doc, async (holder) => {
       const fresh = (await ctx.tenant.compatGet(NS_MEMSTORE, m.storeId)) as StoreDoc | null;
       if (!fresh) return null;
@@ -1581,8 +1678,8 @@ export async function reconcileMemoryMounts(
               result.skipped.push({ storeId: m.storeId, path: canonicalPath, reason: "not UTF-8 text" });
               continue;
             }
-            if (read.size > MAX_MEMORY_BYTES) {
-              result.skipped.push({ storeId: m.storeId, path: canonicalPath, reason: `over ${MAX_MEMORY_BYTES} bytes` });
+            if (read.size > maxMountBytes) {
+              result.skipped.push({ storeId: m.storeId, path: canonicalPath, reason: `over ${maxMountBytes} bytes` });
               continue;
             }
             const conflict = entry ? null : conflictingPath(tree.files, k);
@@ -1624,7 +1721,13 @@ export async function reconcileMemoryMounts(
     }
     m.storeCommit = store.commit;
   }
-  for (const m of live) if (!m.gone) m.baseCommit = head;
+  for (const m of live) {
+    if (!m.gone) {
+      m.baseCommit = head;
+      delete m.toolHashes;
+      delete m.toolProtectedHashes;
+    }
+  }
   if (result.skipped.length > 0) {
     console.warn(
       JSON.stringify({

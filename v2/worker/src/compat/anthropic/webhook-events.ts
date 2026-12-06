@@ -134,15 +134,6 @@ export async function emitCmaWebhooks(env: Env, tenantId: string, events: CmaWeb
   }
 }
 
-/** `emitCmaWebhooks` after the response: in `waitUntil` when there is an execution context. */
-export function emitCmaWebhooksLater(
-  env: Env, exec: { waitUntil(p: Promise<unknown>): void } | undefined, tenantId: string, events: CmaWebhookEvent[],
-): void {
-  if (!events.length) return;
-  const p = emitCmaWebhooks(env, tenantId, events);
-  if (exec) exec.waitUntil(p);
-}
-
 // ---- Sessions: the AgentDO run lifecycle ----
 
 /** The Managed Agents session behind a camelRun agent key (`cma_<session id>`), or null for any other agent. */

@@ -765,6 +765,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           const cur = t.host.readConfigOrNull();
           return Boolean(cur && (cur.memoryStores?.length ?? 0) > 0 && !sendsInstructionsVerbatim(cur));
         },
+        ...(t.host.onMemoryToolMutation ? { onMemoryMutation: (m) => t.host.onMemoryToolMutation!(m) } : {}),
       }),
     );
   }

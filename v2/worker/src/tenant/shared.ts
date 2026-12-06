@@ -556,7 +556,9 @@ export const TENANT_PENDING_COSTS_JOB = "tenant:pending-costs";
 
 export const TENANT_COMPAT_TIMERS_JOB = "tenant:compat-timers";
 
-export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB] as const;
+export const TENANT_WEBHOOK_OUTBOX_JOB = "tenant:webhook-outbox";
+
+export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB] as const;
 
 export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number] | typeof AUTO_TOP_UP_JOB;
 
