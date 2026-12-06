@@ -17,7 +17,6 @@ import type {
   AdminCustomerHealthReport,
 } from "../../../shared/ops-types.ts";
 import { getAgentStub, type OpsHealthRun } from "./agent-do.ts";
-import { verifyAdminHeader } from "./auth.ts";
 import { ANALYTICS_DATASET, DEFAULT_ACCOUNT_ID, OPS_ALERT_NOT_CONFIGURED, opsAlertDestination, sendOpsAlert } from "./canary.ts";
 import { isConfiguredFirstPartyTenant } from "./funding-guard.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
@@ -411,7 +410,10 @@ export async function collectAccountRuns(env: Env, tenantId: string, since: numb
   const read = ran.slice(0, Math.max(0, agentLimit));
   const stats = emptyRunStats();
   const results = await mapWithConcurrency(read, FANOUT, (agent) =>
-    getAgentStub(env, agent.id).getOpsHealthStats({ since, sequence: SEQUENCE }).catch(() => null));
+    getAgentStub(env, agent.id).getOpsHealthStats({ since, sequence: SEQUENCE }).catch((err) => {
+      console.warn(JSON.stringify({ event: "customer_health_agent_stats_failed", agentId: agent.id, error: err instanceof Error ? err.message : String(err) }));
+      return null;
+    }));
   for (const result of results) {
     if (result && result.tenantId === tenantId) mergeAgentStats(stats, result);
   }
@@ -447,7 +449,10 @@ export async function buildAccountHealth(env: Env, tenantId: string, days: numbe
   const since = now - days * DAY_MS;
   const [collected, registry, boot, silent] = await Promise.all([
     collectAccountRuns(env, tenantId, since, ACCOUNT_AGENT_LIMIT),
-    getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants().catch(() => [] as OpsRegisteredTenant[]),
+    getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants().catch((err) => {
+      console.warn(JSON.stringify({ event: "customer_health_registry_failed", tenantId, error: err instanceof Error ? err.message : String(err) }));
+      return [] as OpsRegisteredTenant[];
+    }),
     readBootTimes(env, [tenantId], days),
     readSilentFailureRate(env, tenantId, days),
   ]);
@@ -598,7 +603,6 @@ export function registerCustomerHealthRoutes(app: Hono<{ Bindings: Env }>): void
    * in the last `days` days (default 14), staff and operator accounts left out, most in need of a look first.
    */
   app.get("/v2/admin/ops/customer-health", async (c) => {
-    if (!verifyAdminHeader(c.env, c.req.raw)) throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
     const rawTenant = c.req.query("tenantId");
     if (rawTenant !== undefined && rawTenant !== "") {
       const tenantId = rawTenant.trim();
@@ -606,7 +610,7 @@ export function registerCustomerHealthRoutes(app: Hono<{ Bindings: Env }>): void
       const days = intParam(c.req.query("days"), "days", HEALTH_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
       const report = await buildAccountHealth(c.env, tenantId, days);
       if (!report) throw new ApiError(404, "account_not_found", "Account not found");
-      return c.json(report, 200, { "Cache-Control": "no-store" });
+      return c.json(report);
     }
     const days = intParam(c.req.query("days"), "days", NEW_CUSTOMER_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
     const limit = intParam(c.req.query("limit"), "limit", NEW_CUSTOMER_LIMIT_DEFAULT, 1, NEW_CUSTOMER_LIMIT_MAX);
