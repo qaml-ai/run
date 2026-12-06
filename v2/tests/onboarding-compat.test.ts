@@ -81,7 +81,7 @@ test("onboarding: first agent and session through the Claude Managed Agents and 
       refusal = error as { status?: number; message?: string };
     }
     assert.equal(refusal?.status, 402, String(refusal?.message));
-    assert.match(String(refusal?.message), /insufficient_credits.*Add credits or configure a BYOK provider key/);
+    assert.match(String(refusal?.message), /insufficient_credits.*add your own provider key \(BYOK\); your starter credit still covers agent time and VM/);
     assert.equal(stack.unexpectedOutbound.length, 0, stack.unexpectedOutbound.join("\n"));
   });
 

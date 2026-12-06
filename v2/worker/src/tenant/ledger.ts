@@ -800,8 +800,8 @@ export async function settleUsage(t: Tenant, input: {
     /** Wall-clock ms a run spent in `running` status; already priced into `costUsd` (and for BYOK, into the infra charge). */
     agentMs?: number;
     /**
-     * Platform-paid amount. For a BYOK settlement this is the infra (VM) cost: infra credit covers it first, and
-     * only the uncovered remainder is charged to the balance (never below zero).
+     * Platform-paid amount. For a BYOK settlement this is the infra (agent time, VM) cost: infra credit covers it
+     * first, then starter credit, and only the uncovered remainder is charged to the balance (never below zero).
      */
     costUsd: number;
     note?: string;
@@ -903,6 +903,19 @@ export async function settleUsage(t: Tenant, input: {
           );
         }
         platformDue = roundUsd(Math.max(0, rawCharge - infraCoveredUsd));
+        // Starter credit covers BYOK agent time and VM on any provider, after infra credit and before cash.
+        const starter = platformDue > 0 ? readStarterCredit(t) : null;
+        if (starter) {
+          starterCoveredUsd = roundUsd(Math.min(starter.remainingUsd, platformDue));
+          if (starterCoveredUsd > 0) {
+            t.ctx.storage.sql.exec(
+              "INSERT INTO starter_credit_refs (ref_id, kind, amount_usd, created_at) VALUES (?1, 'usage', ?2, ?3)",
+              input.refId, starterCoveredUsd, now,
+            );
+            t.ctx.storage.sql.exec("UPDATE starter_credit SET used_usd = used_usd + ?1, updated_at = ?2 WHERE id = 1", starterCoveredUsd, now);
+            platformDue = roundUsd(platformDue - starterCoveredUsd);
+          }
+        }
       }
       const charge = isByok
         ? Math.min(Math.max(0, currentBalance), roundUsd(platformDue))
@@ -917,8 +930,9 @@ export async function settleUsage(t: Tenant, input: {
         input.note ?? null,
         now,
       );
-      // BYOK meters the cash charge after infra credit and clamping. Platform usage includes starter-covered spend.
-      recordDailyUsage(t.ctx.storage.sql, day, input, responseCount, isByok ? charge : rawCharge);
+      // BYOK meters the cash charge after infra credit and clamping, plus any starter-covered part. Platform usage
+      // includes starter-covered spend.
+      recordDailyUsage(t.ctx.storage.sql, day, input, responseCount, isByok ? roundUsd(charge + starterCoveredUsd) : rawCharge);
       if (input.agentId && input.actor && input.actor.trim()) {
         t.ctx.storage.sql.exec(
           `INSERT OR IGNORE INTO agent_actors_daily (day, agent_id, actor) VALUES (?1, ?2, ?3)`,

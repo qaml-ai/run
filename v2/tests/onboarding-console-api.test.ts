@@ -187,6 +187,6 @@ test("onboarding: console and API sign-up for brand-new accounts through a first
     const error = run.status === 402 ? body.error : body.error;
     assert.ok(run.status === 402 || body.status === "failed", `paid model without credit: ${run.status} ${JSON.stringify(body)}`);
     assert.equal(error?.code, "insufficient_credits", JSON.stringify(body));
-    assert.match(error.message, /Add credits or configure a BYOK provider key/);
+    assert.match(error.message, /add your own provider key \(BYOK\); your starter credit still covers agent time and VM\. Or add credits/);
   });
 });

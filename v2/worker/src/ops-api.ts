@@ -95,6 +95,8 @@ import { registerOpsTranscriptRoutes } from "./ops-transcripts.ts";
 import { registerCustomerHealthRoutes } from "./customer-health.ts";
 import { registerRunFollowupRoutes } from "./run-followup-ops.ts";
 import { OPS_ALERT_NOT_CONFIGURED, opsAlertDestination } from "./canary.ts";
+import { OPS_ALERT_EVENT_TYPES } from "./ops-alert-events.ts";
+import { webhookSubscribes } from "./webhooks.ts";
 
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 
@@ -1324,16 +1326,59 @@ function fundingCheck(f: FundingHeadroom): AdminCheck {
 }
 
 /**
- * Whether ops alerts (canary, analytics, funding, abuse, customer attention, new customers) reach a receiver. Without
- * `OPS_ABUSE_ALERT_TENANT_ID` each alert is only a Workers Logs line (`ops_alert_undelivered`), which is sampled.
+ * What the ops alert tenant can receive: whether it exists, and the `events` of each of its enabled webhooks. Null when
+ * `OPS_ABUSE_ALERT_TENANT_ID` is not set; `{ error }` when its TenantDO could not be read.
  */
-export function opsAlertCheck(env: Pick<Env, "OPS_ABUSE_ALERT_TENANT_ID">): AdminCheck {
+export type OpsAlertReceivers = { tenantExists: boolean; webhookEvents: Array<string[] | undefined> } | { error: string } | null;
+
+export async function probeOpsAlertReceivers(env: Env): Promise<OpsAlertReceivers> {
+  const tenantId = opsAlertDestination(env);
+  if (!tenantId) return null;
+  try {
+    const tenant = getTenantStub(env, tenantId);
+    if (!(await tenant.getProfile())) return { tenantExists: false, webhookEvents: [] };
+    return { tenantExists: true, webhookEvents: (await tenant.listEnabledWebhookTargets()).map((hook) => hook.events) };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Whether ops alerts (canary, analytics, funding, abuse, customer attention, new customers) reach a receiver: the
+ * variable is set, names a tenant that exists, and that tenant's enabled webhooks subscribe to every ops alert type
+ * (`OPS_ALERT_EVENT_TYPES`). An alert with no receiver is only a Workers Logs line (`ops_alert_undelivered`), which is sampled.
+ */
+export function opsAlertCheck(env: Pick<Env, "OPS_ABUSE_ALERT_TENANT_ID">, receivers: OpsAlertReceivers): AdminCheck {
+  const label = "Ops alert delivery";
+  const setup = "Setup: v2/docs/MONITORING.md#set-up-the-ops-alert-tenant-a-human-once.";
   const destination = opsAlertDestination(env);
-  return destination
-    ? { key: "ops_alerts", label: "Ops alert delivery", status: "ok", value: "Configured",
-      detail: "Ops alerts go to the webhooks of the ops alert tenant (OPS_ABUSE_ALERT_TENANT_ID)." }
-    : { key: "ops_alerts", label: "Ops alert delivery", status: "bad", value: "Not configured",
-      detail: `${OPS_ALERT_NOT_CONFIGURED}. Each alert logs ops_alert_undelivered. Setup: v2/docs/MONITORING.md#alerts.` };
+  if (!destination) {
+    return { key: "ops_alerts", label, status: "bad", value: "Not configured",
+      detail: `${OPS_ALERT_NOT_CONFIGURED}. Each alert logs ops_alert_undelivered. ${setup}` };
+  }
+  if (!receivers) {
+    return { key: "ops_alerts", label, status: "warn", value: "Not checked", detail: `OPS_ABUSE_ALERT_TENANT_ID is ${destination}; its webhooks were not checked.` };
+  }
+  if ("error" in receivers) {
+    return { key: "ops_alerts", label, status: "warn", value: "Unknown",
+      detail: `Could not read the webhooks of the ops alert tenant ${destination}: ${receivers.error}` };
+  }
+  if (!receivers.tenantExists) {
+    return { key: "ops_alerts", label, status: "bad", value: "Tenant missing",
+      detail: `OPS_ABUSE_ALERT_TENANT_ID is ${destination}, which is not a tenant: every ops alert logs ops_alert_undelivered. ${setup}` };
+  }
+  const missing = OPS_ALERT_EVENT_TYPES.filter((type) => !receivers.webhookEvents.some((events) => webhookSubscribes(events, type)));
+  if (missing.length === OPS_ALERT_EVENT_TYPES.length) {
+    return { key: "ops_alerts", label, status: "bad", value: "No webhook",
+      detail: `The ops alert tenant ${destination} has no enabled webhook that subscribes to ops alerts: every ops alert logs ops_alert_undelivered. ${setup}` };
+  }
+  if (missing.length) {
+    return { key: "ops_alerts", label, status: "warn", value: `${OPS_ALERT_EVENT_TYPES.length - missing.length} / ${OPS_ALERT_EVENT_TYPES.length} types`,
+      detail: `No enabled webhook of the ops alert tenant ${destination} subscribes to ${missing.join(", ")}. Subscribe one to every event (leave \`events\` out) or add these.` };
+  }
+  const n = receivers.webhookEvents.length;
+  return { key: "ops_alerts", label, status: "ok", value: "Configured",
+    detail: `Every ops alert type reaches ${n} enabled webhook${n === 1 ? "" : "s"} of the ops alert tenant ${destination}.` };
 }
 
 /** `GET /v2/health/deep` as Health tab checks: one per provider family, plus config and bindings. */
@@ -1549,7 +1594,7 @@ export async function buildHealth(
   topAccounts.sort((a, b) => b.cost - a.cost || b.responses - a.responses);
   const monthProjection = Math.max(monthToDate, monthBeforeToday + (last7Whole / 7) * daysLeft);
 
-  const [camelfsCheck, deep, speed] = await Promise.all([probeCamelfsHealth(env), deepHealth(env), buildSpeedReport(env)]);
+  const [camelfsCheck, deep, speed, opsReceivers] = await Promise.all([probeCamelfsHealth(env), deepHealth(env), buildSpeedReport(env), probeOpsAlertReceivers(env)]);
   const liveTenantCount = tenants.filter((t) => !t.historicalOnly).length;
   const checks: AdminCheck[] = [
     camelfsCheck,
@@ -1579,7 +1624,7 @@ export async function buildHealth(
         : "No active tenants are blocked on zero credit balance.",
     },
     capPressureCheck(nearCap),
-    opsAlertCheck(env),
+    opsAlertCheck(env, opsReceivers),
     speedCheck(speed),
     ...deepHealthChecks(deep),
   ];
