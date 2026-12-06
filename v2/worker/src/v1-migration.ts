@@ -11,13 +11,9 @@
 // v2 is overwritten. Nothing is substituted silently: a v1 model with no v2 equivalent keeps its definition with
 // `modelNeedsChoosing`, and its agents wait for a model instead of getting the default.
 
-import { getAgentStub } from "./agent-do.ts";
-import {
-  CONSOLE_ACCOUNTS_DO_NAME,
-  getTenantStub,
-  type V1MigrationClaim,
-  type V1MigrationNoticeEntry,
-} from "./tenant-do.ts";
+import { getAgentStub } from "./agent/shared.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, type V1MigrationClaim, type V1MigrationNoticeEntry } from "./tenant/shared.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import type { Env } from "./types.ts";
 import {
   planV1Migration,

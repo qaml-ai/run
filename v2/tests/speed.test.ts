@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
+import { doStubUrl } from "./helpers/do-stub-hooks.ts";
 import { test } from "node:test";
 import { NO_VM_BOOT_SOURCE, recordCamelRunAnalytics, runSandboxSize } from "../worker/src/analytics.ts";
 import { hasModelOutput, markRunSpeed, vmBootSourceOf } from "../worker/src/pi/run-speed.ts";
@@ -9,9 +10,8 @@ import type { Env } from "../worker/src/types.ts";
 // canary.ts (sendOpsAlert) reaches TenantDO only to deliver without a queue; these tests always give a queue.
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === "./tenant-do.ts" && context.parentURL?.includes("/worker/src/")) {
-      return { url: `data:text/javascript,${encodeURIComponent("export function getTenantStub() { throw new Error('no DO in this test'); }")}`, shortCircuit: true };
-    }
+    const tenant = doStubUrl("tenant", specifier, context.parentURL, "export function getTenantStub() { throw new Error('no DO in this test'); }");
+    if (tenant) return { url: tenant, shortCircuit: true };
     return nextResolve(specifier, context);
   },
 });

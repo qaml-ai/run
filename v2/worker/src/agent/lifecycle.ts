@@ -3,11 +3,10 @@
 import type { Agent } from "./context.ts";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "../analytics.ts";
-import { assertModelNotRetired } from "../model-availability.ts";
+import { assertModelNotRetired, getProviderLookupCandidates } from "../model-ids.ts";
 import { resolveStoredLanguage } from "../lib/language.ts";
 import type { ForkEntryMeta } from "../pi/agent-engine.ts";
-import { getProviderLookupCandidates } from "../pi/models.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, normalizeCompactOnIdleConfig, type AgentConfig, type CompactOnIdleConfig, type RunRecord, type StartRunHints, type StartRunInput } from "../types.ts";
 import { hasWorkspacePolicy, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";

@@ -1,4 +1,5 @@
-import { getTenantStub, type TenantDO } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
+import type { TenantDO } from "./tenant-do.ts";
 import { ApiError, extractApiError, type Env } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 import { retry, RetryError } from "./lib/reliable.ts";

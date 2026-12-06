@@ -2,7 +2,7 @@
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import { CamelFsClient } from "../camelfs.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError } from "../types.ts";
 import { isRestricted, workspaceAccessKey } from "../lib/workspace-access.ts";
 import { reconcileMemoryMounts, type MemoryMountsState } from "../compat/anthropic/memory.ts";
