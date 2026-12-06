@@ -27,8 +27,11 @@ interface Setting {
 const SETTINGS = (settingsFile as { settings: Setting[] }).settings;
 
 /** The deployed Workers: their settings.json worker name and their Wrangler config (relative to `v2/`). */
-export const PRODUCTION_WORKERS: Record<string, { worker: string; config: string }> = {
+export const PRODUCTION_WORKERS: Record<string, { worker: string; config: string; code?: string }> = {
   "camelrun-v2-prod": { worker: "api", config: "worker/wrangler.production.jsonc" },
+  // camelFS's Durable Objects in their own script (docs/operations/do-script-split-runbook.md). It runs the API
+  // Worker's code (`code`), so any api setting is a known name there.
+  "camelrun-v2-prod-camelfs": { worker: "camelfs", config: "worker/wrangler.production-camelfs.jsonc", code: "api" },
   "camelrun-v2-ingress": { worker: "ingress", config: "ingress/wrangler.jsonc" },
   "camelrun-v2-codemode-sandbox": { worker: "codemode-sandbox", config: "codemode-sandbox/wrangler.jsonc" },
   "camelrun-v2-svg-renderer": { worker: "svg-renderer", config: "svg-renderer/wrangler.jsonc" },
@@ -70,7 +73,7 @@ export function checkWorkerConfig(deployed: string, present: Iterable<string>): 
     if (need.required) result.errors.push(line);
     else result.warnings.push(`${line}: ${need.pending}`);
   }
-  const known = new Set(listed.map((s) => s.name));
+  const known = new Set([...listed, ...(target.code ? workerSettings(target.code) : [])].map((s) => s.name));
   for (const name of have) {
     if (!known.has(name)) result.notices.push(`${deployed}: ${name} is set but no code reads it; remove it`);
   }
