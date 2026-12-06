@@ -97,6 +97,8 @@ export interface CamelRunAnalyticsEvent {
   errorSummary?: string;
   definitionSlug?: string;
   billingMode?: "byok" | "platform" | "";
+  /** mcp_request only: the MCP protocol version, in blob10 (where run events keep billingMode). */
+  protocolVersion?: string;
   /** Stripe reconciliation points use AE blobs 11–14 for the event ID, type, PaymentIntent ID and refund/dispute ID. */
   stripeWebhook?: { eventId?: string; eventType: string; paymentIntentId?: string; objectId?: string };
   durationMs?: number;
@@ -329,7 +331,7 @@ function pipelineOf(target: AnalyticsTarget): Pipeline<CamelRunAnalyticsRecord> 
  * Fixed Analytics Engine schema. Keep these positions stable for SQL queries.
  * index1: tenantId (96 UTF-8 bytes).
  * blob1..10: event, tenantId, agentId, runId, status, model, errorCode,
- *            sanitized errorSummary, definitionSlug, billingMode.
+ *            sanitized errorSummary, definitionSlug, billingMode (mcp_request: the protocol version).
  * blob11..14 (Stripe webhooks only): event ID, event type, PaymentIntent ID, refund or dispute ID.
  * double1..11: durationMs, inputTokens, outputTokens, cacheReadTokens,
  *              cacheWriteTokens, costUsd, vmMs, toolCallCount,
@@ -380,7 +382,7 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
         clipUtf8(input.errorCode, 64),
         sanitizeAnalyticsError(input.errorSummary),
         clipUtf8(input.definitionSlug, 96),
-        clipUtf8(input.billingMode, 32),
+        clipUtf8(input.billingMode ?? input.protocolVersion, 32),
         ...(input.stripeWebhook ? [
           clipUtf8(input.stripeWebhook.eventId, 255),
           clipUtf8(input.stripeWebhook.eventType, 64),

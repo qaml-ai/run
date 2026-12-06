@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  mcpAnswerDetails,
   mcpCredentialOf,
+  mcpProtocolVersionOf,
   recordAccountSignedUp,
+  recordMcpAnswer,
   recordMcpRequest,
   recordOAuthTokenIssued,
   recordSignupRefused,
@@ -93,4 +96,80 @@ test("mcpCredentialOf: OAuth, other bearer or none, never the token", () => {
   assert.equal(mcpCredentialOf(req("Bearer aro_abc"), "aro_"), "oauth");
   assert.equal(mcpCredentialOf(req("Bearer crk_abc"), "aro_"), "bearer");
   assert.equal(mcpCredentialOf(req(), "aro_"), "none");
+});
+
+test("mcp_request diagnostics: an SDK 400 puts its code and sentence in blob8 and the protocol version in blob10", async () => {
+  const { analytics, points } = collector();
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (p: Promise<unknown>) => void pending.push(p) };
+  const request = new Request("https://run.camelai.com/mcp", {
+    method: "POST",
+    headers: { "mcp-protocol-version": "2099-01-01", "user-agent": "openai-mcp/1.0.0" },
+    body: "{}",
+  });
+  const answer = Response.json(
+    { jsonrpc: "2.0", error: { code: -32000, message: "Bad Request: Unsupported protocol version: 2099-01-01" }, id: null },
+    { status: 400 },
+  );
+  recordMcpAnswer(analytics, ctx, request, answer, {
+    tenantId: "tnt_1", surface: "tenant", credential: "oauth", clientKind: "chatgpt",
+    messages: [{ jsonrpc: "2.0", id: 2, method: "tools/list" }],
+  });
+  assert.equal((await answer.json() as { error: { code: number } }).error.code, -32000, "the answer is untouched");
+  await Promise.all(pending);
+  assert.equal(points.length, 1);
+  assert.deepEqual(blobs(points[0]), [
+    "mcp_request", "tnt_1", "mcp:tenant", "tools/list", "400", "", "oauth",
+    "-32000 Bad Request: Unsupported protocol version: 2099-01-01", "chatgpt", "2099-01-01",
+  ]);
+});
+
+test("mcp_request diagnostics: a tool error keeps only its code, per message id; a 401 its OAuth error", () => {
+  const body = JSON.stringify([
+    { jsonrpc: "2.0", id: 3, result: { isError: true, content: [{ type: "text", text: "402 (insufficient_credits): secret prompt" }] } },
+    { jsonrpc: "2.0", id: 4, result: { content: [{ type: "text", text: "ok" }] } },
+  ]);
+  const details = mcpAnswerDetails(200, body);
+  assert.equal(details.all, "");
+  assert.equal(details.byId.get("3"), "tool:insufficient_credits");
+  assert.equal(details.byId.get("4"), undefined);
+  assert.ok(!JSON.stringify([...details.byId]).includes("secret prompt"));
+
+  const { analytics, points } = collector();
+  recordMcpRequest(analytics, {
+    tenantId: "tnt_1", surface: "tenant", credential: "api_key", status: 200, details,
+    messages: [
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "upsert_agent" } },
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "whoami" } },
+    ],
+  });
+  assert.deepEqual(points.map((p) => p!.blobs![7]), ["tool:insufficient_credits", ""]);
+
+  assert.equal(
+    mcpAnswerDetails(401, JSON.stringify({ error: "invalid_token", error_description: "The token is invalid, expired or revoked" })).all,
+    "invalid_token The token is invalid, expired or revoked",
+  );
+  assert.equal(mcpAnswerDetails(502, null).all, "http_502");
+  assert.equal(mcpAnswerDetails(202, null).all, "");
+});
+
+test("mcp_request diagnostics: protocol version from the header, else what initialize asked for", () => {
+  const req = (headers: Record<string, string> = {}) => new Request("https://x/mcp", { headers });
+  assert.equal(mcpProtocolVersionOf(req({ "mcp-protocol-version": "2025-06-18" }), []), "2025-06-18");
+  assert.equal(
+    mcpProtocolVersionOf(req(), [{ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } }]),
+    "init:2025-11-25",
+  );
+  assert.equal(mcpProtocolVersionOf(req(), []), "");
+});
+
+test("mcp_request diagnostics: a streamed answer is passed through unread and still recorded", async () => {
+  const { analytics, points } = collector();
+  const stream = new Response("data: {}\n\n", { headers: { "content-type": "text/event-stream" } });
+  recordMcpAnswer(analytics, { waitUntil: () => assert.fail("a stream is never read") }, new Request("https://x/mcp", { method: "POST", body: "{}" }), stream, {
+    tenantId: "tnt_1", surface: "agent", credential: "agent_token", messages: [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "message" } }],
+  });
+  assert.equal(await stream.text(), "data: {}\n\n");
+  assert.equal(points.length, 1);
+  assert.equal(points[0]!.blobs![7], "");
 });

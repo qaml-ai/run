@@ -76,10 +76,77 @@ function methodOf(message: Record<string, any> | undefined): string {
 }
 
 /**
+ * What an answer said went wrong, for errorSummary: per JSON-RPC id, and for the whole request (an HTTP error, or a
+ * JSON-RPC error with `id: null` such as the MCP SDK's 400s). `<code> <message>`: the JSON-RPC code and the SDK's
+ * own sentence (`-32000 Bad Request: Unsupported protocol version: …`), the OAuth error (`invalid_token The token
+ * is invalid, expired or revoked`), or for a tool that answered `isError` only `tool:<camelRun code>`, never its text.
+ */
+export interface McpAnswerDetails {
+  all: string;
+  byId: Map<string, string>;
+}
+
+const TOOL_ERROR_CODE = /^\d{3} \(([a-z0-9_]{1,48})\):/;
+
+function detailOf(answer: Record<string, any>): string {
+  const err = answer?.error;
+  if (err && typeof err === "object" && (typeof err.code === "number" || typeof err.code === "string")) {
+    return `${err.code} ${typeof err.message === "string" ? err.message : ""}`.trim();
+  }
+  if (typeof err === "string") {
+    return `${err} ${typeof answer.error_description === "string" ? answer.error_description : ""}`.trim();
+  }
+  if (answer?.result?.isError === true) {
+    const text = Array.isArray(answer.result.content)
+      ? answer.result.content.find((c: { type?: string }) => c?.type === "text")?.text
+      : undefined;
+    const code = typeof text === "string" ? TOOL_ERROR_CODE.exec(text)?.[1] : undefined;
+    // Only the code: a tool error's message can repeat what the caller sent.
+    return code ? `tool:${code}` : "tool:error";
+  }
+  return "";
+}
+
+/** The details of a JSON answer body (`null` when it was a stream or empty). */
+export function mcpAnswerDetails(status: number, body: string | null): McpAnswerDetails {
+  const details: McpAnswerDetails = { all: "", byId: new Map() };
+  let parsed: unknown = undefined;
+  if (body) {
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      parsed = undefined;
+    }
+  }
+  const answers = (Array.isArray(parsed) ? parsed : parsed !== undefined ? [parsed] : []) as Array<Record<string, any>>;
+  for (const answer of answers) {
+    const detail = detailOf(answer);
+    if (!detail) continue;
+    const id = answer?.id;
+    if (id === null || id === undefined) details.all ||= detail;
+    else details.byId.set(String(id), detail);
+  }
+  if (!details.all && status >= 400) details.all = `http_${status}`;
+  return details;
+}
+
+/** Printable ASCII only, so a header cannot put anything else into a label. */
+const printable = (value: string, max: number) => value.replace(/[^\x20-\x7e]/g, "").trim().slice(0, max);
+
+/** The `MCP-Protocol-Version` header, else `init:<version>` an `initialize` asked for, else "". */
+export function mcpProtocolVersionOf(request: Request, messages: Array<Record<string, any>>): string {
+  const header = request.headers.get("mcp-protocol-version");
+  if (header) return printable(header, 32);
+  const requested = messages.find((m) => m?.method === "initialize")?.params?.protocolVersion;
+  return typeof requested === "string" ? `init:${printable(requested, 27)}` : "";
+}
+
+/**
  * One `mcp_request` point per JSON-RPC message (one with an empty method when the request had none, e.g. it failed
  * authentication): tenantId ("" when unauthenticated), agentId `mcp:tenant` or `mcp:agent`, runId the method, model
  * the tool of a tools/call, status and double12 the HTTP status, errorCode the credential, definitionSlug the OAuth
- * client kind (chatgpt, codex, claude, other) or "".
+ * client kind (chatgpt, codex, claude, other) or "", errorSummary what went wrong for that message
+ * (`McpAnswerDetails`, "" when nothing did), blob10 the protocol version (`mcpProtocolVersionOf`).
  */
 export function recordMcpRequest(
   env: AnalyticsTarget,
@@ -90,12 +157,16 @@ export function recordMcpRequest(
     clientKind?: string;
     messages: Array<Record<string, any>>;
     status: number;
+    details?: McpAnswerDetails;
+    protocolVersion?: string;
   },
 ): void {
   const messages: Array<Record<string, any> | undefined> = input.messages.length ? input.messages.slice(0, MAX_MESSAGES) : [undefined];
   for (const message of messages) {
     const method = methodOf(message);
     const name = method === "tools/call" ? message?.params?.name : undefined;
+    const id = message?.id;
+    const detail = (id !== undefined && id !== null ? input.details?.byId.get(String(id)) : undefined) ?? input.details?.all ?? "";
     recordCamelRunAnalytics(env, {
       event: "mcp_request",
       tenantId: input.tenantId,
@@ -104,8 +175,40 @@ export function recordMcpRequest(
       model: method === "tools/call" ? (typeof name === "string" && TOOL_NAME.test(name) ? name : "other") : "",
       status: `${input.status}`,
       errorCode: input.credential,
+      errorSummary: detail,
       definitionSlug: input.clientKind ?? "",
+      protocolVersion: input.protocolVersion ?? "",
       httpStatus: input.status,
     });
+  }
+}
+
+/**
+ * Records the request's points once its answer is known. A JSON answer's body is read from a clone after the
+ * response is returned (`waitUntil`), so analytics never delays or changes it; a stream's body is never read.
+ */
+export function recordMcpAnswer(
+  env: AnalyticsTarget,
+  ctx: Pick<ExecutionContext, "waitUntil"> | undefined,
+  request: Request,
+  response: Response,
+  input: Omit<Parameters<typeof recordMcpRequest>[1], "status" | "details" | "protocolVersion">,
+): void {
+  try {
+    const base = { ...input, status: response.status, protocolVersion: mcpProtocolVersionOf(request, input.messages) };
+    const json = response.body !== null && (response.headers.get("content-type") ?? "").includes("application/json");
+    if (json && ctx) {
+      const copy = response.clone();
+      ctx.waitUntil(
+        copy.text().then(
+          (body) => recordMcpRequest(env, { ...base, details: mcpAnswerDetails(response.status, body) }),
+          () => recordMcpRequest(env, { ...base, details: mcpAnswerDetails(response.status, null) }),
+        ),
+      );
+      return;
+    }
+    recordMcpRequest(env, { ...base, details: mcpAnswerDetails(response.status, null) });
+  } catch {
+    // Analytics never affects the response.
   }
 }
