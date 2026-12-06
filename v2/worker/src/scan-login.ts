@@ -9,7 +9,8 @@ import {
 } from "../../shared/scan-login.ts";
 import { primaryHostname } from "../../shared/public-hosts.ts";
 import { bytesToHex, constantTimeEqual, toBase64Url } from "./crypto.ts";
-import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub, isScanLoginTenantId, platformCreditReserve } from "./tenant-do.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, isScanLoginTenantId, platformCreditReserve } from "./tenant/shared.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import type { Env } from "./types.ts";
 
 export const SCAN_LOGIN_ADMIN_PATH = "/__scan/admin";

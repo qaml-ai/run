@@ -6,10 +6,11 @@ import { EGRESS_DEADLINES, readResponseBytesBounded, withDeadline } from "./lib/
 import { composeInstructionsWithLanguage, languageInput } from "./lib/language.ts";
 import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { assertModelNotRetired } from "./model-availability.ts";
-import { concreteModelId, addModelUsage, assertPlatformModelPriced, parsePiModelRef, resolveTenantByokProvider, streamPiModel, wasReasoningRetried, owePendingModelCost, assertModelCostResolved } from "./pi/models.ts";
+import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
+import { addModelUsage, assertPlatformModelPriced, resolveTenantByokProvider, streamPiModel, wasReasoningRetried, owePendingModelCost, assertModelCostResolved } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
-import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
+import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import {
   ApiError,
   emptyUsage,

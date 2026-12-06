@@ -1,4 +1,7 @@
-import { clearSessionCookies, handleConsoleRequest, readConsoleSessionFromRequest, type ConsoleEnv } from "./console.ts";
+import {
+  clearPendingAuthorizeCookie, clearSessionCookies, handleConsoleRequest, pendingAuthorizeCookie, readConsoleSessionFromRequest,
+  type ConsoleEnv,
+} from "./console.ts";
 import { authorizeOperatorIdentity, handleOpsRequest, type OpsEnv } from "./ops.ts";
 import { handleScanLoginMcpRequest, SCAN_LOGIN_MCP_PATH, type ScanLoginMcpEnv } from "./scan-login-mcp.ts";
 import { SCAN_LOGIN_PATH, scanLoginNotFound } from "../shared/scan-login.ts";
@@ -103,14 +106,23 @@ async function forwardOAuthToV2(request: Request, env: Env, pathname: string): P
   }
 
   const response = await env.V2.fetch(forwarded);
-  if (pathname === "/oauth/authorize" && response.status === 302 && response.headers.get("location")?.startsWith("/console/sign-in?")) {
+  if (pathname !== "/oauth/authorize") return response;
+  const url = new URL(request.url);
+  const headers = new Headers(response.headers);
+  const location = response.headers.get("location");
+  if (response.status === 302 && location?.startsWith("/console/sign-in?")) {
     // V2-L4: every reauthentication must clear both current and legacy cookie
     // paths, including verified cookies whose provider was never stored.
-    const headers = new Headers(response.headers);
-    for (const cookie of clearSessionCookies(new URL(request.url))) headers.append("Set-Cookie", cookie);
-    return new Response(response.body, { status: response.status, headers });
+    for (const cookie of clearSessionCookies(url)) headers.append("Set-Cookie", cookie);
+    // Remember this authorize request so any sign-in in this browser resumes consent, even one started after the
+    // sign-in page (and its `next`) was left: a fresh tab, another Google account, sign out and in again.
+    const pending = await pendingAuthorizeCookie(new URL(location, url).searchParams.get("next"), env, url);
+    if (pending) headers.append("Set-Cookie", pending);
+  } else {
+    // Consent shown, decided, or refused: nothing is pending any more.
+    headers.append("Set-Cookie", clearPendingAuthorizeCookie(url));
   }
-  return response;
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
 export default {

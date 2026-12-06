@@ -1,7 +1,7 @@
-import { getAgentStub } from "./agent-do.ts";
+import { getAgentStub } from "./agent/shared.ts";
 import { randomId } from "./crypto.ts";
-import { DEFAULT_MODEL_ID } from "./pi/models.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { DEFAULT_MODEL_ID } from "./model-ids.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type RunRecord, type StartRunHints, type StartRunInput } from "./types.ts";
 
 /** What `TenantDO.authorizeAndPrepareRun` (or OAuth slot prep) returns that a run start needs. */

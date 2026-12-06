@@ -29,6 +29,36 @@ Promotion pushes with `GITHUB_TOKEN`, and GitHub starts no workflow from a `GITH
 gets no second CI run, and why `promote.yml` dispatches Deploy itself. Do not give it a PAT or app token without
 also dropping `main` from `ci.yml`'s push trigger, or every promotion runs the full suite twice.
 
+## Deploys and how to tell whether one shipped
+
+`deploy.yml` has two jobs:
+
+- **`plan`** finds the last real deployment (the latest successful Deploy run whose `deploy` job passed its
+  "Smoke check production" step), diffs it with the commit to deploy, and picks the Workers that changed. It stops
+  there when the commit is superseded (`main` has moved past it), already included in what production runs, or
+  changes nothing deployable. Its job summary says which, and why.
+- **`deploy`** (`needs: plan`, environment `production`) checks out that commit and ships it, then runs the smoke
+  check. When `plan` decided not to deploy, this job is **skipped**, in the UI and in the API. A green run whose
+  `deploy` job was skipped did not change production.
+
+The run title is the commit it deploys: `Deploy <main sha>`. Ignore the run's branch and head SHA: a `workflow_run`
+run (CI succeeded on `main`, for example after a break-glass merge) runs the default branch's copy of `deploy.yml`, so
+GitHub lists it under `next` and `next`'s tip, while it checks out and deploys the `main` commit that CI ran on. A run
+dispatched by `promote.yml` runs `main`'s copy (`--ref main`) and deploys `main`'s head. A hand-run Deploy from any
+other ref fails in `plan`. Since the two triggers run different copies of the file, a change to `deploy.yml` reaches
+promotion deploys only once it is on `main`.
+
+To check that a fix is live, do not go by a green run. Check both:
+
+```sh
+gh run view <run id> -R qaml-ai/run --json jobs --jq '.jobs[] | "\(.name): \(.conclusion)"'   # deploy: success, not skipped
+curl -s https://run.camelai.com/v2/version | jq -r .commit                                    # the deployed main commit
+```
+
+`/v2/version`'s `.commit` is the `--tag` of the live `camelrun-v2-prod` version, so it moves only when that Worker
+deploys; a run that ships only ingress, the console or another Worker leaves it on the older commit. The fix is live
+when that commit is the fix's commit or contains it (`git merge-base --is-ancestor <fix sha> <commit>`).
+
 ## A red tip
 
 `ci-red.yml` starts one round of targeted runs at once (the simulation's recommendation: the re-run and the culprit

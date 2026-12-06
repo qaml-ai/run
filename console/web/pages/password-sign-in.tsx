@@ -10,6 +10,16 @@ import type { SignupSource } from "@/lib/signup-source";
 
 export const MIN_PASSWORD = 8;
 
+/**
+ * Where to go after signing in: the `next` this page asked for, or an MCP/OAuth consent the server resumed for this
+ * browser (it remembers the authorize request that sent it to sign in, even once that `next` was lost).
+ */
+export function acceptedNext(returned: string | undefined, asked: string | undefined): string | undefined {
+  if (!returned) return undefined;
+  if (returned === asked) return returned;
+  return returned.startsWith("/oauth/authorize?") && !/[\s\\]/.test(returned) ? returned : undefined;
+}
+
 function finishSignIn(accepted: string | undefined, onSignedIn: () => void) {
   if (accepted) {
     location.assign(accepted);
@@ -55,7 +65,7 @@ export function PasswordForm({
         method: "POST",
         body: { email: email.trim(), password, ...(next ? { next } : {}), ...(turnstileSiteKey ? { turnstileToken } : {}) },
       });
-      finishSignIn(result.next && result.next === next ? result.next : undefined, onSignedIn);
+      finishSignIn(acceptedNext(result.next, next), onSignedIn);
     } catch (caught) {
       setError((caught as Error).message);
       setRefused(true);
@@ -156,7 +166,7 @@ export function SignUpForm({
           ...(source?.from ? { from: source.from } : {}),
         },
       });
-      finishSignIn(result.next && result.next === next ? result.next : undefined, onSignedIn);
+      finishSignIn(acceptedNext(result.next, next), onSignedIn);
     } catch (caught) {
       setError((caught as Error).message);
     } finally {

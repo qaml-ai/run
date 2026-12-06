@@ -16,14 +16,14 @@ import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
 import { routePath } from "hono/route";
 import { noteCompatError, noteCompatTenant, recordCompatRequest } from "../request-analytics.ts";
-import { getAgentStub } from "../../agent-do.ts";
+import { getAgentStub } from "../../agent/shared.ts";
 import { MAX_PARKED_RESULT_BYTES } from "../../pi/custom-tool-parks.ts";
 import { CamelFsClient } from "../../camelfs.ts";
 import { modelImageInput } from "../../pi/models.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
 import { mintTenantApiKey, openSecret, randomId, sealSecret, vaultSecret } from "../../crypto.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
-import { getTenantStub } from "../../tenant-do.ts";
+import { getTenantStub } from "../../tenant-rpc.ts";
 import { durableTask, durableTaskId } from "../../lib/durable-task.ts";
 import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredImage } from "../anthropic/content.ts";
@@ -37,6 +37,7 @@ import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, uns
 import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFile, readFileBytes, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
 import { importFromOpenAI } from "./importer.ts";
 import { expandEnvironmentTemplate, registerTemplateRoutes } from "./templates.ts";
+import { assertOpenAIMemoryStoresExist, registerMemoryStoreRoutes } from "./memory-stores.ts";
 import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultEnv, withVaultOAuthRefs, withVaultSecrets, type SessionVaults } from "./vaults.ts";
 import { egressSecretsKey, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import {
@@ -49,6 +50,7 @@ import {
   defaultConfig,
   environmentInfo,
   ItemBuilder,
+  memoryStoreIdsFromTools,
   nowSec,
   normalizeHostedEnvironment,
   normalizeMetadata,
@@ -1130,6 +1132,10 @@ async function buildSessionDoc(
   // A stored agent saved before its model was retired: the session is refused (model_retired, with the
   // replacement) before it exists, not created to fail on its first turn.
   requireModel(config.model, body.agent_id !== undefined ? "agent_id" : "agent.model");
+  const memoryStoreIds = memoryStoreIdsFromTools(config.tools);
+  if (memoryStoreIds.length > 0 && !opts?.imported) {
+    await assertOpenAIMemoryStoresExist(ctx, memoryStoreIds);
+  }
   const id = opts?.id ?? randomId("sess", 12);
   const now = opts?.createdAtMs ?? Date.now();
   const doc: SessionDoc = {
@@ -2318,6 +2324,8 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     const page = await docList(ctx, KIND_AGENT, q);
     return json(listOf(page.docs.map((d) => renderAgent(d as AgentDoc)), page.hasMore));
   }));
+  // Before `/agents/:id`, which would take `memory_stores` for an agent id.
+  registerMemoryStoreRoutes(app, h, readBody);
   // -- Environments --
   app.post("/agents/environments", h(async (ctx, c) => {
     const body = await readBody(c);

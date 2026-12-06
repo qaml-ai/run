@@ -8,6 +8,8 @@ and workspace shells) runs natively on Cloudflare since 2026-11-25. The Node/Pos
 passed (`promote.yml`), and then `.github/workflows/deploy.yml` deploys the v2 Workers (`camelrun-v2-prod`, ingress,
 svg-renderer, codemode-sandbox) and, when changed, the camelFS container image. Every commit on next must be
 deployable. Test before merging. See [docs/operations/ci-next-branch.md](docs/operations/ci-next-branch.md).
+A green Deploy run is not proof of a deploy: check that its `deploy` job ran (not skipped) and that
+`curl -s https://run.camelai.com/v2/version | jq -r .commit` is or contains your commit.
 
 ## Build and test
 

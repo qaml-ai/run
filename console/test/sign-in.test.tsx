@@ -290,6 +290,9 @@ describe("signInError", () => {
 
   it("explains expired attempts, unavailable providers, and unrecognized codes", () => {
     expect(signInError("Sign-in expired or was tampered with; try again")).toBe("Your sign-in expired before it finished. Try again.");
+    expect(signInError("Sign-in expired or was tampered with; try again", { lostApp: true })).toBe(
+      "Your sign-in expired before it finished. Try again. Connecting ChatGPT, Codex or Claude? Start the connection again from that app.",
+    );
     expect(signInError("GitHub sign-in is not configured", { email: true })).toBe("GitHub sign-in isn't available right now. Sign in with email instead.");
     expect(signInError("server_error")).toBe("Sign-in didn't finish. Try again.");
   });
@@ -299,5 +302,18 @@ describe("signInError", () => {
     expect(signInError(sentence)).toBe(`${sentence}.`);
     expect(signInError(`${sentence}.`)).toBe(`${sentence}.`);
     expect(signInError("")).toBe("");
+  });
+});
+
+describe("acceptedNext", () => {
+  it("follows the asked next, or a consent the server resumed for this browser, and nothing else", async () => {
+    const { acceptedNext } = await import("../web/pages/password-sign-in");
+    expect(acceptedNext(undefined, "/console/agents")).toBeUndefined();
+    expect(acceptedNext("/console/agents", "/console/agents")).toBe("/console/agents");
+    expect(acceptedNext("/console/billing", "/console/agents")).toBeUndefined();
+    expect(acceptedNext("/oauth/authorize?client_id=mcp_1&state=s", undefined)).toBe("/oauth/authorize?client_id=mcp_1&state=s");
+    expect(acceptedNext("https://evil.example/oauth/authorize?x=1", undefined)).toBeUndefined();
+    expect(acceptedNext("//evil.example/oauth/authorize?x=1", undefined)).toBeUndefined();
+    expect(acceptedNext("/oauth/authorize?x=1\\@evil", undefined)).toBeUndefined();
   });
 });

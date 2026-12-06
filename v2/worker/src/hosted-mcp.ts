@@ -2,7 +2,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { getAgentStub, type AgentDO } from "./agent-do.ts";
+import { getAgentStub } from "./agent/shared.ts";
+import type { AgentDO } from "./agent-do.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
 import { startPreparedRun, type RunCredentials } from "./agent-run-start.ts";
 import { assertTenantScope, hasScope, parseRequestCredentials } from "./auth.ts";
@@ -23,10 +24,11 @@ import {
   parseOAuthResourceTarget,
   resolveOAuthAccessToken,
 } from "./oauth.ts";
-import { DEFAULT_MODEL_ID } from "./pi/models.ts";
+import { DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
-import { getTenantStub, type RepoRecord } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
+import type { RepoRecord } from "./tenant/shared.ts";
 import {
   ApiError,
   extractApiError,

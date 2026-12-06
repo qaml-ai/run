@@ -33,8 +33,7 @@ import { waitForAgentDeletion, type AgentDeletionStatus } from "../../agent-dele
 import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
 import { routePath } from "hono/route";
-import { getAgentStub, type WorkspaceSetupResult } from "../../agent-do.ts";
-import { isMissingRpcMethod } from "../../tenant-rpc.ts";
+import { getAgentStub, type WorkspaceSetupResult } from "../../agent/shared.ts";
 import { startPreparedRun } from "../../agent-run-start.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
 import { randomId } from "../../crypto.ts";
@@ -46,8 +45,9 @@ import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../../lib/sandb
 import { deniedWritePath, type WorkspaceAccess } from "../../lib/workspace-access.ts";
 import { parseDomainEntry } from "../../lib/web-tool-policy.ts";
 import { CamelFsClient, useCloudflareCamelfsBackend } from "../../camelfs.ts";
-import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
-import { getTenantStub } from "../../tenant-do.ts";
+import { hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
+import { DEFAULT_MODEL_ID } from "../../model-ids.ts";
+import { getTenantStub, isMissingRpcMethod } from "../../tenant-rpc.ts";
 import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type McpServerSpec, type RunFile, type RunRecord } from "../../types.ts";
 import {
   hostMatches,
@@ -2963,11 +2963,17 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // session agent and on each roster definition (vault credentials apply to every thread, as at Anthropic).
     const vaultIds = await sessionVaultIds(cma, body.vault_ids);
     const rosterBound: Record<string, string> = {};
+    const memoryStores = mounts.map((m) => ({
+      storeId: m.storeId,
+      access: m.readOnly ? ("read_only" as const) : ("read_write" as const),
+      ...(m.resource.instructions ? { instructions: String(m.resource.instructions) } : {}),
+    }));
     const config: AgentUpsertInput = {
       ...camelConfigFor(snapshot, { model: route, skills: skillSlugs }),
       ...(network ? { network } : {}),
       ...(workspace ? { workspace } : {}),
       ...(sandbox ? { sandbox } : {}),
+      ...(memoryStores.length > 0 ? { memoryStores } : {}),
     };
     let roster: SessionRosterEntry[] | undefined;
     if (delegates(snapshot.multiagent as Json | null)) {

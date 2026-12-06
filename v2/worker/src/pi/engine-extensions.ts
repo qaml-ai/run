@@ -14,7 +14,7 @@ import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemo
 import { defaultVmIdleTimeoutS } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { getSkillStore, type SkillRecord } from "../skills.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { sendsInstructionsVerbatim, systemPromptExtension } from "./agent-change.ts";
 import { createCamelFsExecutionEnv, createCloudflareImageProcessor, prewarmCamelFsVm, prewarmIdleTimeoutS, type CamelFsExecutionEnvOptions } from "./camelfs-env.ts";
@@ -38,9 +38,11 @@ import { resolveSearchPlan, webSearch } from "./web-search.ts";
 import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
 import { compactionHistoryHint } from "./history-core.ts";
 import { createCamelRunHistoryExtension } from "./history-extension.ts";
+import { createCamelRunMemoryExtension } from "./memory-extension.ts";
 import { docsFromEntries } from "./history-index.ts";
 import { MEMORY_FILE_PROMPT_LINE } from "./dream-core.ts";
-import { concreteModelId, createProviderRequestExtension, type BlockedImagesStore } from "./models.ts";
+import { createProviderRequestExtension, type BlockedImagesStore } from "./models.ts";
+import { concreteModelId } from "../model-ids.ts";
 import { scrubProviderError } from "./provider-errors.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 import { BG } from "./engine-shared.ts";
@@ -744,6 +746,27 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         },
         prepare: () => prepareHistoryIndex(t),
       }));
+  }
+
+  if (!snap.extension("camelrun-memory")) {
+    t.registry.install(
+      createCamelRunMemoryExtension({
+        env: t.host.env,
+        getBindings: () => t.host.readConfigOrNull()?.memoryStores ?? [],
+        getContext: () => {
+          const cur = t.host.getConfig();
+          return {
+            tenantId: cur.tenantId,
+            agentId: cur.id,
+            ...(cur.key.startsWith("cma_") ? { sessionId: cur.key.slice("cma_".length) } : {}),
+          };
+        },
+        promptLine: () => {
+          const cur = t.host.readConfigOrNull();
+          return Boolean(cur && (cur.memoryStores?.length ?? 0) > 0 && !sendsInstructionsVerbatim(cur));
+        },
+      }),
+    );
   }
 
   if (!snap.extension("camelrun-memory-file")) {

@@ -5,10 +5,10 @@
  */
 import type { Hono } from "hono";
 import type { AdminCustomerHealth } from "../../../shared/ops-types.ts";
-import { getAgentStub } from "./agent-do.ts";
+import { getAgentStub } from "./agent/shared.ts";
 import { verifyAdminHeader } from "./auth.ts";
 import { ANALYTICS_DATASET, DEFAULT_ACCOUNT_ID } from "./canary.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env } from "./types.ts";
 import { emptyTally, mergeTally, runFollowupAllowlist, type FollowupClass, type FollowupTally } from "./run-followup.ts";
 
