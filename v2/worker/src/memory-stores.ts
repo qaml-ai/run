@@ -22,7 +22,7 @@ import { Buffer } from "node:buffer";
 import { CamelFsClient } from "./camelfs.ts";
 import { normalizeRelPath } from "./camelfs/objects.ts";
 import { deniesWrite, normalizeWorkspaceAccess, type WorkspaceAccess } from "./lib/workspace-access.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import type { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env } from "./types.ts";
 
 type Json = Record<string, unknown>;

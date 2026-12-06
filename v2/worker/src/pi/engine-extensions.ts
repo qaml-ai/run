@@ -14,7 +14,7 @@ import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemo
 import { defaultVmIdleTimeoutS } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { getSkillStore, type SkillRecord } from "../skills.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { sendsInstructionsVerbatim, systemPromptExtension } from "./agent-change.ts";
 import { createCamelFsExecutionEnv, createCloudflareImageProcessor, prewarmCamelFsVm, prewarmIdleTimeoutS, type CamelFsExecutionEnvOptions } from "./camelfs-env.ts";
@@ -41,7 +41,8 @@ import { createCamelRunHistoryExtension } from "./history-extension.ts";
 import { createCamelRunMemoryExtension } from "./memory-extension.ts";
 import { docsFromEntries } from "./history-index.ts";
 import { MEMORY_FILE_PROMPT_LINE } from "./dream-core.ts";
-import { concreteModelId, createProviderRequestExtension, type BlockedImagesStore } from "./models.ts";
+import { createProviderRequestExtension, type BlockedImagesStore } from "./models.ts";
+import { concreteModelId } from "../model-ids.ts";
 import { scrubProviderError } from "./provider-errors.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 import { BG } from "./engine-shared.ts";

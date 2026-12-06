@@ -11,7 +11,7 @@ import {
   lookupCatalogModel,
   modelRetirement,
   PROVIDER_RETIRED_MODELS,
-  V2_MODEL_CATALOG,
+  v2ModelCatalog,
 } from "../worker/src/model-catalog-data.ts";
 import { assertModelNotRetired, modelUnavailableReason, retirementOf } from "../worker/src/model-availability.ts";
 import { camelModelFor, normalizeModel } from "../worker/src/compat/anthropic/mapping.ts";
@@ -80,7 +80,7 @@ test("retired models are listed unavailable (model_retired) whatever keys the te
     assert.equal(modelUnavailableReason(m, PLATFORM_ENV, new Set(["anthropic"]), "scope-a"), "model_retired", `${id} (scope)`);
   }
   // Exactly the marked rows, nothing else in the catalog.
-  const listedRetired = V2_MODEL_CATALOG.filter((m) => modelUnavailableReason(m, PLATFORM_ENV, new Set(), null) === "model_retired").map((m) => m.id).sort();
+  const listedRetired = v2ModelCatalog().filter((m) => modelUnavailableReason(m, PLATFORM_ENV, new Set(), null) === "model_retired").map((m) => m.id).sort();
   assert.deepEqual(listedRetired, [...RETIRED_CATALOG_IDS].sort());
   assert.equal(modelUnavailableReason(lookupCatalogModel(HAIKU_55)!, PLATFORM_ENV, new Set(), null), undefined);
 });

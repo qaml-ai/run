@@ -1,21 +1,18 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { doStubUrl } from "./helpers/do-stub-hooks.ts";
 import { afterEach, test } from "node:test";
 import { ApiError, type Env, type ProviderCredentials } from "../worker/src/types.ts";
 
 // Replace only the Durable Object transport (as media-decisions-billing.test.ts does) so decisions.ts runs end to end.
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier.endsWith("/tenant-do.ts") && context.parentURL?.includes("/worker/src/")) {
-      return {
-        url: `data:text/javascript,${encodeURIComponent(`
-          export function getTenantStub(env) { return env.testTenant; }
-          export async function assertByokInfraFunds() {}
-          export function platformCreditReserve() { return null; }
-        `)}`,
-        shortCircuit: true,
-      };
-    }
+    const tenant = doStubUrl("tenant", specifier, context.parentURL, `
+      export function getTenantStub(env) { return env.testTenant; }
+      export async function assertByokInfraFunds() {}
+      export function platformCreditReserve() { return null; }
+    `);
+    if (tenant) return { url: tenant, shortCircuit: true };
     return nextResolve(specifier, context);
   },
 });

@@ -1,17 +1,17 @@
 import {
   declaredModelCatalogBase,
-  modelRetirement,
-  V2_MODEL_CATALOG,
+  v2ModelCatalog,
   type ModelCostSpec,
   type ModelCostTier,
   type V2ModelCatalogEntry,
 } from "./model-catalog-data.ts";
+import { modelRetirement } from "./model-ids.ts";
 import { modelUnavailableReason, type ModelUnavailableReason } from "./model-availability.ts";
 import { ensureOpenRouterPrices } from "./pi/openrouter-prices.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import type { Env } from "./types.ts";
 
-export { V2_MODEL_CATALOG, type ModelCostSpec, type ModelCostTier, type ModelUnavailableReason, type V2ModelCatalogEntry };
+export { v2ModelCatalog, type ModelCostSpec, type ModelCostTier, type ModelUnavailableReason, type V2ModelCatalogEntry };
 
 export interface V2ModelView extends Omit<V2ModelCatalogEntry, "contextWindow" | "maxTokens" | "cost"> {
   /** Null only for a tenant's alias it declared nothing about. */
@@ -47,7 +47,7 @@ export async function listV2Models(
   ]);
   const configured = new Set(tenantProviders.map((p) => p.provider.toLowerCase()));
 
-  const models: V2ModelView[] = V2_MODEL_CATALOG.map((m) => {
+  const models: V2ModelView[] = v2ModelCatalog().map((m) => {
     const reason = modelUnavailableReason(m, env, configured, keyScope);
     const retirement = reason === "model_retired" ? modelRetirement(m.id) : undefined;
     return {
