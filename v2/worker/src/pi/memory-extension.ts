@@ -25,7 +25,7 @@ import type { AgentMemoryStoreBinding, Env } from "../types.ts";
 export interface CamelRunMemoryExtensionOptions {
   env: Env;
   getBindings(): AgentMemoryStoreBinding[];
-  getContext(): { tenantId: string; agentId: string };
+  getContext(): { tenantId: string; agentId: string; sessionId?: string };
   promptLine(): boolean;
 }
 
@@ -45,10 +45,11 @@ function resolveBinding(bindings: readonly AgentMemoryStoreBinding[], requestedS
   return match;
 }
 
-function makeCtx(options: CamelRunMemoryExtensionOptions): { ctx: MemoryCtx; agentId: string } {
-  const { tenantId, agentId } = options.getContext();
+function makeCtx(options: CamelRunMemoryExtensionOptions): { ctx: MemoryCtx; agentId: string; sessionId: string } {
+  const { tenantId, agentId, sessionId } = options.getContext();
   return {
     agentId,
+    sessionId: sessionId ?? agentId,
     ctx: { env: options.env, tenantId, tenant: getTenantStub(options.env, tenantId) },
   };
 }
@@ -174,7 +175,7 @@ export function createCamelRunMemoryExtension(options: CamelRunMemoryExtensionOp
         if (binding.access === "read_only") {
           throw new Error(`Memory store '${binding.storeId}' is attached read_only and cannot be written.`);
         }
-        const { ctx, agentId } = makeCtx(options);
+        const { ctx, sessionId } = makeCtx(options);
         const out = await upsertMemoryByPath(
           ctx,
           binding.storeId,
@@ -183,7 +184,7 @@ export function createCamelRunMemoryExtension(options: CamelRunMemoryExtensionOp
             content: args.content,
             ...(args.expectedRevision !== undefined ? { expectedRevision: args.expectedRevision } : {}),
           },
-          { type: "session_actor", session_id: agentId },
+          { type: "session_actor", session_id: sessionId },
         );
         return {
           created: out.created,
@@ -217,8 +218,8 @@ export function createCamelRunMemoryExtension(options: CamelRunMemoryExtensionOp
         if (binding.access === "read_only") {
           throw new Error(`Memory store '${binding.storeId}' is attached read_only and cannot be modified.`);
         }
-        const { ctx, agentId } = makeCtx(options);
-        const actor = { type: "session_actor" as const, session_id: agentId };
+        const { ctx, sessionId } = makeCtx(options);
+        const actor = { type: "session_actor" as const, session_id: sessionId };
         const opts = args.expectedRevision !== undefined ? { expectedRevision: args.expectedRevision } : {};
         if (typeof args.memoryId === "string" && args.memoryId.trim()) {
           const out = await deleteMemory(ctx, binding.storeId, args.memoryId.trim(), opts, actor);
