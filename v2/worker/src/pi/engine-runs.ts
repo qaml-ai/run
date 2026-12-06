@@ -14,7 +14,7 @@ import { HumanInputSignal, type HumanInputRequiredEvent } from "./extensions.ts"
 import { CamelRunUserEntry } from "./migrate.ts";
 import { hasKnownModelPrice, assertModelCostResolved, resolveTenantByokProvider } from "./models.ts";
 import { modelRetiredError, parsePiModelRef, retirementOf } from "../model-ids.ts";
-import { cmaSessionIdOfKey, cmaThreadIdOfHandle, emitCmaWebhooks } from "../compat/anthropic/webhook-events.ts";
+import { cmaSessionIdOfKey, cmaThreadIdOfHandle } from "../compat/anthropic/webhook-events.ts";
 import { type ActiveRunRow, type ActiveRunTracker, type PiPendingInputMetadata, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
 import { ensureMcpExtensionReady, provisionRepoEarly } from "./engine-extensions.ts";
 import { buildUserInputWithFiles, pinLegacyModel, refreshModels, syncConversationConfig } from "./engine-models.ts";
@@ -506,9 +506,9 @@ export function raiseCmaThreadCreated(t: Engine, handleId: string): void {
   const cfg = t.host.readConfigOrNull();
   const sessionId = cmaSessionIdOfKey(cfg?.key);
   if (!cfg || !sessionId) return;
-  t.host.ctx.waitUntil(emitCmaWebhooks(t.host.env, cfg.tenantId, [
+  t.host.enqueueCmaWebhooks?.(cfg.tenantId, [
     { type: "session.thread_created", id: sessionId, extra: { session_thread_id: cmaThreadIdOfHandle(handleId) } },
-  ]));
+  ]);
 }
 
 export async function deliverSignal<T>(t: Engine, taskId: number, token: import("@earendil-works/pi-durable").SignalToken<T>, key: string, value: T): Promise<import("@earendil-works/pi-durable").SignalResult> {

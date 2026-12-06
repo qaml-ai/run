@@ -18,6 +18,7 @@ import {
   type CoreMemory,
   type CoreMemoryPrefix,
   type MemoryCtx,
+  type MemoryMountMutation,
 } from "../memory-stores.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import type { AgentMemoryStoreBinding, Env } from "../types.ts";
@@ -27,6 +28,8 @@ export interface CamelRunMemoryExtensionOptions {
   getBindings(): AgentMemoryStoreBinding[];
   getContext(): { tenantId: string; agentId: string; sessionId?: string };
   promptLine(): boolean;
+  /** Optional hook to keep mounted workspace directories synchronized with direct tool mutations. */
+  onMemoryMutation?(mutation: MemoryMountMutation): Promise<void>;
 }
 
 function resolveBinding(bindings: readonly AgentMemoryStoreBinding[], requestedStoreId?: string): AgentMemoryStoreBinding {
@@ -163,7 +166,7 @@ export function createCamelRunMemoryExtension(options: CamelRunMemoryExtensionOp
       {
         storeId: opt(str({ description: "Attached memory store id (optional if only one store is attached)" })),
         path: str({ description: "Memory path, e.g. '/notes/project.md'" }),
-        content: str({ description: "Full UTF-8 text content of the memory (at most 100 KB)" }),
+        content: str({ description: "Full UTF-8 text content of the memory (at most 256 KiB)" }),
         expectedRevision: opt(num({ description: "Optional optimistic-concurrency revision check" })),
       },
       { open: true },
@@ -186,6 +189,12 @@ export function createCamelRunMemoryExtension(options: CamelRunMemoryExtensionOp
           },
           { type: "session_actor", session_id: sessionId },
         );
+        await options.onMemoryMutation?.({
+          storeId: binding.storeId,
+          op: "write",
+          path: out.memory.path,
+          content: typeof args.content === "string" ? args.content : "",
+        });
         return {
           created: out.created,
           id: out.memory.id,
@@ -223,10 +232,14 @@ export function createCamelRunMemoryExtension(options: CamelRunMemoryExtensionOp
         const opts = args.expectedRevision !== undefined ? { expectedRevision: args.expectedRevision } : {};
         if (typeof args.memoryId === "string" && args.memoryId.trim()) {
           const out = await deleteMemory(ctx, binding.storeId, args.memoryId.trim(), opts, actor);
+          if (out.path) {
+            await options.onMemoryMutation?.({ storeId: binding.storeId, op: "delete", path: out.path });
+          }
           return { deleted: true, id: out.id, storeId: binding.storeId };
         }
         if (typeof args.path === "string" && args.path.trim()) {
           const out = await deleteMemoryByPath(ctx, binding.storeId, args.path.trim(), opts, actor);
+          await options.onMemoryMutation?.({ storeId: binding.storeId, op: "delete", path: out.path });
           return { deleted: true, id: out.id, path: out.path, storeId: binding.storeId };
         }
         throw new Error("Provide either 'path' or 'memoryId'.");

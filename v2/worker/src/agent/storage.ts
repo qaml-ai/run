@@ -2,11 +2,11 @@
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import { drainParentNotifications, parkedWaitsExist } from "./delegation.ts";
-import { activeRunStreamsToChannel, enqueueAppWebhook, flushPendingChannelReply, flushPendingChannelReplyInTx } from "./delivery.ts";
+import { activeRunStreamsToChannel, enqueueAppWebhook, enqueueCmaWebhooks, flushPendingChannelReply, flushPendingChannelReplyInTx } from "./delivery.ts";
 import { broadcastEphemeralEvent, dispatchWebSocketTool, findSocketForTool } from "./events.ts";
 import { failRunsForCrashLoop, scheduleKeepResident, startAlarmJobs } from "./maintenance.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, materializeRunRecordOrNull, notifyRunWaiters, waitForRunSettlement } from "./runs.ts";
-import { readMemoryMounts } from "./workspace.ts";
+import { applyMemoryMountMutation, readMemoryMounts } from "./workspace.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
@@ -63,6 +63,7 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       isDestroying: () => t.destroying,
       ensureAgentRepository: () => t.ensureAgentRepository(),
       ensureAgentLineage: () => t.ensureAgentLineage(),
+      onMemoryToolMutation: (mutation) => applyMemoryMountMutation(t, mutation),
       hasWebSocketTool: (name: string) => findSocketForTool(t, name) !== null,
       dispatchWebSocketTool: (name, args, callId, onSocket) =>
         dispatchWebSocketTool(t, name, args, callId, onSocket),
@@ -74,6 +75,7 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       hasEventSubscribers: () => t.ctx.getWebSockets().length > 0 || activeRunStreamsToChannel(t),
       enqueueAppWebhook: (tenantId, eventType, payload, options) =>
         enqueueAppWebhook(t, tenantId, eventType, payload, options?.retry ?? true, false, options?.eventId, options?.outlivesAgent === true),
+      enqueueCmaWebhooks: (tenantId, events) => enqueueCmaWebhooks(t, tenantId, events),
       scheduleNextAlarm: () => t.scheduleNextAlarm(),
       materializeRunRecord: (runId) => materializeRunRecord(t, runId),
       recordTerminalRunAnalytics: (runId) => t.recordTerminalRunAnalytics(runId),
