@@ -9,13 +9,14 @@ import { ApiError, type AgentConfig } from "../types.ts";
 import { normalizeCheckpointRef } from "./workflow-guards.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 import { BG } from "./engine-shared.ts";
+import { buildExecutionEnv, ensureExtensionsInstalled, ensureMcpExtensionReady, resolveEnabledTools } from "./engine-extensions.ts";
 
 export async function executeBashStep(t: Engine, command: string, opts?: Record<string, unknown>): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string; billableMs?: number }> {
   const cfg = t.host.getConfig();
   if (!(cfg.builtins ?? []).includes("bash")) {
     throw new ApiError(403, "tool_not_enabled", "Tool 'bash' is not enabled on this agent");
   }
-  return t.runSandboxCommand(cfg, command, opts);
+  return runSandboxCommand(t, cfg, command, opts);
 }
 
 /**
@@ -24,14 +25,14 @@ export async function executeBashStep(t: Engine, command: string, opts?: Record<
  * tools the agent has, and not part of its conversation.
  */
 export async function executeSetupCommand(t: Engine, command: string, timeoutSeconds: number): Promise<{ exitCode: number; stdout: string; stderr: string; billableMs?: number }> {
-  return t.runSandboxCommand(t.host.getConfig(), command, { timeoutSeconds });
+  return runSandboxCommand(t, t.host.getConfig(), command, { timeoutSeconds });
 }
 
 export async function runSandboxCommand(t: Engine, cfg: AgentConfig, command: string, opts?: Record<string, unknown>): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string; billableMs?: number }> {
   const { isByok, model } = await t.assertVmComputeCredits(cfg);
   const pendingSettlements: Promise<void>[] = [];
   let recordedBillableMs = 0;
-  const execEnv = t.buildExecutionEnv({
+  const execEnv = buildExecutionEnv(t, {
     standaloneByok: isByok,
     standaloneModel: model,
     onStandaloneSettlement: (p) => pendingSettlements.push(p),
@@ -93,12 +94,12 @@ export async function executeCommitStep(t: Engine, message: string): Promise<{ r
 
 export async function executeRegisteredTool(t: Engine, toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false): Promise<unknown> {
   const cfg = t.host.getConfig();
-  await t.ensureExtensionsInstalled(cfg);
+  await ensureExtensionsInstalled(t, cfg);
   if ((cfg.mcpServers?.length ?? 0) > 0) {
-    await t.ensureMcpExtensionReady(cfg);
+    await ensureMcpExtensionReady(t, cfg);
   }
   const snap = t.registry.snapshot();
-  const enabled = t.resolveEnabledTools(cfg);
+  const enabled = resolveEnabledTools(t, cfg);
   const entry = enabled.find((t) => t.tool.name === toolName);
   if (!entry) {
     const existsInRegistry = [...snap.tools()].some((t) => t.tool.name === toolName);
@@ -116,7 +117,7 @@ export async function executeRegisteredTool(t: Engine, toolName: string, args: R
   }
   const vmBilling = toolName === "bash" ? await t.assertVmComputeCredits(cfg) : undefined;
   const pendingSettlements: Promise<void>[] = [];
-  const execEnv = t.buildExecutionEnv({
+  const execEnv = buildExecutionEnv(t, {
     standaloneByok: vmBilling?.isByok,
     standaloneModel: vmBilling?.model,
     onStandaloneSettlement: (p) => pendingSettlements.push(p),

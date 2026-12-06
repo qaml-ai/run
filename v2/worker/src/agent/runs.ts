@@ -20,6 +20,9 @@ import { ApiError, emptyUsage, extractApiError, type AgentConfig, type Env, type
 import { needsHeaderSealing } from "../lib/tool-header-seal.ts";
 import { readWatchableRuns } from "./alarm-sources.ts";
 import { PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
+import { drainParentNotifications, parkedWaitsExist, watchRunForParent } from "./delegation.ts";
+import { broadcastEphemeralEvent } from "./events.ts";
+import { assertNotForkSeeding, sealStoredHeaders } from "./storage.ts";
 
 export const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
@@ -54,7 +57,7 @@ export function readRunRowOrNull(t: Agent, runId: string) {
 }
 
 export function readRunRowOrThrow(t: Agent, runId: string) {
-  const row = t.readRunRowOrNull(runId);
+  const row = readRunRowOrNull(t, runId);
   if (!row) {
     throw new ApiError(404, "run_not_found", `Run '${runId}' not found`);
   }
@@ -62,17 +65,17 @@ export function readRunRowOrThrow(t: Agent, runId: string) {
 }
 
 export function materializeRunRecordOrNull(t: Agent, runId: string): RunRecord | null {
-  const row = t.readRunRowOrNull(runId);
+  const row = readRunRowOrNull(t, runId);
   if (!row) return null;
   const cfg = t.readConfigOrNull();
   if (!cfg) return null;
-  return t.materializeRunRecordFromRow(row, cfg);
+  return materializeRunRecordFromRow(t, row, cfg);
 }
 
 export function materializeRunRecord(t: Agent, runId: string): RunRecord {
-  const row = t.readRunRowOrThrow(runId);
+  const row = readRunRowOrThrow(t, runId);
   const cfg = t.requireConfig();
-  return t.materializeRunRecordFromRow(row, cfg);
+  return materializeRunRecordFromRow(t, row, cfg);
 }
 
 /** Admission failures and explicit cancellations can finish without a live Pi tracker. */
@@ -81,7 +84,7 @@ export function recordTerminalRunAnalytics(t: Agent, runId: string, defaultModel
   // the agent's VM is up (maintenance.ts); pi's settled runs do it in onRunSettled.
   scheduleKeepResident(t);
   if (!t.env.ANALYTICS) return;
-  const pending = t.emitTerminalRunAnalytics(runId, defaultModel);
+  const pending = emitTerminalRunAnalytics(t, runId, defaultModel);
   if (pending) t.ctx.waitUntil(pending);
 }
 
@@ -164,7 +167,7 @@ function readInputRowsByRun(t: Agent, runIds: readonly string[]): Map<string, In
 }
 
 /** `inputRows`: the run's inputs when the caller read them already (`readInputRowsByRun`), else they are read here. */
-export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnType<Agent["readRunRowOrNull"]>>, cfg: AgentConfig, inputRows?: InputRow[]): RunRecord {
+export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnType<typeof readRunRowOrNull>>, cfg: AgentConfig, inputRows?: InputRow[]): RunRecord {
   const runId = row.id;
 
   inputRows ??= t.ctx.storage.sql
@@ -224,7 +227,7 @@ export function reportedActiveRunId(t: Agent): string | null {
 }
 
 export function waitForRunSettlement(t: Agent, runId: string): Promise<RunRecord> {
-  const current = t.materializeRunRecord(runId);
+  const current = materializeRunRecord(t, runId);
   if (
     current.status === "completed" ||
     current.status === "failed" ||
@@ -244,7 +247,7 @@ export function notifyRunWaiters(t: Agent, runId: string): void {
   const waiters = t.runWaiters.get(runId);
   if (!waiters || waiters.length === 0) return;
   t.runWaiters.delete(runId);
-  const rec = t.materializeRunRecord(runId);
+  const rec = materializeRunRecord(t, runId);
   for (const w of waiters) {
     w(rec);
   }
@@ -276,7 +279,7 @@ export function runSpendLimit(t: Agent, runId: string): number | null {
     )
     .one();
   if (row.session_budget_usd === null) return row.spend_limit_usd;
-  const left = Math.max(0, row.session_budget_usd - t.lifetimeRunSpendUsd(runId));
+  const left = Math.max(0, row.session_budget_usd - lifetimeRunSpendUsd(t, runId));
   const limit = row.spend_limit_usd === null ? left : Math.min(row.spend_limit_usd, left);
   if (limit !== row.spend_limit_usd) sql.exec("UPDATE runs SET spend_limit_usd = ?1 WHERE id = ?2", limit, runId);
   return limit;
@@ -346,7 +349,7 @@ export function finalizeFollowers(t: Agent, primaryRecord: RunRecord, followerId
       fid,
     );
     if (updated.rowsWritten > 0 && !isPaused) {
-      t.logRunLifecycle(fid, `run_${primaryRecord.status}`, primaryRecord.error?.code);
+      logRunLifecycle(t, fid, `run_${primaryRecord.status}`, primaryRecord.error?.code);
     }
   }
 }
@@ -373,13 +376,13 @@ export function expirePendingInputRow(t: Agent, inp: { id: string; run_id: strin
 // ---- Serialized Queue, Batching & Steering over PiAgentEngine ----
 
 export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> {
-  t.assertNotForkSeeding();
+  assertNotForkSeeding(t);
   if (t.destroying) {
     throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
   }
   // A run is the read that seals a config from before header sealing (awaited only when there is something to seal).
   const unsealed = t.readConfigOrNull();
-  if (unsealed && needsHeaderSealing(t.env, unsealed)) await t.sealStoredHeaders();
+  if (unsealed && needsHeaderSealing(t.env, unsealed)) await sealStoredHeaders(t);
   const cfg = t.requireConfig();
   const prompt = String(body.prompt ?? "");
   const whileRunning = body.whileRunning === "steer" ? "steer" : "queue";
@@ -429,11 +432,11 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       )
       .toArray();
     if (existing[0]) {
-      t.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
+      releaseUnusedPreacquiredHint(t, cfg.tenantId, hints);
       if (wait) {
-        return t.waitForRunSettlement(existing[0].id);
+        return waitForRunSettlement(t, existing[0].id);
       }
-      return t.materializeRunRecord(existing[0].id);
+      return materializeRunRecord(t, existing[0].id);
     }
   }
 
@@ -447,7 +450,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   try {
     await engine.assertRunAdmission(cfg, keyScope, hints);
   } catch (error) {
-    t.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
+    releaseUnusedPreacquiredHint(t, cfg.tenantId, hints);
     throw error;
   }
 
@@ -468,7 +471,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         : null;
   // Mid-turn steer into an active (or parked) Pi turn
   if (steerTarget) {
-    t.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
+    releaseUnusedPreacquiredHint(t, cfg.tenantId, hints);
     const targetRunId = steerTarget;
     const steerRunId = randomId("run", 8);
     await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(steerRunId);
@@ -489,16 +492,16 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       null,
       actor ?? null,
     );
-    t.logRunLifecycle(steerRunId, "run_queued");
+    logRunLifecycle(t, steerRunId, "run_queued");
 
     await engine.steerActiveRun(prompt, steerRunId, actor);
 
     if (!wait) {
-      t.logRunLifecycle(steerRunId, "run_completed");
-      return t.materializeRunRecord(steerRunId);
+      logRunLifecycle(t, steerRunId, "run_completed");
+      return materializeRunRecord(t, steerRunId);
     }
 
-    const settledTarget = await t.waitForRunSettlement(targetRunId);
+    const settledTarget = await waitForRunSettlement(t, targetRunId);
     t.ctx.storage.sql.exec(
       `UPDATE runs SET status = ?1, text = ?2, output_json = ?3, ended_at = ?4 WHERE id = ?5`,
       settledTarget.status,
@@ -507,8 +510,8 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       Date.now(),
       steerRunId,
     );
-    t.logRunLifecycle(steerRunId, `run_${settledTarget.status}`, settledTarget.error?.code);
-    return t.materializeRunRecord(steerRunId);
+    logRunLifecycle(t, steerRunId, `run_${settledTarget.status}`, settledTarget.error?.code);
+    return materializeRunRecord(t, steerRunId);
   }
 
   const runId = hints?.runId ?? randomId("run", 8);
@@ -519,10 +522,10 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   if (body.supersedeInputs !== false) {
     const closedIds = await engine.supersedePendingInputRuns(actor);
     for (const closedId of closedIds) {
-      const followers = t.followerIdsFor(closedId);
+      const followers = followerIdsFor(t, closedId);
       if (followers.length > 0) {
-        t.finalizeFollowers(t.materializeRunRecord(closedId), followers);
-        for (const fid of followers) t.notifyRunWaiters(fid);
+        finalizeFollowers(t, materializeRunRecord(t, closedId), followers);
+        for (const fid of followers) notifyRunWaiters(t, fid);
       }
     }
   }
@@ -582,7 +585,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     }
   });
 
-  t.broadcastEphemeralEvent(runId, "run_queued", {
+  broadcastEphemeralEvent(t, runId, "run_queued", {
     runId,
     queueMode: cfg.queue.mode,
   });
@@ -590,14 +593,14 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
 
   const generation = t.storageGeneration;
-  const settlement = wait ? t.waitForRunSettlement(runId) : undefined;
+  const settlement = wait ? waitForRunSettlement(t, runId) : undefined;
   await t.scheduleNextAlarm();
   if (t.storageGeneration !== generation) {
     if (settlement) return settlement;
     throw new ApiError(409, "agent_deleting", "The agent was deleted while queuing the run");
   }
   t.ctx.waitUntil(t.drainRunQueue());
-  return settlement ?? t.materializeRunRecord(runId);
+  return settlement ?? materializeRunRecord(t, runId);
 }
 
 export async function drainRunQueue(t: Agent): Promise<void> {
@@ -656,7 +659,7 @@ export async function drainRunQueue(t: Agent): Promise<void> {
           const followerHints = t.preRunHints.get(f.id);
           if (followerHints) {
             t.preRunHints.delete(f.id);
-            t.releaseUnusedPreacquiredHint(cfg.tenantId, followerHints);
+            releaseUnusedPreacquiredHint(t, cfg.tenantId, followerHints);
           }
         }
         t.ctx.storage.transactionSync(() => {
@@ -752,12 +755,12 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
     const result = await t.ensurePiEngine().executeRun({
       runId,
       prompt,
-      actor: t.runActor(runId),
+      actor: runActor(t, runId),
       files,
       outputSchema,
       maxSteps: maxSteps > 0 ? maxSteps : undefined,
-      spendLimitUsd: t.runSpendLimit(runId),
-      outputSchemaRetries: t.runOutputSchemaRetries(runId),
+      spendLimitUsd: runSpendLimit(t, runId),
+      outputSchemaRetries: runOutputSchemaRetries(t, runId),
       keyScope,
       hints,
       slotAcquired: handedOffSlot,
@@ -769,7 +772,7 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
       return;
     }
 
-    t.finalizeFollowers(result.record, batchedFollowerIds);
+    finalizeFollowers(t, result.record, batchedFollowerIds);
   } catch (err) {
     if (slotAcquired) {
       await tenantStub.releaseSlot(runId).catch((releaseErr: unknown) => {
@@ -795,16 +798,16 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
       }
     });
     if (didFinish) t.recordTerminalRunAnalytics(runId, hints?.defaultModel);
-    const failedRecord = t.materializeRunRecord(runId);
-    t.finalizeFollowers(failedRecord, batchedFollowerIds);
+    const failedRecord = materializeRunRecord(t, runId);
+    finalizeFollowers(t, failedRecord, batchedFollowerIds);
   } finally {
     if (!parked) {
       if (t.activeRunId === runId) {
         t.activeRunId = null;
       }
-      t.notifyRunWaiters(runId);
+      notifyRunWaiters(t, runId);
       for (const fid of batchedFollowerIds) {
-        t.notifyRunWaiters(fid);
+        notifyRunWaiters(t, fid);
       }
     }
   }
@@ -820,7 +823,7 @@ export function logRunLifecycle(t: Agent, runId: string, event: string, code?: s
 }
 
 export function watchableRuns(t: Agent, now = Date.now()): Array<{ id: string; status: string; started_at: number }> {
-  return readWatchableRuns(t.ctx.storage.sql, t.parkedWaitsExist(), now - PARK_WATCH_GRACE_MS);
+  return readWatchableRuns(t.ctx.storage.sql, parkedWaitsExist(t), now - PARK_WATCH_GRACE_MS);
 }
 
 const TERMINAL_RUN_REPORT_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled"]);
@@ -880,7 +883,7 @@ export function reportStalledRuns(t: Agent, now: number): void {
     : undefined;
   const runningProgress =
     runningPrimary && now - runningPrimary.started_at >= RUN_STALL_AFTER_MS
-      ? t.parkedWaitsExist() &&
+      ? parkedWaitsExist(t) &&
         sql
           .exec(
             "SELECT 1 FROM parked_waits WHERE run_id = ?1 AND until_at > ?2 LIMIT 1",
@@ -961,7 +964,7 @@ export async function startSessionRun(t: Agent, body: StartRunInput, hints: Star
   if (!Number.isFinite(sessionBudgetUsd) || sessionBudgetUsd < 0) {
     throw new ApiError(400, "invalid_spend_limit", "The session budget must be a finite non-negative amount");
   }
-  const spendLimitUsd = Math.max(0, sessionBudgetUsd - t.lifetimeRunSpendUsd());
+  const spendLimitUsd = Math.max(0, sessionBudgetUsd - lifetimeRunSpendUsd(t));
   return t.startRun({ ...body, spendLimitUsd }, hints, sessionBudgetUsd);
 }
 
@@ -1018,7 +1021,7 @@ export async function startDelegatedRun(t: Agent, body: StartRunInput, parent: {
     throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only delegate within its own tenant");
   }
   const rec = await t.startRun({ ...body, wait: false });
-  if (!isParentWaitSettled(rec.status)) t.watchRunForParent(rec.id, parent, cfg.tenantId);
+  if (!isParentWaitSettled(rec.status)) watchRunForParent(t, rec.id, parent, cfg.tenantId);
   return rec;
 }
 
@@ -1036,9 +1039,9 @@ export async function getRun(t: Agent, runId: string, byIdempotencyKey = false):
       .exec<{ id: string }>("SELECT id FROM runs WHERE idempotency_key = ?1", runId)
       .toArray()[0];
     if (!row) throw new ApiError(404, "run_not_found", "No run for that idempotency key");
-    return t.materializeRunRecord(row.id);
+    return materializeRunRecord(t, row.id);
   }
-  return t.materializeRunRecord(runId);
+  return materializeRunRecord(t, runId);
 }
 
 /** What getRunState answers. With `since`: `runs` holds only the window's runs changed since that version (and every
@@ -1117,7 +1120,7 @@ export async function getRunState(t: Agent, opts?: { since?: string }): Promise<
   let runs: RunRecord[] = [];
   if (wanted.length) {
     const cfg = t.requireConfig();
-    runs = wanted.map((row) => t.materializeRunRecordFromRow(row, cfg, inputs.get(row.id)));
+    runs = wanted.map((row) => materializeRunRecordFromRow(t, row, cfg, inputs.get(row.id)));
   }
   return { cursor, activeRunId: reportedActiveRunId(t), runs, version, ...(delta ? { ids: rows.map((row) => row.id) } : {}) };
 }
@@ -1150,7 +1153,7 @@ export async function getRunsWithPendingInputs(t: Agent): Promise<RunRecord[]> {
       Date.now(),
     )
     .toArray();
-  return rows.map((row) => t.materializeRunRecord(row.run_id));
+  return rows.map((row) => materializeRunRecord(t, row.run_id));
 }
 
 export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; supersedeInputs?: boolean }): Promise<{
@@ -1161,12 +1164,12 @@ export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; superse
   const res = await t.ensurePiEngine().abortRuns(body);
   // A cancelled turn's admission hint goes too; its lease release is an alarm job (SLOT_RELEASE_JOB_FN).
   for (const runId of res.cancelledRunIds) t.preRunHints.delete(runId);
-  t.ctx.waitUntil(t.drainParentNotifications());
+  t.ctx.waitUntil(drainParentNotifications(t));
   for (const runId of res.cancelledRunIds) {
-    const followers = t.followerIdsFor(runId);
+    const followers = followerIdsFor(t, runId);
     if (followers.length > 0) {
-      t.finalizeFollowers(t.materializeRunRecord(runId), followers);
-      for (const fid of followers) t.notifyRunWaiters(fid);
+      finalizeFollowers(t, materializeRunRecord(t, runId), followers);
+      for (const fid of followers) notifyRunWaiters(t, fid);
     }
   }
   if (body?.keepQueued && !t.destroying) {
@@ -1215,7 +1218,7 @@ export async function respondToInput(t: Agent, inputId: string, body?: { approve
   if (!inp) {
     throw new ApiError(404, "input_not_found", `Input '${inputId}' not found`);
   }
-  const actor = t.runActor(inp.run_id);
+  const actor = runActor(t, inp.run_id);
   if (actor && (!trustedResponder || body?.actor !== actor)) {
     throw new ApiError(403, "input_actor_mismatch", "Only the run's actor can respond to its inputs");
   }

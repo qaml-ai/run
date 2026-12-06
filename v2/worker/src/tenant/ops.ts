@@ -3,6 +3,10 @@
 import type { Tenant } from "./context.ts";
 import { ApiError } from "../types.ts";
 import { type BillingMode, type FirstApiRun, type OpsAuditEntry, type OpsRegisteredTenant, type OpsRollupCapture, type OpsRollupWindow, type OpsWindowStats, type TenantOpsSnapshot, type TenantProfile, extractAgentFeatureKeys, isScanLoginTenantId } from "./shared.ts";
+import { ensureConsoleAccountTables, firstApiRunSync, readProfileOrNull, requireProfile } from "./accounts.ts";
+import { pruneExpiredLeases } from "./agents.ts";
+import { pruneUsageLedger, readStarterCredit } from "./ledger.ts";
+import { ensureSql, neverInitialized } from "./runtime.ts";
 
 export function parseAgentUsageNote(note: string): { agentKey: string; agentId: string } | null {
   const match = /^Agent (.+) \(([^()]+)\)$/.exec(note);
@@ -154,7 +158,7 @@ export async function registerOpsTenant(t: Tenant, input: {
     signupSource?: { ref?: string; referrer?: string } | null;
     createdAt?: number;
   }): Promise<OpsRegisteredTenant> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   const now = Date.now();
   const tenantId = input.tenantId.trim();
   if (!tenantId) {
@@ -242,7 +246,7 @@ export async function registerOpsTenant(t: Tenant, input: {
 }
 
 export async function listOpsTenants(t: Tenant): Promise<OpsRegisteredTenant[]> {
-  t.ensureConsoleAccountTables();
+  ensureConsoleAccountTables(t);
   const byId = new Map<string, OpsRegisteredTenant>();
 
   const registered = t.ctx.storage.sql
@@ -360,18 +364,18 @@ export async function getOpsRollup(t: Tenant, req: { lookbackDays: number; usage
       topAgentUsage: snapshot.topAgentUsage ?? [],
     },
   };
-  for (const w of rest) windows[String(w.days)] = t.opsWindowStats(w.currentFromMs, w.currentUntilMs, w.previousFromMs);
+  for (const w of rest) windows[String(w.days)] = opsWindowStats(t, w.currentFromMs, w.currentUntilMs, w.previousFromMs);
   snapshot.usageDaily = snapshot.usageDaily.filter((row) => row.day >= req.usageSinceDay);
   return { snapshot, windows };
 }
 
 export async function getOpsSnapshot(t: Tenant, lookbackDays = 400, opts?: { currentFromMs?: number; currentUntilMs?: number; previousFromMs?: number }): Promise<TenantOpsSnapshot | null> {
-  const profile = t.readProfileOrNull();
+  const profile = readProfileOrNull(t);
   if (!profile) return null;
   const now = Date.now();
-  t.pruneExpiredLeases(now);
-  t.backfillOpsAggregates();
-  t.pruneUsageLedger(now);
+  pruneExpiredLeases(t, now);
+  backfillOpsAggregates(t);
+  pruneUsageLedger(t, now);
 
   const activeRows = t.ctx.storage.sql
     .exec<{ agent_id: string }>(`SELECT DISTINCT agent_id FROM active_leases WHERE expires_at > ?1`, now)
@@ -533,7 +537,7 @@ export async function getOpsSnapshot(t: Tenant, lookbackDays = 400, opts?: { cur
   const currentUntilMs = opts?.currentUntilMs ?? now + 86_400_000;
   const previousFromMs = opts?.previousFromMs ?? currentFromMs - (currentUntilMs - currentFromMs);
   const { agentsRanCurrent, agentsRanPrevious, endUsersCurrent, endUsersPrevious, topAgentUsage } =
-    t.opsWindowStats(currentFromMs, currentUntilMs, previousFromMs);
+    opsWindowStats(t, currentFromMs, currentUntilMs, previousFromMs);
 
   const providerRows = t.ctx.storage.sql
     .exec<{ provider: string }>(`SELECT provider FROM provider_keys ORDER BY provider ASC`)
@@ -549,7 +553,7 @@ export async function getOpsSnapshot(t: Tenant, lookbackDays = 400, opts?: { cur
 
   return {
     profile,
-    starterCredit: t.readStarterCredit(),
+    starterCredit: readStarterCredit(t),
     busyAgents: activeLeaseAgentIds.length,
     activeLeaseAgentIds,
     totalAgents: Number(totalAgentsRow.cnt ?? 0),
@@ -755,7 +759,7 @@ export async function updateTenantLimits(t: Tenant, input: {
     browserSessionLimit?: number | null;
     audit?: { actor: string; reason?: string | null };
   }): Promise<TenantProfile> {
-  const profile = t.requireProfile();
+  const profile = requireProfile(t);
   const nextTier = typeof input.tier === "string" && input.tier.trim() ? input.tier.trim().slice(0, 64) : profile.tier;
   const nextCap = input.monthlyCapUsd !== undefined && Number.isFinite(input.monthlyCapUsd) && input.monthlyCapUsd >= 0
     ? Number(input.monthlyCapUsd)
@@ -808,7 +812,7 @@ export async function updateTenantLimits(t: Tenant, input: {
       nextBrowserLimit,
     );
     if (nextCap === 0 && profile.monthlyCapUsd !== 0) t.autoTopUp.turnOff("cap_removed");
-    t.recordOpsAuditSync(changes.map(([field, oldValue, newValue]) => ({
+    recordOpsAuditSync(t, changes.map(([field, oldValue, newValue]) => ({
       action: "update_limits", field, oldValue, newValue,
     })), input.audit?.actor ?? "system", input.audit?.reason ?? null, now);
   });
@@ -816,7 +820,7 @@ export async function updateTenantLimits(t: Tenant, input: {
     event: "tenant_limits_updated", tenantId: profile.id, operator: input.audit?.actor ?? "system",
     changes: changes.map(([field, oldValue, newValue]) => ({ field, oldValue, newValue })),
   }));
-  return t.requireProfile();
+  return requireProfile(t);
 }
 
 export function recordOpsAuditSync(t: Tenant, rows: Array<{ action: string; field: string; oldValue: unknown; newValue: unknown }>, actor: string, reason: string | null, at = Date.now()): void {
@@ -834,17 +838,17 @@ export function recordOpsAuditSync(t: Tenant, rows: Array<{ action: string; fiel
  * same `ops_audit` table as changes. `detail` names what was read (agent, run, page), never its content.
  */
 export async function recordOpsRead(t: Tenant, input: { action: string; field: string; detail: string; actor: string; reason: string }): Promise<{ at: number }> {
-  t.ensureSql();
-  t.requireProfile();
+  ensureSql(t);
+  requireProfile(t);
   const at = Date.now();
-  t.recordOpsAuditSync([{ action: input.action, field: input.field, oldValue: null, newValue: input.detail.slice(0, 500) }],
+  recordOpsAuditSync(t, [{ action: input.action, field: input.field, oldValue: null, newValue: input.detail.slice(0, 500) }],
     input.actor, input.reason, at);
   return { at };
 }
 
 /** The newest operator changes to (and reads of) this tenant's billing, cap, limits, credit and transcripts. */
 export async function listOpsAudit(t: Tenant, limit = 50): Promise<OpsAuditEntry[]> {
-  t.ensureSql();
+  ensureSql(t);
   return t.ctx.storage.sql
     .exec<{ id: number; at: number; actor: string; action: string; field: string; old_value: string | null; new_value: string | null; reason: string | null }>(
       `SELECT * FROM ops_audit ORDER BY id DESC LIMIT ?1`, Math.max(1, Math.min(500, Math.floor(limit))),
@@ -860,8 +864,8 @@ export async function listOpsAudit(t: Tenant, limit = 50): Promise<OpsAuditEntry
  * answers what is due without claiming it (the alert destination is missing, so nothing will be sent).
  */
 export async function claimNewCustomerAlerts(t: Tenant, input: { signup: boolean; now?: number; dryRun?: boolean }): Promise<{ signup: boolean; firstApiRun: FirstApiRun | null }> {
-  t.ensureSql();
-  const profile = t.neverInitialized() ? null : t.readProfileOrNull();
+  ensureSql(t);
+  const profile = neverInitialized(t) ? null : readProfileOrNull(t);
   // Internal billing is an operator account: never a new customer.
   if (!profile || profile.billingMode === "internal") return { signup: false, firstApiRun: null };
   const now = input.now ?? Date.now();
@@ -872,7 +876,7 @@ export async function claimNewCustomerAlerts(t: Tenant, input: { signup: boolean
     return true;
   };
   const signup = input.signup && claimedEver("new_customer_alert:signup");
-  const mark = t.firstApiRunSync();
+  const mark = firstApiRunSync(t);
   const firstApiRun = mark && claimedEver("new_customer_alert:first_api_run") ? mark : null;
   return { signup, firstApiRun };
 }
