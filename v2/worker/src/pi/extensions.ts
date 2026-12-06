@@ -2363,7 +2363,33 @@ const DELEGATE_WAIT_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 const DELEGATE_TOOLS = new Set<string>(["delegate", "spawn_agent", "send_message", "wait_agent"]);
 const WAIT_AGENT_TIMEOUT_MS = 30_000;
 
-type RunRecordLike = { id?: string; status?: string; usage?: { costUsd?: number }; text?: string; output?: unknown; filesChanged?: unknown };
+type RunRecordLike = {
+  id?: string;
+  status?: string;
+  usage?: { costUsd?: number };
+  text?: string;
+  output?: unknown;
+  filesChanged?: unknown;
+  error?: { code?: string; message?: string } | null;
+};
+
+/**
+ * A child run's result as the parent's tool result. A child that failed or was cancelled is a tool error carrying
+ * the child's error code and message, so the parent model and the run's tool calls see it (never `ok` with a
+ * failed child inside).
+ */
+export function childRunToolResult(rec: RunRecordLike, payload: unknown, childKey: string): ToolExecutionResult {
+  const result = textOutput(payload);
+  if (rec.status !== "failed" && rec.status !== "cancelled") return result;
+  const code = rec.error?.code ?? (rec.status === "cancelled" ? "child_run_cancelled" : "child_run_failed");
+  const message = `Child agent '${childKey}' run ${rec.id ?? ""} ${rec.status}: ${code}: ${rec.error?.message ?? "no error message"}`;
+  return {
+    ...result,
+    isError: true,
+    output: [{ type: "text", text: message }, ...(result.output ?? [])],
+    diagnostics: [{ severity: "error", code, message }],
+  };
+}
 
 /** What a parent stops waiting at: the run ended, or needs input (what `wait_agent` always returned on). */
 function isSettledChildStatus(status: unknown): boolean {
@@ -2683,7 +2709,7 @@ export function createCamelRunDelegateExtension(
       status: rec.status === "completed" ? "completed" : "failed",
       result: rec,
     });
-    return textOutput({
+    return childRunToolResult(rec, {
       id: started.handleId,
       childAgentId: started.childAgentId,
       childKey: started.childKey,
@@ -2692,7 +2718,8 @@ export function createCamelRunDelegateExtension(
       text: rec.text,
       output: rec.output,
       filesChanged: rec.filesChanged,
-    });
+      ...(rec.error ? { error: rec.error } : {}),
+    }, started.childKey);
   };
 
   const abortChild = async (childAgentId: string): Promise<void> => {
@@ -2925,7 +2952,7 @@ export function createCamelRunDelegateExtension(
                 : "failed",
           result: rec,
         });
-        return textOutput(rec);
+        return childRunToolResult(rec, rec, child.childAgentKey);
       };
 
       // The run to wait for is fixed on the first call; a wake or rerun reads the same one.
