@@ -320,6 +320,17 @@ export interface QueueModeConfig {
   windowMs: number;
 }
 
+/** A core memory store attached to an agent (`pi/memory-extension.ts`). */
+export interface AgentMemoryStoreBinding {
+  storeId: string;
+  access: "read_write" | "read_only";
+  instructions?: string;
+}
+
+export type AgentMemoryStoreInput =
+  | string
+  | { storeId: string; access?: "read_write" | "read_only"; instructions?: string | null };
+
 /** The `history` tools (`pi/history-extension.ts`): on for every agent unless `enabled: false`. */
 export interface HistoryConfig {
   enabled: boolean;
@@ -443,6 +454,8 @@ export interface AgentConfig {
   /** Tool names (builtin, custom, or MCP `server__tool`; a trailing `*` matches a prefix) that wait for approval. */
   approvalRequired?: string[];
   skills?: string[];
+  /** Core memory stores attached to this agent; gives the agent memory_list/read/write/delete tools. */
+  memoryStores?: AgentMemoryStoreBinding[];
   queue: QueueModeConfig;
   repoId: string | null;
   lineage: string | null;
@@ -510,6 +523,8 @@ export interface AgentUpsertInput {
   webTools?: WebToolsPolicy | null;
   approvalRequired?: string[];
   skills?: string[];
+  /** Core memory stores attached to this agent (store id string or `{ storeId, access?, instructions? }`); `null` clears. */
+  memoryStores?: AgentMemoryStoreInput[] | null;
   queue?: Partial<QueueModeConfig>;
   repoId?: string | null;
   branch?: string;

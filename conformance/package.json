@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.17.0",
-    "openai": "7.69.0",
+    "openai": "7.71.0",
     "typescript": "5.9.3"
   }
 }

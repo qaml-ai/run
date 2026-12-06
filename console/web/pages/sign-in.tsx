@@ -17,7 +17,7 @@ import { PasswordForm, SignUpForm } from "@/pages/password-sign-in";
  * provider can send a bare code (`access_denied`). Codes never reach the page; sentences end with a period and say
  * what to do next.
  */
-export function signInError(raw: string, { email = false }: { email?: boolean } = {}): string {
+export function signInError(raw: string, { email = false, lostApp = false }: { email?: boolean; lostApp?: boolean } = {}): string {
   const text = raw.trim();
   if (!text) return "";
   const again = email ? "Try again, or sign in with email." : "Try again.";
@@ -26,7 +26,12 @@ export function signInError(raw: string, { email = false }: { email?: boolean } 
   if (cancelled) return `${provider(cancelled[1])} sign-in was cancelled. ${again}`;
   const unavailable = /^(github|google) sign-in is not configured/i.exec(text);
   if (unavailable) return `${provider(unavailable[1])} sign-in isn't available right now.${email ? " Sign in with email instead." : ""}`;
-  if (/^sign-in expired or was tampered with/i.test(text)) return "Your sign-in expired before it finished. Try again.";
+  if (/^sign-in expired or was tampered with/i.test(text)) {
+    // Without `next`, an app's connection (ChatGPT, Codex, Claude) that sent the visitor here is gone from this page.
+    return lostApp
+      ? "Your sign-in expired before it finished. Try again. Connecting ChatGPT, Codex or Claude? Start the connection again from that app."
+      : "Your sign-in expired before it finished. Try again.";
+  }
   if (text === "access_denied") return `Sign-in was cancelled. ${again}`;
   if (/^[a-z0-9_.-]+$/i.test(text)) return `Sign-in didn't finish. ${again}`;
   return /[.!?]$/.test(text) ? text : `${text}.`;
@@ -78,7 +83,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
     }
   }
   const providers = !!(methods.data?.github || methods.data?.google);
-  const error = signInError(new URLSearchParams(location.search).get("error") ?? "", { email: !!methods.data?.password });
+  const error = signInError(new URLSearchParams(location.search).get("error") ?? "", { email: !!methods.data?.password, lostApp: !next });
   const shown: Mode = mode;
 
   return (

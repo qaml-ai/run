@@ -10,7 +10,7 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, normalizeCompactOnIdleConfig, type AgentConfig, type CompactOnIdleConfig, type RunRecord, type StartRunHints, type StartRunInput } from "../types.ts";
 import { hasWorkspacePolicy, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
-import { normalizeHistoryConfig } from "../lib/agent-policy.ts";
+import { normalizeHistoryConfig, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { noteConfigEdit } from "./followup.ts";
@@ -18,9 +18,11 @@ import { assertNotDeleting } from "./deletion.ts";
 import { materializeRunRecord, reportedActiveRunId } from "./runs.ts";
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 
-export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets" | "history">> & {
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets" | "history" | "memoryStores">> & {
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
   history?: { enabled?: boolean } | null;
+  /** Attached core memory stores; `null` or `[]` clears them. */
+  memoryStores?: AgentConfig["memoryStores"] | null;
   /** The facades' vault environment variables (`lib/egress-secrets.ts`); `null` removes them. */
   egressSecrets?: AgentConfig["egressSecrets"] | null;
   /** `null` returns to the bare image. */
@@ -108,6 +110,13 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       ? { webTools: (incoming.webTools !== undefined ? incoming.webTools : existing?.webTools)! }
       : {}),
     skills: incoming.skills !== undefined ? incoming.skills : (existing?.skills ?? []),
+    ...((() => {
+      const stores =
+        incoming.memoryStores !== undefined
+          ? normalizeMemoryStoreBindings(incoming.memoryStores)
+          : existing?.memoryStores;
+      return stores && stores.length > 0 ? { memoryStores: stores } : {};
+    })()),
     queue: {
       mode: incoming.queue?.mode ?? existing?.queue.mode ?? "each",
       windowMs: incoming.queue?.windowMs ?? existing?.queue.windowMs ?? 0,
@@ -412,6 +421,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     ...(cfg.compactOnIdle !== undefined ? { compactOnIdle: cfg.compactOnIdle } : {}),
     dreaming: cfg.dreaming,
     history: { enabled: cfg.history?.enabled !== false },
+    ...(cfg.memoryStores?.length ? { memoryStores: cfg.memoryStores } : {}),
     ...(cfg.browser ? { browser: cfg.browser } : {}),
     ...(cfg.search ? { search: cfg.search } : {}),
     ...(hasWorkspacePolicy(cfg.workspace) ? { workspace: cfg.workspace } : {}),

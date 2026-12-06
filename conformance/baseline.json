@@ -5,9 +5,9 @@
     "version": "1.17.0"
   },
   "openai": {
-    "pass": 88,
+    "pass": 99,
     "sdk": "openai",
-    "version": "7.69.0"
+    "version": "7.71.0"
   },
   "terraform": {
     "pass": 38,

@@ -55,10 +55,10 @@
   "openai": {
     "label": "OpenAI Agents API",
     "sdk": "openai",
-    "version": "7.69.0",
+    "version": "7.71.0",
     "repo": "https://github.com/openai/openai-node",
-    "tag": "v7.69.0",
-    "commit": "2609a51c1d663468619248d7e0b6d372939bd29f",
+    "tag": "v7.71.0",
+    "commit": "25a69e7b316de4f171dfbd941cb01f0185a74d53",
     "license": "Apache-2.0",
     "testsDir": "tests/api-resources/beta/agents",
     "include": [
@@ -80,6 +80,10 @@
       "beta.agents.sessions.subagents": "sessions.subagents",
       "beta.agents.vaults": "vaults",
       "beta.agents.vaults.credentials": "vaults.credentials",
+      "beta.agents.memoryStores": "memory_stores",
+      "beta.agents.memoryStores.notes": "memory_stores.notes",
+      "beta.agents.historyStores": "history_stores",
+      "beta.agents.historyStores.sessions": "history_stores.sessions",
       "beta.agents.automations": "automations",
       "beta.agents.automations.invocations": "automations.invocations"
     },
