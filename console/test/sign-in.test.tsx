@@ -290,6 +290,9 @@ describe("signInError", () => {
 
   it("explains expired attempts, unavailable providers, and unrecognized codes", () => {
     expect(signInError("Sign-in expired or was tampered with; try again")).toBe("Your sign-in expired before it finished. Try again.");
+    expect(signInError("Sign-in expired or was tampered with; try again", { lostApp: true })).toBe(
+      "Your sign-in expired before it finished. Try again. Connecting ChatGPT, Codex or Claude? Start the connection again from that app.",
+    );
     expect(signInError("GitHub sign-in is not configured", { email: true })).toBe("GitHub sign-in isn't available right now. Sign in with email instead.");
     expect(signInError("server_error")).toBe("Sign-in didn't finish. Try again.");
   });

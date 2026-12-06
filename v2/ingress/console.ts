@@ -40,7 +40,8 @@ const NEXT_COOKIE = "cr_oauth_next";
 const SOURCE_COOKIE = "cr_oauth_source";
 const SIGNUP_COOKIE = "cr_oauth_signup";
 const CONSOLE_HEADER = "x-agent-runtime-console";
-const OAUTH_STATE_TTL_SECONDS = 600;
+// Long enough to create a Google or GitHub account (and pass its 2FA) in the middle of a sign-in.
+const OAUTH_STATE_TTL_SECONDS = 1800;
 const GOOGLE_DEFAULT_ISSUER = "https://accounts.google.com";
 
 const encoder = new TextEncoder();
@@ -380,6 +381,18 @@ function failAuthRedirect(message: string, setCookies: string[] = [], next?: str
   return redirectWithCookies(`/console/sign-in?${query}`, setCookies);
 }
 
+/**
+ * A provider callback whose `state` is not this browser's current flow: the back button, a second tab, an older
+ * attempt finishing after a newer one started (re-running `codex mcp login`, double-clicking Continue with Google),
+ * or a flow older than the state cookie. It must not touch the newer flow's cookies, or that flow fails as well.
+ * A browser that is already signed in carries on to where it was going instead of seeing a sign-in error.
+ */
+async function staleOAuthCallback(request: Request, env: ConsoleEnv, next: string | undefined): Promise<Response> {
+  const session = await readConsoleSessionFromRequest(request, env);
+  if (session) return redirectWithCookies(next ?? "/console/");
+  return failAuthRedirect("Sign-in expired or was tampered with; try again", [], next);
+}
+
 class GitHubVerificationUnavailable extends Error {}
 
 async function fetchGitHubJson<T>(url: string, headers: Record<string, string>, description: string): Promise<T> {
@@ -586,7 +599,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const signupContext = await openOAuthSignup(reqCookies[SIGNUP_COOKIE], env.CONSOLE_SESSION_SECRET!, "github", state);
 
     if (!state || !expected || !constantTimeEqual(state, expected)) {
-      return failAuthRedirect("Sign-in expired or was tampered with; try again", clear, next);
+      return staleOAuthCallback(request, env, next);
     }
     if (!code) {
       return failAuthRedirect("GitHub sign-in was cancelled", clear, next);
@@ -763,7 +776,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const signupContext = await openOAuthSignup(reqCookies[SIGNUP_COOKIE], env.CONSOLE_SESSION_SECRET!, "google", state);
 
     if (!state || !expected || !nonce || !verifier || !constantTimeEqual(state, expected)) {
-      return failAuthRedirect("Sign-in expired or was tampered with; try again", clear, next);
+      return staleOAuthCallback(request, env, next);
     }
     if (!code) {
       return failAuthRedirect("Google sign-in was cancelled", clear, next);
