@@ -207,7 +207,7 @@ test("pipeline: the same point, named, with the stream schema's fields", async (
       run!.tool_call_count, run!.files_changed_count, run!.image_count, run!.agent_ms, ...run!.extra],
     point.doubles,
   );
-  assert.equal(run!.schema_version, 3);
+  assert.equal(run!.schema_version, 4);
   assert.ok(!Number.isNaN(Date.parse(run!.ts)));
   const schema = JSON.parse(readFileSync(new URL("../config/analytics-pipeline-schema.json", import.meta.url), "utf8")) as { fields: Array<{ name: string }> };
   assert.deepEqual(schema.fields.map((f) => f.name).sort(), Object.keys(run!).sort(), "the stream schema and the record have the same fields");
@@ -233,4 +233,31 @@ test("pipeline: a failed or hung send never blocks or throws; it is counted and 
   recordCamelRunAnalytics({ ANALYTICS: collector().analytics, ANALYTICS_PIPELINE: p.binding, ANALYTICS_PIPELINE_ENABLED: "true" }, RUN);
   assert.ok(Date.now() - started < 50, "the caller does not wait for the send");
   assert.equal(p.sent.length, 1);
+});
+
+test("camelFS Durable Object points append isolateFirst and objectFirst as blob17..18", () => {
+  const { analytics, points } = collector();
+  recordCamelRunAnalytics(analytics, { event: "camelfs_do_activation", tenantId: "", agentId: "lineage", isolateFirst: true, objectFirst: true });
+  recordCamelRunAnalytics(analytics, {
+    event: "vm_boot", tenantId: "ten_1", agentId: "holder", runId: "vm_1", status: "cold", model: "image", durationMs: 900,
+    phaseMs: [1, 2, 3, 4, 5, 0, 7, 8, 9], isolateFirst: false, objectFirst: true,
+  });
+  recordCamelRunAnalytics(analytics, { event: "vm_boot", tenantId: "ten_1", agentId: "holder", runId: "vm_2", status: "cold", durationMs: 1 });
+  assert.deepEqual(points[0]!.blobs, ["camelfs_do_activation", "", "lineage", "", "created", "", "", "", "", "", "", "", "", "", "", "", "true", "true"]);
+  // The first sixteen positions never move, and the doubles are unchanged (vm_boot keeps its phases in double12..20).
+  assert.deepEqual((points[1]!.blobs as string[]).slice(0, 10), ["vm_boot", "ten_1", "holder", "vm_1", "cold", "image", "", "", "", ""]);
+  assert.deepEqual((points[1]!.blobs as string[]).slice(10), ["", "", "", "", "", "", "false", "true"]);
+  assert.equal(points[1]!.doubles?.length, 20);
+  assert.equal(points[2]!.blobs?.length, 10, "a point without them is as before");
+});
+
+test("the long-term record names blob17..18 isolate_first and object_first", async () => {
+  resetAnalyticsPipelineStatsForTest();
+  const p = pipeline();
+  recordCamelRunAnalytics({ ANALYTICS: collector().analytics, ANALYTICS_PIPELINE: p.binding, ANALYTICS_PIPELINE_ENABLED: "true" },
+    { event: "camelfs_do_activation", tenantId: "", agentId: "container", isolateFirst: false, objectFirst: true });
+  recordCamelRunAnalytics({ ANALYTICS: collector().analytics, ANALYTICS_PIPELINE: p.binding, ANALYTICS_PIPELINE_ENABLED: "true" }, RUN);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual([p.sent[0]?.isolate_first, p.sent[0]?.object_first, p.sent[0]?.boot_source], ["false", "true", ""]);
+  assert.deepEqual([p.sent[1]?.isolate_first, p.sent[1]?.object_first], ["", ""]);
 });

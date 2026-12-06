@@ -8,6 +8,7 @@ import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./lib/workspace-access.ts";
 import { vmSizesSupported, type VmSize } from "./lib/vm-size.ts";
 import { FetchError, fetchChecked } from "./lib/reliable.ts";
+import { retryWhileBindingPending } from "./camelfs/transfer-window.ts";
 
 export interface CamelFsRefInfo {
   name: string;
@@ -712,7 +713,10 @@ export class CamelFsClient {
       );
     }
     if (this.nativeCloudflare) {
-      return this.lineageStub(req.lineage).bootOrReuseVm({
+      // A Lineage or Container object woken during a Durable Object script transfer (between the deploy that commits
+      // it and the one that binds the classes) answers 503 camelfs_binding_pending and resets: the boot is retried, a
+      // new stub each time, for about a minute (camelfs/transfer-window.ts). A refused attempt leaves no VM behind.
+      return retryWhileBindingPending(() => this.lineageStub(req.lineage).bootOrReuseVm({
         vcpus: 2,
         memoryMiB: 2048,
         idleTimeoutS: defaultVmIdleTimeoutS(this.env),
@@ -720,7 +724,7 @@ export class CamelFsClient {
         activeIdleTimeoutS: defaultVmIdleTimeoutS(this.env),
         leaseS: 600,
         ...req,
-      });
+      }), { label: "ensureVm" });
     }
     return this.request("POST", "/v1/vms", {
       lineage: req.lineage,

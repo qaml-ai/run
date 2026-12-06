@@ -3,6 +3,7 @@
  * (`CamelfsContainerDO` named `environmentHolderName`), and wait for it before a VM boots from its snapshot.
  */
 import { ApiError, type Env } from "../types.ts";
+import { isBindingPending } from "./transfer-window.ts";
 import type { NetworkPolicy } from "../lib/network-policy.ts";
 import { sandboxEnvKey, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 import { environmentHolderName, type VmEnvironment } from "./container-do.ts";
@@ -73,18 +74,19 @@ export async function readySandboxEnvironment(
   waitMs: number,
 ): Promise<VmEnvironment> {
   const envKey = await sandboxEnvKey(spec, network);
-  const stub = holder(env, tenantId, envKey);
   const deadline = Date.now() + waitMs;
   const input = { tenantId, envKey, spec, network: network ?? null };
   for (;;) {
     // The holder answers as soon as the build ends (environmentAwait), so the VM boots right after the snapshot.
+    // Use a fresh stub each attempt: a binding-pending reset evicts the previous instance.
     let raw: HolderStatus;
     try {
-      raw = await stub.environmentAwait(input, Math.max(0, deadline - Date.now())) as HolderStatus;
+      raw = await holder(env, tenantId, envKey).environmentAwait(input, Math.max(0, deadline - Date.now())) as HolderStatus;
     } catch (err) {
-      // The holder was reset mid-wait (a deploy, an eviction: the platform marks those retryable); its build state is
-      // durable, so ask again. Anything else fails the command as before.
-      if (!(err as { retryable?: boolean } | null)?.retryable || Date.now() + 1_000 > deadline) throw err;
+      // The holder was reset mid-wait (a deploy, an eviction: the platform marks those retryable; a transfer window
+      // answers camelfs_binding_pending). Its build state is durable, so ask again. Anything else fails as before.
+      const retryable = Boolean((err as { retryable?: boolean } | null)?.retryable) || isBindingPending(err);
+      if (!retryable || Date.now() + 1_000 > deadline) throw err;
       await new Promise((r) => setTimeout(r, 1_000));
       continue;
     }
