@@ -1,6 +1,9 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
 import { DeadlineError, FetchError, fetchChecked, readBodyCapped, withTimeout } from "../lib/reliable.ts";
+import { recordCamelRunAnalytics } from "../analytics.ts";
+import { claimIsolateFirst } from "../lib/isolate-first.ts";
+import { bindingPendingError, containerBindingPending, lineageBindingPending, refuseBindingPending } from "./transfer-window.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
 import { decodeVmLineage, getObject, objectKey, storeVerifiedBlob } from "./objects.ts";
 import { hostMatches, sandboxEgress, sandboxEgressKey, sandboxNetworkKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
@@ -358,6 +361,14 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   /** CONTAINER_READY_TIMEOUT_MS; an instance field so a test can shorten it. */
   protected readyTimeoutMs = CONTAINER_READY_TIMEOUT_MS;
   protected readyWaitSlackMs = READY_WAIT_SLACK_MS;
+  /** transfer-window.ts: whether this object already scheduled its reset. */
+  private readonly bindingPending: { abortScheduled?: boolean } = {};
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    // One point per activation (lib/isolate-first.ts): whether this container object was its isolate's first.
+    recordCamelRunAnalytics(env, { event: "camelfs_do_activation", tenantId: "", agentId: "container", isolateFirst: claimIsolateFirst(), objectFirst: true });
+  }
 
   /**
    * Called by the trusted Worker, never by a request originating inside the container. Binds this container to one VM
@@ -371,6 +382,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     size?: VmSize | null,
     secrets?: EgressSecretsProps | null,
   ): Promise<{ egressKey: string; envKey: string; sizeKey: string }> {
+    // Woken on a version without its bindings (a script transfer between steps 3 and 4): refused before anything is
+    // bound, and reset so the next call wakes on the newest version (transfer-window.ts).
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "initializeLineage");
     const ns = this.env.CAMELFS_CONTAINER_DO;
     const lineage = decodeVmLineage(vmId);
     if (!lineage || !ns || !this.ctx.id.equals(ns.idFromName(vmId))) {
@@ -1325,6 +1339,8 @@ export async function callContainerDaemon<T>(
   let text: string;
 
   const containerStub = env.CAMELFS_CONTAINER_DO?.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
+  // Lineage code on a version without its bindings (transfer-window.ts): retryable, not a 501 or 503 misconfiguration.
+  if (!containerStub && lineageBindingPending(env)) throw bindingPendingError("lineage");
   if (mount?.network && (env.CAMELFS_CONTAINER_URL || !containerStub)) {
     // A local daemon override or a missing container binding has no egress control: refuse, never run unrestricted.
     throw new ApiError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
@@ -1400,6 +1416,9 @@ export async function prestartContainer(
   prestartDeadlineMs = CONTAINER_PRESTART_DEADLINE_MS,
 ): Promise<{ coldStarted: boolean; bootMs: number; execReadyMs: number; hopMs: number; initMs: number } | null> {
   const ns = env.CAMELFS_CONTAINER_DO;
+  // Lineage code on a version without its bindings (transfer-window.ts): retryable, not a 501 or a boot without a
+  // container.
+  if (!ns && lineageBindingPending(env)) throw bindingPendingError("lineage");
   if (network && (env.CAMELFS_CONTAINER_URL || !ns)) {
     throw new ApiError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
   }
@@ -1488,6 +1507,7 @@ export async function callContainerDaemonBytes(
   let contentType: string;
   let bytes: Uint8Array;
   const containerStub = env.CAMELFS_CONTAINER_DO?.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
+  if (!containerStub && lineageBindingPending(env)) throw bindingPendingError("lineage");
   if (env.CAMELFS_CONTAINER_URL) {
     if (!env.CAMELFS_CONTAINER_TOKEN) {
       throw new ApiError(503, "container_auth_missing", "CAMELFS_CONTAINER_TOKEN is required for the local daemon override");

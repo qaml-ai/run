@@ -50,7 +50,14 @@ export type CamelRunAnalyticsEventName =
    * gap to the next run (-1: none), phaseMs similarity (-1: none) then reask, correction, steered, cancelled,
    * config_edit, deleted, terminal, automated as 0 or 1. Counts only: no prompt or answer text.
    */
-  | "run_followup";
+  | "run_followup"
+  /**
+   * A camelFS Durable Object constructed (`lib/isolate-first.ts`): agentId is the class (`lineage` or `container`),
+   * blob17 isolateFirst (`true` when it was the first object this isolate constructed: its first call loaded the script).
+   * One point per object activation; the share of a class's calls that hit a cold object is these points over the
+   * class's requests (Durable Object invocations in GraphQL Analytics). No tenant, lineage or object id.
+   */
+  | "camelfs_do_activation";
 
 export type CamelRunAnalyticsStatus =
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
@@ -102,6 +109,12 @@ export interface CamelRunAnalyticsEvent {
   firstTokenMs?: number;
   vmBootSource?: VmBootSource;
   vmMsByInstanceType?: Partial<Record<string, number>>;
+  /**
+   * camelFS Durable Object points (camelfs_do_activation, vm_boot): blob17 isolateFirst, blob18 objectFirst, as
+   * `true` or `false` (blob11..16 are "" on these points). See lib/isolate-first.ts.
+   */
+  isolateFirst?: boolean;
+  objectFirst?: boolean;
 }
 
 /** Terminal run events, which carry the speed columns (double12..15, blob15..16). */
@@ -152,6 +165,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   compat_request: "200",
   compat_import_gap: "needs_action",
   run_followup: "accepted",
+  camelfs_do_activation: "created",
 };
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */
@@ -189,6 +203,10 @@ export function sanitizeAnalyticsError(msg: string | undefined): string {
     summary += character;
   }
   return summary;
+}
+
+function boolBlob(value: boolean | undefined): string {
+  return value === undefined ? "" : value ? "true" : "false";
 }
 
 function finite(value: number | undefined): number {
@@ -233,6 +251,9 @@ export type CamelRunAnalyticsRecord = {
   /** blob15..16: run events (and canary first_command) from schema version 3; "" elsewhere. */
   boot_source: string;
   sandbox_size: string;
+  /** blob17..18: camelFS Durable Object points from schema version 4 ("true", "false" or ""); "" elsewhere. */
+  isolate_first: string;
+  object_first: string;
   duration_ms: number;
   input_tokens: number;
   output_tokens: number;
@@ -248,7 +269,7 @@ export type CamelRunAnalyticsRecord = {
   extra: number[];
 };
 
-export const ANALYTICS_RECORD_SCHEMA_VERSION = 3;
+export const ANALYTICS_RECORD_SCHEMA_VERSION = 4;
 
 /** This isolate's long-term copy sends (`analyticsPipelineStats`); failures are also written to Analytics Engine. */
 const pipelineStats = { sent: 0, failed: 0, lastError: "" as string };
@@ -303,6 +324,8 @@ function pipelineOf(target: AnalyticsTarget): Pipeline<CamelRunAnalyticsRecord> 
  *               (image, snapshot, warm, unknown, or none when it ran no command; never empty, so `blob15 != ''`
  *               selects the rows that have these columns), blob16 = sandbox size (instance type, "" without a VM).
  *               blob11..14 are "" on these rows.
+ * blob17..18 (camelFS Durable Object points from 2026-12-06: camelfs_do_activation, vm_boot): blob17 = isolateFirst,
+ *               blob18 = objectFirst, `true` or `false` ("" when not known); blob11..16 are "" on these rows.
  * String limits below are UTF-8 bytes except errorSummary (240 Unicode
  * characters, at most 960 bytes). The first ten blobs total under 1.8 KiB.
  *
@@ -366,6 +389,11 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
             : (input.phaseMs ?? []).slice(0, 9).map((v) => finite(v))),
       ],
     };
+    if (input.isolateFirst !== undefined || input.objectFirst !== undefined) {
+      // Appended after blob16: the positions before it never move.
+      while (point.blobs.length < 16) point.blobs.push("");
+      point.blobs.push(boolBlob(input.isolateFirst), boolBlob(input.objectFirst));
+    }
   } catch {
     return;
   }
@@ -380,7 +408,7 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
 /** The Analytics Engine point as a named record (`CamelRunAnalyticsRecord`). */
 export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] }, now = Date.now()): CamelRunAnalyticsRecord {
   const [event, tenant, agent, run, status, model, code, summary, slug, billing,
-    stripeEventId, stripeEventType, stripePaymentIntentId, stripeObjectId, bootSource, sandboxSize] = point.blobs;
+    stripeEventId, stripeEventType, stripePaymentIntentId, stripeObjectId, bootSource, sandboxSize, isolateFirst, objectFirst] = point.blobs;
   const d = point.doubles;
   return {
     schema_version: ANALYTICS_RECORD_SCHEMA_VERSION,
@@ -401,6 +429,8 @@ export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] },
     stripe_object_id: stripeObjectId ?? "",
     boot_source: bootSource ?? "",
     sandbox_size: sandboxSize ?? "",
+    isolate_first: isolateFirst ?? "",
+    object_first: objectFirst ?? "",
     duration_ms: d[0] ?? 0,
     input_tokens: d[1] ?? 0,
     output_tokens: d[2] ?? 0,

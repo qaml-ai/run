@@ -4,6 +4,8 @@ import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { isSuspensionEnforced, suspensionError } from "../abuse-controls.ts";
 import { randomId } from "../crypto.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
+import { activationOf, newActivation, type Activation } from "../lib/isolate-first.ts";
+import { lineageBindingPending, refuseBindingPending } from "./transfer-window.ts";
 import { ApiError, type Env, type RpcStub } from "../types.ts";
 import type {
   CamelFsCommitInfo,
@@ -404,7 +406,7 @@ export interface CamelFsLineageStorageStats {
  * One line per VM boot or reuse with its phase durations (see bootOrReuseVmOnRef), for `wrangler tail` and Logs. A boot
  * (not a reuse) also writes one Analytics Engine point (`vm_boot`: status cold | limited | environment, double1 =
  * totalMs) with the phases in double12.. (VM_BOOT_PHASES order; 0 when a boot had no such phase), since production logs
- * are sampled. Before the warm pool was removed (2026-12) an unrestricted cold boot was `off` (`miss` with the pool on),
+ * are sampled. blob17..18 are isolateFirst and objectFirst (lib/isolate-first.ts; docs/COLD_BOOT.md#cold-objects). Before the warm pool was removed (2026-12) an unrestricted cold boot was `off` (`miss` with the pool on),
  * a pool boot `hit`, and every reuse wrote a `reused` point:
  *   SELECT blob5 AS result, sum(_sample_interval) AS boots, quantileExactWeighted(0.5)(double1, _sample_interval) AS p50_ms,
  *          quantileExactWeighted(0.5)(double12, _sample_interval) AS start_p50_ms
@@ -440,9 +442,17 @@ export const VM_BOOT_PHASES = [
   "admissionMs", // double20
 ] as const;
 
+/** A VM boot's caller, for the camelfs_vm_boot log and the vm_boot point; `activation` from lib/isolate-first.ts. */
+interface VmBootRef {
+  vmId: string;
+  tenantId: string;
+  holder: string;
+  activation?: { isolateFirst: boolean; objectFirst: boolean };
+}
+
 function logVmBoot(
   env: Env,
-  boot: { vmId: string; tenantId: string; holder: string },
+  boot: VmBootRef,
   marks: Record<string, number>,
   totalMs: number,
   /** The kind of boot; absent for a reuse of a running VM, which logs but writes no point. */
@@ -451,7 +461,7 @@ function logVmBoot(
   bootFrom?: VmBootFrom,
 ): void {
   const { vmId } = boot;
-  console.log(JSON.stringify({ event: "camelfs_vm_boot", vmId, reused: !kind, ...(kind ? { kind } : {}), ...(bootFrom ? { bootFrom } : {}), ...marks, totalMs }));
+  console.log(JSON.stringify({ event: "camelfs_vm_boot", vmId, reused: !kind, ...(kind ? { kind } : {}), ...(bootFrom ? { bootFrom } : {}), ...boot.activation, ...marks, totalMs }));
   if (!kind) return;
   recordCamelRunAnalytics(env, {
     event: "vm_boot",
@@ -462,6 +472,7 @@ function logVmBoot(
     ...(bootFrom ? { model: bootFrom } : {}),
     durationMs: totalMs,
     phaseMs: VM_BOOT_PHASES.map((name) => marks[name] ?? 0),
+    ...boot.activation,
   });
 }
 
@@ -475,9 +486,9 @@ type VmBootFrom = "image" | "environment";
  * A boot that failed (its container did not start or mount): a `vm_boot` point with status `failed`, the error's code
  * (`blob7`) and what it started from (`blob6`), so boot failure rates compare between the image and environments.
  */
-function logVmBootFailed(env: Env, boot: { vmId: string; tenantId: string; holder: string }, totalMs: number, bootFrom: VmBootFrom, err: unknown): void {
+function logVmBootFailed(env: Env, boot: VmBootRef, totalMs: number, bootFrom: VmBootFrom, err: unknown): void {
   const code = err instanceof ApiError ? err.code : "error";
-  console.warn(JSON.stringify({ event: "camelfs_vm_boot_failed", vmId: boot.vmId, bootFrom, code, totalMs }));
+  console.warn(JSON.stringify({ event: "camelfs_vm_boot_failed", vmId: boot.vmId, bootFrom, code, ...boot.activation, totalMs }));
   recordCamelRunAnalytics(env, {
     event: "vm_boot",
     tenantId: boot.tenantId,
@@ -488,6 +499,7 @@ function logVmBootFailed(env: Env, boot: { vmId: string; tenantId: string; holde
     errorCode: code,
     errorSummary: err instanceof Error ? err.message : String(err),
     durationMs: totalMs,
+    ...boot.activation,
   });
 }
 
@@ -580,8 +592,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly treeCache = new Map<string, CachedTree>();
   private treeCacheBytes = 0;
 
+  /** This object's construction (lib/isolate-first.ts): whether a boot was its first call, and its isolate's. */
+  private readonly activation: Activation;
+  /** transfer-window.ts: whether this object already scheduled its reset. */
+  private readonly bindingPending: { abortScheduled?: boolean } = {};
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.activation = newActivation();
+    recordCamelRunAnalytics(env, { event: "camelfs_do_activation", tenantId: "", agentId: "lineage", isolateFirst: this.activation.isolateFirst, objectFirst: true });
     this.sql = ctx.storage.sql;
     this.initSchema();
   }
@@ -2379,8 +2398,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   // ---- Session VM Endpoints (Cloudflare Container + RO Lazy FUSE + Kernel OverlayFS) ----
 
   async bootOrReuseVm(req: BootVmInput): Promise<CamelFsVmInfo> {
-    this.requireLineage();
     const requestedAt = Date.now();
+    // Before anything else: a refused boot leaves nothing behind, and the API retries it (transfer-window.ts).
+    if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "bootOrReuseVm");
+    this.requireLineage();
     const info = await this.asRefBoot((req.ref ?? "").trim() || DEFAULT_REF, () => this.bootOrReuseVmOnRef(req, requestedAt));
     return { ...info, serverMs: Date.now() - requestedAt };
   }
@@ -2389,6 +2410,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const meta = this.requireLineage();
     const refName = (req.ref ?? "").trim() || DEFAULT_REF;
     const holder = (req.holder ?? "").trim() || "default";
+    const activation = activationOf(this.activation, requestedAt);
     const vcpus = req.vcpus && req.vcpus > 0 ? req.vcpus : 2;
     const memoryMiB = req.memoryMiB && req.memoryMiB > 0 ? req.memoryMiB : 2048;
     const idleTimeoutS = req.idleTimeoutS && req.idleTimeoutS > 0 ? req.idleTimeoutS : 300;
@@ -2453,7 +2475,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           );
           await this.scheduleReapAlarm();
           lap("reuseMs");
-          logVmBoot(this.env, { vmId: existing.vm_id, tenantId: meta.tenant_id, holder }, marks, Date.now() - requestedAt);
+          logVmBoot(this.env, { vmId: existing.vm_id, tenantId: meta.tenant_id, holder, activation }, marks, Date.now() - requestedAt);
           return {
             vmId: existing.vm_id,
             lineage: meta.lineage,
@@ -2521,7 +2543,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         const release = async () => {
           const d = await attempt.done;
           if (why === "stalled" && d.started.status === "rejected") {
-            logVmBootFailed(this.env, { vmId: d.vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, d.started.reason);
+            logVmBootFailed(this.env, { vmId: d.vmId, tenantId: meta.tenant_id, holder, activation }, Date.now() - requestedAt, bootFrom, d.started.reason);
           }
           await this.retireVm(d.vmId, {
             tenantId: meta.tenant_id,
@@ -2553,7 +2575,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (admitted.status === "rejected" || started.status === "rejected") {
       // The failure is recorded first: nothing after it (a destroy, the lease release) can keep it from being written.
-      if (started.status === "rejected") logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, started.reason);
+      if (started.status === "rejected") logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder, activation }, Date.now() - requestedAt, bootFrom, started.reason);
       await this.retireVm(vmId, {
         tenantId: meta.tenant_id,
         containerMode: "destroy",
@@ -2603,7 +2625,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
       lap("readmitVmMs");
     } catch (err) {
-      logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, err);
+      logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder, activation }, Date.now() - requestedAt, bootFrom, err);
       await this.retireVm(vmId, {
         tenantId: meta.tenant_id,
         containerMode: "destroy",
@@ -2639,7 +2661,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       bootActiveIdleS,
     );
     await this.scheduleReapAlarm();
-    logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder }, marks, Date.now() - requestedAt, kind, bootFrom);
+    logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder, activation }, marks, Date.now() - requestedAt, kind, bootFrom);
 
     return {
       vmId,
@@ -2878,6 +2900,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   async execVm(vmId: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult> {
     const calledAt = Date.now();
+    if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "execVm");
     this.requireLineage();
     const execId = (req.execId ?? "").trim() || randomId("exec");
 

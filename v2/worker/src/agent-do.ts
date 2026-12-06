@@ -25,6 +25,7 @@ import * as schedules from "./agent/schedules.ts";
 import * as storage from "./agent/storage.ts";
 import * as workflows from "./agent/workflows.ts";
 import * as workspace from "./agent/workspace.ts";
+import { claimIsolateFirst } from "./lib/isolate-first.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
 export { getAgentStub, type WorkspaceSetupStep, type WorkspaceSetupResult, type OpsHealthRun } from "./agent/shared.ts";
@@ -34,6 +35,8 @@ function agent(self: AgentDO): Agent {
 }
 
 export class AgentDO extends DurableObject<Env> {
+  /** lib/isolate-first.ts: counted so a camelFS object in an isolate this object warmed is not reported cold. */
+  protected readonly claimedIsolateFirst = claimIsolateFirst();
   private static readonly MAINTENANCE_FAILURE_BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000] as const;
   private static readonly MAINTENANCE_MAX_FAILURES = 5;
   private sqlReady = false;

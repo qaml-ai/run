@@ -23,6 +23,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../../types.ts";
 import { decodeCursor, encodeCursor, encodeOffset } from "./cursor.ts";
+import { claimIsolateFirst } from "../../lib/isolate-first.ts";
 
 export { decodeCursor, decodeToken, encodeCursor, encodeOffset } from "./cursor.ts";
 
@@ -224,6 +225,8 @@ const RECORD_COLS = "r.seq, r.record_id, r.strategy_id, r.namespace, r.text, r.m
 interface QueryStats { rowsRead: number; rowsReturned: number; bytes: number }
 
 export class AgentCoreDO extends DurableObject<Env> {
+  /** lib/isolate-first.ts: counted so a camelFS object in an isolate this object warmed is not reported cold. */
+  protected readonly claimedIsolateFirst = claimIsolateFirst();
   private readonly sql: SqlStorage;
   private schemaReady = false;
   private alarmArmed = false;

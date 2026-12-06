@@ -81,6 +81,8 @@ export const API_ERROR_CODES = {
   browser_url_blocked: { status: 400 },
   browser_wait_timeout: { status: 504, retryable: true },
   builtin_unavailable: { status: 400 },
+  /** A camelFS object woken on a Worker version without its DO bindings (a script transfer; camelfs/transfer-window.ts). */
+  camelfs_binding_pending: { status: 503, retryable: true },
   camelfs_not_configured: { status: 503 },
   camelfs_response_too_large: { status: 502 },
   camelfs_timeout: { status: 504, retryable: true },

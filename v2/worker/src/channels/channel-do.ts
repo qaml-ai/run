@@ -27,6 +27,7 @@ export { getChannelStub } from "./stub.ts";
 import { configChanges, framePrompt, pairingCodeIn, readInboundFile } from "./channel-do-pure.ts";
 import { outboxBackoffMs } from "../lib/retry-schedules.ts";
 import { createKeyedSerializer } from "../lib/reliable.ts";
+import { claimIsolateFirst } from "../lib/isolate-first.ts";
 
 /**
  * ChannelDO: one per channel (named by the channel id), hibernating between messages.
@@ -125,6 +126,8 @@ interface OutboxPartJson {
 }
 
 export class ChannelDO extends DurableObject<Env> {
+  /** lib/isolate-first.ts: counted so a camelFS object in an isolate this object warmed is not reported cold. */
+  protected readonly claimedIsolateFirst = claimIsolateFirst();
   private sqlReady = false;
   private cfg: ChannelRuntimeConfig | null = null;
   private secretsCache: { key: string; credentials: Record<string, string>; webhookSecret: string } | null = null;

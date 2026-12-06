@@ -27,6 +27,7 @@ import * as ops from "./tenant/ops.ts";
 import * as repos from "./tenant/repos.ts";
 import * as runtime from "./tenant/runtime.ts";
 import * as voice from "./tenant/voice.ts";
+import { claimIsolateFirst } from "./lib/isolate-first.ts";
 
 export { getTenantStub } from "./tenant-rpc.ts";
 export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type WebhookView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
@@ -39,6 +40,8 @@ function tenant(self: TenantDO): Tenant {
 }
 
 export class TenantDO extends DurableObject<Env> {
+  /** lib/isolate-first.ts: counted so a camelFS object in an isolate this object warmed is not reported cold. */
+  protected readonly claimedIsolateFirst = claimIsolateFirst();
   private readonly autoTopUp = new AutoTopUp(this.env, this.ctx.storage, () => this.requireProfile(),
     () => this.getMonthSpendUsd(), async time => {
       // An existing attempt already owns its job. Restore a lost lookup without pulling a retry forward.
