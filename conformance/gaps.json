@@ -70,13 +70,6 @@
       "cases": [
         "beta.deployments.list#list-request-options-and-params-are-passed-correctly"
       ]
-    },
-    {
-      "kind": "camelrun",
-      "reason": "Downloading a skill version: camelRun keeps a skill's files as a /v2 skill (GET /v2/skills/<slug>).",
-      "cases": [
-        "beta.skills.versions.download"
-      ]
     }
   ],
   "openai": [

@@ -5,12 +5,12 @@
     "version": "1.17.0"
   },
   "openai": {
-    "pass": 72,
+    "pass": 74,
     "sdk": "openai",
     "version": "7.69.0"
   },
   "terraform": {
-    "pass": 37,
+    "pass": 38,
     "sdk": "anthropics/anthropic",
     "version": "0.1.0"
   }
