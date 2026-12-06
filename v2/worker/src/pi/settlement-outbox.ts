@@ -1,8 +1,9 @@
 import { logSettlementFailure, type SettleUsageInput } from "../settlement.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import type { Env } from "../types.ts";
-import { accrueAgentTime, calculateAgentTimeCostUsd, calculateVmCostUsd, concreteModelId } from "./models.ts";
+import { accrueAgentTime, calculateAgentTimeCostUsd, calculateVmCostUsd } from "./models.ts";
+import { concreteModelId } from "../model-ids.ts";
 
 /**
  * AgentDO settlement outbox.

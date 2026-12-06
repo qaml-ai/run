@@ -3,22 +3,22 @@ import { withFundingReport } from "./funding-guard.ts";
 import { randomId } from "./crypto.ts";
 import {
   calculateCostUsd,
-  concreteModelId,
   isReasoningModel,
-  parsePiModelRef,
   assertPlatformModelPriced,
   assertModelCostResolved,
   owePendingModelCost,
   resolveTenantByokProvider,
   streamPiModel,
 } from "./pi/models.ts";
+import { concreteModelId, parsePiModelRef } from "./model-ids.ts";
 import { canonicalJevModel, classifyWithJev, decisionModelSpec, type JevResult } from "./decision-classifiers.ts";
 import { modelErrorFromProvider } from "./pi/provider-errors.ts";
 import { assertMockModelAllowed } from "./lib/runtime-env.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
 import { settleUsageNow } from "./settlement.ts";
-import { assertModelNotRetired } from "./model-availability.ts";
-import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
+import { assertModelNotRetired } from "./model-ids.ts";
+import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, estimateTokens, extractApiError, type Env, type ProviderCredentials } from "./types.ts";
 
 /** TypeSafe Jev 1.14 on OpenRouter's System One API: the fixed default (see decision-classifiers.ts). */

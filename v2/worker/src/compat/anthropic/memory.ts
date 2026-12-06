@@ -23,7 +23,7 @@ import { Buffer } from "node:buffer";
 import { CamelFsClient } from "../../camelfs.ts";
 import { normalizeRelPath } from "../../camelfs/objects.ts";
 import { deniesWrite, normalizeWorkspaceAccess, type WorkspaceAccess } from "../../lib/workspace-access.ts";
-import { getTenantStub } from "../../tenant-do.ts";
+import { getTenantStub } from "../../tenant-rpc.ts";
 import type { Env } from "../../types.ts";
 import { CompatError, invalid, notFound, notSupported } from "./errors.ts";
 

@@ -1,7 +1,7 @@
-import { getAgentStub } from "../agent-do.ts";
+import { getAgentStub } from "../agent/shared.ts";
 import { openSecret, vaultSecret } from "../crypto.ts";
 import { ApiError, extractApiError, type ChannelWebhookSettings, type Env, type QueueMessagePayload } from "../types.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { endUserAgentKey, ensureChannelAgent, legacyAgentKey } from "./agents.ts";
 import { httpDeliveryKey, parseHttpInbound, verifyChannelSignature } from "./adapters/http.ts";
 import type { ChannelOrigin, ChannelRuntimeConfig } from "./types.ts";

@@ -7,13 +7,14 @@ import { AssistantEntry, CompactionEntry, ToolResultEntry, type Cursor, type Ent
 import { CamelFsClient } from "../camelfs.ts";
 import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { randomId } from "../crypto.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, DEFAULT_COMPACT_ON_IDLE_KEEP_RECENT_TOKENS, type AgentConfig } from "../types.ts";
 import type { BillingUsageEvent } from "./extensions.ts";
 import { estimateRequestTokens } from "./bounded-compaction.ts";
 import { cleanMemoryDoc, DREAM_SYSTEM_PROMPT, dreamChunkBudgetChars, dreamChunks, dreamItemLine, dreamUserPrompt } from "./dream-core.ts";
 import { isUserContentEntry, mapPiHistoryMessage, unwrapCompactionSummary, wrapCompactionSummary } from "./migrate.ts";
-import { completePiModel, getModelContextWindow, parsePiModelRef, prefetchedCredentialsFor } from "./models.ts";
+import { completePiModel, getModelContextWindow, prefetchedCredentialsFor } from "./models.ts";
+import { parsePiModelRef } from "../model-ids.ts";
 import { BG } from "./engine-shared.ts";
 
 /** Chunks (model requests) one dream folds at most; the rest of the history waits for the next pass. */

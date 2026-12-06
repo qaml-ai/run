@@ -6,14 +6,14 @@ import type { AssistantMessage, TextContent, ToolCall } from "@earendil-works/pi
 import { AssistantEntry, CompactionEntry, LiveDoc, ROOT_CONVERSATION_ID, ToolResultEntry, type EntryId, type EntryRecord, type LiveState } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { logSettlementFailure } from "../settlement.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type RunErrorShape, type RunUsage, type ToolCallSummary } from "../types.ts";
 import { buildOutputGrade, normalizeOutputSchemaRetries, countCorrections, parseStructuredAnswer, type OutputGrade } from "./output-grader.ts";
 import { readRunOutcome } from "./run-outcome.ts";
 import { ackRunReport, peekRunReport } from "./run-report-outbox.ts";
 import { enqueueSettlement, reconcileUnsettledRuns } from "./settlement-outbox.ts";
 import { CamelRunUserEntry } from "./migrate.ts";
-import { concreteModelId } from "./models.ts";
+import { concreteModelId } from "../model-ids.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
 import { type ActiveRunRow, type ActiveRunTracker, BG, type RunProgressEvent } from "./engine-shared.ts";
 import { hasModelOutput, markRunSpeed } from "./run-speed.ts";

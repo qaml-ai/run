@@ -1,9 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
 import { configJsonNeedsSealing, sealConfigJson } from "../lib/tool-header-seal.ts";
-import { getAgentStub } from "../agent-do.ts";
+import { getAgentStub } from "../agent/shared.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { openSecret, randomId, vaultSecret } from "../crypto.ts";
-import { getTenantStub } from "../tenant-do.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, extractApiError, type Env, type QueueMessagePayload, type RunFile, type RunRecord } from "../types.ts";
 import { adapterAgentKey, ensureChannelAgent } from "./agents.ts";
 import { processHttpInbound } from "./http-inbound.ts";

@@ -1,8 +1,9 @@
-import { getAgentStub } from "./agent-do.ts";
+import { getAgentStub } from "./agent/shared.ts";
 import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { getTenantStub, CONSOLE_ACCOUNTS_DO_NAME, type ChannelAdapterRecord, type ChannelView } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, type ChannelAdapterRecord, type ChannelView } from "./tenant/shared.ts";
 import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings, type Env } from "./types.ts";
 import { adapterAgentKey, ensureChannelAgent } from "./channels/agents.ts";
 import { getChannelStub } from "./channels/stub.ts";

@@ -1,5 +1,5 @@
-import { getAgentStub } from "./agent-do.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { getAgentStub } from "./agent/shared.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import type { Env, RunRecord, StartRunHints } from "./types.ts";
 
 /** What `TenantDO.authorizeAndPrepareRun` returns that a run start needs. */

@@ -18,7 +18,7 @@
 import type { WorkflowEvent, WorkflowStep, WorkflowStepConfig } from "cloudflare:workers";
 import { NonRetryableError } from "cloudflare:workflows";
 import { DurableWorkflow } from "../../lib/durable-workflow.ts";
-import { getTenantStub } from "../../tenant-do.ts";
+import { getTenantStub } from "../../tenant-rpc.ts";
 import { isMissingRpcMethod } from "../../tenant-rpc.ts";
 import type { Env } from "../../types.ts";
 import {

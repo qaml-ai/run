@@ -1,5 +1,6 @@
 import { bytesToHex } from "../crypto.ts";
-import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub } from "../tenant-do.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME } from "../tenant/shared.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type Env } from "../types.ts";
 import { getChannelStub } from "./stub.ts";
 
