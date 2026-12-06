@@ -90,10 +90,9 @@ or affected-tests-only runs for small fixes) is the remaining lever.
 
 ## Repository settings
 
-State on 2026-12-06: steps 1, 2 and 4 are done. Step 3 is blocked by the **organization** setting "Allow GitHub
-Actions to create and approve pull requests" (off for `qaml-ai`; the repository call answers 409). Until an org owner
-turns it on, the revert and break-glass sync PRs fall back to an issue with a compare link, and a human opens the
-PR from it. Turning it on affects every repository in the organization.
+State on 2026-12-06: all four steps are done. The organization setting "Allow GitHub Actions to create and approve
+pull requests" was turned on for `qaml-ai` (it affects every repository in the organization), then the repository
+setting in step 3.
 
 Made by a repository admin when this is rolled out (an agent does not change repository settings):
 
