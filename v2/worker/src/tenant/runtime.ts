@@ -8,10 +8,11 @@ import { foldAgentKey } from "../lib/agent-key-prefix.ts";
 import type { AlarmJob, AlarmJobOutcome } from "../lib/alarm-jobs.ts";
 import { abuseAlarm } from "./abuse.ts";
 import { readProfileOrNull } from "./accounts.ts";
+import { drainTenantWebhookOutbox } from "./cma-webhooks.ts";
 import { adoptLegacyAutomationSchedules, fireCompatTimers } from "./compat.ts";
 import { resolvePendingCosts } from "./ledger.ts";
 import { ensureOpsAggregates } from "./ops.ts";
-import { TENANT_ABUSE_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, type TenantAlarmJobId } from "./shared.ts";
+import { TENANT_ABUSE_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
 
 /** Adds any missing columns to `table` in one `PRAGMA table_info`, returning the column names that were added. */
 export function ensureColumns(
@@ -384,6 +385,15 @@ export function ensureSql(t: Tenant): void {
         key TEXT PRIMARY KEY,
         last_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS tenant_webhook_deliveries (
+        id TEXT PRIMARY KEY,
+        message_json TEXT NOT NULL,
+        next_attempt_at INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        required INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_tenant_webhook_deliveries_due ON tenant_webhook_deliveries(next_attempt_at);
     `);
   ensureOpsAggregates(t);
   t.schemaReady = true;
@@ -467,6 +477,7 @@ export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutc
     else if (id === AUTO_TOP_UP_JOB) next = await t.autoTopUp.run();
     else if(id===TENANT_PENDING_COSTS_JOB) next=await resolvePendingCosts(t);
     else if(id===TENANT_COMPAT_TIMERS_JOB) next=await fireCompatTimers(t);
+    else if(id===TENANT_WEBHOOK_OUTBOX_JOB) next=await drainTenantWebhookOutbox(t);
     else {
       console.error(JSON.stringify({ event: "tenant_alarm_job_unknown", jobId: job.id, fn: job.fn }));
       next=null;
