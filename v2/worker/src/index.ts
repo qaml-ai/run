@@ -37,6 +37,7 @@ import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeHistoryStoreIds, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
 import { attachAgentToHistoryStore } from "./history-stores.ts";
+import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerHistoryStoreRoutes } from "./history-store-routes.ts";
 import { registerMemoryStoreRoutes } from "./memory-store-routes.ts";
 import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
@@ -835,6 +836,9 @@ registerMemoryStoreRoutes(app, tenantRoute);
 
 // ---- 1d. Core History Stores (`/v2/history-stores`) ----
 registerHistoryStoreRoutes(app, tenantRoute);
+
+// ---- 1e. Core Dream Jobs (`/v2/dreams`) ----
+registerDreamRoutes(app, tenantRoute);
 
 // ---- 2. Repos (`/v2/repos`) ----
 

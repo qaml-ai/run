@@ -136,6 +136,7 @@ import {
 import * as memory from "./memory.ts";
 import * as github from "./github.ts";
 import { emitCmaWebhooksLater, type CmaWebhookEvent } from "./webhook-events.ts";
+import { registerCmaDreamRoutes } from "./dreams.ts";
 import { registerCmaWebhookRoutes } from "./webhook-routes.ts";
 import { getModel, listModels, organizationIdFor, ORGANIZATION_HEADER, WORKSPACE_HEADER, workspaceIdFor } from "./identity.ts";
 import { archiveAgentDeployments, registerDeploymentRoutes } from "./deployments.ts";
@@ -3512,6 +3513,23 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
 
   registerVaultRoutes(app, { route, READ, WRITE, readJson: (c) => readJson(c), limitParam, pageParam, boolParam });
   registerCmaWebhookRoutes(app, { route, ADMIN: IMPORT, readJson: (c) => readJson(c) });
+  registerCmaDreamRoutes(app, {
+    route,
+    READ,
+    WRITE,
+    readJson: (c) => readJson(c),
+    limitParam,
+    pageParam,
+    boolParam,
+    mapModel: async (cma, modelId) => {
+      assertManagedModelNotRetired(modelId);
+      return camelModelFor(modelId, await modelRoute(cma as Cma));
+    },
+    resolveSessionAgentId: async (cma, sessionId) => {
+      const doc = (await (cma as Cma).tenant.compatGet(NS_SESSION, sessionId)) as SessionDoc | null;
+      return typeof doc?.camelAgentId === "string" ? doc.camelAgentId : null;
+    },
+  });
   // Memory stores (`memory.ts`): camelFS repos with Managed Agents' store, memory and version objects.
   app.use("/v1/memory_stores", memoryBetaGuard);
   app.use("/v1/memory_stores/*", memoryBetaGuard);

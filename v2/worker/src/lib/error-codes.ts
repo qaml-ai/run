@@ -143,6 +143,7 @@ export const API_ERROR_CODES = {
   do_update_pending: { status: 503, retryable: true },
   dream_empty: { status: 502 },
   dream_model_window_unknown: { status: 502 },
+  dream_not_found: { status: 404 },
   duplicate_request: { status: 409 },
   durable_task_class_not_registered: { status: 503 },
   durable_task_do_not_configured: { status: 503 },
