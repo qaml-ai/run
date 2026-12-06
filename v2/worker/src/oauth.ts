@@ -38,7 +38,7 @@ import {
   resolveOAuthAuthorizeIssuer,
 } from "./oauth-issuer.ts";
 import { mapWithConcurrency, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import type { Env } from "./types.ts";
 
 export {

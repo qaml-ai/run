@@ -15,7 +15,7 @@ import type { VmSize } from "../../lib/vm-size.ts";
 import { canonicalDomain, domainEntryProblem, pickUserLocation, validTimeZone, type WebToolsPolicy } from "../../lib/web-tool-policy.ts";
 import type { McpServerSpec, RunRecord, RunUsage } from "../../types.ts";
 import { invalid, unsupported } from "./errors.ts";
-import { modelRetiredError, modelRetirement } from "../../model-catalog-data.ts";
+import { modelRetiredError, modelRetirement } from "../../model-ids.ts";
 
 export type Json = Record<string, unknown>;
 

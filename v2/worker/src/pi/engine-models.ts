@@ -13,7 +13,8 @@ import { agentChangeFingerprint as computeAgentChangeFingerprint, buildAgentChan
 import { createCloudflareImageProcessor } from "./camelfs-env.ts";
 import { persistPiImage, storedPiImage } from "./image-storage.ts";
 import { importLegacyTranscriptToPi, type ImportedEntryMeta, type LegacyCompactionRow } from "./migrate.ts";
-import { buildPiModels, agentThinkingLevel, parsePiModelRef, prefetchedCredentialsFor, resolveTenantByokProvider } from "./models.ts";
+import { buildPiModels, agentThinkingLevel, prefetchedCredentialsFor, resolveTenantByokProvider } from "./models.ts";
+import { parsePiModelRef } from "../model-ids.ts";
 import { type ActiveRunTracker, BG } from "./engine-shared.ts";
 
 export async function ensureStarted(t: Engine): Promise<void> {

@@ -105,7 +105,8 @@ import type {
 import { createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
-import { concreteModelId, responseCost, wasReasoningRetried } from "./models.ts";
+import { responseCost, wasReasoningRetried } from "./models.ts";
+import { concreteModelId } from "../model-ids.ts";
 import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
 
 function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {

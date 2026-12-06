@@ -3,26 +3,8 @@
 // not present in `@earendil-works/pi-ai` live in static data below.
 
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { AMAZON_BEDROCK_MODELS } from "@earendil-works/pi-ai/providers/amazon-bedrock.models";
-import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
-import { AZURE_MODELS } from "@earendil-works/pi-ai/providers/azure.models";
-import { BASETEN_MODELS } from "@earendil-works/pi-ai/providers/baseten.models";
-import { CEREBRAS_MODELS } from "@earendil-works/pi-ai/providers/cerebras.models";
-import { DEEPSEEK_MODELS } from "@earendil-works/pi-ai/providers/deepseek.models";
-import { FIREWORKS_MODELS } from "@earendil-works/pi-ai/providers/fireworks.models";
-import { GOOGLE_MODELS } from "@earendil-works/pi-ai/providers/google.models";
-import { GROQ_MODELS } from "@earendil-works/pi-ai/providers/groq.models";
-import { HUGGINGFACE_MODELS } from "@earendil-works/pi-ai/providers/huggingface.models";
-import { MINIMAX_MODELS } from "@earendil-works/pi-ai/providers/minimax.models";
-import { MISTRAL_MODELS } from "@earendil-works/pi-ai/providers/mistral.models";
-import { MOONSHOTAI_MODELS } from "@earendil-works/pi-ai/providers/moonshotai.models";
-import { NVIDIA_MODELS } from "@earendil-works/pi-ai/providers/nvidia.models";
-import { OPENAI_CODEX_MODELS } from "@earendil-works/pi-ai/providers/openai-codex.models";
-import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
-import { TOGETHER_MODELS } from "@earendil-works/pi-ai/providers/together.models";
-import { XAI_MODELS } from "@earendil-works/pi-ai/providers/xai.models";
-import { ZAI_MODELS } from "@earendil-works/pi-ai/providers/zai.models";
-import { ApiError } from "./types.ts";
+import { lazy } from "./lib/lazy.ts";
+import { PI_AI_CATALOG_ROWS, PI_AI_THINKING_LEVEL_MAPS } from "./pi-ai-catalog.generated.ts";
 
 export interface ModelCostTier {
   inputTokensAbove: number;
@@ -52,7 +34,11 @@ export interface V2ModelCatalogEntry {
 }
 
 type CompactTier = readonly [above: number, input: number, output: number, cacheRead: number, cacheWrite: number];
-type CompactModelRow = readonly [
+/**
+ * One model as a tuple: OpenRouter's table below and pi-ai's catalogs (pi-ai-catalog.generated.ts, written by
+ * scripts/gen-pi-ai-catalog.mjs) are stored this way, ~7x smaller in the bundle than pi-ai's provider JSON.
+ */
+export type CompactModelRow = readonly [
   provider: string,
   modelId: string,
   reasoning: 0 | 1,
@@ -64,29 +50,6 @@ type CompactModelRow = readonly [
   cacheRead?: number,
   cacheWrite?: number,
   tiers?: readonly CompactTier[],
-];
-
-const PI_AI_PROVIDER_CATALOGS: ReadonlyArray<readonly [provider: string, models: Record<string, Model<Api>>]> = [
-  ["openai", OPENAI_MODELS],
-  ["anthropic", ANTHROPIC_MODELS],
-  ["gemini", GOOGLE_MODELS],
-  ["xai", XAI_MODELS],
-  ["azure", AZURE_MODELS],
-  ["openai-codex", OPENAI_CODEX_MODELS],
-  ["deepseek", DEEPSEEK_MODELS],
-  ["groq", GROQ_MODELS],
-  ["mistral", MISTRAL_MODELS],
-  ["together", TOGETHER_MODELS],
-  ["fireworks", FIREWORKS_MODELS],
-  ["cerebras", CEREBRAS_MODELS],
-  ["moonshotai", MOONSHOTAI_MODELS],
-  ["minimax", MINIMAX_MODELS],
-  ["zai", ZAI_MODELS],
-  ["baseten", BASETEN_MODELS],
-  ["nvidia", NVIDIA_MODELS],
-  ["huggingface", HUGGINGFACE_MODELS],
-  // A tenant's own Bedrock key (BYOK): its models' windows and inputs come from pi-ai's catalog, never guessed.
-  ["amazon-bedrock", AMAZON_BEDROCK_MODELS],
 ];
 
 // Custom/legacy non-pi-ai entries + compact OpenRouter table (avoids 307 KiB openrouter.json bundle bloat).
@@ -495,108 +458,16 @@ const STATIC_CATALOG_ROWS: readonly CompactModelRow[] = [
   ["openrouter","z-ai/glm-5v-turbo",1,202752,131072,1,1.2,4,0.24],
 ];
 
-/**
- * A model its provider has retired: requests to it fail at the provider (Anthropic answers 404 `not_found_error`).
- * Its catalog row stays, so usage already recorded on it keeps its price; nothing new runs on it. A run, session,
- * agent, definition, default model or import naming it is refused with `400 model_retired`, which names
- * `replacement`. camelRun never runs `replacement` (or anything else) in its place: the caller changes the model.
- */
-export interface ModelRetirement {
-  /** Catalog id, `provider/modelId`. */
-  id: string;
-  /** The provider's name for it, for messages. */
-  name: string;
-  /** The day the provider stopped serving it (YYYY-MM-DD). */
-  retiredOn: string;
-  /** The model to move to, a catalog id. Only named in errors and listings; never used in place of `id`. */
-  replacement: string;
-  /** Who retired it. */
-  retiredBy: string;
-}
-
-/**
- * Provider retirements, from Anthropic's model deprecations page
- * (https://platform.claude.com/docs/en/about-claude/model-deprecations, checked 2026-12-02). These dates are the
- * Claude API's; Bedrock and Vertex set their own, so `amazon-bedrock/` ids are not listed. The dated ids next to the
- * catalog's aliases are listed too: a tenant's own Anthropic key can name them, and they fail the same way.
- */
-export const PROVIDER_RETIRED_MODELS: readonly ModelRetirement[] = [
-  // Replacement chosen by camelRun (2026-12-02): Haiku 5.5, not the page's Haiku 4.5.
-  ...["claude-3-5-haiku-latest", "claude-3-5-haiku-20241022"].map((modelId) => ({
-    id: `anthropic/${modelId}`, name: "Claude Haiku 3.5", retiredOn: "2026-02-19", replacement: "anthropic/claude-haiku-5-5", retiredBy: "Anthropic",
-  })),
-  ...["claude-sonnet-4-0", "claude-sonnet-4-20250514"].map((modelId) => ({
-    id: `anthropic/${modelId}`, name: "Claude Sonnet 4", retiredOn: "2026-06-15", replacement: "anthropic/claude-sonnet-5-5", retiredBy: "Anthropic",
-  })),
-  ...["claude-sonnet-4-5", "claude-sonnet-4-5-20250929"].map((modelId) => ({
-    id: `anthropic/${modelId}`, name: "Claude Sonnet 4.5", retiredOn: "2026-11-30", replacement: "anthropic/claude-sonnet-5-5", retiredBy: "Anthropic",
-  })),
-];
-
-const RETIRED_BY_ID = new Map(PROVIDER_RETIRED_MODELS.map((r) => [r.id.toLowerCase(), r]));
-
-/** The provider retirement of exactly `provider/modelId` (case-insensitive), if it has one. */
-export function modelRetirement(rawModel: string | null | undefined): ModelRetirement | undefined {
-  return rawModel ? RETIRED_BY_ID.get(rawModel.trim().toLowerCase()) : undefined;
-}
-
-/** The `400 model_retired` error for a retired model: what was retired, by whom, and what to use instead. */
-export function modelRetiredError(retirement: ModelRetirement): ApiError {
-  return new ApiError(
-    400,
-    "model_retired",
-    `${retirement.name} (\`${retirement.id}\`) was retired by ${retirement.retiredBy}; use \`${retirement.replacement}\``,
-    { replacement: retirement.replacement },
-  );
-}
+// Provider retirements live in model-ids.ts (no catalog), so slim modules can check them; re-exported here.
+export { modelRetiredError, modelRetirement, PROVIDER_RETIRED_MODELS, type ModelRetirement } from "./model-ids.ts";
 
 /**
  * pi-ai's per-model thinking-level map (e.g. `off: null` for Claude 5.5, which takes no `thinking: {type:
  * "disabled"}`), by catalog id. Models built from the catalog (buildFallbackModel: Bedrock and the other BYOK
  * providers) carry it, so an unset level sends what pi-ai's own model would: no thinking field where off is null.
  */
-const THINKING_LEVEL_MAPS = new Map<string, NonNullable<Model<Api>["thinkingLevelMap"]>>();
-
 export function catalogThinkingLevelMap(id: string): Model<Api>["thinkingLevelMap"] | undefined {
-  return THINKING_LEVEL_MAPS.get(id.toLowerCase());
-}
-
-function fromPiAiModels(
-  provider: string,
-  models: Record<string, Model<Api>>,
-): V2ModelCatalogEntry[] {
-  const out: V2ModelCatalogEntry[] = [];
-  for (const m of Object.values(models)) {
-    if (m.thinkingLevelMap && !THINKING_LEVEL_MAPS.has(`${provider}/${m.id}`.toLowerCase())) {
-      THINKING_LEVEL_MAPS.set(`${provider}/${m.id}`.toLowerCase(), m.thinkingLevelMap);
-    }
-    const cost: ModelCostSpec = {
-      input: m.cost.input,
-      output: m.cost.output,
-    };
-    if (m.cost.cacheRead > 0) cost.cacheRead = m.cost.cacheRead;
-    if (m.cost.cacheWrite > 0) cost.cacheWrite = m.cost.cacheWrite;
-    if (m.cost.tiers && m.cost.tiers.length > 0) {
-      cost.tiers = m.cost.tiers.map((t) => ({
-        inputTokensAbove: t.inputTokensAbove,
-        input: t.input,
-        output: t.output,
-        ...(t.cacheRead > 0 ? { cacheRead: t.cacheRead } : {}),
-        ...(t.cacheWrite > 0 ? { cacheWrite: t.cacheWrite } : {}),
-      }));
-    }
-    out.push({
-      id: `${provider}/${m.id}`,
-      provider,
-      modelId: m.id,
-      reasoning: Boolean(m.reasoning),
-      contextWindow: m.contextWindow,
-      maxTokens: m.maxTokens,
-      input: m.input.includes("image") ? ["text", "image"] : ["text"],
-      cost,
-    });
-  }
-  return out;
+  return catalog().thinkingLevelMaps.get(id.toLowerCase());
 }
 
 function expandRow(row: CompactModelRow): V2ModelCatalogEntry {
@@ -625,56 +496,68 @@ function expandRow(row: CompactModelRow): V2ModelCatalogEntry {
   };
 }
 
-function buildCatalog(): V2ModelCatalogEntry[] {
-  const entries: V2ModelCatalogEntry[] = [];
-  const seen = new Set<string>();
-  const add = (entry: V2ModelCatalogEntry) => {
-    const key = entry.id.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    entries.push(entry);
-  };
-  for (const [provider, models] of PI_AI_PROVIDER_CATALOGS) {
-    for (const entry of fromPiAiModels(provider, models)) {
-      add(entry);
-    }
-  }
-  for (const row of STATIC_CATALOG_ROWS) {
-    add(expandRow(row));
-  }
-  return entries;
+interface Catalog {
+  entries: V2ModelCatalogEntry[];
+  byId: Map<string, V2ModelCatalogEntry>;
+  thinkingLevelMaps: Map<string, NonNullable<Model<Api>["thinkingLevelMap"]>>;
 }
 
-export const V2_MODEL_CATALOG: V2ModelCatalogEntry[] = buildCatalog();
-
-const CATALOG_BY_ID = new Map<string, V2ModelCatalogEntry>();
-
-for (const entry of V2_MODEL_CATALOG) {
-  CATALOG_BY_ID.set(entry.id.toLowerCase(), entry);
-  if (entry.provider === "gemini") {
-    CATALOG_BY_ID.set(`google/${entry.modelId}`.toLowerCase(), entry);
+/**
+ * Built on first use, not at module load (lib/lazy.ts): pi-ai's rows first, then the static rows; the first row per
+ * id (case-insensitive) wins, so a pi-ai row beats a static one.
+ */
+const catalog = lazy((): Catalog => {
+  const entries: V2ModelCatalogEntry[] = [];
+  const seen = new Set<string>();
+  for (const row of [...PI_AI_CATALOG_ROWS, ...STATIC_CATALOG_ROWS]) {
+    const entry = expandRow(row);
+    const key = entry.id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push(entry);
   }
+  const byId = new Map<string, V2ModelCatalogEntry>();
+  for (const entry of entries) {
+    byId.set(entry.id.toLowerCase(), entry);
+    if (entry.provider === "gemini") {
+      byId.set(`google/${entry.modelId}`.toLowerCase(), entry);
+    }
+  }
+  const thinkingLevelMaps = new Map<string, NonNullable<Model<Api>["thinkingLevelMap"]>>();
+  for (const [map, rows] of PI_AI_THINKING_LEVEL_MAPS) {
+    for (const index of rows) {
+      const [provider, modelId] = PI_AI_CATALOG_ROWS[index]!;
+      thinkingLevelMaps.set(`${provider}/${modelId}`.toLowerCase(), map as NonNullable<Model<Api>["thinkingLevelMap"]>);
+    }
+  }
+  return { entries, byId, thinkingLevelMaps };
+});
+
+/** Every catalog model: pi-ai's (19 providers), then the static rows (retired, custom and OpenRouter). */
+export function v2ModelCatalog(): readonly V2ModelCatalogEntry[] {
+  return catalog().entries;
 }
 
 export function lookupCatalogModel(rawModel: string): V2ModelCatalogEntry | undefined {
   const lower = rawModel.trim().toLowerCase();
   if (!lower) return undefined;
-  const exact = CATALOG_BY_ID.get(lower);
+  const byId = catalog().byId;
+  const exact = byId.get(lower);
   if (exact) return exact;
   // OpenRouter routing variants (`:nitro`, `:floor`, `:online`, `:exacto`) are the same model with a routing
   // preference: priced and sized as their base id. (`:free` and `:batch` are their own rows.)
   const variant = /^(openrouter\/.+):(nitro|floor|online|exacto)$/.exec(lower);
   if (variant) {
-    const base = CATALOG_BY_ID.get(variant[1]!);
+    const base = byId.get(variant[1]!);
     if (base) return base;
   }
   // Explicit alias: ChatGPT sign-in (openai-codex) serves OpenAI's own models, priced and sized as OpenAI lists them.
   if (lower.startsWith("openai-codex/")) {
-    const asOpenAi = CATALOG_BY_ID.get(`openai/${lower.slice("openai-codex/".length)}`);
+    const asOpenAi = byId.get(`openai/${lower.slice("openai-codex/".length)}`);
     if (asOpenAi) return asOpenAi;
   }
   if (lower.startsWith("openai-responses/")) {
-    const asOpenAi = CATALOG_BY_ID.get(`openai/${lower.slice("openai-responses/".length)}`);
+    const asOpenAi = byId.get(`openai/${lower.slice("openai-responses/".length)}`);
     if (asOpenAi) return asOpenAi;
   }
   // Exact provider/id only (plus the explicit google/ and openai-responses/ aliases above): a bare id, or an id under
@@ -685,9 +568,11 @@ export function lookupCatalogModel(rawModel: string): V2ModelCatalogEntry | unde
 /**
  * Anthropic's catalog ids (`claude-opus-5-5`, ...), longest first, for `declaredModelCatalogBase`. Lowercase.
  */
-const ANTHROPIC_CATALOG_IDS: readonly string[] = Object.keys(ANTHROPIC_MODELS)
-  .map((id) => id.toLowerCase())
-  .sort((a, b) => b.length - a.length);
+const anthropicCatalogIds = lazy((): readonly string[] =>
+  PI_AI_CATALOG_ROWS.filter(([provider]) => provider === "anthropic")
+    .map(([, id]) => id.toLowerCase())
+    .sort((a, b) => b.length - a.length),
+);
 
 /**
  * The catalog entry a tenant's declared model inherits its thinking-level map and its undeclared capabilities
@@ -700,8 +585,9 @@ const ANTHROPIC_CATALOG_IDS: readonly string[] = Object.keys(ANTHROPIC_MODELS)
  */
 export function declaredModelCatalogBase(provider: string, modelId: string): V2ModelCatalogEntry | undefined {
   const lower = modelId.trim().toLowerCase();
-  if (!lower || CATALOG_BY_ID.has(`${provider}/${lower}`.toLowerCase())) return undefined;
-  const id = ANTHROPIC_CATALOG_IDS.find((a) => lower.endsWith(`.${a}`) || lower.endsWith(`/${a}`));
+  const byId = catalog().byId;
+  if (!lower || byId.has(`${provider}/${lower}`.toLowerCase())) return undefined;
+  const id = anthropicCatalogIds().find((a) => lower.endsWith(`.${a}`) || lower.endsWith(`/${a}`));
   if (!id) return undefined;
-  return CATALOG_BY_ID.get(`${provider}/anthropic.${id}`.toLowerCase()) ?? CATALOG_BY_ID.get(`anthropic/${id}`);
+  return byId.get(`${provider}/anthropic.${id}`.toLowerCase()) ?? byId.get(`anthropic/${id}`);
 }
