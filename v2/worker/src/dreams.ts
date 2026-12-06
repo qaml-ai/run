@@ -9,7 +9,7 @@
  * Reuses `dream-core.ts` prompts, chunking, budget math, `cleanMemoryDoc`, `DREAM_MAX_CHUNKS`, `completePiModel`,
  * platform credit / BYOK admission, and `settleUsageNow` billing.
  */
-import { getAgentStub } from "./agent-do.ts";
+import { getAgentStub } from "./agent/shared.ts";
 import { randomId } from "./crypto.ts";
 import { withFundingReport } from "./funding-guard.ts";
 import { getHistoryStoreOrNull, listHistoryStoreMembers } from "./history-stores.ts";
@@ -44,7 +44,8 @@ import {
 } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { assertPlatformFunds, requestsDefaultModel } from "./starter-credit.ts";
-import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
+import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
+import type { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type ProviderCredentials } from "./types.ts";
 
 type Json = Record<string, unknown>;

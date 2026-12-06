@@ -17,7 +17,7 @@ type Json = Record<string, unknown>;
 export interface CmaDreamDeps {
   route: (
     scope: string,
-    fn: (c: C, cma: { env: Env; auth: { tenantId: string; keyId?: string; kind: string }; tenant: ReturnType<typeof import("../../tenant-do.ts").getTenantStub> }) => Promise<Response>,
+    fn: (c: C, cma: { env: Env; auth: { tenantId: string; keyId?: string; kind: string }; tenant: ReturnType<typeof import("../../tenant-rpc.ts").getTenantStub> }) => Promise<Response>,
   ) => (c: C) => Promise<Response>;
   READ: string;
   WRITE: string;
