@@ -348,7 +348,7 @@ export function createCamelRunHistoryExtension(options: CamelRunHistoryExtension
 
   return defineExtension({
     name: "camelrun-history",
-    namespace: { name: "history", description: "Search and read conversation history across this agent and attached history stores" },
+    namespace: { name: "history", description: "Search and read this agent's full conversation history" },
     tools: [search as ToolRegistration, read as ToolRegistration, list as ToolRegistration],
     sections: [
       section(
