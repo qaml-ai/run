@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { doStubUrl } from "./helpers/do-stub-hooks.ts";
 import { afterEach, test } from "node:test";
 import { ApiError, type Env } from "../worker/src/types.ts";
 
@@ -15,16 +16,12 @@ const hooks = registerHooks({
         shortCircuit: true,
       };
     }
-    if (specifier.endsWith("/tenant-do.ts") && context.parentURL?.includes("/worker/src/")) {
-      return {
-        url: `data:text/javascript,${encodeURIComponent(`
-          export function getTenantStub(env) { return env.testTenant; }
-          export async function assertByokInfraFunds() {}
-          export function platformCreditReserve() { return null; }
-        `)}`,
-        shortCircuit: true,
-      };
-    }
+    const tenant = doStubUrl("tenant", specifier, context.parentURL, `
+      export function getTenantStub(env) { return env.testTenant; }
+      export async function assertByokInfraFunds() {}
+      export function platformCreditReserve() { return null; }
+    `);
+    if (tenant) return { url: tenant, shortCircuit: true };
     return nextResolve(specifier, context);
   },
 });
