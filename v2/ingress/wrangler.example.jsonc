@@ -1,11 +1,10 @@
 {
   // The edge Worker (console, /ops, OAuth, /mcp and the compat APIs) for a deployment in your own Cloudflare account.
-  // Copy it to wrangler.<yours>.jsonc. Needs ../../console/dist (npm run build:console at the repo root).
+  // Copy it to wrangler.<yours>.jsonc. Needs ../../console/dist (npm run build:console at the repo root), which also
+  // holds the docs it serves (/SKILL.md, /llms-full.txt).
   "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "camelrun-v2-ingress",
   "main": "worker.ts",
-  // The docs it serves (/SKILL.md, /llms-full.txt) are bundled as text modules.
-  "rules": [{ "type": "Text", "globs": ["**/SKILL.md", "**/llms-full.txt"], "fallthrough": true }],
   "minify": true,
   "compatibility_date": "2026-11-05",
   "workers_dev": false,
@@ -29,7 +28,9 @@
     // (AGENT_ADMIN_ACCESS_TEAM = https://<team>.cloudflareaccess.com, AGENT_ADMIN_ACCESS_AUD = the application's AUD tag).
   },
   "services": [
-    { "binding": "V2", "service": "camelrun-v2" }
+    { "binding": "V2", "service": "camelrun-v2" },
+    // /ops/mcp and /ops/scan-login/mcp (ops-mcp/wrangler.example.jsonc; deploy it before the ingress).
+    { "binding": "OPS_MCP", "service": "camelrun-v2-ops-mcp" }
   ],
   "routes": [
     { "pattern": "run.example.com/*", "zone_name": "example.com" }

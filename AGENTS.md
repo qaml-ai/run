@@ -28,8 +28,8 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   `npm run test:v2` (= the v2 suite; root `npm test` runs the same).
 - **CI** (`.github/workflows/ci.yml`): `checks` (typecheck, UI tests, `scripts/ci` tests), `v2-build` (gofmt/vet/go test, console
   build, typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 4 shards), `conformance` and the `ci`
-  gate that requires all of them. Docs-only changes skip the heavy jobs except when they change an ingress text module
-  (`docs/SKILL.md` or `docs/llms-full.txt`).
+  gate that requires all of them. Docs-only changes skip the heavy jobs except when they change an onboarding document the
+  ingress serves from `console/dist` (`docs/SKILL.md` or `docs/llms-full.txt`).
 - **Vendor conformance** (`conformance/`, `docs/compatibility.md`): the `@anthropic-ai/sdk` and `openai` SDKs' own
   generated tests, and Anthropic's Terraform provider acceptance tests, run against a local Worker. CI fails when a
   vendor's pass count drops below `conformance/baseline.json`; the baseline only goes up (`npm run check -- --raise`

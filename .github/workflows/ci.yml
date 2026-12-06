@@ -137,6 +137,7 @@ jobs:
           npm run check:config
           npm run build:worker
           npm run build:ingress
+          npm run build:ops-mcp
           npm run build:svg-renderer
           npm run build:codemode-sandbox
           npm run build:self-host

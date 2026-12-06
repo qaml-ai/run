@@ -41,6 +41,7 @@ const byName = new Map(settings.map((s) => [s.name, s]));
 const SOURCES: Record<string, string[]> = {
   api: ["worker/src"],
   ingress: ["ingress"],
+  "ops-mcp": ["ops-mcp"],
   "svg-renderer": ["svg-renderer"],
   "codemode-sandbox": ["codemode-sandbox/src"],
   "scan-login-edge": ["scan-login-edge"],
@@ -137,7 +138,7 @@ export function declaredNames(config: Record<string, unknown>, file: string): { 
   return { vars, bindings };
 }
 
-const CONFIG_DIRS = ["worker", "ingress", "svg-renderer", "codemode-sandbox", "scan-login-edge", "self-host"];
+const CONFIG_DIRS = ["worker", "ingress", "ops-mcp", "svg-renderer", "codemode-sandbox", "scan-login-edge", "self-host"];
 const configs = CONFIG_DIRS.flatMap((dir) =>
   readdirSync(join(v2, dir))
     .filter((f) => /^wrangler.*\.jsonc?$/.test(f))
@@ -216,6 +217,7 @@ describe("example configs (wrangler.example.jsonc) match production", () => {
   const pairs = [
     ["worker/wrangler.example.jsonc", "worker/wrangler.production.jsonc"],
     ["ingress/wrangler.example.jsonc", "ingress/wrangler.jsonc"],
+    ["ops-mcp/wrangler.example.jsonc", "ops-mcp/wrangler.jsonc"],
     ["svg-renderer/wrangler.example.jsonc", "svg-renderer/wrangler.jsonc"],
     ["codemode-sandbox/wrangler.example.jsonc", "codemode-sandbox/wrangler.jsonc"],
   ] as const;

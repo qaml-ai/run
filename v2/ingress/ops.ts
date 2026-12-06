@@ -3,7 +3,8 @@
  * - Serves the restored Vite `admin.html` SPA via `env.ASSETS` with `<meta name="admin-base" content="/ops">`
  * - Proxies `/ops/api/*` -> `/v2/admin/ops/*` on `env.V2`, injecting `X-Admin-Key: env.ADMIN_SECRET`
  *   and `X-Ops-Viewer: <operator>`
- * - Serves reports and explicit abuse-control actions over stateless MCP at `/ops/mcp`
+ * - Serves reports and explicit abuse-control actions over stateless MCP at `/ops/mcp`: authorized here, then
+ *   handed to camelrun-v2-ops-mcp over the `OPS_MCP` service binding (ops-mcp/rpc.ts)
  * - Enforces STRICT operator access control (NEVER public):
  *   1. Valid Cloudflare Access RS256 JWT (`Cf-Access-Jwt-Assertion` verified against
  *      `AGENT_ADMIN_ACCESS_TEAM` + `AGENT_ADMIN_ACCESS_AUD`, matching `Cf-Access-Authenticated-User-Email`), OR
@@ -22,7 +23,7 @@ import {
   resolveSafeProxyTarget,
   type ConsoleEnv,
 } from "./console.ts";
-import { handleOpsMcpRequest } from "./ops-mcp.ts";
+import type { OpsMcpService } from "../ops-mcp/rpc.ts";
 
 export interface OpsEnv extends ConsoleEnv {
   OPS_ALLOWED_EMAILS?: string;
@@ -32,6 +33,8 @@ export interface OpsEnv extends ConsoleEnv {
   OPS_ALLOWED_EMAIL_DOMAINS?: string;
   AGENT_ADMIN_ACCESS_TEAM?: string;
   AGENT_ADMIN_ACCESS_AUD?: string;
+  /** Service binding to camelrun-v2-ops-mcp, which serves the MCP protocol for `/ops/mcp`. */
+  OPS_MCP?: OpsMcpService;
 }
 
 const COOKIE_NAME = "cr_console";
@@ -411,8 +414,21 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
     }
     // Reading MCP reports remains available without a browser CSRF header. Tools which
     // change state separately check this capability before dispatching any mutation.
-    if (isMcp) return handleOpsMcpRequest(request, env, auth.viewer,
-      auth.method === "admin_key" || auth.method === "oauth" || isSameOriginMutation(request, url));
+    if (isMcp) {
+      if (!env.OPS_MCP) {
+        return Response.json({ error: "ops_mcp_unconfigured" }, { status: 503, headers: { "Cache-Control": "no-store" } });
+      }
+      try {
+        return await env.OPS_MCP.opsMcp(request, {
+          viewer: auth.viewer,
+          canMutate: auth.method === "admin_key" || auth.method === "oauth" || isSameOriginMutation(request, url),
+          adminKey: env.ADMIN_SECRET,
+        });
+      } catch {
+        // The binding failed (not deployed, or an exception in the MCP Worker). Its message may carry credentials.
+        return Response.json({ error: "ops_mcp_unavailable" }, { status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "5" } });
+      }
+    }
     const isRead = request.method === "GET" || request.method === "HEAD";
     if (!isRead && auth.method !== "admin_key" && !isSameOriginMutation(request, url)) {
       return Response.json(
