@@ -7,11 +7,11 @@
    "tag": "sdk-v1.17.0",
    "commit": "e63850c48d2718df49897f5767f754b91d3d45c2",
    "totals": {
-    "pass": 149,
+    "pass": 150,
     "fail": 0,
-    "unsupported": 51,
+    "unsupported": 50,
     "total": 200,
-    "percent": 74.5
+    "percent": 75
    },
    "resources": {
     "agents": {
@@ -64,11 +64,11 @@
      "percent": 0
     },
     "files": {
-     "pass": 8,
+     "pass": 9,
      "fail": 0,
-     "unsupported": 1,
+     "unsupported": 0,
      "total": 9,
-     "percent": 88.9
+     "percent": 100
     },
     "memory_stores": {
      "pass": 11,
@@ -953,8 +953,7 @@
      "resource": "files",
      "file": "tests/api-resources/beta/files.test.ts",
      "test": "download: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "not testable here: Only files an agent wrote can be downloaded (at Anthropic too); the mock model writes none. (400 invalid_request_error: File `<id>` is not downloadable: only files the agent creates can be downloaded, as at Anthropic)",
+     "status": "pass",
      "substitutions": [
       "arg: file_id → <file>",
       "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
@@ -2486,11 +2485,11 @@
    "tag": "v7.69.0",
    "commit": "2609a51c1d663468619248d7e0b6d372939bd29f",
    "totals": {
-    "pass": 74,
+    "pass": 85,
     "fail": 0,
-    "unsupported": 14,
+    "unsupported": 3,
     "total": 88,
-    "percent": 84.1
+    "percent": 96.6
    },
    "resources": {
     "agents": {
@@ -2543,11 +2542,11 @@
      "percent": 100
     },
     "sessions.artifacts": {
-     "pass": 2,
+     "pass": 5,
      "fail": 0,
-     "unsupported": 3,
+     "unsupported": 0,
      "total": 5,
-     "percent": 40
+     "percent": 100
     },
     "sessions.events": {
      "pass": 4,
@@ -2564,11 +2563,11 @@
      "percent": 100
     },
     "sessions.subagents": {
-     "pass": 2,
+     "pass": 10,
      "fail": 0,
-     "unsupported": 8,
+     "unsupported": 0,
      "total": 10,
-     "percent": 20
+     "percent": 100
     },
     "sessions.traces": {
      "pass": 2,
@@ -3022,8 +3021,11 @@
      "resource": "sessions.artifacts",
      "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
      "test": "retrieve: only required params",
-     "status": "unsupported",
-     "reason": "not testable here: A session artifact exists only after a turn writes one; the conformance run has no model that writes files. (fixture artifact could not be made: Error: the session lists no artifact (an artifact exists only after a turn writes one))"
+     "status": "pass",
+     "substitutions": [
+      "arg: artifact_id → <artifact>",
+      "session_id: session_id → <session>"
+     ]
     },
     {
      "id": "beta.agents.sessions.artifacts.list#list",
@@ -3032,7 +3034,7 @@
      "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
      "test": "list",
      "status": "pass",
-     "checked": 0,
+     "checked": 1,
      "substitutions": [
       "arg: session_id → <session>"
      ]
@@ -3044,7 +3046,7 @@
      "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
      "test": "list: request options and params are passed correctly",
      "status": "pass",
-     "checked": 0,
+     "checked": 1,
      "substitutions": [
       "arg: session_id → <session>",
       "after: \"after\" left out",
@@ -3057,8 +3059,11 @@
      "resource": "sessions.artifacts",
      "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
      "test": "delete: only required params",
-     "status": "unsupported",
-     "reason": "not testable here: A session artifact exists only after a turn writes one; the conformance run has no model that writes files. (fixture artifact could not be made: Error: the session lists no artifact (an artifact exists only after a turn writes one))"
+     "status": "pass",
+     "substitutions": [
+      "arg: artifact_id → <artifact>",
+      "session_id: session_id → <session>"
+     ]
     },
     {
      "id": "beta.agents.sessions.artifacts.content#content-required-and-optional-params",
@@ -3066,8 +3071,11 @@
      "resource": "sessions.artifacts",
      "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
      "test": "content: required and optional params",
-     "status": "unsupported",
-     "reason": "not testable here: A session artifact exists only after a turn writes one; the conformance run has no model that writes files. (fixture artifact could not be made: Error: the session lists no artifact (an artifact exists only after a turn writes one))"
+     "status": "pass",
+     "substitutions": [
+      "arg: artifact_id → <artifact>",
+      "session_id: session_id → <session>"
+     ]
     },
     {
      "id": "beta.agents.sessions.events.create#create-only-required-params",
@@ -3100,7 +3108,7 @@
      "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
      "test": "stream",
      "status": "pass",
-     "checked": 5,
+     "checked": 11,
      "substitutions": [
       "arg: session_id → <session>"
      ]
@@ -3112,7 +3120,7 @@
      "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
      "test": "stream: request options and params are passed correctly",
      "status": "pass",
-     "checked": 5,
+     "checked": 11,
      "substitutions": [
       "arg: session_id → <session>"
      ]
@@ -3124,7 +3132,7 @@
      "file": "tests/api-resources/beta/agents/sessions/items.test.ts",
      "test": "list",
      "status": "pass",
-     "checked": 1,
+     "checked": 2,
      "substitutions": [
       "arg: session_id → <session>"
      ]
@@ -3238,8 +3246,12 @@
      "resource": "sessions.subagents",
      "file": "tests/api-resources/beta/agents/sessions/subagents/items.test.ts",
      "test": "list: only required params",
-     "status": "unsupported",
-     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))"
+     "status": "pass",
+     "checked": 2,
+     "substitutions": [
+      "arg: subagent_id → <subagent>",
+      "session_id: session_id → <session>"
+     ]
     },
     {
      "id": "beta.agents.sessions.subagents.items.list#list-required-and-optional-params",
@@ -3247,8 +3259,13 @@
      "resource": "sessions.subagents",
      "file": "tests/api-resources/beta/agents/sessions/subagents/items.test.ts",
      "test": "list: required and optional params",
-     "status": "unsupported",
-     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))"
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: subagent_id → <subagent>",
+      "session_id: session_id → <session>",
+      "after: \"after\" left out"
+     ]
     },
     {
      "id": "beta.agents.sessions.subagents.retrieve#retrieve-only-required-params",
@@ -3256,8 +3273,11 @@
      "resource": "sessions.subagents",
      "file": "tests/api-resources/beta/agents/sessions/subagents/subagents.test.ts",
      "test": "retrieve: only required params",
-     "status": "unsupported",
-     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))"
+     "status": "pass",
+     "substitutions": [
+      "arg: subagent_id → <subagent>",
+      "session_id: session_id → <session>"
+     ]
     },
     {
      "id": "beta.agents.sessions.subagents.list#list",
@@ -3266,7 +3286,7 @@
      "file": "tests/api-resources/beta/agents/sessions/subagents/subagents.test.ts",
      "test": "list",
      "status": "pass",
-     "checked": 0,
+     "checked": 1,
      "substitutions": [
       "arg: session_id → <session>"
      ]
@@ -3278,7 +3298,7 @@
      "file": "tests/api-resources/beta/agents/sessions/subagents/subagents.test.ts",
      "test": "list: request options and params are passed correctly",
      "status": "pass",
-     "checked": 0,
+     "checked": 1,
      "substitutions": [
       "arg: session_id → <session>",
       "after: \"after\" left out"
@@ -3290,11 +3310,12 @@
      "resource": "sessions.subagents",
      "file": "tests/api-resources/beta/agents/sessions/subagents/turns/items.test.ts",
      "test": "list: only required params",
-     "status": "unsupported",
-     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))",
+     "status": "pass",
+     "checked": 2,
      "substitutions": [
       "arg: turn_id → <turn>",
-      "session_id: session_id → <session>"
+      "session_id: session_id → <session>",
+      "subagent_id: subagent_id → <subagent>"
      ]
     },
     {
@@ -3303,11 +3324,13 @@
      "resource": "sessions.subagents",
      "file": "tests/api-resources/beta/agents/sessions/subagents/turns/items.test.ts",
      "test": "list: required and optional params",
-     "status": "unsupported",
-     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))",
+     "status": "pass",
+     "checked": 1,
      "substitutions": [
       "arg: turn_id → <turn>",
-      "session_id: session_id → <session>"
+      "session_id: session_id → <session>",
+      "subagent_id: subagent_id → <subagent>",
+      "after: \"after\" left out"
      ]
     },
     {
@@ -3316,11 +3339,11 @@
      "resource": "sessions.subagents",
      "file": "tests/api-resources/beta/agents/sessions/subagents/turns/turns.test.ts",
      "test": "retrieve: only required params",
-     "status": "unsupported",
-     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))",
+     "status": "pass",
      "substitutions": [
       "arg: turn_id → <turn>",
-      "session_id: session_id → <session>"
+      "session_id: session_id → <session>",
+      "subagent_id: subagent_id → <subagent>"
      ]
     },
     {
@@ -3329,8 +3352,12 @@
      "resource": "sessions.subagents",
      "file": "tests/api-resources/beta/agents/sessions/subagents/turns/turns.test.ts",
      "test": "list: only required params",
-     "status": "unsupported",
-     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))"
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: subagent_id → <subagent>",
+      "session_id: session_id → <session>"
+     ]
     },
     {
      "id": "beta.agents.sessions.subagents.turns.list#list-required-and-optional-params",
@@ -3338,8 +3365,13 @@
      "resource": "sessions.subagents",
      "file": "tests/api-resources/beta/agents/sessions/subagents/turns/turns.test.ts",
      "test": "list: required and optional params",
-     "status": "unsupported",
-     "reason": "not testable here: A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does. (fixture subagent could not be made: Error: the session lists no subagent (a subagent exists only after a multi-agent turn spawns one))"
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: subagent_id → <subagent>",
+      "session_id: session_id → <session>",
+      "after: \"after\" left out"
+     ]
     },
     {
      "id": "beta.agents.sessions.traces.list#list",
@@ -3348,7 +3380,7 @@
      "file": "tests/api-resources/beta/agents/sessions/traces.test.ts",
      "test": "list",
      "status": "pass",
-     "checked": 0,
+     "checked": 1,
      "substitutions": [
       "arg: session_id → <session>"
      ]
@@ -3360,7 +3392,7 @@
      "file": "tests/api-resources/beta/agents/sessions/traces.test.ts",
      "test": "list: request options and params are passed correctly",
      "status": "pass",
-     "checked": 0,
+     "checked": 1,
      "substitutions": [
       "arg: session_id → <session>",
       "after: \"after\" left out"
@@ -3373,7 +3405,7 @@
      "file": "tests/api-resources/beta/agents/sessions/turns/items.test.ts",
      "test": "list: only required params",
      "status": "pass",
-     "checked": 1,
+     "checked": 2,
      "substitutions": [
       "arg: turn_id → <turn>",
       "session_id: session_id → <session>"
