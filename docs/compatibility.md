@@ -9,8 +9,8 @@ a local camelRun Worker on every CI run (`conformance/`).
 | API | SDK | Pass | Fail | Unsupported | Total | % |
 |---|---|---:|---:|---:|---:|---:|
 | Claude Managed Agents API | `@anthropic-ai/sdk` 1.17.0 | 149 | 0 | 51 | 200 | 74.5% |
-| OpenAI Agents API | `openai` 7.69.0 | 72 | 2 | 14 | 88 | 81.8% |
-| Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.1.0 | 37 | 1 | 10 | 48 | 77.1% |
+| OpenAI Agents API | `openai` 7.69.0 | 74 | 0 | 14 | 88 | 84.1% |
+| Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.1.0 | 38 | 0 | 10 | 48 | 79.2% |
 
 ## How it is measured
 
@@ -100,7 +100,7 @@ The vendor's own API refuses these examples (its documented rules); camelRun ref
 
 ## OpenAI Agents API
 
-**72/88 cases pass (81.8%)**: 2 fail, 14 unsupported.
+**74/88 cases pass (84.1%)**: 0 fail, 14 unsupported.
 SDK `openai` 7.69.0; cases from [openai/openai-node](https://github.com/openai/openai-node) `tests/api-resources/beta/agents` at `v7.69.0` (`2609a51c1d66`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
@@ -113,7 +113,7 @@ SDK `openai` 7.69.0; cases from [openai/openai-node](https://github.com/openai/o
 | `environments.templates` | 8 | 0 | 0 | 8 | 100.0% |
 | `sessions` | 8 | 0 | 0 | 8 | 100.0% |
 | `sessions.artifacts` | 2 | 0 | 3 | 5 | 40.0% |
-| `sessions.events` | 2 | 2 | 0 | 4 | 50.0% |
+| `sessions.events` | 4 | 0 | 0 | 4 | 100.0% |
 | `sessions.items` | 2 | 0 | 0 | 2 | 100.0% |
 | `sessions.subagents` | 2 | 0 | 8 | 10 | 20.0% |
 | `sessions.traces` | 2 | 0 | 0 | 2 | 100.0% |
@@ -123,8 +123,7 @@ SDK `openai` 7.69.0; cases from [openai/openai-node](https://github.com/openai/o
 
 ### Failing
 
-- `beta.agents.sessions.events.stream#stream`: response does not decode as the SDK's type: [3]: item.role: Type '"user"' is not assignable to type '"assistant"'.
-- `beta.agents.sessions.events.stream#stream-request-options-and-params-are-passed-correctly`: response does not decode as the SDK's type: [3]: item.role: Type '"user"' is not assignable to type '"assistant"'.
+None.
 
 ### Unsupported
 
@@ -149,12 +148,12 @@ The vendor's own API refuses these examples (its documented rules); camelRun ref
 
 ## Anthropic Terraform provider (acceptance tests)
 
-**37/48 cases pass (77.1%)**: 1 fail, 10 unsupported.
+**38/48 cases pass (79.2%)**: 0 fail, 10 unsupported.
 SDK `anthropics/anthropic` 0.1.0; cases from [anthropics/terraform-provider-anthropic](https://github.com/anthropics/terraform-provider-anthropic) `internal/services` at `v0.1.0` (`233e00dea566`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
 |---|---:|---:|---:|---:|---:|
-| `beta_agent` | 6 | 1 | 0 | 7 | 85.7% |
+| `beta_agent` | 7 | 0 | 0 | 7 | 100.0% |
 | `beta_deployment` | 2 | 0 | 0 | 2 | 100.0% |
 | `beta_environment` | 5 | 0 | 0 | 5 | 100.0% |
 | `beta_memory` | 1 | 0 | 0 | 1 | 100.0% |
@@ -169,7 +168,7 @@ SDK `anthropics/anthropic` 0.1.0; cases from [anthropics/terraform-provider-anth
 
 ### Failing
 
-- `beta_agent/TestAccAgent_switchToolArm`: After applying this test step, the refresh plan was not empty. - enabled = true -> null; - permission_policy = "always_allow" -> null; - enabled = true -> null
+None.
 
 ### Unsupported
 
