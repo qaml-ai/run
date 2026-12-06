@@ -5,7 +5,7 @@ import { CamelFsClient } from "../camelfs.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError } from "../types.ts";
 import { isRestricted, workspaceAccessKey } from "../lib/workspace-access.ts";
-import { reconcileMemoryMounts, type MemoryMountsState } from "../memory-stores.ts";
+import { applyMountToolMutation, reconcileMemoryMounts, type MemoryMountMutation, type MemoryMountsState } from "../memory-stores.ts";
 import type { WorkspaceSetupResult, WorkspaceSetupStep } from "./shared.ts";
 import { randomId } from "../crypto.ts";
 import { logEvent } from "../lib/reliable.ts";
@@ -53,6 +53,31 @@ export async function syncMemoryMounts(t: Agent, reason: "turn_start" | "turn_en
   const next = t.memorySync.then(run, run);
   t.memorySync = next.catch(() => undefined);
   return next;
+}
+
+/**
+ * Reflects a direct `memory_write` / `memory_delete` tool mutation into any matching workspace mount, serialized
+ * with `syncMemoryMounts` so in-turn file reads stay current and turn-end sync cannot clobber the tool write.
+ */
+export async function applyMemoryMountMutation(t: Agent, mutation: MemoryMountMutation): Promise<void> {
+  t.ensureSql();
+  const run = async () => {
+    const state = readMemoryMounts(t);
+    if (!state) return;
+    if (!state.mounts.some((m) => m.storeId === mutation.storeId && !m.gone && !m.readOnly)) return;
+    const cfg = t.requireConfig();
+    const repo = await t.ensureAgentRepository();
+    const nextState = await applyMountToolMutation(
+      { env: t.env, tenantId: cfg.tenantId, tenant: getTenantStub(t.env, cfg.tenantId) },
+      { ...repo, holder: cfg.id },
+      state,
+      mutation,
+    );
+    if (!t.destroying) await t.setMemoryMounts(nextState);
+  };
+  const next = t.memorySync.then(run, run);
+  t.memorySync = next.catch(() => undefined);
+  await next;
 }
 
 /**
