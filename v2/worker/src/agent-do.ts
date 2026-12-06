@@ -43,6 +43,7 @@ export class AgentDO extends DurableObject<Env> {
   private importingHistory = false;
   private inputResumeWork: Promise<RunRecord> | null = null;
   private readonly auxiliaryWork = new Set<Promise<unknown>>();
+  private readonly outlivingWebhookWork = new Set<Promise<void>>();
   /** Workflows executing in this isolate. A `running` row not in here was cut off by a restart. */
   private readonly activeWorkflows = new Set<string>();
   /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */

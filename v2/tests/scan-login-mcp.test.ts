@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import worker, { type Env } from "../ingress/index.ts";
+import ingressWorker, { type Env } from "../ingress/index.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
+import { withOpsMcp } from "./helpers/ops-mcp.ts";
+
+// The ingress with OPS_MCP bound to the ops-mcp Worker's handlers (tests/ops-mcp-worker.test.ts: the real binding).
+const worker = { fetch: (request: Request, env: Env) => ingressWorker.fetch(request, withOpsMcp(env)) };
 
 const origin = "https://run.camelai.com";
 const admin = "test-scan-admin-bearer";
@@ -117,4 +121,36 @@ test("scan admin MCP forwards the five bounded operations and returns the mint c
   const arbitraryAccount = await rpc(env, "tools/call", { name: "scan_login_mint", arguments: { id: accountId } });
   assert.equal((await arbitraryAccount.json() as { result: { isError?: boolean } }).result.isError, true);
   assert.equal(calls.length, cases.length);
+});
+
+test("scan admin MCP checks the bearer in the ingress before calling the ops-mcp Worker", async () => {
+  const { env } = environment();
+  const seen: Array<{ url: string; adminToken: string }> = [];
+  const binding = {
+    async opsMcp(): Promise<Response> { throw new Error("not used"); },
+    async scanLoginMcp(request: Request, context: { adminToken: string }) {
+      seen.push({ url: request.url, adminToken: context.adminToken });
+      return new Response("{}", { status: 200 });
+    },
+  };
+  const direct = (environment: Env, headers: Record<string, string>, method = "POST") => ingressWorker.fetch(new Request(new URL(mcpPath, origin), {
+    method, headers, ...(method === "POST" ? { body: "{}" } : {}),
+  }), environment);
+  // Rejected in the ingress: wrong bearer, other origin, wrong method. The binding is never called.
+  assert.equal((await direct({ ...env, OPS_MCP: binding }, { Authorization: `Bearer ${opsKey}` })).status, 401);
+  assert.equal((await direct({ ...env, OPS_MCP: binding }, { Authorization: `Bearer ${admin}`, Origin: "https://unrelated.invalid" })).status, 403);
+  assert.equal((await direct({ ...env, OPS_MCP: binding }, { Authorization: `Bearer ${admin}` }, "GET")).status, 405);
+  assert.equal(seen.length, 0);
+  // Accepted: the binding gets the request and the verified bearer.
+  assert.equal((await direct({ ...env, OPS_MCP: binding }, { Authorization: `Bearer ${admin}` })).status, 200);
+  assert.deepEqual(seen, [{ url: `${origin}${mcpPath}`, adminToken: admin }]);
+
+  // No binding: a specific 503, not a fallback. A failing binding: 503 without its message (it may carry the bearer).
+  const missing = await direct(env, { Authorization: `Bearer ${admin}` });
+  assert.equal(missing.status, 503);
+  assert.deepEqual(await missing.json(), { error: "ops_mcp_unconfigured" });
+  const failing = await direct({ ...env, OPS_MCP: { ...binding, async scanLoginMcp() { throw new Error(`boom ${admin}`); } } }, { Authorization: `Bearer ${admin}` });
+  assert.equal(failing.status, 503);
+  assert.equal(failing.headers.get("Cache-Control"), "no-store");
+  assert.equal(await failing.text(), "");
 });

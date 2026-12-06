@@ -16,6 +16,7 @@ import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { noteConfigEdit } from "./followup.ts";
 import { assertNotDeleting } from "./deletion.ts";
 import { materializeRunRecord, reportedActiveRunId } from "./runs.ts";
+import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB } from "./shared.ts";
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 
 export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets" | "history" | "memoryStores" | "historyStores">> & {
@@ -206,45 +207,96 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       "`network` cannot limit the `browser` builtin yet; remove `browser` from `builtins` or clear `network`",
     );
   }
-  t.writeConfig(merged);
-  if (existing) noteConfigEdit(t, existing, merged);
+  const needsIndexSync = Boolean(existing && (incoming.model !== undefined || incoming.keyScope !== undefined));
+  let written: AgentConfig;
+  if (needsIndexSync) {
+    // Commit config and the durable retry job together so an eviction or transient TenantDO failure cannot leave
+    // TenantDO.agents_index permanently stale behind AgentDO.config.
+    try {
+      written = t.ctx.storage.transactionSync(() => {
+        t.writeConfig(merged);
+        const saved = t.requireConfig();
+        t.alarmJobs.pushSync({
+          id: INDEX_MODEL_SYNC_JOB,
+          fn: INDEX_MODEL_SYNC_FN,
+          time: Date.now() + INDEX_MODEL_SYNC_FALLBACK_MS,
+          payload: { revision: saved.updatedAt },
+          retry: "retry",
+        });
+        return saved;
+      });
+    } catch (error) {
+      t.cachedConfig = existing;
+      t.alarmJobs.forget();
+      throw error;
+    }
+  } else {
+    t.writeConfig(merged);
+    written = t.requireConfig();
+  }
+  if (existing) noteConfigEdit(t, existing, written);
+  if (needsIndexSync) await t.alarmJobs.rearm();
   // A changed read-only policy is recorded in the agent's lineage now, not only before its next write.
-  if (incoming.workspace !== undefined && merged.repoId) await t.ensureAgentRepository();
+  if (incoming.workspace !== undefined && written.repoId) await t.ensureAgentRepository();
   if (!existing && t.env.ANALYTICS) {
-    const resolved = t.ensurePiEngine().resolveDefaultConfig(merged, initialRun?.hints?.defaultModel ?? incoming.defaultModel);
+    const resolved = t.ensurePiEngine().resolveDefaultConfig(written, initialRun?.hints?.defaultModel ?? incoming.defaultModel);
     t.ctx.waitUntil(resolved.then(({ model }) => recordCamelRunAnalytics(t.env, {
       event: "agent_created",
-      tenantId: merged.tenantId,
-      agentId: merged.id,
+      tenantId: written.tenantId,
+      agentId: written.id,
       model,
-      definitionSlug: merged.definition ?? "",
+      definitionSlug: written.definition ?? "",
     })).catch(() => {}));
   }
   // An upsert usually comes just before the agent's run: its workspace VM boots now (gated; the run's own start does it
   // when the upsert carries the run).
-  if (!initialRun) t.ensurePiEngine().prewarmVm(merged, "upsert");
-  const indexSync =
-    existing && (incoming.model !== undefined || incoming.keyScope !== undefined)
-      ? syncIndexedModel(t, merged)
-      : undefined;
+  if (!initialRun) t.ensurePiEngine().prewarmVm(written, "upsert");
 
   if (initialRun) {
-    if (indexSync) {
-      t.ctx.waitUntil(
-        indexSync.catch((error) => {
-          console.error("Agent model index update failed", { agentId: merged.id, error });
-        }),
-      );
+    const syncWork = needsIndexSync
+      ? syncIndexedModelAndClearJob(t, written).catch((error) => {
+          console.error("Agent model index update failed; alarm will retry", { agentId: written.id, error });
+        })
+      : undefined;
+    let run: RunRecord;
+    if (syncWork) {
+      const [runResult] = await Promise.allSettled([
+        t.enqueueOrRunPi(initialRun.input, initialRun.hints),
+        syncWork,
+      ]);
+      if (runResult.status === "rejected") throw runResult.reason;
+      run = runResult.value;
+    } else {
+      run = await t.enqueueOrRunPi(initialRun.input, initialRun.hints);
     }
-    const run = await t.enqueueOrRunPi(initialRun.input, initialRun.hints);
-    return { config: await configForRpc(t, merged), created: !existing, previousHistoryStores, run };
+    return { config: await configForRpc(t, written), created: !existing, previousHistoryStores, run };
   }
 
-  await indexSync;
+  if (needsIndexSync) {
+    await syncIndexedModelAndClearJob(t, written);
+  }
   if (existing) {
     await t.scheduleNextAlarm();
   }
-  return { config: await configForRpc(t, merged), created: !existing, previousHistoryStores };
+  return { config: await configForRpc(t, written), created: !existing, previousHistoryStores };
+}
+
+async function syncIndexedModelAndClearJob(t: Agent, config: AgentConfig): Promise<void> {
+  await syncIndexedModel(t, config);
+  if (t.destroying || !t.sqlReady) return;
+  const currentConfig = t.readConfigOrNull();
+  if (
+    currentConfig &&
+    currentConfig.updatedAt > config.updatedAt &&
+    (currentConfig.model !== config.model || (currentConfig.keyScope ?? null) !== (config.keyScope ?? null))
+  ) {
+    return;
+  }
+  const currentJob = t.alarmJobs.get(INDEX_MODEL_SYNC_JOB);
+  if (!currentJob) return;
+  const jobRevision = (currentJob.payload as { revision?: unknown } | undefined)?.revision;
+  if (typeof jobRevision === "number" && jobRevision > config.updatedAt) return;
+  await t.alarmJobs.cancel(INDEX_MODEL_SYNC_JOB);
 }
 
 export async function syncIndexedModel(t: Agent, config: AgentConfig): Promise<void> {

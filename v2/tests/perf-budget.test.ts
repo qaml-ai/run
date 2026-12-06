@@ -35,7 +35,7 @@ test("the checked-in baselines parse", () => {
   assert.equal(s.runs, 5);
   assert.ok(s.medianMs < s.ceilingMs);
   const b = parseBundleBaseline(JSON.parse(readFileSync(new URL("../perf/bundle-baseline.json", import.meta.url), "utf8")));
-  assert.deepEqual(Object.keys(b.workers).sort(), ["codemode-sandbox", "ingress", "svg-renderer", "worker"]);
+  assert.deepEqual(Object.keys(b.workers).sort(), ["codemode-sandbox", "ingress", "ops-mcp", "svg-renderer", "worker"]);
   for (const w of Object.values(b.workers)) assert.ok(w.gzipKiB < w.ceilingGzipKiB);
 });
 

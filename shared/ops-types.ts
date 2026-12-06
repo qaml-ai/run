@@ -464,6 +464,11 @@ export interface AdminFundingHeadroom {
   effectiveBilling: "prepaid" | "internal";
   operator: boolean;
   balanceUsd: number;
+  /** Starter credit left, and the one platform-billed model it pays for (absent from older servers). */
+  starterCreditUsd?: number;
+  starterCreditModel?: string | null;
+  /** What pays for work in plain words, e.g. "starter credit $1.00 (default model azure/gpt-6-luna only); balance $0.00". */
+  funding?: string;
   balanceDays: number | null;
   monthlyCapUsd: number;
   capEnforced: boolean;

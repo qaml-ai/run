@@ -35,6 +35,8 @@ export const PRODUCTION_WORKERS: Record<string, { worker: string; config: string
   "camelrun-v2-ingress": { worker: "ingress", config: "ingress/wrangler.jsonc" },
   "camelrun-v2-codemode-sandbox": { worker: "codemode-sandbox", config: "codemode-sandbox/wrangler.jsonc" },
   "camelrun-v2-svg-renderer": { worker: "svg-renderer", config: "svg-renderer/wrangler.jsonc" },
+  // /ops/mcp and /ops/scan-login/mcp, behind the ingress's OPS_MCP binding. No secrets or vars of its own.
+  "camelrun-v2-ops-mcp": { worker: "ops-mcp", config: "ops-mcp/wrangler.jsonc" },
 };
 
 const DEFAULT_SOURCE = { secret: "a Cloudflare Worker secret", var: "the Wrangler config vars" } as const;

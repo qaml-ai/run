@@ -18,7 +18,7 @@ import {
 
 /** The tools a first session needs. A client that cannot see these cannot onboard. */
 const FIRST_SESSION_TOOLS = [
-  "whoami", "list_models", "read_docs", "list_agents", "upsert_agent", "get_agent", "configure_agent",
+  "whoami", "list_models", "read_docs", "list_agents", "upsert_agent", "start_agent", "get_agent", "configure_agent",
   "send_message", "get_run", "get_history", "abort_agent", "list_skills", "list_definitions",
 ];
 
@@ -178,6 +178,8 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
   const initMsg = await readMcp(init);
   assert.equal(initMsg.result?.serverInfo?.name, "camelrun");
   assert.ok(initMsg.result?.capabilities?.tools, "the server offers tools");
+  // The instructions open with the first-time path, so an assistant knows what to do after connecting.
+  assert.match(String(initMsg.result?.instructions ?? ""), /^First time\? Create an agent .*start_agent.*upsert_agent.*send_message/s);
   const initialized = await mcpPost(stack, token, { jsonrpc: "2.0", method: "notifications/initialized" }, { origin: mcpOrigin, sessionId });
   assert.ok(initialized.status === 202 || initialized.status === 200, `notifications/initialized: ${initialized.status}`);
   await initialized.body?.cancel();
@@ -187,10 +189,20 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
   const names = new Set(tools.map((tool) => tool.name));
   for (const name of FIRST_SESSION_TOOLS) assert.ok(names.has(name), `tools/list for ${label} is missing ${name}: ${[...names].join(", ")}`);
   for (const tool of tools) assert.equal(tool.inputSchema?.type, "object", `${tool.name} has an object input schema`);
+  // OAuth consent covers agents and MCP tools, not billing: get_billing is not offered (it could only answer 403).
+  assert.ok(!names.has("get_billing"), `tools/list for ${label} offers get_billing to an OAuth session`);
+  // Creating or updating an agent is not destructive (ChatGPT asks for confirmation on destructive tools).
+  const annotations = (name: string) => (tools.find((tool) => tool.name === name) as { annotations?: Record<string, unknown> } | undefined)?.annotations;
+  for (const name of ["upsert_agent", "start_agent", "configure_agent", "send_message"]) {
+    assert.equal(annotations(name)?.destructiveHint, false, `${name} is not destructive: ${JSON.stringify(annotations(name))}`);
+  }
+  assert.equal(annotations("delete_agent")?.destructiveHint, true, "delete_agent stays destructive");
 
   const me = await callTool(stack, token, "whoami", {}, { origin: mcpOrigin });
   assert.match(me.tenantId, /^tnt_/);
   assert.equal(me.defaultModel, "azure/gpt-6-luna");
+  assert.equal(me.agentCount, 0, "whoami counts the agents");
+  assert.match(String(me.next_step), /start_agent/, "with no agents, whoami says what to do next");
   const before = await callTool(stack, token, "list_agents", {}, { origin: mcpOrigin });
   assert.deepEqual(before.agents, [], "a brand-new account has no agents");
 
@@ -207,6 +219,17 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
   assert.equal(run.status, "completed", JSON.stringify(run));
   const after = await callTool(stack, token, "list_agents", {}, { origin: mcpOrigin });
   assert.deepEqual(after.agents.map((a: { key: string }) => a.key), [key]);
+  const meAfter = await callTool(stack, token, "whoami", {}, { origin: mcpOrigin });
+  assert.equal(meAfter.agentCount, 1);
+  assert.equal(meAfter.next_step, undefined, "no next_step once the account has an agent");
+
+  // The one-call path: start_agent creates an agent on the default model and returns its first reply.
+  const quickKey = `${key}-quick`;
+  const started = await callTool(stack, token, "start_agent", { key: quickKey, message: `quick hello from ${label}` }, { origin: mcpOrigin });
+  assert.equal(started.agent.key, quickKey, JSON.stringify(started));
+  assert.equal(started.agent.created, true);
+  assert.equal(started.run.status, "completed", JSON.stringify(started));
+  assert.match(started.run.text, new RegExp(`luna ok: .*quick hello from ${label}`));
   return { tenantId: me.tenantId as string, agentKey: key };
 }
 
@@ -251,6 +274,12 @@ test("onboarding: Hosted MCP OAuth for brand-new users (Codex, ChatGPT, Claude) 
       // The new account: self-serve, starter credit spent on Luna, not suspended, abuse only logged.
       const detail = await accountDetail(stack, tenantId);
       assert.equal(detail.account.abuse?.suspended ?? false, false, JSON.stringify(detail.account.abuse));
+      // Ops sees what pays for this account: its starter credit, not "$0.00, refused".
+      const funding = detail.account.funding as Record<string, any>;
+      assert.ok(funding, "the account report has funding");
+      assert.ok(funding.starterCreditUsd > 0, `starter credit left after the first runs: ${JSON.stringify(funding)}`);
+      assert.match(funding.funding, /^starter credit \$\d+\.\d\d \(default model azure\/gpt-6-luna only\)/);
+      assert.equal(funding.status, "ok", JSON.stringify(funding.reasons));
       assert.equal(stack.unexpectedOutbound.length, 0, stack.unexpectedOutbound.join("\n"));
 
       // Refresh rotates both tokens, and the new access token works.
@@ -437,7 +466,7 @@ test("onboarding: Hosted MCP OAuth for brand-new users (Codex, ChatGPT, Claude) 
     assert.equal(tenants.size, 1, `one tenant for one person, got ${[...tenants].join(", ")}`);
     for (const token of tokens) {
       const agents = await callTool(stack, token, "list_agents", {});
-      assert.equal(agents.agents.length, 1, "every connection sees the same first agent");
+      assert.equal(agents.agents.length, 2, "every connection sees the same first agents (upsert_agent's and start_agent's)");
     }
     const [tenantId] = [...tenants];
     const listed = (await (await stack.admin("/v2/admin/ops/tenants?source=live")).json()) as { tenants: Array<{ tenantId: string; email: string | null }> };

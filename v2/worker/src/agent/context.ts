@@ -35,6 +35,8 @@ export interface AgentInternals {
   importingHistory: boolean;
   inputResumeWork: Promise<RunRecord> | null;
   readonly auxiliaryWork: Set<Promise<unknown>>;
+  /** Outliving webhook handoffs raised while destroying; awaited before deletionWipe. */
+  readonly outlivingWebhookWork: Set<Promise<void>>;
   /** Workflows executing in this isolate. A `running` row not in here was cut off by a restart. */
   readonly activeWorkflows: Set<string>;
   /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */

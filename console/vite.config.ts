@@ -1,13 +1,31 @@
-import { defineConfig } from "vite";
+import { readFileSync } from "node:fs";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwind from "@tailwindcss/postcss";
 import { fileURLToPath } from "node:url";
+
+// The onboarding documents camelrun-v2-ingress serves at /SKILL.md and /llms-full.txt (V2-L8). Emitted into the
+// build, so they land in console/dist after emptyOutDir clears it and ship as static assets, not in the ingress bundle.
+const ONBOARDING_DOCUMENTS = ["SKILL.md", "llms-full.txt"];
+function onboardingDocuments(): Plugin {
+  return {
+    name: "camelrun-onboarding-documents",
+    apply: "build",
+    generateBundle() {
+      for (const fileName of ONBOARDING_DOCUMENTS) {
+        const path = fileURLToPath(new URL(`../docs/${fileName}`, import.meta.url));
+        this.addWatchFile(path);
+        this.emitFile({ type: "asset", fileName, source: readFileSync(path, "utf8") });
+      }
+    },
+  };
+}
 
 // Built into console/dist and served by camelrun-v2-ingress at /console/.
 export default defineConfig({
   root: fileURLToPath(new URL("./web", import.meta.url)),
   base: "/console/",
-  plugins: [react()],
+  plugins: [react(), onboardingDocuments()],
   define: { "import.meta.env.VITE_CONSOLE_BUILD": JSON.stringify(process.env.AGENT_RELEASE ?? `build-${Date.now().toString(36)}`) },
   resolve: {
     alias: {

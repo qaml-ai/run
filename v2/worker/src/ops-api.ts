@@ -1315,7 +1315,7 @@ function fundingCheck(f: FundingHeadroom): AdminCheck {
   const cap = f.monthlyCapUsd > 0
     ? `cap ${dollars(f.monthlyCapUsd)} (${f.capEnforced ? "enforced" : "alert only"}): ${dollars(f.capHeadroomUsd ?? 0)} left, ${inDays(f.capHeadroomDays)}`
     : "no monthly cap";
-  const balance = f.effectiveBilling === "internal" ? "internal billing (never refused for balance)" : `balance ${dollars(f.balanceUsd)}, ${inDays(f.balanceDays)}`;
+  const balance = f.effectiveBilling === "internal" ? f.funding : `${f.funding}, ${inDays(f.balanceDays)}`;
   return {
     key: `funding_${f.tenantId}`,
     label: `Funding: ${f.tenantId}`,

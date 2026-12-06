@@ -424,6 +424,7 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
             <dt className="text-muted-foreground">Billing</dt>
             <dd>{account.billing === "internal" ? "Internal: usage is recorded, funding never refuses work" : "Prepaid: work is refused when the balance is spent"}{account.configured_first_party ? " (configured first-party tenant)" : ""}</dd>
             {funding && <>
+              {funding.funding && <><dt className="text-muted-foreground">Funds</dt><dd>{funding.funding}</dd></>}
               <dt className="text-muted-foreground">Spend this month</dt>
               <dd className="font-mono">{usd(funding.monthSpendUsd)} · {usd(funding.trailingDailyUsd)}/day over 7 days · {usd(funding.todaySpendUsd)} today</dd>
               <dt className="text-muted-foreground">Cap now</dt>

@@ -212,7 +212,8 @@ Most tools accept either an agent's key or its ID (agt_...).`,
 - Definitions (upsert_definition, list_definitions, get_definition, delete_definition, definition_agents):
   Reusable templates (model, instructions, builtins, skills, tools, mcpServers, repoId, spendLimitUsd).
   Secret headers in mcpServers and custom tools are redacted on read.
-- Agents (upsert_agent, configure_agent, list_agents, get_agent, fork_agent, delete_agent):
+- First agent: start_agent({ key, message }) creates the agent (account default model) and sends its first message in one call.
+- Agents (upsert_agent, start_agent, configure_agent, list_agents, get_agent, fork_agent, delete_agent):
   Created/updated by durable key. Use configure_agent to patch model, instructions, spendLimitUsd, compactThresholdTokens, skills, repoId, or branch without losing history.
 - Runs & Human Inputs (send_message, get_run, get_history, list_inputs, answer_input, abort_agent):
   If a run returns status "input_required", inspect pending inputs via list_inputs and resume with answer_input.`,
@@ -272,14 +273,20 @@ interface WaitingElicitation {
 
 const waitingElicitations = new Map<string, WaitingElicitation>();
 
-const HOSTED_MCP_INSTRUCTIONS = `Manage durable agents, definitions, skills, schedules, CamelFS repositories, and account billing on CamelRun v2 ({{BASE_URL}}).
+const HOSTED_MCP_INSTRUCTIONS = `First time? Create an agent and talk to it: start_agent({ key, message }) does both in one call (the account default model, paid by the new account's starter credit). Or call upsert_agent({ key }) and then send_message({ agent: key, message }). whoami shows agentCount and, while it is 0, a next_step.
+
+Manage durable agents, definitions, skills, schedules, CamelFS repositories, and account billing on CamelRun v2 ({{BASE_URL}}).
 
 - An agent is durable and keyed: the same key refers to the same agent and its conversation history until deleted. Agent tools accept either the agent's key or its id (agt_...).
-- Use upsert_agent to create or update an agent, configure_agent to patch specific settings, fork_agent to branch an agent's history/repo, and send_message to run a prompt (or pass wait: false and check progress with get_run).
+- Use start_agent to create an agent and send its first message in one call, upsert_agent to create or update an agent, configure_agent to patch specific settings, fork_agent to branch an agent's history/repo, and send_message to run a prompt (or pass wait: false and check progress with get_run).
 - Omit model in upsert_agent or upsert_definition to use the account default (whoami shows defaultModel and any starterCreditUsd/starterCreditModel; starter credit covers azure/gpt-6-luna on platform keys with no payment upfront; with the account's own provider key for any provider, starter credit covers agent time and VM for any model).
 - If a run pauses with status "input_required", inspect pending items with list_inputs and call answer_input with the inputId to resume the turn.
 - Use list_schedules, add_schedule, and delete_schedule to manage cron, interval, or one-shot wake-ups.
 - Use list_repos (paginated), list_files, read_file, write_file, and grep_files to inspect and edit versioned CamelFS repositories, and read_docs for concise API/MCP reference.`;
+
+/** whoami's `next_step` while the account has no agents. */
+const FIRST_AGENT_NEXT_STEP =
+  "No agents yet. Call start_agent({ key: \"my-first-agent\", message: \"...\" }) to create one and send its first message (the default model, covered by the starter credit), or upsert_agent({ key }) and then send_message({ agent: key, message }).";
 
 const withBaseUrl = (text: string, origin: string) => text.replaceAll("{{BASE_URL}}", origin);
 const publicOriginFor = (request: Request, env: Env): string =>
@@ -1051,13 +1058,22 @@ function createTenantMcpServer(
   // ---- Account & Billing ----
 
   register("whoami", "Show account",
-    "Show the authenticated CamelRun v2 account (tenant), balance, tier, default model, and active concurrency.",
+    "Show the authenticated CamelRun v2 account (tenant), balance, tier, default model, active concurrency, and how many agents it has (with a next_step while it has none).",
     {}, readAnn, async () => {
-      const me = await tenantStub.getMe();
-      return { ...me, defaultModel: me.defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID, url: publicOrigin };
+      const [me, page] = await Promise.all([tenantStub.getMe(), tenantStub.listAgents({ limit: 1 })]);
+      const agentCount = page.total;
+      return {
+        ...me,
+        defaultModel: me.defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+        url: publicOrigin,
+        agentCount,
+        ...(agentCount === 0 ? { next_step: FIRST_AGENT_NEXT_STEP } : {}),
+      };
     }, { scope: ["tenant:read", "mcp", "agent:read"] });
 
-  register("get_billing", "Get billing summary",
+  // OAuth grants consent to "manage agents and MCP tools", not billing: an OAuth session does not list get_billing
+  // (it could only answer 403). whoami still shows its balance and starter credit; the console shows the ledger.
+  if (auth.kind !== "oauth") register("get_billing", "Get billing summary",
     "Get the account's credit balance, monthly cap, active agent concurrency, recent daily usage, and a page of ledger entries. Pass nextCursor to read the next page.",
     {
       limit: z.number().int().min(1).max(MAX_BILLING_LIMIT).optional().describe("Ledger entries per page, 1-200 (default 50)"),
@@ -1109,7 +1125,7 @@ function createTenantMcpServer(
   register("upsert_definition", "Upsert definition",
     'Create or update a reusable agent definition by slug. Header values read back as "***"; sending "***" back keeps the saved value (same server or tool name and host).',
     { slug: z.string().min(1).max(80).describe("Definition slug identifier"), ...agentConfigFieldsSchema },
-    { ...destructiveAnn, idempotentHint: true }, async ({ slug, ...config }) => {
+    { ...addAnn, idempotentHint: true }, async ({ slug, ...config }) => {
       const cleaned = pickDefined(config) as AgentUpsertInput;
       if (cleaned.skills !== undefined) cleaned.skills = normalizeSkillSelectors(cleaned.skills);
       const target = slug.trim();
@@ -1153,7 +1169,7 @@ function createTenantMcpServer(
       description: z.string().optional().describe("Optional short description"),
       tags: z.array(z.string()).optional().describe("Optional discovery tags"),
       files: z.record(z.string(), z.string()).optional().describe("Optional relative reference files map"),
-    }, { ...destructiveAnn, idempotentHint: true }, ({ slug, markdown, name, description, tags, files }) =>
+    }, { ...addAnn, idempotentHint: true }, ({ slug, markdown, name, description, tags, files }) =>
       skillStore.upsertSkill(tenantId, slug.trim(), { markdown, ...pickDefined({ name, description, tags, files }) }),
     { scope: "skills:write" });
 
@@ -1243,51 +1259,69 @@ function createTenantMcpServer(
       key: z.string().min(1).max(80).describe("Durable key for the agent"),
       definition: z.string().optional().describe("Definition slug to inherit configuration from"),
       ...agentConfigFieldsSchema,
-    }, { ...destructiveAnn, idempotentHint: true }, async ({ key, ...rest }) => {
-      const trimmedKey = key.trim();
-      if (!trimmedKey) throw new ApiError(400, "invalid_request", "Agent key cannot be empty");
-      const input = pickDefined(rest) as AgentUpsertInput;
-      if (input.skills !== undefined) input.skills = normalizeSkillSelectors(input.skills);
-      const normalizedInputLanguage = input.language !== undefined ? languageInput(input.language) : undefined;
-      if (normalizedInputLanguage !== undefined) input.language = normalizedInputLanguage;
+    }, { ...addAnn, idempotentHint: true }, async (args) => upsertAgent(args), { scope: "agent:admin" });
 
-      const candidateAgentId = randomId("agt", 8);
-      const minted = await mintAgentToken(tenantId, candidateAgentId);
-      const candidateSealedToken = await sealSecret(minted.token, vaultSecret(env));
-
-      const prep = runCreds.kind === "oauth"
-        ? await prepareOAuthAgentUpsert(trimmedKey, input, candidateAgentId, minted.tokenHash, candidateSealedToken)
-        : await tenantStub.authorizeAndPrepareAgent({
-            credKind: "tenant",
-            tokenHash: runCreds.tokenHash,
-            key: trimmedKey,
-            input,
-            defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
-            candidateAgentId,
-            candidateTokenHash: minted.tokenHash,
-            candidateSealedToken,
-          });
-
-      const defCfg = prep.definitionConfig;
-      const initResult = await getAgentStub(env, prep.agentId).initAgent({
-        id: prep.agentId, tenantId: prep.tenantId, key: trimmedKey,
-        initialModel: prep.model, followsDefault: prep.followsDefault,
-        repoId: prep.repoId, lineage: prep.lineage, branch: prep.branch,
-        ...pickDefined({
-          model: input.model !== undefined || defCfg?.model !== undefined ? prep.model : undefined,
-          defaultModel: prep.defaultModel,
-          definition: input.definition,
-        }),
-        // The definition's policy fields, as `PUT /v2/agents/:key` resolves them (lib/agent-policy.ts).
-        ...resolveAgentPolicy(env, defCfg, input),
-        ...buildAgentInitFields(input, defCfg, { created: prep.created, inputLanguage: normalizedInputLanguage }),
-      });
-
-      return {
-        id: prep.agentId, key: trimmedKey, repoId: prep.repoId, branch: prep.branch,
-        model: initResult.config.model, language: initResult.config.language ?? null, created: prep.created,
-      };
+  register("start_agent", "Start an agent",
+    "The quickest first step: create (or reuse) the agent with this key and send it a first message, in one call. Omit model for the account default (covered by a new account's starter credit). Returns the agent and its run: the reply text when it settles, or the run to follow with get_run when wait is false.",
+    {
+      key: z.string().min(1).max(80).describe("Durable key for the agent, e.g. 'my-first-agent'"),
+      message: z.string().min(1).describe("The first message / prompt for the agent"),
+      instructions: z.string().optional().describe("Optional system prompt / instructions"),
+      model: agentConfigFieldsSchema.model,
+      wait: z.boolean().optional().describe("Wait for the reply (default true)"),
+    }, { ...addAnn, openWorldHint: true }, async ({ key, message, instructions, model, wait }, extra) => {
+      // Creating needs agent:admin (checked by register) and the first message agent:run; OAuth sessions hold both.
+      if (auth.kind !== "oauth") assertTenantScope(auth, "agent:run");
+      const agent = await upsertAgent({ key, ...pickDefined({ instructions, model }) });
+      const run = await startPreparedRun(env, ctx, runCreds, agent.id, { prompt: message, wait: false });
+      return { agent, run: await followAndSummarizeRun(getAgentStub(env, agent.id), { id: agent.id, key: agent.key }, run, wait !== false, extra) };
     }, { scope: "agent:admin" });
+
+  async function upsertAgent({ key, ...rest }: { key: string } & Record<string, unknown>) {
+    const trimmedKey = key.trim();
+    if (!trimmedKey) throw new ApiError(400, "invalid_request", "Agent key cannot be empty");
+    const input = pickDefined(rest) as AgentUpsertInput;
+    if (input.skills !== undefined) input.skills = normalizeSkillSelectors(input.skills);
+    const normalizedInputLanguage = input.language !== undefined ? languageInput(input.language) : undefined;
+    if (normalizedInputLanguage !== undefined) input.language = normalizedInputLanguage;
+
+    const candidateAgentId = randomId("agt", 8);
+    const minted = await mintAgentToken(tenantId, candidateAgentId);
+    const candidateSealedToken = await sealSecret(minted.token, vaultSecret(env));
+
+    const prep = runCreds.kind === "oauth"
+      ? await prepareOAuthAgentUpsert(trimmedKey, input, candidateAgentId, minted.tokenHash, candidateSealedToken)
+      : await tenantStub.authorizeAndPrepareAgent({
+          credKind: "tenant",
+          tokenHash: runCreds.tokenHash,
+          key: trimmedKey,
+          input,
+          defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+          candidateAgentId,
+          candidateTokenHash: minted.tokenHash,
+          candidateSealedToken,
+        });
+
+    const defCfg = prep.definitionConfig;
+    const initResult = await getAgentStub(env, prep.agentId).initAgent({
+      id: prep.agentId, tenantId: prep.tenantId, key: trimmedKey,
+      initialModel: prep.model, followsDefault: prep.followsDefault,
+      repoId: prep.repoId, lineage: prep.lineage, branch: prep.branch,
+      ...pickDefined({
+        model: input.model !== undefined || defCfg?.model !== undefined ? prep.model : undefined,
+        defaultModel: prep.defaultModel,
+        definition: input.definition,
+      }),
+      // The definition's policy fields, as `PUT /v2/agents/:key` resolves them (lib/agent-policy.ts).
+      ...resolveAgentPolicy(env, defCfg, input),
+      ...buildAgentInitFields(input, defCfg, { created: prep.created, inputLanguage: normalizedInputLanguage }),
+    });
+
+    return {
+      id: prep.agentId, key: trimmedKey, repoId: prep.repoId, branch: prep.branch,
+      model: initResult.config.model, language: initResult.config.language ?? null, created: prep.created,
+    };
+  }
 
   registerAgent("configure_agent", "Configure agent",
     "Patch an existing agent's configuration (model, instructions, spendLimitUsd, compactThresholdTokens, skills, builtins, repoId, branch, etc.) while keeping its history.",
@@ -1295,7 +1329,7 @@ function createTenantMcpServer(
       ...agentConfigFieldsSchema,
       model: z.string().min(1).optional().describe("Model ID from list_models"),
       branch: z.string().min(1).optional().describe("CamelFS branch ref"),
-    }, destructiveAnn, async (patch, { entry, stub }) => {
+    }, { ...addAnn, idempotentHint: true }, async (patch, { entry, stub }) => {
       if (Object.values(patch).every((v) => v === undefined)) {
         throw new ApiError(400, "invalid_request", "Provide at least one configuration field to update");
       }
@@ -1534,7 +1568,7 @@ function createTenantMcpServer(
       ref: z.string().optional().describe("Target branch ref (default repo defaultRef)"),
       message: z.string().optional().describe("Commit message"),
       expectedCommit: z.string().optional().describe("Optional optimistic concurrency commit hash"),
-    }, destructiveAnn, ({ repoId, path, content, base64, ref, message, expectedCommit }) => {
+    }, addAnn, ({ repoId, path, content, base64, ref, message, expectedCommit }) => {
       if (content === undefined && base64 === undefined) throw new ApiError(400, "invalid_request", "Provide either `content` or `base64`");
       return withRepo(repoId, async (repo) => {
         const out = await cfs.write(repo.lineage, {

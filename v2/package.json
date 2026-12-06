@@ -11,6 +11,7 @@
     "perf:budget": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/perf-budget.ts",
     "build:worker": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs wrangler deploy --dry-run -c worker/wrangler.jsonc --outdir dist/worker",
     "build:ingress": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs wrangler deploy --dry-run -c ingress/wrangler.jsonc --outdir dist/ingress",
+    "build:ops-mcp": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs wrangler deploy --dry-run -c ops-mcp/wrangler.jsonc --outdir dist/ops-mcp",
     "build:svg-renderer": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs wrangler deploy --dry-run -c svg-renderer/wrangler.jsonc --outdir dist/svg-renderer",
     "build:codemode-sandbox": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs wrangler deploy --dry-run -c codemode-sandbox/wrangler.jsonc --outdir dist/codemode-sandbox",
     "test:go": "cd camelfsd && go test -timeout 4m ./...",

@@ -50,6 +50,9 @@ export interface FundingInputs {
   operator: boolean;
   hardMonthlyCap: boolean;
   balanceUsd: number;
+  /** Starter credit left (new self-serve accounts get $1), and the one platform-billed model it pays for. */
+  starterCreditUsd?: number;
+  starterCreditModel?: string | null;
   monthlyCapUsd: number;
   monthSpendUsd: number;
   todaySpendUsd: number;
@@ -67,6 +70,11 @@ export interface FundingHeadroom {
   effectiveBilling: "prepaid" | "internal";
   operator: boolean;
   balanceUsd: number;
+  /** Starter credit left; it pays only for `starterCreditModel` on platform keys (0: none). */
+  starterCreditUsd: number;
+  starterCreditModel: string | null;
+  /** What pays for work, in plain words: "balance $5.00", "starter credit $1.00 (...)", "internal billing". */
+  funding: string;
   /** Prepaid only: days the balance lasts at the trailing rate (null: internal, or no recent spend). */
   balanceDays: number | null;
   monthlyCapUsd: number;
@@ -116,8 +124,17 @@ export function computeFundingHeadroom(input: FundingInputs): FundingHeadroom {
   } else if (capEnforced && capHeadroomDays !== null && capHeadroomDays < CAP_CONFIRM_DAYS) {
     raise("warn", `the cap leaves ${fmtUsd(capHeadroomUsd ?? 0)}, under a day at ${fmtUsd(daily)}/day`);
   }
+  const starter = Math.max(0, input.starterCreditUsd ?? 0);
+  const starterModel = input.starterCreditModel ?? null;
+  const starterText = `starter credit ${fmtUsd(starter)} (default model${starterModel ? ` ${starterModel}` : ""} only)`;
   if (!internal && input.balanceUsd <= 0) {
-    raise(input.operator ? "blocked" : "warn", `balance is ${fmtUsd(input.balanceUsd)}: platform-billed work is refused with insufficient_credits`);
+    if (starter > 0 && !input.operator) {
+      // A new account on its starter credit: its default model runs; nothing to warn about.
+    } else {
+      raise(input.operator ? "blocked" : "warn", starter > 0
+        ? `balance is ${fmtUsd(input.balanceUsd)}: only the ${starterText} pays; other platform-billed work is refused with insufficient_credits`
+        : `balance is ${fmtUsd(input.balanceUsd)}: platform-billed work is refused with insufficient_credits`);
+    }
   }
   if (input.operator && !internal) {
     raise("warn", "an operator tenant on prepaid billing: mark it internal (PATCH /v2/admin/ops/account billingMode)");
@@ -131,6 +148,15 @@ export function computeFundingHeadroom(input: FundingInputs): FundingHeadroom {
     effectiveBilling: internal ? "internal" : "prepaid",
     operator: input.operator,
     balanceUsd: round(input.balanceUsd, 6),
+    starterCreditUsd: round(starter, 6),
+    starterCreditModel: starterModel,
+    funding: internal
+      ? "internal billing (never refused for balance)"
+      : input.balanceUsd > 0
+        ? `balance ${fmtUsd(input.balanceUsd)}${starter > 0 ? ` + ${starterText}` : ""}`
+        : starter > 0
+          ? `${starterText}; balance ${fmtUsd(input.balanceUsd)}`
+          : `balance ${fmtUsd(input.balanceUsd)}, refused`,
     balanceDays,
     monthlyCapUsd: input.monthlyCapUsd,
     capEnforced,

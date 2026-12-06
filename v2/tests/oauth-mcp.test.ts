@@ -15,6 +15,7 @@ import type {
 } from "../../shared/ops-types.ts";
 import { openConsoleSession, sealConsoleSession, type SessionPayload } from "../ingress/console.ts";
 import ingressWorker from "../ingress/index.ts";
+import { withOpsMcp } from "./helpers/ops-mcp.ts";
 import { mcpClientKind } from "../worker/src/mcp-client-kind.ts";
 import { isLegacyV1ClientId, resolveOAuthAuthorizeIssuer } from "../worker/src/oauth-issuer.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
@@ -126,7 +127,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   t.after(() => worker.dispose());
 
   // Wire v2 ingress in front of the real Miniflare worker
-  const ingressEnv = {
+  const ingressEnv = withOpsMcp({
     ...CAMELAI_INGRESS, V2: {
       fetch: async (req: Request) => {
         const res = await worker.fetch(req.url, {
@@ -145,7 +146,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
     ASSETS: {
       fetch: async () => new Response("<!doctype html><html><body>console</body></html>", { status: 200, headers: { "content-type": "text/html" } }),
     },
-  };
+  });
 
   const ingressFetch = (path: string, init?: RequestInit) =>
     ingressWorker.fetch(new Request(`${ORIGIN}${path}`, init), ingressEnv);
@@ -1097,7 +1098,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   }
 
   // 14. OAuth Hosted MCP tool scoping: OAuth tokens with scope "agents" CAN call all non-billing
-  // Hosted MCP tools (definitions, skills, repos), STILL fail on get_billing (disallowOAuth),
+  // Hosted MCP tools (definitions, skills, repos), are not offered get_billing,
   // while narrow tenant API keys with scopes: ["agents"] STILL fail with 403 on non-agent tools.
   const agentsOnlyOAuth = await issueForResource(`${ORIGIN}/mcp`, sessionCookie, "agents");
 
@@ -1131,16 +1132,23 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
     assert.equal(body.result?.isError, undefined, `OAuth scope:"agents" token must succeed on ${toolName}: ${JSON.stringify(body)}`);
   }
 
-  // get_billing MUST still reject OAuth tokens with 403 (disallowOAuth: true)
+  // get_billing is not offered to OAuth sessions (consent covers agents and MCP tools, not billing): it is absent from
+  // tools/list, and calling it anyway is an error, never the ledger. whoami still shows the balance.
+  const oauthToolsRes = await postMcp("/mcp", { jsonrpc: "2.0", id: 911, method: "tools/list", params: {} }, agentsOnlyOAuth.access_token);
+  assert.equal(oauthToolsRes.status, 200);
+  const oauthTools = ((await oauthToolsRes.json()) as { result?: { tools?: Array<{ name: string }> } }).result?.tools ?? [];
+  assert.ok(oauthTools.length > 0, "OAuth tools/list lists tools");
+  assert.ok(!oauthTools.some((tool) => tool.name === "get_billing"), "OAuth tools/list must not list get_billing");
+  assert.ok(oauthTools.some((tool) => tool.name === "whoami"), "OAuth tools/list lists whoami");
   const oauthBillingRes = await postMcp(
     "/mcp",
-    { jsonrpc: "2.0", id: 911, method: "tools/call", params: { name: "get_billing", arguments: {} } },
+    { jsonrpc: "2.0", id: 912, method: "tools/call", params: { name: "get_billing", arguments: {} } },
     agentsOnlyOAuth.access_token,
   );
   assert.equal(oauthBillingRes.status, 200);
-  const oauthBillingBody = (await oauthBillingRes.json()) as { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
-  assert.equal(oauthBillingBody.result?.isError, true, "OAuth token must still be denied on get_billing");
-  assert.match(oauthBillingBody.result?.content?.[0]?.text ?? "", /cannot access|forbidden/i);
+  const oauthBillingBody = (await oauthBillingRes.json()) as { error?: unknown; result?: { isError?: boolean; content?: Array<{ text?: string }> } };
+  assert.ok(oauthBillingBody.error !== undefined || oauthBillingBody.result?.isError === true, `get_billing must fail for OAuth: ${JSON.stringify(oauthBillingBody)}`);
+  assert.doesNotMatch(JSON.stringify(oauthBillingBody), /"recent"|nextCursor/, "no ledger for an OAuth session");
 
   // Tenant API key with narrow scopes: ["agents"] MUST still be rejected on write_file, upsert_definition, upsert_skill, and get_billing
   const narrowKeyRes = await ingressFetch("/v2/tokens", {

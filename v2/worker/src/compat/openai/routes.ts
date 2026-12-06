@@ -17,6 +17,7 @@ import { Hono, type Context } from "hono";
 import { routePath } from "hono/route";
 import { noteCompatError, noteCompatTenant, recordCompatRequest } from "../request-analytics.ts";
 import { getAgentStub } from "../../agent/shared.ts";
+import { assertSetupFunding } from "../../setup-funding.ts";
 import { MAX_PARKED_RESULT_BYTES } from "../../pi/custom-tool-parks.ts";
 import { CamelFsClient } from "../../camelfs.ts";
 import { modelImageInput } from "../../pi/models.ts";
@@ -29,6 +30,7 @@ import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, typ
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredImage } from "../anthropic/content.ts";
 import { CompatError } from "../anthropic/errors.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "../../camelfs/environments.ts";
+import { listStagedFiles, materializeStagedFiles, stageFileToRepo, type StagedFilesRepo } from "../../staged-files.ts";
 import type { SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import { vmSizesSupported } from "../../lib/vm-size.ts";
 import type { DirectHandlers } from "../anthropic/routes.ts";
@@ -339,11 +341,7 @@ export async function createAgentDoc(ctx: Ctx, body: Json, opts?: { id?: string;
 // ---- Environments ----
 
 /** A camelFS repository holding files uploaded to a stored environment before any session uses it. */
-interface StoredEnvFilesRepo {
-  repoId: string;
-  lineage: string;
-  ref: string;
-}
+type StoredEnvFilesRepo = StagedFilesRepo;
 
 /**
  * `prefetched`: the `environment_id` document, already read (`compatAuthorize`); undefined reads it here. `vaults`
@@ -487,45 +485,19 @@ async function writeEnvironmentFiles(
  * repository before its first turn starts. No sandbox is prewarmed for the stored environment.
  */
 async function copyStoredEnvironmentFiles(ctx: Ctx, doc: SessionDoc, filesRepo: StoredEnvFilesRepo): Promise<void> {
-  const cfs = new CamelFsClient(ctx.env, ctx.auth.tenantId);
-  let listed: { commit: string; entries: Array<{ path: string; type: string; size: number }> };
-  try {
-    listed = await cfs.ls(filesRepo.lineage, { at: filesRepo.ref, path: "", recursive: true });
-  } catch (err) {
-    if (extractApiError(err)?.status === 404) return;
-    throw err;
-  }
-  const files = listed.entries.filter((e) => e.type === "file" && !hiddenWorkspacePath(e.path));
-  if (files.length === 0) return;
   const repo = await stubOf(ctx, doc).ensureAgentRepository();
-  let batch: Array<{ path: string; base64: string }> = [];
-  let batchBytes = 0;
-  let commit: string | null = null;
-  const flush = async () => {
-    if (batch.length === 0) return;
-    const out = await cfs.write(repo.lineage, {
-      ref: repo.branch,
+  await materializeStagedFiles(
+    { env: ctx.env, tenantId: ctx.auth.tenantId, tenant: ctx.tenant },
+    filesRepo,
+    repo,
+    {
       holder: doc.camel.agentId,
       author: "openai-compat",
-      message: `stored environment files (${batch.length}) for session ${doc.id}`,
-      puts: batch,
-    });
-    commit = out.commit;
-    batch = [];
-    batchBytes = 0;
-  };
-  for (const entry of files) {
-    const read = await cfs.read(filesRepo.lineage, { at: listed.commit, path: entry.path, limit: entry.size + 1 });
-    const base64 =
-      read.base64 !== null && read.base64 !== undefined
-        ? read.base64
-        : Buffer.from(read.content ?? "", "utf8").toString("base64");
-    if (batchBytes > 0 && batchBytes + base64.length > MAX_COMMIT_BASE64) await flush();
-    batch.push({ path: entry.path, base64 });
-    batchBytes += base64.length;
-  }
-  await flush();
-  if (commit) await ctx.tenant.updateRepoCommit(repo.repoId, commit).catch(() => {});
+      messagePrefix: `stored environment files for session ${doc.id}`,
+      excludePath: hiddenWorkspacePath,
+      maxCommitBase64: MAX_COMMIT_BASE64,
+    },
+  );
 }
 
 // ---- Environment files (`/agents/environments/{id}/files`) ----
@@ -670,20 +642,20 @@ async function createEnvironmentFile(ctx: Ctx, envId: string, body: Json): Promi
     // session agent is the write's holder): the next turn sees it either way.
     await writeEnvironmentFiles(ctx, target.session, [put], () => "file_id");
   } else {
-    let filesRepo = target.doc.files_repo as StoredEnvFilesRepo | undefined;
-    if (!filesRepo) {
-      const created = await ctx.tenant.createRepo({ name: `oai-env-${envId}` });
-      filesRepo = { repoId: created.repoId, lineage: created.lineage, ref: created.defaultRef };
-      await docPut(ctx, KIND_ENV, envId, { ...target.doc, files_repo: filesRepo });
+    const staged = await stageFileToRepo(
+      { env: ctx.env, tenantId: ctx.auth.tenantId, tenant: ctx.tenant },
+      target.doc.files_repo as StoredEnvFilesRepo | undefined,
+      {
+        repoName: `oai-env-${envId}`,
+        path: put.path,
+        base64: storedBase64!,
+        author: "openai-compat",
+        message: `environment.files for stored environment ${envId}`,
+      },
+    );
+    if (staged.created) {
+      await docPut(ctx, KIND_ENV, envId, { ...target.doc, files_repo: staged.repo });
     }
-    const cfs = new CamelFsClient(ctx.env, ctx.auth.tenantId);
-    const out = await cfs.write(filesRepo.lineage, {
-      ref: filesRepo.ref,
-      author: "openai-compat",
-      message: `environment.files for stored environment ${envId}`,
-      puts: [{ path: put.path, base64: storedBase64! }],
-    });
-    await ctx.tenant.updateRepoCommit(filesRepo.repoId, out.commit).catch(() => {});
   }
   return { environment_id: envId, object: "agent.environment.file", path: String(file.path), size_bytes: size };
 }
@@ -700,23 +672,21 @@ async function listEnvironmentFiles(ctx: Ctx, envId: string, c: C): Promise<Json
   const afterPath = page ? envFileCursorPath(page) : null;
   const target = await resolveEnvironmentFilesTarget(ctx, envId);
   let entries: Array<{ path: string; type: string; size: number }> = [];
-  const loc =
-    target.kind === "session"
-      ? await (async () => {
-          const repo = await stubOf(ctx, target.session).ensureAgentRepository();
-          return { lineage: repo.lineage, at: repo.branch };
-        })()
-      : target.doc.files_repo
-        ? { lineage: (target.doc.files_repo as StoredEnvFilesRepo).lineage, at: (target.doc.files_repo as StoredEnvFilesRepo).ref }
-        : null;
-  if (loc) {
+  if (target.kind === "session") {
+    const repo = await stubOf(ctx, target.session).ensureAgentRepository();
     const cfs = new CamelFsClient(ctx.env, ctx.auth.tenantId);
     try {
-      entries = (await cfs.ls(loc.lineage, { at: loc.at, path: dir, recursive: true })).entries;
+      entries = (await cfs.ls(repo.lineage, { at: repo.branch, path: dir, recursive: true })).entries;
     } catch (err) {
       // A directory that does not exist holds no files.
       if (extractApiError(err)?.status !== 404) throw err;
     }
+  } else {
+    entries = await listStagedFiles(
+      { env: ctx.env, tenantId: ctx.auth.tenantId, tenant: ctx.tenant },
+      target.doc.files_repo as StoredEnvFilesRepo | undefined,
+      dir,
+    );
   }
   const sign = order === "asc" ? 1 : -1;
   const files = entries
@@ -2037,6 +2007,8 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
     const existing = (await docGet(ctx, KIND_SESSION, idemId)) as SessionDoc | null;
     if (existing) return replay(existing);
   }
+  // A model this account cannot pay for is refused before the session or its agent exists (`setup-funding.ts`).
+  await assertSetupFunding(c.env, creds.tenantId, camelModel(doc.config.model), { surface: "openai_session_create" });
   const camelAgentId = spare ?? freshAgentId;
   doc.camel.agentId = camelAgentId;
   const format = doc.config.text.format;
@@ -2072,7 +2044,8 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
       throw new OpenAICompatError(503, "server_error", "An earlier create with this Idempotency-Key failed and is still being removed. Retry shortly.", "idempotent_create_in_progress");
     }
     // The document is written with the agent's index row: if the agent's object refused its config or its first turn,
-    // the session does not exist.
+    // the session does not exist, and neither does the agent indexed for it (its key is this session's own).
+    if (api?.code !== "agent_exists") await v2(ctx, "DELETE", `/v2/agents/${encodeURIComponent(doc.camel.key)}`).catch(() => {});
     await tenant.compatDelete(ns(KIND_SESSION), doc.id).catch(() => false);
     if (api?.code === "agent_exists") throw new OpenAICompatError(409, "conflict_error", `Session '${doc.id}' already exists.`, "session_exists");
     throw err;
@@ -2144,6 +2117,7 @@ async function createSessionSlow(ctx: Ctx, c: C): Promise<Response> {
       });
     }
   }
+  await assertSetupFunding(ctx.env, ctx.auth.tenantId, camelModel(draft.config.model), { surface: "openai_session_create" });
   const doc = await createSessionDoc(ctx, body, idemId ? { id: idemId } : undefined);
   let files: RunFile[] = [];
   try {
@@ -2176,7 +2150,13 @@ async function createSessionSlow(ctx: Ctx, c: C): Promise<Response> {
     });
   }
   if (prompt !== null) {
-    await startTurn(ctx, doc, await readState(ctx, doc), prompt, idem, files);
+    try {
+      await startTurn(ctx, doc, await readState(ctx, doc), prompt, idem, files);
+    } catch (err) {
+      // A first turn that cannot start: the session and its agent do not exist.
+      await removeSession(ctx, doc);
+      throw err;
+    }
     await saveSession(ctx, doc);
   }
   return Response.json(renderSession(doc, await readState(ctx, doc)));

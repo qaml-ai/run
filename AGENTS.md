@@ -6,7 +6,7 @@ Cloudflare Containers. The agent loop is pi-durable (`@earendil-works/pi-*` from
 and workspace shells) runs natively on Cloudflare since 2026-11-25. The Node/Postgres/ECS v1 backend was deleted on
 2026-11-21. Main is production, and PRs go to `next`: `main` only fast-forwards to a `next` commit whose full CI run
 passed (`promote.yml`), and then `.github/workflows/deploy.yml` deploys the v2 Workers (`camelrun-v2-prod`, ingress,
-svg-renderer, codemode-sandbox) and, when changed, the camelFS container image. Every commit on next must be
+ops-mcp, svg-renderer, codemode-sandbox) and, when changed, the camelFS container image. Every commit on next must be
 deployable. Test before merging. See [docs/operations/ci-next-branch.md](docs/operations/ci-next-branch.md).
 A green Deploy run is not proof of a deploy: check that its `deploy` job ran (not skipped) and that
 `curl -s https://run.camelai.com/v2/version | jq -r .commit` is or contains your commit.
@@ -30,8 +30,8 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   `npm run test:v2` (= the v2 suite; root `npm test` runs the same).
 - **CI** (`.github/workflows/ci.yml`): `checks` (typecheck, UI tests, `scripts/ci` tests), `v2-build` (gofmt/vet/go test, console
   build, typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 4 shards), `conformance` and the `ci`
-  gate that requires all of them. Docs-only changes skip the heavy jobs except when they change an ingress text module
-  (`docs/SKILL.md` or `docs/llms-full.txt`).
+  gate that requires all of them. Docs-only changes skip the heavy jobs except when they change an onboarding document the
+  ingress serves from `console/dist` (`docs/SKILL.md` or `docs/llms-full.txt`).
 - **Onboarding (must pass)**: `v2/tests/onboarding-*.test.ts` (`npm run test:onboarding` in `v2/`) walks a brand-new
   user end to end against the real Worker and ingress with only the outside world faked: Hosted MCP OAuth as Codex,
   ChatGPT and Claude do it (discovery on both hosts, registration, PKCE, sign-up at Google or GitHub, consent, tokens,

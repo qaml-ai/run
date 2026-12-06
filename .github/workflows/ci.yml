@@ -66,8 +66,8 @@ jobs:
           fi
           while IFS= read -r f; do
             [[ -z "$f" ]] && continue
-            # Ingress bundles these documents as Worker modules; tests/config-docs.test.ts checks the deploy guides
-            # against v2/config/settings.json.
+            # Ingress serves these documents from console/dist (build:console copies them into ASSETS);
+            # tests/config-docs.test.ts checks the deploy guides against v2/config/settings.json.
             if [[ "$f" == docs/SKILL.md || "$f" == docs/llms-full.txt || "$f" == docs/operations/deploy-your-own-cloudflare.md || "$f" == docs/operations/self-host.md ]]; then
               echo "code=true" >> "$GITHUB_OUTPUT"
               exit 0
@@ -131,7 +131,10 @@ jobs:
           GO_TEST_WALL_SECONDS=360 scripts/go-test-ci.sh -timeout 4m ./...
           go build -o bin/camelfsd ./cmd/camelfsd
       - name: Build console SPA
-        run: npm run build:console
+        run: |
+          npm run build:console
+          cmp -s docs/SKILL.md console/dist/SKILL.md
+          cmp -s docs/llms-full.txt console/dist/llms-full.txt
       - name: Typecheck and bundle v2 Workers and SDK
         working-directory: v2
         run: |
@@ -139,6 +142,7 @@ jobs:
           npm run check:config
           npm run build:worker
           npm run build:ingress
+          npm run build:ops-mcp
           npm run build:svg-renderer
           npm run build:codemode-sandbox
           npm run build:self-host
