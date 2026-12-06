@@ -29,6 +29,7 @@ import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, typ
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredImage } from "../anthropic/content.ts";
 import { CompatError } from "../anthropic/errors.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "../../camelfs/environments.ts";
+import { listStagedFiles, materializeStagedFiles, stageFileToRepo, type StagedFilesRepo } from "../../staged-files.ts";
 import type { SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import { vmSizesSupported } from "../../lib/vm-size.ts";
 import type { DirectHandlers } from "../anthropic/routes.ts";
@@ -337,11 +338,7 @@ export async function createAgentDoc(ctx: Ctx, body: Json, opts?: { id?: string;
 // ---- Environments ----
 
 /** A camelFS repository holding files uploaded to a stored environment before any session uses it. */
-interface StoredEnvFilesRepo {
-  repoId: string;
-  lineage: string;
-  ref: string;
-}
+type StoredEnvFilesRepo = StagedFilesRepo;
 
 /**
  * `prefetched`: the `environment_id` document, already read (`compatAuthorize`); undefined reads it here. `vaults`
@@ -485,45 +482,19 @@ async function writeEnvironmentFiles(
  * repository before its first turn starts. No sandbox is prewarmed for the stored environment.
  */
 async function copyStoredEnvironmentFiles(ctx: Ctx, doc: SessionDoc, filesRepo: StoredEnvFilesRepo): Promise<void> {
-  const cfs = new CamelFsClient(ctx.env, ctx.auth.tenantId);
-  let listed: { commit: string; entries: Array<{ path: string; type: string; size: number }> };
-  try {
-    listed = await cfs.ls(filesRepo.lineage, { at: filesRepo.ref, path: "", recursive: true });
-  } catch (err) {
-    if (extractApiError(err)?.status === 404) return;
-    throw err;
-  }
-  const files = listed.entries.filter((e) => e.type === "file" && !hiddenWorkspacePath(e.path));
-  if (files.length === 0) return;
   const repo = await stubOf(ctx, doc).ensureAgentRepository();
-  let batch: Array<{ path: string; base64: string }> = [];
-  let batchBytes = 0;
-  let commit: string | null = null;
-  const flush = async () => {
-    if (batch.length === 0) return;
-    const out = await cfs.write(repo.lineage, {
-      ref: repo.branch,
+  await materializeStagedFiles(
+    { env: ctx.env, tenantId: ctx.auth.tenantId, tenant: ctx.tenant },
+    filesRepo,
+    repo,
+    {
       holder: doc.camel.agentId,
       author: "openai-compat",
-      message: `stored environment files (${batch.length}) for session ${doc.id}`,
-      puts: batch,
-    });
-    commit = out.commit;
-    batch = [];
-    batchBytes = 0;
-  };
-  for (const entry of files) {
-    const read = await cfs.read(filesRepo.lineage, { at: listed.commit, path: entry.path, limit: entry.size + 1 });
-    const base64 =
-      read.base64 !== null && read.base64 !== undefined
-        ? read.base64
-        : Buffer.from(read.content ?? "", "utf8").toString("base64");
-    if (batchBytes > 0 && batchBytes + base64.length > MAX_COMMIT_BASE64) await flush();
-    batch.push({ path: entry.path, base64 });
-    batchBytes += base64.length;
-  }
-  await flush();
-  if (commit) await ctx.tenant.updateRepoCommit(repo.repoId, commit).catch(() => {});
+      messagePrefix: `stored environment files for session ${doc.id}`,
+      excludePath: hiddenWorkspacePath,
+      maxCommitBase64: MAX_COMMIT_BASE64,
+    },
+  );
 }
 
 // ---- Environment files (`/agents/environments/{id}/files`) ----
@@ -668,20 +639,20 @@ async function createEnvironmentFile(ctx: Ctx, envId: string, body: Json): Promi
     // session agent is the write's holder): the next turn sees it either way.
     await writeEnvironmentFiles(ctx, target.session, [put], () => "file_id");
   } else {
-    let filesRepo = target.doc.files_repo as StoredEnvFilesRepo | undefined;
-    if (!filesRepo) {
-      const created = await ctx.tenant.createRepo({ name: `oai-env-${envId}` });
-      filesRepo = { repoId: created.repoId, lineage: created.lineage, ref: created.defaultRef };
-      await docPut(ctx, KIND_ENV, envId, { ...target.doc, files_repo: filesRepo });
+    const staged = await stageFileToRepo(
+      { env: ctx.env, tenantId: ctx.auth.tenantId, tenant: ctx.tenant },
+      target.doc.files_repo as StoredEnvFilesRepo | undefined,
+      {
+        repoName: `oai-env-${envId}`,
+        path: put.path,
+        base64: storedBase64!,
+        author: "openai-compat",
+        message: `environment.files for stored environment ${envId}`,
+      },
+    );
+    if (staged.created) {
+      await docPut(ctx, KIND_ENV, envId, { ...target.doc, files_repo: staged.repo });
     }
-    const cfs = new CamelFsClient(ctx.env, ctx.auth.tenantId);
-    const out = await cfs.write(filesRepo.lineage, {
-      ref: filesRepo.ref,
-      author: "openai-compat",
-      message: `environment.files for stored environment ${envId}`,
-      puts: [{ path: put.path, base64: storedBase64! }],
-    });
-    await ctx.tenant.updateRepoCommit(filesRepo.repoId, out.commit).catch(() => {});
   }
   return { environment_id: envId, object: "agent.environment.file", path: String(file.path), size_bytes: size };
 }
@@ -698,23 +669,21 @@ async function listEnvironmentFiles(ctx: Ctx, envId: string, c: C): Promise<Json
   const afterPath = page ? envFileCursorPath(page) : null;
   const target = await resolveEnvironmentFilesTarget(ctx, envId);
   let entries: Array<{ path: string; type: string; size: number }> = [];
-  const loc =
-    target.kind === "session"
-      ? await (async () => {
-          const repo = await stubOf(ctx, target.session).ensureAgentRepository();
-          return { lineage: repo.lineage, at: repo.branch };
-        })()
-      : target.doc.files_repo
-        ? { lineage: (target.doc.files_repo as StoredEnvFilesRepo).lineage, at: (target.doc.files_repo as StoredEnvFilesRepo).ref }
-        : null;
-  if (loc) {
+  if (target.kind === "session") {
+    const repo = await stubOf(ctx, target.session).ensureAgentRepository();
     const cfs = new CamelFsClient(ctx.env, ctx.auth.tenantId);
     try {
-      entries = (await cfs.ls(loc.lineage, { at: loc.at, path: dir, recursive: true })).entries;
+      entries = (await cfs.ls(repo.lineage, { at: repo.branch, path: dir, recursive: true })).entries;
     } catch (err) {
       // A directory that does not exist holds no files.
       if (extractApiError(err)?.status !== 404) throw err;
     }
+  } else {
+    entries = await listStagedFiles(
+      { env: ctx.env, tenantId: ctx.auth.tenantId, tenant: ctx.tenant },
+      target.doc.files_repo as StoredEnvFilesRepo | undefined,
+      dir,
+    );
   }
   const sign = order === "asc" ? 1 : -1;
   const files = entries
