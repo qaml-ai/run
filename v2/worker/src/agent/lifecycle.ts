@@ -432,6 +432,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     dreaming: cfg.dreaming,
     history: { enabled: cfg.history?.enabled !== false },
     ...(cfg.memoryStores?.length ? { memoryStores: cfg.memoryStores } : {}),
+    ...(cfg.historyStores?.length ? { historyStores: cfg.historyStores } : {}),
     ...(cfg.browser ? { browser: cfg.browser } : {}),
     ...(cfg.search ? { search: cfg.search } : {}),
     ...(hasWorkspacePolicy(cfg.workspace) ? { workspace: cfg.workspace } : {}),
