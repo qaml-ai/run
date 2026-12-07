@@ -15,7 +15,7 @@ import { canonicalJevModel, classifyWithJev, decisionModelSpec, type JevResult }
 import { modelErrorFromProvider } from "./pi/provider-errors.ts";
 import { assertMockModelAllowed } from "./lib/runtime-env.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
-import { settleUsageNow } from "./settlement.ts";
+import { logSettlementFailure, settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, estimateTokens, extractApiError, type Env, type ProviderCredentials } from "./types.ts";
@@ -942,7 +942,7 @@ async function prepareDecisionContext(
   return { env, tenantId, model, keyScope, actor, isByok, prefetchedCredentials, decisionId: decisionId() };
 }
 
-/** Runs a decision body and settles any recorded usage once in `finally` (rethrowing settlement errors only on success). */
+/** Runs a decision body and settles any recorded usage once in `finally` (rethrowing settlement errors on success, logging `settlement_dropped` on failure). */
 async function withDecisionSettlement<T>(
   ctx: DecisionContext,
   fn: (recordUsage: (usage: DecisionItemUsage, responseCount?: number) => void) => Promise<T>,
@@ -981,8 +981,21 @@ async function withDecisionSettlement<T>(
         decisionId: ctx.decisionId,
         ...(responses !== undefined ? { responseCount: responses } : {}),
       });
-      if (succeeded) await settle;
-      else await settle.catch(() => {});
+      if (succeeded) {
+        await settle;
+      } else {
+        await settle.catch((error: unknown) => {
+          logSettlementFailure({
+            event: "settlement_dropped",
+            source: "POST /v2/decisions",
+            tenantId: ctx.tenantId,
+            refId: `dec:${ctx.decisionId}`,
+            costUsd: ctx.isByok ? 0 : settledCostUsd,
+            error,
+            analytics: ctx.env.ANALYTICS,
+          });
+        });
+      }
     }
   }
 }
