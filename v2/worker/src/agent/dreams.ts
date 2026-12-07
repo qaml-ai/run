@@ -34,6 +34,7 @@ import {
   type DreamUsage,
   type DreamWatermarkDoc,
 } from "../dreams.ts";
+import { listHistoryStoreMembers, type HistoryCtx } from "../history-stores.ts";
 import type { AlarmJobOutcome } from "../lib/alarm-jobs.ts";
 import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import {
@@ -67,7 +68,7 @@ import {
 import { completePiModel, getModelContextWindow } from "../pi/models.ts";
 import { deliverDueSettlements, enqueueSettlement, settlementDueAt } from "../pi/settlement-outbox.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { ApiError } from "../types.ts";
+import { ApiError, extractApiError } from "../types.ts";
 
 export const DREAM_STEP_JOB_FN = "camelrun_dream_step";
 export const DREAM_SETTLEMENT_JOB = "camelrun:dream_settlements";
@@ -394,6 +395,7 @@ async function collectDreamLines(
   const tenant = getTenantStub(t.env, spec.tenantId);
   const dreamCtx = { env: t.env, tenantId: spec.tenantId, tenant };
   const memCtx: MemoryCtx = { env: t.env, tenantId: spec.tenantId, tenant };
+  const histCtx: HistoryCtx = { env: t.env, tenantId: spec.tenantId, tenant };
   const localCfg = t.readConfigOrNull();
   const localDefaultStoreId = readDefaultMemoryStoreId(t);
   const maxPassChars = budget * DREAM_MAX_CHUNKS;
@@ -402,6 +404,68 @@ async function collectDreamLines(
   let totalChars = 0;
   let more = false;
   const existingStoreWatermarks = new Map<string, DreamWatermarkDoc>();
+  const visitedAgents = new Set<string>();
+
+  const collectAgentHistory = async (aid: string): Promise<void> => {
+    if (more || visitedAgents.has(aid)) return;
+    visitedAgents.add(aid);
+    const isSelfDefault =
+      Boolean(localCfg && localCfg.id === aid) &&
+      (spec.targetStoreId === localDefaultStoreId || spec.agentId === aid);
+    let doneThrough = 0;
+    if (isSelfDefault) {
+      doneThrough = readLocalConsolidatedThrough(t);
+    } else {
+      const wm = await readDreamWatermark(dreamCtx, spec.targetStoreId, `agent:${aid}`);
+      doneThrough = Number(wm?.seq ?? 0);
+    }
+
+    // Paginate full verbatim history (including compacted turns and tool calls) via `getHistory` until exhausted.
+    const readHistoryPage =
+      localCfg && localCfg.id === aid
+        ? (after: number) => t.getHistory({ after, limit: 200 })
+        : (after: number) => getAgentStub(t.env, aid).getHistory({ after, limit: 200 });
+    let after = doneThrough;
+    for (;;) {
+      let page: Awaited<ReturnType<typeof readHistoryPage>>;
+      try {
+        page = await readHistoryPage(after);
+      } catch (err) {
+        // A member agent deleted after being attached to a history store is skipped cleanly.
+        if (extractApiError(err)?.status === 404) break;
+        throw err;
+      }
+      if (!page.messages.length) break;
+      for (const m of page.messages) {
+        if (m.seq <= after) continue;
+        const c = m.content as {
+          text?: string;
+          toolCalls?: Array<{ name: string; argumentsJson: string }>;
+          toolName?: string;
+        };
+        let text = c.text ?? "";
+        if (m.role === "assistant" && c.toolCalls?.length) {
+          text = [text, ...c.toolCalls.map((tc) => `[tool call ${tc.name}] ${tc.argumentsJson.slice(0, 500)}`)].filter(Boolean).join("\n");
+        }
+        if (!text.trim() || (m.role !== "user" && m.role !== "assistant" && m.role !== "tool")) continue;
+        const line = dreamItemLine({
+          seq: m.seq,
+          role: m.role,
+          createdAt: m.createdAt,
+          text,
+          toolName: c.toolName,
+        });
+        tagged.push({ line, agentId: aid, seq: m.seq });
+        totalChars += line.length + 2;
+      }
+      if (page.nextAfter <= after || page.messages.length < 200) break;
+      after = page.nextAfter;
+      if (totalChars > maxPassChars) {
+        more = true;
+        break;
+      }
+    }
+  };
 
   for (const input of spec.inputs) {
     if (more) break;
@@ -443,55 +507,23 @@ async function collectDreamLines(
     } else if (input.type === "sessions") {
       for (const aid of input.agentIds) {
         if (more) break;
-        const isSelfDefault =
-          Boolean(localCfg && localCfg.id === aid) &&
-          (spec.targetStoreId === localDefaultStoreId || spec.agentId === aid);
-        let doneThrough = 0;
-        if (isSelfDefault) {
-          doneThrough = readLocalConsolidatedThrough(t);
-        } else {
-          const wm = await readDreamWatermark(dreamCtx, spec.targetStoreId, `agent:${aid}`);
-          doneThrough = Number(wm?.seq ?? 0);
+        await collectAgentHistory(aid);
+      }
+    } else if (input.type === "history_store") {
+      // Paginate every attached member of the history store read-only (no membership side effects).
+      let memberCursor: string | undefined;
+      for (;;) {
+        const page = await listHistoryStoreMembers(histCtx, input.historyStoreId, {
+          limit: 100,
+          after: memberCursor,
+          order: "asc",
+        });
+        for (const member of page.members) {
+          if (more) break;
+          await collectAgentHistory(member.agentId);
         }
-
-        // Paginate full verbatim history (including compacted turns and tool calls) via `getHistory` until exhausted.
-        const readHistoryPage =
-          localCfg && localCfg.id === aid
-            ? (after: number) => t.getHistory({ after, limit: 200 })
-            : (after: number) => getAgentStub(t.env, aid).getHistory({ after, limit: 200 });
-        let after = doneThrough;
-        for (;;) {
-          const page = await readHistoryPage(after);
-          if (!page.messages.length) break;
-          for (const m of page.messages) {
-            if (m.seq <= after) continue;
-            const c = m.content as {
-              text?: string;
-              toolCalls?: Array<{ name: string; argumentsJson: string }>;
-              toolName?: string;
-            };
-            let text = c.text ?? "";
-            if (m.role === "assistant" && c.toolCalls?.length) {
-              text = [text, ...c.toolCalls.map((tc) => `[tool call ${tc.name}] ${tc.argumentsJson.slice(0, 500)}`)].filter(Boolean).join("\n");
-            }
-            if (!text.trim() || (m.role !== "user" && m.role !== "assistant" && m.role !== "tool")) continue;
-            const line = dreamItemLine({
-              seq: m.seq,
-              role: m.role,
-              createdAt: m.createdAt,
-              text,
-              toolName: c.toolName,
-            });
-            tagged.push({ line, agentId: aid, seq: m.seq });
-            totalChars += line.length + 2;
-          }
-          if (page.nextAfter <= after || page.messages.length < 200) break;
-          after = page.nextAfter;
-          if (totalChars > maxPassChars) {
-            more = true;
-            break;
-          }
-        }
+        if (more || !page.next) break;
+        memberCursor = page.next;
       }
     }
   }

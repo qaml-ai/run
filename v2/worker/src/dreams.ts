@@ -13,6 +13,7 @@
 import { getAgentStub } from "./agent/shared.ts";
 import { randomId } from "./crypto.ts";
 import { withFundingReport } from "./funding-guard.ts";
+import { getHistoryStoreOrNull } from "./history-stores.ts";
 import {
   AGENT_DEFAULT_STORE_PREFIX,
   getAgentDefaultMemoryStoreId,
@@ -341,8 +342,15 @@ export async function createDream(
       if (resolvedIds.length === 1 && !singleSessionAgentId) singleSessionAgentId = resolvedIds[0]!;
       normalizedInputs.push({ type: "sessions", agentIds: resolvedIds });
     } else if (item.type === "history_store") {
-      // Honest refusal until #1668 history stores are on this branch — never mis-label as memory_store.
-      throw invalidErr("Dream input type 'history_store' is not supported yet", "inputs");
+      if (typeof item.historyStoreId !== "string" || !item.historyStoreId.trim()) {
+        throw invalidErr("history_store input requires historyStoreId", "inputs");
+      }
+      const histId = item.historyStoreId.trim();
+      const histStore = await getHistoryStoreOrNull({ env: ctx.env, tenantId: ctx.tenantId, tenant: ctx.tenant }, histId);
+      if (!histStore) {
+        throw new ApiError(404, "history_store_not_found", `History store '${histId}' not found`);
+      }
+      normalizedInputs.push({ type: "history_store", historyStoreId: histStore.id });
     } else {
       throw invalidErr(`Unsupported dream input type '${String((item as { type?: unknown }).type)}'`, "inputs");
     }

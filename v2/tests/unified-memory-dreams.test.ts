@@ -746,16 +746,117 @@ describe("Unified agent memory & one-behavior branch-edit-merge dreams (E2E)", {
     assert.match(histPrompts, /MSG_MARKER_130_TAIL/, "130th message must not be silently truncated at 100");
   });
 
-  it("cancel uses canonical 'cancelled' in core, 'canceled' in CMA, and rejects history_store honestly", async () => {
-    // Reject history_store honestly with 400.
-    const badHist = await req("/v2/dreams", {
+  it("history_store dream input consolidates paginated member transcripts read-only without mis-labeling as memory_store", async () => {
+    // Unknown history_store returns 404 history_store_not_found.
+    const missingHist = await req("/v2/dreams", {
       method: "POST",
       body: JSON.stringify({
         inputs: [{ type: "history_store", historyStoreId: "hist_does_not_exist" }],
         model: "azure/gpt-6.2-sol",
       }),
     });
-    assert.equal(badHist.status, 400);
+    assert.equal(missingHist.status, 404, JSON.stringify(missingHist.body));
+    assert.equal(missingHist.body.error?.code, "history_store_not_found");
+
+    // Create a core history store, attach two agents with distinct transcripts, and dream into a target memory store.
+    const histStoreRes = await req("/v2/history-stores", {
+      method: "POST",
+      body: JSON.stringify({ name: "dream-history-source" }),
+    });
+    assert.equal(histStoreRes.status, 201, JSON.stringify(histStoreRes.body));
+    const histStoreId = histStoreRes.body.store.id as string;
+
+    const a1 = await req("/v2/agents/hist-dream-member-1", {
+      method: "PUT",
+      body: JSON.stringify({ model: "azure/gpt-6.2-sol", historyStores: [histStoreId] }),
+    });
+    assert.equal(a1.status, 201, JSON.stringify(a1.body));
+    const a2 = await req("/v2/agents/hist-dream-member-2", {
+      method: "PUT",
+      body: JSON.stringify({ model: "azure/gpt-6.2-sol", historyStores: [histStoreId] }),
+    });
+    assert.equal(a2.status, 201, JSON.stringify(a2.body));
+
+    await req("/v2/agents/hist-dream-member-1/import-history", {
+      method: "POST",
+      body: JSON.stringify({
+        messages: [
+          { seq: 1, runId: "r_h1", role: "user", content: { text: "HISTORY_STORE_FACT_ALPHA" }, tokensEst: 10, createdAt: Date.UTC(2026, 11, 2, 1) },
+        ],
+      }),
+    });
+    await req("/v2/agents/hist-dream-member-2/import-history", {
+      method: "POST",
+      body: JSON.stringify({
+        messages: [
+          { seq: 1, runId: "r_h2", role: "user", content: { text: "HISTORY_STORE_FACT_BETA" }, tokensEst: 10, createdAt: Date.UTC(2026, 11, 2, 2) },
+        ],
+      }),
+    });
+
+    const membersBefore = await req(`/v2/history-stores/${histStoreId}/agents`);
+    assert.equal(membersBefore.status, 200);
+    const memberIdsBefore = (membersBefore.body.agents as Array<{ agentId: string }>).map((m) => m.agentId).sort();
+    assert.deepEqual(memberIdsBefore, [a1.body.id, a2.body.id].sort());
+
+    const targetStoreId = (await req("/v2/memory-stores", {
+      method: "POST",
+      body: JSON.stringify({ name: "hist-dream-target" }),
+    })).body.store.id as string;
+
+    const callsBefore = llmRequests.length;
+    const jobRes = await req("/v2/dreams", {
+      method: "POST",
+      body: JSON.stringify({
+        inputs: [{ type: "history_store", historyStoreId: histStoreId }],
+        targetStoreId,
+        model: "azure/gpt-6.2-sol",
+      }),
+    });
+    assert.equal(jobRes.status, 201, JSON.stringify(jobRes.body));
+    assert.deepEqual(jobRes.body.dream.inputs, [{ type: "history_store", historyStoreId: histStoreId }]);
+
+    const done = await waitFor(
+      async () => (await req(`/v2/dreams/${jobRes.body.dream.id}`)).body.dream,
+      (d) => d.status === "completed" || d.status === "failed",
+    );
+    assert.equal(done.status, "completed", JSON.stringify(done));
+    assert.equal(done.chunks, 1);
+
+    const promptText = llmRequests.slice(callsBefore).map((r) => r.userText).join("\n");
+    assert.match(promptText, /HISTORY_STORE_FACT_ALPHA/);
+    assert.match(promptText, /HISTORY_STORE_FACT_BETA/);
+
+    // Verify CMA GET never mis-labels the history_store input as memory_store!
+    const cmaView = await cma(`/v1/dreams/${jobRes.body.dream.id}`);
+    assert.equal(cmaView.status, 200, JSON.stringify(cmaView.body));
+    assert.deepEqual(cmaView.body.inputs, [{ type: "history_store", history_store_id: histStoreId }]);
+
+    // Verify read-only: history_store membership is completely untouched (no runner or target agent enrolled).
+    const membersAfter = await req(`/v2/history-stores/${histStoreId}/agents`);
+    assert.equal(membersAfter.status, 200);
+    const memberIdsAfter = (membersAfter.body.agents as Array<{ agentId: string }>).map((m) => m.agentId).sort();
+    assert.deepEqual(memberIdsAfter, memberIdsBefore);
+
+    // Watermark: second dream over the same history_store with no new messages does 0 chunks; appending a new message folds only it.
+    const pass2Res = await req("/v2/dreams", {
+      method: "POST",
+      body: JSON.stringify({
+        inputs: [{ type: "history_store", historyStoreId: histStoreId }],
+        targetStoreId,
+        model: "azure/gpt-6.2-sol",
+      }),
+    });
+    assert.equal(pass2Res.status, 201);
+    const pass2Done = await waitFor(
+      async () => (await req(`/v2/dreams/${pass2Res.body.dream.id}`)).body.dream,
+      (d) => d.status === "completed" || d.status === "failed",
+    );
+    assert.equal(pass2Done.status, "completed");
+    assert.equal(pass2Done.chunks, 0, "history_store watermark must skip already-consolidated turns");
+  });
+
+  it("cancel uses canonical 'cancelled' in core and 'canceled' in CMA", async () => {
 
     const storeId = (await req("/v2/memory-stores", { method: "POST", body: JSON.stringify({ name: "cancel-store" }) })).body.store.id as string;
     await req(`/v2/memory-stores/${storeId}/memories`, {

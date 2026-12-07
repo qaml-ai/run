@@ -17,7 +17,7 @@ Every agent has an implicit default memory store (logical alias `agent:<agentId>
 Every dream — whether triggered by idle dreaming, `POST /v2/agents/:id/dream`, or `POST /v2/dreams` — runs the same consolidation runner with one sink type (`memory_store`) and one behavior:
 
 1. **Branch:** creates a camelFS branch `refs/dreams/<dreamId>` from the target store's primary ref head (`baseCommit`). Live reads and writes against the store continue uninterrupted.
-2. **Edit on branch:** paginates all unseen inputs (full verbatim agent transcripts including compacted turns and tool calls, and all paginated notes from any `memory_store` input) in chunks sized to the model window, committing edits onto `refs/dreams/<dreamId>`. Multi-file output (topic/wiki pages, linked index, gap filling, and pruning) is supported alongside `/MEMORY.md`.
+2. **Edit on branch:** paginates all unseen inputs (full verbatim agent transcripts including compacted turns and tool calls from `sessions` or `history_store` inputs, and all paginated notes from any `memory_store` input) in chunks sized to the model window, committing edits onto `refs/dreams/<dreamId>`. Multi-file output (topic/wiki pages, linked index, gap filling, and pruning) is supported alongside `/MEMORY.md`.
 3. **Merge back:** acquires the store branch lock only for the three-way diff and commit, merges clean changes back into the target store, records immutable memory versions attributed to `dream:<dreamId>`, advances watermarks (`dream_consolidated_through`), and syncs `/workspace/MEMORY.md` when mounted.
 4. **Conflict resolution:** if a file was edited on both the live store and the dream branch while consolidation ran, the lock is released immediately, the dreamer reads `base`, `main`, and `dream` to write the merged resolution onto the branch, and the merge retries (bounded to 3 conflict-resolution rounds, failing with `dream_merge_conflict` if contention persists).
 
@@ -62,7 +62,7 @@ Returns `{ ok, path, commit, summary, chunks, consolidatedThrough, remaining, dr
 Run custom consolidation jobs over any combination of memory stores and agent transcripts:
 
 - `POST /v2/dreams`: `{ inputs, targetStoreId?, agentId?, model?, instructions?, budgetUsd? }` (`201` `{ dream }`, status `pending`)
-  - `inputs`: array of `{ type: "memory_store", memoryStoreId }` and/or `{ type: "sessions", agentIds }` (or `{ type: "agent", agentId }`).
+  - `inputs`: array of `{ type: "memory_store", memoryStoreId }`, `{ type: "history_store", historyStoreId }`, and/or `{ type: "sessions", agentIds }` (or `{ type: "agent", agentId }`).
   - `targetStoreId`: concrete `memstore_...` ID or `agent:<idOrKey>` alias; defaults to `agentId`'s default store or the first `memory_store` input.
 - `GET /v2/dreams`: list jobs (`?limit=&after=&includeArchived=&statuses=&createdGt=&createdLt=&createdGte=&createdLte=`).
 - `GET /v2/dreams/:dreamId`: inspect job status (`pending`, `running`, `completed`, `failed`, `cancelled`), audit trail (`branchRef`, `baseCommit`, `dreamHead`, `mergeCommit`), watermarks, and token/USD usage.
