@@ -65,10 +65,17 @@ test("facade agents get the history tools beside their vendor toolset, with no o
 test("history tools: on without builtins and with a list, opted out, backfill, search, read, list, hint, after-run indexing", { timeout: 240_000 }, async (t) => {
   const tmpDir = mkdtempSync(join(tmpdir(), "camelrun-history-builtin-"));
   const workerOut = join(tmpDir, "worker");
+  const sandboxOut = join(tmpDir, "sandbox");
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const wranglerEnv = { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: join(ROOT, ".wrangler/logs") };
   execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "worker/wrangler.jsonc", "--outdir", workerOut], {
     cwd: ROOT,
-    env: { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: join(ROOT, ".wrangler/logs") },
+    env: wranglerEnv,
+    stdio: "pipe",
+  });
+  execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "codemode-sandbox/wrangler.jsonc", "--outdir", sandboxOut], {
+    cwd: ROOT,
+    env: wranglerEnv,
     stdio: "pipe",
   });
   const adminSecret = "history-admin-secret";
@@ -92,7 +99,18 @@ test("history tools: on without builtins and with a list, opted out, backfill, s
             TENANT_DO: { type: "durable-object", worker: "camelrun-history-builtin", exportName: "TenantDO" },
             AGENT_DO: { type: "durable-object", worker: "camelrun-history-builtin", exportName: "AgentDO" },
             VOICE_CALL_DO: { type: "durable-object", worker: "camelrun-history-builtin", exportName: "VoiceCallDO" },
+            CODEMODE_SANDBOX: { type: "durable-object", worker: "camelrun-v2-codemode-sandbox", exportName: "CodemodeSandbox" },
           },
+        },
+      },
+      {
+        config: {
+          name: "camelrun-v2-codemode-sandbox",
+          compatibilityDate: "2026-11-05",
+          compatibilityFlags: ["nodejs_compat"],
+          manifest: { mainModule: "index.js", modules: loadDirModules(sandboxOut) },
+          exports: { CodemodeSandbox: { type: "durable-object", storage: "legacy-kv" } },
+          env: { CODEMODE_SANDBOX: { type: "durable-object", worker: "camelrun-v2-codemode-sandbox", exportName: "CodemodeSandbox" } },
         },
       },
     ],

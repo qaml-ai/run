@@ -2,6 +2,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import app from "../../worker/src/index.ts";
 
 export { TenantDO, AgentDO } from "../../worker/src/index.ts";
+export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 export default app;
 
 /**

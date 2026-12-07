@@ -9,8 +9,10 @@ import { defineExtension, defineTool, section, type Extension, type TaskId, type
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
+import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
-import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemode-attachments.ts";
+import { createCodemodeAttachOutputExtension, createCodemodeAttachmentsExtension, sqlAttachmentStore, sqlNestedCallStore } from "./codemode-attachments.ts";
+import { parsePiModelRef } from "../model-ids.ts";
 import { defaultVmIdleTimeoutS } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { getSkillStore, type SkillRecord } from "../skills.ts";
@@ -33,7 +35,7 @@ import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
 import { executeAsyncWebhookTool, executeClientTool, executeWebSocketTool, type ClientToolInputs, type ParkMarker } from "./custom-tool-parks.ts";
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
-import { filterEnabledToolEntries } from "./workflow-guards.ts";
+import { applyCodemodeCallers, filterEnabledToolEntries, isParkingCustomTool } from "./workflow-guards.ts";
 import { resolveSearchPlan, webSearch } from "./web-search.ts";
 import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
 import { compactionHistoryHint } from "./history-core.ts";
@@ -688,91 +690,140 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     );
   }
 
+  const mediaBucket = requireProductionBinding(t.host.env, "MEDIA_BUCKET", t.host.env.MEDIA_BUCKET)
+    ? abuseMeteredBucket(t.host.env, cfg.tenantId, t.host.env.MEDIA_BUCKET!)
+    : undefined;
+  const imageProcessor = createCloudflareImageProcessor(t.host.env.IMAGES);
+  const codemodeAttachmentStore = sqlAttachmentStore(t.host.ctx.storage.sql);
+
+  // Install before camelrun-human so nested calls inside codemode are persisted before approval hooks can park them.
+  if (!snap.extension("pi.codemode") && !snap.extension("codemode")) {
+    t.registry.install(
+      createCamelRunCodemodeExtension({
+        env: t.host.env,
+        instanceName: () => `${t.host.getConfig().id}:root`,
+        models: false,
+        globals: buildCodemodeFsGlobals(t),
+      }),
+    );
+  }
+  if (!snap.extension("camelrun-codemode-attachments")) {
+    t.registry.install(
+      createCodemodeAttachmentsExtension({
+        tenantId: cfg.tenantId,
+        bucket: mediaBucket,
+        store: codemodeAttachmentStore,
+        nestedCalls: sqlNestedCallStore(t.host.ctx.storage.sql),
+        imageProcessor,
+        getImageLimits: () => {
+          const cur = t.host.readConfigOrNull() ?? cfg;
+          const ref = parsePiModelRef(cur.model, t.host.env);
+          return imageLimits(t.currentModels?.getModel(ref.provider, ref.modelId));
+        },
+        attachOnTopLevel: false,
+      }),
+    );
+  }
+
   if (!snap.extension("camelrun-human")) {
     t.registry.install(
-      createCamelRunHumanExtension({
-        requiresApproval: (toolName) => {
-          const curCfg = t.host.readConfigOrNull();
-          const custom = curCfg?.tools?.find((t) => t.name === toolName);
-          // A client-executed tool is answered by the client, which is its own decision: it never asks twice.
-          if (custom?.client && !custom.url) return Boolean(custom.requiresApproval);
-          return Boolean(custom?.requiresApproval) || approvalListMatches(curCfg?.approvalRequired, toolName);
-        },
-        onInputRequired: (ev) => handleInputRequired(t, ev),
-        onInputCancelled: (inputId) => handleInputCancelled(t, inputId),
-        onInputExpired: (inputId) => t.handleInputExpired(inputId),
-      }),
+      applyCodemodeCallers(
+        createCamelRunHumanExtension({
+          requiresApproval: (toolName) => {
+            const curCfg = t.host.readConfigOrNull();
+            const custom = curCfg?.tools?.find((t) => t.name === toolName);
+            // A client-executed tool is answered by the client, which is its own decision: it never asks twice.
+            if (custom?.client && !custom.url) return Boolean(custom.requiresApproval);
+            return Boolean(custom?.requiresApproval) || approvalListMatches(curCfg?.approvalRequired, toolName);
+          },
+          onInputRequired: (ev) => handleInputRequired(t, ev),
+          onInputCancelled: (inputId) => handleInputCancelled(t, inputId),
+          onInputExpired: (inputId) => t.handleInputExpired(inputId),
+        }),
+      ),
     );
   }
 
   if (!snap.extension("coding")) {
     t.registry.install(
-      createCamelRunCodingExtension({
-        images: t.host.env.IMAGES,
-        envAt: (at) => createCamelFsExecutionEnv({ ...executionEnvOptions(t), at }),
-      }),
+      applyCodemodeCallers(
+        createCamelRunCodingExtension({
+          images: t.host.env.IMAGES,
+          envAt: (at) => createCamelFsExecutionEnv({ ...executionEnvOptions(t), at }),
+        }),
+      ),
     );
   }
 
   if (!snap.extension("camelrun-repo")) {
     t.registry.install(
-      createCamelRunRepoExtension({
-        env: t.host.env,
-        tenantId: cfg.tenantId,
-        agentId: cfg.id,
-        ensureRepo: () => t.host.ensureAgentRepository(),
-        getWorkspaceAccess: () => t.host.getConfig().workspace,
-        onFilesChanged: (files) => recordFilesChanged(t, files),
-        onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
-      }),
+      applyCodemodeCallers(
+        createCamelRunRepoExtension({
+          env: t.host.env,
+          tenantId: cfg.tenantId,
+          agentId: cfg.id,
+          ensureRepo: () => t.host.ensureAgentRepository(),
+          getWorkspaceAccess: () => t.host.getConfig().workspace,
+          onFilesChanged: (files) => recordFilesChanged(t, files),
+          onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
+        }),
+      ),
     );
   }
 
   if (!snap.extension("camelrun-skills")) {
     t.registry.install(
-      createCamelRunSkillsExtension({
-        env: t.host.env,
-        tenantId: cfg.tenantId,
-        getResolvedSkills: () => getResolvedSkills(t),
-      }),
+      applyCodemodeCallers(
+        createCamelRunSkillsExtension({
+          env: t.host.env,
+          tenantId: cfg.tenantId,
+          getResolvedSkills: () => getResolvedSkills(t),
+        }),
+      ),
     );
   }
 
   if (!snap.extension("camelrun-history")) {
-    t.registry.install(createCamelRunHistoryExtension({
-        promptLine: () => {
-          const cfg = t.host.readConfigOrNull();
-          return (t.historyEnabled() || (cfg?.historyStores?.length ?? 0) > 0) && Boolean(cfg) && !sendsInstructionsVerbatim(cfg!);
-        },
-        prepare: () => prepareHistoryIndex(t),
-        env: t.host.env,
-        getHistoryStores: () => t.host.readConfigOrNull()?.historyStores ?? [],
-        getContext: () => {
-          const cur = t.host.getConfig();
-          return { tenantId: cur.tenantId, agentId: cur.id };
-        },
-      }));
+    t.registry.install(
+      applyCodemodeCallers(
+        createCamelRunHistoryExtension({
+          promptLine: () => {
+            const cfg = t.host.readConfigOrNull();
+            return (t.historyEnabled() || (cfg?.historyStores?.length ?? 0) > 0) && Boolean(cfg) && !sendsInstructionsVerbatim(cfg!);
+          },
+          prepare: () => prepareHistoryIndex(t),
+          env: t.host.env,
+          getHistoryStores: () => t.host.readConfigOrNull()?.historyStores ?? [],
+          getContext: () => {
+            const cur = t.host.getConfig();
+            return { tenantId: cur.tenantId, agentId: cur.id };
+          },
+        }),
+      ),
+    );
   }
 
   if (!snap.extension("camelrun-memory")) {
     t.registry.install(
-      createCamelRunMemoryExtension({
-        env: t.host.env,
-        getBindings: () => t.host.readConfigOrNull()?.memoryStores ?? [],
-        getContext: () => {
-          const cur = t.host.getConfig();
-          return {
-            tenantId: cur.tenantId,
-            agentId: cur.id,
-            ...(cur.key.startsWith("cma_") ? { sessionId: cur.key.slice("cma_".length) } : {}),
-          };
-        },
-        promptLine: () => {
-          const cur = t.host.readConfigOrNull();
-          return Boolean(cur && (cur.memoryStores?.length ?? 0) > 0 && !sendsInstructionsVerbatim(cur));
-        },
-        ...(t.host.onMemoryToolMutation ? { onMemoryMutation: (m) => t.host.onMemoryToolMutation!(m) } : {}),
-      }),
+      applyCodemodeCallers(
+        createCamelRunMemoryExtension({
+          env: t.host.env,
+          getBindings: () => t.host.readConfigOrNull()?.memoryStores ?? [],
+          getContext: () => {
+            const cur = t.host.getConfig();
+            return {
+              tenantId: cur.tenantId,
+              agentId: cur.id,
+              ...(cur.key.startsWith("cma_") ? { sessionId: cur.key.slice("cma_".length) } : {}),
+            };
+          },
+          promptLine: () => {
+            const cur = t.host.readConfigOrNull();
+            return Boolean(cur && (cur.memoryStores?.length ?? 0) > 0 && !sendsInstructionsVerbatim(cur));
+          },
+          ...(t.host.onMemoryToolMutation ? { onMemoryMutation: (m) => t.host.onMemoryToolMutation!(m) } : {}),
+        }),
+      ),
     );
   }
 
@@ -799,39 +850,44 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
 
   if (!snap.extension("camelrun-browser")) {
     t.registry.install(
-      createCamelRunBrowserExtension({
-        env: t.host.env,
-        tenantId: cfg.tenantId,
-        agentId: cfg.id,
-        ensureRepo: () => t.host.ensureAgentRepository(),
-        getWorkspaceAccess: () => t.host.getConfig().workspace,
-        onFilesChanged: (files) => recordFilesChanged(t, files),
-        onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
-        onBrowserUsage: (usage, callId, response) => recordBrowserUsage(t, usage, callId, response),
-        getBrowserProvider: () => browserProviderFor(t, t.host.getConfig()),
-        sessions: {
-          getManager: () => t.browserSessions(),
-          getRunId: () => toolTracker(t)?.runId ?? null,
-        },
-      }),
+      applyCodemodeCallers(
+        createCamelRunBrowserExtension({
+          env: t.host.env,
+          tenantId: cfg.tenantId,
+          agentId: cfg.id,
+          ensureRepo: () => t.host.ensureAgentRepository(),
+          getWorkspaceAccess: () => t.host.getConfig().workspace,
+          onFilesChanged: (files) => recordFilesChanged(t, files),
+          onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
+          onBrowserUsage: (usage, callId, response) => recordBrowserUsage(t, usage, callId, response),
+          getBrowserProvider: () => browserProviderFor(t, t.host.getConfig()),
+          sessions: {
+            getManager: () => t.browserSessions(),
+            getRunId: () => toolTracker(t)?.runId ?? null,
+          },
+        }),
+      ),
     );
   }
 
   if (!snap.extension("camelrun-channel")) {
     t.registry.install(
-      createChannelToolExtension({
-        env: t.host.env,
-        getConfig: () => t.host.getConfig(),
-        getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
-        ensureRepo: () => t.host.ensureAgentRepository(),
-      }),
+      applyCodemodeCallers(
+        createChannelToolExtension({
+          env: t.host.env,
+          getConfig: () => t.host.getConfig(),
+          getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
+          ensureRepo: () => t.host.ensureAgentRepository(),
+        }),
+      ),
     );
   }
 
   if (!snap.extension("camelrun-delegate")) {
     const sql = t.host.ctx.storage.sql;
     t.registry.install(
-      createCamelRunDelegateExtension({
+      applyCodemodeCallers(
+        createCamelRunDelegateExtension({
         env: t.host.env,
         getConfig: () => t.host.getConfig(),
         getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
@@ -936,22 +992,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
             : null;
         },
       }),
-    );
-  }
-
-  if (t.host.env.CODEMODE_SANDBOX && !snap.extension("pi.codemode") && !snap.extension("codemode")) {
-    t.registry.install(
-      createCamelRunCodemodeExtension({
-        env: t.host.env,
-        instanceName: () => `${t.host.getConfig().id}:root`,
-        models: false,
-        globals: buildCodemodeFsGlobals(t),
-      }),
-    );
-  }
-  if (t.host.env.CODEMODE_SANDBOX && !snap.extension("camelrun-codemode-attachments")) {
-    t.registry.install(
-      createCodemodeAttachmentsExtension({ tenantId: cfg.tenantId, bucket: t.host.env.MEDIA_BUCKET, store: sqlAttachmentStore(t.host.ctx.storage.sql) }),
+      ),
     );
   }
 
@@ -962,7 +1003,8 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   // The web tools' descriptions name their domain lists: a change to those reinstalls the extension too.
   const customFp = JSON.stringify([cfg.tools ?? [], cfg.webTools ?? null]);
   if (customFp !== t.installedCustomFingerprint || !snap.extension("camelrun-custom-and-web")) {
-    t.registry.install(buildCustomAndWebExtension(t, cfg));
+    const directCustomTools = new Set((cfg.tools ?? []).filter(isParkingCustomTool).map((c) => c.name));
+    t.registry.install(applyCodemodeCallers(buildCustomAndWebExtension(t, cfg), directCustomTools));
     t.installedCustomFingerprint = customFp;
   }
 
@@ -973,12 +1015,15 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(defineExtension({ name: "camelrun-mcp", tools: [] }));
   }
   // Hooks run in install order: fit every tool result's images to the model's limits before
-  // camelrun-image-storage moves them to R2.
+  // camelrun-image-storage moves them to R2, then attach pre-persisted nested codemode images after storage.
   if (!snap.extension("fit-images")) {
-    t.registry.install(createFitImagesExtension(createCloudflareImageProcessor(t.host.env.IMAGES)));
+    t.registry.install(createFitImagesExtension(imageProcessor));
   }
   if (!snap.extension("camelrun-image-storage")) {
-    t.registry.install(createCamelRunImageStorageExtension(cfg.tenantId, requireProductionBinding(t.host.env, "MEDIA_BUCKET", t.host.env.MEDIA_BUCKET) ? abuseMeteredBucket(t.host.env, cfg.tenantId, t.host.env.MEDIA_BUCKET!) : undefined));
+    t.registry.install(createCamelRunImageStorageExtension(cfg.tenantId, mediaBucket));
+  }
+  if (!snap.extension("camelrun-codemode-attach-output")) {
+    t.registry.install(createCodemodeAttachOutputExtension({ store: codemodeAttachmentStore }));
   }
   // Last, so a facade agent's verbatim system prompt keeps the place pi gives `instructions`: after every other section.
   if (!snap.extension("camelrun-system-prompt")) {
@@ -1064,7 +1109,7 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Prom
     const existingToolsCount =
       t.registry.snapshot().extension("camelrun-mcp")?.tools?.length ?? 0;
     if (!hadDiscoveryError || (mcpExt.tools?.length ?? 0) > 0 || existingToolsCount === 0) {
-      t.registry.install(mcpExt);
+      t.registry.install(applyCodemodeCallers(mcpExt));
     }
     if (!hadDiscoveryError) {
       t.installedMcpFingerprint = mcpFp;
@@ -1076,9 +1121,7 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Prom
 }
 
 export function resolveEnabledTools(t: Engine, cfg: AgentConfig) {
-  return filterEnabledToolEntries(t.registry.snapshot().tools(), cfg, {
-    hasCodemodeSandbox: Boolean(t.host.env.CODEMODE_SANDBOX),
-  });
+  return filterEnabledToolEntries(t.registry.snapshot().tools(), cfg);
 }
 
 export async function resolveDefaultConfig(t: Engine, cfg: AgentConfig, defaultModel?: string): Promise<AgentConfig> {

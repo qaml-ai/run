@@ -212,7 +212,14 @@ test("an async webhook tool answers 202, parks, and a signed callback finishes t
     modelRequests[tag] = (modelRequests[tag] ?? 0) + 1;
     const tool = messages.slice(lastUserIndex + 1).findLast((m) => m.role === "tool");
     if (!tool) {
-      const name = match?.[1] === "SYNC" ? "sync_tool" : match?.[1] === "PLAIN" ? "plain_tool" : match?.[1] === "SLOW" ? "slow_tool" : "async_tool";
+      if (match?.[1] === "PLAIN") {
+        // plain_tool is a sync webhook (codemode-only).
+        sendChunk(res, body.model, { role: "assistant", tool_calls: [{
+          index: 0, id: `call_${tag}`, type: "function", function: { name: "codemode", arguments: JSON.stringify({ code: `return await tools.plain_tool(${JSON.stringify({ tag })});` }) },
+        }] }, "tool_calls");
+        return;
+      }
+      const name = match?.[1] === "SYNC" ? "sync_tool" : match?.[1] === "SLOW" ? "slow_tool" : "async_tool";
       sendChunk(res, body.model, { role: "assistant", tool_calls: [{
         index: 0, id: `call_${tag}`, type: "function", function: { name, arguments: JSON.stringify({ tag }) },
       }] }, "tool_calls");
@@ -247,8 +254,12 @@ test("an async webhook tool answers 202, parks, and a signed callback finishes t
       { name: "TENANT_DO", class_name: "TenantDO" },
       { name: "AGENT_DO", class_name: "AgentDO" },
       { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+      { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
     ] },
-    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] }],
+    migrations: [
+      { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
+      { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+    ],
   }));
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
   t.after(() => worker.dispose());

@@ -316,9 +316,11 @@ export async function startOnboardingStack(t: TestContext, options: { vars?: Rec
   // (workerd's clock cannot be moved from here).
   const wrapper = join(dir, "onboarding-entry.ts");
   const entry = JSON.stringify(fileURLToPath(new URL("../../worker/src/index.ts", import.meta.url)));
+  const sandboxEntry = JSON.stringify(fileURLToPath(new URL("../../codemode-sandbox/src/index.ts", import.meta.url)));
   writeFileSync(wrapper, `
 import worker from ${entry};
 export * from ${entry};
+export { CodemodeSandbox } from ${sandboxEntry};
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -381,6 +383,7 @@ export default {
         { name: "AGENT_DO", class_name: "AgentDO" },
         { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
         { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
+        { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
       ],
     },
     workflows: [
@@ -390,6 +393,7 @@ export default {
     migrations: [
       { tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO"] },
       { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
+      { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
     ],
   }));
 

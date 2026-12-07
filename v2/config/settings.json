@@ -100,11 +100,11 @@
         "api",
         "codemode-sandbox"
       ],
-      "required": "feature",
+      "required": "required",
       "feature": "codemode",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
-      "note": "CodemodeSandbox, defined by the codemode-sandbox Worker and bound by script_name"
+      "note": "CodemodeSandbox, defined by the codemode-sandbox Worker and bound by script_name (always required on the API Worker)"
     },
     {
       "name": "MEDIA_BUCKET",

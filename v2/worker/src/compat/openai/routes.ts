@@ -38,6 +38,7 @@ import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, uns
 import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFile, readFileBytes, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
 import { importFromOpenAI } from "./importer.ts";
 import { expandEnvironmentTemplate, registerTemplateRoutes } from "./templates.ts";
+import { expandCodemodeMessages } from "../codemode-history.ts";
 import { assertOpenAIMemoryStoresExist, registerMemoryStoreRoutes } from "./memory-stores.ts";
 import { assertOpenAIHistoryStoresExist, indexSessionHistoryStores, registerHistoryStoreRoutes } from "./history-stores.ts";
 import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultEnv, withVaultOAuthRefs, withVaultSecrets, type SessionVaults } from "./vaults.ts";
@@ -791,17 +792,58 @@ async function attachInputImages(ctx: Ctx, doc: SessionDoc, images: StoredImage[
 async function withImageUrls(ctx: Ctx, doc: SessionDoc, messages: HistoryMessage[]): Promise<HistoryMessage[]> {
   const cfs = new CamelFsClient(ctx.env, ctx.auth.tenantId);
   let lineage: string | null = null;
+  const resolveToolImages = async (callId: string, toolImages: Array<{ contentType?: string }> | undefined): Promise<string[]> => {
+    if (!toolImages || toolImages.length === 0) return [];
+    lineage ??= (await stubOf(ctx, doc).ensureAgentRepository()).lineage;
+    const urls: string[] = [];
+    for (const [i, img] of toolImages.entries()) {
+      const type = img.contentType ?? "application/octet-stream";
+      const read = await cfs.read(lineage, { at: UPLOAD_REF, path: toolOutputImagePath(callId, i, type) }).catch(() => null);
+      if (read?.base64) urls.push(`data:${type};base64,${read.base64}`);
+    }
+    return urls;
+  };
+  const hydrateNestedImages = async (nested: NonNullable<HistoryMessage["content"]["nestedCalls"]>) => {
+    let changed = false;
+    const next = await Promise.all(
+      nested.map(async (nc) => {
+        if ((nc.toolImages?.length ?? 0) === 0 || nc.isError) return nc;
+        const urls = await resolveToolImages(nc.id, nc.toolImages);
+        if (urls.length === 0) return nc;
+        changed = true;
+        return { ...nc, toolImageUrls: urls };
+      }),
+    );
+    return changed ? next : nested;
+  };
   for (const m of messages) {
-    if (m.role === "tool" && m.content.toolCallId && (m.content.toolImages?.length ?? 0) > 0 && !m.content.isError) {
-      // A function output's images, stored by `agent.session.input.tool_result` (`toolOutputImagePath`).
-      lineage ??= (await stubOf(ctx, doc).ensureAgentRepository()).lineage;
-      const urls: string[] = [];
-      for (const [i, img] of m.content.toolImages!.entries()) {
-        const type = img.contentType ?? "application/octet-stream";
-        const read = await cfs.read(lineage, { at: UPLOAD_REF, path: toolOutputImagePath(m.content.toolCallId, i, type) }).catch(() => null);
-        if (read?.base64) urls.push(`data:${type};base64,${read.base64}`);
+    if (m.role === "assistant" && Array.isArray(m.content.toolCalls)) {
+      let changed = false;
+      const toolCalls = await Promise.all(
+        m.content.toolCalls.map(async (call) => {
+          if (!call.nestedCalls?.length) return call;
+          const nestedCalls = await hydrateNestedImages(call.nestedCalls);
+          if (nestedCalls === call.nestedCalls) return call;
+          changed = true;
+          return { ...call, nestedCalls };
+        }),
+      );
+      if (changed) m.content = { ...m.content, toolCalls };
+      continue;
+    }
+    if (m.role === "tool" && m.content.toolCallId) {
+      const toolCallId = m.content.toolCallId;
+      let content = m.content;
+      if ((content.toolImages?.length ?? 0) > 0 && !content.isError) {
+        // A function output's images, stored by `agent.session.input.tool_result` (`toolOutputImagePath`).
+        const urls = await resolveToolImages(toolCallId, content.toolImages);
+        if (urls.length > 0) content = { ...content, toolImageUrls: urls };
       }
-      if (urls.length > 0) m.content = { ...m.content, toolImageUrls: urls };
+      if (content.nestedCalls?.length) {
+        const nestedCalls = await hydrateNestedImages(content.nestedCalls);
+        if (nestedCalls !== content.nestedCalls) content = { ...content, nestedCalls };
+      }
+      m.content = content;
       continue;
     }
     if (m.role !== "user") continue;
@@ -2247,6 +2289,7 @@ async function sessionTraces(ctx: Ctx, doc: SessionDoc): Promise<Json[]> {
     doc.config.multi_agent.enabled ? childRows(ctx, doc) : Promise.resolve([] as ChildAgentRow[]),
   ]);
   const { functionNames, mcpLabels } = toolNameSets(doc.config.tools);
+  const expandedHistory = expandCodemodeMessages(history);
   const known = new Map(rows.map((r) => [r.id, r]));
   // Delegate results name the child (`id`) and its run (`runId`); only children in this agent's table are followed.
   const delegated = new Map<string, { sub: ChildAgentRow; runId: string }>();
@@ -2254,7 +2297,7 @@ async function sessionTraces(ctx: Ctx, doc: SessionDoc): Promise<Json[]> {
     const byRef = (ref: unknown) =>
       typeof ref === "string" ? (known.get(ref) ?? rows.find((r) => r.childAgentId === ref || r.childAgentKey === ref)) : undefined;
     const callArgs = new Map<string, Record<string, unknown>>();
-    for (const m of history) {
+    for (const m of expandedHistory) {
       if (m.role === "assistant") for (const call of m.content.toolCalls ?? []) callArgs.set(call.id, call.args ?? {});
       if (m.role !== "tool" || !m.content.toolCallId || m.content.isError === true) continue;
       const name = String(m.content.toolName);
@@ -2273,7 +2316,7 @@ async function sessionTraces(ctx: Ctx, doc: SessionDoc): Promise<Json[]> {
   }
   // A steering run is folded into its turn: no trace of its own, and its messages are in its turn's trace.
   const aliases = turnAliases(state.runs, doc.steered);
-  const folded = history.map((m) => (m.runId && aliases.has(m.runId) ? { ...m, runId: aliases.get(m.runId)! } : m));
+  const folded = expandedHistory.map((m) => (m.runId && aliases.has(m.runId) ? { ...m, runId: aliases.get(m.runId)! } : m));
   const ended = state.runs.filter((r) => (r.status === "completed" || r.status === "failed" || r.status === "cancelled") && !aliases.has(r.id));
   const out: Json[] = [];
   for (const run of ended) {

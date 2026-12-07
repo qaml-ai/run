@@ -94,8 +94,8 @@ describe("self-host: the Worker with the AI and BROWSER shims bound (self-host/i
         { binding: "AI", service: name, entrypoint: "AiShim" },
         { binding: "BROWSER", service: name, entrypoint: "BrowserShim" },
       ],
-      durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }] },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }],
+      durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }, { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" }] },
+      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }, { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] }],
     }));
     const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none", inspector: false } });
     t.after(() => worker.dispose());
@@ -196,9 +196,13 @@ describe("self-host: the Worker with the AI and BROWSER shims bound (self-host/i
           { name: "TENANT_DO", class_name: "TenantDO" },
           { name: "AGENT_DO", class_name: "AgentDO" },
           { name: "BROWSER_SHIM_SESSIONS", class_name: "BrowserShimSessionDO" },
+          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
         ],
       },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "BrowserShimSessionDO"] }],
+      migrations: [
+        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "BrowserShimSessionDO"] },
+        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+      ],
     }));
     const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none", inspector: false } });
     t.after(() => worker.dispose());

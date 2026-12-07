@@ -91,10 +91,13 @@ const systemOf = (body: MessagesBody): string[] =>
 const toolsOf = (body: MessagesBody): string[] => {
   const tools = (body.tools ?? []) as Array<{ name: string; defer_loading?: boolean }>;
   assert.deepEqual(tools.filter((t) => t.defer_loading === true).map((t) => t.name).filter((n) => n !== "__pi_deferred_placeholder__"), []);
-  const names = tools.filter((t) => t.defer_loading !== true).map((t) => t.name);
-  // Every agent has the history tools, facade agents included: checked here, and left out of what a test compares.
-  assert.deepEqual(names.filter((n) => (HISTORY_TOOL_NAMES as readonly string[]).includes(n)), [...HISTORY_TOOL_NAMES]);
-  return names.filter((n) => !(HISTORY_TOOL_NAMES as readonly string[]).includes(n));
+  return tools.filter((t) => t.defer_loading !== true).map((t) => t.name);
+};
+
+const assertHistoryInCodemode = (system: string | undefined) => {
+  assert.ok(system, "expected system prompt");
+  assert.match(system, /^## history\nSearch and read this agent's full conversation history$/m);
+  for (const tool of HISTORY_TOOL_NAMES) assert.match(system, new RegExp(`^### \\\`${tool}\\\``, "m"), tool);
 };
 
 test("facade agents: the model gets the user's system prompt verbatim and only the tools it has", { timeout: 600_000 }, async (t) => {
@@ -259,20 +262,31 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     return calls.at(-1)!;
   };
 
-  // ---- A native agent: its instructions keep pi's tagged section; it has no codemode section without codemode ----
-  await t.test("native agent without tools: tagged instructions, no codemode section, no tools", async () => {
+  // ---- A native agent: its instructions keep pi's tagged section; it has no codemode section without tools or history ----
+  await t.test("native agent without tools or history: tagged instructions, no codemode section, no tools", async () => {
     const native = (path: string, method: string, body: unknown) =>
       fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+    const upNoHistory = await native("/v2/agents/native-plain-no-history", "PUT", {
+      model: "anthropic/claude-haiku-5-5",
+      instructions: SYSTEM,
+      builtins: [],
+      history: { enabled: false },
+    });
+    assert.ok(upNoHistory.ok, await upNoHistory.clone().text());
+    const noHistBody = await oneRequest(() => native("/v2/agents/native-plain-no-history/runs", "POST", { prompt: "Return {\"ok\":true}.", wait: true }));
+    assert.deepEqual(systemOf(noHistBody), [`<instructions>\n${SYSTEM}\n</instructions>`]);
+    assert.deepEqual(toolsOf(noHistBody), []);
+
     const up = await native("/v2/agents/native-plain", "PUT", { model: "anthropic/claude-haiku-5-5", instructions: SYSTEM, builtins: [] });
     assert.ok(up.ok, await up.clone().text());
     const body = await oneRequest(() => native("/v2/agents/native-plain/runs", "POST", { prompt: "Return {\"ok\":true}.", wait: true }));
-    // A native agent's system prompt starts with the history line, then pi's tagged instructions.
+    // With default history enabled (codemode-only), codemode comes first with history, then the history prompt line and tagged instructions.
     const [system] = systemOf(body);
     assert.equal(systemOf(body).length, 1);
-    assert.ok(system!.startsWith(HISTORY_PROMPT_LINE), system);
-    assert.ok(system!.endsWith(`<instructions>\n${SYSTEM}\n</instructions>`), system);
-    assert.equal(system!.replace(HISTORY_PROMPT_LINE, "").replace(`<instructions>\n${SYSTEM}\n</instructions>`, "").trim(), "");
-    assert.deepEqual(toolsOf(body), []);
+    assert.ok(system!.startsWith("<codemode>\n"), system);
+    assertHistoryInCodemode(system);
+    assert.ok(system!.endsWith(`</codemode>\n\n${HISTORY_PROMPT_LINE}\n\n<instructions>\n${SYSTEM}\n</instructions>`), system);
+    assert.deepEqual(toolsOf(body), ["codemode"]);
   });
 
   await t.test("native agent with camelAI's thread config (codemode, web, human, one runtime MCP server)", async () => {
@@ -302,14 +316,15 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     const [system] = systemOf(body);
     assert.equal(systemOf(body).length, 1);
     // Native: instructions keep pi's tagged section, after the codemode section.
-    assert.ok(system!.endsWith(`\n</codemode>\n\n<instructions>\n${SYSTEM}\n</instructions>`), system);
-    // The codemode section lists the tools a script can call and the mcp namespace; none of the namespaces of tools
-    // this agent does not have.
+    assert.ok(system!.endsWith(`\n</codemode>\n\n${HISTORY_PROMPT_LINE}\n\n<instructions>\n${SYSTEM}\n</instructions>`), system);
+    // The codemode section lists the tools a script can call and the mcp and history namespaces; none of the
+    // namespaces of tools this agent does not have.
     for (const tool of ["web_search", "web_fetch", "ask_human"]) assert.match(system!, new RegExp(`^### \`${tool}\``, "m"), tool);
+    assertHistoryInCodemode(system);
     assert.match(system!, /^## mcp\nRemote Model Context Protocol \(MCP\) tools$/m);
     for (const ns of ["browser", "coding", "delegate", "repo", "skills"]) assert.doesNotMatch(system!, new RegExp(`^## ${ns}$`, "m"), ns);
-    // MCP tools are deferred (found with searchTools() / tool_search), as before.
-    assert.deepEqual(toolsOf(body), ["ask_human", "codemode", "web_fetch", "web_search", "tool_search"]);
+    // Only direct model-callable tools (and codemode) appear directly; web_fetch and MCP tools run through codemode.
+    assert.deepEqual(toolsOf(body).sort(), ["ask_human", "codemode", "web_search"]);
     assert.deepEqual(calls[before + 1]!.system, body.system, "the system prompt is stable across the run");
   });
 
@@ -323,13 +338,16 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     });
   };
 
-  await t.test("Managed Agents, no tools: the system prompt as written, no tools", async () => {
+  await t.test("Managed Agents, no explicit tools: verbatim system prompt after history codemode section, codemode alone", async () => {
     const body = await cmaTurn(await cma.beta.agents.create({ name: "text", model: "claude-haiku-5-5", system: SYSTEM }));
-    assert.deepEqual(systemOf(body), [SYSTEM]);
-    assert.deepEqual(toolsOf(body), []);
+    const [system] = systemOf(body);
+    assert.equal(systemOf(body).length, 1);
+    assert.ok(system!.endsWith(`</codemode>\n\n${SYSTEM}`), system);
+    assertHistoryInCodemode(system);
+    assert.deepEqual(toolsOf(body), ["codemode"]);
   });
 
-  await t.test("Managed Agents, custom tools only: the system prompt as written, the custom tool alone", async () => {
+  await t.test("Managed Agents, client custom tools: directly callable alongside codemode, history in codemode", async () => {
     const body = await cmaTurn(
       await cma.beta.agents.create({
         name: "tool",
@@ -338,14 +356,16 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
         tools: [{ type: "custom", name: GET_REFERENCE.name, description: GET_REFERENCE.description, input_schema: GET_REFERENCE.schema as never }],
       }),
     );
-    assert.deepEqual(systemOf(body), [SYSTEM]);
-    assert.deepEqual(toolsOf(body), ["get_reference"]);
-    const ref = body.tools?.find((tl) => tl.name === "get_reference");
-    assert.equal(ref?.description, GET_REFERENCE.description);
-    assert.deepEqual(ref?.input_schema, GET_REFERENCE.schema);
+    const [system] = systemOf(body);
+    assert.equal(systemOf(body).length, 1);
+    assert.ok(system!.endsWith(`</codemode>\n\n${SYSTEM}`), system);
+    assert.match(system!, /^### `get_reference`/m);
+    assert.ok(system!.includes(GET_REFERENCE.description), system);
+    assertHistoryInCodemode(system);
+    assert.deepEqual(toolsOf(body).sort(), ["codemode", "get_reference"]);
   });
 
-  await t.test("Managed Agents, toolset with bash only: the system prompt as written, bash alone", async () => {
+  await t.test("Managed Agents, toolset with bash only: bash and codemode in tools", async () => {
     const body = await cmaTurn(
       await cma.beta.agents.create({
         name: "bash",
@@ -354,8 +374,12 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
         tools: [{ type: "agent_toolset_20260401", default_config: { enabled: false }, configs: [{ name: "bash", enabled: true }] } as never],
       }),
     );
-    assert.deepEqual(systemOf(body), [SYSTEM]);
-    assert.deepEqual(toolsOf(body), ["bash"]);
+    const [system] = systemOf(body);
+    assert.equal(systemOf(body).length, 1);
+    assert.ok(system!.endsWith(`</codemode>\n\n${SYSTEM}`), system);
+    assert.match(system!, /^### `bash`/m);
+    assertHistoryInCodemode(system);
+    assert.deepEqual(toolsOf(body).sort(), ["bash", "codemode"]);
   });
 
   await t.test("Managed Agents, the USGS benchmark session (Sonnet 5.5, effort low, no tools): the exact Messages request", async () => {
@@ -378,9 +402,12 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     });
     const beta = betas[before]!;
     console.log("CMA_USGS_REQUEST " + JSON.stringify({ beta, body }));
-    // The history tools (every agent's) are the request's only tools; the rest is the request as before.
-    assert.deepEqual(toolsOf(body), []);
-    const { tools: _historyTools, ...rest } = body as MessagesBody & { tools?: unknown };
+    // Only codemode (for the history tools) is in the direct tools list; the rest is the request as before.
+    assert.deepEqual(toolsOf(body), ["codemode"]);
+    const [system] = systemOf(body);
+    assert.ok(system!.endsWith(`</codemode>\n\n${SYSTEM}`), system);
+    assertHistoryInCodemode(system);
+    const { tools: _facadeTools, system: _facadeSystem, ...rest } = body as MessagesBody & { tools?: unknown };
     assert.deepEqual(rest, {
       model: "claude-sonnet-5-5",
       messages: [
@@ -389,11 +416,10 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
       ],
       max_tokens: 128000,
       stream: true,
-      system: [{ type: "text", text: SYSTEM, cache_control: { type: "ephemeral" } }],
       thinking: { type: "adaptive", display: "summarized", block_binding: { prefix_mismatch_behavior: "drop_block" } },
       output_config: { effort: "low" },
     });
-    // With tools in the request (the history tools), pi-ai also sends the inline-tools beta.
+    // With tools in the request (codemode for the history tools), pi-ai also sends the inline-tools beta.
     assert.equal(beta, "mid-conversation-output-config-2026-07-01,thinking-binding-controls-2026-08-01,inline-tools-2026-09-15");
   });
 
@@ -457,26 +483,36 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     oneRequest(() => oai.beta.agents.sessions.create({ agent_id: agent.id, environment: environment as never, input: "Return {\"ok\":true}." }));
   const fn = { type: "function" as const, name: GET_REFERENCE.name, description: GET_REFERENCE.description, parameters: GET_REFERENCE.schema };
 
-  await t.test("OpenAI Agents, no tools: the instructions as written, no tools, no codemode section", async () => {
+  await t.test("OpenAI Agents, no explicit tools: verbatim instructions after history codemode section, codemode alone", async () => {
     const body = await oaiTurn(await oai.beta.agents.create({ model: "anthropic/claude-haiku-5-5", name: "text", instructions: SYSTEM }));
-    assert.deepEqual(systemOf(body), [SYSTEM]);
-    assert.deepEqual(toolsOf(body), []);
+    const [system] = systemOf(body);
+    assert.equal(systemOf(body).length, 1);
+    assert.ok(system!.endsWith(`</codemode>\n\n${SYSTEM}`), system);
+    assertHistoryInCodemode(system);
+    assert.deepEqual(toolsOf(body), ["codemode"]);
   });
 
-  await t.test("OpenAI Agents, function tools only: the instructions as written, the function alone", async () => {
+  await t.test("OpenAI Agents, client function tools: directly callable alongside codemode, history and tool in codemode", async () => {
     const body = await oaiTurn(await oai.beta.agents.create({ model: "anthropic/claude-haiku-5-5", name: "tool", instructions: SYSTEM, tools: [fn] }));
-    assert.deepEqual(systemOf(body), [SYSTEM]);
-    assert.deepEqual(toolsOf(body), ["get_reference"]);
+    const [system] = systemOf(body);
+    assert.equal(systemOf(body).length, 1);
+    assert.ok(system!.endsWith(`</codemode>\n\n${SYSTEM}`), system);
+    assert.match(system!, /^### `get_reference`/m);
+    assertHistoryInCodemode(system);
+    assert.deepEqual(toolsOf(body).sort(), ["codemode", "get_reference"]);
     assert.deepEqual(body.tools?.find((tl) => tl.name === "get_reference")?.input_schema, GET_REFERENCE.schema);
   });
 
-  await t.test("OpenAI Agents, hosted environment (files and bash): the instructions as written, those tools", async () => {
+  await t.test("OpenAI Agents, hosted environment (files and bash): direct tools + codemode in tools, full files/repo/history in codemode", async () => {
     const body = await oaiTurn(await oai.beta.agents.create({ model: "anthropic/claude-haiku-5-5", name: "hosted", instructions: SYSTEM }), { type: "openai_hosted" });
-    assert.deepEqual(systemOf(body), [SYSTEM]);
-    assert.deepEqual(toolsOf(body), [
-      "read", "write", "edit", "bash", "list_files", "grep_files", "delete_file",
-      "repo_checkpoint", "repo_restore", "repo_history", "repo_diff", "view_image",
-    ]);
+    const [system] = systemOf(body);
+    assert.equal(systemOf(body).length, 1);
+    assert.ok(system!.endsWith(`</codemode>\n\n${SYSTEM}`), system);
+    assertHistoryInCodemode(system);
+    for (const tool of ["list_files", "grep_files", "delete_file", "repo_checkpoint", "repo_restore", "repo_history", "repo_diff", "view_image"]) {
+      assert.match(system!, new RegExp(`^### \`${tool}\``, "m"), tool);
+    }
+    assert.deepEqual(toolsOf(body).sort(), ["bash", "codemode", "edit", "read", "write"]);
   });
 
   await t.test("OpenAI Agents, programmatic tool calling: the codemode section names only the tools scripts can call", async () => {

@@ -176,11 +176,18 @@ function fakeOpenAI(outbound: Outbound[]) {
 test("OpenAI Agents API compatibility: the official SDK runs against camelRun", { timeout: 600_000 }, async (t) => {
   const tmpDir = mkdtempSync(join(tmpdir(), "camelrun-openai-compat-"));
   const workerOut = join(tmpDir, "worker");
+  const sandboxOut = join(tmpDir, "sandbox");
   const persist = join(tmpDir, "do");
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const wranglerEnv = { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: join(ROOT, ".wrangler/logs") };
   execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "worker/wrangler.jsonc", "--outdir", workerOut], {
     cwd: ROOT,
-    env: { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: join(ROOT, ".wrangler/logs") },
+    env: wranglerEnv,
+    stdio: "pipe",
+  });
+  execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "codemode-sandbox/wrangler.jsonc", "--outdir", sandboxOut], {
+    cwd: ROOT,
+    env: wranglerEnv,
     stdio: "pipe",
   });
 
@@ -240,10 +247,21 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
             TENANT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "TenantDO" },
             AGENT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "AgentDO" },
             VOICE_CALL_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "VoiceCallDO" },
+            CODEMODE_SANDBOX: { type: "durable-object", worker: "camelrun-v2-codemode-sandbox", exportName: "CodemodeSandbox" },
             DURABLE_TASK_ENGINE: { type: "text", value: "cloudflare_workflows" },
             AGENT_DELETION_WORKFLOW: { type: "workflow", name: "camelrun-worker-v2-agent-deletion", worker: "camelrun-worker-v2", exportName: "AgentDeletionWorkflow" },
             OPENAI_AUTOMATION_WORKFLOW: { type: "workflow", name: "camelrun-worker-v2-openai-automation", worker: "camelrun-worker-v2", exportName: "OpenAIAutomationWorkflow" },
           },
+        },
+      },
+      {
+        config: {
+          name: "camelrun-v2-codemode-sandbox",
+          compatibilityDate: "2026-11-05",
+          compatibilityFlags: ["nodejs_compat"],
+          manifest: { mainModule: "index.js", modules: loadDirModules(sandboxOut) },
+          exports: { CodemodeSandbox: { type: "durable-object", storage: "legacy-kv" } },
+          env: { CODEMODE_SANDBOX: { type: "durable-object", worker: "camelrun-v2-codemode-sandbox", exportName: "CodemodeSandbox" } },
         },
       },
     ],
@@ -1126,7 +1144,18 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
             AGENT_DO: { type: "durable-object", worker: "camelrun-worker-v2-oai-sized", exportName: "AgentDO" },
             VOICE_CALL_DO: { type: "durable-object", worker: "camelrun-worker-v2-oai-sized", exportName: "VoiceCallDO" },
             CAMELFS_CONTAINER_DO: { type: "durable-object", worker: "camelrun-worker-v2-oai-sized", exportName: "CamelfsContainerDO" },
+            CODEMODE_SANDBOX: { type: "durable-object", worker: "camelrun-v2-codemode-sandbox", exportName: "CodemodeSandbox" },
           },
+        },
+      },
+      {
+        config: {
+          name: "camelrun-v2-codemode-sandbox",
+          compatibilityDate: "2026-11-05",
+          compatibilityFlags: ["nodejs_compat"],
+          manifest: { mainModule: "index.js", modules: loadDirModules(sandboxOut) },
+          exports: { CodemodeSandbox: { type: "durable-object", storage: "legacy-kv" } },
+          env: { CODEMODE_SANDBOX: { type: "durable-object", worker: "camelrun-v2-codemode-sandbox", exportName: "CodemodeSandbox" } },
         },
       }],
     });

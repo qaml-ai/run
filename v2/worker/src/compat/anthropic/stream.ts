@@ -27,6 +27,7 @@
  */
 import type { RunRecord } from "../../types.ts";
 import type { ChildRow, SessionRosterEntry } from "./multiagent.ts";
+import { expandCodemodeMessages, openCodemodeSeq } from "../codemode-history.ts";
 import {
   advanceTail,
   buildSessionEvents,
@@ -103,8 +104,15 @@ export class SessionEventCursor {
     this.src = src;
     this.opts = opts;
     this.seen = seen;
-    this.tail = tail;
-    this.cursor = tail?.seq ?? 0;
+    if (tail?.hasOpenCodemode) {
+      this.tail = tail.openCodemodePreTail ? { ...tail.openCodemodePreTail } : null;
+      this.cursor = tail.openCodemodePreTail
+        ? tail.openCodemodePreTail.seq
+        : Math.max(0, (tail.openCodemodeSeq ?? tail.seq) - 1);
+    } else {
+      this.tail = tail;
+      this.cursor = tail?.seq ?? 0;
+    }
     this.preexisting = new Set((tail?.openCalls ?? []).map((id) => `sevt_t${encodeCallId(id)}`));
   }
 
@@ -134,6 +142,24 @@ export class SessionEventCursor {
       children: opts.doc.children,
       childView: opts.doc.childView,
     })) cursor.seen.add(ev.id as string);
+    if (tail?.hasOpenCodemode) {
+      const openHistory = await src.readHistory(cursor.cursor);
+      for (const ev of buildSessionEvents({
+        history: openHistory.messages,
+        runs: state.runs,
+        pending: state.pending,
+        logged: opts.doc.logged,
+        agent: opts.doc.agent,
+        toolRevisions: opts.doc.toolRevisions,
+        sessionId: opts.sessionId,
+        sinceMs: 0,
+        tail: cursor.tail,
+        messageIds: opts.messageIds,
+        roster: opts.doc.roster,
+        children: opts.doc.children,
+        childView: opts.doc.childView,
+      })) cursor.seen.add(ev.id as string);
+    }
     // A run with history at or before the tail (it owns the tail, or it had stopped or ended when the stream opened)
     // was announced before the stream opened: a later rebuild without its messages (a run resumed by a tool result,
     // then ending) must not send its running pair after its idle. A run still waiting for its prompt to be written is
@@ -170,7 +196,7 @@ export class SessionEventCursor {
     });
     // Rule 3: results of confirmation tools whose confirmation the document does not have yet.
     const unconfirmed = new Set<string>();
-    const tools = history.messages.filter((m) => m.role === "tool");
+    const tools = expandCodemodeMessages(history.messages).filter((m) => m.role === "tool");
     if (tools.length > 0) {
       const clsAt = revisionClassifier(doc.agent, doc.toolRevisions);
       const confirmed = new Set(doc.logged.filter((e) => e.type === "user.tool_confirmation").map((e) => e.tool_use_id));
@@ -207,8 +233,18 @@ export class SessionEventCursor {
       events.push(ev);
     }
     if (!held) {
-      this.cursor = history.maxSeq;
-      this.tail = advanceTail(this.tail, history.messages.map((m) => attributeOutcomeRun(m, state.runs)));
+      const rawAttributed = history.messages.map((m) => attributeOutcomeRun(m, state.runs));
+      const openSeq = openCodemodeSeq(rawAttributed);
+      if (openSeq === null) {
+        this.cursor = history.maxSeq;
+        this.tail = advanceTail(this.tail, rawAttributed);
+      } else {
+        const settled = rawAttributed.filter((m) => m.seq < openSeq);
+        if (settled.length > 0) {
+          this.cursor = settled[settled.length - 1]!.seq;
+          this.tail = advanceTail(this.tail, settled);
+        }
+      }
     }
     return { deleted: false, state, events, held };
   }

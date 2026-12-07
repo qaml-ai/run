@@ -11,6 +11,7 @@ import { invalid, notSupported } from "./errors.ts";
 import { canonicalDomain, domainEntryProblem, pickUserLocation, userLocationProblem } from "../../lib/web-tool-policy.ts";
 import { modelRetiredError, modelRetirement } from "../../model-ids.ts";
 import { placeSessionUpdates } from "./session-updated.ts";
+import { expandCodemodeMessages, openCodemodeSeq } from "../codemode-history.ts";
 import { assertDelegateAllowed, DELEGATE_TOOL_NAMES, delegateHandleId, type DelegateRoster } from "../../lib/delegate-roster.ts";
 import { childThreadId, entryOfChild, type ChildRow, type SessionRosterEntry } from "./multiagent.ts";
 import { attributeOutcomeRun, isOutcomeInput, outcomeEvents, outcomeInputIteration } from "./outcomes.ts";
@@ -710,11 +711,15 @@ export interface HistoryTail {
   role: HistoryMessage["role"];
   runId: string | null;
   openCalls: string[];
+  hasOpenCodemode?: boolean;
+  openCodemodeSeq?: number;
+  openCodemodePreTail?: Omit<HistoryTail, "hasOpenCodemode" | "openCodemodeSeq" | "openCodemodePreTail"> | null;
 }
 
-/** The tail after `messages` (ascending), starting from `tail`. */
-export function advanceTail(tail: HistoryTail | null, messages: HistoryMessage[]): HistoryTail | null {
-  let t = tail;
+function advanceExpandedTail(tail: HistoryTail | null, messages: readonly HistoryMessage[]): HistoryTail | null {
+  let t = tail
+    ? { seq: tail.seq, createdAt: tail.createdAt, role: tail.role, runId: tail.runId, openCalls: tail.openCalls }
+    : null;
   for (const m of messages) {
     if (m.role === "system" || isFacadeNote(m)) continue;
     let openCalls = t?.openCalls ?? [];
@@ -728,6 +733,23 @@ export function advanceTail(tail: HistoryTail | null, messages: HistoryMessage[]
     t = { seq: m.seq, createdAt: m.createdAt, role: m.role, runId: m.runId, openCalls };
   }
   return t;
+}
+
+/** The tail after `messages` (ascending), starting from `tail`. */
+export function advanceTail(tail: HistoryTail | null, messages: HistoryMessage[]): HistoryTail | null {
+  const openSeq = openCodemodeSeq(messages);
+  const full = advanceExpandedTail(tail, expandCodemodeMessages(messages));
+  if (!full || openSeq === null) return full;
+  const settledBefore = messages.filter((m) => m.seq < openSeq);
+  const preTail = settledBefore.length > 0 ? advanceExpandedTail(tail, expandCodemodeMessages(settledBefore)) : tail;
+  return {
+    ...full,
+    hasOpenCodemode: true,
+    openCodemodeSeq: openSeq,
+    openCodemodePreTail: preTail
+      ? { seq: preTail.seq, createdAt: preTail.createdAt, role: preTail.role, runId: preTail.runId, openCalls: preTail.openCalls }
+      : null,
+  };
 }
 
 /**
@@ -1022,12 +1044,12 @@ export function buildSessionEvents(input: {
   };
 
   const hasOutcomes = input.runs.some((r) => r.outcome);
-  for (const raw of input.history) {
+  for (const raw of expandCodemodeMessages(input.history)) {
     const msg = hasOutcomes ? attributeOutcomeRun(raw, input.runs) : raw;
     const at = msg.createdAt;
     if (msg.role === "system" || isFacadeNote(msg)) continue;
     const prev = tail;
-    tail = advanceTail(tail, [msg]);
+    tail = advanceExpandedTail(tail, [msg]);
     if (msg.role === "user" && msg.runId && isOutcomeInput(msg.content.text)) {
       // The outcome grader's feedback to the agent: not the caller's message. The evaluation it follows goes here.
       enterRun(msg.runId, at, false);
@@ -1133,12 +1155,6 @@ export function buildSessionEvents(input: {
           toolKinds.set(call.id, "builtin");
           events.push({ id, input, name: CAMEL_TO_TOOLSET[call.name] ?? call.name, processed_at: iso(at), type: "agent.tool_use", ...permission });
         }
-        const confirmation = confirmations.get(id);
-        if (ask && confirmation) {
-          idle(`a${encodeCallId(call.id)}`, iso(at), { event_ids: [id], type: "requires_action" }, msg.runId);
-          events.push({ ...confirmation });
-          running(`c${encodeCallId(call.id)}`, confirmation.processed_at);
-        }
       }
       continue;
     }
@@ -1171,10 +1187,19 @@ export function buildSessionEvents(input: {
         type: "user.custom_tool_result",
       });
       running(`c${encodeCallId(callId)}`, iso(at));
-    } else if (kind === "mcp") {
-      events.push({ id: `sevt_r${encodeCallId(callId)}`, content, is_error: isError, mcp_tool_use_id: `sevt_t${encodeCallId(callId)}`, processed_at: iso(at), type: "agent.mcp_tool_result" });
     } else {
-      events.push({ id: `sevt_r${encodeCallId(callId)}`, content, is_error: isError, processed_at: iso(at), tool_use_id: `sevt_t${encodeCallId(callId)}`, type: "agent.tool_result" });
+      const toolUseId = `sevt_t${encodeCallId(callId)}`;
+      const confirmation = confirmations.get(toolUseId);
+      if (cls.askTools(toolName) && confirmation) {
+        idle(`a${encodeCallId(callId)}`, iso(at), { event_ids: [toolUseId], type: "requires_action" }, msg.runId);
+        events.push({ ...confirmation });
+        running(`c${encodeCallId(callId)}`, confirmation.processed_at);
+      }
+      if (kind === "mcp") {
+        events.push({ id: `sevt_r${encodeCallId(callId)}`, content, is_error: isError, mcp_tool_use_id: toolUseId, processed_at: iso(at), type: "agent.mcp_tool_result" });
+      } else {
+        events.push({ id: `sevt_r${encodeCallId(callId)}`, content, is_error: isError, processed_at: iso(at), tool_use_id: toolUseId, type: "agent.tool_result" });
+      }
     }
   }
   // A running run whose newest message is its prompt or the last tool result is waiting on the model.

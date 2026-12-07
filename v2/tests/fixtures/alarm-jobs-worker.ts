@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import app, { AgentDO as RuntimeAgentDO } from "../../worker/src/index.ts";
 export { TenantDO, VoiceCallDO } from "../../worker/src/index.ts";
+export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "../../worker/src/lib/alarm-jobs.ts";
 import { PI_ACTIVE_JOB, PiHarnessHost } from "../../worker/src/pi/harness-host.ts";
 import type { Env } from "../../worker/src/types.ts";

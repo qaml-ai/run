@@ -280,7 +280,7 @@ test("Skills API CRUD, tenant isolation, and end-to-end agent turn with read_ski
     };
 
     if (step === 0) {
-      // Step 1: call search_skills for SqlStorage symbol
+      // Step 1: call search_skills through codemode for SqlStorage symbol
       emitChunk({
         role: "assistant",
         tool_calls: [
@@ -289,39 +289,34 @@ test("Skills API CRUD, tenant isolation, and end-to-end agent turn with read_ski
             id: "call_search_1",
             type: "function",
             function: {
-              name: "search_skills",
-              arguments: JSON.stringify({ query: "SqlStorage" }),
+              name: "codemode",
+              arguments: JSON.stringify({
+                code: `return await tools.search_skills(${JSON.stringify({ query: "SqlStorage" })});`,
+              }),
             },
           },
         ],
       });
       emitChunk({}, "tool_calls", { prompt_tokens: 120, completion_tokens: 18 });
     } else if (step === 1) {
-      // Step 2: call read_skill on both references/sdk.d.ts (with line range + short suffix name) and bot-core SKILL.md
+      // Step 2: call read_skill via codemode for both references/sdk.d.ts and bot-core SKILL.md
       emitChunk({
         role: "assistant",
         tool_calls: [
           {
             index: 0,
-            id: "call_read_ref",
+            id: "call_read_both",
             type: "function",
             function: {
-              name: "read_skill",
+              name: "codemode",
               arguments: JSON.stringify({
-                name: "sql-storage",
-                file: "references/sdk.d.ts",
-                start_line: 2,
-                end_line: 4,
+                code: `return await Promise.all([tools.read_skill(${JSON.stringify({
+                  name: "sql-storage",
+                  file: "references/sdk.d.ts",
+                  start_line: 2,
+                  end_line: 4,
+                })}), tools.read_skill(${JSON.stringify({ name: "camel-bots/bot-core" })})]);`,
               }),
-            },
-          },
-          {
-            index: 1,
-            id: "call_read_md",
-            type: "function",
-            function: {
-              name: "read_skill",
-              arguments: JSON.stringify({ name: "camel-bots/bot-core" }),
             },
           },
         ],
@@ -354,7 +349,7 @@ test("Skills API CRUD, tenant isolation, and end-to-end agent turn with read_ski
     wranglerConfigPath,
     JSON.stringify({
       name: "camelrun-v2-skills-test",
-      main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
+      main: fileURLToPath(new URL("./fixtures/worker-with-codemode.ts", import.meta.url)),
       compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
@@ -369,9 +364,13 @@ test("Skills API CRUD, tenant isolation, and end-to-end agent turn with read_ski
         bindings: [
           { name: "TENANT_DO", class_name: "TenantDO" },
           { name: "AGENT_DO", class_name: "AgentDO" },
+          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
         ],
       },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }],
+      migrations: [
+        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+      ],
     }),
   );
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -582,16 +581,31 @@ Always verify typecheck before releasing.
 
     const run = await agent.run("How do I run parameterized SQL queries in Camel Bots?", { wait: true });
     assert.equal(run.status, "completed");
-    assert.equal(run.text, "Verified 3 skill tool results.");
-    assert.equal(run.toolCalls.length, 3);
+    assert.equal(run.text, "Verified 2 skill tool results.");
+    assert.equal(run.toolCalls.length, 2);
     assert.deepEqual(
       run.toolCalls.map((tc) => ({ name: tc.name, ok: tc.ok })),
       [
-        { name: "search_skills", ok: true },
-        { name: "read_skill", ok: true },
-        { name: "read_skill", ok: true },
+        { name: "codemode", ok: true },
+        { name: "codemode", ok: true },
       ],
     );
+    const histRes = await worker.fetch(`${origin}/v2/agents/skills-e2e-agent/history?limit=50`, {
+      headers: { Authorization: `Bearer ${tenantA.apiKey}` },
+    });
+    assert.equal(histRes.status, 200);
+    const hist = (await histRes.json()) as {
+      messages: Array<{ content?: { toolCalls?: Array<{ nestedCalls?: Array<{ name: string; status: string; isError?: boolean }> }> } }>;
+    };
+    const nestedNames = hist.messages
+      .flatMap((m) => m.content?.toolCalls ?? [])
+      .flatMap((c) => c.nestedCalls ?? [])
+      .map((nc) => ({ name: nc.name, status: nc.status, isError: nc.isError === true }));
+    assert.deepEqual(nestedNames, [
+      { name: "search_skills", status: "done", isError: false },
+      { name: "read_skill", status: "done", isError: false },
+      { name: "read_skill", status: "done", isError: false },
+    ]);
 
     // Verify 3 model steps occurred with byte-identical instructions (prompt-cache-friendly!)
     assert.equal(capturedRequests.length, 3);
@@ -614,19 +628,25 @@ Always verify typecheck before releasing.
     );
     assert.ok(!req0!.instructions.includes("deploy-rules"));
     assert.ok(
-      req0!.instructions.indexOf("camel-bots/bot-core") <
-        req0!.instructions.indexOf("camel-bots/sql-storage"),
+      req0!.instructions.indexOf("- camel-bots/bot-core:") <
+        req0!.instructions.indexOf("- camel-bots/sql-storage:"),
     );
 
-    // Verify read_skill and search_skills were automatically exposed even though builtins was []
-    assert.ok(req0!.toolNames.includes("read_skill"));
-    assert.ok(req0!.toolNames.includes("search_skills"));
+    // Verify read_skill and search_skills live in <codemode> (## skills) with codemode exposed upfront even when builtins was []
+    assert.ok(req0!.toolNames.includes("codemode"));
+    assert.ok(!req0!.toolNames.includes("read_skill"));
+    assert.ok(!req0!.toolNames.includes("search_skills"));
+    assert.match(req0!.instructions, /^## skills$/m);
+    assert.match(req0!.instructions, /^### `read_skill`$/m);
+    assert.match(req0!.instructions, /^### `search_skills`$/m);
 
     // Verify tool outputs observed by the model in req2
     const toolMsgs = req2!.messages.filter((m) => m.role === "tool");
-    assert.equal(toolMsgs.length, 3);
+    assert.equal(toolMsgs.length, 2);
+    const parseCodemodePayload = (raw: unknown) =>
+      JSON.parse(String(raw).replace(/^Script completed\nWall time [^\n]+\nOutput:\n+/, ""));
 
-    const searchResult = JSON.parse(String(toolMsgs[0]!.content)) as {
+    const searchResult = parseCodemodePayload(toolMsgs[0]!.content) as {
       query: string;
       results: Array<{ skill: string; file: string; line: number; snippet: string }>;
     };
@@ -636,7 +656,8 @@ Always verify typecheck before releasing.
     assert.equal(searchResult.results[0]!.line, 5);
     assert.ok(searchResult.results[0]!.snippet.includes("5: export interface SqlStorage {"));
 
-    const readRefResult = JSON.parse(String(toolMsgs[1]!.content)) as {
+    const [readRefRaw, readMdRaw] = parseCodemodePayload(toolMsgs[1]!.content) as [string, string];
+    const readRefResult = JSON.parse(readRefRaw) as {
       skill: string;
       file: string;
       startLine: number;
@@ -658,7 +679,7 @@ Always verify typecheck before releasing.
       "2: export interface SqlCursor<T = Record<string, unknown>> {\n3:   toArray(): T[];\n4: }",
     );
 
-    const readMdResult = JSON.parse(String(toolMsgs[2]!.content)) as {
+    const readMdResult = JSON.parse(readMdRaw) as {
       skill: string;
       file: string;
       content: string;
@@ -683,6 +704,8 @@ Always verify typecheck before releasing.
     assert.equal(capturedRequests.length, 1);
     assert.ok(capturedRequests[0]!.instructions.includes("Plain agent instructions."));
     assert.ok(!capturedRequests[0]!.instructions.includes("<skills>"));
+    assert.ok(!capturedRequests[0]!.instructions.includes("## skills"));
+    assert.ok(!capturedRequests[0]!.instructions.includes("read_skill"));
     assert.ok(!capturedRequests[0]!.toolNames.includes("read_skill"));
     assert.ok(!capturedRequests[0]!.toolNames.includes("search_skills"));
   });

@@ -244,11 +244,16 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
               : last === "Funded" || last === "uncapped batch member" || last === "capped batch member"
                 ? `SSE upstream (azure/gpt-6.2-sol) saw ${last}`
                 : undefined;
-        const toolResult = input.some((item) => item.type === "function_call_output");
+        const toolResult = input.some((item) => item.type === "function_call_output" || item.type === "custom_tool_call_output");
         const call = last === "mcp-image-fixture"
-          ? { name: "meteo__weather_forecast", arguments: '{"city":"image-fixture"}' }
-          : last === "repo-image-fixture" ? { name: "view_image", arguments: '{"path":"fixture.png"}' }
-          : { name: "lookup", arguments: "{}" };
+          ? { name: "codemode", arguments: JSON.stringify({ code: 'return await tools.meteo__weather_forecast({ city: "image-fixture" });' }) }
+          : last === "webhook-image-fixture"
+            ? { name: "codemode", arguments: JSON.stringify({ code: 'return await tools.lookup({});' }) }
+            : last === "repo-image-fixture"
+              ? { name: "codemode", arguments: JSON.stringify({ code: 'return await tools.view_image({ path: "fixture.png" });' }) }
+              : last === "sdk-image-fixture"
+                ? { name: "lookup", arguments: "{}" }
+                : { name: "codemode", arguments: JSON.stringify({ code: 'return await tools.lookup({});' }) };
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         const textOut =
           plain !== undefined
@@ -562,7 +567,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       assert.equal(authorization, undefined);
     }
     assert.ok((azureRequests[1].body.input as Array<{ type?: string; call_id?: string }>).some(
-      (item) => item.type === "function_call_output" && item.call_id === "call_azure_test",
+      (item) => (item.type === "function_call_output" || item.type === "custom_tool_call_output") && item.call_id === "call_azure_test",
     ));
   });
 
@@ -594,12 +599,17 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
         assert.equal(result.status, "completed", JSON.stringify(result.error));
         assert.equal(azureRequests.length, before + 2);
         const input = azureRequests.at(-1)!.body.input as Array<{ type: string; call_id: string; output?: unknown }>;
-        const output = input.find(item => item.type === "function_call_output");
-        const expectedText = fixture.name === "repo" ? /Repository image fixture.png.*\n\[image 2×1\]/ : /The tool returned a screenshot\.\n\[image 2×1\]/;
+        const output = input.find(item => item.type === "function_call_output" || item.type === "custom_tool_call_output");
+        const expectedText = fixture.name === "repo" ? /Repository image fixture\.png/ : /The tool returned a screenshot\./;
         assert.equal(output?.call_id, "call_azure_test");
         assert.ok(Array.isArray(output?.output));
-        assert.match(output.output[0].text, expectedText);
-        assert.deepEqual(output.output[1], { type: "input_image", image_url: `data:image/png;base64,${toolImage}`, detail: "auto" });
+        const outputBlocks = output.output as Array<{ type: string; text?: string; image_url?: string; detail?: string }>;
+        const outputText = outputBlocks.filter(b => b.type === "input_text").map(b => b.text ?? "").join("\n");
+        assert.match(outputText, expectedText);
+        assert.ok(
+          outputBlocks.some(b => b.type === "input_image" && b.image_url === `data:image/png;base64,${toolImage}` && b.detail === "auto"),
+          JSON.stringify(outputBlocks),
+        );
         const history = await agent.history();
         assert.ok(history.some(row => row.role === "tool" && JSON.stringify(row.content).includes("toolImages")));
         assert.ok(!JSON.stringify({ history, events }).includes(toolImage), "inline image bytes leaked to stored history or events");

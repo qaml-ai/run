@@ -116,7 +116,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
   const config = join(dir, "wrangler.json");
   writeFileSync(config, JSON.stringify({
     name: "channels-e2e",
-    main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
+    main: fileURLToPath(new URL("./fixtures/worker-with-codemode.ts", import.meta.url)),
     compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
@@ -135,9 +135,12 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     durable_objects: { bindings: [
       { name: "TENANT_DO", class_name: "TenantDO" }, { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
       { name: "AGENT_DO", class_name: "AgentDO" }, { name: "CHANNEL_DO", class_name: "ChannelDO" },
-      { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+      { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" }, { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
     ], code_update_strategy: { mode: "deferred", max_delay: 86400 } },
-    migrations: [{ tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO", "ChannelDO", "VoiceCallDO"] }],
+    migrations: [
+      { tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO", "ChannelDO", "VoiceCallDO"] },
+      { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+    ],
   }));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const worker = await unstable_startWorker({
