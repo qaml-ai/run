@@ -8,6 +8,7 @@ import { failRunsForCrashLoop, scheduleKeepResident, startAlarmJobs } from "./ma
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, materializeRunRecordOrNull, notifyRunWaiters, waitForRunSettlement } from "./runs.ts";
 import { applyMemoryMountMutation, readMemoryMounts } from "./workspace.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
+import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
 import { PARENT_NOTIFY_SCHEMA } from "../pi/parent-notify-outbox.ts";
 import { PiAgentEngine } from "../pi/agent-engine.ts";
@@ -106,7 +107,35 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
         scheduleKeepResident(t);
         t.ensurePiEngine().harness.noteRunSettled();
         // Ephemeral browser sessions of the run close; its browser tokens leave every session.
-        t.ctx.waitUntil(t.ensurePiEngine().browserSessions().onRunSettled(runId).catch(() => {}));
+        // Mark ephemeral sessions and drop run credentials synchronously in SQLite, arm the durable
+        // reap alarm before returning, and run onRunSettled in waitUntil only as an eager fast path.
+        let browserSessions: ReturnType<PiAgentEngine["browserSessions"]> | null = null;
+        let armBrowserReap: Promise<void> | null = null;
+        try {
+          browserSessions = t.ensurePiEngine().browserSessions();
+          if (browserSessions.markRunSettled(runId)) {
+            t.alarmJobs.pushSync({ id: BROWSER_REAP_JOB, fn: BROWSER_REAP_JOB, time: Date.now(), retry: "retry" });
+            armBrowserReap = t.alarmJobs.rearm();
+          }
+        } catch (err) {
+          console.warn(JSON.stringify({ event: "browser_run_settled_failed", runId, error: err instanceof Error ? err.message : String(err) }));
+        }
+        if (browserSessions) {
+          const sessions = browserSessions;
+          t.ctx.waitUntil(
+            (async () => {
+              if (armBrowserReap) {
+                await armBrowserReap.catch((err) => {
+                  console.warn(JSON.stringify({ event: "browser_reap_schedule_failed", runId, error: err instanceof Error ? err.message : String(err) }));
+                });
+              }
+              if (t.destroying || !t.sqlReady) return;
+              await sessions.onRunSettled(runId);
+            })().catch((err) => {
+              console.warn(JSON.stringify({ event: "browser_run_settled_failed", runId, error: err instanceof Error ? err.message : String(err) }));
+            }),
+          );
+        }
         const rec = materializeRunRecordOrNull(t, runId);
         if (rec) {
           flushPendingChannelReply(t, runId, rec.text);

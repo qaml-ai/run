@@ -674,55 +674,57 @@ export class BrowserSessionManager {
 
   /** Closes a session: saves its profile (when it has one and is connected), ends the browser, bills its time. */
   async close(id: string, reason: string, opts: { saveProfile?: boolean; runId?: string | null } = {}): Promise<{ closed: boolean; profileSaved?: boolean; note?: string }> {
+    if (this.closing.has(id)) return { closed: false };
     const row = this.store.get(id);
     if (!row || row.status !== "open") return { closed: false };
-    let live = this.live.get(id);
-    if ((!live || live.conn.closed) && row.profile && opts.saveProfile !== false) {
-      // A Chromium session is disconnected between calls: reconnect to its Browser Run session to read the profile.
-      const driver = await this.host.driver(row.provider, row.engine).catch(() => null);
-      if (driver?.persistent) live = await this.ensureLive(id, { runId: null, callId: "close" }, driver).catch(() => undefined);
-    }
+    this.closing.add(id);
     let profileSaved: boolean | undefined;
     let note: string | undefined;
-    if (row.profile && opts.saveProfile !== false) {
-      if (live && !live.conn.closed) {
-        try {
-          await this.saveProfile(id, live, row.profile);
-          profileSaved = true;
-        } catch (err) {
-          profileSaved = false;
-          note = `profile '${row.profile}' was not saved: ${err instanceof Error ? err.message : String(err)}`;
-        }
-      } else if (row.sealedState) {
-        // Not connected (an eviction, or the idle reaper): the last state saved with the session is the profile.
-        const state = JSON.parse(await openSecret(row.sealedState, vaultSecret(this.host.env))) as SavedState;
-        await this.writeProfile(row.profile, state.cookies, state.storage);
-        profileSaved = true;
-      } else {
-        profileSaved = false;
-        note = `profile '${row.profile}' was not saved: the session was not connected when it closed`;
-      }
-    }
-    this.dropLive(id);
-    const closedAt = this.now();
-    // The connection span ends now (a dropped connection ended its own); one left open by an eviction ends as below.
-    this.endOrphanSpan(id, closedAt);
-    this.store.update(id, { status: "closed", closedAt, closeReason: reason, sealedState: null, snapshot: null });
-    const closedBy = sessionClosedBy(reason);
-    // MONEY (#1443): a Chromium session's release and bill are recorded as owed with the close, in the same write batch
-    // (no await between: SQLite commits them together), so a restart during the release below leaves work that
-    // recovery finishes (`settlePending`), never a closed session that is unbilled with its lease and browser up.
-    const owesRelease = countsAgainstTenantCap(row);
-    if (owesRelease) {
-      this.store.putPendingBill(
-        id,
-        { row: { ...(this.store.get(id) ?? row), sealedState: null, snapshot: null }, closedAt, runId: opts.runId ?? null, closedBy, releaseOwed: true } satisfies PendingBillInput,
-        closedAt + SESSION_LIMITS.pendingBillRetryMs,
-        0,
-      );
-    }
-    this.closing.add(id);
     try {
+      let live = this.live.get(id);
+      if ((!live || live.conn.closed) && row.profile && opts.saveProfile !== false) {
+        // A Chromium session is disconnected between calls: reconnect to its Browser Run session to read the profile.
+        const driver = await this.host.driver(row.provider, row.engine).catch(() => null);
+        if (driver?.persistent) live = await this.ensureLive(id, { runId: null, callId: "close" }, driver).catch(() => undefined);
+      }
+      if (row.profile && opts.saveProfile !== false) {
+        if (live && !live.conn.closed) {
+          try {
+            await this.saveProfile(id, live, row.profile);
+            profileSaved = true;
+          } catch (err) {
+            profileSaved = false;
+            note = `profile '${row.profile}' was not saved: ${err instanceof Error ? err.message : String(err)}`;
+          }
+        } else if (row.sealedState) {
+          // Not connected (an eviction, or the idle reaper): the last state saved with the session is the profile.
+          const state = JSON.parse(await openSecret(row.sealedState, vaultSecret(this.host.env))) as SavedState;
+          await this.writeProfile(row.profile, state.cookies, state.storage);
+          profileSaved = true;
+        } else {
+          profileSaved = false;
+          note = `profile '${row.profile}' was not saved: the session was not connected when it closed`;
+        }
+      }
+      if (this.store.get(id)?.status !== "open") return { closed: false };
+      this.dropLive(id);
+      const closedAt = this.now();
+      // The connection span ends now (a dropped connection ended its own); one left open by an eviction ends as below.
+      this.endOrphanSpan(id, closedAt);
+      this.store.update(id, { status: "closed", closedAt, closeReason: reason, sealedState: null, snapshot: null });
+      const closedBy = sessionClosedBy(reason);
+      // MONEY (#1443): a Chromium session's release and bill are recorded as owed with the close, in the same write batch
+      // (no await between: SQLite commits them together), so a restart during the release below leaves work that
+      // recovery finishes (`settlePending`), never a closed session that is unbilled with its lease and browser up.
+      const owesRelease = countsAgainstTenantCap(row);
+      if (owesRelease) {
+        this.store.putPendingBill(
+          id,
+          { row: { ...(this.store.get(id) ?? row), sealedState: null, snapshot: null }, closedAt, runId: opts.runId ?? null, closedBy, releaseOwed: true } satisfies PendingBillInput,
+          closedAt + SESSION_LIMITS.pendingBillRetryMs,
+          0,
+        );
+      }
       if (owesRelease) await this.releaseTenantLease(id);
       await this.bestEffort(
         "browser_session_release_failed",
@@ -873,8 +875,21 @@ export class BrowserSessionManager {
     return (this.store.getPendingBill(key)?.input as PendingBillInput | undefined)?.releaseOwed === true;
   }
 
+  /**
+   * Synchronously records in SQLite that `runId` has settled: marks its open ephemeral sessions for immediate close
+   * and deletes its per-run credentials. Returns whether any open ephemeral session needs closing.
+   */
+  markRunSettled(runId: string): boolean {
+    const marked = this.store.markRunSettled(runId, this.now());
+    this.store.deleteRunCredentials(runId);
+    return marked > 0;
+  }
+
   /** Closes the ephemeral sessions of a run that ended, and takes its credentials out of the others. */
   async onRunSettled(runId: string): Promise<void> {
+    if (this.markRunSettled(runId)) {
+      await this.bestEffort("browser_reap_schedule_failed", () => this.host.scheduleReap(this.now()));
+    }
     for (const row of this.store.listOpen()) {
       if (row.ephemeral && row.runId === runId) {
         await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "run_ended"), { sessionId: row.id, runId });
@@ -887,7 +902,6 @@ export class BrowserSessionManager {
       // Between turns the object holds no socket: the next call reconnects (Chromium) or rebuilds (Kitesurf, cdp).
       if (this.live.has(row.id) && !this.locks.has(row.id)) this.dropLive(row.id);
     }
-    this.store.deleteRunCredentials(runId);
   }
 
   async closeAll(reason: string): Promise<void> {
@@ -905,6 +919,10 @@ export class BrowserSessionManager {
     for (const row of this.store.listOpen()) {
       if (row.createdAt + SESSION_LIMITS.maxLifetimeMs <= now) {
         await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "max_lifetime"), { sessionId: row.id, reason: "max_lifetime" });
+        continue;
+      }
+      if (row.ephemeral && row.runSettledAt !== null && row.runSettledAt !== undefined) {
+        await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "run_ended"), { sessionId: row.id, reason: "run_ended" });
         continue;
       }
       const live = this.live.get(row.id);
