@@ -12,7 +12,9 @@ import { MAX_OUTPUT_SCHEMA_RETRIES, type OutputGrade } from "../pi/output-grader
 import { normalizeRunOutcome, runOutcomeView } from "../pi/run-outcome.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { concreteModelId } from "../model-ids.ts";
+import { DEFAULT_OUTBOX_CLAIM_MS } from "../lib/sql-outbox.ts";
 import { closeRunAgentSegmentSql } from "../pi/settlement-outbox.ts";
+import { PI_ACTIVE_JOB } from "../pi/harness-host.ts";
 import { deliverRunReports, enqueueRunReport } from "../pi/run-report-outbox.ts";
 import { parseRunFiles } from "../run-files.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
@@ -928,9 +930,21 @@ export function queueRunReport(t: Agent, runId: string, seq: number, event: stri
   t.ctx.waitUntil(
     Promise.resolve().then(async () => {
       if (!t.destroying && t.sqlReady) {
-        await t.scheduleNextAlarm().catch((err: unknown) => {
-          console.error("scheduleNextAlarm failed before run report flush", runId, err instanceof Error ? err.message : String(err));
-        });
+        const now = Date.now();
+        const activeWake = t.alarmJobs?.get(PI_ACTIVE_JOB);
+        const periodic = t.alarmJobs?.get("camelrun:periodic");
+        const hasNearAlarm =
+          Boolean(activeWake) ||
+          (periodic !== undefined && periodic.time > now && periodic.time <= now + DEFAULT_OUTBOX_CLAIM_MS);
+        if (hasNearAlarm) {
+          await t.alarmJobs.rearm().catch((err: unknown) => {
+            console.error("alarmJobs.rearm failed before run report flush", runId, err instanceof Error ? err.message : String(err));
+          });
+        } else {
+          await t.scheduleNextAlarm().catch((err: unknown) => {
+            console.error("scheduleNextAlarm failed before run report flush", runId, err instanceof Error ? err.message : String(err));
+          });
+        }
       }
       await t.flushRunReports();
     }),

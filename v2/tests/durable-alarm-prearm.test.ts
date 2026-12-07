@@ -608,14 +608,15 @@ test("watchActiveRun pre-arms scheduleNextAlarm before flushSettlement when PI_A
 
   const work = trackSubmissionSettlement(engine, tracker as never, false);
   await rpcStarted;
-  // Before TenantDO.settleUsage completes (eviction window), scheduleNextAlarm must have already run.
-  assert.deepEqual(order, ["finishTrackedRun", "scheduleNextAlarm", "settleUsage"]);
+  // Before TenantDO.settleUsage completes (eviction window), camelrun:periodic must be persisted and armed.
+  assert.deepEqual(order, ["finishTrackedRun", "settleUsage"]);
+  assert.ok(alarmJobs.get("camelrun:periodic"), "camelrun:periodic must be persisted before settleUsage");
+  assert.ok(state.alarm() !== null, "platform alarm must be armed before settleUsage");
 
   releaseRpc();
   await work;
   assert.deepEqual(order, [
     "finishTrackedRun",
-    "scheduleNextAlarm",
     "settleUsage",
     "onRunSettled",
     "scheduleNextAlarm",

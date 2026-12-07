@@ -894,9 +894,18 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
           Boolean(activeWake) ||
           (periodic !== undefined && periodic.time > now && periodic.time <= now + SETTLEMENT_CLAIM_MS);
         if (!hasNearAlarm) {
-          await t.host.scheduleNextAlarm().catch((error: unknown) => {
-            console.error("scheduleNextAlarm failed before settlement flush", tracker.runId, error instanceof Error ? error.message : String(error));
-          });
+          // Arm camelrun:periodic directly via AlarmJobs (0 SQL reads vs full scheduleNextAlarm scan;
+          // final scheduleNextAlarm() after onRunSettled reconciles or cancels it cleanly).
+          await t.host.alarmJobs
+            .push({
+              id: "camelrun:periodic",
+              fn: "camelrun_periodic",
+              time: now + 250,
+              retry: "retry",
+            })
+            .catch((error: unknown) => {
+              console.error("alarmJobs.push failed before settlement flush", tracker.runId, error instanceof Error ? error.message : String(error));
+            });
         } else {
           await t.host.alarmJobs.rearm().catch((error: unknown) => {
             console.error("alarmJobs.rearm failed before settlement flush", tracker.runId, error instanceof Error ? error.message : String(error));
