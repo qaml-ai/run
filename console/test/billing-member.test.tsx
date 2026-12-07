@@ -46,6 +46,8 @@ it("shows billing to members with the admins to ask and without payment controls
   renderBilling("member");
   expect(screen.getByText("Admins manage billing")).toBeTruthy();
   expect(await screen.findByText(/ask Maya Okafor or Jo Park\./)).toBeTruthy();
+  const plan = within(screen.getByRole("region", { name: "Plan and limits" }));
+  expect(plan.getByText(/^What the team can run\./)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Add credit" })).toBeNull();
   expect(screen.queryByRole("dialog", { name: "Add credit" })).toBeNull();
 

@@ -60,7 +60,7 @@ function teamTitle(invite: InviteLookup): string {
 }
 
 /** Accepting can fail because the invite ended meanwhile (the page then says how), or because there's no room. */
-function joinError(caught: unknown, team: string, inviter: string | undefined): { ended: boolean; message: string } {
+function joinError(caught: unknown, team: string, inviter: string | undefined): { ended: boolean; title?: string; message: string } {
   const error = caught as ApiError;
   switch (error.code) {
     case "team_invite_expired":
@@ -69,9 +69,9 @@ function joinError(caught: unknown, team: string, inviter: string | undefined): 
     case "team_invite_not_found":
       return { ended: true, message: error.message };
     case "team_full":
-      return { ended: false, message: `${team} has as many people as a team can have. Ask ${inviter ?? "the person who invited you"} to make room, then try again.` };
+      return { ended: false, title: `${team} is full`, message: `It has as many people as a team can have. Ask ${inviter ?? "the person who invited you"} to make room, then try again.` };
     case "team_membership_limit":
-      return { ended: false, message: "You're on as many teams as one person can be. Leave one from its Team page, then try again." };
+      return { ended: false, title: "You're on too many teams", message: "You're on as many teams as one person can be. Leave one from its Team page, then try again." };
     default:
       return { ended: false, message: error.message };
   }
@@ -126,10 +126,10 @@ function LoadingInvite() {
   );
 }
 
-/** "Maya Okafor invited you to join as a member. You'll share the team's AI agents, API keys and credit, at no cost to you." */
+/** Who invited you, and what joining means: their agents and keys, paid for by them. */
 function invitedLine(invite: InviteLookup) {
   const who = invite.inviter?.name?.trim() || "Someone";
-  return `${who} invited you to join as ${asRole(invite.role)}. You'll share the team's AI agents, API keys and credit, at no cost to you.`;
+  return `${who} invited you to join as ${asRole(invite.role)}. You'll use the team's AI agents and API keys, and its credit pays for what you run. Joining is free.`;
 }
 
 /** The small print under the choices: which address the invite went to, and how long the link works. */
@@ -185,47 +185,61 @@ function JoinSignedIn({ invite, token, onEnded }: { invite: InviteLookup; token:
   const team = teamTitle(invite);
   const [busy, setBusy] = useState(false);
   const [leaving, setLeaving] = useState(false);
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<{ title?: string; message: string }>();
   const signedInEmail = invite.signedIn?.email?.toLowerCase();
   const other = !!invite.email && !!signedInEmail && signedInEmail !== invite.email.toLowerCase();
 
   async function join() {
+    // A retry keeps the last error (and its Try again button) on screen until there's a new answer.
     setBusy(true);
-    setError(undefined);
     try {
       const { team: joined } = await acceptInvite(token);
       location.assign(joinedPath(joined.id));
     } catch (caught) {
       const failed = joinError(caught, team, invite.inviter?.name?.trim() || undefined);
       if (failed.ended) onEnded();
-      else setError(failed.message);
+      else setError(failed);
       setBusy(false);
     }
   }
+  const switchAccount = () => { setLeaving(true); void signOutAndReturn(); };
 
   return (
     <div className="flex flex-col gap-6">
       <Lead title={`Join ${team}`}>
         <p>{invitedLine(invite)}</p>
       </Lead>
-      <ErrorAlert error={error} title="You didn't join yet" className="mb-0" />
+      <ErrorAlert error={error?.message} title={error?.title ?? "You didn't join yet"} className="mb-0" />
       <SignedInCard invite={invite} warn={other} />
-      <div className="grid gap-3">
-        <PixelButton size="hero" className="w-full" onClick={() => void join()} disabled={busy || leaving} loading={busy}>
-          {other ? "Join with this account" : team.length <= 24 ? `Join ${team}` : "Join the team"}
-        </PixelButton>
-        {other && (
-          <Button size="lg" variant="outline" className="w-full min-w-0" disabled={busy || leaving}
-            onClick={() => { setLeaving(true); void signOutAndReturn(); }}>
+      {error ? (
+        // Joining didn't work (the team is full, or you're on too many): the way on is to try again once it's fixed.
+        <Button size="lg" variant="outline" className="w-full" disabled={busy} onClick={() => void join()}>
+          {busy && <Loader2 className="animate-spin" />}Try again
+        </Button>
+      ) : other ? (
+        // Invited at one address, signed in with another: the invited address is what the admin meant, so it leads;
+        // joining as you are works too.
+        <div className="grid gap-3">
+          <Button size="lg" className="w-full min-w-0" disabled={busy || leaving} onClick={switchAccount}>
             {leaving && <Loader2 className="animate-spin" />}
-            <span className="truncate">Sign in as {invite.email}</span>
+            <span className="truncate">Switch to {invite.email}</span>
           </Button>
-        )}
-        <p className="text-muted-foreground text-center text-xs/4 text-balance">
-          You'll keep your other teams and can switch between them from the account menu.
-          {invite.expiresAt && <> {expiryLabel(invite.expiresAt)}.</>}
-        </p>
-      </div>
+          <Button size="lg" variant="outline" className="w-full min-w-0" disabled={busy || leaving} onClick={() => void join()}>
+            {busy && <Loader2 className="animate-spin" />}
+            <span className="truncate">Join as {invite.signedIn?.email}</span>
+          </Button>
+          <p className="text-muted-foreground text-center text-xs/4 text-balance">
+            Either account can join. Switching signs you out, so you can sign in or create an account as {invite.email}.
+          </p>
+        </div>
+      ) : (
+        <div className="grid gap-3">
+          <PixelButton size="hero" className="w-full" onClick={() => void join()} disabled={busy || leaving} loading={busy}>
+            {team.length <= 24 ? `Join ${team}` : "Join the team"}
+          </PixelButton>
+          <p className="text-muted-foreground text-center text-xs/4 text-balance">Your own agents and credit stay as they are.</p>
+        </div>
+      )}
     </div>
   );
 }
@@ -248,6 +262,7 @@ function AlreadyMember({ invite, token, onEnded }: { invite: InviteLookup; token
       setBusy(false);
     }
   }
+  // (Already on the team, there's no room or team limit to hit.)
   return (
     <div className="flex flex-col gap-6">
       <Lead title={`You're already on ${team}`}>
@@ -311,15 +326,15 @@ function JoinSignedOut({ invite, token }: { invite: InviteLookup; token: string 
       ) : (
         <div className="flex flex-col gap-3">
           {m.github && (
-            <PixelButton size="hero" className="w-full" disabled={!!busy} loading={busy === "github"} onClick={() => void oauth("github")}>
+            <PixelButton size="hero" variant={emailOpen ? "secondary" : "primary"} className="w-full" disabled={!!busy} loading={busy === "github"} onClick={() => void oauth("github")}>
               {busy !== "github" && <Github className="size-3.5" aria-hidden="true" />}
-              Continue with GitHub
+              Join with GitHub
             </PixelButton>
           )}
           {m.google && (
-            <PixelButton size="hero" className="w-full" disabled={!!busy} loading={busy === "google"} onClick={() => void oauth("google")}>
+            <PixelButton size="hero" variant={emailOpen ? "secondary" : "primary"} className="w-full" disabled={!!busy} loading={busy === "google"} onClick={() => void oauth("google")}>
               {busy !== "google" && <GoogleMark className="size-3.5" />}
-              Continue with Google
+              Join with Google
             </PixelButton>
           )}
           {m.password && providers && (
@@ -328,7 +343,7 @@ function JoinSignedOut({ invite, token }: { invite: InviteLookup; token: string 
                 <Separator className="flex-1" />or<Separator className="flex-1" />
               </div>
               {!emailOpen && (
-                <Button size="lg" variant="outline" className="w-full" onClick={() => setEmailOpen(true)}>Continue with email</Button>
+                <Button size="lg" variant="outline" className="w-full" onClick={() => setEmailOpen(true)}>Join with email</Button>
               )}
             </>
           )}
@@ -387,7 +402,7 @@ function InviteEnded({ invite }: { invite: InviteLookup }) {
     case "revoked":
       return (
         <Ended icon={<Ban />} title="This invite link no longer works" action={go}>
-          A newer invite replaced it, or {inviter ?? "the person who invited you"} took it back. Look for a newer email, or {ask}
+          A newer invite replaced it, or {inviter ?? "the person who invited you"} took it back. Look for a newer email, or ask {inviter ? "them" : "for a new one"}{inviter ? " for a new one." : "."}
         </Ended>
       );
     case "accepted":
@@ -399,7 +414,7 @@ function InviteEnded({ invite }: { invite: InviteLookup }) {
     default:
       return (
         <Ended icon={<Link2Off />} title="This invite link doesn't work" action={go}>
-          Check that you copied the whole link. If you did, {ask}
+          It may be missing a part, or it isn't for this site. Open it again from the invite email, or {ask}
         </Ended>
       );
   }

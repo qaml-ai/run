@@ -210,7 +210,7 @@ function Console({ me }: { me: Me }) {
   ) : route.page === "account" ? (
     <AccountPage me={me} />
   ) : route.page === "api-keys" ? (
-    <TokensPage tenant={me.tenantId} role={roleOf(me)} />
+    <TokensPage tenant={me.tenantId} role={roleOf(me)} you={me.accountId} />
   ) : route.page === "models" ? (
     <ModelsPage />
   ) : route.page === "billing" ? (
@@ -288,7 +288,7 @@ function JoinedNotice({ team, onDismiss }: { team?: string; onDismiss: () => voi
     <Alert role="status" className="mb-6">
       <CircleCheck />
       <AlertTitle>{team ? `You joined ${team}` : "You joined the team"}</AlertTitle>
-      <AlertDescription>Its agents, API keys and credit are shared with everyone on the team.</AlertDescription>
+      <AlertDescription>You can now use its agents and API keys. Anything you run is paid from the team's credit.</AlertDescription>
       <AlertAction>
         <Button size="sm" variant="outline" onClick={() => { onDismiss(); navigate("settings/team"); }}>See who's on it</Button>
         <Button size="sm" variant="ghost" onClick={onDismiss}>Dismiss</Button>

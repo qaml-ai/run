@@ -394,7 +394,7 @@ function KeyHint({ prefix }: { prefix: string }) {
 }
 
 /** Settings › API keys. `tenant` is no longer shown here (the Account ID lives on Settings › Account). */
-export function TokensPage({ role }: { tenant?: string; role?: "admin" | "member" }) {
+export function TokensPage({ role, you }: { tenant?: string; role?: "admin" | "member"; you?: string }) {
   const tokensRes = useApi<{ tokens: ApiToken[] }>("/v2/tokens");
   const [creating, setCreating] = useState<Creating>();
   const [revoking, setRevoking] = useState<ApiToken>();
@@ -405,6 +405,9 @@ export function TokensPage({ role }: { tenant?: string; role?: "admin" | "member
   const raw = tokensRes.data?.tokens;
   const tokens = raw ? userTokens(raw) : undefined;
   const empty = tokens?.length === 0;
+  // On a team, who made each key. When any key says, every row makes room for the line, so the rows stay one height.
+  const madeBy = tokens?.some(token => madeByName(token));
+  function madeByName(token: ApiToken) { return you && token.createdBy?.accountId === you ? "you" : token.createdBy?.name ?? undefined; }
 
   async function revokeKey(token: ApiToken) {
     await api(`/v2/tokens/${encodeURIComponent(token.id)}`, { method: "DELETE" });
@@ -467,12 +470,12 @@ export function TokensPage({ role }: { tenant?: string; role?: "admin" | "member
                 </TableHeader>
                 <TableBody>
                   {tokens.map(token => (
-                    <TableRow key={token.id} className="max-sm:h-auto" lines={token.createdBy?.name ? 2 : undefined}>
+                    <TableRow key={token.id} className="max-sm:h-auto" lines={madeBy ? 2 : undefined}>
                       <TableCell className="max-sm:py-2.5 max-sm:whitespace-normal">
                         <TableName className="max-sm:break-words max-sm:whitespace-normal">{token.name}</TableName>
                         {/* On a team, who made a key tells an admin whose it is (and what to clean up when they leave). */}
-                        {token.createdBy?.name && (
-                          <span className="text-muted-foreground block truncate text-[13px]/[18px] max-sm:hidden">Made by {token.createdBy.name}</span>
+                        {madeByName(token) && (
+                          <span className="text-muted-foreground block truncate text-[13px]/[18px] max-sm:hidden">Made by {madeByName(token)}</span>
                         )}
                         <span className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[13px]/[18px] sm:hidden">
                           <span className="font-mono text-xs whitespace-nowrap">{keyHint(token.prefix)}</span>
@@ -480,8 +483,10 @@ export function TokensPage({ role }: { tenant?: string; role?: "admin" | "member
                           <span>{fullAccess(token.scopes) ? "Full access" : "Limited access"}</span>
                           <span aria-hidden="true">·</span>
                           <span>{token.lastUsedAt ? <>Used <RelativeTime value={token.lastUsedAt} /></> : "Never used"}</span>
-                          {token.createdBy?.name && <><span aria-hidden="true">·</span><span>Made by {token.createdBy.name}</span></>}
                         </span>
+                        {madeByName(token) && (
+                          <span className="text-muted-foreground mt-0.5 block text-[13px]/[18px] break-words sm:hidden">Made by {madeByName(token)}</span>
+                        )}
                       </TableCell>
                       <TableCell className="hidden sm:table-cell"><KeyHint prefix={token.prefix} /></TableCell>
                       {/* Its width comes from the column, never from the tags: they fit the line instead. */}

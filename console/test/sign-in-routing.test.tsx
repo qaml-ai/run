@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import type { AgentSummary, ApiToken, UsageDay } from "../web/lib/api";
 import { resetSetupMemory } from "../web/lib/onboarding";
-import { teamFixture, teamMe } from "./team-fixtures";
+import { samKey, teamFixture, teamMe } from "./team-fixtures";
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
 vi.mock("../web/components/auth-layout", () => ({
@@ -23,7 +23,6 @@ vi.mock("../web/pages/repos", () => ({
 vi.mock("../web/pages/channels", () => ({ ChannelsPage: () => <div>CHANNELS_PAGE</div> }));
 vi.mock("../web/pages/webhooks", () => ({ WebhooksPage: () => <div>WEBHOOKS_PAGE</div> }));
 vi.mock("../web/pages/account", () => ({ AccountPage: () => <div>ACCOUNT_PAGE</div> }));
-vi.mock("../web/pages/tokens", () => ({ TokensPage: () => <div>API_KEYS_PAGE</div> }));
 vi.mock("../web/pages/models", () => ({ ModelsPage: () => <div>MODELS_PAGE</div> }));
 vi.mock("../web/pages/billing", () => ({ BillingPage: () => <div>BILLING_PAGE</div> }));
 import { App } from "../web/main";
@@ -124,16 +123,18 @@ describe("console sign-in routing", () => {
 });
 
 describe("console shell routing", () => {
-  function mockSession({ setup, balanceUsd = 47.83, infraCreditUsd, teams = false }: {
+  function mockSession({ setup, balanceUsd = 47.83, infraCreditUsd, teams = false, accountId, keys }: {
     setup: "new" | "done";
     balanceUsd?: number;
     infraCreditUsd?: number;
     teams?: boolean;
+    accountId?: string;
+    keys?: ApiToken[];
   }) {
     const done = setup === "done";
-    const tokens: ApiToken[] = done ? [
+    const tokens: ApiToken[] = keys ?? (done ? [
       { id: "key_1", name: "Backend", prefix: "cr_live_x", scopes: ["*"], createdAt: 1, lastUsedAt: null },
-    ] : [];
+    ] : []);
     const agents: AgentSummary[] = done ? ["playground", "support-bot"].map((key, index) => ({
       id: `agt_${index + 1}`,
       key,
@@ -159,6 +160,7 @@ describe("console shell routing", () => {
         signIn: "github",
         login: "mokafor",
         ...(teams ? teamMe() : {}),
+        accountId,
       },
       "/console/v2/billing": {
         balanceUsd,
@@ -266,13 +268,43 @@ describe("console shell routing", () => {
 
     cleanup();
     renderAt("/console/tokens");
-    expect(await screen.findByText("API_KEYS_PAGE")).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "API keys", level: 1 })).toBeTruthy();
     expect(location.pathname).toBe("/console/settings/api-keys");
 
     cleanup();
     renderAt("/console/channels");
     expect(await screen.findByText("CHANNELS_PAGE")).toBeTruthy();
     expect(location.pathname).toBe("/console/integrations/channels");
+  });
+
+  it("labels keys made by the signed-in account using the account ID from /me", async () => {
+    const own = { ...samKey, createdBy: { accountId: "acct_maya", name: "Maya Okafor" } };
+    const other = { ...own, id: "key_other", name: "Integration", createdBy: { ...own.createdBy, accountId: "acct_other" } };
+    mockSession({
+      setup: "done",
+      accountId: "acct_maya",
+      keys: [own, other],
+    });
+    renderAt("/console/settings/api-keys");
+
+    const ownRow = within(await screen.findByRole("row", { name: /Build server/ }));
+    const otherRow = within(screen.getByRole("row", { name: /Integration/ }));
+    expect(ownRow.getAllByText("Made by you")).toHaveLength(2);
+    expect(otherRow.getAllByText("Made by Maya Okafor")).toHaveLength(2);
+  });
+
+  it.todo("gets the signed-in account ID from the real /console/v2/me response for API key attribution");
+
+  it("shows Made by you for a matching creator ID when the creator's name is missing", async () => {
+    const own = { ...samKey, createdBy: { accountId: "acct_maya", name: null } };
+    const other = { ...own, id: "key_other", name: "Integration", createdBy: { accountId: "acct_other", name: null } };
+    mockSession({ setup: "done", accountId: "acct_maya", keys: [own, other] });
+    renderAt("/console/settings/api-keys");
+
+    const ownRow = within(await screen.findByRole("row", { name: /Build server/ }));
+    const otherRow = within(screen.getByRole("row", { name: /Integration/ }));
+    expect(ownRow.getAllByText("Made by you")).toHaveLength(2);
+    expect(otherRow.queryByText("Made by you")).toBeNull();
   });
 
   it("renders the agent page for each agent tab", async () => {
@@ -370,6 +402,7 @@ describe("console shell routing", () => {
     renderAt(`/console/?joined=${teamMe().tenantId}`);
 
     expect(await screen.findByText("You joined Northwind")).toBeTruthy();
+    expect(screen.getByText("You can now use its agents and API keys. Anything you run is paid from the team's credit.")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "See who's on it" }));
     expect(await screen.findByRole("region", { name: "People" })).toBeTruthy();
     expect(screen.getByRole("link", { name: "Team" }).getAttribute("aria-current")).toBe("page");

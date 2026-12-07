@@ -156,6 +156,8 @@ export interface Me {
   email?: string;
   login?: string;
   signIn?: "github" | "google" | "password";
+  /** Your own account (a person, across teams); missing from servers before teams. */
+  accountId?: string;
   /** The team this console session acts in, and your role there; missing from servers before teams. */
   team?: { id: string; name: string; role: "admin" | "member" };
   /** How many teams you belong to; the team switcher shows from two. */

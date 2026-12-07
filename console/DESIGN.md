@@ -63,7 +63,9 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   that order): the sidebar swaps to its pages with "Back to console".
 - **Teams** show only when `/v2/me` has `team` (servers turn them on). They stay quiet for a team of one: Team is a
   Settings page; the team's name sits under yours in the account menu when it has a name of its own (not just
-  yours, as older teams are named), and the menu lists your teams to switch only when you're on more than one.
+  yours, as older teams are named), and the menu lists your teams to switch only when you're on more than one, each
+  with an ink-filled mark so a team never reads as a person. A team named after its founder reads "Ana Ruiz's team"
+  everywhere (Team page, invite dialog, invite page, email) and counts as not named yet.
   Admins get Invite people in the account menu (`settings/team?invite=1`); invites are listed for admins only, each
   row with at most one inline action (Resend when expired, Copy link when the email failed or wasn't sent). An
   invite link (`/console/invite/:token`) is a sign-in moment, in the sign-in layout, signed in or not; joining lands

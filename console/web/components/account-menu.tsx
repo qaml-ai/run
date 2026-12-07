@@ -24,10 +24,10 @@ async function signOut() {
   location.assign("/console/");
 }
 
-/** A team's square mark in the menu: its initials, the size of a menu icon. */
+/** A team's square mark in the menu: its initials, the size of a menu icon, in ink so it never reads as a person. */
 function TeamMark({ name }: { name: string }) {
   return (
-    <Avatar size="sm" aria-hidden="true">
+    <Avatar size="sm" aria-hidden="true" className="bg-foreground text-background border-foreground">
       <AvatarFallback>{initials(name)}</AvatarFallback>
     </Avatar>
   );

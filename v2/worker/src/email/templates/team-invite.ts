@@ -100,15 +100,15 @@ export function renderTeamInviteEmail(input: TeamInviteEmailInput): RenderedEmai
   const buttonLabel = !theirs && team.length <= 28 ? `Join ${team}` : "Join the team";
 
   const subject = `${inviter} invited you to ${teamInSentence} on camelRun`;
-  const preheader = `Share the team's AI agents, API keys and credit. Joining is free. The link expires on ${until}.`;
+  const preheader = `Use the team's AI agents and API keys, paid from its credit. Joining is free. The link expires on ${until}.`;
   const roleSentence = admin
     ? "as an admin, so you can also invite people and manage billing"
     : "as a member";
-  const linkNote = `The link expires on ${until}. Opening it doesn't use it up; joining does.`;
-  const about = "camelRun runs AI agents for developers and their teams.";
+  const linkNote = `Opening the link doesn't join you; you'll confirm first. It expires on ${until}.`;
+  const about = "camelRun, by camelAI, runs AI agents for teams.";
 
   const text = [
-    `${inviter}${inviterEmail && inviterEmail !== inviter ? ` (${inviterEmail})` : ""} invited you to join ${teamInSentence} on camelRun ${roleSentence}. You'll share the team's AI agents, API keys and credit. Joining is free.`,
+    `${inviter}${inviterEmail && inviterEmail !== inviter ? ` (${inviterEmail})` : ""} invited you to join ${teamInSentence} on camelRun ${roleSentence}. You'll use the team's AI agents and API keys, and its credit pays for what you run. Joining is free.`,
     "",
     `${buttonLabel}:`,
     url,
@@ -138,6 +138,8 @@ export function renderTeamInviteEmail(input: TeamInviteEmailInput): RenderedEmai
   @media (max-width: 600px) {
     .cr-panel { padding: 28px 22px !important; }
     .cr-h1 { font-size: 22px !important; line-height: 28px !important; }
+    .cr-button-row { width: 100% !important; }
+    .cr-button a { display: block !important; }
   }
   @media (prefers-color-scheme: dark) {
     .cr-page { background-color: ${DARK.page} !important; }
@@ -171,9 +173,9 @@ export function renderTeamInviteEmail(input: TeamInviteEmailInput): RenderedEmai
           <td class="cr-panel" style="background-color:${t.panel};border:1px solid ${t.border};padding:36px 36px 32px 36px;">
             <h1 class="cr-text cr-h1" style="margin:0 0 12px 0;font-family:${SANS};font-size:24px;line-height:30px;font-weight:600;color:${t.text};letter-spacing:-0.01em;">Join ${safeName(teamInTitle)} on camelRun</h1>
             <p class="cr-text" style="margin:0 0 28px 0;font-family:${SANS};font-size:15px;line-height:24px;color:${t.text};">
-              ${safeName(inviter)}${inviterEmail && inviterEmail !== inviter ? ` <span class="cr-muted" style="color:${t.muted};">(${escapeHtml(inviterEmail)})</span>` : ""} invited you to join ${theirs ? teamInSentence : safeName(team)} ${roleSentence}. You'll share the team's AI agents, API keys and credit. Joining is free.
+              ${safeName(inviter)}${inviterEmail && inviterEmail !== inviter ? ` <span class="cr-muted" style="color:${t.muted};">(${escapeHtml(inviterEmail)})</span>` : ""} invited you to join ${theirs ? teamInSentence : safeName(team)} ${roleSentence}. You'll use the team's AI agents and API keys, and its credit pays for what you run. Joining is free.
             </p>
-            <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 28px 0;">
+            <table role="presentation" class="cr-button-row" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 28px 0;">
               <tr>
                 <td class="cr-button" align="center" bgcolor="${t.button}" style="background-color:${t.button};">
                   <a href="${escapeHtml(url)}" target="_blank" style="display:inline-block;padding:13px 22px;font-family:${SANS};font-size:15px;line-height:20px;font-weight:600;color:${t.buttonText};text-decoration:none;">${safeName(buttonLabel)}</a>
@@ -185,7 +187,7 @@ export function renderTeamInviteEmail(input: TeamInviteEmailInput): RenderedEmai
           </td>
         </tr>
         <tr>
-          <td style="padding:20px 4px 0 4px;font-family:${SANS};">
+          <td style="padding:20px 0 0 0;font-family:${SANS};">
             ${inviterEmail ? `<p class="cr-muted" style="margin:0 0 8px 0;font-size:12px;line-height:18px;color:${t.muted};">Questions? Reply to this email to reach ${safeName(inviter)}.</p>` : ""}
             <p class="cr-muted" style="margin:0 0 8px 0;font-size:12px;line-height:18px;color:${t.muted};">If you weren't expecting this invite, you can ignore this email. Nothing happens unless you open the link and join.</p>
             <p class="cr-muted" style="margin:0;font-size:12px;line-height:18px;color:${t.muted};">${about} <a class="cr-muted" href="https://run.camelai.com" target="_blank" style="color:${t.muted};">run.camelai.com</a></p>

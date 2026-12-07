@@ -22,7 +22,7 @@ import { api, useApi, type Billing, type LedgerEntry, type Me, type UsageRespons
 import { formatDateTime, formatUsd } from "@/lib/format";
 import { Link, useSearch } from "@/lib/router";
 import { planLabel } from "@/lib/status";
-import { isAdmin, joinWords, memberName, TEAM_PATH, type Team } from "@/lib/team";
+import { isAdmin, joinWords, memberName, TEAM_PATH, teamsOn, type Team } from "@/lib/team";
 import { cn } from "@/lib/utils";
 
 // A checkout (or credit support adds) is "Credit added": "top-up" is kept for the automatic kind.
@@ -439,7 +439,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
           {data.autoTopUp && <AutoTopUpSection state={data.autoTopUp} billing={data} reload={billing.reload} canChange={admin} />}
           <SettingsSection
             title="Plan and limits"
-            description={<>What your account can run. To raise a limit, email <a href={`mailto:${SUPPORT}`} className={LINK}>{SUPPORT}</a>.</>}
+            description={<>{teamsOn(me) ? "What the team can run." : "What your account can run."} To raise a limit, email <a href={`mailto:${SUPPORT}`} className={LINK}>{SUPPORT}</a>.</>}
           >
             <SettingsRows>
               <SettingsRow label="Plan"><StatusBadge tone="outline">{planLabel(tier)}</StatusBadge></SettingsRow>

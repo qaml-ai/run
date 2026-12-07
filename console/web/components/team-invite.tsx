@@ -192,8 +192,9 @@ function nameFromEmail(email: string | null | undefined): string {
 }
 
 /**
- * Invite people: their addresses (typed or pasted), and a role. The first invite offers to name the team, since the
- * invite email shows it, and a team without a real name (still its id, or just its founder's name) asks for one.
+ * Invite people: their addresses (typed or pasted), and a role. The invite email shows the team's name, so a team
+ * without a real one asks for it here: a team still named by its id must get one; a team named after its founder
+ * ("Ana", as teams from before names were) is offered one, and keeps its name if the field stays empty.
  * When every invite goes out by email, the dialog closes and the new rows show their progress on the page; otherwise
  * it shows what happened to each address, with each new link to copy.
  */
@@ -209,9 +210,9 @@ export function InviteDialog({ team, onClose, onChanged }: {
   const you = team.members.find(member => member.you);
   // "Ana", the founder's own name, is what teams from before names were called.
   const yours = !!named && (namedAfter(named, you?.name) || namedAfter(named, you?.email) || namedAfter(named, you?.login));
-  const first = team.members.length <= 1 && team.invites.length === 0;
-  const naming = !named || yours || first;
-  const [name, setName] = useState(() => (named && !yours ? named : nameFromEmail(you?.email) || (named ?? "")));
+  const naming = !named || yours;
+  const [name, setName] = useState("");
+  const emailField = useRef<HTMLDivElement>(null);
   const [emails, setEmails] = useState<string[]>([]);
   const [draft, setDraft] = useState("");
   const [role, setRole] = useState<Role>("member");
@@ -227,11 +228,15 @@ export function InviteDialog({ team, onClose, onChanged }: {
   const { left, full } = inviteRoom(team);
   const email = team.emailEnabled;
 
-  const nameError = nameRefused ?? (checked && naming ? teamNameError(name) : undefined);
+  // Named after its founder, an empty field keeps that name.
+  const renaming = naming && !(yours && !name.trim());
+  const nameError = nameRefused ?? (checked && renaming ? teamNameError(name) : undefined);
   const emailsError = !checked ? undefined
     : typed.length === 0 ? "Add at least one email address."
       : bad.length ? `${bad.length === 1 ? "One address doesn't" : `${bad.length} addresses don't`} look right. Fix or remove ${bad.length === 1 ? "it" : "them"}.`
-        : good > left ? roomSentence(team, left, full)
+        : good > left ? left > 0
+            ? `There's room for ${plural(left, "more invite")} right now. Remove ${plural(good - left, "address", "addresses")}, or revoke an open invite.`
+            : roomSentence(team, left, full)
           : undefined;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -243,14 +248,14 @@ export function InviteDialog({ team, onClose, onChanged }: {
     setDraft("");
     setChecked(true);
     setNameRefused(undefined);
-    if ((naming && teamNameError(name)) || typed.length === 0 || bad.length || good > left) {
+    if ((renaming && teamNameError(name)) || typed.length === 0 || bad.length || good > left) {
       revealFirstInvalid(form);
       return;
     }
     setBusy(true);
     setError(undefined);
     try {
-      if (naming && name.trim() !== named) {
+      if (renaming && name.trim() !== named) {
         try {
           await renameTeam(name.trim());
         } catch (caught) {
@@ -282,20 +287,21 @@ export function InviteDialog({ team, onClose, onChanged }: {
   }
 
   const title = named && !naming ? `Invite people to ${named}` : "Invite people";
-  // Every address counts, the ones still being typed or not yet right included: they're what you'll send.
-  const count = typed.length;
+  // The count is of addresses that will go out; while one isn't right yet, no count to second-guess.
+  const count = bad.length ? 0 : good;
   const submitLabel = email
-    ? count > 1 ? `Send ${count} invites` : "Send invite"
-    : count > 1 ? `Create ${count} links` : "Create invite link";
+    ? count > 1 ? `Send ${count} invites` : bad.length && typed.length > 1 ? "Send invites" : "Send invite"
+    : count > 1 ? `Create ${count} links` : bad.length && typed.length > 1 ? "Create links" : "Create invite link";
   const nameHelp = !named
     ? "Your team doesn't have a name yet. People see it in their invite."
-    : yours
-      ? "It's named after you for now. Pick a name people will recognize in their invite."
-      : "People see this name in their invite.";
+    : `Invites say "${you?.name?.trim() || named}'s team" until you name it.`;
+  // A guess from a work address ("Fieldwork" from fieldwork.studio), unless it's just your own surname.
+  const domainGuess = nameFromEmail(you?.email);
+  const guess = domainGuess && !(you?.name ?? "").toLowerCase().split(/\s+/).includes(domainGuess.toLowerCase()) ? domainGuess : undefined;
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>
-      <DialogContent mobile="sheet" className="sm:max-w-lg">
+      <DialogContent mobile="sheet" className="sm:max-w-lg" initialFocus={() => emailField.current?.querySelector("input") ?? true}>
         {result ? (
           <InviteResults result={result} team={team} onChanged={onChanged} onDone={() => onClose()} onAgain={again} />
         ) : (
@@ -304,7 +310,7 @@ export function InviteDialog({ team, onClose, onChanged }: {
               <DialogTitle>{title}</DialogTitle>
               <DialogDescription>
                 {email
-                  ? "Each person gets an email with a link to join. Adding people is free."
+                  ? "Each person gets an email with a link to join. Adding people is free; what they run uses the team's credit."
                   : "You'll get a link for each person to send yourself, since email isn't set up here. Adding people is free."}
               </DialogDescription>
             </DialogHeader>
@@ -314,9 +320,8 @@ export function InviteDialog({ team, onClose, onChanged }: {
                 <Label htmlFor={`${fieldId}-name`}>Team name</Label>
                 <Input
                   id={`${fieldId}-name`}
-                  autoFocus={!named || yours}
                   autoComplete="organization"
-                  placeholder="Your company or group"
+                  placeholder={guess ? `For example, ${guess}` : "Your company or group"}
                   maxLength={TEAM_NAME_MAX + 20}
                   value={name}
                   aria-invalid={nameError ? true : undefined}
@@ -328,7 +333,7 @@ export function InviteDialog({ team, onClose, onChanged }: {
                   : <p id={`${fieldId}-name-help`} className="text-muted-foreground text-xs/4">{nameHelp}</p>}
               </div>
             )}
-            <div className="grid gap-2">
+            <div className="grid gap-2" ref={emailField}>
               <Label htmlFor={fieldId}>Email addresses</Label>
               <EmailChips
                 id={fieldId}
@@ -346,12 +351,13 @@ export function InviteDialog({ team, onClose, onChanged }: {
                 </p>}
             </div>
             <div className="grid gap-2">
-              <span id={`${fieldId}-role`} className="text-[13px]/5 font-medium">Role</span>
+              {/* One role for everyone in this invite: with several addresses, the label says so. */}
+              <span id={`${fieldId}-role`} className="text-[13px]/5 font-medium">{typed.length > 1 ? "Role for everyone" : "Role"}</span>
               <RadioGroup
                 aria-labelledby={`${fieldId}-role`}
                 value={role}
                 onValueChange={value => setRole(value as Role)}
-                className="grid-cols-2 gap-2"
+                className="grid-cols-1 gap-2 sm:grid-cols-2"
               >
                 {(["member", "admin"] as const).map(value => (
                   <RadioGroupCard key={value} value={value} title={ROLE_LABELS[value]} description={ROLE_DESCRIPTIONS[value]} />
@@ -388,7 +394,7 @@ function InviteResults({ result, team, onChanged, onDone, onAgain }: {
     ? "Here's why each address was skipped."
     : emailed
       ? "They'll get an email with a link to join. You can also copy a link and send it yourself."
-      : "Email isn't set up here, so send each person their link, for example in Slack. Each link works once, for 7 days.";
+      : "Email isn't set up here, so send each person their own link in a direct message, not a shared channel: anyone with a link can join. Each works once, for 7 days.";
   return (
     <>
       <DialogHeader>

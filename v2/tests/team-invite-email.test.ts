@@ -68,14 +68,27 @@ describe("team invite email", () => {
   it("explains the cost, link expiry and what camelRun does in both versions", () => {
     const { html, text } = renderTeamInviteEmail(input);
     for (const version of [html, text]) {
-      assert.match(version, /Joining is free\./);
-      assert.match(version, /The link expires on December 14, 2026\./);
-      assert.match(version, /camelRun runs AI agents for developers and their teams\./);
+      assert.match(version, /You'll use the team's AI agents and API keys, and its credit pays for what you run\. Joining is free\./);
+      assert.match(version, /camelRun, by camelAI, runs AI agents for teams\./);
     }
-    assert.match(html, /Opening it doesn&#39;t use it up; joining does\./);
-    assert.match(text, /Opening it doesn't use it up; joining does\./);
+    assert.match(html, /Opening the link doesn&#39;t join you; you&#39;ll confirm first\. It expires on December 14, 2026\./);
+    assert.match(text, /^Opening the link doesn't join you; you'll confirm first\. It expires on December 14, 2026\.$/m);
     assert.ok(text.split("\n").includes(input.url));
     assert.ok(html.includes('<a class="cr-muted" href="' + input.url + '"'));
+  });
+
+  it("includes a preheader that summarizes what joining gives you and when the link expires", () => {
+    const { html } = renderTeamInviteEmail(input);
+    assert.match(html, />Use the team&#39;s AI agents and API keys, paid from its credit\. Joining is free\. The link expires on December 14, 2026\./);
+  });
+
+  it("makes the join button full width on phones", () => {
+    const { html } = renderTeamInviteEmail(input);
+    assert.match(html, /<table [^>]*class="cr-button-row"[^>]*>[\s\S]*?<td class="cr-button"[^>]*>\s*<a [^>]*>Join Northwind<\/a>/);
+    const mobileCss = html.match(/@media \(max-width: 600px\)\s*\{([^@]*)/)?.[1];
+    assert.ok(mobileCss);
+    assert.match(mobileCss, /\.cr-button-row\s*\{\s*width: 100% !important;\s*\}/);
+    assert.match(mobileCss, /\.cr-button a\s*\{\s*display: block !important;\s*\}/);
   });
 
   it("rejects non-HTTP and non-absolute URLs", () => {

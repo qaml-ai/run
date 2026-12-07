@@ -54,7 +54,9 @@ describe("API key scopes on one line", () => {
 
     const memberKey = within(await screen.findByRole("row", { name: /Build server/ }));
     expect(memberKey.getByRole("cell", { name: "Full access" })).toBeTruthy();
-    expect(memberKey.getAllByText("Made by Sam Lee").length).toBeGreaterThan(0);
+    const nameCell = within(memberKey.getByRole("cell", { name: /^Build server/ }));
+    const [, narrowByline] = nameCell.getAllByText("Made by Sam Lee");
+    expect(narrowByline.previousElementSibling).toBe(nameCell.getByText("Never used").parentElement);
     const legacyKey = within(screen.getByRole("row", { name: /Backend/ }));
     expect(legacyKey.queryByText(/^Made by/)).toBeNull();
   });
