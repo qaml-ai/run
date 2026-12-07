@@ -54,6 +54,14 @@ export interface AlarmJobsOptions {
   readonly onDrop?: (job: AlarmJob, failures: number, error: unknown) => void;
   /** A retried job failed `failures` times in a row (every 5th); it stays. */
   readonly onRepeatedFailure?: (job: AlarmJob, failures: number, error: unknown) => void;
+  /**
+   * One-shot `best-effort` jobs for which this returns true have each attempt counted before it runs. An attempt that
+   * never returns (the platform ends an alarm invocation after 15 minutes of wall time, and an isolate can die) then
+   * still counts as a failure: the job backs off and is dropped after `BEST_EFFORT_MAX_FAILURES` attempts, instead of
+   * holding the object awake by running again on every alarm. It costs one row write per attempt, so it is for rare,
+   * slow jobs (a model call), not ticks.
+   */
+  readonly countAttemptsBeforeRun?: (job: AlarmJob) => boolean;
 }
 
 type Row = {
@@ -83,6 +91,7 @@ export class AlarmJobs {
   private readonly onError: (job: AlarmJob, error: unknown) => void;
   private readonly onDrop: (job: AlarmJob, failures: number, error: unknown) => void;
   private readonly onRepeatedFailure: (job: AlarmJob, failures: number, error: unknown) => void;
+  private readonly countAttemptsBeforeRun: (job: AlarmJob) => boolean;
   private rows: Map<string, Row> | null = null;
   /** The alarm this isolate last set, `null` for none, `undefined` before it was read. */
   private armedAt: number | null | undefined;
@@ -106,6 +115,7 @@ export class AlarmJobs {
     this.onRepeatedFailure = options.onRepeatedFailure ?? ((job, failures, error) => {
       console.error(`alarm job ${job.id} (${job.fn}) has failed ${failures} times in a row`, error);
     });
+    this.countAttemptsBeforeRun = options.countAttemptsBeforeRun ?? (() => false);
   }
 
   private load(): Map<string, Row> {
@@ -300,6 +310,19 @@ export class AlarmJobs {
       const row = this.load().get(stale.id);
       if (!row || this.running.has(row.id) || this.effectiveTime(row) > now) continue;
       const job = toJob(row);
+      // A counted attempt is recorded as a failure before it runs; success below clears it.
+      const counted = row.interval_ms === null && row.retry === "best-effort" && this.countAttemptsBeforeRun(job);
+      const dueTime = row.time;
+      if (counted) {
+        if (row.errors >= BEST_EFFORT_MAX_FAILURES) {
+          // Earlier attempts never came back (the invocation was ended under them): give up, as after thrown errors.
+          const failures = row.errors;
+          this.cancelSync(row.id);
+          this.report(() => this.onDrop(job, failures, new Error(`${failures} attempts did not finish`)));
+          continue;
+        }
+        this.chargeAttempt(row);
+      }
       const revision = this.revision(row.id);
       this.running.add(row.id);
       ran.push(row.id);
@@ -319,10 +342,18 @@ export class AlarmJobs {
       const current = this.load().get(row.id);
       if (!current) continue;
       if (failed) {
-        this.recordError(current, job, failure);
+        this.recordError(current, job, failure, counted);
         continue;
       }
-      if (current.errors > 0) {
+      if (counted && outcome === undefined) {
+        this.cancelSync(current.id); // done: the row (and the attempt counted on it) goes
+        continue;
+      }
+      if (counted && outcome === "keep" && current.time !== dueTime) {
+        this.storage.sql.exec(`UPDATE ${ALARM_JOBS_TABLE} SET time = ?1, errors = 0 WHERE id = ?2`, dueTime, current.id);
+        current.time = dueTime;
+        current.errors = 0;
+      } else if (current.errors > 0) {
         this.storage.sql.exec(`UPDATE ${ALARM_JOBS_TABLE} SET errors = 0 WHERE id = ?1`, current.id);
         current.errors = 0;
       }
@@ -349,7 +380,24 @@ export class AlarmJobs {
     return ran;
   }
 
-  private recordError(row: Row, job: AlarmJob, error: unknown): void {
+  /** Count an attempt before it runs: the row says it failed and when to try again, until it returns. */
+  private chargeAttempt(row: Row): void {
+    const errors = row.errors + 1;
+    const time = this.now() + backoffMs(errors);
+    this.storage.sql.exec(`UPDATE ${ALARM_JOBS_TABLE} SET time = ?1, errors = ?2 WHERE id = ?3`, time, errors, row.id);
+    row.time = time;
+    row.errors = errors;
+  }
+
+  private recordError(row: Row, job: AlarmJob, error: unknown, alreadyCounted = false): void {
+    if (alreadyCounted) {
+      // chargeAttempt already wrote this failure and its backoff.
+      if (row.errors >= BEST_EFFORT_MAX_FAILURES) {
+        this.cancelSync(row.id);
+        this.report(() => this.onDrop(job, row.errors, error));
+      }
+      return;
+    }
     const errors = row.errors + 1;
     if (row.retry === "best-effort" && errors >= BEST_EFFORT_MAX_FAILURES) {
       this.cancelSync(row.id);
@@ -357,7 +405,7 @@ export class AlarmJobs {
       return;
     }
     if (errors % REPEATED_FAILURE_REPORT_EVERY === 0) this.report(() => this.onRepeatedFailure(job, errors, error));
-    const time = this.now() + Math.min(ERROR_BACKOFF_MS * 2 ** (errors - 1), MAX_ERROR_BACKOFF_MS);
+    const time = this.now() + backoffMs(errors);
     this.storage.sql.exec(`UPDATE ${ALARM_JOBS_TABLE} SET time = ?1, errors = ?2 WHERE id = ?3`, time, errors, row.id);
     row.time = time;
     row.errors = errors;
@@ -384,6 +432,10 @@ export class AlarmJobs {
   private bump(id: string): void {
     this.revisions.set(id, this.revision(id) + 1);
   }
+}
+
+function backoffMs(errors: number): number {
+  return Math.min(ERROR_BACKOFF_MS * 2 ** (errors - 1), MAX_ERROR_BACKOFF_MS);
 }
 
 function toJob(row: Row): AlarmJob {

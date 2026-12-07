@@ -31,6 +31,12 @@ import { reportAlarmJobFailure } from "./storage.ts";
 export const MAINTENANCE_BUSY_RETRY_MS = 60_000;
 
 /**
+ * Maintenance jobs whose attempts are counted before they run (AlarmJobs `countAttemptsBeforeRun`): each waits on a
+ * model call, so an attempt the platform ends after 15 minutes still counts toward the best-effort drop.
+ */
+export const COUNTED_ATTEMPT_FNS: ReadonlySet<string> = new Set(["camelrun_dream", "camelrun_idle_compact"]);
+
+/**
  * Keeping a just-used agent resident. The platform evicts an idle Durable Object after about 70-140 s, and bringing
  * it back costs a follow-up run 350-600 ms before any of our code runs (production, 2026-12-04: POST to run_queued
  * 0.48-1.8 s after 150 s idle, 0.12-0.23 s when resident). While the agent's VM stays up after its last command
@@ -527,6 +533,20 @@ export function hasQueuedRun(t: Agent): boolean {
   return t.ctx.storage.sql.exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`).toArray().length > 0;
 }
 
+/** A run waiting for an answer (`input_required`). Its pi task stays open, so pi's root conversation is busy. */
+export function hasInputRequiredRun(t: Agent): boolean {
+  return t.ctx.storage.sql
+    .exec(`SELECT 1 FROM runs WHERE status = 'input_required' AND batched_into IS NULL LIMIT 1`)
+    .toArray().length > 0;
+}
+
+/** A run still `running` in the tables, also one this isolate is not executing (after an eviction pi resumes it). */
+export function hasRunningRun(t: Agent): boolean {
+  return t.ctx.storage.sql
+    .exec(`SELECT 1 FROM runs WHERE status = 'running' AND batched_into IS NULL LIMIT 1`)
+    .toArray().length > 0;
+}
+
 export function trackAuxiliaryWork<T>(t: Agent, fn: () => Promise<T>): Promise<T> {
   const work = fn();
   const settled = work.catch(() => {});
@@ -561,7 +581,14 @@ export async function runIdleCompactionJob(t: Agent, payload: unknown): Promise<
   const latestAt = p?.latestAt;
   const latestSeq = p?.latestSeq;
   if (typeof latestAt !== "number" || !Number.isFinite(latestAt)) return;
-  if (t.activeRunId || hasQueuedRun(t)) {
+  if (hasInputRequiredRun(t)) {
+    // A run parked on a question holds pi's root conversation: the compaction task would queue behind it and this
+    // alarm would wait until the platform ends it (15 min), again on every alarm, for as long as the question is open
+    // (production, Nov 30-Dec 7: AgentDOs awake around the clock). The job ends here; the periodic tick schedules
+    // it again once the run is answered and ends, since the compacted marker did not move.
+    return;
+  }
+  if (t.activeRunId || hasQueuedRun(t) || hasRunningRun(t)) {
     await pushMaintenanceJob(t, "camelrun:idle-compact", "camelrun_idle_compact", payload, Date.now() + MAINTENANCE_BUSY_RETRY_MS);
     return;
   }
@@ -685,7 +712,9 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
       cfg.compactOnIdle?.enabled &&
       cfg.compactOnIdle.idleSeconds > 0 &&
       !t.activeRunId &&
-      !hasQueuedRun(t)
+      !hasQueuedRun(t) &&
+      !hasRunningRun(t) &&
+      !hasInputRequiredRun(t)
     ) {
       const state = await t.ensurePiEngine().getIdleCompactionState(cfg);
       if (

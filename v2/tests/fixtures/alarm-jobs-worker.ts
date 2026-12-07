@@ -15,13 +15,15 @@ export class JobsDO extends DurableObject<Env> {
   private readonly jobs: AlarmJobs;
   private readonly ran: Array<{ id: string; fn: string; at: number }> = [];
   private readonly reported: Array<{ kind: "drop" | "failing"; id: string; failures: number }> = [];
-  private readonly behaviour = new Map<string, "throw" | "repush" | "keep">();
+  private readonly behaviour = new Map<string, "throw" | "repush" | "keep" | "hang">();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.jobs = new AlarmJobs(ctx.storage, { now: () => Date.now() + this.offset, onError: () => {},
       onDrop: (job, failures) => { this.reported.push({ kind: "drop", id: job.id, failures }); },
       onRepeatedFailure: (job, failures) => { this.reported.push({ kind: "failing", id: job.id, failures }); },
+      // Jobs named `counted:*` have their attempts counted before they run (AgentDO: dream, idle compaction).
+      countAttemptsBeforeRun: (job) => job.id.startsWith("counted:"),
     });
     // A fresh isolate re-arms from the table, as AgentDO does on its first SQL use.
     ctx.blockConcurrencyWhile(() => this.jobs.start());
@@ -33,6 +35,7 @@ export class JobsDO extends DurableObject<Env> {
     if (mode === "throw") throw new Error(`job ${job.id} failed`);
     if (mode === "repush") await this.jobs.push({ ...job, time: Date.now() + this.offset + 3_600_000 });
     if (mode === "keep") return "keep";
+    if (mode === "hang") await new Promise(() => {}); // never returns, like a wait the platform ends after 15 min
   };
 
   override async alarm(): Promise<void> {
@@ -46,7 +49,17 @@ export class JobsDO extends DurableObject<Env> {
     return changed;
   }
   async cancel(id: string): Promise<boolean> { return this.jobs.cancel(id); }
-  setBehaviour(id: string, mode: "throw" | "repush" | "keep"): void { this.behaviour.set(id, mode); }
+  setBehaviour(id: string, mode: "throw" | "repush" | "keep" | "hang"): void { this.behaviour.set(id, mode); }
+  /**
+   * Run due jobs and end the isolate while they run, as the platform ends an alarm invocation at its wall-time limit.
+   * Behaviours live in memory, so a hanging job is named here and hangs in the new isolate too.
+   */
+  async runDueAndKill(hangingId: string): Promise<void> {
+    this.behaviour.set(hangingId, "hang");
+    void this.jobs.runDue(this.dispatch);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    this.ctx.abort("alarm invocation ended at its wall-time limit");
+  }
   advance(ms: number): void { this.offset += ms; }
   async runDue(): Promise<string[]> { return this.jobs.runDue(this.dispatch); }
   ranJobs() { return this.ran; }
@@ -185,6 +198,21 @@ export class AgentDO extends RuntimeAgentDO {
     }
   }
 
+  /** The scheduler's rows and the jobs this isolate is still running (a job that never returns stays in there). */
+  jobsInFlight(): { running: string[]; rows: Array<{ id: string; errors: number }> } {
+    const jobs = (this as unknown as { alarmJobs: { running: Set<string> } }).alarmJobs;
+    return {
+      running: [...jobs.running],
+      rows: this.ctx.storage.sql.exec<{ id: string; errors: number }>("SELECT id, errors FROM camelrun_alarm_jobs ORDER BY id").toArray(),
+    };
+  }
+
+  /** Push a job into the agent's scheduler as its own code would (without re-arming: `fire` runs it). */
+  pushJob(job: AlarmJob): void {
+    this.sqlUp();
+    (this as unknown as { alarmJobs: AlarmJobs }).alarmJobs.pushSync(job);
+  }
+
   /** Touch SQL as any request does (schema, migration, re-arm). */
   touch(): void {
     this.sqlUp();
@@ -261,6 +289,11 @@ export default {
         return new Response(null, { status: 204 });
       case "seed-legacy":
         await stub.seedLegacyJobs(body as Parameters<AgentDO["seedLegacyJobs"]>[0]);
+        return new Response(null, { status: 204 });
+      case "jobs-in-flight":
+        return Response.json(await stub.jobsInFlight());
+      case "push-job":
+        await stub.pushJob(body as AlarmJob);
         return new Response(null, { status: 204 });
       case "touch":
         await stub.touch();
