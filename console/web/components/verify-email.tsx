@@ -1,11 +1,15 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { BadgeCheck, Check, KeyRound, Loader2, Mail } from "lucide-react";
 import { Address } from "@/components/auth-message";
+import { Turnstile } from "@/components/turnstile";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { InfoTip } from "@/components/info-tip";
 import { api, ApiError, useApi, type Me } from "@/lib/api";
-import { countdownLabel, RESEND_COOLDOWN_SECONDS, takePasswordChanged, useCountdown, type EmailStatus } from "@/lib/account-email";
+import {
+  countdownLabel, RESEND_COOLDOWN_SECONDS, resendWaitFrom, retryAfterOf, takePasswordChanged, useCountdown, verifyLinkOut,
+  type EmailStatus,
+} from "@/lib/account-email";
 
 /**
  * Email verification inside the console, for password accounts (Google and GitHub already prove the address): a quiet
@@ -31,11 +35,21 @@ export type SendState =
 
 /**
  * Sending a verification link: posts the resend and holds the button for as long as the server would refuse another
- * (a minute after a send, or what a 429 says).
+ * (a minute after a send, or what a 429 says). `sentAt`, the status's last send, holds it the same way when that was
+ * under a minute ago (just after signup), so the first click isn't a refusal.
  */
-export function useSendVerification(onVerified?: () => void) {
+export function useSendVerification(onVerified?: () => void, sentAt?: number | null) {
   const [state, setState] = useState<SendState>({ kind: "idle" });
   const countdown = useCountdown();
+  const { start } = countdown;
+  const seeded = useRef(false);
+  useEffect(() => {
+    if (seeded.current || sentAt == null) return;
+    seeded.current = true;
+    const wait = resendWaitFrom(sentAt);
+    if (wait > 0) start(wait);
+    // Once, when the status first says; `start` is new each render.
+  }, [sentAt]);
   async function send() {
     setState({ kind: "sending" });
     try {
@@ -61,7 +75,8 @@ export function useSendVerification(onVerified?: () => void) {
 
 /**
  * The send button: "Send link" when none is out, else "Resend link"; a spinner while sending; "Sent" for the minute
- * after; "Resend in 4 min" while a limit holds; "Try again" after a send failed.
+ * after this send; "Resend in 42s" in the minute after the status's last send or while a limit holds; "Try again"
+ * after a send failed.
  */
 export function SendLinkButton({ state, wait, first, onClick, size = "sm", className }: {
   state: SendState;
@@ -72,6 +87,7 @@ export function SendLinkButton({ state, wait, first, onClick, size = "sm", class
   className?: string;
 }) {
   const sending = state.kind === "sending";
+  // Idle and waiting follows a send the status reported (`useSendVerification`'s `sentAt`): it counts down like a limit.
   const justSent = state.kind === "sent" && wait > 0;
   const label = justSent
     ? "Sent"
@@ -142,7 +158,7 @@ export function VerifyEmailNotice({ me, hide }: { me: Me; hide?: boolean }) {
   const [hidden, setHidden] = useState(() => readHidden(me.tenantId));
   // Read again whenever it comes back into view (leaving Account, Get started), so a link opened meanwhile counts.
   const status = useEmailStatus(me, !hide && !hidden);
-  const { state, send, wait } = useSendVerification();
+  const { state, send, wait } = useSendVerification(undefined, status.data?.sentAt);
   const data = status.data;
   if (hide || hidden || !data || !data.canSend) return null;
   if (data.verified && state.kind !== "verified") return null;
@@ -162,7 +178,7 @@ export function VerifyEmailNotice({ me, hide }: { me: Me; hide?: boolean }) {
   }
   // No link out (an account from before verification, or the last one expired), or a server that doesn't say: never
   // point at an email that may no longer work; the button sends one.
-  const first = data.sentAt == null;
+  const first = !verifyLinkOut(data.sentAt);
   return (
     <Alert role="status" className="mb-6">
       <Mail />
@@ -182,7 +198,7 @@ export function VerifyEmailNotice({ me, hide }: { me: Me; hide?: boolean }) {
  */
 export function EmailVerification({ me }: { me: Me }) {
   const status = useEmailStatus(me);
-  const { state, send, wait } = useSendVerification(() => void status.reload());
+  const { state, send, wait } = useSendVerification(() => void status.reload(), status.data?.sentAt);
   const data = status.data;
   if (me.signIn !== "password" || !data) return null;
   const dot = <span aria-hidden="true" className="text-muted-foreground">·</span>;
@@ -207,10 +223,124 @@ export function EmailVerification({ me }: { me: Me }) {
       {data.canSend && (
         // At the row's right edge like Sign out and Link it; on phones, its own line at the left, like them.
         <span className="max-sm:mt-1 max-sm:basis-full sm:ml-auto">
-          <SendLinkButton state={state} wait={wait} first={data.sentAt == null} onClick={() => void send()} size="default" />
+          <SendLinkButton state={state} wait={wait} first={!verifyLinkOut(data.sentAt)} onClick={() => void send()} size="default" />
         </span>
       )}
     </>
+  );
+}
+
+/** A signed-out send: the server answers the same for every well-formed address, so "sent" means asked. */
+type SignedOutSend =
+  | { kind: "idle" }
+  | { kind: "sending" }
+  | { kind: "sent" }
+  /** 429: the button counts the wait down. */
+  | { kind: "limited" }
+  /** 403: the Turnstile check failed; 503: email can't be sent right now; otherwise something else failed. */
+  | { kind: "failed"; reason: "challenge" | "unavailable" | "other" };
+
+/** The line under the button: what the last send did. Nothing while idle or sending. */
+function signedOutWords(state: SignedOutSend): string | undefined {
+  if (state.kind === "sent") return "Sent. Use the link in the newest email.";
+  // A limit can be the address's or the network's, so this never claims a link is out: only where to look if one is.
+  if (state.kind === "limited") return "Sending is paused after several tries. If a newer email arrived, use its link.";
+  if (state.kind !== "failed") return undefined;
+  if (state.reason === "challenge") return "We couldn't check that you're a person. Try again.";
+  if (state.reason === "unavailable") return "Email can't be sent right now. Try again later.";
+  return "The link didn't send. Try again.";
+}
+
+/**
+ * A new verification link for someone who can't sign in yet (`POST /console/auth/email/verify/resend` with
+ * `{ email, turnstileToken }`): the Turnstile check (action `verify_resend`) where the server uses one, a full-width
+ * button that waits out the one-a-minute limit and a 429's wait, and a line on what happened. The answer is the same
+ * whether or not the address needs a link, so the words never say more than that it was asked.
+ *
+ * The verify page uses it for an expired or replaced link; the team invite page can use it for a signup waiting on
+ * its email:
+ *
+ *   <ResendVerificationLink email="maya@example.com" onSent={() => setSent(true)} />
+ *   <ResendVerificationLink email="maya@example.com" label="Send again" variant="outline" size="default" waitFirst={60} />
+ */
+export function ResendVerificationLink({ email, label = "Send a new link", variant = "default", size = "lg", waitFirst = 0, onSent }: {
+  email: string;
+  label?: string;
+  variant?: "default" | "outline";
+  size?: "default" | "lg";
+  /** Seconds to hold the button at first, when a link just went out. */
+  waitFirst?: number;
+  /** After a send, so the page can say "Check your email" in place of this. */
+  onSent?: () => void;
+}) {
+  const methods = useApi<{ turnstile_site_key?: string | null }>("/console/auth/methods");
+  const siteKey = methods.data?.turnstile_site_key;
+  const [state, setState] = useState<SignedOutSend>({ kind: "idle" });
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const [challengeAttempt, setChallengeAttempt] = useState(0);
+  // Asked before the check passed (it runs unseen for a second or two, or waits on a click): it sends once the check
+  // does, so the button is never grey for a check the person can't see.
+  const [queued, setQueued] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const countdown = useCountdown();
+  const { start } = countdown;
+  const started = useRef(false);
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    if (waitFirst > 0) start(waitFirst);
+  });
+  const ready = !methods.loading && (!siteKey || !!turnstileToken);
+  useEffect(() => {
+    if (!queued || !ready) return;
+    setQueued(false);
+    void send();
+    // `send` reads this render's token, the one `ready` just saw.
+  }, [queued, ready]);
+
+  async function send() {
+    setState({ kind: "sending" });
+    try {
+      await api("/console/auth/email/verify/resend", { method: "POST", body: { email, ...(siteKey ? { turnstileToken } : {}) } });
+      setState({ kind: "sent" });
+      countdown.start(RESEND_COOLDOWN_SECONDS);
+      onSent?.();
+    } catch (caught) {
+      const status = caught instanceof ApiError ? caught.status : 0;
+      if (status === 429) {
+        setState({ kind: "limited" });
+        countdown.start(retryAfterOf(caught) ?? RESEND_COOLDOWN_SECONDS);
+      } else {
+        setState({ kind: "failed", reason: status === 403 ? "challenge" : status === 503 ? "unavailable" : "other" });
+      }
+    } finally {
+      // A Turnstile token is good for one request.
+      setChallengeAttempt(attempt => attempt + 1);
+    }
+  }
+
+  const waiting = countdown.left > 0;
+  // Queued behind an unseen check reads as sending; behind a box that asks for a click, the line points at it. Either
+  // way the button holds, so a second press can't look like a second email.
+  const busy = state.kind === "sending" || (queued && !asking);
+  const words = queued && asking ? "Check the box to send the link." : signedOutWords(state);
+  return (
+    <div className="relative grid gap-3">
+      {/* Waiting out a limit reads like Try again elsewhere: outlined, counting down. */}
+      <Button
+        size={size}
+        variant={waiting ? "outline" : variant}
+        className="w-full"
+        disabled={busy || queued || waiting}
+        onClick={() => (ready ? void send() : setQueued(true))}
+      >
+        {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
+        {countdownLabel(label, countdown.left)}
+      </Button>
+      {/* Under the button: when Cloudflare asks for a click, nothing the person is reaching for moves. */}
+      <Turnstile siteKey={siteKey} action="verify_resend" onToken={setTurnstileToken} resetKey={challengeAttempt} quiet onAsking={setAsking} />
+      <p aria-live="polite" className="text-muted-foreground text-center text-[13px]/5 text-pretty empty:hidden">{words}</p>
+    </div>
   );
 }
 

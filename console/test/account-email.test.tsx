@@ -8,8 +8,8 @@ vi.mock("../web/components/auth-layout", () => ({
 import { AccountEmailNotices, EmailVerification, VerifyEmailNotice } from "../web/components/verify-email";
 import { ApiError, type Me } from "../web/lib/api";
 import {
-  accountEmailPage, carryEmail, countdownLabel, rememberPasswordChanged, safeNext, takeCarriedEmail, takePasswordChanged,
-  waitWords,
+  accountEmailPage, carryEmail, countdownLabel, rememberPasswordChanged, resendWaitFrom, safeNext, shortName, takeCarriedEmail,
+  takePasswordChanged, verifyLinkOut, waitWords, type VerifyAnswer,
 } from "../web/lib/account-email";
 import { ForgotPasswordPage, forgotProblem } from "../web/pages/forgot-password";
 import { linkStatusOf, passwordProblem, ResetPasswordPage } from "../web/pages/reset-password";
@@ -43,7 +43,8 @@ const me = (over: Partial<Me> = {}): Me => ({
   signIn: "password",
   ...over,
 });
-const unverified = { email: "maya@example.com", method: "password", verified: false, canSend: true, sentAt: 1_700_000_000_000 };
+// The signup's link went out ten minutes ago: it still works, and another can be sent.
+const unverified = { email: "maya@example.com", method: "password", verified: false, canSend: true, sentAt: Date.now() - 10 * 60_000 };
 
 beforeEach(() => {
   history.replaceState(null, "", "/console/");
@@ -56,6 +57,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
   takeCarriedEmail();
+  delete window.turnstile;
 });
 
 describe("account email helpers", () => {
@@ -96,6 +98,9 @@ describe("account email helpers", () => {
   it("reads a refused reset's link status from its code, else its HTTP status", () => {
     expect(linkStatusOf(new ApiError(410, "x", "reset_link_used"))).toBe("used");
     expect(linkStatusOf(new ApiError(410, "x", "replaced"))).toBe("replaced");
+    expect(linkStatusOf(new ApiError(410, "x", "reset_link_replaced"))).toBe("replaced");
+    expect(linkStatusOf(new ApiError(410, "x", "reset_link_expired"))).toBe("expired");
+    expect(linkStatusOf(new ApiError(404, "x", "reset_link_invalid"))).toBe("invalid");
     expect(linkStatusOf(new ApiError(410, "x"))).toBe("expired");
     expect(linkStatusOf(new ApiError(404, "x"))).toBe("invalid");
     expect(linkStatusOf(new ApiError(400, "x", "invalid_password"))).toBeUndefined();
@@ -130,6 +135,27 @@ describe("account email helpers", () => {
     expect(takeCarriedEmail()).toBe("ada@example.com");
     expect(takeCarriedEmail()).toBe("");
   });
+
+  it("knows whether the last verification link still works and when another can go", () => {
+    const now = Date.UTC(2026, 11, 7, 12);
+    expect(verifyLinkOut(now - 23 * 3_600_000, now)).toBe(true);
+    expect(verifyLinkOut(now - 25 * 3_600_000, now)).toBe(false);
+    expect(verifyLinkOut(null, now)).toBe(false);
+    expect(verifyLinkOut(undefined, now)).toBe(false);
+    expect(resendWaitFrom(now - 15_000, now)).toBe(45);
+    expect(resendWaitFrom(now - 90_000, now)).toBe(0);
+    expect(resendWaitFrom(now + 600_000, now)).toBe(60);
+    expect(resendWaitFrom(null, now)).toBe(0);
+  });
+
+  it("keeps a team's name to one line and cuts it at a word", () => {
+    expect(shortName("Northwind Labs")).toBe("Northwind Labs");
+    expect(shortName(" Northwind\n Labs ")).toBe("Northwind Labs");
+    expect(shortName("Northwind Labs Platform Engineering and Developer Experience Group")).toBe("Northwind Labs Platform Engineering and Developer…");
+    expect(shortName("Northwind Labs, Platform Group", 20)).toBe("Northwind Labs…");
+    expect(shortName("x".repeat(70))).toBe(`${"x".repeat(59)}…`);
+    expect(shortName(undefined)).toBe("");
+  });
 });
 
 describe("verify notice in the console", () => {
@@ -159,6 +185,20 @@ describe("verify notice in the console", () => {
     render(<VerifyEmailNotice me={me()} />);
     expect(await screen.findByRole("button", { name: "Send link" })).toBeTruthy();
     expect(screen.getByRole("status").textContent).toContain("Confirm maya@example.com is yours.");
+  });
+
+  it("holds Resend for the rest of the minute after signup's email, and sends again once the link is a day old", async () => {
+    serve({ "/console/auth/email": () => json({ ...unverified, sentAt: Date.now() - 20_000 }) });
+    render(<VerifyEmailNotice me={me()} />);
+    const held = await screen.findByRole("button", { name: /^Resend in \d+s$/ });
+    expect(held.hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("status").textContent).toContain("Open the link we sent to maya@example.com.");
+    cleanup();
+
+    serve({ "/console/auth/email": () => json({ ...unverified, sentAt: Date.now() - 25 * 3_600_000 }) });
+    render(<VerifyEmailNotice me={me()} />);
+    expect(await screen.findByRole("button", { name: "Send link" })).toBeTruthy();
+    expect(screen.getByRole("status").textContent).not.toContain("we sent");
   });
 
   it("waits out a 429, counting down in the button", async () => {
@@ -296,6 +336,186 @@ describe("verify email page", () => {
   });
 });
 
+describe("verify email page, for a signup through a team invite", () => {
+  const verifyAnswer = (answer: Partial<VerifyAnswer>) =>
+    () => json({ email: "maya@example.com", signedIn: false, sameAccount: false, ...answer });
+  const northwind = { teamName: "Northwind Labs", inviterName: "Ana Ruiz" };
+  // Headlines keep a short team name on one line with no-break spaces; read them as spaces.
+  const titled = (text: string) => ({ name: (name: string) => name.replace(/ /g, " ") === text });
+  let tokens = 0;
+  const page = () => render(<VerifyEmailPage token={`tok-invite-${++tokens}`} />);
+
+  it("says they joined, with one way into the team", async () => {
+    const fetchMock = serve({
+      "/console/auth/email/verify": verifyAnswer({
+        status: "verified", signedIn: true, sameAccount: true,
+        joined: { teamId: "team_9f2", teamName: "Northwind Labs" }, next: "/console/?joined=team_9f2",
+      }),
+    });
+    page();
+    expect(await screen.findByRole("heading", titled("You've joined Northwind Labs"))).toBeTruthy();
+    expect(screen.getByText("Your email is verified, and you're signed in.")).toBeTruthy();
+    expect(screen.getAllByRole("button").map(button => button.textContent)).toEqual(["Go to the console"]);
+    // The console says welcome; this page asks for nothing else.
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(["/console/auth/email/verify"]);
+  });
+
+  it("says Continue when the join goes on outside the console, and Sign in when the answer brought no session", async () => {
+    serve({
+      "/console/auth/email/verify": verifyAnswer({
+        status: "verified", signedIn: true, sameAccount: true, joined: { teamId: "team_9f2", teamName: "Northwind Labs" }, next: "/oauth/authorize?client_id=app",
+      }),
+    });
+    page();
+    expect(await screen.findByRole("button", { name: "Continue" })).toBeTruthy();
+    cleanup();
+    serve({ "/console/auth/email/verify": verifyAnswer({ status: "verified", joined: { teamId: "team_9f2", teamName: "Northwind Labs" } }) });
+    page();
+    expect(await screen.findByRole("heading", titled("You've joined Northwind Labs"))).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+  });
+
+  it("explains an invite that no longer works and who to ask, with signing in as the quiet way on", async () => {
+    const cases: [string, VerifyAnswer["invite"], string, string][] = [
+      ["expired", northwind, "Your invite to Northwind Labs expired", "Ask Ana Ruiz for a new invite."],
+      ["revoked", undefined, "Your invite was cancelled", "If you still need to join, ask the person who invited you for a new invite."],
+      ["not_found", { teamName: "Northwind Labs" }, "Your invite to Northwind Labs no longer works", "Ask the person who invited you for a new invite."],
+      ["team_full", undefined, "Your invite didn't go through", "Ask the person who invited you for a new invite."],
+    ];
+    for (const [inviteError, invite, heading, ask] of cases) {
+      serve({ "/console/auth/email/verify": verifyAnswer({ status: "verified", inviteError, invite }) });
+      page();
+      expect(await screen.findByRole("heading", titled(heading))).toBeTruthy();
+      const words = screen.getByText(/^Your email is verified\./).textContent;
+      expect(words).toContain(ask);
+      expect(words).toContain("When it arrives, open it and sign in. You won't need to sign up again.");
+      // No primary button: the next step is someone else's. Signing in is the footer's link.
+      expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+      expect(screen.getByRole("button", { name: "sign in" })).toBeTruthy();
+      cleanup();
+    }
+  });
+
+  it("offers Sign in first when the invite was already accepted, since only they could have", async () => {
+    serve({ "/console/auth/email/verify": verifyAnswer({ status: "verified", inviteError: "accepted", invite: northwind }) });
+    page();
+    // A short team name stays on one line in the headline.
+    expect(await screen.findByRole("heading", { name: "Your invite to Northwind Labs was already accepted" })).toBeTruthy();
+    expect(screen.getByText(/Only this email address can accept the invite, so you may already be in the team\./).textContent)
+      .toContain("Sign in to check, or ask Ana Ruiz for a new invite.");
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+  });
+
+  it("goes to the console from a failed invite when the answer signed them in", async () => {
+    serve({ "/console/auth/email/verify": verifyAnswer({ status: "verified", signedIn: true, sameAccount: true, inviteError: "expired" }) });
+    page();
+    expect(await screen.findByRole("heading", { name: "Your invite expired" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Go to the console" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "sign in" })).toBeNull();
+  });
+});
+
+describe("verify email page, signed out with a link that no longer works", () => {
+  const methods = (siteKey: string | null = null) =>
+    () => json({ github: true, google: true, password: true, signup: true, passwordReset: true, turnstile_site_key: siteKey });
+  const expired = (over: Partial<VerifyAnswer> = {}) =>
+    () => json({ status: "expired", email: "maya@example.com", signedIn: false, sameAccount: false, ...over });
+  let tokens = 0;
+  const page = () => render(<VerifyEmailPage token={`tok-out-${++tokens}`} />);
+
+  it("sends a new link to the link's address, then says where it went", async () => {
+    const fetchMock = serve({
+      "/console/auth/email/verify": expired(),
+      "/console/auth/methods": methods(),
+      "/console/auth/email/verify/resend": () => json({ sent: true }, 202),
+    });
+    page();
+    expect((await screen.findByText(/^Verification links work for 24 hours\./)).textContent)
+      .toBe("Verification links work for 24 hours. Send a new one to maya@example.com.");
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Send a new link" }));
+    expect(await screen.findByRole("heading", { name: "Check your email" })).toBeTruthy();
+    expect(bodyOf(fetchMock, "/console/auth/email/verify/resend")).toEqual([{ email: "maya@example.com" }]);
+    expect(screen.getByText(/^We sent a new link to/).textContent).toBe("We sent a new link to maya@example.com. It works for 24 hours.");
+    // Send again waits out the minute.
+    fireEvent.click(screen.getByRole("button", { name: "Didn't get it?" }));
+    expect((await screen.findByRole("button", { name: /^Send again in \d+s$/ })).hasAttribute("disabled")).toBe(true);
+  });
+
+  it("says the new link still joins the team, and offers no sign-in an invite signup can't use", async () => {
+    serve({
+      "/console/auth/email/verify": expired({ invite: { teamName: "Northwind Labs", inviterName: "Ana Ruiz" } }),
+      "/console/auth/methods": methods(),
+      "/console/auth/email/verify/resend": () => json({ sent: true }, 202),
+    });
+    page();
+    expect((await screen.findByText(/^Verification links work for 24 hours\./)).textContent)
+      .toContain("Send a new one to maya@example.com. The new link also adds you to Northwind Labs.");
+    expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Send a new link" }));
+    expect(await screen.findByRole("heading", { name: "Check your email" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+  });
+
+  it("waits for the person check before sending, and points at the box when it asks for a click", async () => {
+    let options: Record<string, unknown> = {};
+    window.turnstile = { render: vi.fn((_element, value) => { options = value; return "test-widget"; }), remove: vi.fn() };
+    const fetchMock = serve({
+      "/console/auth/email/verify": expired(),
+      "/console/auth/methods": methods("test-only-site-key"),
+      "/console/auth/email/verify/resend": () => json({ sent: true }, 202),
+    });
+    page();
+    const button = await screen.findByRole("button", { name: "Send a new link" });
+    await waitFor(() => expect(options.action).toBe("verify_resend"));
+    expect(options.appearance).toBe("interaction-only");
+    fireEvent.click(button);
+    // Queued: the button reads as sending, and nothing posts without a token.
+    expect(button.hasAttribute("disabled")).toBe(true);
+    expect(bodyOf(fetchMock, "/console/auth/email/verify/resend")).toEqual([]);
+    act(() => (options["before-interactive-callback"] as () => void)());
+    expect(screen.getByText("Check the box to send the link.")).toBeTruthy();
+    // Still held: a second press can't send twice.
+    expect(button.hasAttribute("disabled")).toBe(true);
+    act(() => (options.callback as (token: string) => void)("test-only-token"));
+    await waitFor(() => expect(bodyOf(fetchMock, "/console/auth/email/verify/resend")).toEqual([{ email: "maya@example.com", turnstileToken: "test-only-token" }]));
+    expect(await screen.findByRole("heading", { name: "Check your email" })).toBeTruthy();
+  });
+
+  it("words a refused send: a rate limit counts down, a failed check and a 503 say so", async () => {
+    const cases: [Response, string, string][] = [
+      [json({ error: { code: "auth_rate_limited", message: "Slow down", retryAfterSeconds: 120 } }, 429), "Sending is paused after several tries. If a newer email arrived, use its link.", "Send a new link in 2 min"],
+      [json({ error: { code: "turnstile_failed", message: "No" } }, 403), "We couldn't check that you're a person. Try again.", "Send a new link"],
+      [json({ error: { code: "account_email_unavailable", message: "Unavailable" } }, 503), "Email can't be sent right now. Try again later.", "Send a new link"],
+    ];
+    for (const [answer, words, label] of cases) {
+      serve({ "/console/auth/email/verify": expired(), "/console/auth/methods": methods(), "/console/auth/email/verify/resend": () => answer });
+      page();
+      fireEvent.click(await screen.findByRole("button", { name: "Send a new link" }));
+      expect(await screen.findByText(words)).toBeTruthy();
+      expect(screen.getByRole("button", { name: label }).hasAttribute("disabled")).toBe(label !== "Send a new link");
+      expect(screen.getByRole("heading", { name: "This link has expired" })).toBeTruthy();
+      cleanup();
+    }
+  });
+
+  it("puts a new link for a replaced one behind Can't find it?", async () => {
+    const fetchMock = serve({
+      "/console/auth/email/verify": expired({ status: "replaced", invite: { teamName: "Northwind Labs" } }),
+      "/console/auth/methods": methods(),
+      "/console/auth/email/verify/resend": () => json({ sent: true }, 202),
+    });
+    page();
+    expect((await screen.findByText(/^We sent you a newer verification email/)).textContent).toContain("Use the link in the newest email to join Northwind Labs.");
+    expect(screen.queryByRole("button", { name: "Send a new link" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Can't find it?" }));
+    expect((await screen.findByText(/^Check your spam folder for it/)).textContent).toBe("Check your spam folder for it, or send a new link to maya@example.com.");
+    fireEvent.click(screen.getByRole("button", { name: "Send a new link" }));
+    expect(await screen.findByRole("heading", { name: "Check your email" })).toBeTruthy();
+    expect(bodyOf(fetchMock, "/console/auth/email/verify/resend")).toEqual([{ email: "maya@example.com" }]);
+  });
+});
+
 describe("reset password page", () => {
   it("checks the link, refuses a short password, then saves and remembers the change", async () => {
     const fetchMock = serve({
@@ -357,6 +577,23 @@ describe("reset password page", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save new password" }));
     expect(await screen.findByRole("heading", { name: "This link was already used" })).toBeTruthy();
     expect(screen.getByText(/Your new password wasn't saved: the link was used/)).toBeTruthy();
+  });
+
+  it("explains a replaced or unknown link found on save", async () => {
+    for (const [answer, heading] of [
+      [json({ error: { code: "reset_link_replaced", message: "Replaced" } }, 410), "There's a newer link"],
+      [json({ error: { code: "reset_link_invalid", message: "Invalid" } }, 404), "This link doesn't work"],
+    ] as const) {
+      serve({
+        "/console/auth/password/reset/check": () => json({ status: "valid", email: "maya@example.com", expiresAt: Date.now() + 1_800_000 }),
+        "/console/auth/password/reset": () => answer,
+      });
+      render(<ResetPasswordPage token={`tok-reset-${heading}`} />);
+      fireEvent.change(await screen.findByLabelText("New password"), { target: { value: "correct horse battery" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save new password" }));
+      expect(await screen.findByRole("heading", { name: heading })).toBeTruthy();
+      cleanup();
+    }
   });
 
   it("waits out a rate limit on save, counting down on the button", async () => {

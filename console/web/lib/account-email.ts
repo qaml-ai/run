@@ -13,11 +13,29 @@ export interface EmailStatus {
   verified: boolean;
   /** False where email can't be sent (not configured, or the account's data is on older code): no prompt then. */
   canSend: boolean;
-  /** When the newest verification link still working was sent (ms); null when none is. Missing from older servers. */
+  /** When the newest verification link was sent (ms); null when none was. Missing from older servers. */
   sentAt?: number | null;
 }
 
+/** How long a verification link works (the server's 24 hours). */
+export const VERIFY_LINK_MS = 24 * 3_600_000;
+
+/** Whether the newest verification link may still work: sent, and less than 24 hours ago. */
+export function verifyLinkOut(sentAt: number | null | undefined, now = Date.now()): boolean {
+  return typeof sentAt === "number" && sentAt > 0 && now - sentAt < VERIFY_LINK_MS;
+}
+
+/** Seconds until another link can be sent (one a minute per address), from when the last one was. */
+export function resendWaitFrom(sentAt: number | null | undefined, now = Date.now()): number {
+  if (typeof sentAt !== "number" || sentAt <= 0) return 0;
+  const left = Math.ceil((sentAt + RESEND_COOLDOWN_SECONDS * 1000 - now) / 1000);
+  return Math.min(RESEND_COOLDOWN_SECONDS, Math.max(0, left));
+}
+
 export type VerifyStatus = "verified" | "already_verified" | "expired" | "replaced" | "invalid";
+
+/** Why a team invite didn't go through when its signup verified (the email is verified all the same). */
+export type InviteError = "expired" | "revoked" | "accepted" | "not_found";
 
 /** `POST /console/auth/email/verify` `{ token }`. */
 export interface VerifyAnswer {
@@ -26,6 +44,30 @@ export interface VerifyAnswer {
   signedIn: boolean;
   /** Signed in as the account the link was for. */
   sameAccount: boolean;
+  /** A signup through a team invite, now in the team: the answer signed them in, and `next` opens it. */
+  joined?: { teamId: string; teamName: string };
+  /** A signup through a team invite whose invite no longer works: verified, but in no team. */
+  inviteError?: InviteError | (string & {});
+  /**
+   * A signup through a team invite (any status, when the server says): the team and who invited them, so the page can
+   * name them ("Ask Ana for a new invite", "The new link also adds you to Northwind Labs").
+   */
+  invite?: { teamName?: string | null; inviterName?: string | null };
+  /** Where to go after a join: `/console/?joined=<teamId>`, where the console says welcome. */
+  next?: string;
+}
+
+/** The longest team name a page or email shows (the team invite email's 60), and the longest inviter name (its 80). */
+export const TEAM_NAME_MAX = 60;
+export const INVITER_NAME_MAX = 80;
+
+/** A name on one line, cut at a word past `max` ("Northwind Labs Platform…"), as the verification email cuts it. */
+export function shortName(value: string | null | undefined, max = TEAM_NAME_MAX): string {
+  const line = String(value ?? "").replace(/\s+/g, " ").trim();
+  if (line.length <= max) return line;
+  const head = line.slice(0, max - 1);
+  const space = head.lastIndexOf(" ");
+  return `${(space >= max / 2 ? head.slice(0, space) : head).replace(/[\s,;:.–-]+$/, "")}…`;
 }
 
 export type ResetLinkStatus = "expired" | "used" | "replaced" | "invalid";

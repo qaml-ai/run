@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ChevronDown, Hourglass, KeyRound, Loader2, Mail } from "lucide-react";
-import { Address, AuthMessage, TextLink } from "@/components/auth-message";
+import { Hourglass, KeyRound, Loader2, Mail } from "lucide-react";
+import { Address, AuthMessage, HelpList, MoreHelp, TextLink } from "@/components/auth-message";
 import { AuthLayout } from "@/components/auth-layout";
 import { ErrorAlert } from "@/components/common";
 import { Turnstile } from "@/components/turnstile";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api, ApiError, useApi } from "@/lib/api";
@@ -212,36 +211,28 @@ function CheckEmail({ email, siteKey, onChangeEmail }: { email: string; siteKey?
       icon={<Mail />}
       title="Check your email"
       actions={
-        <Collapsible className="border-t pt-4">
-          <CollapsibleTrigger className="group/more text-foreground focus-visible:ring-ring focus-visible:ring-offset-background mx-auto flex cursor-pointer items-center gap-1.5 text-sm/5 font-medium outline-none focus-visible:ring-2 focus-visible:ring-offset-2">
-            Didn't get it?
-            <ChevronDown className="size-3.5 shrink-0 transition-transform duration-150 group-data-panel-open/more:rotate-180 motion-reduce:transition-none" aria-hidden="true" />
-          </CollapsibleTrigger>
-          <CollapsibleContent>
-            <div className="grid gap-4 pt-4">
-              <ul className="text-muted-foreground grid list-disc gap-1.5 pl-4 text-[13px]/5 text-pretty marker:text-[var(--placeholder)]">
-                <li>It can take a minute to arrive. Check your spam folder too.</li>
-                <li>Signed up with Google or GitHub? The email says how you sign in.</li>
-                <li>Typo? <TextLink onClick={onChangeEmail}>Use a different email</TextLink></li>
-              </ul>
-              <div className="grid gap-3">
-                <Turnstile siteKey={siteKey} action="password_reset" onToken={setTurnstileToken} resetKey={challengeAttempt} />
-                <Button
-                  variant="outline"
-                  className="w-full"
-                  disabled={busy || countdown.left > 0 || Boolean(siteKey && !turnstileToken)}
-                  onClick={() => void sendAgain()}
-                >
-                  {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
-                  {countdownLabel("Send again", countdown.left)}
-                </Button>
-                <p aria-live="polite" className="text-muted-foreground text-center text-[13px]/5 text-pretty empty:hidden">
-                  {error ?? (sentAgain ? "Sent. Use the link in the newest email." : "")}
-                </p>
-              </div>
-            </div>
-          </CollapsibleContent>
-        </Collapsible>
+        <MoreHelp label="Didn't get it?">
+          <HelpList>
+            <li>It can take a minute to arrive. Check your spam folder too.</li>
+            <li>Signed up with Google or GitHub? The email says how you sign in.</li>
+            <li>Typo? <TextLink onClick={onChangeEmail}>Use a different email</TextLink></li>
+          </HelpList>
+          <div className="relative grid gap-3">
+            <Turnstile siteKey={siteKey} action="password_reset" onToken={setTurnstileToken} resetKey={challengeAttempt} quiet />
+            <Button
+              variant="outline"
+              className="w-full"
+              disabled={busy || countdown.left > 0 || Boolean(siteKey && !turnstileToken)}
+              onClick={() => void sendAgain()}
+            >
+              {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
+              {countdownLabel("Send again", countdown.left)}
+            </Button>
+            <p aria-live="polite" className="text-muted-foreground text-center text-[13px]/5 text-pretty empty:hidden">
+              {error ?? (sentAgain ? "Sent. Use the link in the newest email." : "")}
+            </p>
+          </div>
+        </MoreHelp>
       }
       footer={<TextLink onClick={backToSignIn}>Back to sign in</TextLink>}
     >

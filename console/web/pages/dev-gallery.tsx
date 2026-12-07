@@ -1,10 +1,10 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, Bot, Clock, Copy, Globe, Info, Mail, MessageSquare, Plus, Send, Trash2, Webhook } from "lucide-react";
 import { Advanced } from "@/components/advanced";
-import { Address, AuthMessage, RetryButton, TextLink } from "@/components/auth-message";
+import { Address, AuthMessage, HelpNote, MoreHelp, RetryButton, TextLink } from "@/components/auth-message";
 import { PIXEL_STYLE } from "@/components/brand";
 import { PasswordInput } from "@/components/password-input";
-import { SendLinkButton } from "@/components/verify-email";
+import { ResendVerificationLink, SendLinkButton } from "@/components/verify-email";
 import { LineLabel } from "@/components/charts";
 import { CodeBlock, ConfirmButton, EmptyState, ErrorAlert, Stats } from "@/components/common";
 import { DocsLink, InfoTip } from "@/components/info-tip";
@@ -805,6 +805,15 @@ function AccountEmailSection() {
               <SendLinkButton state={{ kind: "sent", email: "maya@example.com" }} wait={42} first={false} onClick={noop} />
               <SendLinkButton state={{ kind: "limited", seconds: 42 }} wait={42} first={false} onClick={noop} />
             </div>
+          </div>
+        </Specimen>
+        <Specimen className="flex justify-center lg:col-span-2">
+          <div className="w-full max-w-sm">
+            <Caption>MoreHelp with a HelpNote and ResendVerificationLink (signed out, behind a quiet Turnstile)</Caption>
+            <MoreHelp label="Didn't get it?">
+              <HelpNote>It can take a minute to arrive. Check your spam folder too.</HelpNote>
+              <ResendVerificationLink email="maya@example.com" label="Send again" variant="outline" size="default" />
+            </MoreHelp>
           </div>
         </Specimen>
       </div>

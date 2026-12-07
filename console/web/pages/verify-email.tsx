@@ -1,16 +1,23 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { CircleAlert, Clock, Hourglass, Link2Off, Loader2, Mail, MailCheck, Mails } from "lucide-react";
-import { Address, AuthMessage, RetryButton, TextLink } from "@/components/auth-message";
+import { Ban, CircleAlert, Clock, Hourglass, Link2Off, Loader2, Mail, MailCheck, Mails, MailX, UsersRound } from "lucide-react";
+import { Address, AuthMessage, HelpNote, MoreHelp, RetryButton, TextLink } from "@/components/auth-message";
 import { AuthLayout } from "@/components/auth-layout";
 import { Button } from "@/components/ui/button";
-import { useSendVerification, type SendState } from "@/components/verify-email";
+import { ResendVerificationLink, useSendVerification, type SendState } from "@/components/verify-email";
 import { api, ApiError, useApi, type Me } from "@/lib/api";
-import { carryEmail, countdownLabel, retryAfterOf, useCountdown, type VerifyAnswer } from "@/lib/account-email";
+import {
+  carryEmail, countdownLabel, INVITER_NAME_MAX, RESEND_COOLDOWN_SECONDS, retryAfterOf, safeNext, shortName, staysInConsole,
+  useCountdown, type InviteError, type VerifyAnswer,
+} from "@/lib/account-email";
 import { navigate } from "@/lib/router";
 
 /**
  * `/console/verify-email/<token>`, from the verification email. It posts the token once on load (a GET never spends
  * it, so link scanners can't), then says what happened, signed in or not. Works without a session.
+ *
+ * A password signup through a team invite has no session until this link: verifying joins the team and signs them in
+ * (`joined`), or says the invite no longer works (`inviteError`). Signed out with an expired or replaced link, a new
+ * one goes to the link's address, behind the Turnstile check.
  */
 
 /** One post per token per page load: React's development double-run and a re-render never verify twice. */
@@ -88,12 +95,13 @@ function VerifyError({ error, wait, onRetry }: { error: unknown; wait: number; o
   );
 }
 
-const goToConsole = () => (
-  <Button size="lg" className="w-full" onClick={() => navigate("")}>Go to the console</Button>
+const goToConsole = (variant: "default" | "outline" = "default") => (
+  <Button size="lg" variant={variant} className="w-full" onClick={() => navigate("")}>Go to the console</Button>
 );
-const signIn = () => (
-  <Button size="lg" className="w-full" onClick={() => navigate("sign-in")}>Sign in</Button>
+const signIn = (variant: "default" | "outline" = "default") => (
+  <Button size="lg" variant={variant} className="w-full" onClick={() => navigate("sign-in")}>Sign in</Button>
 );
+const signInLink = <TextLink onClick={() => navigate("sign-in")}>Sign in</TextLink>;
 
 /** Sign out of this browser's account and open sign-in, with the link's address filled in when we know it. */
 async function switchAccount(email?: string) {
@@ -105,22 +113,43 @@ async function switchAccount(email?: string) {
 function VerifyResult({ answer }: { answer: VerifyAnswer }) {
   const { status, signedIn, sameAccount } = answer;
   const send = useSendVerification();
+  // Signed out, a new link went to the link's address (it can't say whether one was needed; this page knows it was).
+  const [sentByAddress, setSentByAddress] = useState(false);
   // Signed in as someone else: only the link's own account can get a new link, so name who is signed in.
   const elsewhere = signedIn && !sameAccount;
-  const me = useApi<Me>(elsewhere ? "/v2/me" : undefined);
+  const me = useApi<Me>(elsewhere && !answer.joined ? "/v2/me" : undefined);
   const current = me.data?.email ?? me.data?.login;
   const signedInAs = elsewhere && (
     <p>You're signed in as {current ? <Address trail=".">{current}</Address> : "a different account."}</p>
   );
   const address = (trail = "") => (answer.email ? <Address trail={trail}>{answer.email}</Address> : undefined);
+  // Signed out with the link's address: a new link goes there, no sign-in needed (an invite signup can't sign in yet).
+  const byAddress = !signedIn ? answer.email : undefined;
+  // A signup through a team invite, when the server names it: a new link still joins, and sign-in is no way on yet.
+  const team = shortName(answer.invite?.teamName);
+  const invited = !!answer.invite;
+
+  if (status === "verified" && answer.joined) return <Joined answer={answer} />;
+  if (status === "verified" && answer.inviteError) {
+    return (
+      <InviteProblem
+        error={answer.inviteError}
+        team={team}
+        inviter={shortName(answer.invite?.inviterName, INVITER_NAME_MAX)}
+        signedIn={signedIn}
+        signedInAs={signedInAs}
+      />
+    );
+  }
 
   if (send.state.kind === "sent") {
     return (
       <AuthMessage icon={<Mail />} title="Check your email" actions={goToConsole()}>
-        <p>We sent a new link to {send.state.email ? <Address trail=".">{send.state.email}</Address> : "your email."} It works for 24 hours.</p>
+        <p>We sent a new link to {send.state.email ? <Address trail=".">{send.state.email}</Address> : "your email."} {WORKS_A_DAY}</p>
       </AuthMessage>
     );
   }
+  if (sentByAddress && byAddress) return <CheckEmail email={byAddress} invited={invited} />;
 
   if (status === "verified" || status === "already_verified" || send.state.kind === "verified") {
     const fresh = status === "verified";
@@ -141,7 +170,7 @@ function VerifyResult({ answer }: { answer: VerifyAnswer }) {
     );
   }
 
-  // A new link: only the signed-in account the link was for can ask (the resend needs its session).
+  // A new link, signed in as the account the link was for (the resend needs its session).
   const resend = (
     <>
       <Button size="lg" className="w-full" disabled={send.state.kind === "sending" || send.wait > 0} onClick={() => void send.send()}>
@@ -152,6 +181,8 @@ function VerifyResult({ answer }: { answer: VerifyAnswer }) {
     </>
   );
   const consoleLink = <TextLink onClick={() => navigate("")}>Go to the console</TextLink>;
+  // Signed out: sign in as the quiet way on, except for an invite signup, which can't sign in until it verifies.
+  const signedOutFooter = byAddress && !invited ? signInLink : undefined;
 
   if (status === "expired") {
     return (
@@ -162,16 +193,19 @@ function VerifyResult({ answer }: { answer: VerifyAnswer }) {
           ? resend
           : elsewhere
             ? <Button size="lg" className="w-full" onClick={() => void switchAccount(answer.email)}>Switch account</Button>
-            : signIn()}
-        footer={signedIn ? consoleLink : undefined}
+            : byAddress
+              ? <ResendVerificationLink email={byAddress} onSent={() => setSentByAddress(true)} />
+              : signIn()}
+        footer={signedIn ? consoleLink : signedOutFooter}
       >
         <p>
           Verification links work for 24 hours.{" "}
-          {sameAccount
-            ? <>Send a new one to {address(".") ?? "your email."}</>
+          {sameAccount || byAddress
+            ? <>Send a new one to {address(".")}</>
             : elsewhere
               ? <>To get a new one, sign in as {address(".") ?? "the account you're verifying."}</>
               : "Sign in to send yourself a new one."}
+          {byAddress && team && <> The new link also adds you to {stop(team)}</>}
         </p>
         {signedInAs}
       </AuthMessage>
@@ -183,10 +217,22 @@ function VerifyResult({ answer }: { answer: VerifyAnswer }) {
       <AuthMessage
         icon={<Mails />}
         title="There's a newer link"
-        actions={signedIn ? goToConsole() : signIn()}
-        footer={sameAccount ? <ResendFooter send={send} /> : undefined}
+        actions={signedIn
+          ? goToConsole()
+          : byAddress
+            ? (
+              <MoreHelp label="Can't find it?">
+                <HelpNote>Check your spam folder for it, or send a new link to <Address trail=".">{byAddress}</Address></HelpNote>
+                <ResendVerificationLink email={byAddress} variant="outline" size="default" onSent={() => setSentByAddress(true)} />
+              </MoreHelp>
+            )
+            : signIn()}
+        footer={sameAccount ? <ResendFooter send={send} /> : signedOutFooter}
       >
-        <p>You asked for another verification email after this one, so this link no longer works. Use the link in the newest email.</p>
+        <p>
+          We sent you a newer verification email, so this link no longer works.{" "}
+          {byAddress && team ? <>Use the link in the newest email to join {stop(team)}</> : "Use the link in the newest email."}
+        </p>
         {signedInAs}
       </AuthMessage>
     );
@@ -198,6 +244,129 @@ function VerifyResult({ answer }: { answer: VerifyAnswer }) {
         Part of it may be missing. Open it straight from the email, or {signedIn ? "send a new one from Settings › Account." : "sign in to send a new one."}
       </p>
       {signedInAs}
+    </AuthMessage>
+  );
+}
+
+/** A name that ends a sentence: its full stop, unless it was cut ("Northwind Labs Platform…" takes none). */
+const stop = (name: string) => (name.endsWith("…") ? name : `${name}.`);
+
+/** A short team name in a headline stays on one line ("Northwind Labs", never "Northwind / Labs"); a long one wraps. */
+const together = (name: string) => (name.length <= 24 ? name.replace(/ /g, " ") : name);
+
+/** After a new link went out: kept on one line, so "24 hours." never sits alone. */
+const WORKS_A_DAY = <span className="whitespace-nowrap">It works for 24 hours.</span>;
+
+/**
+ * Verified through a team invite, and in the team: the answer signed them in. One button opens `next`
+ * (`/console/?joined=<teamId>`), where the console says welcome, so this page doesn't; a full load, since the session
+ * is new. Not automatic: the confirmation stays until they're ready.
+ */
+function Joined({ answer }: { answer: VerifyAnswer }) {
+  const joined = answer.joined!;
+  const next = safeNext(answer.next ?? `/console/?joined=${encodeURIComponent(joined.teamId)}`);
+  const [going, setGoing] = useState(false);
+  const team = together(shortName(joined.teamName)) || "the team";
+  if (!answer.signedIn) {
+    // The session should come with the answer; if it didn't, signing in lands in the team.
+    return (
+      <AuthMessage icon={<UsersRound />} title={`You've joined ${team}`} actions={signIn()}>
+        <p>Your email is verified. Sign in to get started.</p>
+      </AuthMessage>
+    );
+  }
+  return (
+    <AuthMessage
+      icon={<UsersRound />}
+      title={`You've joined ${team}`}
+      actions={
+        <Button
+          size="lg"
+          className="w-full"
+          disabled={going}
+          onClick={() => {
+            setGoing(true);
+            location.assign(next);
+          }}
+        >
+          {going && <Loader2 data-icon="inline-start" className="animate-spin" />}
+          {staysInConsole(next) ? "Go to the console" : "Continue"}
+        </Button>
+      }
+    >
+      <p>Your email is verified, and you're signed in.</p>
+    </AuthMessage>
+  );
+}
+
+/** Why the invite didn't go through, said the same way for each: "Your invite (to Northwind Labs) expired". */
+const INVITE_PROBLEMS: Record<InviteError, { icon: ReactNode; ending: string }> = {
+  expired: { icon: <Clock />, ending: "expired" },
+  revoked: { icon: <Ban />, ending: "was cancelled" },
+  accepted: { icon: <Link2Off />, ending: "was already accepted" },
+  not_found: { icon: <MailX />, ending: "no longer works" },
+};
+const OTHER_INVITE_PROBLEM = { icon: <CircleAlert />, ending: "didn't go through" };
+
+/**
+ * Verified through a team invite that no longer works: the email is confirmed, but there's no team yet. The way on is
+ * a new invite from whoever sent it (named when the server says), then signing in from it; never signing up again.
+ * Signing in now is the quiet alternative. An invite already used may mean they're in: there, signing in comes first.
+ */
+function InviteProblem({ error, team, inviter, signedIn, signedInAs }: {
+  error: string;
+  team: string;
+  inviter: string;
+  signedIn: boolean;
+  signedInAs: ReactNode;
+}) {
+  const problem = INVITE_PROBLEMS[error as InviteError] ?? OTHER_INVITE_PROBLEM;
+  const title = `Your invite${team ? ` to ${together(team)}` : ""} ${problem.ending}`;
+  const who = inviter || "the person who invited you";
+  if (error === "accepted") {
+    // Only a verified owner of the invited address can accept, so this was them (another sign-in), not a stranger.
+    return (
+      <AuthMessage icon={problem.icon} title={title} actions={signedIn ? goToConsole() : signIn()}>
+        <p>
+          Your email is verified. Only this email address can accept the invite, so you may already be in the team. Sign
+          in to check, or ask {who} for a new invite.
+        </p>
+        {signedInAs}
+      </AuthMessage>
+    );
+  }
+  const ask = error === "revoked" ? <>If you still need to join, ask {who} for a new invite.</> : <>Ask {who} for a new invite.</>;
+  return (
+    <AuthMessage
+      icon={problem.icon}
+      title={title}
+      // Signing in now doesn't stand in the way: the new invite still joins from a signed-in account.
+      footer={signedIn ? <TextLink onClick={() => navigate("")}>Go to the console</TextLink> : <>Or <TextLink onClick={() => navigate("sign-in")}>sign in</TextLink> now. You can still join the team later.</>}
+    >
+      <p>Your email is verified. {ask} When it arrives, open it and sign in. You won't need to sign up again.</p>
+      {signedInAs}
+    </AuthMessage>
+  );
+}
+
+/**
+ * Signed out, after a new link went to the link's address: where it went, and "Didn't get it?" with Send again, which
+ * waits out the one-a-minute limit first.
+ */
+function CheckEmail({ email, invited }: { email: string; invited: boolean }) {
+  return (
+    <AuthMessage
+      icon={<Mail />}
+      title="Check your email"
+      actions={
+        <MoreHelp label="Didn't get it?">
+          <HelpNote>It can take a minute to arrive. Check your spam folder too.</HelpNote>
+          <ResendVerificationLink email={email} label="Send again" variant="outline" size="default" waitFirst={RESEND_COOLDOWN_SECONDS} />
+        </MoreHelp>
+      }
+      footer={invited ? undefined : signInLink}
+    >
+      <p>We sent a new link to <Address trail=".">{email}</Address> {WORKS_A_DAY}</p>
     </AuthMessage>
   );
 }
@@ -222,5 +391,5 @@ function SendProblem({ state }: { state: SendState }): ReactNode {
     ? state.unavailable ? "Email can't be sent right now. Try again later." : "The link didn't send. Try again."
     : undefined;
   if (!words) return null;
-  return <p role="alert" className="text-muted-foreground text-center text-[13px]/5">{words}</p>;
+  return <p role="alert" className="text-muted-foreground text-center text-[13px]/5 text-pretty">{words}</p>;
 }

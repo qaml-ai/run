@@ -1,5 +1,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { countdownLabel } from "@/lib/account-email";
 import { cn } from "@/lib/utils";
 
@@ -33,7 +35,8 @@ export function AuthMessage({ icon, title, children, actions, footer, focus = tr
         <div aria-hidden="true" className="bg-card text-foreground mb-2 flex size-10 items-center justify-center border [&_svg]:size-5">
           {icon}
         </div>
-        <h1 ref={heading} tabIndex={-1} className="text-xl/7 font-semibold tracking-tight text-balance outline-none">{title}</h1>
+        {/* A title can carry a team's name: a long one wraps rather than leaving the column. */}
+        <h1 ref={heading} tabIndex={-1} className="text-xl/7 font-semibold tracking-tight text-balance [overflow-wrap:anywhere] outline-none">{title}</h1>
         {children && <div className="text-muted-foreground grid gap-2 text-sm/5 text-pretty">{children}</div>}
       </div>
       {actions && <div className="grid gap-3">{actions}</div>}
@@ -53,6 +56,38 @@ export function Address({ children, trail }: { children: ReactNode; /** Punctuat
       {trail && <span className="text-muted-foreground font-normal">{trail}</span>}
     </span>
   );
+}
+
+/**
+ * "Didn't get it?" under an AuthMessage: a rule, a centred question, and the usual reasons and a way to send again
+ * once opened. Closed at first, so the page leads with what happened.
+ */
+export function MoreHelp({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <Collapsible className="border-t pt-4">
+      <CollapsibleTrigger className="group/more text-foreground focus-visible:ring-ring focus-visible:ring-offset-background mx-auto flex cursor-pointer items-center gap-1.5 text-sm/5 font-medium outline-none focus-visible:ring-2 focus-visible:ring-offset-2">
+        {label}
+        <ChevronDown className="size-3.5 shrink-0 transition-transform duration-150 group-data-panel-open/more:rotate-180 motion-reduce:transition-none" aria-hidden="true" />
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <div className="grid gap-4 pt-4">{children}</div>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+/** The reasons inside `MoreHelp`: a short bulleted list in muted 13px. */
+export function HelpList({ children }: { children: ReactNode }) {
+  return (
+    <ul className="text-muted-foreground grid list-disc gap-1.5 pl-4 text-[13px]/5 text-pretty marker:text-[var(--placeholder)]">
+      {children}
+    </ul>
+  );
+}
+
+/** One plain sentence inside `MoreHelp`, where a list of one would look like a stray. */
+export function HelpNote({ children }: { children: ReactNode }) {
+  return <p className="text-muted-foreground text-center text-[13px]/5 text-pretty">{children}</p>;
 }
 
 /** "Try again", or "Try again in 9 min" (outlined, waiting) while a rate limit holds. */

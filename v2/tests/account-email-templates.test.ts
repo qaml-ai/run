@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { escapeHtml, linkLifetime, oneLine } from "../worker/src/email/templates/layout.ts";
 import { renderPasswordResetOAuthEmail } from "../worker/src/email/templates/password-reset-oauth.ts";
 import { renderPasswordResetEmail } from "../worker/src/email/templates/password-reset.ts";
-import { renderVerifyEmail } from "../worker/src/email/templates/verify-email.ts";
+import { renderVerifyEmail, shortName } from "../worker/src/email/templates/verify-email.ts";
 
 const now = Date.UTC(2026, 11, 7, 12, 0, 0);
 const verifyUrl = "https://run.camelai.com/console/verify-email/tok_Verify-123";
@@ -119,4 +119,48 @@ test("the footer names the host the link goes to (self-hosted consoles name thei
   const mail = renderVerifyEmail({ url: "https://agents.example.org/console/verify-email/t", email, expiresAt: now + 3_600_000, now });
   assert.match(mail.html, /href="https:\/\/agents\.example\.org"[^>]*>agents\.example\.org<\/a>/);
   assert.match(mail.text, /runs AI agents\. https:\/\/agents\.example\.org$/);
+});
+
+test("an invite signup's verification email names the team and what verifying does", () => {
+  const mail = renderVerifyEmail({ url: verifyUrl, email, expiresAt: now + 24 * 3_600_000, now, teamName: "Northwind Labs", inviterName: "Ana Ruiz" });
+  assert.equal(mail.subject, "Verify your email to join Northwind Labs on camelRun");
+  assert.match(mail.text, /^Verify your email to join Northwind Labs\n/);
+  assert.match(mail.text, /Ana Ruiz invited you to join the team\. Confirm that maya@example\.com is your email address, and you're in\./);
+  assert.match(mail.text, /Verify and join:\nhttps:/);
+  assert.match(mail.text, /The link works for 24 hours\./);
+  assert.match(mail.text, /If you didn't sign up for camelRun, ignore this email and don't click the link\./);
+  assert.ok(mail.html.includes(`href="${verifyUrl}"`));
+  assert.match(mail.html, /One step left: confirm your email to join Northwind Labs on camelRun\./, "the preheader says it too");
+  assert.equal(mail.text.split("Northwind Labs").length - 1, 1, "the body doesn't repeat the team");
+
+  // Without the inviter's name, it still says it's an invite.
+  const anonymous = renderVerifyEmail({ url: verifyUrl, email, expiresAt: now + 3_600_000, now, teamName: "Northwind Labs", inviterName: null });
+  assert.match(anonymous.text, /\n\nYou were invited to join the team\. Confirm that maya@example\.com is your email address, and you're in\./);
+  // Without a team, the plain email.
+  const plain = renderVerifyEmail({ url: verifyUrl, email, expiresAt: now + 3_600_000, now, teamName: null, inviterName: "Ana Ruiz" });
+  assert.equal(plain.subject, "Verify your email for camelRun");
+  assert.ok(!plain.text.includes("Ana Ruiz"));
+  // Only a bug sends an empty name; the email still reads true.
+  assert.equal(renderVerifyEmail({ url: verifyUrl, email, expiresAt: now + 3_600_000, now, teamName: "  " }).subject, "Verify your email to join your team on camelRun");
+});
+
+test("team and inviter names are escaped, kept to one line and cut at a word", () => {
+  const hostile = renderVerifyEmail({
+    url: verifyUrl, email, expiresAt: now + 3_600_000, now,
+    teamName: `<img src=x onerror=alert(1)>\r\nBcc: x@evil.example`,
+    inviterName: `"><script>alert(2)</script>`,
+  });
+  assert.ok(!/<img\b|<script>/i.test(hostile.html), "no markup from names");
+  assert.ok(hostile.html.includes("&lt;img src=x onerror=alert(1)&gt; Bcc: x@evil.example"));
+  assert.ok(hostile.html.includes("&quot;&gt;&lt;script&gt;alert(2)&lt;/script&gt; invited you"));
+  assert.ok(!/[\r\n]/.test(hostile.subject), "a name never breaks the subject line");
+
+  const long = renderVerifyEmail({
+    url: verifyUrl, email, expiresAt: now + 3_600_000, now,
+    teamName: "Northwind Labs Platform Engineering and Developer Experience Group",
+  });
+  assert.equal(long.subject, "Verify your email to join Northwind Labs Platform Engineering and Developer… on camelRun");
+  assert.equal(shortName("x".repeat(70), 60), `${"x".repeat(59)}…`, "one long word is cut where it is");
+  assert.equal(shortName("Northwind Labs, Platform Group", 20), "Northwind Labs…", "no stray comma before the cut");
+  assert.equal(shortName("Northwind Labs", 60), "Northwind Labs");
 });
