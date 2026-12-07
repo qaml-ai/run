@@ -76,9 +76,13 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
         { name: "AGENT_DO", class_name: "AgentDO" },
         { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
         { name: "JOBS_DO", class_name: "JobsDO" },
+        { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
       ],
     },
-    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "JobsDO"] }],
+    migrations: [
+      { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "JobsDO"] },
+      { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+    ],
   }));
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
   t.after(async () => {

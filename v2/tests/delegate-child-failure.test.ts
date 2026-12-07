@@ -40,7 +40,7 @@ test("a delegate whose child fails is ok:false with the child's error, end to en
   const config = join(dir, "wrangler.json");
   writeFileSync(config, JSON.stringify({
     name: "delegate-child-failure",
-    main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
+    main: fileURLToPath(new URL("./fixtures/worker-with-codemode.ts", import.meta.url)),
     compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET, VAULT_SECRET: "delegate-child-failure-vault-32-bytes!", DEFAULT_MODEL: "mock/default", ALLOW_MOCK_MODELS: "1", CAMELFS_URL: "http://127.0.0.1:9" },
@@ -49,9 +49,13 @@ test("a delegate whose child fails is ok:false with the child's error, end to en
         { name: "TENANT_DO", class_name: "TenantDO" },
         { name: "AGENT_DO", class_name: "AgentDO" },
         { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+        { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
       ],
     },
-    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] }],
+    migrations: [
+      { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
+      { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+    ],
   }));
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false } });
   t.after(() => worker.dispose());

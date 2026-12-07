@@ -2,6 +2,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import app from "../../worker/src/index.ts";
 
 export { TenantDO, AgentDO, VoiceCallDO } from "../../worker/src/index.ts";
+export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 export default app;
 
 /** Workers AI stand-in: Cloudflare Web Search answering results on several hosts, to see which ones a tool's lists keep. */

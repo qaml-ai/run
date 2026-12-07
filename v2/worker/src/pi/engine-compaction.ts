@@ -218,7 +218,9 @@ export async function compactHistory(t: Engine, body?: {
     return { summary, upToSeq, compactedCount };
   }
 
-  if (contentEntries.length === 0) return { summary: "", upToSeq: 0, compactedCount: 0 };
+  if (contentEntries.length === 0 || (keepLast > 0 && cutIdx === 0)) {
+    return { summary: "", upToSeq: 0, compactedCount: 0 };
+  }
 
   if (activeRunRow(t)) {
     throw new ApiError(

@@ -8,6 +8,7 @@ import { buildPiModels } from "../../worker/src/pi/models.ts";
 import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
 
 export { TenantDO, VoiceCallDO };
+export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 
 interface WaitTrackerState {
   activeWaitUntils: number;

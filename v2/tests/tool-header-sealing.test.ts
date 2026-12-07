@@ -127,8 +127,12 @@ describe("tool headers at rest, end to end", { timeout: 240_000 }, () => {
       vars: { ADMIN_SECRET: "fake-tool-header-admin", CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default", ...vars },
       durable_objects: { bindings: [
         { name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }, { name: "CHANNEL_DO", class_name: "ChannelDO" },
+        { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
       ] },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "ChannelDO"] }],
+      migrations: [
+        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "ChannelDO"] },
+        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+      ],
     }));
     return unstable_startWorker({
       config,

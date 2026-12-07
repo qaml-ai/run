@@ -984,7 +984,7 @@ export default {
 
   const largeTurn1Prompt =
     "ALPHA-MARKER-99 detailed architectural notes: " +
-    "lorem ipsum dolor sit amet consectetur adipiscing elit. ".repeat(80);
+    "lorem ipsum dolor sit amet consectetur adipiscing elit. ".repeat(140);
   const smallTurn2Prompt = "Keep this recent message short and verbatim: RECENT-TURN-2.";
 
   // =========================================================================
@@ -1009,7 +1009,7 @@ export default {
         compactOnIdle: {
           enabled: true,
           idleSeconds: 1,
-          minTokens: 400,
+          minTokens: 1_400,
           keepRecentTokens: 120,
         },
       }),

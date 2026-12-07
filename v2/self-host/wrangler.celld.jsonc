@@ -56,7 +56,8 @@
       // The durable_object engine of durable tasks (DURABLE_TASK_ENGINE): agent deletion runs here.
       { "name": "DURABLE_TASK_DO", "class_name": "DurableTaskDO" },
       { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO" },
-      { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO" }
+      { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO" },
+      { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox" }
     ]
   },
   "containers": [
@@ -77,6 +78,7 @@
     },
     { "tag": "channels-v1", "new_sqlite_classes": ["ChannelDO"] },
     { "tag": "self-host-browser-sessions-v1", "new_sqlite_classes": ["BrowserShimSessionDO"] },
-    { "tag": "durable-tasks-v1", "new_sqlite_classes": ["DurableTaskDO"] }
+    { "tag": "durable-tasks-v1", "new_sqlite_classes": ["DurableTaskDO"] },
+    { "tag": "codemode-sandbox-v1", "new_classes": ["CodemodeSandbox"] }
   ]
 }

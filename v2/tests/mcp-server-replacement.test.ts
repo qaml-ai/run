@@ -61,7 +61,7 @@ describe("MCP tools after a server is replaced", { timeout: 240_000 }, () => {
     const config = join(dir, "wrangler.json");
     writeFileSync(config, JSON.stringify({
       name: "mcp-server-replacement",
-      main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
+      main: fileURLToPath(new URL("./fixtures/worker-with-codemode.ts", import.meta.url)),
       compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
@@ -70,8 +70,12 @@ describe("MCP tools after a server is replaced", { timeout: 240_000 }, () => {
       },
       durable_objects: { bindings: [
         { name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }, { name: "CHANNEL_DO", class_name: "ChannelDO" },
+        { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
       ] },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "ChannelDO"] }],
+      migrations: [
+        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "ChannelDO"] },
+        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+      ],
     }));
     worker = await unstable_startWorker({
       config,

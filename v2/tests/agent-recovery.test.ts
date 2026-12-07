@@ -57,9 +57,13 @@ describe("agent recovery (#1444)", () => {
           { name: "TENANT_DO", class_name: "TenantDO" },
           { name: "AGENT_DO", class_name: "AgentDO" },
           { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
         ],
       },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] }],
+      migrations: [
+        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
+        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+      ],
     }));
     worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
     baseUrl = (await worker.url).origin;

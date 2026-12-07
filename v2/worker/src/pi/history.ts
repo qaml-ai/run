@@ -7,6 +7,7 @@ import {
   ToolResultEntry,
   type EntryRecord,
 } from "@earendil-works/pi-durable";
+import { readNestedCallsByParent } from "./codemode-attachments.ts";
 import {
   CamelRunUserEntry,
   mapPiHistoryCompaction,
@@ -135,6 +136,33 @@ export function readPiHistoryPage(
         if (typeof model?.stopReason === "string") message.content.stopReason = model.stopReason;
       }
       messages.push(message);
+    }
+
+    const codemodeParentIds: string[] = [];
+    for (const m of messages) {
+      if (m.role === "assistant" && Array.isArray(m.content.toolCalls)) {
+        for (const call of m.content.toolCalls as Array<{ id?: unknown; name?: unknown }>) {
+          if (call?.name === "codemode" && typeof call.id === "string") codemodeParentIds.push(call.id);
+        }
+      } else if (m.role === "tool" && m.content.toolName === "codemode" && typeof m.content.toolCallId === "string") {
+        codemodeParentIds.push(m.content.toolCallId);
+      }
+    }
+    const nestedByParent = readNestedCallsByParent(sql, codemodeParentIds);
+    if (nestedByParent.size > 0) {
+      for (const m of messages) {
+        if (m.role === "assistant" && Array.isArray(m.content.toolCalls)) {
+          for (const call of m.content.toolCalls as Array<{ id?: unknown; name?: unknown; nestedCalls?: unknown }>) {
+            if (call?.name === "codemode" && typeof call.id === "string") {
+              const nested = nestedByParent.get(call.id);
+              if (nested?.length) call.nestedCalls = nested;
+            }
+          }
+        } else if (m.role === "tool" && m.content.toolName === "codemode" && typeof m.content.toolCallId === "string") {
+          const nested = nestedByParent.get(m.content.toolCallId);
+          if (nested?.length) m.content.nestedCalls = nested;
+        }
+      }
     }
   }
 

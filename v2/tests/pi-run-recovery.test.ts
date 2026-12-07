@@ -121,7 +121,10 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
     if (last.role === "user") {
       send({ role: "assistant", tool_calls: [{
         index: 0, id: toolCallId, type: "function",
-        function: { name: TOOL_NAME, arguments: JSON.stringify({ turn }) },
+        function: {
+          name: "codemode",
+          arguments: JSON.stringify({ code: `return await tools.${TOOL_NAME}(${JSON.stringify({ turn })});` }),
+        },
       }] }, "tool_calls");
       return;
     }
@@ -160,9 +163,13 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
         { name: "TENANT_DO", class_name: "TenantDO" },
         { name: "AGENT_DO", class_name: "AgentDO" },
         { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+        { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
       ],
     },
-    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] }],
+    migrations: [
+      { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
+      { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+    ],
   }));
   const worker = await unstable_startWorker({
     config,
@@ -286,13 +293,22 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
     assertNoOldTurn(frames);
     assert.ok(frames.every((event) => event.runId === runId), "an event from another run reached the WebSocket");
     for (const type of ["tool_call_start", "tool_call_end"]) {
-      assert.deepEqual(frames.filter((frame) => frame.type === type).map((frame) => eventData(frame).callId), [fixture.toolCallId]);
+      assert.deepEqual(
+        frames
+          .filter((frame) => frame.type === type && !eventData(frame).parentCallId)
+          .map((frame) => eventData(frame).callId),
+        [fixture.toolCallId],
+      );
     }
     assert.equal(streamedText(), fixture.finalText);
     assertOneTerminal(frames, runId);
     assert.ok(frames.every((frame, index) => index === 0 || frame.seq > frames[index - 1]!.seq),
       "WebSocket event sequences were reused after reconnection");
-    assert.deepEqual(record.toolCalls.map((call) => call.id), [fixture.toolCallId]);
+    assert.ok(record.toolCalls.some((call) => call.id === fixture.toolCallId), JSON.stringify(record.toolCalls));
+    assert.ok(
+      record.toolCalls.every((call) => call.id === fixture.toolCallId || call.id.startsWith(`${fixture.toolCallId}/`)),
+      JSON.stringify(record.toolCalls),
+    );
     await fixture.control("reset");
     await fixture.wake();
     assertOneTerminal(await fixture.agent.events({ runId }), runId);

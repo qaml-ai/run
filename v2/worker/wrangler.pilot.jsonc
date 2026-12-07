@@ -117,6 +117,11 @@
       {
         "name": "CAMELFS_CONTAINER_DO",
         "class_name": "CamelfsContainerDO"
+      },
+      {
+        "name": "CODEMODE_SANDBOX",
+        "class_name": "CodemodeSandbox",
+        "script_name": "camelrun-v2-codemode-sandbox"
       }
     ]
   },

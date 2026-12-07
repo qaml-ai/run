@@ -2,109 +2,167 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-durable/tool-search";
 import { ApiError } from "../worker/src/types.ts";
-import { filterEnabledToolEntries, normalizeCheckpointRef } from "../worker/src/pi/workflow-guards.ts";
+import {
+  applyCodemodeCallers,
+  DIRECT_MODEL_TOOL_NAMES,
+  filterEnabledToolEntries,
+  isParkingCustomTool,
+  normalizeCheckpointRef,
+} from "../worker/src/pi/workflow-guards.ts";
 
 test("filterEnabledToolEntries registers only the builtin tools listed in builtinTools", () => {
-  const registered = ["read", "write", "edit", "list_files", "grep_files", "delete_file", "repo_restore", "view_image", "bash", "web_fetch"].map(
-    (name) => ({ extension: { name: name === "web_fetch" ? "camelrun-custom-and-web" : "coding" }, tool: { name } }),
-  );
+  const registered = [
+    "read",
+    "write",
+    "edit",
+    "list_files",
+    "grep_files",
+    "delete_file",
+    "repo_restore",
+    "view_image",
+    "bash",
+    "web_fetch",
+  ].map((name) => ({ extension: { name: name === "web_fetch" ? "camelrun-custom-and-web" : "coding" }, tool: { name } }));
   registered.push({ extension: { name: "camelrun-custom-and-web" }, tool: { name: "lookup" } });
   registered.push({ extension: { name: "camelrun-mcp" }, tool: { name: "docs__search" } });
+  registered.push({ extension: { name: "pi.codemode" }, tool: { name: "codemode" } });
   const cfg = {
     builtins: ["files", "bash", "web_fetch"] as const,
     tools: [{ name: "lookup" }],
     skills: [],
     mcpServers: [{ name: "docs", url: "https://mcp.example.com" }],
   };
-  const all = filterEnabledToolEntries(registered, { ...cfg, builtins: [...cfg.builtins] }, { hasCodemodeSandbox: false });
-  assert.equal(all.length, registered.length, "without builtinTools every tool of the enabled suites is there");
-  const readOnly = filterEnabledToolEntries(
-    registered,
-    { ...cfg, builtins: [...cfg.builtins], builtinTools: ["read", "view_image"] },
-    { hasCodemodeSandbox: false },
-  );
-  // Custom and MCP tools are not builtin: builtinTools leaves them alone.
-  assert.deepEqual(readOnly.map((t) => t.tool.name).sort(), ["docs__search", "lookup", "read", "view_image"]);
+  const all = filterEnabledToolEntries(registered, { ...cfg, builtins: [...cfg.builtins] });
+  assert.equal(all.length, registered.length, "without builtinTools every tool of the enabled suites plus auto-codemode is there");
+  const readOnly = filterEnabledToolEntries(registered, { ...cfg, builtins: [...cfg.builtins], builtinTools: ["read", "view_image"] });
+  // Custom and MCP tools are not builtin: builtinTools leaves them alone, and callable tools auto-enable codemode.
+  assert.deepEqual(readOnly.map((t) => t.tool.name).sort(), ["codemode", "docs__search", "lookup", "read", "view_image"]);
   // A listed tool still needs its suite.
-  const noSuite = filterEnabledToolEntries(
-    registered,
-    { ...cfg, builtins: ["bash"], builtinTools: ["read", "bash"] },
-    { hasCodemodeSandbox: false },
-  );
-  assert.deepEqual(noSuite.map((t) => t.tool.name).sort(), ["bash", "docs__search", "lookup"]);
+  const noSuite = filterEnabledToolEntries(registered, { ...cfg, builtins: ["bash"], builtinTools: ["read", "bash"] });
+  assert.deepEqual(noSuite.map((t) => t.tool.name).sort(), ["bash", "codemode", "docs__search", "lookup"]);
 });
 
 test("filterEnabledToolEntries enforces builtins, custom tools, skills, MCP, codemode, and deferred tool_search", () => {
   const registered = [
-    { extension: { name: "coding" }, tool: { name: "read" } },
-    { extension: { name: "coding" }, tool: { name: "bash" } },
-    { extension: { name: "camelrun-custom-and-web" }, tool: { name: "web_fetch" } },
-    { extension: { name: "camelrun-custom-and-web" }, tool: { name: "web_search" } },
-    { extension: { name: "camelrun-custom-and-web" }, tool: { name: "custom_echo" } },
-    { extension: { name: "camelrun-human" }, tool: { name: "ask_human" } },
-    { extension: { name: "camelrun-skills" }, tool: { name: "read_skill" } },
-    { extension: { name: "camelrun-browser" }, tool: { name: "browser_open" } },
-    { extension: { name: "camelrun-delegate" }, tool: { name: "delegate_spawn" } },
-    { extension: { name: "camelrun-mcp" }, tool: { name: "mcp_weather", deferred: true } },
-    { extension: { name: "pi.codemode" }, tool: { name: "codemode" } },
-    { extension: { name: "camelrun-workflows" }, tool: { name: "run_workflow" } },
-    { extension: { name: "tool-search" }, tool: { name: TOOL_SEARCH_TOOL_NAME } },
-  ];
+    applyCodemodeCallers({
+      name: "coding",
+      tools: [
+        { name: "read", description: "read", parameters: {} as never, async execute() { return {}; } },
+        { name: "bash", description: "bash", parameters: {} as never, async execute() { return {}; } },
+      ],
+    }),
+    applyCodemodeCallers({
+      name: "camelrun-custom-and-web",
+      tools: [
+        { name: "web_fetch", description: "web_fetch", parameters: {} as never, async execute() { return {}; } },
+        { name: "web_search", description: "web_search", parameters: {} as never, async execute() { return {}; } },
+        { name: "sync_custom", description: "sync_custom", parameters: {} as never, async execute() { return {}; } },
+        { name: "async_custom", description: "async_custom", parameters: {} as never, async execute() { return {}; } },
+        { name: "client_custom", description: "client_custom", deferred: true, parameters: {} as never, async execute() { return {}; } },
+        { name: "sync_deferred", description: "sync_deferred", deferred: true, parameters: {} as never, async execute() { return {}; } },
+        { name: "ws_custom", description: "ws_custom", parameters: {} as never, async execute() { return {}; } },
+      ],
+    }, new Set(["async_custom", "client_custom", "ws_custom"])),
+    applyCodemodeCallers({
+      name: "camelrun-human",
+      tools: [{ name: "ask_human", description: "ask_human", parameters: {} as never, async execute() { return {}; } }],
+    }),
+    applyCodemodeCallers({
+      name: "camelrun-skills",
+      tools: [{ name: "read_skill", description: "read_skill", parameters: {} as never, async execute() { return {}; } }],
+    }),
+    applyCodemodeCallers({
+      name: "camelrun-browser",
+      tools: [{ name: "browser_open", description: "browser_open", parameters: {} as never, async execute() { return {}; } }],
+    }),
+    applyCodemodeCallers({
+      name: "camelrun-delegate",
+      tools: [
+        { name: "delegate", description: "delegate", parameters: {} as never, async execute() { return {}; } },
+        { name: "wait_agent", description: "wait_agent", parameters: {} as never, async execute() { return {}; } },
+        { name: "spawn_agent", description: "spawn_agent", parameters: {} as never, async execute() { return {}; } },
+        { name: "send_message", description: "send_message", parameters: {} as never, async execute() { return {}; } },
+      ],
+    }),
+    applyCodemodeCallers({
+      name: "camelrun-mcp",
+      tools: [{ name: "mcp_weather", description: "mcp_weather", deferred: true, parameters: {} as never, async execute() { return {}; } }],
+    }),
+    applyCodemodeCallers({
+      name: "camelrun-workflows",
+      tools: [{ name: "run_workflow", description: "run_workflow", parameters: {} as never, async execute() { return {}; } }],
+    }),
+    {
+      name: "pi.codemode",
+      tools: [{ name: "codemode", description: "codemode", callers: ["model"] as const, parameters: {} as never, async execute() { return {}; } }],
+    },
+    {
+      name: "tool-search",
+      tools: [{ name: TOOL_SEARCH_TOOL_NAME, description: "tool_search", parameters: {} as never, async execute() { return {}; } }],
+    },
+  ].flatMap((ext) => (ext.tools ?? []).map((tool) => ({ extension: { name: ext.name }, tool })));
+
+  assert.equal(isParkingCustomTool({ url: "https://hook.example.com" }), false);
+  assert.equal(isParkingCustomTool({ url: "https://hook.example.com", async: true }), true);
+  assert.equal(isParkingCustomTool({ client: true }), true);
+  assert.equal(isParkingCustomTool({}), true);
+
+  const extraDirect = new Set(["async_custom", "client_custom", "ws_custom"]);
+  for (const entry of registered) {
+    if (entry.tool.name === "codemode" || entry.tool.name === TOOL_SEARCH_TOOL_NAME) continue;
+    const callers = (entry.tool as { callers?: readonly string[] }).callers;
+    if (DIRECT_MODEL_TOOL_NAMES.has(entry.tool.name) || extraDirect.has(entry.tool.name)) {
+      assert.deepEqual(callers, ["model", "tools"], `${entry.tool.name} callable by model and tools`);
+    } else {
+      assert.deepEqual(callers, ["tools"], `${entry.tool.name} codemode-only`);
+    }
+  }
 
   // Empty builtins disables everything
-  const none = filterEnabledToolEntries(
-    registered,
-    { builtins: [], tools: [], skills: [], mcpServers: [] },
-    { hasCodemodeSandbox: true },
-  );
+  const none = filterEnabledToolEntries(registered, { builtins: [], tools: [], skills: [], mcpServers: [] });
   assert.deepEqual(none.map((t) => t.tool.name), []);
 
-  // Only workflows + custom tool enabled: bash, read, web_fetch, browser, delegate, ask_human stay disabled
-  const minimal = filterEnabledToolEntries(
-    registered,
-    {
-      builtins: ["workflows"],
-      tools: [{ name: "custom_echo", description: "echo", parameters: {} }],
-      skills: [],
-      mcpServers: [],
-    },
-    { hasCodemodeSandbox: true },
-  );
+  // Only workflows + sync custom tool enabled: codemode auto-enabled for callable tools; bash, read, etc. stay disabled
+  const minimal = filterEnabledToolEntries(registered, {
+    builtins: ["workflows"],
+    tools: [{ name: "sync_custom", description: "echo", parameters: {}, url: "https://hook.example.com" }],
+    skills: [],
+    mcpServers: [],
+  });
+  assert.deepEqual(minimal.map((t) => t.tool.name).sort(), ["codemode", "run_workflow", "sync_custom"]);
+
+  // codemode builtin works unconditionally (CODEMODE_SANDBOX is always present on the API Worker)
+  const explicitCodemode = filterEnabledToolEntries(registered, { builtins: ["codemode"], tools: [], skills: [], mcpServers: [] });
+  assert.deepEqual(explicitCodemode.map((t) => t.tool.name), ["codemode"]);
+
+  // Codemode-only deferred MCP or sync webhook tools auto-enable codemode, NOT tool_search (unless tool_search builtin is explicit)
+  const withMcp = filterEnabledToolEntries(registered, {
+    builtins: ["bash"],
+    tools: [{ name: "sync_deferred", description: "deferred sync", parameters: {}, url: "https://hook.example.com", deferred: true }],
+    skills: [],
+    mcpServers: [{ name: "meteo", url: "https://example.test/mcp" }],
+  });
+  assert.deepEqual(withMcp.map((t) => t.tool.name).sort(), ["bash", "codemode", "mcp_weather", "sync_deferred"]);
+
+  // Deferred parking custom tool (model-callable) DOES auto-enable tool_search
+  const withDeferredParking = filterEnabledToolEntries(registered, {
+    builtins: [],
+    tools: [{ name: "client_custom", description: "deferred client", parameters: {}, client: true, deferred: true }],
+    skills: [],
+    mcpServers: [],
+  });
   assert.deepEqual(
-    minimal.map((t) => t.tool.name).sort(),
-    ["custom_echo", "run_workflow"],
+    withDeferredParking.map((t) => t.tool.name).sort(),
+    ["client_custom", "codemode", TOOL_SEARCH_TOOL_NAME].sort(),
   );
 
-  // codemode requires BOTH builtin AND sandbox binding
-  const noSandbox = filterEnabledToolEntries(
-    registered,
-    { builtins: ["codemode"], tools: [], skills: [], mcpServers: [] },
-    { hasCodemodeSandbox: false },
-  );
-  assert.deepEqual(noSandbox.map((t) => t.tool.name), []);
-
-  const withSandbox = filterEnabledToolEntries(
-    registered,
-    { builtins: ["codemode"], tools: [], skills: [], mcpServers: [] },
-    { hasCodemodeSandbox: true },
-  );
-  assert.deepEqual(withSandbox.map((t) => t.tool.name), ["codemode"]);
-
-  // MCP deferred tool automatically enables tool_search
-  const withMcp = filterEnabledToolEntries(
-    registered,
-    {
-      builtins: ["bash"],
-      tools: [],
-      skills: [],
-      mcpServers: [{ name: "meteo", url: "https://example.test/mcp" }],
-    },
-    { hasCodemodeSandbox: false },
-  );
-  assert.deepEqual(
-    withMcp.map((t) => t.tool.name).sort(),
-    ["bash", "mcp_weather", TOOL_SEARCH_TOOL_NAME].sort(),
-  );
+  const withExplicitToolSearch = filterEnabledToolEntries(registered, {
+    builtins: ["bash", "tool_search"],
+    tools: [],
+    skills: [],
+    mcpServers: [{ name: "meteo", url: "https://example.test/mcp" }],
+  });
+  assert.deepEqual(withExplicitToolSearch.map((t) => t.tool.name).sort(), ["bash", "codemode", "mcp_weather", TOOL_SEARCH_TOOL_NAME].sort());
 });
 
 test("normalizeCheckpointRef namespaces strictly under refs/checkpoints/ and rejects ref escapes", () => {

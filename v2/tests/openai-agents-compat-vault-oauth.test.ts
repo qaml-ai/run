@@ -66,10 +66,17 @@ async function readBody(req: IncomingMessage): Promise<string> {
 test("OpenAI Agents API mcp_oauth vault credentials with the official SDK", { timeout: 600_000 }, async (t) => {
   const tmpDir = mkdtempSync(join(tmpdir(), "camelrun-openai-vault-oauth-"));
   const workerOut = join(tmpDir, "worker");
+  const sandboxOut = join(tmpDir, "sandbox");
+  const wranglerEnv = { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: join(ROOT, ".wrangler/logs") };
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
   execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "worker/wrangler.jsonc", "--outdir", workerOut], {
     cwd: ROOT,
-    env: { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: join(ROOT, ".wrangler/logs") },
+    env: wranglerEnv,
+    stdio: "pipe",
+  });
+  execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "codemode-sandbox/wrangler.jsonc", "--outdir", sandboxOut], {
+    cwd: ROOT,
+    env: wranglerEnv,
     stdio: "pipe",
   });
 
@@ -172,7 +179,18 @@ test("OpenAI Agents API mcp_oauth vault credentials with the official SDK", { ti
             TENANT_DO: { type: "durable-object", worker: workerName, exportName: "TenantDO" },
             AGENT_DO: { type: "durable-object", worker: workerName, exportName: "AgentDO" },
             VOICE_CALL_DO: { type: "durable-object", worker: workerName, exportName: "VoiceCallDO" },
+            CODEMODE_SANDBOX: { type: "durable-object", worker: "camelrun-v2-codemode-sandbox", exportName: "CodemodeSandbox" },
           },
+        },
+      },
+      {
+        config: {
+          name: "camelrun-v2-codemode-sandbox",
+          compatibilityDate: "2026-11-05",
+          compatibilityFlags: ["nodejs_compat"],
+          manifest: { mainModule: "index.js", modules: loadDirModules(sandboxOut) },
+          exports: { CodemodeSandbox: { type: "durable-object", storage: "legacy-kv" } },
+          env: { CODEMODE_SANDBOX: { type: "durable-object", worker: "camelrun-v2-codemode-sandbox", exportName: "CodemodeSandbox" } },
         },
       },
     ],
@@ -200,10 +218,10 @@ test("OpenAI Agents API mcp_oauth vault credentials with the official SDK", { ti
     transport: { type: "http" as const, server_url: `${fakeBase}${path}` },
     ...(credentialId ? { credential_id: credentialId } : {}),
   });
-  /** MCP tools are deferred: the mock model loads them with tool_search, then calls one. */
+  /** MCP tools are codemode-only (`## mcp`): the mock model wraps them in codemode. */
   const say = (tool: string) => ({
     type: "agent.session.input.message" as const,
-    input: [{ role: "user" as const, content: [{ type: "input_text" as const, text: `[CALL:tool_search({"query":"lookup"})] [CALL:${tool}]` }] }],
+    input: [{ role: "user" as const, content: [{ type: "input_text" as const, text: `[CALL:${tool}]` }] }],
   });
   /** The session's mcp_call items once `count` have an output or an error and the session is idle. */
   const mcpCalls = async (sessionId: string, count: number) => {

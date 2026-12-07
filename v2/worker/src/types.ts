@@ -130,7 +130,7 @@ export interface Env {
   VOICE_CALL_DO?: DurableObjectNamespace<VoiceCallDO>;
   CAMELFS_LINEAGE_DO?: DurableObjectNamespace<CamelfsLineageDO>;
   CAMELFS_CONTAINER_DO?: DurableObjectNamespace<CamelfsContainerDO>;
-  CODEMODE_SANDBOX?: DurableObjectNamespace;
+  CODEMODE_SANDBOX: DurableObjectNamespace;
   ADMIN_SECRET: string;
   VAULT_SECRET: string;
   /** "1": tests and local development may run without VAULT_SECRET on a fixed value (`vaultSecret` in crypto.ts); ignored on production runtimes. */
@@ -801,11 +801,26 @@ export interface StartRunHints {
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";
 
+export interface NestedToolCallRecord {
+  id: string;
+  seq: number;
+  name: string;
+  args: Record<string, unknown>;
+  status: "running" | "done";
+  text?: string;
+  toolImages?: Array<{ contentType?: string }>;
+  toolImageUrls?: string[];
+  isError?: boolean;
+  createdAt: number;
+  finishedAt?: number | null;
+}
+
 export interface ToolCallInvocation {
   id: string;
   name: string;
   argumentsJson: string;
   args: Record<string, unknown>;
+  nestedCalls?: NestedToolCallRecord[];
 }
 
 export interface StoredMessageContent {
@@ -815,6 +830,7 @@ export interface StoredMessageContent {
   toolCalls?: ToolCallInvocation[];
   toolCallId?: string;
   toolName?: string;
+  nestedCalls?: NestedToolCallRecord[];
   isError?: boolean;
   meta?: Record<string, unknown>;
 }

@@ -13,7 +13,8 @@ import { installsPackages, normalizeSandboxEnvironment, normalizeSystemPackages,
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 import type { VmSize } from "../../lib/vm-size.ts";
 import { canonicalDomain, domainEntryProblem, pickUserLocation, validTimeZone, type WebToolsPolicy } from "../../lib/web-tool-policy.ts";
-import type { McpServerSpec, RunRecord, RunUsage } from "../../types.ts";
+import type { McpServerSpec, NestedToolCallRecord, RunRecord, RunUsage } from "../../types.ts";
+import { expandCodemodeMessages } from "../codemode-history.ts";
 import { invalid, unsupported } from "./errors.ts";
 import { modelRetiredError, modelRetirement } from "../../model-ids.ts";
 
@@ -1145,7 +1146,7 @@ export function buildTrace(input: {
   const children = new Map(input.children.map((c) => [c.callId, c]));
   const toolSpans = new Map<string, { id: string; start: number; name: string }>();
   let prevAt = run.startedAt;
-  for (const m of input.history) {
+  for (const m of expandCodemodeMessages(input.history)) {
     if (m.runId !== run.id) continue;
     const c = m.content ?? {};
     if (m.role === "assistant") {
@@ -1241,9 +1242,10 @@ export interface HistoryMessage {
     toolImages?: Array<{ contentType?: string }>;
     /** Set by the routes: the `image_url` of each image a function output carried (`toolOutputImagePath`). */
     toolImageUrls?: string[];
-    toolCalls?: Array<{ id: string; name: string; argumentsJson?: string; args?: Record<string, unknown> }>;
+    toolCalls?: Array<{ id: string; name: string; argumentsJson?: string; args?: Record<string, unknown>; nestedCalls?: NestedToolCallRecord[] }>;
     toolCallId?: string;
     toolName?: string;
+    nestedCalls?: NestedToolCallRecord[];
     isError?: boolean;
     meta?: Json;
   };
@@ -1308,6 +1310,11 @@ export class ItemBuilder {
   private readonly delegateCalls = new Map<string, { name: string; args: Json }>();
   /** Child agent ids and keys → the subagent (handle) id the API shows. */
   private readonly subagentIds = new Map<string, string>();
+  private readonly seenUserSeqs = new Set<number>();
+  private readonly seenAssistantTextSeqs = new Set<number>();
+  private readonly completedCalls = new Set<string>();
+  private readonly expandedCodemodeIds = new Set<string>();
+  private readonly pendingCodemodeCalls = new Map<string, { id: string; name: string; args: unknown }>();
   private lastTurn: string | null = null;
 
   private readonly functionNames: Set<string>;
@@ -1359,11 +1366,15 @@ export class ItemBuilder {
     };
     const c = m.content ?? {};
     if (m.role === "user") {
-      const content = userContent(c);
-      if (content.length > 0) push({ type: "message", role: "user", content, phase: null, status: "completed" });
+      if (!this.seenUserSeqs.has(m.seq)) {
+        this.seenUserSeqs.add(m.seq);
+        const content = userContent(c);
+        if (content.length > 0) push({ type: "message", role: "user", content, phase: null, status: "completed" });
+      }
     } else if (m.role === "assistant") {
       const calls = c.toolCalls ?? [];
-      if (typeof c.text === "string" && c.text.trim()) {
+      if (typeof c.text === "string" && c.text.trim() && !this.seenAssistantTextSeqs.has(m.seq)) {
+        this.seenAssistantTextSeqs.add(m.seq);
         push({
           type: "message",
           role: "assistant",
@@ -1374,46 +1385,111 @@ export class ItemBuilder {
       }
       for (const call of calls) {
         const args = call.args ?? safeJson(call.argumentsJson);
-        const built = push(this.callItem(call.id, call.name, args));
-        this.calls.set(call.id, built);
-        if (this.isDelegate(call.name)) this.delegateCalls.set(call.id, { name: call.name, args: isObj(args) ? args : {} });
+        if (call.name === "codemode") {
+          const nested = Array.isArray(call.nestedCalls) ? call.nestedCalls : [];
+          if (nested.length > 0) {
+            this.pendingCodemodeCalls.delete(call.id);
+            this.expandedCodemodeIds.add(call.id);
+            for (const nc of nested) {
+              this.emitCall(nc.id, nc.name, nc.args ?? {}, push);
+              if (nc.status === "done") {
+                this.completeCall(nc.id, nc.text ?? "", nc.isError === true, nc.toolImageUrls, push, updated);
+              }
+            }
+          } else if (!this.calls.has(call.id) && !this.expandedCodemodeIds.has(call.id) && !this.pendingCodemodeCalls.has(call.id)) {
+            this.pendingCodemodeCalls.set(call.id, { id: call.id, name: call.name, args });
+          }
+          continue;
+        }
+        this.emitCall(call.id, call.name, args, push);
       }
     } else if (m.role === "tool" && c.toolCallId) {
-      const call = this.calls.get(c.toolCallId);
+      if (this.expandedCodemodeIds.has(c.toolCallId)) {
+        for (const nc of c.nestedCalls ?? []) {
+          this.emitCall(nc.id, nc.name, nc.args ?? {}, push);
+          if (nc.status === "done") {
+            this.completeCall(nc.id, nc.text ?? "", nc.isError === true, nc.toolImageUrls, push, updated);
+          }
+        }
+        return { added, updated };
+      }
+      if (
+        c.toolName === "codemode" &&
+        Array.isArray(c.nestedCalls) &&
+        c.nestedCalls.length > 0 &&
+        !this.calls.has(c.toolCallId)
+      ) {
+        this.pendingCodemodeCalls.delete(c.toolCallId);
+        this.expandedCodemodeIds.add(c.toolCallId);
+        for (const nc of c.nestedCalls) {
+          this.emitCall(nc.id, nc.name, nc.args ?? {}, push);
+          if (nc.status === "done") {
+            this.completeCall(nc.id, nc.text ?? "", nc.isError === true, nc.toolImageUrls, push, updated);
+          }
+        }
+        return { added, updated };
+      }
+      const pending = this.pendingCodemodeCalls.get(c.toolCallId);
+      if (pending) {
+        this.pendingCodemodeCalls.delete(c.toolCallId);
+        this.emitCall(pending.id, pending.name, pending.args, push);
+      }
       const text = typeof c.text === "string" ? c.text : "";
       const failed = c.isError === true;
-      const delegated = this.delegateCalls.get(c.toolCallId);
-      if (call && delegated) {
-        call.item.status = failed ? "failed" : "completed";
-        updated.push(call);
-        if (!failed) for (const item of this.delegateMessages(delegated.name, delegated.args, text)) push(item);
-      } else if (call?.item.type === "function_call") {
-        call.item.status = "completed";
-        updated.push(call);
-        push({
-          type: "function_call_output",
-          call_id: c.toolCallId,
-          output: failed ? null : functionOutput(text, c.toolImageUrls),
-          error: failed ? text : null,
-          status: failed ? "failed" : "completed",
-        });
-      } else if (call) {
-        const item = call.item;
-        if (item.type === "command_execution") {
-          item.output = text;
-          item.exit_code = failed ? 1 : 0;
-        } else if (item.type === "web_search_call") {
-          // no output field on web_search_call
-        } else {
-          item.output = failed ? null : text;
-          item.error = failed ? text : null;
-        }
-        // A web search that fails (no provider configured, or every provider down) reads `failed`, as in OpenAI's API.
-        item.status = failed ? "failed" : "completed";
-        updated.push(call);
-      }
+      this.completeCall(c.toolCallId, text, failed, c.toolImageUrls, push, updated);
     }
     return { added, updated };
+  }
+
+  private emitCall(callId: string, name: string, args: unknown, push: (item: Json) => BuiltItem): void {
+    if (this.calls.has(callId)) return;
+    const built = push(this.callItem(callId, name, args));
+    this.calls.set(callId, built);
+    if (this.isDelegate(name)) this.delegateCalls.set(callId, { name, args: isObj(args) ? args : {} });
+  }
+
+  private completeCall(
+    callId: string,
+    text: string,
+    failed: boolean,
+    toolImageUrls: string[] | undefined,
+    push: (item: Json) => BuiltItem,
+    updated: BuiltItem[],
+  ): void {
+    if (this.completedCalls.has(callId)) return;
+    const call = this.calls.get(callId);
+    if (!call) return;
+    this.completedCalls.add(callId);
+    const delegated = this.delegateCalls.get(callId);
+    if (delegated) {
+      call.item.status = failed ? "failed" : "completed";
+      updated.push(call);
+      if (!failed) for (const item of this.delegateMessages(delegated.name, delegated.args, text)) push(item);
+      return;
+    }
+    if (call.item.type === "function_call") {
+      call.item.status = "completed";
+      updated.push(call);
+      push({
+        type: "function_call_output",
+        call_id: callId,
+        output: failed ? null : functionOutput(text, toolImageUrls),
+        error: failed ? text : null,
+        status: failed ? "failed" : "completed",
+      });
+      return;
+    }
+    const item = call.item;
+    if (item.type === "command_execution") {
+      item.output = text;
+      item.exit_code = failed ? 1 : 0;
+    } else if (item.type !== "web_search_call") {
+      item.output = failed ? null : text;
+      item.error = failed ? text : null;
+    }
+    // A web search that fails (no provider configured, or every provider down) reads `failed`, as in OpenAI's API.
+    item.status = failed ? "failed" : "completed";
+    updated.push(call);
   }
 
   private isDelegate(name: string): boolean {

@@ -25,6 +25,7 @@
  */
 import { randomId } from "../../crypto.ts";
 import type { RunRecord } from "../../types.ts";
+import { openCodemodeSeq } from "../codemode-history.ts";
 import {
   isTerminalTurn,
   ItemBuilder,
@@ -227,9 +228,10 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
     for (const r of baseline.runs) if (!aliases.has(r.id)) turnStatus.set(r.id, r.status);
     for (const p of baseline.pending) announcedCalls.add(p.toolCallId);
     const tail = await deps.readHistory({ before: Number.MAX_SAFE_INTEGER, limit: 200 });
+    const rootOpen = openCodemodeSeq(tail.messages);
     for (const m of tail.messages) {
       builder.add(m);
-      cursor = Math.max(cursor, m.seq);
+      if (rootOpen === null || m.seq < rootOpen) cursor = Math.max(cursor, m.seq);
     }
     for (const b of builder.items) if (b.item.type === "function_call") announcedCalls.add(String(b.item.call_id));
     // Subagents that already exist: their past is not replayed either.
@@ -240,9 +242,10 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
         const [runs, tail] = await Promise.all([t.src.readRuns(), t.src.readHistory({ before: Number.MAX_SAFE_INTEGER, limit: 200 })]);
         learnChild(t, runs);
         for (const r of runs) if (!t.aliases.has(r.id)) t.turnStatus.set(r.id, r.status);
+        const childOpen = openCodemodeSeq(tail.messages);
         for (const m of tail.messages) {
           t.builder.add(m);
-          t.cursor = Math.max(t.cursor, m.seq);
+          if (childOpen === null || m.seq < childOpen) t.cursor = Math.max(t.cursor, m.seq);
         }
       }),
     );
@@ -459,14 +462,19 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
     const runs = await t.src.readRuns();
     learnChild(t, runs);
     const messages: HistoryMessage[] = [];
-    let cursor = t.cursor;
+    let pageAfter = t.cursor;
     for (let page = 0; page < 20; page++) {
-      const h = await t.src.readHistory({ after: cursor, limit: 200 });
+      const h = await t.src.readHistory({ after: pageAfter, limit: 200 });
       for (const m of h.messages) {
         messages.push(m);
-        cursor = Math.max(cursor, m.seq);
+        pageAfter = Math.max(pageAfter, m.seq);
       }
       if (h.messages.length < 200) break;
+    }
+    const childOpen = openCodemodeSeq(messages);
+    let cursor = t.cursor;
+    for (const m of messages) {
+      if (childOpen === null || m.seq < childOpen) cursor = Math.max(cursor, m.seq);
     }
     const steps: Step[] = [];
     // Nothing of the track changes until `commit`: a read that fails later in the same re-read (another child's, the
@@ -564,16 +572,27 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
 
   const rootMessage = (m: HistoryMessage) => {
     const { added, updated } = builder.add(m);
+    const updatedIds = new Set(updated.map((u) => u.item.id));
     for (const b of added) {
-      // A function call is announced once the client can answer it (its pending input exists).
-      if (b.item.type === "function_call") heldCalls.set(String(b.item.call_id), b);
-      else emitItems([b], [], open);
+      // A function call is announced once the client can answer it (its pending input exists), unless it completed in the same step.
+      if (b.item.type === "function_call") {
+        const callId = String(b.item.call_id);
+        if (updatedIds.has(b.item.id)) {
+          announcedCalls.add(callId);
+          itemAdded({ ...b, item: { ...b.item, status: "in_progress" } });
+        } else {
+          heldCalls.set(callId, b);
+        }
+      } else {
+        emitItems([b], [], open);
+      }
     }
     for (const b of updated) {
       if (b.item.type === "function_call") {
-        heldCalls.delete(String(b.item.call_id));
-        if (!announcedCalls.has(String(b.item.call_id))) {
-          announcedCalls.add(String(b.item.call_id));
+        const callId = String(b.item.call_id);
+        heldCalls.delete(callId);
+        if (!announcedCalls.has(callId)) {
+          announcedCalls.add(callId);
           itemAdded({ ...b, item: { ...b.item, status: "in_progress" } });
         }
       }
@@ -605,17 +624,22 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
     // throws (the child list, a child's history) leaves the whole batch, the session agent's answer included, for the
     // next re-read.
     const rootSteps: Step[] = [];
-    let rootCursor = cursor;
+    const rootMessages: HistoryMessage[] = [];
+    let pageAfter = cursor;
     for (let page = 0; page < 20; page++) {
-      const h = await deps.readHistory({ after: rootCursor, limit: 200 });
+      const h = await deps.readHistory({ after: pageAfter, limit: 200 });
       for (const m of h.messages) {
-        rootCursor = Math.max(rootCursor, m.seq);
+        pageAfter = Math.max(pageAfter, m.seq);
+        rootMessages.push(m);
         rootSteps.push({ at: m.createdAt, run: () => rootMessage(m) });
       }
       if (h.messages.length < 200) break;
     }
     const childReads = await subagentSteps();
-    cursor = rootCursor;
+    const rootOpen = openCodemodeSeq(rootMessages);
+    for (const m of rootMessages) {
+      if (rootOpen === null || m.seq < rootOpen) cursor = Math.max(cursor, m.seq);
+    }
     for (const read of childReads) read.commit();
     for (const step of mergeSteps([rootSteps, ...childReads.map((r) => r.steps)])) step.run();
     // Function calls the client can answer now.
