@@ -118,6 +118,10 @@ export interface Env {
   DURABLE_TASK_DO?: DurableObjectNamespace<import("./lib/durable-task-do.ts").DurableTaskDO>;
   /** One per channel (worker/src/channels/channel-do.ts). Absent: channel routes answer 503 channels_unavailable. */
   CHANNEL_DO?: DurableObjectNamespace<import("./channels/channel-do.ts").ChannelDO>;
+  /** Cloudflare Email Service binding for product email. */
+  EMAIL?: { send(message: unknown): Promise<{ messageId?: string }> };
+  EMAIL_FROM?: string;
+  EMAIL_OUTBOX?: string;
   /** Cloudflare Email Service `send_email` binding for email channel replies. */
   CHANNEL_EMAIL?: { send(message: unknown): Promise<{ messageId: string }> };
   /** Domains email channels receive on, comma separated; the first is where new addresses are made. */

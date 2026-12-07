@@ -6,6 +6,33 @@ import { checkWorkerConfig, parseJsonc } from "../scripts/check-worker-config.ts
 const read = (name: string) => parseJsonc(readFileSync(new URL(`../worker/${name}`, import.meta.url), "utf8"));
 
 describe("check-worker-config", () => {
+  it("requires a sender allowlist for a production EMAIL binding", () => {
+    const prod = read("wrangler.production.jsonc");
+    const report = checkWorkerConfig("worker/wrangler.production.jsonc", prod);
+    assert.ok(report.notes.includes("Product email: EMAIL bound"));
+    for (const senders of [undefined, [], [""], "no-reply@mail.camelai.com"]) {
+      const config = { ...prod, send_email: [{ name: "EMAIL", allowed_sender_addresses: senders }] };
+      assert.match(checkWorkerConfig("worker/wrangler.production.jsonc", config).errors.join(), /EMAIL.*allowed_sender_addresses/);
+    }
+  });
+
+  it("allows EMAIL_OUTBOX only in the local Worker and test configs", () => {
+    const dev = read("wrangler.jsonc");
+    for (const value of ["memory", ""]) {
+      const config = { ...dev, vars: { ...(dev.vars as object), EMAIL_OUTBOX: value } };
+      for (const file of ["worker/wrangler.jsonc", "tests/fixtures/wrangler.json", "/tmp/camelrun-admin-email/wrangler.test.json"]) {
+        assert.deepEqual(checkWorkerConfig(file, config).errors, []);
+      }
+      for (const file of ["worker/wrangler.production.jsonc", "worker/wrangler.pilot.jsonc", "worker/wrangler.chiridion-staging.jsonc",
+        "worker/wrangler.production-camelfs.jsonc", "worker/wrangler.production-tenant.jsonc", "self-host/wrangler.jsonc", "custom.jsonc"]) {
+        assert.match(checkWorkerConfig(file, config).errors.join(), /EMAIL_OUTBOX/);
+      }
+      assert.match(checkWorkerConfig("custom.jsonc", { ...dev, env: { staging: config } }).errors.join(), /EMAIL_OUTBOX/);
+      assert.match(checkWorkerConfig("worker/wrangler.jsonc", { ...dev, env: { production: config } }).errors.join(), /EMAIL_OUTBOX/);
+      assert.match(checkWorkerConfig("worker/wrangler.jsonc", { ...config, name: "camelrun-v2-prod" }).errors.join(), /EMAIL_OUTBOX/);
+    }
+  });
+
   it("passes every checked-in Worker config", () => {
     for (const name of ["wrangler.production.jsonc", "wrangler.pilot.jsonc", "wrangler.chiridion-staging.jsonc", "wrangler.jsonc", "../self-host/wrangler.jsonc"]) {
       const report = checkWorkerConfig(name, read(name));

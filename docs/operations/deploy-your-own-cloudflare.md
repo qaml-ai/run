@@ -300,7 +300,8 @@ All in the example configs; you only change resource names.
 | `VOICE_CALL_DO` | Durable Object `VoiceCallDO` | API | Voice | Missing: `voice_unavailable` |
 | `AGENTCORE_DO` | Durable Object `AgentCoreDO` | API | AgentCore API | The AWS Bedrock AgentCore compatibility API |
 | `CHANNEL_DO` | Durable Object `ChannelDO` | API | Channels | Slack, Telegram and email channels. Missing: adapter channels answer `channels_unavailable` |
-| `CHANNEL_EMAIL` | Email Service `send_email` | API | Email channels | Replies of email channels; needs Cloudflare Email Service with the sending domain onboarded. Missing: `channel_email_not_configured`. Not in the example config: add `"send_email": [{ "name": "CHANNEL_EMAIL" }]` once the domain is onboarded |
+| `EMAIL` | Email Service `send_email` | API | Product email | Onboard the sending domain and include the `EMAIL_FROM` address in `allowed_sender_addresses`. The admin test returns `503 email_not_configured` if the binding is missing |
+| `CHANNEL_EMAIL` | Email Service `send_email` | API | Email channels | For channel replies, onboard the sending domain and append `{ "name": "CHANNEL_EMAIL" }` to the `send_email` array. Missing: `channel_email_not_configured` |
 | `AGENT_DELETION_WORKFLOW` | Workflow `AgentDeletionWorkflow` | API | Agent deletion | `DELETE /v2/agents/:idOrKey` answers `202` and this Workflow finishes the deletion (`DURABLE_TASK_ENGINE=cloudflare_workflows`). `wrangler deploy` creates the Workflow (named `<worker name>-agent-deletion` in the examples; a name is unique per account). Missing: `workflows_not_configured` |
 | `OPENAI_AUTOMATION_WORKFLOW` | Workflow `OpenAIAutomationWorkflow` | API | OpenAI Agents API | One occurrence of a `new_session` automation, started by the tenant's timer. With `DURABLE_TASK_ENGINE=cloudflare_workflows`. Missing: such automations answer `workflows_not_configured` |
 | `ANTHROPIC_DEPLOYMENT_WORKFLOW` | Workflow `AnthropicDeploymentWorkflow` | API | Claude Managed Agents API | One scheduled slot of a deployment (`/anthropic/v1/deployments` with a `schedule`), started by the tenant's timer. With `DURABLE_TASK_ENGINE=cloudflare_workflows`. Missing: a deployment with a schedule answers `503` (`workflows_not_configured`); manual runs still work |
@@ -374,6 +375,12 @@ need no key.
 | `AGENT_VOICE_SESSIONS_PER_TENANT` | var | built-in limit | Concurrent voice sessions per tenant |
 | `AGENT_PRICE_ELEVENLABS_AGENTS_MINUTE_USD` | var | none | USD per minute of an ElevenLabs call, plus the LLM's rate below. In the example config |
 | `AGENT_PRICE_ELEVENLABS_LLM_MINUTE_USD`, `AGENT_PRICE_ELEVENLABS_GEMINI_3_1_LLM_MINUTE_USD`, `AGENT_PRICE_ELEVENLABS_HAIKU_LLM_MINUTE_USD` | var | none | The LLM rates. A call whose rate is unset is unpriced and refused, never billed at another rate |
+
+### Product email
+
+`EMAIL_FROM` defaults to `camelRun <no-reply@mail.camelai.com>`. In your own deployment, set it to an address on your
+onboarded domain and update the `EMAIL` binding's sender allowlist to match. To test delivery, send
+`POST /v2/admin/email/test` with `X-Admin-Key` and a JSON body containing `to`.
 
 ### Channels
 
@@ -571,6 +578,9 @@ what the customer did next, for the `run_followup` analytics event; empty, the d
 `SCAN_LOGIN_ADMIN_TOKEN`, `SCAN_LOGIN_USER` and `SCAN_LOGIN_IPS` (with the `scan-login-edge` Worker).
 
 ### Tests only
+
+`EMAIL_OUTBOX=memory` captures the latest 100 product emails per isolate. Use `GET /v2/admin/email/outbox` to read them
+and `DELETE` on the same path to clear them. Both require `X-Admin-Key`. Production rejects this setting.
 
 Ignored in production (`CAMELFS_BACKEND=cloudflare` or `STRIPE_MODE=live`) or meant for the test suite; do not set:
 `ALLOW_DEV_VAULT_SECRET` (`1` runs without `VAULT_SECRET` on a fixed development value), `ALLOW_MOCK_MODELS` (serves `mock/*` models), `PENDING_COST_RETRY_BASE_MS`, `COMPAT_ANTHROPIC_API_ORIGIN`,

@@ -27,8 +27,10 @@
     // Email channels: the domain Email Routing hands to this Worker (wrangler dev simulates send_email).
     "CHANNEL_EMAIL_DOMAIN": "agents.localhost"
   },
-  // Email channel replies through Cloudflare Email Service.
-  "send_email": [{ "name": "CHANNEL_EMAIL" }],
+  "send_email": [
+    { "name": "CHANNEL_EMAIL" },
+    { "name": "EMAIL", "allowed_sender_addresses": ["no-reply@mail.camelai.com"] }
+  ],
   "images": { "binding": "IMAGES" },
   // /v2/version reports this Worker version's id and its deploy tag (the commit; .github/workflows/deploy.yml sets it).
   "version_metadata": { "binding": "CF_VERSION_METADATA" },

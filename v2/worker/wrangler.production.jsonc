@@ -16,6 +16,7 @@
   ],
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    "EMAIL_FROM": "camelRun <no-reply@mail.camelai.com>",
     // Durable tasks (agent deletion, the ops rollup) run on Cloudflare Workflows, the "workflows" bindings below
     // (worker/src/lib/durable-task.ts; docs/operations/self-host.md#durable-tasks).
     "DURABLE_TASK_ENGINE": "cloudflare_workflows",
@@ -51,6 +52,7 @@
     // web_search's default provider: Cloudflare Web Search with Ceramic (agents can pick another with `search`).
     "WEB_SEARCH_DEFAULT_PROVIDER": "cloudflare-ceramic"
   },
+  "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["no-reply@mail.camelai.com"] }],
   "images": { "binding": "IMAGES" },
   // /v2/version reports this Worker version's id and its deploy tag (the commit; .github/workflows/deploy.yml sets it).
   "version_metadata": { "binding": "CF_VERSION_METADATA" },

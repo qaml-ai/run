@@ -156,6 +156,8 @@ export const API_ERROR_CODES = {
   egress_secrets_unsupported: { status: 501 },
   email_address_taken: { status: 409 },
   email_exists: { status: 409 },
+  email_not_configured: { status: 503 },
+  email_send_failed: { status: 502 },
   environment_failed: { status: 409 },
   environment_pending: { status: 503, retryable: true },
   environment_unsupported: { status: 501 },
