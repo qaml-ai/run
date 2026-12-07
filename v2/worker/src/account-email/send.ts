@@ -8,6 +8,7 @@ import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../tenant/shared.ts";
 import type { Env } from "../types.ts";
 import { limitEmailRequest, takeEmailCapacity } from "./limits.ts";
+import { pendingInviteFor } from "./teams.ts";
 import { newEmailToken, type EmailPurpose } from "./tokens.ts";
 
 export function directory(env: Env) {
@@ -32,14 +33,19 @@ export async function prepareEmailLink(env: Env, hostname: string, request: Link
   if (!emailConfigured(env)) return null;
   const origin = linkOrigin(env, hostname);
   const { token, hash } = await newEmailToken();
-  const expiresAt = await directory(env).issueAccountEmailToken({ accountId: request.accountId, purpose, email, hash });
-  if (expiresAt === null) return null;
+  const issued = await directory(env).issueAccountEmailToken({
+    accountId: request.accountId, purpose, email, hash, includeAccountId: !request.accountId,
+  });
+  if (issued === null) return null;
+  const expiresAt = typeof issued === "number" ? issued : issued.expiresAt;
+  const accountId = typeof issued === "number" ? request.accountId : issued.accountId;
   const verify = purpose === "verify";
   const query = request.purpose === "reset" && request.next ? `?next=${encodeURIComponent(request.next)}` : "";
   const url = `${origin}/console/${verify ? "verify-email" : "reset-password"}/${token}${query}`;
-  return () => {
+  return async () => {
+    const invite = verify && accountId ? await pendingInviteFor(env, accountId) : null;
     const content = request.purpose === "verify"
-      ? renderVerifyEmail({ email, url, expiresAt, teamName: request.teamName })
+      ? renderVerifyEmail({ email, url, expiresAt, teamName: request.teamName, ...invite })
       : renderPasswordResetEmail({ email, url, expiresAt });
     return { to: email, tag: `account_${purpose}`, ...content };
   };
@@ -79,7 +85,7 @@ export function queueSignupVerification(ctx: Pick<ExecutionContext, "waitUntil">
   queueAccountEmail(ctx, "verify", async () => {
     await limitEmailRequest(env, "verify", email);
     const render = await prepareEmailLink(env, hostname, { accountId, email, purpose: "verify", teamName });
-    if (render) await deliverAccountEmail(env, "verify", render());
+    if (render) await deliverAccountEmail(env, "verify", await render());
   });
 }
 
@@ -88,7 +94,7 @@ export async function sendForgotEmail(env: Env, hostname: string, email: string,
   const lookup = await directory(env).lookupAccountEmail(email);
   if (lookup.kind === "password") {
     const render = await prepareEmailLink(env, hostname, { accountId: lookup.accountId, email, purpose: "reset", next });
-    if (render) await deliverAccountEmail(env, "reset", render());
+    if (render) await deliverAccountEmail(env, "reset", await render());
   } else if (lookup.kind === "oauth") {
     const signInUrl = `${linkOrigin(env, hostname)}/console/sign-in`;
     const content = renderPasswordResetOAuthEmail({ email, signInUrl, providers: lookup.providers });

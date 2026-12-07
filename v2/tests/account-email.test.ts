@@ -6,8 +6,57 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { limitEmailRedemption, limitEmailRequest, limitEmailRequestIp, takeEmailCapacity } from "../worker/src/account-email/limits.ts";
+import { accountForInvite, joinOnVerified, pendingInviteFor } from "../worker/src/account-email/teams.ts";
 import { newEmailToken, TOKEN_TTL_MS } from "../worker/src/account-email/tokens.ts";
+import { apiError } from "../worker/src/lib/error-codes.ts";
 import type { Env } from "../worker/src/types.ts";
+
+test("verification maps Teams sessions, ended invites, capacity errors and older objects", async t => {
+  const env = {} as Env;
+  const events: string[] = [];
+  t.mock.method(console, "log", (line: string) => events.push(line));
+  const member = { accountId: "account", tenantId: "team", apiKey: crypto.randomUUID() };
+  const join = (accept: NonNullable<Parameters<typeof joinOnVerified>[2]>) => joinOnVerified(env, member.accountId, accept);
+  const joined = await join(async () => ({ status: "joined", tenantId: member.tenantId, session: { ...member, team: { name: "Team" } } }));
+  assert.ok(joined.status === "joined" && joined.teamId === member.tenantId && joined.teamName === "Team");
+  assert.deepEqual(Object.keys(joined.session).sort(), ["accountId", "apiKey", "tenantId"]);
+  assert.ok(joined.session.accountId === member.accountId && joined.session.tenantId === member.tenantId && joined.session.apiKey === member.apiKey);
+  for (const status of ["none", "expired", "revoked", "accepted", "not_found"] as const) {
+    assert.deepEqual(await join(async () => ({ status })), { status });
+  }
+  for (const code of ["team_full", "team_membership_limit"] as const) {
+    assert.deepEqual(await join(async () => { throw apiError(code, code); }), { status: code });
+  }
+  assert.deepEqual(await join(async () => ({ status: "unverified" })), { status: "none" });
+  const missing = () => { throw new Error('RPC receiver does not implement the method "lookupInvite"'); };
+  assert.equal(await pendingInviteFor(env, member.accountId, missing), null);
+  assert.equal(await accountForInvite(env, "invite", missing), null);
+  assert.deepEqual(await join(async () => { throw apiError("do_update_pending", "update"); }), { status: "none" });
+  assert.equal(events.filter(line => line.includes('"result":"upgrade_pending"')).length, 3);
+  assert.equal(events.filter(line => line.includes('"result":"unverified"')).length, 1);
+  await assert.rejects(join(async () => { throw apiError("unauthorized", "unauthorized"); }), { code: "unauthorized" });
+});
+
+test("the pending invite supplies the names and only its current token resolves the password account", async () => {
+  const env = { TENANT_DO: { idFromName: (id: string) => id, get: (id: string) => ({
+    getProfile: async () => id === "team" ? { name: "Team" } : null,
+  }) } } as unknown as Env;
+  const email = "invited@example.com";
+  const token = crypto.randomUUID();
+  const invite = { status: "valid" as const, tenantId: "team", email, inviter: { name: "Inviter" } };
+  const directory = () => ({
+    lookupInvite: async () => invite,
+    lookupAccountEmail: async (address: string) => address === email
+      ? { kind: "password" as const, accountId: "account", verified: false } : { kind: "none" as const },
+    pendingPasswordInviteToken: async (id: string) => id === "account" ? token : null,
+  });
+  assert.deepEqual(await pendingInviteFor(env, "account", directory), { teamName: "Team", inviterName: "Inviter" });
+  assert.equal(await pendingInviteFor(env, "other", directory), null);
+  const account = await accountForInvite(env, token, directory);
+  assert.ok(account?.accountId === "account" && account.email === email);
+  assert.equal(await accountForInvite(env, "another-invite-for-the-same-address", directory), null);
+  assert.equal(await accountForInvite(env, token, () => ({ ...directory(), lookupInvite: async () => ({ status: "revoked" }) })), null);
+});
 
 test("account email rolling limits include normalized addresses, IPv6 prefixes and one global bucket", async t => {
   const events: string[] = [];
@@ -189,6 +238,17 @@ test("account verification and recovery in workerd", { timeout: 180_000 }, async
     const body = { email: "ip-guard@example.com", authContext: { ip: "192.0.2.17", hostname: "signup.test" } };
     for (let i = 0; i < 20; i++) assert.equal((await route(i % 2 ? "resend" : "forgot", body, guards)).status, 403);
     assert.equal((await route("forgot", body, guards)).status, 429);
+  });
+
+  await t.test("signed-out invite resend skips Turnstile, counts the IP and sends nothing for an unmatched invite", async () => {
+    const person = await signup("invite-resend@example.com");
+    const body = { teamInvite: crypto.randomUUID(), authContext: { ip: "192.0.2.19", hostname: "signup.test" } };
+    const before = (await outbox()).length;
+    for (let i = 0; i < 20; i++) {
+      assert.deepEqual(await ok(route("resend", i === 0 ? { ...body, email: person.email } : body, guards), 202), { sent: true });
+    }
+    assert.equal((await route("resend", body, guards)).status, 429);
+    assert.equal((await outbox()).length, before);
   });
 
   await t.test("only console destinations enter reset emails", async () => {

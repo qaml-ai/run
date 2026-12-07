@@ -10,12 +10,13 @@ import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import type { Env } from "../types.ts";
 import { limitEmailRedemption, limitEmailRequest, limitEmailRequestIp } from "./limits.ts";
 import { deliverAccountEmail, directory, prepareEmailLink, queueAccountEmail, sendForgotEmail } from "./send.ts";
+import { accountForInvite, joinOnVerified, pendingInviteFor } from "./teams.ts";
 import { emailTokenHash } from "./tokens.ts";
 
 type Ctx = Context<{ Bindings: Env }>;
 type Body = {
   tenantId?: string; accountId?: string; apiKey?: string; email?: string; provider?: string;
-  token?: unknown; password?: unknown; turnstileToken?: unknown; next?: unknown;
+  token?: unknown; teamInvite?: unknown; password?: unknown; turnstileToken?: unknown; next?: unknown;
   authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
 };
 
@@ -61,7 +62,7 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
   });
 
   post("resend", async (c, body, auth) => {
-    let email: string;
+    let email: string | undefined;
     let accountId: string | undefined;
     if (body.tenantId || body.accountId || body.apiKey) {
       if (!body.tenantId || !body.apiKey || !await getTenantStub(c.env, body.tenantId).verifyApiKey(await sha256Hex(body.apiKey))) {
@@ -72,17 +73,24 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
       if (!account.email || !account.accountId) throw apiError("account_not_found", "account_not_found");
       email = account.email;
       accountId = account.accountId;
-    } else {
+    } else if (body.teamInvite === undefined) {
       email = requestEmail(body.email);
     }
     await limitEmailRequestIp(c.env, auth.ip);
-    if (!accountId) {
+    if (!email) {
+      // Invite resends take their address only from the capability, after counting the IP.
+      if (!emailConfigured(c.env)) throw unavailable();
+      const account = typeof body.teamInvite === "string" && body.teamInvite && await accountForInvite(c.env, body.teamInvite);
+      if (!account) return c.json({ sent: true }, 202);
+      email = account.email;
+      accountId = account.accountId;
+    } else if (!accountId) {
       await verifyTurnstile(c.env, { ...auth, token: body.turnstileToken, action: "verify_resend" });
     }
     await limitEmailRequest(c.env, "verify", email);
     if (!emailConfigured(c.env)) throw unavailable();
     const render = await prepareEmailLink(c.env, auth.hostname || new URL(c.req.url).hostname, { accountId, email, purpose: "verify" });
-    if (render) queueAccountEmail(c.executionCtx, "verify", () => deliverAccountEmail(c.env, "verify", render()));
+    if (render) queueAccountEmail(c.executionCtx, "verify", async () => deliverAccountEmail(c.env, "verify", await render()));
     else if (body.tenantId) {
       if ((await cookieStatus(c.env, body)).verified) throw apiError("email_already_verified", "email_already_verified");
       throw apiError("account_changed", "account_changed");
@@ -97,10 +105,22 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
     const signedIn = !!body.tenantId;
     const sameAccount = signedIn && body.tenantId === result.tenantId &&
       (body.accountId ? body.accountId === result.accountId : !!email && normalizeConsoleEmail(body.email) === email);
-    if ((status === "verified" || status === "already_verified") && email && result.tenantId) {
-      await getTenantStub(c.env, result.tenantId).configureAbuseIdentity({ kind: "self_serve", email, verified: true, provider: "password", existingOnly: true });
+    const verified = { status, ...(email && { email }), signedIn, sameAccount };
+    if ((status === "verified" || status === "already_verified") && result.accountId && email) {
+      if (result.tenantId) {
+        await getTenantStub(c.env, result.tenantId).configureAbuseIdentity({ kind: "self_serve", email, verified: true, provider: "password", existingOnly: true });
+      }
+      const join = await joinOnVerified(c.env, result.accountId);
+      if (join.status === "joined") {
+        const session = { ...join.session, email, login: result.login ?? email, name: result.name ?? null };
+        return c.json({ ...verified, joined: { teamId: join.teamId, teamName: join.teamName, session } });
+      }
+      if (join.status !== "none") return c.json({ ...verified, inviteError: join.status });
+    } else if ((status === "expired" || status === "replaced") && result.accountId) {
+      const invite = await pendingInviteFor(c.env, result.accountId);
+      if (invite) return c.json({ ...verified, invite });
     }
-    return c.json({ status, ...(email && { email }), signedIn, sameAccount });
+    return c.json(verified);
   });
 
   post("forgot", async (c, body, auth) => {

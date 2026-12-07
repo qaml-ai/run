@@ -88,7 +88,7 @@ export function accountEmailStatus(t: Tenant, input: { tenantId: string; account
   });
 }
 
-type IssueToken = { accountId?: string; purpose: EmailPurpose; email: string; hash: string };
+type IssueToken = { accountId?: string; purpose: EmailPurpose; email: string; hash: string; includeAccountId?: boolean };
 export function issueAccountEmailToken(t: Tenant, input: IssueToken, now = Date.now()) {
   return transaction(t, () => {
     const email = input.email.trim().toLowerCase();
@@ -109,7 +109,8 @@ export function issueAccountEmailToken(t: Tenant, input: IssueToken, now = Date.
     const expiresAt = now + TOKEN_TTL_MS[input.purpose];
     sql.exec(`INSERT INTO account_email_tokens(token_hash, account_id, purpose, email_norm, status, created_at, expires_at)
       VALUES (?, ?, ?, ?, 'live', ?, ?)`, input.hash, account.id, input.purpose, email, now, expiresAt);
-    return expiresAt;
+    // Older Workers expect the expiry alone. New address-based resends also need the account for the invite lookup.
+    return input.includeAccountId ? { accountId: account.id, expiresAt } : expiresAt;
   });
 }
 
@@ -127,7 +128,7 @@ function tokenStatus(row: TokenRow, now: number) {
 
 type Verification = {
   status: "verified" | "already_verified" | "expired" | "replaced" | "invalid";
-  accountId?: string; tenantId?: string; email?: string;
+  accountId?: string; tenantId?: string; email?: string; login?: string | null; name?: string | null;
 };
 export function redeemAccountVerifyToken(t: Tenant, hash: string, now = Date.now()): Verification {
   return transaction(t, () => {
@@ -135,12 +136,13 @@ export function redeemAccountVerifyToken(t: Tenant, hash: string, now = Date.now
     if (!token) return { status: "invalid" as const };
     const { row, account } = token;
     const person = { accountId: account.id, tenantId: account.tenantId, email: row.email_norm };
-    if (passwordEmailVerified(account)) return { status: "already_verified" as const, ...person };
+    const identity = { login: account.login, name: account.name };
+    if (passwordEmailVerified(account)) return { status: "already_verified" as const, ...person, ...identity };
     const status = tokenStatus(row, now);
     if (status !== "valid") return { status: status === "used" ? "invalid" : status, ...person };
     markAccountEmailVerified(t, account.id, row.email_norm, now);
     t.ctx.storage.sql.exec("UPDATE account_email_tokens SET status = 'used', used_at = ? WHERE token_hash = ?", now, hash);
-    return { status: "verified" as const, ...person };
+    return { status: "verified" as const, ...person, ...identity };
   });
 }
 

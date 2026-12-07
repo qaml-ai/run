@@ -975,10 +975,12 @@ test("account email at the console ingress", async t => {
   const emailStatus = { email: person.email, method: "password", verified: false, canSend: true, sentAt: null };
   const routes = [
     { path: "email", admin: "status", session: signedIn, body: undefined, payload: person, reply: emailStatus, status: 200 },
-    { path: "email/verify/resend", admin: "resend", session: signedIn, body: { ...target, ...forged }, payload: person, reply: { sent: true, email: person.email }, status: 202 },
+    { path: "email/verify/resend", admin: "resend", session: signedIn, body: { ...target, ...forged, teamInvite: token }, payload: person, reply: { sent: true, email: person.email }, status: 202 },
     { path: "email/verify/resend", admin: "resend", body: { ...target, ...forged }, payload: target, reply: { sent: true }, status: 202 },
+    { path: "email/verify/resend", admin: "resend", body: { teamInvite: token, ...forged }, payload: { teamInvite: token }, reply: { sent: true }, status: 202 },
     { path: "email/verify", admin: "verify", session: signedIn, body: { token, ...forged }, payload: { token, ...person }, reply: { status: "verified", signedIn: true, sameAccount: true }, status: 200 },
     { path: "email/verify", admin: "verify", body: { token, ...forged }, payload: { token }, reply: { status: "already_verified", signedIn: false, sameAccount: false }, status: 200 },
+    { path: "email/verify", admin: "verify", body: { token }, payload: { token }, reply: { status: "replaced", signedIn: false, sameAccount: false, invite: { teamName: "Invited team", inviterName: null } }, status: 200 },
     { path: "password/forgot", admin: "forgot", body: { ...target, next: "/console/settings" }, payload: { ...target, next: "/console/settings" }, reply: { ok: true }, status: 202 },
     { path: "password/forgot", admin: "forgot", body: { ...target, ...forged, next: "https://outside.test" }, payload: target, reply: { ok: true }, status: 202 },
     { path: "password/reset/check", admin: "reset-check", body: { token, ...forged }, payload: { token }, reply: { status: "valid", email: person.email, expiresAt: 123 }, status: 200 },
@@ -1000,16 +1002,17 @@ test("account email at the console ingress", async t => {
   await t.test("an accepted invite returns the team and seals the member credential", async () => {
     const teamId = "tnt_invited";
     const teamName = "Invited team";
-    const member = { tenantId: teamId, accountId: person.accountId, apiKey: "cr_live_member.fixture" };
+    const member = { tenantId: teamId, accountId: person.accountId, apiKey: "cr_live_member.fixture", email: person.email, login: "member", name: "Member" };
     const verified = { status: "verified", email: person.email, signedIn: false, sameAccount: false };
     status = 200;
     answer = { ...verified, joined: { teamId, teamName, session: member } };
     const res = await auth("email/verify", { token });
     assert.equal(res.status, 200);
-    assert.ok(isDeepStrictEqual(await res.json(), { ...verified, joined: { teamId, teamName }, next: "/console/?joined=" + teamId }));
+    assert.ok(isDeepStrictEqual(await res.json(), { ...verified, signedIn: true, joined: { teamId, teamName }, next: "/console/?joined=" + teamId }));
     const sealed = cookiePair(getSetCookies(res), "cr_console").slice("cr_console=".length);
     const session = await openConsoleSession(sealed, SESSION_SECRET);
     assert.ok(session?.apiKey === member.apiKey && session.tenantId === teamId && session.accountId === member.accountId);
+    assert.ok(session.email === member.email && session.login === member.login && session.name === member.name);
     answer = { ...verified, inviteError: "expired" };
     const expired = await auth("email/verify", { token });
     assert.equal(expired.headers.get("set-cookie"), null);
