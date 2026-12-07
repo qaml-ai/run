@@ -36,6 +36,8 @@ import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
+import { registerDreamRoutes } from "./dream-routes.ts";
+import { AGENT_DEFAULT_STORE_PREFIX } from "./memory-stores.ts";
 import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHistoryStoreIfPresent, historyErrorToApiError } from "./history-stores.ts";
 import { registerHistoryStoreRoutes } from "./history-store-routes.ts";
 import { registerMemoryStoreRoutes } from "./memory-store-routes.ts";
@@ -831,8 +833,9 @@ app.delete("/v2/skills/:slug{.+}", tenantRoute(async (c, auth) => {
   return c.json({ ok: true, deleted: res.deleted });
 }));
 
-// ---- 1c. Core Memory Stores (`/v2/memory-stores`) ----
+// ---- 1c. Core Memory Stores (`/v2/memory-stores`) and Dream Jobs (`/v2/dreams`) ----
 registerMemoryStoreRoutes(app, tenantRoute);
+registerDreamRoutes(app, tenantRoute);
 
 // ---- 1d. Core History Stores (`/v2/history-stores`) ----
 registerHistoryStoreRoutes(app, tenantRoute);
@@ -1361,13 +1364,47 @@ export async function upsertKeyedAgent(
       ? {
           enabled: input.dreaming.enabled ?? false,
           idleSeconds: input.dreaming.idleSeconds ?? 3600,
+          ...(input.dreaming.instructions !== undefined ? { instructions: input.dreaming.instructions } : {}),
+          ...(input.dreaming.budgetUsd !== undefined ? { budgetUsd: input.dreaming.budgetUsd } : {}),
         }
       : defCfg?.dreaming
         ? {
             enabled: defCfg.dreaming.enabled ?? false,
             idleSeconds: defCfg.dreaming.idleSeconds ?? 3600,
+            ...(defCfg.dreaming.instructions !== undefined ? { instructions: defCfg.dreaming.instructions } : {}),
+            ...(defCfg.dreaming.budgetUsd !== undefined ? { budgetUsd: defCfg.dreaming.budgetUsd } : {}),
           }
         : undefined;
+
+    // Resolve any `agent:<idOrKey>` aliases in memoryStores to their concrete `memstore_...` ids (lazily creating if needed).
+    const rawBindings =
+      normalizedMemoryStores !== undefined
+        ? normalizedMemoryStores
+        : defCfg?.memoryStores !== undefined
+          ? normalizeMemoryStoreBindings(defCfg.memoryStores)
+          : undefined;
+    let resolvedMemoryStores = rawBindings;
+    if (rawBindings && rawBindings.some((b) => b.storeId.startsWith(AGENT_DEFAULT_STORE_PREFIX))) {
+      const seenResolved = new Set<string>();
+      resolvedMemoryStores = [];
+      for (const b of rawBindings) {
+        let storeId = b.storeId;
+        if (storeId.startsWith(AGENT_DEFAULT_STORE_PREFIX)) {
+          const ref = storeId.slice(AGENT_DEFAULT_STORE_PREFIX.length).trim();
+          const target = await tenantStub.resolveAgent(ref);
+          if (!target) {
+            throw new ApiError(404, "agent_not_found", `Agent '${ref}' not found for memory store alias '${storeId}'`);
+          }
+          const ensured = await getAgentStub(env, target.id).ensureDefaultMemoryStore();
+          storeId = ensured.store.id;
+        }
+        if (seenResolved.has(storeId)) {
+          throw new ApiError(400, "invalid_request", `Duplicate memory store id '${storeId}'`);
+        }
+        seenResolved.add(storeId);
+        resolvedMemoryStores.push({ ...b, storeId });
+      }
+    }
 
     // The policy fields as the definition and the request resolve them (lib/agent-policy.ts): the policy check, the
     // stored config and the environment build all use these.
@@ -1413,16 +1450,8 @@ export async function upsertKeyedAgent(
         builtins: input.builtins ?? defCfg?.builtins,
         ...policy,
         skills: input.skills !== undefined ? input.skills : defCfg?.skills,
-        ...(normalizedMemoryStores !== undefined
-          ? { memoryStores: normalizedMemoryStores }
-          : defCfg?.memoryStores !== undefined
-            ? { memoryStores: normalizeMemoryStoreBindings(defCfg.memoryStores) }
-            : {}),
-        ...(normalizedHistoryStores !== undefined
-          ? { historyStores: normalizedHistoryStores }
-          : defCfg?.historyStores !== undefined
-            ? { historyStores: normalizeHistoryStoreBindings(defCfg.historyStores) }
-            : {}),
+        ...(resolvedMemoryStores !== undefined ? { memoryStores: resolvedMemoryStores } : {}),
+        ...(resolvedHistoryStores !== undefined ? { historyStores: resolvedHistoryStores } : {}),
         queue: queueCfg,
         repoId: prep.repoId,
         lineage: prep.lineage,

@@ -5,11 +5,13 @@
  */
 import type { Context, Hono } from "hono";
 import {
+  AGENT_DEFAULT_STORE_PREFIX,
   archiveMemoryStore,
   createMemory,
   createMemoryStore,
   deleteMemory,
   deleteMemoryStore,
+  getAgentDefaultMemoryStoreId,
   getMemory,
   getMemoryStore,
   getMemoryVersion,
@@ -38,6 +40,17 @@ type TenantRouteFn = (
 
 function memCtx(c: C, auth: AuthContext): MemoryCtx {
   return { env: c.env, tenantId: auth.tenantId, tenant: getTenantStub(c.env, auth.tenantId) };
+}
+
+async function resolveStoreParam(ctx: MemoryCtx, rawId: string): Promise<string> {
+  if (!rawId.startsWith(AGENT_DEFAULT_STORE_PREFIX)) return rawId;
+  const agentRef = rawId.slice(AGENT_DEFAULT_STORE_PREFIX.length).trim();
+  if (!agentRef) throw new ApiError(404, "memory_store_not_found", `Memory store '${rawId}' not found`);
+  const agent = await ctx.tenant.resolveAgent(agentRef);
+  if (!agent) throw new ApiError(404, "memory_store_not_found", `Memory store '${rawId}' not found`);
+  const storeId = await getAgentDefaultMemoryStoreId(ctx, agent.id);
+  if (!storeId) throw new ApiError(404, "memory_store_not_found", `Default memory store for agent '${agentRef}' has not been created yet`);
+  return storeId;
 }
 
 function actorOf(auth: AuthContext): MemoryActor {
@@ -158,14 +171,18 @@ export function registerMemoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantRo
   }));
 
   app.get("/v2/memory-stores/:storeId", tenantRoute(READ, async (c, auth) => {
-    const store = await run(() => getMemoryStore(memCtx(c, auth), c.req.param("storeId")!));
+    const ctx = memCtx(c, auth);
+    const storeId = await resolveStoreParam(ctx, c.req.param("storeId")!);
+    const store = await run(() => getMemoryStore(ctx, storeId));
     return c.json({ store: formatStore(store) });
   }));
 
   app.patch("/v2/memory-stores/:storeId", tenantRoute(WRITE, async (c, auth) => {
     const body = await readBody(c);
+    const ctx = memCtx(c, auth);
+    const storeId = await resolveStoreParam(ctx, c.req.param("storeId")!);
     const store = await run(() =>
-      updateMemoryStore(memCtx(c, auth), c.req.param("storeId")!, {
+      updateMemoryStore(ctx, storeId, {
         name: body.name,
         description: body.description,
         metadata: body.metadata,
@@ -175,22 +192,28 @@ export function registerMemoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantRo
   }));
 
   app.post("/v2/memory-stores/:storeId/archive", tenantRoute(WRITE, async (c, auth) => {
-    const store = await run(() => archiveMemoryStore(memCtx(c, auth), c.req.param("storeId")!));
+    const ctx = memCtx(c, auth);
+    const storeId = await resolveStoreParam(ctx, c.req.param("storeId")!);
+    const store = await run(() => archiveMemoryStore(ctx, storeId));
     return c.json({ store: formatStore(store) });
   }));
 
   app.delete("/v2/memory-stores/:storeId", tenantRoute(WRITE, async (c, auth) => {
-    const out = await run(() => deleteMemoryStore(memCtx(c, auth), c.req.param("storeId")!));
+    const ctx = memCtx(c, auth);
+    const storeId = await resolveStoreParam(ctx, c.req.param("storeId")!);
+    const out = await run(() => deleteMemoryStore(ctx, storeId));
     return c.json({ ok: true, deleted: true, id: out.id });
   }));
 
   app.post("/v2/memory-stores/:storeId/memories", tenantRoute(WRITE, async (c, auth) => {
     const body = await readBody(c);
     const includeContent = parseBoolQuery(c.req.query("includeContent"), true);
+    const ctx = memCtx(c, auth);
+    const storeId = await resolveStoreParam(ctx, c.req.param("storeId")!);
     const memory = await run(() =>
       createMemory(
-        memCtx(c, auth),
-        c.req.param("storeId")!,
+        ctx,
+        storeId,
         { path: body.path, content: body.content, includeContent },
         actorOf(auth),
       ),
@@ -206,8 +229,10 @@ export function registerMemoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantRo
       const p = rawPrefix.startsWith("/") ? rawPrefix : `/${rawPrefix}`;
       pathPrefix = p.endsWith("/") ? p : `${p}/`;
     }
+    const ctx = memCtx(c, auth);
+    const storeId = await resolveStoreParam(ctx, c.req.param("storeId")!);
     const out = await run(() =>
-      listMemoriesByPath(memCtx(c, auth), c.req.param("storeId")!, {
+      listMemoriesByPath(ctx, storeId, {
         limit: parseIntQuery(c.req.query("limit"), "limit"),
         page: c.req.query("after") || undefined,
         pathPrefix,
@@ -230,8 +255,10 @@ export function registerMemoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantRo
 
   app.get("/v2/memory-stores/:storeId/memories/:memoryId", tenantRoute(READ, async (c, auth) => {
     const includeContent = parseBoolQuery(c.req.query("includeContent"), true);
+    const ctx = memCtx(c, auth);
+    const storeId = await resolveStoreParam(ctx, c.req.param("storeId")!);
     const memory = await run(() =>
-      getMemory(memCtx(c, auth), c.req.param("storeId")!, c.req.param("memoryId")!, includeContent),
+      getMemory(ctx, storeId, c.req.param("memoryId")!, includeContent),
     );
     return c.json({ memory: formatMemory(memory) });
   }));
@@ -239,10 +266,12 @@ export function registerMemoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantRo
   app.patch("/v2/memory-stores/:storeId/memories/:memoryId", tenantRoute(WRITE, async (c, auth) => {
     const body = await readBody(c);
     const includeContent = parseBoolQuery(c.req.query("includeContent"), true);
+    const ctx = memCtx(c, auth);
+    const storeId = await resolveStoreParam(ctx, c.req.param("storeId")!);
     const memory = await run(() =>
       updateMemory(
-        memCtx(c, auth),
-        c.req.param("storeId")!,
+        ctx,
+        storeId,
         c.req.param("memoryId")!,
         {
           path: body.path,
@@ -261,10 +290,12 @@ export function registerMemoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantRo
     const rawRev = c.req.query("expectedRevision");
     const expectedRevision = rawRev !== undefined ? parseIntQuery(rawRev, "expectedRevision") : undefined;
     const expectedSha256 = c.req.query("expectedSha256") || undefined;
+    const ctx = memCtx(c, auth);
+    const storeId = await resolveStoreParam(ctx, c.req.param("storeId")!);
     const out = await run(() =>
       deleteMemory(
-        memCtx(c, auth),
-        c.req.param("storeId")!,
+        ctx,
+        storeId,
         c.req.param("memoryId")!,
         { ...(expectedRevision !== undefined ? { expectedRevision } : {}), ...(expectedSha256 ? { expectedSha256 } : {}) },
         actorOf(auth),
@@ -275,8 +306,10 @@ export function registerMemoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantRo
 
   app.get("/v2/memory-stores/:storeId/versions", tenantRoute(READ, async (c, auth) => {
     const includeContent = parseBoolQuery(c.req.query("includeContent"), false);
+    const ctx = memCtx(c, auth);
+    const storeId = await resolveStoreParam(ctx, c.req.param("storeId")!);
     const out = await run(() =>
-      listMemoryVersions(memCtx(c, auth), c.req.param("storeId")!, {
+      listMemoryVersions(ctx, storeId, {
         limit: parseIntQuery(c.req.query("limit"), "limit"),
         page: c.req.query("after") || undefined,
         includeContent,
@@ -289,8 +322,10 @@ export function registerMemoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantRo
 
   app.get("/v2/memory-stores/:storeId/versions/:versionId", tenantRoute(READ, async (c, auth) => {
     const includeContent = parseBoolQuery(c.req.query("includeContent"), true);
+    const ctx = memCtx(c, auth);
+    const storeId = await resolveStoreParam(ctx, c.req.param("storeId")!);
     const version = await run(() =>
-      getMemoryVersion(memCtx(c, auth), c.req.param("storeId")!, c.req.param("versionId")!, includeContent),
+      getMemoryVersion(ctx, storeId, c.req.param("versionId")!, includeContent),
     );
     return c.json({ version: formatVersion(version) });
   }));

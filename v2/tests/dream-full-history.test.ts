@@ -29,7 +29,25 @@ test("dream-core: lines, chunks, prompts", () => {
 test("dream folds the full history in chunks, incrementally, and the prompt then names MEMORY.md", { timeout: 120_000 }, async (t) => {
   const llmBodies: Array<{ instructions?: string; input?: Array<{ role?: string; content?: unknown }> }> = [];
   const writes: string[] = [];
-  let memoryOnDisk: string | null = null;
+  // Lightweight multi-lineage in-memory camelFS mock supporting refs, ls, lease, read, and write.
+  const lineages = new Map<
+    string,
+    { refs: Map<string, string>; commits: Map<string, Map<string, string>> }
+  >();
+  let seqId = 0;
+  const hashOf = (s: string) => `h_${Buffer.from(s).toString("hex").slice(0, 24)}_${s.length}`;
+  const getLin = (id: string) => {
+    let l = lineages.get(id);
+    if (!l) {
+      l = { refs: new Map([["refs/heads/main", "c0"]]), commits: new Map([["c0", new Map()]]) };
+      lineages.set(id, l);
+    }
+    return l;
+  };
+  const resolveFiles = (lin: { refs: Map<string, string>; commits: Map<string, Map<string, string>> }, at: string) => {
+    const commit = lin.refs.get(at) ?? at;
+    return { commit, files: lin.commits.get(commit) ?? new Map<string, string>() };
+  };
 
   const responsesSse = (text: string) =>
     [
@@ -45,7 +63,8 @@ test("dream folds the full history in chunks, incrementally, and the prompt then
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const raw = Buffer.concat(chunks).toString("utf8");
-    const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+    const path = u.pathname;
     if (path === "/openai/v1/responses") {
       const body = JSON.parse(raw);
       llmBodies.push(body);
@@ -53,28 +72,95 @@ test("dream folds the full history in chunks, incrementally, and the prompt then
       res.end(responsesSse(`# Memory\n- pass ${llmBodies.length}: cat is called Pastel`));
       return;
     }
-    if (path === "/camelfs/v1/lineages") {
+    if (path === "/camelfs/v1/lineages" && req.method === "POST") {
+      const body = raw ? (JSON.parse(raw) as { lineage?: string }) : {};
+      const id = body.lineage || `lin_dream_${++seqId}`;
+      getLin(id);
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ lineage: "lin_dream", defaultRef: "refs/heads/main", commit: "c0", tree: "t0" }));
+      res.end(JSON.stringify({ lineage: id, defaultRef: "refs/heads/main", commit: "c0", tree: "t0" }));
       return;
     }
-    if (path === "/camelfs/v1/lineages/lin_dream/read") {
-      if (memoryOnDisk === null) {
-        res.writeHead(404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: { code: "not_found", message: "MEMORY.md not found" } }));
-      } else {
+    const linMatch = /^\/camelfs\/v1\/lineages\/([^/]+)\/(.+)$/.exec(path);
+    if (linMatch) {
+      const linId = decodeURIComponent(linMatch[1]!);
+      const op = linMatch[2]!;
+      const lin = getLin(linId);
+      if (op === "refs" && req.method === "GET") {
+        const prefix = u.searchParams.get("prefix") ?? "";
+        const refs = [...lin.refs.entries()]
+          .filter(([name]) => !prefix || name.startsWith(prefix))
+          .map(([name, commit]) => ({ name, commit, tree: `t_${commit}`, updatedAt: Date.now() }));
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ path: "MEMORY.md", content: memoryOnDisk }));
+        res.end(JSON.stringify({ refs }));
+        return;
       }
-      return;
-    }
-    if (path === "/camelfs/v1/lineages/lin_dream/write") {
-      const body = JSON.parse(raw) as { puts: Array<{ path: string; content: string }> };
-      memoryOnDisk = body.puts[0]!.content;
-      writes.push(memoryOnDisk);
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ commit: `c${writes.length}`, tree: `t${writes.length}` }));
-      return;
+      if (op === "refs" && req.method === "POST") {
+        const body = JSON.parse(raw) as { ref: string; commit?: string; delete?: boolean };
+        if (body.delete) {
+          lin.refs.delete(body.ref);
+        } else if (body.commit) {
+          lin.refs.set(body.ref, body.commit);
+        }
+        const commit = body.commit ?? "";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ref: body.ref, commit, tree: `t_${commit}` }));
+        return;
+      }
+      if (op === "lease" && req.method === "POST") {
+        const body = JSON.parse(raw) as { ref: string; holder: string; ttlMs?: number };
+        const commit = lin.refs.get(body.ref) ?? "c0";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ref: body.ref, commit, tree: `t_${commit}`, holder: body.holder, epoch: 1, expiresAt: Date.now() + 60_000 }));
+        return;
+      }
+      if (op === "ls" && req.method === "GET") {
+        const at = u.searchParams.get("at") || "refs/heads/main";
+        const dir = (u.searchParams.get("path") || "").replace(/^\/+|\/+$/g, "");
+        const { commit, files } = resolveFiles(lin, at);
+        const entries = [...files.entries()]
+          .filter(([p]) => (!dir || p === dir || p.startsWith(`${dir}/`)))
+          .map(([p, content]) => ({ path: p, type: "file", size: Buffer.byteLength(content), mode: 0o644, hash: hashOf(content) }));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ commit, entries }));
+        return;
+      }
+      if (op === "read" && req.method === "GET") {
+        const at = u.searchParams.get("at") || "refs/heads/main";
+        const filePath = (u.searchParams.get("path") || "").replace(/^\/+/, "");
+        const { commit, files } = resolveFiles(lin, at);
+        const content = files.get(filePath);
+        if (content === undefined) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { code: "not_found", message: `${filePath} not found` } }));
+        } else {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ commit, path: filePath, size: Buffer.byteLength(content), mode: 0o644, binary: false, content, base64: null }));
+        }
+        return;
+      }
+      if (op === "write" && req.method === "POST") {
+        const body = JSON.parse(raw) as { ref: string; puts?: Array<{ path: string; content: string }>; deletes?: string[] };
+        const curCommit = lin.refs.get(body.ref) ?? "c0";
+        const nextFiles = new Map(lin.commits.get(curCommit) ?? []);
+        const changed: string[] = [];
+        for (const p of body.puts ?? []) {
+          const rel = p.path.replace(/^\/+/, "");
+          nextFiles.set(rel, p.content);
+          changed.push(rel);
+          if (rel === "MEMORY.md" && body.ref === "refs/heads/main") writes.push(p.content);
+        }
+        for (const d of body.deletes ?? []) {
+          const rel = d.replace(/^\/+/, "");
+          nextFiles.delete(rel);
+          changed.push(rel);
+        }
+        const nextCommit = `c_${++seqId}`;
+        lin.commits.set(nextCommit, nextFiles);
+        lin.refs.set(body.ref, nextCommit);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ commit: nextCommit, tree: `t_${nextCommit}`, changed, totalBytes: 0 }));
+        return;
+      }
     }
     res.writeHead(404);
     res.end("not found");
@@ -145,8 +231,8 @@ test("dream folds the full history in chunks, incrementally, and the prompt then
   assert.match(promptOf(llmBodies[1]!), /part 2 of 2/);
   assert.match(promptOf(llmBodies[1]!), /pass 1: cat is called Pastel/, "the second chunk folds into the first chunk's file");
   assert.match(JSON.stringify(llmBodies[0]!.instructions ?? llmBodies[0]), /long-term memory file/);
-  assert.equal(writes.length, 1);
-  assert.match(writes[0]!, /pass 2: cat is called Pastel/);
+  assert.ok(writes.length >= 1, "merged MEMORY.md written to store and synced to workspace");
+  assert.match(writes.at(-1)!, /pass 2: cat is called Pastel/);
 
   // Only new history goes into the next pass.
   const run = await call("POST", "/v2/agents/dreamer/runs", { prompt: "I adopted a second cat, Nata.", wait: true });

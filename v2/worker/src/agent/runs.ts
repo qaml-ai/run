@@ -25,6 +25,7 @@ import { PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist, watchRunForParent } from "./delegation.ts";
 import { broadcastEphemeralEvent } from "./events.ts";
 import { assertNotForkSeeding, sealStoredHeaders } from "./storage.ts";
+import { readMemoryMounts } from "./workspace.ts";
 
 export const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
@@ -717,6 +718,10 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
 
   let slotAcquired = false;
   let parked = false;
+  // Sync mounted memory stores (including /workspace/MEMORY.md view) before the turn starts when mounts exist.
+  if (readMemoryMounts(t)) {
+    await t.syncMemoryMounts("turn_start");
+  }
   t.activeRunId = runId;
   let hints = t.preRunHints.get(runId);
   t.preRunHints.delete(runId);
