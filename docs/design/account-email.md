@@ -175,3 +175,30 @@ setting: the `EMAIL` binding already exists in production.
   the verified address lands in the password account's tenant, while an unverified one still gets its own.
 - Updated: `console-accounts.test.ts` and `signup-policy.test.ts` for the linking rule; `config-docs.test.ts`
   unchanged (no new settings).
+
+## 9. At the Teams rebase
+
+Built on `next` before the Teams PRs; these steps finish it once they merge.
+
+1. Conflicts: `ensureColumns` for `email_verified`/`email_verified_at` (Teams adds the same two columns; keep one),
+   `SessionPayload.accountId` (same field), `team_full`/`team_membership_limit` in `lib/error-codes.ts` (keep Teams'),
+   the TenantDO method list, and the password signup handler in `index.ts`.
+2. `v2/worker/src/account-email/teams.ts`: replace the two stub defaults with the directory stub (when
+   `teamsEnabled`) and `acceptPendingInviteOnVerified` from `console-teams.ts`. Read "verified" through
+   `accountEmailProofs` (`tenant/accounts.ts`).
+3. Signup hook: Teams' password signup returns early for an invite (`pendingVerification`); call
+   `queueSignupVerification` before that return, with the team and inviter from `pendingInviteFor`.
+4. `status` and `resend`: with an `accountId` from a member key, look the account up by id and drop the
+   account-tenant equality check (an invited person's own `tenant_id` is `''`).
+5. Reset with Teams on: rotate the person's member key in each active membership (a tenant method next to
+   `applyMember`, same role and `rev`, new key row and mirror in one transaction; the `directory:account-sessions-end`
+   job retries it), and sign in through Teams' `memberSession` landing; the cookie carries `accountId`.
+6. Team invite email: `inviterEmail`/Reply-To only for a verified inviter (check Teams' condition already reads
+   `accountEmailProofs`).
+7. Teams invite page: "Forgot password?" on its email sign-in form, to `/console/forgot-password?next=/console/invite/<token>`;
+   "Send a new link" already calls `POST /console/auth/email/verify/resend` with `{ teamInvite }`.
+8. Hosted MCP `/oauth/authorize`: confirm the Teams session loader refuses a cookie whose key was deleted; add the
+   check if not.
+9. Tests: an onboarding case for an invite signup with a password (no session, the email names the team, verify joins
+   and lands on `/console/?joined=`), a reset with Teams on that signs out the person's other browsers in every team
+   and nobody else's, then typecheck, the targeted files and the onboarding suite on the pool.
