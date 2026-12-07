@@ -1,0 +1,7 @@
+{
+  "name": "camelrun-coding-agent-example",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "dependencies": { "@camelai/run": "^2.0.1" }
+}
