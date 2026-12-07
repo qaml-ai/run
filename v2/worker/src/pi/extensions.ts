@@ -1761,12 +1761,18 @@ function buildStatelessMcpTool(
   options: CamelRunMcpExtensionOptions,
 ): ToolRegistration {
   const timeoutMs = options.defaultInputTimeoutMs ?? 14 * 24 * 60 * 60 * 1000;
-  const deferred = discovered.server.deferred ?? options.deferByDefault ?? false;
+  // Signed runtime MCP servers can mark interactive human-prompt tools `_meta["agent-runtime/exposure"] = "direct"`:
+  // keep them directly callable by the model (outside codemode and non-deferred so tool_search stays off).
+  const isDirectOnly = discovered.server.auth?.type === "runtime" && discovered.exposure === "direct";
+  const deferred = isDirectOnly
+    ? (discovered.server.deferred ?? false)
+    : (discovered.server.deferred ?? options.deferByDefault ?? false);
 
   return defineTool<Record<string, unknown>, JsonValue, SignedMcpCheckpoint>({
     name: discovered.qualifiedName,
     description: discovered.schema.description,
     parameters: discovered.schema.parameters,
+    ...(isDirectOnly ? { callers: ["model"] as const } : {}),
     ...(deferred ? { deferred: true as const } : {}),
     async execute(
       args,
