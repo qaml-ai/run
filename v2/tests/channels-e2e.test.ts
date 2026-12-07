@@ -23,6 +23,7 @@ interface PlatformCall { path: string; method: string; body: any; at: number }
 test("channels: Telegram, Slack, email and http on the channel core", { timeout: 240_000 }, async t => {
   const calls: PlatformCall[] = [];
   const toggles = { tgRateLimitNext: 0, tgDropText: "" as string };
+  let heldToolResponse: ServerResponse | undefined;
   let draftCalls = 0;
   let messageId = 100;
   let slackTs = 1700000100;
@@ -45,6 +46,11 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     if (type.includes("json")) body = raw.length ? JSON.parse(raw.toString("utf8")) : {};
     else if (type.includes("x-www-form-urlencoded")) body = Object.fromEntries(new URLSearchParams(raw.toString("utf8")));
     else if (type.includes("multipart")) body = { multipart: true, size: raw.length };
+
+    if (path === "/hold-for-reply") {
+      heldToolResponse = res;
+      return;
+    }
 
     // ---- the model provider (Responses API), slow when asked to stream ----
     if (path.startsWith("/azure")) {
@@ -380,6 +386,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     const shop = await json(await request("/v2/channels", "POST", {
       kind: "telegram", credentials: { botToken: TG_TOKEN }, definition: "gated",
       access: { mode: "anyone", confirm: true, owner: "4242", approvers: ["9001"] },
+      agentConfig: { tools: [{ name: "hold_for_reply", url: `http://127.0.0.1:${port}/hold-for-reply`, requiresApproval: true }] },
     }, auth), 201);
     const secret = callsOf("tg:setWebhook").at(-1)!.body.secret_token;
     const group = -700;
@@ -462,6 +469,37 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     const after = await say(customer, "yes");
     await runOf(after);
     assert.ok(!(await events(shop.id)).events.some((e: any) => e.eventId === after && (e.type === "input" || e.type === "action")));
+
+    const run = await pendingApproval(await say(4242, '[CALL:send_channel_message {"text":"First approved"}] [CALL:codemode {"code":"return await tools.hold_for_reply({});"}]'));
+    const buttonFor = (id: string) => waitFor("owner's approval button", () => inGroup()
+      .flatMap<{ callback_data: string }>(call => call.body.reply_markup?.inline_keyboard.flat() ?? [])
+      .find(b => b.callback_data === `inp:${id}:y`));
+    const firstButton = await buttonFor(run.inputId);
+    const inputsPath = `/v2/agents/${run.key}/inputs`;
+    const resumed = await json(await request(`${inputsPath}/${run.inputId}`, "POST", { approved: true }, auth));
+    const next = resumed.inputs.find((input: any) => input.status === "pending");
+    assert.equal(next?.kind, "approval");
+    await buttonFor(next.id);
+
+    // The second approval keeps the run open while the owner taps the first, already answered through the API.
+    assert.equal((await acked(await press(4242, firstButton.callback_data))).body.text, "Got it.");
+    await waitFor("closed request notice", () => sentTexts(group).includes("This request is no longer open."));
+
+    // After the second API answer the tool waits for us, so the owner's text reaches the still-live run.
+    await json(await request(`${inputsPath}/${next.id}`, "POST", { approved: true, wait: false }, auth));
+    const held = await waitFor("approved tool call", () => heldToolResponse);
+    let reply: string;
+    try {
+      reply = await say(4242, "yes");
+      await waitFor("late reply found the closed input", async () => (await events(shop.id)).events.some((e: any) =>
+        e.eventId === reply && e.type === "input" && e.outcome === "closed" && e.detail === "input_already_resolved"));
+      assert.equal((await getRun(run)).status, "running");
+    } finally {
+      send(held, 200, { ok: true });
+    }
+    const followup = await runOf(reply);
+    assert.notEqual(followup.runId, run.runId);
+    await waitFor("owner's new message completed", async () => (await getRun(followup)).status === "completed");
   });
 
   // ---------------------------------------------------------------- Slack
@@ -543,6 +581,9 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
   });
 
   // ---------------------------------------------------------------- Email
+  const deliverMail = (from: string, to: string, raw: string) =>
+    fetch(`${origin}/cdn-cgi/local/email?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`, { method: "POST", body: raw });
+
   await t.test("email: inbound to the channel address, verified senders only, reply threaded", async () => {
     const sender = "inbox@example.com";
     const email = await json(await request("/v2/channels", "POST", {
@@ -555,12 +596,10 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       `From: ${from}`, `To: ${email.address}`, "Subject: Invoice question", `Message-ID: <${id}>`, ...extra,
       "Content-Type: text/plain; charset=utf-8", "", "Where is my invoice?", "",
     ].join("\r\n");
-    const deliver = (from: string, raw: string) =>
-      fetch(`${origin}/cdn-cgi/local/email?from=${encodeURIComponent(from)}&to=${encodeURIComponent(email.address)}`, { method: "POST", body: raw });
-    const spoofed = await deliver(sender, mail(sender, "spoof-1@example.com", null));
+    const spoofed = await deliverMail(sender, email.address, mail(sender, "spoof-1@example.com", null));
     assert.ok(spoofed.status < 500, `local email endpoint: ${spoofed.status} ${await spoofed.clone().text()}`);
     await waitFor("unverified refused", async () => (await events(email.id)).events.some((e: any) => e.detail === "unverified_sender"));
-    const real = await deliver(sender, mail(`Fixture Sender <${sender}>`, "real-1@example.com", "spf=pass smtp.mailfrom=inbox@example.com; dkim=pass header.d=example.com; dmarc=pass"));
+    const real = await deliverMail(sender, email.address, mail(`Fixture Sender <${sender}>`, "real-1@example.com", "spf=pass smtp.mailfrom=inbox@example.com; dkim=pass header.d=example.com; dmarc=pass"));
     assert.ok(real.status < 500);
     await waitFor("email reply sent", async () => (await events(email.id)).events.some((e: any) => e.type === "outbound" && e.outcome === "sent"), 20_000);
     const log = await events(email.id);
@@ -569,6 +608,49 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     assert.deepEqual(started?.sender, { id: sender, name: "Fixture Sender" });
     assert.ok(!("place" in started));
     assert.equal(log.undelivered.length, 0);
+  });
+
+  await t.test("email: the owner's reply to an approval card resumes the run", async () => {
+    const sender = "owner@example.com";
+    const email = await json(await request("/v2/channels", "POST", {
+      kind: "email", definition: "gated", access: { mode: "owner", owner: sender },
+    }, auth), 201);
+    const write = async (id: string, subject: string, body: string, headers: string[] = []) => {
+      const raw = [
+        "Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=example.com",
+        `From: ${sender}`, `To: ${email.address}`, `Subject: ${subject}`, `Message-ID: <${id}>`, ...headers,
+        "Content-Type: text/plain; charset=utf-8", "", body, "",
+      ].join("\r\n");
+      const response = await deliverMail(sender, email.address, raw);
+      assert.ok(response.ok, await response.text());
+    };
+    // Local Explorer lists sent envelopes. Each detail holds the email's actual text.
+    const sent = async () => {
+      const path = "/cdn-cgi/local/explorer/api/local/email/sending?worker=channels-e2e";
+      const { result }: { result: { messageId: string; to: string[] }[] } = await json(await request(path));
+      return Promise.all(result.filter(m => m.to.includes(sender)).map(async ({ messageId }) => {
+        const detail = await json(await request(`${path}&email_id=${encodeURIComponent(messageId)}`));
+        return detail.result as { messageId: string; text: string };
+      }));
+    };
+    const root = "approval@example.com";
+    await write(root, "Approval needed", '[CALL:send_channel_message {"text":"Email approved"}]');
+    const card = await waitFor("emailed approval card", async () => (await sent()).find(m => m.text.includes("Reply yes or no.")));
+    await write("yes@example.com", "Re: Approval needed", "Yes, go ahead", [
+      `References: <${root}> ${card.messageId}`, `In-Reply-To: ${card.messageId}`,
+    ]);
+    await waitFor("approval answered by email", async () => (await events(email.id)).events.some((e: any) =>
+      e.type === "input" && e.outcome === "answered" && e.detail === "approved" && e.eventId === `mail:${email.address}:yes@example.com`));
+    const messages = await waitFor("final email", async () => {
+      const mails = await sent();
+      return mails.some(m => m.text.includes("Queued 1 part")) && mails;
+    });
+    assert.ok(messages.some(m => m.text === "Email approved"));
+    assert.ok(messages.every(m => !m.text.includes("could not be answered")));
+    const log = (await events(email.id)).events;
+    const started = log.find((e: any) => e.outcome === "run_started" && e.eventId === `mail:${email.address}:${root}`);
+    assert.ok(started);
+    assert.ok(log.some((e: any) => e.type === "turn" && e.outcome === "completed" && e.detail === started.detail.split(":")[0]));
   });
 
   // ---------------------------------------------------------------- HTTP
