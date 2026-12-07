@@ -10,7 +10,7 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, normalizeCompactOnIdleConfig, type AgentConfig, type CompactOnIdleConfig, type RunRecord, type StartRunHints, type StartRunInput } from "../types.ts";
 import { hasWorkspacePolicy, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
-import { normalizeHistoryConfig, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
+import { normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { noteConfigEdit } from "./followup.ts";
@@ -19,11 +19,13 @@ import { materializeRunRecord, reportedActiveRunId } from "./runs.ts";
 import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB } from "./shared.ts";
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 
-export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets" | "history" | "memoryStores">> & {
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets" | "history" | "memoryStores" | "historyStores">> & {
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
   history?: { enabled?: boolean } | null;
   /** Attached core memory stores; `null` or `[]` clears them. */
   memoryStores?: AgentConfig["memoryStores"] | null;
+  /** Attached core history stores; `null` or `[]` clears them. */
+  historyStores?: AgentConfig["historyStores"] | null;
   /** The facades' vault environment variables (`lib/egress-secrets.ts`); `null` removes them. */
   egressSecrets?: AgentConfig["egressSecrets"] | null;
   /** `null` returns to the bare image. */
@@ -53,7 +55,7 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
 
 // ---- Native Durable Object RPC Methods ----
 
-export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }): Promise<{ config: AgentConfig; created: boolean; run?: RunRecord }> {
+export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }): Promise<{ config: AgentConfig; created: boolean; previousHistoryStores?: AgentConfig["historyStores"]; run?: RunRecord }> {
   assertNotDeleting(t);
   t.ensureSql();
   // Headers are sealed before the config is read, so nothing awaits between the read and the write below.
@@ -69,6 +71,9 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     incoming.compactOnIdle !== undefined
       ? normalizeCompactOnIdleConfig(incoming.compactOnIdle)
       : existing?.compactOnIdle;
+  const previousHistoryStores = existing?.historyStores?.length
+    ? normalizeHistoryStoreBindings(existing.historyStores)
+    : [];
   const merged: AgentConfig = {
     id: incoming.id,
     tenantId: incoming.tenantId,
@@ -117,6 +122,13 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
           ? normalizeMemoryStoreBindings(incoming.memoryStores)
           : existing?.memoryStores;
       return stores && stores.length > 0 ? { memoryStores: stores } : {};
+    })()),
+    ...((() => {
+      const histStores =
+        incoming.historyStores !== undefined
+          ? normalizeHistoryStoreBindings(incoming.historyStores)
+          : previousHistoryStores;
+      return histStores.length > 0 ? { historyStores: histStores } : {};
     })()),
     queue: {
       mode: incoming.queue?.mode ?? existing?.queue.mode ?? "each",
@@ -257,7 +269,7 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     } else {
       run = await t.enqueueOrRunPi(initialRun.input, initialRun.hints);
     }
-    return { config: await configForRpc(t, written), created: !existing, run };
+    return { config: await configForRpc(t, written), created: !existing, previousHistoryStores, run };
   }
 
   if (needsIndexSync) {
@@ -266,7 +278,7 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
   if (existing) {
     await t.scheduleNextAlarm();
   }
-  return { config: await configForRpc(t, written), created: !existing };
+  return { config: await configForRpc(t, written), created: !existing, previousHistoryStores };
 }
 
 async function syncIndexedModelAndClearJob(t: Agent, config: AgentConfig): Promise<void> {
@@ -474,6 +486,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     dreaming: cfg.dreaming,
     history: { enabled: cfg.history?.enabled !== false },
     ...(cfg.memoryStores?.length ? { memoryStores: cfg.memoryStores } : {}),
+    ...(cfg.historyStores?.length ? { historyStores: cfg.historyStores } : {}),
     ...(cfg.browser ? { browser: cfg.browser } : {}),
     ...(cfg.search ? { search: cfg.search } : {}),
     ...(hasWorkspacePolicy(cfg.workspace) ? { workspace: cfg.workspace } : {}),

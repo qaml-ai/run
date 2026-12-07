@@ -395,6 +395,8 @@ const openai: Adapter = {
     "beta.agents.vaults.credentials.list": "credential",
     "beta.agents.memoryStores.list": "memory_store",
     "beta.agents.memoryStores.notes.list": "memory_note",
+    "beta.agents.historyStores.list": "history_store",
+    "beta.agents.historyStores.sessions.list": "history_store_session",
     "beta.agents.automations.list": "automation",
     "beta.agents.automations.invocations.list": "invocation",
   },
@@ -425,6 +427,13 @@ const openai: Adapter = {
     memory_note: async (fx) =>
       (await sdk(fx.client).beta.agents.memoryStores.notes.create(await fx.get("memory_store"), { path: "notes/conformance.md", content: "conformance" })).id,
     history_store: async (fx) => (await sdk(fx.client).beta.agents.historyStores.create({ name: "conformance" })).id,
+    history_store_session: async (fx) =>
+      (
+        await sdk(fx.client).beta.agents.sessions.create({
+          agent: { model: OPENAI_MODEL, tools: [{ type: "history", store_id: await fx.get("history_store") }] },
+          environment: { type: "none" },
+        })
+      ).id,
     vault: async (fx) => (await sdk(fx.client).beta.agents.vaults.create({ name: "conformance" })).id,
     credential: async (fx) =>
       (await sdk(fx.client).beta.agents.vaults.credentials.create(await fx.get("vault"), { name: "conformance", auth: { type: "static_bearer", token: "conformance-token", mcp_server_url: "https://mcp.example.com/mcp" } })).id,
