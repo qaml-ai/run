@@ -17,8 +17,7 @@
  * Exit code 1 when any config, or the manifest, has an error. Output is one block per config; `--json` prints the reports as JSON.
  */
 import { readFileSync } from "node:fs";
-import { basename, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename } from "node:path";
 import { checkEndState } from "./do-split-configs.mjs";
 import { checkManifest, PRODUCTION_WORKERS } from "../worker/src/production-config.ts";
 import { isProductionRuntime } from "../worker/src/lib/runtime-env.ts";
@@ -88,8 +87,9 @@ function serviceBinding(config: Record<string, unknown>, name: string): string |
 
 function checkProductEmail(name: string, config: Record<string, unknown>): ConfigReport {
   const report: ConfigReport = { config: name, errors: [], notes: [] };
-  const path = relative(fileURLToPath(new URL("..", import.meta.url)), resolve(name));
-  const test = path.startsWith("tests/") || /^wrangler\.test\.jsonc?$/.test(basename(name));
+  // By the path's tail, not the working directory: CI shards and local runs start in different folders.
+  const path = name.replaceAll("\\", "/");
+  const test = /(^|\/)tests\//.test(path) || /^wrangler\.test\.jsonc?$/.test(basename(name));
   const check = (cfg: Record<string, unknown>, local: boolean) => {
     const vars = (cfg.vars ?? {}) as Record<string, string | undefined>;
     const production = isProductionRuntime(vars) || /wrangler\.production[-.]/.test(basename(name))
@@ -106,7 +106,7 @@ function checkProductEmail(name: string, config: Record<string, unknown>): Confi
       }
     }
   };
-  check(config, path === "worker/wrangler.jsonc" || test);
+  check(config, /(^|\/)worker\/wrangler\.jsonc$/.test(path) || test);
   for (const override of Object.values(config.env ?? {})) check(override, test);
   return report;
 }
