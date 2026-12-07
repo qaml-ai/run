@@ -67,6 +67,8 @@ export class AgentDO extends DurableObject<Env> {
   private readonly alarmJobs = new AlarmJobs(this.ctx.storage, {
     onDrop: (job, failures, error) => maintenance.onAlarmJobDropped(agent(this), job, failures, error),
     onRepeatedFailure: (job, failures, error) => storage.reportAlarmJobFailure(agent(this), "alarm_job_failing", job, failures, error),
+    // Dream and idle compaction wait on a model call; one that never returns still counts toward the drop.
+    countAttemptsBeforeRun: (job) => maintenance.COUNTED_ATTEMPT_FNS.has(job.fn),
   });
   private ensurePiEngine(): PiAgentEngine { return storage.ensurePiEngine(agent(this)); }
   private ensureSql(): void { return storage.ensureSql(agent(this)); }

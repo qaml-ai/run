@@ -196,6 +196,57 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
     ]);
   });
 
+  await t.test("a counted best-effort job whose attempts never return backs off and is dropped after 5", async () => {
+    // Production, Nov 30-Dec 7: an idle-compaction job waited on a compaction queued behind a run parked on a question.
+    // The platform ended each alarm after 15 minutes, the failure was never recorded, and the job ran again on every
+    // alarm, keeping the object awake around the clock.
+    const name = "counted-hang";
+    const call = jobs(name);
+    const raw = (method: string, ...args: unknown[]) =>
+      fetch(`${baseUrl}/test-jobs/${name}/${method}`, { method: "POST", body: JSON.stringify({ args }) });
+    await call("advance", LEAD);
+    await call("push", { id: "counted:compact", fn: "f", time: Date.now() + LEAD + 1_000, retry: "best-effort" });
+    let previous = 0;
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      // A killed isolate forgets its clock offset: move each new one past the last attempt and its backoff.
+      await call("advance", attempt * 4 * LEAD);
+      const res = await raw("runDueAndKill", "counted:compact");
+      assert.equal(res.ok, false, "the isolate was ended under the attempt");
+      const state = await call<JobsState>("state");
+      const row = state.rows.find((r) => r.id === "counted:compact");
+      assert.equal(row?.errors, attempt, `attempt ${attempt} is counted although it never returned`);
+      assert.ok(row!.time > previous, "each attempt moves the job out (backoff)");
+      previous = row!.time;
+    }
+    await call("advance", 6 * 4 * LEAD);
+    assert.deepEqual(await call("runDue"), [], "the 6th wake does not run it again");
+    const state = await call<JobsState>("state");
+    assert.equal(state.rows.find((r) => r.id === "counted:compact"), undefined, "dropped");
+    assert.deepEqual(await call("reports"), [{ kind: "drop", id: "counted:compact", failures: 5 }]);
+  });
+
+  await t.test("a counted job that returns costs one write more and ends as before; a thrown error counts once", async () => {
+    const call = jobs("counted-ok");
+    await call("advance", LEAD);
+    const now = Date.now() + LEAD;
+    await call("push", { id: "counted:done", fn: "f", time: now + 1_000, retry: "best-effort" });
+    await call("push", { id: "counted:kept", fn: "f", time: now + 2_000, retry: "best-effort" });
+    await call("push", { id: "counted:broken", fn: "f", time: now + 3_000, retry: "best-effort" });
+    await call("push", { id: "counted-but-retry", fn: "f", time: now + 4_000, retry: "retry" });
+    await call("setBehaviour", "counted:kept", "keep");
+    await call("setBehaviour", "counted:broken", "throw");
+    await call("advance", 5_000);
+    assert.deepEqual(await call("runDue"), ["counted:done", "counted:kept", "counted:broken", "counted-but-retry"]);
+    const state = await call<JobsState>("state");
+    const byId = Object.fromEntries(state.rows.map((r) => [r.id, r]));
+    assert.equal(byId["counted:done"], undefined, "a finished one-shot job is deleted");
+    assert.equal(byId["counted:kept"]?.time, now + 2_000, "`keep` keeps the job as it was");
+    assert.equal(byId["counted:kept"]?.errors, 0);
+    assert.equal(byId["counted:broken"]?.errors, 1, "a thrown error is one failure, not two");
+    assert.ok(byId["counted:broken"]!.time >= state.now + 29_000, "and backs off");
+    assert.equal(byId["counted-but-retry"], undefined, "a retry job is never counted ahead");
+  });
+
   await t.test("an open that hangs fails with a clear error, and the next call retries", async () => {
     const result = await jobs("open-timeout")<{ first: string; second: string; calls: number }>("openProbe");
     assert.match(result.first, /did not open within 300 ms/);
@@ -316,6 +367,40 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
     await eventually(async () => piJobs(await w.state()).length === 0, "pi:active left after the run");
     const rows = (await w.state()).jobs;
     if (rows.length === 0) assert.equal(await w.alarmAt(), null, "no job, no alarm");
+  });
+
+  await t.test("idle compaction does not wait on a run parked on a question", async () => {
+    // Production, Nov 30-Dec 7: the compaction task queued behind the parked run, so the job waited in the alarm until
+    // the platform ended it after 15 minutes, and ran again on every alarm while the question stayed open.
+    const agent = await camel.agents.upsert("parked-compact", {
+      model: "mock/default",
+      builtins: ["human"],
+      compactOnIdle: { enabled: true, idleSeconds: 1, minTokens: 0 },
+    });
+    const w = wake(agent.id);
+    const paused = await agent.run(`Ask first [CALL:ask_human {"question":"Proceed?"}]`);
+    assert.equal(paused.status, "input_required");
+    await w.control("crash"); // a later isolate: nothing in memory says a run is active
+    await w.control("push-job", {
+      id: "camelrun:idle-compact",
+      fn: "camelrun_idle_compact",
+      time: Date.now() - 1,
+      payload: { latestAt: Date.now() - 60_000, latestSeq: 1 },
+      retry: "best-effort",
+    });
+    // The pushed job is due now; the agent's alarm (or this fire) runs it. Before the fix it never returned: it stayed in
+    // the scheduler's running set, and in production the platform ended the alarm 15 minutes later, again and again.
+    await w.control("fire");
+    const inFlight = async () =>
+      (await (await fetch(`${baseUrl}/test-wake/${agent.id}/jobs-in-flight`)).json()) as { running: string[]; rows: Array<{ id: string }> };
+    await eventually(async () => {
+      const jobs = await inFlight();
+      return !jobs.running.includes("camelrun:idle-compact") && !jobs.rows.some((r) => r.id === "camelrun:idle-compact");
+    }, "the idle-compaction job still runs (or waits) while the run is parked");
+    const state = await w.state(paused.id);
+    assert.equal(state.run, "input_required", "the parked run is untouched");
+    const done = await agent.answerInput(paused.inputs[0]!.id, { answer: "yes" });
+    assert.equal(done.status, "completed", JSON.stringify(done.error));
   });
 
   await t.test("carries the previous release's jobs over on first start", async () => {
