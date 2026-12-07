@@ -213,6 +213,47 @@ export class AgentDO extends RuntimeAgentDO {
     (this as unknown as { alarmJobs: AlarmJobs }).alarmJobs.pushSync(job);
   }
 
+  /** What the run queue looks like in this isolate and in the tables (the supersede-wedge tests). */
+  queueState() {
+    this.sqlUp();
+    const self = this as unknown as { activeRunId: string | null; queueDrain: Promise<void> | null; piEngine?: { activeTracker?: { runId: string } | null } };
+    return {
+      activeRunId: self.activeRunId,
+      draining: self.queueDrain !== null,
+      tracker: self.piEngine?.activeTracker?.runId ?? null,
+      runs: this.ctx.storage.sql
+        .exec<{ id: string; status: string; error: string | null }>(
+          "SELECT id, status, json_extract(error_json, '$.code') AS error FROM runs ORDER BY started_at, rowid",
+        )
+        .toArray(),
+    };
+  }
+
+  /**
+   * Start an idle compaction and leave it running, as the alarm job did before it learned to skip a parked run
+   * (#1707): its compaction task waits in pi behind the parked run.
+   */
+  startIdleCompaction(): void {
+    this.sqlUp();
+    const self = this as unknown as { readConfigOrNull(): import("../../worker/src/types.ts").AgentConfig | null; ensurePiEngine(): { runIdleCompaction(cfg: unknown, at: number): Promise<boolean> } };
+    const cfg = self.readConfigOrNull();
+    if (!cfg) throw new Error("no agent config");
+    void self.ensurePiEngine().runIdleCompaction(cfg, Date.now() - 60_000).catch(() => {});
+  }
+
+  /** Make the queued runs look like rows from before `supersedes_inputs` (NULL), as wedged agents' rows are. */
+  legacyQueued(): void {
+    this.sqlUp();
+    this.ctx.storage.sql.exec("UPDATE runs SET supersedes_inputs = NULL WHERE status = 'queued'");
+  }
+
+  /** The periodic backstop, run as if `aheadMs` had passed. Returns the run it failed. */
+  async unstick(aheadMs: number): Promise<string | null> {
+    this.sqlUp();
+    const { unstickRunQueue } = await import("../../worker/src/agent/runs.ts");
+    return unstickRunQueue(this as never, Date.now() + aheadMs);
+  }
+
   /** Touch SQL as any request does (schema, migration, re-arm). */
   touch(): void {
     this.sqlUp();
@@ -295,6 +336,17 @@ export default {
       case "push-job":
         await stub.pushJob(body as AlarmJob);
         return new Response(null, { status: 204 });
+      case "queue-state":
+        return Response.json(await stub.queueState());
+      case "start-idle-compaction":
+        await stub.startIdleCompaction();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return new Response(null, { status: 204 });
+      case "legacy-queued":
+        await stub.legacyQueued();
+        return new Response(null, { status: 204 });
+      case "unstick":
+        return Response.json(await stub.unstick(Number(url.searchParams.get("aheadMs") ?? "0")));
       case "touch":
         await stub.touch();
         return new Response(null, { status: 204 });

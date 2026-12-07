@@ -152,7 +152,7 @@ export class AgentDO extends DurableObject<Env> {
   getRunState(opts?: { since?: string }): Promise<runs.RunStateRead> { return runs.getRunState(agent(this), opts); }
   getRunRepoCommits(runIds: string[]): Promise<Record<string, string>> { return runs.getRunRepoCommits(agent(this), runIds); }
   getRunsWithPendingInputs(): Promise<RunRecord[]> { return runs.getRunsWithPendingInputs(agent(this)); }
-  abortRuns(body?: { keepQueued?: boolean; supersedeInputs?: boolean }): ReturnType<typeof runs.abortRuns> { return runs.abortRuns(agent(this), body); }
+  abortRuns(body?: { keepQueued?: boolean; supersedeInputs?: boolean }): ReturnType<typeof runs.abortRuns> { return runs.abortRuns(agent(this), body ? { keepQueued: body.keepQueued, supersedeInputs: body.supersedeInputs } : undefined); }
   getEvents(opts?: Parameters<typeof events.getEvents>[1]): ReturnType<typeof events.getEvents> { return events.getEvents(agent(this), opts); }
   getHistory(opts?: { after?: number; before?: number; limit?: number; usage?: boolean }): ReturnType<typeof history.getHistory> { return history.getHistory(agent(this), opts); }
   getOpsRunsOverview(limit = 20): ReturnType<typeof ops.getOpsRunsOverview> { return ops.getOpsRunsOverview(agent(this), limit); }

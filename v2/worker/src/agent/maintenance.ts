@@ -20,7 +20,7 @@ import { INDEX_MODEL_SYNC_FN, MEMORY_SYNC_JOB, PARK_WATCH_GRACE_MS, RUN_STALL_AF
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist } from "./delegation.ts";
 import { deliverDueAppWebhooks } from "./delivery.ts";
 import { syncIndexedModel } from "./lifecycle.ts";
-import { finalizeFollowers, followerIdsFor, materializeRunRecord, notifyRunWaiters, reportStalledRuns, watchableRuns } from "./runs.ts";
+import { finalizeFollowers, followerIdsFor, materializeRunRecord, notifyRunWaiters, queuedRunSupersedingInput, reportStalledRuns, unstickRunQueue, watchableRuns } from "./runs.ts";
 import { reportAlarmJobFailure } from "./storage.ts";
 
 /**
@@ -104,6 +104,9 @@ function hasCurrentMaintenanceJob(t: Agent, id: string, latestSeq: number, now: 
   return existingSeq !== null ? existingSeq >= latestSeq : existing.time > now;
 }
 
+/** When this isolate last ticked for a queued message superseding a question (`nextPeriodicWorkAt`). */
+const supersedeTickAt = new WeakMap<Agent, number>();
+
 export async function nextPeriodicWorkAt(
   t: Agent,
   now: number,
@@ -137,6 +140,17 @@ export async function nextPeriodicWorkAt(
 
   let queued: boolean | undefined;
   const isQueued = () => (queued ??= hasQueuedRun(t));
+
+  // A queued message that supersedes an open question: the next tick lets it (`unstickRunQueue`). At most once a
+  // minute, so a supersede that keeps failing does not spin the alarm.
+  if (isQueued() && queuedRunSupersedingInput(t)) {
+    const at = Math.max(now, (supersedeTickAt.get(t) ?? 0) + MAINTENANCE_BUSY_RETRY_MS);
+    if (forDueCheck && at <= now) {
+      supersedeTickAt.set(t, now);
+      return now;
+    }
+    candidates.push(at);
+  }
 
   if (forDueCheck) {
     if (watchableRuns(t, now).some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) return now;
@@ -619,6 +633,10 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
     for (const inp of expiredInputs) t.expirePendingInputRow(inp);
 
     reportStalledRuns(t, now);
+    await unstickRunQueue(t, now).catch((error: unknown) => {
+      console.error({ message: "Unsticking the run queue failed", event: "run_queue_unstick_failed", agentId: cfg.id, error: error instanceof Error ? error.message : String(error) });
+    });
+    if (stopping()) return;
     t.ctx.waitUntil(t.drainRunQueue());
 
     // 2. Clean up expired VM session leases

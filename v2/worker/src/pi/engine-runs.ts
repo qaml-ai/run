@@ -745,7 +745,7 @@ export async function respondToInput(t: Engine, inputRow: {
   }
 }
 
-export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supersedeInputs?: boolean }): Promise<{
+export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supersedeInputs?: boolean; failWith?: { code: string; message: string } }): Promise<{
     aborted: true;
     cancelledRunIds: string[];
   }> {
@@ -754,9 +754,13 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
   const reasonText = body?.supersedeInputs
     ? "Not answered: the user sent a new message instead (next)."
     : "Cancelled by the application before anyone answered.";
-  const errorObj = body?.supersedeInputs
-    ? { code: "superseded", message: "Superseded by a new message" }
-    : { code: "cancelled", message: "Cancelled via abort" };
+  const errorObj = body?.failWith
+    ? body.failWith
+    : body?.supersedeInputs
+      ? { code: "superseded", message: "Superseded by a new message" }
+      : { code: "cancelled", message: "Cancelled via abort" };
+  // `failWith`: the open runs end `failed` with that error (the stalled-run backstop), not `cancelled`.
+  const endStatus = body?.failWith ? "failed" : "cancelled";
 
   const activeOrPaused = t.host.ctx.storage.sql
     .exec<{ id: string }>(
@@ -813,14 +817,16 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
     }
     closeRunAgentSegmentSql(t.host.ctx.storage.sql, row.id, now);
     const res = t.host.ctx.storage.sql.exec(
-      `UPDATE runs SET status = 'cancelled', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('running', 'input_required')`,
+      `UPDATE runs SET status = ?4, error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('running', 'input_required')`,
       JSON.stringify(errorObj),
       now,
       row.id,
+      endStatus,
     );
     if (res.rowsWritten > 0) {
       t.host.recordTerminalRunAnalytics(row.id);
-      t.host.recordAndBroadcastEvent(row.id, "run_cancelled", { runId: row.id });
+      if (endStatus === "failed") t.host.recordAndBroadcastEvent(row.id, "run_failed", { runId: row.id, error: errorObj });
+      else t.host.recordAndBroadcastEvent(row.id, "run_cancelled", { runId: row.id });
     }
     if (t.activeTracker?.runId === row.id && !t.activeTracker.watchPromise) {
       const parkedTracker = t.activeTracker;

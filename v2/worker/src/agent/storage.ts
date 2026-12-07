@@ -365,6 +365,8 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["billing_model", "TEXT"],
     ["billing_key_scope", "TEXT"],
     ["agent_seg_started_at", "INTEGER"],
+    // 1: the submit supersedes open questions (`supersedeInputs` not false). NULL on rows from before the column.
+    ["supersedes_inputs", "INTEGER"],
   ]);
   if (addedRunsCols.has("billing_key_scope")) {
     t.ctx.storage.sql.exec(`UPDATE runs SET billing_key_scope = (SELECT json_extract(config_json, '$.keyScope') FROM config WHERE id = 1)

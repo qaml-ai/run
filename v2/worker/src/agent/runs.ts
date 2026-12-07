@@ -571,8 +571,8 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   const now = Date.now();
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`,
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)`,
       runId,
       idempotencyKey,
       whileRunning,
@@ -588,6 +588,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       body.origin ? JSON.stringify(body.origin) : null,
       outcome ? JSON.stringify({ ...outcome, evaluations: [] }) : null,
       sessionBudgetUsd ?? null,
+      body.supersedeInputs !== false ? 1 : 0,
     );
     if (body.channelWatch) {
       if (body.channelWatch.tenantId !== cfg.tenantId) throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
@@ -625,6 +626,50 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   return settlement ?? materializeRunRecord(t, runId);
 }
 
+/**
+ * The oldest queued run that supersedes an open question (`input_required`) of the same actor: one queued while that
+ * run was still working, before it asked. Its submit found no question to supersede, and the queue starts no run while
+ * a question is open, so it waited for an answer the user, having moved on, never gave (production, Dec 2026: a run
+ * superseded by a message, a second message queued while the new run worked, the new run asked again, and neither
+ * message was ever answered, across deploys).
+ *
+ * A row from before `supersedes_inputs` (NULL) counts only with the question's own actor and queued after that run
+ * started: scheduled runs, which never supersede, have no actor.
+ */
+export function queuedRunSupersedingInput(t: Agent): { runId: string; actor: string | null } | null {
+  const row = t.ctx.storage.sql
+    .exec<{ id: string; actor: string | null }>(
+      `SELECT q.id, q.actor FROM runs q
+         WHERE q.status = 'queued' AND EXISTS (
+           SELECT 1 FROM runs r WHERE r.status = 'input_required' AND r.batched_into IS NULL AND (
+             (q.supersedes_inputs = 1 AND (q.actor IS NULL OR r.actor IS NULL OR q.actor = r.actor))
+             OR (q.supersedes_inputs IS NULL AND q.actor IS NOT NULL AND q.actor = r.actor AND q.started_at >= r.started_at)))
+         ORDER BY q.started_at ASC, q.rowid ASC LIMIT 1`,
+    )
+    .toArray()[0];
+  return row ? { runId: row.id, actor: row.actor } : null;
+}
+
+/** Supersede the questions a queued run would have superseded at its submit, as `startRun` does. False: none left. */
+async function supersedeInputsFor(t: Agent, queued: { runId: string; actor: string | null }): Promise<boolean> {
+  const closedIds = await t.ensurePiEngine().supersedePendingInputRuns(queued.actor ?? undefined);
+  console.warn({
+    message: "Queued run superseded an open question",
+    event: "queued_run_superseded_input",
+    agentId: t.readConfigOrNull()?.id,
+    runId: queued.runId,
+    closedRunIds: closedIds,
+  });
+  for (const closedId of closedIds) {
+    const followers = followerIdsFor(t, closedId);
+    if (followers.length > 0) {
+      finalizeFollowers(t, materializeRunRecord(t, closedId), followers);
+      for (const fid of followers) notifyRunWaiters(t, fid);
+    }
+  }
+  return closedIds.length > 0;
+}
+
 export async function drainRunQueue(t: Agent): Promise<void> {
   if (t.destroying || !t.sqlReady || t.queueDrain || t.activeRunId) return;
   const drain = (async () => {
@@ -635,6 +680,12 @@ export async function drainRunQueue(t: Agent): Promise<void> {
         )
         .toArray()[0];
       if (openRun) {
+        if (openRun.status === "input_required") {
+          // A message queued while the run was working, which then asked a question: had the message arrived after the
+          // question it would have superseded it at submit. It does so now, so it never waits on the answer forever.
+          const superseding = queuedRunSupersedingInput(t);
+          if (superseding && (await supersedeInputsFor(t, superseding))) continue;
+        }
         if (openRun.status === "running" && !t.activeRunId) await t.ensurePiEngine().ensureStarted();
         break;
       }
@@ -854,50 +905,57 @@ export function watchableRuns(t: Agent, now = Date.now()): Array<{ id: string; s
 
 const TERMINAL_RUN_REPORT_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled"]);
 
+/** The newest timestamp pi wrote (an entry or a task update), from its tables. */
+function readPiProgressAtSql(t: Agent): number {
+  const sql = t.ctx.storage.sql;
+  const tables = new Set(
+    sql
+      .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('pi_entries', 'pi_tasks')")
+      .toArray()
+      .map((r) => r.name),
+  );
+  const entriesTs = tables.has("pi_entries")
+    ? sql
+        .exec<{ ts: number | null }>(
+          "SELECT MAX(COALESCE(CAST(json_extract(record, '$.model[0].timestamp') AS INTEGER), CAST(json_extract(record, '$.timestamp') AS INTEGER), 0)) AS ts FROM pi_entries",
+        )
+        .one().ts ?? 0
+    : 0;
+  const tasksTs = tables.has("pi_tasks")
+    ? sql
+        .exec<{ ts: number | null }>(
+          "SELECT MAX(MAX(COALESCE(CAST(json_extract(record, '$.startedAt') AS INTEGER), 0), COALESCE(CAST(json_extract(record, '$.updatedAt') AS INTEGER), 0))) AS ts FROM pi_tasks",
+        )
+        .one().ts ?? 0
+    : 0;
+  return Math.max(entriesTs, tasksTs);
+}
+
+/** When a run last made progress: its newest event, activity this isolate saw, or (running, quiet) pi's newest write. */
+function runLastProgressAt(t: Agent, run: { id: string; status: string; started_at: number }, now: number, readPiProgressAt: () => number): number {
+  const lastEvent = t.ctx.storage.sql
+    .exec<{ created_at: number }>(
+      "SELECT created_at FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
+      run.id,
+    )
+    .toArray()[0];
+  let lastAt = Math.max(lastEvent?.created_at ?? run.started_at, t.lastRunActivityAt.get(run.id) ?? 0);
+  if (run.status === "running" && now - lastAt >= RUN_STALL_AFTER_MS) {
+    lastAt = Math.max(lastAt, readPiProgressAt());
+  }
+  return lastAt;
+}
+
 export function reportStalledRuns(t: Agent, now: number): void {
   const sql = t.ctx.storage.sql;
   const watchable = watchableRuns(t, now);
   if (!watchable.some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) return;
 
   let piProgressAt: number | undefined;
-  const readPiProgressAt = (): number => {
-    if (piProgressAt !== undefined) return piProgressAt;
-    const tables = new Set(
-      sql
-        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('pi_entries', 'pi_tasks')")
-        .toArray()
-        .map((r) => r.name),
-    );
-    const entriesTs = tables.has("pi_entries")
-      ? sql
-          .exec<{ ts: number | null }>(
-            "SELECT MAX(COALESCE(CAST(json_extract(record, '$.model[0].timestamp') AS INTEGER), CAST(json_extract(record, '$.timestamp') AS INTEGER), 0)) AS ts FROM pi_entries",
-          )
-          .one().ts ?? 0
-      : 0;
-    const tasksTs = tables.has("pi_tasks")
-      ? sql
-          .exec<{ ts: number | null }>(
-            "SELECT MAX(MAX(COALESCE(CAST(json_extract(record, '$.startedAt') AS INTEGER), 0), COALESCE(CAST(json_extract(record, '$.updatedAt') AS INTEGER), 0))) AS ts FROM pi_tasks",
-          )
-          .one().ts ?? 0
-      : 0;
-    return (piProgressAt = Math.max(entriesTs, tasksTs));
-  };
+  const readPiProgressAt = (): number => (piProgressAt ??= readPiProgressAtSql(t));
 
-  const lastProgressAtFor = (run: { id: string; status: string; started_at: number }): number => {
-    const lastEvent = sql
-      .exec<{ created_at: number }>(
-        "SELECT created_at FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
-        run.id,
-      )
-      .toArray()[0];
-    let lastAt = Math.max(lastEvent?.created_at ?? run.started_at, t.lastRunActivityAt.get(run.id) ?? 0);
-    if (run.status === "running" && now - lastAt >= RUN_STALL_AFTER_MS) {
-      lastAt = Math.max(lastAt, readPiProgressAt());
-    }
-    return lastAt;
-  };
+  const lastProgressAtFor = (run: { id: string; status: string; started_at: number }): number =>
+    runLastProgressAt(t, run, now, readPiProgressAt);
 
   const hasOldQueued = watchable.some((r) => r.status === "queued" && now - r.started_at >= RUN_STALL_AFTER_MS);
   const runningPrimary = hasOldQueued
@@ -942,6 +1000,79 @@ export function reportStalledRuns(t: Agent, now: number): void {
     });
     sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?, ?)", key, marker);
   }
+}
+
+/**
+ * A run with no progress for this long, while a message waits behind it for as long, is failed (`run_stalled`) so the
+ * queue moves. Longer than any wait a healthy run has without an event, an entry or a task update.
+ */
+export const STALLED_RUN_FAIL_AFTER_MS = 60 * 60_000;
+
+/**
+ * Backstop for a queue that stopped moving, run by the periodic tick. Each case ends in a drain or an error on the run,
+ * never in a silent skip:
+ * - a question with a queued message that supersedes it: the drain supersedes it (`queuedRunSupersedingInput`);
+ * - this isolate's active run id names a run that is no longer open: the id is cleared and the queue drains;
+ * - the oldest open run has made no progress for `STALLED_RUN_FAIL_AFTER_MS` (no event, no pi write, no parked wait)
+ *   while a queued message waited as long: it fails with `run_stalled`, pi's work for it is aborted, and the queue drains.
+ * Returns the run it failed, if any.
+ */
+export async function unstickRunQueue(t: Agent, now: number): Promise<string | null> {
+  if (t.destroying || !t.sqlReady) return null;
+  const sql = t.ctx.storage.sql;
+  if (t.activeRunId) {
+    const open = sql
+      .exec("SELECT 1 FROM runs WHERE id = ?1 AND status IN ('queued', 'running')", t.activeRunId)
+      .toArray().length > 0;
+    if (!open) {
+      console.error({ message: "Active run id named a finished run; cleared", event: "run_queue_unstuck", reason: "stale_active_run", agentId: t.readConfigOrNull()?.id, runId: t.activeRunId });
+      t.activeRunId = null;
+    }
+  }
+  const oldestQueued = sql
+    .exec<{ id: string; started_at: number }>("SELECT id, started_at FROM runs WHERE status = 'queued' ORDER BY started_at LIMIT 1")
+    .toArray()[0];
+  if (!oldestQueued) return null;
+  if (queuedRunSupersedingInput(t)) {
+    t.ctx.waitUntil(t.drainRunQueue());
+    return null;
+  }
+  if (now - oldestQueued.started_at < STALLED_RUN_FAIL_AFTER_MS) return null;
+  // A question another actor must answer holds the queue by design (`supersedeInputs: false`, other actors).
+  if (sql.exec("SELECT 1 FROM runs WHERE status = 'input_required' AND batched_into IS NULL LIMIT 1").toArray().length > 0) return null;
+  const running = sql
+    .exec<{ id: string; status: string; started_at: number }>(
+      "SELECT id, status, started_at FROM runs WHERE status = 'running' AND batched_into IS NULL ORDER BY started_at LIMIT 1",
+    )
+    .toArray()[0];
+  if (!running) {
+    // Nothing open, yet the queue waited this long: start it.
+    t.ctx.waitUntil(t.drainRunQueue());
+    return null;
+  }
+  if (parkedWaitsExist(t) && sql.exec("SELECT 1 FROM parked_waits WHERE run_id = ?1 AND until_at > ?2 LIMIT 1", running.id, now - PARK_WATCH_GRACE_MS).toArray().length > 0) {
+    return null;
+  }
+  const lastProgressAt = runLastProgressAt(t, running, now, () => readPiProgressAtSql(t));
+  if (now - lastProgressAt < STALLED_RUN_FAIL_AFTER_MS) return null;
+  const minutes = Math.round((now - lastProgressAt) / 60_000);
+  console.error({
+    message: "Stalled run failed so the queue can move",
+    event: "run_queue_unstuck",
+    reason: "stalled_run",
+    agentId: t.readConfigOrNull()?.id,
+    runId: running.id,
+    queuedRunId: oldestQueued.id,
+    noProgressMs: now - lastProgressAt,
+  });
+  await abortRuns(t, {
+    keepQueued: true,
+    failWith: {
+      code: "run_stalled",
+      message: `The run made no progress for ${minutes} minutes while newer messages waited, so it was stopped and they run now.`,
+    },
+  });
+  return running.id;
 }
 
 export function queueRunReport(t: Agent, runId: string, seq: number, event: string, at: number, error: unknown): void {
@@ -1204,7 +1335,7 @@ export async function getRunsWithPendingInputs(t: Agent): Promise<RunRecord[]> {
   return rows.map((row) => materializeRunRecord(t, row.run_id));
 }
 
-export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; supersedeInputs?: boolean }): Promise<{
+export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; supersedeInputs?: boolean; failWith?: { code: string; message: string } }): Promise<{
     aborted: true;
     cancelledRunIds: string[];
   }> {
