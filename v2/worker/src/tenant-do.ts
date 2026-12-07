@@ -22,6 +22,8 @@ import * as agents from "./tenant/agents.ts";
 import * as channels from "./tenant/channels.ts";
 import * as cmaEndpoints from "./tenant/cma-webhooks.ts";
 import * as compat from "./tenant/compat.ts";
+import * as members from "./tenant/team-members.ts";
+import type { MemberRevision, MembershipChange } from "./teams.ts";
 import * as keys from "./tenant/keys.ts";
 import * as ledger from "./tenant/ledger.ts";
 import * as ops from "./tenant/ops.ts";
@@ -143,7 +145,20 @@ export class TenantDO extends DurableObject<Env> {
   assertModelCostResolved(model: string): Promise<void> { return ledger.assertModelCostResolved(tenant(this), model); }
   listPendingCosts(): ReturnType<typeof ledger.listPendingCosts> { return ledger.listPendingCosts(tenant(this)); }
   operatorResolvePendingCost(input: Parameters<typeof ledger.operatorResolvePendingCost>[1]): ReturnType<typeof ledger.operatorResolvePendingCost> { return ledger.operatorResolvePendingCost(tenant(this), input); }
-  verifyApiKey(keyHash: string): Promise<{ tenantId: string; keyId: string; scopes: string[] } | null> { return keys.verifyApiKey(tenant(this), keyHash); }
+  async listMemberships(accountId: string) { return members.listMemberships(tenant(this), accountId); }
+  async listTeamMembers(tenantId: string) { return members.listTeamMembers(tenant(this), tenantId); }
+  async getMembership(tenantId: string, accountId: string) { return members.getMembership(tenant(this), tenantId, accountId); }
+  changeMembership(input: MembershipChange) { return members.changeMembership(tenant(this), input); }
+  async ackTeamSync(tenantId: string, accountId: string, rev: number) { return members.ackTeamSync(tenant(this), tenantId, accountId, rev); }
+  async getAccountNames(ids: string[]) { return members.getAccountNames(tenant(this), ids); }
+  applyMember(input: MemberRevision) { return keys.applyMember(tenant(this), input); }
+  async getMemberMirror(accountId: string) { return keys.getMemberMirror(tenant(this), accountId); }
+  createTeamApiKey(input: Parameters<typeof keys.insertApiKey>[1], memberGrant: boolean) {
+    return keys.createApiKey(tenant(this), input, memberGrant);
+  }
+  listVisibleTokens() { return keys.listApiKeys(tenant(this), true); }
+  async deleteVisibleToken(id: string, activeId?: string) { return keys.deleteVisibleToken(tenant(this), id, activeId); }
+  verifyApiKey(keyHash: string): Promise<VerifiedApiKey["auth"] | null> { return keys.verifyApiKey(tenant(this), keyHash); }
   verifyAgentToken(agentId: string, tokenHash: string): Promise<{ tenantId: string; agentId: string } | null> { return keys.verifyAgentToken(tenant(this), agentId, tokenHash); }
   createApiKey(input: Parameters<typeof keys.insertApiKey>[1]): Promise<ApiKeyView> { return keys.createApiKey(tenant(this), input); }
   ensureConsoleSessionKey(tenantId: string, name: string, credits: { initialStarterCreditUsd?: number; initialInfraCreditUsd?: number }): Promise<string> { return keys.ensureConsoleSessionKey(tenant(this), tenantId, name, credits); }

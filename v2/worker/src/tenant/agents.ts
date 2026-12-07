@@ -4,7 +4,7 @@ import type { Tenant } from "./context.ts";
 import { isRunReport, type RunReport } from "../pi/run-report-outbox.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { languageInput } from "../lib/language.ts";
-import { assertScope, canReceiveAgentToken } from "../lib/scopes.ts";
+import { tenantKeyAuth, assertScope, canReceiveAgentToken } from "../lib/scopes.ts";
 import { requestsDefaultModel, type PlatformBilling } from "../starter-credit.ts";
 import { assertModelNotRetired, concreteModelId, getProviderLookupCandidates } from "../model-ids.ts";
 import { foldAgentKey, prefixRangeEnd } from "../lib/agent-key-prefix.ts";
@@ -478,7 +478,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     if (!verifiedKey) {
       throw new ApiError(401, "unauthorized", "Invalid API key");
     }
-    const callerAuth: AuthContext = { kind: "tenant", ...verifiedKey.auth };
+    const callerAuth: AuthContext = tenantKeyAuth(verifiedKey.auth);
     assertScope(callerAuth, "agent:admin");
     if (params.preacquireRunId || typeof params.input.prompt === "string") {
       assertScope(callerAuth, "agent:run");
@@ -716,7 +716,7 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
   } else if (params.credKind === "tenant") {
     verifiedKey = verifyApiKeySync(t, profile, params.tokenHash ?? "");
     if (!verifiedKey) throw new ApiError(401, "unauthorized", "Invalid API key");
-    auth = { kind: "tenant", ...verifiedKey.auth };
+    auth = tenantKeyAuth(verifiedKey.auth);
     if (params.operation) {
       assertScope(auth, `agent:${params.operation}`);
     }

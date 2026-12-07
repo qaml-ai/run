@@ -5,6 +5,7 @@ import {
   sha256Hex,
 } from "./crypto.ts";
 import {
+  tenantKeyAuth,
   assertCanMintScopes,
   assertScope,
   canReceiveAgentToken,
@@ -122,12 +123,7 @@ export async function authenticateRequest(
     if (!verified) {
       throw new ApiError(401, "unauthorized", "Invalid API key");
     }
-    return {
-      kind: "tenant",
-      tenantId: verified.tenantId,
-      keyId: verified.keyId,
-      scopes: verified.scopes,
-    };
+    return tenantKeyAuth(verified);
   }
 
   const verified = await getTenantStub(env, creds.tenantId).verifyAgentToken(

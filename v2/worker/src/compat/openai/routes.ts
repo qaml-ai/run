@@ -9,6 +9,7 @@
  * `/v2` routes (`internal`), so admission, billing, concurrency slots and validation stay in one place. Reads use the
  * Durable Object stubs of the tenant's own objects. Nothing returned here includes MCP credentials.
  */
+import { storeIssuedKey } from "../../teams.ts";
 import { runStateReader } from "../run-state-reader.ts";
 import type { RunStateRead } from "../../agent/runs.ts";
 import { waitForAgentDeletion, type AgentDeletionStatus } from "../../agent-deletion.ts";
@@ -2749,7 +2750,8 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     if (request) {
       // The automation's own key: each fire creates its session as a request would, after this request's key is gone.
       const key = await mintTenantApiKey(ctx.auth.tenantId);
-      await ctx.tenant.createApiKey({ id: key.id, name: `openai-automation:${id}`, prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+      await storeIssuedKey(ctx.env, ctx.tenant, ctx.auth, { id: key.id, name: `openai-automation:${id}`, prefix: key.prefix, keyHash: key.keyHash,
+        scopes: ctx.auth.scopes });
       d.camel.keyId = key.id;
       d.camel.keySealed = await sealSecret(key.token, vaultSecret(ctx.env));
       await sealRequest(ctx, d, request);

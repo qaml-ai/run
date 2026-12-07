@@ -459,6 +459,7 @@ boot without that confirmation fails with `503 sandbox_policy_unconfirmed` (expe
 
 | Name | Default | What it does |
 | --- | --- | --- |
+| `TEAMS_ENABLED` | `false` | Set to `true` on the API Worker to enable Teams after the updated Durable Objects have rolled out |
 | `SIGNUP_MODE` | `open` | `open`, `oauth_only` or `invite`. Set it on the API Worker and the ingress, to the same value |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET` | none | Turnstile on password sign-up and sign-in, on both Workers (`TURNSTILE_SECRET` is a secret). Without both, challenges are skipped and the Worker logs `turnstile_unconfigured` |
 | `AUTH_RATE_LIMIT_ENABLED` | `true` | `false` turns off the sign-up and sign-in rate counters |

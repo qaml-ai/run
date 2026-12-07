@@ -25,6 +25,7 @@ export type RpcStub<T extends DurableObject<Env>> = DurableObjectStub<undefined>
 
 export interface Env {
   SIGNUP_GUARD_DO?: DurableObjectNamespace<SignupGuardDO>;
+  TEAMS_ENABLED?: string;
   SIGNUP_MODE?: "open" | "oauth_only" | "invite";
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET?: string;
@@ -238,6 +239,9 @@ export interface Env {
 export type AuthKind = "admin" | "tenant" | "oauth" | "agent";
 
 export interface AuthContext {
+  accountId?: string;
+  /** Pre-Teams keys could carry the literal scope "member". It had no implicit grants. */
+  legacyMemberScope?: true;
   kind: AuthKind;
   tenantId: string;
   keyId?: string;
@@ -754,11 +758,16 @@ export interface StartRunInput {
   channelWatch?: { channelId: string; tenantId: string; stream: boolean };
 }
 
+export function teamsEnabled(env: Pick<Env, "TEAMS_ENABLED">): boolean {
+  return env.TEAMS_ENABLED === "true";
+}
+
 export const CONSOLE_SESSION_KEY_NAME = "console-session";
+export const CONSOLE_MEMBER_KEY_NAME = "console-member";
 export const SCAN_LOGIN_SESSION_KEY_NAME = "scan-login-session";
 
 export function isConsoleSignInKeyName(name: string): boolean {
-  return name === CONSOLE_SESSION_KEY_NAME || name === SCAN_LOGIN_SESSION_KEY_NAME;
+  return name === CONSOLE_SESSION_KEY_NAME || name === SCAN_LOGIN_SESSION_KEY_NAME || name === CONSOLE_MEMBER_KEY_NAME;
 }
 
 export type SetupState = "skipped" | "done";

@@ -5,7 +5,8 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { assertNotManuallySuspended } from "../abuse-controls.ts";
 import { mintTenantApiKey, openSecret, sealSecret, vaultSecret } from "../crypto.ts";
 import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
-import { CONSOLE_SESSION_KEY_NAME, isConsoleSignInKeyName, type DeclaredModelSpec, type ProviderApiStyle, type ProviderCredentials } from "../types.ts";
+import type { MemberRevision } from "../teams.ts";
+import { ApiError, CONSOLE_MEMBER_KEY_NAME, CONSOLE_SESSION_KEY_NAME, isConsoleSignInKeyName, type DeclaredModelSpec, type ProviderApiStyle, type ProviderCredentials } from "../types.ts";
 import type { ApiKeyView, SealedProviderRow, TenantProfile, VerifiedApiKey } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
 import { neverInitialized } from "./runtime.ts";
@@ -15,8 +16,8 @@ export const LEGACY_CONSOLE_KEY_CUTOFF = Date.UTC(2026, 11, 2);
 
 export function activeApiKeySync(t: Tenant, column: "key_hash" | "id", value: string) {
   const row = t.ctx.storage.sql
-    .exec<{ id: string; name: string; prefix: string; scopes_json: string; created_at: number; last_used_at: number | null }>(
-      `SELECT id, name, prefix, scopes_json, created_at, last_used_at FROM api_keys WHERE ${column} = ?1 LIMIT 1`,
+    .exec<{ id: string; name: string; prefix: string; account_id: string | null; scopes_json: string; created_at: number; last_used_at: number | null }>(
+      `SELECT id, name, prefix, account_id, scopes_json, created_at, last_used_at FROM api_keys WHERE ${column} = ?1 LIMIT 1`,
       value,
     )
     .toArray()[0];
@@ -31,7 +32,7 @@ export function activeApiKeySync(t: Tenant, column: "key_hash" | "id", value: st
     // Unreadable scopes fall back below, as verification always has.
   }
   // A key stored without usable scopes is a full-access key: the same rule for authentication and for the cap write.
-  return { id: row.id, name: row.name, createdAt: row.created_at, prefix: row.prefix, lastUsedAt: row.last_used_at, scopes: scopes.length ? scopes : ["*"] };
+  return { accountId: row.account_id, id: row.id, name: row.name, createdAt: row.created_at, prefix: row.prefix, lastUsedAt: row.last_used_at, scopes: scopes.length ? scopes : ["*"] };
 }
 
 export function verifyApiKeySync(t: Tenant, profile: TenantProfile, keyHash: string): VerifiedApiKey | null {
@@ -57,13 +58,18 @@ export function verifyApiKeySync(t: Tenant, profile: TenantProfile, keyHash: str
   }
 
   return {
-    auth: { tenantId: profile.id, keyId: row.id, scopes: row.scopes },
-    isConsoleSignInKey: isConsoleSignInKeyName(row.name),
+    auth: {
+      tenantId: profile.id, keyId: row.id, scopes: row.scopes,
+      ...(row.accountId && { accountId: row.accountId }),
+      ...(row.scopes.includes("member") && (row.accountId || t.ctx.storage.sql.exec(
+        "SELECT 1 FROM tenant_kv WHERE k=?", `member_scope:${row.id}`).toArray().length) && { memberGrant: true as const }),
+    },
+    isConsoleSignInKey: isConsoleSignInKeyName(row.name) && (row.name !== CONSOLE_MEMBER_KEY_NAME || !!row.accountId),
     isLegacyConsoleKeyCandidate: row.name === "default" && row.createdAt === profile.createdAt && profile.createdAt < LEGACY_CONSOLE_KEY_CUTOFF,
   };
 }
 
-export async function verifyApiKey(t: Tenant, keyHash: string): Promise<{ tenantId: string; keyId: string; scopes: string[] } | null> {
+export async function verifyApiKey(t: Tenant, keyHash: string): Promise<VerifiedApiKey["auth"] | null> {
   if (neverInitialized(t)) return null;
   const profile = readProfileOrNull(t);
   if (!profile) return null;
@@ -100,17 +106,19 @@ export function insertApiKey(t: Tenant, input: {
     prefix: string;
     keyHash: string;
     scopes: string[];
+    createdByAccountId?: string;
   }): ApiKeyView {
   const createdAt = Date.now();
   t.ctx.storage.sql.exec(
-    `INSERT INTO api_keys (id, name, prefix, key_hash, scopes_json, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+    `INSERT INTO api_keys (id, name, prefix, key_hash, scopes_json, created_at, created_by_account_id)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
     input.id,
     input.name,
     input.prefix,
     input.keyHash,
     JSON.stringify(input.scopes),
     createdAt,
+    input.createdByAccountId ?? null,
   );
   return {
     id: input.id,
@@ -122,11 +130,72 @@ export function insertApiKey(t: Tenant, input: {
   };
 }
 
-export async function createApiKey(t: Tenant, input: Parameters<typeof insertApiKey>[1]): Promise<ApiKeyView> {
+export async function createApiKey(t: Tenant, input: Parameters<typeof insertApiKey>[1], memberGrant = false): Promise<ApiKeyView> {
   requireProfile(t);
-  const key = insertApiKey(t, input);
+  const key = t.ctx.storage.transactionSync(() => {
+    const created = insertApiKey(t, input);
+    if (memberGrant && input.scopes.includes("member")) {
+      t.ctx.storage.sql.exec("INSERT INTO tenant_kv (k, v) VALUES (?, '1')", `member_scope:${input.id}`);
+    }
+    return created;
+  });
   t.lastKeyTouchAt.set(input.id, key.createdAt);
   return key;
+}
+
+type MirrorRow = MemberRevision & { keyId: string | null; sealed: string | null };
+
+function mirrorRow(t: Tenant, accountId: string): MirrorRow | null {
+  return t.ctx.storage.sql.exec<MirrorRow>(`SELECT account_id AS accountId, role, rev, key_id AS keyId, key_sealed AS sealed
+    FROM team_members WHERE account_id=?`, accountId).toArray()[0] ?? null;
+}
+
+export function getMemberMirror(t: Tenant, accountId: string): MemberRevision | null {
+  requireProfile(t);
+  const row = mirrorRow(t, accountId);
+  return row && { accountId, role: row.role, rev: row.rev };
+}
+
+export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRevision) {
+  const tenantId = requireProfile(t).id;
+  const sql = t.ctx.storage.sql;
+  const before = mirrorRow(t, accountId);
+  // Crypto yields. Recheck the revision and key inside the transaction before using this candidate.
+  const needsFresh = role !== "removed" && (!before || (rev > before.rev && (!before.keyId || rev > before.rev + 1)));
+  const candidate = needsFresh ? await mintTenantApiKey(tenantId) : null;
+  const candidateSealed = candidate && await sealSecret(candidate.token, vaultSecret(t.env));
+  const result = t.ctx.storage.transactionSync(() => {
+    const current = mirrorRow(t, accountId);
+    if (current && current.rev >= rev) {
+      return { status: "stale" as const, rev: current.rev,
+        sealed: current.rev === rev && current.role === role ? current.sealed : null };
+    }
+    let keyId = current?.keyId ?? null;
+    let sealed = current?.sealed ?? null;
+    // A skipped revision may have removed the account before it rejoined. Retire the old session in that case.
+    if (role === "removed" || (current && rev > current.rev + 1)) {
+      if (keyId) sql.exec("DELETE FROM api_keys WHERE id=? AND account_id=?", keyId, accountId);
+      keyId = null;
+      sealed = null;
+    }
+    if (role !== "removed") {
+      const scopes = JSON.stringify([role === "admin" ? "*" : "member"]);
+      if (keyId) {
+        sql.exec("UPDATE api_keys SET scopes_json=? WHERE id=? AND account_id=?", scopes, keyId, accountId);
+      } else {
+        if (!candidate || !candidateSealed) throw new Error("Missing candidate console key");
+        keyId = candidate.id;
+        sealed = candidateSealed;
+        sql.exec(`INSERT INTO api_keys (id, name, prefix, key_hash, scopes_json, created_at, account_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`, keyId, CONSOLE_MEMBER_KEY_NAME, candidate.prefix, candidate.keyHash, scopes, Date.now(), accountId);
+      }
+    }
+    sql.exec(`INSERT INTO team_members (account_id, role, rev, key_id, key_sealed, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(account_id) DO UPDATE SET role=excluded.role, rev=excluded.rev, key_id=excluded.key_id,
+      key_sealed=excluded.key_sealed, updated_at=excluded.updated_at`, accountId, role, rev, keyId, sealed, Date.now());
+    return { status: "applied" as const, rev, sealed };
+  });
+  return { status: result.status, rev: result.rev, apiKey: result.sealed ? await openSecret(result.sealed, vaultSecret(t.env)) : null };
 }
 
 /** A dedicated object per tenant serializes signups and rotations while both the account
@@ -160,7 +229,10 @@ export async function ensureConsoleSessionKey(t: Tenant, tenantId: string, name:
   });
 }
 
-export async function listApiKeys(t: Tenant): Promise<ApiKeyView[]> {
+// Internal console-session repair still needs the full key list.
+const visibleToken = "account_id IS NULL AND name NOT IN ('console-session', 'scan-login-session')";
+
+export async function listApiKeys(t: Tenant, visibleOnly = false): Promise<ApiKeyView[]> {
   requireProfile(t);
   const rows = t.ctx.storage.sql
     .exec<{
@@ -170,7 +242,9 @@ export async function listApiKeys(t: Tenant): Promise<ApiKeyView[]> {
       scopes_json: string;
       created_at: number;
       last_used_at: number | null;
-    }>(`SELECT id, name, prefix, scopes_json, created_at, last_used_at FROM api_keys ORDER BY created_at DESC`)
+      created_by_account_id: string | null;
+    }>(`SELECT id, name, prefix, scopes_json, created_at, last_used_at, created_by_account_id
+      FROM api_keys ${visibleOnly ? `WHERE ${visibleToken}` : ""} ORDER BY created_at DESC`)
     .toArray();
   return rows.map((r) => ({
     id: r.id,
@@ -179,17 +253,29 @@ export async function listApiKeys(t: Tenant): Promise<ApiKeyView[]> {
     scopes: JSON.parse(r.scopes_json) as string[],
     createdAt: r.created_at,
     lastUsedAt: r.last_used_at,
+    createdBy: r.created_by_account_id ? { accountId: r.created_by_account_id, name: null } : null,
   }));
+}
+
+export function deleteVisibleToken(t: Tenant, id: string, activeId?: string): boolean {
+  requireProfile(t);
+  if (id === activeId && t.ctx.storage.sql.exec(`SELECT 1 FROM api_keys WHERE id=? AND ${visibleToken}`, id).toArray().length) {
+    throw new ApiError(409, "cannot_revoke_active_key", "Cannot revoke the API key authenticating this request.");
+  }
+  return deleteKeyRow(t, id, true);
+}
+
+function deleteKeyRow(t: Tenant, id: string, visibleOnly: boolean): boolean {
+  return t.ctx.storage.transactionSync(() => {
+    const removed = t.ctx.storage.sql.exec(`DELETE FROM api_keys WHERE id=? ${visibleOnly ? `AND ${visibleToken}` : ""}`, id).rowsWritten;
+    if (removed) t.ctx.storage.sql.exec("DELETE FROM tenant_kv WHERE k=?", `member_scope:${id}`);
+    return removed > 0;
+  });
 }
 
 export async function deleteApiKey(t: Tenant, keyId: string): Promise<boolean> {
   requireProfile(t);
-  const existing = t.ctx.storage.sql
-    .exec<{ id: string }>(`SELECT id FROM api_keys WHERE id = ?1 LIMIT 1`, keyId)
-    .toArray();
-  if (existing.length === 0) return false;
-  t.ctx.storage.sql.exec(`DELETE FROM api_keys WHERE id = ?1`, keyId);
-  return true;
+  return deleteKeyRow(t, keyId, false);
 }
 
 // ---- 2. Provider Keys ----

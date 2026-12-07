@@ -1079,6 +1079,16 @@
       "note": "Tests only; ignored in production"
     },
     {
+      "name": "TEAMS_ENABLED",
+      "kind": "var",
+      "workers": ["api"],
+      "required": "optional",
+      "feature": "teams",
+      "default": "false",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Set to true to enable Teams after the Durable Object rollout"
+    },
+    {
       "name": "SIGNUP_MODE",
       "kind": "var",
       "workers": [

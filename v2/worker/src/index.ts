@@ -31,7 +31,7 @@ import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
-import { API_ERROR_CODES, apiError, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
+import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
@@ -130,6 +130,7 @@ import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { registerAutomationInternalFetch } from "./compat/openai/automation-workflow.ts";
 import { concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
+import { storeIssuedKey, teamRpc } from "./teams.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
 import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
@@ -167,6 +168,7 @@ import {
   errorResponse,
   extractApiError,
   isConsoleSignInKeyName,
+  teamsEnabled,
   normalizeCompactOnIdleConfig,
   toApiErrorResponse,
   type AgentUpsertInput,
@@ -466,7 +468,7 @@ app.post("/v2/tokens", tenantRoute(["tokens:write", "admin"], { disallowOAuth: t
   const body = await readOptionalJson<{ name?: string; scopes?: unknown }>(c);
   let scopes: string[];
   if (body.scopes === undefined || (Array.isArray(body.scopes) && body.scopes.length === 0)) {
-    scopes = ["*"];
+    scopes = !auth.legacyMemberScope && auth.scopes.includes("member") && !auth.scopes.includes("*") ? ["member"] : ["*"];
   } else if (
     Array.isArray(body.scopes) &&
     body.scopes.every((s): s is string => typeof s === "string" && s.trim().length > 0)
@@ -478,11 +480,14 @@ app.post("/v2/tokens", tenantRoute(["tokens:write", "admin"], { disallowOAuth: t
   assertCanMintScopes(auth, scopes);
   const name = body.name?.trim() || "api-key";
   // The TenantDO tells the console's own keys apart by these names (a console run is not a run from code, V2-L20).
-  if (isConsoleSignInKeyName(name)) {
+  if (name === "console-member" && teamsEnabled(c.env)) {
+    throw apiError("invalid_request", "The name 'console-member' is reserved for console sign-in keys");
+  }
+  if (name !== "console-member" && isConsoleSignInKeyName(name)) {
     throw new ApiError(400, "invalid_request", "`name` can't be 'console-session' or 'scan-login-session': those name the console's own sign-in keys");
   }
   const minted = await mintTenantApiKey(auth.tenantId);
-  const created = await getTenantStub(c.env, auth.tenantId).createApiKey({
+  const created = await storeIssuedKey(c.env, getTenantStub(c.env, auth.tenantId), auth, {
     id: minted.id,
     name,
     prefix: minted.prefix,
@@ -497,16 +502,34 @@ app.post("/v2/tokens", tenantRoute(["tokens:write", "admin"], { disallowOAuth: t
 }));
 
 app.get("/v2/tokens", tenantRoute(["tokens:read", "tokens:write", "admin"], { disallowOAuth: true }, async (c, auth) => {
-  const tokens = await getTenantStub(c.env, auth.tenantId).listApiKeys();
-  return c.json({ tokens: tokens.map((t) => ({ ...t, current: auth.kind === "tenant" && t.id === auth.keyId })) });
+  const tenant = getTenantStub(c.env, auth.tenantId);
+  const enabled = teamsEnabled(c.env);
+  const tokens = enabled ? await teamRpc(() => tenant.listVisibleTokens()) : await tenant.listApiKeys();
+  const ids = [...new Set(tokens.flatMap(t => t.createdBy ? [t.createdBy.accountId] : []))];
+  const names = enabled && ids.length
+    ? await teamRpc(() => getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).getAccountNames(ids)).catch(() => {
+      logEvent("team_token_creator_lookup_failed", { tenantId: auth.tenantId, accounts: ids.length });
+      return [];
+    })
+    : [];
+  const byId = new Map(names.map(row => [row.accountId, row.name]));
+  return c.json({ tokens: tokens.map(t => ({
+    ...t, createdBy: t.createdBy ? { accountId: t.createdBy.accountId, name: byId.get(t.createdBy.accountId) ?? null } : null,
+    current: auth.kind === "tenant" && t.id === auth.keyId,
+  })) });
 }));
 
 app.delete("/v2/tokens/:id", tenantRoute(["tokens:write", "admin"], { disallowOAuth: true }, async (c, auth) => {
   const id = param(c, "id");
+  const tenant = getTenantStub(c.env, auth.tenantId);
+  if (teamsEnabled(c.env)) {
+    if (!await teamRpc(() => tenant.deleteVisibleToken(id, auth.keyId))) throw apiError("not_found", `Token '${id}' not found`);
+    return c.json({ deleted: true });
+  }
   if (auth.kind === "tenant" && auth.keyId === id) {
     throw new ApiError(409, "cannot_revoke_active_key", "Cannot revoke the API key authenticating this request.");
   }
-  if (!(await getTenantStub(c.env, auth.tenantId).deleteApiKey(id))) {
+  if (!(await tenant.deleteApiKey(id))) {
     throw new ApiError(404, "not_found", `Token '${id}' not found`);
   }
   return c.json({ deleted: true });
