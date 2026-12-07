@@ -236,12 +236,21 @@ interface TurnRow extends Record<string, unknown> {
   up_to: number | null;
 }
 
-export async function historySearch(
+export interface HistorySearchHit {
+  position: number;
+  runId: string | null;
+  role: HistoryRole;
+  createdAt: number;
+  score: number;
+  snippet: string;
+}
+
+export async function historySearchStructured(
   sql: HistorySql,
   args: Record<string, unknown>,
   read: HistoryDocReader,
   coverage: HistoryCoverage,
-): Promise<string> {
+): Promise<{ hits: HistorySearchHit[]; coverage: HistoryCoverage }> {
   const query = typeof args.query === "string" ? args.query : "";
   const terms = searchTerms(query);
   if (terms.length === 0) throw new HistoryToolError("`query` has no searchable words");
@@ -275,19 +284,37 @@ export async function historySearch(
      ORDER BY score LIMIT ?`,
     ...bind,
   ).toArray();
-  const head = coverageNote(coverage);
-  if (rows.length === 0) return `${head}No messages match ${JSON.stringify(query)}.`;
-  const texts = new Map<number, string>();
+  const hits: HistorySearchHit[] = [];
   for (const row of rows) {
-    const [doc] = await read({ minEntryId: Number(row.entry_id), maxEntryId: Number(row.entry_id), limit: 1 });
-    if (doc && doc.entryId === Number(row.entry_id)) texts.set(doc.entryId, doc.text);
+    const pos = Number(row.entry_id);
+    const [doc] = await read({ minEntryId: pos, maxEntryId: pos, limit: 1 });
+    const text = doc && doc.entryId === pos ? doc.text : undefined;
+    hits.push({
+      position: pos,
+      runId: row.run_id ?? null,
+      role: row.role,
+      createdAt: Number(row.created_at),
+      score: Number(row.score),
+      snippet: text === undefined ? "(message text unavailable)" : snippet(text, terms),
+    });
   }
-  const lines = rows.map((row, i) => {
-    const text = texts.get(Number(row.entry_id));
-    const body = text === undefined ? "(message text unavailable)" : snippet(text, terms);
-    return `${i + 1}. position ${row.entry_id} · ${row.role} · ${isoDate(Number(row.created_at))} · run ${row.run_id ?? "none"}\n   ${body}`;
-  });
-  return `${head}${rows.length} result${rows.length === 1 ? "" : "s"} for ${JSON.stringify(query)}, best first:\n${lines.join("\n")}`;
+  return { hits, coverage };
+}
+
+export async function historySearch(
+  sql: HistorySql,
+  args: Record<string, unknown>,
+  read: HistoryDocReader,
+  coverage: HistoryCoverage,
+): Promise<string> {
+  const query = typeof args.query === "string" ? args.query : "";
+  const { hits } = await historySearchStructured(sql, args, read, coverage);
+  const head = coverageNote(coverage);
+  if (hits.length === 0) return `${head}No messages match ${JSON.stringify(query)}.`;
+  const lines = hits.map(
+    (h, i) => `${i + 1}. position ${h.position} · ${h.role} · ${isoDate(h.createdAt)} · run ${h.runId ?? "none"}\n   ${h.snippet}`,
+  );
+  return `${head}${hits.length} result${hits.length === 1 ? "" : "s"} for ${JSON.stringify(query)}, best first:\n${lines.join("\n")}`;
 }
 
 export async function historyRead(

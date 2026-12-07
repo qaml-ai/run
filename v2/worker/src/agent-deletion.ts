@@ -76,8 +76,10 @@ export async function startAgentDeletion(
       `This agent's deletion is already under way with keepRepo=${record.keepRepo}; it cannot change`,
     );
   }
-  // Its channels turn off now, not when the index entry goes at the end (the agent already refuses their turns).
-  await getTenantStub(env, input.tenantId).disableAgentChannels(input.agentId);
+  // Its channels turn off and history-store memberships detach now, not only when the index entry goes at the end.
+  const tenantStub = getTenantStub(env, input.tenantId);
+  await tenantStub.disableAgentChannels(input.agentId);
+  await tenantStub.detachAgentHistoryStores(input.agentId);
   const params: AgentDeletionParams = {
     v: 1, tenantId: record.tenantId, agentId: record.agentId, agentKey: record.agentKey, requestedAt: record.requestedAt,
     // The object's record is the authority (a restart after a failure keeps the first choice); an object from before

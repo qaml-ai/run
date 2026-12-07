@@ -9,7 +9,7 @@ a local camelRun Worker on every CI run (`conformance/`).
 | API | SDK | Pass | Fail | Unsupported | Total | % |
 |---|---|---:|---:|---:|---:|---:|
 | Claude Managed Agents API | `@anthropic-ai/sdk` 1.17.0 | 152 | 0 | 48 | 200 | 76.0% |
-| OpenAI Agents API | `openai` 7.71.0 | 99 | 0 | 8 | 107 | 92.5% |
+| OpenAI Agents API | `openai` 7.71.0 | 107 | 0 | 0 | 107 | 100.0% |
 | Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.1.0 | 38 | 0 | 10 | 48 | 79.2% |
 
 ## How it is measured
@@ -98,7 +98,7 @@ The vendor's own API refuses these examples (its documented rules); camelRun ref
 
 ## OpenAI Agents API
 
-**99/107 cases pass (92.5%)**: 0 fail, 8 unsupported.
+**107/107 cases pass (100.0%)**: 0 fail, 0 unsupported.
 SDK `openai` 7.71.0; cases from [openai/openai-node](https://github.com/openai/openai-node) `tests/api-resources/beta/agents` at `v7.71.0` (`25a69e7b316d`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
@@ -109,8 +109,8 @@ SDK `openai` 7.71.0; cases from [openai/openai-node](https://github.com/openai/o
 | `environments` | 5 | 0 | 0 | 5 | 100.0% |
 | `environments.files` | 3 | 0 | 0 | 3 | 100.0% |
 | `environments.templates` | 8 | 0 | 0 | 8 | 100.0% |
-| `history_stores` | 0 | 0 | 6 | 6 | 0.0% |
-| `history_stores.sessions` | 0 | 0 | 2 | 2 | 0.0% |
+| `history_stores` | 6 | 0 | 0 | 6 | 100.0% |
+| `history_stores.sessions` | 2 | 0 | 0 | 2 | 100.0% |
 | `memory_stores` | 5 | 0 | 0 | 5 | 100.0% |
 | `memory_stores.notes` | 6 | 0 | 0 | 6 | 100.0% |
 | `sessions` | 8 | 0 | 0 | 8 | 100.0% |
@@ -129,7 +129,7 @@ None.
 
 ### Unsupported
 
-- OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet: 8 cases: `beta.agents.historyStores.create`, `beta.agents.historyStores.retrieve`, `beta.agents.historyStores.update`, `beta.agents.historyStores.list`, `beta.agents.historyStores.delete`, `beta.agents.historyStores.sessions.list`.
+None.
 
 ### Passing by refusing an invalid example
 
