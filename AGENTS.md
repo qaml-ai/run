@@ -40,8 +40,7 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   Managed Agents and OpenAI Agents facades, and spend limits with parallel delegates. CI runs it as its own job,
   "Onboarding (must pass)", which the `ci` gate requires. Any change touching auth, OAuth, MCP, signup, billing or
   spend limits runs it on the pool before the push and does not merge while it is red; never skip or loosen one of
-  its assertions to get a change in (a `todo` names the issue it waits for). `scripts/ci/onboarding-canary.mjs`
-  walks the same flows against production every hour (`.github/workflows/onboarding-canary.yml`).
+  its assertions to get a change in (a `todo` names the issue it waits for).
 - **Vendor conformance** (`conformance/`, `docs/compatibility.md`): the `@anthropic-ai/sdk` and `openai` SDKs' own
   generated tests, and Anthropic's Terraform provider acceptance tests, run against a local Worker. CI fails when a
   vendor's pass count drops below `conformance/baseline.json`; the baseline only goes up (`npm run check -- --raise`
