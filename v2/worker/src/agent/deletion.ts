@@ -2,6 +2,8 @@
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import { CamelFsClient } from "../camelfs.ts";
+import { cleanupAgentMemoryStoresOnDeletion, syncAgentMemoryStoreRefs } from "../memory-stores.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { readReservedLineage } from "./workspace.ts";
 import { emitRunFollowups } from "./followup.ts";
 import { runFollowupEnabled } from "../run-followup.ts";
@@ -9,6 +11,7 @@ import { flushAllSettlements, hasUnreconciledRuns, reconcileUnsettledRuns } from
 import { ApiError, extractApiError } from "../types.ts";
 import type { AgentDeletionRecord } from "../agent-deletion-record.ts";
 import { waitForAllBillableWork } from "./maintenance.ts";
+import { flushOutlivingWebhooks } from "./delivery.ts";
 import { releaseUnusedPreacquiredHint } from "./runs.ts";
 
 export function assertNotDeleting(t: Agent): void {
@@ -115,6 +118,8 @@ export async function deletionCloseSessions(t: Agent): Promise<{ v: 1; cancelled
   t.ensureSql();
   const { cancelledRunIds } = await t.abortRuns();
   await t.ensurePiEngine().browserSessions().closeAll("agent_deleted");
+  // Ensure any outlivesAgent webhook raised while closing sessions is durably persisted before returning.
+  await flushOutlivingWebhooks(t);
   return { v: 1, cancelledRunIds };
 }
 
@@ -210,6 +215,28 @@ export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }>
     t.piEngine = null;
   }
   await flushOwedSettlements(t);
+  await flushOutlivingWebhooks(t);
+  const cfgBeforeWipe = t.readConfigOrNull();
+  if (cfgBeforeWipe) {
+    const attachedIds = (cfgBeforeWipe.memoryStores ?? []).map((b) => b.storeId);
+    if (record.keepRepo === true) {
+      // Keep the agent's default memory store when keepRepo is requested, but drop this agent's own attachment refs.
+      if (attachedIds.length > 0) {
+        await syncAgentMemoryStoreRefs(
+          { env: t.env, tenantId: cfgBeforeWipe.tenantId, tenant: getTenantStub(t.env, cfgBeforeWipe.tenantId) },
+          cfgBeforeWipe.id,
+          attachedIds,
+          [],
+        );
+      }
+    } else {
+      await cleanupAgentMemoryStoresOnDeletion(
+        { env: t.env, tenantId: cfgBeforeWipe.tenantId, tenant: getTenantStub(t.env, cfgBeforeWipe.tenantId) },
+        cfgBeforeWipe.id,
+        attachedIds,
+      );
+    }
+  }
   await deleteUnrecordedLineage(t);
   await t.alarmJobs.clearAlarm();
   await t.ctx.storage.deleteAll();
@@ -242,6 +269,7 @@ export function resetAfterWipe(t: Agent): void {
   t.eventSeqLoaded = false;
   t.ephemeralEvents = [];
   t.lastRunActivityAt.clear();
+  t.outlivingWebhookWork.clear();
   t.sqlReady = false;
 }
 

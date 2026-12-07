@@ -388,4 +388,85 @@ describe("Core memory stores (v2 API, agent tools, CMA and OpenAI views)", () =>
     }
     assert.equal(found, true, "OpenAI session memory tool write should persist to core memory store");
   });
+
+  it("unifies core and OpenAI memory size cap at 256 KiB while enforcing 100 KB at the CMA boundary", async () => {
+    const storeRes = await req("/v2/memory-stores", {
+      method: "POST",
+      body: JSON.stringify({ name: "Large Notes" }),
+    });
+    assert.equal(storeRes.status, 201);
+    const storeId = storeRes.body.store.id as string;
+
+    // 200 KiB note written via OpenAI view succeeds and is readable via v2, OpenAI, and CMA!
+    const large200k = "a".repeat(200 * 1024);
+    const oaiNote = await oai(`/agents/memory_stores/${storeId}/notes`, {
+      method: "POST",
+      body: JSON.stringify({ path: "/large-openai.md", content: large200k }),
+    });
+    assert.equal(oaiNote.status, 200, JSON.stringify(oaiNote.body));
+    assert.equal(oaiNote.body.content.length, 200 * 1024);
+
+    // Readable via native v2 and CMA
+    const v2Note = await req(`/v2/memory-stores/${storeId}/memories/${oaiNote.body.id}?includeContent=true`);
+    assert.equal(v2Note.status, 200);
+    assert.equal(v2Note.body.memory.content.length, 200 * 1024);
+
+    const cmaRead = await cma(`/v1/memory_stores/${storeId}/memories/${oaiNote.body.id}`);
+    assert.equal(cmaRead.status, 200);
+    assert.equal(cmaRead.body.content.length, 200 * 1024);
+
+    // Core v2 API and agent memory_write tool both accept 200 KiB notes (never drop valid OpenAI notes)
+    const v2Large = await req(`/v2/memory-stores/${storeId}/memories`, {
+      method: "POST",
+      body: JSON.stringify({ path: "/large-v2.md", content: "b".repeat(200 * 1024) }),
+    });
+    assert.equal(v2Large.status, 201, JSON.stringify(v2Large.body));
+
+    const agentUpsert = await req("/v2/agents/mem-large-agent", {
+      method: "PUT",
+      body: JSON.stringify({
+        model: "mock/default",
+        instructions: "Write large notes.",
+        memoryStores: [{ storeId, access: "read_write" }],
+      }),
+    });
+    assert.equal(agentUpsert.status, 201);
+    const toolRun = await req("/v2/agents/mem-large-agent/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        prompt: `[CALL:memory_write {"path":"/large-tool.md","content":"${"c".repeat(180 * 1024)}"}]`,
+        wait: true,
+      }),
+    });
+    assert.equal(toolRun.status, 200);
+    const listAfterTool = await req(`/v2/memory-stores/${storeId}/memories?includeContent=true`);
+    const toolMem = listAfterTool.body.memories.find((m: any) => m.path === "/large-tool.md");
+    assert.equal(toolMem?.content?.length, 180 * 1024);
+
+    // Core and OpenAI both reject notes exceeding 256 KiB
+    const over256k = "z".repeat(256 * 1024 + 1);
+    assert.equal(
+      (await req(`/v2/memory-stores/${storeId}/memories`, {
+        method: "POST",
+        body: JSON.stringify({ path: "/too-big-v2.md", content: over256k }),
+      })).status,
+      400,
+    );
+    assert.equal(
+      (await oai(`/agents/memory_stores/${storeId}/notes`, {
+        method: "POST",
+        body: JSON.stringify({ path: "/too-big-oai.md", content: over256k }),
+      })).status,
+      400,
+    );
+
+    // CMA boundary still enforces Managed Agents' 100 KB (102,400-byte) cap on CMA writes
+    const over100k = "m".repeat(102_401);
+    const cmaRejected = await cma(`/v1/memory_stores/${storeId}/memories`, {
+      method: "POST",
+      body: JSON.stringify({ path: "/too-big-cma.md", content: over100k }),
+    });
+    assert.equal(cmaRejected.status, 400);
+    assert.match(JSON.stringify(cmaRejected.body), /102400 bytes/);
+  });
 });

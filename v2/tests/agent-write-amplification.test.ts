@@ -147,8 +147,9 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
   await new Promise((r) => setTimeout(r, 1_500));
 
   const counters = await fixture<Counters>("counters");
+  const tableSnapshot = await fixture<{ databaseSize: number; tables: Record<string, { rows: number; bytes: number }> }>("tables");
   console.log("rows written for one run with a tool call and %d streamed chunks: %j", STREAM_CHUNKS, counters);
-  console.log("table sizes after two runs: %j", await fixture("tables"));
+  console.log("table sizes after two runs: %j", tableSnapshot);
   const runRow = await fixture<{ status: string; text: string }>("run", `?runId=${run.id}`);
   assert.equal(runRow.status, "completed");
   assert.equal(runRow.text.trim(), expectedText);
@@ -163,8 +164,11 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
   assert.ok((counters.byTable.camelrun_alarm_jobs ?? 0) <= 12, `job row writes: ${counters.byTable.camelrun_alarm_jobs}`);
   // Whole run including pi-durable's own tables (pi_tasks alone is ~84 of these: one status change
   // per step across five indexes). A regression that writes per chunk would add ~100 here.
-  // No webhook configured: a run enqueues no outbox rows at all (and arms no alarm for them).
-  assert.equal(counters.byTable.app_webhook_deliveries ?? 0, 0, `outbox rows without a destination: ${JSON.stringify(counters.byTable)}`);
+  // Durable outbox: rows are written synchronously before target lookup and drained cleanly without sending
+  // when no webhook is configured.
+  assert.ok((counters.byTable.app_webhook_deliveries ?? 0) <= 6, `outbox row writes without a destination: ${JSON.stringify(counters.byTable)}`);
+  assert.equal(tableSnapshot.tables.app_webhook_deliveries?.rows ?? 0, 0, `outbox rows must drain cleanly: ${JSON.stringify(tableSnapshot.tables.app_webhook_deliveries)}`);
+  assert.equal(hookRequests.length, 0, "no webhook HTTP request should be sent without a destination");
 
   // With a destination the event is still delivered (at least once).
   await camel.webhooks.create({ url: `${providerUrl}/hook`, events: ["*"] });

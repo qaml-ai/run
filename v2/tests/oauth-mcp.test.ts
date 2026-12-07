@@ -413,21 +413,6 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   assert.equal(tokens.token_type, "Bearer");
   assert.equal(tokens.expires_in, 3600);
 
-  // Replaying the consumed auth code MUST fail
-  const replayCodeRes = await ingressFetch("/oauth/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "authorization_code",
-      client_id: client.client_id,
-      code: authCode,
-      redirect_uri: redirectUri,
-      code_verifier: codeVerifier,
-    }).toString(),
-  });
-  assert.equal(replayCodeRes.status, 400);
-  assert.equal(((await replayCodeRes.json()) as { error: string }).error, "invalid_grant");
-
   // 7. Call POST /mcp with Bearer aro_... -> initialize, whoami, upsert_agent, send_message, per-agent MCP
   const postMcp = (path: string, payload: unknown, token: string) =>
     ingressFetch(path, {
@@ -644,6 +629,21 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   });
   assert.equal(deadRefresh.status, 400);
   assert.equal(((await deadRefresh.json()) as { error: string }).error, "invalid_grant");
+
+  // Replaying the consumed auth code MUST fail (a replay also revokes the grant, so it runs after the grant's tokens are used)
+  const replayCodeRes = await ingressFetch("/oauth/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      client_id: client.client_id,
+      code: authCode,
+      redirect_uri: redirectUri,
+      code_verifier: codeVerifier,
+    }).toString(),
+  });
+  assert.equal(replayCodeRes.status, 400);
+  assert.equal(((await replayCodeRes.json()) as { error: string }).error, "invalid_grant");
 
   // Active mcp_clients is now empty after revocation
   const detailAfterRevoke = (await (

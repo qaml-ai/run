@@ -71,6 +71,8 @@ export interface SessionRow {
   connectedMs?: number;
   /** When the current connection span started, or null while not connected. */
   connectedSince?: number | null;
+  /** When the owning run settled (ephemeral sessions only): reap closes it immediately instead of waiting for `idleMs`. */
+  runSettledAt?: number | null;
 }
 
 type Row = {
@@ -101,6 +103,7 @@ type Row = {
   active_ms?: number | null;
   connected_ms?: number | null;
   connected_since?: number | null;
+  run_settled_at?: number | null;
 };
 
 /** Closed rows are kept this long (for `browser_sessions` and late billing), then deleted. */
@@ -143,7 +146,8 @@ export class BrowserSessionStore {
         usd_per_hour REAL,
         active_ms INTEGER NOT NULL DEFAULT 0,
         connected_ms INTEGER NOT NULL DEFAULT 0,
-        connected_since INTEGER
+        connected_since INTEGER,
+        run_settled_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS browser_sessions_status ON browser_sessions (status, last_used_at);
       CREATE TABLE IF NOT EXISTS browser_profiles (
@@ -176,6 +180,7 @@ export class BrowserSessionStore {
     if (!columns.some((c) => c.name === "active_ms")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN active_ms INTEGER NOT NULL DEFAULT 0");
     if (!columns.some((c) => c.name === "connected_ms")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN connected_ms INTEGER NOT NULL DEFAULT 0");
     if (!columns.some((c) => c.name === "connected_since")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN connected_since INTEGER");
+    if (!columns.some((c) => c.name === "run_settled_at")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN run_settled_at INTEGER");
     this.ready = true;
   }
 
@@ -208,6 +213,7 @@ export class BrowserSessionStore {
       activeMs: Number(r.active_ms ?? 0),
       connectedMs: Number(r.connected_ms ?? 0),
       connectedSince: typeof r.connected_since === "number" ? r.connected_since : null,
+      runSettledAt: typeof r.run_settled_at === "number" ? r.run_settled_at : null,
     };
   }
 
@@ -216,13 +222,13 @@ export class BrowserSessionStore {
     this.sql.exec(
       `INSERT INTO browser_sessions (id, provider, engine, remote_id, status, ephemeral, run_id, profile, emulation_json, target_id, url, title,
         idle_ms, created_at, acquired_at, last_used_at, closed_at, close_reason, sealed_state, snapshot_json, cleanup_json, ref_floor, usage_identity_json,
-        usd_per_hour, active_ms, connected_ms, connected_since)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)`,
+        usd_per_hour, active_ms, connected_ms, connected_since, run_settled_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)`,
       s.id, s.provider, s.engine, s.remoteId, s.status, s.ephemeral ? 1 : 0, s.runId, s.profile, JSON.stringify(s.emulation),
       s.targetId, s.url, s.title, s.idleMs, s.createdAt, s.acquiredAt, s.lastUsedAt, s.closedAt, s.closeReason, s.sealedState,
       s.snapshot ? JSON.stringify(s.snapshot) : null, s.cleanup.length ? JSON.stringify(s.cleanup) : null, s.refFloor,
       s.usageIdentity ? JSON.stringify(s.usageIdentity) : null,
-      s.usdPerHour ?? null, s.activeMs ?? 0, s.connectedMs ?? 0, s.connectedSince ?? null,
+      s.usdPerHour ?? null, s.activeMs ?? 0, s.connectedMs ?? 0, s.connectedSince ?? null, s.runSettledAt ?? null,
     );
   }
 
@@ -298,14 +304,33 @@ export class BrowserSessionStore {
     );
   }
 
+  /** Marks open ephemeral sessions of `runId` for immediate reap; returns how many open sessions matched. */
+  markRunSettled(runId: string, now: number): number {
+    this.ensure();
+    return this.sql.exec(
+      `UPDATE browser_sessions SET run_settled_at = COALESCE(run_settled_at, ?1)
+       WHERE status = 'open' AND ephemeral = 1 AND run_id = ?2`,
+      now,
+      runId,
+    ).rowsWritten;
+  }
+
   /**
-   * The earliest time an open session goes idle or reaches its maximum lifetime (`maxLifetimeMs` after it opened), a
-   * pending bill is due, or a closed row expires.
+   * The earliest time an open session is due to close (owning run settled, idle timeout, or maximum lifetime
+   * `maxLifetimeMs` after it opened), a pending bill is due, or a closed row expires.
    */
   nextDueAt(maxLifetimeMs = Number.MAX_SAFE_INTEGER): number | null {
     this.ensure();
     const idle = this.sql
-      .exec<{ due: number | null }>(`SELECT MIN(MIN(last_used_at + idle_ms, created_at + ?1)) AS due FROM browser_sessions WHERE status = 'open'`, maxLifetimeMs)
+      .exec<{ due: number | null }>(
+        `SELECT MIN(
+           CASE
+             WHEN run_settled_at IS NOT NULL THEN MIN(run_settled_at, last_used_at + idle_ms, created_at + ?1)
+             ELSE MIN(last_used_at + idle_ms, created_at + ?1)
+           END
+         ) AS due FROM browser_sessions WHERE status = 'open'`,
+        maxLifetimeMs,
+      )
       .one().due;
     const bill = this.sql.exec<{ due: number | null }>(`SELECT MIN(due_at) AS due FROM browser_pending_bills`).one().due;
     const expire = this.sql

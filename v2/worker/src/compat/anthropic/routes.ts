@@ -34,7 +34,7 @@ import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
 import { routePath } from "hono/route";
 import { getAgentStub, type WorkspaceSetupResult } from "../../agent/shared.ts";
-import { startPreparedRun } from "../../agent-run-start.ts";
+import { releasePreacquiredSlot, startPreparedRun } from "../../agent-run-start.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
 import { randomId } from "../../crypto.ts";
 import { recordCamelRunAnalytics } from "../../analytics.ts";
@@ -57,6 +57,7 @@ import {
   type NetworkPolicy,
 } from "../../lib/network-policy.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, parseUserContent, type StoredImage } from "./content.ts";
+import { registerCmaDreamRoutes } from "./dreams.ts";
 import { deleteFile, isExpired, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresIn, publishSessionOutputs, putFile, putMountedCopy, readFileBytes, readOutputBytes, validateFilename, type FileDoc } from "./files.ts";
 import { CompatError, errorResponse, invalid, newRequestId, NOT_SUPPORTED_PREFIX, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
 import { noteCompatError, noteCompatTenant, recordCompatRequest, ROUTE_NOT_FOUND_CODE } from "../request-analytics.ts";
@@ -135,7 +136,7 @@ import {
 } from "./multiagent.ts";
 import * as memory from "./memory.ts";
 import * as github from "./github.ts";
-import { emitCmaWebhooksLater, type CmaWebhookEvent } from "./webhook-events.ts";
+import { emitCmaWebhooks, type CmaWebhookEvent } from "./webhook-events.ts";
 import { registerCmaWebhookRoutes } from "./webhook-routes.ts";
 import { getModel, listModels, organizationIdFor, ORGANIZATION_HEADER, WORKSPACE_HEADER, workspaceIdFor } from "./identity.ts";
 import { archiveAgentDeployments, registerDeploymentRoutes } from "./deployments.ts";
@@ -1172,14 +1173,16 @@ async function authorizeSession(
   try {
     return { doc: sessionDoc(authorized.docs[0], unwrap(id)), authorized };
   } catch (err) {
-    releasePreparedSlot(cma, authorized, run?.preacquireRunId);
+    await releasePreparedSlot(cma, authorized, run?.preacquireRunId, "authorize_session_failed");
     throw err;
   }
 }
 
 /** A slot `compatAuthorize` took for a run that will not start. */
-function releasePreparedSlot(cma: Cma, authorized: Authorized, runId: string | undefined): void {
-  if (authorized.run?.slotAcquired && runId) cma.exec.waitUntil(cma.tenant.releaseSlot(runId).catch(() => {}));
+async function releasePreparedSlot(cma: Cma, authorized: Authorized, runId: string | undefined, reason: string): Promise<void> {
+  if (authorized.run?.slotAcquired && runId) {
+    await releasePreacquiredSlot(cma.tenant, runId, { tenantId: cma.auth.tenantId, reason });
+  }
 }
 
 async function saveSession(cma: Cma, doc: SessionDoc): Promise<void> {
@@ -1470,7 +1473,10 @@ async function sendEvents(cma: Cma, doc: SessionDoc, events: unknown, runIds: st
   } finally {
     // The first event was refused before it used its prepared run (a bad prompt, for one): free its slot.
     if (unused?.run.slotAcquired && unused.preacquireRunId) {
-      cma.exec.waitUntil(cma.tenant.releaseSlot(unused.preacquireRunId).catch(() => {}));
+      await releasePreacquiredSlot(cma.tenant, unused.preacquireRunId, {
+        tenantId: cma.auth.tenantId,
+        reason: "send_events_unused_slot",
+      });
     }
   }
 }
@@ -1538,7 +1544,14 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
     const prepFor = async (kind: PreparedKind): Promise<PreparedEvent> => {
       const p = index === 0 ? takePrepared() : undefined;
       if (p && p.kind === kind) return p;
-      if (p?.run.slotAcquired && p.preacquireRunId) cma.exec.waitUntil(cma.tenant.releaseSlot(p.preacquireRunId).catch(() => {}));
+      if (p?.run.slotAcquired && p.preacquireRunId) {
+        cma.exec.waitUntil(
+          releasePreacquiredSlot(cma.tenant, p.preacquireRunId, {
+            tenantId: cma.auth.tenantId,
+            reason: "send_events_kind_mismatch",
+          }),
+        );
+      }
       const fresh = await prepareEvent(cma, doc, kind);
       timing?.mark("prepare");
       return fresh;
@@ -2693,8 +2706,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     noteCompatError(c.req.raw, null, what);
     return toErrorResponse(notSupported(what), requestIds.get(c.req.raw));
   };
-  /** Managed Agents webhooks for what a route did (`webhook-events.ts`), raised after the response. */
-  const hook = (cma: Cma, type: CmaWebhookEvent["type"], id: string) => emitCmaWebhooksLater(cma.env, cma.exec, cma.auth.tenantId, [{ type, id }]);
+  /** Managed Agents webhooks for what a route did (`webhook-events.ts`), durably queued before returning. */
+  const hook = (cma: Cma, type: CmaWebhookEvent["type"], id: string) => emitCmaWebhooks(cma.env, cma.auth.tenantId, [{ type, id }]);
 
   // Agents
   app.post("/v1/agents", route(WRITE, async (c, cma) => {
@@ -2705,7 +2718,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const agent = { ...built, id, version: 1, created_at: now, updated_at: now, archived_at: null };
     await resolveSkillRefs(skillRefDeps(cma), (agent as Json).skills);
     await putAgent(cma, agent);
-    hook(cma, "agent.created", id);
+    await hook(cma, "agent.created", id);
     return c.json(redactAgentForRead(agent));
   }));
   app.get("/v1/agents", route(READ, async (c, cma) => {
@@ -2744,7 +2757,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const now = new Date().toISOString();
     const agent = { ...next, id: doc.agent.id, version: (doc.agent.version as number) + 1, created_at: doc.agent.created_at, updated_at: now, archived_at: null };
     await putAgent(cma, agent);
-    hook(cma, "agent.updated", agent.id as string);
+    await hook(cma, "agent.updated", agent.id as string);
     return c.json(redactAgentForRead(agent));
   }));
   app.post("/v1/agents/:id/archive", route(WRITE, async (c, cma) => {
@@ -2752,7 +2765,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     if (!doc.agent.archived_at) {
       doc.agent = { ...doc.agent, archived_at: new Date().toISOString() };
       await cma.tenant.compatPut(NS_AGENT, doc.agent.id as string, doc);
-      hook(cma, "agent.archived", doc.agent.id as string);
+      await hook(cma, "agent.archived", doc.agent.id as string);
     }
     // As at Anthropic, archiving an agent archives its deployments.
     await archiveAgentDeployments(cma.env, cma.auth.tenantId, cma.tenant, doc.agent.id as string);
@@ -2789,7 +2802,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     };
     environmentWorkspace(environment.metadata); // validates camelrun.workspace / camelrun.read_only_paths
     await cma.tenant.compatPut(NS_ENV, environment.id, { environment });
-    hook(cma, "environment.created", environment.id);
+    await hook(cma, "environment.created", environment.id);
     prebuildEnvironment(cma, environment);
     return envResponse(c, environment);
   }));
@@ -2814,21 +2827,21 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     environmentWorkspace(next.metadata);
     await cma.tenant.compatPut(NS_ENV, env.id as string, { environment: next });
     // Only an update that changed a field is an `environment.updated`, as at Anthropic.
-    if (JSON.stringify({ ...next, updated_at: null }) !== JSON.stringify({ ...env, updated_at: null })) hook(cma, "environment.updated", env.id as string);
+    if (JSON.stringify({ ...next, updated_at: null }) !== JSON.stringify({ ...env, updated_at: null })) await hook(cma, "environment.updated", env.id as string);
     if (JSON.stringify(next.config) !== JSON.stringify(env.config)) prebuildEnvironment(cma, next);
     return envResponse(c, next);
   }));
   app.delete("/v1/environments/:id", route(WRITE, async (c, cma) => {
     const id = pid(c, "Environment");
     if (!(await cma.tenant.compatDelete(NS_ENV, id))) throw notFound("Environment", id);
-    hook(cma, "environment.deleted", id);
+    await hook(cma, "environment.deleted", id);
     return c.json({ id, type: "environment_deleted" });
   }));
   app.post("/v1/environments/:id/archive", route(WRITE, async (c, cma) => {
     const env = await loadEnv(cma, pid(c, "Environment"));
     const next = env.archived_at ? env : { ...env, archived_at: new Date().toISOString() };
     await cma.tenant.compatPut(NS_ENV, env.id as string, { environment: next });
-    if (!env.archived_at) hook(cma, "environment.archived", env.id as string);
+    if (!env.archived_at) await hook(cma, "environment.archived", env.id as string);
     return envResponse(c, next);
   }));
   app.all("/v1/environments/:id/work/*", unsupported("self-hosted environment work queues"));
@@ -3195,7 +3208,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // Open streams on the session read it now rather than at their next idle poll. Best effort: a stream that misses
     // the notice (an agent object still on older code during a deploy) sends the event at that poll.
     if (updated) cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
-    if (updated) hook(cma, "session.updated", doc.session.id as string);
+    if (updated) await hook(cma, "session.updated", doc.session.id as string);
     return c.json(await renderSessionFull(cma, doc, await readSessionState(cma, doc)));
   }));
   app.delete("/v1/sessions/:id", route(WRITE, async (c, cma) => {
@@ -3218,7 +3231,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     await cma.tenant.compatDeleteByParent(github.NS_GITHUB_TOKEN, doc.session.id as string);
     await cma.tenant.compatDelete(NS_SESSION, doc.session.id as string);
     await deleteRosterDefinitions(cma, doc.roster);
-    hook(cma, "session.deleted", doc.session.id as string);
+    await hook(cma, "session.deleted", doc.session.id as string);
     return c.json({ id: doc.session.id, type: "session_deleted" });
   }));
   app.post("/v1/sessions/:id/archive", route(WRITE, async (c, cma) => {
@@ -3235,7 +3248,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       // An archived session runs no more: its GitHub tokens are deleted.
       if ((doc.resources ?? []).some((r) => r.github)) await cma.tenant.compatDeleteByParent(github.NS_GITHUB_TOKEN, doc.session.id as string);
       cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
-      hook(cma, "session.status_terminated", doc.session.id as string);
+      await hook(cma, "session.status_terminated", doc.session.id as string);
     }
     return c.json(await renderSessionFull(cma, doc, state));
   }));
@@ -3253,7 +3266,12 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       ? { kind: first.kind, run: authorized.run, ...(first.prep.preacquireRunId ? { preacquireRunId: first.prep.preacquireRunId } : {}) }
       : undefined;
     if (doc.session.archived_at || !body.ok) {
-      releasePreparedSlot(cma, authorized, prepared?.preacquireRunId);
+      await releasePreparedSlot(
+        cma,
+        authorized,
+        prepared?.preacquireRunId,
+        doc.session.archived_at ? "session_archived" : "invalid_events_body",
+      );
       if (doc.session.archived_at) throw invalid("Archived sessions do not accept events");
     }
     // sendEvents frees the prepared slot if the first event never starts its run.
@@ -3390,7 +3408,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       });
       cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
       cma.exec.waitUntil(getAgentStub(cma.env, child.row.childAgentId).notifyCompatWatchers().catch(() => 0));
-      emitCmaWebhooksLater(cma.env, cma.exec, cma.auth.tenantId, [
+      await emitCmaWebhooks(cma.env, cma.auth.tenantId, [
         { type: "session.thread_terminated", id: doc.session.id as string, extra: { session_thread_id: child.view.threadId } },
       ]);
     }
@@ -3535,7 +3553,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   };
   app.post("/v1/memory_stores", route(WRITE, async (c, cma) => {
     const store = await memory.createStore(memCtx(cma), await readJson(c));
-    hook(cma, "memory_store.created", store.id as string);
+    await hook(cma, "memory_store.created", store.id as string);
     return c.json(store);
   }));
   app.get("/v1/memory_stores", route(READ, async (c, cma) => c.json(await memory.listStores(memCtx(cma), {
@@ -3550,14 +3568,14 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   app.delete("/v1/memory_stores/:id", route(WRITE, async (c, cma) => {
     const id = storeParam(c);
     const out = await memory.deleteStore(memCtx(cma), id);
-    hook(cma, "memory_store.deleted", id);
+    await hook(cma, "memory_store.deleted", id);
     return c.json(out);
   }));
   app.post("/v1/memory_stores/:id/archive", route(WRITE, async (c, cma) => {
     const id = storeParam(c);
     const before = await memory.getStore(memCtx(cma), id);
     const store = await memory.archiveStore(memCtx(cma), id);
-    if (!before.archived_at) hook(cma, "memory_store.archived", id);
+    if (!before.archived_at) await hook(cma, "memory_store.archived", id);
     return c.json(store);
   }));
   app.post("/v1/memory_stores/:id/memories", route(WRITE, async (c, cma) =>
@@ -3693,6 +3711,19 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       const parsed = raw.map((r) => parseCreateResource(r));
       for (const r of parsed) if ("fileId" in r) await readFileMeta(cma as Cma, r.fileId);
       await memory.prepareMemoryMounts(memCtx(cma as Cma), parsed.filter((r): r is memory.MemoryAttachInput => "storeId" in r));
+    },
+  });
+  // Dreams (`dreams.ts`): thin Managed Agents view over core dream jobs.
+  registerCmaDreamRoutes(app, {
+    route, READ, WRITE, readJson: (c) => readJson(c), limitParam, pageParam, boolParam,
+    mapModel: async (cma, modelId) => {
+      assertManagedModelNotRetired(modelId);
+      return camelModelFor(modelId, await modelRoute(cma as Cma));
+    },
+    resolveSessionAgentId: async (cma, sessionId) => {
+      if (!/^sesn_[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return null;
+      const raw = await (cma as Cma).tenant.compatGet(NS_SESSION, sessionId);
+      return raw ? sessionDoc(raw, sessionId).camelAgentId : null;
     },
   });
   // Identity (`identity.ts`): the models list is the request Anthropic's Terraform provider reads the organization and

@@ -9,15 +9,17 @@ import { parentNotificationDueAt } from "../pi/parent-notify-outbox.ts";
 import { SLOT_RELEASE_JOB_FN } from "../pi/agent-engine.ts";
 import { VM_ACTIVE_IDLE_KEY } from "../pi/engine-extensions.ts";
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "../pi/harness-host.ts";
-import { deliverDueSettlements, closeRunAgentSegmentSql, reconcileUnsettledRuns } from "../pi/settlement-outbox.ts";
+import { deliverDueSettlements, closeRunAgentSegmentSql, reconcileUnsettledRuns, settlementDueAt } from "../pi/settlement-outbox.ts";
+import { DREAM_SETTLEMENT_JOB, DREAM_SETTLEMENT_JOB_FN, DREAM_STEP_JOB_FN, drainDreamRunnerSettlements, hasActiveDreamJob, readDreamIdleCooldownUntil, runDreamStepJob, startIdleAgentDream } from "./dreams.ts";
 import { computeNextScheduleDue } from "../schedules.ts";
 import { readAlarmSources } from "./alarm-sources.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { withTimeout } from "../lib/reliable.ts";
 import { ApiError, DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS, extractApiError, type AgentConfig } from "../types.ts";
-import { MEMORY_SYNC_JOB, PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, RUN_WATCH_INTERVAL_MS } from "./shared.ts";
+import { INDEX_MODEL_SYNC_FN, MEMORY_SYNC_JOB, PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, RUN_WATCH_INTERVAL_MS } from "./shared.ts";
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist } from "./delegation.ts";
 import { deliverDueAppWebhooks } from "./delivery.ts";
+import { syncIndexedModel } from "./lifecycle.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, notifyRunWaiters, reportStalledRuns, watchableRuns } from "./runs.ts";
 import { reportAlarmJobFailure } from "./storage.ts";
 
@@ -146,10 +148,11 @@ export async function nextPeriodicWorkAt(
     candidates.push((Math.floor(now / RUN_WATCH_INTERVAL_MS) + 1) * RUN_WATCH_INTERVAL_MS);
   }
 
-  if (cfg.dreaming?.enabled && cfg.dreaming.idleSeconds > 0 && !t.activeRunId) {
+  if (cfg.dreaming?.enabled && cfg.dreaming.idleSeconds > 0 && !t.activeRunId && !hasActiveDreamJob(sql)) {
     const latest = await t.ensurePiEngine().getLatestMessageMeta();
     if (latest && latest.seq > t.lastDreamedSeq && !hasCurrentMaintenanceJob(t, "camelrun:dream", latest.seq, now)) {
-      candidates.push(latest.createdAt + cfg.dreaming.idleSeconds * 1000);
+      const cooldownUntil = readDreamIdleCooldownUntil(t);
+      candidates.push(Math.max(latest.createdAt + cfg.dreaming.idleSeconds * 1000, cooldownUntil));
     }
   }
 
@@ -269,9 +272,30 @@ export async function alarm(t: Agent): Promise<void> {
   if (t.destroying) return;
   t.ensureSql();
   const cfg = t.readConfigOrNull();
-  if (!cfg) return;
-
   const generation = t.storageGeneration;
+  if (!cfg) {
+    // Unconfigured AgentDO (e.g. internal `dream-runner:<tenantId>`): still execute durable alarm jobs and drain settlements.
+    await t.alarmJobs.runDue((job) => runAlarmJob(t, job, generation));
+    if (t.destroying || t.storageGeneration !== generation) return;
+    await deliverDueSettlements(
+      t.env,
+      t.ctx.storage.sql,
+      Date.now(),
+      () => t.destroying || t.storageGeneration !== generation,
+    );
+    if (t.destroying || t.storageGeneration !== generation) return;
+    const due = settlementDueAt(t.ctx.storage.sql);
+    if (due !== null) {
+      await t.alarmJobs.push({
+        id: DREAM_SETTLEMENT_JOB,
+        fn: DREAM_SETTLEMENT_JOB_FN,
+        time: Math.max(Date.now() + 250, due),
+        retry: "retry",
+      });
+    }
+    return;
+  }
+
   t.periodicRanInAlarm = false;
 
   // A run still open in camelRun's tables needs its settlement watcher, which opening the engine
@@ -327,22 +351,43 @@ export async function failRunsForCrashLoop(t: Agent, strikes: number): Promise<v
     errorCode: error.code,
     errorSummary: `${strikes} consecutive recoveries ended with the isolate dying`,
   });
+  let slotReleaseScheduled = false;
   for (const { id } of runs) {
-    // MONEY: crash-loop failure is a terminal path written as raw SQL: close the open agent-time segment first.
-    closeRunAgentSegmentSql(sql, id);
-    const failed = sql.exec(
-      `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('running', 'input_required')`,
-      JSON.stringify(error),
-      Date.now(),
-      id,
-    );
+    const now = Date.now();
+    let failed: { rowsWritten: number };
+    try {
+      failed = t.ctx.storage.transactionSync(() => {
+        // MONEY: crash-loop failure is a terminal path written as raw SQL: close the open agent-time segment first.
+        closeRunAgentSegmentSql(sql, id, now);
+        const res = sql.exec(
+          `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('running', 'input_required')`,
+          JSON.stringify(error),
+          now,
+          id,
+        );
+        if (!res.rowsWritten) return res;
+        sql.exec(`UPDATE inputs SET status = 'cancelled', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending'`, id);
+        if (cfg) {
+          // Record the concurrency-slot release atomically with the crash-loop failure so it survives eviction
+          // and transient TenantDO errors (same durable pattern as abortRuns).
+          t.alarmJobs.pushSync({
+            id: `${SLOT_RELEASE_JOB_FN}:${id}`,
+            fn: SLOT_RELEASE_JOB_FN,
+            time: now,
+            payload: { runId: id },
+            retry: "retry",
+          });
+        }
+        return res;
+      });
+    } catch (err) {
+      t.alarmJobs.forget();
+      throw err;
+    }
     if (!failed.rowsWritten) continue;
-    sql.exec(`UPDATE inputs SET status = 'cancelled', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending'`, id);
+    if (cfg) slotReleaseScheduled = true;
     t.recordAndBroadcastEvent(id, "run_failed", { runId: id, error });
     t.recordTerminalRunAnalytics(id);
-    if (cfg) {
-      void getTenantStub(t.env, cfg.tenantId).releaseSlot(id).catch(() => {});
-    }
     const rec = materializeRunRecord(t, id);
     const followerIds = followerIdsFor(t, id);
     finalizeFollowers(t, rec, followerIds);
@@ -350,6 +395,9 @@ export async function failRunsForCrashLoop(t: Agent, strikes: number): Promise<v
     for (const fid of followerIds) notifyRunWaiters(t, fid);
   }
   t.activeRunId = null;
+  if (slotReleaseScheduled) {
+    await t.alarmJobs.rearm();
+  }
 }
 
 export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): Promise<AlarmJobOutcome> {
@@ -373,6 +421,10 @@ export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): 
     case "camelrun_dream":
       await t.runDreamJob(job.payload);
       return;
+    case DREAM_STEP_JOB_FN:
+      return await runDreamStepJob(t, job.payload);
+    case DREAM_SETTLEMENT_JOB_FN:
+      return await drainDreamRunnerSettlements(t);
     case "camelrun_idle_compact":
       await t.runIdleCompactionJob(job.payload);
       return;
@@ -407,6 +459,20 @@ export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): 
       // Idle browser sessions close, pending session bills retry (browser-session/manager.ts).
       const next = await t.ensurePiEngine().browserSessions().reap();
       return next !== null ? { rescheduleAt: Math.max(next, Date.now() + 1_000) } : undefined;
+    }
+    case INDEX_MODEL_SYNC_FN: {
+      const cfg = t.readConfigOrNull();
+      if (!cfg) return;
+      await syncIndexedModel(t, cfg);
+      const latest = t.readConfigOrNull();
+      if (
+        latest &&
+        latest.updatedAt > cfg.updatedAt &&
+        (latest.model !== cfg.model || (latest.keyScope ?? null) !== (cfg.keyScope ?? null))
+      ) {
+        return { rescheduleAt: Date.now() };
+      }
+      return;
     }
   }
   console.warn(`alarm job ${job.id}: unknown fn ${job.fn}; dropping it`);
@@ -481,10 +547,9 @@ export async function runDreamJob(t: Agent, payload?: unknown): Promise<void> {
   }
   const latest = await t.ensurePiEngine().getLatestMessageMeta();
   if (t.destroying) return;
-  await trackAuxiliaryWork(t, () => t.ensurePiEngine().consolidateDream());
+  const latestSeq = latest?.seq ?? payloadSeq(payload) ?? undefined;
+  await trackAuxiliaryWork(t, () => startIdleAgentDream(t, latestSeq));
   if (t.destroying) return;
-  const latestSeq = latest?.seq ?? payloadSeq(payload);
-  if (latestSeq !== null) setMaintenanceMarker(t, "last_dreamed_seq", latestSeq);
   await t.scheduleNextAlarm().catch(() => {});
 }
 
@@ -597,15 +662,19 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
     }
 
     // 4. Idle dreaming consolidation
-    if (cfg.dreaming?.enabled && !t.activeRunId) {
+    if (cfg.dreaming?.enabled && !t.activeRunId && !hasActiveDreamJob(t.ctx.storage.sql)) {
       const latestMsg = await t.ensurePiEngine().getLatestMessageMeta();
+      const cooldownUntil = readDreamIdleCooldownUntil(t);
+      const dreamDueAt = latestMsg
+        ? Math.max(latestMsg.createdAt + cfg.dreaming.idleSeconds * 1000, cooldownUntil)
+        : Number.POSITIVE_INFINITY;
       if (
         latestMsg &&
         latestMsg.seq > t.lastDreamedSeq &&
-        now - latestMsg.createdAt >= cfg.dreaming.idleSeconds * 1000 &&
+        now >= dreamDueAt &&
         !hasCurrentMaintenanceJob(t, "camelrun:dream", latestMsg.seq, now)
       ) {
-        // The marker advances inside the job, only on success.
+        // The marker advances inside the job, only on success and only through actually merged chunks.
         await pushMaintenanceJob(t, "camelrun:dream", "camelrun_dream", { latestSeq: latestMsg.seq });
         if (stopping()) return;
       }
@@ -658,12 +727,7 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
   }
 }
 
-export async function triggerDream(t: Agent): Promise<{
-    ok: boolean;
-    path: string;
-    commit: string;
-    summary: string;
-  }> {
+export async function triggerDream(t: Agent): ReturnType<ReturnType<Agent["ensurePiEngine"]>["consolidateDream"]> {
   if (t.destroying) {
     throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
   }

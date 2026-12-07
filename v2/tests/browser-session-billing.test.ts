@@ -10,9 +10,11 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, it, type TestContext } from "node:test";
 import { BROWSER_PRICE_USD_PER_HOUR, BROWSER_TENANT_SESSION_LIMIT_DEFAULT, browserCostUsd, type BrowserUsage } from "../worker/src/browser.ts";
 import type { SessionDriver } from "../worker/src/browser-session/drivers.ts";
+import { BROWSER_REAP_JOB, createBrowserSessionManager } from "../worker/src/browser-session/engine.ts";
 import { BrowserSessionManager, SESSION_LIMITS, type ActionContext, type BrowserSessionSettings, type SessionBill, type SessionManagerHost } from "../worker/src/browser-session/manager.ts";
 import { executeSessionTool } from "../worker/src/browser-session/tools.ts";
-import type { Env } from "../worker/src/types.ts";
+import { AlarmJobs, BEST_EFFORT_MAX_FAILURES } from "../worker/src/lib/alarm-jobs.ts";
+import type { AgentConfig, Env } from "../worker/src/types.ts";
 import { FakeBrowser, type FakePage } from "./helpers/fake-browser.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
@@ -28,6 +30,7 @@ const hooks = registerHooks({
   },
 });
 const { TenantDO } = await import("../worker/src/tenant-do.ts");
+const { AgentDO } = await import("../worker/src/agent-do.ts");
 hooks.deregister();
 
 const PAGES: Record<string, FakePage> = {
@@ -57,6 +60,8 @@ function harness(opts: {
   sql?: SqlStorage;
   /** Runs before a driver release (it can hang, to model a restart mid-release). */
   onRelease?: (remoteId: string | null) => Promise<void>;
+  /** Custom scheduleReap hook (defaults to a no-op). */
+  scheduleReap?: (at: number) => Promise<void>;
 } = {}): Harness {
   const engine = opts.engine ?? "chromium";
   const browser = new FakeBrowser({ pages: structuredClone(PAGES), persistent: engine === "chromium", unsupported: engine === "kitesurf" ? ["Cloudflare.getLiveView"] : [] });
@@ -95,7 +100,7 @@ function harness(opts: {
     credentialRecord: async () => null,
     onUsage: (u, ref, bill) => void usage.push({ usage: u, ref, bill }),
     usageIdentity: (runId) => (runId ? { actor: `actor-of-${runId}` } : null),
-    scheduleReap: async () => {},
+    scheduleReap: opts.scheduleReap ?? (async () => {}),
     readWorkspaceFile: async () => assert.fail("no workspace reads"),
     writeWorkspaceFile: async () => assert.fail("no workspace writes"),
     ...(opts.connectionIdleMs !== undefined ? { connectionIdleMs: opts.connectionIdleMs } : {}),
@@ -485,5 +490,274 @@ describe("browser session billing: reopen and an interrupted close (#1443)", () 
     await h.manager.reap();
     assert.equal(h.usage.length, 1);
     assert.equal(h.usage[0]!.usage.browserMsUsed, 60 * 60_000 + SESSION_LIMITS.pendingBillRetryMs + 1);
+  });
+});
+
+describe("browser session durability: reap retry policy and run-settled close", () => {
+  function alarmStorage(sql: SqlStorage, clock: { now: number }) {
+    let alarmAt: number | null = null;
+    const storage = {
+      sql,
+      getAlarm: async () => alarmAt,
+      setAlarm: async (at: number | Date) => {
+        alarmAt = at instanceof Date ? at.getTime() : at;
+      },
+      deleteAlarm: async () => {
+        alarmAt = null;
+      },
+    } as unknown as DurableObjectStorage;
+    return {
+      storage,
+      get alarmAt() { return alarmAt; },
+      alarmJobs(hooks: { onDrop?: (id: string, failures: number) => void; onRepeatedFailure?: (id: string, failures: number) => void } = {}) {
+        return new AlarmJobs(storage, {
+          now: () => clock.now,
+          onError: () => {},
+          onDrop: (job, failures) => hooks.onDrop?.(job.id, failures),
+          onRepeatedFailure: (job, failures) => hooks.onRepeatedFailure?.(job.id, failures),
+        });
+      },
+    };
+  }
+
+  it("schedules BROWSER_REAP_JOB with retry: 'retry', upgrades legacy best-effort rows, and never drops it after 5 failures", async () => {
+    const sql = nodeSqlStorage();
+    const clock = { now: Date.now() };
+    const drops: Array<{ id: string; failures: number }> = [];
+    const repeated: Array<{ id: string; failures: number }> = [];
+    const backing = alarmStorage(sql, clock);
+    const alarmJobs = backing.alarmJobs({
+      onDrop: (id, failures) => drops.push({ id, failures }),
+      onRepeatedFailure: (id, failures) => repeated.push({ id, failures }),
+    });
+
+    // Simulate a legacy row created before BROWSER_REAP_JOB was promoted from best-effort to retry.
+    await alarmJobs.push({ id: BROWSER_REAP_JOB, fn: BROWSER_REAP_JOB, time: clock.now + 60_000, retry: "best-effort" });
+    assert.equal(alarmJobs.get(BROWSER_REAP_JOB)?.retry, "best-effort");
+
+    const manager = createBrowserSessionManager({
+      env: { VAULT_SECRET: "browser-session-test-vault-secret-32b" } as Env,
+      sql,
+      alarmJobs,
+      getConfig: () => ({ id: "agent-1", tenantId: "t1", key: "k", model: "mock/default", createdAt: 0, updatedAt: 0, browser: { provider: "cdp" } } as unknown as AgentConfig),
+      keyScope: () => null,
+      cdpEndpoint: async () => ({ url: "ws://127.0.0.1:1" }),
+      admitPaidBrowser: async () => {},
+      onUsage: () => {},
+      usageIdentity: () => null,
+      ensureRepo: async () => assert.fail("no repo"),
+      onFilesChanged: () => {},
+      onRepoCommit: () => {},
+    });
+
+    // Insert an open ephemeral session so onRunSettled schedules an immediate reap through engine.ts's scheduleReap.
+    manager.store.insert({
+      id: "ephem-1",
+      provider: "cdp",
+      engine: "cdp",
+      remoteId: null,
+      status: "open",
+      ephemeral: true,
+      runId: "run_1",
+      profile: null,
+      emulation: { viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, mobile: false },
+      targetId: null,
+      url: null,
+      title: null,
+      idleMs: 300_000,
+      createdAt: clock.now,
+      acquiredAt: clock.now,
+      lastUsedAt: clock.now,
+      closedAt: null,
+      closeReason: null,
+      sealedState: null,
+      snapshot: null,
+      cleanup: [],
+      refFloor: 0,
+      usageIdentity: null,
+      usdPerHour: 0,
+      activeMs: 0,
+      connectedMs: 0,
+      connectedSince: null,
+    });
+
+    // Trigger scheduleReap via onRunSettled (even after close finishes, armReap schedules BROWSER_REAP_JOB).
+    await manager.onRunSettled("run_1");
+    const job = alarmJobs.get(BROWSER_REAP_JOB);
+    assert.ok(job, "BROWSER_REAP_JOB is scheduled");
+    assert.equal(job.retry, "retry", "BROWSER_REAP_JOB must be promoted to retry: 'retry'");
+
+    // Push due now and fail more than BEST_EFFORT_MAX_FAILURES consecutive times: the job must stay and retry.
+    await alarmJobs.push({ id: BROWSER_REAP_JOB, fn: BROWSER_REAP_JOB, time: clock.now, retry: job.retry });
+    let attempts = 0;
+    for (let i = 0; i < BEST_EFFORT_MAX_FAILURES + 2; i++) {
+      const due = alarmJobs.dueAt(BROWSER_REAP_JOB)!;
+      assert.ok(typeof due === "number", `job still present before attempt ${i + 1}`);
+      clock.now = Math.max(clock.now, due);
+      alarmJobs.noteAlarmFired();
+      await alarmJobs.runDue(async () => {
+        attempts++;
+        throw new Error(`transient reap failure ${attempts}`);
+      });
+    }
+    assert.equal(attempts, BEST_EFFORT_MAX_FAILURES + 2);
+    assert.deepEqual(drops, [], "BROWSER_REAP_JOB must never be dropped on repeated failures");
+    assert.deepEqual(repeated, [{ id: BROWSER_REAP_JOB, failures: 5 }]);
+    assert.equal(alarmJobs.get(BROWSER_REAP_JOB)?.retry, "retry", "job remains scheduled for retry");
+    assert.ok(backing.alarmAt !== null && backing.alarmAt > clock.now, "platform alarm remains armed");
+
+    // Once the transient failure clears, the next attempt runs and succeeds.
+    clock.now = alarmJobs.dueAt(BROWSER_REAP_JOB)!;
+    alarmJobs.noteAlarmFired();
+    let recovered = false;
+    await alarmJobs.runDue(async () => {
+      recovered = true;
+    });
+    assert.equal(recovered, true);
+  });
+
+  it("AgentDO onRunSettled synchronously persists settled intent, deletes run credentials, and arms immediate BROWSER_REAP_JOB even if waitUntil is dropped", async (t) => {
+    const { tenant } = await tenantObject(t);
+    const sql = nodeSqlStorage();
+    const clock = { now: Date.now() };
+    const backing = alarmStorage(sql, clock);
+    const kv = new Map<string, unknown>();
+    const storage = Object.assign(backing.storage, {
+      get: async (k: string) => kv.get(k),
+      put: async (k: string, v: unknown) => kv.set(k, v),
+      delete: async (k: string) => kv.delete(k),
+      list: async () => kv,
+      transactionSync<T>(fn: () => T) { return fn(); },
+    }) as unknown as DurableObjectStorage;
+
+    // Drop every waitUntil callback to simulate immediate DO eviction right after onRunSettled returns.
+    const waitUntils: Promise<unknown>[] = [];
+    const state = {
+      storage,
+      getWebSockets: () => [],
+      blockConcurrencyWhile: <T>(fn: () => Promise<T>) => fn(),
+      waitUntil: (p: Promise<unknown>) => {
+        waitUntils.push(p);
+      },
+    } as unknown as DurableObjectState;
+
+    const agent = new AgentDO(state, { VAULT_SECRET: "browser-session-test-vault-secret-32b" } as Env);
+    const internals = agent as unknown as {
+      ensureSql(): void;
+      writeConfig(cfg: Record<string, unknown>): void;
+      ensurePiEngine(): { host: { onRunSettled?: (runId: string) => void }; browserSessions(): BrowserSessionManager };
+      alarmJobs: AlarmJobs;
+    };
+    internals.ensureSql();
+    internals.writeConfig({ id: "agent-e", tenantId: "t1", key: "e", model: "mock/default", createdAt: 0, updatedAt: 0, browser: { provider: "cloudflare", engine: "chromium" } });
+
+    const leases = {
+      acquire: (sessionId: string, ttlMs: number) => tenant.acquireBrowserSessionLease("agent-e", sessionId, ttlMs),
+      release: (sessionId: string) => tenant.releaseBrowserSessionLease("agent-e", sessionId),
+    };
+    const opened = harness({ sql, tenantSessions: leases, connectionIdleMs: 50 });
+    opened.clock.at = clock.now;
+    await opened.manager.putRunCredentials("run_1", [{ source: "run", origin: "https://app.test", headers: { Authorization: "Bearer secret" }, cookies: {} }]);
+    await opened.manager.open({ name: "ephem", ephemeral: true, idleTimeoutSeconds: 600 }, { runId: "run_1", callId: "c1" });
+    await opened.manager.open({ name: "kept", ephemeral: false, idleTimeoutSeconds: 600 }, { runId: "run_1", callId: "c2" });
+    assert.equal((await tenant.openBrowserSessions()).open, 2);
+    // Drop the old isolate's in-memory socket timers so they don't keep the test event loop alive.
+    opened.browser.dropConnection();
+
+    // Pause fast-path onRunSettled inside waitUntil so only the synchronous work in storage.ts runs before "eviction".
+    const engine = internals.ensurePiEngine();
+    const mgr = engine.browserSessions();
+    mgr.onRunSettled = () => new Promise<void>(() => {});
+
+    // Fire AgentDO's real onRunSettled callback (v2/worker/src/agent/storage.ts).
+    engine.host.onRunSettled?.("run_1");
+
+    // Synchronously (before waitUntil completes), SQLite already holds the durable intent and the reap job.
+    assert.ok(mgr.store.get("ephem")?.runSettledAt !== null && mgr.store.get("ephem")?.runSettledAt !== undefined, "ephemeral session marked settled synchronously");
+    assert.equal(mgr.store.get("kept")?.runSettledAt, null, "non-ephemeral session is untouched");
+    assert.equal(mgr.store.getRunCredentials("run_1"), null, "run credentials deleted synchronously");
+    const reapJob = internals.alarmJobs.get(BROWSER_REAP_JOB);
+    assert.ok(reapJob, "BROWSER_REAP_JOB persisted synchronously");
+    assert.equal(reapJob.retry, "retry");
+    assert.ok(reapJob.time <= Date.now() + 1_000, `expected immediate reap time, got ${reapJob.time}`);
+    // Let rearm's storage.setAlarm settle, then verify platform alarm was armed immediately (not waiting 600s idleMs).
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(backing.alarmAt !== null && backing.alarmAt <= Date.now() + 5_000, `expected immediate platform alarm, got ${backing.alarmAt}`);
+
+    // Simulate DO restart: a brand-new manager on the same SQLite runs reap() 5 seconds later (595s BEFORE idleMs!).
+    const afterRestart = harness({ sql, tenantSessions: leases });
+    afterRestart.clock.at = clock.now + 5_000;
+    const nextDue = await afterRestart.manager.reap();
+
+    assert.equal(afterRestart.manager.store.get("ephem")?.status, "closed");
+    assert.equal(afterRestart.manager.store.get("ephem")?.closeReason, "run_ended");
+    assert.equal(afterRestart.manager.store.get("kept")?.status, "open", "persistent session stays open");
+    assert.equal((await tenant.openBrowserSessions()).open, 1, "ephemeral Chromium tenant lease freed immediately");
+    assert.equal(afterRestart.usage.length, 1, "ephemeral session billed once at reap");
+    assert.equal(afterRestart.usage[0]!.bill.closedBy, "run_end");
+    assert.equal(afterRestart.usage[0]!.usage.browserMsUsed, 5_000, "billed only 5s, not 600s idle timeout");
+    assert.ok(nextDue !== null && nextDue > clock.now + 5_000, "next due advances to reconciliation / persistent idle");
+    assert.ok(waitUntils.length > 0);
+    await afterRestart.manager.closeAll("t");
+  });
+
+  it("reap retries closing a settled ephemeral session when close fails transiently, and never double-bills concurrent close + reap", async () => {
+    const sql = nodeSqlStorage();
+    const reaps: number[] = [];
+    const h = harness({ sql, scheduleReap: async (at) => void reaps.push(at) });
+    h.clock.at = 1_000_000;
+    await h.manager.open({ name: "retry-me", ephemeral: true, idleTimeoutSeconds: 600 }, ctx);
+    await h.manager.putRunCredentials("run_1", [{ source: "run", origin: "https://app.test", headers: { Authorization: "Bearer x" }, cookies: {} }]);
+
+    // Mark settled (as onRunSettled does synchronously) without running fast-path close.
+    h.clock.at = 1_005_000;
+    assert.equal(h.manager.markRunSettled("run_1"), true);
+    assert.equal(h.manager.store.getRunCredentials("run_1"), null);
+    assert.equal(h.manager.store.nextDueAt(SESSION_LIMITS.maxLifetimeMs), 1_005_000, "nextDueAt reflects immediate settled close");
+
+    // Inject a transient close failure during the first reap: the session stays open and nextDueAt stays due for retry.
+    const origClose = h.manager.close.bind(h.manager);
+    let failOnce = true;
+    h.manager.close = async (id, reason, opts) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("injected transient close failure");
+      }
+      return origClose(id, reason, opts);
+    };
+    const retryDue = await h.manager.reap();
+    assert.equal(h.manager.store.get("retry-me")?.status, "open");
+    assert.equal(retryDue, 1_005_000, "reap keeps session due for immediate retry after close failure");
+
+    // Next reap succeeds, closes with run_ended, and bills once.
+    h.clock.at = 1_006_000;
+    await h.manager.reap();
+    assert.equal(h.manager.store.get("retry-me")?.status, "closed");
+    assert.equal(h.manager.store.get("retry-me")?.closeReason, "run_ended");
+    assert.equal(h.usage.length, 1);
+    assert.equal(h.usage[0]!.usage.browserMsUsed, 6_000);
+
+    // Concurrent onRunSettled fast path + reap() on an ephemeral session with a profile closes and bills ONCE.
+    let releaseProfileGate!: () => void;
+    const profileGate = new Promise<void>((r) => (releaseProfileGate = r));
+    const h2 = harness();
+    h2.clock.at = 2_000_000;
+    await h2.manager.open({ name: "race", ephemeral: true, profile: "p", idleTimeoutSeconds: 600 }, ctx);
+    h2.clock.at = 2_004_000;
+    const origWrite = (h2.manager as unknown as { writeProfile: (...a: unknown[]) => Promise<void> }).writeProfile.bind(h2.manager);
+    (h2.manager as unknown as { writeProfile: (...a: unknown[]) => Promise<void> }).writeProfile = async (...a: unknown[]) => {
+      await profileGate;
+      return origWrite(...a);
+    };
+    const fastPath = h2.manager.onRunSettled("run_1");
+    await new Promise((r) => setTimeout(r, 10));
+    // Alarm fires reap() while fast-path close is still awaiting profile save.
+    const reapWhileClosing = h2.manager.reap();
+    await new Promise((r) => setTimeout(r, 10));
+    releaseProfileGate();
+    await Promise.all([fastPath, reapWhileClosing]);
+    assert.equal(h2.manager.store.get("race")?.status, "closed");
+    assert.equal(h2.usage.length, 1, "concurrent fast-path close and reap bill the session once");
+    assert.equal(h2.usage[0]!.bill.closedBy, "run_end");
   });
 });

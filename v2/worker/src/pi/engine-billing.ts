@@ -627,12 +627,19 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
  * attempted right away. The row survives a failed delivery for the periodic retry.
  */
 export function owe(t: Engine, owed: OwedSettlement): Promise<void> {
-  return trackBillingWork(t, 
+  return trackBillingWork(t,
     (async () => {
       enqueueSettlement(t.host.ctx.storage.sql, owed);
+      if (!t.host.isDestroying()) {
+        await t.host.scheduleNextAlarm().catch((error: unknown) => {
+          console.error("scheduleNextAlarm failed before settlement flush", owed.refId, error instanceof Error ? error.message : String(error));
+        });
+      }
       await flushSettlement(t, owed.refId);
       if (!t.host.isDestroying()) {
-        await t.host.scheduleNextAlarm().catch(() => {});
+        await t.host.scheduleNextAlarm().catch((error: unknown) => {
+          console.error("scheduleNextAlarm failed after settlement flush", owed.refId, error instanceof Error ? error.message : String(error));
+        });
       }
     })(),
   );

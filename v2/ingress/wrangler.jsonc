@@ -8,6 +8,21 @@
   "workers_dev": false,
   "preview_urls": false,
   "keep_vars": true,
+  // Wrangler refuses to deploy while one of these secrets is unset (`secrets.required`). Production's required secrets
+  // (`production.<worker>.required` in config/settings.json, held as secrets); tests/production-config.test.ts keeps
+  // the list in step. camelRun's own config only: self-hosters deploy from wrangler.example.jsonc.
+  "secrets": {
+    "required": [
+      "ADMIN_SECRET",
+      "CONSOLE_SESSION_SECRET",
+      "GITHUB_CLIENT_ID",
+      "GITHUB_CLIENT_SECRET",
+      "GOOGLE_CLIENT_ID",
+      "GOOGLE_CLIENT_SECRET",
+      "TURNSTILE_SECRET",
+      "TURNSTILE_SITE_KEY"
+    ]
+  },
   "assets": {
     "directory": "../../console/dist",
     "binding": "ASSETS",

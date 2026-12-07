@@ -163,6 +163,8 @@ export class PiAgentEngine {
     return historyIndexStats(history.historySql(engine(this)));
   }
   indexHistory(budgetMs: number) { return history.indexHistory(engine(this), budgetMs); }
+  searchTranscript(args: Parameters<typeof history.searchTranscript>[1]) { return history.searchTranscript(engine(this), args); }
+  readTranscript(args: Parameters<typeof history.readTranscript>[1]) { return history.readTranscript(engine(this), args); }
   private getRootConversation(): Promise<Conversation | undefined> { return history.getRootConversation(engine(this)); }
   getActiveKeyScope(): string | null { return runTracker.getActiveKeyScope(engine(this)); }
   getActiveActor(): string | undefined { return runTracker.getActiveActor(engine(this)); }

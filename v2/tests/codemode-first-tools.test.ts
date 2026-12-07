@@ -425,10 +425,10 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     ]);
     const sys = systemTextOf(fullReq);
     assert.match(sys, /<codemode>/);
+    for (const ns of ["coding", "delegate", "history", "mcp", "repo"]) {
+      assert.match(sys, new RegExp(`^## ${ns}$`, "m"), `missing ## ${ns} in <codemode>`);
+    }
     for (const callable of [
-      "grep_files",
-      "list_files",
-      "delete_file",
       "web_fetch",
       "spawn_agent",
       "send_message",
@@ -441,7 +441,23 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     ]) {
       assert.match(sys, new RegExp(`### \`${callable}\``), `missing ${callable} in <codemode>`);
     }
-    assert.match(sys, /^## mcp$/m);
+
+    // With history opted out, a focused files agent fits cleanly within pi-durable's inline budget so repo file tools are listed inline.
+    const filesOnly = await putAgent("files-policy-check", {
+      model: "anthropic/claude-haiku-5-5",
+      builtins: ["files"],
+      history: { enabled: false },
+    });
+    const beforeFiles = modelBodies.length;
+    const filesRun = await filesOnly.run("check files tools");
+    assert.equal(filesRun.status, "completed");
+    const filesReq = modelBodies[beforeFiles]!;
+    assert.deepEqual(toolNamesOf(filesReq), ["codemode", "edit", "read", "write"]);
+    const filesSys = systemTextOf(filesReq);
+    assert.match(filesSys, /<codemode>/);
+    for (const callable of ["grep_files", "list_files", "delete_file"]) {
+      assert.match(filesSys, new RegExp(`### \`${callable}\``), `missing ${callable} in <codemode>`);
+    }
   });
 
   it("wraps mock-provider codemode-only directives, persists codemode_nested_calls, and hydrates getHistory()", async () => {

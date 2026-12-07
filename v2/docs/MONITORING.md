@@ -15,22 +15,57 @@ without their own key, `web_search` returned nothing, and nothing alerted. Four 
 
 `v2/config/settings.json` lists every secret, var and binding the Workers read (`tests/config-docs.test.ts` fails on a
 name the code reads that it does not list, and on an entry no code reads). An entry's `production` says what camelRun's
-own deployment needs, per Worker (`api` is `camelrun-v2-prod`, `ingress` is `camelrun-v2-ingress`): `required` (a
-deploy without it fails), `pending` (missing now: a warning, with why and when it becomes required) and `source`
-(where the value lives, when it is not a Cloudflare-only secret or a config var). Names only, never values. A new
-`env.X` therefore needs a settings entry in the same change, and a `production` need when production must have it.
-`worker/src/production-config.ts` reads it for the gate and for deep health; `tests/production-config.test.ts` checks it.
+own deployment needs, per Worker (`api` is `camelrun-v2-prod`, `ingress` is `camelrun-v2-ingress`, `camelfs` is
+`camelrun-v2-prod-camelfs`). Names only, never values. A new `env.X` therefore needs a settings entry in the same
+change, and a `production` need when production must have it.
+
+| Field | Meaning |
+|---|---|
+| `required: true` | Production has it. A deploy without it fails |
+| `pending: "<why>"` | Not set yet. Needs `owner` (a GitHub login) and `since` (`YYYY-MM-DD`, the day it became pending). A warning in the deploy, a `warn` in the ops Health tab after 3 days, and an error in the deploy once production has it |
+| `source` | Where the value lives. Required for every required or pending secret (and every var production holds as a secret) |
+| `deployedAs: "secret"` | A var production holds as a Worker secret. The deploy gate accepts that kind. `note` says why |
+| `note` | Free text |
+
+`source` is one of:
+
+| Source | Where the value lives |
+|---|---|
+| `aws:<secret id>[#<json key>]` | AWS Secrets Manager, us-west-2 |
+| `1password:<vault>/<item>` | 1Password |
+| `github-actions:<NAME>` | A GitHub Actions secret the deploy applies |
+| `cloudflare-only` | Only on the Worker. If it is lost, get a new one from the issuer (`note` says where) |
+| `dashboard` | A var set in the Cloudflare dashboard and kept by `keep_vars` |
+| `config` | The Wrangler config's `vars` |
+| `same-as:<worker>` | The same value as that Worker's entry, whose source applies |
+| `unset` | Production leaves it unset on purpose, so the code default applies |
+| `unknown` | Not recorded yet. Allowed so the gap is visible: `npm run check:config` lists every one |
+
+`worker/src/production-config.ts` reads it for the gate and for deep health. `checkManifest` there checks the shape
+above. `npm run check:config` (CI) runs it, and `tests/production-config.test.ts` covers it.
 
 - Before any Worker ships, deploy.yml runs `scripts/check-deployed-config.ts` for each Worker it is about to deploy.
-  The script reads the deployed secret and var names with the deploy's `CLOUDFLARE_API_TOKEN`
+  The script reads the deployed secret and var names and their kinds with the deploy's `CLOUDFLARE_API_TOKEN`
   (`GET /accounts/:account/workers/scripts/:name/settings`: the secrets `wrangler secret list` shows plus the
-  dashboard vars that `keep_vars` keeps) and adds the config's `vars`. A missing required name fails the deploy
-  (`::error::`). A missing `pending` name is a `::warning::`. A name that is set but unread is a
-  `::notice::`, as is a test-only setting present in production.
-- Run it by hand with a read-only token: `cd v2 && CLOUDFLARE_ACCOUNT_ID=85bbd288051330fb51ee1c86031a299b node
-  --experimental-strip-types scripts/check-deployed-config.ts camelrun-v2-prod camelrun-v2-ingress`.
+  dashboard vars that `keep_vars` keeps) and adds the config's `vars`. These fail the deploy (`::error::`):
+  - a missing required name;
+  - a `pending` name that production has. Promote it to `required: true` and drop `pending`, `owner` and `since`
+    (Turnstile sat as pending for 5 days after it was set);
+  - a production name held as the wrong kind: a var held as a secret without `deployedAs`, or a secret held as a
+    plain var, whose value the dashboard shows.
 
-Production on 2026-12-01 has every required name. These are pending: they warn now and should become required.
+  A missing `pending` name is a `::warning::`. These are `::notice::`s: a name that is set but unread, a test-only
+  setting present in production, and a kind mismatch on a name with no `production` need.
+- Run it by hand with a read-only token: `cd v2 && CLOUDFLARE_ACCOUNT_ID=85bbd288051330fb51ee1c86031a299b node
+  --experimental-strip-types scripts/check-deployed-config.ts camelrun-v2-prod camelrun-v2-ingress camelrun-v2-prod-camelfs`.
+- `worker/wrangler.production.jsonc` and `ingress/wrangler.jsonc` also list their required secrets in Wrangler's
+  `secrets.required`, so `wrangler deploy` refuses to ship while one is unset, including a deploy by hand outside
+  deploy.yml. The test keeps those lists equal to the manifest's required names held as secrets. Dashboard vars are
+  not in it, since Wrangler would type them as secrets. Self-hosters are unaffected, since they deploy from the
+  `wrangler.example.jsonc` configs, which have no `secrets` key. Adding a name to `required` therefore means adding it
+  to `secrets.required` in the same change, once production has it.
+
+These are pending. Each warns in the deploy and, after 3 days, in the ops Health tab ("Pending config"):
 
 | Worker | Name | State | Make it required when |
 |---|---|---|---|
@@ -39,7 +74,14 @@ Production on 2026-12-01 has every required name. These are pending: they warn n
 | prod | `CF_ANALYTICS_API_TOKEN` | missing: analytics alerts do not run | it is set (below) |
 | prod | `EXA_API_KEY` | missing (account out of credit); search falls through to Brave | the Exa account has credit again |
 | prod | `CONSOLE_SESSION_SECRET` | missing: scan login on this Worker stays off although `SCAN_LOGIN_*` are set | scan login is meant to work |
-| prod | `GEMINI_API_KEY` | set | `gemini/*` is offered on platform credit |
+
+`GEMINI_API_KEY` was pending although production had it since 2026-12-01, so it is now required.
+
+Production holds these vars as secrets (`deployedAs: "secret"`). They are public or not secret, so a var would do.
+Changing the kind is a production change (delete the secret, then deploy the var), so they stay as they are for now:
+prod `TURNSTILE_SITE_KEY`, `AZURE_OPENAI_SOL_ENDPOINT` and `AZURE_OPENAI_LUNA_ENDPOINT`; ingress `TURNSTILE_SITE_KEY`,
+`GITHUB_CLIENT_ID` and `GOOGLE_CLIENT_ID`; camelfs `BUILDER_CUTOVER_CREDIT_TENANT_ID` and
+`APP_RUNTIME_CREDIT_TENANT_IDS`.
 
 Set but unread (remove when convenient): prod `CAMELFS_INTERNAL_SECRET`, `CAMELFS_SELF_URL`, `DEFAULT_AGENT_ENGINE`,
 `CAMELFS_URL` (test-only); ingress `LEGACY_*` (9 vars), `SCAN_LOGIN_IPS`, `SCAN_LOGIN_SECRET`.
@@ -58,7 +100,15 @@ Set but unread (remove when convenient): prod `CAMELFS_INTERNAL_SECRET`, `CAMELF
     { "family": "gemini", "label": "Gemini", "configured": false, "status": "not_configured" }
   ],
   "bindings": { "BROWSER": true, "IMAGES": true, "CAMELFS_CONTAINER_DO": true, "CODEMODE_SANDBOX": true, "EVENTS_QUEUE": true },
-  "config": { "missingRequired": [], "missingPending": ["OPS_ABUSE_ALERT_TENANT_ID"] },
+  "config": {
+    "missingRequired": [],
+    "missingPending": ["OPS_ABUSE_ALERT_TENANT_ID"],
+    "pending": [
+      { "worker": "camelrun-v2-prod", "name": "OPS_ABUSE_ALERT_TENANT_ID", "why": "missing: no alert is delivered anywhere; ...",
+        "owner": "Vercantez", "since": "2026-12-01", "ageDays": 6, "overdue": true, "set": false }
+    ],
+    "pendingOverdueDays": 3
+  },
   "funding": [
     { "tenantId": "tnt_0123456789abcdef", "billingMode": "internal", "effectiveBilling": "internal", "operator": true,
       "balanceUsd": 24.99, "balanceDays": null, "monthlyCapUsd": 1000, "capEnforced": false, "monthSpendUsd": 236,
@@ -81,7 +131,9 @@ Set but unread (remove when convenient): prod `CAMELFS_INTERNAL_SECRET`, `CAMELF
   balance), the cap, whether it is enforced, its headroom in USD and days, and why the row is not `ok`. A `blocked`
   row makes `ok` false.
 - The ops dashboard Health tab (`/ops`, System checks) shows the same report: one check per provider, a
-  "Worker config" check, a "Bindings" check and a "Funding: <tenant>" check per operator tenant. It also has
+  "Worker config" check (`bad` when a required name is missing), a "Pending config" check (`warn` when a pending
+  name of any production Worker is over 3 days old, or production already has it, naming each with its owner), a
+  "Bindings" check and a "Funding: <tenant>" check per operator tenant. It also has
   "Tenants at or near their monthly cap": every tenant whose month-to-date spend is at or over its stored cap, within
   a day of it at the trailing rate, or at 80%, worst first. Look at it before enforcing or lowering caps. The ops MCP
   `health` tool returns the checks too.
@@ -148,53 +200,6 @@ Top up: `curl -fsS -X POST https://run.camelai.com/v2/billing/credits -H "X-Admi
 'content-type: application/json' -d '{"tenantId":"<canary tenant>","amountUsd":30,"refId":"canary-topup-<date>"}'`.
 Stop it: `npx wrangler secret delete CANARY_TENANT_KEY -c worker/wrangler.production.jsonc`. Exclude the canary
 tenant (`index1`) from product queries; its runs are real runs.
-
-## Onboarding canary
-
-The Worker's cron canary above runs inside the Worker, so it never sees the ingress, OAuth or sign-in. A GitHub
-workflow fills that gap: `.github/workflows/onboarding-canary.yml` runs `scripts/ci/onboarding-canary.mjs` at minute 17
-of every hour against `https://run.camelai.com`, from outside, as the canary account. Its checks:
-
-| Check | What it walks |
-|---|---|
-| `discovery` | `POST /mcp` without a token is 401 with `resource_metadata`; RFC 9728 and RFC 8414 documents on run.camelai.com and agents.camelai.dev |
-| `registration` | RFC 7591 registration with ChatGPT's redirect URI (one client record an hour) |
-| `authorize` | a signed-out authorize lands on `/console/sign-in` with the request kept; sign-in offers Google and sign-up; the Google start redirects to accounts.google.com |
-| `oauth_refresh` | the stored refresh token rotates; the new one is saved to the repository secret before it is used |
-| `mcp_tools` | `initialize` and `tools/list` with the OAuth token, the first-session tools present |
-| `mcp_first_run` | `tools/call upsert_agent` and `send_message` (wait) on the default model, a reply |
-| `api_first_run` | with `CANARY_TENANT_KEY`: create an agent, run it, read the reply, delete the agent |
-
-A failed check opens the issue "Production onboarding canary is failing", or comments on the open one; a green run
-closes it. The issue has check names, statuses and messages with tokens and email addresses removed, nothing else.
-Cost: two `azure/gpt-6-luna` turns an hour (`spendLimitUsd: 0.05` each), well under $1 a month. The same flows run
-before every merge as the "Onboarding (must pass)" CI job (`v2/tests/onboarding-*.test.ts`); the canary catches what
-only production has: DNS and routes, real Google, secrets, Turnstile keys and deployed config.
-
-### Set up the onboarding canary (a human, once)
-
-Create these repository Actions secrets on `qaml-ai/run` (Settings, Secrets and variables, Actions). Until all four
-exist every run fails with `Missing secrets: ...` naming the ones it lacks.
-
-1. `CANARY_TENANT_KEY`: the canary tenant's API key from "Set up the canary tenant" above (the same key the Worker uses;
-   `aws secretsmanager get-secret-value --secret-id camelrun/v2/production/canary --query SecretString --output text |
-   gh secret set CANARY_TENANT_KEY -R qaml-ai/run`). It needs the default `*` scopes (MCP and agents).
-2. `CANARY_SECRETS_TOKEN`: a fine-grained personal access token limited to `qaml-ai/run` with the "Secrets" repository
-   permission set to read and write, and nothing else. Each run uses it to store the rotated refresh token. Keep a copy
-   in 1Password; it expires when its owner set it to, and the canary then fails at `oauth_refresh`.
-3. `CANARY_MCP_CLIENT_ID` and `CANARY_MCP_REFRESH_TOKEN`: from your machine, `gh auth login` first, then
-   `node scripts/ci/onboarding-canary.mjs bootstrap`. It registers an OAuth client with a loopback redirect, prints an
-   authorize URL, and waits on `127.0.0.1:51999`. Open the URL in a private window, sign in as the canary account (a
-   Google account made for it, for example `camelrun-canary@camelai.com`, whose console account is the canary tenant;
-   never a person's account) and approve. The script exchanges the code and writes both secrets with `gh secret set`;
-   it prints neither.
-
-Step 3 signs up a second, self-serve canary account (the canary tenant from the cron canary has no console sign-in).
-Exclude it from customer counts and fund it: register it as kind `operator`
-(`POST /v2/admin/ops/register-tenant` with `{"tenantId":"<its id>","kind":"operator"}`; the id is in the ops
-dashboard under its email) and add $5 with `POST /v2/admin/ops/account/credits`, which lasts years at two Luna turns an
-hour. Its $1 starter credit covers Luna until then. Rerun step 3 whenever the issue says the refresh token was
-lost (a failed secret write, 30 days without a run, or a revoked grant). Stop it by disabling the workflow.
 
 ## Alerts
 

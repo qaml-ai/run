@@ -789,9 +789,15 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         createCamelRunHistoryExtension({
           promptLine: () => {
             const cfg = t.host.readConfigOrNull();
-            return t.historyEnabled() && Boolean(cfg) && !sendsInstructionsVerbatim(cfg!);
+            return (t.historyEnabled() || (cfg?.historyStores?.length ?? 0) > 0) && Boolean(cfg) && !sendsInstructionsVerbatim(cfg!);
           },
           prepare: () => prepareHistoryIndex(t),
+          env: t.host.env,
+          getHistoryStores: () => t.host.readConfigOrNull()?.historyStores ?? [],
+          getContext: () => {
+            const cur = t.host.getConfig();
+            return { tenantId: cur.tenantId, agentId: cur.id };
+          },
         }),
       ),
     );
@@ -815,6 +821,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
             const cur = t.host.readConfigOrNull();
             return Boolean(cur && (cur.memoryStores?.length ?? 0) > 0 && !sendsInstructionsVerbatim(cur));
           },
+          ...(t.host.onMemoryToolMutation ? { onMemoryMutation: (m) => t.host.onMemoryToolMutation!(m) } : {}),
         }),
       ),
     );

@@ -1060,6 +1060,18 @@ export function disableAgentChannelsSync(t: Tenant, agentId: string): void {
   t.ctx.storage.sql.exec("UPDATE channels SET status = 'disabled', status_reason = 'agent_deleted' WHERE agent_id = ?1 AND adapter IS NOT NULL", agentId);
 }
 
+export function detachAgentHistoryStoresSync(t: Tenant, agentId: string): void {
+  t.ctx.storage.sql.exec(
+    "DELETE FROM compat_docs WHERE namespace = 'core.histstore_member' AND substr(id, instr(id, ':') + 1) = ?1",
+    agentId,
+  );
+}
+
+export async function detachAgentHistoryStores(t: Tenant, agentId: string): Promise<void> {
+  if (!readProfileOrNull(t)) return;
+  detachAgentHistoryStoresSync(t, agentId);
+}
+
 export async function deleteAgentIndex(t: Tenant, agentId: string): Promise<void> {
   if (!readProfileOrNull(t)) return;
   t.ctx.storage.transactionSync(() => {
@@ -1068,6 +1080,8 @@ export async function deleteAgentIndex(t: Tenant, agentId: string): Promise<void
     sql.exec("DELETE FROM agent_run_failures WHERE agent_id = ?", agentId);
     // A channel that answered as this agent stops, and says why (#1388). Its ChannelDO learns it at its next message.
     disableAgentChannelsSync(t, agentId);
+    // Detach the deleted agent from all core history stores so no ghost member rows remain.
+    detachAgentHistoryStoresSync(t, agentId);
     // The agent's browser sessions were closed. Drop any lease whose release never arrived.
     sql.exec("DELETE FROM browser_session_leases WHERE agent_id = ?", agentId);
   });

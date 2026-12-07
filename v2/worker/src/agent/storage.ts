@@ -2,12 +2,14 @@
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import { drainParentNotifications, parkedWaitsExist } from "./delegation.ts";
-import { activeRunStreamsToChannel, enqueueAppWebhook, flushPendingChannelReply, flushPendingChannelReplyInTx } from "./delivery.ts";
+import { activeRunStreamsToChannel, enqueueAppWebhook, enqueueCmaWebhooks, flushPendingChannelReply, flushPendingChannelReplyInTx } from "./delivery.ts";
 import { broadcastEphemeralEvent, dispatchWebSocketTool, findSocketForTool } from "./events.ts";
+import { runAgentDreamNow } from "./dreams.ts";
 import { failRunsForCrashLoop, scheduleKeepResident, startAlarmJobs } from "./maintenance.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, materializeRunRecordOrNull, notifyRunWaiters, waitForRunSettlement } from "./runs.ts";
-import { readMemoryMounts } from "./workspace.ts";
+import { applyMemoryMountMutation, readMemoryMounts } from "./workspace.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
+import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
 import { PARENT_NOTIFY_SCHEMA } from "../pi/parent-notify-outbox.ts";
 import { PiAgentEngine } from "../pi/agent-engine.ts";
@@ -62,6 +64,8 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       isDestroying: () => t.destroying,
       ensureAgentRepository: () => t.ensureAgentRepository(),
       ensureAgentLineage: () => t.ensureAgentLineage(),
+      onMemoryToolMutation: (mutation) => applyMemoryMountMutation(t, mutation),
+      runAgentDreamNow: () => runAgentDreamNow(t),
       hasWebSocketTool: (name: string) => findSocketForTool(t, name) !== null,
       dispatchWebSocketTool: (name, args, callId, onSocket) =>
         dispatchWebSocketTool(t, name, args, callId, onSocket),
@@ -73,6 +77,7 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       hasEventSubscribers: () => t.ctx.getWebSockets().length > 0 || activeRunStreamsToChannel(t),
       enqueueAppWebhook: (tenantId, eventType, payload, options) =>
         enqueueAppWebhook(t, tenantId, eventType, payload, options?.retry ?? true, false, options?.eventId, options?.outlivesAgent === true),
+      enqueueCmaWebhooks: (tenantId, events) => enqueueCmaWebhooks(t, tenantId, events),
       scheduleNextAlarm: () => t.scheduleNextAlarm(),
       materializeRunRecord: (runId) => materializeRunRecord(t, runId),
       recordTerminalRunAnalytics: (runId) => t.recordTerminalRunAnalytics(runId),
@@ -104,7 +109,35 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
         scheduleKeepResident(t);
         t.ensurePiEngine().harness.noteRunSettled();
         // Ephemeral browser sessions of the run close; its browser tokens leave every session.
-        t.ctx.waitUntil(t.ensurePiEngine().browserSessions().onRunSettled(runId).catch(() => {}));
+        // Mark ephemeral sessions and drop run credentials synchronously in SQLite, arm the durable
+        // reap alarm before returning, and run onRunSettled in waitUntil only as an eager fast path.
+        let browserSessions: ReturnType<PiAgentEngine["browserSessions"]> | null = null;
+        let armBrowserReap: Promise<void> | null = null;
+        try {
+          browserSessions = t.ensurePiEngine().browserSessions();
+          if (browserSessions.markRunSettled(runId)) {
+            t.alarmJobs.pushSync({ id: BROWSER_REAP_JOB, fn: BROWSER_REAP_JOB, time: Date.now(), retry: "retry" });
+            armBrowserReap = t.alarmJobs.rearm();
+          }
+        } catch (err) {
+          console.warn(JSON.stringify({ event: "browser_run_settled_failed", runId, error: err instanceof Error ? err.message : String(err) }));
+        }
+        if (browserSessions) {
+          const sessions = browserSessions;
+          t.ctx.waitUntil(
+            (async () => {
+              if (armBrowserReap) {
+                await armBrowserReap.catch((err) => {
+                  console.warn(JSON.stringify({ event: "browser_reap_schedule_failed", runId, error: err instanceof Error ? err.message : String(err) }));
+                });
+              }
+              if (t.destroying || !t.sqlReady) return;
+              await sessions.onRunSettled(runId);
+            })().catch((err) => {
+              console.warn(JSON.stringify({ event: "browser_run_settled_failed", runId, error: err instanceof Error ? err.message : String(err) }));
+            }),
+          );
+        }
         const rec = materializeRunRecordOrNull(t, runId);
         if (rec) {
           flushPendingChannelReply(t, runId, rec.text);
@@ -130,7 +163,12 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
           t.ctx.waitUntil(drainParentNotifications(t));
           // A Managed Agents session's memory stores: the turn's writes go to the stores (compat/anthropic/memory.ts).
           if (readMemoryMounts(t)) {
-            t.ctx.waitUntil(t.alarmJobs.push({ id: MEMORY_SYNC_JOB, fn: MEMORY_SYNC_JOB, time: Date.now(), retry: "retry" }).catch(() => {}));
+            t.alarmJobs.pushSync({ id: MEMORY_SYNC_JOB, fn: MEMORY_SYNC_JOB, time: Date.now(), retry: "retry" });
+            t.ctx.waitUntil(
+              t.alarmJobs.rearm().catch((error: unknown) => {
+                console.error("memory sync alarm rearm failed", error instanceof Error ? error.message : String(error));
+              }),
+            );
           }
         }
       },

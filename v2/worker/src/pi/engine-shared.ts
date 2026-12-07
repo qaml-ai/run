@@ -1,6 +1,7 @@
 // Types and helpers the engine modules share (and agent-engine.ts re-exports).
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationWatch, EntryId, EntryRecord, SubmissionId } from "@earendil-works/pi-durable";
+import type { MemoryMountMutation } from "../memory-stores.ts";
 import type { AgentConfig, AgentEventRecord, Env, RunRecord, RunUsage, ToolCallSummary } from "../types.ts";
 import type { AlarmJobs } from "../lib/alarm-jobs.ts";
 
@@ -58,6 +59,24 @@ export interface PiAgentHost {
    * lineage; `AgentDO.ensureAgentLineage`). Absent: `ensureAgentRepository`.
    */
   ensureAgentLineage?(): Promise<{ lineage: string; branch: string }>;
+  /** Keeps mounted workspace memory directories in sync with direct `memory_write`/`memory_delete` tool mutations. */
+  onMemoryToolMutation?(mutation: MemoryMountMutation): Promise<void>;
+  /** Unified checkpointed dream runner (`agent/dreams.ts`). */
+  runAgentDreamNow?(): Promise<{
+    ok: boolean;
+    path: string;
+    commit: string;
+    summary: string;
+    chunks: number;
+    consolidatedThrough: number;
+    remaining: boolean;
+    unprocessedChunks: number;
+    unreadSessions: number;
+    unreadNotes: number;
+    stopReason: "completed" | "budget" | "chunk_cap";
+    dreamId: string;
+    storeId: string;
+  }>;
   hasWebSocketTool(name: string): boolean;
   /** Sends a tool call to the client socket that registered `name`; `onSocket` runs first with that socket's id. */
   dispatchWebSocketTool(
@@ -88,6 +107,10 @@ export interface PiAgentHost {
     eventType: string,
     payload: Record<string, unknown>,
     options?: { eventId?: string; retry?: "server_errors"; outlivesAgent?: boolean },
+  ): void;
+  enqueueCmaWebhooks?(
+    tenantId: string,
+    events: import("../compat/anthropic/webhook-events.ts").CmaWebhookEvent[],
   ): void;
   scheduleNextAlarm(): Promise<void>;
   materializeRunRecord(runId: string): RunRecord;

@@ -35,7 +35,11 @@ import { readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
+import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
+import { registerDreamRoutes } from "./dream-routes.ts";
+import { AGENT_DEFAULT_STORE_PREFIX } from "./memory-stores.ts";
+import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHistoryStoreIfPresent, historyErrorToApiError } from "./history-stores.ts";
+import { registerHistoryStoreRoutes } from "./history-store-routes.ts";
 import { registerMemoryStoreRoutes } from "./memory-store-routes.ts";
 import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
@@ -117,7 +121,7 @@ import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./
 import { bridgeEvents } from "./sse-bridge.ts";
 import { receiveChannelEmail } from "./channels/email-inbound.ts";
 import { anthropicIdentity } from "./compat/anthropic/identity.ts";
-import { startPreparedRun } from "./agent-run-start.ts";
+import { releasePreacquiredSlot, startPreparedRun } from "./agent-run-start.ts";
 import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { registerAutomationInternalFetch } from "./compat/openai/automation-workflow.ts";
 import { concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
@@ -829,8 +833,12 @@ app.delete("/v2/skills/:slug{.+}", tenantRoute(async (c, auth) => {
   return c.json({ ok: true, deleted: res.deleted });
 }));
 
-// ---- 1c. Core Memory Stores (`/v2/memory-stores`) ----
+// ---- 1c. Core Memory Stores (`/v2/memory-stores`) and Dream Jobs (`/v2/dreams`) ----
 registerMemoryStoreRoutes(app, tenantRoute);
+registerDreamRoutes(app, tenantRoute);
+
+// ---- 1d. Core History Stores (`/v2/history-stores`) ----
+registerHistoryStoreRoutes(app, tenantRoute);
 
 // ---- 2. Repos (`/v2/repos`) ----
 
@@ -1194,7 +1202,7 @@ export interface UpsertKeyedAgentOptions {
  */
 export async function upsertKeyedAgent(
   env: Env,
-  executionCtx: Pick<ExecutionContext, "waitUntil">,
+  _executionCtx: Pick<ExecutionContext, "waitUntil">,
   creds: Awaited<ReturnType<typeof parseRequestCredentials>>,
   key: string,
   input: AgentUpsertInput,
@@ -1215,6 +1223,11 @@ export async function upsertKeyedAgent(
     input.memoryStores !== undefined ? normalizeMemoryStoreBindings(input.memoryStores) : undefined;
   if (normalizedMemoryStores !== undefined) {
     input.memoryStores = normalizedMemoryStores;
+  }
+  const normalizedHistoryStores =
+    input.historyStores !== undefined ? normalizeHistoryStoreBindings(input.historyStores) : undefined;
+  if (normalizedHistoryStores !== undefined) {
+    input.historyStores = normalizedHistoryStores;
   }
   if (input.approvalRequired !== undefined) {
     input.approvalRequired = normalizeApprovalRequired(input.approvalRequired);
@@ -1299,13 +1312,14 @@ export async function upsertKeyedAgent(
   // Create-only failures remove a newly created agent so retries can reclaim the key (V2-L22);
   // plain PUT keeps the row unless rejected for an unsupported sandbox before initAgent runs.
   let cleaned = false;
-  const cleanupClaim = async (deleteCreated = false, syncSlot = false) => {
+  const cleanupClaim = async (deleteCreated = false) => {
     if (cleaned) return;
     cleaned = true;
     if (prep.slotAcquired && preacquireRunId) {
-      const release = tenantStub.releaseSlot(preacquireRunId).catch(() => {});
-      if (syncSlot) await release;
-      else executionCtx.waitUntil(release);
+      await releasePreacquiredSlot(tenantStub, preacquireRunId, {
+        tenantId: creds.tenantId,
+        reason: "upsert_agent_failed",
+      });
     }
     if (!deleteCreated || !prep.created) return;
     try {
@@ -1351,20 +1365,70 @@ export async function upsertKeyedAgent(
       ? {
           enabled: input.dreaming.enabled ?? false,
           idleSeconds: input.dreaming.idleSeconds ?? 3600,
+          ...(input.dreaming.instructions !== undefined ? { instructions: input.dreaming.instructions } : {}),
+          ...(input.dreaming.budgetUsd !== undefined ? { budgetUsd: input.dreaming.budgetUsd } : {}),
         }
       : defCfg?.dreaming
         ? {
             enabled: defCfg.dreaming.enabled ?? false,
             idleSeconds: defCfg.dreaming.idleSeconds ?? 3600,
+            ...(defCfg.dreaming.instructions !== undefined ? { instructions: defCfg.dreaming.instructions } : {}),
+            ...(defCfg.dreaming.budgetUsd !== undefined ? { budgetUsd: defCfg.dreaming.budgetUsd } : {}),
           }
         : undefined;
+
+    // Resolve any `agent:<idOrKey>` aliases in memoryStores to their concrete `memstore_...` ids (lazily creating if needed).
+    const rawBindings =
+      normalizedMemoryStores !== undefined
+        ? normalizedMemoryStores
+        : defCfg?.memoryStores !== undefined
+          ? normalizeMemoryStoreBindings(defCfg.memoryStores)
+          : undefined;
+    let resolvedMemoryStores = rawBindings;
+    if (rawBindings && rawBindings.some((b) => b.storeId.startsWith(AGENT_DEFAULT_STORE_PREFIX))) {
+      const seenResolved = new Set<string>();
+      resolvedMemoryStores = [];
+      for (const b of rawBindings) {
+        let storeId = b.storeId;
+        if (storeId.startsWith(AGENT_DEFAULT_STORE_PREFIX)) {
+          const ref = storeId.slice(AGENT_DEFAULT_STORE_PREFIX.length).trim();
+          const target = await tenantStub.resolveAgent(ref);
+          if (!target) {
+            throw new ApiError(404, "agent_not_found", `Agent '${ref}' not found for memory store alias '${storeId}'`);
+          }
+          const ensured = await getAgentStub(env, target.id).ensureDefaultMemoryStore();
+          storeId = ensured.store.id;
+        }
+        if (seenResolved.has(storeId)) {
+          throw new ApiError(400, "invalid_request", `Duplicate memory store id '${storeId}'`);
+        }
+        seenResolved.add(storeId);
+        resolvedMemoryStores.push({ ...b, storeId });
+      }
+    }
 
     // The policy fields as the definition and the request resolve them (lib/agent-policy.ts): the policy check, the
     // stored config and the environment build all use these.
     const policy = resolveAgentPolicy(env, defCfg, input);
     if (policy.sandbox && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
-      await cleanupClaim(true, true);
+      await cleanupClaim(true);
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
+    }
+
+    const resolvedHistoryStores =
+      normalizedHistoryStores !== undefined
+        ? normalizedHistoryStores
+        : defCfg?.historyStores !== undefined
+          ? normalizeHistoryStoreBindings(defCfg.historyStores)
+          : undefined;
+    if (resolvedHistoryStores?.length && !opts.compatPut) {
+      const hCtx = { env, tenantId: prep.tenantId, tenant: tenantStub };
+      try {
+        await assertHistoryStoresExist(hCtx, resolvedHistoryStores.map((b) => b.storeId));
+      } catch (err) {
+        await cleanupClaim(true);
+        throw historyErrorToApiError(err);
+      }
     }
 
     initResult = await agentStub.initAgent(
@@ -1387,11 +1451,8 @@ export async function upsertKeyedAgent(
         builtins: input.builtins ?? defCfg?.builtins,
         ...policy,
         skills: input.skills !== undefined ? input.skills : defCfg?.skills,
-        ...(normalizedMemoryStores !== undefined
-          ? { memoryStores: normalizedMemoryStores }
-          : defCfg?.memoryStores !== undefined
-            ? { memoryStores: normalizeMemoryStoreBindings(defCfg.memoryStores) }
-            : {}),
+        ...(resolvedMemoryStores !== undefined ? { memoryStores: resolvedMemoryStores } : {}),
+        ...(resolvedHistoryStores !== undefined ? { historyStores: resolvedHistoryStores } : {}),
         queue: queueCfg,
         repoId: prep.repoId,
         lineage: prep.lineage,
@@ -1451,10 +1512,35 @@ export async function upsertKeyedAgent(
         : undefined,
     );
   } catch (err) {
-    await cleanupClaim(Boolean(opts.createOnly), Boolean(opts.createOnly && prep.created));
+    await cleanupClaim(Boolean(opts.createOnly));
     throw err;
   }
   opts.mark?.("init");
+  if (!opts.compatPut && (normalizedHistoryStores !== undefined || (prep.created && defCfg?.historyStores !== undefined))) {
+    const hCtx = { env, tenantId: initResult.config.tenantId, tenant: tenantStub };
+    const prevWriteIds = new Set(
+      (initResult.previousHistoryStores ?? [])
+        .filter((b) => b.access === "read_write")
+        .map((b) => b.storeId),
+    );
+    const nextWriteIds = new Set(
+      (initResult.config.historyStores ?? [])
+        .filter((b) => b.access === "read_write")
+        .map((b) => b.storeId),
+    );
+    for (const storeId of nextWriteIds) {
+      try {
+        await attachAgentToHistoryStore(hCtx, storeId, { agentId: initResult.config.id, agentKey: initResult.config.key });
+      } catch (err) {
+        throw historyErrorToApiError(err);
+      }
+    }
+    for (const storeId of prevWriteIds) {
+      if (!nextWriteIds.has(storeId)) {
+        await detachAgentFromHistoryStoreIfPresent(hCtx, storeId, initResult.config.id);
+      }
+    }
+  }
   // The environment builds once per account and image; saving the agent starts it (and retries a failed build).
   const sandboxStatus = initResult.config.sandbox
     ? await ensureSandboxEnvironment(env, initResult.config.tenantId, initResult.config.sandbox, initResult.config.network, { retry: input.sandbox !== undefined })

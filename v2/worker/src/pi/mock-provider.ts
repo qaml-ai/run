@@ -309,11 +309,11 @@ function buildMockAssistantMessage(
         else if (typeof v === "string") activeSections.set(k, v);
       }
     }
-    for (const added of m.toolsAdded ?? []) if (added?.name) availableToolNames.add(added.name);
     for (const removed of m.toolsRemoved ?? []) {
       const name = typeof removed === "string" ? removed : (removed as { name?: unknown } | null)?.name;
       if (typeof name === "string") availableToolNames.delete(name);
     }
+    for (const added of m.toolsAdded ?? []) if (added?.name) availableToolNames.add(added.name);
   }
   for (const text of activeSections.values()) systemTexts.push(text);
   const { declaredTools, presentNamespaces, namespaceHasInlinedTools, hasTruncatedCatalog } = parseCodemodeSection(systemTexts.join("\n"));

@@ -68,7 +68,13 @@ export function adoptLegacyAutomationSchedules(t: Tenant): void {
           AND json_extract(doc_json, '$.camel.scheduleId') IS NOT NULL`,
     Date.now(),
   ).rowsWritten;
-  if (adopted > 0) t.ctx.waitUntil(scheduleJob(t, TENANT_COMPAT_TIMERS_JOB, Date.now()).catch(() => {}));
+  if (adopted > 0) {
+    t.ctx.waitUntil(
+      scheduleJob(t, TENANT_COMPAT_TIMERS_JOB, Date.now()).catch((error: unknown) => {
+        console.error("tenant compat: schedule legacy automation timers failed", error);
+      }),
+    );
+  }
 }
 
 /**
@@ -219,9 +225,17 @@ export async function vaultOAuthToken(t: Tenant, req: VaultOAuthTokenRequest): P
         return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
       },
       cas: (ns, id, expected, credential) => vaultCredentialCasSync(t, ns, id, expected, credential, null),
-      // Managed Agents vaults only (`cma`): `vault_credential.refresh_failed`.
+      // Managed Agents vaults only (`cma`): `vault_credential.refresh_failed`, awaited so it is durably queued before returning.
       onRefreshRefused: req.facade === "cma"
-        ? (cred) => t.ctx.waitUntil(t.emitCmaWebhooks([{ type: "vault_credential.refresh_failed", id: cred.id, extra: { vault_id: cred.vault_id } }]).catch(() => 0))
+        ? async (cred) => {
+            await t.emitCmaWebhooks([{ type: "vault_credential.refresh_failed", id: cred.id, extra: { vault_id: cred.vault_id } }]).catch((error) => {
+              console.error({
+                message: "Managed Agents vault_credential.refresh_failed webhook emit failed",
+                credentialId: cred.id,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          }
         : undefined,
     },
     req,

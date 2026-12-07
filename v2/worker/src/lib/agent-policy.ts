@@ -7,7 +7,7 @@
  * the result for the policy check, the stored config and provisioning alike. A layer that sets a field wins, an
  * explicit empty list and `null` included; a field no layer sets is absent (the agent keeps what it has).
  */
-import { ApiError, type AgentMemoryStoreBinding, type AgentUpsertInput, type Env } from "../types.ts";
+import { ApiError, type AgentHistoryStoreBinding, type AgentMemoryStoreBinding, type AgentUpsertInput, type Env } from "../types.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "./network-policy.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "./sandbox-env.ts";
 import { isVmSize, normalizeInstanceType, VM_SIZES, type VmSize } from "./vm-size.ts";
@@ -150,7 +150,7 @@ export function normalizeMemoryStoreBindings(raw: unknown): AgentMemoryStoreBind
     } else {
       throw new ApiError(400, "invalid_request", "`memoryStores` entries must be store id strings or `{ storeId, access?, instructions? }` objects");
     }
-    if (!/^memstore_[A-Za-z0-9]{1,64}$/.test(storeId)) {
+    if (!/^(?:memstore_[A-Za-z0-9]{1,64}|agent:[A-Za-z0-9._:-]{1,128})$/.test(storeId)) {
       throw new ApiError(400, "invalid_request", `Invalid memory store id '${storeId.slice(0, 64)}'`);
     }
     if (seen.has(storeId)) {
@@ -158,6 +158,46 @@ export function normalizeMemoryStoreBindings(raw: unknown): AgentMemoryStoreBind
     }
     seen.add(storeId);
     out.push({ storeId, access, ...(instructions ? { instructions } : {}) });
+  }
+  return out;
+}
+
+/** `historyStores`: up to 8 store ids or `{ storeId, access? }` (`read_write` default, or `read_only`); `null` or `[]` clears them. */
+export function normalizeHistoryStoreBindings(raw: unknown): AgentHistoryStoreBinding[] {
+  if (raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > 8) {
+    throw new ApiError(400, "invalid_request", "`historyStores` must be an array of at most 8 history store bindings, or null");
+  }
+  const seen = new Set<string>();
+  const out: AgentHistoryStoreBinding[] = [];
+  for (const item of raw) {
+    let storeId: string;
+    let access: "read_write" | "read_only" = "read_write";
+    if (typeof item === "string") {
+      storeId = item.trim();
+    } else if (item && typeof item === "object" && !Array.isArray(item)) {
+      const o = item as Record<string, unknown>;
+      if (typeof o.storeId !== "string") {
+        throw new ApiError(400, "invalid_request", "`historyStores[].storeId` must be a string");
+      }
+      storeId = o.storeId.trim();
+      if (o.access !== undefined && o.access !== null) {
+        if (o.access !== "read_write" && o.access !== "read_only") {
+          throw new ApiError(400, "invalid_request", "`historyStores[].access` must be 'read_write' or 'read_only'");
+        }
+        access = o.access;
+      }
+    } else {
+      throw new ApiError(400, "invalid_request", "`historyStores` entries must be store id strings or `{ storeId, access? }` objects");
+    }
+    if (!/^hist_[A-Za-z0-9]{1,64}$/.test(storeId)) {
+      throw new ApiError(400, "invalid_request", `Invalid history store id '${storeId.slice(0, 64)}'`);
+    }
+    if (seen.has(storeId)) {
+      throw new ApiError(400, "invalid_request", `Duplicate history store id '${storeId}'`);
+    }
+    seen.add(storeId);
+    out.push({ storeId, access });
   }
   return out;
 }

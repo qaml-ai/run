@@ -11,6 +11,7 @@ import type { Agent } from "./agent/context.ts";
 import * as delegation from "./agent/delegation.ts";
 import * as deletion from "./agent/deletion.ts";
 import * as delivery from "./agent/delivery.ts";
+import * as dreams from "./agent/dreams.ts";
 import * as events from "./agent/events.ts";
 import * as followup from "./agent/followup.ts";
 import * as history from "./agent/history.ts";
@@ -43,6 +44,7 @@ export class AgentDO extends DurableObject<Env> {
   private importingHistory = false;
   private inputResumeWork: Promise<RunRecord> | null = null;
   private readonly auxiliaryWork = new Set<Promise<unknown>>();
+  private readonly outlivingWebhookWork = new Set<Promise<void>>();
   /** Workflows executing in this isolate. A `running` row not in here was cut off by a restart. */
   private readonly activeWorkflows = new Set<string>();
   /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */
@@ -85,6 +87,7 @@ export class AgentDO extends DurableObject<Env> {
   watchRunForChannel(runId: string, watcher: { channelId: string; tenantId: string }): Promise<{ status: string }> { return delivery.watchRunForChannel(agent(this), runId, watcher); }
   setMemoryMounts(state: MemoryMountsState): Promise<void> { return workspace.setMemoryMounts(agent(this), state); }
   syncMemoryMounts(reason: "turn_start" | "turn_end"): Promise<{ synced: boolean; saved: number; skipped: number }> { return workspace.syncMemoryMounts(agent(this), reason); }
+  ensureDefaultMemoryStore(opts?: { mountWorkspace?: boolean }): ReturnType<typeof workspace.ensureDefaultMemoryStore> { return workspace.ensureDefaultMemoryStore(agent(this), opts); }
 
   private memorySync: Promise<unknown> = Promise.resolve();
   runWorkspaceSetup(steps: WorkspaceSetupStep[]): Promise<{ version: 1; results: WorkspaceSetupResult[] }> { return workspace.runWorkspaceSetup(agent(this), steps); }
@@ -118,6 +121,8 @@ export class AgentDO extends DurableObject<Env> {
   updateSpendLimitIfIdle(scope: { tenantId: string; agentId: string }, spendLimitUsd: number, expectedSpendLimitUsd: number) { return lifecycle.updateSpendLimitIfIdle(agent(this), scope, spendLimitUsd, expectedSpendLimitUsd); }
   seedFork(payload: Parameters<typeof lifecycle.seedFork>[1]): Promise<{ seeded: true }> { return lifecycle.seedFork(agent(this), payload); }
   importHistory(body: history.ImportHistoryBody): Promise<history.ImportHistoryResult> { return history.importHistory(agent(this), body); }
+  searchTranscript(args: Parameters<typeof history.searchTranscript>[1]): ReturnType<typeof history.searchTranscript> { return history.searchTranscript(agent(this), args); }
+  readTranscript(args: Parameters<typeof history.readTranscript>[1]): ReturnType<typeof history.readTranscript> { return history.readTranscript(agent(this), args); }
   getRunActors(): Promise<{ runs: number; actors: Array<string | null> }> { return history.getRunActors(agent(this)); }
   getOpsRunStats(fromMs: number, untilMs: number): ReturnType<typeof ops.getOpsRunStats> { return ops.getOpsRunStats(agent(this), fromMs, untilMs); }
   getState(defaultModel?: string): ReturnType<typeof lifecycle.getState> { return lifecycle.getState(agent(this), defaultModel); }
@@ -169,6 +174,9 @@ export class AgentDO extends DurableObject<Env> {
   getWorkflow(workflowId: string): Promise<WorkflowRecord> { return workflows.getWorkflow(agent(this), workflowId); }
   private executeWorkflowInternal(body: workflows.RunWorkflowBody, insideActiveRun: boolean, onStarted?: (record: WorkflowRecord) => void): Promise<WorkflowRecord> { return workflows.executeWorkflowInternal(agent(this), body, insideActiveRun, onStarted); }
   triggerDream(): ReturnType<typeof maintenance.triggerDream> { return maintenance.triggerDream(agent(this)); }
+  enqueueDreamJob(spec: Parameters<typeof dreams.enqueueDreamJob>[1]): ReturnType<typeof dreams.enqueueDreamJob> { return dreams.enqueueDreamJob(agent(this), spec); }
+  cancelLocalDreamJob(jobId: string): ReturnType<typeof dreams.cancelLocalDreamJob> { return dreams.cancelLocalDreamJob(agent(this), jobId); }
+  inspectLocalDreamJob(jobId: string): ReturnType<typeof dreams.inspectLocalDreamJob> { return dreams.inspectLocalDreamJob(agent(this), jobId); }
 
   private static deletionMarked(sql: SqlStorage): boolean {
     return sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_deletion'").toArray().length > 0;

@@ -5,7 +5,7 @@ import { AssistantEntry, ROOT_CONVERSATION_ID, ToolResultEntry, type Conversatio
 import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { ensurePiHistoryIndexes, readPiHistoryPage } from "./history.ts";
-import { ensureHistoryTables, type HistorySql } from "./history-core.ts";
+import { ensureHistoryTables, historyRead, historySearchStructured, type HistoryCoverage, type HistorySearchHit, type HistorySql } from "./history-core.ts";
 import { catchUpHistoryIndex, historyDocReader, type EntryPager } from "./history-index.ts";
 import { CamelRunUserEntry, copyPiEntriesToConversation, isUserContentEntry, type MappedHistoryResult } from "./migrate.ts";
 import { type ActiveRunTracker, BG, type ForkEntryMeta, type ForkPlan } from "./engine-shared.ts";
@@ -81,6 +81,48 @@ export async function prepareHistoryIndex(t: Engine) {
       currentRunId: getOrRehydrateActiveTracker(t)?.runId ?? null,
     },
   };
+}
+
+export async function searchTranscript(
+  t: Engine,
+  args: { query: string; limit?: number; role?: string; after?: string; before?: string },
+): Promise<{ hits: HistorySearchHit[]; coverage: HistoryCoverage }> {
+  if (!t.rootReady && !hasPiRootConversation(t)) {
+    return { hits: [], coverage: { scannedThrough: 0, newest: 0 } };
+  }
+  const result = await t.indexHistory(10_000);
+  const conv = await t.getRootConversation();
+  if (!conv) return { hits: [], coverage: { scannedThrough: 0, newest: 0 } };
+  const sql = historySql(t);
+  return historySearchStructured(
+    sql,
+    args as Record<string, unknown>,
+    historyDocReader(sql, historyPager(t, conv)),
+    { scannedThrough: result.scannedThrough, newest: result.newest },
+  );
+}
+
+export async function readTranscript(
+  t: Engine,
+  args: { position?: number; runId?: string; before?: number; limit?: number; maxCharsPerMessage?: number },
+): Promise<string> {
+  if (!t.rootReady && !hasPiRootConversation(t)) return "No conversation history yet.";
+  const result = await t.indexHistory(10_000);
+  const conv = await t.getRootConversation();
+  if (!conv) return "No conversation history yet.";
+  const sql = historySql(t);
+  return historyRead(
+    sql,
+    {
+      ...(args.position !== undefined ? { position: args.position } : {}),
+      ...(args.runId !== undefined ? { run_id: args.runId } : {}),
+      ...(args.before !== undefined ? { before: args.before } : {}),
+      ...(args.limit !== undefined ? { limit: args.limit } : {}),
+      ...(args.maxCharsPerMessage !== undefined ? { max_chars_per_message: args.maxCharsPerMessage } : {}),
+    },
+    historyDocReader(sql, historyPager(t, conv)),
+    { scannedThrough: result.scannedThrough, newest: result.newest },
+  );
 }
 
 export async function getRootConversation(t: Engine): Promise<Conversation | undefined> {

@@ -1,11 +1,11 @@
 {
   "anthropic": {
-    "pass": 152,
+    "pass": 162,
     "sdk": "@anthropic-ai/sdk",
     "version": "1.17.0"
   },
   "openai": {
-    "pass": 99,
+    "pass": 107,
     "sdk": "openai",
     "version": "7.71.0"
   },

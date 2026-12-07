@@ -21,7 +21,8 @@ export const NS_MEMVER = core.NS_MEMVER;
 /** The beta header Managed Agents takes on memory store calls; with `managed-agents-2026-04-01` as well it is a 400. */
 export const MEMORY_BETA = "agent-memory-2026-07-22";
 export const MANAGED_AGENTS_BETA = "managed-agents-2026-04-01";
-export const MAX_MEMORY_BYTES = core.MAX_MEMORY_BYTES;
+/** Managed Agents enforces a 100 KB (102,400-byte) cap per memory at the CMA boundary (core supports 256 KiB). */
+export const MAX_MEMORY_BYTES = 102_400;
 export const MAX_MEMORIES_PER_STORE = core.MAX_MEMORIES_PER_STORE;
 export const MAX_STORES_PER_SESSION = core.MAX_STORES_PER_SESSION;
 export const MOUNT_DIR = core.MOUNT_DIR;
@@ -112,6 +113,13 @@ function renderMemory(m: core.CoreMemory): Json {
   };
 }
 
+function renderActor(actor: core.MemoryActor): Json {
+  if (actor.type === "dream_actor") {
+    return { type: "api_actor", api_key_id: `dream:${actor.dream_id}` };
+  }
+  return actor as unknown as Json;
+}
+
 function renderVersion(v: core.CoreMemoryVersion): Json {
   return {
     id: v.id,
@@ -119,13 +127,13 @@ function renderVersion(v: core.CoreMemoryVersion): Json {
     content_sha256: v.contentSha256,
     content_size_bytes: v.contentSizeBytes,
     created_at: v.createdAt,
-    created_by: v.createdBy,
+    created_by: renderActor(v.createdBy),
     memory_id: v.memoryId,
     memory_store_id: v.storeId,
     operation: v.operation,
     path: v.path,
     redacted_at: v.redactedAt,
-    ...(v.redactedBy ? { redacted_by: v.redactedBy } : {}),
+    ...(v.redactedBy ? { redacted_by: renderActor(v.redactedBy) } : {}),
     type: "memory_version",
   };
 }
@@ -222,7 +230,13 @@ export async function createMemory(ctx: MemCtx, storeId: string, body: Json, vie
       core.createMemory(
         ctx,
         storeId,
-        { path: body.path, content: body.content, requireLeadingSlash: true, includeContent: view === "full" },
+        {
+          path: body.path,
+          content: body.content,
+          requireLeadingSlash: true,
+          maxBytes: MAX_MEMORY_BYTES,
+          includeContent: view === "full",
+        },
         actor,
       ),
     ),
@@ -250,6 +264,7 @@ export async function updateMemory(ctx: MemCtx, storeId: string, memoryId: strin
           path: body.path,
           content: body.content,
           requireLeadingSlash: true,
+          maxBytes: MAX_MEMORY_BYTES,
           expectedSha256,
           includeContent: view === "full",
         },
@@ -367,7 +382,7 @@ export async function mountMemoryStores(
   sessionId: string,
   mounts: PreparedMount[],
 ): Promise<MemoryMountsState> {
-  return wrap(() => core.mountMemoryStores(ctx, repo, sessionId, mounts));
+  return wrap(() => core.mountMemoryStores(ctx, repo, sessionId, mounts, { maxMemoryBytes: MAX_MEMORY_BYTES }));
 }
 
 export function memoryNote(resources: Json[], linked: boolean): string {

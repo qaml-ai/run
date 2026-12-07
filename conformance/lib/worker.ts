@@ -167,11 +167,15 @@ function fakeMessagesApi(): { server: Server; calls: () => number } {
     req.on("data", (c) => chunks.push(c as Buffer));
     req.on("end", () => {
       calls++;
+      const rawBody = Buffer.concat(chunks).toString("utf8") || "{}";
+      const delayMatch = /\[DELAY:(\d{1,4})\]/.exec(rawBody);
+      const delayMs = delayMatch ? Math.min(5000, Number(delayMatch[1])) : 0;
+      const respond = () => {
       const isOpenAIChat = (req.url ?? "").includes("/chat/completions");
       let model = isOpenAIChat ? "gpt-5.5" : "claude-sonnet-5-5";
       let toolCalls: Array<{ name: string; input: Record<string, unknown> }> = [];
       try {
-        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
+        const body = JSON.parse(rawBody) as {
           model?: string;
           system?: string | Array<{ type?: string; text?: string }>;
           tools?: Array<{ name?: string; function?: { name?: string } }>;
@@ -276,6 +280,9 @@ function fakeMessagesApi(): { server: Server; calls: () => number } {
           ev("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }) +
           ev("message_stop", { type: "message_stop" }),
       );
+      };
+      if (delayMs > 0) setTimeout(respond, delayMs);
+      else respond();
     });
   });
   return { server, calls: () => calls };

@@ -8,8 +8,8 @@ a local camelRun Worker on every CI run (`conformance/`).
 
 | API | SDK | Pass | Fail | Unsupported | Total | % |
 |---|---|---:|---:|---:|---:|---:|
-| Claude Managed Agents API | `@anthropic-ai/sdk` 1.17.0 | 152 | 0 | 48 | 200 | 76.0% |
-| OpenAI Agents API | `openai` 7.71.0 | 99 | 0 | 8 | 107 | 92.5% |
+| Claude Managed Agents API | `@anthropic-ai/sdk` 1.17.0 | 162 | 0 | 38 | 200 | 81.0% |
+| OpenAI Agents API | `openai` 7.71.0 | 107 | 0 | 0 | 107 | 100.0% |
 | Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.1.0 | 38 | 0 | 10 | 48 | 79.2% |
 
 ## How it is measured
@@ -48,7 +48,7 @@ Other vendor material:
 
 ## Claude Managed Agents API
 
-**152/200 cases pass (76.0%)**: 0 fail, 48 unsupported.
+**162/200 cases pass (81.0%)**: 0 fail, 38 unsupported.
 SDK `@anthropic-ai/sdk` 1.17.0; cases from [anthropics/anthropic-sdk-typescript](https://github.com/anthropics/anthropic-sdk-typescript) `tests/api-resources/beta` at `sdk-v1.17.0` (`e63850c48d27`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
@@ -57,7 +57,7 @@ SDK `@anthropic-ai/sdk` 1.17.0; cases from [anthropics/anthropic-sdk-typescript]
 | `agents.versions` | 2 | 0 | 0 | 2 | 100.0% |
 | `deployment_runs` | 4 | 0 | 0 | 4 | 100.0% |
 | `deployments` | 15 | 0 | 0 | 15 | 100.0% |
-| `dreams` | 0 | 0 | 10 | 10 | 0.0% |
+| `dreams` | 10 | 0 | 0 | 10 | 100.0% |
 | `environments` | 10 | 0 | 1 | 11 | 90.9% |
 | `environments.work` | 0 | 0 | 16 | 16 | 0.0% |
 | `files` | 9 | 0 | 0 | 9 | 100.0% |
@@ -81,7 +81,6 @@ None.
 ### Unsupported
 
 - Dynamic workflow runs (multiagent.workflows) are not supported; the subagents roster is: 1 case: `beta.agents.create`.
-- Dreams (memory store consolidation jobs) are not implemented: 10 cases: `beta.dreams.create`, `beta.dreams.retrieve`, `beta.dreams.list`, `beta.dreams.archive`, `beta.dreams.cancel`.
 - Ruby gem packages: the sandbox image has no Ruby: 1 case: `beta.environments.create`.
 - Self-hosted environments and their work queues: camelRun runs tools in its own containers: 16 cases: `beta.environments.work.retrieve`, `beta.environments.work.update`, `beta.environments.work.list`, `beta.environments.work.ack`, `beta.environments.work.heartbeat`, `beta.environments.work.poll`, `beta.environments.work.stats`, `beta.environments.work.stop`.
 - Redacting a memory version: a memory store's history is camelFS commits, which camelRun cannot rewrite: 2 cases: `beta.memoryStores.memoryVersions.redact`.
@@ -94,11 +93,11 @@ The vendor's own API refuses these examples (its documented rules); camelRun ref
 - `beta.deployments.list#list-request-options-and-params-are-passed-correctly`: Anthropic: `status` and `include_archived` cannot be combined (the SDK's own docs); the example sends both.
 - `beta.files.list#list-request-options-and-params-are-passed-correctly`: Anthropic: `ids` is mutually exclusive with `page` and `limit` (the SDK's own docs); the example sends `ids` with `limit`.
 
-7 passing list or stream cases returned no items, so only the page envelope was decoded: `beta.agents.list#list-request-options-and-params-are-passed-correctly`, `beta.deploymentRuns.list#list-request-options-and-params-are-passed-correctly`, `beta.memoryStores.list#list-request-options-and-params-are-passed-correctly`, `beta.memoryStores.memoryVersions.list#list-request-options-and-params-are-passed-correctly`, `beta.sessions.events.list#list-request-options-and-params-are-passed-correctly`, `beta.sessions.list#list-request-options-and-params-are-passed-correctly`, `beta.sessions.threads.list#list-request-options-and-params-are-passed-correctly`.
+8 passing list or stream cases returned no items, so only the page envelope was decoded: `beta.agents.list#list-request-options-and-params-are-passed-correctly`, `beta.deploymentRuns.list#list-request-options-and-params-are-passed-correctly`, `beta.dreams.list#list-request-options-and-params-are-passed-correctly`, `beta.memoryStores.list#list-request-options-and-params-are-passed-correctly`, `beta.memoryStores.memoryVersions.list#list-request-options-and-params-are-passed-correctly`, `beta.sessions.events.list#list-request-options-and-params-are-passed-correctly`, `beta.sessions.list#list-request-options-and-params-are-passed-correctly`, `beta.sessions.threads.list#list-request-options-and-params-are-passed-correctly`.
 
 ## OpenAI Agents API
 
-**99/107 cases pass (92.5%)**: 0 fail, 8 unsupported.
+**107/107 cases pass (100.0%)**: 0 fail, 0 unsupported.
 SDK `openai` 7.71.0; cases from [openai/openai-node](https://github.com/openai/openai-node) `tests/api-resources/beta/agents` at `v7.71.0` (`25a69e7b316d`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
@@ -109,8 +108,8 @@ SDK `openai` 7.71.0; cases from [openai/openai-node](https://github.com/openai/o
 | `environments` | 5 | 0 | 0 | 5 | 100.0% |
 | `environments.files` | 3 | 0 | 0 | 3 | 100.0% |
 | `environments.templates` | 8 | 0 | 0 | 8 | 100.0% |
-| `history_stores` | 0 | 0 | 6 | 6 | 0.0% |
-| `history_stores.sessions` | 0 | 0 | 2 | 2 | 0.0% |
+| `history_stores` | 6 | 0 | 0 | 6 | 100.0% |
+| `history_stores.sessions` | 2 | 0 | 0 | 2 | 100.0% |
 | `memory_stores` | 5 | 0 | 0 | 5 | 100.0% |
 | `memory_stores.notes` | 6 | 0 | 0 | 6 | 100.0% |
 | `sessions` | 8 | 0 | 0 | 8 | 100.0% |
@@ -129,7 +128,7 @@ None.
 
 ### Unsupported
 
-- OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet: 8 cases: `beta.agents.historyStores.create`, `beta.agents.historyStores.retrieve`, `beta.agents.historyStores.update`, `beta.agents.historyStores.list`, `beta.agents.historyStores.delete`, `beta.agents.historyStores.sessions.list`.
+None.
 
 ### Passing by refusing an invalid example
 
