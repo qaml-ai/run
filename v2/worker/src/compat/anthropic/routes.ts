@@ -57,6 +57,7 @@ import {
   type NetworkPolicy,
 } from "../../lib/network-policy.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, parseUserContent, type StoredImage } from "./content.ts";
+import { registerCmaDreamRoutes } from "./dreams.ts";
 import { deleteFile, isExpired, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresIn, publishSessionOutputs, putFile, putMountedCopy, readFileBytes, readOutputBytes, validateFilename, type FileDoc } from "./files.ts";
 import { CompatError, errorResponse, invalid, newRequestId, NOT_SUPPORTED_PREFIX, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
 import { noteCompatError, noteCompatTenant, recordCompatRequest, ROUTE_NOT_FOUND_CODE } from "../request-analytics.ts";
@@ -3710,6 +3711,19 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       const parsed = raw.map((r) => parseCreateResource(r));
       for (const r of parsed) if ("fileId" in r) await readFileMeta(cma as Cma, r.fileId);
       await memory.prepareMemoryMounts(memCtx(cma as Cma), parsed.filter((r): r is memory.MemoryAttachInput => "storeId" in r));
+    },
+  });
+  // Dreams (`dreams.ts`): thin Managed Agents view over core dream jobs.
+  registerCmaDreamRoutes(app, {
+    route, READ, WRITE, readJson: (c) => readJson(c), limitParam, pageParam, boolParam,
+    mapModel: async (cma, modelId) => {
+      assertManagedModelNotRetired(modelId);
+      return camelModelFor(modelId, await modelRoute(cma as Cma));
+    },
+    resolveSessionAgentId: async (cma, sessionId) => {
+      if (!/^sesn_[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return null;
+      const raw = await (cma as Cma).tenant.compatGet(NS_SESSION, sessionId);
+      return raw ? sessionDoc(raw, sessionId).camelAgentId : null;
     },
   });
   // Identity (`identity.ts`): the models list is the request Anthropic's Terraform provider reads the organization and

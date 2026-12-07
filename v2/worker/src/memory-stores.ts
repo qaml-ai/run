@@ -21,9 +21,10 @@
 import { Buffer } from "node:buffer";
 import { CamelFsClient } from "./camelfs.ts";
 import { normalizeRelPath } from "./camelfs/objects.ts";
+import { logEvent } from "./lib/reliable.ts";
 import { deniesWrite, normalizeWorkspaceAccess, type WorkspaceAccess } from "./lib/workspace-access.ts";
 import type { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, type Env } from "./types.ts";
+import { ApiError, extractApiError, type Env } from "./types.ts";
 
 type Json = Record<string, unknown>;
 type Tenant = ReturnType<typeof getTenantStub>;
@@ -34,6 +35,17 @@ export const NS_MEMORY = "cma.memory";
 /** `<storeId>:<canonicalPath>` → `MemoryEntry`. */
 export const NS_MEMPATH = "cma.mempath";
 export const NS_MEMVER = "cma.memver";
+/** `<agentId>` → `{ storeId, agentId }` for each agent's lazy implicit default memory store. */
+export const NS_AGENT_DEFAULT_STORE = "core.agent_memory_store";
+/** `<storeId>:<agentId>` (parent `storeId`) → `{ storeId, agentId }` tracking explicit attachments for safe deletion. */
+export const NS_MEMSTORE_REF = "core.memstore_ref";
+
+/** Logical alias prefix for an agent's implicit default store (`agent:<agentId>`). */
+export const AGENT_DEFAULT_STORE_PREFIX = "agent:";
+/** Canonical top-level preloaded note path inside a store. */
+export const DEFAULT_MEMORY_FILE_PATH = "/MEMORY.md";
+/** Workspace-relative path where an agent's default store `/MEMORY.md` is mounted. */
+export const WORKSPACE_MEMORY_FILE_PATH = "MEMORY.md";
 
 export const MAX_MEMORY_BYTES = 256 * 1024;
 export const MAX_MEMORIES_PER_STORE = 10_000;
@@ -55,7 +67,8 @@ export interface MemoryCtx {
 
 export type MemoryActor =
   | { type: "api_actor"; api_key_id: string }
-  | { type: "session_actor"; session_id: string };
+  | { type: "session_actor"; session_id: string }
+  | { type: "dream_actor"; dream_id: string };
 
 export type MemoryStoreErrorKind =
   | "invalid_request"
@@ -429,7 +442,12 @@ export function validateRevision(raw: unknown, field = "expectedRevision"): numb
 }
 
 const pathKey = (storeId: string, canonicalPath: string) => `${storeId}:${canonicalPath}`;
-const actorName = (actor: MemoryActor) => (actor.type === "session_actor" ? `session:${actor.session_id}` : `api:${actor.api_key_id}`);
+const actorName = (actor: MemoryActor) =>
+  actor.type === "session_actor"
+    ? `session:${actor.session_id}`
+    : actor.type === "dream_actor"
+      ? `dream:${actor.dream_id}`
+      : `api:${actor.api_key_id}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // ---- store loading & locking ----
@@ -1374,7 +1392,12 @@ export function memoryWorkspace(base: WorkspaceAccess | undefined, mounts: Prepa
 
 export interface MemoryMount {
   storeId: string;
+  /** Directory prefix for `kind: "directory"` (default), or workspace-relative file path for `kind: "file"` (e.g. `"MEMORY.md"`). */
   prefix: string;
+  /** `"directory"` (default, `/mnt/memory/<slug>`) or `"file"` (single-file view such as `/workspace/MEMORY.md`). */
+  kind?: "directory" | "file";
+  /** For `kind: "file"`: store-relative path without leading slash (default `"MEMORY.md"`). */
+  storePath?: string;
   readOnly: boolean;
   baseCommit: string;
   storeCommit: string;
@@ -1410,6 +1433,14 @@ export interface AgentRepo {
   holder: string;
 }
 
+function fileMountStoreRel(mount: MemoryMount): string {
+  return (mount.storePath ?? WORKSPACE_MEMORY_FILE_PATH).replace(/^\/+/, "");
+}
+
+function wsPathForMount(mount: MemoryMount, storeRel: string): string {
+  return mount.kind === "file" ? mount.prefix : `${mount.prefix}/${storeRel}`;
+}
+
 async function agentHead(cfs: CamelFsClient, repo: AgentRepo): Promise<string> {
   const refs = await cfs.listRefs(repo.lineage, repo.branch);
   const ref = refs.refs.find((r) => r.name === repo.branch);
@@ -1422,6 +1453,31 @@ async function filesUnder(cfs: CamelFsClient, lineage: string, at: string, prefi
   const files = new Map<string, string>();
   for (const e of out.entries) {
     if (e.type === "file" && e.path.startsWith(`${prefix}/`)) files.set(e.path.slice(prefix.length + 1), e.hash);
+  }
+  return files;
+}
+
+/**
+ * Reads workspace file hashes for one mount without recursively listing the workspace root for single-file mounts.
+ */
+async function mountFilesAt(
+  cfs: CamelFsClient,
+  lineage: string,
+  at: string,
+  mount: MemoryMount,
+): Promise<Map<string, string>> {
+  if (mount.kind !== "file") return filesUnder(cfs, lineage, at, mount.prefix);
+  const wsPath = mount.prefix.replace(/^\/+/, "");
+  const slash = wsPath.lastIndexOf("/");
+  const dir = slash >= 0 ? wsPath.slice(0, slash) : "";
+  const out = await cfs.ls(lineage, { at, path: dir, recursive: false });
+  const files = new Map<string, string>();
+  const storeRel = fileMountStoreRel(mount);
+  for (const e of out.entries) {
+    if (e.type === "file" && e.path === wsPath) {
+      files.set(storeRel, e.hash);
+      break;
+    }
   }
   return files;
 }
@@ -1545,50 +1601,156 @@ export async function applyMountToolMutation(
   state: MemoryMountsState,
   mutation: MemoryMountMutation,
 ): Promise<MemoryMountsState> {
-  const mount = state.mounts.find((m) => m.storeId === mutation.storeId && !m.gone && !m.readOnly);
-  if (!mount) return state;
   const rel = mutation.path.replace(/^\/+/, "");
   if (!rel) return state;
-  const wsPath = `${mount.prefix}/${rel}`;
+  const matching = state.mounts.filter((m) => {
+    if (m.storeId !== mutation.storeId || m.gone || m.readOnly) return false;
+    if (m.kind === "file") return fileMountStoreRel(m) === rel;
+    return true;
+  });
+  if (matching.length === 0) return state;
   const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
-  const head = await agentHead(cfs, repo);
-  const prevFiles = await filesUnder(cfs, repo.lineage, head, mount.prefix);
 
-  try {
-    if (mutation.op === "write") {
-      const nextHead = await writeAgent(
-        ctx,
-        cfs,
-        repo,
-        true,
-        head,
-        [{ path: wsPath, content: mutation.content }],
-        [],
-        `memory_write ${mutation.path}`,
-      );
-      const afterFiles = await filesUnder(cfs, repo.lineage, nextHead, mount.prefix);
-      mount.toolHashes = { ...(mount.toolHashes ?? {}), [rel]: afterFiles.get(rel) ?? null };
-    } else {
-      if (prevFiles.has(rel)) {
-        try {
-          await writeAgent(ctx, cfs, repo, true, head, [], [wsPath], `memory_delete ${mutation.path}`);
-        } catch (err) {
-          if ((err as { status?: number }).status !== 404) throw err;
+  for (const mount of matching) {
+    const wsPath = wsPathForMount(mount, rel);
+    const head = await agentHead(cfs, repo);
+    const prevFiles = await mountFilesAt(cfs, repo.lineage, head, mount);
+
+    try {
+      if (mutation.op === "write") {
+        const nextHead = await writeAgent(
+          ctx,
+          cfs,
+          repo,
+          true,
+          head,
+          [{ path: wsPath, content: mutation.content }],
+          [],
+          `memory_write ${mutation.path}`,
+        );
+        const afterFiles = await mountFilesAt(cfs, repo.lineage, nextHead, mount);
+        mount.toolHashes = { ...(mount.toolHashes ?? {}), [rel]: afterFiles.get(rel) ?? null };
+      } else {
+        if (prevFiles.has(rel)) {
+          try {
+            await writeAgent(ctx, cfs, repo, true, head, [], [wsPath], `memory_delete ${mutation.path}`);
+          } catch (err) {
+            if ((err as { status?: number }).status !== 404) throw err;
+          }
         }
+        mount.toolHashes = { ...(mount.toolHashes ?? {}), [rel]: null };
       }
-      mount.toolHashes = { ...(mount.toolHashes ?? {}), [rel]: null };
+      if (mount.toolProtectedHashes && Object.prototype.hasOwnProperty.call(mount.toolProtectedHashes, rel)) {
+        delete mount.toolProtectedHashes[rel];
+        if (Object.keys(mount.toolProtectedHashes).length === 0) delete mount.toolProtectedHashes;
+      }
+    } catch (err) {
+      if ((err as { code?: string }).code !== "ref_leased") throw err;
+      // A running sandbox VM holds the branch lease right now: protect the store's tool write from being overwritten
+      // by the untouched pre-tool workspace file when turn_end reconcile runs after the VM releases its lease.
+      mount.toolProtectedHashes = { ...(mount.toolProtectedHashes ?? {}), [rel]: prevFiles.get(rel) ?? null };
     }
-    if (mount.toolProtectedHashes && Object.prototype.hasOwnProperty.call(mount.toolProtectedHashes, rel)) {
-      delete mount.toolProtectedHashes[rel];
-      if (Object.keys(mount.toolProtectedHashes).length === 0) delete mount.toolProtectedHashes;
-    }
-  } catch (err) {
-    if ((err as { code?: string }).code !== "ref_leased") throw err;
-    // A running sandbox VM holds the branch lease right now: protect the store's tool write from being overwritten
-    // by the untouched pre-tool workspace file when turn_end reconcile runs after the VM releases its lease.
-    mount.toolProtectedHashes = { ...(mount.toolProtectedHashes ?? {}), [rel]: prevFiles.get(rel) ?? null };
   }
   return state;
+}
+
+/**
+ * Ensures a single-file mount (such as `/workspace/MEMORY.md` -> `/MEMORY.md` in an agent's default store)
+ * is present in `state` and projects the current store file into the workspace if needed.
+ *
+ * Defense in depth: if the store does not yet have `/${storeRel}` while the workspace already has a non-empty
+ * UTF-8 file at `wsPath`, imports it into the store idempotently rather than leaving them diverged or letting
+ * a subsequent sync/dream overwrite the workspace file.
+ */
+export async function ensureFileMount(
+  ctx: MemoryCtx,
+  repo: AgentRepo,
+  existingState: MemoryMountsState | null,
+  opts: {
+    sessionId: string;
+    storeId: string;
+    workspacePath?: string;
+    storePath?: string;
+    readOnly: boolean;
+    actor?: MemoryActor;
+  },
+): Promise<{ state: MemoryMountsState; workspaceCommit: string; wroteWorkspace: boolean; importedIntoStore: boolean }> {
+  const wsPath = (opts.workspacePath ?? WORKSPACE_MEMORY_FILE_PATH).replace(/^\/+/, "");
+  const storeRel = (opts.storePath ?? WORKSPACE_MEMORY_FILE_PATH).replace(/^\/+/, "");
+  const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
+  let doc = await loadStoreDoc(ctx, opts.storeId);
+  let tree = await storeTree(cfs, doc);
+  let head = await agentHead(cfs, repo);
+
+  const state: MemoryMountsState = existingState
+    ? { ...existingState, mounts: existingState.mounts.map((m) => ({ ...m })) }
+    : { sessionId: opts.sessionId, mounts: [] };
+
+  const mount: MemoryMount = {
+    storeId: opts.storeId,
+    prefix: wsPath,
+    kind: "file",
+    storePath: storeRel,
+    readOnly: opts.readOnly,
+    baseCommit: head,
+    storeCommit: tree.commit,
+  };
+
+  const now = await mountFilesAt(cfs, repo.lineage, head, mount);
+  let storeFile = tree.files.get(storeRel);
+  let importedIntoStore = false;
+  if (!storeFile && now.has(storeRel)) {
+    const readRes = await cfs.read(repo.lineage, { at: head, path: wsPath });
+    if (readRes.content !== null && readRes.content.trim().length > 0 && utf8Bytes(readRes.content) === readRes.size) {
+      const maxBytes = Math.max(MAX_MEMORY_BYTES, readRes.size);
+      await upsertMemoryByPath(
+        ctx,
+        opts.storeId,
+        { path: `/${storeRel}`, content: readRes.content, maxBytes },
+        opts.actor ?? { type: "session_actor", session_id: opts.sessionId },
+      );
+      doc = await loadStoreDoc(ctx, opts.storeId);
+      tree = await storeTree(cfs, doc);
+      storeFile = tree.files.get(storeRel);
+      importedIntoStore = true;
+    }
+  }
+
+  let wroteWorkspace = false;
+  if (storeFile && now.get(storeRel) !== storeFile.hash) {
+    const content = await readText(cfs, doc.lineage, tree.commit, storeRel);
+    head = await writeAgent(
+      ctx,
+      cfs,
+      repo,
+      !opts.readOnly,
+      head,
+      [{ path: wsPath, content }],
+      [],
+      `mount memory store ${opts.storeId} /${storeRel} at /workspace/${wsPath}`,
+    );
+    wroteWorkspace = true;
+  }
+  mount.baseCommit = head;
+  mount.storeCommit = tree.commit;
+
+  const idx = state.mounts.findIndex(
+    (m) => m.kind === "file" && m.prefix === wsPath,
+  );
+  if (idx >= 0) {
+    state.mounts[idx] = mount;
+  } else {
+    state.mounts.push(mount);
+  }
+  // Keep other mounts' baseCommit aligned if we wrote to the agent branch.
+  if (wroteWorkspace) {
+    for (const m of state.mounts) {
+      if (!m.gone && m !== mount && m.baseCommit === existingState?.mounts.find((em) => em.prefix === m.prefix)?.baseCommit) {
+        m.baseCommit = head;
+      }
+    }
+  }
+  return { state, workspaceCommit: head, wroteWorkspace, importedIntoStore };
 }
 
 export interface SyncResult {
@@ -1630,14 +1792,15 @@ export async function reconcileMemoryMounts(
       m.gone = true;
       continue;
     }
-    const now = await filesUnder(cfs, repo.lineage, head, m.prefix);
-    const before = m.baseCommit === head ? now : await filesUnder(cfs, repo.lineage, m.baseCommit, m.prefix);
+    const now = await mountFilesAt(cfs, repo.lineage, head, m);
+    const before = m.baseCommit === head ? now : await mountFilesAt(cfs, repo.lineage, m.baseCommit, m);
     const toolHashes = m.toolHashes ?? {};
     const toolProtected = m.toolProtectedHashes ?? {};
     const baselineHash = (k: string) =>
       Object.prototype.hasOwnProperty.call(toolHashes, k) ? (toolHashes[k] ?? undefined) : before.get(k);
     const changed = [...new Set([...now.keys(), ...before.keys(), ...Object.keys(toolHashes)])]
       .filter((k) => {
+        if (m.kind === "file" && k !== fileMountStoreRel(m)) return false;
         if (Object.prototype.hasOwnProperty.call(toolProtected, k) && now.get(k) === (toolProtected[k] ?? undefined)) {
           return false;
         }
@@ -1673,7 +1836,7 @@ export async function reconcileMemoryMounts(
               result.skipped.push({ storeId: m.storeId, path: `/${k}`, reason: err instanceof Error ? err.message : String(err) });
               continue;
             }
-            const read = await cfs.read(repo.lineage, { at: head, path: `${m.prefix}/${k}` });
+            const read = await cfs.read(repo.lineage, { at: head, path: wsPathForMount(m, k) });
             if (read.content === null || utf8Bytes(read.content) !== read.size) {
               result.skipped.push({ storeId: m.storeId, path: canonicalPath, reason: "not UTF-8 text" });
               continue;
@@ -1707,12 +1870,24 @@ export async function reconcileMemoryMounts(
       continue;
     }
     const store = pushed.tree;
-    const puts = await mapLimit(
-      [...store.files.entries()].filter(([k, f]) => now.get(k) !== f.hash).map(([k]) => k),
-      READ_CONCURRENCY,
-      async (k) => ({ path: `${m.prefix}/${k}`, content: await readText(cfs, pushed.doc.lineage, store.commit, k) }),
-    );
-    const deletes = [...now.keys()].filter((k) => !store.files.has(k)).map((k) => `${m.prefix}/${k}`);
+    let puts: Array<{ path: string; content: string }>;
+    let deletes: string[];
+    if (m.kind === "file") {
+      const storeRel = fileMountStoreRel(m);
+      const storeFile = store.files.get(storeRel);
+      puts =
+        storeFile && now.get(storeRel) !== storeFile.hash
+          ? [{ path: wsPathForMount(m, storeRel), content: await readText(cfs, pushed.doc.lineage, store.commit, storeRel) }]
+          : [];
+      deletes = !storeFile && now.has(storeRel) ? [wsPathForMount(m, storeRel)] : [];
+    } else {
+      puts = await mapLimit(
+        [...store.files.entries()].filter(([k, f]) => now.get(k) !== f.hash).map(([k]) => k),
+        READ_CONCURRENCY,
+        async (k) => ({ path: wsPathForMount(m, k), content: await readText(cfs, pushed.doc.lineage, store.commit, k) }),
+      );
+      deletes = [...now.keys()].filter((k) => !store.files.has(k)).map((k) => wsPathForMount(m, k));
+    }
     try {
       head = await writeAgent(ctx, cfs, repo, !m.readOnly, head, puts, deletes, `sync memory store ${m.storeId} into /workspace/${m.prefix}`);
     } catch (err) {
@@ -1739,4 +1914,350 @@ export async function reconcileMemoryMounts(
     );
   }
   return result;
+}
+
+// ---- implicit per-agent default memory store & attachment reference tracking ----
+
+interface AgentDefaultStoreDoc extends Json {
+  storeId: string;
+  agentId: string;
+  importedWorkspaceMemory?: boolean;
+}
+
+export async function getAgentDefaultMemoryStoreId(ctx: MemoryCtx, agentId: string): Promise<string | null> {
+  if (!agentId) return null;
+  const mapping = (await ctx.tenant.compatGet(NS_AGENT_DEFAULT_STORE, agentId)) as AgentDefaultStoreDoc | null;
+  if (!mapping?.storeId) return null;
+  const doc = await getStoreDocOrNull(ctx, mapping.storeId);
+  return doc ? mapping.storeId : null;
+}
+
+/**
+ * Resolves either a concrete `memstore_...` id or the logical alias `agent:<agentId>` (returning null if the
+ * agent has not created a default store yet).
+ */
+export async function resolveMemoryStoreAlias(ctx: MemoryCtx, idOrAlias: string): Promise<string | null> {
+  if (STORE_ID_RE.test(idOrAlias)) return idOrAlias;
+  if (idOrAlias.startsWith(AGENT_DEFAULT_STORE_PREFIX)) {
+    const agentId = idOrAlias.slice(AGENT_DEFAULT_STORE_PREFIX.length).trim();
+    if (!agentId) return null;
+    return getAgentDefaultMemoryStoreId(ctx, agentId);
+  }
+  return null;
+}
+
+/**
+ * Returns true only for a definite camelFS 404 not-found error (missing path/ref/lineage),
+ * never for transient RPC, timeout, network, or 5xx errors.
+ */
+export function isCamelFsNotFoundError(err: unknown): boolean {
+  const api = extractApiError(err);
+  if (!api || api.status !== 404) return false;
+  return api.code === "not_found" || api.code === "camelfs_404" || api.code === "path_not_found";
+}
+
+/**
+ * Returns whether an agent's default memory store mapping has definitively completed (or ruled out)
+ * the one-time legacy `/workspace/MEMORY.md` import. Returns `true` if no active mapping exists for
+ * the agent (e.g. a shared store whose original owner agent was deleted).
+ */
+export async function isAgentWorkspaceMemoryImported(ctx: MemoryCtx, agentId: string): Promise<boolean> {
+  if (!agentId) return true;
+  const mapping = (await ctx.tenant.compatGet(NS_AGENT_DEFAULT_STORE, agentId)) as AgentDefaultStoreDoc | null;
+  if (!mapping?.storeId) return true;
+  return Boolean(mapping.importedWorkspaceMemory);
+}
+
+/**
+ * Auto-creates an agent's implicit default memory store lazily on first use, and idempotently imports any
+ * pre-existing workspace `/workspace/MEMORY.md` into `/MEMORY.md` in that store so production agents never lose
+ * memory on upgrade or fork.
+ */
+export async function ensureAgentDefaultMemoryStore(
+  ctx: MemoryCtx,
+  opts: {
+    agentId: string;
+    agentKey: string;
+    workspaceRepo?: { lineage: string; branch: string } | null;
+    actor?: MemoryActor;
+  },
+): Promise<{ store: CoreMemoryStore; created: boolean; importedMemoryMd: boolean }> {
+  let mapping = (await ctx.tenant.compatGet(NS_AGENT_DEFAULT_STORE, opts.agentId)) as AgentDefaultStoreDoc | null;
+  let storeDoc = mapping?.storeId ? await getStoreDocOrNull(ctx, mapping.storeId) : null;
+  let created = false;
+
+  if (!storeDoc) {
+    const fresh = await createMemoryStore(ctx, {
+      name: `${AGENT_DEFAULT_STORE_PREFIX}${opts.agentKey}`.slice(0, 255),
+      description: `Default memory store for agent ${opts.agentKey}`,
+      metadata: { "camelrun.owner_agent_id": opts.agentId },
+    });
+    const putRes = await ctx.tenant.compatPut(
+      NS_AGENT_DEFAULT_STORE,
+      opts.agentId,
+      { storeId: fresh.id, agentId: opts.agentId } satisfies AgentDefaultStoreDoc,
+      null,
+      { ifAbsent: true },
+    );
+    if (putRes.written) {
+      mapping = { storeId: fresh.id, agentId: opts.agentId };
+      storeDoc = await loadStoreDoc(ctx, fresh.id);
+      created = true;
+    } else {
+      // Another concurrent caller won the first-use race; discard our unused store and adopt the winner.
+      try {
+        await deleteMemoryStore(ctx, fresh.id);
+      } catch (cleanupErr) {
+        logEvent(
+          "default_memory_store_orphan_cleanup_failed",
+          { agentId: opts.agentId, orphanStoreId: fresh.id, error: cleanupErr },
+          { level: "warn" },
+        );
+      }
+      mapping = (await ctx.tenant.compatGet(NS_AGENT_DEFAULT_STORE, opts.agentId)) as AgentDefaultStoreDoc | null;
+      if (!mapping?.storeId) {
+        throw new MemoryStoreError("unavailable", 503, `Failed to resolve default memory store for agent '${opts.agentId}'`);
+      }
+      storeDoc = await loadStoreDoc(ctx, mapping.storeId);
+    }
+  }
+
+  let importedMemoryMd = false;
+  if (!mapping?.importedWorkspaceMemory && opts.workspaceRepo) {
+    const existingMem = await getMemoryByPath(ctx, storeDoc.store.id, DEFAULT_MEMORY_FILE_PATH, false);
+    if (!existingMem) {
+      const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
+      let legacyContent: string | null = null;
+      try {
+        const readRes = await cfs.read(opts.workspaceRepo.lineage, {
+          at: opts.workspaceRepo.branch,
+          path: WORKSPACE_MEMORY_FILE_PATH,
+        });
+        if (readRes.content && readRes.content.trim().length > 0) {
+          legacyContent = readRes.content;
+        }
+      } catch (err) {
+        // Only a definite camelFS 404 means there is no legacy file; every other error (transient RPC,
+        // timeout, 5xx, network failure) must rethrow so `importedWorkspaceMemory` is NOT set and the next
+        // touch retries instead of silently losing production MEMORY.md content.
+        if (!isCamelFsNotFoundError(err)) throw err;
+      }
+      if (legacyContent !== null) {
+        // Never fail importing an existing production MEMORY.md due to size limits.
+        const maxBytes = Math.max(MAX_MEMORY_BYTES, utf8Bytes(legacyContent));
+        await upsertMemoryByPath(
+          ctx,
+          storeDoc.store.id,
+          { path: DEFAULT_MEMORY_FILE_PATH, content: legacyContent, maxBytes },
+          opts.actor ?? { type: "session_actor", session_id: opts.agentId },
+        );
+        importedMemoryMd = true;
+      }
+    }
+    await ctx.tenant.compatPut(
+      NS_AGENT_DEFAULT_STORE,
+      opts.agentId,
+      { storeId: storeDoc.store.id, agentId: opts.agentId, importedWorkspaceMemory: true } satisfies AgentDefaultStoreDoc,
+    );
+    storeDoc = await loadStoreDoc(ctx, storeDoc.store.id);
+  }
+
+  return { store: toCoreStore(storeDoc), created, importedMemoryMd };
+}
+
+/**
+ * Records which memory stores an agent explicitly attaches (`memoryStores`), so agent deletion can tell
+ * whether an implicit default memory store is shared by any other agent before deleting it.
+ */
+export async function syncAgentMemoryStoreRefs(
+  ctx: MemoryCtx,
+  agentId: string,
+  prevStoreIds: readonly string[],
+  nextStoreIds: readonly string[],
+): Promise<void> {
+  const prev = new Set(prevStoreIds);
+  const next = new Set(nextStoreIds);
+  const ops: DocOp[] = [];
+  for (const sid of next) {
+    if (!prev.has(sid)) {
+      ops.push({ namespace: NS_MEMSTORE_REF, id: `${sid}:${agentId}`, doc: { storeId: sid, agentId }, parent: sid });
+    }
+  }
+  for (const sid of prev) {
+    if (!next.has(sid)) {
+      ops.push({ namespace: NS_MEMSTORE_REF, id: `${sid}:${agentId}`, doc: null });
+    }
+  }
+  if (ops.length > 0) await ctx.tenant.compatBatch(ops);
+}
+
+/**
+ * Called during agent deletion: deletes the agent's implicit default memory store only when no other agent
+ * attaches it. Removes the deleted agent's attachment refs either way.
+ */
+export async function cleanupAgentMemoryStoresOnDeletion(
+  ctx: MemoryCtx,
+  agentId: string,
+  attachedStoreIds: readonly string[] = [],
+): Promise<{ deletedStoreId: string | null; keptStoreId: string | null; reason?: string }> {
+  if (attachedStoreIds.length > 0) {
+    await syncAgentMemoryStoreRefs(ctx, agentId, attachedStoreIds, []);
+  }
+  const mapping = (await ctx.tenant.compatGet(NS_AGENT_DEFAULT_STORE, agentId)) as AgentDefaultStoreDoc | null;
+  if (!mapping?.storeId) {
+    return { deletedStoreId: null, keptStoreId: null };
+  }
+  const storeId = mapping.storeId;
+  const refs = await ctx.tenant.compatList(NS_MEMSTORE_REF, { parent: storeId, limit: 20 });
+  const otherRef = refs.docs.find((d) => (d as { agentId?: string }).agentId && (d as { agentId?: string }).agentId !== agentId) as
+    | { agentId: string }
+    | undefined;
+  await ctx.tenant.compatDelete(NS_AGENT_DEFAULT_STORE, agentId);
+  if (otherRef) {
+    return { deletedStoreId: null, keptStoreId: storeId, reason: `attached by agent ${otherRef.agentId}` };
+  }
+  const exists = await getStoreDocOrNull(ctx, storeId);
+  if (!exists) {
+    return { deletedStoreId: null, keptStoreId: null };
+  }
+  await deleteMemoryStore(ctx, storeId);
+  return { deletedStoreId: storeId, keptStoreId: null };
+}
+
+// ---- dream branch-edit-merge primitives ----
+
+export async function readStoreTreeAt(
+  cfs: CamelFsClient,
+  lineage: string,
+  at: string,
+): Promise<Map<string, StoreFile>> {
+  const out = await cfs.ls(lineage, { at, path: "", recursive: true });
+  const files = new Map<string, StoreFile>();
+  for (const e of out.entries) {
+    if (e.type === "file") files.set(e.path, { hash: e.hash, size: e.size });
+  }
+  return files;
+}
+
+export async function readStoreFileAt(
+  cfs: CamelFsClient,
+  lineage: string,
+  at: string,
+  relPath: string,
+): Promise<string | null> {
+  try {
+    return await readText(cfs, lineage, at, relPath.replace(/^\/+/, ""));
+  } catch (err) {
+    if (isCamelFsNotFoundError(err)) return null;
+    throw err;
+  }
+}
+
+export type DreamMergeResult =
+  | {
+      conflicted: false;
+      mergeCommit: string;
+      changedPaths: string[];
+      /** Canonical path -> resulting memory versionId for every path written by this merge. */
+      writtenVersions: Record<string, string>;
+    }
+  | {
+      conflicted: true;
+      mainHead: string;
+      conflicts: string[];
+    };
+
+/**
+ * Three-way merges a dream branch (`dreamHead`, branched from `baseCommit`) back into the target store's primary ref.
+ * Holds `withStoreLock` only for the diff + atomic commit — never across an LLM call. If any path changed on both
+ * `main` and the dream branch with differing hashes, releases the lock immediately and returns the conflicting paths
+ * so the dreamer can resolve them on its branch and retry.
+ */
+export async function mergeDreamBranchIntoStore(
+  ctx: MemoryCtx,
+  storeId: string,
+  opts: {
+    baseCommit: string;
+    dreamHead: string;
+    branchRef: string;
+    dreamId: string;
+    actor: MemoryActor;
+  },
+): Promise<DreamMergeResult> {
+  return withFreshStore(ctx, storeId, archivedMemMsg(storeId), async (fresh, cfs, holder) => {
+    const mainTreeOut = await storeTree(cfs, fresh);
+    const mainHead = mainTreeOut.commit;
+    const mainFiles = mainTreeOut.files;
+    const baseFiles = mainHead === opts.baseCommit ? mainFiles : await readStoreTreeAt(cfs, fresh.lineage, opts.baseCommit);
+    const dreamFiles = opts.dreamHead === opts.baseCommit ? baseFiles : await readStoreTreeAt(cfs, fresh.lineage, opts.dreamHead);
+
+    const allPaths = [...new Set([...baseFiles.keys(), ...mainFiles.keys(), ...dreamFiles.keys()])].sort();
+    const conflicts: string[] = [];
+    const toPut: string[] = [];
+    const toDelete: string[] = [];
+
+    for (const rel of allPaths) {
+      const baseHash = baseFiles.get(rel)?.hash;
+      const mainHash = mainFiles.get(rel)?.hash;
+      const dreamHash = dreamFiles.get(rel)?.hash;
+      if (dreamHash === baseHash) continue; // Dream did not touch this path; keep main.
+      if (mainHash === dreamHash) continue; // Both sides made the identical change.
+      if (mainHash === baseHash) {
+        // Main did not touch this path since branch point; apply dream's edit cleanly.
+        if (dreamHash !== undefined) toPut.push(rel);
+        else toDelete.push(rel);
+      } else {
+        // Both main and dream modified this path differently since baseCommit.
+        conflicts.push(rel);
+      }
+    }
+
+    if (conflicts.length > 0) {
+      return { conflicted: true, mainHead, conflicts };
+    }
+
+    if (toPut.length === 0 && toDelete.length === 0) {
+      return { conflicted: false, mergeCommit: mainHead, changedPaths: [], writtenVersions: {} };
+    }
+
+    const touched = [...toPut, ...toDelete];
+    const entries = await ctx.tenant.compatGetMany(NS_MEMPATH, touched.map((rel) => pathKey(storeId, `/${rel}`)));
+    const entryByRel = new Map<string, MemoryEntry | null>();
+    touched.forEach((rel, i) => entryByRel.set(rel, (entries[i] as MemoryEntry | null) ?? null));
+
+    const changes: Change[] = [];
+    for (const rel of toPut) {
+      const content = await readText(cfs, fresh.lineage, opts.dreamHead, rel);
+      const canonical = normalizeMemoryPath(`/${rel}`, { requireLeadingSlash: true }).canonical;
+      changes.push({ op: "write", path: canonical, content, entry: entryByRel.get(rel) ?? null });
+    }
+    for (const rel of toDelete) {
+      const entry = entryByRel.get(rel);
+      if (entry) changes.push({ op: "delete", entry });
+    }
+
+    if (changes.length === 0) {
+      return { conflicted: false, mergeCommit: mainHead, changedPaths: [], writtenVersions: {} };
+    }
+
+    const applied = await applyChanges(
+      ctx,
+      cfs,
+      fresh,
+      holder,
+      changes,
+      opts.actor,
+      `dream ${opts.dreamId}: merge ${opts.branchRef}`,
+    );
+    const writtenVersions: Record<string, string> = {};
+    for (const entry of applied.entries) {
+      writtenVersions[entry.memory.path] = entry.memory.memory_version_id;
+    }
+    return {
+      conflicted: false,
+      mergeCommit: applied.commit || mainHead,
+      changedPaths: touched.map((rel) => `/${rel}`),
+      writtenVersions,
+    };
+  });
 }

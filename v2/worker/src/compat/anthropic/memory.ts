@@ -113,6 +113,13 @@ function renderMemory(m: core.CoreMemory): Json {
   };
 }
 
+function renderActor(actor: core.MemoryActor): Json {
+  if (actor.type === "dream_actor") {
+    return { type: "api_actor", api_key_id: `dream:${actor.dream_id}` };
+  }
+  return actor as unknown as Json;
+}
+
 function renderVersion(v: core.CoreMemoryVersion): Json {
   return {
     id: v.id,
@@ -120,13 +127,13 @@ function renderVersion(v: core.CoreMemoryVersion): Json {
     content_sha256: v.contentSha256,
     content_size_bytes: v.contentSizeBytes,
     created_at: v.createdAt,
-    created_by: v.createdBy,
+    created_by: renderActor(v.createdBy),
     memory_id: v.memoryId,
     memory_store_id: v.storeId,
     operation: v.operation,
     path: v.path,
     redacted_at: v.redactedAt,
-    ...(v.redactedBy ? { redacted_by: v.redactedBy } : {}),
+    ...(v.redactedBy ? { redacted_by: renderActor(v.redactedBy) } : {}),
     type: "memory_version",
   };
 }

@@ -28,7 +28,9 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
     ].join("");
 
   const upstream = createServer(async (req, res) => {
-    for await (const _chunk of req) { /* drain */ }
+    const reqChunks: Buffer[] = [];
+    for await (const chunk of req) reqChunks.push(chunk as Buffer);
+    const raw = Buffer.concat(reqChunks).toString("utf8");
     const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
     if (path === "/custom-tool") {
       customWebhookCalls++;
@@ -64,19 +66,46 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
       return;
     }
     if (path === "/camelfs/v1/lineages") {
+      const body = raw ? (JSON.parse(raw) as { lineage?: string }) : {};
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ lineage: "lin_dream_test", defaultRef: "refs/heads/main", commit: "c0", tree: "t0" }));
+      res.end(JSON.stringify({ lineage: body.lineage || "lin_dream_test", defaultRef: "refs/heads/main", commit: "c0", tree: "t0" }));
       return;
     }
-    if (path === "/camelfs/v1/lineages/lin_dream_test/read") {
-      res.writeHead(404, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: { code: "not_found", message: "MEMORY.md not found" } }));
-      return;
-    }
-    if (path === "/camelfs/v1/lineages/lin_dream_test/write") {
-      res.writeHead(409, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: { code: "cas_conflict", message: "Simulated write failure" } }));
-      return;
+    const linMatch = /^\/camelfs\/v1\/lineages\/([^/]+)\/(.+)$/.exec(path);
+    if (linMatch) {
+      const op = linMatch[2]!;
+      if (op === "refs" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ refs: [{ name: "refs/heads/main", commit: "c0", tree: "t0", updatedAt: Date.now() }] }));
+        return;
+      }
+      if (op === "refs" && req.method === "POST") {
+        const body = JSON.parse(raw) as { ref: string; commit?: string };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ref: body.ref, commit: body.commit ?? "c0", tree: "t0" }));
+        return;
+      }
+      if (op === "lease" && req.method === "POST") {
+        const body = JSON.parse(raw) as { ref: string; holder: string };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ref: body.ref, commit: "c0", tree: "t0", holder: body.holder, epoch: 1, expiresAt: Date.now() + 60_000 }));
+        return;
+      }
+      if (op === "ls" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ commit: "c0", entries: [] }));
+        return;
+      }
+      if (op === "read" && req.method === "GET") {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "not_found", message: "MEMORY.md not found" } }));
+        return;
+      }
+      if (op === "write" && req.method === "POST") {
+        res.writeHead(409, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "cas_conflict", message: "Simulated write failure" } }));
+        return;
+      }
     }
     res.writeHead(404);
     res.end("not found");
@@ -474,11 +503,11 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
       allowAzureSuccess = false;
     }
 
-    // Even though cfs.write failed, the LLM charge MUST already be settled in the tenant ledger
+    // Even though cfs.write failed, the LLM charge MUST already be settled in the tenant ledger with deterministic `dream:<jobId>:0` refId.
     const ledgerRes = await rawFixture(`tenant/${fundedOwner.tenantId}/ledger`);
     const ledger = (await ledgerRes.json()) as Array<{ refId: string; amountUsd: number; kind: string }>;
-    const dreamEntry = ledger.find((r) => r.refId.startsWith(`dream:${dreamAgent.id}:drm_`));
-    assert.ok(dreamEntry, `expected dream charge in ledger after cfs.write failure: ${JSON.stringify(ledger)}`);
+    const dreamEntry = ledger.find((r) => /^dream:drm_[A-Za-z0-9]+:0$/.test(r.refId));
+    assert.ok(dreamEntry, `expected deterministic dream:<jobId>:0 charge in ledger after cfs.write failure: ${JSON.stringify(ledger)}`);
     assert.ok(dreamEntry.amountUsd < 0, `expected negative usage charge, got ${dreamEntry.amountUsd}`);
   });
 

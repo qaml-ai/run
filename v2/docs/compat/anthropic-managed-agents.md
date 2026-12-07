@@ -4,7 +4,7 @@ camelRun serves the Claude Managed Agents API (beta `managed-agents-2026-04-01`)
 keeps their code and the official SDK. They change the base URL and the key.
 
 <!-- conformance:start -->
-**Measured compatibility:** Claude Managed Agents API: 152/200 (76.0%). The vendors' own SDK tests (`@anthropic-ai/sdk` 1.17.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
+**Measured compatibility:** Claude Managed Agents API: 162/200 (81.0%). The vendors' own SDK tests (`@anthropic-ai/sdk` 1.17.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
 <!-- conformance:end -->
 
 ## Quickstart: the two-line swap

@@ -13,11 +13,13 @@ import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
 import { normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
+import { syncAgentMemoryStoreRefs } from "../memory-stores.ts";
 import { noteConfigEdit } from "./followup.ts";
 import { assertNotDeleting } from "./deletion.ts";
 import { materializeRunRecord, reportedActiveRunId } from "./runs.ts";
 import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB } from "./shared.ts";
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
+import { readDefaultMemoryStoreId } from "./workspace.ts";
 
 export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets" | "history" | "memoryStores" | "historyStores">> & {
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
@@ -236,6 +238,17 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
   }
   if (existing) noteConfigEdit(t, existing, written);
   if (needsIndexSync) await t.alarmJobs.rearm();
+  // Keep tenant-side attachment refs in sync so agent deletion never deletes a default memory store shared by another agent.
+  const prevStoreIds = (existing?.memoryStores ?? []).map((b) => b.storeId);
+  const nextStoreIds = (written.memoryStores ?? []).map((b) => b.storeId);
+  if (prevStoreIds.length !== nextStoreIds.length || prevStoreIds.some((id, idx) => id !== nextStoreIds[idx])) {
+    await syncAgentMemoryStoreRefs(
+      { env: t.env, tenantId: written.tenantId, tenant: getTenantStub(t.env, written.tenantId) },
+      written.id,
+      prevStoreIds,
+      nextStoreIds,
+    );
+  }
   // A changed read-only policy is recorded in the agent's lineage now, not only before its next write.
   if (incoming.workspace !== undefined && written.repoId) await t.ensureAgentRepository();
   if (!existing && t.env.ANALYTICS) {
@@ -448,8 +461,10 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     .toArray()[0];
   const messageCount = (await t.ensurePiEngine().getMessageCount()) ?? 0;
   const historyIndex = cfg.history?.enabled !== false ? t.ensurePiEngine().historyIndexStats() : undefined;
+  const defaultMemoryStoreId = readDefaultMemoryStoreId(t);
   return {
     ...(historyIndex ? { historyIndex } : {}),
+    ...(defaultMemoryStoreId ? { defaultMemoryStoreId } : {}),
     id: cfg.id,
     key: cfg.key,
     tenantId: cfg.tenantId,
