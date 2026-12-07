@@ -1,4 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
+import { recordCamelRunAnalytics } from "./analytics.ts";
+import { newActivation } from "./lib/isolate-first.ts";
 import { ApiError, type Env } from "./types.ts";
 import type { SignupInvite } from "./signup-guard.ts";
 
@@ -9,6 +11,14 @@ import type { SignupInvite } from "./signup-guard.ts";
 export class SignupGuardDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    const { isolateFirst } = newActivation();
+    recordCamelRunAnalytics(env, {
+      event: "tenant_do_activation",
+      tenantId: "",
+      agentId: "signup_guard",
+      isolateFirst,
+      objectFirst: true,
+    });
     ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS auth_attempts (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS signup_invites (id TEXT PRIMARY KEY, code_hash TEXT UNIQUE NOT NULL, expires_at INTEGER NOT NULL, remaining_uses INTEGER NOT NULL, note TEXT, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, created_by TEXT NOT NULL);

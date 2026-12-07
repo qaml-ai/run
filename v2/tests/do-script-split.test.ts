@@ -1,36 +1,43 @@
 /**
- * The camelfs Worker script (worker/src/entry-camelfs.ts, deployed as camelrun-v2-prod-camelfs;
- * docs/operations/do-script-split-runbook.md): a cold isolate loads CamelfsLineageDO and CamelfsContainerDO and not
- * the agent engine, pi-ai, the provider SDKs or TenantDO. One wrong import (getTenantStub from tenant-do.ts) pulled in
- * 2.3 MB. Also: every env name its code reads is in CAMELFS_SCRIPT_ENV, which scripts/check-worker-config.ts uses to
- * keep the two production configs' vars in step.
+ * Split Worker scripts (`camelrun-v2-prod-camelfs` and `camelrun-v2-prod-tenant`;
+ * docs/operations/do-script-split-runbook.md, docs/operations/tenant-do-split-runbook.md): a cold isolate of each
+ * loads only its own Durable Object classes and never pulls in the agent engine, pi-ai, zod or provider SDKs. Also:
+ * every env name each script's code reads is listed in `CAMELFS_SCRIPT_ENV` / `TENANT_SCRIPT_ENV`, which
+ * scripts/check-worker-config.ts uses to keep the production configs' vars in step.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { CAMELFS_SCRIPT_ENV } from "../scripts/check-worker-config.ts";
+import { CAMELFS_SCRIPT_ENV, TENANT_SCRIPT_ENV } from "../scripts/check-worker-config.ts";
 
-/** The static closure's budget in KiB (264 on 2026-12-05). Raise it only with a measurement. */
-const BUDGET_KIB = 400;
+/** Static closure budgets in KiB (264 camelfs on 2026-12-05; 324 tenant on 2026-12-06). Raise only with a measurement. */
+const CAMELFS_BUDGET_KIB = 400;
+const TENANT_BUDGET_KIB = 450;
 
 const out = mkdtempSync(join(tmpdir(), "camelrun-do-split-"));
 after(() => rmSync(out, { recursive: true, force: true }));
 
 type Outputs = Record<string, { bytes: number; imports: Array<{ path: string; kind: string }>; inputs: Record<string, unknown> }>;
-let built: Promise<Outputs> | undefined;
-function build(): Promise<Outputs> {
-  built ??= (async () => {
-    const { buildSplit } = await import("../scripts/split-build.mjs");
-    const result = await buildSplit({ entryPoints: { index: join(import.meta.dirname, "../worker/src/entry-camelfs.ts") }, outdir: out });
-    return result.metafile.outputs as Outputs;
-  })();
-  return built;
+const built = new Map<string, Promise<Outputs>>();
+function build(name: string, entryRel: string): Promise<Outputs> {
+  let p = built.get(name);
+  if (!p) {
+    p = (async () => {
+      const { buildSplit } = await import("../scripts/split-build.mjs");
+      const result = await buildSplit({
+        entryPoints: { index: join(import.meta.dirname, "..", entryRel) },
+        outdir: join(out, name),
+      });
+      return result.metafile.outputs as Outputs;
+    })();
+    built.set(name, p);
+  }
+  return p;
 }
 
-test("the camelfs script's cold isolate loads only camelfs code, within the budget", async () => {
-  const outputs = await build();
+function staticClosure(outputs: Outputs): { loaded: Set<string>; inputs: string[]; kib: number } {
   const entry = Object.keys(outputs).find((k) => k.endsWith("/index.js"));
   assert.ok(entry);
   const loaded = new Set<string>();
@@ -41,21 +48,58 @@ test("the camelfs script's cold isolate loads only camelfs code, within the budg
   };
   walk(entry);
   const inputs = [...new Set([...loaded].flatMap((k) => Object.keys(outputs[k]!.inputs)))];
-  for (const heavy of ["@earendil-works/pi-ai", "@earendil-works/pi-durable", "@google/genai", "zod/", "worker/src/tenant-do.ts", "worker/src/agent-do.ts", "worker/src/pi/models.ts"]) {
-    assert.ok(!inputs.some((i) => i.includes(heavy)), `${heavy} is in the camelfs script's static imports`);
-  }
   const kib = [...loaded].reduce((n, k) => n + outputs[k]!.bytes, 0) / 1024;
-  assert.ok(kib < BUDGET_KIB, `the camelfs script loads ${kib.toFixed(0)} KiB (budget ${BUDGET_KIB}); see scripts/do-closure.mjs --why`);
-});
+  return { loaded, inputs, kib };
+}
 
-test("every env name the camelfs script reads is in CAMELFS_SCRIPT_ENV", async () => {
-  const outputs = await build();
+function readEnvNames(outputs: Outputs): string[] {
   const sources = new Set(Object.values(outputs).flatMap((o) => Object.keys(o.inputs)).filter((i) => i.includes("worker/src/")));
   const read = new Set<string>();
   for (const file of sources) {
-    const text = readFileSync(join(import.meta.dirname, "..", file.slice(file.indexOf("worker/src/"))), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1");
-    for (const m of text.matchAll(/\benv\??\.([A-Z][A-Z0-9_]+)\b/g)) read.add(m[1]!);
+    const text = readFileSync(join(import.meta.dirname, "..", file.slice(file.indexOf("worker/src/"))), "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1");
+    for (const m of text.matchAll(/(?<!\bprocess\.)\benv\??\.([A-Z][A-Z0-9_]+)\b/g)) read.add(m[1]!);
   }
-  const missing = [...read].filter((n) => !CAMELFS_SCRIPT_ENV.includes(n)).sort();
+  return [...read].sort();
+}
+
+test("the camelfs script's cold isolate loads only camelfs code, within the budget", async () => {
+  const { inputs, kib } = staticClosure(await build("camelfs", "worker/src/entry-camelfs.ts"));
+  for (const heavy of ["@earendil-works/pi-ai", "@earendil-works/pi-durable", "@google/genai", "zod/", "worker/src/tenant-do.ts", "worker/src/agent-do.ts", "worker/src/pi/models.ts"]) {
+    assert.ok(!inputs.some((i) => i.includes(heavy)), `${heavy} is in the camelfs script's static imports`);
+  }
+  assert.ok(kib < CAMELFS_BUDGET_KIB, `the camelfs script loads ${kib.toFixed(0)} KiB (budget ${CAMELFS_BUDGET_KIB}); see scripts/do-closure.mjs`);
+});
+
+test("every env name the camelfs script reads is in CAMELFS_SCRIPT_ENV", async () => {
+  const read = readEnvNames(await build("camelfs", "worker/src/entry-camelfs.ts"));
+  const missing = read.filter((n) => !CAMELFS_SCRIPT_ENV.includes(n));
   assert.deepEqual(missing, [], "add these to CAMELFS_SCRIPT_ENV (scripts/check-worker-config.ts), and to wrangler.production-camelfs.jsonc if production sets them");
+});
+
+test("the tenant script's cold isolate loads only tenant/signup code, within the budget", async () => {
+  const { inputs, kib } = staticClosure(await build("tenant", "worker/src/entry-tenant.ts"));
+  for (const heavy of [
+    "@earendil-works/pi-ai",
+    "@earendil-works/pi-durable",
+    "@google/genai",
+    "@anthropic-ai/sdk",
+    "node_modules/openai/",
+    "zod/",
+    "worker/src/agent-do.ts",
+    "worker/src/pi/models.ts",
+    "worker/src/model-catalog-data.ts",
+    "worker/src/camelfs/lineage-do.ts",
+    "worker/src/camelfs/container-do.ts",
+  ]) {
+    assert.ok(!inputs.some((i) => i.includes(heavy)), `${heavy} is in the tenant script's static imports`);
+  }
+  assert.ok(kib < TENANT_BUDGET_KIB, `the tenant script loads ${kib.toFixed(0)} KiB (budget ${TENANT_BUDGET_KIB}); see scripts/do-closure.mjs`);
+});
+
+test("every env name the tenant script reads is in TENANT_SCRIPT_ENV", async () => {
+  const read = readEnvNames(await build("tenant", "worker/src/entry-tenant.ts"));
+  const missing = read.filter((n) => !TENANT_SCRIPT_ENV.includes(n));
+  assert.deepEqual(missing, [], "add these to TENANT_SCRIPT_ENV (scripts/check-worker-config.ts), and to wrangler.production-tenant.jsonc if production sets them");
 });

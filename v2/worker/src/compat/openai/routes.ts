@@ -25,7 +25,9 @@ import { assertTenantScope, authenticateRequest, parseRequestCredentials } from 
 import { mintTenantApiKey, openSecret, randomId, sealSecret, vaultSecret } from "../../crypto.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
 import { getTenantStub } from "../../tenant-rpc.ts";
-import { durableTask, durableTaskId } from "../../lib/durable-task.ts";
+import { durableTask } from "../../lib/durable-task.ts";
+import { automationOccurrenceId, fireOpenAIAutomation, nextAutomationOccurrence as nextOccurrence, NS_AUTOMATION, type AutomationOccurrence } from "./automation-timer.ts";
+export { automationOccurrenceId, fireOpenAIAutomation, type AutomationOccurrence };
 import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredImage } from "../anthropic/content.ts";
 import { CompatError } from "../anthropic/errors.ts";
@@ -1361,7 +1363,6 @@ interface AutomationDoc extends Json {
   invocations: Json[];
 }
 
-const NS_AUTOMATION = ns(KIND_AUTOMATION);
 const NS_INVOCATION = ns(KIND_INVOCATION);
 
 type TenantStub = ReturnType<typeof getTenantStub>;
@@ -1404,13 +1405,6 @@ const NEW_SESSION_TARGET_PARAMS = new Set(["type", "agent", "agent_id", "environ
 /** The saved session request of a `new_session` target (inline files and images count), so its document fits. */
 const MAX_NEW_SESSION_REQUEST_BYTES = 300_000;
 const MAX_INVOCATIONS_KEPT = 50;
-
-/** When a `new_session` automation fires next after `from` (Unix ms), or null for a one-time one already past. */
-function nextOccurrence(auto: Json, from: number): number | null {
-  if (auto.type === "periodic") return computeNextScheduleDue(null, String(auto.expression), from, String(auto.timezone));
-  const at = Number(auto.run_at) * 1000;
-  return at > from ? at : null;
-}
 
 /** An error of the session request, named as the target's field it came from. */
 function asTargetError(err: unknown): unknown {
@@ -1642,50 +1636,8 @@ async function deliverNewSession(
   };
 }
 
-/** The params of one occurrence's `OpenAIAutomationWorkflow` (`automation-workflow.ts`). */
-export interface AutomationOccurrence {
-  v: 1;
-  tenantId: string;
-  automationId: string;
-  dueAt: number;
-}
-
 /** A session-creation answer worth retrying (the Workflow step retries it; anything else is the invocation's outcome). */
 export class AutomationDeliveryRetry extends Error {}
-
-/**
- * The facade timer of an automation fired (TenantDO's alarm, `registerCompatTimer` in index.ts). The alarm does no
- * delivery itself: it starts the occurrence's Workflow, `auto-<tenant>-<automation>-<dueAt>`, whose instance id makes
- * the occurrence run exactly once (a retried alarm finds `instance.already_exists`; TenantDO keeps `dueAt` across
- * retries), and says when the automation fires next. Without an engine for it this throws the engine's 503
- * (`workflows_not_configured`, `durable_task_engine_not_selected`, ...), and the alarm retries; nothing is delivered
- * inline.
- *
- * An `existing_session` automation armed by older code still has a camelRun schedule on its session's agent (TenantDO
- * adopts it with a timer due now): that fire removes the schedule and re-arms the automation here, delivering nothing.
- */
-export async function fireOpenAIAutomation(env: Env, tenantId: string, id: string, dueAt: number): Promise<number | null> {
-  const tenant = getTenantStub(env, tenantId);
-  const d = (await tenant.compatGet(NS_AUTOMATION, id)) as AutomationDoc | null;
-  if (!d || d.automation.status !== "active") return null;
-  if (d.camel.scheduleId) {
-    if (d.camel.agentId) await getAgentStub(env, d.camel.agentId).deleteSchedule(d.camel.scheduleId);
-    d.camel.scheduleId = null;
-    // The schedule ran a past `run_at` itself.
-    const next = nextOccurrence(d.automation, Date.now());
-    if (next === null && d.automation.type === "once") d.automation.status = "completed";
-    await tenant.compatPut(NS_AUTOMATION, id, d, (d.automation.target as Json).type === "existing_session" ? String((d.automation.target as Json).session_id) : null);
-    return next;
-  }
-  const task = durableTask<AutomationOccurrence>(env, "openai_automation");
-  const next = nextOccurrence(d.automation, Math.max(Date.now(), dueAt));
-  await task.start(await automationOccurrenceId(tenantId, id, dueAt), { v: 1, tenantId, automationId: id, dueAt });
-  // A one-time automation's single occurrence is the Workflow's now: it marks the automation completed.
-  return d.automation.type === "once" ? null : next;
-}
-
-export const automationOccurrenceId = (tenantId: string, automationId: string, dueAt: number) =>
-  durableTaskId("auto", tenantId, automationId, dueAt);
 
 /** Workflow step 1: the occurrence's invocation, recorded `queued` once. Null: nothing to deliver (gone or paused). */
 export async function recordAutomationQueued(env: Env, o: AutomationOccurrence): Promise<{ v: 1; invocationId: string | null }> {

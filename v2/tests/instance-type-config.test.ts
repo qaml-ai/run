@@ -22,6 +22,7 @@ const read = (path: string) =>
 const CONFIGS = [
   "worker/wrangler.production.jsonc",
   "worker/wrangler.production-camelfs.jsonc",
+  "worker/wrangler.production-tenant.jsonc",
   "worker/wrangler.pilot.jsonc",
   "worker/wrangler.chiridion-staging.jsonc",
   "worker/wrangler.example.jsonc",
@@ -62,7 +63,7 @@ test("one workspace container class serves every size: durable_object scheduling
 });
 
 test("production, pilot and staging turn sizes on", () => {
-  for (const path of ["worker/wrangler.production.jsonc", "worker/wrangler.production-camelfs.jsonc", "worker/wrangler.pilot.jsonc", "worker/wrangler.chiridion-staging.jsonc"]) {
+  for (const path of ["worker/wrangler.production.jsonc", "worker/wrangler.production-camelfs.jsonc", "worker/wrangler.production-tenant.jsonc", "worker/wrangler.pilot.jsonc", "worker/wrangler.chiridion-staging.jsonc"]) {
     const vars = read(path).vars ?? {};
     assert.equal(vars.CAMELFS_VM_SIZES, "on", path);
     assert.equal(vars.CAMELFS_CONTAINER_INSTANCE, "standard-2", `${path}: standard-2 is the default`);

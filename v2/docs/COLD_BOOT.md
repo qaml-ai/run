@@ -185,12 +185,14 @@ to compare before and after camelFS moved into its own Worker script (`camelrun-
   `camelfs_vm_boot_failed` log the same two fields.
 - Every construction of a Lineage or Container object writes a `camelfs_do_activation` point: `blob3` the class
   (`lineage` or `container`), `blob17` isolateFirst, `blob18` `true`. No tenant, lineage or object id.
+- Every construction of a `TenantDO` or `SignupGuardDO` object writes a `tenant_do_activation` point: `blob3` the class
+  (`tenant` or `signup_guard`), `blob17` isolateFirst, `blob18` `true`. No tenant or object id.
 
-Only the Lineage and Container classes claim the isolate in their constructors. Before the split, an isolate an
-`AgentDO` (or another non-camelFS class) already warmed can still count a later Lineage or Container object as cold.
-After the split they run in `camelrun-v2-prod-camelfs`, so the claim is exact for that script. objectFirst is "began
-within 5 ms of the object's construction" (a Worker's clock does not move between the constructor and the first call it
-delivers).
+Only the split classes (`CamelfsLineageDO` and `CamelfsContainerDO` in `camelrun-v2-prod-camelfs`; `TenantDO` and
+`SignupGuardDO` in `camelrun-v2-prod-tenant`) claim the isolate in their constructors. Before each split, an isolate an
+`AgentDO` (or another non-split class) already warmed can still count a later object as cold. After each split they run
+in their own Worker, so the claim is exact for that script. objectFirst is "began within 5 ms of the object's
+construction" (a Worker's clock does not move between the constructor and the first call it delivers).
 
 ```sql
 -- Boots that hit a cold object or isolate

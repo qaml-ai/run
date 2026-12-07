@@ -225,11 +225,19 @@ describe("example configs (wrangler.example.jsonc) match production", () => {
   for (const [example, production] of pairs) {
     it(`${example} has ${production}'s runtime, bindings, Durable Objects, migrations, containers and vars`, () => {
       const ex = configOf(example);
-      // Production runs camelFS's Durable Objects in a second script (wrangler.production-camelfs.jsonc) and declares
-      // its classes with `exports`; the example is one script with `migrations`. It is compared with production as one
-      // script: the DO transfer's f1 config (scripts/do-split-configs.mjs), and by its classes, not their declaration.
+      // Production runs camelFS and TenantDO/SignupGuardDO in separate scripts (wrangler.production-camelfs.jsonc,
+      // wrangler.production-tenant.jsonc) and declares its classes with `exports`; the example is one script with
+      // `migrations`. It is compared with production as one script: both transfers' f1 configs combined
+      // (scripts/do-split-configs.mjs), and by its classes, not their declaration.
       const split = production === "worker/wrangler.production.jsonc";
-      const prod = split ? stepConfig("f1", configOf(production), configOf("worker/wrangler.production-camelfs.jsonc")).config : configOf(production);
+      const prod = split
+        ? stepConfig(
+            "f1",
+            stepConfig("f1", configOf(production), configOf("worker/wrangler.production-camelfs.jsonc"), "camelfs").config,
+            configOf("worker/wrangler.production-tenant.jsonc"),
+            "tenant",
+          ).config
+        : configOf(production);
       assert.equal(ex.account_id, undefined, `${example} must not name an account`);
       for (const key of ["main", "compatibility_date", "compatibility_flags", ...(split ? [] : ["migrations"]), "rules", "limits", "assets"]) {
         assert.deepEqual(ex[key], prod[key], `${example}: ${key} differs from ${production}`);

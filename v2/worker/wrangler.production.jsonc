@@ -132,11 +132,15 @@
       "max_delay": 86400
     },
     "bindings": [
-      { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO" },
+      // TenantDO and SignupGuardDO run in their own Worker script, camelrun-v2-prod-tenant
+      // (wrangler.production-tenant.jsonc), so a cold TenantDO isolate loads ~330 KiB instead of this script's
+      // ~4.5 MB (docs/operations/tenant-do-split-runbook.md). Deploy that script first, then camelfs, then this one.
+      { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO", "script_name": "camelrun-v2-prod-tenant" },
       { "name": "AGENTCORE_DO", "class_name": "AgentCoreDO" },
       {
         "name": "TENANT_DO",
-        "class_name": "TenantDO"
+        "class_name": "TenantDO",
+        "script_name": "camelrun-v2-prod-tenant"
       },
       {
         "name": "AGENT_DO",
@@ -160,14 +164,15 @@
     ]
   },
   // Durable Object classes, declaratively (`exports`; `migrations` until 2026-12, which a script cannot go back to).
-  // CamelfsLineageDO and CamelfsContainerDO were transferred to camelrun-v2-prod-camelfs: their tombstones stay, and
-  // so does their class code in src/index.ts, which a rollback (the reverse transfer) needs. Never a "deleted" state.
+  // CamelfsLineageDO and CamelfsContainerDO were transferred to camelrun-v2-prod-camelfs; TenantDO and SignupGuardDO
+  // were transferred to camelrun-v2-prod-tenant. Their tombstones stay, and so does their class code in src/index.ts,
+  // which a rollback (the reverse transfer) needs. Never a "deleted" state.
   // The container application (camelrun-v2-prod) moved with the CamelfsContainerDO namespace.
   "exports": {
-    "TenantDO": { "type": "durable-object", "storage": "sqlite" },
+    "TenantDO": { "type": "durable-object", "state": "transferred", "transferred_to": "camelrun-v2-prod-tenant" },
     "AgentDO": { "type": "durable-object", "storage": "sqlite" },
     "VoiceCallDO": { "type": "durable-object", "storage": "sqlite" },
-    "SignupGuardDO": { "type": "durable-object", "storage": "sqlite" },
+    "SignupGuardDO": { "type": "durable-object", "state": "transferred", "transferred_to": "camelrun-v2-prod-tenant" },
     "AgentCoreDO": { "type": "durable-object", "storage": "sqlite" },
     "ChannelDO": { "type": "durable-object", "storage": "sqlite" },
     "CamelfsLineageDO": { "type": "durable-object", "state": "transferred", "transferred_to": "camelrun-v2-prod-camelfs" },

@@ -1,0 +1,107 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  // TenantDO and SignupGuardDO in their own Worker script (docs/operations/tenant-do-split-runbook.md): a cold isolate
+  // of this script loads ~330 KiB (worker/src/entry-tenant.ts) instead of camelrun-v2-prod's ~4.5 MB, cutting cold
+  // TenantDO re-wake p50 from ~280 ms to ~100 ms.
+  // camelrun-v2-prod binds both classes with script_name "camelrun-v2-prod-tenant"; camelrun-v2-prod-camelfs binds
+  // TenantDO here too. This script binds AgentDO and Workflows back to camelrun-v2-prod, camelFS to
+  // camelrun-v2-prod-camelfs, and CodemodeSandbox to camelrun-v2-codemode-sandbox.
+  // .github/workflows/deploy.yml deploys this script before camelrun-v2-prod-camelfs and camelrun-v2-prod. No routes:
+  // only Durable Object RPC reaches it.
+  "name": "camelrun-v2-prod-tenant",
+  "main": ".split-tenant/index.js",
+  "build": { "command": "node scripts/split-build.mjs --entry worker/src/entry-tenant.ts --outdir worker/.split-tenant" },
+  "no_bundle": true,
+  "find_additional_modules": true,
+  "base_dir": ".split-tenant",
+  "rules": [{ "type": "ESModule", "globs": ["**/*.js"], "fallthrough": false }],
+  "compatibility_date": "2026-11-05",
+  "compatibility_flags": [
+    "nodejs_compat",
+    "enhanced_error_serialization"
+  ],
+  // Secrets (a human sets them; the runbook says how): VAULT_SECRET, OPENROUTER_API_KEY and STRIPE_SECRET_KEY (same
+  // values as camelrun-v2-prod's), plus BUILDER_CUTOVER_CREDIT_TENANT_ID and APP_RUNTIME_CREDIT_TENANT_IDS (copied
+  // from camelrun-v2-prod's dashboard vars and held as secrets so every deploy keeps them).
+  // scripts/check-deployed-config.ts and secrets.required below fail a deploy while any is missing.
+  // These vars are camelrun-v2-prod's values for the names the tenant code reads: `npm run check:config` fails
+  // when they differ (scripts/check-worker-config.ts, checkTenantPair).
+  "vars": {
+    "DURABLE_TASK_ENGINE": "cloudflare_workflows",
+    "OPS_INTERNAL_DOMAINS": "camelai.com,qaml.ai",
+    "NEW_TENANT_QUOTAS_ENABLED": "false",
+    "AUTO_SUSPEND_ENABLED": "true",
+    "AUTO_SUSPEND_MODE": "log",
+    "STRIPE_MODE": "live",
+    "STRIPE_BILLING_URL": "https://run.camelai.com/console/billing",
+    "CAMELFS_BACKEND": "cloudflare",
+    "CAMELFS_CONTAINER_INSTANCE": "standard-2",
+    "CAMELFS_VM_SIZES": "on",
+    "DEFAULT_MODEL": "azure/gpt-6-luna",
+    "VOICE_PUBLIC_URL": "https://run.camelai.com",
+    "BROWSER_DEFAULT_ENGINE": "kitesurf"
+  },
+  "analytics_engine_datasets": [{ "binding": "ANALYTICS", "dataset": "camelrun_runs_prod" }],
+  "workflows": [
+    // Facade timers and abuse workflows started by TenantDO; their Workflow classes live on camelrun-v2-prod.
+    { "name": "camelrun-v2-prod-openai-automation", "binding": "OPENAI_AUTOMATION_WORKFLOW", "class_name": "OpenAIAutomationWorkflow", "script_name": "camelrun-v2-prod" },
+    { "name": "camelrun-v2-prod-anthropic-deployment", "binding": "ANTHROPIC_DEPLOYMENT_WORKFLOW", "class_name": "AnthropicDeploymentWorkflow", "script_name": "camelrun-v2-prod" },
+    { "name": "camelrun-v2-prod-abuse-stop", "binding": "ABUSE_STOP_WORKFLOW", "class_name": "AbuseStopWorkflow", "script_name": "camelrun-v2-prod" },
+    { "name": "camelrun-v2-prod-abuse-unsuspend", "binding": "ABUSE_UNSUSPEND_WORKFLOW", "class_name": "AbuseUnsuspendWorkflow", "script_name": "camelrun-v2-prod" }
+  ],
+  "r2_buckets": [
+    { "binding": "MEDIA_BUCKET", "bucket_name": "camelrun-v2-prod-media" },
+    { "binding": "CAMELFS_BUCKET", "bucket_name": "camelrun-v2-prod-camelfs" }
+  ],
+  "queues": {
+    "producers": [
+      { "binding": "EVENTS_QUEUE", "queue": "camelrun-v2-prod-events" }
+    ]
+  },
+  "durable_objects": {
+    "code_update_strategy": {
+      "mode": "deferred",
+      "max_delay": 86400
+    },
+    "bindings": [
+      { "name": "TENANT_DO", "class_name": "TenantDO" },
+      { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO" },
+      { "name": "AGENT_DO", "class_name": "AgentDO", "script_name": "camelrun-v2-prod" },
+      { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO", "script_name": "camelrun-v2-prod-camelfs" },
+      { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO", "script_name": "camelrun-v2-prod-camelfs" },
+      { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox", "script_name": "camelrun-v2-codemode-sandbox" }
+    ]
+  },
+  "exports": {
+    "TenantDO": { "type": "durable-object", "storage": "sqlite" },
+    "SignupGuardDO": { "type": "durable-object", "storage": "sqlite" }
+  },
+  "account_id": "85bbd288051330fb51ee1c86031a299b",
+  "keep_vars": true,
+  // Wrangler refuses to deploy while one of these secrets is unset (`secrets.required`). Production's required secrets
+  // (`production.tenant.required` in config/settings.json, held as secrets); tests/production-config.test.ts keeps
+  // the list in step.
+  "secrets": {
+    "required": [
+      "APP_RUNTIME_CREDIT_TENANT_IDS",
+      "BUILDER_CUTOVER_CREDIT_TENANT_ID",
+      "OPENROUTER_API_KEY",
+      "STRIPE_SECRET_KEY",
+      "VAULT_SECRET"
+    ]
+  },
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 0.1,
+      "invocation_logs": false
+    },
+    "traces": {
+      "enabled": false
+    }
+  }
+}

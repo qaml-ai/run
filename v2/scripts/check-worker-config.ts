@@ -225,18 +225,50 @@ export const CAMELFS_SCRIPT_ENV: readonly string[] = [
   "NEW_TENANT_VM_MINUTES_PER_DAY", "OPS_INTERNAL_DOMAINS", "STRIPE_MODE", "TENANT_DO", "VAULT_SECRET",
 ];
 
+/**
+ * Every env name the tenant script's code reads (worker/src/entry-tenant.ts's static and dynamic imports).
+ * tests/do-script-split.test.ts rebuilds that closure and fails when it reads a name missing here.
+ */
+export const TENANT_SCRIPT_ENV: readonly string[] = [
+  "ABUSE_EGRESS_BYTES_PER_MINUTE", "ABUSE_EGRESS_SUSTAINED_MINUTES", "ABUSE_STOP_WORKFLOW", "ABUSE_UNSUSPEND_WORKFLOW",
+  "ABUSE_VM_QUOTA_MULTIPLIER", "AGENT_DO", "ALLOW_DEV_VAULT_SECRET", "ALLOW_MOCK_MODELS", "ANALYTICS",
+  "ANALYTICS_PIPELINE", "ANALYTICS_PIPELINE_ENABLED", "ANTHROPIC_DEPLOYMENT_WORKFLOW", "APP_RUNTIME_CREDIT_TENANT_IDS",
+  "AUTO_SUSPEND_ENABLED", "AUTO_SUSPEND_MODE", "BROWSER_DEFAULT_ENGINE", "BUILDER_CUTOVER_CREDIT_TENANT_ID",
+  "CAMELFS_BACKEND", "CAMELFS_BUCKET", "CAMELFS_CONTAINER_DO", "CAMELFS_CONTAINER_INSTANCE", "CAMELFS_CONTAINER_URL",
+  "CAMELFS_DEV_TOKEN", "CAMELFS_LINEAGE_DO", "CAMELFS_SIGNING_KEY", "CAMELFS_TEST_HOOKS", "CAMELFS_URL",
+  "CAMELFS_VM_IDLE_TIMEOUT_S", "CAMELFS_VM_SIZES", "CANARY_FIRST_COMMAND_MINUTES", "CANARY_TENANT_KEY",
+  "CF_ANALYTICS_ACCOUNT_ID", "CF_ANALYTICS_API_TOKEN", "CODEMODE_SANDBOX", "CONSOLE_SESSION_SECRET", "DEFAULT_MODEL",
+  "DURABLE_TASK_DO", "DURABLE_TASK_ENGINE", "EVENTS_QUEUE", "MEDIA_BUCKET", "NEW_TENANT_DAYS",
+  "NEW_TENANT_QUOTAS_ENABLED", "NEW_TENANT_R2_BYTES", "NEW_TENANT_RUNS_PER_DAY", "NEW_TENANT_VM_MINUTES_PER_DAY",
+  "OPENAI_AUTOMATION_WORKFLOW", "OPENROUTER_API_KEY", "OPS_ABUSE_ALERT_TENANT_ID", "OPS_INTERNAL_DOMAINS",
+  "PENDING_COST_RETRY_BASE_MS", "SIGNUP_GUARD_DO", "STRIPE_AUTO_TOP_UP", "STRIPE_BILLING_URL", "STRIPE_MODE",
+  "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "TENANT_DO", "VAULT_SECRET", "VOICE_PUBLIC_URL",
+];
+
 /** A config whose Worker is the camelfs script (built from worker/src/entry-camelfs.ts). */
 export function isCamelfsScript(config: Record<string, unknown>): boolean {
   const build = config.build as { command?: unknown } | undefined;
   return typeof build?.command === "string" && build.command.includes("entry-camelfs.ts");
 }
 
+/** A config whose Worker is the tenant script (built from worker/src/entry-tenant.ts). */
+export function isTenantScript(config: Record<string, unknown>): boolean {
+  const build = config.build as { command?: unknown } | undefined;
+  return typeof build?.command === "string" && build.command.includes("entry-tenant.ts");
+}
+
 type DoBinding = { name?: string; class_name?: string; script_name?: string };
+type WorkflowBinding = { name?: string; binding?: string; class_name?: string; script_name?: string };
+
+function classOwner(main: Record<string, unknown>, cls: string): string {
+  const entry = ((main.exports ?? {}) as Record<string, { state?: string; transferred_to?: string }>)[cls];
+  return entry?.state === "transferred" && entry.transferred_to ? entry.transferred_to : String(main.name);
+}
 
 /**
  * The API Worker config and its camelfs script's config, as a pair: the same runtime, account, bucket and dataset;
  * the camelfs vars are the API config's values; every var the camelfs code reads that the API config sets is set;
- * TenantDO is bound back by script_name; both are in the transfer's end state (scripts/do-split-configs.mjs).
+ * TenantDO is bound by script_name to its owning script; both are in the transfer's end state (scripts/do-split-configs.mjs).
  */
 export function checkCamelfsPair(main: Record<string, unknown>, camelfs: Record<string, unknown>): string[] {
   const errors: string[] = [];
@@ -263,9 +295,75 @@ export function checkCamelfsPair(main: Record<string, unknown>, camelfs: Record<
   if (JSON.stringify(dos(camelfs).code_update_strategy) !== JSON.stringify(dos(main).code_update_strategy)) {
     errors.push(`${name}: durable_objects.code_update_strategy differs from ${mainName} (both deferred, AGENTS.md)`);
   }
+  const tenantOwner = classOwner(main, "TenantDO");
   const tenant = dos(camelfs).bindings?.find((b) => b.name === "TENANT_DO");
-  if (tenant?.class_name !== "TenantDO" || tenant.script_name !== mainName) errors.push(`${name}: TENANT_DO must bind TenantDO with script_name "${mainName}"`);
-  errors.push(...checkEndState(main, camelfs));
+  if (tenant?.class_name !== "TenantDO" || tenant.script_name !== tenantOwner) {
+    errors.push(`${name}: TENANT_DO must bind TenantDO with script_name "${tenantOwner}"`);
+  }
+  errors.push(...checkEndState(main, camelfs, "camelfs"));
+  return errors;
+}
+
+/**
+ * The API Worker config and its tenant script's config, as a pair: the same runtime, account, shared vars, buckets,
+ * queue producer, analytics dataset and workflows; cross-script DO bindings point to each class's owner; both are in
+ * the tenant transfer's end state (scripts/do-split-configs.mjs).
+ */
+export function checkTenantPair(main: Record<string, unknown>, tenant: Record<string, unknown>): string[] {
+  const errors: string[] = [];
+  const mainName = String(main.name);
+  const name = String(tenant.name);
+  const mainVars = (main.vars ?? {}) as Record<string, unknown>;
+  const vars = (tenant.vars ?? {}) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(vars)) {
+    if (!(k in mainVars)) errors.push(`${name}: var ${k} is not set in ${mainName}; the tenant script only repeats the API Worker's vars`);
+    else if (mainVars[k] !== v) errors.push(`${name}: var ${k} is ${JSON.stringify(v)}, ${mainName} has ${JSON.stringify(mainVars[k])}`);
+    if (!TENANT_SCRIPT_ENV.includes(k)) errors.push(`${name}: var ${k} is not read by the tenant code (TENANT_SCRIPT_ENV)`);
+  }
+  for (const k of TENANT_SCRIPT_ENV) {
+    if (k in mainVars && !(k in vars)) errors.push(`${name}: var ${k} (${JSON.stringify(mainVars[k])} in ${mainName}) is read by the tenant code but not set`);
+  }
+  for (const key of ["account_id", "compatibility_date", "compatibility_flags"]) {
+    if (JSON.stringify(main[key]) !== JSON.stringify(tenant[key])) errors.push(`${name}: ${key} differs from ${mainName}`);
+  }
+  const bucket = (c: Record<string, unknown>, bName: string) =>
+    ((c.r2_buckets ?? []) as Array<{ binding?: string; bucket_name?: string }>).find((b) => b.binding === bName)?.bucket_name;
+  for (const bName of ["MEDIA_BUCKET", "CAMELFS_BUCKET"]) {
+    if (bucket(main, bName) !== bucket(tenant, bName)) errors.push(`${name}: ${bName} is ${bucket(tenant, bName)}, ${mainName} has ${bucket(main, bName)}`);
+  }
+  const dataset = (c: Record<string, unknown>) =>
+    ((c.analytics_engine_datasets ?? []) as Array<{ binding?: string; dataset?: string }>).find((b) => b.binding === "ANALYTICS")?.dataset;
+  if (dataset(main) !== dataset(tenant)) errors.push(`${name}: ANALYTICS is ${dataset(tenant)}, ${mainName} has ${dataset(main)}`);
+  const queueOf = (c: Record<string, unknown>) =>
+    ((c.queues as { producers?: Array<{ binding?: string; queue?: string }> } | undefined)?.producers ?? []).find((q) => q.binding === "EVENTS_QUEUE")?.queue;
+  if (queueOf(main) !== queueOf(tenant)) errors.push(`${name}: EVENTS_QUEUE is ${queueOf(tenant)}, ${mainName} has ${queueOf(main)}`);
+  const dos = (c: Record<string, unknown>) => (c.durable_objects ?? {}) as { code_update_strategy?: unknown; bindings?: DoBinding[] };
+  if (JSON.stringify(dos(tenant).code_update_strategy) !== JSON.stringify(dos(main).code_update_strategy)) {
+    errors.push(`${name}: durable_objects.code_update_strategy differs from ${mainName} (both deferred, AGENTS.md)`);
+  }
+  const doBinding = (c: Record<string, unknown>, bName: string) => dos(c).bindings?.find((b) => b.name === bName);
+  const expectedRemote: Array<[binding: string, cls: string, owner: string | undefined]> = [
+    ["AGENT_DO", "AgentDO", classOwner(main, "AgentDO")],
+    ["CAMELFS_LINEAGE_DO", "CamelfsLineageDO", classOwner(main, "CamelfsLineageDO")],
+    ["CAMELFS_CONTAINER_DO", "CamelfsContainerDO", classOwner(main, "CamelfsContainerDO")],
+    ["CODEMODE_SANDBOX", "CodemodeSandbox", doBinding(main, "CODEMODE_SANDBOX")?.script_name],
+  ];
+  for (const [bName, cls, owner] of expectedRemote) {
+    const b = doBinding(tenant, bName);
+    if (b?.class_name !== cls || b.script_name !== owner) {
+      errors.push(`${name}: ${bName} must bind ${cls} with script_name "${owner}"`);
+    }
+  }
+  const workflowsOf = (c: Record<string, unknown>) => (c.workflows ?? []) as WorkflowBinding[];
+  for (const bindingName of ["OPENAI_AUTOMATION_WORKFLOW", "ANTHROPIC_DEPLOYMENT_WORKFLOW", "ABUSE_STOP_WORKFLOW", "ABUSE_UNSUSPEND_WORKFLOW"]) {
+    const mw = workflowsOf(main).find((w) => w.binding === bindingName);
+    const tw = workflowsOf(tenant).find((w) => w.binding === bindingName);
+    if (!mw) continue;
+    if (!tw || tw.name !== mw.name || tw.class_name !== mw.class_name || tw.script_name !== mainName) {
+      errors.push(`${name}: workflow ${bindingName} must bind ${mw.name} (${mw.class_name}) with script_name "${mainName}"`);
+    }
+  }
+  errors.push(...checkEndState(main, tenant, "tenant"));
   return errors;
 }
 
@@ -277,18 +375,35 @@ function main(argv: string[]): number {
     return 2;
   }
   const parsed = files.map((f) => ({ file: f, config: parseJsonc(readFileSync(f, "utf8")) }));
+  const findMainFor = (cls: string, targetName: unknown) =>
+    parsed.find((p) => {
+      const exports = (p.config.exports ?? {}) as Record<string, { state?: string; transferred_to?: string }>;
+      return exports[cls]?.state === "transferred" && exports[cls]?.transferred_to === targetName;
+    });
   const reports = parsed.map(({ file, config }) => {
-    if (!isCamelfsScript(config)) return checkWorkerConfig(file, config);
-    // The camelfs script runs camelFS only: the API Worker's product checks do not apply. Its pair check does.
-    const report: ConfigReport = { config: file, errors: [], notes: [] };
-    const tenant = ((config.durable_objects as { bindings?: DoBinding[] } | undefined)?.bindings ?? []).find((b) => b.name === "TENANT_DO");
-    const main = parsed.find((p) => p.config.name === tenant?.script_name);
-    if (!main) report.notes.push(`camelfs script; its API Worker config (${tenant?.script_name ?? "none"}) was not given, so the pair was not checked`);
-    else {
-      report.errors.push(...checkCamelfsPair(main.config, config));
-      report.notes.push(`camelfs script of ${main.file}: vars, bucket, dataset, runtime and the transfer end state checked`);
+    if (isCamelfsScript(config)) {
+      // The camelfs script runs camelFS only: the API Worker's product checks do not apply. Its pair check does.
+      const report: ConfigReport = { config: file, errors: [], notes: [] };
+      const main = findMainFor("CamelfsLineageDO", config.name);
+      if (!main) report.notes.push(`camelfs script; its API Worker config was not given, so the pair was not checked`);
+      else {
+        report.errors.push(...checkCamelfsPair(main.config, config));
+        report.notes.push(`camelfs script of ${main.file}: vars, bucket, dataset, runtime and the transfer end state checked`);
+      }
+      return report;
     }
-    return report;
+    if (isTenantScript(config)) {
+      // The tenant script runs TenantDO and SignupGuardDO only: the API Worker's product checks do not apply.
+      const report: ConfigReport = { config: file, errors: [], notes: [] };
+      const main = findMainFor("TenantDO", config.name);
+      if (!main) report.notes.push(`tenant script; its API Worker config was not given, so the pair was not checked`);
+      else {
+        report.errors.push(...checkTenantPair(main.config, config));
+        report.notes.push(`tenant script of ${main.file}: vars, buckets, queue, workflows, dataset, runtime and the transfer end state checked`);
+      }
+      return report;
+    }
+    return checkWorkerConfig(file, config);
   });
   const manifest = checkManifest();
   reports.push({

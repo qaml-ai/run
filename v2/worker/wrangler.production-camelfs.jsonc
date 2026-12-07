@@ -4,8 +4,9 @@
   // CamelfsContainerDO and the container's outbound gateways (reached through ctx.exports, so they live here too). A cold
   // isolate of this script loads ~260 KiB (worker/src/entry-camelfs.ts) instead of camelrun-v2-prod's ~4.3 MB, about
   // 160 ms off each cold Lineage or Container activation (docs/perf/do-script-split-2026-12-05.md).
-  // camelrun-v2-prod binds both classes with script_name "camelrun-v2-prod-camelfs"; this script binds TenantDO back.
-  // .github/workflows/deploy.yml deploys this script before camelrun-v2-prod. No routes: only Durable Object RPC reaches it.
+  // camelrun-v2-prod binds both classes with script_name "camelrun-v2-prod-camelfs"; this script binds TenantDO from
+  // camelrun-v2-prod-tenant (docs/operations/tenant-do-split-runbook.md).
+  // .github/workflows/deploy.yml deploys tenant, then this script, then camelrun-v2-prod. No routes: only Durable Object RPC reaches it.
   "name": "camelrun-v2-prod-camelfs",
   "main": ".split-camelfs/index.js",
   "build": { "command": "node scripts/split-build.mjs --entry worker/src/entry-camelfs.ts --outdir worker/.split-camelfs" },
@@ -41,8 +42,8 @@
       "max_delay": 86400
     },
     "bindings": [
-      // Abuse accounting and vault credentials: TenantDO stays in the API Worker.
-      { "name": "TENANT_DO", "class_name": "TenantDO", "script_name": "camelrun-v2-prod" },
+      // Abuse accounting and vault credentials: TenantDO runs in camelrun-v2-prod-tenant.
+      { "name": "TENANT_DO", "class_name": "TenantDO", "script_name": "camelrun-v2-prod-tenant" },
       { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO" },
       { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO" }
     ]

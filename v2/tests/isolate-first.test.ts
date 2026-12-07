@@ -18,7 +18,7 @@ test("a call is the object's first when it begins with the object's construction
   assert.deepEqual(activationOf({ isolateFirst: false, at: 1_000 }, 1_000), { isolateFirst: false, objectFirst: true });
 });
 
-test("only Lineage and Container Durable Object classes claim isolateFirst", async () => {
+test("only split Durable Object classes (camelFS and Tenant/SignupGuard) claim isolateFirst", async () => {
   const { readFileSync, readdirSync } = await import("node:fs");
   const { join } = await import("node:path");
   const root = new URL("../worker/src/", import.meta.url).pathname;
@@ -30,8 +30,8 @@ test("only Lineage and Container Durable Object classes claim isolateFirst", asy
     }
   };
   walk(root);
-  const requiredClasses = new Set(["CamelfsLineageDO", "CamelfsContainerDO"]);
-  const requiredFiles = ["camelfs/container-do.ts", "camelfs/lineage-do.ts"];
+  const requiredClasses = new Set(["CamelfsLineageDO", "CamelfsContainerDO", "TenantDO", "SignupGuardDO"]);
+  const requiredFiles = ["camelfs/container-do.ts", "camelfs/lineage-do.ts", "tenant-do.ts", "signup-guard-do.ts"];
   const found = new Set<string>();
   const missing: string[] = [];
   const unexpected: string[] = [];

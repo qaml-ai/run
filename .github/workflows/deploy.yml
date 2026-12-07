@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       deploy_worker:
-        description: Force deploy camelrun-v2-prod and camelrun-v2-prod-camelfs
+        description: Force deploy camelrun-v2-prod-tenant, camelrun-v2-prod-camelfs and camelrun-v2-prod
         type: boolean
         default: false
       deploy_containers:
@@ -308,7 +308,7 @@ jobs:
           OPS_MCP: ${{ needs.plan.outputs.ops_mcp }}
         run: |
           workers=()
-          [[ "$WORKER" == "true" ]] && workers+=(camelrun-v2-prod-camelfs camelrun-v2-prod)
+          [[ "$WORKER" == "true" ]] && workers+=(camelrun-v2-prod-tenant camelrun-v2-prod-camelfs camelrun-v2-prod)
           [[ "$INGRESS" == "true" ]] && workers+=(camelrun-v2-ingress)
           [[ "$SVG_RENDERER" == "true" ]] && workers+=(camelrun-v2-svg-renderer)
           [[ "$CODEMODE_SANDBOX" == "true" ]] && workers+=(camelrun-v2-codemode-sandbox)
@@ -329,7 +329,7 @@ jobs:
       - name: Check production Worker config
         if: needs.plan.outputs.worker == 'true'
         working-directory: v2
-        run: node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/check-worker-config.ts worker/wrangler.production.jsonc worker/wrangler.production-camelfs.jsonc
+        run: node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/check-worker-config.ts worker/wrangler.production.jsonc worker/wrangler.production-camelfs.jsonc worker/wrangler.production-tenant.jsonc
 
       # The ops rollup's D1 (v2/docs/OPS_ROLLUP.md): apply new migrations before the Worker that reads them.
       # Applied migrations are skipped, so this is a no-op on most deploys.
@@ -338,10 +338,18 @@ jobs:
         working-directory: v2
         run: npx wrangler d1 migrations apply OPS_DB --remote -c worker/wrangler.production.jsonc
 
+      # TenantDO and SignupGuardDO run in their own script (docs/operations/tenant-do-split-runbook.md). Deploy it
+      # before camelrun-v2-prod-camelfs and camelrun-v2-prod: both bind TenantDO here, and RPC changes across scripts
+      # stay expand/contract.
+      - name: Deploy tenant Worker
+        if: needs.plan.outputs.worker == 'true'
+        working-directory: v2
+        run: npx wrangler deploy -c worker/wrangler.production-tenant.jsonc --tag "$SHA"
+
       # camelFS's Durable Objects run in their own script (docs/operations/do-script-split-runbook.md). The callee
-      # deploys first: camelrun-v2-prod calls it, and it calls camelrun-v2-prod's TenantDO, so RPC changes between them
-      # stay expand/contract either way. It carries the workspace container: a camelfsd change builds the image from
-      # the Dockerfile and rolls it out; otherwise the deployed image stays (--containers-rollout=none).
+      # deploys before camelrun-v2-prod: camelrun-v2-prod calls it, and it calls camelrun-v2-prod-tenant's TenantDO,
+      # so RPC changes between them stay expand/contract either way. It carries the workspace container: a camelfsd
+      # change builds the image from the Dockerfile and rolls it out; otherwise the deployed image stays (--containers-rollout=none).
       - name: Deploy camelfs Worker
         if: needs.plan.outputs.worker == 'true'
         working-directory: v2

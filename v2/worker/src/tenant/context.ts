@@ -14,6 +14,8 @@ export type Tenant = Omit<TenantDO, never> & TenantInternals;
 export interface TenantInternals {
   readonly ctx: DurableObjectState;
   readonly env: Env;
+  /** transfer-window.ts: whether this object already scheduled its reset. */
+  readonly bindingPending: { abortScheduled?: boolean };
   readonly autoTopUp: AutoTopUp;
   schemaReady: boolean;
   readonly alarmJobs: AlarmJobs;

@@ -235,20 +235,22 @@ test("pipeline: a failed or hung send never blocks or throws; it is counted and 
   assert.equal(p.sent.length, 1);
 });
 
-test("camelFS Durable Object points append isolateFirst and objectFirst as blob17..18", () => {
+test("camelFS and Tenant Durable Object points append isolateFirst and objectFirst as blob17..18", () => {
   const { analytics, points } = collector();
   recordCamelRunAnalytics(analytics, { event: "camelfs_do_activation", tenantId: "", agentId: "lineage", isolateFirst: true, objectFirst: true });
+  recordCamelRunAnalytics(analytics, { event: "tenant_do_activation", tenantId: "", agentId: "tenant", isolateFirst: true, objectFirst: true });
   recordCamelRunAnalytics(analytics, {
     event: "vm_boot", tenantId: "ten_1", agentId: "holder", runId: "vm_1", status: "cold", model: "image", durationMs: 900,
     phaseMs: [1, 2, 3, 4, 5, 0, 7, 8, 9], isolateFirst: false, objectFirst: true,
   });
   recordCamelRunAnalytics(analytics, { event: "vm_boot", tenantId: "ten_1", agentId: "holder", runId: "vm_2", status: "cold", durationMs: 1 });
   assert.deepEqual(points[0]!.blobs, ["camelfs_do_activation", "", "lineage", "", "created", "", "", "", "", "", "", "", "", "", "", "", "true", "true"]);
+  assert.deepEqual(points[1]!.blobs, ["tenant_do_activation", "", "tenant", "", "created", "", "", "", "", "", "", "", "", "", "", "", "true", "true"]);
   // The first sixteen positions never move, and the doubles are unchanged (vm_boot keeps its phases in double12..20).
-  assert.deepEqual((points[1]!.blobs as string[]).slice(0, 10), ["vm_boot", "ten_1", "holder", "vm_1", "cold", "image", "", "", "", ""]);
-  assert.deepEqual((points[1]!.blobs as string[]).slice(10), ["", "", "", "", "", "", "false", "true"]);
-  assert.equal(points[1]!.doubles?.length, 20);
-  assert.equal(points[2]!.blobs?.length, 10, "a point without them is as before");
+  assert.deepEqual((points[2]!.blobs as string[]).slice(0, 10), ["vm_boot", "ten_1", "holder", "vm_1", "cold", "image", "", "", "", ""]);
+  assert.deepEqual((points[2]!.blobs as string[]).slice(10), ["", "", "", "", "", "", "false", "true"]);
+  assert.equal(points[2]!.doubles?.length, 20);
+  assert.equal(points[3]!.blobs?.length, 10, "a point without them is as before");
 });
 
 test("the long-term record names blob17..18 isolate_first and object_first", async () => {
