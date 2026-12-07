@@ -424,3 +424,27 @@ export async function forkAgent(t: Agent, body?: {
     },
   };
 }
+
+export async function searchTranscript(
+  t: Agent,
+  args: { query: string; limit?: number; role?: string; after?: string; before?: string },
+) {
+  assertNotDeleting(t);
+  t.ensureSql();
+  const cfg = t.readConfigOrNull();
+  if (!cfg || cfg.history?.enabled === false) {
+    return { hits: [], coverage: { scannedThrough: 0, newest: 0 } };
+  }
+  return t.ensurePiEngine().searchTranscript(args);
+}
+
+export async function readTranscript(
+  t: Agent,
+  args: { position?: number; runId?: string; before?: number; limit?: number; maxCharsPerMessage?: number },
+): Promise<string> {
+  assertNotDeleting(t);
+  t.ensureSql();
+  const cfg = t.readConfigOrNull();
+  if (!cfg) throw new ApiError(404, "agent_not_found", "Agent not initialized");
+  return t.ensurePiEngine().readTranscript(args);
+}
