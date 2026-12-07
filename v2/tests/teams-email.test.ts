@@ -160,3 +160,62 @@ test("each alarm takes up to 25 due invites and delivers four at a time", async 
   await stub.alarm();
   assert.equal(sends, 28);
 });
+
+test("the shared rolling-day cap preserves invite links and resend rotation across teams", async t => {
+  const { stub, create, sql, advance } = await inviteDirectory(t);
+  const log = t.mock.method(console, "log", () => {});
+  // Leave one delivery for this team. The indexed sends belong to other teams.
+  sql.exec(`WITH RECURSIVE prior(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM prior WHERE i<999)
+    INSERT INTO team_email_sends SELECT 'other_' || (i % 10), ? FROM prior`, Date.now());
+  const batch = await create(["last@example.org", "capped@example.org", "another@example.org"]);
+  assert.deepEqual(batch.skipped, []);
+  assert.deepEqual(batch.invites.map(i => i.emailStatus), ["sending", "failed", "failed"]);
+  const [last, capped, another] = batch.invites;
+  const token = (url: string) => new URL(url).pathname.split("/").at(-1)!;
+  const count = () => sql.exec("SELECT COUNT(*) AS n FROM team_email_sends").one().n;
+  const blocked = (id: string) => assert.deepEqual({ ...sql.exec(
+    "SELECT email_error,email_next_at,email_attempts FROM team_invites WHERE id=?", id).one() },
+    { email_error: "global_cap", email_next_at: null, email_attempts: 0 });
+  for (const invite of [capped!, another!]) {
+    blocked(invite.id);
+    assert.equal((await stub.lookupInvite(token(invite.url!))).status, "valid");
+  }
+  assert.equal(count(), 1000);
+  await stub.alarm();
+  advance(minute);
+  const resent = (await stub.resendTeamInvite(teamId, founder, last!.id)).invite!;
+  assert.equal(resent.emailStatus, "failed");
+  assert.equal((await stub.lookupInvite(token(last!.url!))).status, "revoked");
+  assert.equal((await stub.lookupInvite(token(resent.url!))).status, "valid");
+  blocked(resent.id);
+  assert.equal(count(), 1000);
+  const caps = log.mock.calls.map(c => JSON.parse(String(c.arguments[0])))
+    .filter(event => event.event === "team_invite_email_global_cap");
+  assert.deepEqual(caps.map(e => [e.tenantId, e.inviteId]), [capped, another, last].map(i => [teamId, i!.id]));
+  advance(day - minute);
+  assert.equal((await stub.resendTeamInvite(teamId, founder, capped!.id)).invite?.emailStatus, "sending");
+  assert.equal(count(), 1);
+});
+
+test("an unconfigured email binding consumes no send budget on create or resend", async t => {
+  const { stub, create, sql, advance } = await inviteDirectory(t, { EMAIL_OUTBOX: undefined });
+  const invite = (await create(["link@example.org"])).invites[0]!;
+  advance(minute);
+  assert.equal((await stub.resendTeamInvite(teamId, founder, invite.id)).invite?.emailStatus, "not_configured");
+  assert.equal(sql.exec("SELECT COUNT(*) AS n FROM team_email_sends").one().n, 0);
+});
+
+test("a suppressed recipient is recorded as a permanent failure after one send", async t => {
+  let attempts = 0;
+  const { create, stub, sql, advance } = await inviteDirectory(t, { EMAIL_OUTBOX: undefined, EMAIL: { send: async () => {
+    attempts++;
+    throw Object.assign(new Error("suppressed"), { code: "E_RECIPIENT_SUPPRESSED" });
+  } } });
+  const invite = (await create(["suppressed@example.org"])).invites[0]!;
+  await stub.alarm();
+  advance(day);
+  await stub.alarm();
+  assert.equal(attempts, 1);
+  const row = sql.exec("SELECT email_status,email_error,email_next_at FROM team_invites WHERE id=?", invite.id).one();
+  assert.deepEqual({ ...row }, { email_status: "failed", email_error: "E_RECIPIENT_SUPPRESSED", email_next_at: null });
+});

@@ -1,3 +1,20 @@
-Teams membership storage and per-person console keys are available behind a rollout flag.
+The Teams backend ships disabled. When enabled, people can join a tenant by invitation, switch teams and use a
+per-person console key. Admins manage members, roles and invitations. Removing someone ends their console and
+hosted MCP access to the team. Removing or demoting a founder also invalidates older OAuth grants and outstanding
+codes without an account ID. Team API keys survive removal unless the admin requests key revocation.
 
-Config changes: the API Worker accepts `TEAMS_ENABLED`, off by default.
+Teams share a limit of 1,000 queued invite emails per rolling day. When the limit is reached, admins can still
+create or resend an invite and copy its working link. Resend rotates the link. The directory logs
+`team_invite_email_global_cap` and marks email delivery failed.
+
+1. Deploy the Worker and ingress with Teams off. Sign-in keeps issuing the existing cookies, team routes return
+   404, and `/v2/me` keeps its existing shape. Deferred Durable Objects pick up the new methods within 24 hours.
+2. At least 24 hours later, with the updated ingress in place, deploy the API Worker configuration with
+   `TEAMS_ENABLED=true`. Ingress upgrades old console cookies on use. If a required object method is missing,
+   Teams requests return 503. Turning the flag off still enforces OAuth cutoffs already recorded on updated tenants.
+3. After 30 days from the last issuance of an old-format cookie, deploy the planned cleanup. Ingress will require
+   an account ID except for scan login. Retire cookie upgrades and shared console-key issuance, and delete shared
+   `console-session` keys on tenant schema initialization.
+
+Config changes: `TEAMS_ENABLED` is an API Worker variable, off by default. The existing optional `EMAIL` binding
+delivers invitations. Deployments without it can share invite links.

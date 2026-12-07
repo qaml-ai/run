@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  browse, cookieJar, MCP_CLIENTS, ORIGIN, pkce, startOnboardingStack, TURNSTILE_PASS, TURNSTILE_PASS_SIGNIN,
+  approveConsent, browse, cookieJar, mcpPost, tokenRequest, MCP_CLIENTS, ORIGIN, pkce, startOnboardingStack, TURNSTILE_PASS, TURNSTILE_PASS_SIGNIN,
   type CookieJar, type Stack,
 } from "./helpers/onboarding.ts";
 
@@ -183,4 +183,97 @@ test("public invite lookup charges its own IP bucket, including unknown links", 
   assert.equal((await data(await stack.ingress(path), 429)).error.code, "auth_rate_limited");
   assert.equal((await stack.ingress(path, { ip: "198.51.100.21" })).status, 200);
   await data(await browser(stack).password("signup", "separate-bucket@example.org"), 201);
+});
+
+test("hosted MCP consent and tokens follow the active team and the signed-in person", { timeout: 120_000 }, async t => {
+  const stack = await startOnboardingStack(t, { vars: { TEAMS_ENABLED: "true" } });
+  const admin = browser(stack);
+  const guest = browser(stack);
+  await data(await admin.password("signup", "consent-owner@example.org"), 201);
+  await data(await guest.password("signup", "consent-member@example.org"), 201);
+  await data(await admin.call("/console/v2/team", { name: "Research & Design" }, "PATCH"));
+  const { token } = await admin.invite("consent-member@example.org");
+  await data(await guest.call(`/console/auth/invites/${token}/accept`, {}));
+  const person = (await data(await guest.call("/console/v2/team"))).you.accountId;
+  const client = await data(await stack.ingress("/oauth/register", { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(MCP_CLIENTS.codex) }), 201);
+  const { challenge, verifier } = pkce();
+  const path = "/oauth/authorize?" + new URLSearchParams({ response_type: "code", client_id: client.client_id,
+    redirect_uri: MCP_CLIENTS.codex.redirect_uris[0], code_challenge: challenge, code_challenge_method: "S256", resource: ORIGIN + "/mcp" });
+  for (const [jar, multiple] of [[admin.jar, false], [guest.jar, true]] as const) {
+    const consent = await stack.ingress(path, { headers: { Cookie: jar.header() } });
+    assert.equal(consent.status, 200);
+    const html = await consent.text();
+    assert.ok(html.includes(" on <strong>Research &amp; Design</strong> · "));
+    assert.equal(html.includes("To connect another of your teams, switch to it in the camelRun console first, then connect again."), multiple);
+  }
+  const code = (await approveConsent(stack, guest.jar, path)).searchParams.get("code")!;
+  const tokens = await tokenRequest(stack, { grant_type: "authorization_code", client_id: client.client_id, code, code_verifier: verifier });
+  assert.equal(tokens.status, 200);
+  const list = () => mcpPost(stack, tokens.body.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  const agents = () => stack.api(tokens.body.access_token, "/v2/agents");
+  assert.equal((await list()).status, 200);
+  assert.equal((await agents()).status, 200);
+  assert.equal((await admin.call("/console/v2/team/members/" + person, undefined, "DELETE")).status, 204);
+  assert.equal((await list()).status, 401);
+  assert.equal((await agents()).status, 401);
+  const refresh = await tokenRequest(stack, { grant_type: "refresh_token", client_id: client.client_id, refresh_token: tokens.body.refresh_token });
+  assert.equal(refresh.status, 400);
+  assert.equal(refresh.body.error, "invalid_grant");
+  const signedOut = await stack.ingress(path, { headers: { Cookie: guest.jar.header() } });
+  assert.equal(signedOut.status, 302);
+  assert.equal(new URL(signedOut.headers.get("location")!, ORIGIN).pathname, "/console/sign-in");
+  assert.ok(signedOut.headers.getSetCookie().some(c => c.startsWith("cr_console=;")));
+});
+
+test("a founder leaving cuts off legacy grants and unredeemed codes while the other founder stays connected", async t => {
+  const { AgentCoreWorld, createTenant } = await import("./helpers/agentcore-harness.ts");
+  const { CONSOLE_ACCOUNTS_DO_NAME } = await import("../worker/src/tenant/shared.ts");
+  const { sha256Hex } = await import("../worker/src/crypto.ts");
+  const world = new AgentCoreWorld();
+  t.after(() => world.dispose());
+  const h = await world.start({ TEAMS_ENABLED: "true", PUBLIC_HOSTNAMES: "run.camelai.com" });
+  const { tenantId } = await createTenant(h, "Legacy team");
+  const namespace = await h.mf.getDurableObjectNamespace("TENANT_DO");
+  const stub = (id: string) => namespace.get(namespace.idFromName(id)) as unknown as import("../worker/src/tenant-do.ts").TenantDO;
+  const dir = stub(CONSOLE_ACCOUNTS_DO_NAME);
+  const tenant = stub(tenantId);
+  for (const accountId of ["remaining", "departing"]) {
+    await dir.saveConsoleAccount({ accountId, tenantId, identityKeys: [] });
+    await tenant.applyMember((await dir.getMembership(tenantId, accountId))!);
+  }
+  const admin = (await tenant.applyMember((await dir.getMembership(tenantId, "remaining"))!)).apiKey!;
+  const client = await data(await h.fetch("/oauth/register", { method: "POST", body: JSON.stringify(MCP_CLIENTS.codex) }), 201);
+  const { challenge, verifier } = pkce();
+  const bucket = await h.mf.getR2Bucket("MEDIA_BUCKET");
+  const issueCode = async (accountId?: string) => {
+    const code = "arc_" + crypto.randomUUID();
+    const codeHash = await sha256Hex(code);
+    await bucket.put(`oauth/codes/${codeHash}.json`, JSON.stringify({ codeHash, tenantId, accountId, clientId: client.client_id,
+      clientKind: "codex", clientName: "Codex", redirectUri: MCP_CLIENTS.codex.redirect_uris[0], codeChallenge: challenge,
+      scope: "mcp", email: null, login: null, createdAt: Date.now() - 1_000, expiresAt: Date.now() + 600_000 }));
+    return code;
+  };
+  const exchange = (code: string) => h.fetch("/oauth/token", { method: "POST", body: JSON.stringify({
+    grant_type: "authorization_code", client_id: client.client_id, code, code_verifier: verifier }) });
+  const unredeemed = await issueCode();
+  const legacy = await data(await exchange(await issueCode()));
+  const current = await data(await exchange(await issueCode("remaining")));
+  const list = (bearer: string) => h.fetch("/mcp", { method: "POST", bearer, headers: { Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) });
+  assert.equal((await list(legacy.access_token)).status, 200);
+  const grants = (await bucket.list({ prefix: `oauth/grants/${tenantId}/` })).objects;
+  const readGrant = async (key: string) =>
+    await (await bucket.get(key))!.json() as { accountId?: string; revokedAt: number | null };
+  const records = await Promise.all(grants.map(async ({ key }) => ({ key, grant: await readGrant(key) })));
+  const legacyRecord = records.find(row => !row.grant.accountId)!;
+  assert.equal((await h.fetch("/v2/team/members/departing", { method: "DELETE", bearer: admin })).status, 204);
+  assert.ok((await readGrant(legacyRecord.key)).revokedAt);
+  // Restore the earlier R2 version to model a missed cleanup. The tenant alone must still refuse it.
+  await bucket.put(legacyRecord.key, JSON.stringify(legacyRecord.grant));
+  assert.equal((await list(legacy.access_token)).status, 401);
+  assert.equal((await list(current.access_token)).status, 200);
+  const denied = await exchange(unredeemed);
+  assert.equal(denied.status, 400);
+  assert.equal((await denied.json<{ error: string }>()).error, "invalid_grant");
 });

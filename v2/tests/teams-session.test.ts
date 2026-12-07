@@ -173,3 +173,48 @@ test("GitHub email outage preserves a prior proof only for the same person on a 
     assert.equal(current?.email, accountId === "current" ? "current@example.org" : null);
   }
 });
+
+test("OAuth checks fail closed during a Teams rollout and fall back only on a missing method when off", async () => {
+  const { checkOAuthAccess } = await import("../worker/src/oauth.ts");
+  let oldChecks = 0;
+  let failure: Error | null = new Error('RPC receiver does not implement the method "checkOAuthAccess"');
+  const env = { TEAMS_ENABLED: "true", TENANT_DO: { idFromName: (id: string) => id, get: () => ({
+    checkOAuthAccess() { if (failure) throw failure; return false; },
+    assertAccountAccess() { oldChecks++; },
+    getProfile() { return { id: "team" }; },
+  }) } } as unknown as Env;
+  const check = () => checkOAuthAccess(env, "team", { issuedAt: 1 });
+  await assert.rejects(check(), { status: 503, code: "do_update_pending" });
+  assert.equal(oldChecks, 0);
+  env.TEAMS_ENABLED = "false";
+  assert.equal(await check(), true);
+  assert.equal(oldChecks, 1);
+  failure = new Error("tenant unavailable");
+  await assert.rejects(check(), /tenant unavailable/);
+  failure = null;
+  assert.equal(await check(), false);
+  assert.equal(oldChecks, 1);
+});
+
+test("authorize treats a legacy cookie refused by the loader as signed out and preserves the pending request", async () => {
+  const { default: ingress } = await import("../ingress/index.ts");
+  const url = new URL("https://refused.example.org/oauth/authorize?client_id=fixture");
+  const cookie = await sealConsoleSession({ apiKey: "cr_live_tnt_old.fixture", tenantId: "tnt_old",
+    provider: "password", email: "former@example.org", exp: Date.now() + 60_000 }, secret);
+  const calls: string[] = [];
+  const response = await ingress.fetch(new Request(url, { headers: { Cookie: "cr_console=" + cookie } }), {
+    PUBLIC_HOSTNAMES: url.host, ADMIN_SECRET, CONSOLE_SESSION_SECRET: secret, ASSETS: assets, V2: { async fetch(req) {
+      const path = new URL(req.url).pathname;
+      calls.push(path);
+      if (path === "/v2/admin/console/session") return Response.json({ error: { code: "unauthorized" } }, { status: 401 });
+      assert.equal(req.headers.has("X-OAuth-Session"), false);
+      assert.equal(req.headers.has("X-Admin-Key"), false);
+      return new Response(null, { status: 302, headers: { Location: "/console/sign-in?next=" + encodeURIComponent(url.pathname + url.search) } });
+    } },
+  });
+  assert.deepEqual(calls, ["/v2/admin/console/session", "/oauth/authorize"]);
+  assert.equal(response.status, 302);
+  const cookies = response.headers.getSetCookie();
+  assert.equal(cookies.filter(c => c.startsWith("cr_console=;")).length, 2);
+  assert.ok(cookies.some(c => c.startsWith("cr_oauth_pending=") && !c.startsWith("cr_oauth_pending=;")));
+});

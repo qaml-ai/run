@@ -1,5 +1,6 @@
 import type { Context, Hono } from "hono";
 import { assertTenantScope, hasScope } from "./auth.ts";
+import { sweepTeamOAuthGrants } from "./oauth.ts";
 import { emailConfigured } from "./email/index.ts";
 import { API_ERROR_CODES, apiError, logEvent } from "./lib/reliable.ts";
 import { changeTeamMembership, TEAM_LIMITS, teamRpc, type TeamRole } from "./teams.ts";
@@ -36,9 +37,6 @@ async function audit(c: C, auth: AuthContext, action: string, ids: string[], val
     throw error;
   }
 }
-
-// Phase 4 wires the hosted MCP grant sweep and the legacy grant cutoff here.
-async function revokeRemovedMemberOAuthGrants(_env: Env, _tenantId: string, _accountId: string) {}
 
 export function registerTeamRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: TenantRoute) {
   const teamRoute = (scope: string, handle: (c: C, auth: AuthContext) => Promise<Response>) => {
@@ -93,7 +91,8 @@ export function registerTeamRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: Te
     const actorId = person(auth);
     const accountId = c.req.param("accountId")!;
     const nextRole = role((await readBody(c)).role);
-    await changeTeamMembership(c.env, { tenantId: auth.tenantId, accountId, action: "role", role: nextRole, actorId });
+    const changed = await changeTeamMembership(c.env, { tenantId: auth.tenantId, accountId, action: "role", role: nextRole, actorId });
+    if (nextRole === "member") await sweepTeamOAuthGrants(c.env, auth.tenantId, accountId, changed);
     await audit(c, auth, "team_member_role", [accountId], nextRole);
     const member = await teamRpc(() => directory(c).getTeamMember(auth.tenantId, accountId, actorId));
     if (!member) throw apiError("team_member_not_found", "Team member not found");
@@ -104,8 +103,8 @@ export function registerTeamRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: Te
     const accountId = c.req.param("accountId")!;
     if (actorId !== accountId) assertTenantScope(auth, "team:write");
     const revokeKeys = c.req.query("revokeKeys") === "true";
-    await changeTeamMembership(c.env, { tenantId: auth.tenantId, accountId, action: "remove", actorId, revokeKeys });
-    await revokeRemovedMemberOAuthGrants(c.env, auth.tenantId, accountId);
+    const changed = await changeTeamMembership(c.env, { tenantId: auth.tenantId, accountId, action: "remove", actorId, revokeKeys });
+    await sweepTeamOAuthGrants(c.env, auth.tenantId, accountId, changed);
     await audit(c, auth, "team_member_removed", [accountId], revokeKeys ? "revokeKeys" : null);
     return c.body(null, 204);
   }));

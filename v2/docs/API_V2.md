@@ -24,6 +24,57 @@ Standard error envelope:
 
 ## 2. Core Endpoints
 
+### Teams (behind `TEAMS_ENABLED`)
+
+The API Worker flag defaults to off. Team and invite routes return 404 until enabled. A team is a tenant.
+With the flag on, a member's console key adds `team: { id, name, role }` and `teamCount` to `GET /v2/me`.
+A regular API key still gets the standard response.
+
+Admins hold `*`. The `member` scope grants tenant and agent operations, including billing reads. It excludes
+`admin`, `billing:write` and `team:write`. Members can mint narrower keys or another `member` key, the default when
+they omit scopes. `GET /v2/tokens` hides console keys and reports `createdBy: { accountId, name } | null` for each
+visible key. The name can be null. `console-member` is a reserved key name.
+
+All routes below require `TEAMS_ENABLED=true`. Worker team routes refuse OAuth. Reads require `team:read`.
+Writes require a member's console key and `team:write`, except that members may leave their own team.
+
+| Worker route | Request and result |
+| --- | --- |
+| `GET /v2/team` | Returns `team`, `you`, `members`, pending and expired `invites`, `limits` and `emailEnabled`. `you` is null for a regular API key. Invite URLs are visible only to signed-in admins. |
+| `PATCH /v2/team` | Send `{ name }` (1–60 characters, excluding `://`, `<` and `>`). Returns `{ team }`. |
+| `POST /v2/team/invites` | Send `{ emails, role? }` with up to 50 addresses. The default role is `member`. Returns `{ invites, skipped }` with a reason for each skipped address. |
+| `POST /v2/team/invites/:id/resend` | Returns `{ invite }` with a new link and seven-day expiry. The old link reports `revoked`. |
+| `DELETE /v2/team/invites/:id` | Revokes a pending or expired invite. Returns 204. |
+| `PATCH /v2/team/members/:accountId` | Send `{ role }`, either `admin` or `member`. Returns `{ member }`. |
+| `DELETE /v2/team/members/:accountId` | Removes a member or leaves the team. Returns 204 when the tenant enforces the removal. Add `?revokeKeys=true` to revoke API keys created by that person. Other team resources stay with the team. |
+
+An invite can be accepted once and expires after seven days. Teams have at most 50 pending invites and 100 members
+plus pending invites. Send limits are 30 per team per rolling hour and 200 per rolling day, with a minute between
+resends. A full team email budget skips creation with reason `limit` or refuses a resend with 429 and `Retry-After`.
+Once 1,000 invite emails across all teams are queued in a rolling day, creation and resend still return a working
+link with `emailStatus: "failed"`. Without an email binding, links work with `emailStatus: "not_configured"`.
+
+| Console ingress route (behind `TEAMS_ENABLED`) | Request and result |
+| --- | --- |
+| `GET /console/auth/teams` | Signed-in memberships as `{ teams: [{ id, name, role, memberCount, active }] }`. |
+| `POST /console/auth/teams/switch` | Send `{ teamId }`. Returns `{ team }` and sets the cookie for that team. |
+| `GET /console/auth/invites/:token` | Public status (`valid`, `expired`, `revoked`, `accepted` or `not_found`) and `signedIn`. Valid invites include team name, invited email, role and expiry. Known invites include the inviter. |
+| `POST /console/auth/invites/:token/accept` | Signed-in acceptance. Returns `{ team }` and switches the cookie to the joined team. |
+
+The ingress requires same-origin console mutations. A signed-out person can pass `teamInvite` with password
+signup or sign-in, or when starting Google or GitHub sign-in. Hosted MCP consent shows the active team. Removing a
+person cuts off their hosted MCP and REST OAuth access and refresh. Removing or demoting a founder invalidates
+older grants and unused codes that predate the change and have no account ID.
+
+| Teams errors (behind `TEAMS_ENABLED`) | HTTP status and meaning |
+| --- | --- |
+| `team_name_invalid` | 400, invalid team name |
+| `team_member_not_found`, `team_invite_not_found` | 404, unknown member or invite |
+| `team_last_admin`, `team_full`, `team_invite_used` | 409, the change would leave no admin, a membership limit was reached, or the invite was consumed |
+| `team_invite_expired`, `team_invite_revoked` | 410, the invite expired or the link was revoked or replaced |
+| `team_invite_rate_limited` | 429, retry the resend after `Retry-After` seconds |
+| `team_change_pending`, `do_update_pending` | 503, retry while a membership change is syncing or a Durable Object is updating |
+
 ### Tenants, Keys, Providers, Billing & Definitions
 - `POST /v2/tenants` (admin): `{ name, initialCreditsUsd?: number }` -> `{ tenantId, name, apiKey, balanceUsd }`
 - `GET /v2/me`: `{ tenantId, name, balanceUsd, tier, busyAgents: { active, limit }, starterCreditUsd, starterCreditModel, defaultModel, accountDefaultModel, platformDefaultModel, anthropicOrganizationId, anthropicWorkspaceId }`. The last two are the account's ids on the Claude Managed Agents facade (`/anthropic`): a UUID and `wrkspc_…`, derived from the tenant id and stable; Anthropic's Terraform provider takes them as `organization_id` and `workspace_id`.

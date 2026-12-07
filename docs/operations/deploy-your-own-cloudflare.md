@@ -459,7 +459,7 @@ boot without that confirmation fails with `503 sandbox_policy_unconfirmed` (expe
 
 | Name | Default | What it does |
 | --- | --- | --- |
-| `TEAMS_ENABLED` | `false` | Set to `true` on the API Worker to enable Teams after the updated Durable Objects have rolled out |
+| `TEAMS_ENABLED` | `false` | Deploy both Workers with Teams off. At least 24 hours later, enable on the API Worker with a config-only deploy. Allow 30 days for old cookies to expire before the cleanup deploy |
 | `SIGNUP_MODE` | `open` | `open`, `oauth_only` or `invite`. Set it on the API Worker and the ingress, to the same value |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET` | none | Turnstile on password sign-up and sign-in, on both Workers (`TURNSTILE_SECRET` is a secret). Without both, challenges are skipped and the Worker logs `turnstile_unconfigured` |
 | `AUTH_RATE_LIMIT_ENABLED` | `true` | `false` turns off the sign-up and sign-in rate counters |
@@ -488,6 +488,10 @@ Put the site key in both configs' `vars` as `TURNSTILE_SITE_KEY`, and the secret
 `npx wrangler secret put TURNSTILE_SECRET -c worker/wrangler.mine.jsonc`, then the same with `-c ingress/wrangler.mine.jsonc`.
 
 ### Console and ops
+
+With `TEAMS_ENABLED=true` on the API Worker, ingress serves `GET /console/auth/teams`,
+`POST /console/auth/teams/switch`, `GET /console/auth/invites/:token` and `POST /console/auth/invites/:token/accept`.
+The request and response formats are in `v2/docs/API_V2.md`.
 
 Ingress settings. Password sign-in needs only `ADMIN_SECRET` and `CONSOLE_SESSION_SECRET` on the ingress.
 

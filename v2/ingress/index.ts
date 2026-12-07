@@ -92,9 +92,10 @@ async function forwardOAuthToV2(request: Request, env: Env, pathname: string): P
   let sessionCookie: string | undefined;
   if (pathname === "/oauth/authorize" && env.ADMIN_SECRET) {
     const loaded = await loadConsoleSession(request, env);
-    if (loaded instanceof Response) return loaded;
-    const { session } = loaded;
-    sessionCookie = loaded.cookie;
+    if (loaded instanceof Response && loaded.status !== 401) return loaded;
+    // A refused legacy cookie resumes the normal signed-out OAuth flow, including the pending request cookie.
+    const { session, cookie } = loaded instanceof Response ? { session: null, cookie: undefined } : loaded;
+    sessionCookie = cookie;
     const tenantId = session?.tenantId || parseTenantIdFromApiKey(session?.apiKey);
     if (session && tenantId) {
       const operator = session.identityVerified === true ? authorizeOperatorIdentity(session, env, "console_session") : null;

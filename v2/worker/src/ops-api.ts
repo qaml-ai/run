@@ -2261,7 +2261,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const identity = bearer ? await resolveOAuthAccessToken(
       c.env, bearer, c.executionCtx, `${oauthResourceOriginFor(c.req.raw, c.env)}/ops/mcp`,
     ) : null;
-    if (!identity || !(await getTenantStub(c.env, identity.tenantId).getProfile())) {
+    if (!identity) {
       return c.json({ error: "invalid_token" }, 401);
     }
     return c.json({

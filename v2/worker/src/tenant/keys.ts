@@ -5,7 +5,7 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { assertNotManuallySuspended } from "../abuse-controls.ts";
 import { mintTenantApiKey, openSecret, sealSecret, vaultSecret } from "../crypto.ts";
 import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
-import type { MemberRevision } from "../teams.ts";
+import type { OAuthCutoffs, MemberRevision } from "../teams.ts";
 import { ApiError, CONSOLE_MEMBER_KEY_NAME, CONSOLE_SESSION_KEY_NAME, isConsoleSignInKeyName, type DeclaredModelSpec, type ProviderApiStyle, type ProviderCredentials } from "../types.ts";
 import type { ApiKeyView, SealedProviderRow, TenantProfile, VerifiedApiKey } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
@@ -169,7 +169,7 @@ export function getMemberMirror(t: Tenant, accountId: string): MemberRevision | 
   return row && { accountId, role: row.role, rev: row.rev };
 }
 
-export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRevision, revokeKeysRev = 0) {
+export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRevision, revokeKeysRev = 0, cutoffs?: OAuthCutoffs) {
   const tenantId = requireProfile(t).id;
   const sql = t.ctx.storage.sql;
   const before = mirrorRow(t, accountId);
@@ -178,6 +178,12 @@ export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRev
   const candidate = needsFresh ? await mintTenantApiKey(tenantId) : null;
   const candidateSealed = candidate && await sealSecret(candidate.token, vaultSecret(t.env));
   const result = t.ctx.storage.transactionSync(() => {
+    // Carry cutoffs across retries and coalesced revisions, including a rejoin before the alarm ran.
+    for (const [key, at] of [[`team_grant_cutoff:${accountId}`, cutoffs?.removedGrantCutoff],
+      ["team_legacy_grant_cutoff", cutoffs?.legacyGrantCutoff]] as const) {
+      if (at) sql.exec(`INSERT INTO tenant_kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v
+        WHERE CAST(tenant_kv.v AS INTEGER) < CAST(excluded.v AS INTEGER)`, key, String(at));
+    }
     const current = mirrorRow(t, accountId);
     if (current && current.rev >= rev) {
       return { status: "stale" as const, rev: current.rev,

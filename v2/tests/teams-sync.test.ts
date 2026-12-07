@@ -123,3 +123,26 @@ test("a pending key purge survives rejoin, and a delayed retry keeps keys minted
   await changeTeamMembership(env, { tenantId, accountId, action: "remove", actorId: "founder", revokeKeys: true });
   await assert.rejects(mint("stale-issuer"), { code: "unauthorized" });
 });
+
+test("OAuth cutoffs survive a founder demotion, pending removal, rejoin and flag rollback", async t => {
+  const { env, tenant, directory, save, offline } = await setup(t);
+  const { checkOAuthAccess } = await import("../worker/src/oauth.ts");
+  await save("other", tenantId);
+  const input = { tenantId, accountId: "founder", actorId: "other" };
+  const issuedAt = Date.now() - 1_000;
+  await tenant.applyMember((await directory.getMembership(tenantId, "founder"))!);
+  await changeTeamMembership(env, { ...input, action: "role", role: "member" });
+  assert.equal(await tenant.checkOAuthAccess({ issuedAt }), false);
+  assert.equal(await tenant.checkOAuthAccess({ accountId: "founder", issuedAt }), true);
+  offline(true);
+  await assert.rejects(changeTeamMembership(env, { ...input, action: "remove" }), { code: "team_change_pending" });
+  // Acceptance coalesces the unacknowledged removal into the new revision.
+  const rejoin = await directory.changeMembership({ ...input, action: "add", invitedBy: "other", inviteId: "again", role: "member" });
+  offline(false);
+  await directory.alarm();
+  assert.equal((await tenant.getMemberMirror("founder"))?.rev, rejoin.rev);
+  env.TEAMS_ENABLED = "false";
+  assert.equal(await checkOAuthAccess(env, tenantId, { issuedAt }), false);
+  assert.equal(await checkOAuthAccess(env, tenantId, { accountId: "founder", issuedAt }), false);
+  assert.equal(await checkOAuthAccess(env, tenantId, { accountId: "founder", issuedAt: rejoin.removedGrantCutoff! + 1 }), true);
+});

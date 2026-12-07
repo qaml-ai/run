@@ -7,7 +7,9 @@ import { teamsEnabled, type AuthContext, type Env } from "./types.ts";
 export const TEAM_LIMITS = { maxMembers: 100, maxPendingInvites: 50 } as const;
 export type TeamRole = "admin" | "member";
 export type MemberRevision = { accountId: string; role: TeamRole | "removed"; rev: number; revokeKeysRev?: number | null };
-export type TeamRevision = MemberRevision & { tenantId: string };
+export type OAuthCutoffs = { removedGrantCutoff?: number | null; legacyGrantCutoff?: number | null };
+export type OAuthAccess = { accountId?: string; issuedAt: number };
+export type TeamRevision = MemberRevision & OAuthCutoffs & { tenantId: string };
 export type MembershipChange = { tenantId: string; accountId: string } & (
   | { action: "add"; role: TeamRole; invitedBy: string; inviteId: string }
   | { action: "role"; role: TeamRole; actorId: string }
@@ -35,6 +37,9 @@ export function storeIssuedKey(env: Env, tenant: ReturnType<typeof getTenantStub
 export function applyTeamRevision(env: Env, row: TeamRevision) {
   const { accountId, role, rev } = row;
   const tenant = getTenantStub(env, row.tenantId);
+  if (row.removedGrantCutoff || row.legacyGrantCutoff) {
+    return withTimeout(() => teamRpc(() => tenant.applyMemberWithOAuthCutoffs(row)), 3_000, "apply team membership");
+  }
   return withTimeout(() => teamRpc(() => row.revokeKeysRev
     ? tenant.applyMemberWithKeyRevocation({ accountId, role, rev }, row.revokeKeysRev)
     : tenant.applyMember({ accountId, role, rev })),
@@ -45,9 +50,7 @@ export function applyTeamRevision(env: Env, row: TeamRevision) {
 export async function changeTeamMembership(env: Env, input: MembershipChange) {
   if (!teamsEnabled(env)) throw apiError("not_found", "Team service is disabled");
   const directory = getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME);
-  const row = await teamRpc(() => input.action === "remove" && input.revokeKeys
-    ? directory.removeMemberWithKeys(input.tenantId, input.accountId, input.actorId)
-    : directory.changeMembership(input));
+  const row = await teamRpc(() => directory.changeMembershipWithOAuthCutoffs(input));
   let applied;
   try {
     applied = await retry(() => applyTeamRevision(env, row), {

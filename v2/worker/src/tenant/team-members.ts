@@ -9,7 +9,8 @@ import type { Tenant } from "./context.ts";
 
 export const TEAM_SYNC_JOB = "directory:team-sync";
 type Membership = TeamRevision & { joinedAt: number; invitedBy: string | null; inviteId: string | null };
-const columns = "tenant_id AS tenantId, account_id AS accountId, role, rev, joined_at AS joinedAt, invited_by AS invitedBy, invite_id AS inviteId, revoke_keys_rev AS revokeKeysRev";
+const columns = `tenant_id AS tenantId, account_id AS accountId, role, rev, joined_at AS joinedAt, invited_by AS invitedBy,
+  invite_id AS inviteId, revoke_keys_rev AS revokeKeysRev, removed_grant_cutoff AS removedGrantCutoff, legacy_grant_cutoff AS legacyGrantCutoff`;
 
 export function backfill(t: Tenant, by: "tenant" | "account", id: string) {
   ensureConsoleAccountTables(t);
@@ -80,6 +81,8 @@ export function changeMembershipSync(t: Tenant, change: MembershipChange): TeamR
   const purge = change.action === "remove" && change.revokeKeys === true;
   const revokeKeysRev = purge ? rev : previous?.revokeKeysRev;
   const role = change.action === "remove" ? "removed" : change.role;
+  let legacyGrantCutoff = previous?.legacyGrantCutoff ?? null;
+  let removedGrantCutoff = previous?.removedGrantCutoff ?? null;
   if (change.action === "add") {
     if (previous && previous.role !== "removed") return queueRevision(t, previous, now);
     if (!sql.exec("SELECT 1 FROM console_accounts WHERE id = ?", accountId).toArray().length) {
@@ -104,7 +107,14 @@ export function changeMembershipSync(t: Tenant, change: MembershipChange): TeamR
       tenantId, accountId).toArray().length) {
       throw apiError("team_last_admin", "The team must keep at least one admin");
     }
-    sql.exec(`UPDATE team_members SET role=?, rev=?, revoke_keys_rev=?, removed_at=?, removed_by=? WHERE tenant_id=? AND account_id=?`,
+    if (previous.role !== role && role !== "admin") {
+      if (role === "removed") removedGrantCutoff = now;
+      const founder = previous.invitedBy === null || sql.exec("SELECT 1 FROM console_accounts WHERE id=? AND tenant_id=?",
+        accountId, tenantId).toArray().length > 0;
+      if (founder) legacyGrantCutoff = now;
+    }
+    sql.exec(`UPDATE team_members SET removed_grant_cutoff=?, legacy_grant_cutoff=?, role=?, rev=?, revoke_keys_rev=?,
+      removed_at=?, removed_by=? WHERE tenant_id=? AND account_id=?`, removedGrantCutoff, legacyGrantCutoff,
       role, rev, revokeKeysRev ?? null, role === "removed" ? now : null, role === "removed" ? change.actorId : null, tenantId, accountId);
     if (role === "removed") {
       sql.exec(`UPDATE console_accounts SET first_tenant_id=COALESCE(first_tenant_id, tenant_id), tenant_id=''
@@ -112,7 +122,7 @@ export function changeMembershipSync(t: Tenant, change: MembershipChange): TeamR
       sql.exec("UPDATE console_accounts SET last_team_id=NULL WHERE id=? AND last_team_id=?", accountId, tenantId);
     }
   }
-  return queueRevision(t, { tenantId, accountId, role, rev, revokeKeysRev }, now);
+  return queueRevision(t, { tenantId, accountId, role, rev, revokeKeysRev, removedGrantCutoff, legacyGrantCutoff }, now);
 }
 
 export async function changeMembership(t: Tenant, input: MembershipChange) {
@@ -137,7 +147,8 @@ export async function replayTeamSync(t: Tenant): Promise<number | null> {
   const orphans = sql.exec(`DELETE FROM team_sync WHERE NOT EXISTS (SELECT 1 FROM team_members m
     WHERE m.tenant_id = team_sync.tenant_id AND m.account_id = team_sync.account_id AND m.rev = team_sync.rev)`).rowsWritten;
   if (orphans) logEvent("team_sync_orphan_dropped", { count: orphans });
-  const due = sql.exec<TeamRevision>(`SELECT s.tenant_id AS tenantId, s.account_id AS accountId, m.role, s.rev, m.revoke_keys_rev AS revokeKeysRev
+  const due = sql.exec<TeamRevision>(`SELECT s.tenant_id AS tenantId, s.account_id AS accountId, m.role, s.rev, m.revoke_keys_rev AS revokeKeysRev,
+    m.removed_grant_cutoff AS removedGrantCutoff, m.legacy_grant_cutoff AS legacyGrantCutoff
     FROM team_sync s JOIN team_members m USING (tenant_id, account_id, rev)
     WHERE s.next_at <= ? ORDER BY s.next_at LIMIT 20`, Date.now()).toArray();
   for (const row of due) {

@@ -572,7 +572,8 @@ export function ensureConsoleAccountTables(t: Tenant): void {
         summary_json TEXT
       );
     `);
-  ensureColumns(t.ctx.storage.sql, "team_members", [["revoke_keys_rev", "INTEGER"]]);
+  ensureColumns(t.ctx.storage.sql, "team_members", [["revoke_keys_rev", "INTEGER"],
+    ["removed_grant_cutoff", "INTEGER"], ["legacy_grant_cutoff", "INTEGER"]]);
   ensureColumns(t.ctx.storage.sql, "console_accounts", [["last_team_id", "TEXT"], ["first_tenant_id", "TEXT"], ["pending_tenant_id", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "ops_tenants", [["signup_source_json", "TEXT"]]);
   t.consoleAccountsSchemaReady = true;

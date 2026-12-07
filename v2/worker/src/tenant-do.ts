@@ -25,7 +25,7 @@ import * as compat from "./tenant/compat.ts";
 import * as invites from "./tenant/team-invites.ts";
 import type { TeamRole } from "./teams.ts";
 import * as members from "./tenant/team-members.ts";
-import type { MemberRevision, MembershipChange } from "./teams.ts";
+import type { MemberRevision, MembershipChange, OAuthAccess, OAuthCutoffs } from "./teams.ts";
 import * as keys from "./tenant/keys.ts";
 import * as ledger from "./tenant/ledger.ts";
 import * as ops from "./tenant/ops.ts";
@@ -108,6 +108,7 @@ export class TenantDO extends DurableObject<Env> {
   getAbuseStatus(): Promise<AbuseStatus> { return abuse.getAbuseStatus(tenant(this)); }
   markAbuseOperator(kind:"operator"|"operator_made", operator?:string): Promise<AbuseStatus> { return abuse.markAbuseOperator(tenant(this), kind, operator); }
   assertAbuseAdmission(): Promise<void> { return abuse.assertAbuseAdmission(tenant(this)); }
+  async checkOAuthAccess(input: OAuthAccess) { return abuse.checkOAuthAccess(tenant(this), input); }
   assertAccountAccess(): Promise<void> { return abuse.assertAccountAccess(tenant(this)); }
   admitAbuseRun(id: string): Promise<void> { return abuse.admitAbuseRun(tenant(this), id); }
   admitAbuseStorage(objects: Array<{key:string;bytes:number}>): Promise<void> { return abuse.admitAbuseStorage(tenant(this), objects); }
@@ -166,6 +167,11 @@ export class TenantDO extends DurableObject<Env> {
   acceptInvite(token: string, accountId: string) { return invites.acceptInvite(tenant(this), token, accountId); }
   removeMemberWithKeys(tenantId: string, accountId: string, actorId: string) {
     return members.changeMembership(tenant(this), { action: "remove", tenantId, accountId, actorId, revokeKeys: true });
+  }
+  // A directory on an older release must refuse a change before mutating membership without its OAuth cutoff.
+  changeMembershipWithOAuthCutoffs(input: MembershipChange) { return members.changeMembership(tenant(this), input); }
+  applyMemberWithOAuthCutoffs(input: MemberRevision & OAuthCutoffs) {
+    return keys.applyMember(tenant(this), input, input.revokeKeysRev ?? 0, input);
   }
   applyMemberWithKeyRevocation(input: MemberRevision, revokeKeysRev: number) { return keys.applyMember(tenant(this), input, revokeKeysRev); }
   async renameTeam(actorId: string, name: string) { return members.renameTeam(tenant(this), actorId, name); }

@@ -4,6 +4,7 @@ import { recordCamelRunAnalytics } from "../analytics.ts";
 import { openSecretBound, randomId, sealSecretBound, sha256Hex, toBase64Url, vaultSecret } from "../crypto.ts";
 import { emailConfigured } from "../email/index.ts";
 import { apiError } from "../lib/error-codes.ts";
+import { logEvent } from "../lib/reliable.ts";
 import { normalizeConsoleEmail } from "../signup-guard.ts";
 import { TEAM_LIMITS, type TeamRole } from "../teams.ts";
 import { ensureConsoleAccountTables } from "./accounts.ts";
@@ -17,6 +18,7 @@ const INVITE_TTL = 7 * DAY;
 const RETENTION = 90 * DAY;
 const HOURLY_SENDS = 30;
 const DAILY_SENDS = 200;
+const GLOBAL_DAILY_SENDS = 1_000;
 
 export type InviteRow = {
   id: string; tenant_id: string; email: string; email_norm: string; role: TeamRole;
@@ -118,6 +120,18 @@ function sendBudget(t: Tenant, tenantId: string, now: number) {
   return { remaining, retryAt };
 }
 
+/** Reserve a send in the same transaction as the invite. sendBudget already pruned the rolling day. */
+function queueInviteEmail(t: Tenant, tenantId: string, inviteId: string, now: number) {
+  if (!emailConfigured(t.env)) return { status: "not_configured", error: null, next: null };
+  const sql = t.ctx.storage.sql;
+  if (sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM team_email_sends WHERE at>?", now - DAY).one().n >= GLOBAL_DAILY_SENDS) {
+    logEvent("team_invite_email_global_cap", { tenantId, inviteId });
+    return { status: "failed", error: "global_cap", next: null };
+  }
+  sql.exec("INSERT INTO team_email_sends(tenant_id,at) VALUES(?,?)", tenantId, now);
+  return { status: "sending", error: null, next: now };
+}
+
 function inviteCapacity(t: Tenant, tenantId: string) {
   const sql = t.ctx.storage.sql;
   const pending = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM team_invites WHERE tenant_id=? AND status='pending'", tenantId).one().n;
@@ -142,12 +156,12 @@ export async function createTeamInvites(t: Tenant, tenantId: string, actorId: st
     return { email, norm, token: norm ? await newToken(t, randomId("tinv", 8)) : null };
   }));
   const sql = t.ctx.storage.sql;
-  const configured = emailConfigured(t.env);
   const { rows, skipped } = t.ctx.storage.transactionSync(() => {
     assertAdmin(t, tenantId, actorId);
     const now = Date.now();
     expireInvites(t, now, tenantId);
-    let slots = Math.min(inviteCapacity(t, tenantId), sendBudget(t, tenantId, now).remaining);
+    let slots = inviteCapacity(t, tenantId);
+    let sends = sendBudget(t, tenantId, now).remaining;
     const rows: InviteRow[] = [];
     const skipped: { email: string; reason: string }[] = [];
     for (const { email, norm, token } of candidates) {
@@ -156,16 +170,17 @@ export async function createTeamInvites(t: Tenant, tenantId: string, actorId: st
       else if (sql.exec(`SELECT 1 FROM team_members m JOIN console_accounts a ON a.id=m.account_id
         WHERE m.tenant_id=? AND m.role<>'removed' AND lower(trim(a.email))=? LIMIT 1`, tenantId, norm).toArray().length) reason = "already_member";
       else if (sql.exec("SELECT 1 FROM team_invites WHERE tenant_id=? AND status='pending' AND email_norm=? LIMIT 1", tenantId, norm).toArray().length) reason = "already_invited";
-      else if (slots <= 0) reason = "limit";
+      else if (slots <= 0 || sends <= 0) reason = "limit";
       if (reason || !token) {
         skipped.push({ email, reason: reason ?? "invalid_email" });
         continue;
       }
+      const delivery = queueInviteEmail(t, tenantId, token.id, now);
       sql.exec(`INSERT INTO team_invites(id,tenant_id,email,email_norm,role,invited_by,token_hash,token_sealed,origin,
-        status,created_at,expires_at,updated_at,email_status,email_next_at,last_send_at)
-        VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?)`, token.id, tenantId, email, norm, role, actorId, token.hash, token.sealed,
-        `https://${host}`, now, now + INVITE_TTL, now, configured ? "sending" : "not_configured", configured ? now : null, now);
-      sql.exec("INSERT INTO team_email_sends(tenant_id,at) VALUES(?,?)", tenantId, now);
+        status,created_at,expires_at,updated_at,email_status,email_error,email_next_at,last_send_at)
+        VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?)`, token.id, tenantId, email, norm, role, actorId, token.hash, token.sealed,
+        `https://${host}`, now, now + INVITE_TTL, now, delivery.status, delivery.error, delivery.next, now);
+      if (delivery.status === "sending") sends--;
       rows.push(fetchInvite(t, tenantId, token.id));
       slots--;
     }
@@ -200,10 +215,11 @@ export async function resendTeamInvite(t: Tenant, tenantId: string, actorId: str
         throw apiError("conflict", "A pending invite already exists for this address");
       }
     }
+    const delivery = queueInviteEmail(t, tenantId, id, now);
     sql.exec("INSERT INTO team_invite_old_tokens(token_hash,invite_id,replaced_at) VALUES(?,?,?)", row.token_hash, id, now);
     sql.exec(`UPDATE team_invites SET status='pending', token_hash=?,token_sealed=?,expires_at=?,updated_at=?,last_send_at=?,
-      email_status='sending',email_attempts=0,email_next_at=?,email_error=NULL WHERE id=?`, token.hash, token.sealed, now + INVITE_TTL, now, now, now, id);
-    sql.exec("INSERT INTO team_email_sends(tenant_id,at) VALUES(?,?)", tenantId, now);
+      email_status=?,email_attempts=0,email_next_at=?,email_error=? WHERE id=?`, token.hash, token.sealed, now + INVITE_TTL, now, now,
+      delivery.status, delivery.next, delivery.error, id);
     scheduleInviteJob(t);
     return { row: fetchInvite(t, tenantId, id) };
   });

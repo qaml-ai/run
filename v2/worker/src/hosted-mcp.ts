@@ -411,8 +411,6 @@ async function authenticateMcpRequest(
       );
       if (!oauth) return unauthorized();
       const tenantStub = getTenantStub(env, oauth.tenantId);
-      const [profile] = await Promise.all([tenantStub.getProfile(), tenantStub.assertAccountAccess()]);
-      if (!profile) return unauthorized();
       auth = { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes };
       if (!hasScope(auth, agentIdOrKey !== undefined ? "agent:run" : ["mcp", "agents"])) {
         return forbidden(
