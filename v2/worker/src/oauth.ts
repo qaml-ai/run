@@ -6,6 +6,8 @@
  * - RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource*`)
  * - RFC 7591 Dynamic Client Registration (`POST /oauth/register`)
  * - OAuth 2.1 Authorization Code + PKCE S256 (`GET/POST /oauth/authorize`, `POST /oauth/token`)
+ * - Single-use authorization codes and rotating refresh tokens, each consumed with an R2 conditional write
+ *   (etag compare-and-swap), so exactly one request redeems a code or rotates a refresh token
  * - Rotating refresh tokens with 10-second concurrent retry grace window
  * - RFC 7009 Token Revocation (`POST /oauth/revoke`)
  *
@@ -116,6 +118,10 @@ interface OAuthCodeRecord {
   scope: string;
   createdAt: number;
   expiresAt: number;
+  /** Set when the code is redeemed; the record stays until expiry so a second redemption is recognised. */
+  consumedAt?: number | null;
+  /** The grant minted by the redemption, revoked if the code is presented again. */
+  grantId?: string | null;
 }
 
 export interface OAuthGrantRecord {
@@ -218,10 +224,32 @@ async function storeGetJson<T>(env: Env, key: string): Promise<T | null> {
   }
 }
 
+async function storeGetJsonVersioned<T>(env: Env, key: string): Promise<{ value: T; etag: string } | null> {
+  const obj = await requireMediaBucket(env).get(key);
+  if (!obj) return null;
+  try {
+    return { value: (await obj.json()) as T, etag: obj.etag };
+  } catch {
+    return null;
+  }
+}
+
 async function storePutJson(env: Env, key: string, value: unknown): Promise<void> {
   await requireMediaBucket(env).put(key, JSON.stringify(value), {
     httpMetadata: { contentType: "application/json; charset=utf-8" },
   });
+}
+
+/**
+ * Writes `value` only if the object still has `etag` (R2 conditional put). Returns false when another writer changed
+ * it first. This is the compare-and-swap that makes code redemption and refresh rotation single-use.
+ */
+async function storePutJsonIfMatch(env: Env, key: string, value: unknown, etag: string): Promise<boolean> {
+  const written = await requireMediaBucket(env).put(key, JSON.stringify(value), {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+    onlyIf: { etagMatches: etag },
+  });
+  return written != null;
 }
 
 async function storeDelete(env: Env, key: string): Promise<void> {
@@ -685,16 +713,18 @@ function redirectWithOAuthParams(
   return c.redirect(url.href, 302);
 }
 
-async function issueTokensForGrant(
-  env: Env,
-  grant: OAuthGrantRecord,
-): Promise<{
+type IssuedTokens = {
   access_token: string;
   token_type: "Bearer";
   expires_in: number;
   refresh_token: string;
   scope: string;
-}> {
+};
+
+async function issueTokensForGrant(
+  env: Env,
+  grant: OAuthGrantRecord,
+): Promise<{ tokens: IssuedTokens; tokenKeys: [string, string] }> {
   const now = Date.now();
   const accessToken = `${OAUTH_ACCESS_PREFIX}${randomBase64Url(32)}`;
   const refreshToken = `${OAUTH_REFRESH_PREFIX}${randomBase64Url(32)}`;
@@ -719,11 +749,14 @@ async function issueTokensForGrant(
   ]);
 
   return {
-    access_token: accessToken,
-    token_type: "Bearer",
-    expires_in: Math.floor(ACCESS_TOKEN_MS / 1000),
-    refresh_token: refreshToken,
-    scope: grant.scope,
+    tokens: {
+      access_token: accessToken,
+      token_type: "Bearer",
+      expires_in: Math.floor(ACCESS_TOKEN_MS / 1000),
+      refresh_token: refreshToken,
+      scope: grant.scope,
+    },
+    tokenKeys: [tokenKey(accessHash), tokenKey(refreshHash)],
   };
 }
 
@@ -1191,8 +1224,9 @@ ${hiddenInputs}
         throw new OAuthError("invalid_grant", "The code is unknown, used or expired");
       }
       const hash = await sha256Hex(code);
-      const record = await storeGetJson<OAuthCodeRecord>(c.env, codeKey(hash));
-      if (!record || record.expiresAt <= Date.now()) {
+      const stored = await storeGetJsonVersioned<OAuthCodeRecord>(c.env, codeKey(hash));
+      const record = stored?.value;
+      if (!stored || !record || record.expiresAt <= Date.now()) {
         if (record) await storeDelete(c.env, codeKey(hash));
         throw new OAuthError("invalid_grant", "The code is unknown, used or expired");
       }
@@ -1208,15 +1242,27 @@ ${hiddenInputs}
         throw new OAuthError("invalid_grant", "The code_verifier does not match the code_challenge");
       }
 
-      // Consume auth code (single-use) and verify tenant still exists.
-      await storeDelete(c.env, codeKey(hash));
+      if (record.consumedAt != null) {
+        // RFC 6749 §4.1.2: a code presented again revokes the tokens already issued from it.
+        if (record.grantId) {
+          const issuedGrant = await storeGetJson<OAuthGrantRecord>(c.env, grantKey(record.tenantId, record.grantId));
+          if (issuedGrant && issuedGrant.revokedAt == null) await revokeGrant(c.env, issuedGrant, Date.now());
+        }
+        throw new OAuthError("invalid_grant", "The code is unknown, used or expired");
+      }
+
+      // Consume the code (single-use): only the request whose conditional write lands may mint tokens.
+      const now = Date.now();
+      const grantId = `grt_${randomHex(12)}`;
+      if (!(await storePutJsonIfMatch(c.env, codeKey(hash), { ...record, consumedAt: now, grantId }, stored.etag))) {
+        throw new OAuthError("invalid_grant", "The code is unknown, used or expired");
+      }
       if (!(await getTenantStub(c.env, record.tenantId).getProfile())) {
         throw new OAuthError("invalid_grant", "The account no longer exists");
       }
 
-      const now = Date.now();
       const grant: OAuthGrantRecord = {
-        grantId: `grt_${randomHex(12)}`,
+        grantId,
         tenantId: record.tenantId,
         clientId: client.clientId,
         clientName: client.clientName,
@@ -1230,9 +1276,9 @@ ${hiddenInputs}
         usedAt: now,
         revokedAt: null,
       };
-      const issued = await issueTokensForGrant(c.env, grant);
+      const { tokens } = await issueTokensForGrant(c.env, grant);
       recordOAuthTokenIssued(c.env, { tenantId: grant.tenantId, grantId: grant.grantId, clientKind: grant.clientKind, grantType: "authorization_code" });
-      return tokenJson(c, issued);
+      return tokenJson(c, tokens);
     }
 
     if (grantType === "refresh_token") {
@@ -1241,8 +1287,9 @@ ${hiddenInputs}
         throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
       }
       const hash = await sha256Hex(presented);
-      const tokenRec = await storeGetJson<OAuthTokenRecord>(c.env, tokenKey(hash));
-      if (!tokenRec || tokenRec.kind !== "refresh" || tokenRec.revokedAt != null) {
+      const storedToken = await storeGetJsonVersioned<OAuthTokenRecord>(c.env, tokenKey(hash));
+      const tokenRec = storedToken?.value;
+      if (!storedToken || !tokenRec || tokenRec.kind !== "refresh" || tokenRec.revokedAt != null) {
         throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
       }
       if (tokenRec.clientId !== client.clientId) {
@@ -1259,20 +1306,33 @@ ${hiddenInputs}
       }
       requireGrantResource(form, grant.resource, c.env);
 
-      if (tokenRec.usedAt != null) {
-        if (tokenRec.successor && now - tokenRec.usedAt <= REFRESH_GRACE_MS) {
-          const unsealed = await unsealSuccessor(presented, tokenRec.successor);
+      /** A refresh token already rotated: within the grace window return the same successor, else revoke the grant. */
+      const replayRotated = async (rec: OAuthTokenRecord): Promise<Response> => {
+        if (rec.revokedAt == null && rec.successor && rec.usedAt != null && Date.now() - rec.usedAt <= REFRESH_GRACE_MS) {
+          const unsealed = await unsealSuccessor(presented, rec.successor);
           if (unsealed) return tokenJson(c, unsealed);
         }
         // Past grace window: refresh token reuse revokes the grant
-        await revokeGrant(c.env, grant, now);
+        await revokeGrant(c.env, grant, Date.now());
         throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
-      }
+      };
 
-      const issued = await issueTokensForGrant(c.env, grant);
-      await storePutJson(c.env, tokenKey(hash), { ...tokenRec, usedAt: now, successor: await sealSuccessor(presented, issued) });
+      if (tokenRec.usedAt != null) return replayRotated(tokenRec);
+
+      // Rotate: only the request whose conditional write marks the old token used keeps its new tokens. A concurrent
+      // loser deletes what it minted and answers with the winner's successor (the grace-window behaviour).
+      const { tokens, tokenKeys } = await issueTokensForGrant(c.env, grant);
+      const rotated = { ...tokenRec, usedAt: now, successor: await sealSuccessor(presented, tokens) };
+      if (!(await storePutJsonIfMatch(c.env, tokenKey(hash), rotated, storedToken.etag))) {
+        await Promise.all(tokenKeys.map((key) => storeDelete(c.env, key)));
+        const current = await storeGetJson<OAuthTokenRecord>(c.env, tokenKey(hash));
+        if (!current || current.usedAt == null) {
+          throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
+        }
+        return replayRotated(current);
+      }
       recordOAuthTokenIssued(c.env, { tenantId: grant.tenantId, grantId: grant.grantId, clientKind: grant.clientKind, grantType: "refresh_token" });
-      return tokenJson(c, issued);
+      return tokenJson(c, tokens);
     }
 
     throw new OAuthError("unsupported_grant_type", "grant_type must be authorization_code or refresh_token");
