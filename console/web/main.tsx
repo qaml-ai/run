@@ -1,6 +1,7 @@
 import { lazy, StrictMode, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Loader2, LogOut } from "lucide-react";
+import { CircleCheck, Loader2, LogOut } from "lucide-react";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { RunLogo } from "@/components/ui/logo";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -16,9 +17,10 @@ import { api, useApi, type Billing, type Me } from "@/lib/api";
 import { setAgentIndexAccount, useAgentIndex } from "@/lib/agent-index";
 import { listedAgents } from "@/lib/agents";
 import { needsYou } from "@/lib/status";
-import { documentTitle, PageNameContext, redirectFor, routeFor, type Route } from "@/lib/nav";
+import { documentTitle, inviteToken, PageNameContext, redirectFor, routeFor, type Route } from "@/lib/nav";
 import { finishSetup, homePage, setSetupAccount, startFrom, useOnboarding, useSetupClosed } from "@/lib/onboarding";
 import { navigate, usePath, useSearch } from "@/lib/router";
+import { isAdmin, roleOf, teamLabel } from "@/lib/team";
 import { cn } from "@/lib/utils";
 import { AccountPage } from "@/pages/account";
 import { AgentPage } from "@/pages/agent";
@@ -30,7 +32,9 @@ import { ModelsPage } from "@/pages/models";
 import { OverviewPage } from "@/pages/overview";
 import { RepoPage, ReposPage } from "@/pages/repos";
 import { SignIn } from "@/pages/sign-in";
+import { InvitePage } from "@/pages/invite";
 import { GetStartedPage } from "@/pages/start";
+import { TeamPage } from "@/pages/team";
 import { TokensPage } from "@/pages/tokens";
 import { UsagePage } from "@/pages/usage";
 import { WebhooksPage } from "@/pages/webhooks";
@@ -57,6 +61,9 @@ function Spinner() {
 export function App() {
   const me = useApi<Me>("/v2/me");
   const path = usePath();
+  // An invite link works for anyone holding it, signed in or not, outside the console's frame.
+  const invite = inviteToken(path);
+  if (invite) return <InvitePage token={invite} />;
   // An explicit sign-in must remain reachable even when a console session exists.
   // In particular, OAuth may need a new provider identity while preserving `next`.
   if (path === "sign-in") return <SignIn onSignedIn={() => void me.reload()} />;
@@ -111,6 +118,23 @@ function Console({ me }: { me: Me }) {
   const search = useSearch();
   const [navOpen, setNavOpen] = useState(false);
   useEffect(() => setNavOpen(false), [path]);
+  const admin = isAdmin(me);
+
+  // Joining a team by invite lands here with ?joined=<team>: say so once, lightly, and drop the param. The notice stays
+  // until it's dismissed or you go to another page.
+  const [joined, setJoined] = useState(() => new URLSearchParams(location.search).get("joined") ?? undefined);
+  const joinedAt = useRef(path);
+  useEffect(() => {
+    if (joinedAt.current !== path) setJoined(undefined);
+  }, [path]);
+  useEffect(() => {
+    const params = new URLSearchParams(search);
+    if (!params.has("joined")) return;
+    params.delete("joined");
+    const query = params.toString();
+    history.replaceState(history.state, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
+    dispatchEvent(new PopStateEvent("popstate"));
+  }, [search]);
 
   const redirect = redirectFor(path, search);
   useLayoutEffect(() => {
@@ -186,11 +210,13 @@ function Console({ me }: { me: Me }) {
   ) : route.page === "account" ? (
     <AccountPage me={me} />
   ) : route.page === "api-keys" ? (
-    <TokensPage tenant={me.tenantId} />
+    <TokensPage tenant={me.tenantId} role={roleOf(me)} />
   ) : route.page === "models" ? (
     <ModelsPage />
   ) : route.page === "billing" ? (
     <BillingPage billing={billing} me={me} />
+  ) : route.page === "team" ? (
+    <TeamPage me={me} />
   ) : (
     <NotFound />
   );
@@ -230,13 +256,16 @@ function Console({ me }: { me: Me }) {
             <div className={cn("min-w-0", pageWidth(route, starting))}>
               {/* Notices sit at the top of the page's own column, the same way on every page. Billing says it in its Credit
                   panel; Get started, while step 1 is to do, says out of credit there, beside Send. */}
+              {joined && <JoinedNotice team={teamLabel(me.team?.name)} onDismiss={() => setJoined(undefined)} />}
               <BalanceAlert
                 billing={billing.data}
                 hide={route.page === "billing" && !starting}
                 hideEmpty={starting && !onboarding.code[0].done}
+                canAddCredit={admin}
               />
-              {/* One notice at a time: out of credit already says Add credit, and Billing explains why auto top-up is off. */}
-              <AutoTopUpAlert billing={billing.data} hide={route.page === "billing" || (!!billing.data && balanceNoticeShows(billing.data))} onChanged={billing.reload} />
+              {/* One notice at a time: out of credit already says Add credit, and Billing explains why auto top-up is off.
+                  Members can't change auto top-up, so the notice is for admins. */}
+              <AutoTopUpAlert billing={billing.data} hide={!admin || route.page === "billing" || (!!billing.data && balanceNoticeShows(billing.data))} onChanged={billing.reload} />
               <V1MigrationBanner />
               {route.tabs === "integrations" && !starting && <IntegrationsHeader active={path} />}
               {/* Tabs inside one agent or repository keep the page mounted. */}
@@ -250,6 +279,18 @@ function Console({ me }: { me: Me }) {
       </main>
       <NavigationPrompt />
     </div>
+  );
+}
+
+/** The light confirmation after joining a team by invite, at the top of the page like any notice. */
+function JoinedNotice({ team, onDismiss }: { team?: string; onDismiss: () => void }) {
+  return (
+    <Alert role="status" className="mb-6">
+      <CircleCheck />
+      <AlertTitle>{team ? `You joined ${team}` : "You joined the team"}</AlertTitle>
+      <AlertDescription>Its agents, API keys and credit are shared with everyone on the team.</AlertDescription>
+      <AlertAction><Button size="sm" variant="ghost" onClick={onDismiss}>Dismiss</Button></AlertAction>
+    </Alert>
   );
 }
 

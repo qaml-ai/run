@@ -156,6 +156,10 @@ export interface Me {
   email?: string;
   login?: string;
   signIn?: "github" | "google" | "password";
+  /** The team this console session acts in, and your role there; missing from servers before teams. */
+  team?: { id: string; name: string; role: "admin" | "member" };
+  /** How many teams you belong to; the team switcher shows from two. */
+  teamCount?: number;
 }
 
 export const accountLabel = (tenant: string) => (/^tnt_[0-9a-f]{16}$/.test(tenant) ? undefined : tenant);

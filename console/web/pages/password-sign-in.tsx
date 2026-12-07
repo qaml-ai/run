@@ -30,18 +30,36 @@ function finishSignIn(accepted: string | undefined, onSignedIn: () => void) {
   onSignedIn();
 }
 
+/** What an invite page adds to the email forms: the invited address, the invite itself, and where to go after. */
+interface InviteFormProps {
+  /** The email field starts with this address (an invite's). */
+  defaultEmail?: string;
+  /** A team invite's token: the server accepts it once you're in. */
+  teamInvite?: string;
+  /** Replaces the usual landing after sign-in; gets the server's answer. Throws to show an error. */
+  finish?: (result: { next?: string }) => Promise<void> | void;
+  submitLabel?: string;
+  /** Focus the first field left to fill once shown (the email is already in): the name to sign up, else the password. */
+  focusOnOpen?: boolean;
+}
+
 export function PasswordForm({
   onSignedIn,
   next,
   secondary = false,
   turnstileSiteKey,
+  defaultEmail,
+  teamInvite,
+  finish,
+  submitLabel = "Sign in with email",
+  focusOnOpen = false,
 }: {
   onSignedIn: () => void;
   next?: string;
   secondary?: boolean;
   turnstileSiteKey?: string | null;
-}) {
-  const [email, setEmail] = useState("");
+} & InviteFormProps) {
+  const [email, setEmail] = useState(defaultEmail ?? "");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   // The server turned the email and password down (not just an empty form).
@@ -63,9 +81,16 @@ export function PasswordForm({
     try {
       const result = await api<{ next?: string }>("/console/auth/password", {
         method: "POST",
-        body: { email: email.trim(), password, ...(next ? { next } : {}), ...(turnstileSiteKey ? { turnstileToken } : {}) },
+        body: {
+          email: email.trim(),
+          password,
+          ...(next ? { next } : {}),
+          ...(teamInvite ? { teamInvite } : {}),
+          ...(turnstileSiteKey ? { turnstileToken } : {}),
+        },
       });
-      finishSignIn(acceptedNext(result.next, next), onSignedIn);
+      if (finish) await finish(result);
+      else finishSignIn(acceptedNext(result.next, next), onSignedIn);
     } catch (caught) {
       setError((caught as Error).message);
       setRefused(true);
@@ -100,6 +125,7 @@ export function PasswordForm({
           id="password"
           type="password"
           autoComplete="current-password"
+          autoFocus={focusOnOpen}
           value={password}
           onChange={event => setPassword(event.target.value)}
         />
@@ -114,7 +140,7 @@ export function PasswordForm({
         disabled={busy}
       >
         {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
-        Sign in with email
+        {submitLabel}
       </Button>
     </form>
   );
@@ -127,6 +153,11 @@ export function SignUpForm({
   secondary = false,
   turnstileSiteKey,
   inviteCode,
+  defaultEmail,
+  teamInvite,
+  finish,
+  submitLabel = "Create account",
+  focusOnOpen = false,
 }: {
   onSignedIn: () => void;
   next?: string;
@@ -135,9 +166,9 @@ export function SignUpForm({
   secondary?: boolean;
   turnstileSiteKey?: string | null;
   inviteCode?: string;
-}) {
+} & InviteFormProps) {
   const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
+  const [email, setEmail] = useState(defaultEmail ?? "");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -160,13 +191,15 @@ export function SignUpForm({
           password,
           ...(turnstileSiteKey ? { turnstileToken } : {}),
           ...(inviteCode ? { inviteCode } : {}),
+          ...(teamInvite ? { teamInvite } : {}),
           ...(name.trim() ? { name: name.trim() } : {}),
           ...(next ? { next } : {}),
           ...(source?.ref ? { ref: source.ref } : {}),
           ...(source?.from ? { from: source.from } : {}),
         },
       });
-      finishSignIn(acceptedNext(result.next, next), onSignedIn);
+      if (finish) await finish(result);
+      else finishSignIn(acceptedNext(result.next, next), onSignedIn);
     } catch (caught) {
       setError((caught as Error).message);
     } finally {
@@ -184,6 +217,7 @@ export function SignUpForm({
           id="signup-name"
           type="text"
           autoComplete="name"
+          autoFocus={focusOnOpen}
           value={name}
           onChange={event => setName(event.target.value)}
         />
@@ -218,7 +252,7 @@ export function SignUpForm({
         disabled={busy || Boolean(turnstileSiteKey && !turnstileToken)}
       >
         {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
-        Create account
+        {submitLabel}
       </Button>
     </form>
   );

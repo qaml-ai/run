@@ -61,8 +61,9 @@ function keyHint(prefix: string) {
 const joined = (items: string[]) => items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
 
 /** What a new key can do, as the end of a sentence. */
-function accessSentence(scopes: string[]) {
-  if (fullAccess(scopes)) return "It can do everything your account can.";
+function accessSentence(scopes: string[], member = false) {
+  // A member's key can do what the member can: never manage people or billing.
+  if (fullAccess(scopes)) return member ? "It can do everything you can as a member." : "It can do everything your account can.";
   const known = SCOPES.filter(entry => scopes.includes(entry.scope)).map(entry => entry.label.toLowerCase());
   const other = scopes.filter(scope => !SCOPES.some(entry => entry.scope === scope));
   return `It can only ${joined([...known, ...other])}.`;
@@ -102,12 +103,14 @@ function RevokeDialog({ token, open, onOpenChange, onConfirm }: {
   );
 }
 
-function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
+function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke, member = false }: {
   rotating?: ApiToken;
   onClose: () => void;
   onCreated: () => void;
   /** Revokes a key and reloads the list; throws when the API refuses. */
   onRevoke: (token: ApiToken) => Promise<void>;
+  /** A team member makes keys that can do what they can, which leaves out people and billing. */
+  member?: boolean;
 }) {
   const limitedBefore = !!rotating && !fullAccess(rotating.scopes);
   const [name, setName] = useState(rotating ? `${rotating.name} (new)` : "");
@@ -183,7 +186,7 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
           <>
             <DialogHeader>
               <DialogTitle>Copy your key now</DialogTitle>
-              <DialogDescription>You won't see it again. {accessSentence(created.scopes)}</DialogDescription>
+              <DialogDescription>You won't see it again. {accessSentence(created.scopes, member)}</DialogDescription>
             </DialogHeader>
             <SecretReveal value={created.token} docs="authentication" docsLabel="API keys docs">
               Keep it on your server, for example as <code className="text-foreground font-mono text-xs">CAMELRUN_API_KEY</code>,
@@ -248,7 +251,11 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
                 onValueChange={value => setAccess(value as "full" | "limited")}
                 className="grid-cols-2 gap-2"
               >
-                <RadioGroupCard value="full" title="Full access" description="Everything your account can do, including making other keys." />
+                <RadioGroupCard
+                  value="full"
+                  title="Full access"
+                  description={member ? "Everything you can do as a member, including making other keys." : "Everything your account can do, including making other keys."}
+                />
                 <RadioGroupCard value="limited" title="Limited" description="Only what you choose." />
               </RadioGroup>
               <Collapsible open={limited}>
@@ -386,7 +393,7 @@ function KeyHint({ prefix }: { prefix: string }) {
 }
 
 /** Settings › API keys. `tenant` is no longer shown here (the Account ID lives on Settings › Account). */
-export function TokensPage(_props: { tenant?: string }) {
+export function TokensPage({ role }: { tenant?: string; role?: "admin" | "member" }) {
   const tokensRes = useApi<{ tokens: ApiToken[] }>("/v2/tokens");
   const [creating, setCreating] = useState<Creating>();
   const [revoking, setRevoking] = useState<ApiToken>();
@@ -512,6 +519,7 @@ export function TokensPage(_props: { tenant?: string }) {
           onClose={() => setCreating(undefined)}
           onCreated={() => void tokensRes.reload()}
           onRevoke={revokeKey}
+          member={role === "member"}
         />
       )}
       <RevokeDialog
