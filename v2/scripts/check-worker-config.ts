@@ -17,8 +17,10 @@
  * Exit code 1 when any config, or the manifest, has an error. Output is one block per config; `--json` prints the reports as JSON.
  */
 import { readFileSync } from "node:fs";
+import { basename } from "node:path";
 import { checkEndState } from "./do-split-configs.mjs";
-import { checkManifest } from "../worker/src/production-config.ts";
+import { checkManifest, PRODUCTION_WORKERS } from "../worker/src/production-config.ts";
+import { isProductionRuntime } from "../worker/src/lib/runtime-env.ts";
 import { DEFAULT_SEARCH_PROVIDER, isDirectSearchProvider, isSearchProviderId, SEARCH_KEY_ENV, SEARCH_PROVIDERS } from "../worker/src/pi/web-search.ts";
 
 export interface ConfigReport {
@@ -83,8 +85,34 @@ function serviceBinding(config: Record<string, unknown>, name: string): string |
   return hit ? `${String(hit.service)}${typeof hit.entrypoint === "string" ? `#${hit.entrypoint}` : ""}` : undefined;
 }
 
-export function checkWorkerConfig(name: string, config: Record<string, unknown>): ConfigReport {
+function checkProductEmail(name: string, config: Record<string, unknown>): ConfigReport {
   const report: ConfigReport = { config: name, errors: [], notes: [] };
+  // By the path's tail, not the working directory: CI shards and local runs start in different folders.
+  const path = name.replaceAll("\\", "/");
+  const test = /(^|\/)tests\//.test(path) || /^wrangler\.test\.jsonc?$/.test(basename(name));
+  const check = (cfg: Record<string, unknown>, local: boolean) => {
+    const vars = (cfg.vars ?? {}) as Record<string, string | undefined>;
+    const production = isProductionRuntime(vars) || /wrangler\.production[-.]/.test(basename(name))
+      || (typeof cfg.name === "string" && Object.hasOwn(PRODUCTION_WORKERS, cfg.name));
+    if ("EMAIL_OUTBOX" in vars && (!local || production)) {
+      report.errors.push("EMAIL_OUTBOX is restricted to the development Worker and test configs");
+    }
+    for (const binding of Array.isArray(cfg.send_email) ? cfg.send_email : []) {
+      if (binding.name !== "EMAIL") continue;
+      report.notes.push("Product email: EMAIL bound");
+      const senders = binding.allowed_sender_addresses;
+      if (production && !(Array.isArray(senders) && senders.length && senders.every(s => typeof s === "string" && s.trim()))) {
+        report.errors.push("EMAIL needs nonempty allowed_sender_addresses in production");
+      }
+    }
+  };
+  check(config, /(^|\/)worker\/wrangler\.jsonc$/.test(path) || test);
+  for (const override of Object.values(config.env ?? {})) check(override, test);
+  return report;
+}
+
+export function checkWorkerConfig(name: string, config: Record<string, unknown>): ConfigReport {
+  const report = checkProductEmail(name, config);
   const vars = (config.vars ?? {}) as Record<string, unknown>;
   const str = (k: string) => (typeof vars[k] === "string" ? (vars[k] as string).trim() : "");
 
@@ -386,7 +414,7 @@ function main(argv: string[]): number {
   const reports = parsed.map(({ file, config }) => {
     if (isCamelfsScript(config)) {
       // The camelfs script runs camelFS only: the API Worker's product checks do not apply. Its pair check does.
-      const report: ConfigReport = { config: file, errors: [], notes: [] };
+      const report = checkProductEmail(file, config);
       const main = findMainFor("CamelfsLineageDO", config.name);
       if (!main) report.notes.push(`camelfs script; its API Worker config was not given, so the pair was not checked`);
       else {
@@ -397,7 +425,7 @@ function main(argv: string[]): number {
     }
     if (isTenantScript(config)) {
       // The tenant script runs TenantDO and SignupGuardDO only: the API Worker's product checks do not apply.
-      const report: ConfigReport = { config: file, errors: [], notes: [] };
+      const report = checkProductEmail(file, config);
       const main = findMainFor("TenantDO", config.name);
       if (!main) report.notes.push(`tenant script; its API Worker config was not given, so the pair was not checked`);
       else {

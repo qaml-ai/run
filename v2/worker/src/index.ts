@@ -31,7 +31,7 @@ import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
-import { readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
+import { API_ERROR_CODES, apiError, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
@@ -120,6 +120,10 @@ import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } 
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
 import { receiveChannelEmail } from "./channels/email-inbound.ts";
+import { sendEmail } from "./email/index.ts";
+import { adminTestMessage } from "./email/admin-test.ts";
+import { memoryOutbox } from "./email/outbox.ts";
+import { validAddress } from "./email/validation.ts";
 import { anthropicIdentity } from "./compat/anthropic/identity.ts";
 import { releasePreacquiredSlot, startPreparedRun } from "./agent-run-start.ts";
 import { registerCompatTimer } from "./lib/compat-timers.ts";
@@ -418,6 +422,30 @@ const createTenantHandler = adminRoute(async (c) => {
 
 app.post("/v2/tenants", createTenantHandler);
 app.post("/v2/admin/tenants", createTenantHandler);
+
+app.post("/v2/admin/email/test", adminRoute(async (c) => {
+  const { to } = await readOptionalJson(c);
+  if (!validAddress(to)) throw apiError("invalid_email", "invalid_email");
+  const result = await sendEmail(c.env, adminTestMessage(to), { signal: c.req.raw.signal });
+  if (result.status === "not_configured") throw apiError("email_not_configured", "email_not_configured");
+  if (result.status === "failed") {
+    return c.json({ error: { code: "email_send_failed", message: result.error, retryable: result.retryable } }, API_ERROR_CODES.email_send_failed.status);
+  }
+  return c.json({ status: result.status, ...(result.messageId && { messageId: result.messageId }) });
+}));
+
+app.get("/v2/admin/email/outbox", adminRoute((c) => {
+  const messages = memoryOutbox(c.env);
+  if (!messages) throw apiError("not_found", "not_found");
+  return c.json({ messages }, 200, { "Cache-Control": "no-store" });
+}));
+
+app.delete("/v2/admin/email/outbox", adminRoute((c) => {
+  const messages = memoryOutbox(c.env);
+  if (!messages) throw apiError("not_found", "not_found");
+  messages.length = 0;
+  return c.body(null, 204);
+}));
 
 app.get("/v2/me", tenantRoute("tenant:read", { disallowOAuth: true }, async (c, auth) => {
   const me = await getTenantStub(c.env, auth.tenantId).getMe();

@@ -19,6 +19,7 @@
   ],
   // No account_id: set CLOUDFLARE_ACCOUNT_ID, or add "account_id": "<your account id>".
   "vars": {
+    "EMAIL_FROM": "camelRun <no-reply@mail.example.com>",
     // Durable tasks (agent deletion, the ops rollup) run on Cloudflare Workflows, the "workflows" bindings below
     // (worker/src/lib/durable-task.ts; docs/operations/self-host.md#durable-tasks).
     "DURABLE_TASK_ENGINE": "cloudflare_workflows",
@@ -53,6 +54,7 @@
     // Cloudflare Web Search with Ceramic, through the account's "default" AI Gateway (CF_AI_GATEWAY_ID overrides).
     "WEB_SEARCH_DEFAULT_PROVIDER": "cloudflare-ceramic"
   },
+  "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["no-reply@mail.example.com"] }],
   "images": { "binding": "IMAGES" },
   // /v2/version reports this Worker version's id and its deploy tag (the commit; .github/workflows/deploy.yml sets it).
   "version_metadata": { "binding": "CF_VERSION_METADATA" },

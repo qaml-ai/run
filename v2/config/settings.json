@@ -2312,6 +2312,48 @@
       "note": "Workflow (class AbuseUnsuspendWorkflow): operator recovery, resuming each held VM and then lifting the suspension; without it unsuspending an account with held VMs answers 503 workflows_not_configured"
     },
     {
+      "name": "EMAIL",
+      "kind": "binding",
+      "binding": "send_email",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "product email",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Cloudflare Email Service sender for product email"
+    },
+    {
+      "name": "EMAIL_FROM",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "product email",
+      "default": "camelRun <no-reply@mail.camelai.com>",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#product-email",
+      "note": "Sender address and optional display name for EMAIL",
+      "production": {
+        "api": {
+          "source": "config"
+        }
+      }
+    },
+    {
+      "name": "EMAIL_OUTBOX",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "product email",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "memory captures the last 100 messages in the test isolate"
+    },
+    {
       "name": "CHANNEL_EMAIL",
       "kind": "binding",
       "binding": "send_email",

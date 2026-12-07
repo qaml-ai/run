@@ -20,6 +20,15 @@ const settings = (JSON.parse(readFileSync(new URL("../config/settings.json", imp
   }>;
 }).settings;
 
+test("a deployed EMAIL_OUTBOX fails the production config check", () => {
+  for (const target of Object.keys(PRODUCTION_WORKERS)) {
+    for (const kind of ["secret", "var"] as const) {
+      const report = checkWorkerConfig(target, [{ name: "EMAIL_OUTBOX", kind }]);
+      assert.ok(report.errors.some(e => e.includes("EMAIL_OUTBOX")), target);
+    }
+  }
+});
+
 test("production needs are well formed: checkManifest finds nothing in config/settings.json", () => {
   const { errors, unknownSources } = checkManifest();
   assert.deepEqual(errors, []);

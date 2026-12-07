@@ -148,6 +148,13 @@ const configs = CONFIG_DIRS.flatMap((dir) =>
 const configOf = (file: string) => configs.find((c) => c.file === file)!.config;
 
 describe("config settings list (v2/config/settings.json)", () => {
+  it("keeps EMAIL_OUTBOX test-only and absent from every checked-in Wrangler config", () => {
+    assert.equal(byName.get("EMAIL_OUTBOX")?.required, "test-only");
+    for (const { file, config } of configs) {
+      assert.ok(!declaredNames(config, file).vars.includes("EMAIL_OUTBOX"), file);
+    }
+  });
+
   it("is well formed", () => {
     const seen = new Set<string>();
     for (const s of settings) {

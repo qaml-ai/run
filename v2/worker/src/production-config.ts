@@ -124,10 +124,11 @@ export function checkWorkerConfig(deployed: string, present: Iterable<DeployedNa
   }
   const listed = workerSettings(target.worker);
   const result: ConfigCheckResult = { errors: [], warnings: [], notices: [] };
+  if (have.has("EMAIL_OUTBOX")) result.errors.push(`${deployed}: EMAIL_OUTBOX is forbidden in production`);
   const where = `config/settings.json production.${target.worker}`;
   for (const s of listed) {
     if (s.required === "test-only") {
-      if (have.has(s.name)) result.notices.push(`${deployed}: ${s.name} is a test-only setting and is set in production`);
+      if (s.name !== "EMAIL_OUTBOX" && have.has(s.name)) result.notices.push(`${deployed}: ${s.name} is a test-only setting and is set in production`);
       continue;
     }
     const need = s.production?.[target.worker];
