@@ -11,6 +11,7 @@
 import { durableTaskEngines, type DurableTaskEngineReport, type DurableTaskName } from "./lib/durable-task.ts";
 import { operatorFundingHeadroom, type FundingHeadroom } from "./funding-guard.ts";
 import { DIRECT_SEARCH_PROVIDERS, parseResults, SEARCH_KEY_ENV, searchRequest, type DirectSearchProviderId } from "./pi/web-search.ts";
+import type { PendingConfigItem } from "./production-config.ts";
 import type { Env } from "./types.ts";
 
 export type ProbeStatus = "ok" | "failed" | "not_configured";
@@ -31,7 +32,12 @@ export interface DeepHealthReport {
   ageMs: number;
   providers: ProviderProbe[];
   bindings: Record<string, boolean>;
-  config: { missingRequired: string[]; missingPending: string[] };
+  /**
+   * `missingRequired` and `missingPending`: this Worker's names `production.api` marks required or pending that its env
+   * lacks. `pending`: every production Worker's pending names with owner, since and age (`overdue` after
+   * `PENDING_OVERDUE_DAYS`); `set` on this Worker's means production has it, so promote it to required.
+   */
+  config: { missingRequired: string[]; missingPending: string[]; pending: PendingConfigItem[]; pendingOverdueDays: number };
   /**
    * Funding headroom of each operator tenant (configured first-party and registered kind operator): billing, balance
    * days (prepaid only), cap headroom and its days at the trailing 7-day rate. A `blocked` one makes `ok` false.
@@ -208,8 +214,9 @@ export async function buildDeepHealth(env: Env, fetchImpl: typeof fetch = fetch,
   ]);
   const bindings = Object.fromEntries(BINDINGS.map((name) => [name, Boolean((env as unknown as Record<string, unknown>)[name])]));
   // settings.json (~47 KiB) loads with the first deep health check, not when an isolate starts.
-  const { missingWorkerConfig } = await import("./production-config.ts");
+  const { missingWorkerConfig, pendingWorkerConfig, PENDING_OVERDUE_DAYS } = await import("./production-config.ts");
   const missing = missingWorkerConfig(env);
+  const pending = pendingWorkerConfig(env, now);
   const ok = providers.every((p) => p.status !== "failed") &&
     missing.required.length === 0 &&
     [...REQUIRED_BINDINGS].every((name) => bindings[name]) &&
@@ -220,7 +227,7 @@ export async function buildDeepHealth(env: Env, fetchImpl: typeof fetch = fetch,
     ageMs: 0,
     providers,
     bindings,
-    config: { missingRequired: missing.required, missingPending: missing.optional },
+    config: { missingRequired: missing.required, missingPending: missing.optional, pending, pendingOverdueDays: PENDING_OVERDUE_DAYS },
     funding,
     durableTasks: durableTaskEngines(env),
   };

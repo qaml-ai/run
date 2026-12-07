@@ -11,10 +11,14 @@
  * `checkCamelfsPair` against the API Worker config it binds TenantDO from, when both are given: its vars must be that
  * config's values, and every var the camelfs code reads that the API config sets must be there too.
  *
- * Exit code 1 when any config has an error. Output is one block per config; `--json` prints the reports as JSON.
+ * It also checks `config/settings.json`'s production needs (`checkManifest` in worker/src/production-config.ts): every
+ * required or pending production secret has a `source`, every pending name an `owner` and a `since`, and the shape.
+ *
+ * Exit code 1 when any config, or the manifest, has an error. Output is one block per config; `--json` prints the reports as JSON.
  */
 import { readFileSync } from "node:fs";
 import { checkEndState } from "./do-split-configs.mjs";
+import { checkManifest } from "../worker/src/production-config.ts";
 import { DEFAULT_SEARCH_PROVIDER, isDirectSearchProvider, isSearchProviderId, SEARCH_KEY_ENV, SEARCH_PROVIDERS } from "../worker/src/pi/web-search.ts";
 
 export interface ConfigReport {
@@ -285,6 +289,12 @@ function main(argv: string[]): number {
       report.notes.push(`camelfs script of ${main.file}: vars, bucket, dataset, runtime and the transfer end state checked`);
     }
     return report;
+  });
+  const manifest = checkManifest();
+  reports.push({
+    config: "config/settings.json (production)",
+    errors: manifest.errors,
+    notes: manifest.unknownSources.length ? [`source unknown (record where the value lives): ${manifest.unknownSources.join(", ")}`] : [],
   });
   if (json) console.log(JSON.stringify(reports, null, 2));
   else {

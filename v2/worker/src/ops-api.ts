@@ -3,6 +3,8 @@ import { isMockModel } from "./lib/runtime-env.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { deepHealth, type DeepHealthReport } from "./health-deep.ts";
+// Types only: production-config.ts loads settings.json, which health-deep.ts imports lazily.
+import type { PendingConfigItem } from "./production-config.ts";
 import { buildSpeedReport, speedCheck, speedReportOrThrow } from "./speed.ts";
 import { capChangeEffect, CAP_WARN_FRACTION, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
 import { browserLimitEffect } from "./browser.ts";
@@ -1381,6 +1383,32 @@ export function opsAlertCheck(env: Pick<Env, "OPS_ABUSE_ALERT_TENANT_ID">, recei
     detail: `Every ops alert type reaches ${n} enabled webhook${n === 1 ? "" : "s"} of the ops alert tenant ${destination}.` };
 }
 
+/**
+ * The pending names in config/settings.json (every production Worker): `warn` once one is older than
+ * `PENDING_OVERDUE_DAYS` (production-config.ts), or set on the production Worker already (promote it), so it reaches someone.
+ */
+function pendingConfigCheck(pending: PendingConfigItem[], overdueDays: number): AdminCheck {
+  const stale = pending.filter((p) => p.set);
+  const overdue = pending.filter((p) => p.overdue && !p.set);
+  const line = (p: PendingConfigItem) => `${p.worker} ${p.name} (owner ${p.owner}, pending ${p.ageDays} days: ${p.why})`;
+  const parts = [
+    ...(stale.length ? [`Set in production, so promote to required: ${stale.map((p) => `${p.worker} ${p.name} (owner ${p.owner})`).join("; ")}.`] : []),
+    ...(overdue.length ? [`Pending over ${overdueDays} days: ${overdue.map(line).join("; ")}.`] : []),
+  ];
+  const warn = stale.length > 0 || overdue.length > 0;
+  return {
+    key: "config_pending",
+    label: "Pending config",
+    status: warn ? "warn" : "ok",
+    value: warn ? `${stale.length + overdue.length} of ${pending.length} overdue` : pending.length ? `${pending.length} pending` : "None",
+    detail: warn
+      ? `${parts.join(" ")} Set each and mark it required in v2/config/settings.json, or drop it.`
+      : pending.length
+        ? `Pending, none over ${overdueDays} days: ${pending.map((p) => `${p.worker} ${p.name}`).join(", ")}.`
+        : "No pending production config in v2/config/settings.json.",
+  };
+}
+
 /** `GET /v2/health/deep` as Health tab checks: one per provider family, plus config and bindings. */
 function deepHealthChecks(deep: DeepHealthReport): AdminCheck[] {
   const age = `checked ${Math.round(deep.ageMs / 60_000)} min ago`;
@@ -1395,12 +1423,13 @@ function deepHealthChecks(deep: DeepHealthReport): AdminCheck[] {
   checks.push({
     key: "config_manifest",
     label: "Worker config",
-    status: missingRequired.length ? "bad" : missingPending.length ? "warn" : "ok",
+    status: missingRequired.length ? "bad" : "ok",
     value: missingRequired.length ? `${missingRequired.length} required missing` : missingPending.length ? `${missingPending.length} pending` : "Complete",
     detail: missingRequired.length || missingPending.length
       ? `Missing: ${[...missingRequired, ...missingPending].join(", ")} (production, in v2/config/settings.json).`
       : "Every secret and var config/settings.json marks required or pending for production is set.",
   });
+  checks.push(pendingConfigCheck(deep.config.pending ?? [], deep.config.pendingOverdueDays));
   for (const f of deep.funding ?? []) checks.push(fundingCheck(f));
   const absent = Object.entries(deep.bindings).filter(([, present]) => !present).map(([name]) => name);
   checks.push({

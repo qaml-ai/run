@@ -84,6 +84,10 @@ test("deep health probes each configured family once, cheaply, and reports statu
   assert.equal(report.bindings.IMAGES, false);
   assert.ok(report.config.missingRequired.includes("TOOL_IDENTITY_PRIVATE_JWK"));
   assert.ok(!report.config.missingRequired.includes("OPENROUTER_API_KEY"));
+  // Every production Worker's pending names, with an owner and age, so the Health tab can warn on old ones.
+  assert.ok(report.config.pending.length > 0);
+  assert.ok(report.config.pending.every((p) => p.owner && /^\d{4}-\d{2}-\d{2}$/.test(p.since) && typeof p.overdue === "boolean"));
+  assert.equal(report.config.pendingOverdueDays, 3);
 });
 
 test("deep health: an unreachable or slow provider fails; a missing key is not configured, not failed", async () => {

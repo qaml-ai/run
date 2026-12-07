@@ -285,6 +285,13 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   const configCheck = health.checks.find((c) => c.key === "config_manifest");
   assert.equal(configCheck?.status, "bad");
   assert.match(configCheck!.detail, /OPENROUTER_API_KEY/);
+  // Pending config (config/settings.json) warns once a name has been pending over 3 days.
+  const pendingCheck = health.checks.find((c) => c.key === "config_pending");
+  assert.ok(pendingCheck, "expected a pending config check");
+  const { pendingWorkerConfig } = await import("../worker/src/production-config.ts");
+  const overdue = pendingWorkerConfig({}).filter((p) => p.overdue);
+  assert.equal(pendingCheck.status, overdue.length ? "warn" : "ok");
+  for (const p of overdue) assert.ok(pendingCheck.detail.includes(`${p.worker} ${p.name} (owner ${p.owner}`), p.name);
   assert.equal((await worker.fetch("https://ops-api.test/v2/health/deep")).status, 401, "deep health is admin-only");
   const deepRes = await adminReq("/v2/health/deep");
   assert.equal(deepRes.status, 503, "required config is missing");
