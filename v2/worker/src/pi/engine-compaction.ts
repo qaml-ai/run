@@ -278,8 +278,12 @@ export async function consolidateDream(t: Engine): Promise<{
     chunks: number;
     /** The newest history position folded into MEMORY.md so far. */
     consolidatedThrough: number;
-    /** History is left for the next pass (a pass folds at most `DREAM_MAX_CHUNKS` chunks). */
+    /** History is left for the next pass (a pass folds at most `DREAM_MAX_CHUNKS` chunks or stops at `budgetUsd`). */
     remaining: boolean;
+    unprocessedChunks: number;
+    unreadSessions: number;
+    unreadNotes: number;
+    stopReason: "completed" | "budget" | "chunk_cap";
     dreamId: string;
     storeId: string;
   }> {

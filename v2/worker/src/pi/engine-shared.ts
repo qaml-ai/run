@@ -70,6 +70,10 @@ export interface PiAgentHost {
     chunks: number;
     consolidatedThrough: number;
     remaining: boolean;
+    unprocessedChunks: number;
+    unreadSessions: number;
+    unreadNotes: number;
+    stopReason: "completed" | "budget" | "chunk_cap";
     dreamId: string;
     storeId: string;
   }>;
