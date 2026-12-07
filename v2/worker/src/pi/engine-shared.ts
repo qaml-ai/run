@@ -104,6 +104,10 @@ export interface PiAgentHost {
     payload: Record<string, unknown>,
     options?: { eventId?: string; retry?: "server_errors"; outlivesAgent?: boolean },
   ): void;
+  enqueueCmaWebhooks?(
+    tenantId: string,
+    events: import("../compat/anthropic/webhook-events.ts").CmaWebhookEvent[],
+  ): void;
   scheduleNextAlarm(): Promise<void>;
   materializeRunRecord(runId: string): RunRecord;
   recordTerminalRunAnalytics(runId: string): void;

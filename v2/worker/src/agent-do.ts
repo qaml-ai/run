@@ -44,6 +44,7 @@ export class AgentDO extends DurableObject<Env> {
   private importingHistory = false;
   private inputResumeWork: Promise<RunRecord> | null = null;
   private readonly auxiliaryWork = new Set<Promise<unknown>>();
+  private readonly outlivingWebhookWork = new Set<Promise<void>>();
   /** Workflows executing in this isolate. A `running` row not in here was cut off by a restart. */
   private readonly activeWorkflows = new Set<string>();
   /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */
@@ -120,6 +121,8 @@ export class AgentDO extends DurableObject<Env> {
   updateSpendLimitIfIdle(scope: { tenantId: string; agentId: string }, spendLimitUsd: number, expectedSpendLimitUsd: number) { return lifecycle.updateSpendLimitIfIdle(agent(this), scope, spendLimitUsd, expectedSpendLimitUsd); }
   seedFork(payload: Parameters<typeof lifecycle.seedFork>[1]): Promise<{ seeded: true }> { return lifecycle.seedFork(agent(this), payload); }
   importHistory(body: history.ImportHistoryBody): Promise<history.ImportHistoryResult> { return history.importHistory(agent(this), body); }
+  searchTranscript(args: Parameters<typeof history.searchTranscript>[1]): ReturnType<typeof history.searchTranscript> { return history.searchTranscript(agent(this), args); }
+  readTranscript(args: Parameters<typeof history.readTranscript>[1]): ReturnType<typeof history.readTranscript> { return history.readTranscript(agent(this), args); }
   getRunActors(): Promise<{ runs: number; actors: Array<string | null> }> { return history.getRunActors(agent(this)); }
   getOpsRunStats(fromMs: number, untilMs: number): ReturnType<typeof ops.getOpsRunStats> { return ops.getOpsRunStats(agent(this), fromMs, untilMs); }
   getState(defaultModel?: string): ReturnType<typeof lifecycle.getState> { return lifecycle.getState(agent(this), defaultModel); }

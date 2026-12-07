@@ -2,7 +2,7 @@
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import { drainParentNotifications, parkedWaitsExist } from "./delegation.ts";
-import { activeRunStreamsToChannel, enqueueAppWebhook, flushPendingChannelReply, flushPendingChannelReplyInTx } from "./delivery.ts";
+import { activeRunStreamsToChannel, enqueueAppWebhook, enqueueCmaWebhooks, flushPendingChannelReply, flushPendingChannelReplyInTx } from "./delivery.ts";
 import { broadcastEphemeralEvent, dispatchWebSocketTool, findSocketForTool } from "./events.ts";
 import { runAgentDreamNow } from "./dreams.ts";
 import { failRunsForCrashLoop, scheduleKeepResident, startAlarmJobs } from "./maintenance.ts";
@@ -76,6 +76,7 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       hasEventSubscribers: () => t.ctx.getWebSockets().length > 0 || activeRunStreamsToChannel(t),
       enqueueAppWebhook: (tenantId, eventType, payload, options) =>
         enqueueAppWebhook(t, tenantId, eventType, payload, options?.retry ?? true, false, options?.eventId, options?.outlivesAgent === true),
+      enqueueCmaWebhooks: (tenantId, events) => enqueueCmaWebhooks(t, tenantId, events),
       scheduleNextAlarm: () => t.scheduleNextAlarm(),
       materializeRunRecord: (runId) => materializeRunRecord(t, runId),
       recordTerminalRunAnalytics: (runId) => t.recordTerminalRunAnalytics(runId),

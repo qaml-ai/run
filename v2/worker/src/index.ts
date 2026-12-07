@@ -35,9 +35,11 @@ import { readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
+import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { AGENT_DEFAULT_STORE_PREFIX } from "./memory-stores.ts";
+import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHistoryStoreIfPresent, historyErrorToApiError } from "./history-stores.ts";
+import { registerHistoryStoreRoutes } from "./history-store-routes.ts";
 import { registerMemoryStoreRoutes } from "./memory-store-routes.ts";
 import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
@@ -835,6 +837,9 @@ app.delete("/v2/skills/:slug{.+}", tenantRoute(async (c, auth) => {
 registerMemoryStoreRoutes(app, tenantRoute);
 registerDreamRoutes(app, tenantRoute);
 
+// ---- 1d. Core History Stores (`/v2/history-stores`) ----
+registerHistoryStoreRoutes(app, tenantRoute);
+
 // ---- 2. Repos (`/v2/repos`) ----
 
 type RepoTarget = {
@@ -1219,6 +1224,11 @@ export async function upsertKeyedAgent(
   if (normalizedMemoryStores !== undefined) {
     input.memoryStores = normalizedMemoryStores;
   }
+  const normalizedHistoryStores =
+    input.historyStores !== undefined ? normalizeHistoryStoreBindings(input.historyStores) : undefined;
+  if (normalizedHistoryStores !== undefined) {
+    input.historyStores = normalizedHistoryStores;
+  }
   if (input.approvalRequired !== undefined) {
     input.approvalRequired = normalizeApprovalRequired(input.approvalRequired);
   }
@@ -1404,6 +1414,22 @@ export async function upsertKeyedAgent(
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
 
+    const resolvedHistoryStores =
+      normalizedHistoryStores !== undefined
+        ? normalizedHistoryStores
+        : defCfg?.historyStores !== undefined
+          ? normalizeHistoryStoreBindings(defCfg.historyStores)
+          : undefined;
+    if (resolvedHistoryStores?.length && !opts.compatPut) {
+      const hCtx = { env, tenantId: prep.tenantId, tenant: tenantStub };
+      try {
+        await assertHistoryStoresExist(hCtx, resolvedHistoryStores.map((b) => b.storeId));
+      } catch (err) {
+        await cleanupClaim(true, true);
+        throw historyErrorToApiError(err);
+      }
+    }
+
     initResult = await agentStub.initAgent(
       {
         id: prep.agentId,
@@ -1425,6 +1451,7 @@ export async function upsertKeyedAgent(
         ...policy,
         skills: input.skills !== undefined ? input.skills : defCfg?.skills,
         ...(resolvedMemoryStores !== undefined ? { memoryStores: resolvedMemoryStores } : {}),
+        ...(resolvedHistoryStores !== undefined ? { historyStores: resolvedHistoryStores } : {}),
         queue: queueCfg,
         repoId: prep.repoId,
         lineage: prep.lineage,
@@ -1488,6 +1515,31 @@ export async function upsertKeyedAgent(
     throw err;
   }
   opts.mark?.("init");
+  if (!opts.compatPut && (normalizedHistoryStores !== undefined || (prep.created && defCfg?.historyStores !== undefined))) {
+    const hCtx = { env, tenantId: initResult.config.tenantId, tenant: tenantStub };
+    const prevWriteIds = new Set(
+      (initResult.previousHistoryStores ?? [])
+        .filter((b) => b.access === "read_write")
+        .map((b) => b.storeId),
+    );
+    const nextWriteIds = new Set(
+      (initResult.config.historyStores ?? [])
+        .filter((b) => b.access === "read_write")
+        .map((b) => b.storeId),
+    );
+    for (const storeId of nextWriteIds) {
+      try {
+        await attachAgentToHistoryStore(hCtx, storeId, { agentId: initResult.config.id, agentKey: initResult.config.key });
+      } catch (err) {
+        throw historyErrorToApiError(err);
+      }
+    }
+    for (const storeId of prevWriteIds) {
+      if (!nextWriteIds.has(storeId)) {
+        await detachAgentFromHistoryStoreIfPresent(hCtx, storeId, initResult.config.id);
+      }
+    }
+  }
   // The environment builds once per account and image; saving the agent starts it (and retries a failed build).
   const sandboxStatus = initResult.config.sandbox
     ? await ensureSandboxEnvironment(env, initResult.config.tenantId, initResult.config.sandbox, initResult.config.network, { retry: input.sandbox !== undefined })
