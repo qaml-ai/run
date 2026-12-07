@@ -12,6 +12,7 @@ import { MAX_OUTPUT_SCHEMA_RETRIES, type OutputGrade } from "../pi/output-grader
 import { normalizeRunOutcome, runOutcomeView } from "../pi/run-outcome.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { concreteModelId } from "../model-ids.ts";
+import { SLOT_RELEASE_JOB_FN } from "../pi/agent-engine.ts";
 import { DEFAULT_OUTBOX_CLAIM_MS } from "../lib/sql-outbox.ts";
 import { closeRunAgentSegmentSql } from "../pi/settlement-outbox.ts";
 import { PI_ACTIVE_JOB } from "../pi/harness-host.ts";
@@ -256,16 +257,34 @@ export function notifyRunWaiters(t: Agent, runId: string): void {
   }
 }
 
+const UNUSED_SLOT_RELEASE_ALARM_FALLBACK_MS = 5_000;
+
 export function releaseUnusedPreacquiredHint(t: Agent, tenantId: string, hints?: StartRunHints): void {
-  if (hints?.preacquiredSlot && hints.runId) {
-    t.ctx.waitUntil(
-      getTenantStub(t.env, tenantId)
-        .releaseSlot(hints.runId)
-        .catch((err: unknown) => {
-          console.warn("concurrency slot release failed", hints.runId, err instanceof Error ? err.message : String(err));
-        }),
-    );
-  }
+  if (!hints?.preacquiredSlot || !hints.runId) return;
+  const runId = hints.runId;
+  const jobId = `${SLOT_RELEASE_JOB_FN}:${runId}`;
+  // Record the release durably in alarmJobs before attempting an eager release: if this isolate is
+  // evicted or TenantDO fails transiently, AgentDO.alarm() retries SLOT_RELEASE_JOB_FN until it lands (#1444).
+  t.alarmJobs.pushSync({
+    id: jobId,
+    fn: SLOT_RELEASE_JOB_FN,
+    time: Date.now() + UNUSED_SLOT_RELEASE_ALARM_FALLBACK_MS,
+    payload: { runId },
+    retry: "retry",
+  });
+  t.ctx.waitUntil(
+    (async () => {
+      await t.alarmJobs.rearm().catch((err: unknown) => {
+        console.warn("concurrency slot release alarm arm failed", runId, err instanceof Error ? err.message : String(err));
+      });
+      try {
+        await getTenantStub(t.env, tenantId).releaseSlot(runId);
+        await t.alarmJobs.cancel(jobId).catch(() => {});
+      } catch (err: unknown) {
+        console.warn("concurrency slot release failed; alarm will retry", runId, err instanceof Error ? err.message : String(err));
+      }
+    })(),
+  );
 }
 
 /**

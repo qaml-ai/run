@@ -34,7 +34,7 @@ import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
 import { routePath } from "hono/route";
 import { getAgentStub, type WorkspaceSetupResult } from "../../agent/shared.ts";
-import { startPreparedRun } from "../../agent-run-start.ts";
+import { releasePreacquiredSlot, startPreparedRun } from "../../agent-run-start.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
 import { randomId } from "../../crypto.ts";
 import { recordCamelRunAnalytics } from "../../analytics.ts";
@@ -1173,14 +1173,16 @@ async function authorizeSession(
   try {
     return { doc: sessionDoc(authorized.docs[0], unwrap(id)), authorized };
   } catch (err) {
-    releasePreparedSlot(cma, authorized, run?.preacquireRunId);
+    await releasePreparedSlot(cma, authorized, run?.preacquireRunId, "authorize_session_failed");
     throw err;
   }
 }
 
 /** A slot `compatAuthorize` took for a run that will not start. */
-function releasePreparedSlot(cma: Cma, authorized: Authorized, runId: string | undefined): void {
-  if (authorized.run?.slotAcquired && runId) cma.exec.waitUntil(cma.tenant.releaseSlot(runId).catch(() => {}));
+async function releasePreparedSlot(cma: Cma, authorized: Authorized, runId: string | undefined, reason: string): Promise<void> {
+  if (authorized.run?.slotAcquired && runId) {
+    await releasePreacquiredSlot(cma.tenant, runId, { tenantId: cma.auth.tenantId, reason });
+  }
 }
 
 async function saveSession(cma: Cma, doc: SessionDoc): Promise<void> {
@@ -1471,7 +1473,10 @@ async function sendEvents(cma: Cma, doc: SessionDoc, events: unknown, runIds: st
   } finally {
     // The first event was refused before it used its prepared run (a bad prompt, for one): free its slot.
     if (unused?.run.slotAcquired && unused.preacquireRunId) {
-      cma.exec.waitUntil(cma.tenant.releaseSlot(unused.preacquireRunId).catch(() => {}));
+      await releasePreacquiredSlot(cma.tenant, unused.preacquireRunId, {
+        tenantId: cma.auth.tenantId,
+        reason: "send_events_unused_slot",
+      });
     }
   }
 }
@@ -1539,7 +1544,14 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
     const prepFor = async (kind: PreparedKind): Promise<PreparedEvent> => {
       const p = index === 0 ? takePrepared() : undefined;
       if (p && p.kind === kind) return p;
-      if (p?.run.slotAcquired && p.preacquireRunId) cma.exec.waitUntil(cma.tenant.releaseSlot(p.preacquireRunId).catch(() => {}));
+      if (p?.run.slotAcquired && p.preacquireRunId) {
+        cma.exec.waitUntil(
+          releasePreacquiredSlot(cma.tenant, p.preacquireRunId, {
+            tenantId: cma.auth.tenantId,
+            reason: "send_events_kind_mismatch",
+          }),
+        );
+      }
       const fresh = await prepareEvent(cma, doc, kind);
       timing?.mark("prepare");
       return fresh;
@@ -3254,7 +3266,12 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       ? { kind: first.kind, run: authorized.run, ...(first.prep.preacquireRunId ? { preacquireRunId: first.prep.preacquireRunId } : {}) }
       : undefined;
     if (doc.session.archived_at || !body.ok) {
-      releasePreparedSlot(cma, authorized, prepared?.preacquireRunId);
+      await releasePreparedSlot(
+        cma,
+        authorized,
+        prepared?.preacquireRunId,
+        doc.session.archived_at ? "session_archived" : "invalid_events_body",
+      );
       if (doc.session.archived_at) throw invalid("Archived sessions do not accept events");
     }
     // sendEvents frees the prepared slot if the first event never starts its run.
