@@ -5,6 +5,12 @@ import { join } from "node:path";
 import { registerHooks } from "node:module";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import {
+  loadQuickJSWasm,
+  serveCodemodeRemote,
+  type CodemodeRemoteExchange,
+  type CodemodeRemoteRequest,
+} from "@earendil-works/pi-codemode";
 import { ApiError, type Env } from "../worker/src/types.ts";
 import { assertPlatformFunds, isStarterCreditModel, STARTER_CREDIT_MODEL } from "../worker/src/starter-credit.ts";
 
@@ -98,9 +104,21 @@ function objectState(t: TestContext, path = ":memory:") {
   return { db, ctx, async drain() { while (pending.size) await Promise.all([...pending]); } };
 }
 
+function inProcessCodemodeSandbox() {
+  const remote = {
+    async execute(request: CodemodeRemoteRequest, exchange: CodemodeRemoteExchange) {
+      return serveCodemodeRemote(request, exchange, { wasm: await loadQuickJSWasm() });
+    },
+  };
+  return { getByName: () => remote } as unknown as Env["CODEMODE_SANDBOX"];
+}
+
 function bindTestAgents(t: TestContext, env: Env) {
   const states = new Map<string, ReturnType<typeof objectState>>();
   const agents = new Map<string, InstanceType<typeof AgentDO>>();
+  if (!env.CODEMODE_SANDBOX) {
+    env.CODEMODE_SANDBOX = inProcessCodemodeSandbox();
+  }
   const get = (id: string) => {
     if (!agents.has(id)) {
       const state = objectState(t);
@@ -122,6 +140,7 @@ async function setup(t: TestContext, cash = 0, cap = 0, reserve = false) {
     OPENAI_API_KEY: "test-only",
     ...(reserve ? { BUILDER_CUTOVER_CREDIT_TENANT_ID: "test" } : {}),
     TENANT_DO: { idFromName: (name: string) => name, get: () => tenant },
+    CODEMODE_SANDBOX: inProcessCodemodeSandbox(),
   } as unknown as Env;
   const tenant = new TenantDO(ctx, env);
   await tenant.initTenant({

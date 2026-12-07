@@ -86,6 +86,7 @@ export class AbuseUnsuspendWorkflow extends runtime.AbuseUnsuspendWorkflow {
 export { R2ShimDO };
 export { AiShim, BrowserShim } from "./shims.ts";
 export { BrowserShimSessionDO } from "./browser-sessions.ts";
+export { CodemodeSandbox } from "../codemode-sandbox/src/index.ts";
 // The ops rollup task, for a runtime with D1 (docs/operations/self-host.md#ops-reports).
 export { OpsRollupWorkflow } from "../worker/src/ops-rollup-workflow.ts";
 // The durable_object engine runs these classes (the runtime registered its own; these add the self-host env).

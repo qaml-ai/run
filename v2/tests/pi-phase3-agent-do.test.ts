@@ -824,11 +824,12 @@ test("Phase 3: Dual-engine AgentDO (pi-durable + Lifecycle + Remote CodemodeSand
       `Deferred tool should not be offered before tool_search: ${JSON.stringify(beforeDiscovery.json)}`,
     );
 
-    // Step 2: invoke native `tool_search` to load `calc_double`, then call `calc_double` in the next step!
+    // Step 2: discover deferred `calc_double` inside codemode (`searchTools`) and invoke `tools.calc_double`.
     const withDiscovery = await api("/v2/agents/pi-p6/runs", {
       method: "POST",
       body: JSON.stringify({
-        prompt: '[CALL:tool_search({"query":"multiply number math"})] [CALL:calc_double({"n":21})] Compute double',
+        prompt:
+          '[CALL:codemode {"code":"const matches = await searchTools(\\"multiply number math\\"); if (!matches.some(m => m.name === \\"calc_double\\")) throw new Error(\\"calc_double missing from searchTools\\"); return await tools.calc_double({ n: 21 });"}] Compute double',
         actor: "usr_p6",
         idempotencyKey: "req-p6-2",
         wait: true,
@@ -841,8 +842,7 @@ test("Phase 3: Dual-engine AgentDO (pi-durable + Lifecycle + Remote CodemodeSand
       `Expected discovered calc_double(21) -> 42 in reply: ${withDiscovery.json.text}`,
     );
     const toolNames = withDiscovery.json.toolCalls.map((tc: { name: string }) => tc.name);
-    assert.ok(toolNames.includes("tool_search"), `Expected tool_search call: ${JSON.stringify(toolNames)}`);
-    assert.ok(toolNames.includes("calc_double"), `Expected calc_double call after discovery: ${JSON.stringify(toolNames)}`);
+    assert.ok(toolNames.includes("codemode"), `Expected codemode call: ${JSON.stringify(toolNames)}`);
 
     // Step 3: verify native `CamelRunUserEntry` stored runId + actor + requestId in history
     const histBeforeCompact = await api("/v2/agents/pi-p6/history");

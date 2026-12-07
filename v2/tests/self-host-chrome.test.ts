@@ -131,9 +131,13 @@ describe("self-host BrowserShim sessions on a real Chrome", { skip: CHROME ? fal
           { name: "TENANT_DO", class_name: "TenantDO" },
           { name: "AGENT_DO", class_name: "AgentDO" },
           { name: "BROWSER_SHIM_SESSIONS", class_name: "BrowserShimSessionDO" },
+          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
         ],
       },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "BrowserShimSessionDO"] }],
+      migrations: [
+        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "BrowserShimSessionDO"] },
+        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+      ],
     }));
     const worker = await within(unstable_startWorker({ config, dev: { persist: false, logLevel: "none", inspector: false } }), "start the Worker");
     cleanup("dispose the Worker", () => worker.dispose());

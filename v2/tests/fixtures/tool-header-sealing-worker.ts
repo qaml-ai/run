@@ -7,6 +7,7 @@ import { TenantDO as CurrentTenantDO } from "../../worker/src/tenant-do.ts";
 import type { Env } from "../../worker/src/types.ts";
 
 export * from "../../worker/src/index.ts";
+export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 
 type Raw = Record<string, unknown>;
 

@@ -45,7 +45,8 @@
       { "name": "VOICE_CALL_DO", "class_name": "VoiceCallDO" },
       { "name": "BROWSER_SHIM_SESSIONS", "class_name": "BrowserShimSessionDO" },
       // The durable_object engine of durable tasks (DURABLE_TASK_ENGINE): agent deletion runs here.
-      { "name": "DURABLE_TASK_DO", "class_name": "DurableTaskDO" }
+      { "name": "DURABLE_TASK_DO", "class_name": "DurableTaskDO" },
+      { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox" }
     ]
   },
   "migrations": [
@@ -55,6 +56,7 @@
     { "tag": "agentcore-compat-v1", "new_sqlite_classes": ["AgentCoreDO"] },
     { "tag": "channels-v1", "new_sqlite_classes": ["ChannelDO"] },
     { "tag": "self-host-browser-sessions-v1", "new_sqlite_classes": ["BrowserShimSessionDO"] },
-    { "tag": "durable-tasks-v1", "new_sqlite_classes": ["DurableTaskDO"] }
+    { "tag": "durable-tasks-v1", "new_sqlite_classes": ["DurableTaskDO"] },
+    { "tag": "codemode-sandbox-v1", "new_classes": ["CodemodeSandbox"] }
   ]
 }

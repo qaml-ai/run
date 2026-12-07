@@ -211,7 +211,7 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       configPath,
       JSON.stringify({
         name: "camelrun-anthropic-compat-test",
-        main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
+        main: fileURLToPath(new URL("../tests/fixtures/worker-with-codemode.ts", import.meta.url)),
         compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         vars: {
@@ -227,12 +227,14 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
             { name: "TENANT_DO", class_name: "TenantDO" },
             { name: "AGENT_DO", class_name: "AgentDO" },
             { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+            { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
           ],
         },
         workflows: [{ name: "cma-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
         migrations: [
           { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
           { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
+          { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
         ],
       }),
     );
@@ -1446,7 +1448,10 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     // The model gets the agent's system prompt as written (no <instructions> tag, as Anthropic sends it) and the user's text, and
     // nothing else of the facade's: a session without resources has no mount paths to explain.
     const system = (call.body.system as Array<{ type: string; text: string }>).map((b) => b.text);
-    assert.deepEqual(system, ["Be brief."]);
+    assert.equal(system.length, 1);
+    assert.ok(system[0]!.startsWith("<codemode>\n"), system[0]);
+    assert.ok(system[0]!.includes("## history"), system[0]);
+    assert.ok(system[0]!.endsWith("</codemode>\n\nBe brief."), system[0]);
     // An agent with no effort runs as on Managed Agents: adaptive thinking at the model's default effort (Haiku 5.5:
     // medium), set by the mid-conversation effort marker after the user's text.
     assert.deepEqual((call.body.messages as Array<{ role: string; content: Array<{ text: string }> }>).map((m) => [m.role, m.content.map((c) => c.text)]), [["user", ["hi"]], ["system", []]]);

@@ -1,5 +1,6 @@
 import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
 export * from "../../worker/src/index.ts";
+export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
 import { mintTenantApiKey } from "../../worker/src/crypto.ts";
 import { SETTLEMENT_INLINE_ATTEMPTS } from "../../worker/src/settlement.ts";

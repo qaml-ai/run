@@ -166,6 +166,9 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
 
   // Channels (worker/src/channels): CHANNEL_DO for every adapter channel; email needs both halves of Email Service.
   const doBindings = doBindingsOf(config);
+  if (doBindings.some((b) => b.name === "AGENT_DO") && !doBindings.some((b) => b.name === "CODEMODE_SANDBOX")) {
+    report.errors.push("AGENT_DO is bound without CODEMODE_SANDBOX: every API Worker must bind CodemodeSandbox");
+  }
   if (doBindings.some((b) => b.name === "CHANNEL_DO")) {
     report.notes.push("Channels: CHANNEL_DO bound: Telegram, Slack and http channels work");
   } else {

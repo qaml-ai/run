@@ -8,7 +8,7 @@ import { BrowserSessionManager, SESSION_LIMITS, diffSnapshot, type ActionContext
 import { pageCall, pageOpOf, seedStorageScript } from "../worker/src/browser-session/page-helper.ts";
 import { Redactor } from "../worker/src/browser-session/redact.ts";
 import { executeSessionTool, formatOutcome } from "../worker/src/browser-session/tools.ts";
-import { codemodeTimeoutOf, createCodemodeAttachmentsExtension, memoryAttachmentStore } from "../worker/src/pi/codemode-attachments.ts";
+import { codemodeTimeoutOf, createCodemodeAttachOutputExtension, createCodemodeAttachmentsExtension, memoryAttachmentStore } from "../worker/src/pi/codemode-attachments.ts";
 import { FakeBrowser, type FakePage } from "./helpers/fake-browser.ts";
 import { FAKE_CDP_PNG_BASE64 } from "./helpers/fake-cdp.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
@@ -721,5 +721,54 @@ describe("codemode: images from tools reach the model", () => {
     assert.equal(hooks.beforeTool({ id: "c", name: "codemode", arguments: { code: '// @options: {"timeout_ms": 600000}\n1' } }), undefined);
     const blocked = hooks.beforeTool({ id: "c", name: "codemode", arguments: { code: '// @options: {"timeout_ms": 3600000}\n1' } }) as { block?: string };
     assert.match(blocked.block ?? "", /codemode_timeout_too_long/);
+  });
+
+  it("fits nested images before storage and attaches them in post-storage extension when attachOnTopLevel is false", async () => {
+    const store = memoryAttachmentStore();
+    const fittedData = Buffer.from("fitted-img").toString("base64");
+    const calls: number[] = [];
+    const ext = createCodemodeAttachmentsExtension({
+      tenantId: "t1",
+      store,
+      attachOnTopLevel: false,
+      imageProcessor: {
+        async prepare(bytes) {
+          calls.push(bytes.length);
+          // Drop 1-byte "corrupt" inputs; fit larger inputs to `fittedData`.
+          return bytes.length === 1 ? undefined : { data: fittedData, mimeType: "image/jpeg" };
+        },
+      },
+    }) as unknown as { hooks: Array<{ handlers: Hooks }> };
+    const attachExt = createCodemodeAttachOutputExtension({ store }) as unknown as {
+      hooks: Array<{ handlers: { afterTool: Hooks["afterTool"] } }>;
+    };
+    const hooks = ext.hooks[0]!.handlers;
+    const attachHooks = attachExt.hooks[0]!.handlers;
+
+    const validImg = { type: "image", mimeType: "image/png", data: FAKE_CDP_PNG_BASE64 };
+    const corruptImg = { type: "image", mimeType: "image/png", data: Buffer.from([1]).toString("base64") };
+    await hooks.afterTool(
+      { id: "inner-bad", name: "browser_screenshot", arguments: {}, parent: { taskId: 1, callId: "cm-split" } },
+      { output: [corruptImg] },
+    );
+    await hooks.afterTool(
+      { id: "inner-good", name: "browser_screenshot", arguments: {}, parent: { taskId: 1, callId: "cm-split" } },
+      { output: [validImg] },
+    );
+    assert.equal(calls.length, 2);
+
+    // Pre-storage hook leaves codemode output untouched when attachOnTopLevel is false.
+    assert.equal(
+      await hooks.afterTool({ id: "cm-split", name: "codemode", arguments: {} }, { output: [{ type: "text", text: "Script completed" }] }),
+      undefined,
+    );
+
+    // Post-storage hook attaches only the fitted valid image.
+    const out = (await attachHooks.afterTool(
+      { id: "cm-split", name: "codemode", arguments: {} },
+      { output: [{ type: "text", text: "Script completed" }] },
+    )) as { output: Array<{ type: string; data?: string; mimeType?: string }> };
+    const imgs = out.output.filter((b) => b.type === "image");
+    assert.deepEqual(imgs, [{ type: "image", mimeType: "image/jpeg", data: fittedData }]);
   });
 });

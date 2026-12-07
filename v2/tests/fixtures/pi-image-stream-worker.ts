@@ -5,6 +5,7 @@ import { buildPiModels, parsePiModelRef } from "../../worker/src/pi/models.ts";
 import type { Env, ProviderCredentials } from "../../worker/src/types.ts";
 
 export { CamelfsLineageDO, TenantDO } from "../../worker/src/index.ts";
+export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 
 export interface PiEntryImage {
   kind: string;

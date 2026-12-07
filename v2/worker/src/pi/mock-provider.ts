@@ -58,6 +58,97 @@ function stripMockDirectives(text: string): string {
     .trim();
 }
 
+function toCodemodeIdentifier(name: string): string {
+  const cleaned = name.replace(/[^A-Za-z0-9_$]/g, "_");
+  return !cleaned || !/^[A-Za-z_$]/.test(cleaned) ? `_${cleaned}` : cleaned;
+}
+
+const MOCK_CALL_PREFIX = "// mock-call:";
+const REPO_CODEMODE_TOOLS = new Set([
+  "list_files",
+  "grep_files",
+  "delete_file",
+  "repo_checkpoint",
+  "repo_restore",
+  "repo_history",
+  "repo_diff",
+  "view_image",
+  "render_image",
+]);
+const DELEGATE_CODEMODE_TOOLS = new Set(["delegate", "spawn_agent", "send_message", "wait_agent"]);
+const SKILLS_CODEMODE_TOOLS = new Set(["read_skill", "search_skills"]);
+const HISTORY_CODEMODE_TOOLS = new Set(["history_search", "history_read", "history_list"]);
+const MEMORY_CODEMODE_TOOLS = new Set(["memory_list", "memory_read", "memory_write", "memory_delete"]);
+
+function inferredCodemodeNamespace(name: string): string | undefined {
+  if (name.includes("__") || name.includes(":")) return "mcp";
+  if (name.startsWith("browser_")) return "browser";
+  if (REPO_CODEMODE_TOOLS.has(name)) return "repo";
+  if (DELEGATE_CODEMODE_TOOLS.has(name)) return "delegate";
+  if (SKILLS_CODEMODE_TOOLS.has(name)) return "skills";
+  if (HISTORY_CODEMODE_TOOLS.has(name)) return "history";
+  if (MEMORY_CODEMODE_TOOLS.has(name)) return "memory";
+  if (name === "send_channel_message") return "channel";
+  return undefined;
+}
+
+function unwrapMockCodemodeOutput(text: string): string {
+  const completed = /^Script completed\nWall time [^\n]+\nOutput:\n\n?([\s\S]*)$/.exec(text);
+  if (completed) return completed[1]!;
+  const failed = /^Script failed\nWall time [^\n]+\nOutput:\n\n?([\s\S]*)$/.exec(text);
+  if (failed) {
+    let body = failed[1]!.replace(/^\s*Script error:\n/, "");
+    body = body.replace(/\n\n(?:No tool calls were made\.|Tool calls made before the failure[\s\S]*)$/, "");
+    return body.trim() || text;
+  }
+  return text;
+}
+
+function parseCodemodeSection(systemText: string): {
+  declaredTools: Map<string, string>;
+  presentNamespaces: Set<string>;
+  namespaceHasInlinedTools: Set<string>;
+  hasTruncatedCatalog: boolean;
+} {
+  const declaredTools = new Map<string, string>();
+  const presentNamespaces = new Set<string>();
+  const namespaceHasInlinedTools = new Set<string>();
+  let hasTruncatedCatalog = false;
+  for (const match of systemText.matchAll(/<codemode>([\s\S]*?)<\/codemode>/g)) {
+    const body = match[1] ?? "";
+    let currentNamespace: string | null = null;
+    for (const rawLine of body.split("\n")) {
+      const line = rawLine.trim();
+      if (line === "Some tools are not listed: find them with `searchTools()`.") {
+        hasTruncatedCatalog = true;
+        continue;
+      }
+      const ns = /^## ([A-Za-z0-9_.:-]+)$/.exec(line);
+      if (ns) {
+        currentNamespace = ns[1]!;
+        presentNamespaces.add(currentNamespace);
+        continue;
+      }
+      const aliased = /^### `([^`]+)` \(`([^`]+)`\)$/.exec(line);
+      if (aliased) {
+        const id = aliased[1]!;
+        const raw = aliased[2]!;
+        declaredTools.set(id, id);
+        declaredTools.set(raw, id);
+        declaredTools.set(toCodemodeIdentifier(raw), id);
+        if (currentNamespace) namespaceHasInlinedTools.add(currentNamespace);
+        continue;
+      }
+      const plain = /^### `([^`]+)`$/.exec(line);
+      if (plain) {
+        declaredTools.set(plain[1]!, plain[1]!);
+        if (currentNamespace) namespaceHasInlinedTools.add(currentNamespace);
+      }
+    }
+  }
+  return { declaredTools, presentNamespaces, namespaceHasInlinedTools, hasTruncatedCatalog };
+}
+
 function extractText(content: string | readonly (TextContent | { type: string })[]): string {
   if (typeof content === "string") return content;
   return content
@@ -125,6 +216,19 @@ function buildMockAssistantMessage(
   const latestUserText = userTextAt(turnStartIdx);
   const directiveText = directiveSourceIdx >= 0 ? userTextAt(directiveSourceIdx) : latestUserText;
 
+  const wrappedCodemodeNameByCallId = new Map<string, string>();
+  for (const m of messages) {
+    if (m.role !== "assistant") continue;
+    for (const part of m.content) {
+      if (part.type !== "toolCall" || part.name !== "codemode") continue;
+      const code = (part.arguments as { code?: unknown } | undefined)?.code;
+      if (typeof code !== "string" || !code.startsWith(MOCK_CALL_PREFIX)) continue;
+      const nl = code.indexOf("\n");
+      const origName = (nl >= 0 ? code.slice(MOCK_CALL_PREFIX.length, nl) : code.slice(MOCK_CALL_PREFIX.length)).trim();
+      if (origName) wrappedCodemodeNameByCallId.set(part.id, origName);
+    }
+  }
+
   let assistantToolStepsAfterDirective = 0;
   const recentToolResults: string[] = [];
   if (directiveSourceIdx >= 0) {
@@ -134,7 +238,10 @@ function buildMockAssistantMessage(
         assistantToolStepsAfterDirective++;
       } else if (m.role === "toolResult") {
         const text = extractText(m.content);
-        if (text) recentToolResults.push(`${m.toolName}=${text}`);
+        if (text) {
+          const wrappedName = m.toolName === "codemode" ? wrappedCodemodeNameByCallId.get(m.toolCallId) : undefined;
+          recentToolResults.push(wrappedName ? `${wrappedName}=${unwrapMockCodemodeOutput(text)}` : `${m.toolName}=${text}`);
+        }
       }
     }
   }
@@ -180,6 +287,11 @@ function buildMockAssistantMessage(
     return reply([{ type: "text", text: `Summary of prior conversation (${Math.max(1, latestUserText.length)} chars summarized).` }], "stop", 12);
   }
 
+  const systemTexts: string[] = [];
+  const activeSections = new Map<string, string>();
+  if ("systemPrompt" in context && typeof context.systemPrompt === "string") {
+    systemTexts.push(context.systemPrompt);
+  }
   const directives = extractMockDirectives(directiveText);
   const availableToolNames = new Set<string>();
   if ("tools" in context && Array.isArray(context.tools)) {
@@ -187,12 +299,34 @@ function buildMockAssistantMessage(
   }
   for (const m of messages) {
     if (m.role !== "system") continue;
+    const content = m.content as unknown;
+    if (typeof content === "string" || Array.isArray(content)) {
+      systemTexts.push(extractText(content as string | readonly (TextContent | { type: string })[]));
+    }
+    if ("sections" in m && m.sections && typeof m.sections === "object") {
+      for (const [k, v] of Object.entries(m.sections as Record<string, string | null>)) {
+        if (v === null) activeSections.delete(k);
+        else if (typeof v === "string") activeSections.set(k, v);
+      }
+    }
     for (const added of m.toolsAdded ?? []) if (added?.name) availableToolNames.add(added.name);
     for (const removed of m.toolsRemoved ?? []) {
       const name = typeof removed === "string" ? removed : (removed as { name?: unknown } | null)?.name;
       if (typeof name === "string") availableToolNames.delete(name);
     }
   }
+  for (const text of activeSections.values()) systemTexts.push(text);
+  const { declaredTools, presentNamespaces, namespaceHasInlinedTools, hasTruncatedCatalog } = parseCodemodeSection(systemTexts.join("\n"));
+  const isNamespaceSummarized = (ns: string) =>
+    presentNamespaces.has(ns) && (hasTruncatedCatalog || !namespaceHasInlinedTools.has(ns));
+  const canCallDirect = (name: string) => availableToolNames.size === 0 || availableToolNames.has(name);
+  const codemodeIdentFor = (name: string): string | undefined => {
+    if (!availableToolNames.has("codemode")) return undefined;
+    const declared = declaredTools.get(name);
+    if (declared) return declared;
+    const ns = inferredCodemodeNamespace(name);
+    return ns && isNamespaceSummarized(ns) ? toCodemodeIdentifier(name) : undefined;
+  };
 
   const toToolCall = (d: ParsedMockDirective): ToolCall => ({
     type: "toolCall",
@@ -200,21 +334,45 @@ function buildMockAssistantMessage(
     name: d.name,
     arguments: d.args,
   });
+  const toCodemodeCall = (calls: Array<{ name: string; ident: string; args: JsonObject }>): ToolCall => {
+    const code =
+      calls.length === 1
+        ? `${MOCK_CALL_PREFIX}${calls[0]!.name}\nreturn await tools.${calls[0]!.ident}(${JSON.stringify(calls[0]!.args)});`
+        : `return await Promise.all([${calls.map((c) => `tools.${c.ident}(${JSON.stringify(c.args)})`).join(", ")}]);`;
+    return {
+      type: "toolCall",
+      id: randomId("mcall", 6),
+      name: "codemode",
+      arguments: { code },
+    };
+  };
 
   if (directives.length > 0) {
     const parallelDirectives = directives.filter((d) => d.parallel);
     if (parallelDirectives.length > 0 && assistantToolStepsAfterDirective === 0) {
-      const toolCalls = parallelDirectives
-        .filter((d) => availableToolNames.size === 0 || availableToolNames.has(d.name))
-        .map(toToolCall);
+      const directCalls: ToolCall[] = [];
+      const codemodeCalls: Array<{ name: string; ident: string; args: JsonObject }> = [];
+      for (const d of parallelDirectives) {
+        if (canCallDirect(d.name)) {
+          directCalls.push(toToolCall(d));
+        } else {
+          const ident = codemodeIdentFor(d.name);
+          if (ident) codemodeCalls.push({ name: d.name, ident, args: d.args });
+        }
+      }
+      const toolCalls = [...directCalls, ...(codemodeCalls.length > 0 ? [toCodemodeCall(codemodeCalls)] : [])];
       if (toolCalls.length > 0) return reply(toolCalls, "toolUse", 12 * toolCalls.length);
     }
 
     const sequentialDirectives = directives.filter((d) => !d.parallel);
     if (assistantToolStepsAfterDirective < sequentialDirectives.length) {
       const nextDirective = sequentialDirectives[assistantToolStepsAfterDirective]!;
-      if (availableToolNames.size === 0 || availableToolNames.has(nextDirective.name)) {
+      if (canCallDirect(nextDirective.name)) {
         return reply([toToolCall(nextDirective)], "toolUse", 12);
+      }
+      const ident = codemodeIdentFor(nextDirective.name);
+      if (ident) {
+        return reply([toCodemodeCall([{ name: nextDirective.name, ident, args: nextDirective.args }])], "toolUse", 12);
       }
     }
   }

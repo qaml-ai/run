@@ -61,8 +61,8 @@ describe("browser billing in a run", () => {
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: { ADMIN_SECRET: admin, VAULT_SECRET: "browser-billing-vault-secret-32-bytes", CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default" },
       services: [{ binding: "BROWSER", service: name, entrypoint: "FakeBrowser" }],
-      durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }] },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }],
+      durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }, { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" }] },
+      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }, { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] }],
     }));
     const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none", inspector: false } });
     t.after(() => worker.dispose());

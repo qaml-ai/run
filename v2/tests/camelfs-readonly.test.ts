@@ -102,8 +102,9 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
           ],
           durable_objects: {
             bindings: [
-              ...(baseConfig.durable_objects?.bindings ?? []).filter(
-                (b: { name?: string }) => b.name !== "CODEMODE_SANDBOX",
+              ...(baseConfig.durable_objects?.bindings ?? []).map(
+                (b: { name?: string }) =>
+                  b.name === "CODEMODE_SANDBOX" ? { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" } : b,
               ),
               { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
               { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
@@ -114,6 +115,7 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
               tag: "v1",
               new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"],
             },
+            { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
           ],
         },
         null,

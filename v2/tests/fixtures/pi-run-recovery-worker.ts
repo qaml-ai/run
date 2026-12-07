@@ -1,5 +1,6 @@
 import app, { AgentDO as RuntimeAgentDO } from "../../worker/src/index.ts";
 export { TenantDO, VoiceCallDO } from "../../worker/src/index.ts";
+export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
 
 type SettlementHook = (...args: unknown[]) => Promise<void>;

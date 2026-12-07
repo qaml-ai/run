@@ -550,12 +550,6 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       lineage = repoRow.lineage;
     }
 
-    // A builtin whose binding this runtime lacks is refused at upsert, not silently left out of the agent's tools.
-    const requestedBuiltins = params.input.builtins ?? defCfg?.builtins;
-    if (Array.isArray(requestedBuiltins) && requestedBuiltins.includes("codemode") && !t.env.CODEMODE_SANDBOX) {
-      throw new ApiError(400, "builtin_unavailable", "Builtin 'codemode' is not available on this runtime (no CODEMODE_SANDBOX binding)");
-    }
-
     const hasExplicitFeatures =
       params.input.builtins !== undefined ||
       params.input.skills !== undefined ||

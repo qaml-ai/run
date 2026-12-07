@@ -104,11 +104,13 @@ describe("agent time billing through TenantDO", () => {
           { name: "TENANT_DO", class_name: "TenantDO" },
           { name: "AGENT_DO", class_name: "AgentDO" },
           { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
         ],
       },
       migrations: [
         { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
         { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
+        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
       ],
     }));
     const port = await getFreePort();

@@ -363,7 +363,10 @@ test("AgentDO persists R2 image references, streams Pi requests, and preserves p
     const toolCall = wantsTool && !hasToolResult;
     const delta = toolCall
       ? { role: "assistant", tool_calls: [{ index: 0, id: "call_image_fixture", type: "function",
-        function: { name: wantsBig ? "fixture_big_image" : "fixture_image", arguments: "{}" } }] }
+        function: {
+          name: "codemode",
+          arguments: JSON.stringify({ code: `return await tools.${wantsBig ? "fixture_big_image" : "fixture_image"}({});` }),
+        } }] }
       : { role: "assistant", content: "image seen" };
     const event = {
       id: "chatcmpl-image", model: "openai/gpt-4o-mini",
@@ -399,8 +402,12 @@ test("AgentDO persists R2 image references, streams Pi requests, and preserves p
       { name: "AGENT_DO", class_name: "AgentDO" },
       { name: "TENANT_DO", class_name: "TenantDO" },
       { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
+      { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
     ] },
-    migrations: [{ tag: "v1", new_sqlite_classes: ["AgentDO", "TenantDO", "CamelfsLineageDO"] }],
+    migrations: [
+      { tag: "v1", new_sqlite_classes: ["AgentDO", "TenantDO", "CamelfsLineageDO"] },
+      { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+    ],
     r2_buckets: [
       { binding: "MEDIA_BUCKET", bucket_name: "image-stream-media" },
       { binding: "CAMELFS_BUCKET", bucket_name: "image-stream-repos" },

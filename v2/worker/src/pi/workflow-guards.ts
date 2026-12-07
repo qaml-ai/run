@@ -1,5 +1,50 @@
+import type { Extension, ToolRegistration } from "@earendil-works/pi-durable";
 import { TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-durable/tool-search";
-import { ApiError, type AgentConfig } from "../types.ts";
+import { ApiError, type AgentConfig, type CustomToolSpec } from "../types.ts";
+
+/**
+ * Tools directly callable by the model (`callers: ["model", "tools"]`).
+ * Note: `{ kind: "sleep" }` parking tools (`delegate`, `wait_agent`, `ask_human`, and parking custom tools) stay
+ * directly callable until `@earendil-works/pi-durable` ships park-on-wait inside `codemode`; `spawn_agent` and
+ * `send_message` remain codemode-only.
+ */
+export const DIRECT_MODEL_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "codemode",
+  "read",
+  "write",
+  "edit",
+  "bash",
+  "web_search",
+  "memory_read",
+  "ask_human",
+  "delegate",
+  "wait_agent",
+]);
+
+/** True when a custom tool may park (`{ kind: "sleep" }`): async webhooks, `client: true` tools, and WS tools (no `url`). */
+export function isParkingCustomTool(spec: Pick<CustomToolSpec, "url" | "async" | "client">): boolean {
+  return Boolean(spec.async || spec.client || !spec.url);
+}
+
+/**
+ * Marks every tool outside `DIRECT_MODEL_TOOL_NAMES` (and optional `extraDirectToolNames`) as codemode-only
+ * (`callers: ["tools"]`), while direct tools keep both `"model"` and `"tools"` so they remain callable either directly
+ * or inside `codemode` scripts.
+ */
+export function applyCodemodeCallers(ext: Extension, extraDirectToolNames?: ReadonlySet<string>): Extension {
+  if (!ext.tools?.length) return ext;
+  return {
+    ...ext,
+    tools: ext.tools.map((tool) => {
+      if (tool.name === "codemode" || tool.name === TOOL_SEARCH_TOOL_NAME) return tool;
+      const callers: readonly ("model" | "tools")[] =
+        DIRECT_MODEL_TOOL_NAMES.has(tool.name) || extraDirectToolNames?.has(tool.name)
+          ? ["model", "tools"]
+          : ["tools"];
+      return { ...tool, callers: [...callers] } as ToolRegistration;
+    }),
+  };
+}
 
 export const FILES_TOOL_NAMES = new Set([
   "read",
@@ -21,11 +66,11 @@ export const FILES_TOOL_NAMES = new Set([
  * tools disabled by `cfg.builtins`, `cfg.tools`, or `cfg.mcpServers`.
  */
 export function filterEnabledToolEntries<
-  T extends { extension: { name: string }; tool: { name: string; deferred?: boolean } },
+  T extends { extension: { name: string }; tool: { name: string; deferred?: boolean; callers?: readonly ("model" | "tools")[] } },
 >(
   registeredTools: readonly T[],
   cfg: Pick<AgentConfig, "builtins" | "tools" | "skills" | "mcpServers" | "builtinTools"> & Partial<Pick<AgentConfig, "channel" | "history" | "memoryStores">>,
-  opts: { hasCodemodeSandbox: boolean },
+  _opts?: { hasCodemodeSandbox?: boolean },
 ): T[] {
   const builtins = new Set(cfg.builtins ?? []);
   const customNames = new Set((cfg.tools ?? []).map((t) => t.name));
@@ -37,23 +82,33 @@ export function filterEnabledToolEntries<
   const builtin = (name: string) => !onlyBuiltins || onlyBuiltins.has(name);
   const baseEnabled = registeredTools.filter(
     ({ extension, tool: { name } }) =>
-      customNames.has(name) ||
-      (extension.name === "camelrun-mcp" && hasMcp) ||
-      ((name === "read_skill" || name === "search_skills") && hasSkills) ||
-      // Every agent of an adapter channel can post on its channel (worker/src/channels/agent-tool.ts).
-      (extension.name === "camelrun-channel" && Boolean(cfg.channel)) ||
-      // The history tools are every agent's, unless opted out (`builtins: ["history"]` is accepted and changes nothing).
-      (extension.name === "camelrun-history" && cfg.history?.enabled !== false) ||
-      // Attached memory stores give the agent memory_list/read/write/delete tools.
-      (extension.name === "camelrun-memory" && (cfg.memoryStores?.length ?? 0) > 0) ||
-      (builtin(name) && enabledBySuite(extension.name, name, builtins, opts)),
+      name !== "codemode" &&
+      name !== TOOL_SEARCH_TOOL_NAME &&
+      (customNames.has(name) ||
+        (extension.name === "camelrun-mcp" && hasMcp) ||
+        ((name === "read_skill" || name === "search_skills") && hasSkills) ||
+        // Every agent of an adapter channel can post on its channel (worker/src/channels/agent-tool.ts).
+        (extension.name === "camelrun-channel" && Boolean(cfg.channel)) ||
+        // The history tools are every agent's, unless opted out (`builtins: ["history"]` is accepted and changes nothing).
+        (extension.name === "camelrun-history" && cfg.history?.enabled !== false) ||
+        // Attached memory stores give the agent memory_list/read/write/delete tools.
+        (extension.name === "camelrun-memory" && (cfg.memoryStores?.length ?? 0) > 0) ||
+        (builtin(name) && enabledBySuite(extension.name, name, builtins))),
   );
-  const hasDeferredTools = baseEnabled.some(({ tool }) => tool.deferred === true);
+  const hasCallableTools = baseEnabled.some(({ tool }) => !tool.callers || tool.callers.includes("tools"));
+  const codemodeEntry =
+    builtins.has("codemode") || hasCallableTools
+      ? registeredTools.find(({ tool: { name } }) => name === "codemode")
+      : undefined;
+  const directCustomNames = new Set((cfg.tools ?? []).filter(isParkingCustomTool).map((t) => t.name));
+  const isModelCallable = (tool: { name: string; callers?: readonly ("model" | "tools")[] }) =>
+    tool.callers ? tool.callers.includes("model") : DIRECT_MODEL_TOOL_NAMES.has(tool.name) || directCustomNames.has(tool.name);
+  const hasDeferredTools = baseEnabled.some(({ tool }) => tool.deferred === true && isModelCallable(tool));
   const enableToolSearch = builtins.has("tool_search") || hasDeferredTools;
   const toolSearchEntry = enableToolSearch
     ? registeredTools.find(({ tool: { name } }) => name === TOOL_SEARCH_TOOL_NAME)
     : undefined;
-  return [...baseEnabled, ...(toolSearchEntry ? [toolSearchEntry] : [])];
+  return [...baseEnabled, ...(codemodeEntry ? [codemodeEntry] : []), ...(toolSearchEntry ? [toolSearchEntry] : [])];
 }
 
 /** True when a builtin suite in `builtins` adds the tool `name`. */
@@ -61,13 +116,11 @@ function enabledBySuite(
   extensionName: string,
   name: string,
   builtins: ReadonlySet<string>,
-  opts: { hasCodemodeSandbox: boolean },
 ): boolean {
   return (
     (FILES_TOOL_NAMES.has(name) && builtins.has("files")) ||
     (name === "render_image" && builtins.has("images")) ||
     (name === "bash" && builtins.has("bash")) ||
-    (name === "codemode" && builtins.has("codemode") && opts.hasCodemodeSandbox) ||
     (name === "ask_human" && builtins.has("human")) ||
     (extensionName === "camelrun-browser" && builtins.has("browser")) ||
     (extensionName === "camelrun-delegate" && builtins.has("delegate")) ||

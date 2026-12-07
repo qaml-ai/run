@@ -65,7 +65,8 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
     const last = messages.at(-1)!;
     if (last.role === "user") {
       sendChunk(res, body.model, { role: "assistant", tool_calls: [{
-        index: 0, id: "call_1", type: "function", function: { name: TOOL_NAME, arguments: JSON.stringify({ n: 1 }) },
+        index: 0, id: "call_1", type: "function",
+        function: { name: "codemode", arguments: JSON.stringify({ code: `return await tools.${TOOL_NAME}({ n: 1 });` }) },
       }] }, "tool_calls");
       return;
     }
@@ -96,9 +97,13 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
         { name: "TENANT_DO", class_name: "TenantDO" },
         { name: "AGENT_DO", class_name: "AgentDO" },
         { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+        { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
       ],
     },
-    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] }],
+    migrations: [
+      { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
+      { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+    ],
   }));
   // An OS-assigned port and no inspector: with wrangler's defaults (8787, 9229) concurrent test files contend for the
   // same ports, and under load unstable_startWorker never resolves (then dispose hangs too, and the file never exits).
@@ -192,7 +197,10 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
   assert.ok(jobs[0]!.time > Date.now(), `periodic job must be armed in the future: ${JSON.stringify(jobs)}`);
   assert.ok(jobs[0]!.time <= dueAt + 1_000, `periodic job must fire by the pending deadline: ${JSON.stringify(jobs)}`);
 
-  assert.ok(counters.rowsWritten <= 220, `rows written per run: ${counters.rowsWritten}`);
+  // Executing sync webhook `write_amp_tool` via codemode adds ~80 internal pi-durable rows (nested ToolTask,
+  // codemode documents, and codemode_nested_calls; observed 296) while CamelRun's own per-table caps stay flat and a
+  // per-chunk regression (+120 rows -> >415) still fails loudly.
+  assert.ok(counters.rowsWritten <= 330, `rows written per run: ${counters.rowsWritten}`);
 
   const record = async (...results: unknown[]) => {
     const res = await worker.fetch(`https://test/test-webhook-deliveries/${tenantId}`, {

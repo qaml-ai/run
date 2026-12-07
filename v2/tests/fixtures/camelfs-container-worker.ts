@@ -6,6 +6,7 @@ import { getAgentStub } from "../../worker/src/agent-do.ts";
 import { createCodemodeFsGlobals } from "../../worker/src/pi/tool-guards.ts";
 
 export * from "../../worker/src/index.ts";
+export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 
 /** The runtime AgentDO plus a test-only look at its alarm jobs (agent/maintenance.ts keep-resident). */
 export class AgentDO extends RuntimeAgentDO {

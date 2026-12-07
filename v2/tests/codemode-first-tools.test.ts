@@ -1,0 +1,772 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import Anthropic from "@anthropic-ai/sdk";
+import OpenAI from "openai";
+import { unstable_startWorker } from "wrangler";
+import { checkWorkerConfig } from "../scripts/check-worker-config.ts";
+import { CamelRun } from "../sdk/src/index.ts";
+import {
+  CODEMODE_MAX_TIMEOUT_MS,
+  createCodemodeAttachmentsExtension,
+  memoryAttachmentStore,
+} from "../worker/src/pi/codemode-attachments.ts";
+import { DEFAULT_CODEMODE_TIMEOUT_MS } from "../worker/src/pi/codemode-extension.ts";
+import { DIRECT_MODEL_TOOL_NAMES } from "../worker/src/pi/workflow-guards.ts";
+
+const ADMIN_SECRET = "test-admin-secret-codemode-first";
+const VAULT_SECRET = "test-vault-secret-codemode-first-32b!";
+
+interface MessagesBody {
+  model?: string;
+  system?: string | Array<{ type: string; text?: string }>;
+  tools?: Array<{ name: string; defer_loading?: boolean }>;
+  messages?: Array<{ role: string; content: unknown }>;
+}
+
+interface StreamEvent {
+  type: string;
+  id?: string;
+  [key: string]: unknown;
+}
+
+const systemTextOf = (body: MessagesBody): string =>
+  typeof body.system === "string"
+    ? body.system
+    : (body.system ?? [])
+        .filter((b) => typeof b.text === "string")
+        .map((b) => b.text!)
+        .join("\n");
+
+const toolNamesOf = (body: MessagesBody): string[] =>
+  (body.tools ?? [])
+    .map((t) => t.name)
+    .filter((n) => n !== "__pi_deferred_placeholder__")
+    .sort();
+
+const stopReasonOf = (ev: StreamEvent): string | undefined =>
+  (ev.stop_reason as { type?: string } | undefined)?.type;
+
+async function readUntilIdle(
+  stream: AsyncIterable<StreamEvent> & { controller: AbortController },
+  done: (ev: StreamEvent) => boolean,
+  timeoutMs = 20_000,
+): Promise<StreamEvent[]> {
+  const events: StreamEvent[] = [];
+  const timer = setTimeout(() => stream.controller.abort(), timeoutMs);
+  try {
+    for await (const ev of stream) {
+      events.push(ev);
+      if (ev.type === "session.status_idle" && done(ev)) break;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+  const last = events.at(-1);
+  assert.ok(
+    last?.type === "session.status_idle" && done(last),
+    `stream did not reach expected idle: ${JSON.stringify(events.map((e) => ({ type: e.type, stop: e.stop_reason })))}`,
+  );
+  return events;
+}
+
+async function waitFor<T>(read: () => Promise<T>, done: (value: T) => boolean, timeoutMs = 20_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const val = await read();
+    if (done(val)) return val;
+    if (Date.now() > deadline) {
+      throw new Error(`waitFor timed out; last value: ${JSON.stringify(val).slice(0, 1200)}`);
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+function assertStreamMatchesHistory(streamed: StreamEvent[], listed: StreamEvent[], whole = false): void {
+  const key = (e: StreamEvent) => `${e.type} ${String(e.id)}`;
+  const sent = streamed
+    .filter((e) => e.type !== "event_start" && e.type !== "event_delta" && e.type !== "ping")
+    .map(key);
+  const all = listed.map(key);
+  if (whole) {
+    assert.deepEqual(sent, all);
+    return;
+  }
+  const start = all.indexOf(sent[0]!);
+  assert.ok(start >= 0, `listed events missing stream's first event ${sent[0]}; got ${JSON.stringify(all)}`);
+  assert.deepEqual(all.slice(start, start + sent.length), sent);
+}
+
+describe("codemode-first unit invariants", () => {
+  it("exports exact DIRECT_MODEL_TOOL_NAMES set", () => {
+    assert.deepEqual(
+      [...DIRECT_MODEL_TOOL_NAMES].sort(),
+      ["ask_human", "bash", "codemode", "delegate", "edit", "memory_read", "read", "wait_agent", "web_search", "write"],
+    );
+  });
+
+  it("removes the default 30s codemode wall-clock timeout while capping explicit // @options timeout_ms", async () => {
+    assert.equal(DEFAULT_CODEMODE_TIMEOUT_MS, Number.POSITIVE_INFINITY);
+    const ext = createCodemodeAttachmentsExtension({
+      tenantId: "t-1",
+      store: memoryAttachmentStore(),
+    });
+    const hooks = ext.hooks ?? [];
+    assert.equal(hooks.length, 1);
+    const before = (hooks[0] as unknown as { handlers: { beforeTool: (call: unknown) => unknown } }).handlers.beforeTool;
+    const tooLong = await before({
+      id: "c_1",
+      name: "codemode",
+      arguments: { code: `// @options: ${JSON.stringify({ timeout_ms: CODEMODE_MAX_TIMEOUT_MS + 1 })}\nreturn 1;` },
+    });
+    assert.ok(
+      tooLong && typeof tooLong === "object" && "block" in tooLong,
+      `expected block over max timeout: ${JSON.stringify(tooLong)}`,
+    );
+    const allowed = await before({
+      id: "c_2",
+      name: "codemode",
+      arguments: { code: "return 1;" },
+    });
+    assert.equal(allowed, undefined);
+  });
+
+  it("checkWorkerConfig rejects API Worker configs that bind AGENT_DO without CODEMODE_SANDBOX", () => {
+    const report = checkWorkerConfig("bad-api.jsonc", {
+      name: "bad-api",
+      main: "index.ts",
+      compatibility_date: "2026-11-05",
+      compatibility_flags: ["nodejs_compat"],
+      vars: { CAMELFS_URL: "https://fs.example.com" },
+      durable_objects: { bindings: [{ name: "AGENT_DO", class_name: "AgentDO" }] },
+    });
+    assert.ok(
+      report.errors.some((e) => e.includes("AGENT_DO is bound without CODEMODE_SANDBOX")),
+      `expected CODEMODE_SANDBOX error, got ${JSON.stringify(report)}`,
+    );
+  });
+});
+
+describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, () => {
+  let tempDir = "";
+  let worker: Awaited<ReturnType<typeof unstable_startWorker>> | undefined;
+  let server: ReturnType<typeof createServer> | undefined;
+  let baseUrl = "";
+  let fakeUrl = "";
+  let mcpUrl = "";
+  let tenantKey = "";
+  let camel: CamelRun;
+  let cma: Anthropic;
+  let oai: OpenAI;
+
+  const modelBodies: MessagesBody[] = [];
+  const scriptedReplies: Array<
+    Array<{ type: "tool_use"; name: string; input: Record<string, unknown> } | { type: "text"; text: string }>
+  > = [];
+  const mcpCalls: Array<{ name: string; arguments: unknown }> = [];
+  const exaQueries: string[] = [];
+
+  before(async () => {
+    server = createServer(async (req: IncomingMessage, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (url.pathname === "/mcp") {
+        const rpc = JSON.parse(raw || "{}") as {
+          id?: number | string;
+          method: string;
+          params?: { name?: string; arguments?: unknown };
+        };
+        const reply = (result: unknown) => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
+        };
+        if (rpc.method === "initialize") {
+          return reply({ protocolVersion: "2025-03-26", capabilities: { tools: {} } });
+        }
+        if (rpc.method === "tools/list") {
+          return reply({
+            tools: [
+              {
+                name: "lookup",
+                description: "Look up a CRM record",
+                inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+              },
+            ],
+          });
+        }
+        if (rpc.method === "tools/call") {
+          mcpCalls.push({ name: String(rpc.params?.name), arguments: rpc.params?.arguments });
+          return reply({ content: [{ type: "text", text: JSON.stringify({ record: rpc.params?.arguments, status: "active" }) }] });
+        }
+        res.writeHead(202).end();
+        return;
+      }
+
+      if (url.pathname === "/exa") {
+        const parsed = JSON.parse(raw || "{}") as { query?: string };
+        exaQueries.push(String(parsed.query ?? ""));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            results: [{ title: "Codemode Search Result", url: "https://example.com/res", highlights: ["search ok"] }],
+          }),
+        );
+        return;
+      }
+
+      if (url.pathname === "/v1/messages") {
+        const body = JSON.parse(raw || "{}") as MessagesBody;
+        modelBodies.push(body);
+        const ev = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+        const next = scriptedReplies.shift();
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        if (next && next.some((b) => b.type === "tool_use")) {
+          const blocks = next.map((b, i) =>
+            b.type === "tool_use"
+              ? ev("content_block_start", {
+                  type: "content_block_start",
+                  index: i,
+                  content_block: { type: "tool_use", id: `toolu_cm_${modelBodies.length}_${i}`, name: b.name, input: {} },
+                }) +
+                ev("content_block_delta", {
+                  type: "content_block_delta",
+                  index: i,
+                  delta: { type: "input_json_delta", partial_json: JSON.stringify(b.input) },
+                }) +
+                ev("content_block_stop", { type: "content_block_stop", index: i })
+              : ev("content_block_start", { type: "content_block_start", index: i, content_block: { type: "text", text: "" } }) +
+                ev("content_block_delta", {
+                  type: "content_block_delta",
+                  index: i,
+                  delta: { type: "text_delta", text: b.text },
+                }) +
+                ev("content_block_stop", { type: "content_block_stop", index: i }),
+          );
+          res.end(
+            ev("message_start", {
+              type: "message_start",
+              message: {
+                id: `msg_${modelBodies.length}`,
+                type: "message",
+                role: "assistant",
+                content: [],
+                model: String(body.model ?? ""),
+                stop_reason: null,
+                usage: { input_tokens: 12, output_tokens: 0 },
+              },
+            }) +
+              blocks.join("") +
+              ev("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 8 } }) +
+              ev("message_stop", { type: "message_stop" }),
+          );
+          return;
+        }
+        const finalText = next?.find((b) => b.type === "text")?.text ?? "Done.";
+        res.end(
+          ev("message_start", {
+            type: "message_start",
+            message: {
+              id: `msg_${modelBodies.length}`,
+              type: "message",
+              role: "assistant",
+              content: [],
+              model: String(body.model ?? ""),
+              stop_reason: null,
+              usage: { input_tokens: 12, output_tokens: 0 },
+            },
+          }) +
+            ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
+            ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: finalText } }) +
+            ev("content_block_stop", { type: "content_block_stop", index: 0 }) +
+            ev("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 4 } }) +
+            ev("message_stop", { type: "message_stop" }),
+        );
+        return;
+      }
+
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const port = (server!.address() as { port: number }).port;
+    fakeUrl = `http://127.0.0.1:${port}`;
+    mcpUrl = `${fakeUrl}/mcp`;
+
+    tempDir = mkdtempSync(join(tmpdir(), "camelrun-codemode-first-"));
+    const configPath = join(tempDir, "wrangler.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        name: "camelrun-codemode-first-test",
+        main: fileURLToPath(new URL("./fixtures/worker-with-codemode.ts", import.meta.url)),
+        compatibility_date: "2026-11-05",
+        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+        vars: {
+          ADMIN_SECRET,
+          VAULT_SECRET,
+          CAMELFS_URL: "http://127.0.0.1:9",
+          DEFAULT_MODEL: "mock/default",
+          WEB_SEARCH_DEFAULT_PROVIDER: "exa",
+          EXA_API_KEY: "test-exa-key",
+          WEB_SEARCH_EXA_URL: `${fakeUrl}/exa`,
+        },
+        durable_objects: {
+          bindings: [
+            { name: "TENANT_DO", class_name: "TenantDO" },
+            { name: "AGENT_DO", class_name: "AgentDO" },
+            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+            { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
+            { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
+          ],
+        },
+        migrations: [
+          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+          { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
+          { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+        ],
+      }),
+    );
+
+    worker = await unstable_startWorker({ config: configPath, dev: { persist: false, logLevel: "none" } });
+    baseUrl = (await worker.url).origin;
+    const tenant = await CamelRun.createTenant({
+      baseUrl,
+      adminKey: ADMIN_SECRET,
+      name: "codemode-first",
+      initialCreditsUsd: 20,
+    });
+    tenantKey = tenant.apiKey;
+    camel = new CamelRun({ baseUrl, apiKey: tenantKey });
+    await camel.providers.set("anthropic", { apiKey: "sk-ant-test-codemode-first", baseUrl: fakeUrl });
+    cma = new Anthropic({ baseURL: `${baseUrl}/anthropic`, apiKey: tenantKey, maxRetries: 0 });
+    oai = new OpenAI({ baseURL: `${baseUrl}/openai/v1`, apiKey: tenantKey, maxRetries: 0 });
+  });
+
+  after(async () => {
+    camel?.close();
+    await worker?.dispose();
+    await new Promise<void>((resolve) => server?.close(() => resolve()));
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const putAgent = async (key: string, body: Record<string, unknown>) =>
+    camel.agents.upsert(key, body as never);
+
+  it("exposes only direct tools to the model while auto-enabling codemode and keeping tool-less agents empty", async () => {
+    // Pure tool-less agent with history opted out receives zero tools and no <codemode> section.
+    const toolless = await putAgent("pure-toolless", {
+      model: "anthropic/claude-haiku-5-5",
+      builtins: [],
+      history: { enabled: false },
+    });
+    const before = modelBodies.length;
+    const res = await toolless.run("hello");
+    assert.equal(res.status, "completed");
+    assert.equal(modelBodies.length, before + 1);
+    assert.deepEqual(toolNamesOf(modelBodies.at(-1)!), []);
+    assert.doesNotMatch(systemTextOf(modelBodies.at(-1)!), /<codemode>/);
+
+    // Agent with builtin suites, all 4 custom tool shapes, and MCP server:
+    // model sees ONLY DIRECT_MODEL_TOOL_NAMES + parking custom tools (no grep_files/list_files/spawn_agent/send_message/sync_crm/web_fetch/history_*/MCP/tool_search).
+    const full = await putAgent("policy-check", {
+      model: "anthropic/claude-haiku-5-5",
+      builtins: ["files", "bash", "web_search", "web_fetch", "human", "delegate"],
+      tools: [
+        {
+          name: "lookup_ticket",
+          description: "Client ticket lookup",
+          client: true,
+          parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+        },
+        {
+          name: "sync_crm",
+          description: "Synchronous CRM webhook",
+          url: `${fakeUrl}/sync-hook`,
+          parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+        },
+        {
+          name: "async_job",
+          description: "Async callback webhook",
+          url: `${fakeUrl}/async-hook`,
+          async: true,
+          parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+        },
+        {
+          name: "ws_ping",
+          description: "WebSocket client tool",
+          parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+        },
+      ],
+      mcpServers: [{ name: "crm", url: mcpUrl }],
+    });
+    const beforeFull = modelBodies.length;
+    const fullRun = await full.run("check tools");
+    assert.equal(fullRun.status, "completed");
+    const fullReq = modelBodies[beforeFull]!;
+    assert.deepEqual(toolNamesOf(fullReq), [
+      "ask_human",
+      "async_job",
+      "bash",
+      "codemode",
+      "delegate",
+      "edit",
+      "lookup_ticket",
+      "read",
+      "wait_agent",
+      "web_search",
+      "write",
+      "ws_ping",
+    ]);
+    const sys = systemTextOf(fullReq);
+    assert.match(sys, /<codemode>/);
+    for (const callable of [
+      "grep_files",
+      "list_files",
+      "delete_file",
+      "web_fetch",
+      "spawn_agent",
+      "send_message",
+      "sync_crm",
+      "history_search",
+      "delegate",
+      "lookup_ticket",
+      "async_job",
+      "ws_ping",
+    ]) {
+      assert.match(sys, new RegExp(`### \`${callable}\``), `missing ${callable} in <codemode>`);
+    }
+    assert.match(sys, /^## mcp$/m);
+  });
+
+  it("wraps mock-provider codemode-only directives, persists codemode_nested_calls, and hydrates getHistory()", async () => {
+    const agent = await putAgent("mock-nested-hist", {
+      model: "mock/echo",
+      builtins: ["web_search"],
+      mcpServers: [{ name: "crm", url: mcpUrl }],
+    });
+
+    // Disabled codemode-only tool (`delete_file` when files builtin is off) is NOT wrapped into codemode.
+    const disabledRun = await agent.run('[CALL:delete_file {"path":"secret.txt"}]');
+    assert.equal(disabledRun.status, "completed");
+    assert.deepEqual(disabledRun.toolCalls, []);
+
+    // Enabled codemode-only tool (`history_list`, `crm__lookup`) IS wrapped into codemode by mock-provider.
+    const nestedRun = await agent.run('[CALL:crm__lookup {"id":"hist-1"}]');
+    assert.equal(nestedRun.status, "completed");
+    assert.ok(
+      nestedRun.toolCalls.some((t) => t.name === "codemode"),
+      `expected codemode tool call in ${JSON.stringify(nestedRun.toolCalls)}`,
+    );
+
+    const histRes = await fetch(`${baseUrl}/v2/agents/${agent.key}/history`, {
+      headers: { authorization: `Bearer ${tenantKey}` },
+    });
+    assert.equal(histRes.status, 200);
+    const hist = (await histRes.json()) as {
+      messages: Array<{
+        role: string;
+        content: {
+          toolCalls?: Array<{ id: string; name: string; nestedCalls?: Array<{ name: string; status: string; isError?: boolean; text?: string }> }>;
+          toolName?: string;
+          nestedCalls?: Array<{ name: string; status: string }>;
+        };
+      }>;
+    };
+    const cmAssistant = hist.messages.find((m) => m.role === "assistant" && m.content.toolCalls?.some((c) => c.name === "codemode"));
+    assert.ok(cmAssistant, JSON.stringify(hist.messages));
+    const cmCall = cmAssistant.content.toolCalls!.find((c) => c.name === "codemode")!;
+    assert.equal(cmCall.nestedCalls?.length, 1);
+    assert.equal(cmCall.nestedCalls![0]!.name, "crm__lookup");
+    assert.equal(cmCall.nestedCalls![0]!.status, "done");
+
+    const cmToolMsg = hist.messages.find((m) => m.role === "tool" && m.content.toolName === "codemode");
+    assert.ok(cmToolMsg, "outer codemode tool message present");
+    assert.equal(cmToolMsg.content.nestedCalls?.length, 1);
+    assert.equal(cmToolMsg.content.nestedCalls![0]!.name, "crm__lookup");
+  });
+
+  it("projects nested custom, approval-gated (allow & deny), and MCP calls into Anthropic Managed Agents replay & live SSE", async () => {
+    const env = await cma.beta.environments.create({
+      name: "cma-codemode-env",
+      config: { type: "cloud", networking: { type: "unrestricted" } },
+    });
+    const agent = await cma.beta.agents.create({
+      name: "cma-nested-agent",
+      model: "claude-haiku-5-5",
+      system: "Be concise.",
+      tools: [
+        {
+          type: "custom",
+          name: "lookup_ticket",
+          description: "Look up a support ticket",
+          input_schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+        },
+        {
+          type: "agent_toolset_20260401",
+          default_config: { enabled: false },
+          configs: [{ name: "web_search", enabled: true, permission_policy: { type: "always_ask" } }],
+        } as never,
+        {
+          type: "mcp_toolset",
+          mcp_server_name: "crm",
+          default_config: { permission_policy: { type: "always_allow" } },
+        } as never,
+      ],
+      mcp_servers: [{ type: "url", name: "crm", url: mcpUrl }],
+    });
+    const session = await cma.beta.sessions.create({ agent: agent.id, environment_id: env.id });
+
+    // Turn 1: nested custom tool inside codemode pauses -> user.custom_tool_result resumes -> answer.
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: 'return await tools.lookup_ticket({ id: "T-42" });' } }],
+      [{ type: "text", text: "Ticket T-42 resolved." }],
+    );
+    let stream = await cma.beta.sessions.events.stream(session.id);
+    await cma.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.message", content: [{ type: "text", text: "Check ticket T-42" }] }],
+    });
+    const t1Pause = await readUntilIdle(stream as never, (ev) => stopReasonOf(ev) === "requires_action");
+    const customUse = t1Pause.find((e) => e.type === "agent.custom_tool_use") as { id: string; name: string; input: unknown } | undefined;
+    assert.ok(customUse, `expected agent.custom_tool_use, got ${JSON.stringify(t1Pause.map((e) => e.type))}`);
+    assert.equal(customUse.name, "lookup_ticket");
+    assert.deepEqual(customUse.input, { id: "T-42" });
+    assert.ok(!t1Pause.some((e) => e.name === "codemode"), "codemode wrapper must not appear when nested tools ran");
+
+    stream = await cma.beta.sessions.events.stream(session.id);
+    await cma.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.custom_tool_result", custom_tool_use_id: customUse.id, content: [{ type: "text", text: "priority-high" }] }],
+    });
+    const t1Done = await readUntilIdle(stream as never, (ev) => stopReasonOf(ev) === "end_turn");
+    assert.ok(t1Done.some((e) => e.type === "user.custom_tool_result" && e.custom_tool_use_id === customUse.id));
+
+    // Turn 2: nested MCP + nested approval tool (allowed).
+    scriptedReplies.push(
+      [
+        {
+          type: "tool_use",
+          name: "codemode",
+          input: {
+            code: 'const crm = await tools.crm__lookup({ id: "acc-7" }); const ws = await tools.web_search({ query: "codemode" }); return { crm, ws };',
+          },
+        },
+      ],
+      [{ type: "text", text: "Search and CRM complete." }],
+    );
+    stream = await cma.beta.sessions.events.stream(session.id);
+    await cma.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.message", content: [{ type: "text", text: "CRM + Search allow" }] }],
+    });
+    const t2Pause = await readUntilIdle(stream as never, (ev) => stopReasonOf(ev) === "requires_action");
+    assert.ok(
+      t2Pause.some((e) => e.type === "agent.mcp_tool_use" && e.name === "lookup" && e.mcp_server_name === "crm"),
+      `expected agent.mcp_tool_use in ${JSON.stringify(t2Pause)}`,
+    );
+    assert.ok(t2Pause.some((e) => e.type === "agent.mcp_tool_result"));
+    const searchUse = t2Pause.find((e) => e.type === "agent.tool_use" && e.name === "web_search") as { id: string } | undefined;
+    assert.ok(searchUse, `expected web_search tool_use: ${JSON.stringify(t2Pause)}`);
+
+    stream = await cma.beta.sessions.events.stream(session.id);
+    await cma.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.tool_confirmation", tool_use_id: searchUse.id, result: "allow" }],
+    });
+    const t2Done = await readUntilIdle(stream as never, (ev) => stopReasonOf(ev) === "end_turn");
+    const allowConfIdx = t2Done.findIndex((e) => e.type === "user.tool_confirmation" && e.tool_use_id === searchUse.id);
+    const allowResIdx = t2Done.findIndex((e) => e.type === "agent.tool_result" && e.tool_use_id === searchUse.id);
+    assert.ok(allowConfIdx >= 0 && allowResIdx > allowConfIdx, "confirmation precedes tool result in live SSE");
+    assert.equal((t2Done[allowResIdx] as { is_error?: boolean }).is_error, false);
+    assert.ok(exaQueries.includes("codemode"));
+
+    // Turn 3: nested approval tool (denied).
+    scriptedReplies.push(
+      [
+        {
+          type: "tool_use",
+          name: "codemode",
+          input: { code: 'try { return await tools.web_search({ query: "blocked" }); } catch (e) { return { err: String(e) }; }' },
+        },
+      ],
+      [{ type: "text", text: "Search was denied." }],
+    );
+    stream = await cma.beta.sessions.events.stream(session.id);
+    await cma.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.message", content: [{ type: "text", text: "Search deny" }] }],
+    });
+    const t3Pause = await readUntilIdle(stream as never, (ev) => stopReasonOf(ev) === "requires_action");
+    const denyUse = t3Pause.find((e) => e.type === "agent.tool_use" && e.name === "web_search") as { id: string } | undefined;
+    assert.ok(denyUse);
+
+    stream = await cma.beta.sessions.events.stream(session.id);
+    await cma.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.tool_confirmation", tool_use_id: denyUse.id, result: "deny", deny_message: "no search right now" }],
+    });
+    const t3Done = await readUntilIdle(stream as never, (ev) => stopReasonOf(ev) === "end_turn");
+    const denyRes = t3Done.find((e) => e.type === "agent.tool_result" && e.tool_use_id === denyUse.id) as { is_error?: boolean } | undefined;
+    assert.ok(denyRes && denyRes.is_error === true, "denied nested tool result is is_error=true");
+
+    const listed: StreamEvent[] = [];
+    for await (const ev of cma.beta.sessions.events.list(session.id, { limit: 100 })) listed.push(ev as StreamEvent);
+    for (const chunk of [t1Pause, t1Done, t2Pause, t2Done, t3Pause, t3Done]) {
+      assertStreamMatchesHistory(chunk, listed);
+    }
+    assert.ok(!listed.some((e) => (e as { name?: string }).name === "codemode"), "replay omits codemode wrapper");
+    assert.ok(mcpCalls.some((c) => c.name === "lookup"));
+  });
+
+  it("projects nested custom client tools, MCP calls, and delegation into OpenAI Agents items, live SSE, and traces", async () => {
+    const root = await oai.beta.agents.create({
+      model: "anthropic/claude-haiku-5-5",
+      name: "oai-nested-root",
+      instructions: "Use tools carefully.",
+      tools: [
+        {
+          type: "function",
+          name: "lookup_ticket",
+          description: "Client ticket lookup",
+          parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+        },
+        { type: "mcp", server_label: "crm", transport: { type: "http", server_url: mcpUrl } } as never,
+      ],
+      multi_agent: { enabled: true } as never,
+    } as never);
+
+    const session = (await oai.beta.agents.sessions.create({
+      agent_id: root.id,
+      environment: { type: "none" },
+      stream: false,
+    })) as { id: string };
+
+    // Open live SSE stream before starting turn so we verify streaming of nested custom + MCP + delegate.
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/openai/v1/agents/sessions/${session.id}/events`, {
+      headers: { authorization: `Bearer ${tenantKey}` },
+      signal: sseController.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    const sseEvents: Array<{ type: string; [k: string]: unknown }> = [];
+    let sseBuf = "";
+    const readSseUntil = async (pred: () => boolean, ms = 25_000) => {
+      const deadline = Date.now() + ms;
+      while (!pred()) {
+        if (Date.now() > deadline) {
+          throw new Error(`OpenAI SSE timeout; events: ${JSON.stringify(sseEvents.map((e) => ({ type: e.type, item: (e.item as { type?: string } | undefined)?.type })))}`);
+        }
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuf += decoder.decode(value, { stream: true });
+        for (;;) {
+          const sep = sseBuf.indexOf("\n\n");
+          if (sep < 0) break;
+          const block = sseBuf.slice(0, sep);
+          sseBuf = sseBuf.slice(sep + 2);
+          for (const line of block.split("\n")) {
+            if (!line.startsWith("data: ")) continue;
+            const payload = line.slice(6).trim();
+            if (!payload || payload === "[DONE]") continue;
+            sseEvents.push(JSON.parse(payload) as { type: string });
+          }
+        }
+      }
+    };
+
+    try {
+      scriptedReplies.push(
+        [
+          {
+            type: "tool_use",
+            name: "codemode",
+            input: {
+              code: `
+                const crm = await tools.crm__lookup({ id: "acc-oai" });
+                const sub = await tools.delegate({ prompt: "say hi" });
+                const tkt = await tools.lookup_ticket({ id: "OAI-9" });
+                return { crm, sub, tkt };
+              `,
+            },
+          },
+        ],
+        [{ type: "text", text: "Child finished." }],
+        [{ type: "text", text: "All OpenAI nested steps complete." }],
+      );
+
+      await oai.beta.agents.sessions.events.create(session.id, {
+        events: [{ type: "agent.session.input.message", input: [{ role: "user", content: [{ type: "input_text", text: "Run all nested" }] }] }],
+      });
+
+      const waiting = await waitFor(
+        () => oai.beta.agents.sessions.retrieve(session.id),
+        (s) => s.status === "requires_action",
+      );
+      const actions = waiting.required_actions as Array<{ call_id: string; name: string; arguments: Record<string, unknown>; turn_id: string }>;
+      assert.equal(actions.length, 1);
+      assert.equal(actions[0]!.name, "lookup_ticket");
+      assert.deepEqual(actions[0]!.arguments, { id: "OAI-9" });
+
+      await readSseUntil(() => sseEvents.some((e) => e.type === "agent.session.requires_action"));
+
+      await oai.beta.agents.sessions.events.create(session.id, {
+        events: [
+          {
+            type: "agent.session.input.tool_result",
+            call_id: actions[0]!.call_id,
+            turn_id: actions[0]!.turn_id,
+            success: true,
+            output: "ticket-ok",
+          },
+        ],
+      });
+
+      await readSseUntil(() =>
+        sseEvents.some((e) => e.type === "agent.session.turn.completed" && e.turn_id === actions[0]!.turn_id),
+      );
+    } finally {
+      sseController.abort();
+      await reader.cancel().catch(() => {});
+    }
+
+    const sseItemTypes = sseEvents
+      .filter((e) => e.type === "agent.session.turn.item.added" || e.type === "agent.session.turn.item.done")
+      .map((e) => `${e.type}:${String((e.item as { type?: string; name?: string })?.type)}`);
+    assert.ok(sseItemTypes.some((s) => s === "agent.session.turn.item.added:mcp_call"), JSON.stringify(sseItemTypes));
+    assert.ok(sseItemTypes.some((s) => s === "agent.session.turn.item.done:mcp_call"), JSON.stringify(sseItemTypes));
+    assert.ok(sseItemTypes.some((s) => s === "agent.session.turn.item.added:create_subagent_call"), JSON.stringify(sseItemTypes));
+    assert.ok(sseItemTypes.some((s) => s === "agent.session.turn.item.added:function_call"), JSON.stringify(sseItemTypes));
+    assert.ok(sseItemTypes.some((s) => s === "agent.session.turn.item.added:function_call_output"), JSON.stringify(sseItemTypes));
+
+    const items = await oai.beta.agents.sessions.items.list(session.id);
+    const itemTypes = items.data.map((i) => i.type);
+    assert.ok(itemTypes.includes("mcp_call"), JSON.stringify(items.data));
+    assert.ok(itemTypes.includes("create_subagent_call"), JSON.stringify(items.data));
+    assert.ok(itemTypes.includes("agent_message"), JSON.stringify(items.data));
+    assert.ok(itemTypes.includes("function_call"), JSON.stringify(items.data));
+    assert.ok(itemTypes.includes("function_call_output"), JSON.stringify(items.data));
+    assert.ok(!items.data.some((i) => i.type === "mcp_call" && (i as { name?: string }).name === "codemode"));
+
+    const tracesRes = await fetch(`${baseUrl}/openai/v1/agents/sessions/${session.id}/traces`, {
+      headers: { authorization: `Bearer ${tenantKey}` },
+    });
+    assert.equal(tracesRes.status, 200);
+    const traces = (await tracesRes.json()) as {
+      data: Array<{
+        otlp: {
+          resourceSpans: Array<{
+            scopeSpans: Array<{ spans: Array<{ name: string; attributes?: Array<{ key: string; value?: { stringValue?: string } }> }> }>;
+          }>;
+        };
+      }>;
+    };
+    const spans = traces.data[0]!.otlp.resourceSpans[0]!.scopeSpans[0]!.spans;
+    const spanAttrs = (k: string) =>
+      spans.flatMap((s) => (s.attributes ?? []).filter((a) => a.key === k).map((a) => a.value?.stringValue));
+    assert.ok(spanAttrs("gen_ai.tool.type").includes("mcp"), JSON.stringify(spans));
+    assert.ok(spanAttrs("gen_ai.tool.type").includes("function"), JSON.stringify(spans));
+    assert.ok(spanAttrs("openai.agents.agent_type").includes("subagent"), JSON.stringify(spans));
+  });
+});

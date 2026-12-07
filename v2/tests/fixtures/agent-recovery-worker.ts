@@ -1,6 +1,7 @@
 import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
 import { ApiError, toApiErrorResponse, type Env, type RunFile } from "../../worker/src/types.ts";
 export { VoiceCallDO } from "../../worker/src/index.ts";
+export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 
 /**
  * Agent recovery after an eviction (#1444). The TenantDO can act like one from before `createRepo({ forAgent })`,
