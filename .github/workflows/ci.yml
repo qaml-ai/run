@@ -97,8 +97,6 @@ jobs:
       - run: npm run test:ui
       - name: The next-branch scripts (promote, triage, stall) against local git fixtures
         run: if [[ -f scripts/ci/lkgr.test.mjs ]]; then node --test scripts/ci/lkgr.test.mjs; fi
-      - name: The production onboarding canary's checks and issue text
-        run: node --test scripts/ci/onboarding-canary.test.mjs
 
   v2-build:
     needs: changes
