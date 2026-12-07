@@ -23,9 +23,21 @@ Every dream — whether triggered by idle dreaming, `POST /v2/agents/:id/dream`,
 
 The branch ref (`refs/dreams/<dreamId>`), `baseCommit`, `dreamHead`, and `mergeCommit` remain as an audit trail alongside the store's memory versions.
 
-## Durability and billing
+## Durability, unread work, and billing
 
-Dream jobs execute as checkpointed `AgentDO` alarm jobs (`dream_jobs` and `dream_chunks` in SQLite) — never inside Worker or DO `waitUntil`. Each pass processes up to 8 chunks (`DREAM_MAX_CHUNKS = 8`, a wall-clock bound per pass; remaining history or notes continue from the watermark on the next pass). Each chunk records its usage synchronously into the `AgentDO` settlement outbox with deterministic `refId` `dream:<dreamId>:<chunkIndex>` (`kind: "dream"`, `responseCount: 0`) and pre-arms the retry alarm before delivery.
+Dream jobs execute as checkpointed `AgentDO` alarm jobs (`dream_jobs` and `dream_chunks` in SQLite) — never inside Worker or DO `waitUntil`. Each pass processes up to 8 chunks (`DREAM_MAX_CHUNKS = 8`, a wall-clock bound per pass) and may also stop early once `budgetUsd` is reached. Because `budgetUsd` is checked after a chunk commits, every pass always completes and merges at least 1 chunk (making forward progress even if a single chunk costs more than `budgetUsd`).
+
+Watermarks (`dream_consolidated_through` and `core.dream_watermark`) are computed per chunk and advance **only** through chunks that actually merged into the target store. Failed or cancelled dreams advance nothing. When unread work remains, the job completes with:
+
+- `remaining: true`
+- `stopReason`: `"completed"` | `"budget"` | `"chunk_cap"`
+- `unprocessedChunks`: number of planned/overflow chunks left unread
+- `unreadSessions`: number of distinct source sessions/agents with unread turns
+- `unreadNotes`: number of source memory-store notes left unread
+
+These fields appear on `GET /v2/dreams/:dreamId`, the `POST /v2/agents/:id/dream` response, and the `dream_completed` event (and thinly as snake_case on the Managed Agents `/anthropic/v1/dreams` view). For idle dreaming (`agent_idle`), `last_dreamed_seq` advances only to the merged watermark rather than the latest message seq; when `remaining` is `true`, the agent arms a cooldown of `idleSeconds` before queueing the follow-up pass so unread work is picked up automatically without a tight loop.
+
+Each chunk records its usage synchronously into the `AgentDO` settlement outbox with deterministic `refId` `dream:<dreamId>:<chunkIndex>` (`kind: "dream"`, `responseCount: 0`), persists the model response alongside `status = 'billed'` before the branch write so mid-chunk restarts neither skip a chunk nor double-bill, and pre-arms the retry alarm before delivery.
 
 ## Triggering dreams
 
@@ -55,7 +67,7 @@ curl -X POST https://run.camelai.com/v2/agents/my-agent/dream \
   -H "Authorization: Bearer $CAMELRUN_API_KEY"
 ```
 
-Returns `{ ok, path, commit, summary, chunks, consolidatedThrough, remaining, dreamId, storeId }`.
+Returns `{ ok, path, commit, summary, chunks, consolidatedThrough, remaining, unprocessedChunks, unreadSessions, unreadNotes, stopReason, dreamId, storeId }`.
 
 ### Explicit dream jobs (`/v2/dreams`)
 

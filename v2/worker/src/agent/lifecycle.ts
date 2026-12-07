@@ -154,10 +154,22 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
         ? { compactThresholdTokens: existing.compactThresholdTokens }
         : {}),
     ...(resolvedCompactOnIdle ? { compactOnIdle: resolvedCompactOnIdle } : {}),
-    dreaming: {
-      enabled: incoming.dreaming?.enabled ?? existing?.dreaming.enabled ?? false,
-      idleSeconds: incoming.dreaming?.idleSeconds ?? existing?.dreaming.idleSeconds ?? 3600,
-    },
+    dreaming: (() => {
+      const instructions =
+        incoming.dreaming?.instructions !== undefined
+          ? incoming.dreaming.instructions
+          : existing?.dreaming.instructions;
+      const budgetUsd =
+        incoming.dreaming?.budgetUsd !== undefined
+          ? incoming.dreaming.budgetUsd
+          : existing?.dreaming.budgetUsd;
+      return {
+        enabled: incoming.dreaming?.enabled ?? existing?.dreaming.enabled ?? false,
+        idleSeconds: incoming.dreaming?.idleSeconds ?? existing?.dreaming.idleSeconds ?? 3600,
+        ...(typeof instructions === "string" && instructions.trim() ? { instructions } : {}),
+        ...(typeof budgetUsd === "number" && Number.isFinite(budgetUsd) && budgetUsd > 0 ? { budgetUsd } : {}),
+      };
+    })(),
     // The history tools are on unless opted out: only `{ enabled: false }` is stored.
     ...((() => {
       const h = incoming.history !== undefined ? normalizeHistoryConfig(incoming.history) : existing?.history;

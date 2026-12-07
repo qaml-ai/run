@@ -10,7 +10,7 @@ import { SLOT_RELEASE_JOB_FN } from "../pi/agent-engine.ts";
 import { VM_ACTIVE_IDLE_KEY } from "../pi/engine-extensions.ts";
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "../pi/harness-host.ts";
 import { deliverDueSettlements, closeRunAgentSegmentSql, reconcileUnsettledRuns, settlementDueAt } from "../pi/settlement-outbox.ts";
-import { DREAM_SETTLEMENT_JOB, DREAM_SETTLEMENT_JOB_FN, DREAM_STEP_JOB_FN, drainDreamRunnerSettlements, runDreamStepJob, startIdleAgentDream } from "./dreams.ts";
+import { DREAM_SETTLEMENT_JOB, DREAM_SETTLEMENT_JOB_FN, DREAM_STEP_JOB_FN, drainDreamRunnerSettlements, hasActiveDreamJob, readDreamIdleCooldownUntil, runDreamStepJob, startIdleAgentDream } from "./dreams.ts";
 import { computeNextScheduleDue } from "../schedules.ts";
 import { readAlarmSources } from "./alarm-sources.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
@@ -148,10 +148,11 @@ export async function nextPeriodicWorkAt(
     candidates.push((Math.floor(now / RUN_WATCH_INTERVAL_MS) + 1) * RUN_WATCH_INTERVAL_MS);
   }
 
-  if (cfg.dreaming?.enabled && cfg.dreaming.idleSeconds > 0 && !t.activeRunId) {
+  if (cfg.dreaming?.enabled && cfg.dreaming.idleSeconds > 0 && !t.activeRunId && !hasActiveDreamJob(sql)) {
     const latest = await t.ensurePiEngine().getLatestMessageMeta();
     if (latest && latest.seq > t.lastDreamedSeq && !hasCurrentMaintenanceJob(t, "camelrun:dream", latest.seq, now)) {
-      candidates.push(latest.createdAt + cfg.dreaming.idleSeconds * 1000);
+      const cooldownUntil = readDreamIdleCooldownUntil(t);
+      candidates.push(Math.max(latest.createdAt + cfg.dreaming.idleSeconds * 1000, cooldownUntil));
     }
   }
 
@@ -661,15 +662,19 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
     }
 
     // 4. Idle dreaming consolidation
-    if (cfg.dreaming?.enabled && !t.activeRunId) {
+    if (cfg.dreaming?.enabled && !t.activeRunId && !hasActiveDreamJob(t.ctx.storage.sql)) {
       const latestMsg = await t.ensurePiEngine().getLatestMessageMeta();
+      const cooldownUntil = readDreamIdleCooldownUntil(t);
+      const dreamDueAt = latestMsg
+        ? Math.max(latestMsg.createdAt + cfg.dreaming.idleSeconds * 1000, cooldownUntil)
+        : Number.POSITIVE_INFINITY;
       if (
         latestMsg &&
         latestMsg.seq > t.lastDreamedSeq &&
-        now - latestMsg.createdAt >= cfg.dreaming.idleSeconds * 1000 &&
+        now >= dreamDueAt &&
         !hasCurrentMaintenanceJob(t, "camelrun:dream", latestMsg.seq, now)
       ) {
-        // The marker advances inside the job, only on success.
+        // The marker advances inside the job, only on success and only through actually merged chunks.
         await pushMaintenanceJob(t, "camelrun:dream", "camelrun_dream", { latestSeq: latestMsg.seq });
         if (stopping()) return;
       }

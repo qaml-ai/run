@@ -57,6 +57,8 @@ export interface DreamCtx {
 
 export type DreamStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
 
+export type DreamStopReason = "completed" | "budget" | "chunk_cap";
+
 export type DreamTrigger = "job" | "agent_manual" | "agent_idle";
 
 export type DreamInput =
@@ -97,6 +99,10 @@ export interface CoreDreamJob {
   mergeCommit: string | null;
   chunks: number;
   remaining: boolean;
+  unprocessedChunks: number;
+  unreadSessions: number;
+  unreadNotes: number;
+  stopReason: DreamStopReason | null;
   consolidatedThrough: Record<string, string | number>;
   usage: DreamUsage;
   error: DreamErrorInfo | null;
@@ -436,6 +442,10 @@ export async function createDream(
     mergeCommit: null,
     chunks: 0,
     remaining: false,
+    unprocessedChunks: 0,
+    unreadSessions: 0,
+    unreadNotes: 0,
+    stopReason: null,
     consolidatedThrough: {},
     usage: emptyDreamUsage(),
     error: null,
