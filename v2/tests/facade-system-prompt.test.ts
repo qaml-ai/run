@@ -319,7 +319,9 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     assert.ok(system!.endsWith(`\n</codemode>\n\n${HISTORY_PROMPT_LINE}\n\n<instructions>\n${SYSTEM}\n</instructions>`), system);
     // The codemode section lists the tools a script can call and the mcp and history namespaces; none of the
     // namespaces of tools this agent does not have.
-    for (const tool of ["web_search", "web_fetch", "ask_human"]) assert.match(system!, new RegExp(`^### \`${tool}\``, "m"), tool);
+    for (const tool of ["web_search", "web_fetch"]) assert.match(system!, new RegExp(`^### \`${tool}\``, "m"), tool);
+    // ask_human is model-only (not callable inside codemode) until codemode can park and resume.
+    assert.doesNotMatch(system!, /^### `ask_human`/m);
     assertHistoryInCodemode(system);
     assert.match(system!, /^## mcp\nRemote Model Context Protocol \(MCP\) tools$/m);
     for (const ns of ["browser", "coding", "delegate", "repo", "skills"]) assert.doesNotMatch(system!, new RegExp(`^## ${ns}$`, "m"), ns);

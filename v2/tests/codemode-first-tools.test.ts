@@ -110,8 +110,8 @@ describe("codemode-first unit invariants", () => {
     );
   });
 
-  it("removes the default 30s codemode wall-clock timeout while capping explicit // @options timeout_ms", async () => {
-    assert.equal(DEFAULT_CODEMODE_TIMEOUT_MS, Number.POSITIVE_INFINITY);
+  it("caps a script at 15 min by default and caps explicit // @options timeout_ms", async () => {
+    assert.equal(DEFAULT_CODEMODE_TIMEOUT_MS, 15 * 60_000);
     const ext = createCodemodeAttachmentsExtension({
       tenantId: "t-1",
       store: memoryAttachmentStore(),
