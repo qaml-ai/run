@@ -1,7 +1,10 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { AlertTriangle, Bot, Copy, Globe, Info, Mail, MessageSquare, Plus, Send, Trash2, Webhook } from "lucide-react";
+import { AlertTriangle, Bot, Clock, Copy, Globe, Info, Mail, MessageSquare, Plus, Send, Trash2, Webhook } from "lucide-react";
 import { Advanced } from "@/components/advanced";
+import { Address, AuthMessage, RetryButton, TextLink } from "@/components/auth-message";
 import { PIXEL_STYLE } from "@/components/brand";
+import { PasswordInput } from "@/components/password-input";
+import { SendLinkButton } from "@/components/verify-email";
 import { LineLabel } from "@/components/charts";
 import { CodeBlock, ConfirmButton, EmptyState, ErrorAlert, Stats } from "@/components/common";
 import { DocsLink, InfoTip } from "@/components/info-tip";
@@ -91,6 +94,7 @@ export function DevGallery() {
           <CodeSection />
           <ToolSection />
           <AlertSection />
+          <AccountEmailSection />
           <DisclosureSection />
           <OverlaySection />
         </div>
@@ -758,6 +762,61 @@ function AlertSection() {
         </Alert>
         <ErrorAlert error="The agent name is already taken." className="mb-0" />
       </div>
+    </Section>
+  );
+}
+
+function AccountEmailSection() {
+  const noop = () => undefined;
+  return (
+    <Section
+      id="account-email"
+      title="Account email"
+      note="Pages from an email (verify, reset) are AuthMessages on the sign-in layout, anchored high: an icon square, a headline that takes focus, one or two sentences, full-width actions, a quiet footer link. An address stays whole on its line. A wait counts down in the button. The verify notice is an Alert with Send link and a ghost Dismiss."
+    >
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Specimen className="flex justify-center">
+          <div className="w-full max-w-sm">
+            <AuthMessage
+              icon={<Clock />}
+              title="This link has expired"
+              focus={false}
+              actions={<Button size="lg" className="w-full">Send a new link</Button>}
+              footer={<TextLink onClick={noop}>Back to sign in</TextLink>}
+            >
+              <p>Reset links work for 30 minutes. Send yourself a new one.</p>
+            </AuthMessage>
+          </div>
+        </Specimen>
+        <Specimen className="flex flex-col gap-5">
+          <div className="grid gap-1.5">
+            <Label htmlFor="gallery-new-password">New password</Label>
+            <PasswordInput id="gallery-new-password" autoComplete="off" />
+            <p className="text-muted-foreground text-xs/4">At least 8 characters.</p>
+          </div>
+          <div>
+            <Caption>Waiting out a limit</Caption>
+            <RetryButton wait={240} onRetry={noop} />
+          </div>
+          <div>
+            <Caption>Send link, Sent, Resend in 42s</Caption>
+            <div className="flex flex-wrap gap-2">
+              <SendLinkButton state={{ kind: "idle" }} wait={0} first onClick={noop} />
+              <SendLinkButton state={{ kind: "sent", email: "maya@example.com" }} wait={42} first={false} onClick={noop} />
+              <SendLinkButton state={{ kind: "limited", seconds: 42 }} wait={42} first={false} onClick={noop} />
+            </div>
+          </div>
+        </Specimen>
+      </div>
+      <Alert className="mt-6">
+        <Mail />
+        <AlertTitle>Verify your email</AlertTitle>
+        <AlertDescription>Open the link we sent to <Address trail=".">maya@example.com</Address></AlertDescription>
+        <AlertAction>
+          <SendLinkButton state={{ kind: "idle" }} wait={0} first={false} onClick={noop} />
+          <Button size="sm" variant="ghost">Dismiss</Button>
+        </AlertAction>
+      </Alert>
     </Section>
   );
 }

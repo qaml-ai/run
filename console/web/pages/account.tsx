@@ -9,6 +9,7 @@ import { GoogleMark } from "@/components/brand";
 import { SettingsRow, SettingsRows, SettingsSection, SettingsSections } from "@/components/settings-section";
 import { LinkPreviousAccount, LinkPreviousAccountResult } from "@/components/v1-migration";
 import { StatusBadge } from "@/components/status";
+import { EmailVerification } from "@/components/verify-email";
 import { api, canonicalApiOrigin, type Me } from "@/lib/api";
 import { Link } from "@/lib/router";
 import { planLabel } from "@/lib/status";
@@ -67,6 +68,8 @@ export function AccountPage({ me }: { me: Me }) {
               <SettingsRow label={me.email ? "Email" : "GitHub"}>
                 <span className="break-all">{address}</span>
                 {via && <span className="text-muted-foreground inline-flex items-center gap-1.5">{via.icon}{via.label}</span>}
+                {/* A password account's address: Verified, or Not verified with Send link. */}
+                {me.email && <EmailVerification me={me} />}
               </SettingsRow>
             )}
             {/* The plan's limits and the credit live on Billing; this row is the way there. */}

@@ -27,7 +27,7 @@ function loadTurnstile(): Promise<TurnstileApi> {
 
 export function Turnstile({ siteKey, action, onToken, resetKey = 0 }: {
   siteKey?: string | null;
-  action: "signup" | "signin";
+  action: "signup" | "signin" | "password_reset";
   onToken: (token: string) => void;
   resetKey?: number;
 }) {
