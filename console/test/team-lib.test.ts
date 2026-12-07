@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { inviteRoom } from "../web/components/team-invite";
-import { expiryLabel, isAdmin, isEmail, joinWords, roleOf, splitEmails, teamLabel, teamNameError } from "../web/lib/team";
+import {
+  expiryLabel, isAdmin, isEmail, joinWords, namedAfter, removeMember, roleOf, setRole, splitEmails, teamLabel, teamNameError, teamsOn,
+} from "../web/lib/team";
 import { TEAM_NOW, pendingInvite, teamFixture, teamMe } from "./team-fixtures";
 
 describe("team helpers", () => {
@@ -69,6 +71,80 @@ describe("team helpers", () => {
     expect(roleOf(teamMe("member"))).toBe("member");
     expect(isAdmin(teamMe("member"))).toBe(false);
     expect(isAdmin(teamMe("admin"))).toBe(true);
+  });
+
+  it("enables teams when the session names an active team", () => {
+    expect(teamsOn({})).toBe(false);
+    expect(teamsOn(teamMe("member"))).toBe(true);
+  });
+
+  it.each([
+    ["  maya OKAFOR ", "Maya Okafor", true],
+    ["Maya", "maya okafor", true],
+    ["mokafor", "MOKAFOR@example.com", true],
+    ["Northwind", "Maya Okafor", false],
+    ["May", "Maya Okafor", false],
+    ["", "Maya Okafor", false],
+    [null, "Maya Okafor", false],
+    ["Maya", undefined, false],
+  ] as const)("matches the team name %j against the person %j as %s", (team, person, matches) => {
+    expect(namedAfter(team, person)).toBe(matches);
+  });
+});
+
+describe("team member changes", () => {
+  const path = "/console/v2/team/members/acct_sam";
+  const pending = () => Response.json({ error: { code: "team_change_pending", message: "Team change pending" } }, { status: 503 });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("retries a role change twice and returns the updated member", async () => {
+    vi.useFakeTimers();
+    const member = { ...teamFixture().members.find(person => person.accountId === "acct_sam")!, role: "admin" };
+    const fetch = vi.fn().mockImplementationOnce(pending).mockImplementationOnce(pending)
+      .mockResolvedValueOnce(Response.json({ member }));
+    vi.stubGlobal("fetch", fetch);
+
+    const change = setRole("acct_sam", "admin");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(800);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    await expect(change).resolves.toEqual({ member });
+    expect(fetch.mock.calls).toEqual(Array.from({ length: 3 }, () => [path, expect.objectContaining({
+      method: "PATCH", body: JSON.stringify({ role: "admin" }),
+    })]));
+  });
+
+  it("retries removal at most twice and keeps revokeKeys on each request", async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn(pending);
+    vi.stubGlobal("fetch", fetch);
+
+    const change = expect(removeMember("acct_sam", { revokeKeys: true })).rejects.toMatchObject({
+      status: 503, code: "team_change_pending",
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(800);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_600);
+    await change;
+    expect(fetch.mock.calls).toEqual(Array.from({ length: 3 }, () => [
+      `${path}?revokeKeys=true`, expect.objectContaining({ method: "DELETE" }),
+    ]));
+  });
+
+  it("surfaces a 503 with a different error code immediately", async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn(async () => Response.json({ error: { code: "unavailable" } }, { status: 503 }));
+    vi.stubGlobal("fetch", fetch);
+
+    await expect(removeMember("acct_sam")).rejects.toMatchObject({ status: 503, code: "unavailable" });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(path, expect.objectContaining({ method: "DELETE" }));
   });
 });
 

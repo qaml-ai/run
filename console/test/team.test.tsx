@@ -2,18 +2,36 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AccountMenu } from "../web/components/account-menu";
+import type { ApiToken } from "../web/lib/api";
 import type { InviteResult, Team, TeamSummary } from "../web/lib/team";
 import { TeamPage } from "../web/pages/team";
-import { TEAM_NOW, pendingInvite, teamFixture, teamMe } from "./team-fixtures";
+import { TEAM_NOW, pendingInvite, samKey, teamFixture, teamMe } from "./team-fixtures";
 
 const TEAM_URL = "/console/v2/team";
 const memberUrl = `${TEAM_URL}/members/acct_sam`;
 const inviteUrl = `${TEAM_URL}/invites/${pendingInvite.id}`;
+const tokensUrl = "/console/v2/tokens";
 
-function renderTeam(team: Team, inviteResult?: InviteResult) {
+function renderTeam(team: Team, { inviteResult, tokens = [], failFirstLoad = false }: {
+  inviteResult?: InviteResult;
+  tokens?: ApiToken[];
+  failFirstLoad?: boolean;
+} = {}) {
   let current = team;
+  let loadFailed = false;
   const fetch = vi.fn(async (path: string, init: RequestInit) => {
-    if (path === TEAM_URL && init.method === "GET") return Response.json(current);
+    if (path === TEAM_URL && init.method === "GET") {
+      if (failFirstLoad && !loadFailed) {
+        loadFailed = true;
+        return Response.json({ error: "Team service unavailable" }, { status: 503 });
+      }
+      return Response.json(current);
+    }
+    if (path === TEAM_URL && init.method === "PATCH") {
+      current = { ...current, team: { ...current.team, name: JSON.parse(String(init.body)).name } };
+      return Response.json({ team: current.team });
+    }
+    if (path === tokensUrl && init.method === "GET") return Response.json({ tokens });
     if (path === `${TEAM_URL}/invites` && init.method === "POST" && inviteResult) {
       current = { ...current, invites: [...current.invites, ...inviteResult.invites] };
       return Response.json(inviteResult);
@@ -22,7 +40,7 @@ function renderTeam(team: Team, inviteResult?: InviteResult) {
       current = { ...current, invites: current.invites.filter(invite => invite.id !== pendingInvite.id) };
       return new Response(null, { status: 204 });
     }
-    if (path === memberUrl && init.method === "DELETE") {
+    if ((path === memberUrl || path === `${memberUrl}?revokeKeys=true`) && init.method === "DELETE") {
       current = { ...current, members: current.members.filter(member => member.accountId !== "acct_sam") };
       return new Response(null, { status: 204 });
     }
@@ -30,13 +48,19 @@ function renderTeam(team: Team, inviteResult?: InviteResult) {
   });
   vi.stubGlobal("fetch", fetch);
   const user = userEvent.setup();
-  render(<TeamPage me={teamMe(team.you.role)} />);
+  render(<TeamPage me={teamMe(team.you?.role ?? "admin")} />);
   return { fetch, user };
 }
 
-async function openInvites(user: ReturnType<typeof userEvent.setup>) {
+async function openInvites(user: ReturnType<typeof userEvent.setup>, title = "Invite people to Northwind") {
   await user.click(await screen.findByRole("button", { name: "Invite people" }));
-  return within(await screen.findByRole("dialog", { name: "Invite people to Northwind" }));
+  return within(await screen.findByRole("dialog", { name: title }));
+}
+
+async function openRemoval(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole("button", { name: "Actions for Sam Lee" }));
+  await user.click(await screen.findByRole("menuitem", { name: /^Remove from team/ }));
+  return within(await screen.findByRole("alertdialog", { name: "Remove Sam Lee?" }));
 }
 
 afterEach(() => {
@@ -48,25 +72,46 @@ describe("Team settings", () => {
   beforeEach(() => vi.useFakeTimers({ now: TEAM_NOW, toFake: ["Date"] }));
   afterEach(() => vi.useRealTimers());
 
-  it("shows people, open invites and invite controls to an admin", async () => {
-    const { fetch } = renderTeam(teamFixture());
+  it("shows admin controls from the session when the team response has no current member", async () => {
+    const { fetch } = renderTeam({ ...teamFixture(), you: null });
     const people = within(await screen.findByRole("region", { name: "People" }));
     expect(fetch).toHaveBeenCalledWith(TEAM_URL, expect.objectContaining({ method: "GET" }));
     expect(people.getByRole("row", { name: /Maya Okafor \(you\)/ })).toBeTruthy();
     expect(people.getByRole("row", { name: /Sam Lee/ })).toBeTruthy();
     const invites = within(screen.getByRole("region", { name: "Invites" }));
     expect(invites.getByRole("row", { name: /taylor@example\.com.*Emailed/ })).toBeTruthy();
-    expect(invites.getByRole("button", { name: "Copy invite link for taylor@example.com" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Invite people" })).toBeTruthy();
   });
 
-  it("names the admins a member can ask and hides admin actions", async () => {
+  it("names the admins a member can ask and hides invites and admin actions", async () => {
     renderTeam(teamFixture("member"));
     expect(await screen.findByText("Admins manage people and billing. To invite someone, ask Maya Okafor or Jo Park.")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /^(Invite people|Rename team)$/ })).toBeNull();
+    expect(screen.getByRole("region", { name: "People" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Invites" })).toBeNull();
+    expect(screen.queryByText(pendingInvite.email)).toBeNull();
+    expect(screen.queryByRole("region", { name: "Name" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Invite people" })).toBeNull();
     expect(screen.queryByRole("button", { name: /Actions for (Maya Okafor|Jo Park|the invite)/ })).toBeNull();
-    expect(screen.queryByRole("button", { name: /Copy invite link/ })).toBeNull();
     expect(screen.getByRole("button", { name: "Actions for Sam Lee" })).toBeTruthy();
+  });
+
+  it("opens Rename from the Name section", async () => {
+    const { user } = renderTeam(teamFixture());
+    const name = within(await screen.findByRole("region", { name: "Name" }));
+    expect(name.getByText("Northwind")).toBeTruthy();
+    await user.click(name.getByRole("button", { name: "Rename" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Rename team" }));
+    expect(dialog.getByRole<HTMLInputElement>("textbox", { name: "Team name" }).value).toBe("Northwind");
+  });
+
+  it("puts the retry action in the team load error alert", async () => {
+    const { fetch, user } = renderTeam(teamFixture(), { failFirstLoad: true });
+    const alert = within(await screen.findByRole("alert"));
+    expect(alert.getByText("The team didn't load")).toBeTruthy();
+    expect(alert.getByText("Team service unavailable")).toBeTruthy();
+    await user.click(alert.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("region", { name: "People" })).toBeTruthy();
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it("offers to invite coworkers when the admin is alone", async () => {
@@ -79,43 +124,89 @@ describe("Team settings", () => {
   it("makes chips from typed and pasted addresses and blocks an invalid address", async () => {
     const { fetch, user } = renderTeam(teamFixture());
     const dialog = await openInvites(user);
+    expect(dialog.queryByRole("textbox", { name: "Team name" })).toBeNull();
     const input = dialog.getByLabelText("Email addresses");
     await user.type(input, "pat@example.com{Enter}");
     await user.paste("Alex@example.com; PAT@example.com\ninvalid");
     for (const email of ["pat@example.com", "alex@example.com", "invalid"]) {
       expect(dialog.getByRole("button", { name: `Remove ${email}` })).toBeTruthy();
     }
-    await user.click(dialog.getByRole("button", { name: "Send 2 invites" }));
+    await user.click(dialog.getByRole("button", { name: "Send 3 invites" }));
     expect(dialog.getByRole("alert").textContent).toBe("One address doesn't look right. Fix or remove it.");
     expect(fetch.mock.calls.map(([, init]) => init.method)).toEqual(["GET"]);
   });
 
+  it.each([
+    { scenario: "unnamed team", name: teamFixture().team.id, email: "maya@northwind.dev", prefill: "Northwind" },
+    { scenario: "unnamed team with personal email", name: teamFixture().team.id, email: "maya@gmail.com", prefill: "" },
+    { scenario: "team named after you", name: "Maya", email: "maya@northwind.dev", prefill: "Northwind" },
+    { scenario: "team named after you with personal email", name: "Maya", email: "maya@gmail.com", prefill: "Maya" },
+  ])("offers a team name field for a $scenario", async ({ name, email, prefill }) => {
+    const team = teamFixture();
+    team.team = { ...team.team, name };
+    team.members = team.members.map(member => member.you ? { ...member, email } : member);
+    const { user } = renderTeam(team);
+    const dialog = await openInvites(user, "Invite people");
+    expect(dialog.getByRole<HTMLInputElement>("textbox", { name: "Team name" }).value).toBe(prefill);
+  });
+
+  it.each([
+    { scenario: "keeps the name", edit: undefined, expectedName: undefined },
+    { scenario: "changes the name", edit: "  Atlas  ", expectedName: "Atlas" },
+  ])("offers to name the team on the first invite and $scenario", async ({ edit, expectedName }) => {
+    const team = teamFixture();
+    team.members = team.members.filter(member => member.you);
+    team.invites = [];
+    const { fetch, user } = renderTeam(team, { inviteResult: { invites: [pendingInvite], skipped: [] } });
+    const dialog = await openInvites(user, "Invite people");
+    const name = dialog.getByRole<HTMLInputElement>("textbox", { name: "Team name" });
+    expect(name.value).toBe("Northwind");
+    if (edit) {
+      await user.clear(name);
+      await user.type(name, edit);
+    }
+    await user.type(dialog.getByLabelText("Email addresses"), pendingInvite.email);
+    await user.click(dialog.getByRole("button", { name: "Send invite" }));
+    expect(await screen.findByRole("region", { name: "Invites" })).toBeTruthy();
+
+    const writes = fetch.mock.calls.filter(([, init]) => init.method !== "GET");
+    expect(writes).toEqual([
+      ...(expectedName ? [[TEAM_URL, expect.objectContaining({ method: "PATCH", body: JSON.stringify({ name: expectedName }) })]] : []),
+      [`${TEAM_URL}/invites`, expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ emails: [pendingInvite.email], role: "member" }),
+      })],
+    ]);
+  });
+
   it("posts the selected role and shows each skipped address with its reason", async () => {
     const invite = { ...pendingInvite, id: "inv_pat", email: "pat@example.com", role: "admin" } as const;
-    const { fetch, user } = renderTeam(teamFixture(), {
+    const { fetch, user } = renderTeam(teamFixture(), { inviteResult: {
       invites: [invite],
       skipped: [
         { email: "sam@example.com", reason: "already_member" },
         { email: "taylor@example.com", reason: "already_invited" },
+        { email: "alex@example.com", reason: "limit" },
       ],
-    });
+    } });
     const dialog = await openInvites(user);
     await user.click(dialog.getByLabelText("Email addresses"));
-    await user.paste("pat@example.com, sam@example.com, taylor@example.com");
+    await user.paste("pat@example.com, sam@example.com, taylor@example.com, alex@example.com");
     await user.click(dialog.getByRole("radio", { name: /^Admin\b/ }));
-    await user.click(dialog.getByRole("button", { name: "Send 3 invites" }));
+    await user.click(dialog.getByRole("button", { name: "Send 4 invites" }));
 
     const results = within(await screen.findByRole("dialog", { name: "Invited 1 person" }));
     expect(fetch).toHaveBeenCalledWith(`${TEAM_URL}/invites`, expect.objectContaining({
       method: "POST",
-      body: JSON.stringify({ emails: ["pat@example.com", "sam@example.com", "taylor@example.com"], role: "admin" }),
+      body: JSON.stringify({ emails: ["pat@example.com", "sam@example.com", "taylor@example.com", "alex@example.com"], role: "admin" }),
     }));
     expect(within(results.getByRole("list", { name: "Invited" })).getByText("pat@example.com")).toBeTruthy();
-    const [member, pending] = within(results.getByRole("list", { name: "Not invited" })).getAllByRole("listitem");
+    const [member, pending, limit] = within(results.getByRole("list", { name: "Not invited" })).getAllByRole("listitem");
     expect(within(member).getByText("sam@example.com")).toBeTruthy();
     expect(within(member).getByText("Already on the team")).toBeTruthy();
     expect(within(pending).getByText("taylor@example.com")).toBeTruthy();
     expect(within(pending).getByText("Already invited")).toBeTruthy();
+    expect(within(limit).getByText("No room: a team can have 20 open invites at once")).toBeTruthy();
   });
 
   it("creates invite links and offers a copy button for each when email is unavailable", async () => {
@@ -126,7 +217,7 @@ describe("Team settings", () => {
       url: `https://run.camelai.com/console/invite/${person}`,
       emailStatus: "not_configured" as const,
     }));
-    const { fetch, user } = renderTeam({ ...teamFixture(), emailEnabled: false }, { invites, skipped: [] });
+    const { fetch, user } = renderTeam({ ...teamFixture(), emailEnabled: false }, { inviteResult: { invites, skipped: [] } });
     const dialog = await openInvites(user);
     await user.click(dialog.getByLabelText("Email addresses"));
     await user.paste("pat@example.com; alex@example.com");
@@ -142,6 +233,26 @@ describe("Team settings", () => {
     }
   });
 
+  it.each([
+    { emailStatus: "sent", status: "pending", label: "Emailed", inline: null },
+    { emailStatus: "sending", status: "pending", label: "Sending", inline: null },
+    { emailStatus: "failed", status: "pending", label: "Email failed", inline: "Copy link" },
+    { emailStatus: "not_configured", status: "pending", label: "Not emailed", inline: "Copy link" },
+    { emailStatus: "sent", status: "expired", label: "Expired", inline: "Resend" },
+  ] as const)("shows the appropriate actions on an invite marked $label", async ({ emailStatus, status, label, inline }) => {
+    const invite = { ...pendingInvite, emailStatus, status };
+    const { user } = renderTeam({ ...teamFixture(), invites: [invite] });
+    const row = within(await screen.findByRole("row", { name: new RegExp(label) }));
+    const menuButton = row.getByRole("button", { name: `Actions for the invite to ${invite.email}` });
+    const inlineActions = row.getAllByRole("button").filter(button => button !== menuButton);
+    expect(inlineActions.map(button => button.textContent)).toEqual(inline ? [inline] : []);
+    await user.click(menuButton);
+    const menu = within(await screen.findByRole("menu"));
+    expect(menu.getByRole("menuitem", { name: /^Resend invite/ })).toBeTruthy();
+    expect(menu.getByRole("menuitem", { name: /^Revoke invite/ })).toBeTruthy();
+    expect(Boolean(menu.queryByRole("menuitem", { name: /^Copy link/ }))).toBe(status === "pending");
+  });
+
   it("deletes a revoked invite and refreshes the list", async () => {
     const { fetch, user } = renderTeam(teamFixture());
     await user.click(await screen.findByRole("button", { name: "Actions for the invite to taylor@example.com" }));
@@ -150,16 +261,41 @@ describe("Team settings", () => {
     await waitFor(() => expect(screen.queryByRole("region", { name: "Invites" })).toBeNull());
   });
 
-  it("removes a member only after confirming", async () => {
+  it("removes a member without API keys only after confirming", async () => {
     const { fetch, user } = renderTeam(teamFixture());
-    await user.click(await screen.findByRole("button", { name: "Actions for Sam Lee" }));
-    await user.click(await screen.findByRole("menuitem", { name: /^Remove from team/ }));
-    const dialog = within(await screen.findByRole("alertdialog", { name: "Remove Sam Lee?" }));
-    expect(fetch.mock.calls.map(([, init]) => init.method)).toEqual(["GET"]);
+    const dialog = await openRemoval(user);
+    expect(fetch.mock.calls.map(([path, init]) => [path, init.method])).toEqual([[TEAM_URL, "GET"], [tokensUrl, "GET"]]);
+    expect(dialog.queryByRole("checkbox")).toBeNull();
     await user.click(dialog.getByRole("button", { name: "Remove" }));
     expect(fetch).toHaveBeenCalledWith(memberUrl, expect.objectContaining({ method: "DELETE" }));
     await waitFor(() => expect(screen.queryByRole("row", { name: /Sam Lee/ })).toBeNull());
   });
+
+  it.each([
+    { scenario: "keeps the keys by default", revokeKeys: false },
+    { scenario: "deletes the keys when checked", revokeKeys: true },
+  ])("removes a member and $scenario", async ({ revokeKeys }) => {
+    const tokens = [
+      samKey,
+      { ...samKey, id: "key_ci", name: "CI" },
+      { ...samKey, id: "key_legacy", name: "Legacy", createdBy: null },
+      { ...samKey, id: "key_maya", name: "Production", createdBy: { accountId: "acct_maya", name: "Maya Okafor" } },
+    ];
+    const { fetch, user } = renderTeam(teamFixture(), { tokens });
+    const dialog = await openRemoval(user);
+    const checkbox = await dialog.findByRole("checkbox", { name: /^Also delete the 2 API keys Sam made/, checked: false });
+    expect(dialog.getByText("Left alone, Build server and CI keep working for anyone who has them.")).toBeTruthy();
+    if (revokeKeys) {
+      await user.click(checkbox);
+      expect(dialog.getByText("Anything using them stops working: Build server and CI.")).toBeTruthy();
+    }
+    await user.click(dialog.getByRole("button", { name: revokeKeys ? "Remove and delete keys" : "Remove" }));
+    const deletes = fetch.mock.calls.filter(([, init]) => init.method === "DELETE").map(([path]) => path);
+    expect(deletes).toEqual([revokeKeys ? `${memberUrl}?revokeKeys=true` : memberUrl]);
+    await waitFor(() => expect(screen.queryByRole("row", { name: /Sam Lee/ })).toBeNull());
+  });
+
+  it.todo("shows a retry in the remove dialog when its API key lookup fails, so the admin can still choose to delete keys");
 
   it("disables Leave team for the last admin", async () => {
     const team = teamFixture();
@@ -175,6 +311,20 @@ describe("Team settings", () => {
 });
 
 describe("account menu team switcher", () => {
+  it.each([
+    { name: "Northwind", teamCount: 1, line: "Northwind" },
+    { name: "Maya Okafor", teamCount: 1, line: undefined },
+    { name: "Maya", teamCount: 1, line: undefined },
+    { name: "Maya", teamCount: 2, line: "Maya" },
+    { name: teamMe().tenantId, teamCount: 1, line: undefined },
+    { name: teamMe().tenantId, teamCount: 2, line: "Unnamed team" },
+  ])("shows the right account button text for $name with $teamCount team(s)", ({ name, teamCount, line }) => {
+    const me = teamMe();
+    render(<AccountMenu me={{ ...me, team: { ...me.team!, name }, teamCount }} />);
+    const label = line ? `Maya Okafor ${line}` : "Maya Okafor";
+    expect(screen.getByRole("button", { name: label })).toBeTruthy();
+  });
+
   it("omits the team list and makes no request for a one-team account", async () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
@@ -183,6 +333,7 @@ describe("account menu team switcher", () => {
     await user.click(screen.getByRole("button", { name: /Maya Okafor/ }));
     const menu = within(await screen.findByRole("menu"));
     expect(menu.getByRole("menuitem", { name: "Settings" })).toBeTruthy();
+    expect(menu.getByRole("menuitem", { name: "Invite people" })).toBeTruthy();
     expect(menu.queryByText("Teams")).toBeNull();
     expect(menu.queryAllByRole("menuitemradio")).toHaveLength(0);
     expect(fetch).not.toHaveBeenCalled();

@@ -4,6 +4,7 @@ import type { ApiToken, Model, ProviderEntry } from "../web/lib/api";
 import { PROVIDERS, providerName, secretLabel } from "../web/lib/providers";
 import { ModelsPage } from "../web/pages/models";
 import { tagsThatFit, TokensPage } from "../web/pages/tokens";
+import { samKey } from "./team-fixtures";
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
 
@@ -48,6 +49,16 @@ afterEach(() => {
 });
 
 describe("API key scopes on one line", () => {
+  it("shows who made a member's full-access key", async () => {
+    renderTokens([samKey, { ...backendKey, createdBy: null }]);
+
+    const memberKey = within(await screen.findByRole("row", { name: /Build server/ }));
+    expect(memberKey.getByRole("cell", { name: "Full access" })).toBeTruthy();
+    expect(memberKey.getAllByText("Made by Sam Lee").length).toBeGreaterThan(0);
+    const legacyKey = within(screen.getByRole("row", { name: /Backend/ }));
+    expect(legacyKey.queryByText(/^Made by/)).toBeNull();
+  });
+
   it("fits as many tags as leave room for +N, and always the first", () => {
     expect(tagsThatFit([80, 70, 75], 24, 300)).toBe(3);
     // 80 + 4 + 70 + 4 + 24 = 182 fits in 190; the third would not.

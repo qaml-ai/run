@@ -26,13 +26,13 @@ const billing: Billing = {
   },
 };
 
-function renderBilling(role: Role) {
+function renderBilling(role: Role, data = billing) {
   const fetch = vi.fn(async (path: string, init: RequestInit) => {
     if (path === "/console/v2/team" && init.method === "GET") return Response.json(teamFixture(role));
     throw new Error(`Unexpected request: ${init.method} ${path}`);
   });
   vi.stubGlobal("fetch", fetch);
-  render(<BillingPage me={teamMe(role)} billing={{ data: billing, loading: false, error: undefined, reload: vi.fn(async () => {}) }} />);
+  render(<BillingPage me={teamMe(role)} billing={{ data, loading: false, error: undefined, reload: vi.fn(async () => {}) }} />);
 }
 
 afterEach(() => {
@@ -51,10 +51,21 @@ it("shows billing to members with the admins to ask and without payment controls
 
   const spending = within(screen.getByRole("region", { name: "Spending" }));
   expect(spending.queryByRole("button", { name: /^(Change|Raise cap|Set cap)$/ })).toBeNull();
+});
+
+it.each([
+  { enabled: true, status: "On: adds $20.00 when credit falls below $5.00" },
+  { enabled: false, status: "Off" },
+])("shows only the auto top-up status row to members with auto top-up enabled=$enabled", ({ enabled, status }) => {
+  renderBilling("member", { ...billing, autoTopUp: { ...billing.autoTopUp!, enabled } });
+
   const topUp = within(screen.getByRole("region", { name: "Auto top-up" }));
-  expect(topUp.getByText("On")).toBeTruthy();
+  expect(topUp.getByText("When credit runs low, the team's saved card can add more. Admins set it up.")).toBeTruthy();
+  expect(topUp.getAllByRole("term").map(term => term.textContent)).toEqual(["Status"]);
+  expect(topUp.getByRole("definition").textContent).toBe(status);
+  expect(topUp.queryByText(/4242|processing fee/)).toBeNull();
   expect(topUp.queryByRole("switch", { name: "Auto top-up" })).toBeNull();
-  expect(topUp.queryByRole("button", { name: /^(Change|Replace|Remove|Add card)$/ })).toBeNull();
+  expect(topUp.queryByRole("button")).toBeNull();
 });
 
 it("keeps billing controls available to admins", () => {

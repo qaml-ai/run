@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { SidebarContent } from "../web/components/app-sidebar";
 import { MainNav, SettingsNav } from "../web/components/console-nav";
@@ -144,7 +144,7 @@ describe("v2 console navigation", () => {
     expect(link("Overview").getAttribute("aria-current")).toBe("page");
     overview.unmount();
 
-    render(<SettingsNav current="settings/api-keys" />);
+    render(<SettingsNav current="settings/api-keys" teams />);
     expect(link("Back to console").getAttribute("href")).toBe("/console/");
     expect(link("Account").getAttribute("href")).toBe("/console/settings/account");
     expect(link("API keys").getAttribute("href")).toBe("/console/settings/api-keys");
@@ -152,6 +152,12 @@ describe("v2 console navigation", () => {
     expect(link("Models").getAttribute("href")).toBe("/console/settings/models");
     expect(link("Billing").getAttribute("href")).toBe("/console/settings/billing");
     expect(link("Team").getAttribute("href")).toBe("/console/settings/team");
+  });
+
+  it("keeps the other Settings links when teams are off", () => {
+    render(<SettingsNav current="settings/api-keys" teams={false} />);
+    const nav = within(screen.getByRole("navigation", { name: "Settings" }));
+    expect(nav.getAllByRole("link").map(link => link.textContent)).toEqual(["API keys", "Models", "Billing", "Account"]);
   });
 
   it("shows Get started's progress card with the next step's short label, and hides it once every step is done", () => {

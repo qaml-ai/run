@@ -1,4 +1,4 @@
-import type { Me } from "../web/lib/api";
+import type { ApiToken, Me } from "../web/lib/api";
 import type { Invite, Member, Role, Team } from "../web/lib/team";
 
 export const TEAM_NOW = new Date("2026-12-07T12:00:00Z");
@@ -30,6 +30,16 @@ const sam = {
   email: "sam@example.com",
   role: "member",
 } satisfies Member;
+
+export const samKey: ApiToken = {
+  id: "key_sam",
+  name: "Build server",
+  prefix: "cr_live_0123456789abcdef.key_sam_",
+  scopes: ["member"],
+  createdAt: Date.parse(createdAt),
+  lastUsedAt: null,
+  createdBy: { accountId: sam.accountId, name: sam.name },
+};
 
 export const pendingInvite: Invite = {
   id: "inv_taylor",

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import type { AgentSummary, ApiToken, UsageDay } from "../web/lib/api";
 import { resetSetupMemory } from "../web/lib/onboarding";
+import { teamFixture, teamMe } from "./team-fixtures";
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
 vi.mock("../web/components/auth-layout", () => ({
@@ -123,10 +124,11 @@ describe("console sign-in routing", () => {
 });
 
 describe("console shell routing", () => {
-  function mockSession({ setup, balanceUsd = 47.83, infraCreditUsd }: {
+  function mockSession({ setup, balanceUsd = 47.83, infraCreditUsd, teams = false }: {
     setup: "new" | "done";
     balanceUsd?: number;
     infraCreditUsd?: number;
+    teams?: boolean;
   }) {
     const done = setup === "done";
     const tokens: ApiToken[] = done ? [
@@ -156,6 +158,7 @@ describe("console shell routing", () => {
         email: "maya@example.com",
         signIn: "github",
         login: "mokafor",
+        ...(teams ? teamMe() : {}),
       },
       "/console/v2/billing": {
         balanceUsd,
@@ -168,10 +171,13 @@ describe("console shell routing", () => {
       "/console/v2/tokens": { tokens },
       "/console/v2/agents": { agents },
       "/console/v2/usage?days=90": { days },
+      ...(teams ? { "/console/v2/team": teamFixture() } : {}),
     };
-    vi.stubGlobal("fetch", vi.fn(async (path: string) => (
+    const fetch = vi.fn(async (path: string) => (
       Object.hasOwn(responses, path) ? json(responses[path]) : json({}, 404)
-    )));
+    ));
+    vi.stubGlobal("fetch", fetch);
+    return fetch;
   }
 
   function renderAt(path: string) {
@@ -345,5 +351,28 @@ describe("console shell routing", () => {
     expect(menu.getByRole("menuitem", { name: "Get started guide" })).toBeTruthy();
     expect(menu.getByRole("menuitem", { name: "Sign out" })).toBeTruthy();
     expect(menu.getByText("maya@example.com")).toBeTruthy();
+    expect(menu.queryByRole("menuitem", { name: "Invite people" })).toBeNull();
+  });
+
+  it("shows page not found at the Team route when teams are off", async () => {
+    const fetch = mockSession({ setup: "done" });
+    renderAt("/console/settings/team");
+
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeTruthy();
+    const nav = within(screen.getByRole("navigation", { name: "Settings" }));
+    expect(nav.queryByRole("link", { name: "Team" })).toBeNull();
+    expect(fetch.mock.calls.map(([path]) => path)).not.toContain("/console/v2/team");
+  });
+
+  it("opens Team settings from the joined notice", async () => {
+    mockSession({ setup: "done", teams: true });
+    const user = userEvent.setup();
+    renderAt(`/console/?joined=${teamMe().tenantId}`);
+
+    expect(await screen.findByText("You joined Northwind")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "See who's on it" }));
+    expect(await screen.findByRole("region", { name: "People" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Team" }).getAttribute("aria-current")).toBe("page");
+    expect(screen.queryByText("You joined Northwind")).toBeNull();
   });
 });

@@ -17,6 +17,16 @@ describe("team invite email", () => {
     assert.equal(subject, "Maya Okafor invited you to Northwind on camelRun");
   });
 
+  it("uses the inviter's name and a generic button for a founder-named team", () => {
+    const { subject, html, text } = renderTeamInviteEmail({ ...input, teamName: "Maya" });
+    assert.equal(subject, "Maya Okafor invited you to their team on camelRun");
+    assert.match(html, />Join Maya Okafor&#39;s team on camelRun<\/h1>/);
+    assert.match(html, /invited you to join their team as a member/);
+    assert.match(html, />Join the team<\/a>/);
+    assert.match(text, /invited you to join their team on camelRun as a member/);
+    assert.match(text, /^Join the team:$/m);
+  });
+
   it("HTML-escapes the team and inviter names", () => {
     const { html } = renderTeamInviteEmail({
       ...input,
@@ -55,10 +65,17 @@ describe("team invite email", () => {
     assert.match(text, role);
   });
 
-  it("includes the invite URL and UTC expiry date in the plain-text version", () => {
-    const { text } = renderTeamInviteEmail(input);
+  it("explains the cost, link expiry and what camelRun does in both versions", () => {
+    const { html, text } = renderTeamInviteEmail(input);
+    for (const version of [html, text]) {
+      assert.match(version, /Joining is free\./);
+      assert.match(version, /The link expires on December 14, 2026\./);
+      assert.match(version, /camelRun runs AI agents for developers and their teams\./);
+    }
+    assert.match(html, /Opening it doesn&#39;t use it up; joining does\./);
+    assert.match(text, /Opening it doesn't use it up; joining does\./);
     assert.ok(text.split("\n").includes(input.url));
-    assert.match(text, /The link works once and expires on December 14, 2026\./);
+    assert.ok(html.includes('<a class="cr-muted" href="' + input.url + '"'));
   });
 
   it("rejects non-HTTP and non-absolute URLs", () => {
