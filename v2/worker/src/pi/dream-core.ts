@@ -77,6 +77,9 @@ export function dreamUserPrompt(existingMemory: string, chunk: readonly string[]
   ].join("\n\n");
 }
 
+/** Chunks (model requests) one dream pass folds at most (wall-clock bound per pass; remaining work resumes from watermark). */
+export const DREAM_MAX_CHUNKS = 8;
+
 /** Strips a fence the model may wrap the file in. */
 export function cleanMemoryDoc(text: string): string {
   const t = text.trim();
@@ -87,3 +90,137 @@ export function cleanMemoryDoc(text: string): string {
 /** The system prompt line telling the agent its memory file exists (constant text: prompt-cache stable). */
 export const MEMORY_FILE_PROMPT_LINE =
   "Long-term memory: /workspace/MEMORY.md holds notes consolidated from your earlier conversations. Read it when the user refers to past conversations or facts you do not see in context.";
+
+/**
+ * System prompt for unified memory-store dreaming. Supports both single-file `/MEMORY.md` consolidation
+ * (plain Markdown response) and multi-file wiki/topic notes using explicit file markers.
+ */
+export function dreamStoreSystemPrompt(instructions?: string | null): string {
+  const parts = [
+    DREAM_SYSTEM_PROMPT,
+    "You are consolidating into a persistent memory store where /MEMORY.md is the top-level preloaded summary/index file.",
+    "When original session transcripts are provided alongside existing memory notes, verify existing notes against the transcripts and fix wrong, stale, or drifted facts.",
+    "Output format:\n" +
+      "- For single-file consolidation, reply with the complete updated /MEMORY.md as plain Markdown (no preamble).\n" +
+      "- For multi-file organization (topic pages, wiki pages, linked index, gap-filling missing linked pages), emit one or more blocks:\n" +
+      "  <!-- FILE: /MEMORY.md -->\n  ...content...\n  <!-- END FILE -->\n" +
+      "  <!-- FILE: /topics/example.md -->\n  ...content...\n  <!-- END FILE -->\n" +
+      "  <!-- DELETE: /stale/note.md -->\n" +
+      "Keep /MEMORY.md concise and link to deeper topic pages when organizing multiple files.",
+  ];
+  if (instructions && instructions.trim()) {
+    parts.push(`Additional consolidation instructions:\n${instructions.trim()}`);
+  }
+  return parts.join("\n\n");
+}
+
+export function dreamStoreUserPrompt(opts: {
+  existingMemory: string;
+  existingPaths?: readonly string[];
+  chunk: readonly string[];
+  part: number;
+  parts: number;
+  more: boolean;
+}): string {
+  const sections: string[] = [];
+  if (opts.existingMemory.trim()) {
+    sections.push(`Current /MEMORY.md:\n<memory>\n${opts.existingMemory.trim()}\n</memory>`);
+  } else {
+    sections.push("There is no /MEMORY.md yet.");
+  }
+  const otherPaths = (opts.existingPaths ?? []).filter((p) => p !== "/MEMORY.md");
+  if (otherPaths.length > 0) {
+    sections.push(`Other files currently in the memory store:\n${otherPaths.map((p) => `- ${p}`).join("\n")}`);
+  }
+  sections.push(
+    `Inputs to consolidate, part ${opts.part} of ${opts.parts}${opts.more ? " in this pass (more follows in a later pass)" : ""}:\n<history>\n${opts.chunk.join("\n\n")}\n</history>`,
+  );
+  sections.push("Answer with the complete updated /MEMORY.md (or multi-file <!-- FILE: /path --> blocks).");
+  return sections.join("\n\n");
+}
+
+export interface DreamBranchEdits {
+  puts: Array<{ path: string; content: string }>;
+  deletes: string[];
+}
+
+/**
+ * Parses model output for a dream chunk: supports either structured multi-file markers
+ * (`<!-- FILE: /path -->...<!-- END FILE -->` and `<!-- DELETE: /path -->`) or a plain Markdown document
+ * updating `/MEMORY.md`.
+ */
+export function parseDreamBranchEdits(text: string): DreamBranchEdits {
+  const fileRe = /<!--\s*FILE:\s*([^\n>]+?)\s*-->\s*\n?([\s\S]*?)<!--\s*END FILE\s*-->/g;
+  const deleteRe = /<!--\s*DELETE:\s*([^\n>]+?)\s*-->/g;
+  const puts: Array<{ path: string; content: string }> = [];
+  const deletes: string[] = [];
+  let matchedStructured = false;
+
+  for (const m of text.matchAll(fileRe)) {
+    matchedStructured = true;
+    const rawPath = m[1]!.trim();
+    const content = cleanMemoryDoc(m[2]!);
+    if (rawPath && content) {
+      puts.push({ path: rawPath.startsWith("/") ? rawPath : `/${rawPath}`, content: `${content}\n` });
+    }
+  }
+  for (const m of text.matchAll(deleteRe)) {
+    matchedStructured = true;
+    const rawPath = m[1]!.trim();
+    if (rawPath) deletes.push(rawPath.startsWith("/") ? rawPath : `/${rawPath}`);
+  }
+
+  if (matchedStructured) {
+    return { puts, deletes };
+  }
+
+  const cleaned = cleanMemoryDoc(text);
+  if (!cleaned) return { puts: [], deletes: [] };
+  return { puts: [{ path: "/MEMORY.md", content: `${cleaned}\n` }], deletes: [] };
+}
+
+export function dreamConflictSystemPrompt(): string {
+  return [
+    "You are resolving a merge conflict on a memory store after a background consolidation pass.",
+    "For each conflicting file you are given the common base version, the live main version (edits made while consolidation ran), and the dream branch version (consolidated notes).",
+    "Combine both sides carefully: preserve new verified facts from live main AND consolidated insights from the dream branch, keeping the newest value when facts conflict and noting earlier values with dates when helpful.",
+    "Reply with one <!-- FILE: /path --> ... <!-- END FILE --> block per conflicting path (or <!-- DELETE: /path --> if the merged result deletes the file). When there is only one conflicting path, you may also reply with plain Markdown.",
+  ].join("\n\n");
+}
+
+export function dreamConflictUserPrompt(
+  conflicts: ReadonlyArray<{ path: string; base: string | null; main: string | null; dream: string | null }>,
+): string {
+  return conflicts
+    .map((c) => {
+      const p = c.path.startsWith("/") ? c.path : `/${c.path}`;
+      return [
+        `### Conflict on ${p}`,
+        `Base:\n<base>\n${c.base ?? "(file did not exist)"}\n</base>`,
+        `Live main:\n<main>\n${c.main ?? "(deleted on main)"}\n</main>`,
+        `Dream branch:\n<dream>\n${c.dream ?? "(deleted on dream branch)"}\n</dream>`,
+      ].join("\n\n");
+    })
+    .join("\n\n---\n\n");
+}
+
+export function parseDreamConflictResolutions(
+  text: string,
+  expectedPaths: readonly string[],
+): DreamBranchEdits {
+  const parsed = parseDreamBranchEdits(text);
+  const normalizedExpected = expectedPaths.map((p) => (p.startsWith("/") ? p : `/${p}`));
+  // If only one file conflicted and the model returned plain Markdown (which parseDreamBranchEdits maps to /MEMORY.md),
+  // redirect that single resolution to the actual conflicting path.
+  if (
+    normalizedExpected.length === 1 &&
+    parsed.deletes.length === 0 &&
+    parsed.puts.length === 1 &&
+    parsed.puts[0]!.path === "/MEMORY.md" &&
+    normalizedExpected[0] !== "/MEMORY.md" &&
+    !/<!--\s*FILE:/i.test(text)
+  ) {
+    return { puts: [{ path: normalizedExpected[0]!, content: parsed.puts[0]!.content }], deletes: [] };
+  }
+  return parsed;
+}

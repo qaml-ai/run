@@ -3,25 +3,19 @@
 import type { Engine } from "./engine-context.ts";
 import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { AssistantEntry, CompactionEntry, ToolResultEntry, type Cursor, type EntryId, type EntryRecord, type SubmissionId } from "@earendil-works/pi-durable";
-import { CamelFsClient } from "../camelfs.ts";
-import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
-import { randomId } from "../crypto.ts";
-import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, DEFAULT_COMPACT_ON_IDLE_KEEP_RECENT_TOKENS, type AgentConfig } from "../types.ts";
 import type { BillingUsageEvent } from "./extensions.ts";
 import { estimateRequestTokens } from "./bounded-compaction.ts";
-import { cleanMemoryDoc, DREAM_SYSTEM_PROMPT, dreamChunkBudgetChars, dreamChunks, dreamItemLine, dreamUserPrompt } from "./dream-core.ts";
-import { extractTextContent, isUserContentEntry, mapPiHistoryMessage, unwrapCompactionSummary, wrapCompactionSummary } from "./migrate.ts";
-import { completePiModel, getModelContextWindow, prefetchedCredentialsFor } from "./models.ts";
-import { parsePiModelRef } from "../model-ids.ts";
+import { DREAM_MAX_CHUNKS } from "./dream-core.ts";
+import { extractTextContent, isUserContentEntry, unwrapCompactionSummary, wrapCompactionSummary } from "./migrate.ts";
+import type { completePiModel } from "./models.ts";
 import { BG } from "./engine-shared.ts";
 import { assertPlatformLlmCredits, owe, owePendingCost } from "./engine-billing.ts";
 import { hasPiRootConversation } from "./engine-history.ts";
 import { activeRunMaxTurns, activeRunRow, refreshModels, syncConversationConfig } from "./engine-models.ts";
 import { getOrRehydrateActiveTracker } from "./engine-run-tracker.ts";
 
-/** Chunks (model requests) one dream folds at most; the rest of the history waits for the next pass. */
-export const DREAM_MAX_CHUNKS = 8;
+export { DREAM_MAX_CHUNKS };
 
 const isContentEntry = (e: EntryRecord) =>
   isUserContentEntry(e) || AssistantEntry.is(e) || ToolResultEntry.is(e);
@@ -286,135 +280,13 @@ export async function consolidateDream(t: Engine): Promise<{
     consolidatedThrough: number;
     /** History is left for the next pass (a pass folds at most `DREAM_MAX_CHUNKS` chunks). */
     remaining: boolean;
+    dreamId: string;
+    storeId: string;
   }> {
-  const cfg = await t.resolveDefaultConfig(t.host.getConfig());
-  // Before the model call: a read-only MEMORY.md would be refused by the lineage after it was paid for.
-  assertWorkspaceWritable(cfg.workspace, { puts: [{ path: "MEMORY.md" }] });
-  const { isByok, prefetchedProvider } = await assertPlatformLlmCredits(t, cfg);
-  const { repoId, lineage, branch } = await t.host.ensureAgentRepository();
-  const cfs = new CamelFsClient(t.host.env, cfg.tenantId);
-
-  let existingMemory = "";
-  try {
-    const readRes = await cfs.read(lineage, { at: branch, path: "MEMORY.md" });
-    if (readRes.content) existingMemory = readRes.content;
-  } catch {
-    // MEMORY.md doesn't exist yet
+  if (!t.host.runAgentDreamNow) {
+    throw new ApiError(500, "internal", "Unified dream runner is not wired on this agent host");
   }
-
-  // The history this file has not seen: every message after the last pass, verbatim, oldest first (pi's public
-  // entry pages; compacted turns included). Before 2026-12, a dream read only the newest 100 messages.
-  const ref = parsePiModelRef(cfg.model, t.host.env);
-  const contextWindow = getModelContextWindow(cfg.model) ?? (ref.provider === "mock" ? 128_000 : null);
-  if (!contextWindow) {
-    throw new ApiError(502, "dream_model_window_unknown", `Dreaming needs the context window of ${cfg.model}, which is not known`);
-  }
-  const budget = dreamChunkBudgetChars({ contextWindow, maxTokens: 16_000 }, existingMemory.length);
-  const doneThrough = Number(
-    t.host.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'dream_consolidated_through'`).toArray()[0]?.v ?? 0,
-  );
-  await t.ensureStarted();
-  const conv = await t.getRootConversation();
-  const lines: string[] = [];
-  const seqs: number[] = [];
-  let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
-  let run: string | null = null;
-  let more = false;
-  if (conv) {
-    for (;;) {
-      const page = await conv.entries({ order: "ascending", minEntryId: (doneThrough + 1) as EntryId }, 128, cursor, BG);
-      for (const e of page.items) {
-        const m = mapPiHistoryMessage(e, undefined, run);
-        if (!m) continue;
-        if (m.role === "user") run = m.runId;
-        const c = m.content as { text?: string; toolCalls?: Array<{ name: string; argumentsJson: string }>; toolName?: string };
-        let text = c.text ?? "";
-        if (m.role === "assistant" && c.toolCalls?.length) {
-          text = [text, ...c.toolCalls.map((t) => `[tool call ${t.name}] ${t.argumentsJson.slice(0, 500)}`)].filter(Boolean).join("\n");
-        }
-        if (!text.trim() || (m.role !== "user" && m.role !== "assistant" && m.role !== "tool")) continue;
-        lines.push(dreamItemLine({ seq: m.seq, role: m.role, createdAt: m.createdAt, text, toolName: c.toolName }));
-        seqs.push(m.seq);
-      }
-      if (!page.next || page.items.length === 0) break;
-      cursor = page.next;
-      // Stop reading once this pass has its chunks: the rest waits for the next pass.
-      if (lines.reduce((n, l) => n + l.length + 2, 0) > budget * DREAM_MAX_CHUNKS) {
-        more = true;
-        break;
-      }
-    }
-  }
-  const allChunks = dreamChunks(lines, budget);
-  const chunks = allChunks.slice(0, DREAM_MAX_CHUNKS);
-  more ||= allChunks.length > chunks.length;
-  const lastSeq = chunks.length ? seqs[chunks.slice(0, chunks.length).reduce((n, c) => n + c.length, 0) - 1]! : doneThrough;
-
-  const prefetchedCredentials = prefetchedCredentialsFor(t.host.env, cfg.model, cfg.keyScope, prefetchedProvider);
-  let memory = existingMemory;
-  for (let i = 0; i < chunks.length; i++) {
-    const completion = await completePiModel({
-      env: t.host.env,
-      tenantId: cfg.tenantId,
-      agentId: cfg.id,
-      definitionSlug: cfg.definition ?? "",
-      billingMode: isByok ? "byok" : "platform",
-      model: cfg.model,
-      keyScope: cfg.keyScope ?? null,
-      prefetchedCredentials,
-      instructions: DREAM_SYSTEM_PROMPT,
-      messages: [
-        {
-          role: "user",
-          content: dreamUserPrompt(memory, chunks[i]!, i + 1, chunks.length, more),
-          timestamp: Date.now(),
-        },
-      ],
-    });
-    // MONEY: each chunk's charge is recorded as soon as its call returns, before the next call or the write.
-    await oweDreamCompletion(t, cfg, completion, isByok);
-    const next = cleanMemoryDoc(completion.text);
-    if (!next) {
-      throw new ApiError(502, "dream_empty", "The model answered an empty MEMORY.md; nothing was written");
-    }
-    memory = next;
-  }
-  const finalDoc = memory.trim() || "# Consolidated Agent Memory";
-
-  const writeOut = await cfs.write(lineage, {
-    ref: branch,
-    holder: cfg.id,
-    author: `agent:${cfg.id}`,
-    message: "dream: consolidate MEMORY.md",
-    puts: [{ path: "MEMORY.md", content: finalDoc + "\n", mode: 0o644 }],
-  });
-
-  const tenantStub = getTenantStub(t.host.env, cfg.tenantId);
-  void tenantStub.updateRepoCommit(repoId, writeOut.commit).catch(() => {});
-
-  t.host.ctx.storage.sql.exec(
-    `INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('dream_consolidated_through', ?1)`,
-    String(lastSeq),
-  );
-  t.host.ctx.storage.sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('memory_file_written', '1')`);
-
-  t.host.recordAndBroadcastEvent(null, "dream_completed", {
-    path: "MEMORY.md",
-    commit: writeOut.commit,
-    chunks: chunks.length,
-    consolidatedThrough: lastSeq,
-    remaining: more,
-  });
-
-  return {
-    ok: true,
-    path: "MEMORY.md",
-    commit: writeOut.commit,
-    summary: finalDoc,
-    chunks: chunks.length,
-    consolidatedThrough: lastSeq,
-    remaining: more,
-  };
+  return t.host.runAgentDreamNow();
 }
 
 /** True once a dream wrote MEMORY.md: the system prompt then says it exists (`MEMORY_FILE_PROMPT_LINE`). */
@@ -422,18 +294,25 @@ export function memoryFileWritten(t: Engine): boolean {
   return t.host.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'memory_file_written'`).toArray().length > 0;
 }
 
-export async function oweDreamCompletion(t: Engine, cfg: AgentConfig, completion: Awaited<ReturnType<typeof completePiModel>>, isByok: boolean): Promise<void> {
+export async function oweDreamCompletion(
+  t: Engine,
+  cfg: AgentConfig,
+  completion: Awaited<ReturnType<typeof completePiModel>>,
+  isByok: boolean,
+  refId: string,
+): Promise<void> {
   const dreamCostUsd = isByok ? 0 : completion.costUsd;
   if ((completion.costPending || completion.costUnknown) && !isByok) {
-    await owePendingCost(t, 
+    await owePendingCost(
+      t,
       cfg,
       { provider: completion.message.provider, model: completion.message.model, costPending: completion.costPending } as BillingUsageEvent,
-      `dream:${randomId("drm", 8)}`,
+      `${refId}:pending`,
     );
   }
   if (completion.inputTokens > 0 || completion.outputTokens > 0 || dreamCostUsd > 0) {
     await owe(t, {
-      refId: `dream:${cfg.id}:${randomId("drm", 8)}`,
+      refId,
       tenantId: cfg.tenantId,
       kind: "dream",
       input: {

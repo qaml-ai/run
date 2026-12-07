@@ -1,9 +1,5 @@
-### Scheduled memory consolidation
+### Unified agent memory and checkpointed branch-merge dreaming
 
-Agents can opt into nightly dreaming with a schedule, analyzer and organizer models,
-a per-dream budget, instructions, and a dedicated read-only memory volume. Use
-`PUT /v1/agents/{id}/dreaming` to configure it, `POST /v1/agents/{id}/dreaming/run`
-to run now, and `GET /v1/agents/{id}/dreaming` for status and recent summaries.
-Node and Workers use restricted delegate agents and publish linked Markdown after
-all analysis succeeds. Failed dreams retain their input window. See
-`docs/guides/dreaming.md` for limits and credential filtering.
+Agents now get a lazy implicit default memory store (`agent:<agentId>`, backed by a `memstore_...` core store), and `/workspace/MEMORY.md` is a single-file mounted view of `/MEMORY.md` in that store sharing the same serialized write path as `memory_*` tools. Existing agents with `/workspace/MEMORY.md` import it idempotently into their default store on first touch.
+
+Idle dreaming (`dreaming: { enabled, idleSeconds, instructions?, budgetUsd? }`), `POST /v2/agents/:id/dream`, and the new `/v2/dreams` API (`POST/GET /v2/dreams`, `GET /v2/dreams/:dreamId`, `cancel`, `archive`, plus the thin Managed Agents `/anthropic/v1/dreams` view) share one consolidation runner executed as a checkpointed `AgentDO` alarm job with per-chunk SQLite rows, full source pagination, `dream_consolidated_through` watermarks, and deterministic outbox billing (`dream:<dreamId>:<chunkIndex>`). Dreams always branch the target store at `refs/dreams/<dreamId>`, edit on the branch (supporting multi-file notes alongside `/MEMORY.md`), merge back into the store, and resolve concurrent merge conflicts via the dreamer (bounded to 3 merge rounds as a contention safeguard; each pass processes up to 8 chunks as an alarm wall-clock bound). See `docs/guides/dreaming.md`.

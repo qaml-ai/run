@@ -4,8 +4,19 @@ import type { Agent } from "./context.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError } from "../types.ts";
-import { isRestricted, workspaceAccessKey } from "../lib/workspace-access.ts";
-import { applyMountToolMutation, reconcileMemoryMounts, type MemoryMountMutation, type MemoryMountsState } from "../memory-stores.ts";
+import { deniesWrite, isRestricted, workspaceAccessKey } from "../lib/workspace-access.ts";
+import {
+  applyMountToolMutation,
+  DEFAULT_MEMORY_FILE_PATH,
+  ensureAgentDefaultMemoryStore,
+  ensureFileMount,
+  getMemoryByPath,
+  reconcileMemoryMounts,
+  WORKSPACE_MEMORY_FILE_PATH,
+  type CoreMemoryStore,
+  type MemoryMountMutation,
+  type MemoryMountsState,
+} from "../memory-stores.ts";
 import type { WorkspaceSetupResult, WorkspaceSetupStep } from "./shared.ts";
 import { randomId } from "../crypto.ts";
 import { logEvent } from "../lib/reliable.ts";
@@ -26,6 +37,82 @@ export async function setMemoryMounts(t: Agent, state: MemoryMountsState): Promi
 export function readMemoryMounts(t: Agent): MemoryMountsState | null {
   const row = t.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'memory_mounts' LIMIT 1`).toArray()[0];
   return row ? (JSON.parse(row.v) as MemoryMountsState) : null;
+}
+
+export function readDefaultMemoryStoreId(t: Agent): string | null {
+  const row = t.ctx.storage.sql
+    .exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'default_memory_store_id' LIMIT 1`)
+    .toArray()[0];
+  return row?.v || null;
+}
+
+/**
+ * Lazily creates (or loads) this agent's implicit default memory store (`agent:<agentId>`), idempotently
+ * imports any legacy `/workspace/MEMORY.md` into `/MEMORY.md` in that store, and mounts `/workspace/MEMORY.md`
+ * as a single-file view of that store when the agent has a workspace repo (or `mountWorkspace` is requested).
+ */
+export async function ensureDefaultMemoryStore(
+  t: Agent,
+  opts?: { mountWorkspace?: boolean },
+): Promise<{ store: CoreMemoryStore; created: boolean; importedMemoryMd: boolean; workspaceCommit: string | null }> {
+  t.ensureSql();
+  const cfg = t.requireConfig();
+  const memCtx = { env: t.env, tenantId: cfg.tenantId, tenant: getTenantStub(t.env, cfg.tenantId) };
+
+  // Only provision a workspace repo when the caller needs the workspace view (or the agent already has one).
+  let repo: { repoId: string; lineage: string; branch: string } | null = null;
+  if (opts?.mountWorkspace || cfg.repoId) {
+    repo = await t.ensureAgentRepository();
+  }
+
+  const ensured = await ensureAgentDefaultMemoryStore(memCtx, {
+    agentId: cfg.id,
+    agentKey: cfg.key,
+    workspaceRepo: repo ? { lineage: repo.lineage, branch: repo.branch } : null,
+    actor: { type: "session_actor", session_id: cfg.id },
+  });
+
+  if (!t.destroying) {
+    t.ctx.storage.sql.exec(
+      `INSERT INTO runtime_kv (k, v) VALUES ('default_memory_store_id', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+      ensured.store.id,
+    );
+  }
+
+  // Mark `memory_file_written` when `/MEMORY.md` exists in the default store so `MEMORY_FILE_PROMPT_LINE` fires.
+  const hasMemoryFile =
+    ensured.importedMemoryMd ||
+    Boolean(await getMemoryByPath(memCtx, ensured.store.id, DEFAULT_MEMORY_FILE_PATH, false));
+  if (hasMemoryFile && !t.destroying) {
+    t.ctx.storage.sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('memory_file_written', '1')`);
+  }
+
+  let workspaceCommit: string | null = null;
+  let importedMemoryMd = ensured.importedMemoryMd;
+  if (repo && !t.destroying) {
+    const readOnly = deniesWrite(cfg.workspace, WORKSPACE_MEMORY_FILE_PATH);
+    const mounted = await ensureFileMount(
+      memCtx,
+      { ...repo, holder: cfg.id },
+      readMemoryMounts(t),
+      {
+        sessionId: cfg.id,
+        storeId: ensured.store.id,
+        workspacePath: WORKSPACE_MEMORY_FILE_PATH,
+        storePath: WORKSPACE_MEMORY_FILE_PATH,
+        readOnly,
+        actor: { type: "session_actor", session_id: cfg.id },
+      },
+    );
+    workspaceCommit = mounted.workspaceCommit;
+    if (mounted.importedIntoStore) {
+      importedMemoryMd = true;
+      t.ctx.storage.sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('memory_file_written', '1')`);
+    }
+    if (!t.destroying) await t.setMemoryMounts(mounted.state);
+  }
+
+  return { ...ensured, importedMemoryMd, workspaceCommit };
 }
 
 /**
@@ -63,6 +150,14 @@ export async function applyMemoryMountMutation(t: Agent, mutation: MemoryMountMu
   t.ensureSql();
   const run = async () => {
     const state = readMemoryMounts(t);
+    if (
+      mutation.op === "write" &&
+      mutation.path.replace(/^\/+/, "") === WORKSPACE_MEMORY_FILE_PATH &&
+      mutation.storeId === readDefaultMemoryStoreId(t) &&
+      !t.destroying
+    ) {
+      t.ctx.storage.sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('memory_file_written', '1')`);
+    }
     if (!state) return;
     if (!state.mounts.some((m) => m.storeId === mutation.storeId && !m.gone && !m.readOnly)) return;
     const cfg = t.requireConfig();
