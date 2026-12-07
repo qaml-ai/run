@@ -1253,7 +1253,15 @@ export function ensureWatchingActiveRun(t: Agent): void {
   }
 }
 
-export async function respondToInput(t: Agent, inputId: string, body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string }, trustedResponder = false): Promise<RunRecord> {
+/**
+ * Who may answer an input of a run started with an `actor`: a trusted caller (a tenant credential, or the runtime)
+ * that names that actor. Two more for a channel turn (its origin is a channel), recorded as who answered:
+ * - the channel itself, for its owner or an `access.approvers` entry. It checks who may answer (`mayAnswer`), then
+ *   answers `onBehalfOf` the turn's actor with the responder's own as `actor`. `onBehalfOf` is RPC only.
+ * - the account, from the console or the API: a tenant credential that names no actor, recorded as `account`. The
+ *   people who write to a channel are not the account's app users, and the customer is never recorded as approving.
+ */
+export async function respondToInput(t: Agent, inputId: string, body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string }, trustedResponder = false, onBehalfOf?: string): Promise<RunRecord> {
   if (t.destroying) {
     throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
   }
@@ -1279,8 +1287,15 @@ export async function respondToInput(t: Agent, inputId: string, body?: { approve
     throw new ApiError(404, "input_not_found", `Input '${inputId}' not found`);
   }
   const actor = runActor(t, inp.run_id);
-  if (actor && (!trustedResponder || body?.actor !== actor)) {
-    throw new ApiError(403, "input_actor_mismatch", "Only the run's actor can respond to its inputs");
+  if (actor) {
+    const channelTurn = () => runOrigin(t, inp.run_id)?.channel !== undefined;
+    const allowed = trustedResponder && (
+      body?.actor === actor
+      || (onBehalfOf === actor && typeof body?.actor === "string" && channelTurn())
+      || (body?.actor === undefined && onBehalfOf === undefined && channelTurn())
+    );
+    if (!allowed) throw new ApiError(403, "input_actor_mismatch", "Only the run's actor can respond to its inputs");
+    if (body?.actor === undefined) body = { ...body, actor: "account" };
   }
   if (inp.status !== "pending") {
     throw new ApiError(

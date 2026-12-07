@@ -25,7 +25,7 @@ import { cardToMarkdown, splitMarkdown } from "./render.ts";
 import type { ChannelOrigin, ChannelRunEvent, ChannelRuntimeConfig } from "./types.ts";
 
 export { getChannelStub } from "./stub.ts";
-import { configChanges, framePrompt, pairingCodeIn, readInboundFile } from "./channel-do-pure.ts";
+import { configChanges, framePrompt, mayAnswer, pairingCodeIn, readInboundFile, sharedBeyondOwner } from "./channel-do-pure.ts";
 import { outboxBackoffMs } from "../lib/retry-schedules.ts";
 import { createKeyedSerializer } from "../lib/reliable.ts";
 
@@ -93,6 +93,9 @@ interface TurnRow {
   agent_id: string;
   target_key: string;
   asker: string;
+  /** Null on turns started before these columns existed. */
+  asker_handle: string | null;
+  asker_verified: number | null;
   status: "running" | "input" | "done";
   stream_mode: string | null;
   stream_ref: string | null;
@@ -190,6 +193,13 @@ export class ChannelDO extends DurableObject<Env> {
       for (const column of ["sender_id", "sender_name", "place", "thread", "changes"]) {
         if (!eventColumns.some(({ name }) => name === column)) {
           this.ctx.storage.sql.exec(`ALTER TABLE events ADD COLUMN ${column} TEXT`);
+        }
+      }
+      // Who started a turn, as their messages identify them: decides whether its approval card goes to them.
+      const turnColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(turns)").toArray();
+      for (const [column, type] of [["asker_handle", "TEXT"], ["asker_verified", "INTEGER"]] as const) {
+        if (!turnColumns.some(({ name }) => name === column)) {
+          this.ctx.storage.sql.exec(`ALTER TABLE turns ADD COLUMN ${column} ${type}`);
         }
       }
       this.sqlReady = true;
@@ -703,13 +713,6 @@ export class ChannelDO extends DurableObject<Env> {
     }
   }
 
-  private canAnswer(cfg: ChannelRuntimeConfig, asker: string, sender: InboundEvent["sender"]): boolean {
-    if (sender.id === asker) return true;
-    if (cfg.access.owner && cfg.access.owner === sender.id) return true;
-    const ids = [sender.id.toLowerCase(), ...(sender.handle ? [sender.handle.toLowerCase()] : [])];
-    return cfg.access.approvers.some(entry => ids.includes(entry.trim().toLowerCase()));
-  }
-
   /** Inbound limits: per sender a minute and a day, per channel a day. One notice per window, then quiet. */
   private overLimit(cfg: ChannelRuntimeConfig, senderId: string): { over: boolean; notify: boolean; which?: string } {
     const now = Date.now();
@@ -787,16 +790,19 @@ export class ChannelDO extends DurableObject<Env> {
     const pending = this.sql().exec<{ input_id: string; asker: string; kind: string; agent_id: string; options_json: string }>(
       "SELECT input_id, asker, kind, agent_id, options_json FROM pending_inputs WHERE target_key = ?1 AND state = 'pending' ORDER BY created_at DESC LIMIT 1", tkey,
     ).toArray()[0];
-    if (pending && event.text.trim() && this.canAnswer(cfg, pending.asker, event.sender)) {
+    if (pending && event.text.trim()) {
       const reply = event.text.trim();
+      const allowed = mayAnswer(cfg.access, pending, event.sender);
       if (pending.kind === "approval") {
         const yes = /^(y|yes|approve|approved|ok|okay|allow|go|👍)\b/i.test(reply);
         const no = /^(n|no|deny|denied|reject|stop|cancel|👎)\b/i.test(reply);
-        if (yes || no) {
+        if ((yes || no) && allowed) {
           await this.answerInput(cfg, pending.input_id, { approved: yes }, event, tkey, who);
           return;
         }
-      } else {
+        // Not an answer: it goes to the agent as a message, and the approval stays open for the owner or an approver.
+        if (yes || no) this.log("input", "denied", { eventId: event.id, detail: "not_owner_or_approver", who });
+      } else if (allowed) {
         await this.answerInput(cfg, pending.input_id, { answer: reply }, event, tkey, who);
         return;
       }
@@ -821,6 +827,13 @@ export class ChannelDO extends DurableObject<Env> {
     const agentStub = getAgentStub(this.env, agentId);
 
     const { files, notes } = await this.storeInboundFiles(cfg, adapter, event, agentId, who);
+    // A new message supersedes its sender's open questions and approvals, except an approval that waits on the owner
+    // or an approver: it stays open for them, and this message waits behind it.
+    const waitsOnOthers = this.sql().exec<{ asker: string; kind: string }>(
+      `SELECT p.asker, p.kind FROM pending_inputs p JOIN turns t ON t.run_id = p.run_id
+       WHERE p.agent_id = ?1 AND p.asker = ?2 AND p.kind = 'approval' AND p.state = 'pending' AND t.status = 'input'`,
+      agentId, event.sender.id,
+    ).toArray().some(input => !mayAnswer(cfg.access, input, event.sender));
     const origin: ChannelOrigin = {
       channel: { id: cfg.id, kind: cfg.adapter! },
       conversation: { id: target.conversation, type: event.conversation.type, ...(typeof target.thread === "string" ? { thread: target.thread } : {}) },
@@ -838,12 +851,13 @@ export class ChannelDO extends DurableObject<Env> {
       origin,
       channelWatch: { channelId: cfg.id, tenantId: cfg.tenantId, stream: adapter.manifest.capabilities.streaming !== "none" },
       ...(files.length ? { files } : {}),
+      ...(waitsOnOthers ? { supersedeInputs: false } : {}),
     });
     const now = Date.now();
     this.sql().exec(
-      `INSERT INTO turns (run_id, agent_id, target_key, asker, status, started_at, typing_at) VALUES (?1, ?2, ?3, ?4, 'running', ?5, 0)
-       ON CONFLICT(run_id) DO NOTHING`,
-      run.id, agentId, tkey, event.sender.id, now,
+      `INSERT INTO turns (run_id, agent_id, target_key, asker, asker_handle, asker_verified, status, started_at, typing_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, 0) ON CONFLICT(run_id) DO NOTHING`,
+      run.id, agentId, tkey, event.sender.id, event.sender.handle ?? null, event.sender.verified ? 1 : 0, now,
     );
     this.log("turn", "run_started", { eventId: event.id, conversation: target.conversation, detail: `${run.id}:${run.status}`, who });
     // Registered after the turn row, so whichever event arrives first finds it; a run already settled is delivered now.
@@ -958,9 +972,12 @@ export class ChannelDO extends DurableObject<Env> {
       await this.ack(cfg, adapter, event, "This request is no longer open.", ctx);
       return;
     }
-    if (!this.canAnswer(cfg, row.asker, event.sender)) {
-      this.log("action", "denied", { eventId: event.id, detail: "not_asker_or_approver", who });
-      await this.ack(cfg, adapter, event, "Only the person who asked, or an approver, can answer this.", ctx);
+    if (!mayAnswer(cfg.access, row, event.sender)) {
+      const approval = row.kind === "approval" && sharedBeyondOwner(cfg.access);
+      this.log("action", "denied", { eventId: event.id, detail: approval ? "not_owner_or_approver" : "not_asker_or_approver", who });
+      await this.ack(cfg, adapter, event, approval
+        ? "Only the owner or an approver can approve this."
+        : "Only the person who asked, the owner or an approver can answer this.", ctx);
       return;
     }
     const options = JSON.parse(row.options_json) as string[];
@@ -978,14 +995,16 @@ export class ChannelDO extends DurableObject<Env> {
     tkey: string,
     who: Who,
   ): Promise<void> {
-    const row = this.sql().exec<{ agent_id: string; run_id: string; message_ref: string | null }>(
-      "SELECT agent_id, run_id, message_ref FROM pending_inputs WHERE input_id = ?1", inputId,
+    const row = this.sql().exec<{ agent_id: string; run_id: string; message_ref: string | null; asker: string }>(
+      "SELECT agent_id, run_id, message_ref, asker FROM pending_inputs WHERE input_id = ?1", inputId,
     ).toArray()[0];
     if (!row) return;
     try {
+      // Callers checked `mayAnswer`. The answer speaks for the turn's actor and records who gave it: the owner or an
+      // approver is never recorded as the person who asked.
       await getAgentStub(this.env, row.agent_id).respondToInput(inputId, {
         ...body, wait: false, actor: `channel:${cfg.adapter}:${event.sender.id}`,
-      }, true);
+      }, true, `channel:${cfg.adapter}:${row.asker}`);
     } catch (error) {
       const code = extractApiError(error)?.code ?? "error";
       this.sql().exec("UPDATE pending_inputs SET state = 'closed' WHERE input_id = ?1", inputId);
@@ -1041,6 +1060,15 @@ export class ChannelDO extends DurableObject<Env> {
         input.id, message.runId, message.agentId, turn.target_key, turn.asker, input.kind, JSON.stringify(options), Date.now(),
       );
       this.sql().exec("UPDATE turns SET status = 'input' WHERE run_id = ?1", message.runId);
+      const asker = { id: turn.asker, ...(turn.asker_handle ? { handle: turn.asker_handle } : {}), verified: turn.asker_verified !== 0 };
+      if (!mayAnswer(cfg.access, { asker: turn.asker, kind: input.kind }, asker)) {
+        // No buttons the asker can't use: the owner or an approver answers in the console or the API. Recorded like a
+        // card, so an answer on the channel (a text reply in this thread) edits it.
+        const note = "Waiting for approval from the team. The agent will continue once it is approved or denied.";
+        this.enqueue(turn.target_key, message.runId, { op: "send", part: { type: "text", markdown: note }, recordFor: { inputId: input.id } });
+        this.log("turn", "input_required", { detail: `${message.runId}:${input.kind}:waiting_on_approvers` });
+        return;
+      }
       const actions = input.kind === "approval"
         ? [{ id: "approve", label: "Approve", value: `inp:${input.id}:y`, style: "primary" as const }, { id: "deny", label: "Deny", value: `inp:${input.id}:n`, style: "danger" as const }]
         : options.map((option, index) => ({ id: `o${index}`, label: option, value: `inp:${input.id}:o${index}` }));
@@ -1053,6 +1081,9 @@ export class ChannelDO extends DurableObject<Env> {
       this.log("turn", "input_required", { detail: `${message.runId}:${input.kind}` });
       return;
     }
+    // Inputs answered elsewhere (the console, the API), expired or superseded stay open here until the run ends: a
+    // later reply in the thread is a message then, not an answer to a closed request.
+    this.sql().exec("UPDATE pending_inputs SET state = 'closed' WHERE run_id = ?1 AND state = 'pending'", message.runId);
     if (message.type === "completed") {
       await this.finishTurn(cfg, adapter, turn, message.text ?? "");
       this.log("turn", "completed", { detail: message.runId });

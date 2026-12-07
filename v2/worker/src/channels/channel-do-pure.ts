@@ -1,5 +1,5 @@
 import type { InboundEvent } from "./contract.ts";
-import type { ChannelOrigin, ChannelRuntimeConfig } from "./types.ts";
+import type { ChannelAccess, ChannelOrigin, ChannelRuntimeConfig } from "./types.ts";
 import { FetchError, readBodyCapped, throwIfNotOk } from "../lib/reliable.ts";
 
 /** Pure helpers of the ChannelDO, importable without the Workers runtime. */
@@ -60,6 +60,31 @@ export function framePrompt(event: InboundEvent, origin: ChannelOrigin, notes: s
     : "";
   const fileNotes = notes.length ? `\n\n${notes.map(note => `[${note}]`).join("\n")}` : "";
   return `${header}${warning}\n\n${event.text}${fileNotes}`;
+}
+
+/** True when someone besides the paired owner may write to the channel or answer its approvals. */
+export function sharedBeyondOwner(access: ChannelAccess): boolean {
+  return access.mode !== "owner" || access.allow.length > 0 || access.approvers.length > 0;
+}
+
+/**
+ * Who may answer an agent's question or approval on a channel. The owner and `access.approvers` answer both, as a
+ * verified sender only: an unverified email From can name anyone. The person whose message started the turn answers
+ * its questions. On a channel shared beyond its owner they never answer its approvals: a customer writing to a support
+ * inbox must not approve the refund their own message asked for. On an owner-only channel that person is the owner.
+ */
+export function mayAnswer(
+  access: ChannelAccess,
+  input: { asker: string; kind: string },
+  sender: Pick<InboundEvent["sender"], "id" | "handle" | "verified">,
+): boolean {
+  if (sender.verified) {
+    if (access.owner && access.owner.toLowerCase() === sender.id.toLowerCase()) return true;
+    const ids = [sender.id.toLowerCase(), ...(sender.handle ? [sender.handle.toLowerCase()] : [])];
+    if (access.approvers.some(entry => ids.includes(entry.trim().toLowerCase()))) return true;
+  }
+  if (sender.id !== input.asker) return false;
+  return input.kind !== "approval" || !sharedBeyondOwner(access);
 }
 
 

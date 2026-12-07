@@ -55,6 +55,11 @@ unknown one `404 input_not_found`.
 A tenant API key, or the agent's own scoped token. A run started with an `actor` takes answers only from a tenant
 credential that sends the same `actor` (`403 input_actor_mismatch` otherwise); an agent token cannot set `actor`.
 
+A channel turn (a message on a Telegram, Slack or email channel) has the sender as its `actor`. Its inputs also take an
+answer from a tenant credential that sends no `actor`, such as the console, recorded as answered by `account`. On the
+channel itself, the channel decides who may answer ([Approvals and questions](channels.md#approvals-and-questions))
+and records who did: an approval's `by.id` names the owner or approver who gave it, not the person who asked.
+
 ## Waiting, and giving up
 
 An input expires 14 days after it opened. An expired question gives the model an error result (`Human input request

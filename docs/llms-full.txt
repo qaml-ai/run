@@ -797,7 +797,13 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
   - `access?`: `{ mode?: "owner" | "allowlist" | "workspace" | "anyone", allow?: string[], approvers?: string[],
     owner?: string | null, confirm?: true }`. Default `owner` ("only me", set by pairing); `allow` alone means
     `allowlist`; `anyone` needs `confirm: true` (`400 confirmation_required`); `workspace` is Slack and email only.
-    `http` takes no `access`.
+    `http` takes no `access`. Who answers the agent's inputs on the channel: a question (`ask_human`) goes to the
+    sender who started the turn, the owner and `approvers`. An approval does too on an owner-only channel (`owner`,
+    no `allow` or `approvers`). On any other channel an approval is the owner's and `approvers`' only: the sender who
+    started the turn gets a plain note instead of Approve/Deny, and their taps and `yes` replies are refused
+    (`not_owner_or_approver` in the event log); a new message from them queues behind the approval instead of
+    superseding it. The owner and approvers answer with `POST /v2/agents/:idOrKey/inputs/:inputId`, or on Slack and
+    Telegram in the thread. An unverified email sender is never the owner or an approver.
   - `limits?`: `{ perSenderPerMinute, perSenderPerDay, perChannelPerDay, proactivePerDay }` (defaults 10, 200, 1000,
     100; email 3, 50, 500, 100).
   - `settings?` (email only): `{ address?: "<local>" | "<local>@<domain>", fromName? }`. `409 email_address_taken`.

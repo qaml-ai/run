@@ -166,7 +166,7 @@ export class AgentDO extends DurableObject<Env> {
   compactHistory(body?: Parameters<typeof history.compactHistory>[1]): ReturnType<typeof history.compactHistory> { return history.compactHistory(agent(this), body); }
   resetContext(body?: Parameters<typeof history.resetContext>[1]): ReturnType<typeof history.resetContext> { return history.resetContext(agent(this), body); }
   forkAgent(body?: Parameters<typeof history.forkAgent>[1]): ReturnType<typeof history.forkAgent> { return history.forkAgent(agent(this), body); }
-  respondToInput(inputId: string, body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string }, trustedResponder = false): Promise<RunRecord> { return runs.respondToInput(agent(this), inputId, body, trustedResponder); }
+  respondToInput(inputId: string, body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string }, trustedResponder = false, onBehalfOf?: string): Promise<RunRecord> { return runs.respondToInput(agent(this), inputId, body, trustedResponder, onBehalfOf); }
   listSchedules(): Promise<{ schedules: ScheduleRecord[] }> { return schedules.listSchedules(agent(this)); }
   createSchedule(body: Parameters<typeof schedules.createSchedule>[1]): Promise<ScheduleRecord> { return schedules.createSchedule(agent(this), body); }
   deleteSchedule(scheduleId: string): Promise<{ deleted: true }> { return schedules.deleteSchedule(agent(this), scheduleId); }
