@@ -115,6 +115,11 @@ export function safeNext(next: string | undefined): string {
   return "/console/";
 }
 
+/** The page's own `?next=`, if any (the server checks it again). */
+export function nextParam(): string | undefined {
+  return new URLSearchParams(location.search).get("next") || undefined;
+}
+
 /** Whether `next` stays in the console (so the console can say what happened) or leaves it (an app's consent). */
 export const staysInConsole = (next: string) => next === "/console" || next.startsWith("/console/");
 

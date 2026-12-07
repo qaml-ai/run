@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { api, ApiError } from "@/lib/api";
 import {
-  carryEmail, countdownLabel, MAX_PASSWORD, RESET_LINK_STATUSES, rememberPasswordChanged, retryAfterOf, safeNext, staysInConsole,
+  carryEmail, countdownLabel, MAX_PASSWORD, nextParam, RESET_LINK_STATUSES, rememberPasswordChanged, retryAfterOf, safeNext, staysInConsole,
   useCountdown, type ResetCheck, type ResetLinkStatus,
 } from "@/lib/account-email";
 import { navigate } from "@/lib/router";
@@ -160,7 +160,11 @@ function NewPasswordForm({ token, email, onLink, onDone }: {
     }
     setBusy(true);
     try {
-      const result = await api<{ ok: true; next?: string }>("/console/auth/password/reset", { method: "POST", body: { token, password } });
+      const asked = nextParam();
+      const result = await api<{ ok: true; next?: string }>("/console/auth/password/reset", {
+        method: "POST",
+        body: { token, password, ...(asked ? { next: asked } : {}) },
+      });
       const next = safeNext(result.next);
       if (staysInConsole(next)) {
         rememberPasswordChanged();
@@ -240,9 +244,9 @@ function NewPasswordForm({ token, email, onLink, onDone }: {
 /** Ask for a new link: the address fills in when this page knew it. */
 function sendNewLink(email?: string) {
   if (email) carryEmail(email);
-  navigate("forgot-password");
+  navigate(`forgot-password${location.search}`);
 }
-const backToSignIn = <TextLink onClick={() => navigate("sign-in")}>Back to sign in</TextLink>;
+const backToSignIn = <TextLink onClick={() => navigate(`sign-in${location.search}`)}>Back to sign in</TextLink>;
 
 function LinkProblem({ status, email, unsaved }: { status: ResetLinkStatus; email?: string; unsaved?: boolean }) {
   const newLink = (label = "Send a new link") => (
@@ -263,7 +267,7 @@ function LinkProblem({ status, email, unsaved }: { status: ResetLinkStatus; emai
       <AuthMessage
         icon={<KeyRound />}
         title="This link was already used"
-        actions={<Button size="lg" className="w-full" onClick={() => navigate("sign-in")}>Sign in</Button>}
+        actions={<Button size="lg" className="w-full" onClick={() => navigate(`sign-in${location.search}`)}>Sign in</Button>}
         footer={<>Didn't change it? <TextLink onClick={() => sendNewLink(email)}>Reset it again</TextLink></>}
       >
         {unsaved

@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api, ApiError, useApi } from "@/lib/api";
-import { countdownLabel, RESEND_COOLDOWN_SECONDS, retryAfterOf, takeCarriedEmail, useCountdown } from "@/lib/account-email";
+import { countdownLabel, nextParam, RESEND_COOLDOWN_SECONDS, retryAfterOf, takeCarriedEmail, useCountdown } from "@/lib/account-email";
 import { navigate } from "@/lib/router";
 
 /**
@@ -23,9 +23,16 @@ interface Methods {
   turnstile_site_key?: string | null;
 }
 
-/** Ask for a reset email. The answer is the same for every well-formed address. */
+/**
+ * Ask for a reset email. The answer is the same for every well-formed address. The page's `?next=` (an invite page, an
+ * app's consent) rides along in the emailed link, so the reset returns there.
+ */
 async function requestReset(email: string, siteKey: string | null | undefined, turnstileToken: string) {
-  await api("/console/auth/password/forgot", { method: "POST", body: { email, ...(siteKey ? { turnstileToken } : {}) } });
+  const next = nextParam();
+  await api("/console/auth/password/forgot", {
+    method: "POST",
+    body: { email, ...(next ? { next } : {}), ...(siteKey ? { turnstileToken } : {}) },
+  });
 }
 
 /**
