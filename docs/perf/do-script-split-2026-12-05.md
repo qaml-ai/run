@@ -25,6 +25,16 @@ and production certainly does not. TenantDO is the next candidate (2.4 MB → ~0
 cold isolates sit on every request's auth path, but its namespace holds the most valuable data, so move it only after
 camelfs has gone through cleanly.
 
+**Update 2026-12-06:** `TenantDO` (with `SignupGuardDO`) was split out into `camelrun-v2-prod-tenant` (see
+[docs/operations/tenant-do-split-runbook.md](../operations/tenant-do-split-runbook.md)). Production measurements (16
+fresh tenants each, `Server-Timing` `cfWorker` ms, p50/p90):
+
+- First hit: 517/697 → 228/385 ms
+- Re-wake after 170 s idle: 250/474 → 96/112 ms
+- Immediate re-hit: 38/51 → 34/44 ms
+
+Throwaway A/B (n=30): re-wake 280/542 → 100/130 ms.
+
 ## 1. What each DO class's cold isolate needs
 
 `v2/scripts/do-closure.mjs` builds one re-export entry per class with `split-build.mjs`'s exact esbuild settings. It

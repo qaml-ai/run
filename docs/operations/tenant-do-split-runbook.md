@@ -8,6 +8,18 @@ namespaces (same namespace ids).
 
 A human runs this. An agent never deploys, migrates or transfers production Durable Objects.
 
+## Status
+
+**Executed in production on 2026-12-06 at 22:30 CT (2026-12-07 04:30 UTC).** Steps `f1`–`f5` completed with 0 errors,
+namespace ids unchanged, and no `tenant_binding_pending` observed. PR #1699 merged after step 5.
+
+- The transfer is complete: **do not re-run the forward steps** (`f1`–`f5`).
+- `.github/workflows/deploy.yml` now deploys the end-state configs in order:
+  `camelrun-v2-prod-tenant` -> `camelrun-v2-prod-camelfs` -> `camelrun-v2-prod`.
+- The [Rollback after step 3: the reverse transfer](#rollback-after-step-3-the-reverse-transfer) section below remains
+  the only supported rollback: never use `wrangler rollback` across the lifecycle change, and never set a `deleted`
+  state on either script.
+
 ## What is in the repository
 
 - `v2/worker/wrangler.production.jsonc`, `v2/worker/wrangler.production-tenant.jsonc` and
