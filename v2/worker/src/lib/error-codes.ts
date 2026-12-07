@@ -163,6 +163,8 @@ export const API_ERROR_CODES = {
   final_sync_continuing: { status: 503, retryable: true },
   final_sync_failed: { status: 503, retryable: true },
   forbidden: { status: 403 },
+  history_store_member_not_found: { status: 404 },
+  history_store_not_found: { status: 404 },
   fork_import_refused: { status: 403 },
   fork_point_invalid: { status: 404 },
   fork_point_running: { status: 409 },

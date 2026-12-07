@@ -39,6 +39,7 @@ import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpire
 import { importFromOpenAI } from "./importer.ts";
 import { expandEnvironmentTemplate, registerTemplateRoutes } from "./templates.ts";
 import { assertOpenAIMemoryStoresExist, registerMemoryStoreRoutes } from "./memory-stores.ts";
+import { assertOpenAIHistoryStoresExist, indexSessionHistoryStores, registerHistoryStoreRoutes } from "./history-stores.ts";
 import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultEnv, withVaultOAuthRefs, withVaultSecrets, type SessionVaults } from "./vaults.ts";
 import { egressSecretsKey, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import {
@@ -50,6 +51,7 @@ import {
   environmentSandbox,
   defaultConfig,
   environmentInfo,
+  historyStoreIdsFromTools,
   ItemBuilder,
   memoryStoreIdsFromTools,
   nowSec,
@@ -1137,6 +1139,10 @@ async function buildSessionDoc(
   if (memoryStoreIds.length > 0 && !opts?.imported) {
     await assertOpenAIMemoryStoresExist(ctx, memoryStoreIds);
   }
+  const historyStoreIds = historyStoreIdsFromTools(config.tools);
+  if (historyStoreIds.length > 0 && !opts?.imported) {
+    await assertOpenAIHistoryStoresExist(ctx, historyStoreIds);
+  }
   const id = opts?.id ?? randomId("sess", 12);
   const now = opts?.createdAtMs ?? Date.now();
   const doc: SessionDoc = {
@@ -2059,6 +2065,11 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
       throw err;
     }
   }
+  // Index session into any referenced history stores before returning so immediate listings/searches see it.
+  const histIds = historyStoreIdsFromTools(doc.config.tools);
+  if (histIds.length > 0) {
+    await indexSessionHistoryStores(ctx, histIds, { agentId: doc.camel.agentId, agentKey: doc.camel.key, sessionId: doc.id });
+  }
   // Which session the environment id names (environment files), off the response's path.
   ctx.exec.waitUntil(indexSessionEnvironment(ctx, doc).catch(() => {}));
   const headers = { "Server-Timing": timing.header() };
@@ -2120,6 +2131,10 @@ async function createSessionSlow(ctx: Ctx, c: C): Promise<Response> {
   } catch (err) {
     await removeSession(ctx, doc);
     throw err;
+  }
+  const slowHistIds = historyStoreIdsFromTools(doc.config.tools);
+  if (slowHistIds.length > 0) {
+    await indexSessionHistoryStores(ctx, slowHistIds, { agentId: doc.camel.agentId, agentKey: doc.camel.key, sessionId: doc.id });
   }
   ctx.exec.waitUntil(indexSessionEnvironment(ctx, doc).catch(() => {}));
   if (body.stream === true) {
@@ -2335,8 +2350,13 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     const page = await docList(ctx, KIND_AGENT, q);
     return json(listOf(page.docs.map((d) => renderAgent(d as AgentDoc)), page.hasMore));
   }));
-  // Before `/agents/:id`, which would take `memory_stores` for an agent id.
+  // Before `/agents/:id`, which would take `memory_stores` or `history_stores` for an agent id.
   registerMemoryStoreRoutes(app, h, readBody);
+  registerHistoryStoreRoutes(app, h, readBody, async (ctx, sessionId) => {
+    const doc = (await docGet(ctx, KIND_SESSION, sessionId)) as SessionDoc | null;
+    if (!doc) return null;
+    return renderSession(doc, await readState(ctx, doc));
+  });
   // -- Environments --
   app.post("/agents/environments", h(async (ctx, c) => {
     const body = await readBody(c);
