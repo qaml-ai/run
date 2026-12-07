@@ -1,0 +1,15 @@
+{
+  // SPIKE (do not merge): throwaway pilot ingress Workers for the Varlock spike, bound to the pilot API Worker.
+  // Built here with --dry-run on a sprite and uploaded by v2/scripts/spike-varlock-pilot.sh; deleted afterwards.
+  // No assets (the console is not under test) and no routes: workers.dev only.
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "camelrun-v2-pilot-ingress-spike",
+  "main": "worker.ts",
+  "rules": [{ "type": "Text", "globs": ["**/SKILL.md", "**/llms-full.txt"], "fallthrough": true }],
+  "minify": true,
+  "compatibility_date": "2026-11-05",
+  "workers_dev": true,
+  "preview_urls": false,
+  "keep_vars": true,
+  "services": [{ "binding": "V2", "service": "camelrun-v2-pilot" }]
+}

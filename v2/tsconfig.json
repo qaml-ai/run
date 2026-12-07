@@ -13,5 +13,7 @@
     "resolveJsonModule": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["worker/src/**/*.ts", "ingress/**/*.ts", "scan-login-edge/**/*.ts", "sdk/src/**/*.ts", "sdk/test/**/*.ts", "tests/**/*.ts", "svg-renderer/**/*.ts", "codemode-sandbox/**/*.ts", "scripts/**/*.ts", "self-host/**/*.ts"]
+  "include": ["worker/src/**/*.ts", "ingress/**/*.ts", "scan-login-edge/**/*.ts", "sdk/src/**/*.ts", "sdk/test/**/*.ts", "tests/**/*.ts", "svg-renderer/**/*.ts", "codemode-sandbox/**/*.ts", "scripts/**/*.ts", "self-host/**/*.ts"],
+  // SPIKE (do not merge): the Varlock entries import packages the spike installs with --no-save.
+  "exclude": ["ingress/worker.varlock*.ts"]
 }
