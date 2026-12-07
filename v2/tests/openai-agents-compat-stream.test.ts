@@ -91,7 +91,10 @@ describe("OpenAI Agents stream: the final answer and idle go out before bookkeep
         "agent.session.turn.in_progress",
         // The user's message: an input item, added only (turn.item.done carries output items).
         "agent.session.turn.item.added",
+        // The answer, first seen in the history: it still streams its text.
         "agent.session.turn.item.added",
+        "agent.session.turn.content_part.added",
+        "agent.session.turn.output_text.delta",
         "agent.session.turn.item.done",
         "agent.session.turn.completed",
         "agent.session.idle",
@@ -218,6 +221,11 @@ describe("OpenAI Agents stream: subagents", () => {
       // The steered message is an item of the turn it joined; its run has no turn events.
       ["agent.session.turn.item.added", "message", CHILD_RUN],
       ["agent.session.turn.item.added", "message", CHILD_RUN],
+      // Its answer, first seen in the history, streams its text.
+      ["agent.session.turn.content_part.added", null, CHILD_RUN],
+      ["agent.session.turn.output_text.delta", null, CHILD_RUN],
+      ["agent.session.turn.output_text.done", null, CHILD_RUN],
+      ["agent.session.turn.content_part.done", null, CHILD_RUN],
       ["agent.session.turn.item.done", "message", CHILD_RUN],
       ["agent.session.turn.completed", null, CHILD_RUN],
       // The answer comes back to the session agent after the subagent's turn ended.
@@ -225,6 +233,10 @@ describe("OpenAI Agents stream: subagents", () => {
       ["agent.session.turn.item.added", "agent_message", ROOT_RUN],
       ["agent.session.turn.item.done", "create_subagent_call", ROOT_RUN],
       ["agent.session.turn.item.added", "message", ROOT_RUN],
+      ["agent.session.turn.content_part.added", null, ROOT_RUN],
+      ["agent.session.turn.output_text.delta", null, ROOT_RUN],
+      ["agent.session.turn.output_text.done", null, ROOT_RUN],
+      ["agent.session.turn.content_part.done", null, ROOT_RUN],
       ["agent.session.turn.item.done", "message", ROOT_RUN],
       ["agent.session.turn.completed", null, ROOT_RUN],
       ["agent.session.idle", null, null],
@@ -306,6 +318,10 @@ describe("OpenAI Agents stream: subagents", () => {
       "agent.session.turn.in_progress",
       "agent.session.turn.item.added",
       "agent.session.turn.item.added",
+      "agent.session.turn.content_part.added",
+      "agent.session.turn.output_text.delta",
+      "agent.session.turn.output_text.done",
+      "agent.session.turn.content_part.done",
       "agent.session.turn.item.done",
       "agent.session.turn.completed",
     ]);
@@ -337,7 +353,7 @@ describe("OpenAI Agents stream: subagents", () => {
 });
 
 describe("OpenAI Agents stream: a delta behind the history", () => {
-  it("does not open a second message for text the history already committed", async () => {
+  it("streams the committed text once and does not open a second message for the late deltas", async () => {
     let state: StreamState = { runs: [], pending: [], activeRunId: null };
     let history: HistoryMessage[] = [];
     const sockets: Array<{ send: (data: string) => void }> = [];
@@ -379,9 +395,102 @@ describe("OpenAI Agents stream: a delta behind the history", () => {
     controller.abort();
     const assistant = events.filter((ev) => ev.type === "agent.session.turn.item.done" && ev.item.role === "assistant");
     assert.equal(assistant.length, 1, JSON.stringify(events.map((e) => e.type)));
-    assert.ok(!events.some((ev) => ev.type === "agent.session.turn.output_text.delta"));
+    assertStreamedOnce(events, "Hello there");
+  });
+
+  it("streams the committed answer's text when its only delta arrives after the history read (idle re-wake, prod 2026-12-07)", async () => {
+    // A one-word answer: its only text_delta is sent when it commits, and the history read can see it first.
+    const s = drivenSession();
+    const { reader, controller } = await s.open();
+    const events: Array<Record<string, any>> = [];
+    s.state = { runs: [run(RUN, 1_000, null, "running")], pending: [], activeRunId: RUN };
+    s.history = [
+      { seq: 1, runId: RUN, role: "user", content: { text: "Reply with the word ok" }, createdAt: 1_000 },
+      { seq: 2, runId: RUN, role: "assistant", content: { text: "ok" }, createdAt: 2_000 },
+    ];
+    s.send({ type: "run_started", data: {} });
+    await readEvents(reader, events, (ev) => ev.type === "agent.session.turn.item.done" && ev.item.role === "assistant");
+    s.send({ type: "text_delta", data: { delta: "ok" } });
+    s.state = { runs: [run(RUN, 1_000, 3_000, "completed")], pending: [], activeRunId: null };
+    s.send({ type: "run_completed", data: {} });
+    await readEvents(reader, events, (ev) => ev.type === "[DONE]");
+    controller.abort();
+    assertStreamedOnce(events, "ok");
+  });
+
+  it("streams the tail the deltas had not brought when the history commits mid-stream", async () => {
+    const s = drivenSession();
+    const { reader, controller } = await s.open();
+    const events: Array<Record<string, any>> = [];
+    // The prompt is in the history when the run starts; the answer's first delta arrives before it commits.
+    s.state = { runs: [run(RUN, 1_000, null, "running")], pending: [], activeRunId: RUN };
+    s.history = [{ seq: 1, runId: RUN, role: "user", content: { text: "Hi" }, createdAt: 1_000 }];
+    s.send({ type: "run_started", data: {} });
+    await readEvents(reader, events, (ev) => ev.type === "agent.session.turn.item.added" && ev.item.role === "user");
+    s.send({ type: "text_delta", data: { delta: "Hello " } });
+    await readEvents(reader, events, (ev) => ev.type === "agent.session.turn.output_text.delta");
+    s.history = [...s.history, { seq: 2, runId: RUN, role: "assistant", content: { text: "Hello there" }, createdAt: 2_000 }];
+    s.send({ type: "input_resolved", data: {} });
+    await readEvents(reader, events, (ev) => ev.type === "agent.session.turn.item.done" && ev.item.role === "assistant");
+    s.send({ type: "text_delta", data: { delta: "there" } });
+    s.state = { runs: [run(RUN, 1_000, 3_000, "completed")], pending: [], activeRunId: null };
+    s.send({ type: "run_completed", data: {} });
+    await readEvents(reader, events, (ev) => ev.type === "[DONE]");
+    controller.abort();
+    assertStreamedOnce(events, "Hello there");
   });
 });
+
+/** One assistant message: opened once, its deltas add up to `text` and all come before its output_text.done and item.done. */
+function assertStreamedOnce(events: Array<Record<string, any>>, text: string) {
+  const types = JSON.stringify(events.map((e) => e.type));
+  const opened = events.filter((ev) => ev.type === "agent.session.turn.item.added" && ev.item.role === "assistant");
+  assert.equal(opened.length, 1, `one assistant message: ${types}`);
+  const id = opened[0]!.item.id;
+  const deltas = events.filter((ev) => ev.type === "agent.session.turn.output_text.delta");
+  assert.ok(deltas.length > 0, `the answer streamed as output_text.delta: ${types}`);
+  assert.ok(deltas.every((d) => d.item_id === id), "every delta belongs to that message");
+  assert.equal(deltas.map((d) => d.delta).join(""), text, "the deltas add up to the message, nothing twice");
+  const lastDelta = events.lastIndexOf(deltas.at(-1)!);
+  const textDone = events.findIndex((ev) => ev.type === "agent.session.turn.output_text.done");
+  const done = events.findIndex((ev) => ev.type === "agent.session.turn.item.done" && ev.item.role === "assistant");
+  assert.ok(events.indexOf(opened[0]!) < events.indexOf(deltas[0]!), "added before its deltas");
+  assert.ok(lastDelta < textDone && textDone < done, `deltas, output_text.done, item.done in order: ${types}`);
+  assert.equal(events[textDone]!.text, text);
+  assert.equal(events[done]!.item.content[0].text, text);
+}
+
+/** A session agent whose event WebSocket the test drives, and whose state and history it sets. */
+function drivenSession() {
+  const listeners: Array<(ev: { data: string }) => void> = [];
+  const s = {
+    state: { runs: [], pending: [], activeRunId: null } as StreamState,
+    history: [] as HistoryMessage[],
+    send: (event: Record<string, unknown>) => {
+      const data = JSON.stringify({ type: "event", runId: RUN, event });
+      listeners.forEach((l) => l({ data }));
+    },
+    open: async () => {
+      const deps: StreamDeps = {
+        sessionId: "sess_1",
+        facadeAgentId: "agent_1",
+        newBuilder: (turnOf) => new ItemBuilder(new Set(), new Set(), { turnOf }),
+        connect: async () =>
+          ({ addEventListener: (type: string, l: (ev: { data: string }) => void) => type === "message" && listeners.push(l), accept: () => {}, close: () => {} }) as unknown as WebSocket,
+        readState: async () => structuredClone(s.state),
+        readHistory: async ({ after, before }) => ({
+          messages: s.history.filter((m) => (after === undefined || m.seq > after) && (before === undefined || m.seq < before)),
+        }),
+        renderSession: (st) => ({ id: "sess_1", object: "agent.session", status: st.runs.some((r) => r.status === "running") ? "in_progress" : "idle" }),
+        settle: async () => {},
+      };
+      const controller = new AbortController();
+      const res = await sessionEventStream(deps, { signal: controller.signal, endWhenIdle: true, maxMs: 10_000 });
+      return { reader: res.body!.getReader(), controller };
+    },
+  };
+  return s;
+}
 
 describe("OpenAI Agents stream: a failed read keeps its batch (#1446)", () => {
   it("sends the session agent's answer before turn.completed when the child-list read fails once after the history read", async () => {
