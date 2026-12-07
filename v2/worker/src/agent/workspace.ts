@@ -88,6 +88,7 @@ export async function ensureDefaultMemoryStore(
   }
 
   let workspaceCommit: string | null = null;
+  let importedMemoryMd = ensured.importedMemoryMd;
   if (repo && !t.destroying) {
     const readOnly = deniesWrite(cfg.workspace, WORKSPACE_MEMORY_FILE_PATH);
     const mounted = await ensureFileMount(
@@ -100,13 +101,18 @@ export async function ensureDefaultMemoryStore(
         workspacePath: WORKSPACE_MEMORY_FILE_PATH,
         storePath: WORKSPACE_MEMORY_FILE_PATH,
         readOnly,
+        actor: { type: "session_actor", session_id: cfg.id },
       },
     );
     workspaceCommit = mounted.workspaceCommit;
+    if (mounted.importedIntoStore) {
+      importedMemoryMd = true;
+      t.ctx.storage.sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('memory_file_written', '1')`);
+    }
     if (!t.destroying) await t.setMemoryMounts(mounted.state);
   }
 
-  return { ...ensured, workspaceCommit };
+  return { ...ensured, importedMemoryMd, workspaceCommit };
 }
 
 /**

@@ -40,6 +40,7 @@ import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import {
   DEFAULT_MEMORY_FILE_PATH,
   getMemoryByPath,
+  isAgentWorkspaceMemoryImported,
   listMemoriesByPath,
   loadStoreDoc,
   mergeDreamBranchIntoStore,
@@ -730,9 +731,23 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
       const phase = row.phase as DreamPhase;
 
       if (phase === "prepare") {
-        const doc = await loadStoreDoc(memCtx, spec.targetStoreId);
+        let doc = await loadStoreDoc(memCtx, spec.targetStoreId);
         if (doc.store.archived_at) {
           throw new ApiError(409, "memory_store_archived", `Target memory store '${spec.targetStoreId}' is archived`);
+        }
+
+        // Defense in depth: if the target store is an agent's default store whose legacy `/workspace/MEMORY.md`
+        // import has not completed yet, complete that import BEFORE branching `baseCommit` so a dream can never
+        // overwrite an unimported workspace MEMORY.md.
+        const ownerAgentId = doc.store.metadata?.["camelrun.owner_agent_id"];
+        if (ownerAgentId && !(await isAgentWorkspaceMemoryImported(memCtx, ownerAgentId))) {
+          const localCfg = t.readConfigOrNull();
+          if (localCfg && localCfg.id === ownerAgentId) {
+            await ensureDefaultMemoryStore(t);
+          } else {
+            await getAgentStub(t.env, ownerAgentId).ensureDefaultMemoryStore();
+          }
+          doc = await loadStoreDoc(memCtx, spec.targetStoreId);
         }
 
         // Branch the target memory store in camelFS from its current primary ref head.

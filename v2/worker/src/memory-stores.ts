@@ -21,9 +21,10 @@
 import { Buffer } from "node:buffer";
 import { CamelFsClient } from "./camelfs.ts";
 import { normalizeRelPath } from "./camelfs/objects.ts";
+import { logEvent } from "./lib/reliable.ts";
 import { deniesWrite, normalizeWorkspaceAccess, type WorkspaceAccess } from "./lib/workspace-access.ts";
 import type { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, type Env } from "./types.ts";
+import { ApiError, extractApiError, type Env } from "./types.ts";
 
 type Json = Record<string, unknown>;
 type Tenant = ReturnType<typeof getTenantStub>;
@@ -1656,6 +1657,10 @@ export async function applyMountToolMutation(
 /**
  * Ensures a single-file mount (such as `/workspace/MEMORY.md` -> `/MEMORY.md` in an agent's default store)
  * is present in `state` and projects the current store file into the workspace if needed.
+ *
+ * Defense in depth: if the store does not yet have `/${storeRel}` while the workspace already has a non-empty
+ * UTF-8 file at `wsPath`, imports it into the store idempotently rather than leaving them diverged or letting
+ * a subsequent sync/dream overwrite the workspace file.
  */
 export async function ensureFileMount(
   ctx: MemoryCtx,
@@ -1667,13 +1672,14 @@ export async function ensureFileMount(
     workspacePath?: string;
     storePath?: string;
     readOnly: boolean;
+    actor?: MemoryActor;
   },
-): Promise<{ state: MemoryMountsState; workspaceCommit: string; wroteWorkspace: boolean }> {
+): Promise<{ state: MemoryMountsState; workspaceCommit: string; wroteWorkspace: boolean; importedIntoStore: boolean }> {
   const wsPath = (opts.workspacePath ?? WORKSPACE_MEMORY_FILE_PATH).replace(/^\/+/, "");
   const storeRel = (opts.storePath ?? WORKSPACE_MEMORY_FILE_PATH).replace(/^\/+/, "");
   const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
-  const doc = await loadStoreDoc(ctx, opts.storeId);
-  const tree = await storeTree(cfs, doc);
+  let doc = await loadStoreDoc(ctx, opts.storeId);
+  let tree = await storeTree(cfs, doc);
   let head = await agentHead(cfs, repo);
 
   const state: MemoryMountsState = existingState
@@ -1691,7 +1697,25 @@ export async function ensureFileMount(
   };
 
   const now = await mountFilesAt(cfs, repo.lineage, head, mount);
-  const storeFile = tree.files.get(storeRel);
+  let storeFile = tree.files.get(storeRel);
+  let importedIntoStore = false;
+  if (!storeFile && now.has(storeRel)) {
+    const readRes = await cfs.read(repo.lineage, { at: head, path: wsPath });
+    if (readRes.content !== null && readRes.content.trim().length > 0 && utf8Bytes(readRes.content) === readRes.size) {
+      const maxBytes = Math.max(MAX_MEMORY_BYTES, readRes.size);
+      await upsertMemoryByPath(
+        ctx,
+        opts.storeId,
+        { path: `/${storeRel}`, content: readRes.content, maxBytes },
+        opts.actor ?? { type: "session_actor", session_id: opts.sessionId },
+      );
+      doc = await loadStoreDoc(ctx, opts.storeId);
+      tree = await storeTree(cfs, doc);
+      storeFile = tree.files.get(storeRel);
+      importedIntoStore = true;
+    }
+  }
+
   let wroteWorkspace = false;
   if (storeFile && now.get(storeRel) !== storeFile.hash) {
     const content = await readText(cfs, doc.lineage, tree.commit, storeRel);
@@ -1726,7 +1750,7 @@ export async function ensureFileMount(
       }
     }
   }
-  return { state, workspaceCommit: head, wroteWorkspace };
+  return { state, workspaceCommit: head, wroteWorkspace, importedIntoStore };
 }
 
 export interface SyncResult {
@@ -1923,6 +1947,28 @@ export async function resolveMemoryStoreAlias(ctx: MemoryCtx, idOrAlias: string)
 }
 
 /**
+ * Returns true only for a definite camelFS 404 not-found error (missing path/ref/lineage),
+ * never for transient RPC, timeout, network, or 5xx errors.
+ */
+export function isCamelFsNotFoundError(err: unknown): boolean {
+  const api = extractApiError(err);
+  if (!api || api.status !== 404) return false;
+  return api.code === "not_found" || api.code === "camelfs_404" || api.code === "path_not_found";
+}
+
+/**
+ * Returns whether an agent's default memory store mapping has definitively completed (or ruled out)
+ * the one-time legacy `/workspace/MEMORY.md` import. Returns `true` if no active mapping exists for
+ * the agent (e.g. a shared store whose original owner agent was deleted).
+ */
+export async function isAgentWorkspaceMemoryImported(ctx: MemoryCtx, agentId: string): Promise<boolean> {
+  if (!agentId) return true;
+  const mapping = (await ctx.tenant.compatGet(NS_AGENT_DEFAULT_STORE, agentId)) as AgentDefaultStoreDoc | null;
+  if (!mapping?.storeId) return true;
+  return Boolean(mapping.importedWorkspaceMemory);
+}
+
+/**
  * Auto-creates an agent's implicit default memory store lazily on first use, and idempotently imports any
  * pre-existing workspace `/workspace/MEMORY.md` into `/MEMORY.md` in that store so production agents never lose
  * memory on upgrade or fork.
@@ -1959,7 +2005,15 @@ export async function ensureAgentDefaultMemoryStore(
       created = true;
     } else {
       // Another concurrent caller won the first-use race; discard our unused store and adopt the winner.
-      await deleteMemoryStore(ctx, fresh.id).catch(() => {});
+      try {
+        await deleteMemoryStore(ctx, fresh.id);
+      } catch (cleanupErr) {
+        logEvent(
+          "default_memory_store_orphan_cleanup_failed",
+          { agentId: opts.agentId, orphanStoreId: fresh.id, error: cleanupErr },
+          { level: "warn" },
+        );
+      }
       mapping = (await ctx.tenant.compatGet(NS_AGENT_DEFAULT_STORE, opts.agentId)) as AgentDefaultStoreDoc | null;
       if (!mapping?.storeId) {
         throw new MemoryStoreError("unavailable", 503, `Failed to resolve default memory store for agent '${opts.agentId}'`);
@@ -1982,8 +2036,11 @@ export async function ensureAgentDefaultMemoryStore(
         if (readRes.content && readRes.content.trim().length > 0) {
           legacyContent = readRes.content;
         }
-      } catch {
-        // No legacy MEMORY.md in workspace repo.
+      } catch (err) {
+        // Only a definite camelFS 404 means there is no legacy file; every other error (transient RPC,
+        // timeout, 5xx, network failure) must rethrow so `importedWorkspaceMemory` is NOT set and the next
+        // touch retries instead of silently losing production MEMORY.md content.
+        if (!isCamelFsNotFoundError(err)) throw err;
       }
       if (legacyContent !== null) {
         // Never fail importing an existing production MEMORY.md due to size limits.
@@ -2091,7 +2148,7 @@ export async function readStoreFileAt(
   try {
     return await readText(cfs, lineage, at, relPath.replace(/^\/+/, ""));
   } catch (err) {
-    if ((err as { status?: number }).status === 404) return null;
+    if (isCamelFsNotFoundError(err)) return null;
     throw err;
   }
 }

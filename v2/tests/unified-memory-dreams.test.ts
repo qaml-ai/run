@@ -3,6 +3,7 @@
  * and one-behavior checkpointed branch-edit-merge dreaming E2E + unit tests.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createServer as createNetServer } from "node:net";
@@ -18,10 +19,18 @@ import {
   toCmaDreamStatus,
 } from "../worker/src/compat/anthropic/dreams.ts";
 import {
+  ensureAgentDefaultMemoryStore,
+  ensureFileMount,
+  isCamelFsNotFoundError,
+  NS_AGENT_DEFAULT_STORE,
+  type MemoryCtx,
+} from "../worker/src/memory-stores.ts";
+import {
   MEMORY_FILE_PROMPT_LINE,
   parseDreamBranchEdits,
   parseDreamConflictResolutions,
 } from "../worker/src/pi/dream-core.ts";
+import { ApiError } from "../worker/src/types.ts";
 
 const ADMIN_SECRET = "test-admin-unified-dreams";
 const VAULT_SECRET = "test-vault-unified-dreams-32-bytes!";
@@ -109,6 +118,22 @@ describe("Unified memory & dreams unit checks", () => {
       1,
       "history_store must never be rendered as memory_store",
     );
+  });
+
+  it("isCamelFsNotFoundError returns true only for definite camelFS 404 not-found errors", () => {
+    assert.equal(isCamelFsNotFoundError(new ApiError(404, "not_found", 'path "MEMORY.md" not found')), true);
+    assert.equal(isCamelFsNotFoundError(new ApiError(404, "camelfs_404", "not found")), true);
+    assert.equal(isCamelFsNotFoundError(new ApiError(404, "path_not_found", "missing")), true);
+    // RPC-reconstructed plain error objects with status/code work too.
+    assert.equal(isCamelFsNotFoundError({ status: 404, code: "not_found", message: "missing" }), true);
+    // Transient / non-404 errors must NEVER be treated as missing file.
+    assert.equal(isCamelFsNotFoundError(new ApiError(503, "camelfs_503", "service unavailable")), false);
+    assert.equal(isCamelFsNotFoundError(new ApiError(504, "camelfs_timeout", "timed out")), false);
+    assert.equal(isCamelFsNotFoundError(new ApiError(502, "camelfs_unreachable", "unreachable")), false);
+    assert.equal(isCamelFsNotFoundError(new ApiError(500, "internal_error", "boom")), false);
+    assert.equal(isCamelFsNotFoundError(new ApiError(429, "rate_limited", "slow down")), false);
+    assert.equal(isCamelFsNotFoundError(new ApiError(404, "agent_not_found", "wrong 404 code")), false);
+    assert.equal(isCamelFsNotFoundError(new Error("DO RPC disconnected")), false);
   });
 });
 
@@ -984,5 +1009,576 @@ describe("Unified agent memory & one-behavior branch-edit-merge dreams (E2E)", {
     assert.equal(sharedStoreAfter.status, 200, "shared default store must survive owner deletion while another agent attaches it");
     const memAfter = await req(`/v2/memory-stores/${sharedStoreId}/memories?includeContent=true`);
     assert.match(memAfter.body.memories[0]?.content ?? "", /survives owner deletion/);
+  });
+});
+
+describe("Legacy MEMORY.md import transient-failure & defense-in-depth safety", { timeout: 120_000 }, () => {
+  type LineageState = {
+    refs: Map<string, string>;
+    commits: Map<string, Map<string, string>>;
+    seq: number;
+  };
+
+  let camelfsServer: Server;
+  let camelfsUrl: string;
+  let llmServer: Server;
+  let llmUrl: string;
+  let tempDir: string;
+  let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
+  let workerUrl: string;
+  let tenantKey: string;
+  const lineages = new Map<string, LineageState>();
+  const llmPrompts: string[] = [];
+  let failReadsFor: { lineage?: string; path: string; status: number; code: string } | null = null;
+
+  const ensureLineage = (id: string): LineageState => {
+    let st = lineages.get(id);
+    if (!st) {
+      const rootCommit = `c_${id}_0`;
+      st = {
+        refs: new Map([["refs/heads/main", rootCommit]]),
+        commits: new Map([[rootCommit, new Map()]]),
+        seq: 0,
+      };
+      lineages.set(id, st);
+    }
+    return st;
+  };
+
+  const resolveFiles = (st: LineageState, at: string): { commit: string; files: Map<string, string> } => {
+    const commit = st.commits.has(at) ? at : (st.refs.get(at) ?? st.refs.get("refs/heads/main")!);
+    return { commit, files: st.commits.get(commit) ?? new Map() };
+  };
+
+  const hashOf = (content: string) => createHash("sha256").update(content, "utf8").digest("hex");
+
+  const req = async (path: string, init: RequestInit = {}) => {
+    const res = await fetch(`${workerUrl}${path}`, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${tenantKey}`,
+        ...(init.body ? { "Content-Type": "application/json" } : {}),
+        ...(init.headers as Record<string, string> | undefined),
+      },
+    });
+    const text = await res.text();
+    let body: any = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      body = text;
+    }
+    return { status: res.status, body };
+  };
+
+  before(async () => {
+    camelfsServer = createServer(async (reqIn, res) => {
+      let raw = "";
+      for await (const chunk of reqIn) raw += chunk.toString();
+      const u = new URL(reqIn.url ?? "/", "http://127.0.0.1");
+      const m = /^\/v1\/lineages\/([^/]+)(?:\/(.*))?$/.exec(u.pathname);
+      if (reqIn.method === "POST" && u.pathname === "/v1/lineages") {
+        const body = raw ? JSON.parse(raw) : {};
+        const id = body.lineage || `lin_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const st = ensureLineage(id);
+        const headCommit = st.refs.get("refs/heads/main");
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({ lineage: id, defaultRef: "refs/heads/main", commit: headCommit, headCommit }));
+        return;
+      }
+      if (!m) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "not_found", message: "unknown route" } }));
+        return;
+      }
+      const lineageId = decodeURIComponent(m[1]!);
+      const sub = m[2] ?? "";
+      if (reqIn.method === "DELETE" && sub === "") {
+        lineages.delete(lineageId);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ deleted: true }));
+        return;
+      }
+      const st = ensureLineage(lineageId);
+      if (reqIn.method === "GET" && sub === "refs") {
+        const prefix = u.searchParams.get("prefix") ?? "";
+        const refs = [...st.refs.entries()]
+          .filter(([name]) => !prefix || name.startsWith(prefix))
+          .map(([name, commit]) => ({ name, commit }));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ refs }));
+        return;
+      }
+      if (reqIn.method === "POST" && sub === "refs") {
+        const body = JSON.parse(raw || "{}");
+        st.refs.set(body.ref, body.commit);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ref: body.ref, commit: body.commit }));
+        return;
+      }
+      if (reqIn.method === "POST" && sub === "lease") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (reqIn.method === "GET" && sub === "ls") {
+        const at = u.searchParams.get("at") ?? "refs/heads/main";
+        const dirPath = (u.searchParams.get("path") ?? "").replace(/^\/+|\/+$/g, "");
+        const { commit, files } = resolveFiles(st, at);
+        const entries = [...files.entries()]
+          .filter(([p]) => !dirPath || p === dirPath || p.startsWith(`${dirPath}/`))
+          .map(([p, content]) => ({
+            path: p,
+            type: "file",
+            size: Buffer.byteLength(content, "utf8"),
+            hash: hashOf(content),
+          }));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ commit, entries }));
+        return;
+      }
+      if (reqIn.method === "GET" && sub === "read") {
+        const at = u.searchParams.get("at") ?? "refs/heads/main";
+        const filePath = (u.searchParams.get("path") ?? "").replace(/^\/+/, "");
+        if (
+          failReadsFor &&
+          filePath === failReadsFor.path &&
+          (!failReadsFor.lineage || failReadsFor.lineage === lineageId)
+        ) {
+          res.writeHead(failReadsFor.status, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { code: failReadsFor.code, message: "injected transient camelfs error" } }));
+          return;
+        }
+        const { commit, files } = resolveFiles(st, at);
+        const content = files.get(filePath);
+        if (content === undefined) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { code: "not_found", message: `path "${filePath}" not found at "${commit}"` } }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            commit,
+            path: filePath,
+            content,
+            size: Buffer.byteLength(content, "utf8"),
+            truncated: false,
+            binary: false,
+          }),
+        );
+        return;
+      }
+      if (reqIn.method === "POST" && sub === "write") {
+        const body = JSON.parse(raw || "{}");
+        const refName = body.ref || "refs/heads/main";
+        const curCommit = st.refs.get(refName) ?? st.refs.get("refs/heads/main")!;
+        const nextFiles = new Map(st.commits.get(curCommit) ?? []);
+        for (const p of body.puts ?? []) {
+          const text =
+            typeof p.content === "string"
+              ? p.content
+              : typeof p.base64 === "string"
+                ? Buffer.from(p.base64, "base64").toString("utf8")
+                : "";
+          nextFiles.set(String(p.path).replace(/^\/+/, ""), text);
+        }
+        for (const d of body.deletes ?? []) {
+          nextFiles.delete(String(d).replace(/^\/+/, ""));
+        }
+        st.seq += 1;
+        const nextCommit = `c_${lineageId}_${st.seq}`;
+        st.commits.set(nextCommit, nextFiles);
+        st.refs.set(refName, nextCommit);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ commit: nextCommit }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => camelfsServer.listen(0, "127.0.0.1", resolve));
+    camelfsUrl = `http://127.0.0.1:${(camelfsServer.address() as { port: number }).port}`;
+
+    llmServer = createServer(async (reqIn, res) => {
+      let raw = "";
+      for await (const chunk of reqIn) raw += chunk.toString();
+      llmPrompts.push(raw);
+      const answer = "# Consolidated Memory\n- kept CRITICAL_PROD_FACT_99\n- added NEW_TURN_FACT_42";
+      const frame = (event: Record<string, unknown>) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(
+        frame({
+          type: "response.output_item.added",
+          output_index: 0,
+          item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
+        }) +
+          frame({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: answer }) +
+          frame({
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: answer }] },
+          }) +
+          frame({
+            type: "response.completed",
+            response: {
+              id: "resp_1",
+              status: "completed",
+              output: [],
+              usage: { input_tokens: 150, output_tokens: 30, total_tokens: 180 },
+            },
+          }),
+      );
+    });
+    await new Promise<void>((resolve) => llmServer.listen(0, "127.0.0.1", resolve));
+    llmUrl = `http://127.0.0.1:${(llmServer.address() as { port: number }).port}`;
+
+    tempDir = mkdtempSync(join(tmpdir(), "camelrun-unified-fault-"));
+    const configPath = join(tempDir, "wrangler.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        name: "camelrun-unified-fault-test",
+        main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
+        compatibility_date: "2026-11-05",
+        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+        vars: {
+          DURABLE_TASK_ENGINE: "cloudflare_workflows",
+          ADMIN_SECRET,
+          VAULT_SECRET,
+          CAMELFS_URL: camelfsUrl,
+          CAMELFS_DEV_TOKEN: "fault-test-camelfs-token",
+          CAMELFS_VM_PREWARM: "off",
+          DEFAULT_MODEL: "azure/gpt-6.2-sol",
+          AZURE_OPENAI_SOL_ENDPOINT: llmUrl,
+          AZURE_OPENAI_SOL_API_KEY: "fixture-azure-key",
+        },
+        r2_buckets: [
+          { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
+          { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
+        ],
+        durable_objects: {
+          bindings: [
+            { name: "TENANT_DO", class_name: "TenantDO" },
+            { name: "AGENT_DO", class_name: "AgentDO" },
+            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+          ],
+        },
+        workflows: [
+          { name: "fault-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" },
+        ],
+        migrations: [
+          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+          { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
+        ],
+      }),
+    );
+
+    const port = await getFreePort();
+    worker = await unstable_startWorker({
+      config: configPath,
+      dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none" },
+    });
+    workerUrl = `http://127.0.0.1:${port}`;
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`${workerUrl}/health`);
+        if (res.ok) break;
+      } catch {
+        // retry
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    const created = await CamelRun.createTenant({
+      baseUrl: workerUrl,
+      adminKey: ADMIN_SECRET,
+      name: "fault-safety-tenant",
+      initialCreditsUsd: 10,
+    });
+    tenantKey = created.apiKey;
+  });
+
+  after(async () => {
+    failReadsFor = null;
+    if (worker) await worker.dispose();
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+    if (camelfsServer) camelfsServer.close();
+    if (llmServer) llmServer.close();
+  });
+
+  it("transient read failure leaves importedWorkspaceMemory unset and retries cleanly; ensureFileMount imports unimported workspace MEMORY.md", async () => {
+    // Lightweight in-memory TenantDO stub for direct unit/integration testing of ensureAgentDefaultMemoryStore + ensureFileMount.
+    const docs = new Map<string, { doc: Record<string, unknown>; parent: string | null }>();
+    const k = (ns: string, id: string) => `${ns}\0${id}`;
+    let repoSeq = 0;
+    let simulateRaceLose = false;
+    let failDeleteRepo = false;
+
+    const fakeTenant: any = {
+      compatGet: async (ns: string, id: string) => docs.get(k(ns, id))?.doc ?? null,
+      compatGetMany: async (ns: string, ids: string[]) => ids.map((id) => docs.get(k(ns, id))?.doc ?? null),
+      compatPut: async (ns: string, id: string, doc: Record<string, unknown>, parent: string | null = null, opts?: { ifAbsent?: boolean }) => {
+        if (ns === NS_AGENT_DEFAULT_STORE && opts?.ifAbsent && simulateRaceLose) {
+          simulateRaceLose = false;
+          // Another caller won the race first.
+          return { written: false };
+        }
+        if (opts?.ifAbsent && docs.has(k(ns, id))) return { written: false };
+        docs.set(k(ns, id), { doc: structuredClone(doc), parent });
+        return { written: true };
+      },
+      compatDelete: async (ns: string, id: string) => docs.delete(k(ns, id)),
+      compatDeleteByParent: async (ns: string, parent: string) => {
+        for (const [key, val] of docs.entries()) {
+          if (key.startsWith(`${ns}\0`) && val.parent === parent) docs.delete(key);
+        }
+      },
+      compatList: async (ns: string, opts: { parent?: string; limit?: number }) => {
+        const list = [...docs.entries()]
+          .filter(([key, val]) => key.startsWith(`${ns}\0`) && (opts.parent === undefined || val.parent === opts.parent))
+          .map(([, val]) => val.doc);
+        return { docs: list.slice(0, opts.limit ?? 100), next: null };
+      },
+      compatBatch: async (ops: Array<{ namespace: string; id: string; doc: Record<string, unknown> | null; parent?: string | null }>) => {
+        for (const op of ops) {
+          if (op.doc === null) docs.delete(k(op.namespace, op.id));
+          else docs.set(k(op.namespace, op.id), { doc: structuredClone(op.doc), parent: op.parent ?? null });
+        }
+      },
+      createRepo: async ({ name }: { name: string }) => {
+        repoSeq += 1;
+        const lineage = `lin_unit_${repoSeq}`;
+        ensureLineage(lineage);
+        return { repoId: `repo_unit_${repoSeq}`, name, lineage, defaultRef: "refs/heads/main" };
+      },
+      updateRepoCommit: async () => {},
+      deleteRepo: async () => {
+        if (failDeleteRepo) throw new Error("transient deleteRepo outage");
+      },
+    };
+
+    const memCtx: MemoryCtx = {
+      env: { CAMELFS_URL: camelfsUrl, CAMELFS_DEV_TOKEN: "fault-test-camelfs-token" } as any,
+      tenantId: "ten_unit",
+      tenant: fakeTenant,
+    };
+
+    // Seed a workspace lineage with a legacy MEMORY.md.
+    const wsLineage = "lin_ws_transient";
+    const wsSt = ensureLineage(wsLineage);
+    wsSt.commits.set("c_ws_1", new Map([["MEMORY.md", "# Legacy Prod Memory\n- KEEP_THIS_SAFE\n"]]));
+    wsSt.refs.set("refs/heads/main", "c_ws_1");
+
+    // 1. Inject transient 503 on reading MEMORY.md -> ensureAgentDefaultMemoryStore MUST throw and leave importedWorkspaceMemory UNSET!
+    failReadsFor = { lineage: wsLineage, path: "MEMORY.md", status: 503, code: "camelfs_503" };
+    try {
+      await assert.rejects(
+        () =>
+          ensureAgentDefaultMemoryStore(memCtx, {
+            agentId: "agt_transient",
+            agentKey: "transient-agent",
+            workspaceRepo: { lineage: wsLineage, branch: "refs/heads/main" },
+          }),
+        (err: unknown) => (err as { status?: number }).status === 503,
+        "transient camelFS 503 must propagate instead of being treated as missing file",
+      );
+    } finally {
+      failReadsFor = null;
+    }
+
+    const mappingAfterFail = (await fakeTenant.compatGet(NS_AGENT_DEFAULT_STORE, "agt_transient")) as {
+      storeId: string;
+      importedWorkspaceMemory?: boolean;
+    };
+    assert.ok(mappingAfterFail?.storeId, "store pointer exists for retry");
+    assert.notEqual(
+      mappingAfterFail.importedWorkspaceMemory,
+      true,
+      "importedWorkspaceMemory must stay unset after a transient read failure",
+    );
+
+    // 2. Retry after transient failure clears -> imports the legacy file and marks importedWorkspaceMemory: true!
+    const retried = await ensureAgentDefaultMemoryStore(memCtx, {
+      agentId: "agt_transient",
+      agentKey: "transient-agent",
+      workspaceRepo: { lineage: wsLineage, branch: "refs/heads/main" },
+    });
+    assert.equal(retried.store.id, mappingAfterFail.storeId, "retry reuses the same store");
+    assert.equal(retried.importedMemoryMd, true, "retry must import legacy MEMORY.md");
+    const mappingAfterRetry = (await fakeTenant.compatGet(NS_AGENT_DEFAULT_STORE, "agt_transient")) as {
+      importedWorkspaceMemory?: boolean;
+    };
+    assert.equal(mappingAfterRetry.importedWorkspaceMemory, true);
+
+    // 3. Defense in depth: ensureFileMount on a store with no /MEMORY.md while workspace has non-empty MEMORY.md imports it!
+    const emptyStoreRes = await ensureAgentDefaultMemoryStore(memCtx, {
+      agentId: "agt_defense",
+      agentKey: "defense-agent",
+      workspaceRepo: null,
+    });
+    const wsDefLineage = "lin_ws_defense";
+    const wsDefSt = ensureLineage(wsDefLineage);
+    wsDefSt.commits.set("c_def_1", new Map([["MEMORY.md", "# Defense In Depth\n- SURVIVES_MOUNT\n"]]));
+    wsDefSt.refs.set("refs/heads/main", "c_def_1");
+
+    const mounted = await ensureFileMount(
+      memCtx,
+      { repoId: "repo_def", lineage: wsDefLineage, branch: "refs/heads/main", holder: "agt_defense" },
+      null,
+      { sessionId: "agt_defense", storeId: emptyStoreRes.store.id, readOnly: false },
+    );
+    assert.equal(mounted.importedIntoStore, true, "ensureFileMount must import unimported non-empty workspace MEMORY.md");
+    const storeLin = [...lineages.entries()].find(([id]) => id.startsWith("lin_unit_") && id !== wsLineage && id !== wsDefLineage && lineages.get(id)!.commits.size > 1);
+    assert.ok(storeLin, "store lineage must contain imported commit");
+
+    // 4. Losing first-use race: logs structured warning on orphan cleanup failure instead of swallowing silently.
+    const warned: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warned.push(args.map(String).join(" "));
+    };
+    try {
+      // Pre-seed a winner mapping, then force the second caller into the losing race branch with a failing deleteRepo.
+      const winner = await ensureAgentDefaultMemoryStore(memCtx, {
+        agentId: "agt_race",
+        agentKey: "race-agent",
+        workspaceRepo: null,
+      });
+      // Remove mapping momentarily from storeDoc lookup by using a fresh agentId where winner appears right as ifAbsent fails.
+      docs.set(k(NS_AGENT_DEFAULT_STORE, "agt_race_2"), {
+        doc: { storeId: winner.store.id, agentId: "agt_race_2", importedWorkspaceMemory: true },
+        parent: null,
+      });
+      // Force the `!storeDoc` branch by letting the first compatGet return null once, while ifAbsent returns written:false.
+      let firstGet = true;
+      const origGet = fakeTenant.compatGet;
+      fakeTenant.compatGet = async (ns: string, id: string) => {
+        if (ns === NS_AGENT_DEFAULT_STORE && id === "agt_race_2" && firstGet) {
+          firstGet = false;
+          return null;
+        }
+        return origGet(ns, id);
+      };
+      simulateRaceLose = true;
+      failDeleteRepo = true;
+      const raced = await ensureAgentDefaultMemoryStore(memCtx, {
+        agentId: "agt_race_2",
+        agentKey: "race-agent-2",
+        workspaceRepo: null,
+      });
+      fakeTenant.compatGet = origGet;
+      failDeleteRepo = false;
+      assert.equal(raced.store.id, winner.store.id, "loser adopts winner store");
+      // When deleteMemoryStore fails (make compatDelete throw to exercise the catch path cleanly):
+      let firstGet2 = true;
+      fakeTenant.compatGet = async (ns: string, id: string) => {
+        if (ns === NS_AGENT_DEFAULT_STORE && id === "agt_race_2" && firstGet2) {
+          firstGet2 = false;
+          return null;
+        }
+        return origGet(ns, id);
+      };
+      const origDelete = fakeTenant.compatDelete;
+      fakeTenant.compatDelete = async () => {
+        throw new Error("orphan delete failed");
+      };
+      simulateRaceLose = true;
+      await ensureAgentDefaultMemoryStore(memCtx, {
+        agentId: "agt_race_2",
+        agentKey: "race-agent-2",
+        workspaceRepo: null,
+      });
+      fakeTenant.compatGet = origGet;
+      fakeTenant.compatDelete = origDelete;
+      assert.ok(
+        warned.some((w) => w.includes("default_memory_store_orphan_cleanup_failed") && w.includes("orphanStoreId")),
+        `expected structured orphan cleanup warning, got: ${JSON.stringify(warned)}`,
+      );
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  it("workspace MEMORY.md is never lost or overwritten by a dream when the first import attempt hits a transient failure", async () => {
+    // 1. Seed a workspace repo containing a legacy MEMORY.md and attach it to the agent BEFORE any default store exists.
+    const repoCreate = await req("/v2/repos", {
+      method: "POST",
+      body: JSON.stringify({ name: "fault-ws-repo" }),
+    });
+    assert.equal(repoCreate.status, 201, JSON.stringify(repoCreate.body));
+    const repoId = repoCreate.body.repoId as string;
+
+    const writeRes = await req(`/v2/repos/${repoId}/write`, {
+      method: "POST",
+      body: JSON.stringify({
+        ref: "refs/heads/main",
+        message: "seed legacy MEMORY.md",
+        puts: [{ path: "MEMORY.md", content: "# Pre-Upgrade Legacy Memory\n- CRITICAL_PROD_FACT_99\n" }],
+      }),
+    });
+    assert.equal(writeRes.status, 200, JSON.stringify(writeRes.body));
+
+    const agt = await req("/v2/agents/fault-import-agent", {
+      method: "PUT",
+      body: JSON.stringify({ model: "azure/gpt-6.2-sol", builtins: ["files"], repoId }),
+    });
+    assert.equal(agt.status, 201, JSON.stringify(agt.body));
+    const agentId = agt.body.id as string;
+
+    await req("/v2/agents/fault-import-agent/import-history", {
+      method: "POST",
+      body: JSON.stringify({
+        messages: [
+          {
+            seq: 1,
+            runId: "r_fault_1",
+            role: "user",
+            content: { text: "NEW_TURN_FACT_42" },
+            tokensEst: 10,
+            createdAt: Date.UTC(2026, 11, 2),
+          },
+        ],
+      }),
+    });
+
+    // 2. Inject a transient 503 on reading MEMORY.md and trigger /dream.
+    const llmBefore = llmPrompts.length;
+    failReadsFor = { path: "MEMORY.md", status: 503, code: "camelfs_503" };
+    let firstDream: { status: number; body: any };
+    try {
+      firstDream = await req("/v2/agents/fault-import-agent/dream", { method: "POST" });
+    } finally {
+      failReadsFor = null;
+    }
+    assert.ok(firstDream.status >= 500, `expected dream to fail on transient 503, got ${firstDream.status}: ${JSON.stringify(firstDream.body)}`);
+    assert.equal(llmPrompts.length, llmBefore, "dreamer LLM must NOT run when legacy MEMORY.md import failed transiently");
+
+    // Verify workspace MEMORY.md is completely untouched!
+    const wsAfterFail = await req(`/v2/repos/${repoId}/files?path=MEMORY.md`);
+    assert.equal(wsAfterFail.status, 200, JSON.stringify(wsAfterFail.body));
+    assert.match(wsAfterFail.body.content, /CRITICAL_PROD_FACT_99/, "workspace MEMORY.md must remain intact after failed import");
+
+    // 3. Retry /dream once transient failure clears -> imports legacy MEMORY.md and consolidates BOTH legacy + new turn!
+    const secondDream = await req("/v2/agents/fault-import-agent/dream", { method: "POST" });
+    assert.equal(secondDream.status, 200, JSON.stringify(secondDream.body));
+    assert.equal(secondDream.body.ok, true);
+    assert.ok(llmPrompts.length > llmBefore, "dreamer LLM should run on successful retry");
+    const dreamPrompt = llmPrompts[llmBefore]!;
+    assert.match(dreamPrompt, /CRITICAL_PROD_FACT_99/, "dreamer MUST receive the imported legacy MEMORY.md content");
+    assert.match(dreamPrompt, /NEW_TURN_FACT_42/, "dreamer MUST receive the new conversation turn");
+
+    // Both the default memory store and mounted /workspace/MEMORY.md hold the consolidated result.
+    const storeRes = await req(`/v2/memory-stores/agent:${agentId}/memories?includeContent=true`);
+    assert.equal(storeRes.status, 200);
+    const storeMem = storeRes.body.memories.find((m: any) => m.path === "/MEMORY.md");
+    assert.match(storeMem?.content ?? "", /CRITICAL_PROD_FACT_99/);
+    assert.match(storeMem?.content ?? "", /NEW_TURN_FACT_42/);
+
+    const wsAfterSuccess = await req(`/v2/repos/${repoId}/files?path=MEMORY.md`);
+    assert.equal(wsAfterSuccess.status, 200, JSON.stringify(wsAfterSuccess.body));
+    assert.match(wsAfterSuccess.body.content, /CRITICAL_PROD_FACT_99/);
+    assert.match(wsAfterSuccess.body.content, /NEW_TURN_FACT_42/);
   });
 });
