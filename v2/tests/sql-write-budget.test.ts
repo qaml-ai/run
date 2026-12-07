@@ -252,7 +252,9 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   // 575 / 1112. Reads jitter by a few rows run to run (pi_submissions queue timing), so textRead had no slack left.
   // Re-measured 2026-12-03 with the history tools on for every agent: text 97 / 263 read, 5 tools 602 / 1194. The
   // index's own share: 7 rows written per text run (2 messages, 2 rows each, plus 3 state rows), 27 per 5-tool run.
-  const BUDGET = { text: 107, tools: 660, textRead: 290, toolsRead: 1300 };
+  // Re-measured 2026-12-07 after durable webhook outbox (#1688), browser reap (#1685) and alarm pre-arming:
+  // text 105 written / 284 read, 5 tools 610 / 1219 read (~10% read slack restored for pi_submissions jitter; write budgets unchanged).
+  const BUDGET = { text: 107, tools: 660, textRead: 312, toolsRead: 1300 };
   for (const [before, after] of [[textBefore, text], [toolsBefore, tools]]) {
     const reportWrites = after.agent.stats.filter(s => /^(?:INSERT INTO|UPDATE|DELETE FROM) run_reports\b/i.test(s.sql))
       .reduce((sum, s) => sum + s.rowsWritten, 0);

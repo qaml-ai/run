@@ -68,7 +68,13 @@ export function adoptLegacyAutomationSchedules(t: Tenant): void {
           AND json_extract(doc_json, '$.camel.scheduleId') IS NOT NULL`,
     Date.now(),
   ).rowsWritten;
-  if (adopted > 0) t.ctx.waitUntil(scheduleJob(t, TENANT_COMPAT_TIMERS_JOB, Date.now()).catch(() => {}));
+  if (adopted > 0) {
+    t.ctx.waitUntil(
+      scheduleJob(t, TENANT_COMPAT_TIMERS_JOB, Date.now()).catch((error: unknown) => {
+        console.error("tenant compat: schedule legacy automation timers failed", error);
+      }),
+    );
+  }
 }
 
 /**

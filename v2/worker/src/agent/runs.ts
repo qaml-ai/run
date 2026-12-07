@@ -12,7 +12,9 @@ import { MAX_OUTPUT_SCHEMA_RETRIES, type OutputGrade } from "../pi/output-grader
 import { normalizeRunOutcome, runOutcomeView } from "../pi/run-outcome.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { concreteModelId } from "../model-ids.ts";
+import { DEFAULT_OUTBOX_CLAIM_MS } from "../lib/sql-outbox.ts";
 import { closeRunAgentSegmentSql } from "../pi/settlement-outbox.ts";
+import { PI_ACTIVE_JOB } from "../pi/harness-host.ts";
 import { deliverRunReports, enqueueRunReport } from "../pi/run-report-outbox.ts";
 import { parseRunFiles } from "../run-files.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
@@ -20,7 +22,7 @@ import { ApiError, emptyUsage, extractApiError, type AgentConfig, type Env, type
 import { needsHeaderSealing } from "../lib/tool-header-seal.ts";
 import { readWatchableRuns } from "./alarm-sources.ts";
 import { PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
-import { drainParentNotifications, parkedWaitsExist, watchRunForParent } from "./delegation.ts";
+import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist, watchRunForParent } from "./delegation.ts";
 import { broadcastEphemeralEvent } from "./events.ts";
 import { assertNotForkSeeding, sealStoredHeaders } from "./storage.ts";
 import { readMemoryMounts } from "./workspace.ts";
@@ -928,8 +930,30 @@ export function queueRunReport(t: Agent, runId: string, seq: number, event: stri
   t.firstRunReportSeq ??= seq;
   // Terminal reports for a run holding a concurrency slot piggyback on TenantDO.releaseSlot().
   if (TERMINAL_RUN_REPORT_EVENTS.has(event) && t.piEngine?.willPiggybackSlotRelease?.(runId)) return;
-  // The event can be inside transactionSync. Read the committed outbox on the next tick.
-  t.ctx.waitUntil(Promise.resolve().then(() => t.flushRunReports()));
+  // The event can be inside transactionSync. Pre-arm the alarm on the next tick before reading the
+  // committed outbox so eviction mid-flush does not strand the report unarmed.
+  t.ctx.waitUntil(
+    Promise.resolve().then(async () => {
+      if (!t.destroying && t.sqlReady) {
+        const now = Date.now();
+        const activeWake = t.alarmJobs?.get(PI_ACTIVE_JOB);
+        const periodic = t.alarmJobs?.get("camelrun:periodic");
+        const hasNearAlarm =
+          Boolean(activeWake) ||
+          (periodic !== undefined && periodic.time > now && periodic.time <= now + DEFAULT_OUTBOX_CLAIM_MS);
+        if (hasNearAlarm) {
+          await t.alarmJobs.rearm().catch((err: unknown) => {
+            console.error("alarmJobs.rearm failed before run report flush", runId, err instanceof Error ? err.message : String(err));
+          });
+        } else {
+          await t.scheduleNextAlarm().catch((err: unknown) => {
+            console.error("scheduleNextAlarm failed before run report flush", runId, err instanceof Error ? err.message : String(err));
+          });
+        }
+      }
+      await t.flushRunReports();
+    }),
+  );
 }
 
 export function flushRunReports(t: Agent): Promise<void> {
@@ -1169,7 +1193,6 @@ export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; superse
   const res = await t.ensurePiEngine().abortRuns(body);
   // A cancelled turn's admission hint goes too; its lease release is an alarm job (SLOT_RELEASE_JOB_FN).
   for (const runId of res.cancelledRunIds) t.preRunHints.delete(runId);
-  t.ctx.waitUntil(drainParentNotifications(t));
   for (const runId of res.cancelledRunIds) {
     const followers = followerIdsFor(t, runId);
     if (followers.length > 0) {
@@ -1177,9 +1200,22 @@ export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; superse
       for (const fid of followers) notifyRunWaiters(t, fid);
     }
   }
+  const hasParentNotifications = parentNotificationsExist(t);
+  if (!t.destroying && (body?.keepQueued || hasParentNotifications)) {
+    await t.scheduleNextAlarm().catch((error: unknown) => {
+      console.error("scheduleNextAlarm failed in abortRuns", error instanceof Error ? error.message : String(error));
+    });
+  }
+  if (!t.destroying) {
+    await t.alarmJobs.rearm().catch((error: unknown) => {
+      console.error("alarmJobs.rearm failed in abortRuns", error instanceof Error ? error.message : String(error));
+    });
+  }
+  if (hasParentNotifications) {
+    t.ctx.waitUntil(drainParentNotifications(t));
+  }
   if (body?.keepQueued && !t.destroying) {
     t.ctx.waitUntil(t.drainRunQueue());
-    void t.scheduleNextAlarm();
   }
   return res;
 }

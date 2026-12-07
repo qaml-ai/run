@@ -224,6 +224,8 @@ function makeTenant(opts: { env?: Partial<Env>; withProfile?: boolean } = {}) {
   } as unknown as Tenant;
 
   tenantRuntime.ensureSql(tenant);
+  // ensureSql() arms orphaned alarm jobs via waitUntil on cold wake; capture snapshots for the operation under test.
+  waitUntilSnapshot = null;
   if (opts.withProfile !== false) {
     sql.exec(
       `INSERT INTO tenant_profile (id, tenant_id, name, created_at) VALUES (1, ?1, 'Test Tenant', ?2)`,
