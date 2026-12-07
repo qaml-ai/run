@@ -59,6 +59,12 @@ export type CamelRunAnalyticsEventName =
    */
   | "camelfs_do_activation"
   /**
+   * A TenantDO or SignupGuardDO Durable Object constructed (`lib/isolate-first.ts`): agentId is the class (`tenant` or
+   * `signup_guard`), blob17 isolateFirst (`true` when it was the first split DO this isolate constructed: its first
+   * call loaded the script), blob18 `true`. One point per object activation; no tenant or object id.
+   */
+  | "tenant_do_activation"
+  /**
    * New-account funnel (`funnel-analytics.ts`). account_signed_up: a new self-serve account, agentId
    * `signup:<google|github|email>`, errorCode the starter-credit outcome, definitionSlug the signup ref slug.
    * signup_refused: a console signup refused before an account existed (tenantId ""), errorCode the API error code,
@@ -185,6 +191,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   compat_import_gap: "needs_action",
   run_followup: "accepted",
   camelfs_do_activation: "created",
+  tenant_do_activation: "created",
   account_signed_up: "created",
   signup_refused: "blocked",
   oauth_token_issued: "created",

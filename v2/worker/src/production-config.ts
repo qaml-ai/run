@@ -71,6 +71,8 @@ export const PRODUCTION_WORKERS: Record<string, { worker: string; config: string
   // camelFS's Durable Objects in their own script (docs/operations/do-script-split-runbook.md). It runs the API
   // Worker's code (`code`), so any api setting is a known name there.
   "camelrun-v2-prod-camelfs": { worker: "camelfs", config: "worker/wrangler.production-camelfs.jsonc", code: "api" },
+  // TenantDO and SignupGuardDO in their own script (docs/operations/tenant-do-split-runbook.md). Runs API Worker code.
+  "camelrun-v2-prod-tenant": { worker: "tenant", config: "worker/wrangler.production-tenant.jsonc", code: "api" },
   "camelrun-v2-ingress": { worker: "ingress", config: "ingress/wrangler.jsonc" },
   "camelrun-v2-codemode-sandbox": { worker: "codemode-sandbox", config: "codemode-sandbox/wrangler.jsonc" },
   "camelrun-v2-svg-renderer": { worker: "svg-renderer", config: "svg-renderer/wrangler.jsonc" },

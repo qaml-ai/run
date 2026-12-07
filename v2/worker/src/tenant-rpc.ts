@@ -1,4 +1,5 @@
 import type { TenantDO } from "./tenant-do.ts";
+import { retryWhileTenantBindingPending, tenantBindingPendingError } from "./tenant/transfer-window.ts";
 import { ApiError, extractApiError, type Env, type RpcStub } from "./types.ts";
 
 /** Workerd names the absent method when a deferred object is still on an older release. */
@@ -11,8 +12,40 @@ export function isMissingRpcMethod(error: unknown, method?: string): boolean {
   return match !== null && (!method || match[1] === method);
 }
 
-/** The stub factory is importable outside workerd; TenantDO is a type-only dependency. */
+/** Direct TenantDO stub without transfer-window retry (for tests and rehearsal A/B comparisons). */
+export function getRawTenantStub(env: Pick<Env, "TENANT_DO">, tenantId: string): RpcStub<TenantDO> {
+  if (!tenantId) throw new ApiError(400, "missing_tenant", "Missing tenant identifier");
+  if (!env.TENANT_DO) throw tenantBindingPendingError();
+  return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
+}
+
+/**
+ * TenantDO RPC stub with transfer-window resilience (`tenant/transfer-window.ts`): if a TenantDO wakes during a
+ * script transfer on a version missing its TENANT_DO binding (or aborts itself via `ctx.abort` to pick up the newest
+ * version), each RPC method call retries with a fresh stub and bounded backoff (up to 30 s).
+ *
+ * The stub factory is importable outside workerd; TenantDO is a type-only dependency.
+ */
 export function getTenantStub(env: Pick<Env, "TENANT_DO">, tenantId: string): RpcStub<TenantDO> {
   if (!tenantId) throw new ApiError(400, "missing_tenant", "Missing tenant identifier");
-  return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
+  if (!env.TENANT_DO) throw tenantBindingPendingError();
+  const id = env.TENANT_DO.idFromName(tenantId);
+  let stub = env.TENANT_DO.get(id);
+  return new Proxy({} as RpcStub<TenantDO>, {
+    get(_target, prop) {
+      if (prop === "then" || prop === "catch" || prop === "finally" || typeof prop === "symbol") return undefined;
+      const value = (stub as unknown as Record<string, unknown>)[prop];
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) =>
+        retryWhileTenantBindingPending(
+          (attempt) => {
+            if (attempt > 1) stub = env.TENANT_DO.get(id);
+            return Promise.resolve(
+              (stub as unknown as Record<string, (...a: unknown[]) => unknown>)[prop]!(...args),
+            );
+          },
+          { label: prop },
+        );
+    },
+  });
 }

@@ -182,10 +182,10 @@ test("pendingWorkerConfig: every Worker's pending names with owner and age; over
 test("secrets.required in the production Wrangler configs lists exactly production's required secrets", () => {
   for (const [deployed, target] of Object.entries(PRODUCTION_WORKERS)) {
     const config = parseJsonc(readFileSync(new URL(`../${target.config}`, import.meta.url), "utf8")) as { secrets?: { required?: string[] } };
-    if (deployed === "camelrun-v2-prod" || deployed === "camelrun-v2-ingress") {
+    if (deployed === "camelrun-v2-prod" || deployed === "camelrun-v2-ingress" || deployed === "camelrun-v2-prod-tenant") {
       assert.deepEqual([...(config.secrets?.required ?? [])].sort(), requiredSecretNames(target.worker), `${target.config}: secrets.required`);
     } else {
-      assert.equal(config.secrets, undefined, `${target.config}: secrets.required is only on camelrun-v2-prod and camelrun-v2-ingress`);
+      assert.equal(config.secrets, undefined, `${target.config}: secrets.required is only on camelrun-v2-prod, camelrun-v2-prod-tenant and camelrun-v2-ingress`);
     }
   }
   // Self-hosters' configs never require camelRun's production secrets.

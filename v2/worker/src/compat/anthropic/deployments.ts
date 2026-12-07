@@ -28,7 +28,9 @@
 import type { Context, Hono } from "hono";
 import { getAgentStub } from "../../agent/shared.ts";
 import { mintTenantApiKey, openSecret, sealSecret, vaultSecret } from "../../crypto.ts";
-import { durableTask, durableTaskId } from "../../lib/durable-task.ts";
+import { durableTask } from "../../lib/durable-task.ts";
+import { deploymentSlotTaskId, fireAnthropicDeployment, nextDeploymentOccurrence as nextOccurrence, NS_DEPLOYMENT, type DeploymentSlot } from "./deployment-timer.ts";
+export { deploymentSlotTaskId, fireAnthropicDeployment, nextOccurrence, NS_DEPLOYMENT, type DeploymentSlot };
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
 import { reportFundingBlocked } from "../../funding-guard.ts";
 import { monthlyCapEnforced } from "../../starter-credit.ts";
@@ -48,7 +50,6 @@ type C = Context<{ Bindings: Env }>;
 type Tenant = ReturnType<typeof getTenantStub>;
 export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
 
-export const NS_DEPLOYMENT = "cma.deployment";
 export const NS_DEPLOYMENT_RUN = "cma.deployment_run";
 /** Per deployment: what its runs change (`last_run_at`, the run count), kept apart so a run never overwrites an update. */
 const NS_DEPLOYMENT_STATE = "cma.deployment_state";
@@ -91,11 +92,6 @@ async function hashedId(prefix: "drun", seed: string): Promise<string> {
 /** The run of a scheduled slot: at most one per `(deployment_id, scheduled_at)`, as at Anthropic. */
 export function scheduledRunId(deploymentId: string, scheduledAt: number): Promise<string> {
   return hashedId("drun", `cma-deployment-run:${deploymentId}:${scheduledAt}`);
-}
-
-/** The durable task of one scheduled slot. */
-export function deploymentSlotTaskId(tenantId: string, deploymentId: string, scheduledAt: number): Promise<string> {
-  return durableTaskId("cmad", tenantId, deploymentId, scheduledAt);
 }
 
 // ---- Documents ---------------------------------------------------------------------------------------------------
@@ -163,11 +159,6 @@ function upcomingRuns(schedule: Json, from: number, n: number): number[] {
     out.push(t);
   }
   return out;
-}
-
-/** When the schedule fires next after `from` (Unix ms). */
-export function nextOccurrence(schedule: Json, from: number): number {
-  return computeNextScheduleDue(null, String(schedule.expression), from, String(schedule.timezone));
 }
 
 async function readState(tenant: Tenant, id: string): Promise<StateDoc | null> {
@@ -687,31 +678,6 @@ export function runEvent(env: Env, tenantId: string, run: Json, type: Deployment
 }
 
 // ---- Scheduled slots ---------------------------------------------------------------------------------------------
-
-/** The params of one slot's task (`deployment-workflow.ts`). */
-export interface DeploymentSlot {
-  v: 1;
-  tenantId: string;
-  deploymentId: string;
-  /** The slot (Unix ms): the instant the cron matched, before any delay. */
-  scheduledAt: number;
-}
-
-/**
- * The deployment's timer fired (TenantDO's alarm, `registerCompatTimer` in index.ts). It starts the slot's task, whose
- * id makes the slot run once (a retried alarm keeps `dueAt` and finds the task), and returns the next slot. A slot that
- * fires late (a TenantDO that updated late, an outage) runs once, late; the slots it missed are not backfilled.
- * Without an engine for the task this throws its 503 and the alarm retries.
- */
-export async function fireAnthropicDeployment(env: Env, tenantId: string, id: string, dueAt: number, now = Date.now()): Promise<number | null> {
-  const tenant = getTenantStub(env, tenantId);
-  const d = (await tenant.compatGet(NS_DEPLOYMENT, id)) as DeploymentDoc | null;
-  const p = d?.deployment;
-  if (!p || p.archived_at || p.paused_reason || !p.schedule) return null;
-  const slot: DeploymentSlot = { v: 1, tenantId, deploymentId: id, scheduledAt: dueAt };
-  await durableTask<DeploymentSlot>(env, "anthropic_deployment").start(await deploymentSlotTaskId(tenantId, id, dueAt), slot);
-  return nextOccurrence(p.schedule as Json, Math.max(now, dueAt));
-}
 
 /** What the slot's first step decided: nothing to do, a failed run to record, or a session to create. */
 export type SlotPlan =

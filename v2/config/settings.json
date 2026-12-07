@@ -1,5 +1,5 @@
 {
-  "$comment": "Every setting, secret and binding the camelRun Workers read. Kept in step with the code, the wrangler configs and docs/operations/deploy-your-own-cloudflare.md by tests/config-docs.test.ts. Fields: kind (secret | var | binding | deploy), binding (its type), workers, required (required | feature | optional | internal | test-only | self-host), feature, default (null: none), doc (where it is documented), status (coming:<branch> while not on main). production: what camelRun's own deployment needs, per Worker (api = camelrun-v2-prod, ingress = camelrun-v2-ingress, camelfs = camelrun-v2-prod-camelfs): required (set in production, and a deploy without it fails: scripts/check-deployed-config.ts), pending (not set yet: a warning, with why, owner and since; deep health warns after 3 days, and the deploy fails once production has it), source (where the value lives: aws:<id>[#key], 1password:<vault>/<item>, github-actions:<NAME>, cloudflare-only, dashboard, config, same-as:<worker>, unset or unknown; every required or pending secret has one), deployedAs (\"secret\": a var production holds as a secret) and note. worker/src/production-config.ts checks the shape (npm run check:config). /v2/health/deep reports the api Worker's missing required and pending names and every pending name's age.",
+  "$comment": "Every setting, secret and binding the camelRun Workers read. Kept in step with the code, the wrangler configs and docs/operations/deploy-your-own-cloudflare.md by tests/config-docs.test.ts. Fields: kind (secret | var | binding | deploy), binding (its type), workers, required (required | feature | optional | internal | test-only | self-host), feature, default (null: none), doc (where it is documented), status (coming:<branch> while not on main). production: what camelRun's own deployment needs, per Worker (api = camelrun-v2-prod, ingress = camelrun-v2-ingress, camelfs = camelrun-v2-prod-camelfs, tenant = camelrun-v2-prod-tenant): required (set in production, and a deploy without it fails: scripts/check-deployed-config.ts), pending (not set yet: a warning, with why, owner and since; deep health warns after 3 days, and the deploy fails once production has it), source (where the value lives: aws:<id>[#key], 1password:<vault>/<item>, github-actions:<NAME>, cloudflare-only, dashboard, config, same-as:<worker>, unset or unknown; every required or pending secret has one), deployedAs (\"secret\": a var production holds as a secret) and note. worker/src/production-config.ts checks the shape (npm run check:config). /v2/health/deep reports the api Worker's missing required and pending names and every pending name's age.",
   "settings": [
     {
       "name": "TENANT_DO",
@@ -368,7 +368,8 @@
       "kind": "secret",
       "workers": [
         "api",
-        "camelfs"
+        "camelfs",
+        "tenant"
       ],
       "required": "required",
       "feature": "core",
@@ -383,6 +384,10 @@
         "camelfs": {
           "required": true,
           "source": "same-as:api"
+        },
+        "tenant": {
+          "required": true,
+          "source": "same-as:api"
         }
       }
     },
@@ -391,7 +396,8 @@
       "kind": "secret",
       "workers": [
         "api",
-        "ingress"
+        "ingress",
+        "tenant"
       ],
       "required": "feature",
       "feature": "console",
@@ -409,6 +415,12 @@
           "required": true,
           "source": "cloudflare-only",
           "note": "no copy outside the Worker (Varlock spike #1693)"
+        },
+        "tenant": {
+          "pending": "missing: TenantDO.redeemScanLoginToken needs it once scan login is enabled on the API Worker",
+          "owner": "Vercantez",
+          "since": "2026-12-01",
+          "source": "same-as:ingress"
         }
       }
     },
@@ -709,7 +721,8 @@
       "name": "OPENROUTER_API_KEY",
       "kind": "secret",
       "workers": [
-        "api"
+        "api",
+        "tenant"
       ],
       "required": "optional",
       "feature": "models",
@@ -720,6 +733,10 @@
         "api": {
           "required": true,
           "source": "unknown"
+        },
+        "tenant": {
+          "required": true,
+          "source": "same-as:api"
         }
       }
     },
@@ -1346,7 +1363,8 @@
       "name": "OPS_ABUSE_ALERT_TENANT_ID",
       "kind": "var",
       "workers": [
-        "api"
+        "api",
+        "tenant"
       ],
       "required": "optional",
       "feature": "signup",
@@ -1359,6 +1377,12 @@
           "owner": "Vercantez",
           "since": "2026-12-01",
           "source": "dashboard"
+        },
+        "tenant": {
+          "pending": "missing: TenantDO abuse alerts need it once the ops alert tenant exists",
+          "owner": "Vercantez",
+          "since": "2026-12-01",
+          "source": "same-as:api"
         }
       }
     },
@@ -1568,7 +1592,8 @@
       "name": "STRIPE_SECRET_KEY",
       "kind": "secret",
       "workers": [
-        "api"
+        "api",
+        "tenant"
       ],
       "required": "feature",
       "feature": "billing",
@@ -1579,6 +1604,10 @@
         "api": {
           "required": true,
           "source": "aws:camelai/agent-runtime/stripe#secretKey"
+        },
+        "tenant": {
+          "required": true,
+          "source": "same-as:api"
         }
       }
     },
@@ -1586,7 +1615,8 @@
       "name": "STRIPE_WEBHOOK_SECRET",
       "kind": "secret",
       "workers": [
-        "api"
+        "api",
+        "tenant"
       ],
       "required": "feature",
       "feature": "billing",
@@ -1597,6 +1627,10 @@
         "api": {
           "required": true,
           "source": "aws:camelai/agent-runtime/stripe#webhookSecret"
+        },
+        "tenant": {
+          "required": true,
+          "source": "same-as:api"
         }
       }
     },
@@ -1651,7 +1685,8 @@
       "kind": "var",
       "workers": [
         "api",
-        "camelfs"
+        "camelfs",
+        "tenant"
       ],
       "required": "internal",
       "feature": "first-party",
@@ -1668,6 +1703,12 @@
           "source": "same-as:api",
           "deployedAs": "secret",
           "note": "a tenant id, not secret; the camelfs script holds it as a secret while camelrun-v2-prod has a dashboard var"
+        },
+        "tenant": {
+          "required": true,
+          "source": "same-as:api",
+          "deployedAs": "secret",
+          "note": "a tenant id, not secret; the tenant script holds it as a secret while camelrun-v2-prod has a dashboard var"
         }
       }
     },
@@ -1676,7 +1717,8 @@
       "kind": "var",
       "workers": [
         "api",
-        "camelfs"
+        "camelfs",
+        "tenant"
       ],
       "required": "internal",
       "feature": "first-party",
@@ -1693,6 +1735,12 @@
           "source": "same-as:api",
           "deployedAs": "secret",
           "note": "tenant ids, not secret; the camelfs script holds them as a secret while camelrun-v2-prod has a dashboard var"
+        },
+        "tenant": {
+          "required": true,
+          "source": "same-as:api",
+          "deployedAs": "secret",
+          "note": "tenant ids, not secret; the tenant script holds them as a secret while camelrun-v2-prod has a dashboard var"
         }
       }
     },

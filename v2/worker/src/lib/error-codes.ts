@@ -340,6 +340,8 @@ export const API_ERROR_CODES = {
   svg_render_failed: { status: 502 },
   svg_render_timeout: { status: 504, retryable: true },
   svg_renderer_unavailable: { status: 503, retryable: true },
+  /** A TenantDO object woken on a Worker version without its TENANT_DO binding (a script transfer; tenant/transfer-window.ts). */
+  tenant_binding_pending: { status: 503, retryable: true },
   tenant_not_found: { status: 404 },
   tenant_suspended: { status: 403 },
   too_many_files: { status: 400 },

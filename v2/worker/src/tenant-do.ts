@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
+import { recordCamelRunAnalytics } from "./analytics.ts";
 import { AutoTopUp, AUTO_TOP_UP_JOB, type AutoTopUpAction, type AutoTopUpAuth } from "./auto-top-up.ts";
+import { newActivation } from "./lib/isolate-first.ts";
 import type { RunReport } from "./pi/run-report-outbox.ts";
 import type { ChannelRuntimeConfig } from "./channels/types.ts";
 import * as cmaWebhooks from "./compat/anthropic/webhook-store.ts";
@@ -38,6 +40,19 @@ function tenant(self: TenantDO): Tenant {
 }
 
 export class TenantDO extends DurableObject<Env> {
+  /** transfer-window.ts: whether this object already scheduled its reset. */
+  private readonly bindingPending: { abortScheduled?: boolean } = {};
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const { isolateFirst } = newActivation();
+    recordCamelRunAnalytics(env, {
+      event: "tenant_do_activation",
+      tenantId: "",
+      agentId: "tenant",
+      isolateFirst,
+      objectFirst: true,
+    });
+  }
   private readonly autoTopUp = new AutoTopUp(this.env, this.ctx.storage, () => accounts.requireProfile(tenant(this)),
     () => this.getMonthSpendUsd(), async time => {
       // An existing attempt already owns its job. Restore a lost lookup without pulling a retry forward.

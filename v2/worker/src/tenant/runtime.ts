@@ -13,6 +13,7 @@ import { adoptLegacyAutomationSchedules, fireCompatTimers } from "./compat.ts";
 import { resolvePendingCosts } from "./ledger.ts";
 import { ensureOpsAggregates } from "./ops.ts";
 import { TENANT_ABUSE_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
+import { isTenantBindingPending } from "./transfer-window.ts";
 
 /** Adds any missing columns to `table` in one `PRAGMA table_info`, returning the column names that were added. */
 export function ensureColumns(
@@ -483,6 +484,7 @@ export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutc
       next=null;
     }
   } catch(error) {
+    if (isTenantBindingPending(error)) throw error;
     const event=id===TENANT_PENDING_COSTS_JOB?"pending_cost_resolve_failed":id===TENANT_COMPAT_TIMERS_JOB?"compat_timers_failed":"tenant_alarm_job_failed";
     console.error(JSON.stringify({ event, jobId: job.id, error: error instanceof Error ? error.message : String(error) }));
     next=Date.now()+TENANT_JOB_RETRY_MS;

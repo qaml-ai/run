@@ -9,7 +9,7 @@ import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { after, describe, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { parseJsonc } from "../scripts/check-worker-config.ts";
+import { isTenantScript, parseJsonc } from "../scripts/check-worker-config.ts";
 import type { WebhookDeliveryResult } from "../worker/src/tenant-do.ts";
 import type { Env, QueueMessagePayload } from "../worker/src/types.ts";
 
@@ -204,13 +204,23 @@ describe("wrangler configs", () => {
   it("give every events queue the same retries, a backoff and its <queue>-dlq consumer", () => {
     const problems: string[] = [];
     let checked = 0;
+    const consumedQueues = new Set<string>();
+    const producerOnly: Array<{ file: string; events: string }> = [];
     for (const { file, config } of configs) {
       const events = config.queues?.producers?.find((p) => p.binding === "EVENTS_QUEUE")?.queue;
       if (!events) continue;
       checked++;
       const consumers = config.queues?.consumers ?? [];
+      // Split DO scripts (camelrun-v2-prod-tenant) are producer-only: Cloudflare allows one consumer Worker per queue,
+      // and camelrun-v2-prod owns the events and DLQ consumers. Verify it defines no consumers and its queue is consumed.
+      if (isTenantScript(config as unknown as Record<string, unknown>)) {
+        if (consumers.length > 0) problems.push(`${file}: split script must be producer-only (consumers live on the API Worker)`);
+        producerOnly.push({ file, events });
+        continue;
+      }
       const main = consumers.find((c) => c.queue === events);
       if (!main) { problems.push(`${file}: no consumer for ${events}`); continue; }
+      consumedQueues.add(events);
       if (main.max_retries !== EVENTS_QUEUE_MAX_RETRIES) problems.push(`${file}: max_retries ${main.max_retries}, want EVENTS_QUEUE_MAX_RETRIES (${EVENTS_QUEUE_MAX_RETRIES})`);
       // celld (self-host/wrangler.celld.jsonc) takes no retry_delay or dead_letter_queue: the last attempt's error log is all it gets.
       if (file === "self-host/wrangler.celld.jsonc") continue;
@@ -224,6 +234,9 @@ describe("wrangler configs", () => {
         if (dead.dead_letter_queue) problems.push(`${file}: ${dlq} must not have a dead-letter queue of its own`);
         if (!isDeadLetterQueue(dlq)) problems.push(`${file}: ${dlq} is not routed to the dead-letter consumer`);
       }
+    }
+    for (const { file, events } of producerOnly) {
+      if (!consumedQueues.has(events)) problems.push(`${file}: producer queue ${events} has no verified consumer in any config`);
     }
     assert.ok(checked >= 5, `checked ${checked} configs`);
     assert.deepEqual(problems, [], problems.join("\n"));

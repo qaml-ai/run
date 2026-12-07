@@ -10,6 +10,7 @@ import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings } from "..
 import { CONSOLE_ACCOUNTS_DO_NAME, type ChannelAdapterRecord, type ChannelCreateInput, type ChannelInternalRecord, type ChannelRow, type ChannelView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type WebhookTargetRow, type WebhookView, type WebhookViewRow, adapterJsonOf } from "./shared.ts";
 import { ensureConsoleAccountTables, readProfileOrNull, requireProfile } from "./accounts.ts";
 import { neverInitialized } from "./runtime.ts";
+import { refuseTenantBindingPending, tenantBindingPending } from "./transfer-window.ts";
 
 /** A stored `events_json` through `storedWebhookEvents`; JSON that does not parse is unusable too (V2-L20). */
 export function readWebhookEvents(json: string): string[] | null {
@@ -255,6 +256,7 @@ export async function createRoutedChannel(t: Tenant, input: ChannelCreateInput):
       if (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id)) {
         throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
       }
+      if (tenantBindingPending(t.env)) refuseTenantBindingPending(t.ctx, t.bindingPending, "createRoutedChannel");
       // Reserve before creating the row. A failed import keeps its reservation
       // for this tenant to retry; another tenant cannot claim its public URL.
       await getTenantStub(t.env, CONSOLE_ACCOUNTS_DO_NAME).registerChannelRoute(input.id, profile.id);
@@ -266,6 +268,9 @@ export async function createRoutedChannel(t: Tenant, input: ChannelCreateInput):
 export async function deleteRoutedChannel(t: Tenant, channelId: string): Promise<boolean> {
   return serializeChannelMutation(t, async () => {
     const profile = requireProfile(t);
+    if (!parseChannelTenantId(channelId) && tenantBindingPending(t.env)) {
+      refuseTenantBindingPending(t.ctx, t.bindingPending, "deleteRoutedChannel");
+    }
     const deleted = await t.deleteChannel(channelId);
     if (!parseChannelTenantId(channelId)) {
       // Retry registry cleanup even if a previous attempt already removed the row.
