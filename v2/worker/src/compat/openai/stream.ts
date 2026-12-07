@@ -7,7 +7,9 @@
  *
  *   run seen              → agent.session.turn.created (+ turn.in_progress), agent.session.in_progress
  *   text_delta            → turn.item.added (message in progress), content_part.added, output_text.delta
- *   history message       → turn.item.added / turn.item.done (output_text.done and content_part.done first)
+ *   history message       → turn.item.added / turn.item.done; an assistant message also streams the text its
+ *                           deltas have not brought yet (all of it when none arrived) as one output_text.delta, then
+ *                           output_text.done and content_part.done
  *   client tool parked    → turn.item.added (function_call) once its call can be answered, then
  *                           agent.session.requires_action
  *   run ended             → turn.completed | turn.failed | turn.cancelled, then agent.session.idle
@@ -310,15 +312,22 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
       const live = lives.get(b.turnId);
       const text = String(((item.content as Json[])[0] ?? {}).text ?? "");
       const ahead = live ? (text.startsWith(live.text) ? text.slice(live.text.length) : "") : text;
+      // The deltas still to come for this text (the history read can be ahead of the event WebSocket) are dropped.
       committedOf(lives).set(b.turnId, ahead);
+      const common = { session_id: deps.sessionId, turn_id: b.turnId, item_id: item.id, output_index: b.outputIndex, content_index: 0 };
       if (live) {
         lives.delete(b.turnId);
-        const common = { session_id: deps.sessionId, turn_id: b.turnId, item_id: item.id, output_index: b.outputIndex, content_index: 0 };
-        write({ type: "agent.session.turn.output_text.done", ...common, text });
-        write({ type: "agent.session.turn.content_part.done", ...common, part: { type: "output_text", text } });
       } else {
-        write({ type: "agent.session.turn.item.added", session_id: deps.sessionId, turn_id: b.turnId, output_index: b.outputIndex, item: { ...item, status: "in_progress" } });
+        // No delta of it arrived yet: the history and the event WebSocket are separate channels, and a short answer's
+        // only delta goes out when it commits, as the history can already show it. Every OpenAI message streams its
+        // text, so this one opens and streams too.
+        write({ type: "agent.session.turn.item.added", session_id: deps.sessionId, turn_id: b.turnId, output_index: b.outputIndex, item: { ...item, content: [], status: "in_progress" } });
+        write({ type: "agent.session.turn.content_part.added", ...common, part: { type: "output_text", text: "" } });
       }
+      // What the deltas did not bring yet goes out as one delta, so the deltas always add up to the message.
+      if (ahead) write({ type: "agent.session.turn.output_text.delta", ...common, delta: ahead });
+      write({ type: "agent.session.turn.output_text.done", ...common, text });
+      write({ type: "agent.session.turn.content_part.done", ...common, part: { type: "output_text", text } });
       write({ type: "agent.session.turn.item.done", session_id: deps.sessionId, turn_id: b.turnId, output_index: b.outputIndex, item });
       return;
     }
