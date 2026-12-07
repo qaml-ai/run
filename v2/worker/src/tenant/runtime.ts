@@ -6,6 +6,8 @@ import * as cmaWebhooks from "../compat/anthropic/webhook-store.ts";
 import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
 import { foldAgentKey } from "../lib/agent-key-prefix.ts";
 import type { AlarmJob, AlarmJobOutcome } from "../lib/alarm-jobs.ts";
+import { INVITE_EMAIL_JOB } from "./team-invites.ts";
+import { runInviteEmailJob } from "./team-invite-email.ts";
 import { replayTeamSync, TEAM_SYNC_JOB } from "./team-members.ts";
 import { abuseAlarm } from "./abuse.ts";
 import { readProfileOrNull } from "./accounts.ts";
@@ -480,8 +482,8 @@ export async function alarm(t: Tenant): Promise<void> {
 }
 
 export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutcome> {
-  if (job.id === TEAM_SYNC_JOB) {
-    const at = await replayTeamSync(t);
+  if (job.id === TEAM_SYNC_JOB || job.id === INVITE_EMAIL_JOB) {
+    const at = job.id === TEAM_SYNC_JOB ? await replayTeamSync(t) : await runInviteEmailJob(t);
     return at === null ? undefined : { rescheduleAt: at };
   }
   const id=job.id as TenantAlarmJobId;

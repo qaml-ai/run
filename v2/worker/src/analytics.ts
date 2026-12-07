@@ -70,6 +70,9 @@ export type CamelRunAnalyticsEventName =
    * signup_refused: a console signup refused before an account existed (tenantId ""), errorCode the API error code,
    * status and double12 the HTTP status.
    */
+  | "team_invite_created"
+  | "team_member_removed"
+  | "team_member_joined"
   | "account_signed_up"
   | "signup_refused"
   /** Tokens issued at /oauth/token: agentId `mcp_client:<kind>`, runId the grant ID, errorCode the grant_type. */
@@ -192,6 +195,9 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   run_followup: "accepted",
   camelfs_do_activation: "created",
   tenant_do_activation: "created",
+  team_invite_created: "created",
+  team_member_removed: "completed",
+  team_member_joined: "accepted",
   account_signed_up: "created",
   signup_refused: "blocked",
   oauth_token_issued: "created",

@@ -4,13 +4,14 @@ import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "./tenant/shared.ts";
 import { teamsEnabled, type AuthContext, type Env } from "./types.ts";
 
+export const TEAM_LIMITS = { maxMembers: 100, maxPendingInvites: 50 } as const;
 export type TeamRole = "admin" | "member";
-export type MemberRevision = { accountId: string; role: TeamRole | "removed"; rev: number };
+export type MemberRevision = { accountId: string; role: TeamRole | "removed"; rev: number; revokeKeysRev?: number | null };
 export type TeamRevision = MemberRevision & { tenantId: string };
 export type MembershipChange = { tenantId: string; accountId: string } & (
   | { action: "add"; role: TeamRole; invitedBy: string; inviteId: string }
   | { action: "role"; role: TeamRole; actorId: string }
-  | { action: "remove"; actorId: string }
+  | { action: "remove"; actorId: string; revokeKeys?: boolean }
 );
 
 export async function teamRpc<T>(call: () => Promise<T>): Promise<T> {
@@ -33,7 +34,10 @@ export function storeIssuedKey(env: Env, tenant: ReturnType<typeof getTenantStub
 
 export function applyTeamRevision(env: Env, row: TeamRevision) {
   const { accountId, role, rev } = row;
-  return withTimeout(() => teamRpc(() => getTenantStub(env, row.tenantId).applyMember({ accountId, role, rev })),
+  const tenant = getTenantStub(env, row.tenantId);
+  return withTimeout(() => teamRpc(() => row.revokeKeysRev
+    ? tenant.applyMemberWithKeyRevocation({ accountId, role, rev }, row.revokeKeysRev)
+    : tenant.applyMember({ accountId, role, rev })),
     3_000, "apply team membership");
 }
 
@@ -41,7 +45,9 @@ export function applyTeamRevision(env: Env, row: TeamRevision) {
 export async function changeTeamMembership(env: Env, input: MembershipChange) {
   if (!teamsEnabled(env)) throw apiError("not_found", "Team service is disabled");
   const directory = getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME);
-  const row = await teamRpc(() => directory.changeMembership(input));
+  const row = await teamRpc(() => input.action === "remove" && input.revokeKeys
+    ? directory.removeMemberWithKeys(input.tenantId, input.accountId, input.actorId)
+    : directory.changeMembership(input));
   let applied;
   try {
     applied = await retry(() => applyTeamRevision(env, row), {

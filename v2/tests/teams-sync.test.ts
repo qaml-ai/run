@@ -1,43 +1,10 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
 import { test, type TestContext } from "node:test";
-import { nodeSqlStorage } from "./helpers/node-sql.ts";
+import { teamObject } from "./helpers/team-directory.ts";
 import { changeTeamMembership, teamRpc } from "../worker/src/teams.ts";
 import { sha256Hex } from "../worker/src/crypto.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../worker/src/tenant/shared.ts";
 import type { Env } from "../worker/src/types.ts";
-
-const hooks = registerHooks({
-  resolve(specifier, context, next) {
-    if (specifier === "cloudflare:workers") return { shortCircuit: true, url:
-      "data:text/javascript,export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class RpcTarget {} export class WorkerEntrypoint {} export class WorkflowEntrypoint {}" };
-    if (specifier === "cloudflare:workflows") return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    return next(specifier, context);
-  },
-});
-const { TenantDO } = await import("../worker/src/tenant-do.ts");
-hooks.deregister();
-
-function object(t: TestContext, env: Env) {
-  const sql = nodeSqlStorage();
-  t.after(() => sql.db.close());
-  let alarm: number | null = null;
-  const storage = {
-    sql, getAlarm: async () => alarm, setAlarm: async (at: number) => { alarm = at; }, deleteAlarm: async () => { alarm = null; },
-    transactionSync<T>(fn: () => T) {
-      sql.db.exec("BEGIN");
-      try {
-        const result = fn();
-        sql.db.exec("COMMIT");
-        return result;
-      } catch (error) {
-        sql.db.exec("ROLLBACK");
-        throw error;
-      }
-    },
-  };
-  return { stub: new TenantDO({ storage, waitUntil() {} } as unknown as DurableObjectState, env), sql };
-}
 
 const tenantId = "tnt_teams";
 async function setup(t: TestContext) {
@@ -49,8 +16,8 @@ async function setup(t: TestContext) {
       return tenant.stub;
     },
   } } as unknown as Env;
-  const tenant = object(t, env);
-  const directory = object(t, env);
+  const tenant = teamObject(t, env);
+  const directory = teamObject(t, env);
   await tenant.stub.initTenant({ tenantId, name: "team", keyId: "initial", keyPrefix: "test", keyHash: "fixture" });
   const save = (accountId: string, home: string) => directory.stub.saveConsoleAccount({ accountId, tenantId: home, identityKeys: [] });
   await save("founder", tenantId);
@@ -130,4 +97,29 @@ test("team writes stay off by default and an older directory or tenant fails clo
   }), { code: "not_found" });
   await assert.rejects(teamRpc(async () => { throw new Error('RPC receiver does not implement the method "changeMembership"'); }),
     { code: "do_update_pending", status: 503 });
+});
+
+test("a pending key purge survives rejoin, and a delayed retry keeps keys minted after rejoin", async t => {
+  const { env, tenant, directory, save, offline } = await setup(t);
+  const accountId = "guest";
+  await save(accountId, "");
+  const add = { tenantId, accountId, action: "add" as const, role: "member" as const, invitedBy: "founder", inviteId: "invite" };
+  await changeTeamMembership(env, add);
+  const mint = async (id: string, scopes = ["member"]) => tenant.createTeamApiKey({
+    id, name: id, prefix: "test", keyHash: await sha256Hex(id), scopes, createdByAccountId: accountId,
+  }, true);
+  await mint("before");
+  await assert.rejects(mint("stale-admin", ["*"]), { code: "forbidden" });
+  offline(true);
+  await assert.rejects(changeTeamMembership(env, { tenantId, accountId, action: "remove", actorId: "founder", revokeKeys: true }),
+    { code: "team_change_pending" });
+  const removal = (await directory.getMembership(tenantId, accountId))!;
+  offline(false);
+  await changeTeamMembership(env, add);
+  assert.equal(await tenant.verifyApiKey(await sha256Hex("before")), null);
+  await mint("after");
+  await tenant.applyMemberWithKeyRevocation(removal, removal.rev);
+  assert.ok(await tenant.verifyApiKey(await sha256Hex("after")));
+  await changeTeamMembership(env, { tenantId, accountId, action: "remove", actorId: "founder", revokeKeys: true });
+  await assert.rejects(mint("stale-issuer"), { code: "unauthorized" });
 });

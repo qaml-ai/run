@@ -506,9 +506,13 @@ export function ensureConsoleAccountTables(t: Tenant): void {
         last_send_at INTEGER);
       CREATE INDEX IF NOT EXISTS idx_team_invites_tenant ON team_invites(tenant_id, status);
       CREATE INDEX IF NOT EXISTS idx_team_invites_due ON team_invites(email_next_at) WHERE email_status = 'sending';
+      CREATE INDEX IF NOT EXISTS idx_team_invites_expiry ON team_invites(expires_at) WHERE status='pending';
+      CREATE INDEX IF NOT EXISTS idx_team_invites_retention ON team_invites(updated_at) WHERE status<>'pending';
       CREATE TABLE IF NOT EXISTS team_invite_old_tokens (token_hash TEXT PRIMARY KEY, invite_id TEXT NOT NULL, replaced_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_team_invite_old_id ON team_invite_old_tokens(invite_id);
       CREATE TABLE IF NOT EXISTS team_email_sends (tenant_id TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_team_email_sends ON team_email_sends(tenant_id, at);
+      CREATE INDEX IF NOT EXISTS idx_team_email_sends_at ON team_email_sends(at);
       CREATE TABLE IF NOT EXISTS team_sync (tenant_id TEXT NOT NULL, account_id TEXT NOT NULL, rev INTEGER NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, PRIMARY KEY (tenant_id, account_id));
       DROP INDEX IF EXISTS idx_console_accounts_email;
@@ -559,6 +563,7 @@ export function ensureConsoleAccountTables(t: Tenant): void {
         summary_json TEXT
       );
     `);
+  ensureColumns(t.ctx.storage.sql, "team_members", [["revoke_keys_rev", "INTEGER"]]);
   ensureColumns(t.ctx.storage.sql, "console_accounts", [["last_team_id", "TEXT"], ["first_tenant_id", "TEXT"], ["pending_tenant_id", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "ops_tenants", [["signup_source_json", "TEXT"]]);
   t.consoleAccountsSchemaReady = true;

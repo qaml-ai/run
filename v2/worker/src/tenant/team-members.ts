@@ -1,14 +1,17 @@
+import { recordCamelRunAnalytics } from "../analytics.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { logEvent } from "../lib/reliable.ts";
 import { applyTeamRevision, type MembershipChange, type TeamRevision } from "../teams.ts";
-import { ensureConsoleAccountTables } from "./accounts.ts";
+import { getMemberMirror } from "./keys.ts";
+import { recordOpsAuditSync } from "./ops.ts";
+import { requireProfile, ensureConsoleAccountTables } from "./accounts.ts";
 import type { Tenant } from "./context.ts";
 
 export const TEAM_SYNC_JOB = "directory:team-sync";
 type Membership = TeamRevision & { joinedAt: number; invitedBy: string | null; inviteId: string | null };
-const columns = "tenant_id AS tenantId, account_id AS accountId, role, rev, joined_at AS joinedAt, invited_by AS invitedBy, invite_id AS inviteId";
+const columns = "tenant_id AS tenantId, account_id AS accountId, role, rev, joined_at AS joinedAt, invited_by AS invitedBy, invite_id AS inviteId, revoke_keys_rev AS revokeKeysRev";
 
-function backfill(t: Tenant, by: "tenant" | "account", id: string) {
+export function backfill(t: Tenant, by: "tenant" | "account", id: string) {
   ensureConsoleAccountTables(t);
   t.ctx.storage.sql.exec(`INSERT OR IGNORE INTO team_members (tenant_id, account_id, role, rev, joined_at)
     SELECT tenant_id, id, 'admin', 1, created_at FROM console_accounts
@@ -37,6 +40,17 @@ export function getMembership(t: Tenant, tenantId: string, accountId: string) {
   return membership(t, tenantId, accountId);
 }
 
+export function renameTeam(t: Tenant, actorId: string, name: string) {
+  const profile = requireProfile(t);
+  if (getMemberMirror(t, actorId)?.role !== "admin") throw apiError("forbidden", "Only a team admin can rename the team");
+  if (!name || [...name].length > 60 || /:\/\/|[<>]/.test(name)) throw apiError("team_name_invalid", "Invalid team name");
+  t.ctx.storage.transactionSync(() => {
+    t.ctx.storage.sql.exec("UPDATE tenant_profile SET name=? WHERE id=1", name);
+    recordOpsAuditSync(t, [{ action: "team_renamed", field: "name", oldValue: profile.name, newValue: name }], `account:${actorId}`, null);
+  });
+  return { id: profile.id, name, createdAt: new Date(profile.createdAt).toISOString() };
+}
+
 export function getAccountNames(t: Tenant, ids: string[]) {
   ensureConsoleAccountTables(t);
   return t.ctx.storage.sql.exec<{ accountId: string; name: string | null }>(
@@ -63,6 +77,8 @@ export function changeMembershipSync(t: Tenant, change: MembershipChange): TeamR
   const previous = membership(t, tenantId, accountId);
   const now = Date.now();
   const rev = (previous?.rev ?? 0) + 1;
+  const purge = change.action === "remove" && change.revokeKeys === true;
+  const revokeKeysRev = purge ? rev : previous?.revokeKeysRev;
   const role = change.action === "remove" ? "removed" : change.role;
   if (change.action === "add") {
     if (previous && previous.role !== "removed") return queueRevision(t, previous, now);
@@ -82,26 +98,28 @@ export function changeMembershipSync(t: Tenant, change: MembershipChange): TeamR
     if (!previous || (previous.role === "removed" && change.action !== "remove")) {
       throw apiError("team_member_not_found", "Team member not found");
     }
-    if (previous.role === role) return queueRevision(t, previous, now);
+    if (previous.role === role && (!purge || previous.revokeKeysRev === previous.rev)) return queueRevision(t, previous, now);
     if (previous.role === "admin" && !sql.exec(
       "SELECT 1 FROM team_members WHERE tenant_id = ? AND role = 'admin' AND account_id <> ? LIMIT 1",
       tenantId, accountId).toArray().length) {
       throw apiError("team_last_admin", "The team must keep at least one admin");
     }
-    sql.exec(`UPDATE team_members SET role=?, rev=?, removed_at=?, removed_by=? WHERE tenant_id=? AND account_id=?`,
-      role, rev, role === "removed" ? now : null, role === "removed" ? change.actorId : null, tenantId, accountId);
+    sql.exec(`UPDATE team_members SET role=?, rev=?, revoke_keys_rev=?, removed_at=?, removed_by=? WHERE tenant_id=? AND account_id=?`,
+      role, rev, revokeKeysRev ?? null, role === "removed" ? now : null, role === "removed" ? change.actorId : null, tenantId, accountId);
     if (role === "removed") {
       sql.exec(`UPDATE console_accounts SET first_tenant_id=COALESCE(first_tenant_id, tenant_id), tenant_id=''
         WHERE id=? AND tenant_id=?`, accountId, tenantId);
       sql.exec("UPDATE console_accounts SET last_team_id=NULL WHERE id=? AND last_team_id=?", accountId, tenantId);
     }
   }
-  return queueRevision(t, { tenantId, accountId, role, rev }, now);
+  return queueRevision(t, { tenantId, accountId, role, rev, revokeKeysRev }, now);
 }
 
 export async function changeMembership(t: Tenant, input: MembershipChange) {
   ensureConsoleAccountTables(t);
+  const removing = input.action === "remove" && getMembership(t, input.tenantId, input.accountId)?.role !== "removed";
   const row = t.ctx.storage.transactionSync(() => changeMembershipSync(t, input));
+  if (removing) recordCamelRunAnalytics(t.env, { event: "team_member_removed", tenantId: input.tenantId, agentId: input.accountId });
   await t.alarmJobs.rearm();
   return row;
 }
@@ -119,7 +137,7 @@ export async function replayTeamSync(t: Tenant): Promise<number | null> {
   const orphans = sql.exec(`DELETE FROM team_sync WHERE NOT EXISTS (SELECT 1 FROM team_members m
     WHERE m.tenant_id = team_sync.tenant_id AND m.account_id = team_sync.account_id AND m.rev = team_sync.rev)`).rowsWritten;
   if (orphans) logEvent("team_sync_orphan_dropped", { count: orphans });
-  const due = sql.exec<TeamRevision>(`SELECT s.tenant_id AS tenantId, s.account_id AS accountId, m.role, s.rev
+  const due = sql.exec<TeamRevision>(`SELECT s.tenant_id AS tenantId, s.account_id AS accountId, m.role, s.rev, m.revoke_keys_rev AS revokeKeysRev
     FROM team_sync s JOIN team_members m USING (tenant_id, account_id, rev)
     WHERE s.next_at <= ? ORDER BY s.next_at LIMIT 20`, Date.now()).toArray();
   for (const row of due) {

@@ -9,6 +9,9 @@ import type { MemberRevision } from "../teams.ts";
 import { ApiError, CONSOLE_MEMBER_KEY_NAME, CONSOLE_SESSION_KEY_NAME, isConsoleSignInKeyName, type DeclaredModelSpec, type ProviderApiStyle, type ProviderCredentials } from "../types.ts";
 import type { ApiKeyView, SealedProviderRow, TenantProfile, VerifiedApiKey } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
+import { apiError } from "../lib/error-codes.ts";
+import { assertCanMintScopes } from "../lib/scopes.ts";
+import { recordOpsAuditSync } from "./ops.ts";
 import { neverInitialized } from "./runtime.ts";
 
 // Before #1327, self-serve console signups used the default key that initTenant created at the profile's timestamp.
@@ -131,9 +134,19 @@ export function insertApiKey(t: Tenant, input: {
 }
 
 export async function createApiKey(t: Tenant, input: Parameters<typeof insertApiKey>[1], memberGrant = false): Promise<ApiKeyView> {
-  requireProfile(t);
+  const tenantId = requireProfile(t).id;
   const key = t.ctx.storage.transactionSync(() => {
+    if (input.createdByAccountId) {
+      // Authentication and minting are separate RPCs. Removal or demotion can win between them.
+      const member = mirrorRow(t, input.createdByAccountId);
+      if (!member || member.role === "removed") throw apiError("unauthorized", "Team membership is no longer active");
+      if (member.role === "member") assertCanMintScopes({ kind: "tenant", tenantId, scopes: ["member"] }, input.scopes);
+    }
     const created = insertApiKey(t, input);
+    if (input.createdByAccountId) {
+      recordOpsAuditSync(t, [{ action: "key_minted", field: input.id, oldValue: null, newValue: input.scopes }],
+        `account:${input.createdByAccountId}`, null, created.createdAt);
+    }
     if (memberGrant && input.scopes.includes("member")) {
       t.ctx.storage.sql.exec("INSERT INTO tenant_kv (k, v) VALUES (?, '1')", `member_scope:${input.id}`);
     }
@@ -156,7 +169,7 @@ export function getMemberMirror(t: Tenant, accountId: string): MemberRevision | 
   return row && { accountId, role: row.role, rev: row.rev };
 }
 
-export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRevision) {
+export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRevision, revokeKeysRev = 0) {
   const tenantId = requireProfile(t).id;
   const sql = t.ctx.storage.sql;
   const before = mirrorRow(t, accountId);
@@ -169,6 +182,11 @@ export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRev
     if (current && current.rev >= rev) {
       return { status: "stale" as const, rev: current.rev,
         sealed: current.rev === rev && current.role === role ? current.sealed : null };
+    }
+    // A rejoin can coalesce an unacknowledged removal. Purge once before issuing the new session.
+    if (revokeKeysRev > (current?.rev ?? 0)) {
+      sql.exec("DELETE FROM tenant_kv WHERE k IN (SELECT 'member_scope:' || id FROM api_keys WHERE created_by_account_id=?)", accountId);
+      sql.exec("DELETE FROM api_keys WHERE created_by_account_id=?", accountId);
     }
     let keyId = current?.keyId ?? null;
     let sealed = current?.sealed ?? null;

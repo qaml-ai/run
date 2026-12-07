@@ -2,6 +2,15 @@ import { randomId, sha256Hex } from "./crypto.ts";
 import { ApiError, type Env } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 
+export function normalizeConsoleEmail(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
 export type SignupMode = "open" | "oauth_only" | "invite";
 
 export function signupMode(env: Pick<Env, "SIGNUP_MODE">): SignupMode {

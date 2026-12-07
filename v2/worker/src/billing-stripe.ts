@@ -2,7 +2,7 @@ import { recordCamelRunAnalytics } from "./analytics.ts";
 import { authenticateRequest, assertTenantScope } from "./auth.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import type { AutoTopUpAction } from "./auto-top-up.ts";
-import { ApiError, extractApiError, type Env } from "./types.ts";
+import { ApiError, extractApiError, teamsEnabled, type Env } from "./types.ts";
 import { verifyStripeSignature } from "./stripe-signature.ts";
 
 export const PURPOSE = "agent-runtime-credit";
@@ -79,6 +79,9 @@ export function isAutoTopUpReadOrOff(action: AutoTopUpAction, body: unknown) {
 
 export async function changeAutoTopUp(env: Env, request: Request, action: AutoTopUpAction) {
   const on = env.STRIPE_AUTO_TOP_UP === "on";
+  const checksWrite = action !== "read" && teamsEnabled(env);
+  const writer = checksWrite ? await authenticateRequest(env, request) : null;
+  if (writer) assertTenantScope(writer, "billing:write", { disallowOAuth: true });
   const readBody = () => request.json().catch(() => null);
   let body: unknown = {};
   if (!on) {
@@ -86,7 +89,7 @@ export async function changeAutoTopUp(env: Env, request: Request, action: AutoTo
     if (action === "settings") body = await readBody();
     if (!isAutoTopUpReadOrOff(action, body)) return null;
   }
-  const credentials = authenticateRequest(env, request);
+  const credentials = writer ? Promise.resolve(writer) : authenticateRequest(env, request);
   const auth = on ? await credentials : await credentials.catch(() => null);
   if (!auth || (!on && auth.kind !== "tenant")) return null;
   if (auth.kind !== "tenant") throw new ApiError(403, "forbidden", auth.kind === "oauth"

@@ -406,7 +406,7 @@ export async function applyBillingPatch(t: Tenant, body: unknown, keyId: string)
 
       t.ctx.storage.sql.exec("UPDATE tenant_profile SET monthly_cap_usd=?, limits_updated_at=? WHERE id=1", monthlyCapUsd, now);
       recordOpsAuditSync(t, [{ action: "self_serve", field: "monthly_cap_usd", oldValue: previous, newValue: monthlyCapUsd }],
-        `api_key:${key.prefix}`, null);
+        key.accountId ? `account:${key.accountId}` : `api_key:${key.prefix}`, null);
     }
     return { monthlyCapUsd, monthlyCapControl: monthlyCapControl(true) };
   });

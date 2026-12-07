@@ -1,4 +1,5 @@
 import { CREDENTIAL_PROVIDER_PREFIX, validateCredentialRecordUpsert } from "./browser-session/origin-credentials.ts";
+import { registerTeamRoutes } from "./team-routes.ts";
 import { checkSpeedAlert } from "./speed.ts";
 import { SVG_RENDER_LIMITS } from "../../svg-renderer/limits.ts";
 import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
@@ -134,7 +135,7 @@ import { storeIssuedKey, teamRpc } from "./teams.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
 import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
-import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
+import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, normalizeConsoleEmail, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
 import {
   claimV1Migrations,
@@ -449,11 +450,19 @@ app.delete("/v2/admin/email/outbox", adminRoute((c) => {
   return c.body(null, 204);
 }));
 
+registerTeamRoutes(app, tenantRoute);
+
 app.get("/v2/me", tenantRoute("tenant:read", { disallowOAuth: true }, async (c, auth) => {
   const me = await getTenantStub(c.env, auth.tenantId).getMe();
   // The account's Claude Managed Agents organization and workspace ids (compat/anthropic/identity.ts): the
   // `organization_id` and `workspace_id` of Anthropic's Terraform provider.
-  return c.json({ ...me, ...(await anthropicIdentity(auth.tenantId)) });
+  const result = { ...me, ...(await anthropicIdentity(auth.tenantId)) };
+  if (!teamsEnabled(c.env) || !auth.accountId) return c.json(result);
+  const accountId = auth.accountId;
+  const memberships = await teamRpc(() => getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listMemberships(accountId));
+  const active = memberships.find(row => row.tenantId === auth.tenantId);
+  if (!active) throw apiError("unauthorized", "Team membership is no longer active");
+  return c.json({ ...result, team: { id: me.tenantId, name: me.name, role: active.role }, teamCount: memberships.length });
 }));
 
 app.get("/v2/settings", tenantRoute("tenant:read", { disallowOAuth: true }, async (c, auth) =>
@@ -2350,15 +2359,6 @@ function consoleAuthContext(raw: { ip?: unknown; asn?: unknown; hostname?: unkno
     ...(typeof raw?.asn === "number" && Number.isInteger(raw.asn) && raw.asn >= 0 ? { asn: raw.asn } : {}),
     hostname: typeof raw?.hostname === "string" ? raw.hostname : "",
   };
-}
-
-function normalizeConsoleEmail(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim().toLowerCase();
-  if (!trimmed || trimmed.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
-    return null;
-  }
-  return trimmed;
 }
 
 async function selfServeSignupCredits(env: Env, email: string, tenantId: string) {
