@@ -5,7 +5,7 @@ import { verifyChannelSignature, parseHttpInbound } from "../worker/src/channels
 import { createEgressFetch, EgressBlockedError } from "../worker/src/channels/egress.ts";
 import { splitMarkdown, markdownToTelegramHtml, markdownToSlackMrkdwn } from "../worker/src/channels/render.ts";
 import { CHANNEL_CONTRACT, type ChannelAdapter, type Ctx } from "../worker/src/channels/contract.ts";
-import { configChanges, framePrompt, mayAnswer, sharedBeyondOwner } from "../worker/src/channels/channel-do-pure.ts";
+import { approvalVerdict, configChanges, framePrompt, mayAnswer, replyBody, sharedBeyondOwner } from "../worker/src/channels/channel-do-pure.ts";
 import { DEFAULT_LIMITS, type ChannelAccess, type ChannelRuntimeConfig } from "../worker/src/channels/types.ts";
 
 const TG_TOKEN = "123456:AAbbCCddEEffGGhhIIjjKKllMMnnOOppQQ";
@@ -138,6 +138,24 @@ describe("channel config log", () => {
       limits: { proactivePerDay: 100, perChannelPerDay: 1000, perSenderPerDay: 200, perSenderPerMinute: 10 },
       settings: { nested: [{ b: 2, a: 1 }] }, account: { id: "new" }, createdAt: 100,
     }), []);
+  });
+});
+
+describe("text replies to channel inputs", () => {
+  it("reads an approval or denial from the body", () => {
+    for (const text of ["Subject: Re: Approval needed\n\nYes, go ahead\n\nSent from my phone", "yes", "👍"]) {
+      assert.equal(approvalVerdict(replyBody(text)), true);
+    }
+    assert.equal(approvalVerdict(replyBody("Subject: Re: x\n\nno thanks")), false);
+    assert.equal(approvalVerdict("👎"), false);
+    assert.equal(approvalVerdict("yesterday"), undefined);
+    assert.equal(replyBody("Subject: yes"), "");
+    assert.equal(approvalVerdict(replyBody("Subject: yes")), undefined);
+  });
+
+  it("keeps the lines of a question answer and strips only a leading subject", () => {
+    assert.equal(replyBody("Subject: Re: Which order?\r\n\r\n\r\nOrder A.\n\nShip Friday.  "), "Order A.\n\nShip Friday.");
+    assert.equal(replyBody("  Order A.\nSubject: Friday  "), "Order A.\nSubject: Friday");
   });
 });
 

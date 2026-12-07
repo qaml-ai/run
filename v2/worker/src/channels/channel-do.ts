@@ -25,7 +25,7 @@ import { cardToMarkdown, splitMarkdown } from "./render.ts";
 import type { ChannelOrigin, ChannelRunEvent, ChannelRuntimeConfig } from "./types.ts";
 
 export { getChannelStub } from "./stub.ts";
-import { configChanges, framePrompt, mayAnswer, pairingCodeIn, readInboundFile, sharedBeyondOwner } from "./channel-do-pure.ts";
+import { approvalVerdict, configChanges, framePrompt, mayAnswer, pairingCodeIn, readInboundFile, replyBody, sharedBeyondOwner } from "./channel-do-pure.ts";
 import { outboxBackoffMs } from "../lib/retry-schedules.ts";
 import { createKeyedSerializer } from "../lib/reliable.ts";
 
@@ -790,21 +790,20 @@ export class ChannelDO extends DurableObject<Env> {
     const pending = this.sql().exec<{ input_id: string; asker: string; kind: string; agent_id: string; options_json: string }>(
       "SELECT input_id, asker, kind, agent_id, options_json FROM pending_inputs WHERE target_key = ?1 AND state = 'pending' ORDER BY created_at DESC LIMIT 1", tkey,
     ).toArray()[0];
-    if (pending && event.text.trim()) {
-      const reply = event.text.trim();
+    const reply = replyBody(event.text);
+    if (pending && reply) {
       const allowed = mayAnswer(cfg.access, pending, event.sender);
       if (pending.kind === "approval") {
-        const yes = /^(y|yes|approve|approved|ok|okay|allow|go|👍)\b/i.test(reply);
-        const no = /^(n|no|deny|denied|reject|stop|cancel|👎)\b/i.test(reply);
-        if ((yes || no) && allowed) {
-          await this.answerInput(cfg, pending.input_id, { approved: yes }, event, tkey, who);
-          return;
+        const approved = approvalVerdict(reply);
+        if (approved !== undefined && allowed) {
+          if (await this.answerInput(cfg, pending.input_id, { approved }, event, tkey, who) !== "closed") return;
+        } else if (approved !== undefined) {
+          // Not an answer: it goes to the agent as a message, and the approval stays open for the owner or an approver.
+          this.log("input", "denied", { eventId: event.id, detail: "not_owner_or_approver", who });
         }
-        // Not an answer: it goes to the agent as a message, and the approval stays open for the owner or an approver.
-        if (yes || no) this.log("input", "denied", { eventId: event.id, detail: "not_owner_or_approver", who });
+        // An input closed elsewhere (the console, the API, expiry): the reply goes to the agent as a message.
       } else if (allowed) {
-        await this.answerInput(cfg, pending.input_id, { answer: reply }, event, tkey, who);
-        return;
+        if (await this.answerInput(cfg, pending.input_id, { answer: reply }, event, tkey, who) !== "closed") return;
       }
     }
 
@@ -983,7 +982,9 @@ export class ChannelDO extends DurableObject<Env> {
     const options = JSON.parse(row.options_json) as string[];
     const body = choice === "y" ? { approved: true } : choice === "n" ? { approved: false } : { answer: options[Number(choice!.slice(1))] ?? "" };
     await this.ack(cfg, adapter, event, "Got it.", ctx);
-    await this.answerInput(cfg, inputId!, body, event, row.target_key, who);
+    if (await this.answerInput(cfg, inputId!, body, event, row.target_key, who) === "closed") {
+      this.enqueue(row.target_key, null, { op: "send", part: { type: "text", markdown: "This request is no longer open." } });
+    }
   }
 
   /** Resolve the agent's pending input (the same path as POST /v2/agents/:id/inputs/:inputId). */
@@ -994,11 +995,11 @@ export class ChannelDO extends DurableObject<Env> {
     event: InboundEvent,
     tkey: string,
     who: Who,
-  ): Promise<void> {
+  ): Promise<"answered" | "closed" | "failed"> {
     const row = this.sql().exec<{ agent_id: string; run_id: string; message_ref: string | null; asker: string }>(
       "SELECT agent_id, run_id, message_ref, asker FROM pending_inputs WHERE input_id = ?1", inputId,
     ).toArray()[0];
-    if (!row) return;
+    if (!row) return "closed";
     try {
       // Callers checked `mayAnswer`. The answer speaks for the turn's actor and records who gave it: the owner or an
       // approver is never recorded as the person who asked.
@@ -1008,19 +1009,25 @@ export class ChannelDO extends DurableObject<Env> {
     } catch (error) {
       const code = extractApiError(error)?.code ?? "error";
       this.sql().exec("UPDATE pending_inputs SET state = 'closed' WHERE input_id = ?1", inputId);
+      if (code === "input_already_resolved" || code === "input_expired" || code === "input_not_found") {
+        this.log("input", "closed", { eventId: event.id, detail: code, who });
+        return "closed";
+      }
       this.log("input", "failed", { eventId: event.id, detail: code, who });
       this.enqueue(tkey, null, { op: "send", part: { type: "text", markdown: `That request could not be answered (${code}).` } });
-      return;
+      return "failed";
     }
     this.sql().exec("UPDATE pending_inputs SET state = 'answered' WHERE input_id = ?1", inputId);
     this.sql().exec("UPDATE turns SET status = 'running', typing_at = 0 WHERE run_id = ?1", row.run_id);
     this.log("input", "answered", { eventId: event.id, detail: body.approved === undefined ? "answer" : body.approved ? "approved" : "denied", who });
     const senderLabel = event.sender.name ?? event.sender.handle ?? event.sender.id;
     const verdict = body.approved === true ? "Approved" : body.approved === false ? "Denied" : `Answered: ${body.answer}`;
-    if (row.message_ref) {
+    // Email can't edit what it sent: its card stays as it was.
+    if (row.message_ref && getAdapter(cfg.adapter!).manifest.capabilities.edit) {
       this.enqueue(tkey, row.run_id, { op: "edit", ref: row.message_ref, part: { type: "text", markdown: `${verdict} by ${senderLabel}.` } });
     }
     await this.drainOutbox();
+    return "answered";
   }
 
   // ---- Run events from AgentDO ----
@@ -1081,8 +1088,7 @@ export class ChannelDO extends DurableObject<Env> {
       this.log("turn", "input_required", { detail: `${message.runId}:${input.kind}` });
       return;
     }
-    // Inputs answered elsewhere (the console, the API), expired or superseded stay open here until the run ends: a
-    // later reply in the thread is a message then, not an answer to a closed request.
+    // Close any inputs answered elsewhere, expired or superseded that a channel reply hasn't already closed.
     this.sql().exec("UPDATE pending_inputs SET state = 'closed' WHERE run_id = ?1 AND state = 'pending'", message.runId);
     if (message.type === "completed") {
       await this.finishTurn(cfg, adapter, turn, message.text ?? "");

@@ -211,9 +211,10 @@ curl -H "Authorization: Bearer $CAMELRUN_API_KEY" -H 'Content-Type: application/
 
 When the agent asks (`ask_human`, a tool that needs approval, an MCP elicitation), the channel shows it as buttons:
 **Approve** / **Deny**, or one button per option. A text reply in the thread works too (`yes` / `no`, or the
-answer). Email has no buttons: a reply answers a question, but it is not read as `yes` / `no` yet, so answer an email
-approval in the console. The answer goes through the same path as `POST /v2/agents/:id/inputs/:inputId`, and the card
-is edited to say who answered.
+answer). Email has no buttons: reply to the email with `yes` / `no` or the answer. Only the reply's new text counts,
+not its subject or the quoted email below it. The answer goes through the same path as
+`POST /v2/agents/:id/inputs/:inputId`, and the card is edited to say who answered. If the request was already answered
+elsewhere (the console, the API) or has expired, a reply in the thread goes to the agent as a new message.
 
 Who can answer:
 

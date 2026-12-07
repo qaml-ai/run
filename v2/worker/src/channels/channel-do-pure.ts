@@ -50,6 +50,19 @@ export function pairingCodeIn(event: InboundEvent): string | null {
   return match ? match[1]! : null;
 }
 
+/** A reply's own words: an email's text starts with its `Subject:` line, which is not part of the answer. */
+export function replyBody(text: string): string {
+  return text.replace(/^Subject:[^\r\n]*/i, "").trim();
+}
+
+/** A yes (true) or no (false) to an approval, or undefined when the reply is neither. */
+export function approvalVerdict(reply: string): boolean | undefined {
+  // A standalone emoji has no trailing word boundary.
+  if (reply === "👍" || /^(y|yes|approve|approved|ok|okay|allow|go|👍)\b/i.test(reply)) return true;
+  if (reply === "👎" || /^(n|no|deny|denied|reject|stop|cancel|👎)\b/i.test(reply)) return false;
+  return undefined;
+}
+
 /** The prompt a channel turn starts with: the text, always marked as coming from the channel and whom it is from. */
 export function framePrompt(event: InboundEvent, origin: ChannelOrigin, notes: string[]): string {
   const who = [event.sender.name, event.sender.handle, `id ${event.sender.id}`].filter(Boolean).join(", ");
