@@ -2483,11 +2483,11 @@
    "tag": "v7.71.0",
    "commit": "25a69e7b316de4f171dfbd941cb01f0185a74d53",
    "totals": {
-    "pass": 99,
+    "pass": 107,
     "fail": 0,
-    "unsupported": 8,
+    "unsupported": 0,
     "total": 107,
-    "percent": 92.5
+    "percent": 100
    },
    "resources": {
     "agents": {
@@ -2533,18 +2533,18 @@
      "percent": 100
     },
     "history_stores": {
-     "pass": 0,
+     "pass": 6,
      "fail": 0,
-     "unsupported": 6,
+     "unsupported": 0,
      "total": 6,
-     "percent": 0
+     "percent": 100
     },
     "history_stores.sessions": {
-     "pass": 0,
+     "pass": 2,
      "fail": 0,
-     "unsupported": 2,
+     "unsupported": 0,
      "total": 2,
-     "percent": 0
+     "percent": 100
     },
     "memory_stores": {
      "pass": 5,
@@ -3056,8 +3056,7 @@
      "resource": "history_stores",
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "create",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass"
     },
     {
      "id": "beta.agents.historyStores.retrieve#retrieve",
@@ -3065,8 +3064,10 @@
      "resource": "history_stores",
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "retrieve",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (fixture history_store could not be made: 404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass",
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.historyStores.update#update",
@@ -3074,8 +3075,10 @@
      "resource": "history_stores",
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "update",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (fixture history_store could not be made: 404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass",
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.historyStores.list#list",
@@ -3083,8 +3086,8 @@
      "resource": "history_stores",
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "list",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass",
+     "checked": 4
     },
     {
      "id": "beta.agents.historyStores.list#list-request-options-and-params-are-passed-correctly",
@@ -3092,8 +3095,8 @@
      "resource": "history_stores",
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "list: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (404 not_found_error: No agent found with id 'history_stores'.)",
+     "status": "pass",
+     "checked": 1,
      "substitutions": [
       "page: \"page\" left out"
      ]
@@ -3104,8 +3107,10 @@
      "resource": "history_stores",
      "file": "tests/api-resources/beta/agents/history-stores/history-stores.test.ts",
      "test": "delete",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (fixture history_store could not be made: 404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass",
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.historyStores.sessions.list#list",
@@ -3113,8 +3118,11 @@
      "resource": "history_stores.sessions",
      "file": "tests/api-resources/beta/agents/history-stores/sessions.test.ts",
      "test": "list",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (fixture history_store could not be made: 404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: store_id → <memory_store>"
+     ]
     },
     {
      "id": "beta.agents.historyStores.sessions.list#list-request-options-and-params-are-passed-correctly",
@@ -3122,8 +3130,12 @@
      "resource": "history_stores.sessions",
      "file": "tests/api-resources/beta/agents/history-stores/sessions.test.ts",
      "test": "list: request options and params are passed correctly",
-     "status": "unsupported",
-     "reason": "OpenAI history stores and their session listings (added in openai 7.70.0) are not implemented yet. (fixture history_store could not be made: 404 not_found_error: No agent found with id 'history_stores'.)"
+     "status": "pass",
+     "checked": 1,
+     "substitutions": [
+      "arg: store_id → <memory_store>",
+      "page: \"page\" left out"
+     ]
     },
     {
      "id": "beta.agents.memoryStores.create#create",
