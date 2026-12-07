@@ -36,6 +36,7 @@ export function deriveSessionKey(secret: string): Promise<CryptoKey> {
 export type ConsoleProvider = "github" | "google" | "password";
 
 export interface SessionPayload {
+  accountId?: string;
   tenantId?: string;
   apiKey: string;
   email?: string | null;
@@ -70,6 +71,7 @@ export async function openConsoleSession(token: string, secret: string, now = Da
     if (typeof parsed.apiKey !== "string" || !parsed.apiKey.startsWith("cr_live_")) return null;
     if (typeof parsed.exp !== "number" || parsed.exp <= now) return null;
     return {
+      ...(typeof parsed.accountId === "string" && parsed.accountId ? { accountId: parsed.accountId } : {}),
       tenantId: typeof parsed.tenantId === "string" ? parsed.tenantId : undefined,
       apiKey: parsed.apiKey,
       email: typeof parsed.email === "string" ? parsed.email : null,
@@ -102,11 +104,11 @@ export function buildCookie(name: string, value: string, url: URL, maxAge: numbe
 }
 
 export async function createConsoleSessionCookie(
-  payload: Omit<SessionPayload, "exp">,
+  payload: Omit<SessionPayload, "exp"> & { exp?: number },
   secret: string,
   url: URL,
 ): Promise<string> {
-  const exp = Date.now() + SESSION_TTL_SECONDS * 1000;
+  const exp = payload.exp ?? Date.now() + SESSION_TTL_SECONDS * 1000;
   const token = await sealConsoleSession({ ...payload, exp }, secret);
-  return buildCookie(COOKIE_NAME, token, url, SESSION_TTL_SECONDS);
+  return buildCookie(COOKIE_NAME, token, url, payload.exp === undefined ? SESSION_TTL_SECONDS : Math.max(0, Math.ceil((exp - Date.now()) / 1000)));
 }

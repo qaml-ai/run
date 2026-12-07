@@ -131,6 +131,8 @@ import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { registerAutomationInternalFetch } from "./compat/openai/automation-workflow.ts";
 import { concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
+import type { ConsoleAccountInput } from "./tenant/accounts.ts";
+import { acceptTeamInvite, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams, memberSession, teamInviteToken } from "./console-teams.ts";
 import { storeIssuedKey, teamRpc } from "./teams.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
@@ -356,6 +358,11 @@ app.get("/v2/internal/camelfs/lineages/:lineage/verify", adminRoute(async (c) =>
 
 // ---- 0. Hosted MCP & OAuth 2.1 Authorization Server Endpoints ----
 
+// Authorize is often the first request on a cold ingress isolate. Advertise the rollout flag on its response.
+app.use("/oauth/authorize", async (c, next) => {
+  await next();
+  if (teamsEnabled(c.env)) c.header("X-Console-Teams", "on");
+});
 registerOAuthRoutes(app);
 
 app.all("/v2/mcp", (c) => serveHostedTenantMcp(c.req.raw, c.env, c.executionCtx));
@@ -2430,6 +2437,101 @@ app.post("/v2/admin/console/auth-config", adminRoute(async (c) => {
   });
 }));
 
+app.post("/v2/admin/console/session", adminRoute(async c =>
+  c.json(await consoleTeamSession(c.env, await readOptionalJson(c)))));
+
+app.post("/v2/admin/console/teams", adminRoute(async c => {
+  if (!teamsEnabled(c.env)) return c.notFound();
+  return c.json(await listConsoleTeams(c.env, await readOptionalJson(c)));
+}));
+
+app.post("/v2/admin/console/invite-status", adminRoute(async c => {
+  if (!teamsEnabled(c.env)) return c.notFound();
+  return c.json(await consoleInviteStatus(c.env, await readOptionalJson(c)));
+}));
+
+app.post("/v2/admin/console/invite-accept", adminRoute(async c => {
+  if (!teamsEnabled(c.env)) return c.notFound();
+  const { accountId, token } = await readOptionalJson(c);
+  if (typeof accountId !== "string" || !accountId) throw apiError("unauthorized", "Sign in to accept an invite");
+  if (typeof token !== "string") throw apiError("team_invite_not_found", "Invite not found");
+  return c.json(await acceptTeamInvite(c.env, token, accountId, "session"));
+}));
+
+type SignInAccount = { id: string; name: string | null; email: string | null; login: string | null };
+
+async function finishTeamSignIn(c: Context<{ Bindings: Env }>, account: SignInAccount, input: {
+  provider: "google" | "github" | "password"; email: string | null; verifiedEmails?: string[]; externalId?: string;
+  teamInvite?: string; inviteCode?: unknown; authContext?: Parameters<typeof consoleAuthContext>[0];
+  signupSource?: ReturnType<typeof extractSignupSource>;
+}) {
+  const env = c.env;
+  let inviteError: string | undefined;
+  if (input.teamInvite) {
+    try {
+      return await acceptTeamInvite(env, input.teamInvite, account.id, input.provider);
+    } catch (error) {
+      const code = extractApiError(error)?.code;
+      if (!code || !(code.startsWith("team_invite_") || code === "team_full")) throw error;
+      inviteError = code;
+    }
+  }
+  let session = await memberSession(env, account.id);
+  if (!session) {
+    const email = normalizeConsoleEmail(input.email);
+    if (!email) throw apiError("verified_email_required", "A verified email is required to create a team");
+    if (input.provider === "password" && signupMode(env) === "oauth_only") throw apiError("oauth_signup_required", "Use a provider to create a team");
+    await assertSignupEmailAllowed(env, email);
+    await enforceAuthRateLimit(env, { kind: "signup", ...consoleAuthContext(input.authContext) });
+    const dir = getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME);
+    const pending = await teamRpc(() => dir.reservePersonalTeam(account.id, randomId("tnt", 8), email));
+    if (pending) {
+      if (signupMode(env) === "invite") await consumeSignupInvite(env, input.inviteCode, `personal:${pending.id}`);
+      let matches: V1Match[] = [];
+      if (v1MigrationEnabled(env)) {
+        try {
+          const index = await loadV1ExportIndex(env);
+          const keys = input.provider === "password" ? [`email:${email}`] : await v1IdentityKeys({
+            provider: input.provider, externalId: input.externalId!, verifiedEmails: input.verifiedEmails ?? [],
+          });
+          if (index) matches = matchV1Tenants(index, keys);
+        } catch {
+          throw apiError("v1_migration_unavailable", "Account setup is temporarily unavailable. Retry sign-in shortly.");
+        }
+      }
+      const grant = !pending.first && !v1MatchesExcluded(matches);
+      const starter = grant && !pending.otherEmail && await env.SIGNUP_GUARD_DO!.getByName("signup-starter-grants")
+        .claimTenantIdentities([await sha256Hex(email)], pending.id) === pending.id;
+      const name = account.name || account.login || email;
+      const tenant = getTenantStub(env, pending.id);
+      if (input.signupSource) await recordSignupSourceOnce(env, pending.id, input.signupSource);
+      await teamRpc(() => tenant.initPersonalTeam({ tenantId: pending.id, name,
+        initialInfraCreditUsd: grant ? SELF_SERVE_INFRA_CREDIT_USD : 0, initialStarterCreditUsd: starter ? SELF_SERVE_STARTER_CREDIT_USD : 0 }));
+      await tenant.configureAbuseIdentity({ kind: "self_serve", email, verified: input.provider !== "password", provider: input.provider });
+      try {
+        const created = await teamRpc(() => dir.commitPersonalTeam(account.id, pending.id));
+        if (created) recordAccountSignedUp(env, { tenantId: pending.id, provider: input.provider === "password" ? "email" : input.provider,
+          credit: signupCreditOutcome(v1MatchesExcluded(matches), { initialStarterCreditUsd: Number(starter) }), ref: input.signupSource?.ref });
+      } catch (error) {
+        logEvent("personal_team_commit_pending", { tenantId: pending.id, accountId: account.id });
+        throw error;
+      }
+      await recordOpsTenantRegistration(env, { tenantId: pending.id, name, email, login: account.login, kind: "self_serve",
+        signIn: input.provider === "password" ? "email" : input.provider, ...(input.signupSource && { signupSource: input.signupSource }) });
+      if (input.provider !== "password" && matches.length) {
+        try {
+          await claimV1Migrations(env, { v2Tenant: pending.id, matches, fetchSelf: selfFetcher(c) });
+        } catch {
+          logEvent("v1_migration_failed", { tenantId: pending.id });
+        }
+      }
+    }
+    session = await memberSession(env, account.id);
+  }
+  if (!session) throw apiError("unauthorized", "No active team");
+  return { ...session, ...(inviteError && { inviteError }) };
+}
+
 app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   const body = await readOptionalJson<{
     provider?: unknown;
@@ -2439,6 +2541,7 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
     authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
     turnstileToken?: unknown;
     inviteCode?: unknown;
+    teamInvite?: unknown;
     externalId?: unknown;
     email?: unknown;
     login?: unknown;
@@ -2475,6 +2578,8 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
     throw new ApiError(503, "provider_verification_unavailable", "GitHub email verification is temporarily unavailable. New and legacy accounts require verified email. Please retry sign-in shortly.");
   }
   const existing = byProvider ?? await accountsStub.lookupConsoleAccount({ identityKeys, email, verifiedEmails, unclaimedGithubLogin, rejectPasswordLink: true });
+  const enabled = teamsEnabled(c.env);
+  const teamInvite = teamInviteToken(c.env, body.teamInvite);
   if (!existing) {
     try {
       if (!email || body.emailVerified !== true) {
@@ -2485,16 +2590,22 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
       // already requires the provider's verified email. Turnstile guards the email and password forms only.
       await enforceAuthRateLimit(c.env, { kind: "signup", ...context });
       await assertSignupEmailAllowed(c.env, email);
-      if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `oauth:${email}`);
+      if (!teamInvite && signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `oauth:${email}`);
     } catch (error) {
       recordSignupRefused(c.env, provider, error);
       throw error;
     }
   }
+  const saveIdentityKeys = [providerIdentity, ...(email ? [`oauth_email:${email}`, `email:${email}`] : [])];
+  if (existing && !byProvider && existing.email) saveIdentityKeys.push(`email:${normalizeConsoleEmail(existing.email)!}`);
+  if (teamInvite && !existing) {
+    return c.json(await invitedSignup(c.env, teamInvite, { tenantId: "", identityKeys: saveIdentityKeys,
+      email, login, name, verifiedEmails, unclaimedGithubLogin, rejectPasswordLink: true }, provider));
+  }
   // v1 accounts this verified sign-in proves (docs/V1_MIGRATION.md). Read before creating a tenant: a sign-in that
   // matches an excluded v1 account gets no starter grant. A new tenant is not created without that answer.
   let v1Matches: V1Match[] = [];
-  if (v1MigrationEnabled(c.env)) {
+  if (v1MigrationEnabled(c.env) && (!enabled || !existing || existing.tenantId)) {
     try {
       const index = await loadV1ExportIndex(c.env);
       if (index) v1Matches = matchV1Tenants(index, await v1IdentityKeys({ provider, externalId, verifiedEmails }));
@@ -2513,21 +2624,17 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
     await recordSignupSourceOnce(c.env, tenantId, signupSource);
   }
   const signupCredits = grantSignupCredit ? await selfServeSignupCredits(c.env, email!, tenantId) : {};
-  const consoleKey = await ensureTenantConsoleKey(
+  if (enabled && !existing) {
+    await teamRpc(() => getTenantStub(c.env, tenantId).initPersonalTeam({ tenantId, name: displayName, ...signupCredits }));
+  }
+  const consoleKey = enabled ? null : await ensureTenantConsoleKey(
     c.env,
     tenantId,
     displayName,
     existing?.sealedConsoleKey ?? null,
     signupCredits,
   );
-  if (!existing || (email && body.emailVerified === true)) {
-    await getTenantStub(c.env, tenantId).configureAbuseIdentity({
-      kind: "self_serve", email, verified: body.emailVerified === true, provider, existingOnly: Boolean(existing),
-    });
-  }
-  const saveIdentityKeys = [providerIdentity, ...(email ? [`oauth_email:${email}`, `email:${email}`] : [])];
-  if (existing && !byProvider && existing.email) saveIdentityKeys.push(`email:${normalizeConsoleEmail(existing.email)!}`);
-  const saved = await accountsStub.saveConsoleAccount({
+  const accountInput: ConsoleAccountInput = {
     accountId: existing?.id,
     tenantId,
     identityKeys: saveIdentityKeys,
@@ -2535,14 +2642,23 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
     email,
     login,
     name,
-    sealedConsoleKey: consoleKey.sealedConsoleKey,
-    replaceConsoleKey: consoleKey.rotated,
+    sealedConsoleKey: consoleKey?.sealedConsoleKey,
+    replaceConsoleKey: consoleKey?.rotated,
     previousSealedConsoleKey: existing?.sealedConsoleKey,
     unclaimedGithubLogin,
     rejectPasswordLink: true,
-  });
+  };
+  const updateAbuse = !existing || (email && body.emailVerified === true);
+  const abuseIdentity = { kind: "self_serve", email, verified: body.emailVerified === true, provider, existingOnly: Boolean(existing) } as const;
+  if (!enabled && updateAbuse) await getTenantStub(c.env, tenantId).configureAbuseIdentity(abuseIdentity);
+  const saved = enabled ? await teamRpc(() => accountsStub.saveTeamSignIn(accountInput)) : await accountsStub.saveConsoleAccount(accountInput);
+  if (enabled && saved.tenantId && updateAbuse) await getTenantStub(c.env, saved.tenantId).configureAbuseIdentity(abuseIdentity);
+  const teamSession = enabled ? await finishTeamSignIn(c, saved, { provider, email, verifiedEmails, externalId, teamInvite, signupSource,
+    inviteCode: body.inviteCode, authContext: body.authContext }) : null;
   let resolvedApiKey: string;
-  if (saved.tenantId === tenantId) {
+  if (teamSession) {
+    resolvedApiKey = teamSession.apiKey;
+  } else if (saved.tenantId === tenantId && consoleKey) {
     resolvedApiKey = await committedConsoleKey(c.env, tenantId, consoleKey, saved.sealedConsoleKey, existing?.sealedConsoleKey);
   } else {
     const ensured = await ensureTenantConsoleKey(c.env, saved.tenantId, saved.name ?? displayName, saved.sealedConsoleKey);
@@ -2559,7 +2675,7 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
       resolvedApiKey = await committedConsoleKey(c.env, saved.tenantId, ensured, updated.sealedConsoleKey, saved.sealedConsoleKey);
     }
   }
-  await recordOpsTenantRegistration(c.env, {
+  if (saved.tenantId) await recordOpsTenantRegistration(c.env, {
     tenantId: saved.tenantId,
     name: saved.name ?? displayName,
     // A sign-in must not reclassify an operator-created account as self-serve.
@@ -2575,7 +2691,7 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
     });
   }
   let v1Migration: V1ClaimOutcome[] = [];
-  if (v1Matches.length) {
+  if (saved.tenantId && v1Matches.length) {
     try {
       v1Migration = await claimV1Migrations(c.env, { v2Tenant: saved.tenantId, matches: v1Matches, fetchSelf: selfFetcher(c) });
     } catch (error) {
@@ -2586,6 +2702,7 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   return c.json({
     tenantId: saved.tenantId,
     apiKey: resolvedApiKey,
+    ...teamSession,
     ...(v1Migration.some(outcome => outcome.result === "migrated") ? { v1Migrated: true } : {}),
     email: saved.email ?? email,
     login: saved.login,
@@ -2618,6 +2735,7 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
     authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
     turnstileToken?: unknown;
     inviteCode?: unknown;
+    teamInvite?: unknown;
     password?: unknown;
     name?: unknown;
     signupSource?: unknown;
@@ -2645,6 +2763,15 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
     throw new ApiError(409, "email_exists", "An account with this email already exists");
   }
 
+  const teamInvite = teamInviteToken(c.env, body.teamInvite);
+  if (teamInvite) {
+    const { hash, salt } = await hashPassword(password);
+    const result = await invitedSignup(c.env, teamInvite, { tenantId: "", identityKeys: [`email:${email}`], email,
+      login: email, name, passwordHash: hash, passwordSalt: salt }, "password");
+    stage.claimed = true;
+    return c.json(result, 201);
+  }
+
   // The typed email can disqualify a grant. It never proves ownership for a migration or account link.
   let v1Excluded = false;
   if (v1MigrationEnabled(c.env)) {
@@ -2665,9 +2792,11 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
     await recordSignupSourceOnce(c.env, tenantId, signupSource);
   }
   const signupCredits = v1Excluded ? {} : await selfServeSignupCredits(c.env, email, tenantId);
-  const { apiKey, sealedConsoleKey } = await ensureTenantConsoleKey(c.env, tenantId, name || email, null, signupCredits);
+  const enabled = teamsEnabled(c.env);
+  if (enabled) await teamRpc(() => getTenantStub(c.env, tenantId).initPersonalTeam({ tenantId, name: name || email, ...signupCredits }));
+  const consoleKey = enabled ? null : await ensureTenantConsoleKey(c.env, tenantId, name || email, null, signupCredits);
   await getTenantStub(c.env, tenantId).configureAbuseIdentity({ kind: "self_serve", email, verified: false, provider: "password" });
-  const saved = await accountsStub.saveConsoleAccount({
+  const accountInput: ConsoleAccountInput = {
     tenantId,
     identityKeys: [`email:${email}`],
     email,
@@ -2675,9 +2804,10 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
     name,
     passwordHash: hash,
     passwordSalt: salt,
-    sealedConsoleKey,
+    sealedConsoleKey: consoleKey?.sealedConsoleKey,
     requireNewEmail: true,
-  });
+  };
+  const saved = enabled ? await teamRpc(() => accountsStub.saveTeamSignIn(accountInput)) : await accountsStub.saveConsoleAccount(accountInput);
   await recordOpsTenantRegistration(c.env, {
     tenantId: saved.tenantId,
     name: saved.name ?? email,
@@ -2692,8 +2822,7 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
   });
   return c.json(
     {
-      tenantId: saved.tenantId,
-      apiKey,
+      ...(consoleKey ? { tenantId: saved.tenantId, apiKey: consoleKey.apiKey } : await finishTeamSignIn(c, saved, { provider: "password", email, authContext: body.authContext })),
       email: saved.email,
       login: saved.login,
       name: saved.name,
@@ -2704,7 +2833,7 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
 }
 
 app.post("/v2/admin/console/password-login", adminRoute(async (c) => {
-  const body = await readOptionalJson<{ email?: unknown; password?: unknown; authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown }; turnstileToken?: unknown }>(c);
+  const body = await readOptionalJson<{ email?: unknown; password?: unknown; authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown }; turnstileToken?: unknown; teamInvite?: unknown; inviteCode?: unknown }>(c);
   const email = normalizeConsoleEmail(body.email);
   const context = consoleAuthContext(body.authContext);
   await verifyTurnstile(c.env, { ...context, token: body.turnstileToken, action: "signin" });
@@ -2725,6 +2854,11 @@ app.post("/v2/admin/console/password-login", adminRoute(async (c) => {
     throw new ApiError(401, "unauthorized", "Wrong email or password");
   }
 
+  if (teamsEnabled(c.env)) {
+    const session = await finishTeamSignIn(c, existing, { provider: "password", email, authContext: body.authContext,
+      inviteCode: body.inviteCode, teamInvite: teamInviteToken(c.env, body.teamInvite) });
+    return c.json({ ...session, email: existing.email, login: existing.login ?? existing.email, name: existing.name });
+  }
   const consoleKey = await ensureTenantConsoleKey(
     c.env,
     existing.tenantId,
@@ -2788,14 +2922,14 @@ app.post("/v2/admin/console/link", adminRoute(async (c) => {
     throw new ApiError(404, "tenant_not_found", `Tenant '${tenantId}' not found`);
   }
 
-  const { sealedConsoleKey } = await ensureTenantConsoleKey(c.env, tenantId, name || targetProfile.name, null);
+  const consoleKey = teamsEnabled(c.env) ? null : await ensureTenantConsoleKey(c.env, tenantId, name || targetProfile.name, null);
   const linked = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).linkConsoleAccountToTenant({
     tenantId,
     identityKeys,
     email,
     login: githubLogin ?? email,
     name: name ?? targetProfile.name,
-    sealedConsoleKey,
+    sealedConsoleKey: consoleKey?.sealedConsoleKey,
   });
   await recordOpsTenantRegistration(c.env, {
     tenantId,
@@ -2818,11 +2952,16 @@ function selfFetcher(c: { env: Env; executionCtx: Parameters<typeof app.fetch>[2
 // runs into the signed-in tenant. Only stable provider ids and provider-verified emails match, never a username.
 app.post("/v2/admin/console/v1-link", adminRoute(async (c) => {
   if (!v1MigrationEnabled(c.env)) throw new ApiError(409, "v1_migration_off", "Linking previous camelRun accounts is not enabled on this deployment.");
-  const body = await readOptionalJson<{ tenantId?: unknown; provider?: unknown; externalId?: unknown; verifiedEmails?: unknown }>(c);
+  const body = await readOptionalJson<{ tenantId?: unknown; accountId?: unknown; provider?: unknown; externalId?: unknown; verifiedEmails?: unknown }>(c);
   const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
   const provider = body.provider === "github" || body.provider === "google" ? body.provider : null;
   const externalId = typeof body.externalId === "string" ? body.externalId.trim() : "";
   if (!tenantId || !provider || !externalId) throw new ApiError(400, "invalid_request", "`tenantId`, `provider` and `externalId` are required");
+  if (teamsEnabled(c.env)) {
+    const accountId = typeof body.accountId === "string" ? body.accountId : "";
+    const member = accountId && await teamRpc(() => getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).getMembership(tenantId, accountId));
+    if (!member || member.role !== "admin") throw apiError("forbidden", "Only a team admin can link an account");
+  }
   if (!(await getTenantStub(c.env, tenantId).getProfile())) throw new ApiError(404, "tenant_not_found", "Tenant not found");
   const verifiedEmails = Array.isArray(body.verifiedEmails)
     ? body.verifiedEmails.map(normalizeConsoleEmail).filter((value): value is string => value !== null)

@@ -299,7 +299,7 @@ export async function listOpsTenants(t: Tenant): Promise<OpsRegisteredTenant[]> 
       password_hash: string | null;
       created_at: number;
       updated_at: number;
-    }>(`SELECT id, tenant_id, email, login, name, password_hash, created_at, updated_at FROM console_accounts ORDER BY created_at DESC`)
+    }>(`SELECT id, tenant_id, email, login, name, password_hash, created_at, updated_at FROM console_accounts WHERE tenant_id <> '' ORDER BY created_at DESC`)
     .toArray();
   const identRows = t.ctx.storage.sql
     .exec<{ account_id: string; identity_key: string }>(`SELECT account_id, identity_key FROM console_identities`)

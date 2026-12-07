@@ -1,5 +1,5 @@
 import {
-  clearPendingAuthorizeCookie, clearSessionCookies, handleConsoleRequest, pendingAuthorizeCookie, readConsoleSessionFromRequest,
+  clearPendingAuthorizeCookie, clearSessionCookies, handleConsoleRequest, pendingAuthorizeCookie, loadConsoleSession, noteConsoleTeams,
   type ConsoleEnv,
 } from "./console.ts";
 import { authorizeOperatorIdentity, handleOpsRequest, type OpsEnv } from "./ops.ts";
@@ -89,31 +89,29 @@ async function forwardOAuthToV2(request: Request, env: Env, pathname: string): P
   forwarded.headers.delete("x-admin-key");
   forwarded.headers.delete("x-oauth-session");
 
+  let sessionCookie: string | undefined;
   if (pathname === "/oauth/authorize" && env.ADMIN_SECRET) {
-    const session = await readConsoleSessionFromRequest(request, env);
+    const loaded = await loadConsoleSession(request, env);
+    if (loaded instanceof Response) return loaded;
+    const { session } = loaded;
+    sessionCookie = loaded.cookie;
     const tenantId = session?.tenantId || parseTenantIdFromApiKey(session?.apiKey);
     if (session && tenantId) {
       const operator = session.identityVerified === true ? authorizeOperatorIdentity(session, env, "console_session") : null;
       forwarded.headers.set("X-Admin-Key", env.ADMIN_SECRET);
-      forwarded.headers.set(
-        "X-OAuth-Session",
-        JSON.stringify({
-          tenantId,
-          email: operator?.ok ? operator.viewer : session.email ?? null,
-          login: session.login ?? null,
-          name: session.name ?? null,
-          // Older cookies may contain stored account emails, not the identity
-          // verified by the sign-in provider. Ops consent must reauthenticate.
-          provider: session.identityVerified || session.provider === "password" ? session.provider ?? null : null,
-          opsAuthorized: operator?.ok === true,
-        }),
-      );
+      forwarded.headers.set("X-OAuth-Session", JSON.stringify({
+        tenantId, accountId: session.accountId, email: operator?.ok ? operator.viewer : session.email ?? null,
+        login: session.login ?? null, name: session.name ?? null,
+        provider: session.identityVerified || session.provider === "password" ? session.provider ?? null : null,
+        opsAuthorized: operator?.ok === true,
+      }));
     }
   }
 
   const response = await env.V2.fetch(forwarded);
   if (pathname !== "/oauth/authorize") return response;
   const url = new URL(request.url);
+  if (response.status < 400) noteConsoleTeams(url.origin, response.headers.get("X-Console-Teams") === "on");
   const headers = new Headers(response.headers);
   const location = response.headers.get("location");
   if (response.status === 302 && location?.startsWith("/console/sign-in?")) {
@@ -125,6 +123,7 @@ async function forwardOAuthToV2(request: Request, env: Env, pathname: string): P
     const pending = await pendingAuthorizeCookie(new URL(location, url).searchParams.get("next"), env, url);
     if (pending) headers.append("Set-Cookie", pending);
   } else {
+    if (sessionCookie) headers.append("Set-Cookie", sessionCookie);
     // Consent shown, decided, or refused: nothing is pending any more.
     headers.append("Set-Cookie", clearPendingAuthorizeCookie(url));
   }

@@ -1,3 +1,4 @@
+import { saveConsoleAccountSync, type ConsoleAccountInput } from "./accounts.ts";
 import { primaryHostname } from "../../../shared/public-hosts.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { openSecretBound, randomId, sealSecretBound, sha256Hex, toBase64Url, vaultSecret } from "../crypto.ts";
@@ -254,7 +255,7 @@ export function acceptInviteSync(t: Tenant, hash: string, accountId: string) {
   const tenantId = row.tenant_id;
   const previous = getMembership(t, tenantId, accountId);
   if (row.status === "accepted" && row.accepted_by === accountId && previous && previous.role !== "removed") {
-    return { ...previous, joined: false };
+    return { ...previous, joined: false, consumed: false };
   }
   assertUnused(row.status);
   if (row.status === "expired") throw apiError("team_invite_expired", "Invite has expired");
@@ -268,7 +269,7 @@ export function acceptInviteSync(t: Tenant, hash: string, accountId: string) {
   t.ctx.storage.sql.exec(`UPDATE team_invites SET status='accepted', accepted_by=?, accepted_at=?, updated_at=?, ${stopSending} WHERE id=?`,
     accountId, now, now, row.id);
   scheduleInviteJob(t);
-  return { ...membership, joined };
+  return { ...membership, joined, consumed: true };
 }
 
 export async function acceptInvite(t: Tenant, token: string, accountId: string) {
@@ -277,4 +278,16 @@ export async function acceptInvite(t: Tenant, token: string, accountId: string) 
   const membership = t.ctx.storage.transactionSync(() => acceptInviteSync(t, hash, accountId));
   await t.alarmJobs.rearm();
   return membership;
+}
+
+export async function createAccountFromInvite(t: Tenant, token: string, input: ConsoleAccountInput) {
+  const hash = await sha256Hex(token);
+  ensureConsoleAccountTables(t);
+  const result = t.ctx.storage.transactionSync(() => {
+    const account = saveConsoleAccountSync(t, { ...input, tenantId: "", requireNewEmail: true });
+    const membership = acceptInviteSync(t, hash, account.id);
+    return { account, membership };
+  });
+  await t.alarmJobs.rearm();
+  return result;
 }

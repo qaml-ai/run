@@ -152,3 +152,54 @@ export async function replayTeamSync(t: Tenant): Promise<number | null> {
   }
   return sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM team_sync").one().at;
 }
+
+/** Select the landing membership and its revision in one directory read. */
+export function landingMembership(t: Tenant, accountId: string) {
+  const members = listMemberships(t, accountId);
+  const account = t.ctx.storage.sql.exec<{ home: string; last: string | null }>(
+    "SELECT tenant_id AS home, last_team_id AS last FROM console_accounts WHERE id=?", accountId).toArray()[0];
+  return members.find(row => row.tenantId === account?.last) ?? members.find(row => row.tenantId === account?.home) ?? members[0] ?? null;
+}
+
+export function rememberTeam(t: Tenant, tenantId: string, accountId: string, rev: number) {
+  const member = getMembership(t, tenantId, accountId);
+  if (!member || member.role === "removed" || member.rev !== rev) return false;
+  t.ctx.storage.sql.exec("UPDATE console_accounts SET last_team_id=? WHERE id=?", tenantId, accountId);
+  return true;
+}
+
+export function reservePersonalTeam(t: Tenant, accountId: string, proposed: string, email: string) {
+  if (landingMembership(t, accountId)) return null;
+  const sql = t.ctx.storage.sql;
+  const row = sql.exec<{ id: string; first: string | null }>(`UPDATE console_accounts
+    SET pending_tenant_id=COALESCE(pending_tenant_id, ?) WHERE id=? AND tenant_id=''
+    RETURNING pending_tenant_id AS id, first_tenant_id AS first`, proposed, accountId).toArray()[0];
+  if (!row) throw apiError("account_changed", "Account changed during sign-in");
+  const otherEmail = sql.exec(`SELECT 1 FROM console_accounts WHERE id<>? AND lower(trim(email))=?
+    UNION ALL SELECT 1 FROM console_identities WHERE account_id<>? AND identity_key IN (?,?) LIMIT 1`,
+    accountId, email, accountId, `email:${email}`, `oauth_email:${email}`).toArray().length > 0;
+  return { ...row, otherEmail };
+}
+
+export function commitPersonalTeam(t: Tenant, accountId: string, tenantId: string) {
+  ensureConsoleAccountTables(t);
+  const sql = t.ctx.storage.sql;
+  return t.ctx.storage.transactionSync(() => {
+    const changed = sql.exec(`UPDATE console_accounts SET tenant_id=?, first_tenant_id=COALESCE(first_tenant_id, ?),
+      pending_tenant_id=NULL WHERE id=? AND tenant_id='' AND pending_tenant_id=?`, tenantId, tenantId, accountId, tenantId).rowsWritten;
+    if (!changed && !sql.exec("SELECT 1 FROM console_accounts WHERE id=? AND tenant_id=?", accountId, tenantId).toArray().length) {
+      throw apiError("account_changed", "Personal team changed during sign-in");
+    }
+    backfill(t, "account", accountId);
+    return changed > 0;
+  });
+}
+
+export function listAccountTeams(t: Tenant, accountId: string) {
+  return listMemberships(t, accountId).map(({ tenantId: id, role }) => {
+    backfill(t, "tenant", id);
+    const { memberCount } = t.ctx.storage.sql.exec<{ memberCount: number }>(
+      "SELECT COUNT(*) AS memberCount FROM team_members WHERE tenant_id=? AND role<>'removed'", id).one();
+    return { id, role, memberCount };
+  });
+}
