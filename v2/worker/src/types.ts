@@ -957,15 +957,17 @@ export class ApiError extends Error {
   /** With code `model_error`: the provider error's subtype, when known (RunErrorShape.providerError). */
   readonly providerError?: string;
 
+  readonly retryAfterSeconds?: number;
   readonly unavailableReason?: string;
   /** With code `model_retired`: the model to move to (named only; never run in the retired model's place). */
   readonly replacement?: string;
 
-  constructor(status: number, code: string, message: string, extra?: { providerError?: string; unavailableReason?: string; replacement?: string; cause?: unknown }) {
+  constructor(status: number, code: string, message: string, extra?: { retryAfterSeconds?: number; providerError?: string; unavailableReason?: string; replacement?: string; cause?: unknown }) {
     super(message, extra?.cause !== undefined ? { cause: extra.cause } : undefined);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    if (extra?.retryAfterSeconds !== undefined) this.retryAfterSeconds = extra.retryAfterSeconds;
     if (extra?.unavailableReason) this.unavailableReason = extra.unavailableReason;
     if (extra?.replacement) this.replacement = extra.replacement;
     if (extra?.providerError) this.providerError = extra.providerError;
@@ -978,19 +980,20 @@ export class ApiError extends Error {
  */
 export function extractApiError(
   err: unknown,
-): { status: number; code: string; message: string; providerError?: string; unavailableReason?: string; replacement?: string } | null {
+): { status: number; code: string; message: string; retryAfterSeconds?: number; providerError?: string; unavailableReason?: string; replacement?: string } | null {
   if (err instanceof ApiError) {
     return {
       status: err.status,
       code: err.code,
       message: err.message,
+      ...(err.retryAfterSeconds !== undefined && { retryAfterSeconds: err.retryAfterSeconds }),
       ...(err.unavailableReason ? { unavailableReason: err.unavailableReason } : {}),
       ...(err.replacement ? { replacement: err.replacement } : {}),
       ...(err.providerError ? { providerError: err.providerError } : {}),
     };
   }
   if (err && typeof err === "object") {
-    const record = err as { status?: unknown; code?: unknown; message?: unknown; providerError?: unknown; unavailableReason?: unknown; replacement?: unknown };
+    const record = err as { status?: unknown; code?: unknown; message?: unknown; retryAfterSeconds?: unknown; providerError?: unknown; unavailableReason?: unknown; replacement?: unknown };
     if (typeof record.status === "number" && typeof record.code === "string") {
       return {
         status: record.status,
@@ -999,6 +1002,7 @@ export function extractApiError(
           typeof record.message === "string" && record.message.length > 0
             ? record.message
             : record.code,
+        ...(typeof record.retryAfterSeconds === "number" && { retryAfterSeconds: record.retryAfterSeconds }),
         ...(typeof record.unavailableReason === "string" ? { unavailableReason: record.unavailableReason } : {}),
         ...(typeof record.replacement === "string" ? { replacement: record.replacement } : {}),
         ...(typeof record.providerError === "string" ? { providerError: record.providerError } : {}),

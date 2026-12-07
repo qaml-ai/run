@@ -1,0 +1,175 @@
+// V2-L5: proof and recovery for password console accounts. Only token hashes enter the directory.
+import { TOKEN_TTL_MS, type EmailPurpose } from "../account-email/tokens.ts";
+import { ensureConsoleAccountTables, readConsoleAccountById } from "./accounts.ts";
+import { scheduleAccountSessionsEnd } from "./account-sessions.ts";
+import type { Tenant } from "./context.ts";
+import { ensureColumns } from "./runtime.ts";
+
+type Account = NonNullable<ReturnType<typeof readConsoleAccountById>>;
+type ResetAccount = Pick<Account, "id" | "tenantId" | "email" | "login" | "name" | "sealedConsoleKey">;
+type Provider = "github" | "google";
+type TokenRow = { account_id: string; email_norm: string; status: "used" | "replaced" | "live"; expires_at: number };
+type InvalidStatus = "invalid" | "used" | "replaced" | "expired";
+type AddressLookup = { kind: "password"; accountId: string; verified: boolean }
+  | { kind: "oauth"; providers: Provider[] } | { kind: "none" };
+
+export function ensureAccountEmailTables(sql: SqlStorage) {
+  ensureColumns(sql, "console_accounts", [["email_verified", "TEXT"], ["email_verified_at", "INTEGER"]]);
+  sql.exec(`CREATE TABLE IF NOT EXISTS account_email_tokens (
+    token_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL, purpose TEXT NOT NULL, email_norm TEXT NOT NULL,
+    status TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);
+    CREATE INDEX IF NOT EXISTS idx_account_email_tokens_account ON account_email_tokens(account_id, purpose, status);`);
+}
+
+export function passwordEmailVerified(account: Account, providerProof?: readonly string[]) {
+  const proof = account.emailVerified;
+  return !!proof && account.email?.trim().toLowerCase() === proof && (!providerProof || providerProof.includes(proof));
+}
+
+function markAccountEmailVerified(t: Tenant, accountId: string, email: string, now: number) {
+  t.ctx.storage.sql.exec("UPDATE console_accounts SET email_verified = ?, email_verified_at = ? WHERE id = ?", email, now, accountId);
+}
+
+function transaction<T>(t: Tenant, fn: () => T): T {
+  ensureConsoleAccountTables(t);
+  return t.ctx.storage.transactionSync(fn);
+}
+
+function providersFor(t: Tenant, accountId: string): Provider[] {
+  return t.ctx.storage.sql.exec<{ provider: Provider }>(
+    `SELECT DISTINCT substr(identity_key, 1, instr(identity_key, ':') - 1) AS provider FROM console_identities
+       WHERE account_id = ? AND (identity_key LIKE 'google:%' OR identity_key LIKE 'github:%') ORDER BY provider`, accountId,
+  ).toArray().map(row => row.provider);
+}
+
+function lookupAddress(t: Tenant, email: string): AddressLookup {
+  const normalized = email.trim().toLowerCase();
+  const rows = t.ctx.storage.sql.exec<{ id: string }>(
+    `SELECT id FROM console_accounts WHERE email IS NOT NULL AND lower(trim(email)) = ?
+     ORDER BY password_hash IS NULL, id IS NOT (SELECT account_id FROM console_identities WHERE identity_key = ?), id`,
+    normalized, `email:${normalized}`,
+  );
+  const providers = new Set<Provider>();
+  for (const row of rows) {
+    const account = readConsoleAccountById(t, row.id)!;
+    if (account.passwordHash) return { kind: "password", accountId: row.id, verified: passwordEmailVerified(account) };
+    for (const provider of providersFor(t, row.id)) providers.add(provider);
+  }
+  return providers.size ? { kind: "oauth", providers: [...providers] } : { kind: "none" };
+}
+
+// Provider IDs and existing OAuth aliases resolve before this address fallback.
+export function verifiedPasswordLink(t: Tenant, input: { rejectPasswordLink?: boolean; identityKeys: string[]; verifiedEmails?: string[] }) {
+  if (!input.rejectPasswordLink || !input.identityKeys.some(key => /^(github|google):/.test(key))) return null;
+  for (const email of input.verifiedEmails ?? []) {
+    const match = lookupAddress(t, email);
+    if (match.kind === "password" && match.verified) return readConsoleAccountById(t, match.accountId);
+  }
+  return null;
+}
+
+export function lookupAccountEmail(t: Tenant, email: string): AddressLookup {
+  return transaction(t, () => lookupAddress(t, email));
+}
+
+export function accountEmailStatus(t: Tenant, input: { tenantId: string; accountId?: string; email?: string }) {
+  return transaction(t, () => {
+    const id = input.accountId ?? t.ctx.storage.sql.exec<{ account_id: string }>(
+      "SELECT account_id FROM console_identities WHERE identity_key = ?", `email:${input.email?.trim().toLowerCase()}`,
+    ).toArray()[0]?.account_id;
+    const account = id && readConsoleAccountById(t, id);
+    if (!account || account.tenantId !== input.tenantId || !account.email) return null;
+    const method = account.passwordHash ? "password" : providersFor(t, id)[0];
+    if (!method) return null;
+    const { sentAt } = t.ctx.storage.sql.exec<{ sentAt: number | null }>(
+      "SELECT max(created_at) AS sentAt FROM account_email_tokens WHERE account_id = ? AND purpose = 'verify'", id,
+    ).one();
+    return { accountId: id, email: account.email, method, verified: method !== "password" || passwordEmailVerified(account), sentAt };
+  });
+}
+
+type IssueToken = { accountId?: string; purpose: EmailPurpose; email: string; hash: string };
+export function issueAccountEmailToken(t: Tenant, input: IssueToken, now = Date.now()) {
+  return transaction(t, () => {
+    const email = input.email.trim().toLowerCase();
+    let id = input.accountId;
+    if (id === undefined) {
+      if (input.purpose !== "verify") return null;
+      // A signed-out resend takes one directory round trip for every address.
+      const recipient = lookupAddress(t, email);
+      if (recipient.kind !== "password") return null;
+      id = recipient.accountId;
+    }
+    const account = readConsoleAccountById(t, id);
+    if (!account?.passwordHash || !email || email !== account.email?.trim().toLowerCase()) return null;
+    if (input.purpose === "verify" && passwordEmailVerified(account)) return null;
+    const sql = t.ctx.storage.sql;
+    sql.exec("DELETE FROM account_email_tokens WHERE account_id = ? AND created_at < ?", account.id, now - 7 * 86_400_000);
+    sql.exec("UPDATE account_email_tokens SET status = 'replaced' WHERE account_id = ? AND purpose = ? AND status = 'live'", account.id, input.purpose);
+    const expiresAt = now + TOKEN_TTL_MS[input.purpose];
+    sql.exec(`INSERT INTO account_email_tokens(token_hash, account_id, purpose, email_norm, status, created_at, expires_at)
+      VALUES (?, ?, ?, ?, 'live', ?, ?)`, input.hash, account.id, input.purpose, email, now, expiresAt);
+    return expiresAt;
+  });
+}
+
+function readToken(t: Tenant, purpose: EmailPurpose, hash: string) {
+  const row = t.ctx.storage.sql.exec<TokenRow>(
+    "SELECT account_id, email_norm, status, expires_at FROM account_email_tokens WHERE token_hash = ? AND purpose = ?", hash, purpose,
+  ).toArray()[0];
+  const account = row && readConsoleAccountById(t, row.account_id);
+  return account?.passwordHash && account.email?.trim().toLowerCase() === row.email_norm ? { row, account } : null;
+}
+
+function tokenStatus(row: TokenRow, now: number) {
+  return row.status !== "live" ? row.status : row.expires_at <= now ? "expired" : "valid";
+}
+
+type Verification = {
+  status: "verified" | "already_verified" | "expired" | "replaced" | "invalid";
+  accountId?: string; tenantId?: string; email?: string;
+};
+export function redeemAccountVerifyToken(t: Tenant, hash: string, now = Date.now()): Verification {
+  return transaction(t, () => {
+    const token = readToken(t, "verify", hash);
+    if (!token) return { status: "invalid" as const };
+    const { row, account } = token;
+    const person = { accountId: account.id, tenantId: account.tenantId, email: row.email_norm };
+    if (passwordEmailVerified(account)) return { status: "already_verified" as const, ...person };
+    const status = tokenStatus(row, now);
+    if (status !== "valid") return { status: status === "used" ? "invalid" : status, ...person };
+    markAccountEmailVerified(t, account.id, row.email_norm, now);
+    t.ctx.storage.sql.exec("UPDATE account_email_tokens SET status = 'used', used_at = ? WHERE token_hash = ?", now, hash);
+    return { status: "verified" as const, ...person };
+  });
+}
+
+export function checkAccountResetToken(t: Tenant, hash: string, now = Date.now()) {
+  return transaction(t, () => {
+    const token = readToken(t, "reset", hash);
+    if (!token) return { status: "invalid" as const };
+    const status = tokenStatus(token.row, now);
+    return status === "valid" ? { status, email: token.row.email_norm, expiresAt: token.row.expires_at } : { status };
+  });
+}
+
+export function redeemAccountResetToken(t: Tenant, input: { hash: string; passwordHash: string; passwordSalt: string }, now = Date.now()):
+  { status: InvalidStatus } | { status: "reset"; account: ResetAccount; notBefore: number } {
+  return transaction(t, () => {
+    const token = readToken(t, "reset", input.hash);
+    if (!token) return { status: "invalid" };
+    const { account, row } = token;
+    const status = tokenStatus(row, now);
+    if (status !== "valid") return { status };
+    const sql = t.ctx.storage.sql;
+    sql.exec("UPDATE console_accounts SET password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ?", input.passwordHash, input.passwordSalt, now, account.id);
+    markAccountEmailVerified(t, account.id, row.email_norm, now);
+    sql.exec(`UPDATE account_email_tokens SET status = 'used', used_at = ? WHERE token_hash = ?
+      OR (account_id = ? AND purpose = 'verify' AND status = 'live')`, now, input.hash, account.id);
+    const { id, tenantId, email, login, name, sealedConsoleKey } = account;
+    return {
+      status: "reset", account: { id, tenantId, email, login, name, sealedConsoleKey },
+      notBefore: scheduleAccountSessionsEnd(t, id, tenantId, now),
+    };
+  });
+}

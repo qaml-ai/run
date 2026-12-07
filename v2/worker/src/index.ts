@@ -121,6 +121,8 @@ import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } 
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
 import { receiveChannelEmail } from "./channels/email-inbound.ts";
+import { registerAccountEmailRoutes } from "./account-email/routes.ts";
+import { queueSignupVerification } from "./account-email/send.ts";
 import { emailConfigured, sendEmail } from "./email/index.ts";
 import { adminTestMessage } from "./email/admin-test.ts";
 import { memoryOutbox } from "./email/outbox.ts";
@@ -2430,9 +2432,19 @@ function extractSignupSource(body: { signupSource?: unknown; ref?: unknown; from
   return rawSource ? normalizeSignupSource(rawSource) : null;
 }
 
+export type AccountEmailRouteHelpers = {
+  adminRoute: typeof adminRoute;
+  readOptionalJson: typeof readOptionalJson;
+  consoleAuthContext: typeof consoleAuthContext;
+  normalizeConsoleEmail: typeof normalizeConsoleEmail;
+  ensureTenantConsoleKey: typeof ensureTenantConsoleKey;
+};
+registerAccountEmailRoutes(app, { adminRoute, readOptionalJson, consoleAuthContext, normalizeConsoleEmail, ensureTenantConsoleKey });
+
 app.post("/v2/admin/console/auth-config", adminRoute(async (c) => {
   return c.json({
     signupMode: signupMode(c.env),
+    passwordReset: emailConfigured(c.env),
     turnstileSiteKey: c.env.TURNSTILE_SITE_KEY && c.env.TURNSTILE_SECRET ? c.env.TURNSTILE_SITE_KEY : null,
   });
 }));
@@ -2810,6 +2822,7 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
     requireNewEmail: true,
   };
   const saved = enabled ? await teamRpc(() => accountsStub.saveTeamSignIn(accountInput)) : await accountsStub.saveConsoleAccount(accountInput);
+  queueSignupVerification(c.executionCtx, c.env, context.hostname || new URL(c.req.url).hostname, saved.id, email);
   await recordOpsTenantRegistration(c.env, {
     tenantId: saved.tenantId,
     name: saved.name ?? email,

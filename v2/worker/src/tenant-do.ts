@@ -17,6 +17,8 @@ import type { AccountSettingsPatch, AgentUpsertInput, Env, ProviderCredentials, 
 import type { AgentIndexEntry, AgentListEntry, AgentListOptions, AgentListPage, ApiKeyView, ChannelCreateInput, ChannelInternalRecord, ChannelView, FirstApiRun, OpsAuditEntry, OpsRegisteredTenant, OpsRollupCapture, OpsRollupWindow, PrepareAgentParams, PreparedAgent, RepoRecord, TenantProfile, V1MigrationClaim, V1MigrationNotice, V1MigrationNoticeEntry, VerifiedApiKey, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant/shared.ts";
 import type { Tenant } from "./tenant/context.ts";
 import * as abuse from "./tenant/abuse.ts";
+import * as accountEmail from "./tenant/account-email.ts";
+import * as accountSessions from "./tenant/account-sessions.ts";
 import * as accounts from "./tenant/accounts.ts";
 import * as agents from "./tenant/agents.ts";
 import * as channels from "./tenant/channels.ts";
@@ -347,6 +349,18 @@ export class TenantDO extends DurableObject<Env> {
   deleteChannelEmailRoutes(channelId: string, tenantId: string): Promise<number> { return channels.deleteChannelEmailRoutes(tenant(this), channelId, tenantId); }
   deleteChannelRoute(channelId: string, tenantId?: string): Promise<boolean> { return channels.deleteChannelRoute(tenant(this), channelId, tenantId); }
   consoleIdentityInventory(): Promise<{ githubAliasOnlyAccounts: number }> { return accounts.consoleIdentityInventory(tenant(this)); }
+  async lookupAccountEmail(email: string) { return accountEmail.lookupAccountEmail(tenant(this), email); }
+  async accountEmailStatus(input: Parameters<typeof accountEmail.accountEmailStatus>[1]) { return accountEmail.accountEmailStatus(tenant(this), input); }
+  async issueAccountEmailToken(input: Parameters<typeof accountEmail.issueAccountEmailToken>[1]) { return accountEmail.issueAccountEmailToken(tenant(this), input); }
+  async redeemAccountVerifyToken(hash: string) { return accountEmail.redeemAccountVerifyToken(tenant(this), hash); }
+  async checkAccountResetToken(hash: string) { return accountEmail.checkAccountResetToken(tenant(this), hash); }
+  async redeemAccountResetToken(input: Parameters<typeof accountEmail.redeemAccountResetToken>[1]) {
+    const result = accountEmail.redeemAccountResetToken(tenant(this), input);
+    if (result.status === "reset") await this.alarmJobs.rearm();
+    return result;
+  }
+  rotateConsoleSessionKey(tenantId: string, notBefore: number) { return accountSessions.rotateConsoleSessionKey(tenant(this), tenantId, notBefore); }
+  finishAccountSessionsEnd(rotation: accountSessions.SessionRotation) { return accountSessions.finishAccountSessionsEnd(tenant(this), rotation); }
   lookupConsoleAccount(input: Parameters<typeof accounts.lookupConsoleAccount>[1]): ReturnType<typeof accounts.lookupConsoleAccount> { return accounts.lookupConsoleAccount(tenant(this), input); }
   saveConsoleAccount(input: Parameters<typeof accounts.saveConsoleAccount>[1]): ReturnType<typeof accounts.saveConsoleAccount> { return accounts.saveConsoleAccount(tenant(this), input); }
   linkConsoleAccountToTenant(input: Parameters<typeof accounts.linkConsoleAccountToTenant>[1]): ReturnType<typeof accounts.linkConsoleAccountToTenant> { return accounts.linkConsoleAccountToTenant(tenant(this), input); }

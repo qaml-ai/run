@@ -9,6 +9,7 @@ import type { AlarmJob, AlarmJobOutcome } from "../lib/alarm-jobs.ts";
 import { INVITE_EMAIL_JOB } from "./team-invites.ts";
 import { runInviteEmailJob } from "./team-invite-email.ts";
 import { replayTeamSync, TEAM_SYNC_JOB } from "./team-members.ts";
+import { END_SESSIONS_JOB, retryAccountSessionsEnd, type SessionRotation } from "./account-sessions.ts";
 import { abuseAlarm } from "./abuse.ts";
 import { readProfileOrNull } from "./accounts.ts";
 import { drainTenantWebhookOutbox } from "./cma-webhooks.ts";
@@ -486,6 +487,7 @@ export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutc
     const at = job.id === TEAM_SYNC_JOB ? await replayTeamSync(t) : await runInviteEmailJob(t);
     return at === null ? undefined : { rescheduleAt: at };
   }
+  if (job.fn === END_SESSIONS_JOB) return retryAccountSessionsEnd(t, job.payload as SessionRotation);
   const id=job.id as TenantAlarmJobId;
   t.runningJobs.set(id,null);
   let next:number|null;

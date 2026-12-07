@@ -1,0 +1,141 @@
+import type { Context, Hono } from "hono";
+import { hashPassword, openSecret, sha256Hex, vaultSecret } from "../crypto.ts";
+import { validAddress } from "../email/validation.ts";
+import { emailConfigured } from "../email/index.ts";
+import type { AccountEmailRouteHelpers } from "../index.ts";
+import { apiError, logEvent } from "../lib/reliable.ts";
+import { verifyTurnstile } from "../signup-guard.ts";
+import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
+import type { Env } from "../types.ts";
+import { limitEmailRedemption, limitEmailRequest } from "./limits.ts";
+import { deliverAccountEmail, directory, prepareEmailLink, queueAccountEmail, sendForgotEmail } from "./send.ts";
+import { emailTokenHash } from "./tokens.ts";
+
+type Ctx = Context<{ Bindings: Env }>;
+type Body = {
+  tenantId?: string; accountId?: string; apiKey?: string; email?: string; provider?: string;
+  token?: unknown; password?: unknown; turnstileToken?: unknown;
+  authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
+};
+
+function unavailable() { return apiError("account_email_unavailable", "account_email_unavailable"); }
+
+async function cookieStatus(env: Env, body: Body) {
+  if (!body.tenantId) throw apiError("unauthorized", "missing_session");
+  if (body.provider === "github" || body.provider === "google") {
+    return { accountId: body.accountId, email: body.email ?? null, method: body.provider, verified: true, sentAt: null };
+  }
+  const status = await directory(env).accountEmailStatus({ tenantId: body.tenantId, accountId: body.accountId, email: body.email });
+  if (!status) throw apiError("account_not_found", "account_not_found");
+  return status;
+}
+
+export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers: AccountEmailRouteHelpers) {
+  const { adminRoute, readOptionalJson, consoleAuthContext, normalizeConsoleEmail, ensureTenantConsoleKey } = helpers;
+  function requestEmail(raw: unknown) {
+    const email = normalizeConsoleEmail(raw);
+    if (!validAddress(email)) throw apiError("invalid_email", "invalid_email");
+    return email;
+  }
+  const post = (path: string, handler: (c: Ctx, body: Body, auth: ReturnType<typeof consoleAuthContext>) => Promise<Response>) => {
+    app.post(`/v2/admin/console/account-email/${path}`, adminRoute(async c => {
+      const body = await readOptionalJson<Body>(c);
+      try {
+        return await handler(c, body, consoleAuthContext(body.authContext));
+      } catch (error) {
+        if (isMissingRpcMethod(error)) throw unavailable();
+        throw error;
+      }
+    }));
+  };
+
+  post("status", async (c, body) => {
+    try {
+      const { email, method, verified, sentAt } = await cookieStatus(c.env, body);
+      return c.json({ email, method, verified, sentAt, canSend: !verified && emailConfigured(c.env) });
+    } catch (error) {
+      if (!isMissingRpcMethod(error, "accountEmailStatus")) throw error;
+      return c.json({ email: body.email ?? null, method: "password", verified: false, canSend: false, sentAt: null });
+    }
+  });
+
+  post("resend", async (c, body, auth) => {
+    let email: string;
+    let accountId: string | undefined;
+    if (body.tenantId || body.accountId || body.apiKey) {
+      if (!body.tenantId || !body.apiKey || !await getTenantStub(c.env, body.tenantId).verifyApiKey(await sha256Hex(body.apiKey))) {
+        throw apiError("unauthorized", "invalid_session");
+      }
+      const account = await cookieStatus(c.env, body);
+      if (account.verified) throw apiError("email_already_verified", "email_already_verified");
+      if (!account.email || !account.accountId) throw apiError("account_not_found", "account_not_found");
+      email = account.email;
+      accountId = account.accountId;
+      await limitEmailRequest(c.env, "verify", email, auth.ip);
+    } else {
+      email = requestEmail(body.email);
+      await limitEmailRequest(c.env, "verify", email, auth.ip);
+      await verifyTurnstile(c.env, { ...auth, token: body.turnstileToken, action: "verify_resend" });
+    }
+    if (!emailConfigured(c.env)) throw unavailable();
+    const render = await prepareEmailLink(c.env, auth.hostname || new URL(c.req.url).hostname, { accountId, email, purpose: "verify" });
+    if (render) queueAccountEmail(c.executionCtx, "verify", () => deliverAccountEmail(c.env, "verify", render()));
+    else if (body.tenantId) {
+      if ((await cookieStatus(c.env, body)).verified) throw apiError("email_already_verified", "email_already_verified");
+      throw apiError("account_changed", "account_changed");
+    }
+    return c.json({ sent: true, ...(body.tenantId && { email }) }, 202);
+  });
+
+  post("verify", async (c, body, auth) => {
+    await limitEmailRedemption(c.env, auth.ip);
+    const result = await directory(c.env).redeemAccountVerifyToken(await emailTokenHash(body.token));
+    const { status, email } = result;
+    const signedIn = !!body.tenantId;
+    const sameAccount = signedIn && body.tenantId === result.tenantId &&
+      (body.accountId ? body.accountId === result.accountId : !!email && normalizeConsoleEmail(body.email) === email);
+    if ((status === "verified" || status === "already_verified") && email && result.tenantId) {
+      await getTenantStub(c.env, result.tenantId).configureAbuseIdentity({ kind: "self_serve", email, verified: true, provider: "password", existingOnly: true });
+    }
+    return c.json({ status, ...(email && { email }), signedIn, sameAccount });
+  });
+
+  post("forgot", async (c, body, auth) => {
+    const email = requestEmail(body.email);
+    await limitEmailRequest(c.env, "reset", email, auth.ip);
+    await verifyTurnstile(c.env, { ...auth, token: body.turnstileToken, action: "password_reset" });
+    queueAccountEmail(c.executionCtx, "reset", () => sendForgotEmail(c.env, auth.hostname || new URL(c.req.url).hostname, email));
+    return c.json({ ok: true }, 202);
+  });
+
+  post("reset-check", async (c, body, auth) => {
+    await limitEmailRedemption(c.env, auth.ip);
+    return c.json(await directory(c.env).checkAccountResetToken(await emailTokenHash(body.token)));
+  });
+
+  post("reset", async (c, body, auth) => {
+    await limitEmailRedemption(c.env, auth.ip);
+    if (typeof body.password !== "string" || body.password.length < 8 || body.password.length > 256) {
+      throw apiError("invalid_password", "invalid_password");
+    }
+    const { hash: passwordHash, salt: passwordSalt } = await hashPassword(body.password);
+    const accounts = directory(c.env);
+    const res = await accounts.redeemAccountResetToken({ hash: await emailTokenHash(body.token), passwordHash, passwordSalt });
+    if (res.status !== "reset") {
+      const code = `reset_link_${res.status}` as const;
+      throw apiError(code, code);
+    }
+    const { id, tenantId, email, login, name, sealedConsoleKey } = res.account;
+    let apiKey: string;
+    try {
+      const sealed = await accounts.finishAccountSessionsEnd({ accountId: id, tenantId, notBefore: res.notBefore });
+      apiKey = await openSecret(sealed, vaultSecret(c.env));
+    } catch {
+      // Redemption already scheduled the directory job. Sign in even during a key-owner upgrade.
+      logEvent("account_sessions_end_retry");
+      const key = await ensureTenantConsoleKey(c.env, tenantId, name || email || tenantId, sealedConsoleKey);
+      apiKey = key.apiKey;
+    }
+    return c.json({ tenantId, apiKey, email, login: login ?? email, name });
+  });
+}

@@ -1,5 +1,6 @@
 // TenantDO profile and settings, the first API run, v1 migration, scan-login and console accounts.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
+import { ensureAccountEmailTables, passwordEmailVerified, verifiedPasswordLink } from "./account-email.ts";
 import type { Tenant } from "./context.ts";
 import { createConsoleSessionCookie, type ConsoleProvider } from "../../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../../shared/scan-login.ts";
@@ -578,6 +579,7 @@ export function ensureConsoleAccountTables(t: Tenant): void {
   ensureColumns(t.ctx.storage.sql, "console_accounts", [["last_team_id", "TEXT"], ["first_tenant_id", "TEXT"],
     ["pending_tenant_id", "TEXT"], ["pending_invite_id", "TEXT"], ["email_verified", "TEXT"], ["email_verified_at", "INTEGER"]]);
   ensureColumns(t.ctx.storage.sql, "ops_tenants", [["signup_source_json", "TEXT"]]);
+  ensureAccountEmailTables(t.ctx.storage.sql);
   t.consoleAccountsSchemaReady = true;
 }
 
@@ -658,6 +660,7 @@ export function readConsoleAccountById(t: Tenant, accountId: string): {
     id: string;
     tenantId: string;
     email: string | null;
+    emailVerified: string | null;
     login: string | null;
     name: string | null;
     passwordHash: string | null;
@@ -671,6 +674,7 @@ export function readConsoleAccountById(t: Tenant, accountId: string): {
       id: string;
       tenant_id: string;
       email: string | null;
+      email_verified: string | null;
       login: string | null;
       name: string | null;
       password_hash: string | null;
@@ -685,6 +689,7 @@ export function readConsoleAccountById(t: Tenant, accountId: string): {
     id: row.id,
     tenantId: row.tenant_id,
     email: row.email,
+    emailVerified: row.email_verified,
     login: row.login,
     name: row.name,
     passwordHash: row.password_hash,
@@ -720,15 +725,14 @@ export function accountEmailProofs(t: Tenant, accountId: string) {
   return { email: account.email, name: account.name, password: !!account.password, emailNorm, verified };
 }
 
-export function assertConsoleOAuthLink(t: Tenant, account: NonNullable<ReturnType<typeof readConsoleAccountById>>, keys: string[]): void {
+export function assertConsoleOAuthLink(t: Tenant, account: NonNullable<ReturnType<typeof readConsoleAccountById>>, keys: string[], verifiedEmails: string[] = []): void {
   const oauthKey = consoleOAuthKey(t, keys);
   if (!oauthKey || !account.passwordHash) return;
-  const alreadyLinked = t.ctx.storage.sql.exec(
-    "SELECT 1 FROM console_identities WHERE identity_key = ?1 AND account_id = ?2", oauthKey, account.id,
-  ).toArray().length > 0;
-  if (!alreadyLinked) {
-    // No sender currently verifies password signups. Email ownership alone must
-    // not retain a password that somebody else may have registered first.
+  const bound = t.ctx.storage.sql.exec<{ account_id: string }>(
+    "SELECT account_id FROM console_identities WHERE identity_key = ?", oauthKey,
+  ).toArray()[0];
+  if (bound?.account_id === account.id) return;
+  if (bound || !passwordEmailVerified(account, verifiedEmails)) {
     throw new ApiError(409, "account_link_required", "This email already has a password account. Sign in with its password, or contact support to recover the account and link GitHub or Google.");
   }
 }
@@ -761,7 +765,7 @@ export function findConsoleAccountByIdentityKeys(t: Tenant, keys: string[], veri
     if (ident) {
       const acct = readConsoleAccountById(t, ident.account_id);
       if (!acct) continue;
-      assertConsoleOAuthLink(t, acct, keys);
+      assertConsoleOAuthLink(t, acct, keys, verifiedEmails);
       return acct;
     }
   }
@@ -781,14 +785,14 @@ export function findConsoleAccountByIdentityKeys(t: Tenant, keys: string[], veri
       if (!verifiedEmails.includes(account.email.trim().toLowerCase())) {
         throw new ApiError(409, "account_link_required", "This GitHub username belongs to a legacy account. Verify that account's email address on GitHub, or contact support to recover and link the account.");
       }
-      assertConsoleOAuthLink(t, account, keys);
+      assertConsoleOAuthLink(t, account, keys, verifiedEmails);
       return account;
     }
   }
   for (const key of keys.filter(key => key.startsWith("email:"))) {
     const row = t.ctx.storage.sql.exec<{ account_id: string }>("SELECT account_id FROM console_identities WHERE identity_key = ?", key).toArray()[0];
     const account = row ? readConsoleAccountById(t, row.account_id) : null;
-    if (account) { assertConsoleOAuthLink(t, account, keys); return account; }
+    if (account) { assertConsoleOAuthLink(t, account, keys, verifiedEmails); return account; }
   }
   return null;
 }
@@ -839,7 +843,7 @@ export async function lookupConsoleAccount(t: Tenant, input: {
   ensureConsoleAccountTables(t);
   const lookupKeys = input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : [...input.identityKeys];
   if (input.unclaimedGithubLogin && !lookupKeys.some(key => key.startsWith("github_login:"))) lookupKeys.push(`github_login:${input.unclaimedGithubLogin.trim().toLowerCase()}`);
-  const byIdent = findConsoleAccountByIdentityKeys(t, lookupKeys, input.verifiedEmails);
+  const byIdent = findConsoleAccountByIdentityKeys(t, lookupKeys, input.verifiedEmails) ?? verifiedPasswordLink(t, input);
   if (byIdent) {
     const key = consoleOAuthKey(t, input.identityKeys);
     const proof = key ? t.ctx.storage.sql.exec<{ verified_emails: string }>("SELECT verified_emails FROM console_identity_proofs WHERE identity_key = ? AND account_id = ?", key, byIdent.id).toArray()[0] : null;
@@ -855,7 +859,7 @@ export async function lookupConsoleAccount(t: Tenant, input: {
       .toArray()[0];
     if (row) {
       const account = readConsoleAccountById(t, row.id);
-      if (account) assertConsoleOAuthLink(t, account, input.identityKeys);
+      if (account) assertConsoleOAuthLink(t, account, input.identityKeys, input.verifiedEmails);
       return account;
     }
   }
@@ -905,7 +909,7 @@ export function saveConsoleAccountSync(t: Tenant, input: ConsoleAccountInput) {
   const now = Date.now();
   let existing = input.accountId ? readConsoleAccountById(t, input.accountId) : null;
   if (!existing) {
-    existing = findConsoleAccountByIdentityKeys(t, input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : input.identityKeys, input.verifiedEmails);
+    existing = findConsoleAccountByIdentityKeys(t, input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : input.identityKeys, input.verifiedEmails) ?? verifiedPasswordLink(t, input);
   }
   if (!existing && input.email) {
     const row = t.ctx.storage.sql
@@ -921,9 +925,9 @@ export function saveConsoleAccountSync(t: Tenant, input: ConsoleAccountInput) {
     throw new ApiError(409, "account_changed", "This account changed during sign-in. Please sign in again.");
   }
   if (existing) {
-    assertConsoleOAuthLink(t, existing, input.identityKeys);
+    assertConsoleOAuthLink(t, existing, input.identityKeys, input.verifiedEmails);
     if (input.accountId && consoleOAuthKey(t, input.identityKeys)) {
-      const current = findConsoleAccountByIdentityKeys(t, input.identityKeys, input.verifiedEmails);
+      const current = findConsoleAccountByIdentityKeys(t, input.identityKeys, input.verifiedEmails) ?? verifiedPasswordLink(t, input);
       if (!current || current.id !== existing.id) {
         throw new ApiError(409, "identity_changed", "This sign-in identity changed during sign-in. Please sign in again.");
       }

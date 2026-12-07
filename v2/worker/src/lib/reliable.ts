@@ -189,8 +189,10 @@ export function cleanup(opts: { timeoutMs?: number; label?: string } = {}): Clea
 export interface RetryOptions {
   /** Total tries, including the first (>= 1). */
   attempts: number;
-  /** The backoff cap before the first retry, doubled per retry. Default 100. */
+  /** The backoff cap before the first retry, multiplied by factor per retry. Default 100. */
   baseMs?: number;
+  /** Multiplier between backoff waits. Default 2. */
+  factor?: number;
   /** The largest backoff cap. Default 10_000. */
   maxMs?: number;
   /** Full jitter (a uniform wait in [0, cap)), the default. `false` waits exactly the cap. */
@@ -226,11 +228,11 @@ export class RetryError extends Error {
   }
 }
 
-/** The wait before retry number `retry` (1-based): full jitter over min(maxMs, baseMs * 2^(retry-1)). */
-export function backoffMs(retry: number, opts: Pick<RetryOptions, "baseMs" | "maxMs" | "jitter" | "random"> = {}): number {
+/** The wait before retry number `retry` (1-based): full jitter over min(maxMs, baseMs * factor^(retry-1)). */
+export function backoffMs(retry: number, opts: Pick<RetryOptions, "baseMs" | "maxMs" | "jitter" | "random" | "factor"> = {}): number {
   const base = opts.baseMs ?? 100;
   const max = opts.maxMs ?? 10_000;
-  const cap = Math.min(max, base * 2 ** Math.max(0, retry - 1));
+  const cap = Math.min(max, base * (opts.factor ?? 2) ** Math.max(0, retry - 1));
   if (opts.jitter === false) return cap;
   return Math.floor((opts.random ?? Math.random)() * cap);
 }

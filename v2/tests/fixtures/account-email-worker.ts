@@ -1,0 +1,129 @@
+// Faults and clock control stay in the test Worker. The production routes and directory use real workerd RPC.
+import signupFixture, { AgentDO, SignupGuardDO, TenantDO as BaseTenant } from "./signup-policy-worker.ts";
+import type { Env } from "../../worker/src/types.ts";
+import type { Tenant } from "../../worker/src/tenant/context.ts";
+import { issueAccountEmailToken } from "../../worker/src/tenant/account-email.ts";
+import { END_SESSIONS_JOB } from "../../worker/src/tenant/account-sessions.ts";
+
+// Keep diagnostics inside the test isolate. Return only counts and a redaction verdict.
+const diagnostics: string[] = [];
+for (const level of ["log", "warn", "error"] as const) {
+  console[level] = (...values: unknown[]) => diagnostics.push(values.map(v => typeof v === "string" ? v : JSON.stringify(v)).join(" "));
+}
+
+export { AgentDO, SignupGuardDO };
+export class TenantDO extends BaseTenant {
+  private old = false;
+  private failRotation = false;
+  setSkew(old: boolean) { this.old = old; }
+  failNextRotation() { this.failRotation = true; }
+  private available(method: string) {
+    if (this.old) throw new Error(`RPC receiver does not implement the method "${method}"`);
+  }
+  override async rotateConsoleSessionKey(tenantId: string, through: number) {
+    if (this.failRotation) {
+      this.failRotation = false;
+      throw new Error('RPC receiver does not implement the method "rotateConsoleSessionKey"');
+    }
+    return super.rotateConsoleSessionKey(tenantId, through);
+  }
+  override async accountEmailStatus(input: Parameters<BaseTenant["accountEmailStatus"]>[0]) {
+    this.available("accountEmailStatus");
+    return super.accountEmailStatus(input);
+  }
+  override async lookupAccountEmail(email: string) {
+    this.available("lookupAccountEmail");
+    return super.lookupAccountEmail(email);
+  }
+  override async issueAccountEmailToken(input: Parameters<BaseTenant["issueAccountEmailToken"]>[0]) {
+    this.available("issueAccountEmailToken");
+    return super.issueAccountEmailToken(input);
+  }
+  override async redeemAccountVerifyToken(hash: string) {
+    this.available("redeemAccountVerifyToken");
+    return super.redeemAccountVerifyToken(hash);
+  }
+  override async checkAccountResetToken(hash: string) {
+    this.available("checkAccountResetToken");
+    return super.checkAccountResetToken(hash);
+  }
+  override async redeemAccountResetToken(input: Parameters<BaseTenant["redeemAccountResetToken"]>[0]) {
+    this.available("redeemAccountResetToken");
+    return super.redeemAccountResetToken(input);
+  }
+  issueAt(input: Parameters<typeof issueAccountEmailToken>[1], now: number) {
+    return issueAccountEmailToken(this as unknown as Tenant, input, now);
+  }
+  changeAddress(id: string, email: string) {
+    this.ctx.storage.sql.exec("UPDATE console_accounts SET email = ? WHERE id = ?", email, id);
+  }
+  async runSessionJobs() {
+    const jobs = this.alarmJobs.list().filter(job => job.fn === END_SESSIONS_JOB);
+    for (const job of jobs) await this.alarmJobs.push({ ...job, time: Date.now() });
+    await this.alarm();
+    return { count: jobs.length, remaining: this.alarmJobs.list().filter(job => job.fn === END_SESSIONS_JOB).length };
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    const path = new URL(request.url).pathname;
+    const stub = (name: string) => env.TENANT_DO.getByName(name) as unknown as TenantDO;
+    const directory = stub("__console_accounts__");
+    if (path === "/_test/log-check") {
+      const needles: string[] = await request.json();
+      return Response.json({
+        leaked: diagnostics.some(line => needles.some(value => line.includes(value))),
+        recordedSend: diagnostics.some(line => line.includes('"event":"account_email"') && line.includes('"result":"sent"') && line.includes('"attempts":1')),
+        recordedFailure: diagnostics.some(line => line.includes('"event":"account_email"') && line.includes('"result":"failed"') && line.includes('"attempts":1')),
+      });
+    }
+    if (path === "/_test/skew") {
+      await directory.setSkew(await request.json());
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/_test/fail-rotation") {
+      await stub(`__console_session_key__:${await request.json<string>()}`).failNextRotation();
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/_test/session-jobs") return Response.json(await directory.runSessionJobs());
+    if (path === "/_test/issue-at") {
+      const { input, now } = await request.json<{ input: Parameters<TenantDO["issueAt"]>[0]; now: number }>();
+      return Response.json(await directory.issueAt(input, now));
+    }
+    if (path === "/_test/change-address") {
+      const { id, email } = await request.json<{ id: string; email: string }>();
+      await directory.changeAddress(id, email);
+      return new Response(null, { status: 204 });
+    }
+    const vars = { ...env };
+    if (request.headers.has("x-test-fail-send")) vars.EMAIL_FROM = "invalid";
+    if (request.headers.has("x-test-no-email")) delete vars.EMAIL_OUTBOX;
+
+    const release = Promise.withResolvers<void>();
+    const attempts: number[] = [];
+    const delivery = request.headers.get("x-test-mail-delivery");
+    if (delivery === "held" || delivery === "transient") {
+      delete vars.EMAIL_OUTBOX;
+      vars.EMAIL = { async send() {
+        attempts.push(Date.now());
+        if (delivery === "held") await release.promise;
+        else if (attempts.length < 3) throw new Error("E_DELIVERY_FAILED");
+        return { messageId: "test-only" };
+      } };
+    }
+    // Drain background work after the handler answers so negative outbox assertions are deterministic.
+    const pending: Promise<unknown>[] = [];
+    const testCtx = Object.create(ctx) as ExecutionContext;
+    testCtx.waitUntil = promise => { ctx.waitUntil(promise); pending.push(promise); };
+    const response = await signupFixture.fetch(request, vars, testCtx);
+    release.resolve();
+    await Promise.all(pending);
+    if (delivery) {
+      const result = new Response(response.body, response);
+      result.headers.set("x-test-attempts", JSON.stringify(attempts));
+      return result;
+    }
+    return response;
+  },
+};
