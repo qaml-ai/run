@@ -41,6 +41,7 @@ test("authorization codes and refresh tokens are consumed exactly once under con
         ADMIN_SECRET: ADMIN_KEY,
         VAULT_SECRET,
         PUBLIC_HOSTNAMES: "run.camelai.com,agents.camelai.dev",
+        VOICE_PUBLIC_URL: ORIGIN,
         CAMELFS_BACKEND: "cloudflare",
         ALLOW_MOCK_MODELS: "1",
       },
