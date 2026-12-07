@@ -8,7 +8,7 @@ import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
 import { addModelUsage, assertPlatformModelPriced, resolveTenantByokProvider, streamPiModel, wasReasoningRetried, owePendingModelCost, assertModelCostResolved } from "./pi/models.ts";
-import { settleUsageNow } from "./settlement.ts";
+import { logSettlementFailure, settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import {
@@ -387,7 +387,17 @@ export async function executeStatelessRun(
       } else {
         // Settle completed steps even when a later step fails, aborts, or returns invalid structured output,
         // without masking the original run error if TenantDO is unreachable.
-        await settleAccumulatedUsage().catch(() => {});
+        await settleAccumulatedUsage().catch((error: unknown) => {
+          logSettlementFailure({
+            event: "settlement_dropped",
+            source: "POST /v2/runs",
+            tenantId,
+            refId: `srun:${runId}`,
+            costUsd: isByok ? 0 : usage.costUsd,
+            error,
+            analytics: env.ANALYTICS,
+          });
+        });
       }
     }
   }
