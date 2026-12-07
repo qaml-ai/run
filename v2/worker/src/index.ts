@@ -2462,7 +2462,7 @@ app.post("/v2/admin/console/invite-accept", adminRoute(async c => {
 type SignInAccount = { id: string; name: string | null; email: string | null; login: string | null };
 
 async function finishTeamSignIn(c: Context<{ Bindings: Env }>, account: SignInAccount, input: {
-  provider: "google" | "github" | "password"; email: string | null; verifiedEmails?: string[]; externalId?: string;
+  provider: "google" | "github" | "password"; email: string | null; oauthMigrationKeys?: () => Promise<string[]>;
   teamInvite?: string; inviteCode?: unknown; authContext?: Parameters<typeof consoleAuthContext>[0];
   signupSource?: ReturnType<typeof extractSignupSource>;
 }) {
@@ -2470,7 +2470,7 @@ async function finishTeamSignIn(c: Context<{ Bindings: Env }>, account: SignInAc
   let inviteError: string | undefined;
   if (input.teamInvite) {
     try {
-      return await acceptTeamInvite(env, input.teamInvite, account.id, input.provider, input.verifiedEmails);
+      return await acceptTeamInvite(env, input.teamInvite, account.id, input.provider);
     } catch (error) {
       const code = extractApiError(error)?.code;
       if (!isTeamInviteError(code)) throw error;
@@ -2492,9 +2492,7 @@ async function finishTeamSignIn(c: Context<{ Bindings: Env }>, account: SignInAc
       if (v1MigrationEnabled(env)) {
         try {
           const index = await loadV1ExportIndex(env);
-          const keys = input.provider === "password" ? [`email:${email}`] : await v1IdentityKeys({
-            provider: input.provider, externalId: input.externalId!, verifiedEmails: input.verifiedEmails ?? [],
-          });
+          const keys = input.oauthMigrationKeys ? await input.oauthMigrationKeys() : [`email:${email}`];
           if (index) matches = matchV1Tenants(index, keys);
         } catch {
           throw apiError("v1_migration_unavailable", "Account setup is temporarily unavailable. Retry sign-in shortly.");
@@ -2606,10 +2604,11 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   // v1 accounts this verified sign-in proves (docs/V1_MIGRATION.md). Read before creating a tenant: a sign-in that
   // matches an excluded v1 account gets no starter grant. A new tenant is not created without that answer.
   let v1Matches: V1Match[] = [];
+  const oauthMigrationKeys = () => v1IdentityKeys({ provider, externalId, verifiedEmails });
   if (v1MigrationEnabled(c.env) && (!enabled || !existing || existing.tenantId)) {
     try {
       const index = await loadV1ExportIndex(c.env);
-      if (index) v1Matches = matchV1Tenants(index, await v1IdentityKeys({ provider, externalId, verifiedEmails }));
+      if (index) v1Matches = matchV1Tenants(index, await oauthMigrationKeys());
     } catch (error) {
       if (!existing) throw new ApiError(503, "v1_migration_unavailable", "Account setup is temporarily unavailable. Please retry sign-in shortly.");
       console.warn({ code: "v1_migration_index_unavailable", message: error instanceof Error ? error.message : String(error) });
@@ -2654,7 +2653,7 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   if (!enabled && updateAbuse) await getTenantStub(c.env, tenantId).configureAbuseIdentity(abuseIdentity);
   const saved = enabled ? await teamRpc(() => accountsStub.saveTeamSignIn(accountInput)) : await accountsStub.saveConsoleAccount(accountInput);
   if (enabled && saved.tenantId && updateAbuse) await getTenantStub(c.env, saved.tenantId).configureAbuseIdentity(abuseIdentity);
-  const teamSession = enabled ? await finishTeamSignIn(c, saved, { provider, email, verifiedEmails, externalId, teamInvite, signupSource,
+  const teamSession = enabled ? await finishTeamSignIn(c, saved, { provider, email, oauthMigrationKeys, teamInvite, signupSource,
     inviteCode: body.inviteCode, authContext: body.authContext }) : null;
   let resolvedApiKey: string;
   if (teamSession) {

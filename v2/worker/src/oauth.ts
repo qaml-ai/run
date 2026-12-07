@@ -40,6 +40,7 @@ import {
 } from "./oauth-issuer.ts";
 import { logEvent, mapWithConcurrency, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
 import { recordOAuthTokenIssued } from "./funnel-analytics.ts";
+import { configuredScanLoginTenant } from "./scan-login.ts";
 import { teamRpc, type OAuthAccess, type OAuthCutoffs } from "./teams.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "./tenant/shared.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
@@ -1135,7 +1136,8 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     const ops = isOpsMcpResource(authReq.resource);
     const issuedAt = Date.now();
     const signedOut = () => new Response(null, { status: 302, headers: { Location: signIn, "Cache-Control": "no-store" } });
-    if (!session || (ops && !session.provider) || (teamsEnabled(c.env) && !session.accountId)) return signedOut();
+    if (!session || (ops && !session.provider)) return signedOut();
+    if (teamsEnabled(c.env) && !session.accountId && session.tenantId !== configuredScanLoginTenant(c.env)) return signedOut();
     if (session.accountId && !await checkOAuthAccess(c.env, session.tenantId, { accountId: session.accountId, issuedAt })) {
       return signedOut();
     }

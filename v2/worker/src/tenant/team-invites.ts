@@ -255,8 +255,8 @@ function byHash(t: Tenant, hash: string) {
   return old ? { ...old, status: "revoked" as const } : null;
 }
 
-function inviteOwnership(t: Tenant, accountId: string, emailNorm: string, freshVerifiedEmails?: string[]) {
-  const account = accountEmailProofs(t, accountId, freshVerifiedEmails);
+function inviteOwnership(t: Tenant, accountId: string, emailNorm: string) {
+  const account = accountEmailProofs(t, accountId);
   if (!account) return null;
   const verified = account.verified.has(emailNorm);
   return { name: account.name, email: account.email, verified, matches: verified || (account.password && account.emailNorm === emailNorm) };
@@ -279,7 +279,7 @@ function requirePending(row: InviteRow | null): asserts row is InviteRow {
   if (row.status === "expired" || row.expires_at <= Date.now()) throw apiError("team_invite_expired", "Invite has expired");
 }
 
-function acceptInviteSync(t: Tenant, row: InviteRow | null, accountId: string, freshVerifiedEmails?: string[]) {
+function acceptInviteSync(t: Tenant, row: InviteRow | null, accountId: string) {
   if (!row) throw apiError("team_invite_not_found", "Invite not found");
   const tenantId = row.tenant_id;
   const previous = getMembership(t, tenantId, accountId);
@@ -287,7 +287,7 @@ function acceptInviteSync(t: Tenant, row: InviteRow | null, accountId: string, f
     return { ...previous, joined: false, consumed: false };
   }
   requirePending(row);
-  const ownership = inviteOwnership(t, accountId, row.email_norm, freshVerifiedEmails);
+  const ownership = inviteOwnership(t, accountId, row.email_norm);
   if (!ownership?.matches) throw apiError("team_invite_wrong_account", "The invite belongs to a different email address");
   if (!ownership.verified) throw apiError("team_invite_email_unverified", "Verify the invited email address to join");
   const joined = !previous || previous.role === "removed";
@@ -305,10 +305,10 @@ function acceptInviteSync(t: Tenant, row: InviteRow | null, accountId: string, f
   return { ...membership, joined, consumed: true };
 }
 
-export async function acceptVerifiedInvite(t: Tenant, token: string, accountId: string, freshVerifiedEmails?: string[]) {
+export async function acceptVerifiedInvite(t: Tenant, token: string, accountId: string) {
   ensureConsoleAccountTables(t);
   const hash = await sha256Hex(token);
-  const membership = t.ctx.storage.transactionSync(() => acceptInviteSync(t, byHash(t, hash), accountId, freshVerifiedEmails));
+  const membership = t.ctx.storage.transactionSync(() => acceptInviteSync(t, byHash(t, hash), accountId));
   await t.alarmJobs.rearm();
   return membership;
 }

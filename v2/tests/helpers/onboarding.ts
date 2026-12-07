@@ -545,7 +545,7 @@ export async function signUpWithProvider(stack: Stack, jar: CookieJar, identity:
 }
 
 /** The consent page for an authorize URL, approved. Returns the client callback URL (code or error). */
-export async function approveConsent(stack: Stack, jar: CookieJar, authorizePath: string, opts: { origin?: string; decision?: "allow" | "deny" } = {}): Promise<URL> {
+export async function approveConsent(stack: Pick<Stack, "ingress">, jar: CookieJar, authorizePath: string, opts: { origin?: string; decision?: "allow" | "deny" } = {}): Promise<URL> {
   const origin = opts.origin ?? ORIGIN;
   const consent = jar.take(await stack.ingress(authorizePath, { origin, headers: { Cookie: jar.header() } }));
   const html = await consent.text();
@@ -590,7 +590,7 @@ export async function callTool(stack: Stack, token: string, name: string, args: 
   return JSON.parse(text);
 }
 
-export async function tokenRequest(stack: Stack, params: Record<string, string>, origin = ORIGIN): Promise<{ status: number; body: Record<string, any> }> {
+export async function tokenRequest(stack: Pick<Stack, "ingress">, params: Record<string, string>, origin = ORIGIN): Promise<{ status: number; body: Record<string, any> }> {
   const res = await stack.ingress("/oauth/token", {
     origin,
     method: "POST",

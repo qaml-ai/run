@@ -157,6 +157,9 @@ export class TenantDO extends DurableObject<Env> {
   revokeTeamInvite(tenantId: string, actorId: string, id: string) { return invites.revokeTeamInvite(tenant(this), tenantId, actorId, id); }
   lookupInvite(token: string, accountId?: string) { return invites.lookupInvite(tenant(this), token, accountId); }
   saveTeamSignIn(input: accounts.ConsoleAccountInput) { return accounts.saveTeamSignIn(tenant(this), input); }
+  async resolveLegacySessionAccount(provider: "google" | "github" | "password", email: string | null, providerId?: string) {
+    return accounts.resolveLegacySessionAccount(tenant(this), provider, email, providerId);
+  }
   createAccountFromEmailInvite(token: string, input: accounts.ConsoleAccountInput) { return invites.createAccountFromEmailInvite(tenant(this), token, input); }
   async listAccountTeams(accountId: string) { return members.listAccountTeams(tenant(this), accountId); }
   async landingMembership(accountId: string) { return members.landingMembership(tenant(this), accountId); }
@@ -166,8 +169,8 @@ export class TenantDO extends DurableObject<Env> {
   initPersonalTeam(input: Parameters<typeof accounts.initPersonalTeam>[1]) { return accounts.initPersonalTeam(tenant(this), input); }
   pendingPasswordInviteToken(accountId: string) { return invites.pendingPasswordInviteToken(tenant(this), accountId); }
   acceptPendingInviteOnVerified(accountId: string) { return invites.acceptPendingInviteOnVerified(tenant(this), accountId); }
-  acceptVerifiedInvite(token: string, accountId: string, freshVerifiedEmails?: string[]) {
-    return invites.acceptVerifiedInvite(tenant(this), token, accountId, freshVerifiedEmails);
+  acceptVerifiedInvite(token: string, accountId: string) {
+    return invites.acceptVerifiedInvite(tenant(this), token, accountId);
   }
   removeMemberWithKeys(tenantId: string, accountId: string, actorId: string) {
     return members.changeMembership(tenant(this), { action: "remove", tenantId, accountId, actorId, revokeKeys: true });

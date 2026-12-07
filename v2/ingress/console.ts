@@ -678,7 +678,11 @@ async function oauthCallbackContext(request: Request, env: ConsoleEnv, provider:
     if (!isTeamInviteError(code) && await teamsAvailable(env, new URL(request.url)).catch(() => undefined) === false) return undefined;
     return redirectWithCookies(authorizeNext(next) ?? pending ?? inviteErrorPath(signup.teamInvite, code), clear);
   };
-  return { cookies, next, pending, signup, failInvite };
+  const refusedSignIn = async (code: string, message: string, clear: string[]) => {
+    const expired = isTeamInviteError(code) ? [...clear, ...clearSessionCookies(new URL(request.url))] : clear;
+    return await failInvite(code, expired) ?? failAuthRedirect(message, expired, next);
+  };
+  return { cookies, next, pending, signup, failInvite, refusedSignIn };
 }
 
 interface AdminAccountResult {
@@ -807,7 +811,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       buildCookie(SOURCE_COOKIE, "", url, 0, "/console/auth"),
       buildCookie(SIGNUP_COOKIE, "", url, 0, "/console/auth"),
     ];
-    const { cookies: reqCookies, next, pending, signup, failInvite } = await oauthCallbackContext(request, env, "github");
+    const { cookies: reqCookies, next, pending, signup, failInvite, refusedSignIn } = await oauthCallbackContext(request, env, "github");
     if (!hasAuthBackend || !env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) {
       return await failInvite("provider_error", clear) ?? failAuthRedirect("GitHub sign-in is not configured", clear);
     }
@@ -886,16 +890,13 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         name: user.name ?? user.login,
         ...(signupSource !== undefined ? { signupSource } : {}),
       });
-      if (!acct.ok) {
-        const failure = await failInvite(acct.code, clear);
-        if (failure) return failure;
-        throw new Error(acct.message);
-      }
+      if (!acct.ok) return await refusedSignIn(acct.code, acct.message, clear);
       const destination = signInDestination(acct.data, signupContext?.teamInvite, next, pending) ?? "/console/";
 
       if (emailVerificationUnavailable && acct.data.existingByProvider && reqCookies[COOKIE_NAME]) {
         const prior = await openConsoleSession(reqCookies[COOKIE_NAME]!, env.CONSOLE_SESSION_SECRET!);
-        if (prior?.tenantId === acct.data.tenantId && prior.provider === "github" && prior.accountId === acct.data.accountId && prior.identityVerified === true) {
+        if (prior?.tenantId === acct.data.tenantId && prior.provider === "github" && prior.accountId === acct.data.accountId
+          && (!acct.data.accountId || prior.providerId === String(user.id)) && prior.identityVerified === true) {
           // Keep the still-valid proof and its original expiry during the outage.
           return redirectWithCookies(destination, [...signedIn, buildCookie(COOKIE_NAME, reqCookies[COOKIE_NAME]!, url, Math.max(1, Math.floor((prior.exp - Date.now()) / 1000)), "/")]);
         }
@@ -1006,7 +1007,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       buildCookie(SOURCE_COOKIE, "", url, 0, "/console/auth"),
       buildCookie(SIGNUP_COOKIE, "", url, 0, "/console/auth"),
     ];
-    const { cookies: reqCookies, next, pending, signup, failInvite } = await oauthCallbackContext(request, env, "google");
+    const { cookies: reqCookies, next, pending, signup, failInvite, refusedSignIn } = await oauthCallbackContext(request, env, "google");
     if (!hasAuthBackend || !env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
       return await failInvite("provider_error", clear) ?? failAuthRedirect("Google sign-in is not configured", clear);
     }
@@ -1087,11 +1088,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         name: typeof claims.name === "string" ? claims.name : claims.email,
         ...(signupSource !== undefined ? { signupSource } : {}),
       });
-      if (!acct.ok) {
-        const failure = await failInvite(acct.code, clear);
-        if (failure) return failure;
-        throw new Error(acct.message);
-      }
+      if (!acct.ok) return await refusedSignIn(acct.code, acct.message, clear);
       const destination = signInDestination(acct.data, signupContext?.teamInvite, next, pending) ?? "/console/";
 
       const sessionCookie = await createConsoleSessionCookie(

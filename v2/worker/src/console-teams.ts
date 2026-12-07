@@ -38,8 +38,8 @@ export async function memberSession(env: Env, accountId: string, target?: string
   throw apiError("team_change_pending", "Team membership is changing. Retry shortly.");
 }
 
-export async function acceptTeamInvite(env: Env, token: string, accountId: string, method: string, freshVerifiedEmails?: string[]) {
-  const row = await teamRpc(() => directory(env).acceptVerifiedInvite(token, accountId, freshVerifiedEmails));
+export async function acceptTeamInvite(env: Env, token: string, accountId: string, method: string) {
+  const row = await teamRpc(() => directory(env).acceptVerifiedInvite(token, accountId));
   if (row.consumed) recordTeamMemberJoined(env, { tenantId: row.tenantId, accountId, newAccount: false, method });
   const session = await memberSession(env, accountId, row.tenantId, true);
   if (!session) throw unauthorized();
@@ -75,12 +75,13 @@ export async function consoleTeamSession(env: Env, body: Record<string, unknown>
     if (!tenantId || typeof body.apiKey !== "string") throw unauthorized();
     const key = await getTenantStub(env, tenantId).verifyApiKey(await sha256Hex(body.apiKey));
     if (!key || key.tenantId !== tenantId) throw unauthorized();
-    const email = normalizeConsoleEmail(body.email);
-    const identityKeys: string[] = [];
-    if (body.provider === "github" && typeof body.providerId === "string") identityKeys.push(`github:${body.providerId}`);
-    if (email && body.provider === "password") identityKeys.push(`email:${email}`);
-    if (email && (body.provider === "google" || body.provider === "github")) identityKeys.push(`oauth_email:${email}`);
-    accountId = key.accountId ?? (await dir.lookupConsoleAccount({ identityKeys }))?.id ?? "";
+    accountId = key.accountId ?? "";
+    if (!accountId) {
+      const { provider, providerId } = body;
+      if (provider !== "google" && provider !== "github" && provider !== "password") throw unauthorized();
+      accountId = await teamRpc(() => dir.resolveLegacySessionAccount(provider, normalizeConsoleEmail(body.email),
+        typeof providerId === "string" ? providerId : undefined)) ?? "";
+    }
   }
   if (!accountId) throw unauthorized();
   if (body.action === "switch" && (typeof body.teamId !== "string" || !body.teamId)) throw apiError("invalid_request", "A team ID is required");

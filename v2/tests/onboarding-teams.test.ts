@@ -126,10 +126,13 @@ test("team invite onboarding through ingress, with signup protections enabled", 
         email: provider === "github" ? "primary@example.org" : "google@example.org",
         verifiedSecondaryEmails: provider === "github" ? ["github@example.org"] : [] };
       const refusedPath = `/console/invite/${forwarded.token}?error=team_invite_wrong_account`;
+      await data(await person.password("password", "owner@example.org"));
+      assert.equal((await data(await person.call("/console/v2/me"))).accountId, founderId);
       stack.idp.signInAs(identity);
       const refused = await browse(stack, person.jar, `/console/auth/${provider}?teamInvite=${forwarded.token}`);
       assert.ok(refused.url.pathname + refused.url.search === refusedPath);
       assert.equal(person.jar.get("cr_console"), undefined);
+      assert.equal((await person.call("/console/v2/me")).status, 401);
       const resume = provider === "github" ? await pendingConsent(stack, person.jar) : null;
       stack.idp.signInAs(identity);
       const result = await browse(stack, person.jar, `/console/auth/${provider}?teamInvite=${token}`);

@@ -272,6 +272,21 @@ test("concurrent batches reserve the last team seat once and never cross team bo
   assert.equal(stored.origin, "https://primary.example");
 });
 
+test("invite acceptance reads the latest proof from an identity still bound to the account", async t => {
+  const { stub, sql, create } = await inviteDirectory(t);
+  const email = "secondary@example.org";
+  const token = tokenOf((await create([email])).invites[0]!);
+  const identity = { accountId: guest, tenantId: "", identityKeys: ["github:guest"] };
+  await stub.saveConsoleAccount({ ...identity, verifiedEmails: [email] });
+  await stub.saveTeamSignIn({ ...identity, verifiedEmails: [] });
+  // @ts-expect-error An older Worker can still send its earlier email list during a rollout.
+  await assert.rejects(stub.acceptVerifiedInvite(token, guest, [email]), { code: "team_invite_wrong_account" });
+  await stub.saveTeamSignIn({ ...identity, verifiedEmails: [email] });
+  sql.exec("DELETE FROM console_identities WHERE identity_key=?", "github:guest");
+  await assert.rejects(stub.acceptVerifiedInvite(token, guest), { code: "team_invite_wrong_account" });
+  assert.equal((await stub.lookupInvite(token)).status, "valid");
+});
+
 test("invite signup rolls back every new identity when the invited address is unproved", async t => {
   const { stub, create, sql } = await inviteDirectory(t);
   const token = tokenOf((await create(["target@example.org"])).invites[0]!);

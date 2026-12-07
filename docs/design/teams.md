@@ -543,10 +543,13 @@ Found in review and left as noted edges:
 
 - **The first minute after Teams turns on.** Each ingress isolate caches whether Teams is on for 60 seconds. Until it
   refreshes, it forwards an old cookie's shared key without upgrading it, so a founder removed or demoted in that
-  minute keeps that browser's old access until the cache expires.
+  minute keeps that browser's old access until the cache expires. A key minted through such a session has no
+  creator, like every key made before Teams, so `revokeKeys=true` does not remove it; the token list shows it.
 - **Rollback.** Turning the flag off returns to today's model: anyone whose `console_accounts.tenant_id` is the team
   (its founders, including a demoted one) signs in with full access again, and people who joined by invite
-  (`tenant_id = ''`) cannot sign in (400) until Teams is back on. OAuth cutoffs already recorded still apply.
+  (`tenant_id = ''`) cannot sign in (400) until Teams is back on. OAuth cutoffs already recorded still apply. With
+  the flag off the token list shows members' console keys; deleting one leaves that member's console sign-in broken
+  after Teams is back on; nothing repairs the deleted key row automatically.
 - **A reassigned password email.** An old cookie that carries only an email upgrades to the account that owns that
   email now. If an operator moved the address to another account in the same team, the browser becomes that account.
 - **Invite tokens in request logs.** The invite page and the status lookup carry the token in the URL path, which
@@ -555,3 +558,9 @@ Found in review and left as noted edges:
   the earlier callback signs in without the invite.
 - **The 50-team limit** does not count a personal team that is being created, so accepting invites during that
   sign-in can leave a person in 51 teams.
+- **After an invite ends**, a password account that signed up through it and never verified follows the normal
+  zero-team rule at its next sign-in, the same as a plain password signup (same starter-credit rules).
+- **Two signups for one address at once**, a plain one and one through an invite: if the invite signup commits first,
+  the plain one fails after funding its tenant, and that address's starter grant stays on the unused tenant.
+- **A rejoined person** keeps an OAuth grant they authorized in the moments between their removal and the tenant
+  applying it; they are a member again, so it grants nothing they could not get anew.

@@ -37,8 +37,10 @@ test("old cookies upgrade by identity, tenant changes take effect on the next re
   const old = async (email: string, extra: Partial<SessionPayload> = {}) => "cr_console=" + await sealConsoleSession({
     tenantId: home.tenantId, apiKey: home.apiKey, provider: "google", email, exp, ...extra,
   }, secret);
-  const save = (accountId: string, tenantId: string) => dir.saveConsoleAccount({ accountId, tenantId,
-    identityKeys: ["oauth_email:" + accountId + "@example.org"], email: accountId + "@example.org" });
+  const save = (accountId: string, tenantId: string, provider = "google") => {
+    const email = accountId + "@example.org";
+    return dir.saveConsoleAccount({ accountId, tenantId, email, identityKeys: [provider + ":" + accountId, "oauth_email:" + email, "email:" + email] });
+  };
   await save("alice", home.tenantId);
   const alice = await old("alice@example.org");
   const getMe = (cookie: string) => request(env, origin, "/console/v2/me", cookie);
@@ -57,9 +59,14 @@ test("old cookies upgrade by identity, tenant changes take effect on the next re
   assert.equal((await getMe(await old("alice@example.org", { apiKey: other.apiKey }))).status, 401);
   // If an older envelope already carries a member key, the key identifies the person.
   assert.equal((await open(pair(await getMe(await old("missing@example.org", { apiKey: credentials[0] })))!))?.accountId, "alice");
-  await save("bob", home.tenantId);
+  await save("bob", home.tenantId, "github");
   await save("guest", personal.tenantId);
-  const bob = await old("bob@example.org");
+  assert.equal((await getMe(await old("bob@example.org"))).status, 401);
+  assert.equal((await getMe(await old("bob@example.org", { provider: "password" }))).status, 401);
+  assert.equal((await getMe(await old("bob@example.org", { provider: "github", providerId: "other" }))).status, 401);
+  assert.equal((await open(pair(await getMe(await old("bob@example.org", { provider: "github" })))!))?.accountId, "bob");
+  const bob = await old("bob@example.org", { provider: "github", providerId: "bob" });
+  assert.equal((await open(pair(await getMe(bob))!))?.accountId, "bob");
   const change = async (accountId: string, action: "remove" | "role", tenantId = home.tenantId, actorId = "alice") => {
     const row = await dir.changeMembership({ tenantId, accountId, actorId, action, role: "member" });
     await stub(tenantId).applyMember(row);
@@ -113,6 +120,10 @@ test("old cookies upgrade by identity, tenant changes take effect on the next re
   assert.equal(await session(), other.tenantId);
   const unauthenticated = await h.fetch("/v2/admin/console/session", { method: "POST", body: "{}" });
   assert.equal(unauthenticated.status, 401);
+  const email = "password@example.org";
+  await dir.saveConsoleAccount({ accountId: "password-user", tenantId: home.tenantId, email,
+    identityKeys: ["email:" + email], passwordHash: "fixture", passwordSalt: "fixture" });
+  assert.equal((await open(pair(await getMe(await old(email, { provider: "password" })))!))?.accountId, "password-user");
 });
 
 test("off and older Workers pass the cookie through and cache discovery for one minute", async t => {
@@ -154,8 +165,12 @@ test("off and older Workers pass the cookie through and cache discovery for one 
 test("a missing tenant membership method fails closed", async () => {
   const env = { TEAMS_ENABLED: "true", TENANT_DO: { idFromName: (id: string) => id, get: () => ({
     landingMembership() { throw new Error("RPC receiver does not implement the method 'landingMembership'"); },
+    verifyApiKey: () => ({ tenantId: "home" }),
+    resolveLegacySessionAccount() { throw new Error("RPC receiver does not implement the method 'resolveLegacySessionAccount'"); },
   }) } } as unknown as Env;
   await assert.rejects(consoleTeamSession(env, { action: "landing", accountId: "alice" }), { code: "do_update_pending", status: 503 });
+  await assert.rejects(consoleTeamSession(env, { action: "upgrade", tenantId: "home", apiKey: "fixture",
+    provider: "google", email: "alice@example.org" }), { code: "do_update_pending", status: 503 });
 });
 
 test("an older directory cannot consume an invite during rollout", async () => {
@@ -182,27 +197,40 @@ test("GitHub email outage preserves a prior proof only for the same person on a 
     return new Response(null, { status: 503 });
   });
   const origin = "https://outage.example.org";
+  let teams = true;
   const env: ConsoleEnv = { ADMIN_SECRET, ASSETS: assets, CONSOLE_SESSION_SECRET: secret, GITHUB_CLIENT_ID: "fixture",
     GITHUB_CLIENT_SECRET: "fixture", V2: { fetch: async req => new URL(req.url).pathname.endsWith("/session")
-      ? Response.json({ teamsEnabled: true }) : Response.json({ accountId: "current", tenantId: "tnt_shared",
+      ? Response.json({ teamsEnabled: teams }) : Response.json({ accountId: teams ? "current" : undefined, tenantId: "tnt_shared",
       apiKey: "cr_live_tnt_shared.current", existingByProvider: true, email: null, login: "current", name: "Current" }) } };
-  for (const accountId of ["other", "current"]) {
-    const prior = await sealConsoleSession({ accountId, tenantId: "tnt_shared", apiKey: `cr_live_tnt_shared.${accountId}`,
-      provider: "github", email: accountId + "@example.org", identityVerified: true, exp: Date.now() + 60_000 }, secret);
-    const start = await request(env, origin, "/console/auth/github", "");
+  const callback = async (prior?: string, query = "") => {
+    const start = await request(env, origin, "/console/auth/github" + query, "");
     const state = new URL(start.headers.get("location")!).searchParams.get("state");
-    const cookies = start.headers.getSetCookie().map(c => c.split(";")[0]).concat(["cr_console=" + prior]).join("; ");
-    const cb = await request(env, origin, "/console/auth/callback?code=fixture&state=" + state, cookies);
+    const cookies = start.headers.getSetCookie().map(c => c.split(";")[0]);
+    if (prior) cookies.push("cr_console=" + prior);
+    return request(env, origin, "/console/auth/callback?code=fixture&state=" + state, cookies.join("; "));
+  };
+  for (const [accountId, providerId] of [["other", "27"], ["current", "28"], ["current", "27"]] as const) {
+    const prior = await sealConsoleSession({ accountId, tenantId: "tnt_shared", apiKey: `cr_live_tnt_shared.${accountId}`,
+      provider: "github", providerId, login: "prior", email: accountId + "@example.org", verifiedEmails: [accountId + "@example.org"],
+      identityVerified: true, exp: Date.now() + 60_000 }, secret);
+    const cb = await callback(prior);
     const current = await open(pair(cb)!);
     assert.equal(current?.accountId, "current");
-    assert.equal(current?.email, accountId === "current" ? "current@example.org" : null);
+    const sameIdentity = accountId === "current" && providerId === "27";
+    assert.equal(current.providerId, "27");
+    assert.equal(current.login, sameIdentity ? "prior" : "current");
+    assert.equal(current.email, sameIdentity ? "current@example.org" : null);
+    assert.deepEqual(current.verifiedEmails, sameIdentity ? ["current@example.org"] : undefined);
   }
-  const start = await request(env, origin, "/console/auth/github?teamInvite=fixture&next=/ops", "");
-  const state = new URL(start.headers.get("location")!).searchParams.get("state");
-  const cookies = start.headers.getSetCookie().map(c => c.split(";")[0]).join("; ");
-  const cb = await request(env, origin, "/console/auth/callback?code=fixture&state=" + state, cookies);
+  const cb = await callback(undefined, "?teamInvite=fixture&next=/ops");
   assert.equal(cb.headers.get("location"), "/console/invite/fixture?error=provider_verification_unavailable");
   assert.equal((await open(pair(cb)!))?.accountId, "current");
+
+  // With Teams off, an older verified cookie for this login still keeps its proof and expiry.
+  teams = false;
+  const legacy = await sealConsoleSession({ tenantId: "tnt_shared", apiKey: "cr_live_tnt_shared.current",
+    provider: "github", login: "current", email: "current@example.org", identityVerified: true, exp: Date.now() + 60_000 }, secret);
+  assert.ok(pair(await callback(legacy)) === "cr_console=" + legacy);
 });
 
 test("OAuth checks fail closed during a Teams rollout and fall back only on a missing method when off", async () => {
@@ -267,6 +295,7 @@ test("OAuth errors return to the sealed invite without exposing provider text or
     const path = "/console/auth/callback?" + query;
     const result = await request(env, origin, path, cookies);
     assert.equal(result.headers.get("Location"), "/console/invite/fixture?error=" + code);
+    assert.ok(result.headers.getSetCookie().every(cookie => !cookie.startsWith("cr_console=")));
     if (code === "state_mismatch") assert.equal(result.headers.get("Set-Cookie"), null);
     assert.equal((await request(env, origin, path, cookies + "; " + pending)).headers.get("Location"), consent);
   }

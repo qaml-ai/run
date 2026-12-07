@@ -1,7 +1,7 @@
 // TenantDO profile and settings, the first API run, v1 migration, scan-login and console accounts.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Tenant } from "./context.ts";
-import { createConsoleSessionCookie } from "../../../shared/console-session.ts";
+import { createConsoleSessionCookie, type ConsoleProvider } from "../../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../../shared/scan-login.ts";
 import { mintTenantApiKey, randomId } from "../crypto.ts";
 import { STARTER_CREDIT_MODEL, isStarterCreditModel, type PlatformBilling } from "../starter-credit.ts";
@@ -706,7 +706,7 @@ export function saveConsoleIdentityProof(t: Tenant, keys: string[], accountId: s
 }
 
 /** Proof belongs to the account and its currently bound immutable provider identities. */
-export function accountEmailProofs(t: Tenant, accountId: string, freshVerifiedEmails: string[] = []) {
+export function accountEmailProofs(t: Tenant, accountId: string) {
   const sql = t.ctx.storage.sql;
   const account = sql.exec<{ email: string | null; name: string | null; password: number; email_verified: string | null }>(
     "SELECT email, name, password_hash IS NOT NULL AS password, email_verified FROM console_accounts WHERE id=?", accountId).toArray()[0];
@@ -715,7 +715,6 @@ export function accountEmailProofs(t: Tenant, accountId: string, freshVerifiedEm
     JOIN console_identities i USING(identity_key, account_id), json_each(p.verified_emails) e
     WHERE p.account_id=? AND (p.identity_key LIKE 'google:%' OR p.identity_key LIKE 'github:%') AND e.type='text'`,
     accountId).toArray().map(row => row.email.trim().toLowerCase()));
-  for (const email of freshVerifiedEmails) verified.add(email.trim().toLowerCase());
   const emailNorm = account.email?.trim().toLowerCase();
   if (account.password && emailNorm && account.email_verified === emailNorm) verified.add(emailNorm);
   return { email: account.email, name: account.name, password: !!account.password, emailNorm, verified };
@@ -800,6 +799,23 @@ export async function consoleIdentityInventory(t: Tenant): Promise<{ githubAlias
     "SELECT COUNT(*) AS count FROM console_accounts a WHERE EXISTS (SELECT 1 FROM console_identities i WHERE i.account_id = a.id AND i.identity_key LIKE 'github_login:%') AND NOT EXISTS (SELECT 1 FROM console_identities i WHERE i.account_id = a.id AND i.identity_key LIKE 'github:%')",
   ).one();
   return { githubAliasOnlyAccounts: Number(row.count) };
+}
+
+export function resolveLegacySessionAccount(t: Tenant, provider: ConsoleProvider, email: string | null, providerId?: string) {
+  ensureConsoleAccountTables(t);
+  if (provider === "github" && providerId !== undefined) {
+    return findConsoleAccountByIdentityKeys(t, [`github:${providerId}`])?.id ?? null;
+  }
+  if (!email) return null;
+  if (provider === "password") {
+    const account = findConsoleAccountByIdentityKeys(t, [`email:${email}`]);
+    return account?.passwordHash ? account.id : null;
+  }
+  // The shared OAuth email alias can belong to an account that signs in with another provider.
+  const row = t.ctx.storage.sql.exec<{ account_id: string }>(`SELECT a.account_id FROM console_identities a JOIN console_accounts c ON c.id=a.account_id
+    WHERE a.identity_key=? AND EXISTS (SELECT 1 FROM console_identities i
+      WHERE i.account_id=a.account_id AND i.identity_key GLOB ?)`, `oauth_email:${email}`, `${provider}:?*`).toArray()[0];
+  return row?.account_id ?? null;
 }
 
 export async function lookupConsoleAccount(t: Tenant, input: {
