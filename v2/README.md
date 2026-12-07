@@ -138,8 +138,9 @@ dependencies and builds, the expected concurrent VM load, and restoring a
 committed workspace after a container restart (`vm_lost` → fresh boot from the
 committed head).
 
-The deploy fails when a Worker lacks a secret or var that `config/settings.json` marks `production.<worker>.required`;
-mark a name there when production starts needing it. `GET /v2/health/deep`, the 15-minute canary and the alerts are in
+The deploy fails when a Worker lacks a secret or var that `config/settings.json` marks `production.<worker>.required`,
+or already has one it marks `pending`. Mark a name required when production starts needing it, and give every
+production secret a `source`. `GET /v2/health/deep`, the 15-minute canary and the alerts are in
 [docs/MONITORING.md](docs/MONITORING.md).
 
 After deployment, verify `/v2` and `/v2/health` report the v2 Worker and that

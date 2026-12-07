@@ -1,5 +1,5 @@
 {
-  "$comment": "Every setting, secret and binding the camelRun Workers read. Kept in step with the code, the wrangler configs and docs/operations/deploy-your-own-cloudflare.md by tests/config-docs.test.ts. Fields: kind (secret | var | binding | deploy), binding (its type), workers, required (required | feature | optional | internal | test-only | self-host), feature, default (null: none), doc (where it is documented), status (coming:<branch> while not on main). production: what camelRun's own deployment needs, per Worker (api = camelrun-v2-prod, ingress = camelrun-v2-ingress): required (set in production, and a deploy without it fails: scripts/check-deployed-config.ts), pending (not set yet: a warning, with why), source (where the value lives when not a Cloudflare-only secret or a config var). Mark a name required only once production has it. /v2/health/deep reports the api Worker's missing required and pending names.",
+  "$comment": "Every setting, secret and binding the camelRun Workers read. Kept in step with the code, the wrangler configs and docs/operations/deploy-your-own-cloudflare.md by tests/config-docs.test.ts. Fields: kind (secret | var | binding | deploy), binding (its type), workers, required (required | feature | optional | internal | test-only | self-host), feature, default (null: none), doc (where it is documented), status (coming:<branch> while not on main). production: what camelRun's own deployment needs, per Worker (api = camelrun-v2-prod, ingress = camelrun-v2-ingress, camelfs = camelrun-v2-prod-camelfs): required (set in production, and a deploy without it fails: scripts/check-deployed-config.ts), pending (not set yet: a warning, with why, owner and since; deep health warns after 3 days, and the deploy fails once production has it), source (where the value lives: aws:<id>[#key], 1password:<vault>/<item>, github-actions:<NAME>, cloudflare-only, dashboard, config, same-as:<worker>, unset or unknown; every required or pending secret has one), deployedAs (\"secret\": a var production holds as a secret) and note. worker/src/production-config.ts checks the shape (npm run check:config). /v2/health/deep reports the api Worker's missing required and pending names and every pending name's age.",
   "settings": [
     {
       "name": "TENANT_DO",
@@ -355,11 +355,11 @@
       "production": {
         "api": {
           "required": true,
-          "source": "AWS Secrets Manager camelrun/v2/production/worker (us-west-2)"
+          "source": "aws:camelrun/v2/production/worker"
         },
         "ingress": {
           "required": true,
-          "source": "AWS Secrets Manager camelrun/v2/production/worker (us-west-2)"
+          "source": "aws:camelrun/v2/production/worker"
         }
       }
     },
@@ -378,11 +378,11 @@
       "production": {
         "api": {
           "required": true,
-          "source": "AWS Secrets Manager camelrun/v2/production/worker (us-west-2)"
+          "source": "aws:camelrun/v2/production/worker"
         },
         "camelfs": {
           "required": true,
-          "source": "the same value as camelrun-v2-prod's (AWS Secrets Manager camelrun/v2/production/worker (us-west-2))"
+          "source": "same-as:api"
         }
       }
     },
@@ -400,10 +400,15 @@
       "note": "Seals console session cookies; the same value on both Workers",
       "production": {
         "api": {
-          "pending": "missing: scan login on this Worker stays off without it although SCAN_LOGIN_* are set"
+          "pending": "missing: scan login on this Worker stays off without it although SCAN_LOGIN_* are set",
+          "owner": "Vercantez",
+          "since": "2026-12-01",
+          "source": "same-as:ingress"
         },
         "ingress": {
-          "required": true
+          "required": true,
+          "source": "cloudflare-only",
+          "note": "no copy outside the Worker (Varlock spike #1693)"
         }
       }
     },
@@ -421,7 +426,7 @@
       "production": {
         "api": {
           "required": true,
-          "source": "AWS Secrets Manager camelrun/v2/production/worker (us-west-2)"
+          "source": "aws:camelrun/v2/production/worker"
         }
       }
     },
@@ -440,11 +445,11 @@
       "production": {
         "api": {
           "required": true,
-          "source": "AWS Secrets Manager camelrun/v2/production/worker (us-west-2)"
+          "source": "aws:camelrun/v2/production/worker"
         },
         "camelfs": {
           "required": true,
-          "source": "the same value as camelrun-v2-prod's (AWS Secrets Manager camelrun/v2/production/worker (us-west-2))"
+          "source": "same-as:api"
         }
       }
     },
@@ -658,7 +663,8 @@
       "note": "Platform OpenAI key (openai/* models, transcription, speech, images, moderation)",
       "production": {
         "api": {
-          "required": true
+          "required": true,
+          "source": "unknown"
         }
       }
     },
@@ -675,7 +681,8 @@
       "note": "Platform Anthropic key (anthropic/* and Managed Agents claude-* models)",
       "production": {
         "api": {
-          "required": true
+          "required": true,
+          "source": "unknown"
         }
       }
     },
@@ -692,7 +699,9 @@
       "note": "Platform Google Gemini key",
       "production": {
         "api": {
-          "pending": "set on 2026-12-01; make required once gemini/* is offered on platform credit"
+          "required": true,
+          "source": "unknown",
+          "note": "set on 2026-12-01; gemini/* is not offered on platform credit yet"
         }
       }
     },
@@ -709,7 +718,8 @@
       "note": "Platform OpenRouter key (openrouter/* models and the default decision model)",
       "production": {
         "api": {
-          "required": true
+          "required": true,
+          "source": "unknown"
         }
       }
     },
@@ -726,7 +736,10 @@
       "note": "Azure OpenAI resource serving gpt-6.1-terra and gpt-6.2-sol",
       "production": {
         "api": {
-          "required": true
+          "required": true,
+          "source": "unknown",
+          "deployedAs": "secret",
+          "note": "an endpoint URL, not secret, but production holds it as a secret; a var would do (changing it is a production change)"
         }
       }
     },
@@ -743,7 +756,8 @@
       "note": "Its key",
       "production": {
         "api": {
-          "required": true
+          "required": true,
+          "source": "unknown"
         }
       }
     },
@@ -760,7 +774,10 @@
       "note": "Azure OpenAI resource serving gpt-6-luna",
       "production": {
         "api": {
-          "required": true
+          "required": true,
+          "source": "unknown",
+          "deployedAs": "secret",
+          "note": "an endpoint URL, not secret, but production holds it as a secret; a var would do (changing it is a production change)"
         }
       }
     },
@@ -777,7 +794,8 @@
       "note": "Its key",
       "production": {
         "api": {
-          "required": true
+          "required": true,
+          "source": "unknown"
         }
       }
     },
@@ -794,7 +812,8 @@
       "note": "Platform ElevenLabs key (voice agents, voice search)",
       "production": {
         "api": {
-          "required": true
+          "required": true,
+          "source": "unknown"
         }
       }
     },
@@ -951,7 +970,10 @@
       "note": "Platform key for the exa provider",
       "production": {
         "api": {
-          "pending": "missing (account out of credit): search falls through to Brave; make required once Exa has credit"
+          "pending": "missing (account out of credit): search falls through to Brave; make required once Exa has credit",
+          "owner": "Vercantez",
+          "since": "2026-12-01",
+          "source": "unknown"
         }
       }
     },
@@ -1066,10 +1088,16 @@
       "note": "Turnstile widget site key (public)",
       "production": {
         "api": {
-          "required": true
+          "required": true,
+          "source": "cloudflare-only",
+          "deployedAs": "secret",
+          "note": "public (the console page carries it); production holds it as a secret. Recreate from the Turnstile widget in the Cloudflare dashboard"
         },
         "ingress": {
-          "required": true
+          "required": true,
+          "source": "cloudflare-only",
+          "deployedAs": "secret",
+          "note": "public (the console page carries it); production holds it as a secret. Recreate from the Turnstile widget in the Cloudflare dashboard"
         }
       }
     },
@@ -1087,10 +1115,14 @@
       "note": "Turnstile widget secret; without both keys challenges are skipped (logged turnstile_unconfigured)",
       "production": {
         "api": {
-          "required": true
+          "required": true,
+          "source": "unknown",
+          "note": "must belong to the same Turnstile widget as TURNSTILE_SITE_KEY"
         },
         "ingress": {
-          "required": true
+          "required": true,
+          "source": "cloudflare-only",
+          "note": "no copy outside the Worker (Varlock spike #1693); recreate from the Turnstile widget in the Cloudflare dashboard"
         }
       }
     },
@@ -1324,7 +1356,9 @@
       "production": {
         "api": {
           "pending": "missing: no alert is delivered anywhere; make required once the ops alert tenant exists",
-          "source": "Cloudflare dashboard var (keep_vars)"
+          "owner": "Vercantez",
+          "since": "2026-12-01",
+          "source": "dashboard"
         }
       }
     },
@@ -1353,7 +1387,10 @@
       "note": "GitHub OAuth app for console sign-in",
       "production": {
         "ingress": {
-          "required": true
+          "required": true,
+          "source": "cloudflare-only",
+          "deployedAs": "secret",
+          "note": "public (OAuth redirects carry it); production holds it as a secret. Recreate from the GitHub OAuth app's settings"
         }
       }
     },
@@ -1370,7 +1407,9 @@
       "note": "Its secret",
       "production": {
         "ingress": {
-          "required": true
+          "required": true,
+          "source": "cloudflare-only",
+          "note": "no copy outside the Worker (Varlock spike #1693); a new one comes from the GitHub OAuth app's settings"
         }
       }
     },
@@ -1387,7 +1426,10 @@
       "note": "Google OAuth client for console sign-in",
       "production": {
         "ingress": {
-          "required": true
+          "required": true,
+          "source": "cloudflare-only",
+          "deployedAs": "secret",
+          "note": "public (OAuth redirects carry it); production holds it as a secret. Recreate from the Google Cloud OAuth client"
         }
       }
     },
@@ -1404,7 +1446,9 @@
       "note": "Its secret",
       "production": {
         "ingress": {
-          "required": true
+          "required": true,
+          "source": "cloudflare-only",
+          "note": "no copy outside the Worker (Varlock spike #1693); a new one comes from the Google Cloud OAuth client"
         }
       }
     },
@@ -1421,7 +1465,8 @@
       "note": "Verified emails allowed into /ops (comma separated)",
       "production": {
         "ingress": {
-          "source": "unset: code default"
+          "source": "unset",
+          "note": "the code default applies"
         }
       }
     },
@@ -1438,7 +1483,8 @@
       "note": "Same as OPS_ALLOWED_EMAILS (both are read)",
       "production": {
         "ingress": {
-          "source": "unset: code default"
+          "source": "unset",
+          "note": "the code default applies"
         }
       }
     },
@@ -1455,7 +1501,8 @@
       "note": "GitHub logins allowed into /ops",
       "production": {
         "ingress": {
-          "source": "unset: code default"
+          "source": "unset",
+          "note": "the code default applies"
         }
       }
     },
@@ -1531,7 +1578,7 @@
       "production": {
         "api": {
           "required": true,
-          "source": "AWS Secrets Manager camelai/agent-runtime/stripe (us-west-2) secretKey"
+          "source": "aws:camelai/agent-runtime/stripe#secretKey"
         }
       }
     },
@@ -1549,7 +1596,7 @@
       "production": {
         "api": {
           "required": true,
-          "source": "AWS Secrets Manager camelai/agent-runtime/stripe (us-west-2) webhookSecret"
+          "source": "aws:camelai/agent-runtime/stripe#webhookSecret"
         }
       }
     },
@@ -1614,11 +1661,13 @@
       "production": {
         "api": {
           "required": true,
-          "source": "Cloudflare dashboard var (keep_vars)"
+          "source": "dashboard"
         },
         "camelfs": {
           "required": true,
-          "source": "the same value as camelrun-v2-prod's (Cloudflare dashboard var (keep_vars))"
+          "source": "same-as:api",
+          "deployedAs": "secret",
+          "note": "a tenant id, not secret; the camelfs script holds it as a secret while camelrun-v2-prod has a dashboard var"
         }
       }
     },
@@ -1637,11 +1686,13 @@
       "production": {
         "api": {
           "required": true,
-          "source": "Cloudflare dashboard var (keep_vars)"
+          "source": "dashboard"
         },
         "camelfs": {
           "required": true,
-          "source": "the same value as camelrun-v2-prod's (Cloudflare dashboard var (keep_vars))"
+          "source": "same-as:api",
+          "deployedAs": "secret",
+          "note": "tenant ids, not secret; the camelfs script holds them as a secret while camelrun-v2-prod has a dashboard var"
         }
       }
     },
@@ -2286,7 +2337,10 @@
       "note": "API key of the synthetic canary tenant; unset, the 15-minute canary does not run",
       "production": {
         "api": {
-          "pending": "missing until the canary tenant is created (v2/docs/MONITORING.md); then required"
+          "pending": "missing until the canary tenant is created (v2/docs/MONITORING.md); then required",
+          "owner": "Vercantez",
+          "since": "2026-12-01",
+          "source": "aws:camelrun/v2/production/canary"
         }
       }
     },
@@ -2304,7 +2358,9 @@
       "production": {
         "api": {
           "pending": "missing: analytics spike alerts are off until it is set",
-          "source": "AWS Secrets Manager camel-bots/CF_ANALYTICS_API_TOKEN (us-west-2)"
+          "owner": "Vercantez",
+          "since": "2026-12-01",
+          "source": "aws:camel-bots/CF_ANALYTICS_API_TOKEN"
         }
       }
     },
