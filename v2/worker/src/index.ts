@@ -1389,7 +1389,7 @@ export async function upsertKeyedAgent(
       try {
         await assertHistoryStoresExist(hCtx, resolvedHistoryStores.map((b) => b.storeId));
       } catch (err) {
-        await cleanupClaim(true, true);
+        await cleanupClaim(true);
         throw historyErrorToApiError(err);
       }
     }
