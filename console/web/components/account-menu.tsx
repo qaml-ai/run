@@ -17,7 +17,7 @@ import { AccountMark, accountDetail, accountName } from "@/components/signed-in-
 import { api, type Me } from "@/lib/api";
 import { SETTINGS_ITEM } from "@/lib/nav";
 import { navigate } from "@/lib/router";
-import { isAdmin, listTeams, plural, ROLE_LABELS, switchTeam, teamLabel, type TeamSummary } from "@/lib/team";
+import { isAdmin, listTeams, namedAfter, plural, ROLE_LABELS, switchTeam, teamLabel, teamsOn, type TeamSummary } from "@/lib/team";
 
 async function signOut() {
   await api("/console/auth/logout", { method: "POST", body: {} });
@@ -37,13 +37,16 @@ const teamName = (name: string | undefined) => teamLabel(name) ?? "Unnamed team"
 
 /**
  * The sidebar's account button: mark, name, chevron. Its menu holds Settings, Invite people (admins), the Get started
- * guide and Sign out. Someone on more than one team also sees the team they're in under their name, and the menu lists
- * their teams to switch between; with one team, nothing about teams shows here.
+ * guide and Sign out. The team you're in shows under your name whenever it has a name of its own (not just yours,
+ * as teams from before names were), so you always know whose agents you're looking at. Someone on more than one team
+ * also gets the list of their teams in the menu, to switch between; with one team, there's no list.
  */
 export function AccountMenu({ me }: { me: Me }) {
   const name = accountName(me);
   const detail = accountDetail(me);
-  const several = (me.teamCount ?? 1) > 1;
+  const several = teamsOn(me) && (me.teamCount ?? 1) > 1;
+  const label = teamLabel(me.team?.name);
+  const teamLine = several ? teamName(me.team?.name) : label && !namedAfter(label, name) && !namedAfter(label, me.email) ? label : undefined;
   const current = me.team?.id ?? me.tenantId;
   const [teams, setTeams] = useState<TeamSummary[]>();
   const [loadError, setLoadError] = useState<string>();
@@ -81,7 +84,7 @@ export function AccountMenu({ me }: { me: Me }) {
         <AccountMark name={name} />
         <span className="min-w-0 flex-1">
           <span className="block truncate text-[13px]/5 font-medium">{name}</span>
-          {several && <span className="text-muted-foreground block truncate text-xs/4">{teamName(me.team?.name)}</span>}
+          {teamLine && <span className="text-muted-foreground block truncate text-xs/4">{teamLine}</span>}
         </span>
         <ChevronsUpDown aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />
       </DropdownMenuTrigger>
@@ -130,7 +133,7 @@ export function AccountMenu({ me }: { me: Me }) {
           <Settings aria-hidden="true" />
           Settings
         </DropdownMenuItem>
-        {isAdmin(me) && (
+        {teamsOn(me) && isAdmin(me) && (
           <DropdownMenuItem onClick={() => navigate("settings/team?invite=1")}>
             <UserPlus aria-hidden="true" />
             Invite people

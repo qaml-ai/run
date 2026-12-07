@@ -351,7 +351,25 @@ export function AutoTopUpSection({ state, billing, reload, canChange = true }: {
   } else {
     status = "Off";
   }
-  if (!canChange) control = null;
+  // A member sees whether it's on and what it does; the card and the fee are the admins' business.
+  if (!canChange) {
+    return (
+      <SettingsSection title="Auto top-up" description="When credit runs low, the team's saved card can add more. Admins set it up.">
+        <SettingsRows>
+          <SettingsRow label="Status">
+            <span className="text-foreground">
+              {state.enabled ? (
+                <>
+                  On: adds <span className="font-mono tabular-nums">{formatUsd(state.amountUsd)}</span> when credit falls below{" "}
+                  <span className="font-mono tabular-nums">{formatUsd(state.thresholdUsd)}</span>
+                </>
+              ) : "Off"}
+            </span>
+          </SettingsRow>
+        </SettingsRows>
+      </SettingsSection>
+    );
+  }
 
   return (
     <SettingsSection

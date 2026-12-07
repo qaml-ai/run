@@ -90,7 +90,7 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
       </div>
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pt-1 pb-3">
         {route.area === "settings" ? (
-          <SettingsNav current={current} />
+          <SettingsNav current={current} teams={!!me.team} />
         ) : (
           <>
             <SetupCard steps={setup} active={starting} />

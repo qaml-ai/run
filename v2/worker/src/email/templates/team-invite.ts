@@ -67,6 +67,16 @@ function inviteUrl(raw: string): string {
   return url.href;
 }
 
+/**
+ * A team still named after the person who made it ("Ana", from before teams had names of their own): the email then
+ * says "their team" rather than "Ana invited you to Ana".
+ */
+function namedAfter(team: string, person: string): boolean {
+  const t = team.toLowerCase();
+  const p = person.toLowerCase();
+  return t === p || t === p.split(/\s+/)[0] || t === p.split("@")[0];
+}
+
 /** "December 14, 2026", read the same way wherever the reader is (UTC). */
 function longDate(at: Date): string {
   return new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" }).format(at);
@@ -82,27 +92,33 @@ export function renderTeamInviteEmail(input: TeamInviteEmailInput): RenderedEmai
   const admin = input.role === "admin";
   // A date, not "in 7 days": the email may be read days after it was sent.
   const until = longDate(expires);
+  const theirs = namedAfter(team, inviter);
+  // How the team is named in a sentence ("join Northwind", "join their team") and in the headline.
+  const teamInSentence = theirs ? "their team" : team;
+  const teamInTitle = theirs ? `${inviter}${/s$/i.test(inviter) ? "'" : "'s"} team` : team;
   // A long team name would make a long button; the sentence above it names the team anyway.
-  const buttonLabel = team.length <= 28 ? `Join ${team}` : "Join the team";
+  const buttonLabel = !theirs && team.length <= 28 ? `Join ${team}` : "Join the team";
 
-  const subject = `${inviter} invited you to ${team} on camelRun`;
-  const preheader = `Join the team to share its AI agents, API keys and credit. The link expires on ${until}.`;
+  const subject = `${inviter} invited you to ${teamInSentence} on camelRun`;
+  const preheader = `Share the team's AI agents, API keys and credit. Joining is free. The link expires on ${until}.`;
   const roleSentence = admin
     ? "as an admin, so you can also invite people and manage billing"
     : "as a member";
+  const linkNote = `The link expires on ${until}. Opening it doesn't use it up; joining does.`;
+  const about = "camelRun runs AI agents for developers and their teams.";
 
   const text = [
-    `${inviter}${inviterEmail && inviterEmail !== inviter ? ` (${inviterEmail})` : ""} invited you to join ${team} on camelRun ${roleSentence}. You'll share the team's AI agents, API keys and credit.`,
+    `${inviter}${inviterEmail && inviterEmail !== inviter ? ` (${inviterEmail})` : ""} invited you to join ${teamInSentence} on camelRun ${roleSentence}. You'll share the team's AI agents, API keys and credit. Joining is free.`,
     "",
     `${buttonLabel}:`,
     url,
     "",
-    `The link works once and expires on ${until}.`,
+    linkNote,
     "",
     inviterEmail ? `Questions? Reply to this email to reach ${inviter}.` : "",
     "If you weren't expecting this invite, you can ignore this email. Nothing happens unless you open the link and join.",
     "",
-    "camelRun · https://run.camelai.com",
+    `${about} https://run.camelai.com`,
   ].filter((line, index, lines) => line !== "" || lines[index - 1] !== "").join("\n");
 
   const t = LIGHT;
@@ -153,9 +169,9 @@ export function renderTeamInviteEmail(input: TeamInviteEmailInput): RenderedEmai
         </tr>
         <tr>
           <td class="cr-panel" style="background-color:${t.panel};border:1px solid ${t.border};padding:36px 36px 32px 36px;">
-            <h1 class="cr-text cr-h1" style="margin:0 0 12px 0;font-family:${SANS};font-size:24px;line-height:30px;font-weight:600;color:${t.text};letter-spacing:-0.01em;">Join ${safeName(team)} on camelRun</h1>
+            <h1 class="cr-text cr-h1" style="margin:0 0 12px 0;font-family:${SANS};font-size:24px;line-height:30px;font-weight:600;color:${t.text};letter-spacing:-0.01em;">Join ${safeName(teamInTitle)} on camelRun</h1>
             <p class="cr-text" style="margin:0 0 28px 0;font-family:${SANS};font-size:15px;line-height:24px;color:${t.text};">
-              ${safeName(inviter)}${inviterEmail && inviterEmail !== inviter ? ` <span class="cr-muted" style="color:${t.muted};">(${escapeHtml(inviterEmail)})</span>` : ""} invited you to join ${safeName(team)} ${roleSentence}. You'll share the team's AI agents, API keys and credit.
+              ${safeName(inviter)}${inviterEmail && inviterEmail !== inviter ? ` <span class="cr-muted" style="color:${t.muted};">(${escapeHtml(inviterEmail)})</span>` : ""} invited you to join ${theirs ? teamInSentence : safeName(team)} ${roleSentence}. You'll share the team's AI agents, API keys and credit. Joining is free.
             </p>
             <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 28px 0;">
               <tr>
@@ -164,15 +180,15 @@ export function renderTeamInviteEmail(input: TeamInviteEmailInput): RenderedEmai
                 </td>
               </tr>
             </table>
-            <p class="cr-muted" style="margin:0 0 8px 0;font-family:${SANS};font-size:13px;line-height:20px;color:${t.muted};">The link works once and expires on ${escapeHtml(until)}. If the button doesn't work, paste this into your browser:</p>
-            <p style="margin:0;font-family:${MONO};font-size:12px;line-height:18px;word-break:break-all;"><a class="cr-text" href="${escapeHtml(url)}" target="_blank" style="color:${t.text};">${escapeHtml(url)}</a></p>
+            <p class="cr-muted" style="margin:0 0 8px 0;font-family:${SANS};font-size:13px;line-height:20px;color:${t.muted};">${escapeHtml(linkNote)} If the button doesn't work, paste this into your browser:</p>
+            <p style="margin:0;font-family:${MONO};font-size:11px;line-height:17px;word-break:break-all;"><a class="cr-muted" href="${escapeHtml(url)}" target="_blank" style="color:${t.muted};">${escapeHtml(url)}</a></p>
           </td>
         </tr>
         <tr>
           <td style="padding:20px 4px 0 4px;font-family:${SANS};">
             ${inviterEmail ? `<p class="cr-muted" style="margin:0 0 8px 0;font-size:12px;line-height:18px;color:${t.muted};">Questions? Reply to this email to reach ${safeName(inviter)}.</p>` : ""}
             <p class="cr-muted" style="margin:0 0 8px 0;font-size:12px;line-height:18px;color:${t.muted};">If you weren't expecting this invite, you can ignore this email. Nothing happens unless you open the link and join.</p>
-            <p class="cr-muted" style="margin:0;font-size:12px;line-height:18px;color:${t.muted};">camelRun · <a class="cr-muted" href="https://run.camelai.com" target="_blank" style="color:${t.muted};">run.camelai.com</a></p>
+            <p class="cr-muted" style="margin:0;font-size:12px;line-height:18px;color:${t.muted};">${about} <a class="cr-muted" href="https://run.camelai.com" target="_blank" style="color:${t.muted};">run.camelai.com</a></p>
           </td>
         </tr>
       </table>

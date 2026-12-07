@@ -20,7 +20,7 @@ import { needsYou } from "@/lib/status";
 import { documentTitle, inviteToken, PageNameContext, redirectFor, routeFor, type Route } from "@/lib/nav";
 import { finishSetup, homePage, setSetupAccount, startFrom, useOnboarding, useSetupClosed } from "@/lib/onboarding";
 import { navigate, usePath, useSearch } from "@/lib/router";
-import { isAdmin, roleOf, teamLabel } from "@/lib/team";
+import { isAdmin, roleOf, teamLabel, teamsOn } from "@/lib/team";
 import { cn } from "@/lib/utils";
 import { AccountPage } from "@/pages/account";
 import { AgentPage } from "@/pages/agent";
@@ -215,7 +215,7 @@ function Console({ me }: { me: Me }) {
     <ModelsPage />
   ) : route.page === "billing" ? (
     <BillingPage billing={billing} me={me} />
-  ) : route.page === "team" ? (
+  ) : route.page === "team" && teamsOn(me) ? (
     <TeamPage me={me} />
   ) : (
     <NotFound />
@@ -289,7 +289,10 @@ function JoinedNotice({ team, onDismiss }: { team?: string; onDismiss: () => voi
       <CircleCheck />
       <AlertTitle>{team ? `You joined ${team}` : "You joined the team"}</AlertTitle>
       <AlertDescription>Its agents, API keys and credit are shared with everyone on the team.</AlertDescription>
-      <AlertAction><Button size="sm" variant="ghost" onClick={onDismiss}>Dismiss</Button></AlertAction>
+      <AlertAction>
+        <Button size="sm" variant="outline" onClick={() => { onDismiss(); navigate("settings/team"); }}>See who's on it</Button>
+        <Button size="sm" variant="ghost" onClick={onDismiss}>Dismiss</Button>
+      </AlertAction>
     </Alert>
   );
 }

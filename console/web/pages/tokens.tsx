@@ -44,7 +44,8 @@ const NO_TEST_MODE = "Every key is live: there's no test mode.";
 /** A server that starts agents and sends them runs needs these three. */
 const DEFAULT_SCOPES: string[] = ["agent:admin", "agent:run", "agent:read"];
 
-const fullAccess = (scopes: string[] | undefined) => !scopes?.length || scopes.includes("*");
+/** Everything its holder can do: `*`, or `member` for a key a team member made with full access. */
+const fullAccess = (scopes: string[] | undefined) => !scopes?.length || scopes.includes("*") || scopes.includes("member");
 
 /**
  * The key's short form for the table: "cr_live_…8f3a…". The API keeps only the key's beginning (account, key id and
@@ -466,15 +467,20 @@ export function TokensPage({ role }: { tenant?: string; role?: "admin" | "member
                 </TableHeader>
                 <TableBody>
                   {tokens.map(token => (
-                    <TableRow key={token.id} className="max-sm:h-auto">
+                    <TableRow key={token.id} className="max-sm:h-auto" lines={token.createdBy?.name ? 2 : undefined}>
                       <TableCell className="max-sm:py-2.5 max-sm:whitespace-normal">
                         <TableName className="max-sm:break-words max-sm:whitespace-normal">{token.name}</TableName>
+                        {/* On a team, who made a key tells an admin whose it is (and what to clean up when they leave). */}
+                        {token.createdBy?.name && (
+                          <span className="text-muted-foreground block truncate text-[13px]/[18px] max-sm:hidden">Made by {token.createdBy.name}</span>
+                        )}
                         <span className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[13px]/[18px] sm:hidden">
                           <span className="font-mono text-xs whitespace-nowrap">{keyHint(token.prefix)}</span>
                           <span aria-hidden="true">·</span>
                           <span>{fullAccess(token.scopes) ? "Full access" : "Limited access"}</span>
                           <span aria-hidden="true">·</span>
                           <span>{token.lastUsedAt ? <>Used <RelativeTime value={token.lastUsedAt} /></> : "Never used"}</span>
+                          {token.createdBy?.name && <><span aria-hidden="true">·</span><span>Made by {token.createdBy.name}</span></>}
                         </span>
                       </TableCell>
                       <TableCell className="hidden sm:table-cell"><KeyHint prefix={token.prefix} /></TableCell>

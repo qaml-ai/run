@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Ban, CircleCheck, Clock, Github, Link2Off, Loader2, TriangleAlert } from "lucide-react";
+import type { ApiError } from "@/lib/api";
 import { Avatar, AvatarFallback, initials } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
@@ -10,7 +11,7 @@ import { AuthLayout } from "@/components/auth-layout";
 import { GoogleMark } from "@/components/brand";
 import { ErrorAlert } from "@/components/common";
 import { api, useApi } from "@/lib/api";
-import { acceptInvite, expiryLabel, joinedPath, type InviteLookup, type Role } from "@/lib/team";
+import { acceptInvite, expiryLabel, joinedPath, namedAfter, type InviteLookup, type Role } from "@/lib/team";
 import { signInError } from "@/pages/sign-in";
 import { PasswordForm, SignUpForm } from "@/pages/password-sign-in";
 import { cn } from "@/lib/utils";
@@ -25,20 +26,11 @@ interface Methods {
 
 const LINK = "text-foreground underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
 
-/** The team's square mark: its initials, larger than a person's, the one picture on this page. */
-function TeamMark({ name }: { name?: string }) {
-  return (
-    <Avatar aria-hidden="true" className="size-12 text-[15px]">
-      <AvatarFallback>{initials(name)}</AvatarFallback>
-    </Avatar>
-  );
-}
-
-/** The top of every state: a mark, the headline and one or two sentences, centred like sign-in's. */
-function Lead({ mark, title, children }: { mark: ReactNode; title: ReactNode; children?: ReactNode }) {
+/** The top of every state: the headline and one or two sentences, centred like sign-in's, under an icon when it ended. */
+function Lead({ mark, title, children }: { mark?: ReactNode; title: ReactNode; children?: ReactNode }) {
   return (
     <div className="flex flex-col items-center gap-2 text-center">
-      <div className="mb-2">{mark}</div>
+      {mark && <div className="mb-2">{mark}</div>}
       <h1 className="text-xl/7 font-semibold tracking-tight text-balance">{title}</h1>
       {children && <div className="text-muted-foreground text-sm/5 text-balance">{children}</div>}
     </div>
@@ -59,6 +51,32 @@ function Ended({ icon, title, children, action }: { icon: ReactNode; title: stri
 
 const asRole = (role: Role | undefined) => (role === "admin" ? "an admin" : "a member");
 
+/** "Northwind"; or "Ana Ruiz's team" for a team still named after the person who invited you ("Ana"). */
+function teamTitle(invite: InviteLookup): string {
+  const team = invite.team?.name?.trim();
+  const inviter = invite.inviter?.name?.trim();
+  if (team && inviter && namedAfter(team, inviter)) return `${inviter}${/s$/i.test(inviter) ? "'" : "'s"} team`;
+  return team || "the team";
+}
+
+/** Accepting can fail because the invite ended meanwhile (the page then says how), or because there's no room. */
+function joinError(caught: unknown, team: string, inviter: string | undefined): { ended: boolean; message: string } {
+  const error = caught as ApiError;
+  switch (error.code) {
+    case "team_invite_expired":
+    case "team_invite_revoked":
+    case "team_invite_used":
+    case "team_invite_not_found":
+      return { ended: true, message: error.message };
+    case "team_full":
+      return { ended: false, message: `${team} has as many people as a team can have. Ask ${inviter ?? "the person who invited you"} to make room, then try again.` };
+    case "team_membership_limit":
+      return { ended: false, message: "You're on as many teams as one person can be. Leave one from its Team page, then try again." };
+    default:
+      return { ended: false, message: error.message };
+  }
+}
+
 /**
  * An invite link, `/console/invite/<token>`: for some people the first camelRun page they ever see. It says who invited
  * them to which team, then offers one way in: sign up or sign in (signed out), Join (signed in), or Open (already on
@@ -66,9 +84,11 @@ const asRole = (role: Role | undefined) => (role === "admin" ? "an admin" : "a m
  */
 export function InvitePage({ token }: { token: string }) {
   const lookup = useApi<InviteLookup>(`/console/auth/invites/${encodeURIComponent(token)}`);
-  const invite = lookup.data;
+  // A server with teams off has no invites to find: the link just doesn't work.
+  const invite = lookup.data ?? (lookup.error?.status === 404 ? { status: "not_found" as const } : undefined);
+  const recheck = () => void lookup.reload();
   useEffect(() => {
-    document.title = invite?.status === "valid" && invite.team?.name ? `Join ${invite.team.name} · camelRun` : "Team invite · camelRun";
+    document.title = invite?.status === "valid" && invite.team?.name ? `Join ${teamTitle(invite)} · camelRun` : "Team invite · camelRun";
   }, [invite]);
 
   return (
@@ -84,9 +104,9 @@ export function InvitePage({ token }: { token: string }) {
           </Ended>
         ) : <LoadingInvite />
       ) : invite.status === "valid" && invite.alreadyMember ? (
-        <AlreadyMember invite={invite} token={token} />
+        <AlreadyMember invite={invite} token={token} onEnded={recheck} />
       ) : invite.status === "valid" && invite.signedIn ? (
-        <JoinSignedIn invite={invite} token={token} />
+        <JoinSignedIn invite={invite} token={token} onEnded={recheck} />
       ) : invite.status === "valid" ? (
         <JoinSignedOut invite={invite} token={token} />
       ) : (
@@ -99,7 +119,6 @@ export function InvitePage({ token }: { token: string }) {
 function LoadingInvite() {
   return (
     <div className="flex flex-col items-center gap-3" aria-busy="true" aria-label="Loading the invite">
-      <Skeleton className="mb-2 size-12" />
       <Skeleton className="h-6 w-56" />
       <Skeleton className="h-4 w-64" />
       <Skeleton className="mt-4 h-10 w-full" />
@@ -107,10 +126,10 @@ function LoadingInvite() {
   );
 }
 
-/** "Maya Okafor invited you to join as a member." */
-function invitedLine(invite: InviteLookup, you = "you") {
+/** "Maya Okafor invited you to join as a member. You'll share the team's AI agents, API keys and credit, at no cost to you." */
+function invitedLine(invite: InviteLookup) {
   const who = invite.inviter?.name?.trim() || "Someone";
-  return `${who} invited ${you} to join as ${asRole(invite.role)}.`;
+  return `${who} invited you to join as ${asRole(invite.role)}. You'll share the team's AI agents, API keys and credit, at no cost to you.`;
 }
 
 /** The small print under the choices: which address the invite went to, and how long the link works. */
@@ -125,7 +144,10 @@ async function signOutAndReturn() {
   location.reload();
 }
 
-/** Who you're signed in as, in a quiet card, with the way to use another account. */
+/**
+ * Who you're signed in as, in a quiet card. When the invite went to another address, it says so, and the page offers
+ * that address as an equal way in.
+ */
 function SignedInCard({ invite, warn }: { invite: InviteLookup; warn: boolean }) {
   const person = invite.signedIn!;
   const name = person.name?.trim() || person.email || "You";
@@ -138,28 +160,31 @@ function SignedInCard({ invite, warn }: { invite: InviteLookup; warn: boolean })
           <p className="text-muted-foreground text-xs/4">Signed in as</p>
           <p className="truncate text-[13px]/5 font-medium">{person.email ?? name}</p>
         </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          disabled={busy}
-          onClick={() => { setBusy(true); void signOutAndReturn(); }}
-          className="text-muted-foreground hover:text-foreground shrink-0"
-        >
-          {busy && <Loader2 className="animate-spin" />}Switch
-        </Button>
+        {!warn && (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={busy}
+            onClick={() => { setBusy(true); void signOutAndReturn(); }}
+            className="text-muted-foreground hover:text-foreground shrink-0"
+          >
+            {busy && <Loader2 className="animate-spin" />}Switch account
+          </Button>
+        )}
       </div>
       {warn && (
         <p className="text-[13px]/5 text-pretty">
-          This invite was sent to <span className="font-medium">{invite.email}</span>. You can still join with this account.
+          This invite was sent to <span className="font-medium">{invite.email}</span>.
         </p>
       )}
     </div>
   );
 }
 
-function JoinSignedIn({ invite, token }: { invite: InviteLookup; token: string }) {
-  const team = invite.team?.name ?? "the team";
+function JoinSignedIn({ invite, token, onEnded }: { invite: InviteLookup; token: string; onEnded: () => void }) {
+  const team = teamTitle(invite);
   const [busy, setBusy] = useState(false);
+  const [leaving, setLeaving] = useState(false);
   const [error, setError] = useState<string>();
   const signedInEmail = invite.signedIn?.email?.toLowerCase();
   const other = !!invite.email && !!signedInEmail && signedInEmail !== invite.email.toLowerCase();
@@ -171,30 +196,42 @@ function JoinSignedIn({ invite, token }: { invite: InviteLookup; token: string }
       const { team: joined } = await acceptInvite(token);
       location.assign(joinedPath(joined.id));
     } catch (caught) {
-      setError((caught as Error).message);
+      const failed = joinError(caught, team, invite.inviter?.name?.trim() || undefined);
+      if (failed.ended) onEnded();
+      else setError(failed.message);
       setBusy(false);
     }
   }
 
   return (
     <div className="flex flex-col gap-6">
-      <Lead mark={<TeamMark name={invite.team?.name} />} title={`Join ${team}`}>
-        <p>{invitedLine(invite)} You'll share the team's agents, API keys and credit.</p>
+      <Lead title={`Join ${team}`}>
+        <p>{invitedLine(invite)}</p>
       </Lead>
       <ErrorAlert error={error} title="You didn't join yet" className="mb-0" />
       <SignedInCard invite={invite} warn={other} />
       <div className="grid gap-3">
-        <PixelButton size="hero" className="w-full" onClick={() => void join()} disabled={busy} loading={busy}>
-          {other ? "Join with this account" : `Join ${team}`}
+        <PixelButton size="hero" className="w-full" onClick={() => void join()} disabled={busy || leaving} loading={busy}>
+          {other ? "Join with this account" : team.length <= 24 ? `Join ${team}` : "Join the team"}
         </PixelButton>
-        {invite.expiresAt && <p className="text-muted-foreground text-center text-xs/4">{expiryLabel(invite.expiresAt)}</p>}
+        {other && (
+          <Button size="lg" variant="outline" className="w-full min-w-0" disabled={busy || leaving}
+            onClick={() => { setLeaving(true); void signOutAndReturn(); }}>
+            {leaving && <Loader2 className="animate-spin" />}
+            <span className="truncate">Sign in as {invite.email}</span>
+          </Button>
+        )}
+        <p className="text-muted-foreground text-center text-xs/4 text-balance">
+          You'll keep your other teams and can switch between them from the account menu.
+          {invite.expiresAt && <> {expiryLabel(invite.expiresAt)}.</>}
+        </p>
       </div>
     </div>
   );
 }
 
-function AlreadyMember({ invite, token }: { invite: InviteLookup; token: string }) {
-  const team = invite.team?.name ?? "the team";
+function AlreadyMember({ invite, token, onEnded }: { invite: InviteLookup; token: string; onEnded: () => void }) {
+  const team = teamTitle(invite);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   async function open() {
@@ -205,17 +242,21 @@ function AlreadyMember({ invite, token }: { invite: InviteLookup; token: string 
       await acceptInvite(token);
       location.assign("/console/");
     } catch (caught) {
-      setError((caught as Error).message);
+      const failed = joinError(caught, team, invite.inviter?.name?.trim() || undefined);
+      if (failed.ended) onEnded();
+      else setError(failed.message);
       setBusy(false);
     }
   }
   return (
     <div className="flex flex-col gap-6">
-      <Lead mark={<TeamMark name={invite.team?.name} />} title={`You're already on ${team}`}>
+      <Lead title={`You're already on ${team}`}>
         <p>Signed in as {invite.signedIn?.email ?? invite.signedIn?.name}. There's nothing more to do.</p>
       </Lead>
       <ErrorAlert error={error} title={`${team} didn't open`} className="mb-0" />
-      <PixelButton size="hero" className="w-full" onClick={() => void open()} disabled={busy} loading={busy}>Open {team}</PixelButton>
+      <PixelButton size="hero" className="w-full" onClick={() => void open()} disabled={busy} loading={busy}>
+        {team.length <= 24 ? `Open ${team}` : "Open the team"}
+      </PixelButton>
     </div>
   );
 }
@@ -223,7 +264,7 @@ function AlreadyMember({ invite, token }: { invite: InviteLookup; token: string 
 type Mode = "signup" | "signin";
 
 function JoinSignedOut({ invite, token }: { invite: InviteLookup; token: string }) {
-  const team = invite.team?.name ?? "the team";
+  const team = teamTitle(invite);
   const methods = useApi<Methods>("/console/auth/methods");
   const [mode, setMode] = useState<Mode>("signup");
   const [emailOpen, setEmailOpen] = useState(false);
@@ -246,10 +287,10 @@ function JoinSignedOut({ invite, token }: { invite: InviteLookup; token: string 
     }
   }
 
-  // Signed in by email with the invite in hand, the server has accepted it and says where to go; if it didn't, accept
-  // it here before going on.
+  // Signed in by email with the invite in hand, the server has accepted it and says where to go: the team, or back to
+  // this page when the invite couldn't be used (it then says why). A server that says neither gets it accepted here.
   async function finish(result: { next?: string }) {
-    if (result.next?.startsWith("/console/?joined=")) {
+    if (result.next?.startsWith("/console/?joined=") || result.next?.startsWith("/console/invite/")) {
       location.assign(result.next);
       return;
     }
@@ -259,8 +300,8 @@ function JoinSignedOut({ invite, token }: { invite: InviteLookup; token: string 
 
   return (
     <div className="flex flex-col gap-6">
-      <Lead mark={<TeamMark name={invite.team?.name} />} title={`Join ${team} on camelRun`}>
-        <p>{invitedLine(invite)} camelRun hosts AI agents that remember, and the team shares them.</p>
+      <Lead title={`Join ${team} on camelRun`}>
+        <p>{invitedLine(invite)}</p>
       </Lead>
 
       <ErrorAlert error={error || undefined} title="Sign-in didn't finish" className="mb-0" />
@@ -336,33 +377,29 @@ function JoinSignedOut({ invite, token }: { invite: InviteLookup; token: string 
 }
 
 function InviteEnded({ invite }: { invite: InviteLookup }) {
-  const signedIn = !!invite.signedIn;
   const inviter = invite.inviter?.name?.trim();
-  const ask = inviter ? `Ask ${inviter} to send a new one.` : "Ask the person who invited you to send a new one.";
-  const go = (
-    <Button size="lg" variant="outline" className="w-full" render={<a href="/console/" />}>
-      {signedIn ? "Go to camelRun" : "Sign in to camelRun"}
-    </Button>
-  );
+  const ask = `ask ${inviter ?? "the person who invited you"} for a new one.`;
+  // Signed out, /console/ is sign-in, where someone new can also make an account.
+  const go = <Button size="lg" variant="outline" className="w-full" render={<a href="/console/" />}>Go to camelRun</Button>;
   switch (invite.status) {
     case "expired":
-      return <Ended icon={<Clock />} title="This invite has expired" action={go}>Invite links work for 7 days. {ask}</Ended>;
+      return <Ended icon={<Clock />} title="This invite has expired" action={go}>Invite links work for 7 days. To join, {ask}</Ended>;
     case "revoked":
       return (
         <Ended icon={<Ban />} title="This invite link no longer works" action={go}>
-          It was cancelled, or replaced by a newer invite. Look for a newer email, or {ask.charAt(0).toLowerCase()}{ask.slice(1)}
+          A newer invite replaced it, or {inviter ?? "the person who invited you"} took it back. Look for a newer email, or {ask}
         </Ended>
       );
     case "accepted":
       return (
         <Ended icon={<CircleCheck />} title="This invite was already used" action={go}>
-          Each invite link works once. If you joined with it, sign in to open the team. If not, {ask.charAt(0).toLowerCase()}{ask.slice(1)}
+          Each invite link works once. If you joined with it, go to camelRun to open the team. If not, {ask}
         </Ended>
       );
     default:
       return (
         <Ended icon={<Link2Off />} title="This invite link doesn't work" action={go}>
-          Check that you copied the whole link. If you did, {ask.charAt(0).toLowerCase()}{ask.slice(1)}
+          Check that you copied the whole link. If you did, {ask}
         </Ended>
       );
   }

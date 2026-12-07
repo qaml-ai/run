@@ -1,11 +1,13 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { Loader2, LogOut, Pencil, RotateCw, ShieldCheck, Trash2, UserMinus, UserPlus, UserRound, Users } from "lucide-react";
+import { AlertCircle, Link2, Loader2, LogOut, RotateCw, ShieldCheck, Trash2, UserMinus, UserPlus, UserRound, Users } from "lucide-react";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Avatar, AvatarFallback, initials } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -15,16 +17,16 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { EmptyState, ErrorAlert, PageHeader } from "@/components/common";
 import { RelativeTime } from "@/components/relative-time";
 import { RowMenu, type RowMenuItem } from "@/components/row-menu";
-import { SettingsSection, SettingsSections } from "@/components/settings-section";
+import { SettingsRow, SettingsRows, SettingsSection, SettingsSections } from "@/components/settings-section";
 import { StatusBadge } from "@/components/status";
 import { CopyLinkButton, InviteDialog } from "@/components/team-invite";
-import { api, useApi, type Me } from "@/lib/api";
+import { api, useApi, type ApiToken, type Me } from "@/lib/api";
 import { revealFirstInvalid, revealSoon } from "@/lib/focus";
 import { formatDate } from "@/lib/format";
 import { useSearch } from "@/lib/router";
 import {
-  inviteExpired, joinWords, listTeams, memberDetail, memberName, removeMember, renameTeam, resendInvite, revokeInvite,
-  ROLE_LABELS, setRole, switchTeam, TEAM_NAME_MAX, TEAM_PATH, teamLabel, teamNameError,
+  inviteExpired, joinWords, listTeams, memberDetail, memberName, plural, removeMember, renameTeam, resendInvite,
+  revokeInvite, ROLE_LABELS, setRole, switchTeam, TEAM_NAME_MAX, TEAM_PATH, teamLabel, teamNameError,
   type Invite, type Member, type Team,
 } from "@/lib/team";
 
@@ -52,6 +54,9 @@ interface Confirming {
   run: () => Promise<void>;
 }
 
+// Both tables share their column widths, so Role sits in the same place in each.
+const COLUMN = { role: "w-32", third: "w-36", actions: "w-12 sm:w-40" };
+
 export function TeamPage({ me }: { me: Me }) {
   const [sending, setSending] = useState(false);
   // While an email is on its way, the list asks again every 2 seconds until it says how it went.
@@ -63,10 +68,12 @@ export function TeamPage({ me }: { me: Me }) {
   const [inviting, setInviting] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [confirming, setConfirming] = useState<Confirming>();
+  const [removing, setRemoving] = useState<Member>();
   const [peopleError, setPeopleError] = useState<string>();
   const [invitesError, setInvitesError] = useState<string>();
+  const [copied, setCopied] = useState<string>();
 
-  const admin = data?.you.role === "admin";
+  const admin = (data?.you?.role ?? me.team?.role) === "admin";
 
   // The account menu's Invite people lands here with ?invite=1: open the dialog, then drop the param.
   useEffect(() => {
@@ -107,25 +114,32 @@ export function TeamPage({ me }: { me: Me }) {
     location.assign("/console/");
   }
 
+  async function copy(invite: Invite) {
+    if (!invite.url) return;
+    await navigator.clipboard.writeText(invite.url);
+    setCopied(invite.id);
+    setTimeout(() => setCopied(current => (current === invite.id ? undefined : current)), 2000);
+  }
+
   const members = [...(data?.members ?? [])].sort(byRole);
   const admins = members.filter(member => member.role === "admin");
   const lastAdmin = admins.length <= 1;
   const solo = members.length <= 1 && (data?.invites.length ?? 0) === 0;
   const invites = [...(data?.invites ?? [])].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  const otherTeams = (me.teamCount ?? 1) > 1;
 
   function memberMenu(member: Member): RowMenuItem[] {
-    const who = memberName(member);
     if (member.you) {
       const items: RowMenuItem[] = [];
       if (admin) {
         items.push({
           label: "Make me a member",
-          description: lastAdmin ? "A team needs at least one admin." : "You'll no longer invite people or manage billing.",
+          description: lastAdmin ? "A team needs at least one admin." : "You'll no longer manage people or billing.",
           icon: <UserRound />,
           disabled: lastAdmin,
           onSelect: () => setConfirming({
             title: "Make yourself a member?",
-            description: "You'll no longer be able to invite people or manage billing. Another admin can make you an admin again.",
+            description: "You'll no longer be able to manage people or billing. Another admin can make you an admin again.",
             confirm: "Make me a member",
             run: () => attempt(() => setRole(member.accountId, "member"), setPeopleError),
           }),
@@ -139,9 +153,9 @@ export function TeamPage({ me }: { me: Me }) {
         disabled: admin && lastAdmin,
         onSelect: () => setConfirming({
           title: name ? `Leave ${name}?` : "Leave this team?",
-          description: (me.teamCount ?? 1) > 1
-            ? "You'll lose access to its agents, API keys and credit right away. To come back, an admin has to invite you again."
-            : "You'll lose access to its agents, API keys and credit right away. It's your only team, so next time you sign in you'll get a team of your own.",
+          description: otherTeams
+            ? "You'll lose access to its agents, API keys and credit right away and move to your other team. To come back, an admin has to invite you again."
+            : "You'll lose access to its agents, API keys and credit right away and be signed out. It's your only team, so the next time you sign in you'll start a team of your own.",
           confirm: "Leave team",
           run: () => leave().catch(caught => setPeopleError((caught as Error).message)),
         }),
@@ -153,13 +167,13 @@ export function TeamPage({ me }: { me: Me }) {
       member.role === "member"
         ? {
           label: "Make admin",
-          description: "They can invite people and manage billing.",
+          description: "They can manage people and billing.",
           icon: <ShieldCheck />,
           onSelect: () => void attempt(() => setRole(member.accountId, "admin"), setPeopleError),
         }
         : {
           label: "Make member",
-          description: "They can no longer invite people or manage billing.",
+          description: "They can no longer manage people or billing.",
           icon: <UserRound />,
           onSelect: () => void attempt(() => setRole(member.accountId, "member"), setPeopleError),
         },
@@ -168,18 +182,17 @@ export function TeamPage({ me }: { me: Me }) {
         description: "They lose access right away.",
         icon: <UserMinus />,
         destructive: true,
-        onSelect: () => setConfirming({
-          title: `Remove ${who}?`,
-          description: `${who} loses access to ${name ?? "the team"}'s agents, API keys and credit right away. API keys they made stay with the team and keep working.`,
-          confirm: "Remove",
-          run: () => attempt(() => removeMember(member.accountId), setPeopleError),
-        }),
+        onSelect: () => setRemoving(member),
       },
     ];
   }
 
   function inviteMenu(invite: Invite): RowMenuItem[] {
-    return [
+    const items: RowMenuItem[] = [];
+    if (invite.url && !inviteExpired(invite)) {
+      items.push({ label: "Copy link", description: "To send it yourself.", icon: <Link2 />, onSelect: () => void copy(invite) });
+    }
+    items.push(
       {
         label: "Resend invite",
         description: data?.emailEnabled ? "Emails a new link. The old one stops working." : "Makes a new link. The old one stops working.",
@@ -193,16 +206,39 @@ export function TeamPage({ me }: { me: Me }) {
         destructive: true,
         onSelect: () => void attempt(() => revokeInvite(invite.id), setInvitesError),
       },
-    ];
+    );
+    return items;
+  }
+
+  /** The one action a row needs at a glance; the rest wait in its menu. */
+  function inviteAction(invite: Invite) {
+    if (inviteExpired(invite)) {
+      return (
+        <Button size="sm" variant="outline" aria-label={`Resend the invite to ${invite.email}`}
+          onClick={() => void attempt(() => resendInvite(invite.id), setInvitesError)}>
+          Resend
+        </Button>
+      );
+    }
+    if (invite.url && (invite.emailStatus === "failed" || invite.emailStatus === "not_configured")) {
+      return <CopyLinkButton url={invite.url} label={`Copy invite link for ${invite.email}`} compact />;
+    }
+    return null;
   }
 
   const inviteButton = admin && !solo && (
     <Button onClick={() => setInviting(true)}><UserPlus data-icon="inline-start" />Invite people</Button>
   );
-  const renameButton = admin && (
-    <Button variant="outline" onClick={() => setRenaming(true)}>
-      <Pencil data-icon="inline-start" />{name ? "Rename team" : "Name team"}
-    </Button>
+
+  const nameSection = admin && (
+    <SettingsSection title="Name" description="People see it in their invite and in the account menu.">
+      <SettingsRows>
+        <SettingsRow label="Team name" action>
+          <span className={name ? "text-foreground" : undefined}>{name ?? "No name yet"}</span>
+          <Button variant="outline" onClick={() => setRenaming(true)}>{name ? "Rename" : "Name team"}</Button>
+        </SettingsRow>
+      </SettingsRows>
+    </SettingsSection>
   );
 
   return (
@@ -210,32 +246,41 @@ export function TeamPage({ me }: { me: Me }) {
       <PageHeader
         title="Team"
         info={<>
-          <p>Everyone on the team uses the same agents, API keys and credit. Admins also invite people and manage billing.</p>
+          <p>Everyone on the team uses the same agents, API keys and credit. Admins also manage people and billing.</p>
           <p>Adding people is free.</p>
         </>}
         description={name ? `The people who share ${possessive(name)} agents, API keys and credit.` : "The people who share this team's agents, API keys and credit."}
-        actions={data && (inviteButton || renameButton) && <>{renameButton}{inviteButton}</>}
+        actions={data && inviteButton}
       />
-      <ErrorAlert error={team.error} title="The team didn't load" />
       {!data ? (
-        team.error ? <Button variant="outline" onClick={() => void team.reload()}>Try again</Button> : <TeamSkeleton />
+        team.error ? (
+          <Alert variant="destructive">
+            <AlertCircle />
+            <AlertTitle>The team didn't load</AlertTitle>
+            <AlertDescription>{team.error.message}</AlertDescription>
+            <AlertAction><Button size="sm" variant="outline" onClick={() => void team.reload()}>Try again</Button></AlertAction>
+          </Alert>
+        ) : <TeamSkeleton />
       ) : solo && admin ? (
-        <>
-          <ErrorAlert error={peopleError} title="That didn't work" />
-          <EmptyState
-            icon={<Users />}
-            title="It's just you so far"
-            action={<Button onClick={() => setInviting(true)}><UserPlus data-icon="inline-start" />Invite people</Button>}
-          >
-            Invite coworkers to work with this team's agents, API keys and credit. Adding people is free.
-          </EmptyState>
-        </>
+        <SettingsSections>
+          <div className="grid gap-4">
+            <ErrorAlert error={peopleError || undefined} title="That didn't work" className="mb-0" />
+            <EmptyState
+              icon={<Users />}
+              title="It's just you so far"
+              action={<Button onClick={() => setInviting(true)}><UserPlus data-icon="inline-start" />Invite people</Button>}
+            >
+              Invite coworkers to work with this team's agents, API keys and credit. Adding people is free.
+            </EmptyState>
+          </div>
+          {nameSection}
+        </SettingsSections>
       ) : (
         <SettingsSections>
           <SettingsSection
             title="People"
             description={admin
-              ? "Admins manage people and billing. Members use everything else."
+              ? "Admins manage people and billing. Members do everything else, from agents to API keys."
               : `Admins manage people and billing. To invite someone, ask ${admins.length ? joinWords(admins.map(memberName), "or") : "an admin"}.`}
           >
             <ErrorAlert error={peopleError || undefined} title="That didn't work" className="mb-0" />
@@ -244,9 +289,9 @@ export function TeamPage({ me }: { me: Me }) {
                 <TableHeader className="hidden sm:table-header-group">
                   <TableRow className="hover:bg-transparent">
                     <TableHead>Name</TableHead>
-                    <TableHead className="w-32">Role</TableHead>
-                    <TableHead numeric className="w-32">Joined</TableHead>
-                    <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
+                    <TableHead className={COLUMN.role}>Role</TableHead>
+                    <TableHead numeric className={COLUMN.third}>Joined</TableHead>
+                    <TableHead className={COLUMN.actions}><span className="sr-only">Actions</span></TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -273,7 +318,7 @@ export function TeamPage({ me }: { me: Me }) {
                         </TableCell>
                         <TableCell className="hidden sm:table-cell">{ROLE_LABELS[member.role]}</TableCell>
                         <TableCell numeric className="text-muted-foreground hidden sm:table-cell">{formatDate(Date.parse(member.joinedAt))}</TableCell>
-                        <TableCell className="w-12 text-right">
+                        <TableCell className={`${COLUMN.actions} text-right`}>
                           {menu.length > 0 && <RowMenu label={`Actions for ${who}`} items={menu} />}
                         </TableCell>
                       </TableRow>
@@ -284,14 +329,13 @@ export function TeamPage({ me }: { me: Me }) {
             </TableFrame>
           </SettingsSection>
 
-          {invites.length > 0 && (
+          {/* Who's been invited is the admins' business: members see the people on the team. */}
+          {admin && invites.length > 0 && (
             <SettingsSection
               title="Invites"
-              description={!admin
-                ? "People who've been invited and haven't joined yet."
-                : data.emailEnabled
-                  ? "Each link works once, for 7 days. Copy one to send it yourself."
-                  : "Email isn't set up here, so copy each link and send it yourself. Each link works once, for 7 days."}
+              description={data.emailEnabled
+                ? "Each link works once, for 7 days."
+                : "Email isn't set up here, so copy each link and send it yourself. Each link works once, for 7 days."}
             >
               <ErrorAlert error={invitesError || undefined} title="That didn't work" className="mb-0" />
               <TableFrame data-slot="invites">
@@ -299,38 +343,36 @@ export function TeamPage({ me }: { me: Me }) {
                   <TableHeader className="hidden sm:table-header-group">
                     <TableRow className="hover:bg-transparent">
                       <TableHead>Email</TableHead>
-                      <TableHead className="w-32">Role</TableHead>
-                      <TableHead className="w-36">Status</TableHead>
-                      {admin && <TableHead className="w-44"><span className="sr-only">Actions</span></TableHead>}
+                      <TableHead className={COLUMN.role}>Role</TableHead>
+                      <TableHead className={COLUMN.third}>Status</TableHead>
+                      <TableHead className={COLUMN.actions}><span className="sr-only">Actions</span></TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {invites.map(invite => {
-                      const expired = inviteExpired(invite);
+                      const action = inviteAction(invite);
+                      const state = copied === invite.id
+                        ? <span className="text-foreground text-[13px]/5 whitespace-nowrap" role="status">Link copied</span>
+                        : <InviteState invite={invite} />;
                       return (
                         <TableRow key={invite.id} lines={2} data-invite={invite.email}>
                           <TableCell className="max-w-0">
                             <TableName>{invite.email}</TableName>
-                            <span className="text-muted-foreground flex min-w-0 items-center gap-1 text-[13px]/[18px]">
-                              <span className="truncate">Invited by {invite.invitedBy.name ?? "an admin"}</span>
-                              <span aria-hidden="true">·</span>
+                            <span className="text-muted-foreground block truncate text-[13px]/[18px]">
+                              <span className="sm:hidden">{ROLE_LABELS[invite.role]} · </span>
+                              <span className="max-sm:hidden">Invited by {invite.invitedBy.name ?? "an admin"} · </span>
                               <RelativeTime value={Date.parse(invite.createdAt)} />
-                              <span className="truncate sm:hidden">· {ROLE_LABELS[invite.role]}</span>
                             </span>
-                            <span className="mt-1 block sm:hidden"><InviteState invite={invite} admin={admin} /></span>
+                            <span className="mt-1 block sm:hidden">{state}</span>
                           </TableCell>
                           <TableCell className="hidden sm:table-cell">{ROLE_LABELS[invite.role]}</TableCell>
-                          <TableCell className="hidden sm:table-cell"><InviteState invite={invite} admin={admin} /></TableCell>
-                          {admin && (
-                            <TableCell className="text-right">
-                              <span className="flex items-center justify-end gap-1">
-                                {invite.url && !expired && (
-                                  <CopyLinkButton url={invite.url} label={`Copy invite link for ${invite.email}`} compact />
-                                )}
-                                <RowMenu label={`Actions for the invite to ${invite.email}`} items={inviteMenu(invite)} />
-                              </span>
-                            </TableCell>
-                          )}
+                          <TableCell className="hidden sm:table-cell">{state}</TableCell>
+                          <TableCell className="w-px text-right sm:w-40">
+                            <span className="flex items-center justify-end gap-1">
+                              {action}
+                              <RowMenu label={`Actions for the invite to ${invite.email}`} items={inviteMenu(invite)} />
+                            </span>
+                          </TableCell>
                         </TableRow>
                       );
                     })}
@@ -339,6 +381,8 @@ export function TeamPage({ me }: { me: Me }) {
               </TableFrame>
             </SettingsSection>
           )}
+
+          {nameSection}
         </SettingsSections>
       )}
 
@@ -355,6 +399,14 @@ export function TeamPage({ me }: { me: Me }) {
       )}
       {renaming && data && (
         <RenameDialog current={name ?? ""} onClose={() => setRenaming(false)} onSaved={reload} />
+      )}
+      {removing && (
+        <RemoveDialog
+          member={removing}
+          teamName={name}
+          onClose={() => setRemoving(undefined)}
+          onRemove={revokeKeys => attempt(() => removeMember(removing.accountId, { revokeKeys }), setPeopleError)}
+        />
       )}
       <AlertDialog open={!!confirming} onOpenChange={open => { if (!open) setConfirming(undefined); }}>
         <AlertDialogContent>
@@ -376,10 +428,9 @@ export function TeamPage({ me }: { me: Me }) {
 const possessive = (name: string) => (/s$/i.test(name) ? `${name}'` : `${name}'s`);
 
 /** How an invite is doing: its email's progress, or that it expired. Only a failed email needs you. */
-function InviteState({ invite, admin }: { invite: Invite; admin: boolean }) {
+function InviteState({ invite }: { invite: Invite }) {
   const muted = "text-muted-foreground text-[13px]/5 whitespace-nowrap";
   if (inviteExpired(invite)) return <span className={muted}>Expired</span>;
-  if (!admin) return <span className={muted}>Invited</span>;
   switch (invite.emailStatus) {
     case "sending":
       return <span className={`${muted} inline-flex items-center gap-1.5`}><Loader2 aria-hidden="true" className="size-3.5 animate-spin" />Sending</span>;
@@ -393,10 +444,61 @@ function InviteState({ invite, admin }: { invite: Invite; admin: boolean }) {
           <TooltipTrigger delay={150} render={<span tabIndex={0} />} className="focus-visible:ring-ring focus-visible:ring-offset-background inline-flex cursor-default outline-none focus-visible:ring-2 focus-visible:ring-offset-2">
             <StatusBadge tone="destructive">Email failed</StatusBadge>
           </TooltipTrigger>
-          <TooltipContent side="top">The email didn't reach them. Resend it, or copy the link and send it yourself.</TooltipContent>
+          <TooltipContent side="top">The email didn't reach them. Copy the link and send it yourself, or resend it from the menu.</TooltipContent>
         </Tooltip>
       );
   }
+}
+
+/**
+ * Removing someone. Keys they made stay with the team unless you delete them too; that choice shows only when they
+ * made some, named, so you know what would stop working.
+ */
+function RemoveDialog({ member, teamName, onClose, onRemove }: {
+  member: Member;
+  teamName: string | undefined;
+  onClose: () => void;
+  onRemove: (revokeKeys: boolean) => Promise<void>;
+}) {
+  const who = memberName(member);
+  const first = who.split(/\s+/)[0];
+  const tokens = useApi<{ tokens: ApiToken[] }>("/v2/tokens");
+  const theirs = (tokens.data?.tokens ?? []).filter(token => token.createdBy?.accountId === member.accountId);
+  const [revokeKeys, setRevokeKeys] = useState(false);
+  const keyNames = theirs.map(token => token.name);
+  const named = keyNames.length <= 3 ? joinWords(keyNames) : `${keyNames.slice(0, 2).join(", ")} and ${keyNames.length - 2} more`;
+
+  return (
+    <AlertDialog open onOpenChange={open => { if (!open) onClose(); }}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Remove {who}?</AlertDialogTitle>
+          <AlertDialogDescription>
+            {who} loses access to {teamName ? possessive(teamName) : "the team's"} agents, API keys and credit right away.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        {theirs.length > 0 && (
+          <label className="hover:bg-muted/50 -mx-1.5 flex cursor-pointer items-start gap-2.5 px-1.5 py-1">
+            <Checkbox className="mt-0.5" checked={revokeKeys} onCheckedChange={on => setRevokeKeys(on)} />
+            <span className="grid min-w-0 flex-1 gap-0.5">
+              <span className="text-[13px]/5 font-medium">Also delete the {plural(theirs.length, "API key")} {first} made</span>
+              <span className="text-muted-foreground text-[13px]/5">
+                {revokeKeys
+                  ? `Anything using ${theirs.length === 1 ? "it" : "them"} stops working: ${named}.`
+                  : `Left alone, ${named} ${theirs.length === 1 ? "keeps" : "keep"} working for anyone who has ${theirs.length === 1 ? "it" : "them"}.`}
+              </span>
+            </span>
+          </label>
+        )}
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" onClick={() => { void onRemove(revokeKeys); onClose(); }}>
+            {revokeKeys ? "Remove and delete keys" : "Remove"}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
 }
 
 function TeamSkeleton() {
@@ -456,7 +558,7 @@ function RenameDialog({ current, onClose, onSaved }: { current: string; onClose:
               id="team-name"
               autoFocus
               autoComplete="organization"
-              placeholder="Acme"
+              placeholder="Your company or group"
               maxLength={TEAM_NAME_MAX + 20}
               value={name}
               aria-invalid={error ? true : undefined}

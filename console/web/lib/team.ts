@@ -1,4 +1,4 @@
-import { accountLabel, api, type Me } from "@/lib/api";
+import { accountLabel, api, type ApiError, type Me } from "@/lib/api";
 
 // ---- The Teams API (GET /v2/team and friends; session-level routes under /console/auth) ----
 
@@ -18,6 +18,8 @@ export interface Member {
 
 export interface Invite {
   id: string;
+  /** Servers may say; otherwise it's worked out from `expiresAt`. Expired invites stay listed and can be resent. */
+  status?: "pending" | "expired";
   email: string;
   role: Role;
   invitedBy: { accountId: string; name: string | null };
@@ -30,7 +32,8 @@ export interface Invite {
 
 export interface Team {
   team: { id: string; name: string; createdAt: string };
-  you: { accountId: string; role: Role };
+  /** Null for a plain API key; the console always has a person. */
+  you: { accountId: string; role: Role } | null;
   members: Member[];
   invites: Invite[];
   limits: { maxMembers: number; maxPendingInvites: number };
@@ -70,14 +73,27 @@ export const TEAM_PATH = "/v2/team";
 
 export const inviteTeam = (emails: string[], role: Role) =>
   api<InviteResult>("/v2/team/invites", { method: "POST", body: { emails, role } });
+/** Removal and role changes can answer 503 `team_change_pending` while the team settles: safe to repeat, so we do. */
+async function settled<T>(work: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await work();
+    } catch (caught) {
+      if (attempt >= 2 || (caught as ApiError).code !== "team_change_pending") throw caught;
+      await new Promise(resolve => setTimeout(resolve, 800 * (attempt + 1)));
+    }
+  }
+}
+
 export const resendInvite = (id: string) =>
   api<{ invite: Invite }>(`/v2/team/invites/${encodeURIComponent(id)}/resend`, { method: "POST", body: {} });
 export const revokeInvite = (id: string) =>
   api(`/v2/team/invites/${encodeURIComponent(id)}`, { method: "DELETE" });
 export const setRole = (accountId: string, role: Role) =>
-  api<{ member: Member }>(`/v2/team/members/${encodeURIComponent(accountId)}`, { method: "PATCH", body: { role } });
-export const removeMember = (accountId: string) =>
-  api(`/v2/team/members/${encodeURIComponent(accountId)}`, { method: "DELETE" });
+  settled(() => api<{ member: Member }>(`/v2/team/members/${encodeURIComponent(accountId)}`, { method: "PATCH", body: { role } }));
+/** Removes someone (or you: leaving). `revokeKeys` also deletes the API keys they made. */
+export const removeMember = (accountId: string, options: { revokeKeys?: boolean } = {}) =>
+  settled(() => api(`/v2/team/members/${encodeURIComponent(accountId)}${options.revokeKeys ? "?revokeKeys=true" : ""}`, { method: "DELETE" }));
 export const renameTeam = (name: string) =>
   api<{ team: Team["team"] }>(TEAM_PATH, { method: "PATCH", body: { name } });
 export const listTeams = () => api<{ teams: TeamSummary[] }>("/console/auth/teams");
@@ -97,11 +113,17 @@ export const ROLE_LABELS: Record<Role, string> = { admin: "Admin", member: "Memb
 
 /** What each role can do, where someone picks one. */
 export const ROLE_DESCRIPTIONS: Record<Role, string> = {
-  member: "Uses the team's agents, API keys and credit.",
-  admin: "Also invites people and manages billing.",
+  member: "Builds and runs agents and makes API keys. Can't manage people or billing.",
+  admin: "Also invites and removes people, adds credit and changes billing settings.",
 };
 
-/** The signed-in person's role in the active team. Servers from before teams have no role: everyone was the owner. */
+/**
+ * Teams are on: `/v2/me` names the active team. Until a server turns them on it doesn't, and the console shows no team
+ * features (no Team page, no invites, no switcher).
+ */
+export const teamsOn = (me: Pick<Me, "team">) => !!me.team;
+
+/** The signed-in person's role in the active team. With teams off there's no role: the one person owns everything. */
 export const roleOf = (me: Pick<Me, "team">): Role => me.team?.role ?? "admin";
 export const isAdmin = (me: Pick<Me, "team">) => roleOf(me) === "admin";
 
@@ -111,15 +133,32 @@ export const isAdmin = (me: Pick<Me, "team">) => roleOf(me) === "admin";
 export const memberName = (member: Pick<Member, "name" | "login" | "email">) =>
   member.name?.trim() || member.login || member.email || "Someone";
 
-/** The line under a person's name: their email, else their GitHub login when the name isn't already that. */
+/**
+ * The line under a person's name: their email, else where they sign in (a GitHub account may share no email), so a
+ * bare login like "tbecker" reads as someone real.
+ */
 export const memberDetail = (member: Pick<Member, "name" | "login" | "email">) =>
-  member.email || (member.login && member.login !== memberName(member) ? `@${member.login}` : undefined);
+  member.email || (member.login
+    ? member.login !== memberName(member) ? `@${member.login} on GitHub` : "GitHub account"
+    : undefined);
 
 /**
  * The team's name for people to read, or undefined while it has none: an account made before teams is named by its
  * id (`tnt_…`), which says nothing to someone you invite.
  */
 export const teamLabel = (name: string | null | undefined) => (name ? accountLabel(name.trim()) : undefined);
+
+/**
+ * A team named after the person who made it ("Ana", from before teams had names of their own). It reads oddly
+ * beside that person's name ("Ana invited you to Ana"), so the invite dialog offers a real name first, and the
+ * invite page calls it "Ana Ruiz's team".
+ */
+export function namedAfter(teamName: string | null | undefined, personName: string | null | undefined): boolean {
+  const team = teamName?.trim().toLowerCase();
+  const person = personName?.trim().toLowerCase();
+  if (!team || !person) return false;
+  return team === person || team === person.split(/\s+/)[0] || team === person.split("@")[0];
+}
 
 /** The rules the server applies to a team name (it is shown in invite emails). */
 export const TEAM_NAME_MAX = 60;
@@ -164,7 +203,8 @@ export const plural = (count: number, one: string, many = `${one}s`) => `${count
 
 // ---- Invites ----
 
-export const inviteExpired = (invite: Pick<Invite, "expiresAt">, now = Date.now()) => Date.parse(invite.expiresAt) <= now;
+export const inviteExpired = (invite: Pick<Invite, "expiresAt" | "status">, now = Date.now()) =>
+  invite.status === "expired" || Date.parse(invite.expiresAt) <= now;
 
 const DAY = 24 * 60 * 60 * 1000;
 

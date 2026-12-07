@@ -178,6 +178,8 @@ export interface ApiToken {
   current?: boolean;
   createdAt: number;
   lastUsedAt: number | null;
+  /** Who made it, on servers with teams; null for keys from before (or made by the platform). */
+  createdBy?: { accountId: string; name: string | null } | null;
 }
 
 export interface ProviderEntry {

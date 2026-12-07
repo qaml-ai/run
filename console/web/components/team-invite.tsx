@@ -8,7 +8,7 @@ import { RadioGroup, RadioGroupCard } from "@/components/ui/radio-group";
 import { ErrorAlert } from "@/components/common";
 import { revealFirstInvalid } from "@/lib/focus";
 import {
-  inviteExpired, inviteTeam, isEmail, plural, renameTeam, resendInvite, ROLE_DESCRIPTIONS, ROLE_LABELS, splitEmails,
+  inviteExpired, inviteTeam, isEmail, namedAfter, plural, renameTeam, resendInvite, ROLE_DESCRIPTIONS, ROLE_LABELS, splitEmails,
   TEAM_NAME_MAX, teamLabel, teamNameError,
   type Invite, type InviteResult, type Role, type SkipReason, type Team,
 } from "@/lib/team";
@@ -177,14 +177,25 @@ export function inviteRoom(team: Team, now = Date.now()) {
 function roomSentence(team: Team, left: number, full: "people" | "invites") {
   if (left > 0) return `You can invite ${plural(left, "more person", "more people")} right now.`;
   return full === "people"
-    ? `The team has room for ${team.limits.maxMembers} people, counting open invites. Remove someone or revoke an invite to make room.`
-    : `A team can have ${team.limits.maxPendingInvites} open invites at once. Revoke some, or wait for people to join.`;
+    ? `A team can have ${team.limits.maxMembers} people, counting open invites. Remove someone or revoke an invite to make room.`
+    : `A team can have ${team.limits.maxPendingInvites} open invites at once. Revoke one, or wait for someone to join.`;
+}
+
+// Addresses at these say nothing about where someone works.
+const PERSONAL_MAIL = /^(gmail|googlemail|outlook|hotmail|live|msn|yahoo|ymail|icloud|me|mac|aol|proton|protonmail|pm|gmx|yandex|mail|hey|fastmail|zoho|qq|163)$/;
+
+/** A first guess at a team's name from your work address: maya@northwind.dev suggests "Northwind". */
+function nameFromEmail(email: string | null | undefined): string {
+  const label = email?.split("@")[1]?.split(".")[0] ?? "";
+  if (!label || PERSONAL_MAIL.test(label)) return "";
+  return label.charAt(0).toUpperCase() + label.slice(1);
 }
 
 /**
- * Invite people: their addresses (typed or pasted), and a role. A team still named by its id is named here first,
- * since the invite email shows it. When every invite goes out by email, the dialog closes and the new rows show their
- * progress on the page; otherwise it shows what happened to each address, with each new link to copy.
+ * Invite people: their addresses (typed or pasted), and a role. The first invite offers to name the team, since the
+ * invite email shows it, and a team without a real name (still its id, or just its founder's name) asks for one.
+ * When every invite goes out by email, the dialog closes and the new rows show their progress on the page; otherwise
+ * it shows what happened to each address, with each new link to copy.
  */
 export function InviteDialog({ team, onClose, onChanged }: {
   team: Team;
@@ -195,7 +206,12 @@ export function InviteDialog({ team, onClose, onChanged }: {
 }) {
   const fieldId = useId();
   const named = teamLabel(team.team.name);
-  const [name, setName] = useState("");
+  const you = team.members.find(member => member.you);
+  // "Ana", the founder's own name, is what teams from before names were called.
+  const yours = !!named && (namedAfter(named, you?.name) || namedAfter(named, you?.email) || namedAfter(named, you?.login));
+  const first = team.members.length <= 1 && team.invites.length === 0;
+  const naming = !named || yours || first;
+  const [name, setName] = useState(() => (named && !yours ? named : nameFromEmail(you?.email) || (named ?? "")));
   const [emails, setEmails] = useState<string[]>([]);
   const [draft, setDraft] = useState("");
   const [role, setRole] = useState<Role>("member");
@@ -211,7 +227,7 @@ export function InviteDialog({ team, onClose, onChanged }: {
   const { left, full } = inviteRoom(team);
   const email = team.emailEnabled;
 
-  const nameError = nameRefused ?? (checked && !named ? teamNameError(name) : undefined);
+  const nameError = nameRefused ?? (checked && naming ? teamNameError(name) : undefined);
   const emailsError = !checked ? undefined
     : typed.length === 0 ? "Add at least one email address."
       : bad.length ? `${bad.length === 1 ? "One address doesn't" : `${bad.length} addresses don't`} look right. Fix or remove ${bad.length === 1 ? "it" : "them"}.`
@@ -227,14 +243,14 @@ export function InviteDialog({ team, onClose, onChanged }: {
     setDraft("");
     setChecked(true);
     setNameRefused(undefined);
-    if ((!named && teamNameError(name)) || typed.length === 0 || bad.length || good > left) {
+    if ((naming && teamNameError(name)) || typed.length === 0 || bad.length || good > left) {
       revealFirstInvalid(form);
       return;
     }
     setBusy(true);
     setError(undefined);
     try {
-      if (!named) {
+      if (naming && name.trim() !== named) {
         try {
           await renameTeam(name.trim());
         } catch (caught) {
@@ -265,10 +281,17 @@ export function InviteDialog({ team, onClose, onChanged }: {
     setChecked(false);
   }
 
-  const title = named ? `Invite people to ${named}` : "Invite people";
+  const title = named && !naming ? `Invite people to ${named}` : "Invite people";
+  // Every address counts, the ones still being typed or not yet right included: they're what you'll send.
+  const count = typed.length;
   const submitLabel = email
-    ? good > 1 ? `Send ${good} invites` : "Send invite"
-    : good > 1 ? `Create ${good} links` : "Create invite link";
+    ? count > 1 ? `Send ${count} invites` : "Send invite"
+    : count > 1 ? `Create ${count} links` : "Create invite link";
+  const nameHelp = !named
+    ? "Your team doesn't have a name yet. People see it in their invite."
+    : yours
+      ? "It's named after you for now. Pick a name people will recognize in their invite."
+      : "People see this name in their invite.";
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>
@@ -286,14 +309,14 @@ export function InviteDialog({ team, onClose, onChanged }: {
               </DialogDescription>
             </DialogHeader>
             <ErrorAlert error={error} title="No one was invited" className="mb-0" />
-            {!named && (
+            {naming && (
               <div className="grid gap-2">
                 <Label htmlFor={`${fieldId}-name`}>Team name</Label>
                 <Input
                   id={`${fieldId}-name`}
-                  autoFocus
+                  autoFocus={!named || yours}
                   autoComplete="organization"
-                  placeholder="Acme"
+                  placeholder="Your company or group"
                   maxLength={TEAM_NAME_MAX + 20}
                   value={name}
                   aria-invalid={nameError ? true : undefined}
@@ -302,7 +325,7 @@ export function InviteDialog({ team, onClose, onChanged }: {
                 />
                 {nameError
                   ? <p id={`${fieldId}-name-help`} role="alert" className="text-destructive text-xs/4">{nameError}</p>
-                  : <p id={`${fieldId}-name-help`} className="text-muted-foreground text-xs/4">Your team doesn't have a name yet. People see it in their invite.</p>}
+                  : <p id={`${fieldId}-name-help`} className="text-muted-foreground text-xs/4">{nameHelp}</p>}
               </div>
             )}
             <div className="grid gap-2">
@@ -413,8 +436,8 @@ function SkippedRow({ skip, team, onChanged }: {
   const open = skip.reason === "already_invited" ? team.invites.find(invite => invite.email === skip.email) : undefined;
   const reason = skip.reason !== "limit" ? SKIPPED[skip.reason]
     : inviteRoom(team).full === "people"
-      ? `The team is full: ${team.limits.maxMembers} people, counting open invites`
-      : `Too many open invites: ${team.limits.maxPendingInvites} at once`;
+      ? `No room: a team can have ${team.limits.maxMembers} people, counting open invites`
+      : `No room: a team can have ${team.limits.maxPendingInvites} open invites at once`;
   async function resend() {
     if (!open) return;
     setState("busy");

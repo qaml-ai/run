@@ -61,12 +61,14 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   that, a 56px top bar and the nav in a left sheet.
 - **Settings** is its own place, opening on API keys (`/settings/api-keys`, `models`, `billing`, `team`, `account`, in
   that order): the sidebar swaps to its pages with "Back to console".
-- **Teams** stay quiet for a team of one: Team is a Settings page, and the account menu adds the team list (and the
-  team's name under yours) only when you're on more than one. Admins get Invite people in the account menu
-  (`settings/team?invite=1`). An invite link (`/console/invite/:token`) is a sign-in moment, in the sign-in layout,
-  signed in or not; joining lands on home with a "You joined …" notice (`?joined=<teamId>`). Members see Billing
-  but don't change it: one "Admins manage billing" note, no Add credit, no change buttons, and notices ask them to
-  ask an admin instead.
+- **Teams** show only when `/v2/me` has `team` (servers turn them on). They stay quiet for a team of one: Team is a
+  Settings page; the team's name sits under yours in the account menu when it has a name of its own (not just
+  yours, as older teams are named), and the menu lists your teams to switch only when you're on more than one.
+  Admins get Invite people in the account menu (`settings/team?invite=1`); invites are listed for admins only, each
+  row with at most one inline action (Resend when expired, Copy link when the email failed or wasn't sent). An
+  invite link (`/console/invite/:token`) is a sign-in moment, in the sign-in layout, signed in or not; joining lands
+  on home with a "You joined …" notice (`?joined=<teamId>`). Members see Billing but don't change it: one "Admins
+  manage billing" note, no Add credit, no card or change buttons, and notices ask them to ask an admin instead.
 - **Home** (`/console/`) is Get started until its three steps are done or skipped (a per-account flag in localStorage;
   `web/lib/onboarding.ts`), then Overview. `/start` always opens Get started; `?start=code` opens step 3.
 - **URLs:** an agent's tabs (`/agents/:id/runs|files|schedules|settings`, none is Chat), a repository's
