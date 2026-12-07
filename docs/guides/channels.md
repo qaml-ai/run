@@ -157,8 +157,9 @@ for await (const event of camel.channels.http(channel.id).stream({ endUser: "use
 | `workspace` | everyone in the owner's Slack workspace, or at the owner's email domain | not for Telegram or HTTP |
 | `anyone` | anyone who finds the bot | needs `access.confirm: true`: it lets strangers spend your credit |
 
-`access.approvers` may answer an agent's questions and approvals besides the person who asked. People who are not
-allowed get no answer; the event log records `access_denied`.
+`access.approvers` may answer an agent's questions and approvals, as the owner does. On a channel open beyond its
+owner, only the owner and approvers can approve (see [Approvals and questions](#approvals-and-questions)). People who
+are not allowed get no answer; the event log records `access_denied`.
 
 ## Scope: which agent answers
 
@@ -209,10 +210,27 @@ curl -H "Authorization: Bearer $CAMELRUN_API_KEY" -H 'Content-Type: application/
 ## Approvals and questions
 
 When the agent asks (`ask_human`, a tool that needs approval, an MCP elicitation), the channel shows it as buttons:
-**Approve** / **Deny**, or one button per option. Only the person whose message started the turn, the owner, or an
-`access.approvers` entry can answer; anyone else's tap is refused. A text reply works too (`yes` / `no`, or the
-answer), which is also how email answers. The answer goes through the same path as
-`POST /v2/agents/:id/inputs/:inputId`, and the card is edited to say who answered.
+**Approve** / **Deny**, or one button per option. A text reply in the thread works too (`yes` / `no`, or the
+answer). Email has no buttons: a reply answers a question, but it is not read as `yes` / `no` yet, so answer an email
+approval in the console. The answer goes through the same path as `POST /v2/agents/:id/inputs/:inputId`, and the card
+is edited to say who answered.
+
+Who can answer:
+
+- **Questions** (`ask_human`, an MCP elicitation): the person whose message started the turn, the owner, or an
+  `access.approvers` entry. This is how the agent asks the person it is talking to.
+- **Approvals** on an owner-only channel (`access.mode` `owner`, no `allow` or `approvers`): the owner, who is the
+  only one who can start a turn there.
+- **Approvals** on a channel open beyond its owner (`allowlist`, `workspace`, `anyone`, or `owner` with `allow` or
+  `approvers`): only the owner or an `access.approvers` entry. The person who started the turn is not asked: they get
+  a note that the request is waiting for approval from the team, and their taps and `yes` replies approve nothing (the
+  event log records `denied`, `not_owner_or_approver`). A customer writing to a support inbox can't approve the refund
+  their own message asked for. The owner or an approver approves in the console, with
+  `POST /v2/agents/:id/inputs/:inputId`, or on Slack and Telegram with a tap or reply in the same thread. A new
+  message from the person who asked waits until the approval is answered or expires, instead of cancelling it.
+
+Anyone else's tap is refused. On email, a sender whose message failed DMARC (or SPF and DKIM) is never taken for the
+owner or an approver.
 
 ## Proactive messages: `send_channel_message`
 

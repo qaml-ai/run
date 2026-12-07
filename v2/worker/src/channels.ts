@@ -11,6 +11,7 @@ import { buildAdapterCtx } from "./channels/ctx.ts";
 import { isSendError, type AccessMode, type ChannelScope, type RawRequest } from "./channels/contract.ts";
 import { getAdapter, isAdapterId, type AdapterId } from "./channels/registry.ts";
 import { processHttpInbound } from "./channels/http-inbound.ts";
+import { sharedBeyondOwner } from "./channels/channel-do-pure.ts";
 import { extractApiError } from "./types.ts";
 import { DEFAULT_LIMITS, EMAIL_DEFAULT_LIMITS, type ChannelAccess, type ChannelLimits, type ChannelRuntimeConfig } from "./channels/types.ts";
 
@@ -360,11 +361,6 @@ async function finishResponse(
 }
 
 // ---- #1388: a channel that answers as an existing agent ----
-
-/** True when someone besides the paired owner may write to the channel or answer its approvals. */
-function sharedBeyondOwner(access: ChannelAccess): boolean {
-  return access.mode !== "owner" || access.allow.length > 0 || access.approvers.length > 0;
-}
 
 /** `access.sharedAgent` is a boolean, and only for a channel that answers as an existing agent. */
 function checkSharedAgentField(input: ChannelCreateBody["access"], answersAsAgent: boolean): void {

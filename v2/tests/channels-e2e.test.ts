@@ -187,6 +187,10 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
   const auth = { Authorization: `Bearer ${tenant.apiKey}` };
   await json(await request("/v2/definitions/asker", "PUT", { model: "mock/echo", instructions: "Answer.", builtins: ["human"] }, auth));
   await json(await request("/v2/definitions/streamer", "PUT", { model: "azure/gpt-6.1-terra", instructions: "Stream." }, auth));
+  // `send_channel_message` stands in for a refund: a tool that waits for approval.
+  await json(await request("/v2/definitions/gated", "PUT", {
+    model: "mock/echo", instructions: "Answer.", builtins: ["human"], approvalRequired: ["send_channel_message"],
+  }, auth));
   const events = async (channelId: string) => (await json(await request(`/v2/channels/${channelId}/events?limit=500`, "GET", undefined, auth)));
 
   let updateId = 1000;
@@ -350,6 +354,114 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     await tgUpdate(streamer.id, secret, tgText(8008, 8008, "SLOW_STREAM in a DM"));
     await waitFor("final DM reply", () => sentTexts(8008).some(text => text.includes("Part five.")), 30_000);
     assert.ok(draftCalls > drafts, "sendMessageDraft streamed the DM");
+  });
+
+  await t.test("telegram: on an owner-only channel the owner approves by button and by text, as before", async () => {
+    const own = await json(await request("/v2/channels", "POST", {
+      kind: "telegram", credentials: { botToken: TG_TOKEN }, definition: "gated", access: { mode: "owner", owner: "4343" },
+    }, auth), 201);
+    const secret = callsOf("tg:setWebhook").at(-1)!.body.secret_token;
+    const cards = () => callsOf("tg:sendMessage").filter(call => String(call.body.chat_id) === "4343" && call.body.reply_markup?.inline_keyboard);
+    await tgUpdate(own.id, secret, tgText(4343, 4343, '[CALL:send_channel_message {"text":"OWNER-1 sent"}]'));
+    const card = await waitFor("approval card", () => cards()[0]);
+    const buttons = card.body.reply_markup.inline_keyboard.flat();
+    assert.deepEqual(buttons.map((b: any) => b.text), ["Approve", "Deny"]);
+    await tgUpdate(own.id, secret, {
+      callback_query: { id: "cbOwner1", data: buttons[0].callback_data, from: { id: 4343, first_name: "Owner" }, message: { message_id: 1, chat: { id: 4343, type: "private" } } },
+    });
+    await waitFor("approved by button", () => sentTexts(4343).some(text => text.includes("OWNER-1 sent")));
+    await tgUpdate(own.id, secret, tgText(4343, 4343, '[CALL:send_channel_message {"text":"OWNER-2 sent"}]'));
+    await waitFor("second approval card", () => cards().length === 2);
+    await tgUpdate(own.id, secret, tgText(4343, 4343, "yes"));
+    await waitFor("approved by text", () => sentTexts(4343).some(text => text.includes("OWNER-2 sent")));
+  });
+
+  await t.test("telegram: on a channel open to anyone the customer can't approve by button or text; an approver and the owner can", async () => {
+    const shop = await json(await request("/v2/channels", "POST", {
+      kind: "telegram", credentials: { botToken: TG_TOKEN }, definition: "gated",
+      access: { mode: "anyone", confirm: true, owner: "4242", approvers: ["9001"] },
+    }, auth), 201);
+    const secret = callsOf("tg:setWebhook").at(-1)!.body.secret_token;
+    const group = -700;
+    const customer = 3131;
+    const inGroup = () => callsOf("tg:sendMessage").filter(call => String(call.body.chat_id) === String(group));
+    const say = async (from: number, text: string) => {
+      const id = ++updateId;
+      assert.equal((await tgUpdate(shop.id, secret, tgText(group, from, `@camel_test_bot ${text}`), id)).status, 200);
+      return `tg:${id}`;
+    };
+    const press = async (from: number, data: string) => {
+      const id = `cb${++updateId}`;
+      await tgUpdate(shop.id, secret, { callback_query: { id, data, from: { id: from, first_name: `User${from}` }, message: { message_id: 1, chat: { id: group, type: "supergroup" } } } });
+      return id;
+    };
+    const acked = (id: string) => waitFor(`ack of ${id}`, () => callsOf("tg:answerCallbackQuery").find(call => call.body.callback_query_id === id));
+    const chan = shop.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const runOf = async (eventId: string) => {
+      const started = await waitFor(`run of ${eventId}`, async () => (await events(shop.id)).events.find((e: any) => e.outcome === "run_started" && e.eventId === eventId));
+      const { agents } = await json(await request(`/v2/agents?limit=200&prefix=ch_${chan}_`, "GET", undefined, auth));
+      assert.equal(agents.length, 1, "one agent for the group");
+      return { key: agents[0].key as string, runId: String(started.detail).split(":")[0]! };
+    };
+    const getRun = async (run: { key: string; runId: string }) => json(await request(`/v2/agents/${run.key}/runs/${run.runId}`, "GET", undefined, auth));
+    const pendingApproval = async (eventId: string) => {
+      const run = await runOf(eventId);
+      const record = await waitFor("input_required", async () => {
+        const out = await getRun(run);
+        return out.status === "input_required" && out.inputs.length ? out : undefined;
+      });
+      assert.equal(record.inputs[0].kind, "approval");
+      return { ...run, inputId: record.inputs[0].id as string };
+    };
+    const notes = () => inGroup().filter(call => String(call.body.text).includes("Waiting for approval from the team"));
+
+    // Questions still go to the person who asked: that is how the agent asks the customer something.
+    await say(customer, '[CALL:ask_human {"question":"Which order?","options":["A1","B2"]}]');
+    const question = await waitFor("question card", () => inGroup().find(call => call.body.reply_markup?.inline_keyboard));
+    const option = question.body.reply_markup.inline_keyboard.flat()[1];
+    const before = inGroup().length;
+    assert.equal((await acked(await press(customer, option.callback_data))).body.text, "Got it.");
+    await waitFor("the customer's answer resumed the run", () => inGroup().slice(before).some(call => String(call.body.text).includes("B2")));
+
+    // The customer asks for something that needs approval: a plain note, no buttons.
+    const first = await pendingApproval(await say(customer, '[CALL:send_channel_message {"text":"REFUND-1 issued"}]'));
+    await waitFor("waiting note", () => notes().length === 1);
+    assert.ok(!inGroup().some(call => JSON.stringify(call.body.reply_markup ?? {}).includes(first.inputId)), "no approve/deny buttons for the customer");
+
+    // A forged tap and a text "yes" from the customer approve nothing, and the approval stays open.
+    const tap = await acked(await press(customer, `inp:${first.inputId}:y`));
+    assert.equal(tap.body.text, "Only the owner or an approver can approve this.");
+    const yes = await say(customer, "yes");
+    await waitFor("the customer's yes refused", async () => (await events(shop.id)).events.find((e: any) => e.type === "input" && e.outcome === "denied" && e.eventId === yes && e.detail === "not_owner_or_approver"));
+    const queued = await runOf(yes);
+    assert.equal((await getRun(first)).status, "input_required", "the customer's message waits behind the approval instead of superseding it");
+    assert.ok(!inGroup().some(call => String(call.body.text).includes("REFUND-1 issued")), "nothing ran");
+    const log = await events(shop.id);
+    assert.ok(log.events.some((e: any) => e.type === "action" && e.outcome === "denied" && e.detail === "not_owner_or_approver"));
+    assert.ok(!log.events.some((e: any) => e.type === "input" && e.outcome === "answered" && e.detail === "approved"), "no approval was recorded");
+
+    // An approver's tap approves it; the note says who did.
+    assert.equal((await acked(await press(9001, `inp:${first.inputId}:y`))).body.text, "Got it.");
+    await waitFor("approved by an approver", () => inGroup().some(call => String(call.body.text).includes("REFUND-1 issued")));
+    await waitFor("note edited", () => callsOf("tg:editMessageText").some(call => String(call.body.chat_id) === String(group) && String(call.body.text).includes("Approved by User9001")));
+    await waitFor("the customer's queued message ran after", async () => (await getRun(queued)).status === "completed");
+
+    // The owner approves with a text reply in the thread.
+    await pendingApproval(await say(customer, '[CALL:send_channel_message {"text":"REFUND-2 issued"}]'));
+    await waitFor("second note", () => notes().length === 2);
+    await say(4242, "yes");
+    await waitFor("approved by the owner's reply", () => inGroup().some(call => String(call.body.text).includes("REFUND-2 issued")));
+
+    // And through POST /v2/agents/:id/inputs/:inputId, as from the console.
+    const third = await pendingApproval(await say(customer, '[CALL:send_channel_message {"text":"REFUND-3 issued"}]'));
+    const answered = await request(`/v2/agents/${third.key}/inputs/${third.inputId}`, "POST", { approved: true }, auth);
+    assert.ok(answered.ok, await answered.text());
+    await waitFor("approved through the API", () => inGroup().some(call => String(call.body.text).includes("REFUND-3 issued")));
+    // Once that run has ended, the request answered in the console is closed here too: a "yes" is a message again.
+    await waitFor("the run's end reached the channel", async () => (await events(shop.id)).events.some((e: any) => e.type === "turn" && e.outcome === "completed" && e.detail === third.runId));
+    const after = await say(customer, "yes");
+    await runOf(after);
+    assert.ok(!(await events(shop.id)).events.some((e: any) => e.eventId === after && (e.type === "input" || e.type === "action")));
   });
 
   // ---------------------------------------------------------------- Slack

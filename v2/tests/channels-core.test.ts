@@ -5,8 +5,8 @@ import { verifyChannelSignature, parseHttpInbound } from "../worker/src/channels
 import { createEgressFetch, EgressBlockedError } from "../worker/src/channels/egress.ts";
 import { splitMarkdown, markdownToTelegramHtml, markdownToSlackMrkdwn } from "../worker/src/channels/render.ts";
 import { CHANNEL_CONTRACT, type ChannelAdapter, type Ctx } from "../worker/src/channels/contract.ts";
-import { configChanges, framePrompt } from "../worker/src/channels/channel-do-pure.ts";
-import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "../worker/src/channels/types.ts";
+import { configChanges, framePrompt, mayAnswer, sharedBeyondOwner } from "../worker/src/channels/channel-do-pure.ts";
+import { DEFAULT_LIMITS, type ChannelAccess, type ChannelRuntimeConfig } from "../worker/src/channels/types.ts";
 
 const TG_TOKEN = "123456:AAbbCCddEEffGGhhIIjjKKllMMnnOOppQQ";
 const SLACK_TOKEN = "xoxb-1111-2222-abcdefghijkl";
@@ -138,5 +138,56 @@ describe("channel config log", () => {
       limits: { proactivePerDay: 100, perChannelPerDay: 1000, perSenderPerDay: 200, perSenderPerMinute: 10 },
       settings: { nested: [{ b: 2, a: 1 }] }, account: { id: "new" }, createdAt: 100,
     }), []);
+  });
+});
+
+describe("who may answer an agent's question or approval", () => {
+  const sender = (id: string, extra: { handle?: string; verified?: boolean } = {}) => ({ id, verified: true, ...extra });
+  const approval = (asker: string) => ({ asker, kind: "approval" });
+  const question = (asker: string) => ({ asker, kind: "question" });
+  const shared: ChannelAccess[] = [
+    { mode: "anyone", owner: "1", allow: [], approvers: ["9", "@lead"] },
+    { mode: "workspace", owner: "1", allow: [], approvers: ["9", "@lead"] },
+    { mode: "allowlist", owner: "1", allow: ["5"], approvers: ["9", "@lead"] },
+    { mode: "owner", owner: "1", allow: ["5"], approvers: ["9", "@lead"] },
+  ];
+
+  it("on a channel shared beyond its owner, the asker answers questions but never approvals", () => {
+    for (const access of shared) {
+      assert.equal(sharedBeyondOwner(access), true, access.mode);
+      assert.equal(mayAnswer(access, approval("5"), sender("5")), false, `${access.mode}: the asker can't approve`);
+      assert.equal(mayAnswer(access, question("5"), sender("5")), true, `${access.mode}: the asker answers questions`);
+      assert.equal(mayAnswer(access, question("5"), sender("6")), false, `${access.mode}: someone else can't answer`);
+      assert.equal(mayAnswer(access, approval("5"), sender("6")), false, `${access.mode}: someone else can't approve`);
+    }
+  });
+
+  it("the owner and approvers answer both, by id or handle, and only as a verified sender", () => {
+    for (const access of shared) {
+      for (const who of [sender("1"), sender("9"), sender("77", { handle: "@Lead" })]) {
+        assert.equal(mayAnswer(access, approval("5"), who), true, `${access.mode}: ${who.id} approves`);
+        assert.equal(mayAnswer(access, question("5"), who), true, `${access.mode}: ${who.id} answers`);
+      }
+      // An approver who is also the asker still approves.
+      assert.equal(mayAnswer(access, approval("9"), sender("9")), true);
+    }
+    // Email: an unverified From can name anyone, so it is never the owner or an approver.
+    const inbox: ChannelAccess = { mode: "anyone", owner: "owner@shop.example", allow: [], approvers: ["lead@shop.example"] };
+    assert.equal(mayAnswer(inbox, approval("buyer@mail.example"), sender("Owner@Shop.example")), true, "the owner, any case");
+    assert.equal(mayAnswer(inbox, approval("buyer@mail.example"), sender("owner@shop.example", { verified: false })), false);
+    assert.equal(mayAnswer(inbox, approval("buyer@mail.example"), sender("lead@shop.example", { verified: false })), false);
+    assert.equal(mayAnswer(inbox, approval("buyer@mail.example"), sender("buyer@mail.example")), false);
+    assert.equal(mayAnswer(inbox, question("buyer@mail.example"), sender("buyer@mail.example", { verified: false })), true);
+  });
+
+  it("an owner-only channel is unchanged: the asker answers questions and approvals", () => {
+    const only: ChannelAccess = { mode: "owner", owner: "1", allow: [], approvers: [] };
+    assert.equal(sharedBeyondOwner(only), false);
+    for (const input of [approval("1"), question("1")]) {
+      assert.equal(mayAnswer(only, input, sender("1")), true);
+      assert.equal(mayAnswer(only, input, sender("2")), false);
+    }
+    // A turn started before the owner re-paired stays its asker's to answer, as before.
+    assert.equal(mayAnswer({ ...only, owner: "3" }, approval("1"), sender("1")), true);
   });
 });
