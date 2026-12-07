@@ -66,13 +66,14 @@ turns them off like the other auth counters. A refusal is `429 auth_rate_limited
 
 | Bucket | Limit |
 |---|---|
-| Verification sends, per account (signup's send counts) | 1 per minute, 5 per hour, 10 per day |
+| Verification sends, per normalized address (signup's send counts; signed in or out) | 1 per minute, 5 per hour, 10 per day |
 | Reset requests, per normalized address (counted whether or not an account exists) | 1 per minute, 5 per hour, 10 per day |
 | Verification resends and reset requests, per IP (IPv6 /64) | 20 per hour |
 | Token redemption (verify, reset check, reset), per IP | 60 per 15 minutes |
 | All account emails, global | 1,000 per rolling day, silent (§2) |
 
-Reset requests also need Turnstile (action `password_reset`) when it is configured. Address buckets count requests,
+Reset requests and signed-out resends also need Turnstile (actions `password_reset`, `verify_resend`) when it is
+configured. Every 429 body carries `retryAfterSeconds`. Address buckets count requests,
 not accounts, so a 429 says nothing about whether an account exists.
 
 ## 4. Endpoints
@@ -84,12 +85,12 @@ origin, like the other auth routes. All answers are `no-store`. Ingress calls ad
 
 | Route | Answer |
 |---|---|
-| `GET /console/auth/email` (signed in) | `{ email, method, verified, canSend }`. OAuth sessions answer `verified: true` without a directory call |
-| `POST /console/auth/email/verify/resend` (signed in, live key) | 202 `{ sent: true, email }`; 409 `email_already_verified`; 429; 503 `account_email_unavailable` |
-| `POST /console/auth/email/verify` `{ token }` | 200 `{ status, email?, signedIn, sameAccount }`, `status` one of `verified`, `already_verified`, `expired`, `replaced`, `invalid` |
+| `GET /console/auth/email` (signed in) | `{ email, method, verified, canSend, sentAt }` (`sentAt`: when the newest verify link was sent, or null). OAuth sessions answer `verified: true` without a directory call |
+| `POST /console/auth/email/verify/resend` | Signed in (live key): 202 `{ sent: true, email }`; 409 `email_already_verified`. Signed out, `{ email, turnstileToken? }`: 202 `{ sent: true }` for every well-formed address, sent only to an unverified password account. Both: 429; 503 `account_email_unavailable` |
+| `POST /console/auth/email/verify` `{ token }` | 200 `{ status, email?, signedIn, sameAccount, joined?, inviteError?, next? }`, `status` one of `verified`, `already_verified`, `expired`, `replaced`, `invalid`. `joined: { teamId, teamName }` sets the session cookie and `next` (§6) |
 | `POST /console/auth/password/forgot` `{ email, turnstileToken? }` | 202 `{ ok: true }` for every well-formed address; 400 bad address; 403 challenge; 429 |
 | `POST /console/auth/password/reset/check` `{ token }` | 200 `{ status: "valid", email, expiresAt }` or `{ status }` with `expired`, `used`, `replaced`, `invalid` |
-| `POST /console/auth/password/reset` `{ token, password }` | 200 `{ ok: true, next }` and the session cookie; 400 `invalid_password`; 410/404 with the check statuses |
+| `POST /console/auth/password/reset` `{ token, password }` | 200 `{ ok: true, next }` and the session cookie; 400 `invalid_password`; 410 `reset_link_expired`, `reset_link_used` or `reset_link_replaced`; 404 `reset_link_invalid` |
 
 - A used or expired verify link for an account that is now verified answers `already_verified`.
 - `GET /console/auth/methods` gains `passwordReset`.
@@ -138,6 +139,21 @@ deleted: the next console request gets 401 and ingress clears the cookie.
   provider bindings stay authoritative, so an account split before verification stays split.
 - **Team invite Reply-To**: the invite email job passes `inviterEmail` (and Reply-To) only for a verified inviter.
   One condition in the Teams code, added at rebase (Teams design §14.6).
+- **Team invites need a verified address** (Teams spec §2, 2026-12-07). A password signup through an invite gets no
+  session (`{ next, pendingVerification: true }`) until it verifies, and sign-in answers 403
+  `team_invite_email_unverified`. So:
+  - The signup hook also covers the invite path, and that verification email names the team (template input
+    `teamName`, read through the directory's `pendingPasswordInviteToken(accountId)` and the invite lookup).
+  - After the directory records the verified address, verify calls Teams' `acceptPendingInviteOnVerified(env,
+    accountId)` (`v2/worker/src/console-teams.ts`). `joined` carries a member `session`: ingress issues the cookie and
+    answers `next: /console/?joined=<teamId>`. `none` is the normal answer. `expired`, `revoked`, `accepted` and
+    `not_found` answer `verified` with `inviteError`, and the page explains that the invite needs renewing.
+  - People with a pending invite can't sign in to ask for another link, so resend also works signed out, by address
+    (rate limited and enumeration-safe like forgot password).
+- **One reader for "verified"**: `console_accounts.email_verified` equal to the normalized `email` on a password
+  account. Teams reads it in `accountEmailProofs` (`v2/worker/src/tenant/accounts.ts`); after the rebase this module
+  reads through that function too, and only `markAccountEmailVerified` in `v2/worker/src/tenant/account-email.ts`
+  writes the two columns.
 
 ## 7. Skew and rollout
 
