@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -64,18 +65,15 @@ test("a superseded parked run never wedges the runs after it", { timeout: 300_00
 
   const OPTS = { actor: "user_1", spendLimitUsd: 5 };
 
-  async function park(name: string, compact = false, codemode = false) {
+  async function park(name: string, compact = false) {
     const agent = await camel.agents.upsert(name, {
       model: "mock/default",
-      builtins: codemode ? ["codemode", "human"] : ["human"],
+      builtins: ["human"],
       ...(compact ? { compactOnIdle: { enabled: true, idleSeconds: 1, minTokens: 0 } } : {}),
     });
     // History before the question, so an idle compaction has something to summarize.
     assert.equal((await agent.run("Earlier message", OPTS)).status, "completed");
-    const ask = codemode
-      ? `Ask first [CALL:codemode ${JSON.stringify({ code: 'return await tools.ask_human({ question: "Proceed?" });' })}]`
-      : `Ask first [CALL:ask_human {"question":"Proceed?"}]`;
-    const paused = await agent.run(ask, OPTS);
+    const paused = await agent.run(`Ask first [CALL:ask_human {"question":"Proceed?"}]`, OPTS);
     assert.equal(paused.status, "input_required");
     return { agent, paused };
   }
@@ -148,20 +146,12 @@ test("a superseded parked run never wedges the runs after it", { timeout: 300_00
     await allEnd(agent, paused.id, await supersedeAndFollow(agent));
   });
 
-  await t.test("asked from inside codemode", async () => {
-    const { agent, paused } = await park("codemode", false, true);
-    await allEnd(agent, paused.id, await supersedeAndFollow(agent));
-  });
-
-  await t.test("asked from inside codemode, after an eviction while parked", async () => {
-    const { agent, paused } = await park("codemode-evicted", false, true);
-    await control(agent.id, "crash");
-    await allEnd(agent, paused.id, await supersedeAndFollow(agent));
-  });
-
-  await t.test("asked from inside codemode, with an eviction right after the supersede", async () => {
-    const { agent, paused } = await park("codemode-evicted-after", false, true);
-    await allEnd(agent, paused.id, await supersedeAndFollow(agent, () => control(agent.id, "crash")));
+  await t.test("a codemode script cannot call ask_human (model-only until codemode can park)", async () => {
+    const agent = await camel.agents.upsert("codemode-ask", { model: "mock/default", builtins: ["codemode", "human"] });
+    const code = 'try { await tools.ask_human({ question: "Proceed?" }); return "asked"; } catch (e) { return "refused"; }';
+    const run = await agent.run(`Ask [CALL:codemode ${JSON.stringify({ code })}]`, OPTS);
+    assert.equal(run.status, "completed", JSON.stringify(run.error));
+    assert.equal(run.inputs.length, 0, "no question was asked from the script");
   });
 
   await t.test("the superseding run asks again while the next message waits behind it", async () => {
@@ -225,7 +215,7 @@ test("a superseded parked run never wedges the runs after it", { timeout: 300_00
     assert.equal((await agent.getRun(paused.id)).status, "input_required");
   });
 
-  await t.test("a run that stops making progress is failed so the queue moves", async () => {
+  await t.test("a hung model call is failed with run_stalled and the queue moves", async () => {
     const agent = await camel.agents.upsert("stalled", { model: "mock/default", builtins: [] });
     const slow = await agent.submit("Slow [DELAY:8000]", OPTS);
     await delay(500);
@@ -247,6 +237,33 @@ test("a superseded parked run never wedges the runs after it", { timeout: 300_00
     const res = await fetch(`${baseUrl}/test-wake/${agent.id}/unstick?aheadMs=0`);
     assert.equal(await res.json(), null);
     await ends(agent, slow.id);
+    await ends(agent, next.id);
+  });
+
+  await t.test("a hung codemode execute is failed with run_stalled and the queue moves", async () => {
+    // A webhook tool that never answers: the script's nested call, and so its execute, hangs.
+    const held: ServerResponse[] = [];
+    const hook = createServer((_req, res) => { held.push(res); });
+    await new Promise<void>((resolve) => hook.listen(0, "127.0.0.1", resolve));
+    t.after(() => { for (const res of held) res.destroy(); hook.closeAllConnections(); hook.close(); });
+    const port = (hook.address() as { port: number }).port;
+    const agent = await camel.agents.upsert("hung-execute", {
+      model: "mock/default",
+      builtins: ["codemode"],
+      tools: [{ name: "slow_hook", description: "Never answers", url: `http://127.0.0.1:${port}/hook`, parameters: { type: "object", properties: {} } }],
+    });
+    const code = "return await tools.slow_hook({});";
+    const hung = await agent.submit(`Hang [CALL:codemode ${JSON.stringify({ code })}]`, OPTS);
+    const deadline = Date.now() + 10_000;
+    while (held.length === 0 && Date.now() < deadline) await delay(50);
+    assert.equal(held.length, 1, "the script's nested call reached the hook");
+    assert.equal((await agent.getRun(hung.id)).status, "running");
+    const next = await agent.submit("Next message", OPTS);
+    const res = await fetch(`${baseUrl}/test-wake/${agent.id}/unstick?aheadMs=${2 * 60 * 60_000}`);
+    assert.equal(await res.json(), hung.id);
+    const failed = await agent.getRun(hung.id);
+    assert.equal(failed.status, "failed");
+    assert.equal((failed.error as { code?: string } | undefined)?.code, "run_stalled");
     await ends(agent, next.id);
   });
 });

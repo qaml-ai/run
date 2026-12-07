@@ -1003,18 +1003,19 @@ export function reportStalledRuns(t: Agent, now: number): void {
 }
 
 /**
- * A run with no progress for this long, while a message waits behind it for as long, is failed (`run_stalled`) so the
- * queue moves. Longer than any wait a healthy run has without an event, an entry or a task update.
+ * A running run with no progress for this long is failed (`run_stalled`). Above every bounded wait a healthy run has
+ * without an event, an entry or a task update: a command's lease (19.5 min), a codemode script (15 min). Parked waits
+ * (delegation, webhooks, client tools) and questions are never counted as stalled.
  */
-export const STALLED_RUN_FAIL_AFTER_MS = 60 * 60_000;
+export const STALLED_RUN_FAIL_AFTER_MS = 25 * 60_000;
 
 /**
- * Backstop for a queue that stopped moving, run by the periodic tick. Each case ends in a drain or an error on the run,
- * never in a silent skip:
+ * Backstop for runs and queues that stopped moving, run by the periodic tick. Each case ends in a drain or an error on
+ * the run, never in a silent skip:
  * - a question with a queued message that supersedes it: the drain supersedes it (`queuedRunSupersedingInput`);
  * - this isolate's active run id names a run that is no longer open: the id is cleared and the queue drains;
- * - the oldest open run has made no progress for `STALLED_RUN_FAIL_AFTER_MS` (no event, no pi write, no parked wait)
- *   while a queued message waited as long: it fails with `run_stalled`, pi's work for it is aborted, and the queue drains.
+ * - the oldest running run made no progress for `STALLED_RUN_FAIL_AFTER_MS`: it fails with `run_stalled`, pi's work for
+ *   it is aborted, and the queue drains (production, Dec 2026: runs that started and never ended, across deploys).
  * Returns the run it failed, if any.
  */
 export async function unstickRunQueue(t: Agent, now: number): Promise<string | null> {
@@ -1029,47 +1030,34 @@ export async function unstickRunQueue(t: Agent, now: number): Promise<string | n
       t.activeRunId = null;
     }
   }
-  const oldestQueued = sql
-    .exec<{ id: string; started_at: number }>("SELECT id, started_at FROM runs WHERE status = 'queued' ORDER BY started_at LIMIT 1")
-    .toArray()[0];
-  if (!oldestQueued) return null;
   if (queuedRunSupersedingInput(t)) {
     t.ctx.waitUntil(t.drainRunQueue());
     return null;
   }
-  if (now - oldestQueued.started_at < STALLED_RUN_FAIL_AFTER_MS) return null;
-  // A question another actor must answer holds the queue by design (`supersedeInputs: false`, other actors).
-  if (sql.exec("SELECT 1 FROM runs WHERE status = 'input_required' AND batched_into IS NULL LIMIT 1").toArray().length > 0) return null;
   const running = sql
     .exec<{ id: string; status: string; started_at: number }>(
       "SELECT id, status, started_at FROM runs WHERE status = 'running' AND batched_into IS NULL ORDER BY started_at LIMIT 1",
     )
     .toArray()[0];
-  if (!running) {
-    // Nothing open, yet the queue waited this long: start it.
-    t.ctx.waitUntil(t.drainRunQueue());
-    return null;
-  }
+  if (!running || now - running.started_at < STALLED_RUN_FAIL_AFTER_MS) return null;
   if (parkedWaitsExist(t) && sql.exec("SELECT 1 FROM parked_waits WHERE run_id = ?1 AND until_at > ?2 LIMIT 1", running.id, now - PARK_WATCH_GRACE_MS).toArray().length > 0) {
     return null;
   }
   const lastProgressAt = runLastProgressAt(t, running, now, () => readPiProgressAtSql(t));
   if (now - lastProgressAt < STALLED_RUN_FAIL_AFTER_MS) return null;
+  const fields = { agentId: t.readConfigOrNull()?.id, runId: running.id, noProgressMs: now - lastProgressAt };
+  // Aborting ends every open run; an open question beside it (another actor's) is left to its answer, and reported.
+  if (sql.exec("SELECT 1 FROM runs WHERE status = 'input_required' AND batched_into IS NULL LIMIT 1").toArray().length > 0) {
+    console.error({ message: "Stalled run left open beside a question", event: "run_queue_stuck", reason: "stalled_run_beside_question", ...fields });
+    return null;
+  }
   const minutes = Math.round((now - lastProgressAt) / 60_000);
-  console.error({
-    message: "Stalled run failed so the queue can move",
-    event: "run_queue_unstuck",
-    reason: "stalled_run",
-    agentId: t.readConfigOrNull()?.id,
-    runId: running.id,
-    queuedRunId: oldestQueued.id,
-    noProgressMs: now - lastProgressAt,
-  });
+  console.error({ message: "Stalled run failed so the agent can move on", event: "run_queue_unstuck", reason: "stalled_run", ...fields });
   await abortRuns(t, {
     keepQueued: true,
     failWith: {
       code: "run_stalled",
-      message: `The run made no progress for ${minutes} minutes while newer messages waited, so it was stopped and they run now.`,
+      message: `The run made no progress for ${minutes} minutes and was stopped. Send the message again to retry.`,
     },
   });
   return running.id;

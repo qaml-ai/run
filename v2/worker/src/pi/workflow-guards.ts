@@ -4,8 +4,8 @@ import { ApiError, type AgentConfig, type CustomToolSpec } from "../types.ts";
 
 /**
  * Tools directly callable by the model (`callers: ["model", "tools"]`).
- * Note: `{ kind: "sleep" }` parking tools (`delegate`, `wait_agent`, `ask_human`, and parking custom tools) stay
- * directly callable until `@earendil-works/pi-durable` ships park-on-wait inside `codemode`; `spawn_agent` and
+ * Note: `{ kind: "sleep" }` parking tools (`delegate`, `wait_agent`, and parking custom tools) stay directly callable;
+ * `ask_human` is model-only (`MODEL_ONLY_PARKING_TOOL_NAMES`) until codemode can park and resume; `spawn_agent` and
  * `send_message` remain codemode-only.
  */
 export const DIRECT_MODEL_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -31,6 +31,15 @@ export function isParkingCustomTool(spec: Pick<CustomToolSpec, "url" | "async" |
  * (`callers: ["tools"]`), while direct tools keep both `"model"` and `"tools"` so they remain callable either directly
  * or inside `codemode` scripts.
  */
+/**
+ * `ask_human` is the model's only, never a codemode script's. TEMPORARY until codemode can park and resume: a question
+ * asked from a script parks inside the script's execute, where the person's client does not show it as a question,
+ * and since codemode became the default (Dec 7 2026) runs asked from scripts and never ended. camelAI's own ask tool
+ * is already model-only (`agent-runtime/exposure: direct`). `delegate`, `wait_agent` and parking custom tools keep
+ * their nested-call flows (`codemode-first-tools.test.ts`), whose results arrive without a person in the loop.
+ */
+export const MODEL_ONLY_PARKING_TOOL_NAMES: ReadonlySet<string> = new Set(["ask_human"]);
+
 export function applyCodemodeCallers(ext: Extension, extraDirectToolNames?: ReadonlySet<string>): Extension {
   if (!ext.tools?.length) return ext;
   return {
@@ -43,8 +52,9 @@ export function applyCodemodeCallers(ext: Extension, extraDirectToolNames?: Read
       ) {
         return tool;
       }
-      const callers: readonly ("model" | "tools")[] =
-        DIRECT_MODEL_TOOL_NAMES.has(tool.name) || extraDirectToolNames?.has(tool.name)
+      const callers: readonly ("model" | "tools")[] = MODEL_ONLY_PARKING_TOOL_NAMES.has(tool.name)
+        ? ["model"]
+        : DIRECT_MODEL_TOOL_NAMES.has(tool.name) || extraDirectToolNames?.has(tool.name)
           ? ["model", "tools"]
           : ["tools"];
       return { ...tool, callers: [...callers] } as ToolRegistration;

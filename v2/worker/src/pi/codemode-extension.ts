@@ -21,8 +21,11 @@ import type { Env } from "../types.ts";
 
 export const DEFAULT_CODEMODE_INTERRUPT_BUDGET = 500_000;
 export const DEFAULT_CODEMODE_MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
-/** No default wall-clock timeout: QuickJS CPU and RAM are bounded above and nested tools enforce their own limits. */
-export const DEFAULT_CODEMODE_TIMEOUT_MS = Number.POSITIVE_INFINITY;
+/**
+ * A script's wall-clock cap when its `// @options` sets none: the 15-minute maximum a script may ask for. Unlimited
+ * before Dec 7 2026, when a script left waiting kept its remote execute, its sandbox and the agent awake for hours.
+ */
+export const DEFAULT_CODEMODE_TIMEOUT_MS = 15 * 60_000;
 
 export interface CamelRunCodemodeOptions {
   /** Worker env carrying the `CODEMODE_SANDBOX` cross-worker Durable Object binding. */
@@ -36,7 +39,7 @@ export interface CamelRunCodemodeOptions {
   remote?: () => CodemodeRemote;
   /** Interrupt polls budget per script execution (default 500,000). */
   interruptBudget?: number;
-  /** Maximum execution wall-clock timeout in milliseconds (default unlimited unless set via @options). */
+  /** Maximum execution wall-clock timeout in milliseconds (default `DEFAULT_CODEMODE_TIMEOUT_MS`, 15 min). */
   timeoutMs?: number;
   /** Maximum QuickJS heap memory in bytes (default 32 MiB). */
   memoryLimitBytes?: number;
