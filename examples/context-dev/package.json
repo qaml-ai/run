@@ -1,0 +1,8 @@
+{
+  "name": "camelrun-context-dev-example",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "tsx research.ts" },
+  "dependencies": { "@camelai/run": "^2.0.1" },
+  "devDependencies": { "tsx": "^4.23.15" }
+}
