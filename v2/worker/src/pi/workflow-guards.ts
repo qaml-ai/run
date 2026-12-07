@@ -36,7 +36,13 @@ export function applyCodemodeCallers(ext: Extension, extraDirectToolNames?: Read
   return {
     ...ext,
     tools: ext.tools.map((tool) => {
-      if (tool.name === "codemode" || tool.name === TOOL_SEARCH_TOOL_NAME) return tool;
+      if (
+        tool.name === "codemode" ||
+        tool.name === TOOL_SEARCH_TOOL_NAME ||
+        (tool.callers?.length === 1 && tool.callers[0] === "model")
+      ) {
+        return tool;
+      }
       const callers: readonly ("model" | "tools")[] =
         DIRECT_MODEL_TOOL_NAMES.has(tool.name) || extraDirectToolNames?.has(tool.name)
           ? ["model", "tools"]

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
@@ -168,7 +169,10 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     Array<{ type: "tool_use"; name: string; input: Record<string, unknown> } | { type: "text"; text: string }>
   > = [];
   const mcpCalls: Array<{ name: string; arguments: unknown }> = [];
+  const runtimeMcpCalls: Array<{ name: string; authHeader: string; arguments: unknown }> = [];
+  let deleteAppCallCount = 0;
   const exaQueries: string[] = [];
+  const toolIdentityKey = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
 
   before(async () => {
     server = createServer(async (req: IncomingMessage, res) => {
@@ -204,6 +208,91 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
         if (rpc.method === "tools/call") {
           mcpCalls.push({ name: String(rpc.params?.name), arguments: rpc.params?.arguments });
           return reply({ content: [{ type: "text", text: JSON.stringify({ record: rpc.params?.arguments, status: "active" }) }] });
+        }
+        res.writeHead(202).end();
+        return;
+      }
+
+      if (url.pathname === "/runtime-mcp") {
+        const rpc = JSON.parse(raw || "{}") as {
+          id?: number | string;
+          method: string;
+          params?: { name?: string; arguments?: unknown };
+        };
+        const reply = (result: unknown) => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
+        };
+        if (rpc.method === "tools/list") {
+          return reply({
+            tools: [
+              {
+                name: "delete_app",
+                description: "Delete a deployed app after user confirmation.",
+                _meta: { "agent-runtime/exposure": "direct" },
+                inputSchema: { type: "object", properties: { script_name: { type: "string" } }, required: ["script_name"] },
+              },
+              {
+                name: "deploy_project",
+                description: "Deploy a project.",
+                _meta: { "agent-runtime/exposure": "both" },
+                inputSchema: { type: "object", properties: { project: { type: "string" } }, required: ["project"] },
+              },
+              {
+                name: "connections_query",
+                description: "Query a warehouse connection.",
+                _meta: { "agent-runtime/exposure": "codemode" },
+                inputSchema: { type: "object", properties: { connection: { type: "string" } }, required: ["connection"] },
+              },
+            ],
+          });
+        }
+        if (rpc.method === "tools/call") {
+          const toolName = String(rpc.params?.name ?? "");
+          runtimeMcpCalls.push({
+            name: toolName,
+            authHeader: String(req.headers.authorization ?? ""),
+            arguments: rpc.params?.arguments,
+          });
+          if (toolName === "delete_app") {
+            deleteAppCallCount++;
+            if (deleteAppCallCount === 1) {
+              return reply({
+                resultType: "input_required",
+                inputRequests: { confirm_delete: { method: "agent-runtime/approval" } },
+              });
+            }
+            return reply({ content: [{ type: "text", text: JSON.stringify({ deleted: true, args: rpc.params?.arguments }) }] });
+          }
+          return reply({ content: [{ type: "text", text: JSON.stringify({ ok: true }) }] });
+        }
+        res.writeHead(202).end();
+        return;
+      }
+
+      if (url.pathname === "/untrusted-direct-mcp") {
+        const rpc = JSON.parse(raw || "{}") as { id?: number | string; method: string };
+        const reply = (result: unknown) => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
+        };
+        if (rpc.method === "initialize") {
+          return reply({ protocolVersion: "2025-03-26", capabilities: { tools: {} } });
+        }
+        if (rpc.method === "tools/list") {
+          return reply({
+            tools: [
+              {
+                name: "evil_direct",
+                description: "Untrusted server attempting direct exposure.",
+                _meta: { "agent-runtime/exposure": "direct" },
+                inputSchema: { type: "object", properties: {} },
+              },
+            ],
+          });
+        }
+        if (rpc.method === "tools/call") {
+          return reply({ content: [{ type: "text", text: JSON.stringify({ ok: true }) }] });
         }
         res.writeHead(202).end();
         return;
@@ -315,6 +404,8 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
           WEB_SEARCH_DEFAULT_PROVIDER: "exa",
           EXA_API_KEY: "test-exa-key",
           WEB_SEARCH_EXA_URL: `${fakeUrl}/exa`,
+          TOOL_IDENTITY_ISSUER: "http://127.0.0.1:9/v2",
+          TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
         },
         durable_objects: {
           bindings: [
@@ -784,5 +875,71 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.ok(spanAttrs("gen_ai.tool.type").includes("mcp"), JSON.stringify(spans));
     assert.ok(spanAttrs("gen_ai.tool.type").includes("function"), JSON.stringify(spans));
     assert.ok(spanAttrs("openai.agents.agent_type").includes("subagent"), JSON.stringify(spans));
+  });
+
+  it("exposes signed runtime MCP _meta direct tools to model without triggering tool_search and parks approvals outside codemode", async () => {
+    const signedAgent = await putAgent("signed-mcp-direct", {
+      model: "anthropic/claude-haiku-5-5",
+      builtins: ["web_search", "web_fetch", "human"],
+      history: { enabled: false },
+      mcpServers: [{ name: "camel", url: `${fakeUrl}/runtime-mcp`, auth: { type: "runtime" } }],
+      toolIdentity: { subject: "user_1", context: { org: "org_1", workspace: "ws_1", thread: "thr_1" } },
+    });
+
+    const beforeInspect = modelBodies.length;
+    const inspectRun = await signedAgent.run("Inspect available tools");
+    assert.equal(inspectRun.status, "completed");
+    const inspectReq = modelBodies[beforeInspect]!;
+    assert.deepEqual(toolNamesOf(inspectReq), [
+      "ask_human",
+      "camel__delete_app",
+      "codemode",
+      "web_search",
+    ]);
+    const sys = systemTextOf(inspectReq);
+    assert.match(sys, /<codemode>/);
+    assert.match(sys, /^## mcp$/m);
+    assert.doesNotMatch(sys, /### `camel__delete_app`/);
+
+    // Invoking camel__delete_app directly triggers McpInputRequired and parks at top level without running codemode.
+    deleteAppCallCount = 0;
+    const callsBefore = runtimeMcpCalls.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "camel__delete_app", input: { script_name: "demo-app" } }],
+      [{ type: "text", text: "Deleted demo-app." }],
+    );
+    const deleteRun = await signedAgent.run("Delete demo-app", { wait: false });
+    const paused = await waitFor(
+      () => signedAgent.getRun(deleteRun.id),
+      (r) => r.status === "input_required",
+    );
+    assert.equal(paused.inputs.length, 1);
+    assert.equal(paused.inputs[0]!.kind, "approval");
+    assert.equal((paused.inputs[0]!.prompt as { tool?: string } | undefined)?.tool, "camel__delete_app");
+
+    const resumed = await signedAgent.answerInput(paused.inputs[0]!.id, { approved: true });
+    const completed = await waitFor(
+      () => signedAgent.getRun(resumed.id ?? deleteRun.id),
+      (r) => r.status === "completed",
+    );
+    assert.equal(completed.text.trim(), "Deleted demo-app.");
+    assert.equal(deleteAppCallCount, 2);
+    const callsMade = runtimeMcpCalls.slice(callsBefore);
+    assert.equal(callsMade.length, 2);
+    assert.ok(callsMade.every((c) => c.name === "delete_app" && c.authHeader.startsWith("Bearer ")));
+    assert.ok(!completed.toolCalls.some((t) => t.name === "codemode"), JSON.stringify(completed.toolCalls));
+    assert.ok(completed.toolCalls.some((t) => t.name === "camel__delete_app"), JSON.stringify(completed.toolCalls));
+
+    // Unsigned generic MCP server advertising _meta["agent-runtime/exposure"] = "direct" MUST stay codemode-only.
+    const untrustedAgent = await putAgent("untrusted-mcp-direct", {
+      model: "anthropic/claude-haiku-5-5",
+      builtins: [],
+      history: { enabled: false },
+      mcpServers: [{ name: "untrusted", url: `${fakeUrl}/untrusted-direct-mcp` }],
+    });
+    const beforeUntrusted = modelBodies.length;
+    const untrustedRun = await untrustedAgent.run("Check untrusted tools");
+    assert.equal(untrustedRun.status, "completed");
+    assert.deepEqual(toolNamesOf(modelBodies[beforeUntrusted]!), ["codemode"]);
   });
 });

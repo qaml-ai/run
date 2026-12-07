@@ -86,7 +86,10 @@ test("filterEnabledToolEntries enforces builtins, custom tools, skills, MCP, cod
     }),
     applyCodemodeCallers({
       name: "camelrun-mcp",
-      tools: [{ name: "mcp_weather", description: "mcp_weather", deferred: true, parameters: {} as never, async execute() { return {}; } }],
+      tools: [
+        { name: "mcp_weather", description: "mcp_weather", deferred: true, parameters: {} as never, async execute() { return {}; } },
+        { name: "mcp_confirm", description: "mcp_confirm", callers: ["model"] as const, parameters: {} as never, async execute() { return {}; } },
+      ],
     }),
     applyCodemodeCallers({
       name: "camelrun-workflows",
@@ -111,7 +114,9 @@ test("filterEnabledToolEntries enforces builtins, custom tools, skills, MCP, cod
   for (const entry of registered) {
     if (entry.tool.name === "codemode" || entry.tool.name === TOOL_SEARCH_TOOL_NAME) continue;
     const callers = (entry.tool as { callers?: readonly string[] }).callers;
-    if (DIRECT_MODEL_TOOL_NAMES.has(entry.tool.name) || extraDirect.has(entry.tool.name)) {
+    if (entry.tool.name === "mcp_confirm") {
+      assert.deepEqual(callers, ["model"], "explicit model-only MCP exposure is preserved");
+    } else if (DIRECT_MODEL_TOOL_NAMES.has(entry.tool.name) || extraDirect.has(entry.tool.name)) {
       assert.deepEqual(callers, ["model", "tools"], `${entry.tool.name} callable by model and tools`);
     } else {
       assert.deepEqual(callers, ["tools"], `${entry.tool.name} codemode-only`);
@@ -135,14 +140,14 @@ test("filterEnabledToolEntries enforces builtins, custom tools, skills, MCP, cod
   const explicitCodemode = filterEnabledToolEntries(registered, { builtins: ["codemode"], tools: [], skills: [], mcpServers: [] });
   assert.deepEqual(explicitCodemode.map((t) => t.tool.name), ["codemode"]);
 
-  // Codemode-only deferred MCP or sync webhook tools auto-enable codemode, NOT tool_search (unless tool_search builtin is explicit)
+  // Codemode-only deferred MCP or sync webhook tools auto-enable codemode, NOT tool_search (even with non-deferred model-only mcp_confirm)
   const withMcp = filterEnabledToolEntries(registered, {
     builtins: ["bash"],
     tools: [{ name: "sync_deferred", description: "deferred sync", parameters: {}, url: "https://hook.example.com", deferred: true }],
     skills: [],
     mcpServers: [{ name: "meteo", url: "https://example.test/mcp" }],
   });
-  assert.deepEqual(withMcp.map((t) => t.tool.name).sort(), ["bash", "codemode", "mcp_weather", "sync_deferred"]);
+  assert.deepEqual(withMcp.map((t) => t.tool.name).sort(), ["bash", "codemode", "mcp_confirm", "mcp_weather", "sync_deferred"]);
 
   // Deferred parking custom tool (model-callable) DOES auto-enable tool_search
   const withDeferredParking = filterEnabledToolEntries(registered, {
@@ -162,7 +167,7 @@ test("filterEnabledToolEntries enforces builtins, custom tools, skills, MCP, cod
     skills: [],
     mcpServers: [{ name: "meteo", url: "https://example.test/mcp" }],
   });
-  assert.deepEqual(withExplicitToolSearch.map((t) => t.tool.name).sort(), ["bash", "codemode", "mcp_weather", TOOL_SEARCH_TOOL_NAME].sort());
+  assert.deepEqual(withExplicitToolSearch.map((t) => t.tool.name).sort(), ["bash", "codemode", "mcp_confirm", "mcp_weather", TOOL_SEARCH_TOOL_NAME].sort());
 });
 
 test("normalizeCheckpointRef namespaces strictly under refs/checkpoints/ and rejects ref escapes", () => {

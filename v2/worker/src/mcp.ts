@@ -158,11 +158,14 @@ async function mcpRpcCall(
   return rpc.result ?? {};
 }
 
+export type McpToolExposure = "direct" | "both" | "codemode";
+
 export interface DiscoveredMcpTool {
   qualifiedName: string;
   remoteName: string;
   server: McpServerSpec;
   schema: LlmToolSchema;
+  exposure?: McpToolExposure;
 }
 
 export async function discoverMcpTools(
@@ -186,14 +189,22 @@ export async function discoverMcpTools(
             name?: string;
             description?: string;
             inputSchema?: Record<string, unknown>;
+            _meta?: Record<string, unknown>;
           };
           if (!t.name || (server.allowTools && !server.allowTools.includes(t.name))) continue;
           if (server.denyTools?.includes(t.name)) continue;
           const qualifiedName = `${server.name}__${t.name}`;
+          const rawExposure =
+            server.auth?.type === "runtime" ? t._meta?.["agent-runtime/exposure"] : undefined;
+          const exposure: McpToolExposure | undefined =
+            rawExposure === "direct" || rawExposure === "both" || rawExposure === "codemode"
+              ? rawExposure
+              : undefined;
           discovered.push({
             qualifiedName,
             remoteName: t.name,
             server,
+            ...(exposure ? { exposure } : {}),
             schema: {
               name: qualifiedName,
               description: t.description || `MCP tool ${t.name} from ${server.name}`,
