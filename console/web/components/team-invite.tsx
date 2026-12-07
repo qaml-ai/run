@@ -394,7 +394,7 @@ function InviteResults({ result, team, onChanged, onDone, onAgain }: {
     ? "Here's why each address was skipped."
     : emailed
       ? "They'll get an email with a link to join. You can also copy a link and send it yourself."
-      : "Email isn't set up here, so send each person their own link in a direct message, not a shared channel: anyone with a link can join. Each works once, for 7 days.";
+      : "Email isn't set up on this server, so send each person their link yourself. They join with a Google or GitHub account that uses the address you invited. Each link works once, for 7\u00a0days.";
   return (
     <>
       <DialogHeader>

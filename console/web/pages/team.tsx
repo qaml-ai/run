@@ -203,7 +203,7 @@ export function TeamPage({ me }: { me: Me }) {
   function inviteMenu(invite: Invite): RowMenuItem[] {
     const items: RowMenuItem[] = [];
     if (invite.url && !inviteExpired(invite)) {
-      items.push({ label: "Copy link", description: "To send it yourself. Anyone with it can join.", icon: <Link2 />, onSelect: () => void copy(invite) });
+      items.push({ label: "Copy link", description: "To send it yourself. Only this address can join with it.", icon: <Link2 />, onSelect: () => void copy(invite) });
     }
     items.push(
       {
@@ -333,6 +333,10 @@ export function TeamPage({ me }: { me: Me }) {
                                 {detail}
                                 <span className="sm:hidden">{detail && " · "}{saving.includes(member.accountId) ? "Saving" : ROLE_LABELS[member.role]}</span>
                               </span>
+                              {/* Joined with another address on the same account: the one the invite went to, whole. */}
+                              {member.invitedEmail && (
+                                <span className="text-muted-foreground block text-[13px]/[18px] break-words whitespace-normal">Invited as {member.invitedEmail}</span>
+                              )}
                             </span>
                           </span>
                         </TableCell>
@@ -358,8 +362,8 @@ export function TeamPage({ me }: { me: Me }) {
             <SettingsSection
               title="Invites"
               description={data.emailEnabled
-                ? "Each link works once, for 7 days."
-                : "Email isn't set up here, so copy each link and send it yourself. Each link works once, for 7 days."}
+                ? "Each link works once, for 7\u00a0days, and only for the address it was sent to."
+                : "Email isn't set up on this server, so copy each link and send it yourself. Each works once, for 7\u00a0days, and only for its address."}
             >
               <ErrorAlert error={invitesError || undefined} title="That didn't work" className="mb-0" />
               {invited && (

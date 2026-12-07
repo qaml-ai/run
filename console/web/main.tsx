@@ -61,7 +61,7 @@ function Spinner() {
 export function App() {
   const me = useApi<Me>("/v2/me");
   const path = usePath();
-  // An invite link works for anyone holding it, signed in or not, outside the console's frame.
+  // An invite link opens signed in or not, outside the console's frame (only the invited address can join with it).
   const invite = inviteToken(path);
   if (invite) return <InvitePage token={invite} />;
   // An explicit sign-in must remain reachable even when a console session exists.

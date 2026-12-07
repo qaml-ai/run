@@ -82,7 +82,7 @@ const SETTINGS_PAGES = { account: "Account", "api-keys": "API keys", models: "Mo
 const NOT_FOUND: Route = { page: "not-found", area: "console", title: "Page not found" };
 
 /**
- * An invite link (`/console/invite/<token>`): the page anyone with the link sees, signed in or not, outside the
+ * An invite link (`/console/invite/<token>`): the page anyone who opens the link sees, signed in or not, outside the
  * console's frame. The token, or undefined for any other path.
  */
 export function inviteToken(path: string): string | undefined {

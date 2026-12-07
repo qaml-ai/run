@@ -92,6 +92,7 @@ describe("Team settings", () => {
     expect(people.getByRole("row", { name: /Maya Okafor \(you\)/ })).toBeTruthy();
     expect(people.getByRole("row", { name: /Sam Lee/ })).toBeTruthy();
     const invites = within(screen.getByRole("region", { name: "Invites" }));
+    expect(invites.getByText(/Each link works once, for 7\s+days, and only for the address it was sent to\./)).toBeTruthy();
     expect(invites.getByRole("row", { name: /taylor@example\.com.*Emailed/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Invite people" })).toBeTruthy();
   });
@@ -106,6 +107,19 @@ describe("Team settings", () => {
     expect(screen.queryByRole("button", { name: "Invite people" })).toBeNull();
     expect(screen.queryByRole("button", { name: /Actions for (Maya Okafor|Jo Park|the invite)/ })).toBeNull();
     expect(screen.getByRole("button", { name: "Actions for Sam Lee" })).toBeTruthy();
+  });
+
+  it("shows the invited address on its own line below the member's account email", async () => {
+    const team = teamFixture();
+    team.members = team.members.map(member => member.accountId === "acct_sam"
+      ? { ...member, invitedEmail: "sam@northwind.dev" } : member);
+    renderTeam(team);
+
+    const sam = within(await screen.findByRole("row", { name: /Sam Lee/ }));
+    expect(sam.getByText("sam@example.com").nextElementSibling).toBe(sam.getByText("Invited as sam@northwind.dev"));
+    const jo = within(screen.getByRole("row", { name: /Jo Park/ }));
+    expect(jo.getByText("jo@example.com")).toBeTruthy();
+    expect(jo.queryByText(/Invited as/)).toBeNull();
   });
 
   it("opens Rename from the Name section", async () => {
@@ -310,13 +324,19 @@ describe("Team settings", () => {
       emailStatus: "not_configured" as const,
     }));
     const { fetch, user } = renderTeam({ ...teamFixture(), emailEnabled: false }, { inviteResult: { invites, skipped: [] } });
+    const section = within(await screen.findByRole("region", { name: "Invites" }));
+    expect(section.getByText(/^Email isn't set up/).textContent).toBe(
+      "Email isn't set up on this server, so copy each link and send it yourself. Each works once, for 7\u00a0days, and only for its address.",
+    );
     const dialog = await openInvites(user);
     await user.click(dialog.getByLabelText("Email addresses"));
     await user.paste("pat@example.com; alex@example.com");
     await user.click(dialog.getByRole("button", { name: "Create 2 links" }));
 
     const results = within(await screen.findByRole("dialog", { name: "Send these links" }));
-    expect(results.getByText("Email isn't set up here, so send each person their own link in a direct message, not a shared channel: anyone with a link can join. Each works once, for 7 days.")).toBeTruthy();
+    expect(results.getByText(/^Email isn't set up/).textContent).toBe(
+      "Email isn't set up on this server, so send each person their link yourself. They join with a Google or GitHub account that uses the address you invited. Each link works once, for 7\u00a0days.",
+    );
     expect(fetch).toHaveBeenCalledWith(`${TEAM_URL}/invites`, expect.objectContaining({
       method: "POST",
       body: JSON.stringify({ emails: ["pat@example.com", "alex@example.com"], role: "member" }),
@@ -353,7 +373,7 @@ describe("Team settings", () => {
     expect(menu.getByRole("menuitem", { name: /^Revoke invite/ })).toBeTruthy();
     if (status === "pending") {
       const copy = within(menu.getByRole("menuitem", { name: /^Copy link/ }));
-      expect(copy.getByText("To send it yourself. Anyone with it can join.")).toBeTruthy();
+      expect(copy.getByText("To send it yourself. Only this address can join with it.")).toBeTruthy();
     } else {
       expect(menu.queryByRole("menuitem", { name: /^Copy link/ })).toBeNull();
     }

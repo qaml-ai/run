@@ -14,6 +14,8 @@ export interface Member {
   role: Role;
   joinedAt: string;
   you: boolean;
+  /** The address the invite went to, when they joined with another address of the same account (a GitHub one, say). */
+  invitedEmail?: string;
 }
 
 export interface Invite {
@@ -65,8 +67,20 @@ export interface InviteLookup {
   email?: string;
   role?: Role;
   expiresAt?: string;
-  signedIn?: { name: string | null; email: string | null } | null;
+  /**
+   * Who this browser is signed in as. Only an account that owns the invited address, confirmed, can join: `matches`
+   * says it owns it (a Google or GitHub account may own several), `verified` that the address is confirmed.
+   */
+  signedIn?: { name: string | null; email: string | null; matches?: boolean; verified?: boolean } | null;
   alreadyMember?: boolean;
+}
+
+/** The signed-in account owns the invited address. (Servers that don't say: the account's own address matches.) */
+export function ownsInvite(invite: Pick<InviteLookup, "email" | "signedIn">): boolean {
+  const person = invite.signedIn;
+  if (!person) return false;
+  if (typeof person.matches === "boolean") return person.matches;
+  return !!invite.email && !!person.email && person.email.trim().toLowerCase() === invite.email.trim().toLowerCase();
 }
 
 export const TEAM_PATH = "/v2/team";
@@ -103,6 +117,12 @@ export const lookupInvite = (token: string) =>
   api<InviteLookup>(`/console/auth/invites/${encodeURIComponent(token)}`);
 export const acceptInvite = (token: string) =>
   api<{ team: { id: string; name: string; role: Role } }>(`/console/auth/invites/${encodeURIComponent(token)}/accept`, { method: "POST", body: {} });
+/**
+ * Emails a new link to confirm the invited address; opening it confirms the address and joins the team. Someone who
+ * just signed up through the invite isn't signed in until then, so the invite says whose address it is.
+ */
+export const resendConfirmation = (teamInvite: string) =>
+  api<{ sent: true; email: string }>("/console/auth/email/verify/resend", { method: "POST", body: { teamInvite } });
 
 // ---- Roles ----
 

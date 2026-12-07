@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { inviteRoom } from "../web/components/team-invite";
 import {
-  expiryLabel, isAdmin, isEmail, joinWords, namedAfter, removeMember, roleOf, setRole, splitEmails, teamLabel, teamNameError, teamsOn,
+  expiryLabel, isAdmin, isEmail, joinWords, namedAfter, ownsInvite, removeMember, roleOf, setRole, splitEmails, teamLabel, teamNameError, teamsOn,
 } from "../web/lib/team";
 import { TEAM_NOW, pendingInvite, teamFixture, teamMe } from "./team-fixtures";
 
@@ -76,6 +76,22 @@ describe("team helpers", () => {
   it("enables teams when the session names an active team", () => {
     expect(teamsOn({})).toBe(false);
     expect(teamsOn(teamMe("member"))).toBe(true);
+  });
+
+  it("uses the server's ownership decision even when the primary email suggests otherwise", () => {
+    const email = "pat@example.com";
+    expect(ownsInvite({ email, signedIn: { name: "Pat", email: "other@example.com", matches: true } })).toBe(true);
+    expect(ownsInvite({ email, signedIn: { name: "Pat", email, matches: false } })).toBe(false);
+  });
+
+  it("falls back to comparing addresses when the server omits matches", () => {
+    const email = "pat@example.com";
+    const signedIn = { name: "Pat", email: " PAT@Example.com " };
+    expect(ownsInvite({ email, signedIn })).toBe(true);
+    expect(ownsInvite({ email: "other@example.com", signedIn })).toBe(false);
+    expect(ownsInvite({ signedIn })).toBe(false);
+    expect(ownsInvite({ email, signedIn: { name: "Pat", email: null } })).toBe(false);
+    expect(ownsInvite({ email, signedIn: null })).toBe(false);
   });
 
   it.each([
