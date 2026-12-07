@@ -1615,7 +1615,8 @@
       "name": "STRIPE_WEBHOOK_SECRET",
       "kind": "secret",
       "workers": [
-        "api"
+        "api",
+        "tenant"
       ],
       "required": "feature",
       "feature": "billing",
@@ -1626,6 +1627,10 @@
         "api": {
           "required": true,
           "source": "aws:camelai/agent-runtime/stripe#webhookSecret"
+        },
+        "tenant": {
+          "required": true,
+          "source": "same-as:api"
         }
       }
     },

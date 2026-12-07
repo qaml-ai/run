@@ -20,10 +20,10 @@
     "nodejs_compat",
     "enhanced_error_serialization"
   ],
-  // Secrets (a human sets them; the runbook says how): VAULT_SECRET, OPENROUTER_API_KEY and STRIPE_SECRET_KEY (same
-  // values as camelrun-v2-prod's), plus BUILDER_CUTOVER_CREDIT_TENANT_ID and APP_RUNTIME_CREDIT_TENANT_IDS (copied
-  // from camelrun-v2-prod's dashboard vars and held as secrets so every deploy keeps them).
-  // scripts/check-deployed-config.ts and secrets.required below fail a deploy while any is missing.
+  // Secrets (a human sets them; the runbook says how): VAULT_SECRET, OPENROUTER_API_KEY, STRIPE_SECRET_KEY and
+  // STRIPE_WEBHOOK_SECRET (same values as camelrun-v2-prod's), plus BUILDER_CUTOVER_CREDIT_TENANT_ID and
+  // APP_RUNTIME_CREDIT_TENANT_IDS (copied from camelrun-v2-prod's dashboard vars and held as secrets so every deploy
+  // keeps them). scripts/check-deployed-config.ts and secrets.required below fail a deploy while any is missing.
   // These vars are camelrun-v2-prod's values for the names the tenant code reads: `npm run check:config` fails
   // when they differ (scripts/check-worker-config.ts, checkTenantPair).
   "vars": {
@@ -87,6 +87,7 @@
       "BUILDER_CUTOVER_CREDIT_TENANT_ID",
       "OPENROUTER_API_KEY",
       "STRIPE_SECRET_KEY",
+      "STRIPE_WEBHOOK_SECRET",
       "VAULT_SECRET"
     ]
   },

@@ -76,6 +76,7 @@ source into a file outside the repository, readable only by you, and never print
 | `VAULT_SECRET` | secret (required) | AWS Secrets Manager `camelrun/v2/production/worker` (us-west-2) | seals/opens provider keys, channel/webhook secrets, agent tokens and vault credentials |
 | `OPENROUTER_API_KEY` | secret (required) | same value as `camelrun-v2-prod`'s `OPENROUTER_API_KEY` | `TenantDO` alarm resolves pending OpenRouter generation costs (`tenant/ledger.ts`) |
 | `STRIPE_SECRET_KEY` | secret (required) | AWS Secrets Manager `camelai/agent-runtime/stripe#secretKey` (us-west-2) | `TenantDO` auto top-up Stripe API calls (`auto-top-up.ts`) |
+| `STRIPE_WEBHOOK_SECRET` | secret (required) | AWS Secrets Manager `camelai/agent-runtime/stripe#webhookSecret` (us-west-2) | `billing-stripe.ts:configured()` requires `whsec_*` on every `stripeFetch`/`stripeRequest` from `AutoTopUp` |
 | `BUILDER_CUTOVER_CREDIT_TENANT_ID` | secret (required; dashboard var on main) | `camelrun-v2-prod`'s Cloudflare dashboard var | first-party tenant exemptions and credit checks (`abuse-controls.ts`, `tenant/shared.ts`) |
 | `APP_RUNTIME_CREDIT_TENANT_IDS` | secret (required; dashboard var on main) | `camelrun-v2-prod`'s Cloudflare dashboard var | first-party tenant exemptions and credit checks |
 
@@ -83,13 +84,16 @@ Pending (not set on `camelrun-v2-prod` yet; add to both Workers when enabled):
 - `CONSOLE_SESSION_SECRET` (same as `camelrun-v2-ingress`; needed by `TenantDO.redeemScanLoginToken`)
 - `OPS_ABUSE_ALERT_TENANT_ID` (dashboard var; needed by `TenantDO` abuse alert delivery)
 
+Note: if `STRIPE_AUTO_TOP_UP="on"` is ever enabled as a dashboard var on `camelrun-v2-prod`, set it on
+`camelrun-v2-prod-tenant` too (`AutoTopUp` reads it inside `TenantDO`).
+
 `wrangler.production-tenant.jsonc`'s `secrets.required` and `scripts/check-deployed-config.ts` fail a deploy while
-any of the five required secrets is missing.
+any of the six required secrets is missing.
 
 ```sh
 umask 077
 SECRETS=$HOME/tenant-prod-secrets.json
-# {"VAULT_SECRET":"...","OPENROUTER_API_KEY":"...","STRIPE_SECRET_KEY":"...","BUILDER_CUTOVER_CREDIT_TENANT_ID":"...","APP_RUNTIME_CREDIT_TENANT_IDS":"..."}
+# {"VAULT_SECRET":"...","OPENROUTER_API_KEY":"...","STRIPE_SECRET_KEY":"...","STRIPE_WEBHOOK_SECRET":"...","BUILDER_CUTOVER_CREDIT_TENANT_ID":"...","APP_RUNTIME_CREDIT_TENANT_IDS":"..."}
 ```
 
 **4. Record the baseline** (the GraphQL Analytics query in Verification, for the last hour).
@@ -123,14 +127,14 @@ npx wrangler deploy -c "$(step f2)" --secrets-file "$SECRETS" --tag "$SHA"
 Expect `Transfer pending: TenantDO <- camelrun-v2-prod` and `Transfer pending: SignupGuardDO <- camelrun-v2-prod`, with
 no container errors (neither class uses Containers).
 
-**Gate before step 3:** verify the worker exists and all five required secrets are present:
+**Gate before step 3:** verify the worker exists and all six required secrets are present:
 
 ```sh
 npx wrangler secret list --name camelrun-v2-prod-tenant | jq -r '.[].name' | sort
 ```
 
-Expect the exact five names (`APP_RUNTIME_CREDIT_TENANT_IDS`, `BUILDER_CUTOVER_CREDIT_TENANT_ID`, `OPENROUTER_API_KEY`,
-`STRIPE_SECRET_KEY`, `VAULT_SECRET`). Nothing has moved yet. To stop here, see "Cancel before step 3".
+Expect the exact six names (`APP_RUNTIME_CREDIT_TENANT_IDS`, `BUILDER_CUTOVER_CREDIT_TENANT_ID`, `OPENROUTER_API_KEY`,
+`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `VAULT_SECRET`). Nothing has moved yet. To stop here, see "Cancel before step 3".
 
 ### Steps 3, 4 and 5 (chained): commit transfer, bind locally, rebind camelfs
 
