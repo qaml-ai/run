@@ -4,50 +4,33 @@ import { passwordEmailVerified } from "./account-email.ts";
 import { ensureConsoleAccountTables, readConsoleAccountById, saveConsoleAccount } from "./accounts.ts";
 import type { Tenant } from "./context.ts";
 import { mintTenantApiKey, sealSecret, vaultSecret } from "../crypto.ts";
-import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
 import { CONSOLE_SESSION_KEY_NAME } from "../types.ts";
 
 export const END_SESSIONS_JOB = "directory:account-sessions-end";
 export type SessionRotation = { accountId: string; tenantId: string; notBefore: number };
 
-/** A dedicated object per tenant serializes signups and rotations while both the account
- * directory and the tenant holding api_keys can still be serving the previous version. */
-export async function ensureConsoleSessionKey(t: Tenant, tenantId: string, name: string, credits: { initialStarterCreditUsd?: number; initialInfraCreditUsd?: number }, rotateThrough?: number): Promise<string> {
+export function rotateConsoleSessionKey(t: Tenant, tenantId: string, notBefore: number): Promise<string> {
   return t.ctx.blockConcurrencyWhile(async () => {
     const tenant = getTenantStub(t.env, tenantId);
-    const profile = await tenant.getProfile();
+    const keys = await tenant.listApiKeys();
     const saved = t.ctx.storage.kv.get<{ id: string; sealed: string; rotatedThrough?: number }>("console_session_key");
-    const keys = profile ? await tenant.listApiKeys() : [];
-    const active = saved && keys.some(key => key.id === saved.id);
-    const reuse = active && (rotateThrough === undefined || (saved.rotatedThrough ?? 0) >= rotateThrough);
-    if (reuse) {
-      for (const key of keys) {
-        if (key.name === CONSOLE_SESSION_KEY_NAME && key.id !== saved.id) await tenant.deleteApiKey(key.id);
-      }
-      return saved.sealed;
-    }
-    if (rotateThrough !== undefined && !profile) throw apiError("tenant_not_found", "tenant_not_found");
-    const key = await mintTenantApiKey(tenantId);
-    const sealed = await sealSecret(key.token, vaultSecret(t.env));
-    // Save first. After interruption, membership in api_keys decides whether this key was issued.
-    t.ctx.storage.kv.put("console_session_key", { id: key.id, sealed, rotatedThrough: Math.max(saved?.rotatedThrough ?? 0, rotateThrough ?? 0) });
-    if (profile) {
+    let current: { id: string; sealed: string; rotatedThrough?: number };
+    if (!saved || saved.rotatedThrough === undefined || saved.rotatedThrough < notBefore ||
+        !keys.some(key => key.id === saved.id && key.name === CONSOLE_SESSION_KEY_NAME)) {
+      const key = await mintTenantApiKey(tenantId);
+      const sealed = await sealSecret(key.token, vaultSecret(t.env));
+      current = { id: key.id, sealed, rotatedThrough: Math.max(saved?.rotatedThrough ?? 0, notBefore) };
+      // A retry checks the tenant row before it reuses the saved key.
+      t.ctx.storage.kv.put("console_session_key", current);
       await tenant.createApiKey({ id: key.id, name: CONSOLE_SESSION_KEY_NAME, prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
     } else {
-      await tenant.initTenant({
-        tenantId, name, tier: "pro", initialCreditsUsd: 0, ...credits, starterCreditModel: STARTER_CREDIT_MODEL,
-        keyId: key.id, keyPrefix: key.prefix, keyHash: key.keyHash, consoleSession: true,
-      });
+      current = saved;
     }
-    for (const old of keys) {
-      if (old.name === CONSOLE_SESSION_KEY_NAME) await tenant.deleteApiKey(old.id);
+    for (const key of keys) {
+      if (key.name === CONSOLE_SESSION_KEY_NAME && key.id !== current.id) await tenant.deleteApiKey(key.id);
     }
-    return sealed;
+    return current.sealed;
   });
-}
-
-export function rotateConsoleSessionKey(t: Tenant, tenantId: string, notBefore: number) {
-  return ensureConsoleSessionKey(t, tenantId, tenantId, {}, notBefore);
 }
 
 // Commit the recovery intent with the password. Duplicate attempts share the same owner-side rotation.

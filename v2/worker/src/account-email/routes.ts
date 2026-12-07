@@ -1,3 +1,4 @@
+import { consoleEmailNext } from "../../../shared/account-email.ts";
 import type { Context, Hono } from "hono";
 import { hashPassword, openSecret, sha256Hex, vaultSecret } from "../crypto.ts";
 import { validAddress } from "../email/validation.ts";
@@ -7,14 +8,14 @@ import { apiError, logEvent } from "../lib/reliable.ts";
 import { verifyTurnstile } from "../signup-guard.ts";
 import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import type { Env } from "../types.ts";
-import { limitEmailRedemption, limitEmailRequest } from "./limits.ts";
+import { limitEmailRedemption, limitEmailRequest, limitEmailRequestIp } from "./limits.ts";
 import { deliverAccountEmail, directory, prepareEmailLink, queueAccountEmail, sendForgotEmail } from "./send.ts";
 import { emailTokenHash } from "./tokens.ts";
 
 type Ctx = Context<{ Bindings: Env }>;
 type Body = {
   tenantId?: string; accountId?: string; apiKey?: string; email?: string; provider?: string;
-  token?: unknown; password?: unknown; turnstileToken?: unknown;
+  token?: unknown; password?: unknown; turnstileToken?: unknown; next?: unknown;
   authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
 };
 
@@ -71,12 +72,14 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
       if (!account.email || !account.accountId) throw apiError("account_not_found", "account_not_found");
       email = account.email;
       accountId = account.accountId;
-      await limitEmailRequest(c.env, "verify", email, auth.ip);
     } else {
       email = requestEmail(body.email);
-      await limitEmailRequest(c.env, "verify", email, auth.ip);
+    }
+    await limitEmailRequestIp(c.env, auth.ip);
+    if (!accountId) {
       await verifyTurnstile(c.env, { ...auth, token: body.turnstileToken, action: "verify_resend" });
     }
+    await limitEmailRequest(c.env, "verify", email);
     if (!emailConfigured(c.env)) throw unavailable();
     const render = await prepareEmailLink(c.env, auth.hostname || new URL(c.req.url).hostname, { accountId, email, purpose: "verify" });
     if (render) queueAccountEmail(c.executionCtx, "verify", () => deliverAccountEmail(c.env, "verify", render()));
@@ -102,9 +105,10 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
 
   post("forgot", async (c, body, auth) => {
     const email = requestEmail(body.email);
-    await limitEmailRequest(c.env, "reset", email, auth.ip);
+    await limitEmailRequestIp(c.env, auth.ip);
     await verifyTurnstile(c.env, { ...auth, token: body.turnstileToken, action: "password_reset" });
-    queueAccountEmail(c.executionCtx, "reset", () => sendForgotEmail(c.env, auth.hostname || new URL(c.req.url).hostname, email));
+    await limitEmailRequest(c.env, "reset", email);
+    queueAccountEmail(c.executionCtx, "reset", () => sendForgotEmail(c.env, auth.hostname || new URL(c.req.url).hostname, email, consoleEmailNext(body.next)));
     return c.json({ ok: true }, 202);
   });
 

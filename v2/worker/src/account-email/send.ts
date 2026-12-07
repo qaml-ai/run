@@ -24,7 +24,7 @@ function linkOrigin(env: Env, hostname: string) {
 }
 
 type LinkRequest = { email: string } & (
-  { purpose: "verify"; accountId?: string; teamName?: string } | { purpose: "reset"; accountId: string }
+  { purpose: "verify"; accountId?: string; teamName?: string } | { purpose: "reset"; accountId: string; next?: string }
 );
 
 export async function prepareEmailLink(env: Env, hostname: string, request: LinkRequest) {
@@ -35,7 +35,8 @@ export async function prepareEmailLink(env: Env, hostname: string, request: Link
   const expiresAt = await directory(env).issueAccountEmailToken({ accountId: request.accountId, purpose, email, hash });
   if (expiresAt === null) return null;
   const verify = purpose === "verify";
-  const url = `${origin}/console/${verify ? "verify-email" : "reset-password"}/${token}`;
+  const query = request.purpose === "reset" && request.next ? `?next=${encodeURIComponent(request.next)}` : "";
+  const url = `${origin}/console/${verify ? "verify-email" : "reset-password"}/${token}${query}`;
   return () => {
     const content = request.purpose === "verify"
       ? renderVerifyEmail({ email, url, expiresAt, teamName: request.teamName })
@@ -82,11 +83,11 @@ export function queueSignupVerification(ctx: Pick<ExecutionContext, "waitUntil">
   });
 }
 
-export async function sendForgotEmail(env: Env, hostname: string, email: string) {
+export async function sendForgotEmail(env: Env, hostname: string, email: string, next?: string) {
   if (!emailConfigured(env)) return;
   const lookup = await directory(env).lookupAccountEmail(email);
   if (lookup.kind === "password") {
-    const render = await prepareEmailLink(env, hostname, { accountId: lookup.accountId, email, purpose: "reset" });
+    const render = await prepareEmailLink(env, hostname, { accountId: lookup.accountId, email, purpose: "reset", next });
     if (render) await deliverAccountEmail(env, "reset", render());
   } else if (lookup.kind === "oauth") {
     const signInUrl = `${linkOrigin(env, hostname)}/console/sign-in`;

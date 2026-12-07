@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
-import { limitEmailRedemption, limitEmailRequest, takeEmailCapacity } from "../worker/src/account-email/limits.ts";
+import { limitEmailRedemption, limitEmailRequest, limitEmailRequestIp, takeEmailCapacity } from "../worker/src/account-email/limits.ts";
 import { newEmailToken, TOKEN_TTL_MS } from "../worker/src/account-email/tokens.ts";
 import type { Env } from "../worker/src/types.ts";
 
@@ -36,18 +36,18 @@ test("account email rolling limits include normalized addresses, IPv6 prefixes a
     now = 2 * 3_600_000;
     await assert.rejects(limitEmailRequest(env, purpose, email), { retryAfterSeconds: 22 * 3600 });
   }
-  for (let i = 0; i < 20; i++) await limitEmailRequest(env, i % 2 ? "reset" : "verify", `p${i}@example.com`, "2001:db8::1");
-  await assert.rejects(limitEmailRequest(env, "reset", "new@example.com", "2001:db8::2"), { retryAfterSeconds: 3600 });
+  for (let i = 0; i < 20; i++) await limitEmailRequestIp(env, "2001:db8::1");
+  await assert.rejects(limitEmailRequestIp(env, "2001:db8::2"), { retryAfterSeconds: 3600 });
   for (let i = 0; i < 60; i++) await limitEmailRedemption(env, "2001:db8::1");
   await assert.rejects(limitEmailRedemption(env, "2001:db8::2"), { retryAfterSeconds: 900 });
   for (let i = 0; i < 1000; i++) assert.ok(await takeEmailCapacity(env));
   assert.equal(await takeEmailCapacity(env), false);
   assert.equal(events.filter(line => line.includes("account_email_cap_reached")).length, 1);
-  assert.equal(await takeEmailCapacity({ ...env, AUTH_RATE_LIMIT_ENABLED: "false" }), true);
+  assert.equal(await takeEmailCapacity({ ...env, AUTH_RATE_LIMIT_ENABLED: "false" }), false);
   now += 86_400_000;
   assert.equal(await takeEmailCapacity(env), true);
   t.mock.method(console, "error", () => {});
-  assert.equal(await takeEmailCapacity({} as Env), true);
+  assert.equal(await takeEmailCapacity({ AUTH_RATE_LIMIT_ENABLED: "false" } as Env), true);
 });
 
 type Session = { email: string; apiKey: string; tenantId: string; name?: string; login?: string };
@@ -178,9 +178,28 @@ test("account verification and recovery in workerd", { timeout: 180_000 }, async
     for (const path of ["forgot", "resend"]) {
       const email = path + "-guards@example.com";
       assert.equal((await route(path, { email, authContext, turnstileToken: "valid-signup" }, guards)).status, 403);
-      const valid = { email: "other-" + email, authContext, turnstileToken: path === "forgot" ? "valid-password_reset" : "valid-verify_resend" };
+      assert.equal((await route(path, { email, authContext }, guards)).status, 403);
+      const valid = { email, authContext, turnstileToken: path === "forgot" ? "valid-password_reset" : "valid-verify_resend" };
       assert.equal((await route(path, valid, guards)).status, 202);
       assert.equal((await route(path, valid, guards)).status, 429);
+    }
+  });
+
+  await t.test("challenge refusals still count against the request IP", async () => {
+    const body = { email: "ip-guard@example.com", authContext: { ip: "192.0.2.17", hostname: "signup.test" } };
+    for (let i = 0; i < 20; i++) assert.equal((await route(i % 2 ? "resend" : "forgot", body, guards)).status, 403);
+    assert.equal((await route("forgot", body, guards)).status, 429);
+  });
+
+  await t.test("only console destinations enter reset emails", async () => {
+    const { email } = await signup("next-path@example.com");
+    const consolePath = "/console/agents?tab=all&sort=name#recent";
+    for (const next of [consolePath, "https://outside.test/console/", "/console/../ops", "/ops/", "/console/\ud800"]) {
+      await ok(route("forgot", { email, next }), 202);
+      const message = (await outbox()).at(-1);
+      const link = message?.text.match(/https:\/\/[^\s]+\/console\/reset-password\/[^\s]+/)?.[0];
+      assert.ok(link);
+      assert.equal(new URL(link).search, next === consolePath ? "?next=" + encodeURIComponent(next) : "");
     }
   });
 

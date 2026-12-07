@@ -1,10 +1,12 @@
 // TenantDO API keys, agent tokens and provider secrets.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Tenant } from "./context.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { assertNotManuallySuspended } from "../abuse-controls.ts";
 import { mintTenantApiKey, openSecret, sealSecret, vaultSecret } from "../crypto.ts";
+import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
 import type { OAuthCutoffs, MemberRevision } from "../teams.ts";
-import { ApiError, CONSOLE_MEMBER_KEY_NAME, isConsoleSignInKeyName, type DeclaredModelSpec, type ProviderApiStyle, type ProviderCredentials } from "../types.ts";
+import { ApiError, CONSOLE_MEMBER_KEY_NAME, CONSOLE_SESSION_KEY_NAME, isConsoleSignInKeyName, type DeclaredModelSpec, type ProviderApiStyle, type ProviderCredentials } from "../types.ts";
 import type { ApiKeyView, SealedProviderRow, TenantProfile, VerifiedApiKey } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
 import { apiError } from "../lib/error-codes.ts";
@@ -222,7 +224,36 @@ export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRev
   return { status: result.status, rev: result.rev, apiKey: result.sealed ? await openSecret(result.sealed, vaultSecret(t.env)) : null };
 }
 
-export { ensureConsoleSessionKey } from "./account-sessions.ts";
+/** A dedicated object per tenant serializes signups and rotations while both the account
+ * directory and the tenant holding api_keys can still be serving the previous version. */
+export async function ensureConsoleSessionKey(t: Tenant, tenantId: string, name: string, credits: { initialStarterCreditUsd?: number; initialInfraCreditUsd?: number }): Promise<string> {
+  return t.ctx.blockConcurrencyWhile(async () => {
+    const tenant = getTenantStub(t.env, tenantId);
+    const profile = await tenant.getProfile();
+    const saved = t.ctx.storage.kv.get<{ id: string; sealed: string }>("console_session_key");
+    if (profile) {
+      const keys = await tenant.listApiKeys();
+      const active = saved && keys.some(key => key.id === saved.id);
+      for (const key of keys) {
+        if (key.name === CONSOLE_SESSION_KEY_NAME && key.id !== saved?.id) await tenant.deleteApiKey(key.id);
+      }
+      if (saved && active) return saved.sealed;
+    }
+    const key = await mintTenantApiKey(tenantId);
+    const sealed = await sealSecret(key.token, vaultSecret(t.env));
+    // Save first. After interruption, membership in api_keys decides whether this key was issued.
+    t.ctx.storage.kv.put("console_session_key", { id: key.id, sealed });
+    if (profile) {
+      await tenant.createApiKey({ id: key.id, name: CONSOLE_SESSION_KEY_NAME, prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+    } else {
+      await tenant.initTenant({
+        tenantId, name, tier: "pro", initialCreditsUsd: 0, ...credits, starterCreditModel: STARTER_CREDIT_MODEL,
+        keyId: key.id, keyPrefix: key.prefix, keyHash: key.keyHash, consoleSession: true,
+      });
+    }
+    return sealed;
+  });
+}
 
 // Internal console-session repair still needs the full key list.
 const visibleToken = "account_id IS NULL AND name NOT IN ('console-session', 'scan-login-session')";

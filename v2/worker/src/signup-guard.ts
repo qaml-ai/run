@@ -129,7 +129,6 @@ export async function enforceAuthRateLimit(env: Env, input: { kind: "signup" | "
 export type AuthBucket = { dimension: string; value: string; limit: number; windowMs: number };
 
 export async function takeAuthBuckets(env: Env, kind: string, buckets: AuthBucket[]): Promise<number | null> {
-  if (env.AUTH_RATE_LIMIT_ENABLED === "false") return null;
   for (const { dimension, value, limit, windowMs } of buckets) {
     try {
       if (!env.SIGNUP_GUARD_DO) throw new Error("Missing limiter binding");

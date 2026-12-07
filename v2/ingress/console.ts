@@ -10,6 +10,7 @@
 
 import { normalizeConsoleEmail } from "../shared/console-email.ts";
 import { inviteErrorPath, isTeamInviteError } from "../shared/team-invites.ts";
+import { handleAccountEmail, isAccountEmailPage } from "./account-email.ts";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import {
   buildCookie, COOKIE_NAME, createConsoleSessionCookie, deriveSessionKey, fromBase64Url,
@@ -425,10 +426,12 @@ function isSameOriginMutation(request: Request, url: URL): boolean {
   return secFetchSite === "same-origin";
 }
 
-function jsonError(status: number, code: string, message: string, extraHeaders?: Record<string, string>): Response {
+function jsonError(status: number, code: string, message: string,
+  extra: { headers?: Record<string, string>; retryAfterSeconds?: number } = {}): Response {
+  const { headers, retryAfterSeconds } = extra;
   return Response.json(
-    { error: { code, message } },
-    { status, headers: { "Cache-Control": "no-store", ...(extraHeaders ?? {}) } },
+    { error: { code, message, ...(retryAfterSeconds !== undefined && { retryAfterSeconds }) } },
+    { status, headers: { "Cache-Control": "no-store", ...(headers ?? {}) } },
   );
 }
 
@@ -515,7 +518,7 @@ async function callV2AdminAccount<T>(
   origin: string,
   path: string,
   body: Record<string, unknown>,
-): Promise<{ ok: true; status: number; data: T } | { ok: false; status: number; code: string; message: string; next?: string }> {
+): Promise<{ ok: true; status: number; data: T } | { ok: false; status: number; code: string; message: string; next?: string; retryAfterSeconds?: number }> {
   const res = await env.V2.fetch(
     new Request(new URL(path, origin), {
       method: "POST",
@@ -529,14 +532,15 @@ async function callV2AdminAccount<T>(
   );
   const parsed = (await res.json().catch(() => null)) as Record<string, unknown> | null;
   if (!res.ok) {
-    const errObj = parsed?.error as { code?: string; message?: string } | string | undefined;
+    const errObj = parsed?.error as { code?: string; message?: string; retryAfterSeconds?: number } | string | undefined;
     const message = typeof errObj === "string"
       ? errObj
       : typeof errObj?.message === "string"
         ? errObj.message
         : `Sign-in failed (HTTP ${res.status})`;
     const code = typeof errObj === "object" && typeof errObj?.code === "string" ? errObj.code : "auth_error";
-    return { ok: false, status: res.status, code, message, next: typeof parsed?.next === "string" ? safeNextPath(parsed.next) : undefined };
+    const retryAfterSeconds = typeof errObj === "object" && res.status === 429 ? errObj?.retryAfterSeconds : undefined;
+    return { ok: false, status: res.status, code, message, next: typeof parsed?.next === "string" ? safeNextPath(parsed.next) : undefined, retryAfterSeconds };
   }
   // A successful sign-in also identifies the Worker version, before the new cookie's first request.
   if (parsed?.apiKey && (path.endsWith("/oauth-login") || path.endsWith("/password-login") || path.endsWith("/password-signup"))) {
@@ -699,6 +703,12 @@ interface AdminAccountResult {
   previouslyVerifiedEmails?: string[];
 }
 
+const accountEmailHelpers = {
+  authContext, callV2AdminAccount, isSameOriginMutation, jsonError, readConsoleSessionFromRequest, safeNextPath, signedInHeaders,
+  pendingAuthorize: (request: Request, secret: string) => openPendingAuthorize(parseCookies(request.headers.get("cookie")), secret),
+};
+export type AccountEmailHelpers = typeof accountEmailHelpers;
+
 export async function handleConsoleRequest(request: Request, env: ConsoleEnv): Promise<Response | null> {
   if (!env.ASSETS) return null;
 
@@ -726,14 +736,18 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
   const hasAuthBackend = Boolean(env.ADMIN_SECRET && env.CONSOLE_SESSION_SECRET);
 
   // ---- 1. Console Auth endpoints (/console/auth/*) ----
+  const emailResponse = await handleAccountEmail(request, url, env, hasAuthBackend, accountEmailHelpers);
+  if (emailResponse) return emailResponse;
 
   if (pathname === "/console/auth/methods" && request.method === "GET") {
+    let passwordReset = false;
     let signupMode: "open" | "oauth_only" | "invite" = env.SIGNUP_MODE === "oauth_only" || env.SIGNUP_MODE === "invite" ? env.SIGNUP_MODE : "open";
     let turnstileSiteKey: string | null = env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET ? env.TURNSTILE_SITE_KEY : null;
     if (hasAuthBackend) {
       try {
-        const result = await callV2AdminAccount<{ signupMode?: string; turnstileSiteKey?: string | null }>(env, url.origin, "/v2/admin/console/auth-config", {});
+        const result = await callV2AdminAccount<{ passwordReset?: boolean; signupMode?: string; turnstileSiteKey?: string | null }>(env, url.origin, "/v2/admin/console/auth-config", {});
         if (result.ok && result.data && ["open", "oauth_only", "invite"].includes(result.data.signupMode ?? "")) {
+          passwordReset = result.data.passwordReset === true;
           signupMode = result.data.signupMode as typeof signupMode;
           turnstileSiteKey = typeof result.data.turnstileSiteKey === "string" ? result.data.turnstileSiteKey : null;
         }
@@ -746,6 +760,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         github: Boolean(hasAuthBackend && env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET),
         google: Boolean(hasAuthBackend && env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
         password: hasAuthBackend,
+        passwordReset,
         signup: hasAuthBackend && signupMode !== "oauth_only",
         signup_mode: signupMode,
         turnstile_site_key: turnstileSiteKey,
@@ -1352,7 +1367,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
   // ---- 3. Static assets & SPA fallback (/console/*) ----
   if (request.method !== "GET" && request.method !== "HEAD") {
     return jsonError(405, "method_not_allowed", "Method not allowed",
-      pathname.startsWith("/console/invite/") ? { "Referrer-Policy": "no-referrer" } : undefined);
+      pathname.startsWith("/console/invite/") ? { headers: { "Referrer-Policy": "no-referrer" } } : {});
   }
 
   const rawSubPath = rawPathname.startsWith("/console/") ? rawPathname.slice("/console".length) || "/" : "/";
@@ -1364,7 +1379,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     STATIC_EXT.test(subPath) ||
     STATIC_EXT.test(rawSubPath));
 
-  if (looksLikeAsset) {
+  const emailPage = isAccountEmailPage(pathname);
+  if (looksLikeAsset && !emailPage) {
     const rawAssetTarget = resolveSafeProxyTarget(rawSubPath, "", "", url.origin);
     const assetTarget = resolveSafeProxyTarget(subPath, "", "", url.origin);
     if (!rawAssetTarget || !assetTarget) {
@@ -1377,8 +1393,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
   }
 
   const indexRes = await env.ASSETS.fetch(new Request(new URL("/index.html", url.origin), { method: request.method }));
-  const response = indexRes.ok ? withSecurityHeaders(indexRes, "no-cache")
+  const response = indexRes.ok ? withSecurityHeaders(indexRes, emailPage ? "no-store" : "no-cache")
     : jsonError(503, "console_unavailable", "Console assets are unavailable");
-  if (invitePage) response.headers.set("Referrer-Policy", "no-referrer");
+  if (invitePage || emailPage) response.headers.set("Referrer-Policy", "no-referrer");
   return response;
 }

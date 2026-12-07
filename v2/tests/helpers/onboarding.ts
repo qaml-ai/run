@@ -33,6 +33,7 @@ export const TURNSTILE_SITE_KEY = "1x00000000000000000000AA";
 /** The token the Turnstile widget gives the sign-up form; the sign-in form's widget reports action "signin". */
 export const TURNSTILE_PASS = "turnstile-pass-token";
 export const TURNSTILE_PASS_SIGNIN = "turnstile-pass-token-signin";
+export const TURNSTILE_PASS_RESET = "turnstile-pass-token-reset";
 
 // The ingress forwards request bodies as streams, which workerd accepts and Node's Request only with
 // `duplex: "half"`. The ingress runs in this process, so give Node's Request workerd's behaviour.
@@ -207,7 +208,7 @@ function lastUserText(body: Record<string, unknown>): string {
   return "";
 }
 
-export async function startOnboardingStack(t: TestContext, options: { vars?: Record<string, string>; emailBinding?: boolean } = {}): Promise<Stack> {
+export async function startOnboardingStack(t: TestContext, options: { vars?: Record<string, string>; emailBinding?: boolean; fakeEmail?: boolean } = {}): Promise<Stack> {
   // ---- Fake identity providers and the Luna upstream, one local server ----
   const { privateKey, publicKey } = await generateKeyPair("RS256");
   const jwk: JWK = { ...(await exportJWK(publicKey)), kid: "onboarding-key", alg: "RS256", use: "sig" };
@@ -314,14 +315,17 @@ export async function startOnboardingStack(t: TestContext, options: { vars?: Rec
   const dir = mkdtempSync(join(tmpdir(), "camelrun-onboarding-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const config = join(dir, "wrangler.json");
-  // The test entry point can expire OAuth codes and simulate account-email recording a verified address.
+  // The test entry point can expire OAuth codes, simulate account-email recording a verified address,
+  // and swap in a fake Email Service binding.
   const wrapper = join(dir, "onboarding-entry.ts");
   const entry = JSON.stringify(fileURLToPath(new URL("../../worker/src/index.ts", import.meta.url)));
   const sandboxEntry = JSON.stringify(fileURLToPath(new URL("../../codemode-sandbox/src/index.ts", import.meta.url)));
   const teamsEntry = JSON.stringify(fileURLToPath(new URL("../../worker/src/console-teams.ts", import.meta.url)));
+  const emailFixture = JSON.stringify(fileURLToPath(new URL("../fixtures/onboarding-email.ts", import.meta.url)));
   writeFileSync(wrapper, `
 import worker, { TenantDO as ProductionTenant } from ${entry};
 import { acceptPendingInviteOnVerified } from ${teamsEntry};
+import { fetchWithTestEmail } from ${emailFixture};
 export class TenantDO extends ProductionTenant {
   verifyPasswordEmailForTest(email: string) {
     return this.ctx.storage.sql.exec("UPDATE console_accounts SET email_verified=lower(trim(email)), email_verified_at=? WHERE email=? AND password_hash IS NOT NULL RETURNING id", Date.now(), email).one().id;
@@ -352,7 +356,7 @@ export default {
       await env.MEDIA_BUCKET.put(key, JSON.stringify({ ...value, expiresAt: Date.now() - 1_000 }));
       return Response.json({ expired: true });
     }
-    return worker.fetch(request, env, ctx);
+    return ${options.fakeEmail ? "fetchWithTestEmail(worker, request, env, ctx)" : "worker.fetch(request, env, ctx)"};
   },
 };
 `);
@@ -428,11 +432,13 @@ export default {
           stackState.turnstile.calls++;
           const form = new URLSearchParams(await request.text());
           const response = form.get("response");
-          const ok = !stackState.turnstile.failNext && (response === TURNSTILE_PASS || response === TURNSTILE_PASS_SIGNIN);
+          const action = response === TURNSTILE_PASS ? "signup" : response === TURNSTILE_PASS_SIGNIN ? "signin"
+            : response === TURNSTILE_PASS_RESET ? "password_reset" : null;
+          const ok = !stackState.turnstile.failNext && action !== null;
           stackState.turnstile.failNext = false;
           // The action and hostname the widget reports: its form, on the host the browser used.
           return Response.json(ok
-            ? { success: true, action: response === TURNSTILE_PASS_SIGNIN ? "signin" : "signup", hostname: "run.camelai.com" }
+            ? { success: true, action, hostname: "run.camelai.com" }
             : { success: false, "error-codes": ["invalid-input-response"] });
         }
         if (url.origin === base) {

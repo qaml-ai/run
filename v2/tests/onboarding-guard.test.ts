@@ -14,6 +14,7 @@ const read = (path: string) => readFileSync(`${root}${path}`, "utf8");
 const GROUP = [
   "onboarding-mcp-oauth.test.ts",
   "onboarding-console-api.test.ts",
+  "onboarding-account-email.test.ts",
   "onboarding-compat.test.ts",
   "onboarding-spend-limits.test.ts",
   "onboarding-guard.test.ts",
