@@ -7,6 +7,12 @@ export function validAddress(value: unknown): value is string {
   return typeof value === "string" && mailbox.test(value) && !value.startsWith(".") && !value.includes("..") && !value.includes(".@");
 }
 
+export function cleanFromName(value: unknown, limit = 64) {
+  if (typeof value !== "string") return "";
+  const name = value.replace(/[\p{Cc}"'<>]/gu, "").trim().replace(/\s+/gu, " ");
+  return [...name].slice(0, limit).join("").trimEnd();
+}
+
 export function parseSender(value: unknown) {
   if (typeof value !== "string" || control.test(value)) return undefined;
   const sender = value.trim();

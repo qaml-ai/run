@@ -132,7 +132,8 @@ import { registerAutomationInternalFetch } from "./compat/openai/automation-work
 import { concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
 import type { ConsoleAccountInput } from "./tenant/accounts.ts";
-import { acceptTeamInvite, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams, memberSession, teamInviteToken } from "./console-teams.ts";
+import { inviteErrorPath, isTeamInviteError } from "../../shared/team-invites.ts";
+import { acceptPendingInviteOnVerified, acceptTeamInvite, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams, memberSession, teamInviteToken } from "./console-teams.ts";
 import { storeIssuedKey, teamRpc } from "./teams.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
@@ -469,7 +470,7 @@ app.get("/v2/me", tenantRoute("tenant:read", { disallowOAuth: true }, async (c, 
   const memberships = await teamRpc(() => getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listMemberships(accountId));
   const active = memberships.find(row => row.tenantId === auth.tenantId);
   if (!active) throw apiError("unauthorized", "Team membership is no longer active");
-  return c.json({ ...result, team: { id: me.tenantId, name: me.name, role: active.role }, teamCount: memberships.length });
+  return c.json({ ...result, accountId, team: { id: me.tenantId, name: me.name, role: active.role }, teamCount: memberships.length });
 }));
 
 app.get("/v2/settings", tenantRoute("tenant:read", { disallowOAuth: true }, async (c, auth) =>
@@ -2469,10 +2470,10 @@ async function finishTeamSignIn(c: Context<{ Bindings: Env }>, account: SignInAc
   let inviteError: string | undefined;
   if (input.teamInvite) {
     try {
-      return await acceptTeamInvite(env, input.teamInvite, account.id, input.provider);
+      return await acceptTeamInvite(env, input.teamInvite, account.id, input.provider, input.verifiedEmails);
     } catch (error) {
       const code = extractApiError(error)?.code;
-      if (!code || !(code.startsWith("team_invite_") || code === "team_full")) throw error;
+      if (!isTeamInviteError(code)) throw error;
       inviteError = code;
     }
   }
@@ -2855,9 +2856,24 @@ app.post("/v2/admin/console/password-login", adminRoute(async (c) => {
   }
 
   if (teamsEnabled(c.env)) {
+    const profile = { email: existing.email, login: existing.login ?? existing.email, name: existing.name };
+    const token = await teamRpc(() => accountsStub.pendingPasswordInviteToken(existing.id));
+    if (token) {
+      try {
+        const result = await acceptPendingInviteOnVerified(c.env, existing.id);
+        if (result.status === "joined") return c.json({ ...result.session, joinedTeamId: result.tenantId, ...profile });
+        if (result.status === "unverified") throw apiError("team_invite_email_unverified", "Verify the invited email address to join");
+      } catch (error) {
+        const failure = extractApiError(error);
+        if (!failure || !isTeamInviteError(failure.code)) throw error;
+        const { code, message, status } = failure;
+        return Response.json({ error: { code, message }, next: inviteErrorPath(token, code) },
+          { status, headers: { "Cache-Control": "no-store" } });
+      }
+    }
     const session = await finishTeamSignIn(c, existing, { provider: "password", email, authContext: body.authContext,
       inviteCode: body.inviteCode, teamInvite: teamInviteToken(c.env, body.teamInvite) });
-    return c.json({ ...session, email: existing.email, login: existing.login ?? existing.email, name: existing.name });
+    return c.json({ ...session, ...profile });
   }
   const consoleKey = await ensureTenantConsoleKey(
     c.env,

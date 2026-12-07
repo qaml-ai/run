@@ -1,13 +1,13 @@
-import { saveConsoleAccountSync, type ConsoleAccountInput } from "./accounts.ts";
+import { accountEmailProofs, ensureConsoleAccountTables, saveConsoleAccountSync, type ConsoleAccountInput } from "./accounts.ts";
 import { primaryHostname } from "../../../shared/public-hosts.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { openSecretBound, randomId, sealSecretBound, sha256Hex, toBase64Url, vaultSecret } from "../crypto.ts";
 import { emailConfigured } from "../email/index.ts";
+import { recordTeamMemberJoined } from "../funnel-analytics.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { logEvent } from "../lib/reliable.ts";
 import { normalizeConsoleEmail } from "../signup-guard.ts";
 import { TEAM_LIMITS, type TeamRole } from "../teams.ts";
-import { ensureConsoleAccountTables } from "./accounts.ts";
 import type { Tenant } from "./context.ts";
 import { backfill, changeMembershipSync, getMembership, listMemberships } from "./team-members.ts";
 
@@ -87,15 +87,16 @@ export function pruneEndedInvites(t: Tenant, now: number) {
 export function memberViews(t: Tenant, tenantId: string, viewer: string | null, target?: string) {
   backfill(t, "tenant", tenantId);
   const rows = t.ctx.storage.sql.exec<{ accountId: string; role: TeamRole; joinedAt: number; name: string | null;
-    email: string | null; login: string | null; provider: "google" | "github" | "password" | null }>(`
-    SELECT m.account_id AS accountId, m.role, m.joined_at AS joinedAt, a.name, a.email, a.login,
+    email: string | null; invitedEmail: string | null; login: string | null; provider: "google" | "github" | "password" | null }>(`
+    SELECT m.account_id AS accountId, m.role, m.joined_at AS joinedAt, a.name, a.email, a.login, m.invited_email AS invitedEmail,
       CASE WHEN a.password_hash IS NOT NULL THEN 'password' ELSE
         (SELECT substr(identity_key,1,instr(identity_key,':')-1) FROM console_identities WHERE account_id=a.id
           AND (identity_key LIKE 'google:%' OR identity_key LIKE 'github:%') ORDER BY created_at, identity_key LIMIT 1) END AS provider
     FROM team_members m JOIN console_accounts a ON a.id=m.account_id
     WHERE m.tenant_id=? AND m.role<>'removed' ${target ? "AND m.account_id=?" : ""}
     ORDER BY m.joined_at, m.account_id`, tenantId, ...(target ? [target] : [])).toArray();
-  return rows.map(row => ({ ...row, joinedAt: new Date(row.joinedAt).toISOString(), you: row.accountId === viewer }));
+  return rows.map(({ invitedEmail, ...row }) => ({ ...row, joinedAt: new Date(row.joinedAt).toISOString(), you: row.accountId === viewer,
+    ...(invitedEmail && invitedEmail.trim().toLowerCase() !== row.email?.trim().toLowerCase() && { invitedEmail }) }));
 }
 
 export async function teamRoster(t: Tenant, tenantId: string, viewer: string | null, canWrite: boolean) {
@@ -254,56 +255,115 @@ function byHash(t: Tenant, hash: string) {
   return old ? { ...old, status: "revoked" as const } : null;
 }
 
-export async function lookupInvite(t: Tenant, token: string) {
+function inviteOwnership(t: Tenant, accountId: string, emailNorm: string, freshVerifiedEmails?: string[]) {
+  const account = accountEmailProofs(t, accountId, freshVerifiedEmails);
+  if (!account) return null;
+  const verified = account.verified.has(emailNorm);
+  return { name: account.name, email: account.email, verified, matches: verified || (account.password && account.emailNorm === emailNorm) };
+}
+
+export async function lookupInvite(t: Tenant, token: string, accountId?: string) {
   ensureConsoleAccountTables(t);
   const row = byHash(t, await sha256Hex(token));
   if (!row) return { status: "not_found" as const };
   const inviter = { name: row.inviter_name };
   if (row.status !== "pending") return { status: row.status, inviter };
   return { status: "valid" as const, tenantId: row.tenant_id, inviter, email: row.email, role: row.role,
+    signedIn: accountId ? inviteOwnership(t, accountId, row.email_norm) : null,
     expiresAt: new Date(row.expires_at).toISOString() };
 }
 
-// Phase 3 can also call this inside the transaction that creates a new invited account.
-export function acceptInviteSync(t: Tenant, hash: string, accountId: string) {
-  const row = byHash(t, hash);
+function requirePending(row: InviteRow | null): asserts row is InviteRow {
+  if (!row) throw apiError("team_invite_not_found", "Invite not found");
+  assertUnused(row.status);
+  if (row.status === "expired" || row.expires_at <= Date.now()) throw apiError("team_invite_expired", "Invite has expired");
+}
+
+function acceptInviteSync(t: Tenant, row: InviteRow | null, accountId: string, freshVerifiedEmails?: string[]) {
   if (!row) throw apiError("team_invite_not_found", "Invite not found");
   const tenantId = row.tenant_id;
   const previous = getMembership(t, tenantId, accountId);
   if (row.status === "accepted" && row.accepted_by === accountId && previous && previous.role !== "removed") {
     return { ...previous, joined: false, consumed: false };
   }
-  assertUnused(row.status);
-  if (row.status === "expired") throw apiError("team_invite_expired", "Invite has expired");
+  requirePending(row);
+  const ownership = inviteOwnership(t, accountId, row.email_norm, freshVerifiedEmails);
+  if (!ownership?.matches) throw apiError("team_invite_wrong_account", "The invite belongs to a different email address");
+  if (!ownership.verified) throw apiError("team_invite_email_unverified", "Verify the invited email address to join");
   const joined = !previous || previous.role === "removed";
   if (joined) {
     const members = t.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM team_members WHERE tenant_id=? AND role<>'removed'", tenantId).one().n;
-    if (members >= TEAM_LIMITS.maxMembers || listMemberships(t, accountId).length >= 50) throw apiError("team_full", "Team membership limit reached");
+    if (members >= TEAM_LIMITS.maxMembers) throw apiError("team_full", "Team member limit reached");
+    if (listMemberships(t, accountId).length >= 50) throw apiError("team_membership_limit", "Account belongs to 50 teams");
   }
-  const membership = changeMembershipSync(t, { tenantId, accountId, action: "add", role: row.role, invitedBy: row.invited_by, inviteId: row.id });
+  const membership = changeMembershipSync(t, { tenantId, accountId, action: "add", role: row.role, invitedBy: row.invited_by, inviteId: row.id, invitedEmail: row.email });
   const now = Date.now();
   t.ctx.storage.sql.exec(`UPDATE team_invites SET status='accepted', accepted_by=?, accepted_at=?, updated_at=?, ${stopSending} WHERE id=?`,
     accountId, now, now, row.id);
+  t.ctx.storage.sql.exec("UPDATE console_accounts SET pending_invite_id=NULL WHERE id=? AND pending_invite_id=?", accountId, row.id);
   scheduleInviteJob(t);
   return { ...membership, joined, consumed: true };
 }
 
-export async function acceptInvite(t: Tenant, token: string, accountId: string) {
+export async function acceptVerifiedInvite(t: Tenant, token: string, accountId: string, freshVerifiedEmails?: string[]) {
   ensureConsoleAccountTables(t);
   const hash = await sha256Hex(token);
-  const membership = t.ctx.storage.transactionSync(() => acceptInviteSync(t, hash, accountId));
+  const membership = t.ctx.storage.transactionSync(() => acceptInviteSync(t, byHash(t, hash), accountId, freshVerifiedEmails));
   await t.alarmJobs.rearm();
   return membership;
 }
 
-export async function createAccountFromInvite(t: Tenant, token: string, input: ConsoleAccountInput) {
+export async function createAccountFromEmailInvite(t: Tenant, token: string, input: ConsoleAccountInput) {
   const hash = await sha256Hex(token);
   ensureConsoleAccountTables(t);
   const result = t.ctx.storage.transactionSync(() => {
+    const row = byHash(t, hash);
+    requirePending(row);
     const account = saveConsoleAccountSync(t, { ...input, tenantId: "", requireNewEmail: true });
-    const membership = acceptInviteSync(t, hash, account.id);
+    if (input.passwordHash) {
+      if (normalizeConsoleEmail(input.email) !== row.email_norm) {
+        throw apiError("team_invite_wrong_account", "Sign up with the invited email address");
+      }
+      t.ctx.storage.sql.exec("UPDATE console_accounts SET pending_invite_id=? WHERE id=?", row.id, account.id);
+      return { account, membership: null };
+    }
+    const membership = acceptInviteSync(t, row, account.id);
     return { account, membership };
   });
   await t.alarmJobs.rearm();
+  return result;
+}
+
+// Resolve the current invite by ID so a resend keeps the pending signup attached to the new link.
+function pendingInvite(t: Tenant, accountId: string) {
+  const sql = t.ctx.storage.sql;
+  const id = sql.exec<{ id: string | null }>("SELECT pending_invite_id AS id FROM console_accounts WHERE id=?", accountId).toArray()[0]?.id;
+  if (!id) return { status: "none" as const };
+  const row = sql.exec<InviteRow>(`${inviteSelect} WHERE i.id=?`, id).toArray()[0];
+  if (row?.status === "pending" && row.expires_at > Date.now()) return { status: "pending", row } as const;
+  sql.exec("UPDATE console_accounts SET pending_invite_id=NULL WHERE id=?", accountId);
+  return { status: row?.status === "pending" ? "expired" : row?.status ?? "not_found" } as const;
+}
+
+export async function pendingPasswordInviteToken(t: Tenant, accountId: string) {
+  ensureConsoleAccountTables(t);
+  const pending = pendingInvite(t, accountId);
+  if (pending.status !== "pending" || listMemberships(t, accountId).length) return null;
+  return openSecretBound(pending.row.token_sealed, vaultSecret(t.env), pending.row.id);
+}
+
+export async function acceptPendingInviteOnVerified(t: Tenant, accountId: string) {
+  ensureConsoleAccountTables(t);
+  const result = t.ctx.storage.transactionSync(() => {
+    const pending = pendingInvite(t, accountId);
+    if (pending.status !== "pending") return { status: pending.status };
+    if (!inviteOwnership(t, accountId, pending.row.email_norm)?.verified) return { status: "unverified" as const };
+    const { tenantId, role, rev } = acceptInviteSync(t, pending.row, accountId);
+    return { status: "joined", tenantId, role: role as TeamRole, rev } as const;
+  });
+  if (result.status === "joined") {
+    recordTeamMemberJoined(t.env, { tenantId: result.tenantId, accountId, newAccount: true, method: "password" });
+    await t.alarmJobs.rearm();
+  }
   return result;
 }

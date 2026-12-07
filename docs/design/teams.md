@@ -1,7 +1,8 @@
 # Teams: backend design
 
-Status: design for review, 2026-12-07. The product decisions are in the Teams v1 spec. This document says how the
-backend implements them and where it proposes changes (§11).
+Status: approved 2026-12-07; Deploy 1 built on `teams/backend`. The product decisions are in the Teams v1 spec. This
+document says how the backend implements them and where it proposes changes (§11). §16 records what changed while
+building it, including the co-founder's verified-email rule for invites (§5).
 
 ## Summary
 
@@ -56,7 +57,10 @@ CREATE TABLE IF NOT EXISTS team_sync (tenant_id TEXT NOT NULL, account_id TEXT N
 ```
 
 Guarded `ALTER TABLE console_accounts ADD COLUMN` (via `ensureColumns`): `last_team_id TEXT`, `first_tenant_id TEXT`
-(the first team the person created) and `pending_tenant_id TEXT` (a personal team being created, §6).
+(the first team the person created) and `pending_tenant_id TEXT` (a personal team being created, §6). Added with
+the verified-email rule (§16): `pending_invite_id TEXT` (a password signup waiting for verification, §5), and
+`email_verified TEXT` and `email_verified_at INTEGER`, which only the account-email work writes. `team_members` also
+has `invited_email TEXT`, the address the invite went to.
 
 **`console_accounts.tenant_id` narrows in meaning** (spec change 1): it is the team the person created, and `''` when
 there is none. The column is `NOT NULL`, so `''` avoids a table rebuild. An account created through an invite has
@@ -238,24 +242,27 @@ the `POST /console/auth/signup` and `/console/auth/password` bodies. The Worker'
 
 | Path | What happens |
 |---|---|
-| Signed in | `POST /console/auth/invites/:token/accept` (same-origin check): directory `acceptInvite`, then `applyMember`; ingress re-issues the cookie for the team and sets `last_team_id` |
-| Different email | Allowed. The status response has the invited `email` and `signedIn`, so the UI can show both |
-| Already a member | The invite is marked accepted by them, their role is kept, the session switches |
-| Signed out, existing account (any method) | Normal sign-in with its usual checks, then the same accept |
-| Signed out, new person, Google or GitHub | Today's new-account checks: verified email, signup IP/ASN limits, disposable domains. Directory `createAccountFromInvite` creates the account (`tenant_id = ''`), its identities and the membership and consumes the invite in one transaction. No tenant, signup reservation, starter credit or new-tenant quota |
-| Signed out, new person, password | The same, plus Turnstile (`signup`) and the password rules. `SIGNUP_MODE=oauth_only` still refuses it |
+| Signed in | `POST /console/auth/invites/:token/accept` (same-origin check): directory `acceptVerifiedInvite`, then `applyMember`; ingress re-issues the cookie for the team and sets `last_team_id` |
+| Who may accept | Only an account whose verified emails include the invited address (revised by the co-founder, 2026-12-07). Google and GitHub: the provider-verified addresses we hold (any, e.g. a GitHub secondary). Password: the account email once the account-email flow verified it (`console_accounts.email_verified`). Otherwise 403 `team_invite_wrong_account`, or 403 `team_invite_email_unverified` for a password account that owns the address but has not verified it. A forwarded link is useless to anyone else |
+| Already a member | The same ownership check; then the invite is marked accepted by them, their role is kept, the session switches |
+| Signed out, existing account (any method) | Normal sign-in with its usual checks, then the same accept. On a refusal the person is still signed in and lands on `/console/invite/<token>?error=<code>` |
+| Signed out, new person, Google or GitHub | Today's new-account checks: verified email, signup IP/ASN limits, disposable domains. If the provider's verified emails do not include the invited address, no account is created and the person lands on `/console/invite/<token>?error=team_invite_wrong_account`. Otherwise directory `createAccountFromEmailInvite` creates the account (`tenant_id = ''`), its identities and the membership and consumes the invite in one transaction. No tenant, signup reservation, starter credit or new-tenant quota |
+| Signed out, new person, password | The signup email must be the invited address. Turnstile (`signup`), the password rules and `SIGNUP_MODE=oauth_only` apply. The account is created with no membership and no team, linked to the invite (`pending_invite_id`), and no session; the account-email flow sends the verification email. Verifying calls `acceptPendingInviteOnVerified(accountId)`, which joins the team in one transaction. Until then sign-in lands on the invite page and never creates a personal team. A sign-in after verification joins the team if the verification call did not |
 
 - **`SIGNUP_MODE=invite`**: a valid team invite stands in for the operator code for this account. It does not let
   the account create a funded personal team later (§6).
 - **v1 migration** matching does not run for an invite signup (no tenant to migrate into); it runs when the person
   creates their own team.
-- **Retries are safe**: `acceptInvite` succeeds when the invite was already accepted by the same account, and sign-in
+- **Retries are safe**: `acceptVerifiedInvite` succeeds when the invite was already accepted by the same account, and sign-in
   repairs a missing key.
-- **Refusals**: expired or revoked (410), used by someone else (409), unknown (404), a team at 100 members
-  (`team_full`), a person already in 50 teams (spec change 4: the teams list reads each team's name).
+- **Refusals**: expired or revoked (410), used by someone else (409), unknown (404), not the invited address
+  (403 `team_invite_wrong_account`) or not verified yet (403 `team_invite_email_unverified`), a team at 100 members
+  (`team_full`), a person already in 50 teams (`team_membership_limit`; spec change 4: the teams list reads each
+  team's name).
 - **Redirect**: a pending hosted MCP authorization or an explicit `next` still wins, as onboarding asserts. Otherwise
   `/console/?joined=<teamId>`. If the invite fails during sign-in, an existing account still signs in and lands on
-  `/console/invite/<token>`, which says what happened; a new person gets no account and the same page. Ingress sends
+  `/console/invite/<token>?error=<code>`, which says what happened; a new person gets no account and the same page.
+  An OAuth sign-in that fails for any other reason while an invite is in flight lands there too. Ingress sends
   `Referrer-Policy: no-referrer` for `/console/invite/*`, since the token is in the path.
 
 ## 6. Switching, landing, zero teams
@@ -374,13 +381,18 @@ Contract changes (additive unless marked):
 
 1. **Invite on sign-in**: field `teamInvite` in the provider start body (or `?teamInvite=`), the password signup body
    and the password sign-in body. Password responses return `next` as `/console/?joined=<teamId>`, or
-   `/console/invite/<token>` when the invite failed.
+   `/console/invite/<token>?error=<code>` when the invite failed. A password signup through an invite answers
+   `{ next, pendingVerification: true }` with no session until the email is verified.
 2. **Invite status**: a link replaced by a resend reports `revoked`. `inviter` is also returned for `expired`,
    `revoked` and `accepted`, so the page can say "Ask <inviter> for a new invite". `team` stays valid-only.
-3. **Accept errors**: 410 `team_invite_expired` or `team_invite_revoked`; 409 `team_invite_used` or `team_full`; 404
+   `signedIn` is `{ name, email, matches, verified } | null` (does the signed-in account own the invited address, and
+   is that verified). With teams off the route answers 404 `teams_disabled`.
+3. **Accept errors**: 410 `team_invite_expired` or `team_invite_revoked`; 409 `team_invite_used`, `team_full` or
+   `team_membership_limit`; 403 `team_invite_wrong_account` or `team_invite_email_unverified`; 404
    `team_invite_not_found`.
 4. **`GET /v2/team`**: `you` is `null` for an API key that is not a person's console key (type change). Optional
-   `Invite.status: "pending" | "expired"`.
+   `Invite.status: "pending" | "expired"`. `Member.invitedEmail?` when the invite went to another address of the
+   same person (for example a GitHub secondary). `/v2/me` also returns `accountId`.
 5. **Members**: `DELETE /v2/team/members/:accountId?revokeKeys=true`; removal and role change can answer 503
    `team_change_pending` (safe to repeat).
 6. **Tokens**: a Member's full-access key has `scopes: ["member"]`; list items gain `createdBy: { accountId, name } |
@@ -450,7 +462,8 @@ then the onboarding suite before the push.
    (`/v2/me` `teamCount`) go to the one directory object. Each is an indexed read. Measure before adding a cache.
 5. **Team names.** Existing teams are named after their founder (`name || login || email`), so a first email can read
    "Ana invited you to Ana". The UI should offer to name the team before the first invite.
-6. **Reply-To** is the inviter's account email, which is unverified for password accounts.
+6. **Reply-To** is the inviter's account email only when it is verified (Google or GitHub proof, later the
+   account-email flow); otherwise there is no Reply-To and no inviter address in the email (§16).
 
 ## 15. Size
 
@@ -467,3 +480,49 @@ About 2,200 lines of product code and as much in tests:
 
 One backend PR (Worker and ingress change together), separate from the console UI. About four days with Codex doing
 the hands-on work, plus review.
+
+## 16. Built (Deploy 1): changes and visible edges
+
+Changes from the sections above, decided while building:
+
+- **Verified-email rule** (co-founder, 2026-12-07; §5, §11). An invite is bound to its address. Password accounts
+  read `console_accounts.email_verified`, which the account-email work writes; this branch adds the same guarded
+  columns and never writes them, so password accounts cannot accept until that work lands (teams stay off until
+  then). Its verification handler calls `acceptPendingInviteOnVerified(accountId)` (directory), or the Worker helper of
+  the same name in `console-teams.ts`, which also returns the member session on a join. Call it after every write of
+  `email_verified` (verify, password reset, a verified provider link). It is safe to repeat. It returns `{ status }`
+  (`joined` with `tenantId`, `role`, `rev`; or `none`, `unverified`, `expired`, `revoked`, `accepted`, `not_found`)
+  and can throw `team_full` or `team_membership_limit` (409) or a 503. Password sign-in retries the join, so a
+  failed call is not fatal.
+- **Invite email**: `inviterEmail`, Reply-To and the From name "<inviter> via camelRun" only for a verified inviter
+  address; otherwise plain "camelRun". A **global cap** of 1,000 invite emails per rolling day across all teams
+  protects the Cloudflare account's shared 5,000-a-day quota: over it, invites and resends still succeed (the link
+  works) with `emailStatus: failed`, `email_error = global_cap` and `logEvent("team_invite_email_global_cap")`.
+  Cloudflare's `E_RECIPIENT_SUPPRESSED` (a recently bounced address) is permanent and ends as `failed`.
+- **`member` grants are attested.** A key gets `member` power only if the tenant recorded it as a Teams grant (a
+  member console key, or a key minted with teams on). A pre-existing key whose user-chosen scope list happened to
+  contain `member` stays narrow, and an older tenant that cannot attest the grant fails narrow.
+- **Auto top-up writes** require `billing:write` only with teams on; with teams off, scoped keys may still turn auto
+  top-up off as today's tests assert.
+- **Personal team creation** uses a new `initPersonalTeam`, because `initTenant` always inserts an API key and so is
+  not safe to retry before the member key exists.
+- **OAuth access with teams off** calls `checkOAuthAccess` and falls back to the old suspension check only when the
+  tenant object has not updated yet, so Deploy 1 cannot break hosted MCP and a flag rollback still honours removals.
+- **Consent words** come from the UI lead: "Signed in as <identity> on <team> · Use another account", and for people
+  in several teams "To connect another of your teams, switch to it in the camelRun console first, then connect again."
+
+Rare edges made visible rather than handled (each is a `logEvent`): `team_change_pending` (the tenant did not
+acknowledge a removal or role change; the sync job finishes it), `team_sync_retry`, `team_sync_orphan_dropped`,
+`personal_team_commit_pending` (a personal team was initialized but the directory commit failed; the next sign-in
+reuses the reserved id), `team_token_creator_lookup_failed` (token list shows `createdBy.name: null`) and
+`team_invite_email_global_cap`.
+
+Edges of the verified-email rule, left as they are:
+
+- **Provider proof is as of the last sign-in.** A signed-in accept reads the verified addresses saved at the person's
+  last Google or GitHub sign-in. An address removed from their GitHub account still counts until they sign in again.
+- **A leaked link plus a careless click.** Someone holding a leaked link can sign up with a password under the invited
+  address (no session, no team). If the real owner then clicks the verification email for that signup, the account,
+  whose password the other person holds, joins the team. The account-email work decides how verification guards this
+  (for example, an email that says someone signed up with this address, or verification only in the signup's browser).
+  A password reset by the owner replaces the password and so ends the other person's access.

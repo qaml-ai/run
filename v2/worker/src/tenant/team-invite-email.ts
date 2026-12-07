@@ -1,8 +1,9 @@
 import { emailConfigured, sendEmail, type SendResult } from "../email/index.ts";
+import { cleanFromName } from "../email/validation.ts";
 import { renderTeamInviteEmail } from "../email/templates/team-invite.ts";
 import { logEvent, withTimeout } from "../lib/reliable.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { ensureConsoleAccountTables } from "./accounts.ts";
+import { accountEmailProofs, ensureConsoleAccountTables } from "./accounts.ts";
 import type { Tenant } from "./context.ts";
 import { expireInvites, inviteSelect, inviteUrl, nextInviteJob, pruneEndedInvites, type InviteRow } from "./team-invites.ts";
 
@@ -13,18 +14,18 @@ async function deliver(t: Tenant, row: InviteRow, signal: AbortSignal): Promise<
   const [profile, url] = await Promise.all([getTenantStub(t.env, row.tenant_id).getProfile(), inviteUrl(t, row)]);
   if (!profile) return { status: "failed", error: "tenant_not_found", retryable: false };
   const sql = t.ctx.storage.sql;
-  // A linked provider ID alone does not prove this particular address.
-  const proof = sql.exec<{ email: string }>(`SELECT a.email FROM console_accounts a JOIN console_identity_proofs p ON p.account_id=a.id
-    JOIN json_each(p.verified_emails) e WHERE a.id=? AND a.password_hash IS NULL
-    AND (p.identity_key LIKE 'google:%' OR p.identity_key LIKE 'github:%') AND lower(trim(a.email))=lower(trim(e.value)) LIMIT 1`,
-    row.invited_by).toArray()[0];
-  const message = renderTeamInviteEmail({ inviterName: row.inviter_name ?? "", inviterEmail: proof?.email,
+  const account = accountEmailProofs(t, row.invited_by);
+  const inviterEmail = account?.emailNorm && account.verified.has(account.emailNorm)
+    ? account.emailNorm : undefined;
+  const suffix = " via camelRun";
+  const inviterName = cleanFromName(row.inviter_name, 64 - suffix.length);
+  const message = renderTeamInviteEmail({ inviterName: row.inviter_name ?? "", inviterEmail,
     teamName: profile.name, role: row.role, url, expiresAt: new Date(row.expires_at).toISOString() });
   // Revoke, accept or resend may have run while reading the profile or opening the token.
   if (!sql.exec("SELECT 1 FROM team_invites WHERE id=? AND token_hash=? AND status='pending' AND expires_at>?",
     row.id, row.token_hash, Date.now()).toArray().length) return null;
   signal.throwIfAborted();
-  return sendEmail(t.env, { ...message, to: row.email, tag: "team_invite", ...(proof && { replyTo: proof.email }) }, { signal });
+  return sendEmail(t.env, { ...message, to: row.email, tag: "team_invite", ...(inviterEmail && { replyTo: inviterEmail, ...(inviterName && { fromName: inviterName + suffix }) }) }, { signal });
 }
 
 async function sendOne(t: Tenant, row: InviteRow) {

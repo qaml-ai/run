@@ -6,27 +6,33 @@ import { founder, inviteDirectory, teamId } from "./helpers/team-directory.ts";
 const minute = 60_000;
 const day = 24 * 60 * minute;
 
-test("invite email uses the deployment origin and only a provider-proved inviter email", async t => {
+test("invite email uses the deployment origin and only a verified inviter address", async t => {
   const { stub, create, save, env, sql } = await inviteDirectory(t);
   const log = t.mock.method(console, "log", () => {});
   const outbox = memoryOutbox(env)!;
   outbox.length = 0;
-  for (const provider of ["google", "github", "password", "unproved"]) {
-    const email = `${provider}@example.org`;
-    const id = `usr_${provider}`;
-    await save(id, teamId, { email, name: "Inviter", ...(provider === "password" ? { passwordHash: "fixture" } : {
+  for (const [provider, verified] of [
+    ["google", true], ["github", true], ["password", false], ["password", true], ["unproved", false],
+  ] as const) {
+    const label = provider === "password" && verified ? "verified-password" : provider;
+    const email = `${label}@example.org`;
+    const id = `usr_${label}`;
+    await save(id, teamId, { email, name: "Inviter" + "Z".repeat(64), ...(provider === "password" ? { passwordHash: "fixture" } : {
       identityKeys: [`${provider === "unproved" ? "google" : provider}:${id}`],
       verifiedEmails: [provider === "unproved" ? "different@example.org" : email],
     }) });
-    const recipient = `recipient-${provider}@example.org`;
+    if (provider === "password" && verified) {
+      sql.exec("UPDATE console_accounts SET email_verified=?, email_verified_at=? WHERE id=?", email, Date.now(), id);
+    }
+    const recipient = `recipient-${label}@example.org`;
     const invite = (await create([recipient], "member", id)).invites[0]!;
     await stub.alarm();
     const message = outbox.at(-1)!;
     assert.equal(message.to, recipient);
     assert.ok(message.text.includes(invite.url!) && message.html.includes(invite.url!));
     assert.ok(message.subject.includes("Shared team") && message.subject.includes("Inviter"));
-    const verified = provider === "github" || provider === "google";
     assert.equal(message.replyTo, verified ? email : undefined);
+    assert.equal(message.fromName, verified ? "Inviter" + "Z".repeat(44) + " via camelRun" : undefined);
     assert.equal(message.text.includes(email), verified);
     assert.equal(sql.exec("SELECT email_status FROM team_invites WHERE id=?", invite.id).one().email_status, "sent");
     const lines = log.mock.calls.map(c => String(c.arguments[0]));

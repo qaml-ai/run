@@ -495,7 +495,7 @@ export function ensureConsoleAccountTables(t: Tenant): void {
         tenant_id TEXT NOT NULL, account_id TEXT NOT NULL,
         role TEXT NOT NULL,
         rev INTEGER NOT NULL,
-        joined_at INTEGER NOT NULL, invited_by TEXT, invite_id TEXT,
+        joined_at INTEGER NOT NULL, invited_by TEXT, invite_id TEXT, invited_email TEXT,
         removed_at INTEGER, removed_by TEXT,
         PRIMARY KEY (tenant_id, account_id));
       CREATE INDEX IF NOT EXISTS idx_team_members_account ON team_members(account_id);
@@ -574,7 +574,9 @@ export function ensureConsoleAccountTables(t: Tenant): void {
     `);
   ensureColumns(t.ctx.storage.sql, "team_members", [["revoke_keys_rev", "INTEGER"],
     ["removed_grant_cutoff", "INTEGER"], ["legacy_grant_cutoff", "INTEGER"]]);
-  ensureColumns(t.ctx.storage.sql, "console_accounts", [["last_team_id", "TEXT"], ["first_tenant_id", "TEXT"], ["pending_tenant_id", "TEXT"]]);
+  // The account-email verification flow owns writes to email_verified and email_verified_at.
+  ensureColumns(t.ctx.storage.sql, "console_accounts", [["last_team_id", "TEXT"], ["first_tenant_id", "TEXT"],
+    ["pending_tenant_id", "TEXT"], ["pending_invite_id", "TEXT"], ["email_verified", "TEXT"], ["email_verified_at", "INTEGER"]]);
   ensureColumns(t.ctx.storage.sql, "ops_tenants", [["signup_source_json", "TEXT"]]);
   t.consoleAccountsSchemaReady = true;
 }
@@ -701,6 +703,22 @@ export function saveConsoleIdentityProof(t: Tenant, keys: string[], accountId: s
   const key = consoleOAuthKey(t, keys);
   if (!key || emails === undefined) return;
   t.ctx.storage.sql.exec("INSERT INTO console_identity_proofs(identity_key, account_id, verified_emails) VALUES (?, ?, ?) ON CONFLICT(identity_key) DO UPDATE SET account_id=excluded.account_id, verified_emails=excluded.verified_emails", key, accountId, JSON.stringify(emails));
+}
+
+/** Proof belongs to the account and its currently bound immutable provider identities. */
+export function accountEmailProofs(t: Tenant, accountId: string, freshVerifiedEmails: string[] = []) {
+  const sql = t.ctx.storage.sql;
+  const account = sql.exec<{ email: string | null; name: string | null; password: number; email_verified: string | null }>(
+    "SELECT email, name, password_hash IS NOT NULL AS password, email_verified FROM console_accounts WHERE id=?", accountId).toArray()[0];
+  if (!account) return null;
+  const verified = new Set(sql.exec<{ email: string }>(`SELECT e.value AS email FROM console_identity_proofs p
+    JOIN console_identities i USING(identity_key, account_id), json_each(p.verified_emails) e
+    WHERE p.account_id=? AND (p.identity_key LIKE 'google:%' OR p.identity_key LIKE 'github:%') AND e.type='text'`,
+    accountId).toArray().map(row => row.email.trim().toLowerCase()));
+  for (const email of freshVerifiedEmails) verified.add(email.trim().toLowerCase());
+  const emailNorm = account.email?.trim().toLowerCase();
+  if (account.password && emailNorm && account.email_verified === emailNorm) verified.add(emailNorm);
+  return { email: account.email, name: account.name, password: !!account.password, emailNorm, verified };
 }
 
 export function assertConsoleOAuthLink(t: Tenant, account: NonNullable<ReturnType<typeof readConsoleAccountById>>, keys: string[]): void {

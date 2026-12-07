@@ -4,7 +4,7 @@ import { handleConsoleRequest, openConsoleSession, sealConsoleSession, type Cons
 import { ADMIN_SECRET, AgentCoreWorld, createTenant } from "./helpers/agentcore-harness.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../worker/src/tenant/shared.ts";
 import type { TenantDO } from "../worker/src/tenant-do.ts";
-import { consoleTeamSession } from "../worker/src/console-teams.ts";
+import { acceptPendingInviteOnVerified, acceptTeamInvite, consoleTeamSession, invitedSignup } from "../worker/src/console-teams.ts";
 import type { Env } from "../worker/src/types.ts";
 
 const secret = "team-session-test-fixture";
@@ -136,6 +136,14 @@ test("off and older Workers pass the cookie through and cache discovery for one 
       assert.equal(pair(res), undefined);
     }
     assert.equal((await request(env, origin, "/console/auth/teams", "")).status, 404);
+    const disabled = await request(env, origin, "/console/auth/invites/example", "");
+    assert.equal(disabled.status, 404);
+    assert.equal((await disabled.json() as any).error.code, "teams_disabled");
+    for (const res of [await request(env, origin, "/console/auth/invites/example/accept", "", {}),
+      await request(env, origin, "/console/auth/teams/switch", "", {})]) {
+      assert.equal(res.status, 404);
+      assert.equal((await res.json() as any).error.code, "not_found");
+    }
     assert.equal(probes, 1);
     t.mock.timers.tick(60_001);
     assert.equal((await request(env, origin, "/console/v2/me", session)).status, 200);
@@ -150,6 +158,22 @@ test("a missing tenant membership method fails closed", async () => {
   await assert.rejects(consoleTeamSession(env, { action: "landing", accountId: "alice" }), { code: "do_update_pending", status: 503 });
 });
 
+test("an older directory cannot consume an invite during rollout", async () => {
+  const env = { TEAMS_ENABLED: "false" } as Env;
+  assert.deepEqual(await acceptPendingInviteOnVerified(env, "person"), { status: "none" });
+  const missing = (method: string) => { throw new Error(`RPC receiver does not implement the method '${method}'`); };
+  env.TEAMS_ENABLED = "true";
+  env.TENANT_DO = { idFromName: (id: string) => id, get: () => ({
+    acceptVerifiedInvite: () => missing("acceptVerifiedInvite"),
+    createAccountFromEmailInvite: () => missing("createAccountFromEmailInvite"),
+    acceptPendingInviteOnVerified: () => missing("acceptPendingInviteOnVerified"),
+  }) } as unknown as Env["TENANT_DO"];
+  const expected = { code: "do_update_pending", status: 503 };
+  await assert.rejects(acceptTeamInvite(env, "fixture", "person", "session"), expected);
+  await assert.rejects(invitedSignup(env, "fixture", { tenantId: "", identityKeys: [] }, "google"), expected);
+  await assert.rejects(acceptPendingInviteOnVerified(env, "person"), expected);
+});
+
 test("GitHub email outage preserves a prior proof only for the same person on a shared team", async t => {
   t.mock.method(globalThis, "fetch", async (req: RequestInfo | URL) => {
     const path = new URL(req instanceof Request ? req.url : req).pathname;
@@ -159,7 +183,8 @@ test("GitHub email outage preserves a prior proof only for the same person on a 
   });
   const origin = "https://outage.example.org";
   const env: ConsoleEnv = { ADMIN_SECRET, ASSETS: assets, CONSOLE_SESSION_SECRET: secret, GITHUB_CLIENT_ID: "fixture",
-    GITHUB_CLIENT_SECRET: "fixture", V2: { fetch: async () => Response.json({ accountId: "current", tenantId: "tnt_shared",
+    GITHUB_CLIENT_SECRET: "fixture", V2: { fetch: async req => new URL(req.url).pathname.endsWith("/session")
+      ? Response.json({ teamsEnabled: true }) : Response.json({ accountId: "current", tenantId: "tnt_shared",
       apiKey: "cr_live_tnt_shared.current", existingByProvider: true, email: null, login: "current", name: "Current" }) } };
   for (const accountId of ["other", "current"]) {
     const prior = await sealConsoleSession({ accountId, tenantId: "tnt_shared", apiKey: `cr_live_tnt_shared.${accountId}`,
@@ -172,6 +197,12 @@ test("GitHub email outage preserves a prior proof only for the same person on a 
     assert.equal(current?.accountId, "current");
     assert.equal(current?.email, accountId === "current" ? "current@example.org" : null);
   }
+  const start = await request(env, origin, "/console/auth/github?teamInvite=fixture&next=/ops", "");
+  const state = new URL(start.headers.get("location")!).searchParams.get("state");
+  const cookies = start.headers.getSetCookie().map(c => c.split(";")[0]).join("; ");
+  const cb = await request(env, origin, "/console/auth/callback?code=fixture&state=" + state, cookies);
+  assert.equal(cb.headers.get("location"), "/console/invite/fixture?error=provider_verification_unavailable");
+  assert.equal((await open(pair(cb)!))?.accountId, "current");
 });
 
 test("OAuth checks fail closed during a Teams rollout and fall back only on a missing method when off", async () => {
@@ -217,4 +248,52 @@ test("authorize treats a legacy cookie refused by the loader as signed out and p
   const cookies = response.headers.getSetCookie();
   assert.equal(cookies.filter(c => c.startsWith("cr_console=;")).length, 2);
   assert.ok(cookies.some(c => c.startsWith("cr_oauth_pending=") && !c.startsWith("cr_oauth_pending=;")));
+});
+
+test("OAuth errors return to the sealed invite without exposing provider text or clearing a newer flow", async () => {
+  const origin = "https://invite-callback.example.org";
+  const env: ConsoleEnv = { ADMIN_SECRET, ASSETS: assets, CONSOLE_SESSION_SECRET: secret,
+    GITHUB_CLIENT_ID: "fixture", GITHUB_CLIENT_SECRET: "fixture", V2: { fetch: async () => Response.json({ teamsEnabled: true }) } };
+  const { pendingAuthorizeCookie } = await import("../ingress/console.ts");
+  const consent = "/oauth/authorize?client_id=test";
+  const pending = (await pendingAuthorizeCookie(consent, env, new URL(origin)))!.split(";")[0]!;
+  const start = await request(env, origin, "/console/auth/github?teamInvite=fixture", "");
+  const cookies = start.headers.getSetCookie().map(c => c.split(";")[0]).join("; ");
+  const state = new URL(start.headers.get("Location")!).searchParams.get("state")!;
+  for (const [query, code] of [
+    ["error=server_error&error_description=private-text&state=" + state, "provider_error"],
+    ["error=access_denied&state=" + state, "access_denied"], ["code=fixture&state=stale", "state_mismatch"],
+  ]) {
+    const path = "/console/auth/callback?" + query;
+    const result = await request(env, origin, path, cookies);
+    assert.equal(result.headers.get("Location"), "/console/invite/fixture?error=" + code);
+    if (code === "state_mismatch") assert.equal(result.headers.get("Set-Cookie"), null);
+    assert.equal((await request(env, origin, path, cookies + "; " + pending)).headers.get("Location"), consent);
+  }
+});
+
+test("password sign-in returns both membership limit errors to the invite with the existing session", async () => {
+  const origin = "https://limit.example.org";
+  for (const code of ["team_full", "team_membership_limit"]) {
+    const env: ConsoleEnv = { ADMIN_SECRET, ASSETS: assets, CONSOLE_SESSION_SECRET: secret, V2: { fetch: async () =>
+      Response.json({ accountId: "person", tenantId: "home", apiKey: "cr_live_home.fixture", inviteError: code }) } };
+    const result = await request(env, origin, "/console/auth/password", "", { teamInvite: "fixture" });
+    assert.equal(result.status, 200);
+    assert.equal((await result.json() as { next: string }).next, "/console/invite/fixture?error=" + code);
+    assert.equal((await open(pair(result)!))?.tenantId, "home");
+  }
+});
+
+test("pending password sign-in forwards the invite limit error and sets no cookie", async () => {
+  const origin = "https://pending.example.org";
+  for (const code of ["team_full", "team_membership_limit"]) {
+    const error = { code, message: "Limit reached" };
+    const next = "/console/invite/fixture?error=" + code;
+    const env: ConsoleEnv = { ADMIN_SECRET, ASSETS: assets, CONSOLE_SESSION_SECRET: secret,
+      V2: { fetch: async () => Response.json({ error, next }, { status: 409 }) } };
+    const result = await request(env, origin, "/console/auth/password", "", {});
+    assert.equal(result.status, 409);
+    assert.deepEqual(await result.json(), { error, next });
+    assert.equal(result.headers.get("Set-Cookie"), null);
+  }
 });

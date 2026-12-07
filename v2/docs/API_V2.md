@@ -27,7 +27,7 @@ Standard error envelope:
 ### Teams (behind `TEAMS_ENABLED`)
 
 The API Worker flag defaults to off. Team and invite routes return 404 until enabled. A team is a tenant.
-With the flag on, a member's console key adds `team: { id, name, role }` and `teamCount` to `GET /v2/me`.
+With the flag on, a member's console key adds `accountId`, `team: { id, name, role }` and `teamCount` to `GET /v2/me`.
 A regular API key still gets the standard response.
 
 Admins hold `*`. The `member` scope grants tenant and agent operations, including billing reads. It excludes
@@ -40,12 +40,12 @@ Writes require a member's console key and `team:write`, except that members may 
 
 | Worker route | Request and result |
 | --- | --- |
-| `GET /v2/team` | Returns `team`, `you`, `members`, pending and expired `invites`, `limits` and `emailEnabled`. `you` is null for a regular API key. Invite URLs are visible only to signed-in admins. |
+| `GET /v2/team` | Returns `team`, `you`, `members`, pending and expired `invites`, `limits` and `emailEnabled`. `you` is null for a regular API key. A member has `invitedEmail` when the invitation used a different verified address from their account email. Invite URLs are visible only to signed-in admins. |
 | `PATCH /v2/team` | Send `{ name }` (1–60 characters, excluding `://`, `<` and `>`). Returns `{ team }`. |
 | `POST /v2/team/invites` | Send `{ emails, role? }` with up to 50 addresses. The default role is `member`. Returns `{ invites, skipped }` with a reason for each skipped address. |
 | `POST /v2/team/invites/:id/resend` | Returns `{ invite }` with a new link and seven-day expiry. The old link reports `revoked`. |
 | `DELETE /v2/team/invites/:id` | Revokes a pending or expired invite. Returns 204. |
-| `PATCH /v2/team/members/:accountId` | Send `{ role }`, either `admin` or `member`. Returns `{ member }`. |
+| `PATCH /v2/team/members/:accountId` | Send `{ role }`, either `admin` or `member`. Returns `{ member }` with the same fields as the roster. |
 | `DELETE /v2/team/members/:accountId` | Removes a member or leaves the team. Returns 204 when the tenant enforces the removal. Add `?revokeKeys=true` to revoke API keys created by that person. Other team resources stay with the team. |
 
 An invite can be accepted once and expires after seven days. Teams have at most 50 pending invites and 100 members
@@ -58,11 +58,16 @@ link with `emailStatus: "failed"`. Without an email binding, links work with `em
 | --- | --- |
 | `GET /console/auth/teams` | Signed-in memberships as `{ teams: [{ id, name, role, memberCount, active }] }`. |
 | `POST /console/auth/teams/switch` | Send `{ teamId }`. Returns `{ team }` and sets the cookie for that team. |
-| `GET /console/auth/invites/:token` | Public status (`valid`, `expired`, `revoked`, `accepted` or `not_found`) and `signedIn`. Valid invites include team name, invited email, role and expiry. Known invites include the inviter. |
-| `POST /console/auth/invites/:token/accept` | Signed-in acceptance. Returns `{ team }` and switches the cookie to the joined team. |
+| `GET /console/auth/invites/:token` | Public status (`valid`, `expired`, `revoked`, `accepted` or `not_found`) and `signedIn`. Valid invites include team name, invited email, role and expiry. For a valid invite, `signedIn` is null or `{ name, email, matches, verified }`. A verified address matches, as does a password account’s own address awaiting verification. Known invites include the inviter. With Teams off this lookup returns 404 `teams_disabled`. |
+| `POST /console/auth/invites/:token/accept` | Requires verified ownership of the invited address. Returns `{ team }` and switches the cookie to the joined team. |
 
 The ingress requires same-origin console mutations. A signed-out person can pass `teamInvite` with password
-signup or sign-in, or when starting Google or GitHub sign-in. Hosted MCP consent shows the active team. Removing a
+signup or sign-in, or when starting Google or GitHub sign-in. Any provider-verified address can accept, including
+a GitHub secondary. Password signup with the invited address returns 201 `{ next, pendingVerification: true }`.
+The account receives its first membership and team session when it verifies the address. Until then, password
+sign-in with a live pending invite returns 403 `team_invite_email_unverified` with `next` and no session cookie.
+Invite failures return to `/console/invite/<token>?error=<code>`. A pending hosted MCP authorization takes precedence
+in the OAuth callback. Hosted MCP consent shows the active team. Removing a
 person cuts off their hosted MCP and REST OAuth access and refresh. Removing or demoting a founder invalidates
 older grants and unused codes that predate the change and have no account ID.
 
@@ -70,7 +75,9 @@ older grants and unused codes that predate the change and have no account ID.
 | --- | --- |
 | `team_name_invalid` | 400, invalid team name |
 | `team_member_not_found`, `team_invite_not_found` | 404, unknown member or invite |
-| `team_last_admin`, `team_full`, `team_invite_used` | 409, the change would leave no admin, a membership limit was reached, or the invite was consumed |
+| `team_invite_wrong_account`, `team_invite_email_unverified` | 403, another address owns the invite or the matching password email still needs verification |
+| `team_last_admin`, `team_invite_used` | 409, the change would leave no admin or the invite was consumed |
+| `team_full`, `team_membership_limit` | 409, the team has 100 members or the person already belongs to 50 teams |
 | `team_invite_expired`, `team_invite_revoked` | 410, the invite expired or the link was revoked or replaced |
 | `team_invite_rate_limited` | 429, retry the resend after `Retry-After` seconds |
 | `team_change_pending`, `do_update_pending` | 503, retry while a membership change is syncing or a Durable Object is updating |

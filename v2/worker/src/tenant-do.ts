@@ -155,16 +155,20 @@ export class TenantDO extends DurableObject<Env> {
   createTeamInvites(tenantId: string, actorId: string, emails: string[], role: TeamRole) { return invites.createTeamInvites(tenant(this), tenantId, actorId, emails, role); }
   resendTeamInvite(tenantId: string, actorId: string, id: string) { return invites.resendTeamInvite(tenant(this), tenantId, actorId, id); }
   revokeTeamInvite(tenantId: string, actorId: string, id: string) { return invites.revokeTeamInvite(tenant(this), tenantId, actorId, id); }
-  lookupInvite(token: string) { return invites.lookupInvite(tenant(this), token); }
+  lookupInvite(token: string, accountId?: string) { return invites.lookupInvite(tenant(this), token, accountId); }
   saveTeamSignIn(input: accounts.ConsoleAccountInput) { return accounts.saveTeamSignIn(tenant(this), input); }
-  createAccountFromInvite(token: string, input: accounts.ConsoleAccountInput) { return invites.createAccountFromInvite(tenant(this), token, input); }
+  createAccountFromEmailInvite(token: string, input: accounts.ConsoleAccountInput) { return invites.createAccountFromEmailInvite(tenant(this), token, input); }
   async listAccountTeams(accountId: string) { return members.listAccountTeams(tenant(this), accountId); }
   async landingMembership(accountId: string) { return members.landingMembership(tenant(this), accountId); }
   async rememberTeam(tenantId: string, accountId: string, rev: number) { return members.rememberTeam(tenant(this), tenantId, accountId, rev); }
   async reservePersonalTeam(accountId: string, proposed: string, email: string) { return members.reservePersonalTeam(tenant(this), accountId, proposed, email); }
   async commitPersonalTeam(accountId: string, tenantId: string) { return members.commitPersonalTeam(tenant(this), accountId, tenantId); }
   initPersonalTeam(input: Parameters<typeof accounts.initPersonalTeam>[1]) { return accounts.initPersonalTeam(tenant(this), input); }
-  acceptInvite(token: string, accountId: string) { return invites.acceptInvite(tenant(this), token, accountId); }
+  pendingPasswordInviteToken(accountId: string) { return invites.pendingPasswordInviteToken(tenant(this), accountId); }
+  acceptPendingInviteOnVerified(accountId: string) { return invites.acceptPendingInviteOnVerified(tenant(this), accountId); }
+  acceptVerifiedInvite(token: string, accountId: string, freshVerifiedEmails?: string[]) {
+    return invites.acceptVerifiedInvite(tenant(this), token, accountId, freshVerifiedEmails);
+  }
   removeMemberWithKeys(tenantId: string, accountId: string, actorId: string) {
     return members.changeMembership(tenant(this), { action: "remove", tenantId, accountId, actorId, revokeKeys: true });
   }

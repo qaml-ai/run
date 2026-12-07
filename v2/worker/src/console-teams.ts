@@ -1,3 +1,4 @@
+import { inviteErrorPath } from "../../shared/team-invites.ts";
 import { sha256Hex } from "./crypto.ts";
 import { recordTeamMemberJoined } from "./funnel-analytics.ts";
 import { apiError } from "./lib/error-codes.ts";
@@ -36,8 +37,8 @@ export async function memberSession(env: Env, accountId: string, target?: string
   throw apiError("team_change_pending", "Team membership is changing. Retry shortly.");
 }
 
-export async function acceptTeamInvite(env: Env, token: string, accountId: string, method: string) {
-  const row = await teamRpc(() => directory(env).acceptInvite(token, accountId));
+export async function acceptTeamInvite(env: Env, token: string, accountId: string, method: string, freshVerifiedEmails?: string[]) {
+  const row = await teamRpc(() => directory(env).acceptVerifiedInvite(token, accountId, freshVerifiedEmails));
   if (row.consumed) recordTeamMemberJoined(env, { tenantId: row.tenantId, accountId, newAccount: false, method });
   const session = await memberSession(env, accountId, row.tenantId, true);
   if (!session) throw unauthorized();
@@ -45,11 +46,22 @@ export async function acceptTeamInvite(env: Env, token: string, accountId: strin
 }
 
 export async function invitedSignup(env: Env, token: string, input: ConsoleAccountInput, method: string) {
-  const { account, membership } = await teamRpc(() => directory(env).createAccountFromInvite(token, input));
+  const { account, membership } = await teamRpc(() => directory(env).createAccountFromEmailInvite(token, input));
+  if (!membership) return { next: inviteErrorPath(token, "team_invite_email_unverified"), pendingVerification: true as const };
   recordTeamMemberJoined(env, { tenantId: membership.tenantId, accountId: account.id, newAccount: true, method });
   const session = await memberSession(env, account.id, membership.tenantId, true);
   if (!session) throw unauthorized();
   return { ...session, name: account.name, login: account.login, email: account.email, created: true, joinedTeamId: membership.tenantId };
+}
+
+/** Called by account-email after it commits the verified address. */
+export async function acceptPendingInviteOnVerified(env: Env, accountId: string) {
+  if (!teamsEnabled(env)) return { status: "none" as const };
+  const result = await teamRpc(() => directory(env).acceptPendingInviteOnVerified(accountId));
+  if (result.status !== "joined") return result;
+  const session = await memberSession(env, accountId, result.tenantId, true);
+  if (!session) throw unauthorized();
+  return { ...result, session };
 }
 
 export async function consoleTeamSession(env: Env, body: Record<string, unknown>) {
@@ -91,10 +103,11 @@ export async function consoleInviteStatus(env: Env, body: Record<string, unknown
   await enforceAuthRateLimit(env, { kind: "invite_lookup", ip: typeof body.ip === "string" ? body.ip : "unknown" });
   const dir = directory(env);
   const token = typeof body.token === "string" ? body.token : "";
-  const invite = await teamRpc(() => dir.lookupInvite(token));
+  const accountId = typeof body.accountId === "string" ? body.accountId : undefined;
+  const invite = await teamRpc(() => dir.lookupInvite(token, accountId));
   if (invite.status !== "valid") return invite;
+  if (accountId && invite.signedIn === undefined) throw apiError("do_update_pending", "Invite status is updating. Retry shortly.");
   const { tenantId, ...publicFields } = invite;
-  const accountId = typeof body.accountId === "string" ? body.accountId : null;
   const membership = accountId && await teamRpc(() => dir.getMembership(tenantId, accountId));
   return { ...publicFields, team: { name: await teamName(env, tenantId) },
     ...(accountId ? { alreadyMember: !!membership && membership.role !== "removed" } : {}) };

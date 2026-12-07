@@ -28,6 +28,10 @@ async function data(res: Response, expected = 200) {
   return value;
 }
 
+async function verifyPasswordEmail(stack: Stack, email: string, options: { hook?: boolean } = {}) {
+  return data(await stack.admin("/_onboarding/verify-password-email", { method: "POST", body: { email, ...options } }));
+}
+
 async function pendingConsent(stack: Stack, jar: CookieJar) {
   const client = await data(await stack.ingress("/oauth/register", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(MCP_CLIENTS.codex),
@@ -47,31 +51,84 @@ test("team invite onboarding through ingress, with signup protections enabled", 
   const founderId = (await data(await owner.call("/console/v2/team"))).you.accountId;
   const balance = await data(await owner.call("/console/v2/billing"));
   const guest = browser(stack);
-  const invited = await owner.invite("intended@example.org");
+  const invited = await owner.invite("Guest@Example.org");
   const invitePath = `/console/auth/invites/${invited.token}`;
   const status = await data(await guest.call(invitePath));
   assert.equal(status.status, "valid");
-  assert.equal(status.email, "intended@example.org");
+  assert.equal(status.email, "Guest@Example.org");
+  assert.equal(status.signedIn, null);
   assert.equal(status.team.name, home.team.name);
   assert.equal(status.tenantId, undefined);
   assert.equal((await guest.call(`/console/invite/${invited.token}`)).headers.get("Referrer-Policy"), "no-referrer");
   await data(await guest.call(invitePath + "/accept", {}), 401);
   assert.equal((await guest.password("signup", "guest@example.org", { teamInvite: invited.token, turnstileToken: "" })).status, 403);
-  const signup = await data(await guest.password("signup", "guest@example.org", { teamInvite: invited.token }), 201);
-  assert.equal(signup.next, `/console/?joined=${homeId}`);
+  const wrong = await data(await guest.password("signup", "wrong@example.org", { teamInvite: invited.token }), 403);
+  assert.equal(wrong.error.code, "team_invite_wrong_account");
+  const next = `/console/invite/${invited.token}?error=team_invite_email_unverified`;
+  const signup = await guest.password("signup", "guest@example.org", { teamInvite: invited.token });
+  assert.equal(signup.headers.get("Set-Cookie"), null);
+  assert.deepEqual(await data(signup, 201), { next, pendingVerification: true });
+  const signin = await guest.password("password", "guest@example.org");
+  assert.equal(signin.headers.get("Set-Cookie"), null);
+  const refusal = await data(signin, 403);
+  assert.equal(refusal.error.code, "team_invite_email_unverified");
+  assert.ok(refusal.next === next);
+  assert.equal((await data(await owner.call("/console/v2/team"))).members.length, 1);
+  const verified = await verifyPasswordEmail(stack, "guest@example.org");
+  assert.equal(verified.status, "joined");
+  assert.equal(verified.session.tenantId, homeId);
+  assert.equal((await data(await stack.api(verified.session.apiKey, "/v2/me"))).teamCount, 1);
+  assert.deepEqual(await verifyPasswordEmail(stack, "guest@example.org"), { status: "none" });
+  assert.equal((await data(await guest.password("password", "guest@example.org"))).tenant, homeId);
   const guestId = (await data(await guest.call("/console/v2/team"))).you.accountId;
+  await t.test("password sign-in accepts a pending invite when email verification missed the join", async () => {
+    const person = browser(stack);
+    const email = "retry@example.org";
+    const { token } = await owner.invite(email);
+    const invite = "/console/auth/invites/" + token;
+    assert.equal((await data(await person.password("signup", email, { teamInvite: token }), 201)).pendingVerification, true);
+    await verifyPasswordEmail(stack, email, { hook: false });
+    assert.equal((await data(await person.call(invite))).status, "valid");
+    const login = await data(await person.password("password", email));
+    assert.ok(person.jar.get("cr_console"));
+    assert.equal(login.next, `/console/?joined=${homeId}`);
+    const me = await data(await person.call("/console/v2/me"));
+    assert.equal(me.team.id, homeId);
+    assert.equal(me.teamCount, 1);
+    assert.equal((await data(await person.call(invite))).status, "accepted");
+  });
+
   await t.test("Google and GitHub join only the invited team, and a pending MCP authorization resumes", async () => {
+    const forwarded = await owner.invite("other-person@example.org");
+    const refusedSignup = browser(stack);
+    stack.idp.signInAs({ provider: "google", id: "refused", email: "temporary@mailinator.com" });
+    const refused = await browse(stack, refusedSignup.jar, `/console/auth/google?teamInvite=${forwarded.token}`);
+    assert.ok(refused.url.pathname + refused.url.search === `/console/invite/${forwarded.token}?error=disposable_email`);
+    assert.equal(refusedSignup.jar.get("cr_console"), undefined);
     for (const provider of ["google", "github"] as const) {
       const person = browser(stack);
       const { token } = await owner.invite(provider + "@example.org");
+      const identity = { provider, id: provider === "github" ? "4321" : "google-sub",
+        email: provider === "github" ? "primary@example.org" : "google@example.org",
+        verifiedSecondaryEmails: provider === "github" ? ["github@example.org"] : [] };
+      const refusedPath = `/console/invite/${forwarded.token}?error=team_invite_wrong_account`;
+      stack.idp.signInAs(identity);
+      const refused = await browse(stack, person.jar, `/console/auth/${provider}?teamInvite=${forwarded.token}`);
+      assert.ok(refused.url.pathname + refused.url.search === refusedPath);
+      assert.equal(person.jar.get("cr_console"), undefined);
       const resume = provider === "github" ? await pendingConsent(stack, person.jar) : null;
-      stack.idp.signInAs({ provider, id: provider === "github" ? "4321" : "google-sub", email: provider + "@example.org" });
+      stack.idp.signInAs(identity);
       const result = await browse(stack, person.jar, `/console/auth/${provider}?teamInvite=${token}`);
       assert.equal(result.url.pathname + result.url.search, resume ?? `/console/?joined=${homeId}`);
       assert.equal(result.res.status, 200);
       const teams = (await data(await person.call("/console/auth/teams"))).teams;
       assert.deepEqual(teams.map((r: any) => [r.id, r.role, r.active]), [[homeId, "member", true]]);
       assert.equal((await data(await person.call("/console/v2/me"))).teamCount, 1);
+      person.jar.clear();
+      stack.idp.signInAs(identity);
+      const existing = await browse(stack, person.jar, `/console/auth/${provider}?teamInvite=${forwarded.token}`);
+      assert.ok(existing.url.pathname + existing.url.search === refusedPath);
+      assert.equal((await data(await person.call("/console/v2/me"))).team.id, homeId);
     }
     const registry = await data(await stack.admin("/v2/admin/ops/tenants"));
     assert.deepEqual(registry.tenants.map((team: any) => [team.tenantId, team.email]), [[homeId, "owner@example.org"]]);
@@ -96,13 +153,13 @@ test("team invite onboarding through ingress, with signup protections enabled", 
       assert.equal(!!body.inviter, status !== "not_found");
       assert.equal((await data(await owner.call(path + "/accept", {}), http)).error.code, code);
       const refused = await data(await stranger.password("signup", "rollback@example.org", { teamInvite: token }), http);
-      assert.equal(refused.next, "/console/invite/" + token);
+      assert.ok(refused.next === "/console/invite/" + token + "?error=" + code);
       assert.equal(refused.error.code, code);
       assert.equal(stranger.jar.get("cr_console"), undefined);
     }
     await data(await stranger.password("password", "rollback@example.org"), 401);
     const existing = await data(await guest.password("password", "guest@example.org", { teamInvite: "unknown" }));
-    assert.equal(existing.next, "/console/invite/unknown");
+    assert.equal(existing.next, "/console/invite/unknown?error=team_invite_not_found");
     assert.equal((await data(await guest.call("/console/v2/me"))).team.id, homeId);
     const replay = await data(await guest.call(invitePath + "/accept", {}));
     assert.equal(replay.team.id, homeId);
@@ -110,8 +167,10 @@ test("team invite onboarding through ingress, with signup protections enabled", 
     const current = await data(await guest.call("/console/auth/invites/" + already.token));
     assert.equal(current.alreadyMember, true);
     assert.equal(current.signedIn.email, "guest@example.org");
-    const same = await data(await guest.call(`/console/auth/invites/${already.token}/accept`, {}));
-    assert.equal(same.team.role, "member");
+    assert.equal(current.signedIn.matches, false);
+    assert.equal(current.signedIn.verified, false);
+    const denied = await data(await guest.call(`/console/auth/invites/${already.token}/accept`, {}), 403);
+    assert.equal(denied.error.code, "team_invite_wrong_account");
   });
 
   await t.test("removal ends the session and concurrent sign-ins create one personal team with the first grants", async () => {
@@ -126,9 +185,17 @@ test("team invite onboarding through ingress, with signup protections enabled", 
     const personal = await data(await guest.call("/console/v2/billing"));
     assert.equal(personal.infraCreditUsd, 5);
     assert.equal(personal.starterCreditUsd, 1);
-    const { token } = await guest.invite("alternate@example.org", "admin");
+    const { token } = await guest.invite("owner@example.org", "admin");
     const link = `/console/auth/invites/${token}/accept`;
     assert.equal((await stack.ingress(link, { method: "POST", headers: { Cookie: owner.jar.header(), Origin: "https://other.example" } })).status, 403);
+    const pending = await data(await owner.call(link.slice(0, -"/accept".length)));
+    assert.equal(pending.signedIn.matches, true);
+    assert.equal(pending.signedIn.verified, false);
+    assert.equal((await data(await owner.call(link, {}), 403)).error.code, "team_invite_email_unverified");
+    await verifyPasswordEmail(stack, "owner@example.org");
+    const proved = await data(await owner.call(link.slice(0, -"/accept".length)));
+    assert.equal(proved.signedIn.matches, true);
+    assert.equal(proved.signedIn.verified, true);
     await data(await owner.call(link, {}));
     assert.equal((await owner.call(`/console/v2/team/members/${guestId}`, undefined, "DELETE")).status, 204);
     await data(await guest.password("password", "guest@example.org"));
@@ -137,6 +204,22 @@ test("team invite onboarding through ingress, with signup protections enabled", 
     assert.equal(replacement.starterCreditUsd, 0);
     assert.equal((await data(await owner.call("/console/v2/team"))).you.accountId, founderId);
   });
+});
+
+test("password sign-in clears a revoked pending invite and applies the zero-team rule", async t => {
+  const stack = await startOnboardingStack(t, { vars: { TEAMS_ENABLED: "true" } });
+  const owner = browser(stack);
+  const person = browser(stack);
+  await data(await owner.password("signup", "owner@example.org"), 201);
+  const { token, id } = await owner.invite("waiting@example.org");
+  const signup = await data(await person.password("signup", "waiting@example.org", { teamInvite: token }), 201);
+  assert.equal(signup.pendingVerification, true);
+  assert.equal((await owner.call("/console/v2/team/invites/" + id, undefined, "DELETE")).status, 204);
+  const me = await data(await owner.call("/console/v2/me"));
+  const login = await data(await person.password("password", "waiting@example.org"));
+  assert.notEqual(login.tenant, me.team.id);
+  assert.equal((await data(await person.call("/console/v2/me"))).teamCount, 1);
+  assert.deepEqual(await verifyPasswordEmail(stack, "waiting@example.org"), { status: "none" });
 });
 
 for (const mode of ["invite", "oauth_only"] as const) {
@@ -154,7 +237,9 @@ for (const mode of ["invite", "oauth_only"] as const) {
       assert.equal((await data(await guest.call("/console/auth/invites/" + token))).status, "valid");
       return;
     }
-    await data(response, 201);
+    assert.equal((await data(response, 201)).pendingVerification, true);
+    await verifyPasswordEmail(stack, "guest@example.org");
+    await data(await guest.password("password", "guest@example.org"));
     const me = (await data(await guest.call("/console/v2/team"))).you;
     assert.equal((await owner.call(`/console/v2/team/members/${me.accountId}`, undefined, "DELETE")).status, 204);
     assert.equal((await data(await guest.password("password", "guest@example.org"), 403)).error.code, "invite_required");
@@ -170,7 +255,7 @@ test("an expired invite rolls back the new account and all of its identities", a
   const input = { tenantId: "", email: "late@example.org", identityKeys: ["google:late", "oauth_email:late@example.org"],
     verifiedEmails: ["late@example.org"] };
   const before = sql.exec("SELECT count(*) AS n FROM console_accounts").one().n;
-  await assert.rejects(stub.createAccountFromInvite(token, input), { status: 410, code: "team_invite_expired" });
+  await assert.rejects(stub.createAccountFromEmailInvite(token, input), { status: 410, code: "team_invite_expired" });
   assert.equal((await stub.lookupInvite(token)).status, "expired");
   assert.equal(await stub.lookupConsoleAccount(input), null);
   assert.equal(sql.exec("SELECT count(*) AS n FROM console_accounts").one().n, before);
@@ -192,6 +277,7 @@ test("hosted MCP consent and tokens follow the active team and the signed-in per
   await data(await admin.password("signup", "consent-owner@example.org"), 201);
   await data(await guest.password("signup", "consent-member@example.org"), 201);
   await data(await admin.call("/console/v2/team", { name: "Research & Design" }, "PATCH"));
+  await verifyPasswordEmail(stack, "consent-member@example.org");
   const { token } = await admin.invite("consent-member@example.org");
   await data(await guest.call(`/console/auth/invites/${token}/accept`, {}));
   const person = (await data(await guest.call("/console/v2/team"))).you.accountId;

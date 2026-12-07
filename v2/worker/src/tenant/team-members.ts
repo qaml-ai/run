@@ -88,11 +88,11 @@ export function changeMembershipSync(t: Tenant, change: MembershipChange): TeamR
     if (!sql.exec("SELECT 1 FROM console_accounts WHERE id = ?", accountId).toArray().length) {
       throw apiError("account_not_found", "Console account not found");
     }
-    sql.exec(`INSERT INTO team_members (tenant_id, account_id, role, rev, joined_at, invited_by, invite_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(tenant_id, account_id) DO UPDATE SET
+    sql.exec(`INSERT INTO team_members (tenant_id, account_id, role, rev, joined_at, invited_by, invite_id, invited_email)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(tenant_id, account_id) DO UPDATE SET
       role=excluded.role, rev=excluded.rev, joined_at=excluded.joined_at, invited_by=excluded.invited_by,
-      invite_id=excluded.invite_id, removed_at=NULL, removed_by=NULL`,
-      tenantId, accountId, role, rev, now, change.invitedBy, change.inviteId);
+      invite_id=excluded.invite_id, invited_email=excluded.invited_email, removed_at=NULL, removed_by=NULL`,
+      tenantId, accountId, role, rev, now, change.invitedBy, change.inviteId, change.invitedEmail ?? null);
   } else {
     const leave = change.action === "remove" && change.actorId === accountId;
     if (!leave && membership(t, tenantId, change.actorId)?.role !== "admin") {

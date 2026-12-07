@@ -11,7 +11,7 @@ export type OAuthCutoffs = { removedGrantCutoff?: number | null; legacyGrantCuto
 export type OAuthAccess = { accountId?: string; issuedAt: number };
 export type TeamRevision = MemberRevision & OAuthCutoffs & { tenantId: string };
 export type MembershipChange = { tenantId: string; accountId: string } & (
-  | { action: "add"; role: TeamRole; invitedBy: string; inviteId: string }
+  | { action: "add"; role: TeamRole; invitedBy: string; inviteId: string; invitedEmail?: string }
   | { action: "role"; role: TeamRole; actorId: string }
   | { action: "remove"; actorId: string; revokeKeys?: boolean }
 );
