@@ -346,6 +346,7 @@ export const API_ERROR_CODES = {
   tenant_binding_pending: { status: 503, retryable: true },
   team_change_pending: { status: 503, retryable: true },
   team_full: { status: 409 },
+  team_invite_email_signup_unavailable: { status: 409 },
   team_invite_email_unverified: { status: 403 },
   team_invite_expired: { status: 410 },
   team_invite_not_found: { status: 404 },

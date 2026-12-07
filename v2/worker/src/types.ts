@@ -240,8 +240,8 @@ export type AuthKind = "admin" | "tenant" | "oauth" | "agent";
 
 export interface AuthContext {
   accountId?: string;
-  /** Pre-Teams keys could carry the literal scope "member". It had no implicit grants. */
-  legacyMemberScope?: true;
+  /** The tenant attested that the key's "member" scope grants Teams permissions. */
+  memberGrant?: true;
   kind: AuthKind;
   tenantId: string;
   keyId?: string;

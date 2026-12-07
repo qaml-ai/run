@@ -471,7 +471,7 @@ export async function hasScanLoginAccountConflict(t: Tenant, tenantId: string): 
   ensureConsoleAccountTables(t);
   return t.ctx.storage.sql.exec(
     `SELECT 1 FROM ops_tenants WHERE tenant_id = ?1
-       UNION ALL SELECT 1 FROM console_accounts WHERE tenant_id = ?1 ORDER BY created_at, id LIMIT 1`,
+       UNION ALL SELECT 1 FROM console_accounts WHERE tenant_id = ?1 LIMIT 1`,
     tenantId,
   ).toArray().length > 0;
 }

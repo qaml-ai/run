@@ -10,7 +10,7 @@ import { ApiError, CONSOLE_MEMBER_KEY_NAME, CONSOLE_SESSION_KEY_NAME, isConsoleS
 import type { ApiKeyView, SealedProviderRow, TenantProfile, VerifiedApiKey } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
 import { apiError } from "../lib/error-codes.ts";
-import { assertCanMintScopes } from "../lib/scopes.ts";
+import { assertCanMintScopes, tenantKeyAuth } from "../lib/scopes.ts";
 import { recordOpsAuditSync } from "./ops.ts";
 import { neverInitialized } from "./runtime.ts";
 
@@ -140,7 +140,9 @@ export async function createApiKey(t: Tenant, input: Parameters<typeof insertApi
       // Authentication and minting are separate RPCs. Removal or demotion can win between them.
       const member = mirrorRow(t, input.createdByAccountId);
       if (!member || member.role === "removed") throw apiError("unauthorized", "Team membership is no longer active");
-      if (member.role === "member") assertCanMintScopes({ kind: "tenant", tenantId, scopes: ["member"] }, input.scopes);
+      if (member.role === "member") {
+        assertCanMintScopes(tenantKeyAuth({ tenantId, scopes: ["member"], memberGrant: true }), input.scopes);
+      }
     }
     const created = insertApiKey(t, input);
     if (input.createdByAccountId) {

@@ -121,7 +121,7 @@ import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } 
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
 import { receiveChannelEmail } from "./channels/email-inbound.ts";
-import { sendEmail } from "./email/index.ts";
+import { emailConfigured, sendEmail } from "./email/index.ts";
 import { adminTestMessage } from "./email/admin-test.ts";
 import { memoryOutbox } from "./email/outbox.ts";
 import { validAddress } from "./email/validation.ts";
@@ -485,7 +485,7 @@ app.post("/v2/tokens", tenantRoute(["tokens:write", "admin"], { disallowOAuth: t
   const body = await readOptionalJson<{ name?: string; scopes?: unknown }>(c);
   let scopes: string[];
   if (body.scopes === undefined || (Array.isArray(body.scopes) && body.scopes.length === 0)) {
-    scopes = !auth.legacyMemberScope && auth.scopes.includes("member") && !auth.scopes.includes("*") ? ["member"] : ["*"];
+    scopes = auth.memberGrant && auth.scopes.includes("member") && !auth.scopes.includes("*") ? ["member"] : ["*"];
   } else if (
     Array.isArray(body.scopes) &&
     body.scopes.every((s): s is string => typeof s === "string" && s.trim().length > 0)
@@ -2766,6 +2766,9 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
 
   const teamInvite = teamInviteToken(c.env, body.teamInvite);
   if (teamInvite) {
+    if (!emailConfigured(c.env)) {
+      throw apiError("team_invite_email_signup_unavailable", "Email verification is unavailable. Use Google or GitHub to join this team.");
+    }
     const { hash, salt } = await hashPassword(password);
     const result = await invitedSignup(c.env, teamInvite, { tenantId: "", identityKeys: [`email:${email}`], email,
       login: email, name, passwordHash: hash, passwordSalt: salt }, "password");

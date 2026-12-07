@@ -1327,7 +1327,6 @@ ${hiddenInputs}
         throw new OAuthError("invalid_grant", "The code is unknown, used or expired");
       }
 
-      // A removal during exchange must also cut off this grant. Date it before checking the older code.
       const now = Date.now();
       if (!await grantAccess(c.env, record)) throw new OAuthError("invalid_grant", "The account no longer has access");
       // Consume the code (single-use): only the request whose conditional write lands may mint tokens.
@@ -1348,7 +1347,8 @@ ${hiddenInputs}
         login: record.login,
         provider: record.provider ?? null,
         resource: record.resource ?? null,
-        createdAt: now,
+        // A cutoff can reach the tenant after exchange. It applies to the original authorization.
+        createdAt: record.createdAt,
         usedAt: now,
         revokedAt: null,
       };

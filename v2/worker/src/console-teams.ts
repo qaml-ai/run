@@ -1,5 +1,6 @@
 import { inviteErrorPath } from "../../shared/team-invites.ts";
 import { sha256Hex } from "./crypto.ts";
+import { emailConfigured } from "./email/index.ts";
 import { recordTeamMemberJoined } from "./funnel-analytics.ts";
 import { apiError } from "./lib/error-codes.ts";
 import { enforceAuthRateLimit, normalizeConsoleEmail } from "./signup-guard.ts";
@@ -109,6 +110,6 @@ export async function consoleInviteStatus(env: Env, body: Record<string, unknown
   if (accountId && invite.signedIn === undefined) throw apiError("do_update_pending", "Invite status is updating. Retry shortly.");
   const { tenantId, ...publicFields } = invite;
   const membership = accountId && await teamRpc(() => dir.getMembership(tenantId, accountId));
-  return { ...publicFields, team: { name: await teamName(env, tenantId) },
+  return { ...publicFields, emailSignup: emailConfigured(env), team: { name: await teamName(env, tenantId) },
     ...(accountId ? { alreadyMember: !!membership && membership.role !== "removed" } : {}) };
 }

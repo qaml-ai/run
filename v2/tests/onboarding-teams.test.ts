@@ -28,6 +28,12 @@ async function data(res: Response, expected = 200) {
   return value;
 }
 
+function assertOnlySessionExpiries(res: Response) {
+  const cookies = res.headers.getSetCookie();
+  assert.ok(cookies.every(cookie => cookie.startsWith("cr_console=;") && cookie.split("; ").includes("Max-Age=0")));
+  assert.deepEqual(cookies.map(cookie => /; Path=([^;]+)/.exec(cookie)?.[1]).sort(), ["/", "/console"]);
+}
+
 async function verifyPasswordEmail(stack: Stack, email: string, options: { hook?: boolean } = {}) {
   return data(await stack.admin("/_onboarding/verify-password-email", { method: "POST", body: { email, ...options } }));
 }
@@ -43,7 +49,7 @@ async function pendingConsent(stack: Stack, jar: CookieJar) {
 }
 
 test("team invite onboarding through ingress, with signup protections enabled", { timeout: 180_000 }, async t => {
-  const stack = await startOnboardingStack(t, { vars: { TEAMS_ENABLED: "true", SIGNUP_IP_LIMIT: "100" } });
+  const stack = await startOnboardingStack(t, { emailBinding: true, vars: { TEAMS_ENABLED: "true", SIGNUP_IP_LIMIT: "100" } });
   const owner = browser(stack);
   await data(await owner.password("signup", "owner@example.org"), 201);
   const home = await data(await owner.call("/console/v2/me"));
@@ -56,6 +62,7 @@ test("team invite onboarding through ingress, with signup protections enabled", 
   const status = await data(await guest.call(invitePath));
   assert.equal(status.status, "valid");
   assert.equal(status.email, "Guest@Example.org");
+  assert.equal(status.emailSignup, true);
   assert.equal(status.signedIn, null);
   assert.equal(status.team.name, home.team.name);
   assert.equal(status.tenantId, undefined);
@@ -65,11 +72,18 @@ test("team invite onboarding through ingress, with signup protections enabled", 
   const wrong = await data(await guest.password("signup", "wrong@example.org", { teamInvite: invited.token }), 403);
   assert.equal(wrong.error.code, "team_invite_wrong_account");
   const next = `/console/invite/${invited.token}?error=team_invite_email_unverified`;
+  // The owner and the guest use the same browser for these password requests.
+  await data(await guest.password("password", "owner@example.org"));
+  assert.equal((await data(await guest.call("/console/v2/me"))).accountId, founderId);
   const signup = await guest.password("signup", "guest@example.org", { teamInvite: invited.token });
-  assert.equal(signup.headers.get("Set-Cookie"), null);
+  assertOnlySessionExpiries(signup);
   assert.deepEqual(await data(signup, 201), { next, pendingVerification: true });
+  assert.equal((await data(await guest.call(invitePath))).signedIn, null);
+  assert.equal((await guest.call("/console/v2/me")).status, 401);
+  await data(await guest.password("password", "owner@example.org"));
   const signin = await guest.password("password", "guest@example.org");
-  assert.equal(signin.headers.get("Set-Cookie"), null);
+  assertOnlySessionExpiries(signin);
+  assert.equal((await guest.call("/console/v2/me")).status, 401);
   const refusal = await data(signin, 403);
   assert.equal(refusal.error.code, "team_invite_email_unverified");
   assert.ok(refusal.next === next);
@@ -150,6 +164,7 @@ test("team invite onboarding through ingress, with signup protections enabled", 
       assert.equal(body.status, status);
       assert.equal(body.team, undefined);
       assert.equal(body.email, undefined);
+      assert.equal("emailSignup" in body, false);
       assert.equal(!!body.inviter, status !== "not_found");
       assert.equal((await data(await owner.call(path + "/accept", {}), http)).error.code, code);
       const refused = await data(await stranger.password("signup", "rollback@example.org", { teamInvite: token }), http);
@@ -207,7 +222,7 @@ test("team invite onboarding through ingress, with signup protections enabled", 
 });
 
 test("password sign-in clears a revoked pending invite and applies the zero-team rule", async t => {
-  const stack = await startOnboardingStack(t, { vars: { TEAMS_ENABLED: "true" } });
+  const stack = await startOnboardingStack(t, { emailBinding: true, vars: { TEAMS_ENABLED: "true" } });
   const owner = browser(stack);
   const person = browser(stack);
   await data(await owner.password("signup", "owner@example.org"), 201);
@@ -224,7 +239,7 @@ test("password sign-in clears a revoked pending invite and applies the zero-team
 
 for (const mode of ["invite", "oauth_only"] as const) {
   test(`team invite onboarding under SIGNUP_MODE=${mode}`, { timeout: 120_000 }, async t => {
-    const stack = await startOnboardingStack(t, { vars: { TEAMS_ENABLED: "true", SIGNUP_MODE: mode, SIGNUP_IP_LIMIT: "100" } });
+    const stack = await startOnboardingStack(t, { emailBinding: true, vars: { TEAMS_ENABLED: "true", SIGNUP_MODE: mode, SIGNUP_IP_LIMIT: "100" } });
     const owner = browser(stack);
     const operator = mode === "invite" ? (await data(await stack.admin("/v2/admin/ops/invites", { method: "POST", body: {} }), 201)).invite.code : "";
     stack.idp.signInAs({ provider: "google", id: "owner", email: "owner@example.org" });
@@ -261,11 +276,42 @@ test("an expired invite rolls back the new account and all of its identities", a
   assert.equal(sql.exec("SELECT count(*) AS n FROM console_accounts").one().n, before);
 });
 
-test("public invite lookup charges its own IP bucket, including unknown links", { timeout: 120_000 }, async t => {
+test("without email delivery, invited password signup leaves the account available and the invite valid", async t => {
   const stack = await startOnboardingStack(t, { vars: { TEAMS_ENABLED: "true" } });
+  const owner = browser(stack);
+  const person = browser(stack);
+  const email = "guest@example.org";
+  await data(await owner.password("signup", "owner@example.org"), 201);
+  const { token } = await owner.invite(email);
+  const refused = await data(await person.password("signup", email, { teamInvite: token }), 409);
+  assert.equal(refused.error.code, "team_invite_email_signup_unavailable");
+  assert.ok(refused.next === `/console/invite/${token}?error=team_invite_email_signup_unavailable`);
+  assert.equal(person.jar.get("cr_console"), undefined);
+  const invite = await data(await person.call("/console/auth/invites/" + token));
+  assert.equal(invite.status, "valid");
+  assert.equal(invite.emailSignup, false);
+  await data(await person.password("signup", email), 201);
+});
+
+test("the invite page and Google hints share an IP bucket, including unknown links", { timeout: 120_000 }, async t => {
+  const stack = await startOnboardingStack(t, { vars: { TEAMS_ENABLED: "true" } });
+  const owner = browser(stack);
+  await data(await owner.password("signup", "owner@example.org"), 201);
+  const { token } = await owner.invite("Guest@Example.org");
+  const google = async (invite: string, ip?: string) => {
+    const response = await stack.ingress("/console/auth/google?teamInvite=" + invite, { ip });
+    assert.equal(response.status, 302);
+    const authorization = new URL(response.headers.get("Location")!);
+    assert.equal(authorization.pathname, "/google/auth");
+    return authorization.searchParams.get("login_hint");
+  };
   const path = "/console/auth/invites/missing";
-  for (let i = 0; i < 60; i++) assert.equal((await stack.ingress(path)).status, 200);
+  for (let i = 0; i < 58; i++) assert.equal((await stack.ingress(path)).status, 200);
+  assert.equal(await google("unknown"), null);
+  assert.equal(await google(token), "guest@example.org");
   assert.equal((await data(await stack.ingress(path), 429)).error.code, "auth_rate_limited");
+  assert.equal(await google(token), null);
+  assert.equal(await google(token, "198.51.100.21"), "guest@example.org");
   assert.equal((await stack.ingress(path, { ip: "198.51.100.21" })).status, 200);
   await data(await browser(stack).password("signup", "separate-bucket@example.org"), 201);
 });
@@ -332,12 +378,12 @@ test("a founder leaving cuts off legacy grants and unredeemed codes while the ot
   const client = await data(await h.fetch("/oauth/register", { method: "POST", body: JSON.stringify(MCP_CLIENTS.codex) }), 201);
   const { challenge, verifier } = pkce();
   const bucket = await h.mf.getR2Bucket("MEDIA_BUCKET");
-  const issueCode = async (accountId?: string) => {
+  const issueCode = async (accountId?: string, team = tenantId, createdAt = Date.now() - 1_000) => {
     const code = "arc_" + crypto.randomUUID();
     const codeHash = await sha256Hex(code);
-    await bucket.put(`oauth/codes/${codeHash}.json`, JSON.stringify({ codeHash, tenantId, accountId, clientId: client.client_id,
+    await bucket.put(`oauth/codes/${codeHash}.json`, JSON.stringify({ codeHash, tenantId: team, accountId, clientId: client.client_id,
       clientKind: "codex", clientName: "Codex", redirectUri: MCP_CLIENTS.codex.redirect_uris[0], codeChallenge: challenge,
-      scope: "mcp", email: null, login: null, createdAt: Date.now() - 1_000, expiresAt: Date.now() + 600_000 }));
+      scope: "mcp", email: null, login: null, createdAt, expiresAt: Date.now() + 600_000 }));
     return code;
   };
   const exchange = (code: string) => h.fetch("/oauth/token", { method: "POST", body: JSON.stringify({
@@ -350,7 +396,7 @@ test("a founder leaving cuts off legacy grants and unredeemed codes while the ot
   assert.equal((await list(legacy.access_token)).status, 200);
   const grants = (await bucket.list({ prefix: `oauth/grants/${tenantId}/` })).objects;
   const readGrant = async (key: string) =>
-    await (await bucket.get(key))!.json() as { accountId?: string; revokedAt: number | null };
+    await (await bucket.get(key))!.json() as { accountId?: string; createdAt: number; usedAt: number; revokedAt: number | null };
   const records = await Promise.all(grants.map(async ({ key }) => ({ key, grant: await readGrant(key) })));
   const legacyRecord = records.find(row => !row.grant.accountId)!;
   assert.equal((await h.fetch("/v2/team/members/departing", { method: "DELETE", bearer: admin })).status, 204);
@@ -362,4 +408,24 @@ test("a founder leaving cuts off legacy grants and unredeemed codes while the ot
   const denied = await exchange(unredeemed);
   assert.equal(denied.status, 400);
   assert.equal((await denied.json<{ error: string }>()).error, "invalid_grant");
+
+  await t.test("a cutoff delivered after code exchange rejects and sweeps the legacy grant", async () => {
+    const { sweepTeamOAuthGrants } = await import("../worker/src/oauth.ts");
+    const { tenantId: team } = await createTenant(h, "Delayed cutoff");
+    const legacyGrantCutoff = Date.now() - 1_000;
+    const authorizedAt = legacyGrantCutoff - 1_000;
+    const tokens = await data(await exchange(await issueCode(undefined, team, authorizedAt)));
+    const [record] = (await bucket.list({ prefix: `oauth/grants/${team}/` })).objects;
+    const grant = await readGrant(record!.key);
+    assert.equal(grant.createdAt, authorizedAt);
+    assert.ok(grant.usedAt > legacyGrantCutoff);
+    assert.equal(grant.revokedAt, null);
+
+    const change = { accountId: "departing", role: "removed" as const, rev: 2, legacyGrantCutoff };
+    await stub(team).applyMemberWithOAuthCutoffs(change);
+    assert.equal((await list(tokens.access_token)).status, 401);
+    const env = { MEDIA_BUCKET: bucket } as unknown as import("../worker/src/types.ts").Env;
+    await sweepTeamOAuthGrants(env, team, change.accountId, change);
+    assert.ok((await readGrant(record!.key)).revokedAt);
+  });
 });

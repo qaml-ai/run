@@ -4,6 +4,15 @@ import { AgentCoreWorld, createTenant } from "./helpers/agentcore-harness.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../worker/src/tenant/shared.ts";
 import type { TenantDO } from "../worker/src/tenant-do.ts";
 import { mintTenantApiKey, sha256Hex } from "../worker/src/crypto.ts";
+import { assertCanMintScopes, canReceiveAgentToken, hasScope } from "../worker/src/lib/scopes.ts";
+
+test("an auth context from an older tenant object has only its explicit scopes", () => {
+  const auth = { kind: "tenant" as const, tenantId: "tnt_old", scopes: ["member", "agent:admin"] };
+  assert.equal(hasScope(auth, "agent:admin"), true);
+  assert.equal(hasScope(auth, "agent:run"), false);
+  assert.equal(canReceiveAgentToken(auth), false);
+  assert.throws(() => assertCanMintScopes(auth, ["member"]), { code: "forbidden" });
+});
 
 test("member scopes, credential attribution, token visibility and facade-owned keys", async t => {
   const world = new AgentCoreWorld();

@@ -4,8 +4,10 @@ hosted MCP access to the team. Removing or demoting a founder also invalidates o
 codes without an account ID. Team API keys survive removal unless the admin requests key revocation.
 
 Accepting an invite requires a verified address on the account, including a verified secondary address at GitHub.
-Password invite signup waits for email verification before the person joins. Enable Teams after account-email
-verification is available. A provider-verified inviter can appear by name in the email sender.
+Google sign-in suggests the invited address. The invite page can check `emailSignup` to see whether this deployment
+can send verification email. Password invite signup requires email delivery and waits for verification before the
+person joins. Enable Teams after account-email verification is available. A provider-verified inviter can appear
+by name in the email sender.
 
 Teams share a limit of 1,000 queued invite emails per rolling day. When the limit is reached, admins can still
 create or resend an invite and copy its working link. Resend rotates the link. The directory logs

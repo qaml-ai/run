@@ -30,7 +30,7 @@ export function storeIssuedKey(env: Env, tenant: ReturnType<typeof getTenantStub
   input: Parameters<typeof tenant.createApiKey>[0]) {
   const key = { ...input, createdByAccountId: auth.accountId };
   return teamsEnabled(env)
-    ? teamRpc(() => tenant.createTeamApiKey(key, !auth.legacyMemberScope || auth.scopes.includes("*")))
+    ? teamRpc(() => tenant.createTeamApiKey(key, auth.memberGrant === true || auth.scopes.includes("*")))
     : tenant.createApiKey(key);
 }
 

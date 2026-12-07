@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { handleConsoleRequest, openConsoleSession, sealConsoleSession, type ConsoleEnv, type SessionPayload } from "../ingress/console.ts";
+import { clearSessionCookies, handleConsoleRequest, openConsoleSession, sealConsoleSession, type ConsoleEnv, type SessionPayload } from "../ingress/console.ts";
 import { ADMIN_SECRET, AgentCoreWorld, createTenant } from "./helpers/agentcore-harness.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../worker/src/tenant/shared.ts";
 import type { TenantDO } from "../worker/src/tenant-do.ts";
@@ -284,7 +284,7 @@ test("password sign-in returns both membership limit errors to the invite with t
   }
 });
 
-test("pending password sign-in forwards the invite limit error and sets no cookie", async () => {
+test("pending password sign-in forwards the invite limit error and expires the console session", async () => {
   const origin = "https://pending.example.org";
   for (const code of ["team_full", "team_membership_limit"]) {
     const error = { code, message: "Limit reached" };
@@ -294,6 +294,6 @@ test("pending password sign-in forwards the invite limit error and sets no cooki
     const result = await request(env, origin, "/console/auth/password", "", {});
     assert.equal(result.status, 409);
     assert.deepEqual(await result.json(), { error, next });
-    assert.equal(result.headers.get("Set-Cookie"), null);
+    assert.deepEqual(result.headers.getSetCookie(), clearSessionCookies(new URL(origin)));
   }
 });

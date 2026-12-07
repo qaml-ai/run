@@ -501,7 +501,19 @@ Changes from the sections above, decided while building:
   Cloudflare's `E_RECIPIENT_SUPPRESSED` (a recently bounced address) is permanent and ends as `failed`.
 - **`member` grants are attested.** A key gets `member` power only if the tenant recorded it as a Teams grant (a
   member console key, or a key minted with teams on). A pre-existing key whose user-chosen scope list happened to
-  contain `member` stays narrow, and an older tenant that cannot attest the grant fails narrow.
+  contain `member` stays narrow, and an older tenant that cannot attest the grant fails narrow. The attestation is
+  positive (`memberGrant` on the auth context): any context built without it, such as one returned by an older
+  tenant object during the update window, gets no `member` power.
+- **OAuth grants date from their code.** A grant's `createdAt` is its authorization code's, so a removal cutoff that
+  reaches the tenant after the code exchange still cuts off a grant authorized before it.
+- **Shared browsers.** A password invite signup that waits for verification, and a password sign-in refused with an
+  invite error, both clear the browser's console cookie: the person who just authenticated is not left acting as
+  whoever was signed in before.
+- **Invite page helpers** (UI revision): a valid invite's status has `emailSignup` (`emailConfigured`), and a password
+  signup through an invite on a deployment without email is refused with 409 `team_invite_email_signup_unavailable`
+  before any account exists, since its verification email could never be sent. Google sign-in started from an
+  invite sets `login_hint` to the invited address, read from the directory (the same rate-limited lookup as the invite
+  page), never from the request.
 - **Auto top-up writes** require `billing:write` only with teams on; with teams off, scoped keys may still turn auto
   top-up off as today's tests assert.
 - **Personal team creation** uses a new `initPersonalTeam`, because `initTenant` always inserts an API key and so is
@@ -526,3 +538,20 @@ Edges of the verified-email rule, left as they are:
   whose password the other person holds, joins the team. The account-email work decides how verification guards this
   (for example, an email that says someone signed up with this address, or verification only in the signup's browser).
   A password reset by the owner replaces the password and so ends the other person's access.
+
+Found in review and left as noted edges:
+
+- **The first minute after Teams turns on.** Each ingress isolate caches whether Teams is on for 60 seconds. Until it
+  refreshes, it forwards an old cookie's shared key without upgrading it, so a founder removed or demoted in that
+  minute keeps that browser's old access until the cache expires.
+- **Rollback.** Turning the flag off returns to today's model: anyone whose `console_accounts.tenant_id` is the team
+  (its founders, including a demoted one) signs in with full access again, and people who joined by invite
+  (`tenant_id = ''`) cannot sign in (400) until Teams is back on. OAuth cutoffs already recorded still apply.
+- **A reassigned password email.** An old cookie that carries only an email upgrades to the account that owns that
+  email now. If an operator moved the address to another account in the same team, the browser becomes that account.
+- **Invite tokens in request logs.** The invite page and the status lookup carry the token in the URL path, which
+  Cloudflare's invocation logs record. With the verified-email rule a token alone cannot join a team.
+- **Two providers at once.** Starting Google and GitHub sign-in in parallel tabs keeps only the later invite context;
+  the earlier callback signs in without the invite.
+- **The 50-team limit** does not count a personal team that is being created, so accepting invites during that
+  sign-in can leave a person in 51 teams.

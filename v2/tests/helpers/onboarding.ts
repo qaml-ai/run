@@ -207,7 +207,7 @@ function lastUserText(body: Record<string, unknown>): string {
   return "";
 }
 
-export async function startOnboardingStack(t: TestContext, options: { vars?: Record<string, string> } = {}): Promise<Stack> {
+export async function startOnboardingStack(t: TestContext, options: { vars?: Record<string, string>; emailBinding?: boolean } = {}): Promise<Stack> {
   // ---- Fake identity providers and the Luna upstream, one local server ----
   const { privateKey, publicKey } = await generateKeyPair("RS256");
   const jwk: JWK = { ...(await exportJWK(publicKey)), kid: "onboarding-key", alg: "RS256", use: "sig" };
@@ -387,6 +387,7 @@ export default {
       ALLOW_MOCK_MODELS: "1",
       ...options.vars,
     },
+    send_email: options.emailBinding ? [{ name: "EMAIL", allowed_sender_addresses: ["no-reply@mail.camelai.com"] }] : [],
     r2_buckets: [
       { binding: "MEDIA_BUCKET", bucket_name: "onboarding-media" },
       { binding: "CAMELFS_BUCKET", bucket_name: "onboarding-camelfs" },

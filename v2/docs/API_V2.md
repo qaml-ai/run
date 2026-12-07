@@ -58,12 +58,13 @@ link with `emailStatus: "failed"`. Without an email binding, links work with `em
 | --- | --- |
 | `GET /console/auth/teams` | Signed-in memberships as `{ teams: [{ id, name, role, memberCount, active }] }`. |
 | `POST /console/auth/teams/switch` | Send `{ teamId }`. Returns `{ team }` and sets the cookie for that team. |
-| `GET /console/auth/invites/:token` | Public status (`valid`, `expired`, `revoked`, `accepted` or `not_found`) and `signedIn`. Valid invites include team name, invited email, role and expiry. For a valid invite, `signedIn` is null or `{ name, email, matches, verified }`. A verified address matches, as does a password account’s own address awaiting verification. Known invites include the inviter. With Teams off this lookup returns 404 `teams_disabled`. |
+| `GET /console/auth/invites/:token` | Public status (`valid`, `expired`, `revoked`, `accepted` or `not_found`) and `signedIn`. Valid invites include team name, invited email, role, expiry and `emailSignup`, a boolean indicating whether this deployment can send verification email for password signup. For a valid invite, `signedIn` is null or `{ name, email, matches, verified }`. A verified address matches, as does a password account’s own address awaiting verification. Known invites include the inviter. With Teams off this lookup returns 404 `teams_disabled`. |
 | `POST /console/auth/invites/:token/accept` | Requires verified ownership of the invited address. Returns `{ team }` and switches the cookie to the joined team. |
 
 The ingress requires same-origin console mutations. A signed-out person can pass `teamInvite` with password
 signup or sign-in, or when starting Google or GitHub sign-in. Any provider-verified address can accept, including
-a GitHub secondary. Password signup with the invited address returns 201 `{ next, pendingVerification: true }`.
+a GitHub secondary. Google sign-in uses the invited address as a login hint when the lookup succeeds.
+When email is configured, password signup with the invited address returns 201 `{ next, pendingVerification: true }`.
 The account receives its first membership and team session when it verifies the address. Until then, password
 sign-in with a live pending invite returns 403 `team_invite_email_unverified` with `next` and no session cookie.
 Invite failures return to `/console/invite/<token>?error=<code>`. A pending hosted MCP authorization takes precedence
@@ -76,6 +77,7 @@ older grants and unused codes that predate the change and have no account ID.
 | `team_name_invalid` | 400, invalid team name |
 | `team_member_not_found`, `team_invite_not_found` | 404, unknown member or invite |
 | `team_invite_wrong_account`, `team_invite_email_unverified` | 403, another address owns the invite or the matching password email still needs verification |
+| `team_invite_email_signup_unavailable` | 409, this deployment cannot send a verification email for password signup through an invite |
 | `team_last_admin`, `team_invite_used` | 409, the change would leave no admin or the invite was consumed |
 | `team_full`, `team_membership_limit` | 409, the team has 100 members or the person already belongs to 50 teams |
 | `team_invite_expired`, `team_invite_revoked` | 410, the invite expired or the link was revoked or replaced |
