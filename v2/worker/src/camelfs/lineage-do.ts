@@ -45,6 +45,7 @@ import {
   accessFromKey,
   deniedWritePath,
   isRestricted,
+  assertRootUsersAllowed,
   normalizeWorkspaceAccess,
   workspaceAccessKey,
   workspaceReadOnlyError,
@@ -2912,6 +2913,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const egressSecrets = normalizeEgressSecrets(req.egressSecrets);
     const networkKey = vmEgressKey(network, egressSecrets);
     const access = normalizeWorkspaceAccess(req.access);
+    // The root users gate holds for every path to a VM, whatever stored config asked for it.
+    if (access.rootUsers) assertRootUsersAllowed(this.env, meta.tenant_id, access);
     const accessKey = workspaceAccessKey(access);
     const environment = req.environment ?? null;
     const envKey = environment?.envKey ?? "";

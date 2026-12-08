@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // The root-users helpers re-execute the binary: in tests that is the test binary.
@@ -34,6 +36,14 @@ func requireRootUsers(t *testing.T, code int, out map[string]any) {
 		t.Fatalf("root-users mount: %d %v", code, out)
 	}
 	t.Skipf("root users unavailable here: %d %v", code, out)
+}
+
+// dedicatedDaemon is a daemon as in a production container: one VM, container-wide process scope (root users
+// needs it).
+func dedicatedDaemon(dataDir string) *daemonServer {
+	d := newDaemonServer(dataDir)
+	d.containerProcessScope = true
+	return d
 }
 
 func mountRootUsers(t *testing.T, d *daemonServer, vm string, tree []any) *vmSession {
@@ -95,7 +105,7 @@ func TestRootUsersIDMapping(t *testing.T) {
 func TestRootUsersDaemon(t *testing.T) {
 	requireRootFuse(t)
 	dataDir := tenantReachableRoot(t)
-	d := newDaemonServer(dataDir)
+	d := dedicatedDaemon(dataDir)
 	sess := mountRootUsers(t, d, "vm_root_users_1", []any{})
 
 	if got := mustRun(t, sess, "id -u; id -g; cat /proc/self/uid_map | tr -s ' '"); !strings.HasPrefix(got, "0\n0\n") ||
@@ -202,7 +212,7 @@ func TestRootUsersDaemon(t *testing.T) {
 // camelFS keeps no owners, so a restored file belongs to the tenant (root inside).
 func TestRootUsersCheckpointRoundTrip(t *testing.T) {
 	requireRootFuse(t)
-	d := newDaemonServer(tenantReachableRoot(t))
+	d := dedicatedDaemon(tenantReachableRoot(t))
 	sess := mountRootUsers(t, d, "vm_root_users_rt1", []any{})
 	mustRun(t, sess, "useradd -u 10001 alice && cd "+sess.mountDir+" && echo data > a.txt && printf '#!/bin/sh\\necho run\\n' > run.sh && chmod 755 run.sh && chown 10001:10001 a.txt run.sh && chmod 600 a.txt && mkdir sub && echo s > sub/b && chown -R 10001:10001 sub")
 	code, out := daemonCall(t, d.handleCollectDelta, "/collect_delta", map[string]any{"vmId": "vm_root_users_rt1", "twoPhase": true})
@@ -249,7 +259,7 @@ func TestRootUsersPostgres(t *testing.T) {
 		t.Skip("set CAMELFS_ROOT_USERS_POSTGRES=1 (installs postgresql with apt)")
 	}
 	requireRootFuse(t)
-	d := newDaemonServer(tenantReachableRoot(t))
+	d := dedicatedDaemon(tenantReachableRoot(t))
 	sess := mountRootUsers(t, d, "vm_root_users_pg", []any{})
 	res := shellRun(t, sess, "export DEBIAN_FRONTEND=noninteractive; (apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql) >/tmp/apt.log 2>&1 || { tail -30 /tmp/apt.log; exit 1; }", 900)
 	if res.ExitCode != 0 {
@@ -274,7 +284,7 @@ func TestRootUsersOverhead(t *testing.T) {
 	for _, root := range []bool{false, true} {
 		var mountMs, firstMs, cmdMs []float64
 		for i := 0; i < rounds; i++ {
-			d := newDaemonServer(tenantReachableRoot(t))
+			d := dedicatedDaemon(tenantReachableRoot(t))
 			vm := fmt.Sprintf("vm_bench_%v_%d", root, i)
 			start := time.Now()
 			code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": vm, "tree": []any{}, "rootUsers": root})
@@ -306,7 +316,7 @@ func median(v []float64) string {
 // tenant's mount namespace, so it can be neither remounted writable nor unmounted to uncover the layers.
 func TestRootUsersReadOnlyWorkspace(t *testing.T) {
 	requireRootFuse(t)
-	d := newDaemonServer(tenantReachableRoot(t))
+	d := dedicatedDaemon(tenantReachableRoot(t))
 	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": "vm_root_users_ro", "tree": []any{}, "rootUsers": true, "readOnly": true})
 	requireRootUsers(t, code, out)
 	defer daemonCall(t, d.handleUnmount, "/unmount", map[string]any{"vmId": "vm_root_users_ro"})
@@ -324,5 +334,81 @@ func TestRootUsersReadOnlyWorkspace(t *testing.T) {
 	}
 	if got := mustRun(t, sess, "id -u && touch /etc/ok && echo ok"); got != "0\nok" {
 		t.Errorf("root outside the workspace: %q", got)
+	}
+}
+
+// A shared daemon (several VMs, local development) refuses root users: every root users VM has the same kernel ids
+// (security review L1).
+func TestRootUsersNeedsDedicatedContainer(t *testing.T) {
+	d := newDaemonServer(t.TempDir())
+	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": "vm_shared", "tree": []any{}, "rootUsers": true})
+	if code != http.StatusConflict || errCode(out) != "root_users_unsupported" {
+		t.Fatalf("shared daemon: %d %v, want 409 root_users_unsupported", code, out)
+	}
+	if _, ok := d.getSession("vm_shared"); ok {
+		t.Fatal("session created")
+	}
+}
+
+// The tenant's root sees only the allowlisted image directories, a new /run and /tmp, and the pseudo filesystems:
+// never the container's /run (the runtime's OCI config holds the container's start environment: security review C1),
+// lost+found, the daemon's data directory, or anything else at the top level (review I1).
+func TestRootUsersSeesOnlyAllowlistedRoot(t *testing.T) {
+	requireRootFuse(t)
+	dataDir := tenantReachableRoot(t)
+	// Root-only canaries where the platform and the daemon keep state.
+	canaries := []string{filepath.Join("/run", fmt.Sprintf("camelfs-canary-%d", os.Getpid())), filepath.Join(dataDir, "canary")}
+	for _, c := range canaries {
+		if err := os.WriteFile(c, []byte("secret-canary"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(c)
+	}
+	d := dedicatedDaemon(dataDir)
+	sess := mountRootUsers(t, d, "vm_root_users_allow", []any{})
+	allowed := map[string]bool{"proc": true, "sys": true, "dev": true, "tmp": true, "run": true}
+	for k := range sandboxOverlayDirs {
+		allowed[k] = true
+	}
+	for _, name := range strings.Fields(mustRun(t, sess, "for e in /* /.[!.]*; do [ -e \"$e\" ] || [ -L \"$e\" ] && [ ! -L \"$e\" ] && basename \"$e\"; done; true")) {
+		if !allowed[name] {
+			t.Errorf("top-level directory %q is not on the allowlist", name)
+		}
+	}
+	if got := mustRun(t, sess, "ls -A /run; stat -c '%U %a' /run /run/lock"); got != "lock\nroot 755\nroot 1777" {
+		t.Errorf("/run: %q", got)
+	}
+	for _, c := range append(canaries, "/run/crun/cloudchamber/config.json", "/lost+found") {
+		if res := shellRun(t, sess, "cat "+c+" 2>/dev/null || ls "+c+" 2>/dev/null", 30); res.ExitCode == 0 {
+			t.Errorf("%s readable as the tenant's root: %q", c, res.Stdout)
+		}
+	}
+	if res := shellRun(t, sess, "grep -rl secret-canary /etc /var /opt /home /root /srv /mnt /media /run /tmp 2>/dev/null", 120); strings.TrimSpace(res.Stdout) != "" {
+		t.Errorf("canary found inside: %q", res.Stdout)
+	}
+	// The workspace and its binds are nosuid,nodev, in the daemon's namespace too (review L5).
+	var st unix.Statfs_t
+	if err := unix.Statfs(sess.mountDir, &st); err != nil || st.Flags&unix.ST_NOSUID == 0 || st.Flags&unix.ST_NODEV == 0 {
+		t.Errorf("workspace flags %#x (%v): want nosuid,nodev", st.Flags, err)
+	}
+	if got := mustRun(t, sess, "findmnt -no OPTIONS --target "+sess.mountDir); !strings.Contains(got, "nosuid") || !strings.Contains(got, "nodev") {
+		t.Errorf("workspace options inside: %q", got)
+	}
+}
+
+// A tenant process left from an earlier shell is stopped while a new helper starts and continued afterwards (review
+// L3): it keeps running, and the new shell works.
+func TestRootUsersShellRestartKeepsLeftovers(t *testing.T) {
+	requireRootFuse(t)
+	d := dedicatedDaemon(tenantReachableRoot(t))
+	sess := mountRootUsers(t, d, "vm_root_users_restart", []any{})
+	pid := mustRun(t, sess, "setsid sleep 300 >/dev/null 2>&1 & echo $!")
+	sess.shell.killProc(nil) // as after a timeout: the next command starts a new shell
+	if got := mustRun(t, sess, "id -u"); got != "0" {
+		t.Fatalf("new shell: %q", got)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := mustRun(t, sess, "ps -o stat= -p "+pid); strings.HasPrefix(got, "T") || got == "" {
+		t.Errorf("leftover process %s after the restart: state %q (want running)", pid, got)
 	}
 }

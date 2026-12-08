@@ -240,7 +240,27 @@ func (p *persistentShell) ensureStartedLocked() error {
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
+	thaw := func() {}
+	if p.sandbox != nil {
+		// No tenant process runs while the helper still sees the container's root (rootns.go).
+		var err error
+		if thaw, err = freezeTenantProcesses(); err != nil {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			_ = stderrR.Close()
+			_ = stderrW.Close()
+			return err
+		}
+	}
 	startErr := startTenantCommand(cmd)
+	if p.sandbox != nil {
+		if startErr == nil {
+			waitExeced(cmd.Process.Pid, 5*time.Second)
+		}
+		thaw()
+	}
 	// Parent always closes the child ends after Start.
 	_ = stdinR.Close()
 	_ = stdoutW.Close()
@@ -739,9 +759,11 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "memory_dir_unsupported", "memoryDir needs a dedicated container (--container-process-scope) to link "+memoryLinkPath)
 		return
 	}
-	if req.RootUsers && os.Geteuid() != 0 {
+	if req.RootUsers && (os.Geteuid() != 0 || !d.containerProcessScope) {
+		// Every root users VM uses the same kernel ids: two in one daemon could reach each other's processes and
+		// files. Only a dedicated container (one VM) runs it (security review L1).
 		d.mu.Unlock()
-		writeErr(w, http.StatusConflict, "root_users_unsupported", "rootUsers needs a daemon running as root to map a uid range")
+		writeErr(w, http.StatusConflict, "root_users_unsupported", "rootUsers needs a dedicated container (--container-process-scope) and a daemon running as root")
 		return
 	}
 	if m := currentEnv(); m != nil && m.Layout != nil && !d.containerProcessScope {
@@ -879,7 +901,12 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	if req.RootUsers {
 		// Last: the root binds the workspace and the links made above.
 		start := time.Now()
-		sbx, err := prepareSandboxRoot("/", baseDir, d.rootDir, append([]string{mountDir, cacheDir, homeIfScratch(shell, mountDir)}, layoutTargets(d.layoutRoot)...))
+		// Setuid files and device nodes in the workspace never take effect, in any namespace (security review L5).
+		err := setNosuidNodev(mountDir)
+		var sbx *sandboxRoot
+		if err == nil {
+			sbx, err = prepareSandboxRoot("/", baseDir, d.rootDir, append([]string{mountDir, cacheDir, homeIfScratch(shell, mountDir)}, layoutTargets(d.layoutRoot)...))
+		}
 		if err != nil {
 			undoLayout(sess.layout)
 			_ = mnt.Close()

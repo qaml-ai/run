@@ -130,6 +130,9 @@ export function accessFromKey(key: string | null | undefined): WorkspaceAccess {
   if (sessionDir) base = base.slice(3);
   const memoryDir = base.startsWith("md;");
   if (memoryDir) base = base.slice(3);
+  // Fail closed: a key from newer code (a flag prefix this code does not know, e.g. after a rollback) is read-only,
+  // never writable. The lineage DO's write check reads stored keys with this.
+  if (/^[a-z]{2};/.test(base)) return { readOnly: true };
   const out: WorkspaceAccess =
     base === "ro" ? { readOnly: true } : base.startsWith("rop:") ? { readOnlyPaths: base.slice(4).split("\n").filter(Boolean) } : {};
   return withLinks(out, { sessionDir, memoryDir, rootUsers });
@@ -209,4 +212,31 @@ export function deniedWritePath(
     if (deniesWrite(access, m.to)) return m.to;
   }
   return null;
+}
+
+/** What the root users gate reads (`CAMELFS_ROOT_USERS`, `CAMELFS_ROOT_USERS_TENANTS`). */
+export interface RootUsersGateEnv {
+  CAMELFS_ROOT_USERS?: string;
+  CAMELFS_ROOT_USERS_TENANTS?: string;
+}
+
+/**
+ * Root users is a prototype behind a gate: the deployment must set `CAMELFS_ROOT_USERS=on` and list the tenant in
+ * `CAMELFS_ROOT_USERS_TENANTS` (comma-separated tenant ids; no wildcard). Anything else is
+ * `403 workspace_root_users_not_enabled`. Checked when an agent is configured (when the tenant is known) and again by
+ * the lineage DO before every VM boot, which every path goes through.
+ */
+export function rootUsersEnabled(env: RootUsersGateEnv, tenantId: string): boolean {
+  if ((env.CAMELFS_ROOT_USERS ?? "off").trim() !== "on") return false;
+  const allowed = (env.CAMELFS_ROOT_USERS_TENANTS ?? "").split(",").map((t) => t.trim()).filter(Boolean);
+  return tenantId !== "" && allowed.includes(tenantId);
+}
+
+export function assertRootUsersAllowed(env: RootUsersGateEnv, tenantId: string, access: WorkspaceAccess | null | undefined): void {
+  if (access?.rootUsers !== true || rootUsersEnabled(env, tenantId)) return;
+  throw new ApiError(
+    403,
+    "workspace_root_users_not_enabled",
+    "workspace.rootUsers is a prototype that is not enabled for this account (CAMELFS_ROOT_USERS, CAMELFS_ROOT_USERS_TENANTS)",
+  );
 }

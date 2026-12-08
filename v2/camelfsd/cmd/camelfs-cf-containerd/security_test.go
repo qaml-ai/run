@@ -24,6 +24,7 @@ func TestEveryDaemonEndpointRequiresAuthentication(t *testing.T) {
 		"POST /collect_delta", "POST /ack_delta", "POST /apply_ops",
 		"POST /read_file", "POST /list_files", "POST /grep_files",
 		"GET /stats", "POST /unmount", "POST /pause", "POST /resume", "POST /env/install", "GET /env/status", "GET /unknown",
+		"POST /rotate_token",
 	} {
 		method, path, _ := strings.Cut(endpoint, " ")
 		for _, presented := range []string{"", "wrong-control-secret", token[:len(token)-1] + "x"} {
@@ -47,6 +48,40 @@ func TestEveryDaemonEndpointRequiresAuthentication(t *testing.T) {
 	d.handler("").ServeHTTP(w, r)
 	if w.Code != http.StatusUnauthorized {
 		t.Fatal("empty server credential must fail closed")
+	}
+}
+
+// The start token is replaced on the first rotation: the copies the platform keeps (OCI config, /proc/<pid>/environ)
+// are useless afterwards. Only the current token may rotate it.
+func TestControlTokenRotation(t *testing.T) {
+	d := newDaemonServer(t.TempDir())
+	start := strings.Repeat("s", 64)
+	next := strings.Repeat("n", 64)
+	h := d.handler(start)
+	call := func(method, path, token, body string) int {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("X-Camelfs-Daemon-Token", token)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	if c := call("POST", "/rotate_token", "wrong", `{"token":"`+next+`"}`); c != http.StatusUnauthorized {
+		t.Fatalf("rotation without the token: %d", c)
+	}
+	if c := call("POST", "/rotate_token", start, `{"token":"short"}`); c != http.StatusBadRequest {
+		t.Fatalf("short token: %d", c)
+	}
+	if c := call("POST", "/rotate_token", start, `{"token":"`+next+`"}`); c != http.StatusOK {
+		t.Fatalf("rotation: %d", c)
+	}
+	if c := call("GET", "/healthz", start, ""); c != http.StatusUnauthorized {
+		t.Fatalf("start token still accepted after rotation: %d", c)
+	}
+	if c := call("POST", "/rotate_token", start, `{"token":"`+start+`"}`); c != http.StatusUnauthorized {
+		t.Fatalf("stale token rotated back: %d", c)
+	}
+	if c := call("GET", "/healthz", next, ""); c != http.StatusOK {
+		t.Fatalf("rotated token refused: %d", c)
 	}
 }
 

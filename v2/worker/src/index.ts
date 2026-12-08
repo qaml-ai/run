@@ -114,7 +114,7 @@ import { deepHealth } from "./health-deep.ts";
 import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
 import { listV2Models } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
-import { normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
+import { assertRootUsersAllowed, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
 import { normalizeSearchConfig } from "./pi/web-search.ts";
 import { SCAN_LOGIN_PATH } from "../../shared/scan-login.ts";
 import { registerOAuthRoutes } from "./oauth.ts";
@@ -1430,6 +1430,7 @@ export async function upsertKeyedAgent(
   }
   if (input.workspace !== undefined && input.workspace !== null) {
     input.workspace = normalizeWorkspaceAccess(input.workspace);
+    assertRootUsersAllowed(env, creds.tenantId, input.workspace);
   }
   if (input.sandbox !== undefined) {
     // `sandbox` is the environment, the VM's instance type, its idle window, and its prewarm mode, set together

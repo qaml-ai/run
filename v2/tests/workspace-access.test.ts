@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   accessFromKey,
+  assertRootUsersAllowed,
   assertWorkspaceWritable,
   deniedWritePath,
   deniesRemove,
@@ -9,6 +10,7 @@ import {
   hasWorkspacePolicy,
   isRestricted,
   normalizeWorkspaceAccess,
+  rootUsersEnabled,
   workspaceAccessKey,
 } from "../worker/src/lib/workspace-access.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../worker/src/lib/sandbox-policy.ts";
@@ -90,6 +92,29 @@ describe("read-only workspace policy (unit)", () => {
       assert.deepEqual(accessFromKey(workspaceAccessKey(a)), a);
       assert.notEqual(workspaceAccessKey(a), workspaceAccessKey({ ...a, rootUsers: undefined }));
     }
+  });
+
+  it("reads a key with an unknown flag prefix as read-only (fail closed across a rollback)", () => {
+    assert.deepEqual(accessFromKey("zz;"), { readOnly: true });
+    assert.deepEqual(accessFromKey("sd;zz;rop:a"), { readOnly: true });
+    assert.deepEqual(accessFromKey("ru;ro"), { readOnly: true, rootUsers: true });
+    assert.deepEqual(accessFromKey("ru;"), { rootUsers: true });
+  });
+
+  it("gates rootUsers behind CAMELFS_ROOT_USERS=on and a tenant allowlist (403 workspace_root_users_not_enabled)", () => {
+    const denied = (e: { status?: number; code?: string }) => e.status === 403 && e.code === "workspace_root_users_not_enabled";
+    const ru = { rootUsers: true };
+    assert.throws(() => assertRootUsersAllowed({}, "tnt_a", ru), denied);
+    assert.throws(() => assertRootUsersAllowed({ CAMELFS_ROOT_USERS: "on" }, "tnt_a", ru), denied);
+    assert.throws(() => assertRootUsersAllowed({ CAMELFS_ROOT_USERS: "off", CAMELFS_ROOT_USERS_TENANTS: "tnt_a" }, "tnt_a", ru), denied);
+    assert.throws(() => assertRootUsersAllowed({ CAMELFS_ROOT_USERS: "on", CAMELFS_ROOT_USERS_TENANTS: "tnt_b, tnt_c" }, "tnt_a", ru), denied);
+    assert.throws(() => assertRootUsersAllowed({ CAMELFS_ROOT_USERS: "on", CAMELFS_ROOT_USERS_TENANTS: "*" }, "tnt_a", ru), denied);
+    assert.throws(() => assertRootUsersAllowed({ CAMELFS_ROOT_USERS: "on", CAMELFS_ROOT_USERS_TENANTS: "tnt_a" }, "", ru), denied);
+    assertRootUsersAllowed({ CAMELFS_ROOT_USERS: "on", CAMELFS_ROOT_USERS_TENANTS: "tnt_b, tnt_a" }, "tnt_a", ru);
+    // Everything else is untouched by the gate.
+    assertRootUsersAllowed({}, "tnt_a", { readOnly: true, sessionDir: true });
+    assertRootUsersAllowed({}, "tnt_a", null);
+    assert.equal(rootUsersEnabled({ CAMELFS_ROOT_USERS: "on", CAMELFS_ROOT_USERS_TENANTS: "tnt_a" }, "tnt_a"), true);
   });
 
   it("carries memoryDir in the policy and its key, apart from sessionDir and any restriction", () => {

@@ -457,6 +457,7 @@ export const API_ERROR_CODES = {
   workspace_path_unrepresentable: { status: 422 },
   workspace_read_only: { status: 403 },
   workspace_read_only_unsupported: { status: 501 },
+  workspace_root_users_not_enabled: { status: 403 },
   workspace_root_users_unsupported: { status: 501 },
   workspace_session_dir_unsupported: { status: 501 },
   wrong_password: { status: 403 },

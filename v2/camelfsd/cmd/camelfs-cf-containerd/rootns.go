@@ -34,6 +34,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -88,6 +89,10 @@ func runRootUsersHelper(args []string) (handled bool, code int) {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		return true, 0
 	case sandboxInitArg:
+		// Until pivot_root the helper still sees the container's root. A leftover tenant process has the same kernel
+		// uid; non-dumpable, it cannot open /proc/<helper>/root or ptrace it (the exec of the tenant program resets
+		// this). The daemon also stops every tenant process while a helper starts (freezeTenantProcesses).
+		_ = unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
 		err := sandboxInitMain(args[1:])
 		fmt.Fprintf(os.Stderr, "camelfs sandbox: %v\n", err)
 		return true, 126
@@ -147,7 +152,11 @@ type sandboxRoot struct {
 // configureRootUsersCommand makes cmd (configured by configureTenant*) start the tenant program as root of a new
 // user namespace inside s. Start it with startTenantCommand (no_new_privs).
 func (s *sandboxRoot) configureCommand(cmd *exec.Cmd) {
-	argv := append([]string{selfExe, sandboxInitArg, s.root}, cmd.Args...)
+	program := append([]string(nil), cmd.Args...)
+	if len(program) > 0 && program[0] == "bash" {
+		program[0] = "/bin/bash" // not resolved through the tenant's PATH
+	}
+	argv := append([]string{selfExe, sandboxInitArg, s.root}, program...)
 	cmd.Path = selfExe
 	cmd.Args = argv
 	cmd.Env = rootUsersEnv(cmd.Env)
@@ -225,6 +234,31 @@ func chownLikeImage(path string, src fs.FileInfo) error {
 		return nil
 	}
 	return os.Chmod(path, src.Mode().Perm()|src.Mode()&(fs.ModeSticky|fs.ModeSetgid))
+}
+
+// sandboxOverlayDirs are the only top-level image directories the tenant's root sees through idmapped overlays,
+// and only while they are on the root filesystem's own mount (a directory with a filesystem of its own, such as the
+// platform's /run tmpfs, is never cloned: security review C1, 2026-12-08, where the idmapped /run exposed the runtime's
+// OCI config with the container's start environment). Everything else at the top level (lost+found, a directory the
+// image or platform adds later) is left out. /tmp and /run are new and empty; /proc, /sys and /dev are bound.
+var sandboxOverlayDirs = map[string]bool{
+	"usr": true, "etc": true, "var": true, "opt": true, "home": true, "srv": true, "root": true, "media": true,
+	"mnt": true, "boot": true, "bin": true, "sbin": true, "lib": true, "lib32": true, "lib64": true, "libx32": true,
+}
+
+// sameMount reports whether path is on the same mount as root (statx mount IDs).
+func sameMount(path, root string) (bool, error) {
+	var a, b unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID, &a); err != nil {
+		return false, err
+	}
+	if err := unix.Statx(unix.AT_FDCWD, root, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID, &b); err != nil {
+		return false, err
+	}
+	if a.Mask&unix.STATX_MNT_ID == 0 || b.Mask&unix.STATX_MNT_ID == 0 {
+		return false, errors.New("statx: no mount id")
+	}
+	return a.Mnt_id == b.Mnt_id, nil
 }
 
 // The container's pseudo filesystems, bound recursively as they are. Files there owned by uid 0 are unmapped inside
@@ -320,10 +354,26 @@ func prepareSandboxRoot(imageRoot, baseDir, dataDir string, keep []string) (s *s
 			if err := chownLikeImage(dst, info); err != nil {
 				return s, err
 			}
-		default:
+		case name == "run":
+			// Never the container's /run (the platform's tmpfs: the runtime's state and the container's start
+			// environment): a new tmpfs owned by root inside, with /run/lock.
+			if err := s.freshRun(dst); err != nil {
+				return s, err
+			}
+		case sandboxOverlayDirs[name]:
+			same, err := sameMount(src, imageRoot)
+			if err != nil {
+				return s, err
+			}
+			if !same {
+				// Another filesystem mounted over an image directory: not the image's, never cloned.
+				continue
+			}
 			if err := s.overlay(name, src, dst, info, userns); err != nil {
 				return s, err
 			}
+		default:
+			// Not an image directory the tenant needs (lost+found, ...): left out.
 		}
 	}
 	if err := s.bindContainerMounts(imageRoot, dataDir); err != nil {
@@ -347,6 +397,9 @@ func prepareSandboxRoot(imageRoot, baseDir, dataDir string, keep []string) (s *s
 		}
 		if err := unix.Mount(p, dst, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 			return s, fmt.Errorf("bind %s: %w", p, err)
+		}
+		if err := setNosuidNodev(dst); err != nil {
+			return s, err
 		}
 	}
 	return s, nil
@@ -408,7 +461,10 @@ func (s *sandboxRoot) bindContainerMounts(imageRoot, dataDir string) error {
 		if err := unix.Mount(mp, dst, "", unix.MS_BIND, ""); err != nil {
 			return fmt.Errorf("bind %s: %w", mp, err)
 		}
-		_ = unix.Mount("", dst, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV, "")
+		if err := unix.Mount("", dst, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV, ""); err != nil {
+			// Fail closed: never leave /etc/resolv.conf and the like bound writable over the overlay.
+			return fmt.Errorf("make %s read-only: %w", mp, err)
+		}
 	}
 	return nil
 }
@@ -547,4 +603,103 @@ func layoutTargets(root string) []string {
 		out = append(out, layoutTarget(root, k))
 	}
 	return out
+}
+
+// freshRun mounts the tenant's /run: an empty tmpfs owned by root inside, with a sticky /run/lock.
+func (s *sandboxRoot) freshRun(dst string) error {
+	if err := os.Mkdir(dst, 0o755); err != nil {
+		return err
+	}
+	opts := fmt.Sprintf("mode=0755,uid=%d,gid=%d,size=64m", rootUsersTenantUID, rootUsersTenantUID)
+	if err := unix.Mount("tmpfs", dst, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, opts); err != nil {
+		return fmt.Errorf("mount /run: %w", err)
+	}
+	lock := filepath.Join(dst, "lock")
+	if err := os.Mkdir(lock, 0o755); err != nil {
+		return err
+	}
+	if err := os.Chmod(lock, 0o777|os.ModeSticky); err != nil {
+		return err
+	}
+	return os.Lchown(lock, rootUsersTenantUID, rootUsersTenantUID)
+}
+
+// setNosuidNodev adds nosuid and nodev to the mount at path and every mount under it, keeping their other flags
+// (a read-only workspace stays read-only).
+func setNosuidNodev(path string) error {
+	attr := &unix.MountAttr{Attr_set: unix.MOUNT_ATTR_NOSUID | unix.MOUNT_ATTR_NODEV}
+	if err := unix.MountSetattr(unix.AT_FDCWD, path, unix.AT_RECURSIVE, attr); err != nil {
+		return fmt.Errorf("nosuid,nodev %s: %w", path, err)
+	}
+	return nil
+}
+
+// freezeTenantProcesses stops every running tenant process (all the uids isTenantUID covers) and returns a function
+// that continues them. The daemon calls it around a root users helper's start, so no tenant process left from an
+// earlier shell runs while the helper still sees the container's root (security review L3). Processes that were
+// already stopped are left as they are.
+func freezeTenantProcesses() (thaw func(), err error) {
+	stopped := map[int]string{}
+	thaw = func() {
+		for pid, started := range stopped {
+			if p, err := readTenantProcess(pid); err == nil && p.started == started {
+				_ = syscall.Kill(pid, syscall.SIGCONT)
+			}
+		}
+	}
+	self := os.Getpid()
+	for round := 0; round < 50; round++ {
+		procs, err := tenantProcesses()
+		if err != nil {
+			thaw()
+			return func() {}, err
+		}
+		added := false
+		for _, p := range procs {
+			if p.pid <= 1 || p.pid == self || !isTenantUID(p.uid) {
+				continue
+			}
+			if _, ok := stopped[p.pid]; ok {
+				continue
+			}
+			if processState(p.pid) == 'T' {
+				continue // stopped by someone else (an operator pause): not ours to continue
+			}
+			if syscall.Kill(p.pid, syscall.SIGSTOP) == nil {
+				stopped[p.pid] = p.started
+				added = true
+			}
+		}
+		if !added {
+			return thaw, nil
+		}
+	}
+	thaw()
+	return func() {}, errors.New("tenant processes kept forking while stopping them")
+}
+
+func processState(pid int) byte {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0
+	}
+	end := strings.LastIndexByte(string(raw), ')')
+	if end < 0 || end+2 >= len(raw) {
+		return 0
+	}
+	return raw[end+2]
+}
+
+// waitExeced waits until pid has executed another program than this one (the helper reached the tenant program, past
+// pivot_root) or exited, for at most timeout.
+func waitExeced(pid int, timeout time.Duration) {
+	self, _ := os.Readlink("/proc/self/exe")
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+		if err != nil || exe != self {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
 }

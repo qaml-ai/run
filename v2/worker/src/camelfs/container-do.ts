@@ -871,6 +871,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         // Limited egress: the readiness probe is the CA install itself, so the container is trusted before the daemon
         // counts as ready and the boot pays one exec round trip, not two.
         const execReadyMs = await this.waitForDaemon(container, t0, controlToken, intercepted ? EGRESS_CA_PROBE : null);
+        controlToken = await this.rotateControlToken(container, controlToken);
         await this.ctx.storage.put("daemon-protocol", DAEMON_PROTOCOL);
         const bootMs = Date.now() - t0;
         // Cold-start latency (container.start to an authenticated daemon /healthz): the largest part of a first bash
@@ -903,6 +904,27 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       }
     }
     return { container, controlToken: controlToken!, coldStarted: false, bootMs: 0, execReadyMs: 0 };
+  }
+
+  /**
+   * Replaces the daemon's start token with a new one, before any other request uses it (startContainer is serialized
+   * by `starting`). The start token travels in the container's start environment, which stays readable inside the
+   * container (the runtime's OCI config under /run, the daemon's /proc/<pid>/environ); after this it opens nothing.
+   * An image without the endpoint (404) keeps its start token, as before. Any other failure fails the start.
+   */
+  private async rotateControlToken(container: Container, startToken: string): Promise<string> {
+    const next = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
+    const res = await container.getTcpPort(this.port).fetch("http://container/rotate_token", {
+      method: "POST",
+      headers: { "X-Camelfs-Daemon-Token": startToken, "Content-Type": "application/json" },
+      body: JSON.stringify({ token: next }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    await res.body?.cancel().catch(() => {});
+    if (res.status === 404) return startToken;
+    if (!res.ok) throw new ApiError(502, "container_start_failed", `camelfs-cf-containerd refused the control token rotation (${res.status})`);
+    await this.ctx.storage.put("daemon-control-token-v1", next);
+    return next;
   }
 
   /** The image this deployment starts (the `camelfs` image), or undefined when the binding names none. */

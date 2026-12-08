@@ -600,7 +600,9 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     services that drop privileges (Postgres, nginx, rewardkit's `Worker`) work. Changes outside `/workspace` (`/etc`,
     `/usr`, new top-level directories) last for the VM's life only; checkpoints keep content and the executable bit,
     never owners (a restored file belongs to root). It is part of the VM's policy (key prefix `ru;`), confirmed by the
-    daemon, and needs the Cloudflare Containers backend (`501 workspace_root_users_unsupported` otherwise). Threat model:
+    daemon, and needs the Cloudflare Containers backend (`501 workspace_root_users_unsupported` otherwise). It is gated:
+    `403 workspace_root_users_not_enabled` unless the deployment sets `CAMELFS_ROOT_USERS=on` and lists the tenant in
+    `CAMELFS_ROOT_USERS_TENANTS` (checked at upsert and at every VM boot). Threat model:
     `CAMELFS_SECURITY.md`, "Root users".
   - Sandbox policies are confirmed, never assumed. The agent's object, the lineage, the container and the daemon each
     echo the `network`, `workspace`, `sandbox` environment, `sandbox.services` and `sandbox.instanceType` they applied (the instance type needs AgentDO policy 7); a missing or different echo (code from before the policy,

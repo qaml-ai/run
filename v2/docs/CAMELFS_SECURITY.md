@@ -191,7 +191,11 @@ purpose; scope it, e.g. a fine-grained token on one repository).
 
 `workspace.rootUsers` gives a VM's commands a full uid range and root: Terminal-Bench verifiers (rewardkit's `Worker`
 picks a random uid from 10000 up), `useradd`/`su`, Postgres and nginx dropping privileges. Code:
-`camelfsd/cmd/camelfs-cf-containerd/rootns.go`. Off unless the agent sets it.
+`camelfsd/cmd/camelfs-cf-containerd/rootns.go`. Off unless the agent sets it, and refused (`403
+workspace_root_users_not_enabled`) unless the deployment sets `CAMELFS_ROOT_USERS=on` and lists the tenant in
+`CAMELFS_ROOT_USERS_TENANTS`. That is checked when the agent is configured and again by the lineage DO before every
+boot. The daemon refuses it outside a dedicated container (`--container-process-scope`, one VM): every root-users VM
+has the same kernel ids.
 
 **What the platform gives us.** Measured in a Cloudflare container (`standard-2`, kernel 6.18.66 microVM): the daemon
 is uid 0 in the initial user namespace with every capability and no seccomp filter; `/` is ext4 (idmapped mounts
@@ -205,17 +209,24 @@ supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon 
   daemon's uid and gid 0 are **not mapped**: inside they are the overflow id 65534. Supplementary groups are cleared
   before the first exec (the daemon's group 0 never reaches the tenant). `no_new_privs` stays set, so setuid binaries
   and file capabilities never raise privileges; root inside has every capability, but only in its own user namespace.
-- **Filesystem.** At mount the daemon builds `<vm>/sbx/root`: per top-level directory of the image an overlay whose
-  lower layer is a read-only, nosuid, nodev, **idmapped** clone of that directory (on-disk uid 0 reads as root inside)
+- **Filesystem.** At mount the daemon builds `<vm>/sbx/root`. Only an allowlist of top-level image directories gets an
+  overlay (`usr etc var opt home srv root media mnt boot`, and `bin sbin lib*` where they are directories, not links),
+  and only while the directory is on the root filesystem's own mount (statx mount id). The lower layer is a read-only,
+  nosuid, nodev, **idmapped** clone of that directory (on-disk uid 0 reads as root inside)
   and whose upper layer is `<vm>/sbx/upper/<dir>` on the container's disk. The image's files never change: writes to
   `/etc/passwd`, `/usr/local/bin` or `/etc/ld.so.preload` land in the VM's own layer, which the daemon never executes or
   reads as configuration. (One overlay over all of `/` is impossible: the upper layer would be inside the lower one.)
-  `/proc`, `/sys` and `/dev` are recursive binds of the container's; `/tmp` is new; the platform's file mounts
-  (`/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname`) are bound read-only; the daemon's data directory is masked by an
-  empty root-owned tmpfs that holds only this VM's workspace, cache and home. The platform's directory mounts under
-  `/run` (`/run/cloudchamber/{proc,sys}`) are not carried over.
+  `/proc`, `/sys` and `/dev` are recursive binds of the container's. `/tmp` is new. `/run` is a **new tmpfs** owned by
+  root inside, with `/run/lock`: never the container's `/run`, which is the platform's tmpfs with the container
+  runtime's state (see C1 below). Everything else at the top level (`lost+found`, anything added later) is left out.
+  The platform's file mounts (`/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname`) are bound read-only; a failed
+  read-only remount fails the mount. The daemon's data directory is masked by an empty root-owned tmpfs that holds only
+  this VM's workspace, cache and home, bound nosuid,nodev; the workspace mount itself is made nosuid,nodev too.
 - **Entering.** `__sandbox-init` makes its mount namespace private, binds the prepared root onto itself, `pivot_root`s
-  into it and detaches the old root with everything the daemon had mounted. Its mount namespace was copied into a
+  into it and detaches the old root with everything the daemon had mounted. The helper makes itself non-dumpable first,
+  and the daemon stops every tenant process while a helper starts and continues them once it has executed the shell:
+  no leftover process of an earlier shell can open `/proc/<helper>/root` or ptrace it before `pivot_root`. The shell
+  is `/bin/bash` by absolute path. Its mount namespace was copied into a
   less privileged user namespace, so every mount in it is locked: the tenant's root can add mounts in its own namespace
   but cannot unmount or remount the daemon's to uncover what they hide (the masked data directory, the read-only
   workspace), and a non-recursive bind cannot reveal locked submounts.
@@ -225,10 +236,15 @@ supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon 
 - **The daemon process.** Signals need a matching uid or `CAP_KILL` in the daemon's user namespace: root inside is
   uid 1000 with capabilities only in a child namespace, so `kill`, `ptrace`, `/proc/1/{environ,mem,maps,root,cwd}` and
   `nsenter -t 1` are refused (checked live). The daemon also stays non-dumpable (`PR_SET_DUMPABLE=0`).
-- **Credentials.** The daemon holds one: its per-container control token, in memory only (removed from its
-  environment at start, never written to disk, never in a tenant's environment). There is no R2 or blob credential in
-  the container (blobs come through `camelfs.internal`, bound to the container's own DO); the egress interception
-  CA's private key is the platform's. The control port answers only with the token, as before.
+- **Credentials.** The daemon holds one: its per-container control token. The start token arrives in the container's
+  start environment, and that environment **stays readable inside the container** in two places: the runtime's OCI
+  config (`/run/crun/cloudchamber/config.json`, root 0700) and the daemon's `/proc/<pid>/environ`. So the Worker
+  rotates the token right after the first authenticated `/healthz` (`POST /rotate_token`, before any other request;
+  `rotateControlToken` in `container-do.ts`), and the copies left there open nothing. The rotated token is only in the
+  daemon's memory and the container DO's storage. The tenant's root cannot reach either copy anyway: its `/run` is a new
+  tmpfs, and `/proc/<daemon>/environ` is refused. There is no R2 or blob credential in the container (blobs come
+  through `camelfs.internal`, bound to the container's own DO), and the egress interception CA's private key is the
+  platform's.
 - **Daemon files and sockets.** The daemon's state (`<vm>/state`, the FUSE layer, `sbx` layers) is under the masked
   data directory and owned by unmapped uid 0. The daemon listens on TCP only (no Unix socket to tamper with).
 - **setuid binaries.** Inert: `no_new_privs`, plus nosuid on every lower layer and overlay. A file the tenant makes
@@ -247,17 +263,43 @@ supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon 
 - **Kernel attack surface.** Unchanged: every tenant can already create user namespaces (`unshare -Urm` works for
   uid 1000), and with them get the same namespaced capabilities. What is new is only that the daemon maps 65535 more
   ids, owning nothing, and builds overlays over the image for the VM.
-- **Cross-tenant reach.** None added. A container is one VM of one lineage (`container_occupied`); the microVM is the
-  isolation boundary between tenants, and nothing here touches the network, the platform's interfaces or the DO.
+- **The platform's runtime state.** `/run` (crun's state, `cloudchamber.pid`, `/run/cloudchamber/{proc,sys}`) is not
+  in the tenant's root at all. An image directory with another filesystem mounted over it is never cloned.
+- **Cross-tenant reach.** None added. A container is one VM of one lineage (`container_occupied`), and root users needs
+  a dedicated container. The microVM is the isolation boundary between tenants. Nothing here changes the network or
+  the DO; the platform's runtime state inside the VM is excluded as above.
 - **Resources.** The VM's layer is on the container's disk, as `/tmp` already was for uid 1000: filling it fails this
   VM only. The daemon's process scope (pause, kill) covers the mapped uids (`isTenantUID`).
 
-**Residual risks.** A kernel bug in user namespaces, overlayfs or idmapped mounts (the same exposure as unprivileged
-user namespaces today, plus overlay copy-up performed with the daemon's credentials, as in Docker's userns-remap and
-Kubernetes user namespaces); root inside can read every file the image has as root (`/etc/shadow` of the image), which
-holds no secret; a privileged service the tenant starts runs under the same rules. Not done: per-VM seccomp, a PID
+**Residual risks.**
+- A kernel bug in user namespaces, overlayfs or idmapped mounts: the same exposure as unprivileged user namespaces
+  today, plus overlay copy-up performed with the daemon's credentials, as in Docker's userns-remap and Kubernetes user
+  namespaces.
+- Root inside reads, as root, the root-only files of the allowlisted image directories: `/etc/shadow` and `gshadow`
+  (no passwords set), `/var/cache/debconf/passwords.dat` (empty), `/var/log/apt/term.log`, dpkg and apt lock files,
+  `/root`. They are image content and hold no secret.
+- The lower layers are a live view, not a snapshot: whatever the daemon later writes into those directories is
+  visible too. Today that is the per-boot machine id and, in images with openssh-server, the VM's own SSH host keys
+  (`identity.go`); both describe the tenant's own VM. Anything secret must stay out of the allowlisted directories.
+- A privileged service the tenant starts runs under the same rules.
+- **Resources (review I3).** Per-uid kernel limits (signal queues, mqueue, keys, inotify) now apply per uid across
+  65,536 uids, and the VM's layer shares the container's disk with the daemon's state. Both hit only the tenant's own
+  VM (one VM per container), as filling `/tmp` already could for uid 1000. A pids/memory cgroup for the tenant scope
+  and a quota for `sbx/upper` are follow-ups, not blockers. Not done: per-VM seccomp, a PID
 namespace (tenant processes see the daemon's PID, as today), environment builds as root (setup steps still run as
 uid 1000).
+
+**Security review (2026-12-08).** An independent adversarial review found C1 (critical): the first version overlaid
+the container's `/run`, and the idmap made crun's `config.json`, with the container's start environment and so the
+daemon token, readable to the tenant's root, which then got the daemon control API and real root. It also found M1
+(no gate), L1-L5 and I1-I4. All are fixed or answered above: `/run` is never cloned, top-level directories are
+allowlisted, the start token is rotated, the gate, the dedicated-container rule, the fail-closed key parser (L2), the
+pre-pivot freeze (L3), fail-closed remounts (L4), nosuid/nodev binds (L5) and the absolute shell path (I4). The review
+and its live re-test are in PR #1729.
+
+**Rollback (review L2).** The `ru;` access-key prefix is new. Code from before #1729 reads `ru;ro` as writable, so a
+rollback past #1729 must first clear the root-users holder rows (`holder_access` values starting `ru;`) in the lineage
+DOs, or never have enabled `CAMELFS_ROOT_USERS`. From #1729 on, an unknown `xx;` prefix reads as read-only.
 
 **Checkpoints.** camelFS keeps content and the executable bit, never owners or other mode bits: a file chowned to
 10001 commits like any other and comes back owned by root inside (`TestRootUsersCheckpointRoundTrip`). Changes outside
@@ -267,7 +309,10 @@ uid 1000).
 `su` to 10001, `chown` seen from both users and from the daemon (kernel uid 110001), a privilege-dropping child at uid
 43210 and a refused setuid outside the range, writes that never reach the image, the daemon's process, memory,
 environment, root and data directory refused, sysrq, uevent_helper, `mknod`, unmounting or rebinding to uncover the
-masked paths, the process scope covering uid 10001, a locked read-only workspace, the checkpoint round trip, Postgres
+masked paths, the process scope covering uid 10001, a locked read-only workspace, only allowlisted top-level
+directories and a fresh `/run` (root-only canaries in the container's `/run` and the data directory unreadable;
+`config.json` absent), nosuid/nodev on the workspace, the refusal in a shared daemon, a leftover process surviving
+a shell restart, the checkpoint round trip, Postgres
 from apt started as `postgres` and queried (`CAMELFS_ROOT_USERS_POSTGRES=1`), and an overhead benchmark
 (`CAMELFS_ROOT_USERS_BENCH=1`). All ran in a real Cloudflare container on 2026-12-08.
 
