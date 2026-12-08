@@ -461,8 +461,9 @@ export default {
   });
   assert.equal(created.status, 201, await created.clone().text());
   const { tenantId: tU, apiKey } = (await created.json()) as { tenantId: string; apiKey: string };
-  const api = async (method: string, path: string, body?: BodyInit, type = "application/json") => {
-    const res = await worker.fetch(`https://x.test${path}`, { method, headers: { authorization: `Bearer ${apiKey}`, "content-type": type }, ...(body !== undefined ? { body } : {}) });
+  const api = async (method: string, path: string, body?: string | Buffer, type = "application/json") => {
+    const init = { method, headers: { authorization: `Bearer ${apiKey}`, "content-type": type }, ...(body !== undefined ? { body } : {}) };
+    const res = await worker.fetch(`https://x.test${path}`, init as Parameters<typeof worker.fetch>[1]);
     return { status: res.status, body: (await res.json().catch(() => null)) as any };
   };
   const repoU = (await api("POST", "/v2/repos", JSON.stringify({ name: "up" }))).body.repoId as string;
