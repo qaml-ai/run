@@ -133,6 +133,7 @@ describe("repo blob uploads on the Cloudflare camelFS backend", () => {
       const part = await api("GET", `/v2/repos/${repoId}/files?path=data/big.bin&offset=${off}&limit=${8 * MiB}`);
       assert.equal(part.status, 200, JSON.stringify(part.body).slice(0, 300));
       assert.equal(part.body.size, data.byteLength);
+      assert.equal(part.body.content, null, "ranges are always base64");
       const bytes = part.body.base64 !== null ? Buffer.from(part.body.base64, "base64") : Buffer.from(part.body.content, "utf8");
       assert.ok(bytes.byteLength > 0 && bytes.byteLength <= 8 * MiB);
       got.update(bytes);
@@ -191,6 +192,9 @@ describe("repo blob uploads on the Cloudflare camelFS backend", () => {
     assert.equal(both.status, 400, JSON.stringify(both.body));
     const malformed = await api("POST", `/v2/repos/${repoId}/write`, { puts: [{ path: "a", blob: "abc" }] });
     assert.equal(malformed.status, 400, JSON.stringify(malformed.body));
+    // A client that sends every field, unset ones as null, writes as before.
+    const nulls = await api("POST", `/v2/repos/${repoId}/write`, { puts: [{ path: "n.txt", content: "x", base64: null, blob: null }] });
+    assert.equal(nulls.status, 200, JSON.stringify(nulls.body));
   });
 
   it("refuses a JSON write over 32 MiB up front, pointing at blob uploads", async () => {

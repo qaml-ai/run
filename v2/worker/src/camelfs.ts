@@ -516,7 +516,7 @@ export class CamelFsClient {
     if (this.nativeCloudflare) {
       // A write naming uploaded blobs goes through its own method: a lineage object still on code from before blob
       // puts (deferred code updates) would otherwise take `blob` for an absent `content` and commit an empty file.
-      if (req.puts?.some((p) => p.blob !== undefined)) {
+      if (req.puts?.some((p) => p.blob != null)) {
         try {
           return await this.lineageStub(lineage).writeWithBlobs(req);
         } catch (error) {
@@ -526,7 +526,7 @@ export class CamelFsClient {
       }
       return this.lineageStub(lineage).write(req);
     }
-    if (req.puts?.some((p) => p.blob !== undefined)) {
+    if (req.puts?.some((p) => p.blob != null)) {
       throw new ApiError(501, "blob_upload_unsupported", "Blob puts need the Cloudflare camelFS backend");
     }
     return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/write`, {

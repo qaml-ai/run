@@ -318,9 +318,14 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
     accepts (measured: 499 MiB reaches the Worker, 501 MiB is refused at the edge), and it stays under the 512 MiB a
     sandbox holds and checkpoints for one file (the overlay's writable tmpfs, camelfsd `MaxDeltaFileBytes`), so an
     uploaded file can be changed in a sandbox and committed again. Uploads count toward the tenant's storage.
-  - Reading: `GET /v2/repos/:repoId/files` answers a file over 24 MiB only in ranges, `offset` and `limit` of at most
+  - Reading: `GET /v2/repos/:repoId/files` answers a file over 32 MiB only in ranges, `offset` and `limit` of at most
     8 MiB each, read from R2 by range (`413 file_too_large` otherwise); smaller files read whole as before. The answer
-    rides one RPC as base64 (4/3 of the bytes), so over 24 MiB it could never be answered whole.
+    rides one RPC capped at 32 MiB, so a larger file could never be answered whole. Ranges are always `base64` (a
+    range may split a UTF-8 character), and `binary` describes the whole file.
+  - A write into a running sandbox (`holder` set while it runs) names at most 512 MiB of uploaded files
+    (`413 payload_too_large`): the sandbox's camelfsd fetches each one and writes it into its writable layer, which
+    holds 512 MiB. The repo's ref stays locked while it does (seconds for 100 MiB). Split larger seeds into several
+    writes, or seed without a running sandbox.
   - The writable layer of a running sandbox is a 512 MiB tmpfs that empties only when the sandbox stops: files
     written into a live sandbox (by commands or by writes naming its holder) take room there, and past it a write
     fails with `apply_ops_failed: no space left on device`. Seed large data without `holder` (or before the sandbox

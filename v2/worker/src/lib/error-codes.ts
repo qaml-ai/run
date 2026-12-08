@@ -40,6 +40,7 @@ export const API_ERROR_CODES = {
   auto_top_up_forbidden: { status: 403 },
   auto_top_up_locked: { status: 409 },
   binding_missing: { status: 503 },
+  blob_legacy_format: { status: 409 },
   blob_mismatch: { status: 422 },
   blob_not_uploaded: { status: 404 },
   blob_upload_unsupported: { status: 501 },

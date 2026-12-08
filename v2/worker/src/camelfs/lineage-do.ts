@@ -52,6 +52,7 @@ import {
   buildReadResponse,
   READ_MANY_MAX_PATHS,
   bytesToBase64,
+  isBinary,
   DEFAULT_FILE_MODE,
   DEFAULT_REF,
   encodeCommitBytes,
@@ -292,12 +293,16 @@ export interface BootVmInput {
 
 const encoder = new TextEncoder();
 const HOT_BLOB_MAX_BYTES = 256 * 1024;
-// A file read answers in one RPC, whose serialized value Workers caps at 32 MiB, as base64 (4/3 of the bytes): a file
-// over 24 MiB can never be answered whole, so it is read in ranges (readLargeRange) instead of loaded whole into this
-// object. Each range is at most 8 MiB (VERIFIED_BLOB_PART_BYTES, one chunk of the ranged-read index): its base64 is
-// 10.7 MiB, and as text a two-byte JS string at most 16 MiB, both well under the cap.
-const READ_WHOLE_MAX_BYTES = 24 * 1024 * 1024;
+// A file read answers in one RPC, whose serialized value Workers caps at 32 MiB: a file over 32 MiB can never be
+// answered whole (as text it is at least that many bytes, as base64 4/3 of them), so it is read in ranges
+// (readLargeRange) instead of loaded whole into this object. Up to 32 MiB a whole read is tried as before (a text
+// file of 24-32 MiB fits as a one-byte string). Each range is at most 8 MiB (VERIFIED_BLOB_PART_BYTES, one chunk of
+// the ranged-read index), answered as base64: 10.7 MiB, well under the cap.
+const READ_WHOLE_MAX_BYTES = 32 * 1024 * 1024;
 const READ_RANGE_MAX_BYTES = 8 * 1024 * 1024;
+// Uploaded-file bytes one write may send into a running sandbox: its writable layer (512 MiB tmpfs, camelfsd
+// MaxDeltaFileBytes). See writeOnRef.
+const LIVE_BLOB_WRITE_MAX_BYTES = 512 * 1024 * 1024;
 
 // One collected delta chunk: bounds the JSON the daemon returns (its wire size: base64, paths, framing; /exec counts
 // the command's output in it too) and this isolate holds at once. One entry past it can still arrive (the first always
@@ -1997,6 +2002,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     const head = await this.bucket.head(objectKey(hash));
     if (!head || head.size !== size) throw new ApiError(404, "blob_not_uploaded", `blob ${hash} is not stored`);
+    // An object stored before camelRun's metadata may be a packed (zlib) copy whose stored size is not the file's: a
+    // write could not name it by size or read it by range, so it is refused here, before the repo can name it.
+    if (head.customMetadata?.kind !== "blob") {
+      throw new ApiError(409, "blob_legacy_format", `blob ${hash} is stored in an older format; write this file inline (content or base64)`);
+    }
     this.sql.exec(`INSERT OR IGNORE INTO blob_index (hash) VALUES (?)`, hash);
   }
 
@@ -2015,6 +2025,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (local[0]) return Number(local[0].n);
     const head = await this.bucket.head(objectKey(hash));
     if (!head) throw missing();
+    if (head.customMetadata?.kind !== "blob") {
+      // A packed legacy copy: its stored size is not the file's (see stageUploadedBlob).
+      throw new ApiError(409, "blob_legacy_format", `blob ${hash} is stored in an older format; write this file inline (content or base64)`);
+    }
     return head.size;
   }
 
@@ -2092,8 +2106,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     for (const p of req.puts ?? []) {
       const norm = normalizeRelPath(p.path, false);
       const mode = p.mode || DEFAULT_FILE_MODE;
-      if (p.blob !== undefined) {
-        if (p.base64 !== undefined || p.content !== undefined) {
+      if (p.blob != null) {
+        if (p.base64 != null || p.content != null) {
           throw new ApiError(400, "invalid_request", `put "${norm}": give \`blob\` or the bytes (\`content\`, \`base64\`), not both`);
         }
         preparedPuts.push({ norm, mode, data: null, blob: p.blob, size: await this.uploadedBlobSize(p.blob) });
@@ -2180,6 +2194,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           // them), so a large file never rides this call. A daemon from before /apply_blob_ops answers 404: nothing
           // was applied, and the write is refused rather than leaving the VM without the file.
           const byHash = vmOps.some((op) => op.blob !== undefined);
+          // The daemon holds each named blob in memory before writing it into the sandbox's writable layer, a 512 MiB
+          // tmpfs (camelfsd MaxDeltaFileBytes): more than that in one write could never fit, and could exhaust the
+          // sandbox's memory on the way. Nothing was applied yet; the caller splits the write.
+          const blobBytes = vmOps.reduce((n, op) => n + (op.blob !== undefined ? op.size ?? 0 : 0), 0);
+          if (blobBytes > LIVE_BLOB_WRITE_MAX_BYTES) {
+            throw new ApiError(
+              413,
+              "payload_too_large",
+              `This write names ${blobBytes} bytes of uploaded files for a running sandbox, whose writable layer holds ${LIVE_BLOB_WRITE_MAX_BYTES}; split it into several writes`,
+            );
+          }
           try {
             await this.vmDaemon(liveVm.vm_id, byHash ? "/apply_blob_ops" : "/apply_ops", { vmId: liveVm.vm_id, ops: vmOps });
           } catch (err) {
@@ -2331,7 +2356,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (slice.byteLength !== length) {
       throw new ApiError(502, "camelfs_unreachable", `R2 returned ${slice.byteLength} of ${length} bytes of ${ent.hash}`);
     }
-    return { ...buildReadResponse(commitHash, normPath, slice, ent.mode), size: ent.size };
+    // Every range is base64 (a range may split a UTF-8 character, so text would not reassemble byte for byte), and
+    // `binary` is the whole file's (its first 8000 bytes, as a whole read decides), not this range's.
+    let head = slice;
+    if (start > 0) {
+      const first = await this.bucket.get(objectKey(ent.hash), { range: { offset: 0, length: Math.min(8000, ent.size) } });
+      head = first && "body" in first ? new Uint8Array(await first.arrayBuffer()) : new Uint8Array(0);
+    }
+    return { commit: commitHash, path: normPath, size: ent.size, mode: ent.mode, binary: isBinary(head), content: null, base64: bytesToBase64(slice) };
   }
 
   /**

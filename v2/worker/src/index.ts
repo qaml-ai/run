@@ -1044,7 +1044,12 @@ app.put("/v2/repos/:repoId/blobs/:hash", repoRoute("repo:write", async (c, { ten
     // so only a caller holding the bytes can name the hash in its repo.
     stored = await storeVerifiedBlob(bucket, hash, size, c.req.raw.body ?? new Blob([]).stream(), undefined, { proveExisting: true });
   } catch (err) {
-    if (token) await tenantStub.cancelAbuseStorageWrite(token).catch(() => {});
+    // Refused bytes (4xx) stored nothing: the reservation is given back. Any other failure may have stored the object
+    // (R2 can commit a multipart upload and still fail the call), so the reservation stays until reconciled.
+    if (token) {
+      if (err instanceof ApiError && err.status < 500) await tenantStub.cancelAbuseStorageWrite(token).catch(() => {});
+      else await tenantStub.failAbuseStorageWrite(token).catch(() => {});
+    }
     throw err;
   }
   if (token) await tenantStub.finishAbuseStorageWrite(token);
