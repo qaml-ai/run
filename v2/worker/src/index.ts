@@ -12,6 +12,7 @@ import {
   resolveRenderFiles,
 } from "./svg-render.ts";
 import { Hono, type Context } from "hono";
+import { rethrowNonErrorThrow } from "./lib/hono-compat.ts";
 import { parseBillingLimit, readBillingView } from "./billing-activity.ts";
 import { billingPatch } from "./billing-controls.ts";
 import { changeAutoTopUp, createStripeCheckout, handleStripeWebhook } from "./billing-stripe.ts";
@@ -249,6 +250,7 @@ app.use("*", async (c, next) => {
 });
 
 app.onError((err) => {
+  rethrowNonErrorThrow(err);
   if (isMissingRpcMethod(err)) {
     return errorResponse(503, "do_update_pending", "Service is completing an upgrade; retry shortly.");
   }

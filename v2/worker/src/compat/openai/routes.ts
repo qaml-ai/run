@@ -15,6 +15,7 @@ import type { RunStateRead } from "../../agent/runs.ts";
 import { waitForAgentDeletion, type AgentDeletionStatus } from "../../agent-deletion.ts";
 import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
+import { defaultOnError, nextKeepingRouteIndex } from "../../lib/hono-compat.ts";
 import { routePath } from "hono/route";
 import { noteCompatError, noteCompatTenant, recordCompatRequest } from "../request-analytics.ts";
 import { getAgentStub } from "../../agent/shared.ts";
@@ -2303,10 +2304,11 @@ function noteOpenAIError(c: C, err: unknown): void {
 
 export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHandlers): Hono<{ Bindings: Env }> {
   const app = new Hono<{ Bindings: Env }>();
+  app.onError(defaultOnError);
   // Every request is one `compat_request` Analytics Engine point (`compat/request-analytics.ts`).
   app.use("*", async (c, next) => {
     const started = Date.now();
-    await next();
+    await nextKeepingRouteIndex(c, next);
     let waitUntil: ((p: Promise<unknown>) => void) | undefined;
     try {
       const exec = c.executionCtx;
@@ -2416,7 +2418,8 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     const metaFilter: Record<string, string> = {};
     for (const [k, v] of Object.entries(c.req.queries())) {
       const m = /^metadata\[(.+)\]$/.exec(k);
-      if (m?.[1] && v[0] !== undefined) metaFilter[m[1]] = v[0];
+      const first = v?.[0];
+      if (m?.[1] && first !== undefined) metaFilter[m[1]] = first;
     }
     const filters = Object.entries(metaFilter);
     if (filters.length === 0) {
