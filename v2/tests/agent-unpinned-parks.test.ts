@@ -211,7 +211,9 @@ describe("AgentDO unpinned parks", () => {
       const humanAgent = await camel.agents.upsert("human-unpin", {
         model: "mock/default",
         builtins: ["human"],
-        queue: { mode: "batch", windowMs: 120 },
+        // The follower must reach the agent inside the batch window. 120 ms was missed on a loaded CI runner (PR #1722:
+        // the follower ran alone and completed); 1 s still keeps the test quick.
+        queue: { mode: "batch", windowMs: 1_000 },
       });
 
       const [primaryPaused, followerPaused] = await Promise.all([
