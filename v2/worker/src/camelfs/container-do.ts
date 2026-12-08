@@ -5,7 +5,9 @@ import { recordCamelRunAnalytics } from "../analytics.ts";
 import { claimIsolateFirst } from "../lib/isolate-first.ts";
 import { bindingPendingError, containerBindingPending, lineageBindingPending, refuseBindingPending } from "./transfer-window.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
-import { decodeVmLineage, getObject, objectKey, storeVerifiedBlob } from "./objects.ts";
+import {
+  CHUNK_INDEX_MIN_BYTES, chunkIndexingStream, chunkIndexKey, decodeVmLineage, getObject, objectKey, putChunkIndex, storeVerifiedBlob,
+} from "./objects.ts";
 import { hostMatches, sandboxEgress, sandboxEgressKey, sandboxNetworkKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import {
@@ -149,6 +151,13 @@ export const BLOB_BATCH_MAX_HASHES = 256;
 export const BLOB_BATCH_MAX_BYTES = 16 << 20;
 /** R2 reads in flight for one batch (each is a subrequest of the container DO's invocation, at most MAX_HASHES). */
 const BLOB_BATCH_R2_CONCURRENCY = 8;
+/**
+ * Ranged reads (objects.ts ChunkIndex, camelfsd cfcontainer/ranged.go): `GET http://camelfs.internal/objects/<hash>`
+ * with `Range: bytes=<first>-<last>` answers 206 with those bytes of a blob this VM's lineage owns, and
+ * `GET .../objects/<hash>/chunks` its chunk index (404: none; the daemon reads the blob whole). A range is at most
+ * this long. A daemon asks for ranges only after it has the index, and checks every range against it.
+ */
+export const BLOB_RANGE_MAX_BYTES = 64 << 20;
 
 /** Only the platform's outbound binding supplies props; HTTP callers cannot select a DO. */
 export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {
@@ -159,7 +168,21 @@ export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: str
     if (url.origin !== `http://${BLOB_HOST}` || url.search || !ns || !this.ctx.props.containerId) return notFound();
     const stub = ns.get(ns.idFromString(this.ctx.props.containerId));
     const read = /^\/objects\/([a-f0-9]{64})$/.exec(url.pathname);
-    if (request.method === "GET" && read) return stub.readBlob(read[1]!);
+    if (request.method === "GET" && read) {
+      // Ranged reads (BLOB_RANGE_MAX_BYTES): one `bytes=<first>-<last>` range of a blob that has a chunk index.
+      const range = request.headers.get("Range");
+      if (range !== null) {
+        const m = /^bytes=(\d{1,15})-(\d{1,15})$/.exec(range);
+        const first = m ? Number(m[1]) : NaN, last = m ? Number(m[2]) : NaN;
+        if (!m || last < first || last - first + 1 > BLOB_RANGE_MAX_BYTES) {
+          return new Response("invalid range\n", { status: 416, headers: BLOB_HEADERS });
+        }
+        return stub.readBlobRange(read[1]!, first, last - first + 1);
+      }
+      return stub.readBlob(read[1]!);
+    }
+    const chunks = /^\/objects\/([a-f0-9]{64})\/chunks$/.exec(url.pathname);
+    if (request.method === "GET" && chunks) return stub.readBlobChunkIndex(chunks[1]!);
     if (request.method === "POST" && url.pathname === BLOB_BATCH_PATH) {
       let hashes: unknown;
       try {
@@ -596,10 +619,22 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     // A blob stored by camelRun (its kind in the metadata) streams from R2: a file up to the per-file checkpoint limit
     // (512 MiB) never sits whole in this object's memory. An older object without metadata may be a packed legacy
     // copy, which getObject unpacks in memory.
-    const obj = await this.env.CAMELFS_BUCKET.get(objectKey(hash));
+    const bucket = this.env.CAMELFS_BUCKET;
+    const obj = await bucket.get(objectKey(hash));
     if (!obj) return missing();
     if (obj.customMetadata?.kind === "blob") {
-      return new Response(obj.body, {
+      this.noteOwnedInR2(hash);
+      let body: ReadableStream<Uint8Array> = obj.body;
+      // A large blob from before chunk indexes gets one from this read: its bytes are hashed as they stream to the
+      // daemon, and the index is stored only when they verify. The daemon's next mount then reads it in ranges.
+      if (obj.size >= CHUNK_INDEX_MIN_BYTES && !(await bucket.head(chunkIndexKey(hash)).catch(() => null))) {
+        body = body.pipeThrough(chunkIndexingStream(hash, obj.size, (index) => {
+          this.ctx.waitUntil(putChunkIndex(bucket, index).then((ok) => {
+            if (ok) console.log(JSON.stringify({ event: "camelfs_chunk_index_backfilled", hash, size: obj.size }));
+          }));
+        }));
+      }
+      return new Response(body, {
         headers: {
           ...BLOB_HEADERS,
           "Content-Type": "application/octet-stream",
@@ -618,6 +653,80 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       if (err instanceof ApiError && err.status === 404) return missing();
       throw err;
     }
+  }
+
+  /**
+   * Blobs this VM's lineage owns that live in R2 (not in the lineage DO), learned from a lineage answer; a ranged read
+   * of one needs no lineage call per range. In memory, bounded; an object is content-addressed and an ownership the
+   * lineage granted this VM is not withdrawn while the VM runs.
+   */
+  private ownedInR2 = new Set<string>();
+  /** Sizes of blobs (kind `blob`) served in ranges, from one R2 head each. */
+  private rangedBlobSizes = new Map<string, number>();
+
+  /** Whether this VM's lineage owns `hash` and R2 (not the lineage DO) holds it: the blobs ranged reads serve. */
+  private async ownedR2Blob(hash: string): Promise<boolean> {
+    if (this.ownedInR2.has(hash)) return true;
+    const lineage = await this.ctx.storage.get<string>("blob-lineage-v1");
+    const lineages = this.env.CAMELFS_LINEAGE_DO;
+    if (!lineage || !lineages) return false;
+    const owned = await lineages.get(lineages.idFromName(lineage)).readOwnedBlob(hash);
+    if (!owned.owned || owned.data) return false; // held by the lineage DO: small or unflushed, read whole
+    this.noteOwnedInR2(hash);
+    return true;
+  }
+
+  private noteOwnedInR2(hash: string): void {
+    if (this.ownedInR2.size >= 4096) this.ownedInR2.clear();
+    this.ownedInR2.add(hash);
+  }
+
+  /** The gateway's `GET /objects/<hash>/chunks`: the blob's chunk index (objects.ts ChunkIndex), or 404 for none. */
+  async readBlobChunkIndex(hash: string): Promise<Response> {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "readBlobChunkIndex");
+    const missing = () => new Response(null, { status: 404, headers: BLOB_HEADERS });
+    const bucket = this.env.CAMELFS_BUCKET;
+    if (!/^[a-f0-9]{64}$/.test(hash) || !bucket || !(await this.ownedR2Blob(hash))) return missing();
+    const obj = await bucket.get(chunkIndexKey(hash));
+    if (!obj) return missing();
+    return new Response(obj.body, { headers: { ...BLOB_HEADERS, "Content-Type": "application/json" } });
+  }
+
+  /**
+   * The gateway's ranged `GET /objects/<hash>`: `length` bytes at `offset` of a blob this VM's lineage owns, streamed
+   * from R2 (206). Only objects stored by camelRun (kind `blob`) are served in ranges: an older packed legacy copy's
+   * bytes are not the blob's (and such an object has no chunk index, so no daemon asks).
+   */
+  async readBlobRange(hash: string, offset: number, length: number): Promise<Response> {
+    if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "readBlobRange");
+    const missing = () => new Response(null, { status: 404, headers: BLOB_HEADERS });
+    const bucket = this.env.CAMELFS_BUCKET;
+    if (!/^[a-f0-9]{64}$/.test(hash) || !bucket || !Number.isSafeInteger(offset) || !Number.isSafeInteger(length) ||
+        offset < 0 || length < 1 || length > BLOB_RANGE_MAX_BYTES || !(await this.ownedR2Blob(hash))) {
+      return missing();
+    }
+    let size = this.rangedBlobSizes.get(hash);
+    if (size === undefined) {
+      const head = await bucket.head(objectKey(hash));
+      if (!head || head.customMetadata?.kind !== "blob") return missing();
+      if (this.rangedBlobSizes.size >= 4096) this.rangedBlobSizes.clear();
+      this.rangedBlobSizes.set(hash, size = head.size);
+    }
+    if (offset + length > size) {
+      return new Response(null, { status: 416, headers: { ...BLOB_HEADERS, "Content-Range": `bytes */${size}` } });
+    }
+    const obj = await bucket.get(objectKey(hash), { range: { offset, length } });
+    if (!obj || !("body" in obj)) return missing();
+    return new Response(obj.body, {
+      status: 206,
+      headers: {
+        ...BLOB_HEADERS,
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(length),
+        "Content-Range": `bytes ${offset}-${offset + length - 1}/${size}`,
+        ETag: `"${hash}"`,
+      },
+    });
   }
 
   /** The batch form of `readBlob` (BLOB_BATCH_PATH): one lineage call, then R2 for what the lineage does not hold. */

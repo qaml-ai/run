@@ -75,6 +75,101 @@ export async function putObjectPrehashed(
 export const VERIFIED_BLOB_PART_BYTES = 8 * 1024 * 1024;
 
 /**
+ * Chunk indexes (ranged reads, camelfsd `cfcontainer/ranged.go`). A blob of at least CHUNK_INDEX_MIN_BYTES gets a
+ * small JSON object next to it, `chunks/v1/<hash>`: the SHA-256 of each `chunkBytes` slice of its bytes. A daemon
+ * then reads a large lower-layer file in ranges and checks each range against its chunk hash, instead of fetching the
+ * whole object (up to 512 MiB) before the first read is answered. An index is written only by this Worker, and only
+ * after the whole object's bytes were hashed and matched its object hash (storeVerifiedBlob, or a full read through
+ * chunkIndexingStream), so it is as trustworthy as the hash a tree names; it is content-addressed like the object and
+ * never changes. An object without an index (written before indexes, or below the size) is read whole, as before.
+ */
+export const CHUNK_INDEX_MIN_BYTES = 16 * 1024 * 1024;
+export const CHUNK_INDEX_CHUNK_BYTES = VERIFIED_BLOB_PART_BYTES;
+
+export interface ChunkIndex {
+  v: 1;
+  hash: string;
+  size: number;
+  chunkBytes: number;
+  /** Lowercase hex SHA-256 of each slice [i*chunkBytes, min(size, (i+1)*chunkBytes)). */
+  chunks: string[];
+}
+
+export function chunkIndexKey(hash: string): string {
+  return `chunks/v1/${hash.slice(0, 2)}/${hash}`;
+}
+
+const toHex = (buf: ArrayBuffer) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+
+/** Stores a chunk index. Never throws: an index is an optimisation, and a reader without one reads the blob whole. */
+export async function putChunkIndex(bucket: R2Bucket, index: ChunkIndex): Promise<boolean> {
+  try {
+    await bucket.put(chunkIndexKey(index.hash), JSON.stringify(index), {
+      httpMetadata: { contentType: "application/json" },
+      customMetadata: { kind: "chunk-index" },
+    });
+    return true;
+  } catch (err) {
+    console.warn(JSON.stringify({ event: "camelfs_chunk_index_put_failed", hash: index.hash, error: String((err as Error)?.message ?? err).slice(0, 300) }));
+    return false;
+  }
+}
+
+/**
+ * Passes a blob's bytes through unchanged while hashing them whole and per chunk; at the end, when they were exactly
+ * `size` bytes hashing to `hash`, calls `onIndex` with the blob's chunk index. A stream cut short, or bytes that do not
+ * verify, produce no index. Backpressure is the reader's: nothing is buffered beyond the chunk in hand.
+ */
+export function chunkIndexingStream(
+  hash: string,
+  size: number,
+  onIndex: (index: ChunkIndex) => void,
+  chunkBytes = CHUNK_INDEX_CHUNK_BYTES,
+): TransformStream<Uint8Array, Uint8Array> {
+  const whole = new crypto.DigestStream("SHA-256");
+  const wholeW = whole.getWriter();
+  let cur = new crypto.DigestStream("SHA-256");
+  let curW = cur.getWriter();
+  let curN = 0;
+  let total = 0;
+  const digests: Array<Promise<ArrayBuffer>> = [];
+  let ready = wholeW.write(encoder.encode(`blob ${size}\0`));
+  const endChunk = async () => {
+    await curW.close();
+    digests.push(cur.digest);
+    cur = new crypto.DigestStream("SHA-256");
+    curW = cur.getWriter();
+    curN = 0;
+  };
+  return new TransformStream<Uint8Array, Uint8Array>({
+    async transform(chunk, controller) {
+      await ready;
+      ready = wholeW.write(chunk);
+      for (let off = 0; off < chunk.byteLength;) {
+        const take = Math.min(chunkBytes - curN, chunk.byteLength - off);
+        await curW.write(chunk.subarray(off, off + take));
+        curN += take;
+        off += take;
+        if (curN === chunkBytes) await endChunk();
+      }
+      total += chunk.byteLength;
+      controller.enqueue(chunk);
+    },
+    async flush() {
+      try {
+        if (curN > 0) await endChunk();
+        await ready;
+        await wholeW.close();
+        if (total !== size || toHex(await whole.digest) !== hash) return;
+        onIndex({ v: 1, hash, size, chunkBytes, chunks: (await Promise.all(digests)).map(toHex) });
+      } catch {
+        // No index: the next reader of this blob reads it whole, as before.
+      }
+    },
+  });
+}
+
+/**
  * Stores an untrusted upload under the object hash it claims, only when its bytes are `size` bytes that hash to it
  * (`sha256("blob <size>\0" + bytes)`). Objects live under `objects/<hash>` in a bucket every lineage shares and are
  * never overwritten, so a caller's word for the hash is never enough: the bytes are hashed as they stream in. Up to
@@ -140,6 +235,9 @@ export async function storeVerifiedBlob(
       return "stored";
     }
     const upload = await bucket.createMultipartUpload(key, { customMetadata: { kind: "blob" } });
+    // Each part is one chunk of the blob's chunk index (ranged reads), hashed as it passes.
+    const indexed = size >= CHUNK_INDEX_MIN_BYTES;
+    const chunks: Array<Promise<ArrayBuffer>> = [];
     try {
       const parts: R2UploadedPart[] = [];
       for (let number = 1; received < size; number++) {
@@ -148,10 +246,13 @@ export async function storeVerifiedBlob(
         if (n === 0) break;
         const bytes = n === part.byteLength ? part : part.subarray(0, n);
         await hashed.write(bytes);
+        if (indexed) chunks.push(crypto.subtle.digest("SHA-256", bytes));
         parts.push(await upload.uploadPart(number, bytes));
       }
       await verify();
       await upload.complete(parts);
+      // Written only now that the whole object verified and is stored.
+      if (indexed) await putChunkIndex(bucket, { v: 1, hash, size, chunkBytes: partBytes, chunks: (await Promise.all(chunks)).map(toHex) });
       return "stored";
     } catch (err) {
       await upload.abort().catch(() => {});
