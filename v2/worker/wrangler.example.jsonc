@@ -108,6 +108,8 @@
       { "name": "VOICE_CALL_DO", "class_name": "VoiceCallDO" },
       { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO" },
       { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO" },
+      // Optional: which tenants hold each camelFS object (tenant purge, R2 sweep; docs/operations/camelfs-object-gc.md).
+      { "name": "CAMELFS_OBJECT_INDEX_DO", "class_name": "CamelfsObjectIndexDO" },
       { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox", "script_name": "camelrun-v2-codemode-sandbox" }
     ]
   },
@@ -130,7 +132,8 @@
     { "tag": "v3", "new_sqlite_classes": ["CamelfsLineageDO", "CamelfsContainerDO"] },
     { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] },
     { "tag": "agentcore-compat-v1", "new_sqlite_classes": ["AgentCoreDO"] },
-    { "tag": "channels-v1", "new_sqlite_classes": ["ChannelDO"] }
+    { "tag": "channels-v1", "new_sqlite_classes": ["ChannelDO"] },
+    { "tag": "camelfs-object-index-v1", "new_sqlite_classes": ["CamelfsObjectIndexDO"] }
   ],
   "keep_vars": true,
   "workers_dev": false,

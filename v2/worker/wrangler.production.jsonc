@@ -158,6 +158,8 @@
       // (docs/operations/do-script-split-runbook.md). Deploy that script first, then this one.
       { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO", "script_name": "camelrun-v2-prod-camelfs" },
       { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO", "script_name": "camelrun-v2-prod-camelfs" },
+      // The camelFS object index (operator API /v2/admin/camelfs-gc); it lives in the camelfs script.
+      { "name": "CAMELFS_OBJECT_INDEX_DO", "class_name": "CamelfsObjectIndexDO", "script_name": "camelrun-v2-prod-camelfs" },
       {
         "name": "CODEMODE_SANDBOX",
         "class_name": "CodemodeSandbox",

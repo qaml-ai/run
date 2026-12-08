@@ -67,6 +67,19 @@
       "note": "CamelfsContainerDO: the workspace container (bash)"
     },
     {
+      "name": "CAMELFS_OBJECT_INDEX_DO",
+      "kind": "binding",
+      "binding": "durable_object",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "CamelfsObjectIndexDO: which tenants hold each camelFS object; tenant purge and the R2 sweep (docs/operations/camelfs-object-gc.md). Unbound: objects are never deleted from R2"
+    },
+    {
       "name": "VOICE_CALL_DO",
       "kind": "binding",
       "binding": "durable_object",

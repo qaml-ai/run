@@ -39,6 +39,7 @@ import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { effectiveVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { clampVmIdleTimeoutS, VM_IDLE_TIMEOUT_HARD_MAX_S } from "../lib/vm-idle.ts";
 import { logEvent } from "../lib/reliable.ts";
+import { GC_REGISTER_MAX, gcControl, gcIndexNamespace, registerObjects, type GcItem } from "./object-index.ts";
 import {
   accessFromKey,
   deniedWritePath,
@@ -371,6 +372,13 @@ const OUTBOX_FLUSH_MAX_PER_CALL = 500;
 const FORK_FLUSH_INLINE_MAX = 100;
 // kv: the lineage this one was forked from and whether its object handover is still open (importPendingObjects).
 const FORK_PARENT_KEY = "fork_parent";
+// kv: this lineage told the object index's control instance which tenant it belongs to (a purge finds it there).
+const GC_LINEAGE_NOTED_KEY = "gc_lineage_noted";
+// kv: the object index backfill of this lineage (gcBackfillStep): its phase and cursor.
+const GC_BACKFILL_KEY = "gc_backfill";
+// A backfill step reads at most this many commits, and stops early past GC_BACKFILL_TREE_BYTES of tree JSON.
+const GC_BACKFILL_COMMITS_PER_STEP = 32;
+const GC_BACKFILL_TREE_BYTES = 16 * 1024 * 1024;
 const FORK_IMPORT_MAX_ROWS = 2000;
 const FORK_IMPORT_MAX_BYTES = 8 * 1024 * 1024;
 // Checkpoint batches (each at most MAX_DIRECT_R2_PUTS_PER_COMMIT storage requests) one invocation commits. A larger
@@ -776,6 +784,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS blob_index (hash TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS indexed_blob_trees (hash TEXT PRIMARY KEY);
 
+      -- Objects whose owner (this lineage's tenant) the object index has recorded (object-index.ts): a hash here
+      -- needs no register call before its next put. Cleared with the lineage.
+      CREATE TABLE IF NOT EXISTS gc_registered (hash TEXT PRIMARY KEY);
+
       -- The read-only workspace policy each holder (an agent id) writes under: workspaceAccessKey, never "".
       CREATE TABLE IF NOT EXISTS holder_access (
         holder TEXT PRIMARY KEY,
@@ -972,6 +984,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     const run = (async () => {
       let totalFlushed = 0;
+      // This call's share of the outbox gets its owner recorded in the object index first, in one call per index
+      // shard; each batch below re-checks (gc_registered), so rows written meanwhile register before their put too.
+      if (this.countOutbox() > 0) {
+        await this.gcRegister(this.sql
+          .exec<{ hash: string; bytes: number }>(`SELECT hash, LENGTH(data) AS bytes FROM r2_outbox ORDER BY created_at ASC LIMIT ?`, maxObjects)
+          .toArray());
+      }
       while (totalFlushed < maxObjects) {
         const rows = this.sql
           .exec(`SELECT hash, kind, data FROM r2_outbox ORDER BY created_at ASC LIMIT ?`, Math.min(18, maxObjects - totalFlushed))
@@ -982,6 +1001,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           hash: r.hash,
           data: toBytes(r.data),
         }));
+        await this.gcRegister(items.map((it) => ({ hash: it.hash, bytes: it.data.byteLength })));
+        await this.testHold("after_gc_register");
         await putObjectsParallel(this.bucket, items, 6);
         this.ctx.storage.transactionSync(() => {
           for (const it of items) {
@@ -1629,10 +1650,191 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       this.sql.exec(`DELETE FROM commit_index`);
       this.sql.exec(`DELETE FROM blob_index`);
       this.sql.exec(`DELETE FROM indexed_blob_trees`);
+      this.sql.exec(`DELETE FROM gc_registered`);
+      this.sql.exec(`DROP TABLE IF EXISTS gc_backfill_commits`);
+      this.sql.exec(`DROP TABLE IF EXISTS gc_backfill_hashes`);
+      this.ctx.storage.kv.delete(GC_LINEAGE_NOTED_KEY);
+      this.ctx.storage.kv.delete(GC_BACKFILL_KEY);
     });
     this.treeCache.clear();
     this.treeCacheBytes = 0;
     return { deleted: true };
+  }
+
+  // ---- Object index (object-index.ts): owners, purge, backfill ----
+
+  /**
+   * Records this lineage's tenant as an owner of `items` in the object index, for those not recorded yet
+   * (gc_registered). Called before any of them is put to R2 or deduplicated against R2; throws when the index refuses
+   * or fails, and the caller then does not write. The first call also tells the index's control instance which tenant
+   * this lineage belongs to. A no-op without the index binding (nothing is ever swept then).
+   */
+  private async gcRegister(items: GcItem[]): Promise<void> {
+    if (!gcIndexNamespace(this.env) || items.length === 0) return;
+    const meta = this.requireLineage();
+    const seen = new Set<string>();
+    const todo: GcItem[] = [];
+    for (const it of items) {
+      if (seen.has(it.hash)) continue;
+      seen.add(it.hash);
+      if (this.sql.exec(`SELECT 1 FROM gc_registered WHERE hash = ?`, it.hash).toArray().length === 0) todo.push(it);
+    }
+    const noteLineage = !this.ctx.storage.kv.get(GC_LINEAGE_NOTED_KEY);
+    if (todo.length === 0 && !noteLineage) return;
+    await Promise.all([
+      registerObjects(this.env, meta.tenant_id, todo),
+      noteLineage ? gcControl(this.env).noteLineage(meta.tenant_id, meta.lineage) : Promise.resolve(),
+    ]);
+    // Only for the lineage that registered them: deleted meanwhile, it records nothing.
+    if (this.getLineageMeta()?.lineage !== meta.lineage) return;
+    this.ctx.storage.transactionSync(() => {
+      for (const it of todo) this.sql.exec(`INSERT OR IGNORE INTO gc_registered (hash) VALUES (?)`, it.hash);
+      if (noteLineage) this.ctx.storage.kv.put(GC_LINEAGE_NOTED_KEY, 1);
+    });
+  }
+
+  /**
+   * A tenant purge deletes this lineage (object-index.ts), only when it is that tenant's: another tenant's lineage, or
+   * one already gone, is left as it is.
+   */
+  async deleteLineageForPurge(tenantId: string): Promise<{ deleted: boolean; reason?: "missing" | "other_tenant" }> {
+    const meta = this.getLineageMeta();
+    if (!meta) return { deleted: false, reason: "missing" };
+    if (meta.tenant_id !== tenantId) return { deleted: false, reason: "other_tenant" };
+    await this.deleteLineage();
+    return { deleted: true };
+  }
+
+  /**
+   * One bounded step of this lineage's object index backfill: records its tenant as the owner of every object it
+   * references (all commits reachable from its refs, its commit index and running VMs, their trees and files, and
+   * everything in its outbox, hot cache, object cache and blob index). Objects written from now on register as they
+   * are written. Resumable: call until `done`. A tree or commit missing from R2 is counted in `skipped`; any other
+   * failure throws and the step is retried. When done, the control instance records this object id.
+   */
+  async gcBackfillStep(opts?: { restart?: boolean }): Promise<{ done: boolean; phase: string; registered: number; skipped: number; lineage: string | null; tenant: string | null; objects: number }> {
+    if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "gcBackfillStep");
+    if (!gcIndexNamespace(this.env)) throw new ApiError(503, "camelfs_gc_not_configured", "CAMELFS_OBJECT_INDEX_DO is not bound on the camelfs Worker");
+    if (!this.env.CAMELFS_BUCKET) throw new ApiError(503, "camelfs_not_configured", "CAMELFS_BUCKET R2 binding is not configured");
+    const bucket = this.env.CAMELFS_BUCKET;
+    const objectId = this.ctx.id.toString();
+    const meta = this.getLineageMeta();
+    if (!meta) {
+      // Never created, or deleted: it references nothing.
+      await gcControl(this.env).noteBackfilled(objectId, null, null, 0);
+      return { done: true, phase: "empty", registered: 0, skipped: 0, lineage: null, tenant: null, objects: 0 };
+    }
+    type State = { phase: "walk" | "register" | "done"; after?: string; skipped: number; registered: number; objects?: number };
+    let state = this.ctx.storage.kv.get<State>(GC_BACKFILL_KEY);
+    if (!state || opts?.restart) {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec(`DROP TABLE IF EXISTS gc_backfill_commits`);
+        this.sql.exec(`DROP TABLE IF EXISTS gc_backfill_hashes`);
+        this.sql.exec(`CREATE TABLE gc_backfill_commits (hash TEXT PRIMARY KEY, done INTEGER NOT NULL DEFAULT 0)`);
+        this.sql.exec(`CREATE TABLE gc_backfill_hashes (hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL DEFAULT -1)`);
+        this.sql.exec(`INSERT OR IGNORE INTO gc_backfill_commits (hash) SELECT commit_hash FROM refs WHERE length(commit_hash) = 64`);
+        this.sql.exec(`INSERT OR IGNORE INTO gc_backfill_commits (hash) SELECT hash FROM commit_index WHERE length(hash) = 64`);
+        this.sql.exec(`INSERT OR IGNORE INTO gc_backfill_commits (hash) SELECT head_commit FROM vms WHERE length(head_commit) = 64`);
+        state = { phase: "walk", skipped: 0, registered: 0 };
+        this.ctx.storage.kv.put(GC_BACKFILL_KEY, state);
+      });
+    }
+    const st = state!;
+    const out = (done: boolean) => ({ done, phase: st.phase, registered: st.registered, skipped: st.skipped, lineage: meta.lineage, tenant: meta.tenant_id, objects: st.objects ?? 0 });
+    if (st.phase === "done") {
+      await gcControl(this.env).noteBackfilled(objectId, meta.lineage, meta.tenant_id, st.objects ?? 0);
+      return out(true);
+    }
+    const missing = (err: unknown) => err instanceof ApiError && err.status === 404;
+    if (st.phase === "walk") {
+      const page = this.sql.exec<{ hash: string }>(
+        `SELECT hash FROM gc_backfill_commits WHERE done = 0 ORDER BY hash LIMIT ?`, GC_BACKFILL_COMMITS_PER_STEP,
+      ).toArray();
+      let treeBytes = 0;
+      for (const { hash } of page) {
+        if (treeBytes > GC_BACKFILL_TREE_BYTES) break;
+        const found: Array<{ hash: string; bytes: number }> = [];
+        const parents: string[] = [];
+        let skipped = 0;
+        try {
+          const cached = this.sql.exec<{ json_body: string }>(`SELECT json_body FROM meta_objects WHERE hash = ? AND kind = 'commit'`, hash).toArray()[0];
+          const commit = cached ? (JSON.parse(cached.json_body) as CommitObject) : await getCommit(bucket, hash);
+          found.push({ hash, bytes: encodeCommitBytes(commit).byteLength });
+          for (const p of commit.parents ?? []) if (/^[0-9a-f]{64}$/.test(p)) parents.push(p);
+          if (commit.tree) {
+            try {
+              const cachedTree = this.sql.exec<{ json_body: string }>(`SELECT json_body FROM meta_objects WHERE hash = ? AND kind = 'tree'`, commit.tree).toArray()[0];
+              const entries = cachedTree ? (JSON.parse(cachedTree.json_body) as TreeEntry[]) : await getTree(bucket, commit.tree);
+              treeBytes += cachedTree?.json_body.length ?? entries.length * 120;
+              found.push({ hash: commit.tree, bytes: encodeTreeBytes(entries).byteLength });
+              for (const e of entries) {
+                if ((e.type === "file" || e.type === "symlink") && /^[0-9a-f]{64}$/.test(e.hash)) found.push({ hash: e.hash, bytes: Number(e.size) >= 0 ? Number(e.size) : -1 });
+              }
+            } catch (err) {
+              if (!missing(err)) throw err;
+              skipped++;
+            }
+          }
+        } catch (err) {
+          if (!missing(err)) throw err;
+          skipped++;
+        }
+        this.ctx.storage.transactionSync(() => {
+          for (const f of found) this.sql.exec(`INSERT OR IGNORE INTO gc_backfill_hashes (hash, bytes) VALUES (?, ?)`, f.hash, f.bytes);
+          for (const p of parents) this.sql.exec(`INSERT OR IGNORE INTO gc_backfill_commits (hash) VALUES (?)`, p);
+          this.sql.exec(`UPDATE gc_backfill_commits SET done = 1 WHERE hash = ?`, hash);
+          st.skipped += skipped;
+          this.ctx.storage.kv.put(GC_BACKFILL_KEY, st);
+        });
+      }
+      const left = this.sql.exec(`SELECT 1 FROM gc_backfill_commits WHERE done = 0 LIMIT 1`).toArray().length > 0;
+      if (!left) {
+        this.ctx.storage.transactionSync(() => {
+          // Everything this lineage holds besides its history: pending and cached objects and indexed blobs.
+          this.sql.exec(`INSERT OR IGNORE INTO gc_backfill_hashes (hash, bytes) SELECT hash, LENGTH(data) FROM r2_outbox`);
+          this.sql.exec(`INSERT OR IGNORE INTO gc_backfill_hashes (hash, bytes) SELECT hash, size FROM hot_blobs`);
+          this.sql.exec(`INSERT OR IGNORE INTO gc_backfill_hashes (hash, bytes) SELECT hash, -1 FROM meta_objects`);
+          this.sql.exec(`INSERT OR IGNORE INTO gc_backfill_hashes (hash, bytes) SELECT hash, -1 FROM blob_index`);
+          this.sql.exec(`INSERT OR IGNORE INTO gc_backfill_hashes (hash, bytes) SELECT hash, -1 FROM indexed_blob_trees`);
+          this.sql.exec(`INSERT OR IGNORE INTO gc_backfill_hashes (hash, bytes) SELECT hash, -1 FROM commit_index`);
+          this.sql.exec(`DELETE FROM gc_backfill_hashes WHERE length(hash) != 64`);
+          st.phase = "register";
+          st.objects = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM gc_backfill_hashes`).one().n;
+          this.ctx.storage.kv.put(GC_BACKFILL_KEY, st);
+        });
+      }
+      return out(false);
+    }
+    // register: a page per step, then done.
+    const page = this.sql.exec<{ hash: string; bytes: number }>(
+      `SELECT hash, bytes FROM gc_backfill_hashes WHERE hash > ? ORDER BY hash LIMIT ?`, st.after ?? "", GC_REGISTER_MAX,
+    ).toArray();
+    if (page.length > 0) {
+      await Promise.all([
+        registerObjects(this.env, meta.tenant_id, page.map((r) => (r.bytes >= 0 ? { hash: r.hash, bytes: r.bytes } : { hash: r.hash }))),
+        this.ctx.storage.kv.get(GC_LINEAGE_NOTED_KEY) ? Promise.resolve() : gcControl(this.env).noteLineage(meta.tenant_id, meta.lineage),
+      ]);
+      if (this.getLineageMeta()?.lineage !== meta.lineage) throw new ApiError(409, "camelfs_gc_refused", "the lineage was deleted during its backfill");
+      this.ctx.storage.transactionSync(() => {
+        for (const r of page) this.sql.exec(`INSERT OR IGNORE INTO gc_registered (hash) VALUES (?)`, r.hash);
+        this.ctx.storage.kv.put(GC_LINEAGE_NOTED_KEY, 1);
+        st.registered += page.length;
+        st.after = page[page.length - 1]!.hash;
+        this.ctx.storage.kv.put(GC_BACKFILL_KEY, st);
+      });
+    }
+    if (page.length < GC_REGISTER_MAX) {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec(`DROP TABLE IF EXISTS gc_backfill_commits`);
+        this.sql.exec(`DROP TABLE IF EXISTS gc_backfill_hashes`);
+        st.phase = "done";
+        delete st.after;
+        this.ctx.storage.kv.put(GC_BACKFILL_KEY, st);
+      });
+      await gcControl(this.env).noteBackfilled(objectId, meta.lineage, meta.tenant_id, st.objects ?? 0);
+      return out(true);
+    }
+    return out(false);
   }
 
   async forkLineage(req: {
@@ -1648,6 +1850,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (targetLineage.includes("/")) {
       throw new ApiError(400, "invalid_request", "targetLineage must not contain '/'");
     }
+    // The object index records owners per tenant (object-index.ts): a fork shares this lineage's objects without
+    // registering them, which is safe only within one tenant. A lineage of the shared "default" owner (never purged)
+    // may still be forked into a tenant.
+    const targetTenant = (req.tenantId ?? "").trim() || meta.tenant_id;
+    if (targetTenant !== meta.tenant_id && meta.tenant_id !== "default") {
+      throw new ApiError(403, "fork_cross_tenant_refused", `lineage "${meta.lineage}" belongs to another tenant`);
+    }
     const targetRef = (req.targetRef ?? "").trim() || DEFAULT_REF;
     const resolved = await this.resolveCommit(req.atCommit?.trim() || req.sourceRef?.trim() || DEFAULT_REF);
     const treeEntries = await this.getTreeFast(resolved.commit.tree);
@@ -1661,7 +1870,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const targetStub = getCamelfsLineageStub(this.env, targetLineage);
     await targetStub.createLineage({
       lineage: targetLineage,
-      tenantId: req.tenantId || meta.tenant_id,
+      tenantId: targetTenant,
       defaultRef: targetRef,
       initialCommit: resolved.hash,
       initialTree: resolved.commit.tree,
@@ -2177,9 +2386,19 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     try {
       // Reserve before any writes, but only charge hot/outbox objects permanently
       // after the ref CAS commits. A CAS loser must not consume ghost storage.
-      reservations = await tenant.beginAbuseStorageWrites(writeObjects.map(object=>({
-        key:`objects/${object.hash.slice(0, 2)}/${object.hash}`, bytes:object.data.byteLength,
-      })));
+      // Large blobs go to R2 below: their owner is recorded in the object index first (gcRegister), alongside the
+      // reservation this write already waits for. Small ones and the tree and commit register when the outbox flushes.
+      const [reserved, registered] = await Promise.allSettled([
+        tenant.beginAbuseStorageWrites(writeObjects.map(object=>({
+          key:`objects/${object.hash.slice(0, 2)}/${object.hash}`, bytes:object.data.byteLength,
+        }))),
+        // (A put naming an uploaded blob has no bytes here: its upload registered it.)
+        this.gcRegister(preparedPuts.flatMap((item, idx) =>
+          item.data && item.data.byteLength > HOT_BLOB_MAX_BYTES ? [{ hash: blobHashes[idx]!, bytes: item.data.byteLength }] : [])),
+      ]);
+      if (reserved.status === "fulfilled") reservations = reserved.value;
+      else throw reserved.reason;
+      if (registered.status === "rejected") throw registered.reason;
       const outboxToEnqueue: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
       const largeBlobs: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
       preparedPuts.forEach((item, idx) => {
@@ -3154,7 +3373,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   /** Tests only (CAMELFS_TEST_HOOKS=true): hold the next checkpoint `ms` at step `at`, or drop the next delta ack. */
-  async setTestHook(at: "after_first_chunk" | "before_commit" | "drop_ack" | "fork_import_page", ms = 0): Promise<void> {
+  async setTestHook(at: "after_first_chunk" | "before_commit" | "drop_ack" | "fork_import_page" | "after_gc_register", ms = 0): Promise<void> {
     if (this.env.CAMELFS_TEST_HOOKS !== "true") throw new ApiError(404, "not_found", "test hooks are off");
     this.testHooks.set(at, ms);
   }
@@ -3706,7 +3925,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     // checkpointWorkspace commits the rest in later batches. (A 413 delta_too_large here was deterministic: the same
     // delta failed every checkpoint, and the reaper then stopped the VM without its changes.)
     let phase = Date.now();
-    await this.admitObjects([...large,...hot,...blobs],preserve);
+    // The objects that go to R2 here (large files, daemon-held blobs) get their owner recorded in the object index
+    // before they are put or deduplicated (gcRegister), in parallel with the admission this chunk already waits for.
+    const [admitted, registered] = await Promise.allSettled([
+      this.admitObjects([...large,...hot,...blobs],preserve),
+      this.gcRegister([...large.map((b) => ({ hash: b.hash, bytes: b.data.byteLength })), ...blobs.map((b) => ({ hash: b.hash, bytes: b.size }))]),
+    ]);
+    if (admitted.status === "rejected") throw admitted.reason;
+    if (registered.status === "rejected") throw registered.reason;
     timing.admitMs += Date.now() - phase;
     phase = Date.now();
     // The large files and the daemon-held blobs go to R2 together: they are independent requests.

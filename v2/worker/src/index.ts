@@ -30,6 +30,8 @@ import {
 import { CamelFsClient } from "./camelfs.ts";
 import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
+import { registerCamelfsGcRoutes } from "./camelfs-gc-routes.ts";
+import { registerObjects } from "./camelfs/object-index.ts";
 import { objectKey, storeVerifiedBlob } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
@@ -198,6 +200,8 @@ import {
 import { isDeadLetterQueue, processDeadLetterBatch } from "./events-dlq.ts";
 
 export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, CamelfsBlobGateway, CamelfsEgressGateway };
+// Bound locally only by a single-script deployment (wrangler.example.jsonc); production binds it from the camelfs script.
+export { CamelfsObjectIndexDO } from "./camelfs/object-index.ts";
 export { ChannelDO } from "./channels/channel-do.ts";
 export { AgentDeletionWorkflow } from "./agent-deletion-workflow.ts";
 export { OpenAIAutomationWorkflow } from "./compat/openai/automation-workflow.ts";
@@ -1013,7 +1017,7 @@ async function discardRequestBody(c: Context): Promise<void> {
   }
 }
 
-app.put("/v2/repos/:repoId/blobs/:hash", repoRoute("repo:write", async (c, { tenantStub, repo, cfs }) => {
+app.put("/v2/repos/:repoId/blobs/:hash", repoRoute("repo:write", async (c, { auth, tenantStub, repo, cfs }) => {
   const hash = c.req.param("hash") ?? "";
   if (!/^[0-9a-f]{64}$/.test(hash)) {
     throw new ApiError(400, "invalid_request", "The blob is named by its object hash: lowercase hex sha256 of \"blob <size>\\0\" followed by the bytes");
@@ -1033,12 +1037,18 @@ app.put("/v2/repos/:repoId/blobs/:hash", repoRoute("repo:write", async (c, { ten
   // Counted against the tenant's storage before a byte is stored; a refused or failed upload gives it back.
   const key = objectKey(hash);
   let token: string;
-  try {
-    token = await tenantStub.beginAbuseStorageWrite(key, size);
-  } catch (err) {
-    await discardRequestBody(c); // over the storage quota (507) or suspended: answered, not reset
-    throw err;
+  // The tenant is recorded as the object's owner in the object index (camelfs/object-index.ts) before the object is
+  // stored or found already there, alongside the reservation: from then on no tenant purge deletes it from under us.
+  const [reserved, registered] = await Promise.allSettled([
+    tenantStub.beginAbuseStorageWrite(key, size),
+    registerObjects(c.env, auth.tenantId, [{ hash, bytes: size }]),
+  ]);
+  if (reserved.status === "rejected" || registered.status === "rejected") {
+    if (reserved.status === "fulfilled" && reserved.value) await tenantStub.cancelAbuseStorageWrite(reserved.value).catch(() => {});
+    await discardRequestBody(c); // over the storage quota (507), suspended, or a purged tenant: answered, not reset
+    throw reserved.status === "rejected" ? reserved.reason : (registered as PromiseRejectedResult).reason;
   }
+  token = reserved.value;
   let stored: "stored" | "exists";
   try {
     // The bucket is shared by every tenant: an object already there is still hashed from this body (proveExisting),
@@ -3188,6 +3198,7 @@ app.post("/v2/admin/ops/v1-migration/:v1tenant", adminRoute(async (c) => {
 }));
 
 registerOpsRoutes(app);
+registerCamelfsGcRoutes(app, adminRoute);
 
 /**
  * A sub-app mounted at `prefix` (as `app.route` does: the prefix is stripped) whose module loads on its first request,

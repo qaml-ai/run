@@ -6,6 +6,7 @@
 // (src/index.ts) still exports both classes: their tombstones there, and a rollback by reverse transfer, need them.
 export { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 export { CamelfsContainerDO, CamelfsBlobGateway, CamelfsEgressGateway } from "./camelfs/container-do.ts";
+export { CamelfsObjectIndexDO } from "./camelfs/object-index.ts";
 
 /** Only Durable Object RPC reaches this script; it has no routes and no workers.dev URL. */
 export default {
