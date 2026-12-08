@@ -185,6 +185,14 @@ export interface Env {
    * its files then come back only as they are read. Unset or `on`: it prefetches.
    */
   CAMELFS_PREFETCH?: string;
+  /**
+   * EXPERIMENT: `tenant` or `global` reads a VM's owned blobs that its lineage does not hold through the location cache
+   * (camelfs/object-cache.ts, `CamelfsObjectCache`) instead of R2: shared by one tenant's VMs, or by everyone's.
+   * Unset or `off`: R2 directly.
+   */
+  CAMELFS_BLOB_CACHE?: string;
+  /** EXPERIMENT: `on` logs `camelfs_blob_read` (R2 reads per gateway call) with the cache off too. */
+  CAMELFS_BLOB_CACHE_LOG?: string;
   /** Test-only overrides of the lineage DO storage maintenance budgets (bytes). */
   CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES?: string;
   /** Tests only: checkpoint batches one invocation commits (CHECKPOINT_MAX_BATCHES_PER_CALL). */

@@ -66,7 +66,10 @@
   ],
   "exports": {
     "CamelfsLineageDO": { "type": "durable-object", "storage": "sqlite" },
-    "CamelfsContainerDO": { "type": "durable-object", "storage": "sqlite" }
+    "CamelfsContainerDO": { "type": "durable-object", "storage": "sqlite" },
+    // EXPERIMENT (CAMELFS_BLOB_CACHE, off): the location cache in front of R2 for owned camelFS blobs. Only this
+    // entrypoint caches; the container DO calls it by loopback fetch after the lineage confirmed ownership.
+    "CamelfsObjectCache": { "type": "worker", "cache": { "enabled": true, "cross_version_cache": true } }
   },
   "account_id": "85bbd288051330fb51ee1c86031a299b",
   "keep_vars": true,

@@ -29,6 +29,7 @@ import {
 } from "./auth.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./camelfs/container-do.ts";
+import { CamelfsObjectCache } from "./camelfs/object-cache.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
@@ -196,7 +197,7 @@ import {
 } from "./webhooks.ts";
 import { isDeadLetterQueue, processDeadLetterBatch } from "./events-dlq.ts";
 
-export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, CamelfsBlobGateway, CamelfsEgressGateway };
+export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, CamelfsBlobGateway, CamelfsEgressGateway, CamelfsObjectCache };
 export { ChannelDO } from "./channels/channel-do.ts";
 export { AgentDeletionWorkflow } from "./agent-deletion-workflow.ts";
 export { OpenAIAutomationWorkflow } from "./compat/openai/automation-workflow.ts";

@@ -615,6 +615,32 @@
       "note": "on: a bash agent's workspace VM boots when its run starts or it is upserted, alongside the model's first call, unless its last 2 prewarms saw no command. An unused prewarmed VM stops after 30 s, at the deployment's cost. off: the first bash command boots it"
     },
     {
+      "name": "CAMELFS_BLOB_CACHE",
+      "kind": "var",
+      "workers": [
+        "api",
+        "camelfs"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "off",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Experiment. tenant or global: a VM's own blobs that its lineage does not hold are read through the CamelfsObjectCache entrypoint (Workers Caching enabled on it only) instead of R2, after the lineage confirmed it owns them; tenant shares them among one tenant's VMs, global among everyone's. off: R2 directly"
+    },
+    {
+      "name": "CAMELFS_BLOB_CACHE_LOG",
+      "kind": "var",
+      "workers": [
+        "api",
+        "camelfs"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "off",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Experiment. on: logs camelfs_blob_read (R2 reads per blob gateway call) with CAMELFS_BLOB_CACHE off too"
+    },
+    {
       "name": "CAMELFS_PREFETCH",
       "kind": "var",
       "workers": [

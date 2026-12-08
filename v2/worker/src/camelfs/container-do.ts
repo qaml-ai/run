@@ -1,6 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
-import { DeadlineError, FetchError, fetchChecked, readBodyCapped, withTimeout } from "../lib/reliable.ts";
+import { DeadlineError, FetchError, fetchChecked, logEvent, readBodyCapped, withTimeout } from "../lib/reliable.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { claimIsolateFirst } from "../lib/isolate-first.ts";
 import { bindingPendingError, containerBindingPending, lineageBindingPending, refuseBindingPending } from "./transfer-window.ts";
@@ -8,6 +8,7 @@ import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } fr
 import {
   CHUNK_INDEX_MIN_BYTES, chunkIndexingStream, chunkIndexKey, decodeVmLineage, getObject, objectKey, putChunkIndex, storeVerifiedBlob,
 } from "./objects.ts";
+import { blobCacheMode, OBJECT_CACHE_BUILT_AT, OBJECT_CACHE_ORIGIN, objectCachePath } from "./object-cache.ts";
 import { hostMatches, sandboxEgress, sandboxEgressKey, sandboxNetworkKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import {
@@ -158,6 +159,23 @@ const BLOB_BATCH_R2_CONCURRENCY = 8;
  * this long. A daemon asks for ranges only after it has the index, and checks every range against it.
  */
 export const BLOB_RANGE_MAX_BYTES = 64 << 20;
+
+/** EXPERIMENT: an answer the object cache built before this read began (by more than clock skew) came from the cache. */
+function isCacheHit(res: Response, startedAt: number): boolean {
+  const builtAt = Number(res.headers.get(OBJECT_CACHE_BUILT_AT) ?? "NaN");
+  return Number.isFinite(builtAt) && builtAt < startedAt - 1_000;
+}
+function scopeKind(scope: string): "global" | "tenant" {
+  return scope === "global" ? "global" : "tenant";
+}
+/** EXPERIMENT: `CAMELFS_BLOB_CACHE_LOG=on` logs the R2 reads of the direct path too (the A/B baseline arm). */
+function blobCacheLogging(env: Pick<Env, "CAMELFS_BLOB_CACHE_LOG">): boolean {
+  return env.CAMELFS_BLOB_CACHE_LOG === "on";
+}
+/** EXPERIMENT: one line per blob read of the gateway: R2 reads, cache hits and misses (the experiment's counter). */
+function logBlobRead(fields: Record<string, unknown>): void {
+  logEvent("camelfs_blob_read", fields);
+}
 
 /** Only the platform's outbound binding supplies props; HTTP callers cannot select a DO. */
 export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {
@@ -599,6 +617,35 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * EXPERIMENT (CAMELFS_BLOB_CACHE): reads an owned blob through the location cache (object-cache.ts) instead of R2.
+   * Called only after the lineage confirmed ownership. A protected hook so tests can stand in a cache.
+   */
+  protected async fetchCachedObject(scope: string, hash: string): Promise<Response> {
+    return this.ctx.exports.CamelfsObjectCache({ props: { scope } }).fetch(`${OBJECT_CACHE_ORIGIN}${objectCachePath(scope, hash)}`);
+  }
+
+  /** This VM's tenant scope in the object cache (CAMELFS_BLOB_CACHE=tenant), asked of the lineage once per instance. */
+  private blobCacheTenantScope?: Promise<string | null>;
+
+  /** The object-cache scope for this VM's owned blobs, or null to read R2 directly (CAMELFS_BLOB_CACHE off). */
+  private async blobCacheScope(lineage: { blobCacheTenant(): Promise<string | null> }): Promise<string | null> {
+    const mode = blobCacheMode(this.env);
+    if (mode === "off") return null;
+    if (mode === "global") return "global";
+    this.blobCacheTenantScope ??= lineage.blobCacheTenant().then(async (tenantId) => {
+      if (!tenantId) throw new ApiError(503, "camelfs_not_configured", "the VM's lineage has no tenant for the object cache scope");
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`camelfs-object-cache:${tenantId}`)));
+      return `t-${Array.from(digest.subarray(0, 16), (b) => b.toString(16).padStart(2, "0")).join("")}`;
+    });
+    try {
+      return await this.blobCacheTenantScope;
+    } catch (err) {
+      this.blobCacheTenantScope = undefined;
+      throw err;
+    }
+  }
+
   async readBlob(hash: string): Promise<Response> {
     if (containerBindingPending(this.env)) refuseBindingPending(this.ctx, "container", this.bindingPending, "readBlob");
     const missing = () => new Response(null, { status: 404, headers: BLOB_HEADERS });
@@ -607,12 +654,34 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (!lineage) return missing();
     const lineages = this.env.CAMELFS_LINEAGE_DO;
     if (!lineages) throw new ApiError(503, "camelfs_not_configured", "CAMELFS_LINEAGE_DO is not configured");
-    const owned = await lineages.get(lineages.idFromName(lineage)).readOwnedBlob(hash);
+    const lineageStub = lineages.get(lineages.idFromName(lineage));
+    const owned = await lineageStub.readOwnedBlob(hash);
+    // Nothing below runs for a hash this lineage does not own: a foreign hash never reaches R2 or the object cache.
     if (!owned.owned) return missing();
     // Not yet flushed to R2 (a boot no longer waits for that), or hot in the lineage: its bytes came with the answer.
     if (owned.data) {
       return new Response(owned.data, {
         headers: { ...BLOB_HEADERS, "Content-Type": "application/octet-stream", ETag: `"${hash}"` },
+      });
+    }
+    const scope = await this.blobCacheScope(lineageStub);
+    if (scope) {
+      const startedAt = Date.now();
+      const res = await this.fetchCachedObject(scope, hash);
+      if (res.status === 404) {
+        await res.body?.cancel().catch(() => {});
+        logBlobRead({ via: "single", scope: scopeKind(scope), served: 0, cacheHits: 0, cacheMisses: 1 });
+        return missing();
+      }
+      if (res.status !== 200 || !res.body) {
+        await res.body?.cancel().catch(() => {});
+        throw new ApiError(502, "camelfs_object_cache_failed", `the camelFS object cache answered ${res.status}`);
+      }
+      const hit = isCacheHit(res, startedAt);
+      logBlobRead({ via: "single", scope: scopeKind(scope), served: 1, cacheHits: hit ? 1 : 0, cacheMisses: hit ? 0 : 1 });
+      const length = res.headers.get("Content-Length");
+      return new Response(res.body, {
+        headers: { ...BLOB_HEADERS, "Content-Type": "application/octet-stream", ...(length ? { "Content-Length": length } : {}), ETag: `"${hash}"` },
       });
     }
     if (!this.env.CAMELFS_BUCKET) throw new ApiError(503, "camelfs_not_configured", "CAMELFS_BUCKET is not configured");
@@ -621,6 +690,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     // copy, which getObject unpacks in memory.
     const bucket = this.env.CAMELFS_BUCKET;
     const obj = await bucket.get(objectKey(hash));
+    if (blobCacheLogging(this.env)) logBlobRead({ via: "single", scope: "off", served: obj ? 1 : 0, r2: 1 });
     if (!obj) return missing();
     if (obj.customMetadata?.kind === "blob") {
       this.noteOwnedInR2(hash);
@@ -738,8 +808,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     const lineages = this.env.CAMELFS_LINEAGE_DO;
     if (lineage && lineages) {
       let owned: Array<{ owned: boolean; data?: Uint8Array; skip?: boolean }> | null = null;
+      const lineageStub = lineages.get(lineages.idFromName(lineage));
       try {
-        owned = await lineages.get(lineages.idFromName(lineage)).readOwnedBlobs(hashes, BLOB_BATCH_MAX_BYTES);
+        owned = await lineageStub.readOwnedBlobs(hashes, BLOB_BATCH_MAX_BYTES);
       } catch (err) {
         // A lineage DO still on code from before the batch read (a deploy in progress): nothing is served here, and
         // the daemon fetches each blob alone.
@@ -757,12 +828,43 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         }
       });
       const bucket = this.env.CAMELFS_BUCKET;
-      if (bucket && fromR2.length) {
+      // Only hashes the lineage confirmed it owns are in fromR2: a foreign one never reaches R2 or the object cache.
+      const scope = fromR2.length ? await this.blobCacheScope(lineageStub) : null;
+      const counts = { r2: 0, cacheHits: 0, cacheMisses: 0 };
+      if (scope && fromR2.length) {
         let next = 0;
         const worker = async () => {
           while (next < fromR2.length && budget > 0) {
             const i = fromR2[next++]!;
             try {
+              const startedAt = Date.now();
+              const res = await this.fetchCachedObject(scope, hashes[i]!);
+              const length = Number(res.headers.get("Content-Length") ?? "NaN");
+              if (res.status !== 200 || !res.body || (Number.isFinite(length) && length > budget)) {
+                await res.body?.cancel().catch(() => {});
+                if (res.status !== 200) counts.cacheMisses++;
+                continue;
+              }
+              if (isCacheHit(res, startedAt)) counts.cacheHits++;
+              else counts.cacheMisses++;
+              const data = new Uint8Array(await res.arrayBuffer());
+              if (data.byteLength <= budget) {
+                served[i] = data;
+                budget -= data.byteLength;
+              }
+            } catch {
+              // Not served: the daemon's single fetch answers it (and reports its error).
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(BLOB_BATCH_R2_CONCURRENCY, fromR2.length) }, worker));
+      } else if (bucket && fromR2.length) {
+        let next = 0;
+        const worker = async () => {
+          while (next < fromR2.length && budget > 0) {
+            const i = fromR2[next++]!;
+            try {
+              counts.r2++;
               const { data } = await getObject(bucket, hashes[i]!, "blob");
               if (data.byteLength <= budget) {
                 served[i] = data;
@@ -774,6 +876,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
           }
         };
         await Promise.all(Array.from({ length: Math.min(BLOB_BATCH_R2_CONCURRENCY, fromR2.length) }, worker));
+      }
+      if (scope || blobCacheLogging(this.env)) {
+        logBlobRead({ via: "batch", scope: scope ? scopeKind(scope) : "off", asked: hashes.length, served: served.filter(Boolean).length, fromLineage: hashes.length - fromR2.length, ...counts });
       }
     }
     let total = 0;

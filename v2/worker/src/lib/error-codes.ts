@@ -85,6 +85,7 @@ export const API_ERROR_CODES = {
   /** A camelFS object woken on a Worker version without its DO bindings (a script transfer; camelfs/transfer-window.ts). */
   camelfs_binding_pending: { status: 503, retryable: true },
   camelfs_not_configured: { status: 503 },
+  camelfs_object_cache_failed: { status: 502, retryable: true },
   camelfs_response_too_large: { status: 502 },
   camelfs_timeout: { status: 504, retryable: true },
   camelfs_unhealthy: { status: 503, retryable: true },

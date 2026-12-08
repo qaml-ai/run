@@ -890,6 +890,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return hot ? { owned: true, data: hot } : { owned: true };
   }
 
+  /** EXPERIMENT (CAMELFS_BLOB_CACHE=tenant): the tenant whose VMs share this lineage's blobs in the object cache. */
+  async blobCacheTenant(): Promise<string | null> {
+    return this.getLineageMeta()?.tenant_id || null;
+  }
+
   /**
    * `readOwnedBlob` for a batch (`CamelfsContainerDO.readBlobs`), in the order asked. Bytes this DO holds are returned
    * up to `maxBytes` in all; past that a blob is `skip`ped (the daemon fetches it alone), as is one only the outbox
