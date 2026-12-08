@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Check, Hourglass, Loader2 } from "lucide-react";
 import { ErrorAlert } from "@/components/common";
 import { PasswordInput } from "@/components/password-input";
@@ -7,8 +7,10 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { api, ApiError, useApi } from "@/lib/api";
-import { countdownLabel, MAX_PASSWORD, retryAfterOf, useCountdown } from "@/lib/account-email";
+import { countdownLabel, MAX_PASSWORD, retryAfterOf, useCountdown, waitWords } from "@/lib/account-email";
 import { revealFirstInvalid } from "@/lib/focus";
+import { navigate } from "@/lib/router";
+import { cn } from "@/lib/utils";
 import { ForgotPasswordLink, MIN_PASSWORD } from "@/pages/password-sign-in";
 import { passwordProblem } from "@/pages/reset-password";
 
@@ -21,22 +23,23 @@ import { passwordProblem } from "@/pages/reset-password";
 /** Signed out elsewhere, said so nobody fears for what's running (the reset page says the same). */
 const WHAT_HAPPENS = "You'll stay signed in here and be signed out in other browsers. Your API keys and agents keep working.";
 
+/** Why the dialog asks to sign in again: this browser's session ended, or the password changed elsewhere meanwhile. */
+type SignedOutReason = "ended" | "elsewhere";
+
 /** `POST /console/auth/password/change`. */
 export function changePassword(currentPassword: string, password: string) {
   return api<{ ok: true }>("/console/auth/password/change", { method: "POST", body: { currentPassword, password } });
 }
 
 /** A refused save, in words: under the current field, under the new one, over the form, or a rate limit to wait out. */
-export function changeProblem(error: unknown): { current?: string; next?: string; form?: string; limited?: number } {
+export function changeProblem(error: unknown): { current?: string; next?: string; form?: string; limited?: number; signedOut?: SignedOutReason } {
   const status = error instanceof ApiError ? error.status : 0;
   const code = error instanceof ApiError ? error.code : undefined;
   if (code === "wrong_password") return { current: "That isn't your current password." };
   if (status === 429) return { limited: retryAfterOf(error) ?? 60 };
   if (code === "invalid_password" || status === 400) return { next: `Use ${MIN_PASSWORD} to ${MAX_PASSWORD} characters.` };
-  if (status === 401) return { form: "You've been signed out in this browser. Sign in again to change your password." };
-  if (code === "password_changed_elsewhere" || status === 409) {
-    return { form: "Your password was changed somewhere else a moment ago, so this one wasn't saved. Sign in again with the newer one." };
-  }
+  if (status === 401) return { signedOut: "ended" };
+  if (code === "password_changed_elsewhere" || status === 409) return { signedOut: "elsewhere" };
   if (status === 503) return { form: "Changing your password isn't available right now. Try again in a few minutes." };
   return { form: "Something went wrong on our side. Try again." };
 }
@@ -79,10 +82,19 @@ function ChangePasswordDialog({ email, onClose, onChanged }: { email?: string | 
   const [checked, setChecked] = useState(false);
   const [refused, setRefused] = useState<{ current?: string; next?: string }>({});
   const [error, setError] = useState<string>();
-  const [limited, setLimited] = useState(false);
+  /** A rate limit, with how long it was when it came (the button counts it down). */
+  const [limited, setLimited] = useState<number>();
+  const [signedOut, setSignedOut] = useState<SignedOutReason>();
   const [busy, setBusy] = useState(false);
   const wait = useCountdown();
   const form = useRef<HTMLFormElement>(null);
+  const currentField = useRef<HTMLInputElement>(null);
+  // A wrong current password is selected, so typing again replaces it (Show still reveals what was typed).
+  useEffect(() => {
+    if (!refused.current) return;
+    currentField.current?.focus();
+    currentField.current?.select();
+  }, [refused.current]);
 
   const currentProblem = refused.current ?? (checked && !current ? "Enter your current password." : undefined);
   const nextProblem = refused.next ?? (checked ? passwordProblem(next) : undefined);
@@ -93,7 +105,7 @@ function ChangePasswordDialog({ email, onClose, onChanged }: { email?: string | 
     setChecked(true);
     setRefused({});
     setError(undefined);
-    setLimited(false);
+    setLimited(undefined);
     if (!current || passwordProblem(next)) {
       revealFirstInvalid(form.current);
       return;
@@ -105,12 +117,14 @@ function ChangePasswordDialog({ email, onClose, onChanged }: { email?: string | 
       return;
     } catch (caught) {
       const problem = changeProblem(caught);
-      if (problem.limited) {
-        setLimited(true);
+      if (problem.signedOut) {
+        setSignedOut(problem.signedOut);
+      } else if (problem.limited) {
+        setLimited(problem.limited);
         wait.start(problem.limited);
       } else if (problem.current || problem.next) {
         setRefused({ current: problem.current, next: problem.next });
-        revealFirstInvalid(form.current);
+        if (!problem.current) revealFirstInvalid(form.current);
       } else {
         setError(problem.form);
       }
@@ -120,18 +134,19 @@ function ChangePasswordDialog({ email, onClose, onChanged }: { email?: string | 
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>
-      <DialogContent mobile="sheet" initialFocus={() => form.current?.querySelector("input:not([hidden])") ?? true}>
-        <form ref={form} onSubmit={submit} noValidate className="grid gap-5">
+      {/* While it saves, nothing looks like it can be pressed: no close button, no link away. */}
+      <DialogContent mobile="sheet" showCloseButton={!busy} initialFocus={() => form.current?.querySelector("input:not([hidden])") ?? true}>
+        {signedOut ? <SignedOut reason={signedOut} onClose={onClose} /> : <form ref={form} onSubmit={submit} noValidate className="grid gap-5">
           <DialogHeader>
             <DialogTitle>Change password</DialogTitle>
             <DialogDescription>{WHAT_HAPPENS}</DialogDescription>
           </DialogHeader>
-          <ErrorAlert error={error} title="Password not changed" className="mb-0" />
-          {limited && (
+          <ErrorAlert error={error} title="Password not saved" className="mb-0" />
+          {limited !== undefined && (
             <Alert role="status">
               <Hourglass />
               <AlertTitle>Too many tries</AlertTitle>
-              <AlertDescription>Your password hasn't changed. You can try again when the wait is over.</AlertDescription>
+              <AlertDescription>Your password hasn't changed, and you're still signed in. Try again in {waitWords(limited)}.</AlertDescription>
             </Alert>
           )}
           {/* Password managers save the new password under this address. */}
@@ -140,12 +155,15 @@ function ChangePasswordDialog({ email, onClose, onChanged }: { email?: string | 
             {methods.data?.passwordReset ? (
               <div className="flex items-center justify-between gap-2">
                 <Label htmlFor={`${id}-current`}>Current password</Label>
-                <ForgotPasswordLink href="/console/forgot-password" email={email ?? ""} />
+                <span inert={busy} className={cn(busy && "opacity-50")}>
+                  <ForgotPasswordLink href="/console/forgot-password" email={email ?? ""} />
+                </span>
               </div>
             ) : (
               <Label htmlFor={`${id}-current`}>Current password</Label>
             )}
             <PasswordInput
+              ref={currentField}
               id={`${id}-current`}
               name="current-password"
               autoComplete="current-password"
@@ -182,11 +200,35 @@ function ChangePasswordDialog({ email, onClose, onChanged }: { email?: string | 
             {/* Waiting out a limit reads like Try again elsewhere: outlined, counting down. */}
             <Button type="submit" variant={wait.left > 0 ? "outline" : "default"} disabled={busy || wait.left > 0}>
               {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
-              {countdownLabel("Change password", wait.left)}
+              {wait.left > 0 ? countdownLabel("Try again", wait.left) : "Save new password"}
             </Button>
           </DialogFooter>
-        </form>
+        </form>}
       </DialogContent>
     </Dialog>
+  );
+}
+
+/**
+ * The session ended before the save (signed out in another tab, or a password change or reset elsewhere): nothing
+ * changed, and the way on is signing in again, back to this page.
+ */
+function SignedOut({ reason, onClose }: { reason: SignedOutReason; onClose: () => void }) {
+  return (
+    <div className="grid gap-5">
+      <DialogHeader>
+        <DialogTitle>Sign in again</DialogTitle>
+        <DialogDescription>
+          {reason === "elsewhere"
+            ? "Your password was changed somewhere else a moment ago, so the one you typed wasn't saved. Sign in with the newer password."
+            : "Your session in this browser has ended, so your password hasn't changed. Sign in, then change it from here."}{" "}
+          Your API keys and agents keep working.
+        </DialogDescription>
+      </DialogHeader>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+        <Button type="button" autoFocus onClick={() => navigate(`sign-in?next=${encodeURIComponent("/console/settings/account")}`)}>Sign in</Button>
+      </DialogFooter>
+    </div>
   );
 }

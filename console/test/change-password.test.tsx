@@ -42,7 +42,7 @@ function type(dialog: ReturnType<typeof openDialog>, current: string, next: stri
   fireEvent.change(dialog.getByLabelText("Current password"), { target: { value: current } });
   fireEvent.change(dialog.getByLabelText("New password"), { target: { value: next } });
 }
-const save = (dialog: ReturnType<typeof openDialog>) => fireEvent.click(dialog.getByRole("button", { name: "Change password" }));
+const save = (dialog: ReturnType<typeof openDialog>) => fireEvent.click(dialog.getByRole("button", { name: "Save new password" }));
 
 afterEach(() => {
   cleanup();
@@ -103,7 +103,11 @@ describe("change password on Settings › Account", () => {
     type(dialog, "not it", "correct horse battery");
     save(dialog);
     expect(await dialog.findByText("That isn't your current password.")).toBeTruthy();
-    expect(dialog.getByLabelText("Current password").getAttribute("aria-invalid")).toBe("true");
+    const field = dialog.getByLabelText("Current password") as HTMLInputElement;
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    // Selected, so typing again replaces it.
+    await waitFor(() => expect(document.activeElement).toBe(field));
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, "not it".length]);
     expect(screen.getByRole("dialog", { name: "Change password" })).toBeTruthy();
     // Typing again clears the mark.
     fireEvent.change(dialog.getByLabelText("Current password"), { target: { value: "try again" } });
@@ -117,8 +121,22 @@ describe("change password on Settings › Account", () => {
     type(dialog, "old password", "correct horse battery");
     save(dialog);
     expect(await dialog.findByText("Too many tries")).toBeTruthy();
-    const button = dialog.getByRole("button", { name: "Change password in 9 min" }) as HTMLButtonElement;
+    expect(dialog.getByText(/Try again in 9 minutes\./)).toBeTruthy();
+    const button = dialog.getByRole("button", { name: "Try again in 9 min" }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
+  });
+
+  it("asks to sign in again when the session ended, without the form", async () => {
+    serve(() => json({ error: { code: "unauthorized", message: "invalid_session" } }, 401));
+    render(<AccountPage me={me()} />);
+    const dialog = openDialog();
+    type(dialog, "old password", "correct horse battery");
+    save(dialog);
+    const ended = within(await screen.findByRole("dialog", { name: "Sign in again" }));
+    expect(ended.getByText(/your password hasn't changed/)).toBeTruthy();
+    expect(ended.queryByLabelText("Current password")).toBeNull();
+    fireEvent.click(ended.getByRole("button", { name: "Sign in" }));
+    expect(location.pathname + location.search).toBe("/console/sign-in?next=%2Fconsole%2Fsettings%2Faccount");
   });
 
   it("offers Forgot password? only where a reset email can be sent", async () => {
@@ -139,8 +157,8 @@ describe("change password on Settings › Account", () => {
     expect(changeProblem(new ApiError(429, "Too many", "auth_rate_limited", 42))).toEqual({ limited: 42 });
     expect(changeProblem(new ApiError(429, "Too many", "auth_rate_limited"))).toEqual({ limited: 60 });
     expect(changeProblem(new ApiError(400, "Bad", "invalid_password")).next).toBe("Use 8 to 256 characters.");
-    expect(changeProblem(new ApiError(401, "Gone", "unauthorized")).form).toMatch(/signed out in this browser/);
-    expect(changeProblem(new ApiError(409, "Elsewhere", "password_changed_elsewhere")).form).toMatch(/changed somewhere else/);
+    expect(changeProblem(new ApiError(401, "Gone", "unauthorized"))).toEqual({ signedOut: "ended" });
+    expect(changeProblem(new ApiError(409, "Elsewhere", "password_changed_elsewhere"))).toEqual({ signedOut: "elsewhere" });
     expect(changeProblem(new ApiError(503, "Down", "account_email_unavailable")).form).toMatch(/isn't available right now/);
     expect(changeProblem(new Error("boom")).form).toBe("Something went wrong on our side. Try again.");
   });
