@@ -64,6 +64,10 @@ python3 -m camelrun_native.run oracle tb41/tasks/music-harmony      # no model s
 python3 -m camelrun_native.run agent  tb41/tasks/music-harmony --model azure/gpt-6-luna --effort low --spend 0.1
 ```
 
+Agent mode polls the run until it is terminal or `--wall-timeout` seconds pass (default: the task's `[agent].timeout_sec`);
+then it aborts the run (`POST /v2/agents/:key/abort`), waits for it to settle and records `wall_timeout: true`. SIGTERM or
+SIGINT also aborts the run, writes the job JSON (`outcome: interrupted`) and deletes the agent and repo.
+
 Results go to `$NATIVE_OUT` (default `~/camelrun-reports/bench-native-env/jobs`). `scripts/oracle_batch.sh` and
 `scripts/docker_oracle.sh` run the oracle through the bridge and in official Docker; `scripts/tally_parity.py` prints
 the table. `scripts/survey.py` (A/B/C classification) still uses the core translator from a v2 checkout through node.

@@ -5,13 +5,27 @@ import argparse
 import json
 import os
 import re
+import signal
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 
 from . import bridge
 from .api import call
+
+TERMINAL = ("completed", "failed", "cancelled")
+
+
+class Interrupted(Exception):
+    """SIGTERM/SIGINT: raised in the main thread so the run is cancelled and the agent and repo still deleted."""
+
+
+def _on_signal(signum, _frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)   # one cleanup only; a second signal must not cut it short
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    raise Interrupted(f"signal {signal.Signals(signum).name}")
 
 OUT = Path(os.environ.get("NATIVE_OUT", Path.home() / "camelrun-reports/bench-native-env/jobs"))
 
@@ -28,11 +42,14 @@ def main() -> int:
     ap.add_argument("--effort")
     ap.add_argument("--spend", type=float, default=1.0, help="run spend limit, USD (agent mode)")
     ap.add_argument("--max-steps", type=int, default=150)
+    ap.add_argument("--wall-timeout", type=float, help="agent mode: seconds from run start before the run is cancelled (default: task.toml [agent].timeout_sec)")
     ap.add_argument("--keep", action="store_true", help="keep the agent and repo")
     ap.add_argument("--hoist-oracle-apt", action="store_true", help="oracle mode: install the apt packages solve.sh installs into the environment")
     a = ap.parse_args()
 
     task_dir = a.task.resolve()
+    if a.wall_timeout is None:
+        a.wall_timeout = float(tomllib.loads((task_dir / "task.toml").read_text()).get("agent", {}).get("timeout_sec", 28800))
     plan = bridge.plan_task(task_dir, hoist_oracle_apt=a.hoist_oracle_apt or a.mode == "oracle")
     OUT.mkdir(parents=True, exist_ok=True)
     result: dict = {"task": plan.task, "mode": a.mode, "instance": plan.instance, "notes": plan.notes, "unsupported": plan.unsupported,
@@ -44,9 +61,40 @@ def main() -> int:
         return 0
 
     key = f"bn-{slug(plan.task)}-{a.mode}-{int(time.time()) % 100000}"
+    result["agent_key"] = key
     t0 = time.time()
+    run: dict = {}
+    t_s = t0
+
+    def get_run() -> dict:
+        nonlocal run
+        for i in range(6):   # a transient 5xx must not end a paid run's bookkeeping
+            try:
+                run = call("GET", f"/v2/agents/{key}/runs/{run['id']}", timeout=120)
+                return run
+            except Interrupted:
+                raise
+            except Exception as e:  # noqa: BLE001
+                print("poll:", e, file=sys.stderr)
+                time.sleep(10 * (i + 1))
+        return run
+
+    def stop_run(wait_s: float) -> None:
+        """Aborts the run (POST /v2/agents/:key/abort) and waits for it to be terminal; its verify step may still run."""
+        if not run.get("id") or run.get("status") in TERMINAL:
+            return
+        try:
+            result["abort"] = call("POST", f"/v2/agents/{key}/abort", {}, timeout=120)
+        except Exception as e:  # noqa: BLE001
+            result["abort"] = {"error": f"{type(e).__name__}: {e}"[:500]}
+        end = time.time() + wait_s
+        while time.time() < end and run.get("status") not in TERMINAL:
+            time.sleep(5)
+            get_run()
     repo = call("POST", "/v2/repos", {"name": key})
     repo_id = repo["repoId"]
+    signal.signal(signal.SIGTERM, _on_signal)   # from here on a signal cancels the run and deletes the agent and repo
+    signal.signal(signal.SIGINT, _on_signal)
     try:
         instructions = f"You are working in a Linux sandbox. The task's working directory is {plan.workdir}. Use the bash tool."
         cached = bridge.apply_cached_recommends(plan)
@@ -109,30 +157,45 @@ def main() -> int:
             script = bridge.verifier_script(plan, bundle=True)
             verify = {"command": script, "timeoutSeconds": min(1170, plan.verifier_timeout + 300), "env": {"CR_BUNDLE_KEY": bundle_key}}
             t_s = time.time()
+            # wait=false: the run id comes back at once, so a timeout or a signal can always cancel it
             run = call("POST", f"/v2/agents/{key}/runs", {"prompt": plan.instruction, "spendLimitUsd": a.spend, "maxSteps": a.max_steps,
-                                                         "whileRunning": "queue", "wait": True, "verify": verify}, timeout=3600)
-            for _ in range(720):   # `wait` may answer before the run (and its verify step) is terminal
-                if run.get("status") in ("completed", "failed", "cancelled"):
-                    break
-                time.sleep(5)
-                run = call("GET", f"/v2/agents/{key}/runs/{run['id']}")
-            result["run"] = {k: run.get(k) for k in ("id", "status", "usage", "turns", "text", "error")}
-            result["run"]["costUsd"] = (run.get("usage") or {}).get("costUsd")
-            result["run"]["s"] = round(time.time() - t_s, 1)
+                                                         "whileRunning": "queue", "wait": False, "verify": verify}, timeout=300)
+            result["run"] = {"id": run.get("id"), "status": run.get("status")}
+            deadline = t_s + a.wall_timeout
+            while run.get("status") not in TERMINAL and time.time() < deadline:
+                time.sleep(min(15, max(1, deadline - time.time())))
+                get_run()
+            if run.get("status") not in TERMINAL:
+                result["wall_timeout"] = True
+                stop_run(plan.verifier_timeout + 900)
+            record_run(result, key, run, t_s, a.wall_timeout)
             vr = run.get("verification") or {}
             result["verifier"] = {"status": vr.get("status"), "exit": vr.get("exitCode"), "durationMs": vr.get("durationMs"), "error": vr.get("error"),
                                   "tail": ((vr.get("stdout") or "") + (vr.get("stderr") or ""))[-1800:]}
         result["verifier"]["reward"] = bridge.read_reward(repo_id)
         result["outcome"] = "pass" if result["verifier"]["reward"].get("reward") == 1.0 else "fail"
+        if result.get("wall_timeout"):
+            result["outcome"] = "wall_timeout"
         result["timing_s"] = {"translate": plan.translate_s, "env_build": round(t_env - t0, 1), "bootstrap": round(t_boot - t_env, 1), "total": round(time.time() - t0, 1)}
         return finish(result, plan, 0)
     except Exception as e:  # noqa: BLE001  -- recorded, not lost (atrx-vep-crispr: a 502 mid-verifier)
-        result["outcome"] = "error"
+        result["outcome"] = "interrupted" if isinstance(e, Interrupted) else "error"
         result["error"] = f"{type(e).__name__}: {e}"[:2000]
-        result["timing_s"] = {"total": round(time.time() - t0, 1)}
+        result["run_started"] = bool(run.get("id"))
+        if run.get("id"):
+            try:
+                stop_run(60 if isinstance(e, Interrupted) else 600)
+            except Exception as e2:  # noqa: BLE001
+                result["abort_error"] = f"{type(e2).__name__}: {e2}"[:500]
+            record_run(result, key, run, t_s, a.wall_timeout)
+        result.setdefault("timing_s", {})["total"] = round(time.time() - t0, 1)
         finish(result, plan, 1)
+        if isinstance(e, Interrupted):
+            return 130
         raise
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)   # a signal now must not cut the deletes short
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         if not a.keep:
             try:
                 call("DELETE", f"/v2/agents/{key}")
@@ -142,6 +205,38 @@ def main() -> int:
                 call("DELETE", f"/v2/repos/{repo_id}")
             except Exception:
                 pass
+
+
+def record_run(result: dict, key: str, run: dict, t_s: float, wall_timeout: float) -> None:
+    usage = run.get("usage") or {}
+    result["run"] = {k: run.get(k) for k in ("id", "status", "usage", "turns", "text", "error", "code")}
+    result["run"]["costUsd"] = usage.get("costUsd")
+    result["run"]["tokens"] = {"input": usage.get("inputTokens"), "cached": usage.get("cacheReadTokens"),
+                               "cacheWrite": usage.get("cacheWriteTokens"), "output": usage.get("outputTokens")}
+    tc = run.get("toolCalls")
+    result["run"]["toolCalls"] = len(tc) if isinstance(tc, list) else None
+    result["run"]["s"] = round(time.time() - t_s, 1)
+    result["run"]["wallTimeoutS"] = wall_timeout
+    result["run"]["eventCounts"] = event_counts(key, run["id"])
+
+
+def event_counts(key: str, run_id: str) -> dict | None:
+    """Counts the run's events by type (turns are not on the run record). Best effort: None if the feed fails."""
+    counts: dict[str, int] = {}
+    after = 0
+    try:
+        for _ in range(500):
+            page = call("GET", f"/v2/agents/{key}/events?after={after}&runId={run_id}&limit=1000", timeout=120)
+            evs = page.get("events") or []
+            for e in evs:
+                counts[e.get("type", "?")] = counts.get(e.get("type", "?"), 0) + 1
+            if not evs or page.get("nextAfter") in (None, after):
+                break
+            after = page["nextAfter"]
+    except Exception as e:  # noqa: BLE001
+        print("events:", e, file=sys.stderr)
+        return None
+    return counts
 
 
 def finish(result: dict, plan, code: int) -> int:
