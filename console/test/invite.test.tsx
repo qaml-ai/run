@@ -94,7 +94,7 @@ async function submitEmailForm(label: string) {
 
 // Signed out, the account was made through this invite and confirming joins it; signed in, the invitee joins afterwards.
 function expectConfirmationText(start: "We'll email" | "We sent", signedIn = false) {
-  const after = signedIn ? "then come back here to join Northwind" : "and you'll join Northwind right away";
+  const after = signedIn ? "then come back to this invite to join Northwind" : "and you'll join Northwind right away";
   expect(screen.getByText(/^(We'll email|We sent) a link to/).textContent).toBe(
     `${start} a link to ${email}. Open it to confirm your address, ${after}.`,
   );
@@ -162,6 +162,7 @@ describe("Team invitation", () => {
     expect(screen.queryByRole("button", { name: "Create account" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Create an account" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Forgot password?" })).toBeNull();
+    expect(screen.getByText("New to camelRun? Join with GitHub or Google.")).toBeTruthy();
   });
 
   it.each([

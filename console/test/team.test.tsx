@@ -324,6 +324,19 @@ describe("Team settings", () => {
     expect(within(limit).getByText("No room: a team can have 8 people, counting open invites")).toBeTruthy();
   });
 
+  it("says no invites were sent when every address hit the team's email limit", async () => {
+    const { user } = renderTeam(teamFixture(), { inviteResult: {
+      invites: [],
+      skipped: [{ email: "pat@example.com", reason: "limit" }, { email: "alex@example.com", reason: "limit" }],
+    } });
+    const dialog = await openInvites(user);
+    await user.click(dialog.getByLabelText("Email addresses"));
+    await user.paste("pat@example.com, alex@example.com");
+    await user.click(dialog.getByRole("button", { name: "Send 2 invites" }));
+    const results = within(await screen.findByRole("dialog", { name: "No invites sent" }));
+    expect(results.getAllByText("Too many invites sent recently: try again later")).toHaveLength(2);
+  });
+
   it("says the team has sent too many invites when one is skipped for a limit with room left", async () => {
     const { user } = renderTeam(teamFixture(), { inviteResult: {
       invites: [{ ...pendingInvite, id: "inv_pat", email: "pat@example.com" }],

@@ -465,7 +465,7 @@ function ConfirmEmail({ invite, token, sent: sentBefore, onChanged, onLeave }: {
   }
 
   const address = <span className="text-foreground font-medium break-words">{email}</span>;
-  const after = invite.signedIn ? `then come back here to join ${team}` : `and you'll join ${team} right away`;
+  const after = invite.signedIn ? `then come back to this invite to join ${team}` : `and you'll join ${team} right away`;
   const note = outcome ? NOTES[outcome] : sentBefore ? "Not there? Check your spam folder." : undefined;
   return (
     <div className="flex flex-col gap-6">
@@ -768,6 +768,12 @@ function JoinSignedOut({ invite, token, returned, onPending, onEnded }: {
                       <button type="button" className={cn(LINK, "cursor-pointer")} onClick={() => setMode(mode === "signup" ? "signin" : "signup")}>
                         {mode === "signup" ? "Sign in" : "Create an account"}
                       </button>
+                    </p>
+                  )}
+                  {/* No new email accounts here: someone new joins with a provider. */}
+                  {!signup && providers && (
+                    <p className="text-muted-foreground text-center text-sm">
+                      New to camelRun? Join with {m.github && m.google ? "GitHub or Google" : m.github ? "GitHub" : "Google"}.
                     </p>
                   )}
                 </div>

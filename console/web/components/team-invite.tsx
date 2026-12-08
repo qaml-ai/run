@@ -387,8 +387,10 @@ function InviteResults({ result, team, onChanged, onDone, onAgain }: {
 }) {
   const made = result.invites;
   const emailed = made.some(invite => invite.emailStatus === "sending" || invite.emailStatus === "sent");
+  // With nothing sent: everyone was already in, or something stopped them (room, the team's email limit).
+  const allIn = result.skipped.every(skip => skip.reason === "already_member" || skip.reason === "already_invited");
   const title = made.length === 0
-    ? "No one new to invite"
+    ? allIn ? "No one new to invite" : "No invites sent"
     : emailed ? `Invited ${plural(made.length, "person", "people")}` : made.length === 1 ? "Send this link" : "Send these links";
   const description = made.length === 0
     ? "Here's why each address was skipped."
