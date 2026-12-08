@@ -44,7 +44,7 @@ with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/
 | `environment: openai_hosted` | The `files` and `bash` builtins, in camelRun's sandbox. Inline `files` are written into the workspace |
 | `input_image` | A run attachment (an image the model sees), stored on the session lineage's `refs/oai/uploads`. `image_url` or `file_id` |
 | File (`file-…`) | The bytes in the media R2 bucket (`oai-files/<tenant>/<id>`), the `File` object a facade document (`oai.file`) |
-| `reasoning.effort` | `thinkingLevel` (none→off, max→xhigh) |
+| `reasoning.effort` | `thinkingLevel` (none→off; max passes through) |
 | `text.format: json_schema` | The run's `outputSchema` |
 | `spend_control.limit` (USD) | Each turn gets `spendLimitUsd` = limit − consumed. At the limit the session is `budget_reached` |
 | Model name | `gpt-5.5` → `openai/gpt-5.5`. A name with a `/` (`azure/…`, `openrouter/…`) passes through. A model with no known price fails its turn with `model_price_unknown` |

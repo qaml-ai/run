@@ -2,6 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { AgentDoc, defineExtension, GenerationTask, hook, type EntryRecord, type Extension, type HookApi } from "@earendil-works/pi-durable";
 import { countCorrections, parseStructuredAnswer } from "./output-grader.ts";
+import { LENGTH_CONTINUATION_MARKER } from "./run-input-markers.ts";
 
 /**
  * Outcome grader: a model grades the agent's work against a rubric, and the agent revises until the rubric is met.
@@ -172,7 +173,7 @@ export function workLog(items: string[]): string {
 const PAGE = 32;
 const MAX_PAGES = 64;
 
-/** The run's messages since its prompt (the newest user input that is not an outcome input), oldest first. */
+/** The run's messages since its prompt (the newest user input that is not an outcome or output limit input), oldest first. */
 async function runMessages(api: HookApi, context: Context): Promise<Message[]> {
   const entries: EntryRecord[] = [];
   let cursor: Parameters<HookApi["entries"]>[2];
@@ -180,7 +181,10 @@ async function runMessages(api: HookApi, context: Context): Promise<Message[]> {
     const page = await api.entries({ order: "descending" }, PAGE, cursor, context);
     for (const entry of page.items) {
       const first = entry.model?.[0];
-      if (first?.role === "user" && !partsText(first.content).startsWith(OUTCOME_MARKER)) break outer;
+      if (first?.role === "user") {
+        const text = partsText(first.content);
+        if (!text.startsWith(OUTCOME_MARKER) && !text.startsWith(LENGTH_CONTINUATION_MARKER)) break outer;
+      }
       entries.push(entry);
     }
     if (!page.next) break;

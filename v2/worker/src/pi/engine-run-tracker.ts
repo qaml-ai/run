@@ -8,6 +8,7 @@ import { recordCamelRunAnalytics } from "../analytics.ts";
 import { logSettlementFailure } from "../settlement.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type RunErrorShape, type RunUsage, type ToolCallSummary } from "../types.ts";
+import { maxOutputTokensError } from "./length-guard.ts";
 import { buildOutputGrade, normalizeOutputSchemaRetries, countCorrections, parseStructuredAnswer, type OutputGrade } from "./output-grader.ts";
 import { readRunOutcome } from "./run-outcome.ts";
 import { ackRunReport, peekRunReport } from "./run-report-outbox.ts";
@@ -814,11 +815,18 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
             }
           : null);
 
+      // The model kept stopping at its output limit with nothing to show, after the length guard's continuations:
+      // a failure, never an empty `completed` (length-guard.ts).
+      const outputLimitError = result.status === "done" && !postRunSpendError && result.emptyAtOutputLimit
+        ? maxOutputTokensError()
+        : null;
       // An outcome the grader could not evaluate fails the run: the answer stood, but no verdict was made.
-      const graderError = result.status === "done" && !postRunSpendError
+      const graderError = result.status === "done" && !postRunSpendError && !outputLimitError
         ? readRunOutcome(t.host.ctx.storage.sql, tracker.runId)?.evaluations.at(-1)?.error
         : undefined;
-      if (graderError) {
+      if (outputLimitError) {
+        t.finishTrackedRun(tracker, { status: "failed", error: outputLimitError });
+      } else if (graderError) {
         t.finishTrackedRun(tracker, { status: "failed", error: { code: "outcome_grader_failed", message: graderError } });
       } else if (result.status === "done" && !postRunSpendError) {
         const text = result.text || tracker.accumulatedText;

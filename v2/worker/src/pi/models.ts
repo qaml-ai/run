@@ -103,6 +103,7 @@ import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts
 import { assertMockModelAllowed, isProductionRuntime } from "../lib/runtime-env.ts";
 import { readStoredPiImage } from "./image-storage.ts";
 import { createMockProvider } from "./mock-provider.ts";
+import { continuationReasoning } from "./length-guard.ts";
 
 function tenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
@@ -1462,7 +1463,14 @@ export function wrapStreamsWithOverrides(
 
   return {
     stream: (model, context, options) => runWithPoisonedImageRetry("stream", model, context, options),
-    streamSimple: (model, context, options) => runWithPoisonedImageRetry("streamSimple", model, context, options),
+    streamSimple: (model, context, options) => {
+      // A request answering an output limit continuation thinks less, to leave room under max_tokens (length-guard.ts).
+      const reasoning = continuationReasoning(context.messages, options?.reasoning);
+      return runWithPoisonedImageRetry(
+        "streamSimple", model, context,
+        reasoning === options?.reasoning ? options : { ...options, reasoning: reasoning as SimpleStreamOptions["reasoning"] },
+      );
+    },
   };
 }
 
