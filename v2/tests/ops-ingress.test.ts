@@ -699,7 +699,7 @@ test("/ops/v2/* reaches allowlisted admin routes with a Cloudflare Access JWT on
   assert.equal((await call("/ops/v2/admin/email/outbox", { headers: { "X-Admin-Key": ADMIN_SECRET } })).status, 401);
   assert.equal((await call("/ops/v2/admin/email/outbox", { headers: { Cookie: `cr_console=${cookie}` } })).status, 401);
   assert.equal((await call("/ops/v2/admin/email/outbox", { headers: { "Cf-Access-Jwt-Assertion": await jwt({ email: "ops@camelai.com" }, "other-app") } })).status, 401);
-  assert.deepEqual(forwarded, []);
+  assert.equal(forwarded.length, 0);
 
   // A person or a service token through the ops Access app: forwarded with the ingress's admin key.
   const get = await call("/ops/v2/admin/email/outbox?limit=5", { headers: { "Cf-Access-Jwt-Assertion": human, "X-Tenant-Id": "tnt_victim" } });
