@@ -85,6 +85,27 @@ func (b *blobStore) writeFile(hash string, data []byte) error {
 	return werr
 }
 
+// adopt moves a verified blob the caller assembled in this store's directory (a ranged read's file) into the cache.
+func (b *blobStore) adopt(hash, tmp string, size int64) error {
+	if !validBlobName(hash) {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("invalid blob name")
+	}
+	if b.has(hash) {
+		return os.Remove(tmp)
+	}
+	if err := os.Rename(tmp, b.path(hash)); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	if _, ok := b.disk[hash]; !ok {
+		b.disk[hash] = size
+		b.diskBytes.Add(size)
+	}
+	b.mu.Unlock()
+	return nil
+}
+
 // get returns the whole cached blob, or ok=false when it is not cached.
 func (b *blobStore) get(hash string) ([]byte, bool) {
 	if !b.has(hash) {

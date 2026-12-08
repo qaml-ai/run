@@ -304,6 +304,28 @@ the other side (no protocol change).
 `v2/camelfsd/scripts/readonly-e2e.sh` runs the attack list (writes, `git`, remount, unmount, user-namespace
 remounts, the overlay upper and FUSE lower, the setuid `fusermount3`) in the real image.
 
+### Lower-layer reads (Cloudflare container daemon)
+
+The daemon reads the mounted commit's files from the container DO's blob gateway (`http://camelfs.internal`, reachable
+only from inside the container; the container DO checks that its lineage owns each hash, and a foreign hash looks
+missing): `GET /objects/<hash>` (the whole blob), `POST /objects/batch` (many small blobs, framed), and for ranged
+reads (daemons from 2026-12-07):
+
+- `GET /objects/<hash>/chunks` → the blob's chunk index `{ v: 1, hash, size, chunkBytes, chunks: [sha256 hex of each
+  chunkBytes slice] }`, or `404` when there is none. The Worker stores it at `chunks/v1/<hash>` for blobs of at least
+  16 MiB, only after the whole object verified against its hash: `storeVerifiedBlob` (uploads, 8 MiB chunks = its
+  multipart parts) writes it after completing the upload, and a full `GET /objects/<hash>` of an indexless blob streams
+  through `chunkIndexingStream` and writes it if the bytes verify.
+- `GET /objects/<hash>` with `Range: bytes=<first>-<last>` (at most 64 MiB) → `206` with `Content-Range`, for blobs
+  stored with `kind: blob` in R2 (not a packed legacy copy, not one only the lineage DO holds); `416` for a malformed or
+  out-of-bounds range.
+
+The daemon (`cfcontainer/ranged.go`) reads a lower file of at least 16 MiB in chunks when its index matches the tree
+entry (hash, size, chunk count). It checks every chunk against the index before any of its bytes answer a read. Once
+every chunk is there, it checks the whole file against the object hash before moving it into the blob cache. Without
+an index, after a chunk fails its hash three times, or after a whole-file mismatch, it reads the blob whole as before.
+A copy-up of a partly read file fills and verifies the rest first.
+
 ### `POST /v1/vms/{vmId}/exec`
 Runs `command` in the VM's **persistent bash shell** (preserving `cwd` and exported environment variables across calls!) and publishes any `/workspace` changes, updated VM accounting, and the execution receipt in one transaction before returning. Idempotent by `execId`.
 - Request:

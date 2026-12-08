@@ -421,6 +421,20 @@ func (p *prefetcher) fetchSingles(items []prefetchItem) {
 		wg.Add(1)
 		go func(hash string) {
 			defer func() { <-sem; wg.Done() }()
+			// A large blob with a chunk index is filled in verified chunks (ranged.go), sharing them with reads.
+			if rb := p.s.rangedFor(p.ctx, hash); rb != nil {
+				if err := rb.fill(p.ctx); err == nil {
+					p.mu.Lock()
+					p.stats.Singles++
+					p.stats.Blobs++
+					p.stats.Bytes += rb.idx.Size
+					p.failStreak = 0
+					p.mu.Unlock()
+					return
+				} else if p.ctx.Err() != nil {
+					return
+				}
+			}
 			data, err := p.s.fetcher.FetchBlob(p.ctx, hash)
 			if err != nil {
 				if p.ctx.Err() == nil {

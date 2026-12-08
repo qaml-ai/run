@@ -208,6 +208,7 @@ type Stats struct {
 	// BlobCacheDiskBytes: fetched blobs held on the container's disk.
 	BlobCacheDiskBytes int64          `json:"blobCacheDiskBytes"`
 	Prefetch           *PrefetchStats `json:"prefetch,omitempty"`
+	Ranged             *RangedStats   `json:"ranged,omitempty"`
 	InodeCount         int            `json:"inodeCount"`
 	DirtyCount         int            `json:"dirtyCount"`
 	DeletedCount       int            `json:"deletedCount"`
@@ -273,6 +274,7 @@ type CowFuseServer struct {
 	inFlight     map[string]*inFlightCall
 	prefetch     atomic.Pointer[prefetcher] // set while a background prefetch runs (StartPrefetch)
 	demandActive atomic.Int32               // on-demand blob fetches in flight; prefetch yields to them
+	ranged       *rangedState               // chunked reads of large lower blobs (ranged.go)
 
 	negotiatedFlags  atomic.Uint32
 	negotiatedFlags2 atomic.Uint32
@@ -380,6 +382,7 @@ func NewCowFuseServerWithConfig(manifest []TreeEntry, fetcher BlobFetcher, upper
 		pathSeq:      make(map[string]uint64),
 		blobs:        blobs,
 		inFlight:     make(map[string]*inFlightCall),
+		ranged:       newRangedState(manifest),
 	}
 
 	sorted := append([]TreeEntry(nil), manifest...)
@@ -646,6 +649,7 @@ func mountDirect(mountDir string, readOnly bool) (*os.File, error) {
 // Close unmounts the overlayfs (if active) and FUSE mountpoint and stops worker goroutines cleanly.
 func (s *MountSession) Close() error {
 	s.Server.stopPrefetch()
+	s.Server.stopRanged()
 	var firstErr error
 	fuseTarget := s.MountDir
 	for i := len(s.roBinds) - 1; i >= 0; i-- {
@@ -721,6 +725,7 @@ func (s *CowFuseServer) Stats() Stats {
 		DirtyCount:         dirty,
 		DeletedCount:       deleted,
 		Prefetch:           s.prefetchStats(),
+		Ranged:             s.rangedStats(),
 	}
 }
 
@@ -2013,6 +2018,14 @@ func (s *CowFuseServer) handleRead(ctx context.Context, unique, nodeid uint64, b
 		}
 		// A miss: the reader waits on this blob, so what sits next to it is likely read next.
 		s.boostPrefetch(nodeid)
+		// A large blob with a chunk index: only the chunks this read covers (ranged.go).
+		if rb := s.rangedFor(ctx, hash); rb != nil {
+			if nr, err := rb.readAt(ctx, buf[fuseOutHeaderSize:], int64(offset)); err == nil {
+				return finishReply(buf[:fuseOutHeaderSize+nr], unique, 0)
+			} else if ctx.Err() == nil {
+				s.ranged.fallbacks.Add(1)
+			}
+		}
 	}
 	data, err := s.fetchBlobSingleFlight(ctx, hash)
 	if err != nil {
@@ -2109,7 +2122,7 @@ func (s *CowFuseServer) fetchBlobSingleFlight(ctx context.Context, hash string) 
 	var err error
 	if !ok {
 		s.demandActive.Add(1)
-		fetched, err = s.fetcher.FetchBlob(ctx, hash)
+		fetched, err = s.fetchWhole(ctx, hash)
 		s.demandActive.Add(-1)
 		if p := s.prefetch.Load(); p != nil {
 			p.wake()
@@ -2128,6 +2141,23 @@ func (s *CowFuseServer) fetchBlobSingleFlight(ctx context.Context, hash string) 
 	delete(s.inFlight, hash)
 	s.sfMu.Unlock()
 	return fetched, err
+}
+
+// fetchWhole fetches a blob's bytes for fetchBlobSingleFlight. A large blob with a chunk index is filled in verified
+// chunks and checked whole (a copy-up of a partly read file needs all of it); anything else, or a failed fill, is one
+// whole-blob request, as before.
+func (s *CowFuseServer) fetchWhole(ctx context.Context, hash string) ([]byte, error) {
+	if rb := s.rangedFor(ctx, hash); rb != nil {
+		if err := rb.fill(ctx); err == nil {
+			if data, ok := s.blobs.get(hash); ok {
+				return data, nil
+			}
+		} else if ctx.Err() != nil {
+			return nil, err
+		}
+		s.ranged.fallbacks.Add(1)
+	}
+	return s.fetcher.FetchBlob(ctx, hash)
 }
 
 func (s *CowFuseServer) handleReaddir(unique, nodeid uint64, body []byte, plus bool) []byte {
