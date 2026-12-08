@@ -15,17 +15,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import type { Message } from "@earendil-works/pi-ai";
+import { normalizeContext, type Api, type AssistantMessage, type Message, type Model, type ProviderStreams } from "@earendil-works/pi-ai";
+import * as anthropicMessages from "@earendil-works/pi-ai/api/anthropic-messages";
+import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { buildSessionEvents, type HistoryMessage, type Json } from "../worker/src/compat/anthropic/mapping.ts";
 import {
   continuationReasoning,
   isEmptyAtOutputLimit,
+  isLengthContinuationInput,
   lengthContinuationMessage,
   MAX_LENGTH_CONTINUATIONS,
   MAX_OUTPUT_TOKENS_ERROR_CODE,
+  withoutContinuedLengthStops,
 } from "../worker/src/pi/length-guard.ts";
+import { wrapStreamsWithOverrides } from "../worker/src/pi/models.ts";
 import { countCorrections, CORRECTION_MARKER } from "../worker/src/pi/output-grader.ts";
 import { LENGTH_CONTINUATION_MARKER } from "../worker/src/pi/run-input-markers.ts";
 import type { RunRecord } from "../worker/src/types.ts";
@@ -64,6 +69,104 @@ test("continuationReasoning: the request answering a continuation thinks at medi
     { role: "toolResult", toolCallId: "c1", toolName: "bash", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 0 },
   ];
   assert.equal(continuationReasoning(later, "max"), "max");
+});
+
+test("lengthContinuationMessage: asks for the next step, never to resume the discarded reasoning", () => {
+  const text = lengthContinuationMessage(1, MAX_LENGTH_CONTINUATIONS);
+  assert.ok(text.startsWith(`${LENGTH_CONTINUATION_MARKER} `), "the marker countCorrections and the request filter key on");
+  assert.equal(
+    text,
+    `${LENGTH_CONTINUATION_MARKER} Your previous response hit the output token limit before it produced an answer or a tool call, ` +
+      "and it was discarded. Proceed with the task: take the next concrete step now (make a tool call or write your answer), " +
+      `with brief reasoning. Continuation 1 of ${MAX_LENGTH_CONTINUATIONS}.`,
+  );
+  // The 2026-12-08 refusal: a ~128k-token thinking block sent back under "Continue the task from where you were".
+  assert.doesNotMatch(text, /where you were|still thinking|continue (the task )?from|resume|your (previous|earlier) (reasoning|thinking)/i);
+  assert.equal(isLengthContinuationInput({ role: "user", content: text, timestamp: 0 }), true);
+  assert.equal(isLengthContinuationInput({ role: "user", content: [{ type: "text", text }], timestamp: 0 }), true);
+  assert.equal(isLengthContinuationInput({ role: "user", content: "Proceed with the task.", timestamp: 0 }), false);
+});
+
+const THOUGHT = "x".repeat(2_000);
+const SIGNATURE = "sig-of-the-length-stopped-thinking";
+const stopped = (): AssistantMessage => ({
+  role: "assistant",
+  content: [{ type: "thinking", thinking: THOUGHT, thinkingSignature: SIGNATURE }],
+  api: "anthropic-messages",
+  provider: "anthropic",
+  model: "claude-sonnet-5-5",
+  usage: { input: 10, output: 128_000, cacheRead: 0, cacheWrite: 0, totalTokens: 128_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+  stopReason: "length",
+  timestamp: 3,
+});
+const userText = (text: string, timestamp = 0): Message => ({ role: "user", content: [{ type: "text", text }], timestamp });
+const answered = (): AssistantMessage => ({
+  ...stopped(),
+  content: [{ type: "thinking", thinking: "short", thinkingSignature: "sig-ok" }, { type: "toolCall", id: "toolu_1", name: "bash", arguments: { command: "ls" } }],
+  stopReason: "toolUse",
+  timestamp: 1,
+});
+const toolResult = (): Message => ({ role: "toolResult", toolCallId: "toolu_1", toolName: "bash", content: [{ type: "text", text: "a.txt" }], isError: false, timestamp: 2 });
+
+test("withoutContinuedLengthStops: a continued length stop is left out of the request, nothing else", () => {
+  const cont = userText(lengthContinuationMessage(1, MAX_LENGTH_CONTINUATIONS), 4);
+  const transcript: Message[] = [userText("task"), answered(), toolResult(), stopped(), cont];
+  const sent = withoutContinuedLengthStops(transcript);
+  assert.deepEqual(sent, [transcript[0], transcript[1], transcript[2], cont]);
+  // A system message (a pi.system section entry) between the stop and the continuation does not hide it.
+  const system = { role: "system", content: [{ type: "text", text: "<output_limit>...</output_limit>" }], timestamp: 3 } as unknown as Message;
+  assert.deepEqual(withoutContinuedLengthStops([userText("task"), stopped(), system, cont]), [userText("task"), system, cont]);
+  // Every continued stop in the history goes, so later requests keep the same prefix (cache, preserved thinking).
+  const later: Message[] = [...transcript, answered(), toolResult(), stopped(), userText(lengthContinuationMessage(2, MAX_LENGTH_CONTINUATIONS), 6)];
+  assert.equal(withoutContinuedLengthStops(later).filter((m) => m.role === "assistant" && m.stopReason === "length").length, 0);
+  assert.deepEqual(withoutContinuedLengthStops(later).slice(0, 4), sent, "the earlier request's messages are a prefix of the later one's");
+  // Kept: a length stop the guard did not continue (it stands, and the run fails), one with text or a tool call, and
+  // anything when there is no stop at all (the same array back).
+  const uncontinued: Message[] = [userText("task"), stopped()];
+  assert.equal(withoutContinuedLengthStops(uncontinued), uncontinued);
+  const withText: Message[] = [userText("task"), { ...stopped(), content: [{ type: "text", text: "partial" }] }, cont];
+  assert.equal(withoutContinuedLengthStops(withText), withText);
+  const ordinary: Message[] = [userText("task"), answered(), toolResult()];
+  assert.equal(withoutContinuedLengthStops(ordinary), ordinary);
+});
+
+test("the continuation request sent to Anthropic carries no thinking from the length-stopped turn", async () => {
+  const realFetch = globalThis.fetch;
+  const bodies: Array<{ messages: Array<{ role: string; content: unknown }>; output_config?: unknown }> = [];
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "recorded" } }), {
+      status: 400,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  try {
+    const model = (ANTHROPIC_MODELS as Record<string, Model<Api>>)["claude-sonnet-5-5"]!;
+    const streams = wrapStreamsWithOverrides(anthropicMessages as unknown as ProviderStreams, () => ({ apiKey: "sk-ant-test" }), {
+      tenantId: "t1",
+      mediaBucket: undefined as never,
+    });
+    const continuation = lengthContinuationMessage(1, MAX_LENGTH_CONTINUATIONS);
+    const context = normalizeContext({
+      systemPrompt: "You are a test agent.",
+      messages: [userText("task"), answered(), toolResult(), stopped(), userText(continuation, 4)],
+    });
+    const stream = streams.streamSimple(model, context, { reasoning: "max", maxRetries: 0 });
+    for await (const _ of stream) { /* drain */ }
+    await stream.result();
+    assert.equal(bodies.length, 1, "one request");
+    const sent = JSON.stringify(bodies[0]!.messages);
+    assert.ok(!sent.includes(SIGNATURE) && !sent.includes(THOUGHT), "the stopped turn's thinking is not sent");
+    assert.ok(sent.includes("sig-ok"), "the earlier tool-call turn keeps its thinking (it has a tool_use)");
+    assert.ok(sent.includes("toolu_1"), "its tool_use and tool_result still pair up");
+    assert.ok(sent.includes(continuation), "the continuation is sent");
+    const assistants = bodies[0]!.messages.filter((m) => m.role === "assistant");
+    assert.equal(assistants.length, 1, "only the tool-call turn is an assistant message");
+    // The request answering the continuation runs at medium (continuationReasoning): the active effort marker.
+    assert.match(sent, /"output_config":\{"effort":"medium"\}/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 test("countCorrections: grader and continuation inputs do not end each other's scans", async () => {

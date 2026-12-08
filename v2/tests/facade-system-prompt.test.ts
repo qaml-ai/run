@@ -468,7 +468,7 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
         const section = /<output_limit>\n([\s\S]*?)\n<\/output_limit>/.exec(system!)?.[1];
         assert.ok(section, system);
         assert.equal(section, outputLimitNote({ limit: got.maxTokens as number, headroom: 16_384, reasoningCeiling: (got.maxTokens as number) - 16_384 }));
-        assert.match(section!, /about 128,000 tokens[\s\S]*under about 111,616 tokens[\s\S]*at least 16,384 tokens/);
+        assert.match(section!, /about 128,000 output tokens[\s\S]*at least 16,384 of those tokens[\s\S]*under about 111,616 tokens/);
       } else {
         assert.doesNotMatch(system!, /<output_limit>/);
       }

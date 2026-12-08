@@ -84,9 +84,11 @@ test("outputHeadroom: a small or invalid limit (a tenant-declared model)", () =>
 
 test("outputLimitNote: states the limit, the reasoning ceiling and the headroom", () => {
   const note = outputLimitNote({ limit: 128_000, headroom: 16_384, reasoningCeiling: 111_616 });
-  assert.match(note, /a single limit of about 128,000 tokens/);
-  assert.match(note, /under about 111,616 tokens, so that at least 16,384 tokens remain for the answer or tool call/);
-  assert.match(note, /including any reasoning/);
+  assert.match(note, /limited to about 128,000 output tokens/);
+  assert.match(note, /Leave at least 16,384 of those tokens for the answer or tool call/);
+  assert.match(note, /under about 111,616 tokens/);
+  // States the limit; never asks the model to show, recall or resume its reasoning (the 2026-12-08 refusal).
+  assert.doesNotMatch(note, /\b(resume|continue from|where you were|reveal|show your|previous (reasoning|thinking))\b/i);
 });
 
 test("outputHeadroomExtension: the output_limit section for the agent's model and level, nothing otherwise", async () => {

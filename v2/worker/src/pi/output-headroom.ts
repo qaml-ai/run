@@ -96,15 +96,17 @@ export function outputHeadroom(model: ModelShape | undefined, thinkingLevel: str
 
 const count = (n: number) => n.toLocaleString("en-US");
 
-/** The `output_limit` section text. */
+/**
+ * The `output_limit` section text: the limit, the share kept for the answer or tool call, and a step-at-a-time habit,
+ * stated plainly. It never asks the model to show, recall or resume its reasoning (see `lengthContinuationMessage`).
+ */
 export function outputLimitNote(h: OutputHeadroom): string {
   return [
-    `Everything you produce in one response, including any reasoning before it, counts toward a single limit of about ${count(h.limit)} tokens.`,
-    "If a response reaches that limit before you write your answer or make your next tool call, the response is cut off",
-    "and nothing in it is kept, so the work is lost and has to start over.",
-    `Keep the reasoning in one response under about ${count(h.reasoningCeiling)} tokens, so that at least ${count(h.headroom)}`,
-    "tokens remain for the answer or tool call. On long tasks, reason about the next step, act on it, and continue",
-    "after you see the result, rather than working out the whole task before your first action.",
+    `Each response you write, including any thinking before it, is limited to about ${count(h.limit)} output tokens.`,
+    "A response that reaches the limit before it contains an answer or a tool call is discarded.",
+    `Leave at least ${count(h.headroom)} of those tokens for the answer or tool call, so keep the thinking in one`,
+    `response under about ${count(h.reasoningCeiling)} tokens. On long tasks, take one step at a time: decide the next`,
+    "step, make the tool call, and look at its result before planning further.",
   ].join(" ");
 }
 
