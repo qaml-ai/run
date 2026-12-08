@@ -66,6 +66,20 @@ test("legacy and tagged secrets open across slots and promotion", async () => {
   }
 });
 
+test("a tagged value with its key id stripped does not open", async () => {
+  const keys = vaultKeys(next), id = await vaultKeyId(B);
+  const v = await sealSecret(text, keys), b = await sealSecretBound(text, keys, "bound"), h = await header(next);
+  assert.ok(v.startsWith(`v2.${id}.`) && b.startsWith(`b2.${id}.`) && h.startsWith(`crsh1.${id}.b1.`));
+  const strippedV = v.replace(`v2.${id}.`, "v1."), strippedB = b.replace(`b2.${id}.`, "b1.");
+  const strippedH = h.replace(`crsh1.${id}.`, "crsh1.vs1.");
+  const safeError = (err: Error) => [A, B, text, v, b, h, strippedV, strippedB, strippedH].every(s => !err.message.includes(s));
+  for (const cfg of [next, dual, promoted]) {
+    await assert.rejects(openSecret(strippedV, vaultKeys(cfg)), safeError);
+    await assert.rejects(openSecretBound(strippedB, vaultKeys(cfg), "bound"), safeError);
+    await assert.rejects(openToolHeaders(cfg, "tenant", owner, { Auth: strippedH }), safeError);
+  }
+});
+
 test("opens authenticate the family, fingerprint, ciphertext and binding", async () => {
   const keys = vaultKeys(next), v = await sealSecret(text, keys), b = await sealSecretBound(text, keys, "bound");
   const unknown = await sealSecret(text, independent);

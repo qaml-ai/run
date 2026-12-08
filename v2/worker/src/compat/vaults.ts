@@ -13,8 +13,9 @@
  * credentials of a vault can never share a URL. Every secret (a token, an access token, a refresh token, a client
  * secret) is sealed with VAULT_SECRET (AES-GCM) bound to the tenant, the credential id and the secret's role: the
  * ciphertext opens only for that record and that field. Reads never return one; archiving a credential drops them.
- * An `mcp_oauth` credential is written compare-and-set on its `updated_at` (`TenantDO.vaultCredentialCas`), so an
- * update and a refresh running at once never overwrite each other's tokens. An `environment_variable` credential
+ * An `mcp_oauth` credential is written compare-and-set on its `updated_at` and its sealed fields
+ * (`TenantDO.vaultCredentialCas`), so an update and a refresh running at once never overwrite each other's tokens, and
+ * an update never writes back a value the vault re-seal sweep replaced meanwhile. An `environment_variable` credential
  * claims `env:<secret_name>` in `<prefix>.vault_key`, so its name is unique among a vault's active credentials.
  *
  * Use: when a session starts (and again before each turn the facade starts, so a rotated, refreshed, archived or
@@ -42,6 +43,7 @@ import type { Env, McpServerSpec } from "../types.ts";
 import {
   askVaultOAuthToken,
   clientSecretAad,
+  credentialSealedFields,
   needsRefreshSoon,
   refreshAad,
   type OAuthRefreshConfig,
@@ -506,9 +508,9 @@ export async function updateCredential(
 
 async function casCredential(s: VaultScope, expected: CredentialRecord, next: CredentialRecord): Promise<boolean> {
   const tenant = s.tenant as unknown as {
-    vaultCredentialCas(ns: string, id: string, expectedUpdatedAt: number, credential: CredentialRecord, parent: string): Promise<boolean>;
+    vaultCredentialCas(ns: string, id: string, expectedUpdatedAt: number, credential: CredentialRecord, parent: string, expectedSealed?: Array<string | null>): Promise<boolean>;
   };
-  return tenant.vaultCredentialCas(nsCredential(s), expected.id, expected.updated_at, next, expected.vault_id);
+  return tenant.vaultCredentialCas(nsCredential(s), expected.id, expected.updated_at, next, expected.vault_id, credentialSealedFields(expected));
 }
 
 /** Archives a credential: its secrets are purged and its URL freed for a replacement; the record stays. */

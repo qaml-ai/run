@@ -4,7 +4,7 @@ import { apiError } from "./reliable.ts";
 import { resealToolHeader } from "./tool-header-seal.ts";
 import { MalformedVaultRow, fieldsOf, headerStateUpdate, vaultSites, type VaultField, type SiteRow, type VaultNamespace } from "./vault-reseal-sites.ts";
 
-export interface ResealInput { dryRun?: boolean; cursor?: string; limit?: number; scan?: boolean; scanRows?: number }
+export interface ResealInput { dryRun?: boolean; expectSealing?: string; cursor?: string; limit?: number; scan?: boolean; scanRows?: number }
 export interface StepReport {
   done: boolean; cursor?: string; sealingKey: string; values: Record<string, number>;
   resealed: number; wouldReseal: number; failed: number; failures: Array<{site: string; reason: string}>;
@@ -103,7 +103,13 @@ export async function vaultResealStep(storage: DurableObjectStorage, env: VaultE
   if (!Number.isSafeInteger(budget) || budget < 1 || budget > 1000) throw apiError("invalid_request", "limit must be an integer from 1 to 1000");
   let scanBudget = input.scanRows ?? 2000;
   if (!Number.isSafeInteger(scanBudget) || scanBudget < 1 || scanBudget > 10000) throw apiError("invalid_request", "scanRows must be an integer from 1 to 10000");
-  const r: StepReport = { done: false, sealingKey: await vaultKeyId(sealingSecret(keys)), values: {}, failed: 0, failures: [], resealed: 0, wouldReseal: 0, waiting: 0, waitingUntil: null, unopenable: 0, found: {}, unopenableFormats: {} };
+  const sealingKey = await vaultKeyId(sealingSecret(keys));
+  if (!input.dryRun && input.expectSealing === undefined) throw apiError("invalid_request", "A vault reseal step that writes needs expectSealing");
+  if (input.expectSealing !== undefined && input.expectSealing !== sealingKey) {
+    const expected = /^[a-f0-9]{16}$/.test(input.expectSealing) ? input.expectSealing : "the supplied key id";
+    throw apiError("vault_sealing_key_mismatch", `This object seals with vault key ${sealingKey}, not ${expected}. Nothing was written.`);
+  }
+  const r: StepReport = { done: false, sealingKey, values: {}, failed: 0, failures: [], resealed: 0, wouldReseal: 0, waiting: 0, waitingUntil: null, unopenable: 0, found: {}, unopenableFormats: {} };
   const sql = storage.sql;
   const tables = sql.exec<Table>("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT GLOB '_cf_*' AND name NOT GLOB 'sqlite_*' ORDER BY name").toArray();
   const schemas = new Map<string, Info[]>();

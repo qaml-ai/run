@@ -3,7 +3,7 @@
 import type { Tenant } from "./context.ts";
 import { COMPAT_TIMER_RETRY_MS, COMPAT_TIMERS_PER_ALARM, compatTimerHandler } from "../lib/compat-timers.ts";
 import { tenantKeyAuth, hasScope } from "../lib/scopes.ts";
-import { refreshVaultCredential, type VaultOAuthTokenRequest, type VaultOAuthTokenResult } from "../compat/vault-oauth.ts";
+import { credentialSealedFields, refreshVaultCredential, type VaultOAuthTokenRequest, type VaultOAuthTokenResult } from "../compat/vault-oauth.ts";
 import { ApiError, type AuthContext } from "../types.ts";
 import { TENANT_COMPAT_TIMERS_JOB } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
@@ -191,21 +191,27 @@ export function compatPutSync(t: Tenant, namespace: string, id: string, doc: Rec
 
 /**
  * Replaces a vault credential document only when the stored credential still has `expectedUpdatedAt` (`compat/vaults.ts`
- * and the OAuth refresh write through this, so neither overwrites the other's tokens). False when it changed or is gone.
+ * and the OAuth refresh write through this, so neither overwrites the other's tokens) and, when `expectedSealed` is
+ * given, still holds those sealed fields (`credentialSealedFields`): the vault re-seal sweep rewrites them in place
+ * without changing `updated_at`. False when it changed or is gone.
  */
-export async function vaultCredentialCas(t: Tenant, namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string): Promise<boolean> {
+export async function vaultCredentialCas(t: Tenant, namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string, expectedSealed?: Array<string | null>): Promise<boolean> {
   requireProfile(t);
-  return vaultCredentialCasSync(t, namespace, id, expectedUpdatedAt, credential, parent);
+  return vaultCredentialCasSync(t, namespace, id, expectedUpdatedAt, credential, parent, expectedSealed);
 }
 
-export function vaultCredentialCasSync(t: Tenant, namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string | null): boolean {
+export function vaultCredentialCasSync(t: Tenant, namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string | null, expectedSealed?: Array<string | null>): boolean {
   if (!/^(cma|oai)\.vault_credential$/.test(namespace)) throw new ApiError(400, "invalid_request", "vaultCredentialCas: not a vault credential namespace");
   const row = t.ctx.storage.sql
     .exec<{ doc_json: string; parent: string | null }>(`SELECT doc_json, parent FROM compat_docs WHERE namespace = ?1 AND id = ?2`, namespace, id)
     .toArray()[0];
   if (!row) return false;
-  const stored = (JSON.parse(row.doc_json) as { credential?: { updated_at?: unknown } }).credential;
+  const stored = (JSON.parse(row.doc_json) as { credential?: Record<string, unknown> }).credential;
   if (!stored || stored.updated_at !== expectedUpdatedAt) return false;
+  if (expectedSealed !== undefined) {
+    const sealed = credentialSealedFields(stored);
+    if (sealed.length !== expectedSealed.length || sealed.some((v, i) => v !== expectedSealed[i])) return false;
+  }
   compatPutSync(t, namespace, id, { credential }, parent ?? row.parent);
   return true;
 }

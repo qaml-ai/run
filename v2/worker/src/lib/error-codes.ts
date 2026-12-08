@@ -408,6 +408,7 @@ export const API_ERROR_CODES = {
   v1_migration_off: { status: 409 },
   v1_migration_unavailable: { status: 503, retryable: true },
   vault_key_missing: { status: 500 },
+  vault_sealing_key_mismatch: { status: 409 },
   vault_secret_missing: { status: 503 },
   verified_email_required: { status: 403 },
   vm_busy: { status: 409, retryable: true },

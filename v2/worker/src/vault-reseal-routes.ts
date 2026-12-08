@@ -26,10 +26,11 @@ export function registerVaultResealRoute(app: Hono<{ Bindings: Env }>, adminRout
       return c.json({ api, tenant, camelfs });
     }
     if (body?.op !== "object") throw apiError("invalid_request", "Expected a vault reseal operation");
-    const { objectId, namespace, limit, cursor, dryRun, scan, scanRows } = body;
+    const { objectId, namespace, limit, cursor, dryRun, scan, scanRows, expectSealing } = body;
     if (typeof objectId !== "string" || !/^[a-f0-9]{64}$/i.test(objectId)) throw apiError("invalid_request", "Expected a 64-hex Durable Object id");
     if ((limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 1000))
       || (scan !== undefined && typeof scan !== "boolean")
+      || (expectSealing !== undefined && (typeof expectSealing !== "string" || !/^[a-f0-9]{16}$/.test(expectSealing)))
       || (scanRows !== undefined && (typeof scanRows !== "number" || !Number.isSafeInteger(scanRows) || scanRows < 1 || scanRows > 10000))
       || (cursor !== undefined && typeof cursor !== "string") || (dryRun !== undefined && typeof dryRun !== "boolean")) {
       throw apiError("invalid_request", "Invalid vault reseal step options");
@@ -40,6 +41,6 @@ export function registerVaultResealRoute(app: Hono<{ Bindings: Env }>, adminRout
     const ns = namespaces[namespace as keyof typeof namespaces];
     if (!ns) throw apiError("invalid_request", "Vault reseal namespace is unbound");
     const stub = ns.get(ns.idFromString(objectId));
-    return c.json(await stub.vaultResealStep({ dryRun, limit, cursor, scan, scanRows }));
+    return c.json(await stub.vaultResealStep({ dryRun, limit, cursor, scan, scanRows, expectSealing }));
   }));
 }

@@ -85,6 +85,11 @@ export interface VaultOAuthRef {
 export const refreshAad = (credentialAad: string) => `${credentialAad}:refresh`;
 export const clientSecretAad = (credentialAad: string) => `${credentialAad}:client_secret`;
 
+/** The stored ciphertexts compared when updating a credential read over RPC. */
+export function credentialSealedFields(c: { sealed?: unknown; oauth?: { sealed_refresh?: unknown; sealed_client_secret?: unknown } | null }): Array<string | null> {
+  return [c.sealed, c.oauth?.sealed_refresh, c.oauth?.sealed_client_secret].map(v => typeof v === "string" ? v : null);
+}
+
 /** True when a refresh should run before a turn: refresh configured, not marked, and the token expires soon. */
 export function needsRefreshSoon(oauth: OAuthState | undefined, now = Date.now()): boolean {
   return Boolean(oauth?.refresh && oauth.sealed_refresh && !oauth.reauth_required_at && oauth.expires_at !== null && oauth.expires_at - now <= REFRESH_MARGIN_MS);

@@ -1,17 +1,24 @@
 #!/usr/bin/env node
-// Usage: node scripts/vault-reseal.mjs status|dry-run|run|verify [--namespace TenantDO] [--state file] [--concurrency 4] [--accept-unopenable n] [--accept-waiting]
+// Usage: node scripts/vault-reseal.mjs fingerprint <file>
+//        node scripts/vault-reseal.mjs status|dry-run|run|verify [--url base] [--namespace TenantDO] [--state file] [--baseline file]
+//          [--allow-empty namespace] [--concurrency 4] [--accept-unopenable n] [--accept-waiting]
+// Network commands need --url or CAMELRUN_URL. For run and verify, pass --expect-sealing <key id> [--rollback].
 // Override discovery with VAULT_RESEAL_<CLASS IN UPPERCASE>_NAMESPACE or set VAULT_RESEAL_API_SCRIPT / VAULT_RESEAL_TENANT_SCRIPT.
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
 const { positionals, values: flags } = parseArgs({ allowPositionals: true, options: {
   namespace: { type: "string" }, state: { type: "string" }, concurrency: { type: "string", default: "4" },
   "accept-unopenable": { type: "string", default: "0" }, "accept-waiting": { type: "boolean" },
+  url: { type: "string" }, "expect-sealing": { type: "string" }, rollback: { type: "boolean" },
+  "allow-empty": { type: "string", multiple: true, default: [] }, baseline: { type: "string", default: "vault-reseal-baseline.json" },
 } });
-const [command] = positionals;
-const base = (process.env.CAMELRUN_URL || "https://run.camelai.com").replace(/\/$/, "");
+const [command, file] = positionals;
+const base = (flags.url ?? process.env.CAMELRUN_URL ?? "").replace(/\/$/, "");
 const apiScript = process.env.VAULT_RESEAL_API_SCRIPT || "camelrun-v2-prod";
-const classes = { AgentDO: apiScript, ChannelDO: apiScript, AgentCoreDO: apiScript, TenantDO: process.env.VAULT_RESEAL_TENANT_SCRIPT || apiScript + "-tenant" };
+const classes = { TenantDO: process.env.VAULT_RESEAL_TENANT_SCRIPT || apiScript + "-tenant", AgentDO: apiScript, ChannelDO: apiScript, AgentCoreDO: apiScript };
+const workers = ["api", "tenant", "camelfs"];
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function request(name, url, options) {
@@ -97,33 +104,106 @@ function unexpectedFormats(counts, ring) {
   return total;
 }
 
+function checkRings(status, expectSealing) {
+  const ring = status.api;
+  const bound = workers.filter(name => name !== "camelfs" || status[name]?.error !== "not bound");
+  const unavailable = name => new Error(`Cannot ${command}: ${name} key ring unavailable or different from api`);
+  for (const name of bound) {
+    const other = status[name];
+    if (!other || other.error) throw unavailable(name);
+    if (other.warning) throw new Error(`Cannot ${command}: ${name} reports a warning: ${other.warning}`);
+  }
+  for (const name of bound) {
+    const other = status[name];
+    if (other.sealing !== expectSealing) {
+      throw new Error(`Cannot ${command}: ${name} seals with ${other.sealing}, not ${expectSealing} (VAULT_SECRET_NEXT ${other.next ? "set" : "unset"})`);
+    }
+    if (["current", "next", "sealing"].some(k => other[k] !== ring[k])) throw unavailable(name);
+  }
+  if (ring.current === ring.next) throw new Error("The current and next slots have the same fingerprint. Status cannot identify the active slot for verification.");
+  const rollback = ring.next !== null && ring.sealing === ring.current;
+  if (rollback && !flags.rollback) throw new Error(`Cannot ${command}: the Workers seal with the current key while VAULT_SECRET_NEXT is set. That is only the documented rollback path: pass --rollback`);
+  if (!rollback && flags.rollback) throw new Error("--rollback needs a ring that seals with the current key while VAULT_SECRET_NEXT is set");
+}
+
+function readBaseline(ids) {
+  const account = process.env.CLOUDFLARE_ACCOUNT_ID;
+  if (!existsSync(flags.baseline)) return { base, account, namespaces: {} };
+  const raw = readFileSync(flags.baseline, "utf8");
+  let baseline;
+  try { baseline = JSON.parse(raw); }
+  catch { throw new Error("Invalid JSON in vault reseal baseline file"); }
+  if (baseline?.base !== base || baseline.account !== account) throw new Error("The baseline file belongs to a different deployment or namespace");
+  if (!baseline.namespaces || typeof baseline.namespaces !== "object" || Array.isArray(baseline.namespaces)) throw new Error("Invalid vault reseal baseline");
+  for (const [name, id] of Object.entries(ids)) {
+    if (!Object.hasOwn(baseline.namespaces, name)) continue;
+    const b = baseline.namespaces[name];
+    if (b?.id !== id) throw new Error("The baseline file belongs to a different deployment or namespace");
+    if (![b.objects, b.values].every(n => Number.isSafeInteger(n) && n >= 0) || typeof b.recordedAt !== "string") throw new Error("Invalid vault reseal baseline");
+  }
+  return baseline;
+}
+
+function saveJson(path, data) {
+  writeFileSync(path + ".tmp", JSON.stringify(data), { mode: 0o600 });
+  renameSync(path + ".tmp", path);
+}
+
+// The first complete dry-run of a namespace records its counts. A recorded namespace is never overwritten.
+function recordBaseline(ids, counts) {
+  const baseline = readBaseline(ids);
+  const added = Object.keys(ids).filter(name => !baseline.namespaces[name]);
+  if (!added.length) return;
+  const recordedAt = new Date().toISOString();
+  for (const name of added) baseline.namespaces[name] = { id: ids[name], ...counts[name], recordedAt };
+  saveJson(flags.baseline, baseline);
+  console.log(`Baseline recorded for ${added.join(", ")} in ${flags.baseline}`);
+}
+
 async function main() {
-  if (positionals.length !== 1 || !["status", "dry-run", "run", "verify"].includes(command)) throw new Error("Expected status, dry-run, run or verify");
+  if (!["status", "dry-run", "run", "verify", "fingerprint"].includes(command) || positionals.length !== (command === "fingerprint" ? 2 : 1)) {
+    throw new Error("Expected status, dry-run, run, verify or fingerprint <file>");
+  }
+  if (command !== "fingerprint" && !base) throw new Error("Set --url or CAMELRUN_URL to an address that reaches /v2/admin (see the runbook)");
+  const gated = command === "run" || command === "verify";
+  const expectSealing = flags["expect-sealing"];
+  if (gated && expectSealing === undefined) throw new Error("run and verify need --expect-sealing <key id>: the id every value must end up under");
+  if (!gated && expectSealing !== undefined) throw new Error("--expect-sealing applies only to run and verify");
+  if (expectSealing !== undefined && !/^[a-f0-9]{16}$/.test(expectSealing)) throw new Error("--expect-sealing must be a 16-hex key id");
+  if (!gated && flags.rollback) throw new Error("--rollback applies only to run and verify");
   const concurrency = Number(flags.concurrency);
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new Error("Invalid concurrency");
-  const names = flags.namespace ? [flags.namespace] : Object.keys(classes);
-  if (names.some(name => !Object.hasOwn(classes, name))) throw new Error("Unknown namespace");
+  const names = flags.namespace !== undefined ? [flags.namespace] : Object.keys(classes);
+  if ([...names, ...flags["allow-empty"]].some(name => !Object.hasOwn(classes, name))) throw new Error("Unknown namespace");
   const accepted = Number(flags["accept-unopenable"]);
   if (!/^\d+$/.test(flags["accept-unopenable"]) || !Number.isSafeInteger(accepted)) throw new Error("Invalid --accept-unopenable count");
+  if (command === "fingerprint") {
+    const secret = readFileSync(file, "utf8").trimEnd();
+    if (!secret) throw new Error("Empty vault key file");
+    console.log(createHash("sha256").update("camelrun-vault-key-id-v1\u0000" + secret).digest("hex").slice(0, 16));
+    return;
+  }
   const status = await admin({ op: "status" });
-  if (command === "status") { console.log(JSON.stringify(status, null, 2)); return; }
+  if (command === "status") {
+    console.log(JSON.stringify(status, null, 2));
+    for (const name of workers) {
+      const worker = status[name];
+      const detail = !worker || worker.error ? worker?.error ?? "status unavailable"
+        : `sealing ${worker.sealing}, current ${worker.current}, VAULT_SECRET_NEXT ${worker.next ? `set (${worker.next})` : "unset"}${worker.warning ? ", warning: " + worker.warning : ""}`;
+      console.log(`${name}: ${detail}`);
+    }
+    return;
+  }
   console.error(JSON.stringify(status));
   const ring = status.api;
+  if (gated) checkRings(status, expectSealing);
   if (!ring?.sealing) throw new Error("API key status unavailable");
-  if (command !== "dry-run") {
-    for (const name of ["tenant", "camelfs"]) {
-      const other = status[name];
-      if (name === "camelfs" && other?.error === "not bound") continue;
-      if (!other || other.error || ["current", "next", "sealing"].some(k => other[k] !== ring[k])) {
-        throw new Error(`Cannot ${command}: ${name} key ring unavailable or different from api`);
-      }
-    }
-  }
-  if (command === "verify" && ring.current === ring.next) {
-    throw new Error("The current and next slots have the same fingerprint. Status cannot identify the active slot for verification.");
-  }
 
   const ids = await discover(names);
+  const baseline = readBaseline(ids);
+  if (gated) for (const name of names) {
+    if (!baseline.namespaces[name]) throw new Error(`No baseline for ${name} in ${flags.baseline}: take one with dry-run first (step 1 of the runbook)`);
+  }
   const path = flags.state || `vault-reseal-${command}.json`;
   const scope = JSON.stringify([base, command, process.env.CLOUDFLARE_ACCOUNT_ID, ids, status]);
   let state;
@@ -133,26 +213,26 @@ async function main() {
     catch { throw new Error("Invalid JSON in vault reseal state file"); }
   }
   if (state && !state.complete && state.scope !== scope) throw new Error("State file belongs to a different operation, deployment or key ring");
+  const namespaces = Object.fromEntries(names.map(name => [name, { objects: 0, values: 0 }]));
   if (!state || state.complete) state = { scope, complete: false, objects: {},
-    totals: { ...emptyCounts(), unexpectedFormats: 0, failedObjects: [] } };
+    totals: { ...emptyCounts(), namespaces, unexpectedFormats: 0, failedObjects: [] } };
   const totals = state.totals;
-  function save() {
-    writeFileSync(path + ".tmp", JSON.stringify(state), { mode: 0o600 });
-    renameSync(path + ".tmp", path);
-  }
+  if (!totals.namespaces) throw new Error("State file comes from an older version of this script. Start with a fresh state file.");
+  const save = () => saveJson(path, state);
   async function visit(namespace, objectId) {
     const key = namespace + "/" + objectId;
     const progress = state.objects[key] ??= { counts: emptyCounts() };
     while (!progress.done) {
       let step;
       try {
-        step = await admin({ op: "object", namespace, objectId, dryRun: command !== "run",
+        step = await admin({ op: "object", namespace, objectId, expectSealing, dryRun: command !== "run",
           ...(command !== "run" && { scan: true }), cursor: progress.cursor });
-        if (step.sealingKey !== ring.sealing) throw new Error(`${namespace} has a different sealing key from the API Worker`);
+        if (step.sealingKey !== (expectSealing ?? ring.sealing)) throw new Error(`${namespace} object seals with ${step.sealingKey}, not ${expectSealing ?? ring.sealing}`);
         if (!step.done && (!step.cursor || step.cursor === progress.cursor)) throw new Error("Incomplete step did not advance its cursor");
         if (counters.some(n => !Number.isSafeInteger(step[n]) || step[n] < 0)
             || (step.waitingUntil !== null && (typeof step.waitingUntil !== "number" || !Number.isFinite(new Date(step.waitingUntil).getTime())))
-            || !step.values || !step.found || !step.unopenableFormats || !Array.isArray(step.failures)) throw new Error("Invalid vault reseal report");
+            || !step.values || Object.values(step.values).some(n => !Number.isSafeInteger(n) || n < 0)
+            || !step.found || !step.unopenableFormats || !Array.isArray(step.failures)) throw new Error("Invalid vault reseal report");
         addCounts(progress.counts, step);
       } catch (error) {
         const message = (error instanceof Error ? error.message : String(error)).slice(0, 200);
@@ -172,6 +252,8 @@ async function main() {
       }
       if (progress.error || step.done) {
         addCounts(totals, progress.counts, namespace);
+        totals.namespaces[namespace].objects++;
+        totals.namespaces[namespace].values += Object.values(progress.counts.values).reduce((a, b) => a + b, 0);
         totals.unexpectedFormats += unexpectedFormats(progress.counts, ring);
         state.objects[key] = progress.error ? { done: true, error: progress.error } : { done: true };
         save();
@@ -209,5 +291,21 @@ async function main() {
     ? totals.unopenable > accepted || (totals.waiting > 0 && !flags["accept-waiting"]) || totals.wouldReseal > 0 || totals.unexpectedFormats > 0
     : totals.unopenable > 0;
   if (totals.failedObjects.length || otherFailures || failedVerification) process.exitCode = 1;
+  const problems = [];
+  for (const name of names) {
+    const { objects, values } = totals.namespaces[name];
+    if (!objects && !flags["allow-empty"].includes(name)) problems.push(`${name} listed 0 objects. Pass --allow-empty ${name} if it is legitimately empty.`);
+    const b = baseline.namespaces[name];
+    if (gated && (objects < b.objects || values < b.values)) {
+      problems.push(`${name}: ${objects} objects and ${values} values, below the baseline of ${b.objects} objects and ${b.values} values recorded ${b.recordedAt}.`);
+    }
+  }
+  for (const problem of problems) console.error(problem);
+  if (problems.length) process.exitCode = 1;
+  if (command === "dry-run" && !totals.failedObjects.length && !problems.length && names.some(name => !baseline.namespaces[name])) recordBaseline(ids, totals.namespaces);
+  if (command === "run" && !process.exitCode) {
+    console.log(!totals.wouldReseal && !totals.resealed ? "This pass changed 0 values. Run verify next."
+      : `This pass re-sealed ${totals.resealed} of ${totals.wouldReseal} values. Repeat run until a pass changes 0 values, then verify.`);
+  }
 }
 main().catch(error => { console.error(error.message); process.exitCode = 1; });
