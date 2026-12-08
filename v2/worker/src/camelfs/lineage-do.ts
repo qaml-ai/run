@@ -52,6 +52,7 @@ import {
   buildReadResponse,
   READ_MANY_MAX_PATHS,
   bytesToBase64,
+  isBinary,
   DEFAULT_FILE_MODE,
   DEFAULT_REF,
   encodeCommitBytes,
@@ -256,6 +257,9 @@ interface WorkspaceFileOp {
   from?: string;
   mode?: number;
   base64?: string;
+  /** A put of an uploaded blob: the daemon fetches these bytes itself (`/apply_blob_ops`), they never ride the call. */
+  blob?: string;
+  size?: number;
 }
 
 export interface BootVmInput {
@@ -289,6 +293,16 @@ export interface BootVmInput {
 
 const encoder = new TextEncoder();
 const HOT_BLOB_MAX_BYTES = 256 * 1024;
+// A file read answers in one RPC, whose serialized value Workers caps at 32 MiB: a file over 32 MiB can never be
+// answered whole (as text it is at least that many bytes, as base64 4/3 of them), so it is read in ranges
+// (readLargeRange) instead of loaded whole into this object. Up to 32 MiB a whole read is tried as before (a text
+// file of 24-32 MiB fits as a one-byte string). Each range is at most 8 MiB (VERIFIED_BLOB_PART_BYTES, one chunk of
+// the ranged-read index), answered as base64: 10.7 MiB, well under the cap.
+const READ_WHOLE_MAX_BYTES = 32 * 1024 * 1024;
+const READ_RANGE_MAX_BYTES = 8 * 1024 * 1024;
+// Uploaded-file bytes one write may send into a running sandbox: its writable layer (512 MiB tmpfs, camelfsd
+// MaxDeltaFileBytes). See writeOnRef.
+const LIVE_BLOB_WRITE_MAX_BYTES = 512 * 1024 * 1024;
 
 // One collected delta chunk: bounds the JSON the daemon returns (its wire size: base64, paths, framing; /exec counts
 // the command's output in it too) and this isolate holds at once. One entry past it can still arrive (the first always
@@ -1966,6 +1980,58 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return this.asRefWrite((req.ref ?? "").trim() || DEFAULT_REF, () => this.writeOnRef(req));
   }
 
+  /**
+   * `write` for a request whose puts name uploaded blobs (`blob`). A separate method so that the Worker never sends
+   * blob puts to a lineage object still on code from before them (deferred updates), which would ignore `blob` and
+   * commit an empty file: that object has no such method and the call fails instead (CamelFsClient.write).
+   */
+  async writeWithBlobs(req: CamelFsWriteRequest): Promise<CamelFsWriteResponse> {
+    return this.write(req);
+  }
+
+  /**
+   * Records that this lineage may name `hash`: its caller has just uploaded those exact bytes (the Worker hashed them
+   * on the way into R2, `PUT /v2/repos/:id/blobs/:hash`). Objects live in a bucket every lineage shares, so a hash is
+   * never enough by itself: only an upload, or a tree of this lineage, puts a hash in blob_index (ownsBlob).
+   */
+  async stageUploadedBlob(params: { hash: string; size: number }): Promise<void> {
+    this.requireLineage();
+    const { hash, size } = params;
+    if (!/^[0-9a-f]{64}$/.test(hash) || !Number.isSafeInteger(size) || size < 0) {
+      throw new ApiError(400, "invalid_request", "a blob is named by its 64-hex object hash and its size");
+    }
+    const head = await this.bucket.head(objectKey(hash));
+    if (!head || head.size !== size) throw new ApiError(404, "blob_not_uploaded", `blob ${hash} is not stored`);
+    // An object stored before camelRun's metadata may be a packed (zlib) copy whose stored size is not the file's: a
+    // write could not name it by size or read it by range, so it is refused here, before the repo can name it.
+    if (head.customMetadata?.kind !== "blob") {
+      throw new ApiError(409, "blob_legacy_format", `blob ${hash} is stored in an older format; write this file inline (content or base64)`);
+    }
+    this.sql.exec(`INSERT OR IGNORE INTO blob_index (hash) VALUES (?)`, hash);
+  }
+
+  /** The size of a blob a write names by hash; it must be this lineage's (uploaded to it, or in one of its trees). */
+  private async uploadedBlobSize(hash: string): Promise<number> {
+    if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) {
+      throw new ApiError(400, "invalid_request", "`blob` is the 64-hex object hash an upload answered");
+    }
+    const missing = () => new ApiError(404, "blob_not_uploaded", `blob ${hash} was not uploaded to this repository (PUT /v2/repos/:id/blobs/${hash})`);
+    if (!(await this.ownsBlob(hash))) throw missing();
+    const local = this.sql.exec(
+      `SELECT LENGTH(data) AS n FROM r2_outbox WHERE hash = ? AND kind = 'blob' UNION ALL SELECT size AS n FROM hot_blobs WHERE hash = ? LIMIT 1`,
+      hash,
+      hash,
+    ).toArray() as unknown as Array<{ n: number }>;
+    if (local[0]) return Number(local[0].n);
+    const head = await this.bucket.head(objectKey(hash));
+    if (!head) throw missing();
+    if (head.customMetadata?.kind !== "blob") {
+      // A packed legacy copy: its stored size is not the file's (see stageUploadedBlob).
+      throw new ApiError(409, "blob_legacy_format", `blob ${hash} is stored in an older format; write this file inline (content or base64)`);
+    }
+    return head.size;
+  }
+
   private async writeOnRef(req: CamelFsWriteRequest): Promise<CamelFsWriteResponse> {
     const refName = (req.ref ?? "").trim() || DEFAULT_REF;
     const holder = (req.holder ?? "").trim();
@@ -2031,30 +2097,40 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       vmOps.push({ kind: "delete", path: norm });
     }
 
-    const preparedPuts = (req.puts ?? []).map((p) => {
+    // A put carries its bytes (`content` or `base64`) or names a blob uploaded to this repo (`blob`): those bytes are
+    // already in R2 and never pass through here, so only their size is looked up.
+    type PreparedPut =
+      | { norm: string; mode: number; data: Uint8Array; b64?: string; size: number }
+      | { norm: string; mode: number; data: null; blob: string; size: number };
+    const preparedPuts: PreparedPut[] = [];
+    for (const p of req.puts ?? []) {
       const norm = normalizeRelPath(p.path, false);
-      const data = p.base64 ? base64ToBytes(p.base64) : encoder.encode(p.content ?? "");
       const mode = p.mode || DEFAULT_FILE_MODE;
-      return { norm, data, mode, b64: p.base64 };
-    });
+      if (p.blob != null) {
+        if (p.base64 != null || p.content != null) {
+          throw new ApiError(400, "invalid_request", `put "${norm}": give \`blob\` or the bytes (\`content\`, \`base64\`), not both`);
+        }
+        preparedPuts.push({ norm, mode, data: null, blob: p.blob, size: await this.uploadedBlobSize(p.blob) });
+        continue;
+      }
+      const data = p.base64 ? base64ToBytes(p.base64) : encoder.encode(p.content ?? "");
+      preparedPuts.push({ norm, mode, data, b64: p.base64, size: data.byteLength });
+    }
 
-    const blobHashes = await Promise.all(preparedPuts.map((item) => hashObject("blob", item.data)));
+    const blobHashes = await Promise.all(preparedPuts.map((item) => item.data ? hashObject("blob", item.data) : item.blob));
     preparedPuts.forEach((item, idx) => {
       treeMap.set(item.norm, {
         path: item.norm,
         type: "file",
-        size: item.data.byteLength,
+        size: item.size,
         mode: item.mode,
         hash: blobHashes[idx],
       });
-      totalBytes += item.data.byteLength;
+      totalBytes += item.size;
       changedSet.add(item.norm);
-      vmOps.push({
-        kind: "put",
-        path: item.norm,
-        mode: item.mode,
-        base64: item.b64 ?? bytesToBase64(item.data),
-      });
+      vmOps.push(item.data
+        ? { kind: "put", path: item.norm, mode: item.mode, base64: item.b64 ?? bytesToBase64(item.data) }
+        : { kind: "put", path: item.norm, mode: item.mode, blob: item.blob, size: item.size });
     });
 
     const newTreeEntries = [...treeMap.values()];
@@ -2072,8 +2148,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const newCommitBytes = encodeCommitBytes(newCommitObj);
     const newCommitHash = await hashObject("commit", newCommitBytes);
 
+    // Uploaded blobs were counted when they were stored (the upload route), so only bytes this write stores count here.
     const writeObjects = [
-      ...preparedPuts.map((item,index)=>({hash:blobHashes[index]!,data:item.data})),
+      ...preparedPuts.flatMap((item,index)=>item.data ? [{hash:blobHashes[index]!,data:item.data}] : []),
       {hash:newTreeHash,data:newTreeBytes}, {hash:newCommitHash,data:newCommitBytes},
     ];
     const tenant = getTenantStub(this.env, this.requireLineage().tenant_id);
@@ -2088,6 +2165,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       const outboxToEnqueue: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
       const largeBlobs: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
       preparedPuts.forEach((item, idx) => {
+        if (!item.data) return; // an uploaded blob: already in R2
         if (item.data.byteLength > HOT_BLOB_MAX_BYTES) {
           largeBlobs.push({ kind: "blob", hash: blobHashes[idx], data: item.data });
         } else {
@@ -2112,9 +2190,31 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         }
         let liveVm = this.getRunningVmByRef(refName);
         if (liveVm && liveVm.holder === holder && vmOps.length > 0) {
+          // Uploaded blobs reach the VM by hash: its daemon fetches them through the blob gateway (blob_index has
+          // them), so a large file never rides this call. A daemon from before /apply_blob_ops answers 404: nothing
+          // was applied, and the write is refused rather than leaving the VM without the file.
+          const byHash = vmOps.some((op) => op.blob !== undefined);
+          // The daemon holds each named blob in memory before writing it into the sandbox's writable layer, a 512 MiB
+          // tmpfs (camelfsd MaxDeltaFileBytes): more than that in one write could never fit, and could exhaust the
+          // sandbox's memory on the way. Nothing was applied yet; the caller splits the write.
+          const blobBytes = vmOps.reduce((n, op) => n + (op.blob !== undefined ? op.size ?? 0 : 0), 0);
+          if (blobBytes > LIVE_BLOB_WRITE_MAX_BYTES) {
+            throw new ApiError(
+              413,
+              "payload_too_large",
+              `This write names ${blobBytes} bytes of uploaded files for a running sandbox, whose writable layer holds ${LIVE_BLOB_WRITE_MAX_BYTES}; split it into several writes`,
+            );
+          }
           try {
-            await this.vmDaemon(liveVm.vm_id, "/apply_ops", { vmId: liveVm.vm_id, ops: vmOps });
+            await this.vmDaemon(liveVm.vm_id, byHash ? "/apply_blob_ops" : "/apply_ops", { vmId: liveVm.vm_id, ops: vmOps });
           } catch (err) {
+            if (byHash && err instanceof ApiError && err.status === 404 && !isVmLostError(err)) {
+              throw new ApiError(
+                503,
+                "sandbox_update_pending",
+                "This repository's running sandbox is on an older version that cannot take uploaded blobs; it updates when it next stops (after 60 s idle). Retry then",
+              );
+            }
             if (!isVmLostError(err)) throw err;
             liveVm = null; // the VM is gone and marked lost; the write still lands on the ref
           }
@@ -2137,7 +2237,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           this.putMetaRow("commit", newCommitHash, JSON.stringify(newCommitObj));
           this.indexCommits([newCommitHash]);
           preparedPuts.forEach((item, idx) => {
-            if (item.data.byteLength <= HOT_BLOB_MAX_BYTES) {
+            if (item.data && item.data.byteLength <= HOT_BLOB_MAX_BYTES) {
               this.sql.exec(
                 `INSERT OR IGNORE INTO hot_blobs (hash, data, size, updated_at) VALUES (?, ?, ?, ?)`,
                 blobHashes[idx],
@@ -2225,8 +2325,45 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (!ent) {
       throw new ApiError(404, "not_found", `path "${normPath}" not found at "${commitHash}"`);
     }
+    if (ent.size > READ_WHOLE_MAX_BYTES) return this.readLargeRange(commitHash, normPath, ent, offset, limit);
     const data = await this.getBlobFast(ent.hash, Boolean(params.bypassCache));
     return buildReadResponse(commitHash, normPath, data, ent.mode, offset, limit);
+  }
+
+  /**
+   * A slice of a file too large to answer whole (READ_WHOLE_MAX_BYTES): read from R2 by range, so neither this
+   * object's memory nor the answer holds more than READ_RANGE_MAX_BYTES of it. A whole read is refused with what to
+   * do instead. An object without camelRun's metadata (an old packed copy) cannot be read by range and is read whole,
+   * as before.
+   */
+  private async readLargeRange(commitHash: string, normPath: string, ent: TreeEntry, offset: number, limit: number): Promise<CamelFsReadResponse> {
+    if (limit <= 0 || limit > READ_RANGE_MAX_BYTES) {
+      throw new ApiError(
+        413,
+        "file_too_large",
+        `"${normPath}" is ${ent.size} bytes: read it in ranges with offset and limit (at most ${READ_RANGE_MAX_BYTES} bytes each)`,
+      );
+    }
+    const start = Math.min(offset, ent.size);
+    const length = Math.min(limit, ent.size - start);
+    if (length === 0) return { ...buildReadResponse(commitHash, normPath, new Uint8Array(0), ent.mode), size: ent.size };
+    const obj = await this.bucket.get(objectKey(ent.hash), { range: { offset: start, length } });
+    if (!obj || obj.customMetadata?.kind !== "blob" || !("body" in obj)) {
+      const data = await this.getBlobFast(ent.hash);
+      return buildReadResponse(commitHash, normPath, data, ent.mode, offset, limit);
+    }
+    const slice = new Uint8Array(await obj.arrayBuffer());
+    if (slice.byteLength !== length) {
+      throw new ApiError(502, "camelfs_unreachable", `R2 returned ${slice.byteLength} of ${length} bytes of ${ent.hash}`);
+    }
+    // Every range is base64 (a range may split a UTF-8 character, so text would not reassemble byte for byte), and
+    // `binary` is the whole file's (its first 8000 bytes, as a whole read decides), not this range's.
+    let head = slice;
+    if (start > 0) {
+      const first = await this.bucket.get(objectKey(ent.hash), { range: { offset: 0, length: Math.min(8000, ent.size) } });
+      head = first && "body" in first ? new Uint8Array(await first.arrayBuffer()) : new Uint8Array(0);
+    }
+    return { commit: commitHash, path: normPath, size: ent.size, mode: ent.mode, binary: isBinary(head), content: null, base64: bytesToBase64(slice) };
   }
 
   /**

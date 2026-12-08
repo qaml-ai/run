@@ -1113,6 +1113,18 @@ func (d *daemonServer) handleAckDelta(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *daemonServer) handleApplyOps(w http.ResponseWriter, r *http.Request) {
+	d.applyOps(w, r, false)
+}
+
+// handleApplyBlobOps is /apply_ops where a put may name a blob by hash ("blob", "size") instead of carrying its bytes:
+// the daemon fetches it through the blob gateway (which serves only blobs this VM's lineage owns) and checks it against
+// the hash, so a large file written through the repo API never rides the Worker's call. A separate path so that a
+// Worker never sends such a put to a daemon from before it, which would write an empty file: that daemon answers 404.
+func (d *daemonServer) handleApplyBlobOps(w http.ResponseWriter, r *http.Request) {
+	d.applyOps(w, r, true)
+}
+
+func (d *daemonServer) applyOps(w http.ResponseWriter, r *http.Request, byHash bool) {
 	var req struct {
 		VMID string `json:"vmId"`
 		Ops  []struct {
@@ -1121,6 +1133,8 @@ func (d *daemonServer) handleApplyOps(w http.ResponseWriter, r *http.Request) {
 			From   string `json:"from"`
 			Mode   uint32 `json:"mode"`
 			Base64 string `json:"base64"`
+			Blob   string `json:"blob"`
+			Size   int64  `json:"size"`
 		} `json:"ops"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1132,10 +1146,47 @@ func (d *daemonServer) handleApplyOps(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
 		return
 	}
+	var blobBytes int64
+	for _, op := range req.Ops {
+		if op.Blob != "" {
+			if !byHash {
+				writeErr(w, http.StatusBadRequest, "invalid_request", "a put naming a blob goes to /apply_blob_ops")
+				return
+			}
+			if op.Size < 0 || op.Size > cfcontainer.MaxDeltaFileBytes {
+				writeErr(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("blob %s: size %d out of bounds", op.Blob, op.Size))
+				return
+			}
+			blobBytes += op.Size
+		}
+	}
+	// Each blob is held in memory before it is written into the writable layer (a MaxDeltaFileBytes tmpfs): more than
+	// that in one call could never fit, and could exhaust the sandbox's memory on the way. The Worker refuses it first.
+	if blobBytes > cfcontainer.MaxDeltaFileBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, "payload_too_large", fmt.Sprintf("%d bytes of blobs in one call (at most %d)", blobBytes, cfcontainer.MaxDeltaFileBytes))
+		return
+	}
+	// The client's own 30 s bound is for small blob reads; fetching blobs gets one scaled to their size (at least
+	// 1 MB/s), as uploads do (uploadBlob).
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second+time.Duration(blobBytes/(1<<20))*time.Second)
+	defer cancel()
+	fetcher := &httpBlobFetcher{client: &http.Client{Transport: d.httpCli.Transport, CheckRedirect: d.httpCli.CheckRedirect}}
 	ops := make([]cfcontainer.LiveOp, 0, len(req.Ops))
 	for _, op := range req.Ops {
 		var data []byte
-		if op.Base64 != "" {
+		switch {
+		case op.Blob != "":
+			var err error
+			data, err = fetcher.FetchBlob(ctx, op.Blob)
+			if err != nil {
+				writeErr(w, http.StatusBadGateway, "blob_fetch_failed", err.Error())
+				return
+			}
+			if int64(len(data)) != op.Size {
+				writeErr(w, http.StatusBadGateway, "blob_fetch_failed", fmt.Sprintf("blob %s has %d bytes, not %d", op.Blob, len(data), op.Size))
+				return
+			}
+		case op.Base64 != "":
 			var err error
 			data, err = base64.StdEncoding.DecodeString(op.Base64)
 			if err != nil {

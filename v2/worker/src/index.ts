@@ -30,7 +30,7 @@ import {
 import { CamelFsClient } from "./camelfs.ts";
 import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
-import { objectKey } from "./camelfs/objects.ts";
+import { objectKey, storeVerifiedBlob } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
@@ -984,14 +984,96 @@ app.get("/v2/repos/:repoId/read-all", repoRoute("repo:read", async (c, { repo, c
   return c.json({ commit: listed.commit, files });
 }));
 
+// A JSON write reaches the repository's Durable Object in one RPC, whose serialized arguments Workers caps at 32 MiB
+// (base64 file bytes included). A larger body could never be written, and parsing it whole can exhaust the Worker's
+// 128 MB, so it is refused up front with the way to send large files instead (blob uploads, below).
+const REPO_WRITE_JSON_MAX_BYTES = 32 * 1024 * 1024;
+// One uploaded file. Its bytes stream from the request into R2 (8 MiB multipart parts) and are hashed on the way, so
+// neither the Worker nor any RPC holds the file. The limit is the request body run.camelai.com's Cloudflare plan
+// accepts: measured 2026-12-08, a 499 MiB body reached the Worker and 501 MiB was refused at the edge (413). It also
+// stays under the 512 MiB a sandbox can hold and commit for one file (the overlay's writable tmpfs and camelfsd's
+// MaxDeltaFileBytes), so every file uploaded here can be edited in a sandbox and checkpointed again.
+const REPO_BLOB_MAX_BYTES = 500 * 1024 * 1024;
+
+/**
+ * Reads a refused request's body to its end, keeping nothing, so the client gets the error answer instead of a reset
+ * connection while it is still sending (a client mid-upload sees a cancelled body as ECONNRESET).
+ */
+async function discardRequestBody(c: Context): Promise<void> {
+  const body = c.req.raw.body;
+  if (!body) return;
+  const reader = body.getReader();
+  try {
+    for (;;) if ((await reader.read()).done) return;
+  } catch {
+    // The client went away: nothing to answer.
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+app.put("/v2/repos/:repoId/blobs/:hash", repoRoute("repo:write", async (c, { tenantStub, repo, cfs }) => {
+  const hash = c.req.param("hash") ?? "";
+  if (!/^[0-9a-f]{64}$/.test(hash)) {
+    throw new ApiError(400, "invalid_request", "The blob is named by its object hash: lowercase hex sha256 of \"blob <size>\\0\" followed by the bytes");
+  }
+  const length = c.req.header("content-length") ?? "";
+  if (!/^\d+$/.test(length)) {
+    await discardRequestBody(c);
+    throw new ApiError(400, "object_length_required", "A blob upload needs a Content-Length header (the file's size in bytes)");
+  }
+  const size = Number(length);
+  if (size > REPO_BLOB_MAX_BYTES) {
+    await discardRequestBody(c);
+    throw new ApiError(413, "file_too_large", `A file is at most ${REPO_BLOB_MAX_BYTES} bytes (500 MiB); this one is ${size}`);
+  }
+  const bucket = c.env.CAMELFS_BUCKET;
+  if (!bucket) throw new ApiError(503, "camelfs_not_configured", "CAMELFS_BUCKET R2 binding is not configured");
+  // Counted against the tenant's storage before a byte is stored; a refused or failed upload gives it back.
+  const key = objectKey(hash);
+  let token: string;
+  try {
+    token = await tenantStub.beginAbuseStorageWrite(key, size);
+  } catch (err) {
+    await discardRequestBody(c); // over the storage quota (507) or suspended: answered, not reset
+    throw err;
+  }
+  let stored: "stored" | "exists";
+  try {
+    // The bucket is shared by every tenant: an object already there is still hashed from this body (proveExisting),
+    // so only a caller holding the bytes can name the hash in its repo.
+    stored = await storeVerifiedBlob(bucket, hash, size, c.req.raw.body ?? new Blob([]).stream(), undefined, { proveExisting: true });
+  } catch (err) {
+    // Refused bytes (4xx) stored nothing: the reservation is given back. Any other failure may have stored the object
+    // (R2 can commit a multipart upload and still fail the call), so the reservation stays until reconciled.
+    if (token) {
+      if (err instanceof ApiError && err.status < 500) await tenantStub.cancelAbuseStorageWrite(token).catch(() => {});
+      else await tenantStub.failAbuseStorageWrite(token).catch(() => {});
+    }
+    throw err;
+  }
+  if (token) await tenantStub.finishAbuseStorageWrite(token);
+  await cfs.stageUploadedBlob(repo.lineage, hash, size);
+  return c.json({ hash, size, stored: stored === "stored" }, stored === "stored" ? 201 : 200);
+}));
+
 app.post("/v2/repos/:repoId/write", repoRoute("repo:write", async (c, { auth, tenantStub, repo, cfs }) => {
+  const declared = Number(c.req.header("content-length") ?? "0");
+  if (declared > REPO_WRITE_JSON_MAX_BYTES) {
+    await discardRequestBody(c);
+    throw new ApiError(
+      413,
+      "request_too_large",
+      `A JSON write is at most ${REPO_WRITE_JSON_MAX_BYTES} bytes; upload large files with PUT /v2/repos/:repoId/blobs/:hash and write them as {"path", "blob": "<hash>"}`,
+    );
+  }
   const body = (await c.req.json()) as {
     ref?: string;
     expectedCommit?: string;
     holder?: string;
     author?: string;
     message?: string;
-    puts?: Array<{ path: string; content?: string; base64?: string; mode?: number }>;
+    puts?: Array<{ path: string; content?: string; base64?: string; blob?: string; mode?: number }>;
     deletes?: string[];
     moves?: Array<{ from: string; to: string }>;
   };

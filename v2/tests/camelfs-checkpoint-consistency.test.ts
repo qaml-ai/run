@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -295,6 +296,39 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     const check = await t.exec(next.vmId, `printf '%s\\n' '${made.stdout.trim()}' | sha256sum -c --quiet`);
     assert.equal(check.exitCode, 0, `${check.stdout}\n${check.stderr}`);
     await t.camel.close();
+  });
+
+  it("an uploaded blob written while the holder's VM is live reaches it by hash, and a fresh mount reads it", async () => {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "cf-blob-live", initialCreditsUsd: 50 });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    const repo = await camel.repos.create({ name: "cf-blob-live-repo" });
+    const lineage = encodeURIComponent(repo.lineage);
+    const holder = "cf-blob-live-holder";
+    const boot = () => testPost<{ vmId: string }>(`/_test/boot-vm/${lineage}`, { holder, ref: "refs/heads/main" });
+    const exec = (vmId: string, command: string) => testPost<Exec>(`/_test/exec-vm/${lineage}/${encodeURIComponent(vmId)}`, { command });
+    const { vmId } = await boot();
+    // 20 MiB: over the chunk-index size (16 MiB), so the fresh mount below reads it in verified ranges.
+    const data = randomBytes(20 * 1024 * 1024);
+    const hash = createHash("sha256").update(`blob ${data.byteLength}\0`).update(data).digest("hex");
+    const sha = createHash("sha256").update(data).digest("hex");
+    const up = await fetch(`${workerUrl}/v2/repos/${repo.repoId}/blobs/${hash}`, { method: "PUT", headers: { authorization: `Bearer ${apiKey}` }, body: data });
+    assert.equal(up.status, 201, await up.clone().text());
+    const write = await fetch(`${workerUrl}/v2/repos/${repo.repoId}/write`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ holder, message: "seed", puts: [{ path: "seed/data.bin", blob: hash }] }),
+    });
+    assert.equal(write.status, 200, await write.clone().text());
+    const live = await exec(vmId, "sha256sum seed/data.bin");
+    assert.equal(live.stdout.split(" ")[0], sha, `live: ${live.stdout} ${live.stderr}`);
+    // The next checkpoint must not commit the file again (or differently).
+    const touched = await exec(vmId, "echo x > other.txt");
+    assert.deepEqual(touched.commit.filesChanged, ["other.txt"], JSON.stringify(touched.commit));
+    await testPost(`/_test/stop-vm/${lineage}/${encodeURIComponent(vmId)}`, {});
+    const next = await boot();
+    const fresh = await exec(next.vmId, "sha256sum seed/data.bin");
+    assert.equal(fresh.stdout.split(" ")[0], sha, `fresh mount: ${fresh.stdout} ${fresh.stderr}`);
+    await camel.close();
   });
 
   it("refuses a write that would give a file a descendant and keeps the head", async () => {

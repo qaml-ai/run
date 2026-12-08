@@ -301,6 +301,35 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
   - A repo camelRun provisioned for an agent carries `ownerAgentId`: deleting that agent deletes the repo when nothing
     else uses it (see `DELETE /v2/agents/:idOrKey`).
 - `GET /v2/repos/:repoId/files?at=&path=` / `POST /v2/repos/:repoId/write` / `GET /v2/repos/:repoId/ls` / `POST /v2/repos/:repoId/grep` / `POST /v2/repos/:repoId/restore` / `GET /v2/repos/:repoId/history`
+- **Large files.** `POST /v2/repos/:repoId/write` takes its file bytes inline (`content`, `base64`) and is at most
+  32 MiB of JSON (`413 request_too_large`): the write reaches the repo's Durable Object in one RPC, whose serialized
+  arguments Workers caps at 32 MiB. Larger files go up first, one per request, and the write names them:
+  - `PUT /v2/repos/:repoId/blobs/:hash` with the raw bytes as the body and a `Content-Length` header, where `hash` is
+    the file's object hash: lowercase hex SHA-256 of `"blob <size>\0"` followed by the bytes (Git's blob hash, with
+    SHA-256). -> `201 { hash, size, stored: true }`, or `200 { ..., stored: false }` when the bytes were already
+    stored. The bytes stream into R2 and are hashed on the way: neither the Worker nor any RPC holds the file. Bytes
+    that do not hash to `hash` are refused (`422 blob_mismatch`). Every upload sends the whole file, even one camelRun
+    already stores: objects are shared by all tenants, so a repo may name a hash only after its caller proved it has
+    the bytes.
+  - Then `POST /v2/repos/:repoId/write` with `{ "puts": [{ "path": "data/big.bin", "blob": "<hash>", "mode"? }] }`,
+    alongside inline puts, deletes and moves if wanted. A hash never uploaded to this repo (and in none of its
+    trees) is `404 blob_not_uploaded`. When the holder's sandbox is running, its camelfsd fetches the file by hash.
+  - **At most 500 MiB per file** (`413 file_too_large`). That is the request body run.camelai.com's Cloudflare plan
+    accepts (measured: 499 MiB reaches the Worker, 501 MiB is refused at the edge), and it stays under the 512 MiB a
+    sandbox holds and checkpoints for one file (the overlay's writable tmpfs, camelfsd `MaxDeltaFileBytes`), so an
+    uploaded file can be changed in a sandbox and committed again. Uploads count toward the tenant's storage.
+  - Reading: `GET /v2/repos/:repoId/files` answers a file over 32 MiB only in ranges, `offset` and `limit` of at most
+    8 MiB each, read from R2 by range (`413 file_too_large` otherwise); smaller files read whole as before. The answer
+    rides one RPC capped at 32 MiB, so a larger file could never be answered whole. Ranges are always `base64` (a
+    range may split a UTF-8 character), and `binary` describes the whole file.
+  - A write into a running sandbox (`holder` set while it runs) names at most 512 MiB of uploaded files
+    (`413 payload_too_large`): the sandbox's camelfsd fetches each one and writes it into its writable layer, which
+    holds 512 MiB. The repo's ref stays locked while it does (seconds for 100 MiB). Split larger seeds into several
+    writes, or seed without a running sandbox.
+  - The writable layer of a running sandbox is a 512 MiB tmpfs that empties only when the sandbox stops: files
+    written into a live sandbox (by commands or by writes naming its holder) take room there, and past it a write
+    fails with `apply_ops_failed: no space left on device`. Seed large data without `holder` (or before the sandbox
+    starts): a fresh mount reads committed files lazily from R2 and they take no room in that layer.
 
 ### Durable Keyed Agents (`/v2/agents`)
 Any `openrouter/<id>` model can be named, including ids not in `GET /v2/models`. Platform-credit runs bill the cost

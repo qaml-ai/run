@@ -175,7 +175,8 @@ export function chunkIndexingStream(
  * never overwritten, so a caller's word for the hash is never enough: the bytes are hashed as they stream in. Up to
  * one part they are put once verified; larger, they go up as a multipart upload that is completed only after the
  * whole stream verified and aborted otherwise, so no reader ever sees an object under a hash it does not have. An
- * object already there is kept and the body is not read. Throws ApiError 422 `blob_mismatch` on wrong bytes or size.
+ * object already there is kept and the body is not read, unless `proveExisting` asks for the bytes to be verified anyway
+ * (nothing is written then). Throws ApiError 422 `blob_mismatch` on wrong bytes or size.
  */
 export async function storeVerifiedBlob(
   bucket: R2Bucket,
@@ -183,13 +184,15 @@ export async function storeVerifiedBlob(
   size: number,
   body: ReadableStream<Uint8Array>,
   partBytes = VERIFIED_BLOB_PART_BYTES,
+  opts: { proveExisting?: boolean } = {},
 ): Promise<"stored" | "exists"> {
   if (!/^[0-9a-f]{64}$/.test(hash) || !Number.isSafeInteger(size) || size < 0) {
     await body.cancel().catch(() => {});
     throw new ApiError(400, "invalid_request", "an upload names a 64-hex object hash and its size");
   }
   const key = objectKey(hash);
-  if (await bucket.head(key)) {
+  const existing = await bucket.head(key);
+  if (existing && !opts.proveExisting) {
     await body.cancel().catch(() => {});
     return "exists";
   }
@@ -226,6 +229,19 @@ export async function storeVerifiedBlob(
     if (got !== hash) throw mismatch(`the upload hashes to ${got}, not ${hash}`);
   };
   try {
+    if (existing) {
+      // `proveExisting`: the object is already stored (perhaps by another tenant: the bucket is shared), so nothing is
+      // written, but the caller still proves it holds these exact bytes. Only then may its lineage name the hash
+      // (repo blob uploads); a hash alone never grants access to someone else's content.
+      const part = new Uint8Array(Math.min(partBytes, Math.max(1, size)));
+      while (received < size) {
+        const n = await fill(part.subarray(0, Math.min(part.byteLength, size - received)));
+        if (n === 0) break;
+        await hashed.write(part.slice(0, n));
+      }
+      await verify();
+      return "exists";
+    }
     if (size <= partBytes) {
       const data = new Uint8Array(size);
       const n = await fill(data);
