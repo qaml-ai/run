@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import {
   cookieJar, ORIGIN, signUpWithProvider, startOnboardingStack, TURNSTILE_PASS, TURNSTILE_PASS_RESET,
-  TURNSTILE_PASS_SIGNIN, type CookieJar,
+  TURNSTILE_PASS_SIGNIN, registerConsentRequest, teamBrowser, type CookieJar, type Stack,
 } from "./helpers/onboarding.ts";
 
 type Message = { to: string; text: string };
@@ -17,6 +17,35 @@ function mailLink(message: Message | undefined, page: "verify-email" | "reset-pa
   assert.equal(url.origin, ORIGIN);
   assert.ok(new RegExp("^/console/" + page + "/[A-Za-z0-9_-]{43}$").test(url.pathname), "expected the token page");
   return { url, token: url.pathname.split("/").at(-1)! };
+}
+
+// Open consent before reset, so the POST uses a real outstanding CSRF token and cookie.
+async function consentAcrossReset(stack: Stack, jar: CookieJar) {
+  const path = await registerConsentRequest(stack);
+  const before = jar.take(await stack.ingress(path, { headers: { Cookie: jar.header() } }));
+  assert.equal(before.status, 200);
+  const csrf = /name="csrf_token"\s+value="([^"]+)"/.exec(await before.text())?.[1];
+  assert.ok(csrf);
+  const cookie = jar.header();
+  return async (fresh: CookieJar) => {
+    const form = new URLSearchParams(new URL(path, ORIGIN).search);
+    form.set("decision", "allow");
+    form.set("csrf_token", csrf);
+    for (const res of [
+      await stack.ingress(path, { headers: { Cookie: cookie } }),
+      await stack.ingress("/oauth/authorize", { method: "POST", headers: { Origin: ORIGIN, Cookie: cookie,
+        "Content-Type": "application/x-www-form-urlencoded" }, body: form.toString() }),
+    ]) {
+      assert.equal(res.status, 302);
+      assert.equal(new URL(res.headers.get("location")!, ORIGIN).pathname, "/console/sign-in");
+      for (const scope of ["/", "/console"]) {
+        assert.ok(res.headers.getSetCookie().some(c => c.startsWith("cr_console=;") && c.includes("Max-Age=0") && c.split("; ").includes("Path=" + scope)));
+      }
+    }
+    const consent = await stack.ingress(path, { headers: { Cookie: fresh.header() } });
+    assert.equal(consent.status, 200);
+    assert.ok((await consent.text()).includes('name="csrf_token"'));
+  };
 }
 
 test("onboarding: password account verification and recovery through the console", { timeout: 180_000 }, async t => {
@@ -117,10 +146,12 @@ test("onboarding: password account verification and recovery through the console
     const checked = await check.json<{ status: string; email: string; expiresAt: number }>();
     assert.ok(checked.status === "valid" && checked.email === email && checked.expiresAt > Date.now());
     const freshPassword = crypto.randomUUID();
+    const checkConsent = await consentAcrossReset(stack, jar);
     const recovered = await call(recoveryJar, "auth/password/reset", { token: reset.token, password: freshPassword, next: reset.url.searchParams.get("next") });
     assert.equal(recovered.status, 200);
     assert.deepEqual(await recovered.json(), { ok: true, tenant, next });
     assert.ok(recoveryJar.get("cr_console"));
+    await checkConsent(recoveryJar);
     const me = await call(recoveryJar, "v2/me");
     assert.equal(me.status, 200);
     assert.equal((await me.json<{ tenantId: string }>()).tenantId, tenant);
@@ -149,6 +180,160 @@ test("onboarding: password account verification and recovery through the console
         await mailbox("deliver");
       }
       await waitForMail();
+    }
+  });
+  assert.equal(stack.unexpectedOutbound.length, 0);
+});
+
+test("onboarding: invited password accounts verify and recover through real email and browser sessions", { timeout: 180_000 }, async t => {
+  const stack = await startOnboardingStack(t, { fakeEmail: true, vars: {
+    TEAMS_ENABLED: "true", SIGNUP_IP_LIMIT: "10", SIGNIN_ACCOUNT_LIMIT: "1",
+  } });
+  const owner = teamBrowser(stack);
+  const teamName = "Research";
+  const inviterName = "Avery";
+  const signup = await owner.password("signup", "owner.mail@example.org", { name: inviterName });
+  assert.equal(signup.status, 201);
+  const { tenant: teamId } = await signup.json<{ tenant: string }>();
+  assert.equal((await owner.call("/console/v2/team", { name: teamName }, "PATCH")).status, 200);
+
+  const mail = async (email: string, page: "verify-email" | "reset-password") => {
+    const end = Date.now() + 8000;
+    for (;;) {
+      const res = await stack.admin("/_onboarding/email");
+      assert.equal(res.status, 200);
+      const { messages } = await res.json<Mailbox>();
+      const message = messages.find(m => m.to === email && m.text.includes("/console/" + page + "/"));
+      if (message) return { ...mailLink(message, page), text: message.text };
+      assert.ok(Date.now() < end, "expected an account email");
+      await delay(30);
+    }
+  };
+  const invitedSignup = async (email: string) => {
+    const browser = teamBrowser(stack);
+    const { token } = await owner.invite(email);
+    const password = crypto.randomUUID();
+    const res = await browser.password("signup", email, { teamInvite: token, password });
+    assert.equal(res.status, 201);
+    const result = await res.json<{ pendingVerification: boolean; accountId?: string }>();
+    assert.ok(result.pendingVerification && !("accountId" in result));
+    assert.ok(!browser.jar.get("cr_console") && browser.jar.get("cr_invite_signup"));
+    const verification = await mail(email, "verify-email");
+    assert.ok(verification.text.includes(teamName) && verification.text.includes(inviterName));
+    return { browser, password, verification };
+  };
+  type Browser = ReturnType<typeof teamBrowser>;
+  const verify = async (browser: Browser, token: string, password?: string) =>
+    browser.call("/console/auth/email/verify", { token, password });
+  const joined = async (res: Response, browser: Browser) => {
+    assert.equal(res.status, 200);
+    const data = await res.json<{ signedIn: boolean; status: string; joined: { teamId: string; teamName: string };
+      next: string; invite: { teamName: string; inviterName: string } }>();
+    assert.equal(data.status, "verified");
+    assert.ok(data.signedIn && data.joined.teamId === teamId && data.joined.teamName === teamName);
+    assert.deepEqual(data.invite, { teamName, inviterName });
+    assert.equal(data.next, "/console/?joined=" + teamId);
+    assert.ok(browser.jar.get("cr_console") && !browser.jar.get("cr_invite_signup"));
+    const me = await browser.call("/console/v2/me");
+    assert.equal(me.status, 200);
+    const profile = await me.json<{ accountId: string; tenantId: string }>();
+    assert.ok(profile.accountId && profile.tenantId === teamId);
+  };
+  const requiresPassword = async (browser: Browser, email: string, verification: Awaited<ReturnType<typeof mail>>) => {
+    assert.equal((await browser.call(verification.url.pathname)).status, 200);
+    const res = await verify(browser, verification.token);
+    assert.equal(res.status, 200);
+    const result = await res.json<{ status: string; signedIn: boolean; sameAccount: boolean; email: string; invite: unknown }>();
+    assert.ok(result.status === "sign_in_required" && result.email === email && !result.signedIn && !result.sameAccount);
+    assert.deepEqual(result.invite, { teamName, inviterName });
+    assert.ok(!browser.jar.get("cr_console"));
+  };
+  const refusedSignIn = async (browser: Browser, email: string, password: string) => {
+    const res = await browser.password("password", email, { password });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json<{ error: { code: string } }>()).error.code, "team_invite_email_unverified");
+    assert.ok(!browser.jar.get("cr_console"));
+  };
+  const reset = async (browser: Browser, email: string, password: string) => {
+    const forgot = await browser.call("/console/auth/password/forgot", { email, turnstileToken: TURNSTILE_PASS_RESET });
+    assert.equal(forgot.status, 202);
+    const { token } = await mail(email, "reset-password");
+    const res = await browser.call("/console/auth/password/reset", { token, password, next: "/console/account" });
+    assert.equal(res.status, 200);
+    assert.ok(browser.jar.get("cr_console"));
+    return res.json<{ ok: boolean; tenant: string; next: string }>();
+  };
+
+  await t.test("the signup browser can verify and join", async () => {
+    const { browser, verification } = await invitedSignup("signup.browser@example.org");
+    assert.equal((await browser.call(verification.url.pathname)).status, 200);
+    await joined(await verify(browser, verification.token), browser);
+  });
+
+  await t.test("a second browser needs the password, with the sign-in failure limit", async () => {
+    const email = "second.browser@example.org";
+    const { password, browser, verification } = await invitedSignup(email);
+    const other = teamBrowser(stack);
+    await requiresPassword(other, email, verification);
+    await refusedSignIn(browser, email, password);
+    const wrong = await verify(other, verification.token, crypto.randomUUID());
+    assert.equal(wrong.status, 401);
+    assert.deepEqual(await wrong.json(), { error: { code: "unauthorized", message: "Wrong password" } });
+    const limited = await verify(other, verification.token, "x".repeat(257));
+    assert.equal(limited.status, 429);
+    const { error } = await limited.json<{ error: { code: string; retryAfterSeconds: number } }>();
+    assert.ok(error.code === "auth_rate_limited" && error.retryAfterSeconds > 0);
+    await joined(await verify(other, verification.token, password), other);
+  });
+
+  await t.test("the mailbox owner can replace the signup password and join from a fresh browser", async () => {
+    const email = "recover.invite@example.org";
+    const signup = await invitedSignup(email);
+    const recovery = teamBrowser(stack);
+    await requiresPassword(recovery, email, signup.verification);
+    await refusedSignIn(signup.browser, email, signup.password);
+    const fresh = crypto.randomUUID();
+    const recovered = await reset(recovery, email, fresh);
+    assert.deepEqual(recovered, { ok: true, tenant: teamId, next: "/console/?joined=" + teamId });
+    assert.equal((await recovery.call("/console/v2/me")).status, 200);
+    assert.equal((await signup.browser.password("password", email, { password: signup.password })).status, 401);
+    assert.ok(!signup.browser.jar.get("cr_console"));
+    assert.equal((await signup.browser.call("/console/v2/me")).status, 401);
+    assert.equal((await teamBrowser(stack).password("password", email, { password: fresh })).status, 200);
+  });
+
+  await t.test("reset ends both team sessions and their pending consent, preserving the other member", async () => {
+    const email = "two.teams@example.org";
+    const { browser: first, password, verification } = await invitedSignup(email);
+    await joined(await verify(first, verification.token), first);
+    const secondOwner = teamBrowser(stack);
+    assert.equal((await secondOwner.password("signup", "second.owner@example.org")).status, 201);
+    const second = teamBrowser(stack);
+    assert.equal((await second.password("password", email, { password })).status, 200);
+    const { token } = await secondOwner.invite(email);
+    assert.equal((await second.call("/console/auth/invites/" + token + "/accept", {})).status, 200);
+    const currentTeam = async (browser: Browser) => {
+      const res = await browser.call("/console/v2/me");
+      assert.equal(res.status, 200);
+      return (await res.json<{ tenantId: string }>()).tenantId;
+    };
+    const secondId = await currentTeam(secondOwner);
+    assert.notEqual(teamId, secondId);
+    assert.equal(await currentTeam(first), teamId);
+    assert.equal(await currentTeam(second), secondId);
+    const checkConsent = await consentAcrossReset(stack, second.jar);
+    const recovery = teamBrowser(stack);
+    const recovered = await reset(recovery, email, crypto.randomUUID());
+    assert.deepEqual(recovered, { ok: true, tenant: secondId, next: "/console/account" });
+    await checkConsent(recovery.jar);
+    assert.equal(await currentTeam(owner), teamId);
+    assert.equal(await currentTeam(secondOwner), secondId);
+    assert.equal(await currentTeam(recovery), secondId);
+    for (const old of [first, second]) {
+      assert.equal((await old.call("/console/v2/team")).status, 401);
+      const res = await old.call("/console/v2/me");
+      assert.equal(res.status, 401);
+      assert.ok(!old.jar.get("cr_console"));
     }
   });
   assert.equal(stack.unexpectedOutbound.length, 0);

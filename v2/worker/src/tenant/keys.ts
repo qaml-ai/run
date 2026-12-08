@@ -171,6 +171,11 @@ export function getMemberMirror(t: Tenant, accountId: string): MemberRevision | 
   return row && { accountId, role: row.role, rev: row.rev };
 }
 
+function insertMemberKey(t: Tenant, accountId: string, scopes: string, key: Awaited<ReturnType<typeof mintTenantApiKey>>) {
+  t.ctx.storage.sql.exec(`INSERT INTO api_keys (id, name, prefix, key_hash, scopes_json, created_at, account_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`, key.id, CONSOLE_MEMBER_KEY_NAME, key.prefix, key.keyHash, scopes, Date.now(), accountId);
+}
+
 export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRevision, revokeKeysRev = 0, cutoffs?: OAuthCutoffs) {
   const tenantId = requireProfile(t).id;
   const sql = t.ctx.storage.sql;
@@ -212,8 +217,7 @@ export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRev
         if (!candidate || !candidateSealed) throw new Error("Missing candidate console key");
         keyId = candidate.id;
         sealed = candidateSealed;
-        sql.exec(`INSERT INTO api_keys (id, name, prefix, key_hash, scopes_json, created_at, account_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?)`, keyId, CONSOLE_MEMBER_KEY_NAME, candidate.prefix, candidate.keyHash, scopes, Date.now(), accountId);
+        insertMemberKey(t, accountId, scopes, candidate);
       }
     }
     sql.exec(`INSERT INTO team_members (account_id, role, rev, key_id, key_sealed, updated_at) VALUES (?, ?, ?, ?, ?, ?)
@@ -222,6 +226,30 @@ export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRev
     return { status: "applied" as const, rev, sealed };
   });
   return { status: result.status, rev: result.rev, apiKey: result.sealed ? await openSecret(result.sealed, vaultSecret(t.env)) : null };
+}
+
+export async function rotateMemberKey(t: Tenant, accountId: string, notBefore: number) {
+  const profile = readProfileOrNull(t);
+  if (!profile) return false;
+  const sql = t.ctx.storage.sql;
+  const marker = `member_key_rotated:${accountId}`;
+  const needsRotation = () => {
+    const row = mirrorRow(t, accountId);
+    if (!row?.keyId || row.role === "removed") return null;
+    const last = sql.exec<{ v: string }>("SELECT v FROM tenant_kv WHERE k=?", marker).toArray()[0];
+    return last && Number(last.v) >= notBefore ? null : row;
+  };
+  if (!needsRotation()) return false;
+  const key = await mintTenantApiKey(profile.id);
+  const sealed = await sealSecret(key.token, vaultSecret(t.env));
+  return t.ctx.storage.transactionSync(() => {
+    const row = needsRotation();
+    if (!row?.keyId || !sql.exec("DELETE FROM api_keys WHERE id=? AND account_id=?", row.keyId, accountId).rowsWritten) return false;
+    insertMemberKey(t, accountId, JSON.stringify([row.role === "admin" ? "*" : "member"]), key);
+    sql.exec("UPDATE team_members SET key_id=?, key_sealed=? WHERE account_id=?", key.id, sealed, accountId);
+    sql.exec("INSERT OR REPLACE INTO tenant_kv (k,v) VALUES (?,?)", marker, String(notBefore));
+    return true;
+  });
 }
 
 /** A dedicated object per tenant serializes signups and rotations while both the account

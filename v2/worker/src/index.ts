@@ -135,7 +135,7 @@ import { concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
 import type { ConsoleAccountInput } from "./tenant/accounts.ts";
 import { inviteErrorPath, isTeamInviteError } from "../../shared/team-invites.ts";
-import { acceptPendingInviteOnVerified, acceptTeamInvite, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams, memberSession, teamInviteToken } from "./console-teams.ts";
+import { acceptPendingInviteOnVerified, acceptTeamInvite, assertSessionCurrent, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams, memberSession, teamInviteToken } from "./console-teams.ts";
 import { storeIssuedKey, teamRpc, teamsEnabled } from "./teams.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
@@ -2396,6 +2396,7 @@ async function ensureTenantConsoleKey(
   existingSealedKey: string | null,
   credits: { initialStarterCreditUsd?: number; initialInfraCreditUsd?: number } = {},
 ): Promise<{ apiKey: string; sealedConsoleKey: string; rotated: boolean }> {
+  if (!tenantId) throw apiError("missing_tenant", "Missing tenant identifier");
   const tenantStub = getTenantStub(env, tenantId);
   if (existingSealedKey) {
     const apiKey = await openSecret(existingSealedKey, vaultSecret(env));
@@ -2438,8 +2439,9 @@ export type AccountEmailRouteHelpers = {
   consoleAuthContext: typeof consoleAuthContext;
   normalizeConsoleEmail: typeof normalizeConsoleEmail;
   ensureTenantConsoleKey: typeof ensureTenantConsoleKey;
+  finishTeamSignIn: typeof finishTeamSignIn;
 };
-registerAccountEmailRoutes(app, { adminRoute, readOptionalJson, consoleAuthContext, normalizeConsoleEmail, ensureTenantConsoleKey });
+registerAccountEmailRoutes(app, { adminRoute, readOptionalJson, consoleAuthContext, normalizeConsoleEmail, ensureTenantConsoleKey, finishTeamSignIn });
 
 app.post("/v2/admin/console/auth-config", adminRoute(async (c) => {
   return c.json({
@@ -2464,9 +2466,10 @@ app.post("/v2/admin/console/invite-status", adminRoute(async c => {
 
 app.post("/v2/admin/console/invite-accept", adminRoute(async c => {
   if (!teamsEnabled(c.env)) return c.notFound();
-  const { accountId, token } = await readOptionalJson(c);
+  const { accountId, token, issuedAt } = await readOptionalJson(c);
   if (typeof accountId !== "string" || !accountId) throw apiError("unauthorized", "Sign in to accept an invite");
   if (typeof token !== "string") throw apiError("team_invite_not_found", "Invite not found");
+  await assertSessionCurrent(c.env, accountId, issuedAt);
   return c.json(await acceptTeamInvite(c.env, token, accountId, "session"));
 }));
 
@@ -2661,7 +2664,7 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   };
   const updateAbuse = !existing || (email && body.emailVerified === true);
   const abuseIdentity = { kind: "self_serve", email, verified: body.emailVerified === true, provider, existingOnly: Boolean(existing) } as const;
-  if (!enabled && updateAbuse) await getTenantStub(c.env, tenantId).configureAbuseIdentity(abuseIdentity);
+  if (!enabled && tenantId && updateAbuse) await getTenantStub(c.env, tenantId).configureAbuseIdentity(abuseIdentity);
   const saved = enabled ? await teamRpc(() => accountsStub.saveTeamSignIn(accountInput)) : await accountsStub.saveConsoleAccount(accountInput);
   if (enabled && saved.tenantId && updateAbuse) await getTenantStub(c.env, saved.tenantId).configureAbuseIdentity(abuseIdentity);
   const teamSession = enabled ? await finishTeamSignIn(c, saved, { provider, email, oauthMigrationKeys, teamInvite, signupSource,
@@ -2783,6 +2786,9 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
     const result = await invitedSignup(c.env, teamInvite, { tenantId: "", identityKeys: [`email:${email}`], email,
       login: email, name, passwordHash: hash, passwordSalt: salt }, "password");
     stage.claimed = true;
+    if ("pendingVerification" in result) {
+      queueSignupVerification(c.executionCtx, c.env, context.hostname || new URL(c.req.url).hostname, result.accountId, email);
+    }
     return c.json(result, 201);
   }
 

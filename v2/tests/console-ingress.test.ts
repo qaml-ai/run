@@ -933,7 +933,7 @@ test("account email at the console ingress", async t => {
   const cookie = async (provider: "password" | "google" | "github") => "cr_console=" + await sealConsoleSession(
     { ...person, provider, exp: Date.now() + 60_000 }, SESSION_SECRET);
   const signedIn = await cookie("password");
-  const forged = { tenantId: "other", apiKey: "other", accountId: "other", provider: "google", authContext: {} };
+  const forged = { tenantId: "other", apiKey: "other", accountId: "other", signupAccountId: "other", provider: "google", authContext: {} };
   const calls: { path: string; body: Record<string, unknown> }[] = [];
   let answer: unknown;
   let status = 200;
@@ -1004,19 +1004,45 @@ test("account email at the console ingress", async t => {
     const teamName = "Invited team";
     const member = { tenantId: teamId, accountId: person.accountId, apiKey: "cr_live_member.fixture", email: person.email, login: "member", name: "Member" };
     const verified = { status: "verified", email: person.email, signedIn: false, sameAccount: false };
+    const invite = { teamName, inviterName: "Inviter" };
+    status = 201;
+    answer = { next: "/console/invite/fixture", pendingVerification: true, accountId: person.accountId };
+    const signup = await auth("signup", { teamInvite: "fixture" });
+    assert.equal(signup.status, 201);
+    assert.deepEqual(await signup.json(), { next: "/console/invite/fixture", pendingVerification: true });
+    const cookies = getSetCookies(signup);
+    const binding = cookies.find(c => c.startsWith("cr_invite_signup="));
+    assert.ok(binding && ["HttpOnly", "Secure", "SameSite=Lax", "Path=/console/auth", "Max-Age=86400"].every(attr => binding.split("; ").includes(attr)));
+    assert.ok(!binding.includes(person.accountId));
+    assert.ok(cookies.every(c => !c.startsWith("cr_console=") || c.startsWith("cr_console=;")));
     status = 200;
+    answer = { status: "sign_in_required", signedIn: false, sameAccount: false, email: person.email, invite };
+    const needsPassword = await auth("email/verify", { token, signupAccountId: person.accountId }, "cr_invite_signup=tampered");
+    assert.ok(isDeepStrictEqual(await needsPassword.json(), answer));
+    assert.equal(calls.at(-1)!.body.signupAccountId, undefined);
+    // Both cookie formats use the same encryption key. The type and the sealed expiry are part of the proof.
+    for (const claims of [{ type: "invite_signup", exp: Date.now() - 1 }, { type: "oauth_signup", exp: Date.now() + 10000 }]) {
+      const wrongCookie = await sealConsoleSession({ ...person, ...claims }, SESSION_SECRET);
+      await auth("email/verify", { token }, "cr_invite_signup=" + wrongCookie);
+      assert.equal(calls.at(-1)!.body.signupAccountId, undefined);
+    }
+    const password = crypto.randomUUID();
     answer = { ...verified, joined: { teamId, teamName, session: member } };
-    const res = await auth("email/verify", { token });
+    const res = await auth("email/verify", { token, password, signupAccountId: "different" }, binding.split(";")[0]);
     assert.equal(res.status, 200);
+    assert.ok(isDeepStrictEqual(calls.at(-1)!.body, { token, password, signupAccountId: person.accountId, authContext }));
+    assert.ok(getSetCookies(res).some(c => c.startsWith("cr_invite_signup=;") && c.includes("Max-Age=0") && c.includes("Path=/console/auth")));
     assert.ok(isDeepStrictEqual(await res.json(), { ...verified, signedIn: true, joined: { teamId, teamName }, next: "/console/?joined=" + teamId }));
     const sealed = cookiePair(getSetCookies(res), "cr_console").slice("cr_console=".length);
     const session = await openConsoleSession(sealed, SESSION_SECRET);
     assert.ok(session?.apiKey === member.apiKey && session.tenantId === teamId && session.accountId === member.accountId);
     assert.ok(session.email === member.email && session.login === member.login && session.name === member.name);
-    answer = { ...verified, inviteError: "expired" };
-    const expired = await auth("email/verify", { token });
-    assert.equal(expired.headers.get("set-cookie"), null);
-    assert.deepEqual(await expired.json(), answer);
+    for (const inviteError of ["expired", "team_full", "team_membership_limit", "unavailable"]) {
+      answer = { ...verified, invite, inviteError };
+      const refused = await auth("email/verify", { token });
+      assert.equal(refused.headers.get("set-cookie"), null);
+      assert.ok(isDeepStrictEqual(await refused.json(), answer));
+    }
   });
 
   await t.test("all mutations require the console header, same origin and a configured backend", async () => {
@@ -1033,6 +1059,7 @@ test("account email at the console ingress", async t => {
   await t.test("propagates Worker errors and retry times", async () => {
     for (const [path, code, http] of [
       ["email", "account_not_found", 404], ["email/verify", "account_email_unavailable", 503],
+      ["email/verify", "unauthorized", 401], ["email/verify", "auth_rate_limited", 429],
       ["email/verify/resend", "email_already_verified", 409], ["email/verify/resend", "auth_rate_limited", 429],
       ["password/forgot", "turnstile_failed", 403], ["password/forgot", "invalid_email", 400],
       ["password/reset/check", "account_email_unavailable", 503], ["password/reset", "invalid_password", 400],
@@ -1049,14 +1076,15 @@ test("account email at the console ingress", async t => {
 
   await t.test("reset issues the password session and resolves the return destination", async () => {
     status = 200;
-    answer = { ...person, login: person.email, name: "Person" };
     const password = crypto.randomUUID();
     const consent = "/oauth/authorize?client_id=test";
     const pending = (await pendingAuthorizeCookie(consent, env, new URL(origin)))!.split(";")[0];
-    for (const [next, session, expectedNext] of [
+    for (const [next, session, expectedNext, joinedTeamId] of [
       ["/console/settings", "", "/console/settings"], ["https://outside.test", "", "/console/"],
-      ["/console/settings", pending, consent],
+      ["/console/settings", pending, consent], ["/console/settings", "", "/console/?joined=" + person.tenantId, person.tenantId],
+      ["/console/settings", pending, consent, person.tenantId],
     ] as const) {
+      answer = { ...person, login: person.email, name: "Person", joinedTeamId };
       const res = await auth("password/reset", { token, password, next, ...forged }, session);
       assert.equal(res.status, 200);
       assert.deepEqual(await res.json(), { ok: true, tenant: person.tenantId, next: expectedNext });
@@ -1066,10 +1094,17 @@ test("account email at the console ingress", async t => {
       const cookies = getSetCookies(res);
       const value = cookiePair(cookies, "cr_console").slice("cr_console=".length);
       const opened = await openConsoleSession(value, SESSION_SECRET);
-      assert.ok(opened?.apiKey === person.apiKey && opened.provider === "password" && opened.tenantId === person.tenantId);
+      assert.ok(opened?.apiKey === person.apiKey && opened.provider === "password" && opened.tenantId === person.tenantId && opened.accountId === person.accountId);
       assert.ok(cookies.some(c => c.startsWith("cr_console=") && c.includes("HttpOnly") && c.includes("SameSite=Lax") && c.includes("Secure")));
       assert.ok(cookies.some(c => c.startsWith("cr_oauth_pending=") && c.includes("Max-Age=0")));
+      assert.ok(cookies.some(c => c.startsWith("cr_invite_signup=;") && c.includes("Max-Age=0")));
     }
+    const invite = { teamName: "Invited team", inviterName: "Inviter" };
+    answer = { signedIn: false, inviteError: "unavailable", email: person.email, invite };
+    const noSession = await auth("password/reset", { token, password });
+    assert.equal(noSession.status, 200);
+    assert.deepEqual(await noSession.json(), { ok: true, signedIn: false, inviteError: "unavailable", invite });
+    assert.equal(noSession.headers.get("set-cookie"), null);
   });
 
   await t.test("verification and reset links serve the private shell signed in or out", async () => {

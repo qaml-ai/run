@@ -335,19 +335,25 @@ export async function createAccountFromEmailInvite(t: Tenant, token: string, inp
 }
 
 // Resolve the current invite by ID so a resend keeps the pending signup attached to the new link.
-function pendingInvite(t: Tenant, accountId: string) {
+export function pendingInvite(t: Tenant, accountId: string, clearEnded = false) {
   const sql = t.ctx.storage.sql;
   const id = sql.exec<{ id: string | null }>("SELECT pending_invite_id AS id FROM console_accounts WHERE id=?", accountId).toArray()[0]?.id;
   if (!id) return { status: "none" as const };
   const row = sql.exec<InviteRow>(`${inviteSelect} WHERE i.id=?`, id).toArray()[0];
   if (row?.status === "pending" && row.expires_at > Date.now()) return { status: "pending", row } as const;
-  sql.exec("UPDATE console_accounts SET pending_invite_id=NULL WHERE id=?", accountId);
+  if (clearEnded) sql.exec("UPDATE console_accounts SET pending_invite_id=NULL WHERE id=?", accountId);
   return { status: row?.status === "pending" ? "expired" : row?.status ?? "not_found" } as const;
+}
+
+export function pendingAccountEmailInvite(t: Tenant, accountId: string) {
+  ensureConsoleAccountTables(t);
+  const invite = pendingInvite(t, accountId);
+  return invite.status === "pending" ? { tenantId: invite.row.tenant_id, inviterName: invite.row.inviter_name } : null;
 }
 
 export async function pendingPasswordInviteToken(t: Tenant, accountId: string) {
   ensureConsoleAccountTables(t);
-  const pending = pendingInvite(t, accountId);
+  const pending = pendingInvite(t, accountId, true);
   if (pending.status !== "pending" || listMemberships(t, accountId).length) return null;
   return openSecretBound(pending.row.token_sealed, vaultSecret(t.env), pending.row.id);
 }
@@ -355,7 +361,7 @@ export async function pendingPasswordInviteToken(t: Tenant, accountId: string) {
 export async function acceptPendingInviteOnVerified(t: Tenant, accountId: string) {
   ensureConsoleAccountTables(t);
   const result = t.ctx.storage.transactionSync(() => {
-    const pending = pendingInvite(t, accountId);
+    const pending = pendingInvite(t, accountId, true);
     if (pending.status !== "pending") return { status: pending.status };
     if (!inviteOwnership(t, accountId, pending.row.email_norm)?.verified) return { status: "unverified" as const };
     const { tenantId, role, rev } = acceptInviteSync(t, pending.row, accountId);

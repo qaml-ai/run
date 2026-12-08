@@ -1,6 +1,6 @@
 // TenantDO profile and settings, the first API run, v1 migration, scan-login and console accounts.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
-import { ensureAccountEmailTables, passwordEmailVerified, verifiedPasswordLink } from "./account-email.ts";
+import { ensureAccountEmailTables, lookupAddress } from "./account-email.ts";
 import type { Tenant } from "./context.ts";
 import { createConsoleSessionCookie, type ConsoleProvider } from "../../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../../shared/scan-login.ts";
@@ -723,6 +723,29 @@ export function accountEmailProofs(t: Tenant, accountId: string) {
   const emailNorm = account.email?.trim().toLowerCase();
   if (account.password && emailNorm && account.email_verified === emailNorm) verified.add(emailNorm);
   return { email: account.email, name: account.name, password: !!account.password, emailNorm, verified };
+}
+
+export function accountAddressVerified(t: Tenant, accountId: string): boolean {
+  const proofs = accountEmailProofs(t, accountId);
+  return !!proofs?.emailNorm && proofs.verified.has(proofs.emailNorm);
+}
+
+function passwordEmailVerified(account: NonNullable<ReturnType<typeof readConsoleAccountById>>, providerProof: readonly string[]) {
+  const proof = account.emailVerified;
+  return !!proof && account.email?.trim().toLowerCase() === proof && providerProof.includes(proof);
+}
+
+// Provider IDs and existing OAuth aliases resolve before this address fallback.
+function verifiedPasswordLink(t: Tenant, input: { rejectPasswordLink?: boolean; identityKeys: string[]; verifiedEmails?: string[] }) {
+  if (!input.rejectPasswordLink || !input.identityKeys.some(key => /^(github|google):/.test(key))) return null;
+  const verifiedEmails = input.verifiedEmails ?? [];
+  for (const email of verifiedEmails) {
+    const match = lookupAddress(t, email);
+    if (match.kind !== "password" || !match.verified) continue;
+    const account = readConsoleAccountById(t, match.accountId);
+    if (account && passwordEmailVerified(account, verifiedEmails)) return account;
+  }
+  return null;
 }
 
 export function assertConsoleOAuthLink(t: Tenant, account: NonNullable<ReturnType<typeof readConsoleAccountById>>, keys: string[], verifiedEmails: string[] = []): void {

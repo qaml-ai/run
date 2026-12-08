@@ -2,25 +2,26 @@ import { consoleEmailNext } from "../shared/account-email.ts";
 import { createConsoleSessionCookie, type SessionPayload } from "../shared/console-session.ts";
 import type { ConsoleEnv, AccountEmailHelpers } from "./console.ts";
 
-type PasswordAccount = Pick<SessionPayload, "apiKey" | "accountId" | "email" | "login" | "name"> & { tenantId: string };
+type PasswordAccount = Pick<SessionPayload, "apiKey" | "accountId" | "email" | "login" | "name"> & {
+  tenantId: string;
+  /** After a reset: when it ended other sessions. This browser's session counts from then at the earliest. */
+  sessionsNotBefore?: number;
+};
 type SignInHeaders = AccountEmailHelpers["signedInHeaders"];
 
 async function passwordHeaders(env: ConsoleEnv, url: URL, account: PasswordAccount, signedInHeaders: SignInHeaders) {
-  const { tenantId, accountId, apiKey, email, login, name } = account;
+  const { tenantId, accountId, apiKey, email, login, name, sessionsNotBefore } = account;
+  const iat = Math.max(Date.now(), typeof sessionsNotBefore === "number" ? sessionsNotBefore : 0);
   const cookie = await createConsoleSessionCookie(
-    { tenantId, accountId, apiKey, email, login: login ?? email, name, provider: "password" }, env.CONSOLE_SESSION_SECRET!, url,
+    { tenantId, accountId, apiKey, email, login: login ?? email, name, provider: "password", iat }, env.CONSOLE_SESSION_SECRET!, url,
   );
   return signedInHeaders(cookie, url);
 }
 
-export async function passwordSignedIn(env: ConsoleEnv, url: URL, account: PasswordAccount, next: string | undefined, signedInHeaders: SignInHeaders) {
-  const headers = await passwordHeaders(env, url, account, signedInHeaders);
-  return Response.json({ ok: true, tenant: account.tenantId, ...(next ? { next } : {}) }, { headers });
-}
-
+type Invite = { teamName: string; inviterName: string | null };
 type Verification = {
   status: string; email?: string; signedIn: boolean; sameAccount: boolean; inviteError?: string;
-  invite?: { teamName: string; inviterName: string | null };
+  invite?: Invite;
   joined?: { teamId: string; teamName: string; session: PasswordAccount };
 };
 
@@ -71,12 +72,27 @@ export async function handleAccountEmail(request: Request, url: URL, env: Consol
   if (route === "reset") payload.password = body?.password;
   const path = `/v2/admin/console/account-email/${route}`;
   if (route === "reset") {
-    const result = await h.callV2AdminAccount<PasswordAccount>(env, url.origin, path, payload);
+    type Reset = (PasswordAccount & { joinedTeamId?: string }) |
+      { apiKey?: undefined; signedIn: false; inviteError: string; invite?: Invite };
+    const result = await h.callV2AdminAccount<Reset>(env, url.origin, path, payload);
     if (!result.ok) return h.jsonError(result.status, result.code, result.message, { retryAfterSeconds: result.retryAfterSeconds });
+    const account = result.data;
+    if (account.apiKey === undefined) {
+      const { inviteError, invite } = account;
+      return Response.json({ ok: true, signedIn: false, inviteError, ...(invite && { invite: { teamName: invite.teamName, inviterName: invite.inviterName } }) }, { headers });
+    }
+    if (!account.apiKey || !account.tenantId || (account.joinedTeamId && (!account.accountId || account.joinedTeamId !== account.tenantId))) {
+      return h.jsonError(503, "account_email_unavailable", "invalid_session");
+    }
     const pending = await h.pendingAuthorize(request, env.CONSOLE_SESSION_SECRET!);
-    return passwordSignedIn(env, url, result.data, pending ?? next ?? "/console/", h.signedInHeaders);
+    const destination = pending ?? (account.joinedTeamId ? "/console/?joined=" + encodeURIComponent(account.joinedTeamId) : next ?? "/console/");
+    const sessionHeaders = await passwordHeaders(env, url, account, h.signedInHeaders);
+    sessionHeaders.append("Set-Cookie", h.clearInviteSignup(url));
+    return Response.json({ ok: true, tenant: account.tenantId, next: destination }, { headers: sessionHeaders });
   }
   if (route === "verify") {
+    payload.signupAccountId = await h.readInviteSignup(request, env.CONSOLE_SESSION_SECRET!);
+    if (typeof body?.password === "string") payload.password = body.password;
     const result = await h.callV2AdminAccount<Verification>(env, url.origin, path, payload);
     if (!result.ok) return h.jsonError(result.status, result.code, result.message, { retryAfterSeconds: result.retryAfterSeconds });
     const { status, email, signedIn, sameAccount, inviteError, invite, joined } = result.data;
@@ -85,8 +101,9 @@ export async function handleAccountEmail(request: Request, url: URL, env: Consol
     if (!joined) return Response.json(verified, { headers });
     // A member session from invite acceptance stays inside the encrypted cookie.
     const { teamId, teamName, session: member } = joined;
-    if (!member?.apiKey || member.tenantId !== teamId) return h.jsonError(503, "account_email_unavailable", "invalid_member_session");
+    if (!member?.apiKey || !member.accountId || member.tenantId !== teamId) return h.jsonError(503, "account_email_unavailable", "invalid_member_session");
     const memberHeaders = await passwordHeaders(env, url, { ...member, email: member.email ?? email }, h.signedInHeaders);
+    memberHeaders.append("Set-Cookie", h.clearInviteSignup(url));
     return Response.json({ ...verified, signedIn: true, joined: { teamId, teamName }, next: "/console/?joined=" + encodeURIComponent(teamId) }, { headers: memberHeaders });
   }
   const result = await h.callV2AdminAccount(env, url.origin, path, payload);

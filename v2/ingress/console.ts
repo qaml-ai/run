@@ -181,6 +181,20 @@ function sealOAuthSignup(context: OAuthSignupContext, secret: string): Promise<s
   return sealCookieJson(context, secret);
 }
 
+const inviteSignupCookie = "cr_invite_signup";
+const inviteSignupSeconds = 24 * 60 * 60;
+
+function clearInviteSignup(url: URL) {
+  return buildCookie(inviteSignupCookie, "", url, 0, "/console/auth");
+}
+
+async function readInviteSignup(request: Request, secret: string) {
+  const raw = parseCookies(request.headers.get("cookie"))[inviteSignupCookie];
+  const data = await openCookieJson<{ type: string; accountId: string; exp: number }>(raw, secret);
+  return data?.type === "invite_signup" && typeof data.accountId === "string" && data.accountId &&
+    typeof data.exp === "number" && data.exp > Date.now() ? data.accountId : undefined;
+}
+
 async function openOAuthSignup(raw: string | undefined, secret: string, provider: "github" | "google"): Promise<OAuthSignupContext | null> {
   const context = await openCookieJson<OAuthSignupContext>(raw, secret);
   if (!context || context.type !== "oauth_signup" || context.provider !== provider || context.exp <= Date.now()) return null;
@@ -579,8 +593,14 @@ async function replaceSession(env: ConsoleEnv, url: URL, session: SessionPayload
   if (!member?.apiKey || !member.accountId || !member.tenantId || (session.accountId && member.accountId !== session.accountId)) {
     return jsonError(503, "do_update_pending", "Session upgrade is temporarily unavailable");
   }
-  const updated = { ...session, apiKey: member.apiKey, accountId: member.accountId, tenantId: member.tenantId };
+  // Same sign-in, another team: the session keeps its sign-in time, so a later password reset still ends it.
+  const updated = { ...session, apiKey: member.apiKey, accountId: member.accountId, tenantId: member.tenantId, iat: issuedAt(session) };
   return { session: updated, cookie: await createConsoleSessionCookie(updated, env.CONSOLE_SESSION_SECRET!, url) };
+}
+
+/** When the browser signed in: routes that act on the account ID alone refuse sessions from before a password reset. */
+function issuedAt(session: SessionPayload) {
+  return session.iat ?? 0;
 }
 
 export async function loadConsoleSession(request: Request, env: ConsoleEnv): Promise<LoadedSession | Response> {
@@ -589,7 +609,8 @@ export async function loadConsoleSession(request: Request, env: ConsoleEnv): Pro
   if (!session || session.accountId || tenantId?.startsWith("tnt_scan_")) return { session };
   const url = new URL(request.url);
   if (!env.ADMIN_SECRET || (teamsOffUntil.get(url.origin) ?? 0) > Date.now()) return { session };
-  const result = await callV2AdminAccount<MemberSession>(env, url.origin, sessionPath, { ...session, tenantId, action: "upgrade" });
+  const result = await callV2AdminAccount<MemberSession>(env, url.origin, sessionPath,
+    { ...session, tenantId, action: "upgrade", issuedAt: issuedAt(session) });
   if (!result.ok) {
     if (result.status === 401) return sessionRefused(url);
     if (result.status !== 404 || (result.code !== "not_found" && result.code !== "auth_error")) {
@@ -611,9 +632,10 @@ function attachCookie(response: Response, cookie?: string) {
   return copy;
 }
 
-function lookupInviteStatus(env: ConsoleEnv, url: URL, request: Request, token?: string, accountId?: string) {
+function lookupInviteStatus(env: ConsoleEnv, url: URL, request: Request, token?: string, session?: SessionPayload | null) {
+  const accountId = session?.accountId;
   return callV2AdminAccount<Record<string, unknown>>(env, url.origin, "/v2/admin/console/invite-status",
-    { token, accountId, ip: authContext(request, url).ip });
+    { token, accountId, ...(accountId && session && { issuedAt: issuedAt(session) }), ip: authContext(request, url).ip });
 }
 
 async function teamAuthRoute(request: Request, env: ConsoleEnv, url: URL, operation: "list" | "switch" | "status" | "accept", token?: string) {
@@ -627,7 +649,7 @@ async function teamAuthRoute(request: Request, env: ConsoleEnv, url: URL, operat
   const { session, cookie } = loaded;
   const accountId = session?.accountId;
   if (operation === "status") {
-    const res = await lookupInviteStatus(env, url, request, token, accountId);
+    const res = await lookupInviteStatus(env, url, request, token, session);
     if (!res.ok) return attachCookie(jsonError(res.status, res.code, res.message), cookie);
     const signedIn = res.data.status === "valid" ? res.data.signedIn ?? null
       : accountId ? { name: session!.name, email: session!.email } : null;
@@ -636,12 +658,13 @@ async function teamAuthRoute(request: Request, env: ConsoleEnv, url: URL, operat
   }
   if (!session || !accountId) return jsonError(401, "unauthorized", "Sign in to continue");
   if (operation === "list") {
-    const res = await callV2AdminAccount(env, url.origin, "/v2/admin/console/teams", { accountId, tenantId: session.tenantId });
+    const res = await callV2AdminAccount(env, url.origin, "/v2/admin/console/teams",
+      { accountId, tenantId: session.tenantId, issuedAt: issuedAt(session) });
     return attachCookie(res.ok ? Response.json(res.data, { headers: { "Cache-Control": "no-store" } }) : jsonError(res.status, res.code, res.message), cookie);
   }
   const teamId = operation === "switch" ? (await request.json().catch(() => null) as { teamId?: unknown } | null)?.teamId : undefined;
   const res = await callV2AdminAccount<MemberSession>(env, url.origin, operation === "switch" ? sessionPath : "/v2/admin/console/invite-accept",
-    { accountId, action: operation, token, teamId });
+    { accountId, issuedAt: issuedAt(session), action: operation, token, teamId });
   if (!res.ok) return attachCookie(jsonError(res.status, res.code, res.message), cookie);
   const updated = await replaceSession(env, url, session, res.data);
   if (updated instanceof Response) return updated;
@@ -704,6 +727,7 @@ interface AdminAccountResult {
 }
 
 const accountEmailHelpers = {
+  readInviteSignup, clearInviteSignup,
   authContext, callV2AdminAccount, isSameOriginMutation, jsonError, readConsoleSessionFromRequest, safeNextPath, signedInHeaders,
   pendingAuthorize: (request: Request, secret: string) => openPendingAuthorize(parseCookies(request.headers.get("cookie")), secret),
 };
@@ -1200,7 +1224,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       { ref: body?.ref, from: body?.from },
       browserRefusedMeasurement(request),
     );
-    const acct = await callV2AdminAccount<AdminAccountResult | { pendingVerification: true; next: string }>(env, url.origin, "/v2/admin/console/password-signup", {
+    const acct = await callV2AdminAccount<AdminAccountResult | { pendingVerification: true; next: string; accountId?: string }>(env, url.origin, "/v2/admin/console/password-signup", {
       email: body?.email,
       password: body?.password,
       teamInvite: body?.teamInvite,
@@ -1221,7 +1245,15 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       return jsonError(acct.status, acct.code, acct.message);
     }
     if ("pendingVerification" in acct.data) {
-      return Response.json({ next: acct.data.next, pendingVerification: true }, { status: 201, headers: signedOutHeaders(url) });
+      const headers = signedOutHeaders(url);
+      if (acct.data.accountId) {
+        const sealed = await sealCookieJson({ type: "invite_signup", accountId: acct.data.accountId,
+          exp: Date.now() + inviteSignupSeconds * 1000 }, env.CONSOLE_SESSION_SECRET!);
+        headers.append("Set-Cookie", buildCookie(inviteSignupCookie, sealed, url, inviteSignupSeconds, "/console/auth"));
+      } else {
+        headers.append("Set-Cookie", clearInviteSignup(url));
+      }
+      return Response.json({ next: acct.data.next, pendingVerification: true }, { status: 201, headers });
     }
     const next = signInDestination(acct.data, body?.teamInvite, typeof body?.next === "string" ? safeNextPath(body.next) : undefined,
       await openPendingAuthorize(parseCookies(request.headers.get("cookie")), env.CONSOLE_SESSION_SECRET!));
@@ -1321,7 +1353,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     );
 
     if (canReland && session && targetPath === "/v2/me" && request.method === "GET" && upstream.status === 401) {
-      const landing = await callV2AdminAccount<MemberSession>(env, url.origin, sessionPath, { action: "landing", accountId: session.accountId });
+      const landing = await callV2AdminAccount<MemberSession>(env, url.origin, sessionPath,
+        { action: "landing", accountId: session.accountId, issuedAt: issuedAt(session) });
       if (!landing.ok && landing.status !== 401) return jsonError(landing.status, landing.code, landing.message);
       if (landing.ok && landing.data?.accountId) {
         const updated = await replaceSession(env, url, session, landing.data);

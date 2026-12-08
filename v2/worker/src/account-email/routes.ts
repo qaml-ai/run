@@ -1,11 +1,12 @@
 import { consoleEmailNext } from "../../../shared/account-email.ts";
 import type { Context, Hono } from "hono";
-import { hashPassword, openSecret, sha256Hex, vaultSecret } from "../crypto.ts";
+import { hashPassword, openSecret, sha256Hex, vaultSecret, verifyPassword } from "../crypto.ts";
 import { validAddress } from "../email/validation.ts";
 import { emailConfigured } from "../email/index.ts";
 import type { AccountEmailRouteHelpers } from "../index.ts";
 import { apiError, logEvent } from "../lib/reliable.ts";
-import { verifyTurnstile } from "../signup-guard.ts";
+import { enforceAuthRateLimit, verifyTurnstile } from "../signup-guard.ts";
+import { teamsEnabled } from "../teams.ts";
 import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import type { Env } from "../types.ts";
 import { limitEmailRedemption, limitEmailRequest, limitEmailRequestIp } from "./limits.ts";
@@ -16,7 +17,7 @@ import { emailTokenHash } from "./tokens.ts";
 type Ctx = Context<{ Bindings: Env }>;
 type Body = {
   tenantId?: string; accountId?: string; apiKey?: string; email?: string; provider?: string;
-  token?: unknown; teamInvite?: unknown; password?: unknown; turnstileToken?: unknown; next?: unknown;
+  token?: unknown; teamInvite?: unknown; signupAccountId?: unknown; password?: unknown; turnstileToken?: unknown; next?: unknown;
   authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
 };
 
@@ -65,7 +66,8 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
     let email: string | undefined;
     let accountId: string | undefined;
     if (body.tenantId || body.accountId || body.apiKey) {
-      if (!body.tenantId || !body.apiKey || !await getTenantStub(c.env, body.tenantId).verifyApiKey(await sha256Hex(body.apiKey))) {
+      const key = body.tenantId && body.apiKey && await getTenantStub(c.env, body.tenantId).verifyApiKey(await sha256Hex(body.apiKey));
+      if (!key || key.tenantId !== body.tenantId || key.accountId !== body.accountId) {
         throw apiError("unauthorized", "invalid_session");
       }
       const account = await cookieStatus(c.env, body);
@@ -100,25 +102,38 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
 
   post("verify", async (c, body, auth) => {
     await limitEmailRedemption(c.env, auth.ip);
-    const result = await directory(c.env).redeemAccountVerifyToken(await emailTokenHash(body.token));
+    const accounts = directory(c.env);
+    const hash = await emailTokenHash(body.token);
+    const signupAccountId = typeof body.signupAccountId === "string" ? body.signupAccountId : undefined;
+    let passwordHash: string | undefined;
+    if (typeof body.password === "string") {
+      // As on sign-in: the per-IP bucket first, the account's failed-attempt bucket on a wrong password.
+      await enforceAuthRateLimit(c.env, { kind: "signin", ...auth });
+      const account = await accounts.verifyTokenAccount(hash);
+      if (!account || body.password.length > 256 || !await verifyPassword(body.password, account.passwordHash, account.passwordSalt)) {
+        await enforceAuthRateLimit(c.env, { kind: "signin", ...auth, account: account?.email, failed: true });
+        throw apiError("unauthorized", "Wrong password");
+      }
+      passwordHash = account.passwordHash;
+    }
+    const result = await accounts.redeemAccountVerifyToken(hash, { signupAccountId, passwordHash });
     const { status, email } = result;
     const signedIn = !!body.tenantId;
-    const sameAccount = signedIn && body.tenantId === result.tenantId &&
-      (body.accountId ? body.accountId === result.accountId : !!email && normalizeConsoleEmail(body.email) === email);
-    const verified = { status, ...(email && { email }), signedIn, sameAccount };
+    const sameAccount = signedIn && (body.accountId ? body.accountId === result.accountId :
+      body.tenantId === result.tenantId && !!email && normalizeConsoleEmail(body.email) === email);
+    const invite = result.accountId && await pendingInviteFor(c.env, result.accountId);
+    const verified = { status, email, signedIn, sameAccount, ...(invite && { invite }), inviteError: result.inviteError };
     if ((status === "verified" || status === "already_verified") && result.accountId && email) {
       if (result.tenantId) {
         await getTenantStub(c.env, result.tenantId).configureAbuseIdentity({ kind: "self_serve", email, verified: true, provider: "password", existingOnly: true });
       }
+      if (!result.bound) return c.json(verified);
       const join = await joinOnVerified(c.env, result.accountId);
       if (join.status === "joined") {
         const session = { ...join.session, email, login: result.login ?? email, name: result.name ?? null };
         return c.json({ ...verified, joined: { teamId: join.teamId, teamName: join.teamName, session } });
       }
       if (join.status !== "none") return c.json({ ...verified, inviteError: join.status });
-    } else if ((status === "expired" || status === "replaced") && result.accountId) {
-      const invite = await pendingInviteFor(c.env, result.accountId);
-      if (invite) return c.json({ ...verified, invite });
     }
     return c.json(verified);
   });
@@ -150,16 +165,31 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
       throw apiError(code, code);
     }
     const { id, tenantId, email, login, name, sealedConsoleKey } = res.account;
-    let apiKey: string;
+    const enabled = teamsEnabled(c.env);
+    const profile = { email, login: login ?? email, name };
+    let apiKey: string | undefined;
     try {
       const sealed = await accounts.finishAccountSessionsEnd({ accountId: id, tenantId, notBefore: res.notBefore });
-      apiKey = await openSecret(sealed, vaultSecret(c.env));
+      if (!enabled && sealed) apiKey = await openSecret(sealed, vaultSecret(c.env));
     } catch {
       // Redemption already scheduled the directory job. Sign in even during a key-owner upgrade.
       logEvent("account_sessions_end_retry");
-      const key = await ensureTenantConsoleKey(c.env, tenantId, name || email || tenantId, sealedConsoleKey);
-      apiKey = key.apiKey;
+      if (!enabled && tenantId) apiKey = (await ensureTenantConsoleKey(c.env, tenantId, name || email || tenantId, sealedConsoleKey)).apiKey;
     }
-    return c.json({ tenantId, apiKey, email, login: login ?? email, name });
+    const sessionsNotBefore = res.notBefore;
+    if (!enabled) {
+      if (!apiKey) throw apiError("account_changed", "account_changed");
+      return c.json({ tenantId, apiKey, ...profile, sessionsNotBefore });
+    }
+    // Only a signup through an invite joins here; any other account signs in as usual.
+    const invite = await pendingInviteFor(c.env, id);
+    const join = invite ? await joinOnVerified(c.env, id) : { status: "none" as const };
+    const details = { ...profile, ...(invite && { invite }), sessionsNotBefore };
+    if (join.status === "joined") return c.json({ ...details, ...join.session, joinedTeamId: join.teamId });
+    if (join.status === "team_full" || join.status === "team_membership_limit" || join.status === "unavailable") {
+      return c.json({ signedIn: false, email, inviteError: join.status, ...(invite && { invite }) });
+    }
+    const session = await helpers.finishTeamSignIn(c, res.account, { provider: "password", email, authContext: body.authContext });
+    return c.json({ ...session, ...details, ...(join.status !== "none" && { inviteError: join.status }) });
   });
 }

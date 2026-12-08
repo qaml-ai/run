@@ -1,9 +1,9 @@
 // V2-L5: proof and recovery for password console accounts. Only token hashes enter the directory.
 import { TOKEN_TTL_MS, type EmailPurpose } from "../account-email/tokens.ts";
-import { ensureConsoleAccountTables, readConsoleAccountById } from "./accounts.ts";
+import { accountAddressVerified, ensureConsoleAccountTables, readConsoleAccountById } from "./accounts.ts";
 import { scheduleAccountSessionsEnd } from "./account-sessions.ts";
 import type { Tenant } from "./context.ts";
-import { ensureColumns } from "./runtime.ts";
+import { pendingInvite } from "./team-invites.ts";
 
 type Account = NonNullable<ReturnType<typeof readConsoleAccountById>>;
 type ResetAccount = Pick<Account, "id" | "tenantId" | "email" | "login" | "name" | "sealedConsoleKey">;
@@ -14,16 +14,10 @@ type AddressLookup = { kind: "password"; accountId: string; verified: boolean }
   | { kind: "oauth"; providers: Provider[] } | { kind: "none" };
 
 export function ensureAccountEmailTables(sql: SqlStorage) {
-  ensureColumns(sql, "console_accounts", [["email_verified", "TEXT"], ["email_verified_at", "INTEGER"]]);
   sql.exec(`CREATE TABLE IF NOT EXISTS account_email_tokens (
     token_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL, purpose TEXT NOT NULL, email_norm TEXT NOT NULL,
     status TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);
     CREATE INDEX IF NOT EXISTS idx_account_email_tokens_account ON account_email_tokens(account_id, purpose, status);`);
-}
-
-export function passwordEmailVerified(account: Account, providerProof?: readonly string[]) {
-  const proof = account.emailVerified;
-  return !!proof && account.email?.trim().toLowerCase() === proof && (!providerProof || providerProof.includes(proof));
 }
 
 function markAccountEmailVerified(t: Tenant, accountId: string, email: string, now: number) {
@@ -42,7 +36,7 @@ function providersFor(t: Tenant, accountId: string): Provider[] {
   ).toArray().map(row => row.provider);
 }
 
-function lookupAddress(t: Tenant, email: string): AddressLookup {
+export function lookupAddress(t: Tenant, email: string): AddressLookup {
   const normalized = email.trim().toLowerCase();
   const rows = t.ctx.storage.sql.exec<{ id: string }>(
     `SELECT id FROM console_accounts WHERE email IS NOT NULL AND lower(trim(email)) = ?
@@ -52,20 +46,10 @@ function lookupAddress(t: Tenant, email: string): AddressLookup {
   const providers = new Set<Provider>();
   for (const row of rows) {
     const account = readConsoleAccountById(t, row.id)!;
-    if (account.passwordHash) return { kind: "password", accountId: row.id, verified: passwordEmailVerified(account) };
+    if (account.passwordHash) return { kind: "password", accountId: row.id, verified: accountAddressVerified(t, row.id) };
     for (const provider of providersFor(t, row.id)) providers.add(provider);
   }
   return providers.size ? { kind: "oauth", providers: [...providers] } : { kind: "none" };
-}
-
-// Provider IDs and existing OAuth aliases resolve before this address fallback.
-export function verifiedPasswordLink(t: Tenant, input: { rejectPasswordLink?: boolean; identityKeys: string[]; verifiedEmails?: string[] }) {
-  if (!input.rejectPasswordLink || !input.identityKeys.some(key => /^(github|google):/.test(key))) return null;
-  for (const email of input.verifiedEmails ?? []) {
-    const match = lookupAddress(t, email);
-    if (match.kind === "password" && match.verified) return readConsoleAccountById(t, match.accountId);
-  }
-  return null;
 }
 
 export function lookupAccountEmail(t: Tenant, email: string): AddressLookup {
@@ -78,13 +62,13 @@ export function accountEmailStatus(t: Tenant, input: { tenantId: string; account
       "SELECT account_id FROM console_identities WHERE identity_key = ?", `email:${input.email?.trim().toLowerCase()}`,
     ).toArray()[0]?.account_id;
     const account = id && readConsoleAccountById(t, id);
-    if (!account || account.tenantId !== input.tenantId || !account.email) return null;
+    if (!account || !account.email || (!input.accountId && account.tenantId !== input.tenantId)) return null;
     const method = account.passwordHash ? "password" : providersFor(t, id)[0];
     if (!method) return null;
     const { sentAt } = t.ctx.storage.sql.exec<{ sentAt: number | null }>(
       "SELECT max(created_at) AS sentAt FROM account_email_tokens WHERE account_id = ? AND purpose = 'verify'", id,
     ).one();
-    return { accountId: id, email: account.email, method, verified: method !== "password" || passwordEmailVerified(account), sentAt };
+    return { accountId: id, email: account.email, method, verified: method !== "password" || accountAddressVerified(t, id), sentAt };
   });
 }
 
@@ -102,7 +86,7 @@ export function issueAccountEmailToken(t: Tenant, input: IssueToken, now = Date.
     }
     const account = readConsoleAccountById(t, id);
     if (!account?.passwordHash || !email || email !== account.email?.trim().toLowerCase()) return null;
-    if (input.purpose === "verify" && passwordEmailVerified(account)) return null;
+    if (input.purpose === "verify" && accountAddressVerified(t, id)) return null;
     const sql = t.ctx.storage.sql;
     sql.exec("DELETE FROM account_email_tokens WHERE account_id = ? AND created_at < ?", account.id, now - 7 * 86_400_000);
     sql.exec("UPDATE account_email_tokens SET status = 'replaced' WHERE account_id = ? AND purpose = ? AND status = 'live'", account.id, input.purpose);
@@ -126,19 +110,39 @@ function tokenStatus(row: TokenRow, now: number) {
   return row.status !== "live" ? row.status : row.expires_at <= now ? "expired" : "valid";
 }
 
+export type VerifyBinding = { signupAccountId?: string; passwordHash?: string };
+
+export function verifyTokenAccount(t: Tenant, hash: string) {
+  ensureConsoleAccountTables(t);
+  const token = readToken(t, "verify", hash);
+  if (!token?.account.passwordHash || !token.account.passwordSalt) return null;
+  const { id: accountId, passwordHash, passwordSalt } = token.account;
+  return { accountId, email: token.row.email_norm, passwordHash, passwordSalt };
+}
+
 type Verification = {
-  status: "verified" | "already_verified" | "expired" | "replaced" | "invalid";
+  status: "verified" | "already_verified" | "expired" | "replaced" | "invalid" | "sign_in_required";
+  bound?: boolean; inviteError?: "expired" | "revoked" | "accepted" | "not_found";
   accountId?: string; tenantId?: string; email?: string; login?: string | null; name?: string | null;
 };
-export function redeemAccountVerifyToken(t: Tenant, hash: string, now = Date.now()): Verification {
+export function redeemAccountVerifyToken(t: Tenant, hash: string, binding: VerifyBinding = {}, now = Date.now()): Verification {
   return transaction(t, () => {
     const token = readToken(t, "verify", hash);
     if (!token) return { status: "invalid" as const };
     const { row, account } = token;
-    const person = { accountId: account.id, tenantId: account.tenantId, email: row.email_norm };
-    const identity = { login: account.login, name: account.name };
-    if (passwordEmailVerified(account)) return { status: "already_verified" as const, ...person, ...identity };
+    const bound = (!!binding.signupAccountId && binding.signupAccountId === account.id) ||
+      (!!binding.passwordHash && binding.passwordHash === account.passwordHash);
+    const person = { accountId: account.id, tenantId: account.tenantId, email: row.email_norm, bound };
+    const verified = accountAddressVerified(t, account.id);
     const status = tokenStatus(row, now);
+    const invite = pendingInvite(t, account.id);
+    if (invite.status === "pending" && !bound) {
+      if (!verified && (status === "expired" || status === "replaced")) return { status, ...person };
+      return { status: "sign_in_required" as const, ...person };
+    }
+    const identity = { login: account.login, name: account.name,
+      ...(invite.status !== "pending" && invite.status !== "none" && { inviteError: invite.status }) };
+    if (verified) return { status: "already_verified" as const, ...person, ...identity };
     if (status !== "valid") return { status: status === "used" ? "invalid" : status, ...person };
     markAccountEmailVerified(t, account.id, row.email_norm, now);
     t.ctx.storage.sql.exec("UPDATE account_email_tokens SET status = 'used', used_at = ? WHERE token_hash = ?", now, hash);

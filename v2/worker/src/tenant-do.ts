@@ -170,6 +170,7 @@ export class TenantDO extends DurableObject<Env> {
   async commitPersonalTeam(accountId: string, tenantId: string) { return members.commitPersonalTeam(tenant(this), accountId, tenantId); }
   initPersonalTeam(input: Parameters<typeof accounts.initPersonalTeam>[1]) { return accounts.initPersonalTeam(tenant(this), input); }
   pendingPasswordInviteToken(accountId: string) { return invites.pendingPasswordInviteToken(tenant(this), accountId); }
+  async pendingAccountEmailInvite(accountId: string) { return invites.pendingAccountEmailInvite(tenant(this), accountId); }
   acceptPendingInviteOnVerified(accountId: string) { return invites.acceptPendingInviteOnVerified(tenant(this), accountId); }
   acceptVerifiedInvite(token: string, accountId: string) {
     return invites.acceptVerifiedInvite(tenant(this), token, accountId);
@@ -195,6 +196,7 @@ export class TenantDO extends DurableObject<Env> {
   async ackTeamSync(tenantId: string, accountId: string, rev: number) { return members.ackTeamSync(tenant(this), tenantId, accountId, rev); }
   async getAccountNames(ids: string[]) { return members.getAccountNames(tenant(this), ids); }
   applyMember(input: MemberRevision) { return keys.applyMember(tenant(this), input, input.revokeKeysRev ?? 0); }
+  rotateMemberKey(accountId: string, notBefore: number) { return keys.rotateMemberKey(tenant(this), accountId, notBefore); }
   async getMemberMirror(accountId: string) { return keys.getMemberMirror(tenant(this), accountId); }
   createTeamApiKey(input: Parameters<typeof keys.insertApiKey>[1], memberGrant: boolean) {
     return keys.createApiKey(tenant(this), input, memberGrant);
@@ -352,7 +354,10 @@ export class TenantDO extends DurableObject<Env> {
   async lookupAccountEmail(email: string) { return accountEmail.lookupAccountEmail(tenant(this), email); }
   async accountEmailStatus(input: Parameters<typeof accountEmail.accountEmailStatus>[1]) { return accountEmail.accountEmailStatus(tenant(this), input); }
   async issueAccountEmailToken(input: Parameters<typeof accountEmail.issueAccountEmailToken>[1]) { return accountEmail.issueAccountEmailToken(tenant(this), input); }
-  async redeemAccountVerifyToken(hash: string) { return accountEmail.redeemAccountVerifyToken(tenant(this), hash); }
+  async verifyTokenAccount(hash: string) { return accountEmail.verifyTokenAccount(tenant(this), hash); }
+  async redeemAccountVerifyToken(hash: string, binding?: accountEmail.VerifyBinding) {
+    return accountEmail.redeemAccountVerifyToken(tenant(this), hash, binding);
+  }
   async checkAccountResetToken(hash: string) { return accountEmail.checkAccountResetToken(tenant(this), hash); }
   async redeemAccountResetToken(input: Parameters<typeof accountEmail.redeemAccountResetToken>[1]) {
     const result = accountEmail.redeemAccountResetToken(tenant(this), input);
@@ -361,6 +366,7 @@ export class TenantDO extends DurableObject<Env> {
   }
   rotateConsoleSessionKey(tenantId: string, notBefore: number) { return accountSessions.rotateConsoleSessionKey(tenant(this), tenantId, notBefore); }
   finishAccountSessionsEnd(rotation: accountSessions.SessionRotation) { return accountSessions.finishAccountSessionsEnd(tenant(this), rotation); }
+  async accountSessionsNotBefore(accountId: string) { return accountSessions.accountSessionsNotBefore(tenant(this), accountId); }
   lookupConsoleAccount(input: Parameters<typeof accounts.lookupConsoleAccount>[1]): ReturnType<typeof accounts.lookupConsoleAccount> { return accounts.lookupConsoleAccount(tenant(this), input); }
   saveConsoleAccount(input: Parameters<typeof accounts.saveConsoleAccount>[1]): ReturnType<typeof accounts.saveConsoleAccount> { return accounts.saveConsoleAccount(tenant(this), input); }
   linkConsoleAccountToTenant(input: Parameters<typeof accounts.linkConsoleAccountToTenant>[1]): ReturnType<typeof accounts.linkConsoleAccountToTenant> { return accounts.linkConsoleAccountToTenant(tenant(this), input); }

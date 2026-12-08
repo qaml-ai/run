@@ -164,6 +164,7 @@ interface OAuthTokenRecord {
 export interface OAuthUserSession {
   tenantId: string;
   accountId?: string;
+  apiKeyHash?: string;
   email?: string | null;
   login?: string | null;
   name?: string | null;
@@ -541,6 +542,7 @@ function getVerifiedConsoleSession(env: Env, request: Request): OAuthUserSession
     if (typeof parsed.tenantId !== "string" || !parsed.tenantId.trim()) return null;
     return {
       tenantId: parsed.tenantId.trim(),
+      apiKeyHash: typeof parsed.apiKeyHash === "string" && /^[0-9a-f]{64}$/.test(parsed.apiKeyHash) ? parsed.apiKeyHash : undefined,
       accountId: typeof parsed.accountId === "string" && parsed.accountId.trim() ? parsed.accountId.trim() : undefined,
       email: typeof parsed.email === "string" ? parsed.email : null,
       login: typeof parsed.login === "string" ? parsed.login : null,
@@ -1137,6 +1139,10 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     const issuedAt = Date.now();
     const signedOut = () => new Response(null, { status: 302, headers: { Location: signIn, "Cache-Control": "no-store" } });
     if (!session || (ops && !session.provider)) return signedOut();
+    if (session.apiKeyHash) {
+      const key = await getTenantStub(c.env, session.tenantId).verifyApiKey(session.apiKeyHash);
+      if (!key || key.tenantId !== session.tenantId || key.accountId !== session.accountId) return signedOut();
+    }
     if (teamsEnabled(c.env) && !session.accountId && session.tenantId !== configuredScanLoginTenant(c.env)) return signedOut();
     if (session.accountId && !await checkOAuthAccess(c.env, session.tenantId, { accountId: session.accountId, issuedAt })) {
       return signedOut();

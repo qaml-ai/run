@@ -3,7 +3,10 @@ import signupFixture, { AgentDO, SignupGuardDO, TenantDO as BaseTenant } from ".
 import type { Env } from "../../worker/src/types.ts";
 import type { Tenant } from "../../worker/src/tenant/context.ts";
 import { issueAccountEmailToken } from "../../worker/src/tenant/account-email.ts";
-import { END_SESSIONS_JOB } from "../../worker/src/tenant/account-sessions.ts";
+import { END_SESSIONS_JOB, scheduleAccountSessionsEnd } from "../../worker/src/tenant/account-sessions.ts";
+import { apiError } from "../../worker/src/lib/error-codes.ts";
+
+type JoinFailure = "team_full" | "team_membership_limit" | "do_update_pending";
 
 // Keep diagnostics inside the test isolate. Return only counts and a redaction verdict.
 const diagnostics: string[] = [];
@@ -15,6 +18,16 @@ export { AgentDO, SignupGuardDO };
 export class TenantDO extends BaseTenant {
   private old = false;
   private failRotation = false;
+  private joinFailure?: JoinFailure;
+  failNextJoin(code: JoinFailure) { this.joinFailure = code; }
+  override async acceptPendingInviteOnVerified(accountId: string) {
+    if (this.joinFailure) {
+      const code = this.joinFailure;
+      this.joinFailure = undefined;
+      throw apiError(code, code);
+    }
+    return super.acceptPendingInviteOnVerified(accountId);
+  }
   setSkew(old: boolean) { this.old = old; }
   failNextRotation() { this.failRotation = true; }
   private available(method: string) {
@@ -39,9 +52,17 @@ export class TenantDO extends BaseTenant {
     this.available("issueAccountEmailToken");
     return super.issueAccountEmailToken(input);
   }
-  override async redeemAccountVerifyToken(hash: string) {
+  override async redeemAccountVerifyToken(hash: string, binding?: Parameters<BaseTenant["redeemAccountVerifyToken"]>[1]) {
     this.available("redeemAccountVerifyToken");
-    return super.redeemAccountVerifyToken(hash);
+    return super.redeemAccountVerifyToken(hash, binding);
+  }
+  override async verifyTokenAccount(hash: string) {
+    this.available("verifyTokenAccount");
+    return super.verifyTokenAccount(hash);
+  }
+  queueRotationThenDelete(accountId: string, tenantId: string) {
+    scheduleAccountSessionsEnd(this as unknown as Tenant, accountId, tenantId, Date.now());
+    this.ctx.storage.sql.exec("DELETE FROM console_accounts WHERE id=?", accountId);
   }
   override async checkAccountResetToken(hash: string) {
     this.available("checkAccountResetToken");
@@ -87,6 +108,11 @@ export default {
       return new Response(null, { status: 204 });
     }
     if (path === "/_test/session-jobs") return Response.json(await directory.runSessionJobs());
+    if (path === "/_test/delete-before-rotation" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
+      const { accountId, tenantId } = await request.json<{ accountId: string; tenantId: string }>();
+      await directory.queueRotationThenDelete(accountId, tenantId);
+      return new Response(null, { status: 204 });
+    }
     if (path === "/_test/issue-at") {
       const { input, now } = await request.json<{ input: Parameters<TenantDO["issueAt"]>[0]; now: number }>();
       return Response.json(await directory.issueAt(input, now));
@@ -97,6 +123,11 @@ export default {
       return new Response(null, { status: 204 });
     }
     const vars = { ...env };
+    if (request.headers.get("x-test-teams") === "1") vars.TEAMS_ENABLED = "true";
+    if (path === "/_test/fail-join" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
+      await directory.failNextJoin(await request.json<JoinFailure>());
+      return new Response(null, { status: 204 });
+    }
     if (request.headers.has("x-test-fail-send")) vars.EMAIL_FROM = "invalid";
     if (request.headers.has("x-test-no-email")) delete vars.EMAIL_OUTBOX;
 

@@ -9,7 +9,11 @@ import { limitEmailRedemption, limitEmailRequest, limitEmailRequestIp, takeEmail
 import { accountForInvite, joinOnVerified, pendingInviteFor } from "../worker/src/account-email/teams.ts";
 import { newEmailToken, TOKEN_TTL_MS } from "../worker/src/account-email/tokens.ts";
 import { apiError } from "../worker/src/lib/error-codes.ts";
+import { DeadlineError } from "../worker/src/lib/reliable.ts";
 import type { Env } from "../worker/src/types.ts";
+import type { TenantDO } from "../worker/src/tenant-do.ts";
+import { sha256Hex } from "../shared/sha256.ts";
+import { AgentCoreWorld, createTenant, ADMIN_SECRET } from "./helpers/agentcore-harness.ts";
 
 test("verification maps Teams sessions, ended invites, capacity errors and older objects", async t => {
   const env = {} as Env;
@@ -31,7 +35,10 @@ test("verification maps Teams sessions, ended invites, capacity errors and older
   const missing = () => { throw new Error('RPC receiver does not implement the method "lookupInvite"'); };
   assert.equal(await pendingInviteFor(env, member.accountId, missing), null);
   assert.equal(await accountForInvite(env, "invite", missing), null);
-  assert.deepEqual(await join(async () => { throw apiError("do_update_pending", "update"); }), { status: "none" });
+  for (const failure of [apiError("do_update_pending", "update"), apiError("team_change_pending", "changing"),
+    new DeadlineError("apply team membership", 3000)]) {
+    assert.deepEqual(await join(async () => { throw failure; }), { status: "unavailable" });
+  }
   assert.equal(events.filter(line => line.includes('"result":"upgrade_pending"')).length, 3);
   assert.equal(events.filter(line => line.includes('"result":"unverified"')).length, 1);
   await assert.rejects(join(async () => { throw apiError("unauthorized", "unauthorized"); }), { code: "unauthorized" });
@@ -45,6 +52,7 @@ test("the pending invite supplies the names and only its current token resolves 
   const token = crypto.randomUUID();
   const invite = { status: "valid" as const, tenantId: "team", email, inviter: { name: "Inviter" } };
   const directory = () => ({
+    pendingAccountEmailInvite: async (id: string) => id === "account" ? { tenantId: "team", inviterName: "Inviter" } : null,
     lookupInvite: async () => invite,
     lookupAccountEmail: async (address: string) => address === email
       ? { kind: "password" as const, accountId: "account", verified: false } : { kind: "none" as const },
@@ -102,6 +110,114 @@ test("account email rolling limits include normalized addresses, IPv6 prefixes a
 type Session = { email: string; apiKey: string; tenantId: string; name?: string; login?: string };
 type Mail = { to: string; text: string; tag: string };
 
+test("directory invite proofs and membership session rotation", async t => {
+  const world = new AgentCoreWorld();
+  t.after(() => world.dispose());
+  const h = await world.start({ TEAMS_ENABLED: "true", PUBLIC_HOSTNAMES: "primary.test", EMAIL_OUTBOX: "memory" });
+  const ns = await h.mf.getDurableObjectNamespace("TENANT_DO");
+  const stub = (name: string) => ns.get(ns.idFromName(name)) as unknown as TenantDO;
+  const dir = stub("__console_accounts__");
+  const { tenantId } = await createTenant(h, "Home");
+  const home = stub(tenantId);
+  const owner = await dir.saveTeamSignIn({ tenantId, identityKeys: [], name: "Owner" });
+  const invite = async (email: string) => {
+    const { invites } = await dir.createTeamInvites(tenantId, owner.id, [email], "member");
+    const link = new URL(invites[0]!.url!);
+    const passwordHash = crypto.randomUUID();
+    const { account } = await dir.createAccountFromEmailInvite(link.pathname.split("/").pop()!, {
+      tenantId: "", email, identityKeys: ["email:" + email], passwordHash, passwordSalt: crypto.randomUUID(),
+    });
+    const issue = async (purpose: "reset" | "verify") => {
+      const { hash } = await newEmailToken();
+      assert.ok(await dir.issueAccountEmailToken({ accountId: account.id, purpose, email, hash }));
+      return hash;
+    };
+    return { id: account.id, passwordHash, issue };
+  };
+  for (const proof of ["signup", "password"]) {
+    const email = proof + "@example.org";
+    const account = await invite(email);
+    const replaced = await account.issue("verify");
+    const hash = await account.issue("verify");
+    assert.equal((await dir.redeemAccountVerifyToken(replaced)).status, "replaced");
+    const tokenAccount = await dir.verifyTokenAccount(hash);
+    assert.ok(tokenAccount?.accountId === account.id && tokenAccount.passwordHash === account.passwordHash);
+    assert.equal(await dir.verifyTokenAccount(await account.issue("reset")), null);
+    for (const binding of [{}, { signupAccountId: owner.id }, { passwordHash: crypto.randomUUID() }]) {
+      const unbound = await dir.redeemAccountVerifyToken(hash, binding);
+      assert.ok(unbound.status === "sign_in_required" && unbound.bound === false);
+      assert.equal((await dir.accountEmailStatus({ tenantId, accountId: account.id }))?.verified, false);
+      assert.equal(await dir.getMembership(tenantId, account.id), null);
+    }
+    const binding = proof === "signup" ? { signupAccountId: account.id } : { passwordHash: account.passwordHash };
+    const verified = await dir.redeemAccountVerifyToken(hash, binding);
+    assert.ok(verified.status === "verified" && verified.bound);
+    assert.equal((await dir.redeemAccountVerifyToken(hash)).status, "sign_in_required");
+    assert.equal((await dir.redeemAccountVerifyToken(replaced)).status, "sign_in_required");
+    assert.equal((await dir.redeemAccountVerifyToken(hash, binding)).status, "already_verified");
+  }
+
+  const email = "member@example.org";
+  const member = await invite(email);
+  const hash = await member.issue("verify");
+  const secondTeamId = (await createTenant(h, "Second")).tenantId;
+  const add = async (id: string, role: "admin" | "member") => {
+    const revision = await dir.changeMembership({ tenantId: id, accountId: member.id, action: "add", role,
+      invitedBy: owner.id, inviteId: "fixture" });
+    return (await stub(id).applyMember(revision)).apiKey!;
+  };
+  const memberKey = await add(tenantId, "member");
+  const secondKey = await add(secondTeamId, "admin");
+  const ownerKey = (await home.applyMember({ accountId: owner.id, role: "admin", rev: 1 })).apiKey!;
+  const session = { tenantId, accountId: member.id, apiKey: memberKey, email };
+  const route = (name: string, body: unknown) => h.fetch("/v2/admin/console/account-email/" + name, {
+    method: "POST", headers: { "X-Admin-Key": ADMIN_SECRET }, body: JSON.stringify(body),
+  });
+  assert.equal((await route("status", session)).status, 200);
+  for (const body of [{ ...session, apiKey: ownerKey }, { ...session, accountId: undefined }]) {
+    assert.equal((await route("resend", body)).status, 401);
+  }
+  assert.equal((await route("resend", session)).status, 202);
+  const link = await newEmailToken();
+  assert.ok(await dir.issueAccountEmailToken({ accountId: member.id, email, purpose: "verify", hash: link.hash }));
+  for (const accountId of [member.id, owner.id]) {
+    const res = await route("verify", { ...session, accountId, token: link.token });
+    assert.equal(res.status, 200);
+    const result = await res.json<{ status: string; signedIn: boolean; sameAccount: boolean }>();
+    assert.equal(result.status, "sign_in_required");
+    assert.equal(result.signedIn, true);
+    assert.equal(result.sameAccount, accountId === member.id);
+  }
+  const resetHash = await member.issue("reset");
+  const reset = await dir.redeemAccountResetToken({ hash: resetHash, passwordHash: crypto.randomUUID(), passwordSalt: crypto.randomUUID() });
+  assert.ok(reset.status === "reset");
+  assert.equal((await dir.redeemAccountVerifyToken(hash, { passwordHash: member.passwordHash })).status, "sign_in_required");
+  // The directory uses the current (empty) personal tenant and still rotates both memberships.
+  const rotation = { accountId: member.id, tenantId: "outdated", notBefore: reset.notBefore };
+  assert.equal(await dir.finishAccountSessionsEnd(rotation), null);
+  assert.ok(await home.verifyApiKey(await sha256Hex(ownerKey)));
+  for (const [id, old, role] of [[tenantId, memberKey, "member"], [secondTeamId, secondKey, "admin"]] as const) {
+    const tenant = stub(id);
+    assert.equal(await tenant.verifyApiKey(await sha256Hex(old)), null);
+    const mirror = await tenant.getMemberMirror(member.id);
+    assert.deepEqual(mirror, { accountId: member.id, role, rev: 1 });
+    const fresh = (await tenant.applyMember(mirror!)).apiKey!;
+    assert.equal(await tenant.rotateMemberKey(member.id, reset.notBefore), false);
+    assert.equal(await tenant.rotateMemberKey(member.id, reset.notBefore - 1), false);
+    const key = await tenant.verifyApiKey(await sha256Hex(fresh));
+    assert.equal(key?.accountId, member.id);
+    assert.deepEqual(key?.scopes, [role === "member" ? "member" : "*"]);
+    assert.equal(await tenant.rotateMemberKey(member.id, reset.notBefore + 1), true);
+    assert.equal(await tenant.verifyApiKey(await sha256Hex(fresh)), null);
+    assert.equal(await tenant.rotateMemberKey("unknown", reset.notBefore), false);
+  }
+  await home.applyMember({ accountId: member.id, role: "removed", rev: 2 });
+  assert.equal(await home.rotateMemberKey(member.id, reset.notBefore + 2), false);
+  assert.equal(await dir.finishAccountSessionsEnd({ accountId: owner.id, tenantId: "", notBefore: reset.notBefore }), null);
+  assert.ok(!(await home.listApiKeys()).some(key => key.name === "console-session"));
+  assert.equal(await home.verifyApiKey(await sha256Hex(ownerKey)), null);
+});
+
 test("account verification and recovery in workerd", { timeout: 180_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), "account-email-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -152,6 +268,41 @@ test("account verification and recovery in workerd", { timeout: 180_000 }, async
   const verify = (token: string, session = {}) => ok<{ status: string; signedIn: boolean; sameAccount: boolean }>(route("verify", { token, ...session }));
   const forgot = (email: string) => ok(route("forgot", { email }), 202);
 
+  await t.test("a failed invite join keeps verification or recovery and allows a later password sign-in", async () => {
+    const teams = { "x-test-teams": "1" };
+    const owner = await signup("join.owner@example.org", { name: "Owner" }, teams);
+    for (const [action, failure, expected] of [["verify", "team_full", "team_full"],
+      ["reset", "team_membership_limit", "team_membership_limit"], ["reset", "do_update_pending", "unavailable"]] as const) {
+      const email = failure + "@example.org";
+      const team = await ok<{ invites: { url: string }[] }>(worker.fetch(origin + "/v2/team/invites", {
+        method: "POST", headers: { Authorization: "Bearer " + owner.apiKey, "Content-Type": "application/json", ...teams },
+        body: JSON.stringify({ emails: [email], role: "member" }),
+      }));
+      const teamInvite = new URL(team.invites[0]!.url).pathname.split("/").pop()!;
+      const { accountId } = await ok<{ accountId: string }>(admin("password-signup", { email, password, teamInvite }, teams), 201);
+      const { token: expired, hash } = await newEmailToken();
+      await ok(post("/_test/issue-at", { input: { purpose: "verify", email, accountId, hash }, now: Date.now() - TOKEN_TTL_MS.verify }));
+      const stale = await ok<{ status: string; invite: { teamName: string } }>(route("verify", { token: expired }, teams));
+      assert.ok(stale.status === "expired" && stale.invite.teamName === "Owner");
+      assert.equal((await route("resend", { teamInvite }, teams)).status, 202);
+      if (action === "reset") await forgot(email);
+      const token = await tokenFrom(email, action);
+      const newPassword = crypto.randomUUID();
+      assert.equal((await post("/_test/fail-join", failure)).status, 204);
+      const res = await ok<{ status?: string; signedIn: boolean; email: string; inviteError: string; invite: unknown }>(
+        route(action, action === "reset" ? { token, password: newPassword } : { token, signupAccountId: accountId }, teams));
+      assert.ok(!res.signedIn && !("apiKey" in res) && !("joined" in res));
+      assert.ok(res.inviteError === expected && res.email === email);
+      assert.deepEqual(res.invite, { teamName: "Owner", inviterName: "Owner" });
+      if (action === "verify") {
+        assert.equal(res.status, "verified");
+        assert.equal((await ok<{ status: string }>(route("verify", { token }, teams))).status, "sign_in_required");
+      }
+      const login = await ok<Session>(admin("password-login", { email, password: action === "reset" ? newPassword : password }, teams));
+      assert.ok(login.tenantId === owner.tenantId && login.apiKey);
+    }
+  });
+
   await t.test("signup, send failure, signed-in resends, status, verifying and linking", async () => {
     assert.equal((await admin("auth-config", {}).then(r => r.json()) as { passwordReset: boolean }).passwordReset, true);
     const failed = await signup("send-fail@example.com", {}, { "x-test-fail-send": "1" });
@@ -180,6 +331,8 @@ test("account verification and recovery in workerd", { timeout: 180_000 }, async
     assert.equal((await verify(latest)).status, "already_verified");
     assert.equal((await verify(first)).status, "already_verified");
     assert.equal((await verify("bad")).status, "invalid");
+    const unknown = await ok<{ error: { code: string; message: string } }>(route("verify", { token: "bad", password }), 401);
+    assert.deepEqual(unknown.error, { code: "unauthorized", message: "Wrong password" });
     assert.equal((await abuse(person.tenantId)).verified, true);
     assert.equal((await ok<{ error: { code: string } }>(route("resend", person, guards), 409)).error.code, "email_already_verified");
     const linked = await oauth(person.email);
@@ -349,5 +502,12 @@ test("account verification and recovery in workerd", { timeout: 180_000 }, async
       assert.equal((await ok<{ error: { code: string } }>(route(path, body), 503)).error.code, "account_email_unavailable");
     }
     await post("/_test/skew", false);
+  });
+
+  await t.test("a deleted password account cancels its recovery job", async () => {
+    const person = await signup("vanished@example.com");
+    const account = await ok<{ id: string }>(post("/_test/console-account", { identityKeys: ["email:" + person.email] }));
+    assert.equal((await post("/_test/delete-before-rotation", { accountId: account.id, tenantId: person.tenantId })).status, 204);
+    assert.deepEqual(await ok(post("/_test/session-jobs", {})), { count: 1, remaining: 0 });
   });
 });

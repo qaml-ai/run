@@ -121,6 +121,34 @@ export function cookieJar() {
 }
 export type CookieJar = ReturnType<typeof cookieJar>;
 
+export function teamBrowser(stack: Stack, jar = cookieJar()) {
+  const call = async (path: string, body?: unknown, method = body === undefined ? "GET" : "POST") => jar.take(await stack.ingress(path, {
+    method, headers: { Cookie: jar.header(), Origin: ORIGIN, "X-Agent-Runtime-Console": "1", "Content-Type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  }));
+  const password = (action: "password" | "signup", email: string, extra: Record<string, unknown> = {}) =>
+    call(`/console/auth/${action}`, { email, password: "onboarding-test-password",
+      turnstileToken: action === "signup" ? TURNSTILE_PASS : TURNSTILE_PASS_SIGNIN, ...extra });
+  const invite = async (email: string, role = "member") => {
+    const res = await call("/console/v2/team/invites", { emails: [email], role });
+    assert.equal(res.status, 200);
+    const row = (await res.json() as { invites: { id: string; url: string }[] }).invites[0]!;
+    return { id: row.id, token: new URL(row.url).pathname.split("/").pop()! };
+  };
+  return { jar, call, password, invite };
+}
+
+export async function registerConsentRequest(stack: Stack) {
+  const res = await stack.ingress("/oauth/register", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(MCP_CLIENTS.codex),
+  });
+  assert.equal(res.status, 201);
+  const { client_id } = await res.json<{ client_id: string }>();
+  return "/oauth/authorize?" + new URLSearchParams({ response_type: "code", client_id,
+    redirect_uri: MCP_CLIENTS.codex.redirect_uris[0], code_challenge: pkce().challenge,
+    code_challenge_method: "S256", resource: ORIGIN + "/mcp", state: "teams" });
+}
+
 function parseSse(raw: string): Array<Record<string, any>> {
   const out: Array<Record<string, any>> = [];
   for (const block of raw.split(/\r?\n\r?\n/)) {

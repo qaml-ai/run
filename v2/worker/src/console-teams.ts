@@ -13,6 +13,19 @@ import type { ConsoleAccountInput } from "./tenant/accounts.ts";
 const directory = (env: Env) => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME);
 const unauthorized = () => apiError("unauthorized", "Sign in to a team to continue");
 
+/**
+ * Whether a console session, by when it signed in (`issuedAt`, ms; 0 for cookies from before that was recorded), still
+ * stands for the account: a password reset since then ended it, even where it acts on the account ID alone.
+ */
+async function sessionCurrent(env: Env, accountId: string, issuedAt: unknown) {
+  const notBefore = await teamRpc(() => directory(env).accountSessionsNotBefore(accountId));
+  return !notBefore || (typeof issuedAt === "number" && Number.isFinite(issuedAt) && issuedAt >= notBefore);
+}
+
+export async function assertSessionCurrent(env: Env, accountId: string, issuedAt: unknown) {
+  if (!await sessionCurrent(env, accountId, issuedAt)) throw unauthorized();
+}
+
 export function teamInviteToken(env: Env, raw: unknown) {
   return teamsEnabled(env) && typeof raw === "string" && raw ? raw : undefined;
 }
@@ -48,7 +61,7 @@ export async function acceptTeamInvite(env: Env, token: string, accountId: strin
 
 export async function invitedSignup(env: Env, token: string, input: ConsoleAccountInput, method: string) {
   const { account, membership } = await teamRpc(() => directory(env).createAccountFromEmailInvite(token, input));
-  if (!membership) return { next: inviteErrorPath(token, "team_invite_email_unverified"), pendingVerification: true as const };
+  if (!membership) return { accountId: account.id, next: inviteErrorPath(token, "team_invite_email_unverified"), pendingVerification: true as const };
   recordTeamMemberJoined(env, { tenantId: membership.tenantId, accountId: account.id, newAccount: true, method });
   const session = await memberSession(env, account.id, membership.tenantId, true);
   if (!session) throw unauthorized();
@@ -86,6 +99,7 @@ export async function consoleTeamSession(env: Env, body: Record<string, unknown>
   if (!accountId) throw unauthorized();
   if (body.action === "switch" && (typeof body.teamId !== "string" || !body.teamId)) throw apiError("invalid_request", "A team ID is required");
   if (!["switch", "landing", "upgrade"].includes(String(body.action))) throw apiError("invalid_request", "Unknown session operation");
+  await assertSessionCurrent(env, accountId, body.issuedAt);
   const target = body.action === "switch" ? body.teamId as string : body.action === "upgrade" ? tenantId : undefined;
   const session = await memberSession(env, accountId, target, body.action === "switch");
   if (!session) throw unauthorized();
@@ -95,6 +109,7 @@ export async function consoleTeamSession(env: Env, body: Record<string, unknown>
 export async function listConsoleTeams(env: Env, body: Record<string, unknown>) {
   if (typeof body.accountId !== "string" || !body.accountId) throw unauthorized();
   const accountId = body.accountId;
+  await assertSessionCurrent(env, accountId, body.issuedAt);
   const rows = await teamRpc(() => directory(env).listAccountTeams(accountId));
   return { teams: await Promise.all(rows.map(async row => ({
     ...row, name: await teamName(env, row.id), active: row.id === body.tenantId,
@@ -105,7 +120,9 @@ export async function consoleInviteStatus(env: Env, body: Record<string, unknown
   await enforceAuthRateLimit(env, { kind: "invite_lookup", ip: typeof body.ip === "string" ? body.ip : "unknown" });
   const dir = directory(env);
   const token = typeof body.token === "string" ? body.token : "";
-  const accountId = typeof body.accountId === "string" ? body.accountId : undefined;
+  // A session a password reset ended reads the invite as signed out.
+  const claimed = typeof body.accountId === "string" && body.accountId ? body.accountId : undefined;
+  const accountId = claimed && await sessionCurrent(env, claimed, body.issuedAt) ? claimed : undefined;
   const invite = await teamRpc(() => dir.lookupInvite(token, accountId));
   if (invite.status !== "valid") return invite;
   if (accountId && invite.signedIn === undefined) throw apiError("do_update_pending", "Invite status is updating. Retry shortly.");
