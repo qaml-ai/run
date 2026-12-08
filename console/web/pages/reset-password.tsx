@@ -9,8 +9,8 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { api, ApiError } from "@/lib/api";
 import {
-  carryEmail, countdownLabel, MAX_PASSWORD, nextParam, RESET_LINK_STATUSES, rememberPasswordChanged, retryAfterOf, safeNext, staysInConsole,
-  useCountdown, type ResetCheck, type ResetLinkStatus,
+  carryEmail, countdownLabel, INVITER_NAME_MAX, MAX_PASSWORD, nextParam, RESET_LINK_STATUSES, rememberPasswordChanged, retryAfterOf,
+  safeNext, shortName, staysInConsole, useCountdown, type ResetAnswer, type ResetCheck, type ResetLinkStatus,
 } from "@/lib/account-email";
 import { navigate } from "@/lib/router";
 import { MIN_PASSWORD } from "@/pages/password-sign-in";
@@ -78,7 +78,9 @@ type State =
   | { kind: "link"; status: ResetLinkStatus; email?: string; unsaved?: boolean }
   | { kind: "error"; error: unknown }
   /** Saved, and `next` leaves the console (an app's sign-in): say it here before going on. */
-  | { kind: "done"; next: string };
+  | { kind: "done"; next: string }
+  /** Saved, but the team this signup was invited to couldn't take them yet, so nobody is signed in. */
+  | { kind: "notJoined"; answer: ResetAnswer };
 
 export function ResetPasswordPage({ token }: { token: string }) {
   const [state, setState] = useState<State>({ kind: "checking" });
@@ -115,9 +117,12 @@ export function ResetPasswordPage({ token }: { token: string }) {
           email={state.email}
           onLink={status => setState({ kind: "link", status, email: state.email, unsaved: true })}
           onDone={next => setState({ kind: "done", next })}
+          onNotJoined={answer => setState({ kind: "notJoined", answer })}
         />
       ) : state.kind === "link" ? (
         <LinkProblem status={state.status} email={state.email} unsaved={state.unsaved} />
+      ) : state.kind === "notJoined" ? (
+        <NotJoined answer={state.answer} />
       ) : state.kind === "done" ? (
         // The reset began while connecting an app (an MCP client's sign-in): the button goes back to that consent.
         <AuthMessage
@@ -134,11 +139,12 @@ export function ResetPasswordPage({ token }: { token: string }) {
   );
 }
 
-function NewPasswordForm({ token, email, onLink, onDone }: {
+function NewPasswordForm({ token, email, onLink, onDone, onNotJoined }: {
   token: string;
   email: string;
   onLink: (status: ResetLinkStatus) => void;
   onDone: (next: string) => void;
+  onNotJoined: (answer: ResetAnswer) => void;
 }) {
   const [password, setPassword] = useState("");
   const [problem, setProblem] = useState<string>();
@@ -161,10 +167,14 @@ function NewPasswordForm({ token, email, onLink, onDone }: {
     setBusy(true);
     try {
       const asked = nextParam();
-      const result = await api<{ ok: true; next?: string }>("/console/auth/password/reset", {
+      const result = await api<ResetAnswer>("/console/auth/password/reset", {
         method: "POST",
         body: { token, password, ...(asked ? { next: asked } : {}) },
       });
+      if (result.signedIn === false) {
+        onNotJoined(result);
+        return;
+      }
       const next = safeNext(result.next);
       if (staysInConsole(next)) {
         rememberPasswordChanged();
@@ -238,6 +248,47 @@ function NewPasswordForm({ token, email, onLink, onDone }: {
       </form>
       <p className="text-muted-foreground text-center text-sm">{backToSignIn}</p>
     </div>
+  );
+}
+
+/**
+ * The password is saved and the address proven, but the team invite this signup came with couldn't be accepted yet,
+ * so nobody is signed in: the team is full, the account is in as many teams as it can be, or the team service was
+ * updating. The invite still waits; signing in with the new password joins once it can.
+ */
+function NotJoined({ answer }: { answer: ResetAnswer }) {
+  const team = shortName(answer.invite?.teamName) || "the team";
+  const inviter = shortName(answer.invite?.inviterName, INVITER_NAME_MAX);
+  const signIn = (variant: "default" | "outline" = "default") => (
+    <Button size="lg" variant={variant} className="w-full" onClick={() => navigate("sign-in")}>Sign in</Button>
+  );
+  if (answer.inviteError === "team_full") {
+    return (
+      <AuthMessage icon={<Check />} title="Password changed" actions={signIn("outline")}>
+        <p>
+          Your new password is saved, but {team} is full right now, so you aren't in it yet. Ask{" "}
+          {inviter ? <>{inviter}, who invited you,</> : "the person who invited you"} to make room, then sign in to join.
+        </p>
+      </AuthMessage>
+    );
+  }
+  if (answer.inviteError === "team_membership_limit") {
+    return (
+      <AuthMessage icon={<Check />} title="Password changed" actions={signIn()}>
+        <p>
+          Your new password is saved, but an account can be in 50 teams at most, so you aren't in {team} yet. To join,
+          sign in, leave a team you no longer need, and open the invite again.
+        </p>
+      </AuthMessage>
+    );
+  }
+  return (
+    <AuthMessage icon={<Check />} title="Password changed" actions={signIn()}>
+      <p>
+        Your new password is saved, but adding you to {team} didn't finish on our side. Sign in with your new password to
+        finish joining. If that doesn't work, wait a minute and try again.
+      </p>
+    </AuthMessage>
   );
 }
 

@@ -1,13 +1,17 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Ban, CircleAlert, Clock, Hourglass, Link2Off, Loader2, Mail, MailCheck, Mails, MailX, UsersRound } from "lucide-react";
 import { Address, AuthMessage, HelpNote, MoreHelp, RetryButton, TextLink } from "@/components/auth-message";
 import { AuthLayout } from "@/components/auth-layout";
+import { ErrorAlert } from "@/components/common";
+import { PasswordInput } from "@/components/password-input";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
 import { ResendVerificationLink, useSendVerification, type SendState } from "@/components/verify-email";
 import { api, ApiError, useApi, type Me } from "@/lib/api";
 import {
-  carryEmail, countdownLabel, INVITER_NAME_MAX, RESEND_COOLDOWN_SECONDS, retryAfterOf, safeNext, shortName, staysInConsole,
-  useCountdown, type InviteError, type VerifyAnswer,
+  carryEmail, countdownLabel, INVITER_NAME_MAX, MAX_PASSWORD, RESEND_COOLDOWN_SECONDS, retryAfterOf, safeNext, shortName,
+  staysInConsole, useCountdown, type InviteError, type VerifyAnswer,
 } from "@/lib/account-email";
 import { navigate } from "@/lib/router";
 
@@ -16,13 +20,19 @@ import { navigate } from "@/lib/router";
  * it, so link scanners can't), then says what happened, signed in or not. Works without a session.
  *
  * A password signup through a team invite has no session until this link: verifying joins the team and signs them in
- * (`joined`), or says the invite no longer works (`inviteError`). Signed out with an expired or replaced link, a new
- * one goes to the link's address, behind the Turnstile check.
+ * (`joined`), or says why the invite didn't go through (`inviteError`). Opened in a browser that didn't sign up, the
+ * link alone does nothing (`sign_in_required`): the account's password joins, and "Forgot password?" is the way on
+ * for an owner whose address someone else signed up with. Signed out with an expired or replaced link, a new one goes
+ * to the link's address, behind the Turnstile check.
  */
 
-/** One post per token per page load: React's development double-run and a re-render never verify twice. */
+/**
+ * One post per token per page load: React's development double-run and a re-render never verify twice. "Try again",
+ * after the team service was updating, asks afresh.
+ */
 const verifying = new Map<string, Promise<VerifyAnswer>>();
-function verifyOnce(token: string): Promise<VerifyAnswer> {
+function verifyOnce(token: string, fresh = false): Promise<VerifyAnswer> {
+  if (fresh) verifying.delete(token);
   let pending = verifying.get(token);
   if (!pending) {
     pending = api<VerifyAnswer>("/console/auth/email/verify", { method: "POST", body: { token } });
@@ -41,6 +51,8 @@ type State =
 export function VerifyEmailPage({ token }: { token: string }) {
   const [state, setState] = useState<State>({ kind: "verifying" });
   const [attempt, setAttempt] = useState(0);
+  // Set by "Try again" after an answer: the next attempt asks the server again instead of reusing that answer.
+  const fresh = useRef(false);
   const wait = useCountdown();
   useEffect(() => {
     document.title = "Verify email · camelRun";
@@ -48,7 +60,7 @@ export function VerifyEmailPage({ token }: { token: string }) {
   useEffect(() => {
     let live = true;
     setState({ kind: "verifying" });
-    verifyOnce(token).then(
+    verifyOnce(token, fresh.current).then(
       answer => live && setState({ kind: "answer", answer }),
       error => {
         if (!live) return;
@@ -70,7 +82,15 @@ export function VerifyEmailPage({ token }: { token: string }) {
       ) : state.kind === "error" ? (
         <VerifyError error={state.error} wait={wait.left} onRetry={() => setAttempt(value => value + 1)} />
       ) : (
-        <VerifyResult answer={state.answer} />
+        <VerifyResult
+          token={token}
+          answer={state.answer}
+          onAnswer={answer => setState({ kind: "answer", answer })}
+          onRetry={() => {
+            fresh.current = true;
+            setAttempt(value => value + 1);
+          }}
+        />
       )}
     </AuthLayout>
   );
@@ -110,7 +130,14 @@ async function switchAccount(email?: string) {
   navigate("sign-in");
 }
 
-function VerifyResult({ answer }: { answer: VerifyAnswer }) {
+function VerifyResult({ token, answer, onAnswer, onRetry }: {
+  token: string;
+  answer: VerifyAnswer;
+  /** The password step's answer, which takes this one's place. */
+  onAnswer: (answer: VerifyAnswer) => void;
+  /** Post the link again (the team service was updating). */
+  onRetry: () => void;
+}) {
   const { status, signedIn, sameAccount } = answer;
   const send = useSendVerification();
   // Signed out, a new link went to the link's address (it can't say whether one was needed; this page knows it was).
@@ -129,8 +156,13 @@ function VerifyResult({ answer }: { answer: VerifyAnswer }) {
   const team = shortName(answer.invite?.teamName);
   const invited = !!answer.invite;
 
-  if (status === "verified" && answer.joined) return <Joined answer={answer} />;
-  if (status === "verified" && answer.inviteError) {
+  if (status === "sign_in_required") {
+    return <SignInToJoin token={token} email={answer.email} teamName={answer.invite?.teamName} onAnswer={onAnswer} />;
+  }
+  // After the password step (or "Try again") the address may have been verified on an earlier try.
+  const done = status === "verified" || status === "already_verified";
+  if (done && answer.joined) return <Joined answer={answer} />;
+  if (done && answer.inviteError) {
     return (
       <InviteProblem
         error={answer.inviteError}
@@ -138,6 +170,7 @@ function VerifyResult({ answer }: { answer: VerifyAnswer }) {
         inviter={shortName(answer.invite?.inviterName, INVITER_NAME_MAX)}
         signedIn={signedIn}
         signedInAs={signedInAs}
+        onRetry={onRetry}
       />
     );
   }
@@ -299,8 +332,138 @@ function Joined({ answer }: { answer: VerifyAnswer }) {
   );
 }
 
-/** Why the invite didn't go through, said the same way for each: "Your invite (to Northwind Labs) expired". */
-const INVITE_PROBLEMS: Record<InviteError, { icon: ReactNode; ending: string }> = {
+/**
+ * A signup through a team invite, opened in a browser that didn't sign up: the link alone neither verifies nor joins,
+ * because whoever signed up chose the password, and that may not be the owner of the address. The account's password
+ * finishes it here; an owner who never chose one (someone else signed up with their address) resets it instead, which
+ * proves the address, replaces the password and joins. Like the reset form: a heading, the address, one field.
+ */
+function SignInToJoin({ token, email, teamName, onAnswer }: {
+  token: string;
+  email?: string;
+  teamName?: string;
+  onAnswer: (answer: VerifyAnswer) => void;
+}) {
+  // Cut shorter in the heading, so it stays within two lines on a phone.
+  const heading = shortName(teamName, 36);
+  const team = shortName(teamName);
+  const [password, setPassword] = useState("");
+  const [problem, setProblem] = useState<string>();
+  const [error, setError] = useState<string>();
+  const [limited, setLimited] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const wait = useCountdown();
+  const field = useRef<HTMLInputElement>(null);
+  const title = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    title.current?.focus({ preventScroll: true });
+  }, []);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setError(undefined);
+    setLimited(false);
+    if (!password) {
+      setProblem("Enter your password.");
+      field.current?.focus();
+      return;
+    }
+    if (password.length > MAX_PASSWORD) {
+      setProblem("That password isn't right.");
+      field.current?.focus();
+      return;
+    }
+    setProblem(undefined);
+    setBusy(true);
+    try {
+      onAnswer(await api<VerifyAnswer>("/console/auth/email/verify", { method: "POST", body: { token, password } }));
+    } catch (caught) {
+      const status = caught instanceof ApiError ? caught.status : 0;
+      if (status === 401) {
+        setProblem("That password isn't right.");
+        setPassword("");
+        field.current?.focus();
+      } else if (status === 429) {
+        // Not a failure of theirs: said plainly, and the button counts the wait down.
+        setLimited(true);
+        wait.start(retryAfterOf(caught) ?? 60);
+      } else {
+        setError("Something went wrong on our side. Try again.");
+      }
+      setBusy(false);
+    }
+  }
+
+  const forgot = () => {
+    if (email) carryEmail(email);
+    navigate("forgot-password");
+  };
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="flex flex-col items-center gap-2 text-center">
+        <div aria-hidden="true" className="bg-card text-foreground mb-2 flex size-10 items-center justify-center border [&_svg]:size-5">
+          <UsersRound />
+        </div>
+        <h1 ref={title} tabIndex={-1} className="text-xl/7 font-semibold tracking-tight text-balance [overflow-wrap:anywhere] outline-none">
+          {`Sign in to join ${together(heading || "your team")}`}
+        </h1>
+        {email && <p className="text-muted-foreground text-sm/5 text-pretty">For <Address>{email}</Address></p>}
+        <p className="text-muted-foreground text-sm/5 text-pretty">
+          You opened this link in a different browser from the one you signed up in, so enter your password to confirm
+          it's you.
+        </p>
+      </div>
+      <form onSubmit={submit} noValidate className="grid gap-4">
+        <ErrorAlert error={error} title="Not signed in" className="mb-0" />
+        {limited && (
+          <Alert role="status">
+            <Hourglass />
+            <AlertTitle>Too many tries</AlertTitle>
+            <AlertDescription>Your link still works once the wait is over.</AlertDescription>
+          </Alert>
+        )}
+        {/* Password managers fill the password saved for this address. */}
+        {email && <input type="email" name="username" autoComplete="username" value={email} readOnly hidden />}
+        <div className="grid gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor="join-password">Password</Label>
+            <button
+              type="button"
+              onClick={forgot}
+              className="text-muted-foreground hover:text-foreground decoration-foreground/30 hover:decoration-foreground focus-visible:ring-ring cursor-pointer text-[13px]/5 underline underline-offset-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+            >
+              Forgot password?
+            </button>
+          </div>
+          <PasswordInput
+            ref={field}
+            id="join-password"
+            name="password"
+            autoComplete="current-password"
+            value={password}
+            aria-invalid={problem ? true : undefined}
+            aria-describedby={problem ? "join-password-problem" : undefined}
+            onChange={event => {
+              setPassword(event.target.value);
+              if (problem) setProblem(undefined);
+            }}
+          />
+          {problem && <p id="join-password-problem" role="alert" className="text-destructive text-xs/4">{problem}</p>}
+        </div>
+        <Button size="lg" type="submit" variant={wait.left > 0 ? "outline" : "default"} className="w-full" disabled={busy || wait.left > 0}>
+          {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
+          {countdownLabel("Sign in and join", wait.left)}
+        </Button>
+      </form>
+      <p className="text-muted-foreground text-center text-sm/5 text-pretty">
+        Never chose a password? <TextLink onClick={forgot}>Set one by email</TextLink>. You'll still join {stop(team || "the team")}
+      </p>
+    </div>
+  );
+}
+
+/** Why an ended invite didn't go through, said the same way for each: "Your invite (to Northwind Labs) expired". */
+const INVITE_PROBLEMS: Partial<Record<InviteError, { icon: ReactNode; ending: string }>> = {
   expired: { icon: <Clock />, ending: "expired" },
   revoked: { icon: <Ban />, ending: "was cancelled" },
   accepted: { icon: <Link2Off />, ending: "was already accepted" },
@@ -309,20 +472,55 @@ const INVITE_PROBLEMS: Record<InviteError, { icon: ReactNode; ending: string }> 
 const OTHER_INVITE_PROBLEM = { icon: <CircleAlert />, ending: "didn't go through" };
 
 /**
- * Verified through a team invite that no longer works: the email is confirmed, but there's no team yet. The way on is
- * a new invite from whoever sent it (named when the server says), then signing in from it; never signing up again.
- * Signing in now is the quiet alternative. An invite already used may mean they're in: there, signing in comes first.
+ * Verified through a team invite that didn't go through: the email is confirmed, but there's no team yet.
+ * - The invite ended: the way on is a new invite from whoever sent it (named when the server says), then signing in
+ *   from it; never signing up again. Signing in now is the quiet alternative. An invite already used may mean they're
+ *   in: there, signing in comes first.
+ * - The team is full, or the account is in as many teams as it can be: the invite still waits. Once there's room,
+ *   signing in joins.
+ * - The team service was updating (`unavailable`): the invite still waits, and the link tries again.
  */
-function InviteProblem({ error, team, inviter, signedIn, signedInAs }: {
+function InviteProblem({ error, team, inviter, signedIn, signedInAs, onRetry }: {
   error: string;
   team: string;
   inviter: string;
   signedIn: boolean;
   signedInAs: ReactNode;
+  onRetry: () => void;
 }) {
+  const who = inviter || "the person who invited you";
+  const theTeam = team || "the team";
+  if (error === "unavailable") {
+    return (
+      <AuthMessage
+        icon={<CircleAlert />}
+        title={`We couldn't add you to ${together(theTeam)} yet`}
+        actions={<Button size="lg" className="w-full" onClick={onRetry}>Try again</Button>}
+      >
+        <p>Your email is verified, but adding you to {theTeam} didn't finish on our side. It usually works on the next try.</p>
+        {signedInAs}
+      </AuthMessage>
+    );
+  }
+  if (error === "team_full" || error === "team_membership_limit") {
+    const full = error === "team_full";
+    return (
+      <AuthMessage
+        icon={<UsersRound />}
+        title={full ? `${together(team || "The team")} is full` : "You're in too many teams"}
+        actions={signedIn ? goToConsole(full ? "outline" : "default") : signIn(full ? "outline" : "default")}
+      >
+        <p>
+          {full
+            ? <>Your email is verified, but {theTeam} can't take more people right now. Ask {inviter ? <>{inviter}, who invited you,</> : who} to make room, then sign in to join.</>
+            : <>Your email is verified, but an account can be in 50 teams at most. To join {theTeam}, sign in, leave a team you no longer need, and open the invite again.</>}
+        </p>
+        {signedInAs}
+      </AuthMessage>
+    );
+  }
   const problem = INVITE_PROBLEMS[error as InviteError] ?? OTHER_INVITE_PROBLEM;
   const title = `Your invite${team ? ` to ${together(team)}` : ""} ${problem.ending}`;
-  const who = inviter || "the person who invited you";
   if (error === "accepted") {
     // Only a verified owner of the invited address can accept, so this was them (another sign-in), not a stranger.
     return (

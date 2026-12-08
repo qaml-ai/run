@@ -32,10 +32,17 @@ export function resendWaitFrom(sentAt: number | null | undefined, now = Date.now
   return Math.min(RESEND_COOLDOWN_SECONDS, Math.max(0, left));
 }
 
-export type VerifyStatus = "verified" | "already_verified" | "expired" | "replaced" | "invalid";
+/**
+ * `sign_in_required`: a signup through a team invite, opened in a browser that didn't sign up. Nothing happened yet:
+ * the account's password (or a reset) has to come with the link before the email counts and the team is joined.
+ */
+export type VerifyStatus = "verified" | "already_verified" | "expired" | "replaced" | "invalid" | "sign_in_required";
 
-/** Why a team invite didn't go through when its signup verified (the email is verified all the same). */
-export type InviteError = "expired" | "revoked" | "accepted" | "not_found";
+/**
+ * Why a team invite didn't go through when its signup verified (the email is verified all the same): the invite ended,
+ * the team or the account is at its limit, or the team service is updating (`unavailable`: the invite still waits).
+ */
+export type InviteError = "expired" | "revoked" | "accepted" | "not_found" | "team_full" | "team_membership_limit" | "unavailable";
 
 /** `POST /console/auth/email/verify` `{ token }`. */
 export interface VerifyAnswer {
@@ -78,7 +85,19 @@ export type ResetCheck =
   | { status: ResetLinkStatus };
 
 export const RESET_LINK_STATUSES: readonly ResetLinkStatus[] = ["expired", "used", "replaced", "invalid"];
-export const VERIFY_STATUSES: readonly VerifyStatus[] = ["verified", "already_verified", "expired", "replaced", "invalid"];
+export const VERIFY_STATUSES: readonly VerifyStatus[] = ["verified", "already_verified", "expired", "replaced", "invalid", "sign_in_required"];
+
+/**
+ * `POST /console/auth/password/reset`: signed in (the cookie came with it, `next` says where), or, for a signup through
+ * a team invite the team couldn't take yet, the password is changed but nobody is signed in (`signedIn: false`).
+ */
+export interface ResetAnswer {
+  ok: true;
+  next?: string;
+  signedIn?: boolean;
+  inviteError?: InviteError | (string & {});
+  invite?: { teamName?: string | null; inviterName?: string | null };
+}
 
 /** The longest password the server takes (the shortest is `MIN_PASSWORD`, 8, beside the sign-up form). */
 export const MAX_PASSWORD = 256;

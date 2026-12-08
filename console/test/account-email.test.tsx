@@ -380,7 +380,7 @@ describe("verify email page, for a signup through a team invite", () => {
       ["expired", northwind, "Your invite to Northwind Labs expired", "Ask Ana Ruiz for a new invite."],
       ["revoked", undefined, "Your invite was cancelled", "If you still need to join, ask the person who invited you for a new invite."],
       ["not_found", { teamName: "Northwind Labs" }, "Your invite to Northwind Labs no longer works", "Ask the person who invited you for a new invite."],
-      ["team_full", undefined, "Your invite didn't go through", "Ask the person who invited you for a new invite."],
+      ["team_invite_wrong_account", undefined, "Your invite didn't go through", "Ask the person who invited you for a new invite."],
     ];
     for (const [inviteError, invite, heading, ask] of cases) {
       serve({ "/console/auth/email/verify": verifyAnswer({ status: "verified", inviteError, invite }) });
@@ -406,12 +406,113 @@ describe("verify email page, for a signup through a team invite", () => {
     expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
   });
 
+  it("says a full team keeps the invite: ask to make room, then sign in", async () => {
+    serve({ "/console/auth/email/verify": verifyAnswer({ status: "verified", inviteError: "team_full", invite: northwind }) });
+    page();
+    expect(await screen.findByRole("heading", titled("Northwind Labs is full"))).toBeTruthy();
+    expect(screen.getByText(/^Your email is verified, but Northwind Labs/).textContent).toBe(
+      "Your email is verified, but Northwind Labs can't take more people right now. Ask Ana Ruiz, who invited you, to make room, then sign in to join.",
+    );
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    cleanup();
+    serve({ "/console/auth/email/verify": verifyAnswer({ status: "verified", inviteError: "team_membership_limit" }) });
+    page();
+    expect(await screen.findByRole("heading", { name: "You're in too many teams" })).toBeTruthy();
+    expect(screen.getByText(/an account can be in 50 teams at most/).textContent)
+      .toContain("To join the team, sign in, leave a team you no longer need, and open the invite again.");
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+  });
+
+  it("asks again when the team service was updating, instead of reusing the first answer", async () => {
+    let calls = 0;
+    const fetchMock = serve({
+      "/console/auth/email/verify": () => json(++calls === 1
+        ? { status: "verified", email: "maya@example.com", signedIn: false, sameAccount: false, inviteError: "unavailable", invite: northwind }
+        : { status: "already_verified", email: "maya@example.com", signedIn: true, sameAccount: true, invite: northwind,
+          joined: { teamId: "team_9f2", teamName: "Northwind Labs" }, next: "/console/?joined=team_9f2" }),
+    });
+    page();
+    expect(await screen.findByRole("heading", titled("We couldn't add you to Northwind Labs yet"))).toBeTruthy();
+    expect(screen.getByText(/^Your email is verified, but adding you/).textContent)
+      .toBe("Your email is verified, but adding you to Northwind Labs didn't finish on our side. It usually works on the next try.");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("heading", titled("You've joined Northwind Labs"))).toBeTruthy();
+    expect(bodyOf(fetchMock, "/console/auth/email/verify")).toHaveLength(2);
+  });
+
   it("goes to the console from a failed invite when the answer signed them in", async () => {
     serve({ "/console/auth/email/verify": verifyAnswer({ status: "verified", signedIn: true, sameAccount: true, inviteError: "expired" }) });
     page();
     expect(await screen.findByRole("heading", { name: "Your invite expired" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Go to the console" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "sign in" })).toBeNull();
+  });
+});
+
+describe("verify email page, for an invite signup opened in another browser", () => {
+  const northwind = { teamName: "Northwind Labs", inviterName: "Ana Ruiz" };
+  const titled = (text: string) => ({ name: (name: string) => name.replace(/\u00a0/g, " ") === text });
+  const signInRequired = { status: "sign_in_required", email: "maya@example.com", signedIn: false, sameAccount: false, invite: northwind };
+  let tokens = 0;
+
+  it("asks for the password before verifying or joining, then joins with it", async () => {
+    const token = `tok-join-${++tokens}`;
+    const fetchMock = serve({
+      "/console/auth/email/verify": init => {
+        const body = JSON.parse(String(init?.body));
+        if (!body.password) return json(signInRequired);
+        if (body.password !== "correct horse battery") return json({ error: { code: "unauthorized", message: "Wrong password" } }, 401);
+        return json({ status: "verified", email: "maya@example.com", signedIn: true, sameAccount: false, invite: northwind,
+          joined: { teamId: "team_9f2", teamName: "Northwind Labs" }, next: "/console/?joined=team_9f2" });
+      },
+    });
+    render(<VerifyEmailPage token={token} />);
+    expect(await screen.findByRole("heading", titled("Sign in to join Northwind Labs"))).toBeTruthy();
+    expect(screen.getByText(/^For$/).textContent).toBe("For maya@example.com");
+    expect(screen.getByText(/^You opened this link in a different browser/)).toBeTruthy();
+    const field = screen.getByLabelText("Password");
+    fireEvent.click(screen.getByRole("button", { name: "Sign in and join" }));
+    expect(screen.getByRole("alert").textContent).toBe("Enter your password.");
+    expect(bodyOf(fetchMock, "/console/auth/email/verify")).toEqual([{ token }]);
+
+    fireEvent.change(field, { target: { value: "wrong password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in and join" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("That password isn't right.");
+    expect((field as HTMLInputElement).value).toBe("");
+
+    fireEvent.change(field, { target: { value: "correct horse battery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in and join" }));
+    expect(await screen.findByRole("heading", titled("You've joined Northwind Labs"))).toBeTruthy();
+    expect(bodyOf(fetchMock, "/console/auth/email/verify")).toEqual([
+      { token }, { token, password: "wrong password" }, { token, password: "correct horse battery" },
+    ]);
+  });
+
+  it("sends an owner who never chose the password to reset it, with the address filled in", async () => {
+    for (const link of ["Forgot password?", "Set one by email"]) {
+      serve({ "/console/auth/email/verify": () => json(signInRequired) });
+      render(<VerifyEmailPage token={`tok-join-${++tokens}`} />);
+      expect((await screen.findByText(/^Never chose a password\?/)).textContent)
+        .toBe("Never chose a password? Set one by email. You'll still join Northwind Labs.");
+      fireEvent.click(screen.getByRole("button", { name: link }));
+      expect(location.pathname).toBe("/console/forgot-password");
+      expect(takeCarriedEmail()).toBe("maya@example.com");
+      cleanup();
+      history.replaceState(null, "", "/console/");
+    }
+  });
+
+  it("waits out a rate limit on the password, counting down on the button", async () => {
+    serve({
+      "/console/auth/email/verify": init => JSON.parse(String(init?.body)).password
+        ? json({ error: { code: "auth_rate_limited", message: "Slow down", retryAfterSeconds: 120 } }, 429)
+        : json(signInRequired),
+    });
+    render(<VerifyEmailPage token={`tok-join-${++tokens}`} />);
+    fireEvent.change(await screen.findByLabelText("Password"), { target: { value: "correct horse battery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in and join" }));
+    expect((await screen.findByRole("button", { name: "Sign in and join in 2 min" })).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByText("Too many tries")).toBeTruthy();
   });
 });
 
@@ -620,6 +721,42 @@ describe("reset password page", () => {
     expect(screen.getByText(/Your API keys and agents keep working/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Finish connecting your app" })).toBeTruthy();
     expect(sessionStorage.getItem("camelrun:password-changed")).toBeNull();
+  });
+});
+
+describe("reset password page, for an invite signup the team couldn't take yet", () => {
+  const check = () => json({ status: "valid", email: "maya@example.com", expiresAt: Date.now() + 1_800_000 });
+  const save = async (token: string) => {
+    render(<ResetPasswordPage token={token} />);
+    fireEvent.change(await screen.findByLabelText("New password"), { target: { value: "correct horse battery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save new password" }));
+  };
+
+  it("says the password changed and why they aren't in the team, without signing in", async () => {
+    serve({
+      "/console/auth/password/reset/check": check,
+      "/console/auth/password/reset": () => json({ ok: true, signedIn: false, inviteError: "team_full", invite: { teamName: "Northwind Labs", inviterName: "Ana Ruiz" } }),
+    });
+    await save("tok-reset-full");
+    expect(await screen.findByRole("heading", { name: "Password changed" })).toBeTruthy();
+    expect(screen.getByText(/^Your new password is saved/).textContent).toBe(
+      "Your new password is saved, but Northwind Labs is full right now, so you aren't in it yet. Ask Ana Ruiz, who invited you, to make room, then sign in to join.",
+    );
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(sessionStorage.getItem("camelrun:password-changed")).toBeNull();
+  });
+
+  it("says signing in finishes joining when it didn't finish", async () => {
+    serve({
+      "/console/auth/password/reset/check": check,
+      "/console/auth/password/reset": () => json({ ok: true, signedIn: false, inviteError: "unavailable" }),
+    });
+    await save("tok-reset-later");
+    expect(await screen.findByRole("heading", { name: "Password changed" })).toBeTruthy();
+    expect(screen.getByText(/^Your new password is saved/).textContent).toBe(
+      "Your new password is saved, but adding you to the team didn't finish on our side. Sign in with your new password to finish joining. If that doesn't work, wait a minute and try again.",
+    );
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
   });
 });
 
