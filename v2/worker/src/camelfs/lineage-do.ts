@@ -3108,6 +3108,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         ...(access.readOnlyPaths?.length ? { readOnlyPaths: access.readOnlyPaths } : {}),
         ...(access.sessionDir ? { sessionDir: true } : {}),
         ...(access.memoryDir ? { memoryDir: true } : {}),
+        ...(access.rootUsers ? { rootUsers: true } : {}),
         ...(this.env.CAMELFS_PREFETCH === "off" ? { prefetch: false } : {}),
         ...(services.length ? { services, servicesKey } : {}),
       }, { network });

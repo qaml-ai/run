@@ -79,6 +79,19 @@ describe("read-only workspace policy (unit)", () => {
     assert.notEqual(workspaceAccessKey({ readOnly: true, sessionDir: true }), workspaceAccessKey({ readOnly: true }));
   });
 
+  it("carries rootUsers (opt-in uid range) in the policy and its key, apart from every other flag", () => {
+    assert.deepEqual(normalizeWorkspaceAccess({ rootUsers: true }), { rootUsers: true });
+    assert.deepEqual(normalizeWorkspaceAccess({ rootUsers: false }), {});
+    assert.throws(() => normalizeWorkspaceAccess({ rootUsers: "yes" }), (e: { status?: number }) => e.status === 400);
+    assert.equal(isRestricted({ rootUsers: true }), false);
+    assert.equal(hasWorkspacePolicy({ rootUsers: true }), true);
+    assert.equal(workspaceAccessKey({ rootUsers: true }), "ru;");
+    for (const a of [{ rootUsers: true }, { readOnly: true, rootUsers: true }, { readOnlyPaths: ["a"], sessionDir: true, memoryDir: true, rootUsers: true }]) {
+      assert.deepEqual(accessFromKey(workspaceAccessKey(a)), a);
+      assert.notEqual(workspaceAccessKey(a), workspaceAccessKey({ ...a, rootUsers: undefined }));
+    }
+  });
+
   it("carries memoryDir in the policy and its key, apart from sessionDir and any restriction", () => {
     assert.deepEqual(normalizeWorkspaceAccess({ memoryDir: true }), { memoryDir: true });
     assert.deepEqual(normalizeWorkspaceAccess({ memoryDir: false }), {});

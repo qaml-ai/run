@@ -779,6 +779,13 @@ export class CamelFsClient {
         "This camelfs backend cannot link /mnt/memory (workspace.memoryDir); it needs the Cloudflare Containers backend",
       );
     }
+    if (req.access?.rootUsers && !this.nativeCloudflare) {
+      throw new ApiError(
+        501,
+        "workspace_root_users_unsupported",
+        "This camelfs backend cannot run root users (workspace.rootUsers); it needs the Cloudflare Containers backend",
+      );
+    }
     if (this.nativeCloudflare) {
       // A Lineage or Container object woken during a Durable Object script transfer (between the deploy that commits
       // it and the one that binds the classes) answers 503 camelfs_binding_pending and resets: the boot is retried, a

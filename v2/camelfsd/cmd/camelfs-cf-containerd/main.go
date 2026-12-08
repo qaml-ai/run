@@ -187,6 +187,7 @@ type persistentShell struct {
 	home            string            // HOME; the workspace unless that is read-only
 	envDefaults     map[string]string // under the environment's manifest and initEnv (packageCacheEnv)
 	initEnv         map[string]string
+	sandbox         *sandboxRoot // root users: the shell runs as root of its own user namespace there (rootns.go)
 }
 
 func newPersistentShell(baseDir string, initEnv map[string]string) *persistentShell {
@@ -233,6 +234,9 @@ func (p *persistentShell) ensureStartedLocked() error {
 	// forking thread, the FUSE worker holding the request waited for the stop).
 	cmd.Dir = "/"
 	configureTenantCommandWithDefaults(cmd, p.home, p.envDefaults, p.initEnv)
+	if p.sandbox != nil {
+		p.sandbox.configureCommand(cmd)
+	}
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
@@ -503,6 +507,9 @@ type vmSession struct {
 	sessionLink bool
 	// memoryDir: the mount linked /mnt/memory to the workspace's mnt/memory (see memory_dir.go).
 	memoryDir bool
+	// rootUsers: commands run as root of a user namespace with uids 0-65535, in sandbox (rootns.go).
+	rootUsers bool
+	sandbox   *sandboxRoot
 	// blobs holds the large files of collected chunks until the Worker read them (delta_blobs.go).
 	blobs *deltaBlobStore
 	// services: the session's background services (services.go), nil without any.
@@ -513,16 +520,26 @@ type vmSession struct {
 }
 
 // close ends the session's services, then its shell and mount.
-func (s *vmSession) close() {
+// close stops the session's processes and unmounts it. It reports whether nothing of a root users sandbox is still
+// mounted (the session directory may be removed).
+func (s *vmSession) close() (sandboxGone bool) {
 	s.services.Stop()
 	if s.shell != nil {
 		s.shell.Close()
+	}
+	sandboxGone = true
+	if s.sandbox != nil {
+		if err := s.sandbox.Close(); err != nil {
+			sandboxGone = false
+			log.Printf(`{"event":"camelfs_root_users_close_failed","vmId":%q,"error":%q}`, s.vmID, err.Error())
+		}
 	}
 	// The layout's bind mounts go before the workspace they point into.
 	undoLayout(s.layout)
 	if s.fuse != nil {
 		_ = s.fuse.Close()
 	}
+	return sandboxGone
 }
 
 type daemonServer struct {
@@ -638,6 +655,7 @@ func (d *daemonServer) handleProbe(w http.ResponseWriter, _ *http.Request) {
 		"fusermountPath":   fm,
 		"kernelOverlayfs":  ovFS,
 		"cowFuseSupported": fuseErr == nil && (fm3 != "" || fm != "" || os.Getuid() == 0),
+		"rootUsers":        os.Getuid() == 0,
 	})
 }
 
@@ -653,6 +671,8 @@ type mountRequest struct {
 	// MemoryDir: /mnt/memory is the workspace's mnt/memory/ (Claude Managed Agents' memory store mounts). Only a
 	// dedicated container can make the link; anywhere else the mount is refused, never mounted without it.
 	MemoryDir bool `json:"memoryDir"`
+	// RootUsers: commands run as root of their own user namespace with uids and gids 0-65535 (rootns.go).
+	RootUsers bool `json:"rootUsers"`
 	// Prefetch false: no background prefetch of the workspace's blobs after the mount (the Worker's switch,
 	// CAMELFS_PREFETCH=off). Absent: on.
 	Prefetch *bool `json:"prefetch,omitempty"`
@@ -704,7 +724,7 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	if existing != nil {
 		d.mu.Unlock()
 		if !existing.fuse.Access().Equal(access) || existing.sessionDir != req.SessionDir || existing.memoryDir != req.MemoryDir ||
-			existing.servicesKey != req.ServicesKey {
+			existing.servicesKey != req.ServicesKey || existing.rootUsers != req.RootUsers {
 			// A retry must not change what the session may write; the Worker boots a new VM instead.
 			writeErr(w, http.StatusConflict, "access_mismatch", "vm session is mounted with another read-only policy")
 			return
@@ -717,6 +737,11 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		// rather than mount without it, so the memory stores' mount_path is never silently missing.
 		d.mu.Unlock()
 		writeErr(w, http.StatusConflict, "memory_dir_unsupported", "memoryDir needs a dedicated container (--container-process-scope) to link "+memoryLinkPath)
+		return
+	}
+	if req.RootUsers && os.Geteuid() != 0 {
+		d.mu.Unlock()
+		writeErr(w, http.StatusConflict, "root_users_unsupported", "rootUsers needs a daemon running as root to map a uid range")
 		return
 	}
 	if m := currentEnv(); m != nil && m.Layout != nil && !d.containerProcessScope {
@@ -851,6 +876,22 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf(`{"event":"camelfs_layout_applied","vmId":%q,"paths":%d,"binds":%d,"ms":%d}`, req.VMID, len(m.Layout.Paths), len(mounts), took.Milliseconds())
 	}
+	if req.RootUsers {
+		// Last: the root binds the workspace and the links made above.
+		start := time.Now()
+		sbx, err := prepareSandboxRoot("/", baseDir, d.rootDir, append([]string{mountDir, cacheDir, homeIfScratch(shell, mountDir)}, layoutTargets(d.layoutRoot)...))
+		if err != nil {
+			undoLayout(sess.layout)
+			_ = mnt.Close()
+			if sbx == nil || sbx.Close() == nil {
+				_ = os.RemoveAll(baseDir)
+			}
+			writeErr(w, http.StatusInternalServerError, "root_users_failed", err.Error())
+			return
+		}
+		log.Printf(`{"event":"camelfs_root_users_ready","vmId":%q,"ms":%d}`, req.VMID, time.Since(start).Milliseconds())
+		sess.rootUsers, sess.sandbox, shell.sandbox = true, sbx, sbx
+	}
 	d.mu.Lock()
 	delete(d.mounting, req.VMID)
 	d.sessions[req.VMID] = sess
@@ -900,7 +941,7 @@ func writeMountResponse(w http.ResponseWriter, sess *vmSession) {
 		"vmId":     sess.vmID,
 		"mountDir": sess.mountDir,
 		"fsMode":   sess.fuse.ModeName(),
-		"access":   mountedAccess{WorkspaceAccess: sess.fuse.Access(), SessionDir: sess.sessionDir, SessionLink: sess.sessionLink, MemoryDir: sess.memoryDir},
+		"access":   mountedAccess{WorkspaceAccess: sess.fuse.Access(), SessionDir: sess.sessionDir, SessionLink: sess.sessionLink, MemoryDir: sess.memoryDir, RootUsers: sess.rootUsers},
 		"envKey":   mountedEnvKey(),
 		// The services this session runs ("" none); the Worker refuses a mount that does not echo its key.
 		"servicesKey": sess.servicesKey,
@@ -1440,8 +1481,8 @@ func (d *daemonServer) handleUnmount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
-	sess.close()
-	if sess.baseDir != "" {
+	// The sandbox root binds /proc, /dev and the workspace: never remove the directory while any of it is mounted.
+	if sandboxGone := sess.close(); sess.baseDir != "" && sandboxGone {
 		_ = os.RemoveAll(sess.baseDir)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -1466,6 +1507,9 @@ func runProbeCommand(args []string) (handled bool, code int) {
 }
 
 func main() {
+	if handled, code := runRootUsersHelper(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	if handled, code := runProbeCommand(os.Args[1:]); handled {
 		os.Exit(code)
 	}

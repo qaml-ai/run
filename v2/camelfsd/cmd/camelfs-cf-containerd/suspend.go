@@ -86,9 +86,10 @@ func selectTenantProcesses(processes []tenantProcess, root int, containerScope b
 	selected := make(map[int]bool)
 	if containerScope {
 		// Never expand from PID 0/1 or from a tenant process into root helpers.
-		// Container commands cannot change UID, so UID 1000 is the entire scope.
+		// Container commands cannot change UID, so UID 1000 is the entire scope; with root users, also the uids they
+		// map (all of them are the tenant's: isTenantUID).
 		for _, process := range processes {
-			if process.pid > 1 && process.uid == 1000 {
+			if process.pid > 1 && isTenantUID(process.uid) {
 				selected[process.pid] = true
 			}
 		}
