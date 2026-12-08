@@ -222,8 +222,8 @@ it in two deploys of the secrets, never by replacing it in place:
    once, and callback tokens it signed are refused even before they expire.
 
 How long "refreshed" takes: the JWKS response has `max-age=60`, but verifiers cache on their own terms. The camelRun
-SDK verifiers (`verifyRuntimeToken`, `serveTools`) keep a key set for up to 300 seconds and refetch on an unknown
-`kid`, so wait several minutes at the very least; give integrators who pin keys notice and an hour or more.
+SDK verifiers (`verifyRuntimeToken`, `serveTools`) keep a key set for up to 300 seconds, and integrators may cache
+longer, so wait several minutes at the very least; give integrators who pin keys notice and an hour or more.
 
 A rotation slot holding a private key (`d`), or a `kid` reused for a different key, does not stop signing: the
 signing key still signs MCP and webhook-tool tokens. It breaks verification on our side instead: `GET
