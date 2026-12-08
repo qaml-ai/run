@@ -119,8 +119,8 @@ function VerifyError({ error, wait, onRetry }: { error: unknown; wait: number; o
 const goToConsole = (variant: "default" | "outline" = "default") => (
   <Button size="lg" variant={variant} className="w-full" onClick={() => navigate("")}>Go to the console</Button>
 );
-const signIn = (variant: "default" | "outline" = "default") => (
-  <Button size="lg" variant={variant} className="w-full" onClick={() => navigate("sign-in")}>Sign in</Button>
+const signIn = (variant: "default" | "outline" = "default", email?: string) => (
+  <Button size="lg" variant={variant} className="w-full" onClick={() => { if (email) carryEmail(email); navigate("sign-in"); }}>Sign in</Button>
 );
 const signInLink = <TextLink onClick={() => navigate("sign-in")}>Sign in</TextLink>;
 
@@ -191,7 +191,7 @@ function VerifyResult({ token, answer, onAnswer, onRetry }: {
       <AuthMessage
         icon={<MailCheck />}
         title={fresh ? "Email verified" : "Already verified"}
-        actions={signedIn ? goToConsole() : signIn()}
+        actions={signedIn ? goToConsole() : signIn("default", answer.email)}
         footer={elsewhere && <TextLink onClick={() => void switchAccount(answer.email)}>Switch account</TextLink>}
       >
         <p>
@@ -461,8 +461,9 @@ function SignInToVerify({ token, email, invited, teamName, onAnswer }: {
         </Button>
       </form>
       <p className="text-muted-foreground text-center text-sm/5 text-pretty">
-        Never chose a password? <TextLink onClick={forgot}>Set one by email</TextLink>.{" "}
-        {invited ? <>You'll still join {stop(team || "the team")}</> : "That verifies your email too."}
+        {invited
+          ? <>Never chose a password? Use Forgot password to set one. You'll still join {stop(team || "the team")}</>
+          : "Never chose a password? Use Forgot password to set one. That verifies your email too."}
       </p>
     </div>
   );

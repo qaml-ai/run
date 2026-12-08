@@ -490,17 +490,16 @@ describe("verify email page, for an invite signup opened in another browser", ()
   });
 
   it("sends an owner who never chose the password to reset it, with the address filled in", async () => {
-    for (const link of ["Forgot password?", "Set one by email"]) {
-      serve({ "/console/auth/email/verify": () => json(signInRequired) });
-      render(<VerifyEmailPage token={`tok-join-${++tokens}`} />);
-      expect((await screen.findByText(/^Never chose a password\?/)).textContent)
-        .toBe("Never chose a password? Set one by email. You'll still join Northwind Labs.");
-      fireEvent.click(screen.getByRole("button", { name: link }));
-      expect(location.pathname).toBe("/console/forgot-password");
-      expect(takeCarriedEmail()).toBe("maya@example.com");
-      cleanup();
-      history.replaceState(null, "", "/console/");
-    }
+    serve({ "/console/auth/email/verify": () => json(signInRequired) });
+    render(<VerifyEmailPage token={`tok-join-${++tokens}`} />);
+    expect((await screen.findByText(/^Never chose a password\?/)).textContent)
+      .toBe("Never chose a password? Use Forgot password to set one. You'll still join Northwind Labs.");
+    // One way to a reset, beside the field.
+    expect(screen.queryByRole("button", { name: "Set one by email" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Forgot password?" }));
+    expect(location.pathname).toBe("/console/forgot-password");
+    expect(takeCarriedEmail()).toBe("maya@example.com");
+    history.replaceState(null, "", "/console/");
   });
 
   it("waits out a rate limit on the password, counting down on the button", async () => {
@@ -547,17 +546,21 @@ describe("verify email page, for a password signup opened in a browser that isn'
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct horse battery" } });
     fireEvent.click(screen.getByRole("button", { name: "Verify email" }));
     expect(await screen.findByRole("heading", { name: "Email verified" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
     expect(bodyOf(fetchMock, "/console/auth/email/verify")).toEqual([
       { token }, { token, password: "wrong password" }, { token, password: "correct horse battery" },
     ]);
+    // Sign-in starts with the address filled in.
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(location.pathname).toBe("/console/sign-in");
+    expect(takeCarriedEmail()).toBe("maya@example.com");
+    history.replaceState(null, "", "/console/");
   });
 
   it("offers a reset to an owner who never chose the password, which verifies too", async () => {
     serve({ "/console/auth/email/verify": () => json(signInRequired) });
     render(<VerifyEmailPage token={`tok-verify-${++tokens}`} />);
     expect((await screen.findByText(/^Never chose a password\?/)).textContent)
-      .toBe("Never chose a password? Set one by email. That verifies your email too.");
+      .toBe("Never chose a password? Use Forgot password to set one. That verifies your email too.");
     fireEvent.click(screen.getByRole("button", { name: "Forgot password?" }));
     expect(location.pathname).toBe("/console/forgot-password");
     expect(takeCarriedEmail()).toBe("maya@example.com");

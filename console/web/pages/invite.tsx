@@ -474,7 +474,7 @@ function ConfirmEmail({ invite, token, sent: sentBefore, here, onChanged, onLeav
     ? `Open it to confirm your address, then come back to this invite to join ${team}.`
     : here
       ? `Open it in this browser to join ${team} right away; anywhere else, it asks for your password first.`
-      : `Open it to confirm your address and join ${team}; it asks for your password first.`;
+      : `Open it to confirm your address and join ${team}; it asks for your password, or lets you set one.`;
   const note = outcome ? NOTES[outcome] : sentBefore ? "Not there? Check your spam folder." : undefined;
   return (
     <div className="flex flex-col gap-6">

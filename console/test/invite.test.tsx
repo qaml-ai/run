@@ -98,7 +98,7 @@ function expectConfirmationText(start: "We'll email" | "We sent", signedIn = fal
     ? "Open it to confirm your address, then come back to this invite to join Northwind."
     : here
       ? "Open it in this browser to join Northwind right away; anywhere else, it asks for your password first."
-      : "Open it to confirm your address and join Northwind; it asks for your password first.";
+      : "Open it to confirm your address and join Northwind; it asks for your password, or lets you set one.";
   expect(screen.getByText(/^(We'll email|We sent) a link to/).textContent).toBe(`${start} a link to ${email}. ${open}`);
 }
 
