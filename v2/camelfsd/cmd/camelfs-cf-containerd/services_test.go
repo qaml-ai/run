@@ -123,9 +123,13 @@ func TestServiceCrashLoopIsBounded(t *testing.T) {
 	if time.Since(start) > 2*time.Second || len(notes) != 1 || !strings.Contains(notes[0], `"crash" is not ready`) || !strings.Contains(notes[0], "crash.log") {
 		t.Fatalf("notes %v after %v", notes, time.Since(start))
 	}
-	waitFor(t, "a restart", 5*time.Second, func() bool { return sup.Statuses()[0].Restarts >= 1 })
-	log, _ := sup.TailLog("crash", 4096)
-	if strings.Count(log, "boom") < 2 || !strings.Contains(log, "exited: exit 3") {
+	// The restart count moves before the restarted process writes: wait for its output, not the counter.
+	var log string
+	waitFor(t, "a restart's output", 5*time.Second, func() bool {
+		log, _ = sup.TailLog("crash", 4096)
+		return sup.Statuses()[0].Restarts >= 1 && strings.Count(log, "boom") >= 2
+	})
+	if !strings.Contains(log, "exited: exit 3") {
 		t.Fatalf("log: %q", log)
 	}
 }
