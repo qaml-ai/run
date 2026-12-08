@@ -20,7 +20,7 @@ The body of `code` is an async function with `wf` in scope; what it returns is t
 | Call | What it does |
 | --- | --- |
 | `wf.agent(prompt, { outputSchema? })` | A run of this same agent with that prompt; returns `{ id, status, text, output }`. Runs of one agent queue, so parallel `wf.agent` calls run one after another. |
-| `wf.bash(command, { timeoutSeconds?, cwd? })` | A command in the agent's workspace (needs the `bash` builtin); returns `{ exitCode, stdout, stderr, commit? }`. Default timeout 60 seconds. |
+| `wf.bash(command, { timeoutSeconds?, cwd? })` | A command in the agent's workspace (needs the `bash` builtin); returns `{ exitCode, stdout, stderr, commit? }`. Default timeout 60 seconds, at most 1,170, as for the `bash` tool. |
 | `wf.commit(message)` | Points a checkpoint ref named from the message (`refs/checkpoints/record-workflow-output`) at the branch head; returns `{ ref, commit, tree }`. |
 | `wf.tool(name, args)` | One of the agent's enabled tools, called directly. A tool that needs approval or is run by the client is refused (`409 tool_requires_input`). |
 | `wf.sleep(ms)` | Waits `ms` milliseconds, at most 10,000 per call; returns `{ sleptMs }`, the time it waited, plus `requestedMs` when `ms` was over the maximum. A replay returns the cached result without waiting. |
@@ -40,8 +40,16 @@ The response is `200` when the script completed and `422` when it failed:
   "logs": [], "stepsExecuted": 4, "cachedSteps": 0, "error": null }
 ```
 
-A failure has `error: { code: "workflow_failed", message }`. The sandbox limits the script to 120 seconds and
-32 MiB. Every response also carries `startedAt` and `endedAt` (epoch milliseconds).
+A failure has `error: { code: "workflow_failed", message }`. Every response also carries `startedAt` and `endedAt`
+(epoch milliseconds).
+
+### Limits
+
+The script itself gets 120 seconds: the time it spends computing, in `wf.sleep` and waiting outside its steps. Time
+inside `wf.bash`, `wf.agent`, `wf.tool` and `wf.commit` does not count, since each step has its own limit (a
+`wf.bash` call up to 1,170 seconds). A whole workflow, steps included, ends after 6 hours. The script has 32 MiB of
+memory. Until 2026-12-08 the 120 seconds counted the steps too, so a `wf.bash` call longer than that failed with
+"Execution timed out after 120000 ms" whatever its `timeoutSeconds`.
 
 ### Without waiting
 

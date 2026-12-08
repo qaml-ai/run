@@ -38,7 +38,10 @@ export interface WorkflowSandboxConfig {
   env?: Pick<Env, "CODEMODE_SANDBOX">;
   instanceName?: string;
   remote?: () => CodemodeRemote;
+  /** The script's own time (WF_SCRIPT_MAX_MS by default); tests set less. */
   timeoutMs?: number;
+  /** A whole workflow's time (WF_MAX_WALL_MS by default); tests set less. */
+  maxWallMs?: number;
   interruptBudget?: number;
   memoryLimitBytes?: number;
   /** Tests only: a lower per-call `wf.sleep` maximum than WF_SLEEP_MAX_MS, so the clamp is tested without a 10 s wait. */
@@ -47,6 +50,70 @@ export interface WorkflowSandboxConfig {
 
 /** The longest one `wf.sleep` call waits. */
 export const WF_SLEEP_MAX_MS = 10_000;
+
+/**
+ * The script's own time: what it spends computing, sleeping and waiting outside its steps. Time inside `wf.bash`,
+ * `wf.agent`, `wf.tool` and `wf.commit` does not count; each step has its own limit (a bash call up to 1,170 s, the
+ * container call bound in camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S). Until 2026-12-08 this was a wall-clock limit on
+ * the whole script, so one `wf.bash` past 120 s failed whatever its `timeoutSeconds` said ("Execution timed out after
+ * 120000 ms"). `wf.sleep` counts here, so a script that only waits still ends.
+ */
+export const WF_SCRIPT_MAX_MS = 120_000;
+
+/**
+ * A whole workflow's time, steps included. A script that keeps calling steps (a loop) would otherwise run for ever:
+ * it keeps its AgentDO awake (the object holds the script's RPC to the codemode sandbox), and a `wait: false` call
+ * with its `idempotencyKey` returns that running workflow, so the key could never run again. 6 hours is the longest
+ * the platform already waits on orchestrated work (`delegate` gives up on a child run after 6 h,
+ * pi/extensions.ts DELEGATE_WAIT_TIMEOUT_MS), and fits 18 bash calls at their 1,170 s maximum.
+ */
+export const WF_MAX_WALL_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * Counts the script's own time and aborts it past `limitMs`. The count stops while at least one step is in flight
+ * (parallel steps overlap) and starts again when the last one returns.
+ */
+class ScriptClock {
+  private usedMs = 0;
+  private since: number;
+  private inFlight = 0;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private readonly limitMs: number;
+  private readonly onExpired: () => void;
+
+  constructor(limitMs: number, onExpired: () => void) {
+    this.limitMs = limitMs;
+    this.onExpired = onExpired;
+    this.since = Date.now();
+    this.arm();
+  }
+
+  private arm(): void {
+    this.timer = setTimeout(() => this.onExpired(), Math.max(0, this.limitMs - this.usedMs));
+  }
+
+  async step<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.inFlight++ === 0) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      this.usedMs += Date.now() - this.since;
+    }
+    try {
+      return await fn();
+    } finally {
+      if (--this.inFlight === 0) {
+        this.since = Date.now();
+        this.arm();
+      }
+    }
+  }
+
+  stop(): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.inFlight = Number.POSITIVE_INFINITY;
+  }
+}
 
 const WF_STEP_ENVELOPE_KEY = "__camelrun_wf_step_v1__";
 
@@ -150,7 +217,7 @@ export async function executeAgentWorkflow(
             ? (payload.opts as Record<string, unknown>)
             : {};
         return runCached(scopePrefix, "agent", { prompt, opts }, () =>
-          callbacks.runAgentStep(prompt, opts),
+          clock.step(() => callbacks.runAgentStep(prompt, opts)),
         );
       }
 
@@ -161,19 +228,19 @@ export async function executeAgentWorkflow(
             ? (payload.opts as Record<string, unknown>)
             : {};
         return runCached(scopePrefix, "bash", { command, opts }, () =>
-          callbacks.runBashStep(command, opts),
+          clock.step(() => callbacks.runBashStep(command, opts)),
         );
       }
 
       if (op === "wf:commit") {
         const message = String(payload.message ?? "workflow checkpoint");
         return runCached(scopePrefix, "commit", { message }, () =>
-          callbacks.runCommitStep(message),
+          clock.step(() => callbacks.runCommitStep(message)),
         );
       }
 
       if (op === "wf:sleep") {
-        // One call waits at most WF_SLEEP_MAX_MS; the script's 120-second sandbox budget bounds the total. The result
+        // One call waits at most WF_SLEEP_MAX_MS; the script's own time (WF_SCRIPT_MAX_MS) bounds the total. The result
         // says how long it really waited, and `requestedMs` when that was more than the maximum.
         const requested = Math.max(0, Number(payload.ms ?? 0) || 0);
         const ms = Math.min(sandboxConfig.sleepMaxMs ?? WF_SLEEP_MAX_MS, requested);
@@ -194,7 +261,7 @@ export async function executeAgentWorkflow(
             ? (payload.args as Record<string, unknown>)
             : {};
         return runCached(scopePrefix, `tool:${name}`, { name, args }, () =>
-          callbacks.runToolStep(name, args),
+          clock.step(() => callbacks.runToolStep(name, args)),
         );
       }
 
@@ -343,16 +410,31 @@ ${code}
 })();
 `;
 
+  const scriptMaxMs = sandboxConfig.timeoutMs ?? WF_SCRIPT_MAX_MS;
+  const maxWallMs = sandboxConfig.maxWallMs ?? WF_MAX_WALL_MS;
+  const deadline = new AbortController();
+  const clock = new ScriptClock(scriptMaxMs, () =>
+    deadline.abort(
+      new Error(
+        `Workflow script time limit: the script ran ${scriptMaxMs / 1000} s outside its steps (time inside wf.bash, wf.agent, wf.tool and wf.commit does not count)`,
+      ),
+    ),
+  );
+  const wallTimer = setTimeout(
+    () => deadline.abort(new Error(`Workflow time limit: the workflow ran ${maxWallMs / 1000} s, steps included`)),
+    maxWallMs,
+  );
   try {
     const sandbox = new RemoteCodemodeSandbox({
       remote: resolveRemote,
       globals: [wfHostGlobal],
-      timeoutMs: sandboxConfig.timeoutMs ?? 120_000,
+      // No pi-codemode timeout: its timeout is wall clock, steps included. `deadline` carries both limits.
+      timeoutMs: Number.POSITIVE_INFINITY,
       interruptBudget: sandboxConfig.interruptBudget ?? 1_000_000,
       memoryLimitBytes: sandboxConfig.memoryLimitBytes ?? 32 * 1024 * 1024,
     });
 
-    const outcome = await sandbox.execute(wrappedCode);
+    const outcome = await sandbox.execute(wrappedCode, { signal: deadline.signal });
     const logs = outcome.output
       .filter((item): item is { type: "text"; text: string; console?: true } => item.type === "text")
       .map((item) => item.text);
@@ -395,5 +477,8 @@ ${code}
       cachedSteps,
       error: { code: "workflow_failed", message },
     };
+  } finally {
+    clock.stop();
+    clearTimeout(wallTimer);
   }
 }

@@ -1352,6 +1352,84 @@ describe("B7: workflow nested cached step replay and wf.agent() reentrant deadlo
     assert.equal(run2.cachedSteps, 3);
   });
 
+  it("a step longer than the script's own time limit completes; the script's own time and the whole workflow are still bounded", async () => {
+    // Production before 2026-12-08: the script's 120 s was wall clock with its steps included, so `wf.bash("sleep 600",
+    // { timeoutSeconds: 700 })` failed at 120 s ("Execution timed out after 120000 ms"). Here at 300 ms scale.
+    const scriptMs = 300;
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const bashMs: number[] = [];
+    const callbacks = {
+      getCachedStep: () => undefined,
+      putCachedStep: () => {},
+      runAgentStep: async () => {
+        await sleep(2 * scriptMs);
+        return { text: "agent done" };
+      },
+      runBashStep: async (command: string, opts?: Record<string, unknown>) => {
+        const ms = Number(command);
+        bashMs.push(ms);
+        await sleep(ms);
+        return { exitCode: 0, stdout: `slept ${ms}`, stderr: "", timeoutSeconds: opts?.timeoutSeconds };
+      },
+      runCommitStep: async () => ({ commit: "c1" }),
+      runToolStep: async () => {
+        await sleep(2 * scriptMs);
+        return { ok: true };
+      },
+    };
+
+    // One step past the limit, then parallel steps that overlap and together outlast it several times, then agent
+    // and tool steps: all complete.
+    const long = await executeAgentWorkflow(
+      "wf_long_1",
+      "wf:long-step",
+      `const a = await wf.bash("${4 * scriptMs}", { timeoutSeconds: 700 });
+       const [b, c] = await wf.parallel([() => wf.bash("${3 * scriptMs}"), () => wf.bash("${5 * scriptMs}")]);
+       const d = await wf.agent("go");
+       const e = await wf.tool("t", {});
+       return [a.stdout, b.stdout, c.stdout, a.timeoutSeconds, d.text, e.ok];`,
+      callbacks,
+      { remote: makeInProcessCodemodeRemote, timeoutMs: scriptMs },
+    );
+    assert.equal(long.status, "completed", long.error?.message);
+    assert.deepEqual(long.result, [`slept ${4 * scriptMs}`, `slept ${3 * scriptMs}`, `slept ${5 * scriptMs}`, 700, "agent done", true]);
+
+    // wf.sleep is the script's own time: a script that only sleeps ends at the limit.
+    const t0 = Date.now();
+    const sleeper = await executeAgentWorkflow(
+      "wf_long_2",
+      "wf:sleep-loop",
+      `for (;;) await wf.sleep(50);`,
+      callbacks,
+      { remote: makeInProcessCodemodeRemote, timeoutMs: scriptMs },
+    );
+    assert.equal(sleeper.status, "failed");
+    assert.match(sleeper.error?.message ?? "", /Workflow script time limit: the script ran 0\.3 s outside its steps/);
+    assert.ok(Date.now() - t0 < 5 * scriptMs, `the sleeping script ran ${Date.now() - t0} ms`);
+
+    // Time between steps adds up across steps: 4 gaps of 100 ms pass a 300 ms limit although no gap does.
+    const gaps = await executeAgentWorkflow(
+      "wf_long_3",
+      "wf:gaps",
+      `for (let i = 0; i < 10; i++) { await wf.sleep(100); await wf.bash("10"); } return "too far";`,
+      callbacks,
+      { remote: makeInProcessCodemodeRemote, timeoutMs: scriptMs },
+    );
+    assert.equal(gaps.status, "failed");
+    assert.match(gaps.error?.message ?? "", /Workflow script time limit/);
+
+    // The whole workflow, steps included, is bounded.
+    const wall = await executeAgentWorkflow(
+      "wf_long_4",
+      "wf:wall",
+      `for (;;) await wf.bash("100");`,
+      callbacks,
+      { remote: makeInProcessCodemodeRemote, timeoutMs: scriptMs, maxWallMs: 3 * scriptMs },
+    );
+    assert.equal(wall.status, "failed");
+    assert.match(wall.error?.message ?? "", /Workflow time limit: the workflow ran 0\.9 s, steps included/);
+  });
+
   it("rejects wf.agent() immediately when invoked from inside an active run on the same agent", async () => {
     const ctx = {
       storage: {

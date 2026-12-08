@@ -233,6 +233,18 @@ uses the file tools, or `fs` on top of them. An `execute` request still takes
 `timeoutMs` (within the wall time above) and `maxOutputCharacters` (32,000 by
 default, at most 128,000).
 
+### Workflows
+
+See [Workflows](../guides/workflows.md).
+
+| Limit | Value |
+| --- | --- |
+| The script's own time | 120 s: computing, `wf.sleep` and waiting outside its steps. Time inside `wf.bash`, `wf.agent`, `wf.tool` and `wf.commit` does not count; each step has its own limit |
+| One `wf.bash` call | `timeoutSeconds`, 60 s by default, at most 1,170 s, as a `bash` tool call |
+| One `wf.sleep` call | 10,000 ms |
+| A whole workflow | 6 hours, steps included |
+| Script memory | 32 MiB |
+
 ## People
 
 | Limit | Value |
