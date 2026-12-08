@@ -187,6 +187,90 @@ request that carries its placeholder (502, not sent). The `github:` mark in the 
 it from booting or confirming such a VM. Residual: whoever controls the sandbox can use the token against GitHub (its
 purpose; scope it, e.g. a fine-grained token on one repository).
 
+## Root users (2026-12-08, prototype, opt-in)
+
+`workspace.rootUsers` gives a VM's commands a full uid range and root: Terminal-Bench verifiers (rewardkit's `Worker`
+picks a random uid from 10000 up), `useradd`/`su`, Postgres and nginx dropping privileges. Code:
+`camelfsd/cmd/camelfs-cf-containerd/rootns.go`. Off unless the agent sets it.
+
+**What the platform gives us.** Measured in a Cloudflare container (`standard-2`, kernel 6.18.66 microVM): the daemon
+is uid 0 in the initial user namespace with every capability and no seccomp filter; `/` is ext4 (idmapped mounts
+supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon is root and writes the maps itself).
+
+**Design.**
+
+- **Identity.** The shell is the daemon binary re-executed (`__sandbox-init`, a static binary from the trusted image
+  layer) with `CLONE_NEWUSER|CLONE_NEWNS`. The daemon writes the maps: inside 0 -> 1000 (the tenant's uid today, so the
+  workspace belongs to root inside), inside 1-65535 -> 100001-165535 (ids that own nothing in the container). The
+  daemon's uid and gid 0 are **not mapped**: inside they are the overflow id 65534. Supplementary groups are cleared
+  before the first exec (the daemon's group 0 never reaches the tenant). `no_new_privs` stays set, so setuid binaries
+  and file capabilities never raise privileges; root inside has every capability, but only in its own user namespace.
+- **Filesystem.** At mount the daemon builds `<vm>/sbx/root`: per top-level directory of the image an overlay whose
+  lower layer is a read-only, nosuid, nodev, **idmapped** clone of that directory (on-disk uid 0 reads as root inside)
+  and whose upper layer is `<vm>/sbx/upper/<dir>` on the container's disk. The image's files never change: writes to
+  `/etc/passwd`, `/usr/local/bin` or `/etc/ld.so.preload` land in the VM's own layer, which the daemon never executes or
+  reads as configuration. (One overlay over all of `/` is impossible: the upper layer would be inside the lower one.)
+  `/proc`, `/sys` and `/dev` are recursive binds of the container's; `/tmp` is new; the platform's file mounts
+  (`/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname`) are bound read-only; the daemon's data directory is masked by an
+  empty root-owned tmpfs that holds only this VM's workspace, cache and home. The platform's directory mounts under
+  `/run` (`/run/cloudchamber/{proc,sys}`) are not carried over.
+- **Entering.** `__sandbox-init` makes its mount namespace private, binds the prepared root onto itself, `pivot_root`s
+  into it and detaches the old root with everything the daemon had mounted. Its mount namespace was copied into a
+  less privileged user namespace, so every mount in it is locked: the tenant's root can add mounts in its own namespace
+  but cannot unmount or remount the daemon's to uncover what they hide (the masked data directory, the read-only
+  workspace), and a non-recursive bind cannot reveal locked submounts.
+
+**Escape paths and why they are closed.**
+
+- **The daemon process.** Signals need a matching uid or `CAP_KILL` in the daemon's user namespace: root inside is
+  uid 1000 with capabilities only in a child namespace, so `kill`, `ptrace`, `/proc/1/{environ,mem,maps,root,cwd}` and
+  `nsenter -t 1` are refused (checked live). The daemon also stays non-dumpable (`PR_SET_DUMPABLE=0`).
+- **Credentials.** The daemon holds one: its per-container control token, in memory only (removed from its
+  environment at start, never written to disk, never in a tenant's environment). There is no R2 or blob credential in
+  the container (blobs come through `camelfs.internal`, bound to the container's own DO); the egress interception
+  CA's private key is the platform's. The control port answers only with the token, as before.
+- **Daemon files and sockets.** The daemon's state (`<vm>/state`, the FUSE layer, `sbx` layers) is under the masked
+  data directory and owned by unmapped uid 0. The daemon listens on TCP only (no Unix socket to tamper with).
+- **setuid binaries.** Inert: `no_new_privs`, plus nosuid on every lower layer and overlay. A file the tenant makes
+  setuid in its layer is owned by a tenant id (1000 or 100001+) outside, never by 0: the tenant cannot `chown` to an
+  unmapped id.
+- **Mounts.** The tenant may mount (tmpfs, bind, proc for its own PID namespace, overlay, FUSE where `/dev/fuse` is
+  usable) only in mount namespaces it owns; none of it is visible to the daemon (checked live).
+- **`/proc` and `/sys`.** The container's, as uid 1000 sees them today. Writes need ownership or capabilities in the
+  initial namespace: `/proc/sys`, `/proc/sysrq-trigger`, `/sys/kernel/*` are refused. `/dev` holds the container's
+  device nodes, owned by uid 0 and 0600 for the dangerous ones (`/dev/mem`, `/dev/kvm`, `/dev/vd[a-d]`, `/dev/fuse`):
+  root inside gets no more on a file owned by an unmapped id than its "other" bits, which uid 1000 already had; `mknod`
+  of a real device is refused in a user namespace.
+- **Capability leaks.** Capabilities are relative to the tenant's user namespace: `CAP_NET_ADMIN`/`CAP_NET_RAW` do not
+  apply to the container's network namespace (owned by the initial one), so the egress policy and the egress byte
+  count are unchanged; `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_MKNOD` for devices, `CAP_SYS_TIME` have no effect.
+- **Kernel attack surface.** Unchanged: every tenant can already create user namespaces (`unshare -Urm` works for
+  uid 1000), and with them get the same namespaced capabilities. What is new is only that the daemon maps 65535 more
+  ids, owning nothing, and builds overlays over the image for the VM.
+- **Cross-tenant reach.** None added. A container is one VM of one lineage (`container_occupied`); the microVM is the
+  isolation boundary between tenants, and nothing here touches the network, the platform's interfaces or the DO.
+- **Resources.** The VM's layer is on the container's disk, as `/tmp` already was for uid 1000: filling it fails this
+  VM only. The daemon's process scope (pause, kill) covers the mapped uids (`isTenantUID`).
+
+**Residual risks.** A kernel bug in user namespaces, overlayfs or idmapped mounts (the same exposure as unprivileged
+user namespaces today, plus overlay copy-up performed with the daemon's credentials, as in Docker's userns-remap and
+Kubernetes user namespaces); root inside can read every file the image has as root (`/etc/shadow` of the image), which
+holds no secret; a privileged service the tenant starts runs under the same rules. Not done: per-VM seccomp, a PID
+namespace (tenant processes see the daemon's PID, as today), environment builds as root (setup steps still run as
+uid 1000).
+
+**Checkpoints.** camelFS keeps content and the executable bit, never owners or other mode bits: a file chowned to
+10001 commits like any other and comes back owned by root inside (`TestRootUsersCheckpointRoundTrip`). Changes outside
+`/workspace` (users added to `/etc/passwd`, packages) are not checkpointed.
+
+**Tests.** `rootns_test.go` (as root; skipped elsewhere, required with `CAMELFS_REQUIRE_ROOT_USERS=1`): `useradd` and
+`su` to 10001, `chown` seen from both users and from the daemon (kernel uid 110001), a privilege-dropping child at uid
+43210 and a refused setuid outside the range, writes that never reach the image, the daemon's process, memory,
+environment, root and data directory refused, sysrq, uevent_helper, `mknod`, unmounting or rebinding to uncover the
+masked paths, the process scope covering uid 10001, a locked read-only workspace, the checkpoint round trip, Postgres
+from apt started as `postgres` and queried (`CAMELFS_ROOT_USERS_POSTGRES=1`), and an overhead benchmark
+(`CAMELFS_ROOT_USERS_BENCH=1`). All ran in a real Cloudflare container on 2026-12-08.
+
 ## Validation
 
 Regression coverage includes credential-free mount payloads, the real Worker

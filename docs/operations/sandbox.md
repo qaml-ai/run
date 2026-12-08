@@ -73,6 +73,15 @@ keep a VM up; a new VM starts them again. A service shares the container's CPU a
 nothing bounds its memory but the instance type (a runaway service can get the container OOM-killed, which is a lost
 VM: the next command boots a fresh one).
 
+**Root users (prototype, opt-in).** An agent with `workspace.rootUsers` gets a VM whose commands run as root of
+their own user namespace, with uids and gids 0-65535 (root inside is uid 1000 outside; 1-65535 are 100001-165535, ids
+that own nothing). The VM gets a root filesystem of its own: each top-level directory is an overlay over an idmapped,
+read-only clone of the image's, so `useradd`, `apt-get install` and `chown` work and the image never changes. The
+daemon's uid 0 is not mapped, so the tenant's root cannot signal, trace or read the daemon, and the daemon's data
+directory is masked. Code: `v2/camelfsd/cmd/camelfs-cf-containerd/rootns.go`; threat model:
+`v2/docs/CAMELFS_SECURITY.md`, "Root users". Measured on Cloudflare (`standard-2`): +12 ms at mount, +2 ms at shell
+start, nothing per command.
+
 **Limits.**
 
 - A command's timeout defaults to 60 s and is capped at 1,170 s
