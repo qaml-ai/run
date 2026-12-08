@@ -194,6 +194,10 @@ test("directory invite proofs and membership session rotation", async t => {
   const resetHash = await member.issue("reset");
   const reset = await dir.redeemAccountResetToken({ hash: resetHash, passwordHash: crypto.randomUUID(), passwordSalt: crypto.randomUUID() });
   assert.ok(reset.status === "reset");
+  const lateChange = await dir.changeAccountPassword({ accountId: member.id, expectedHash: member.passwordHash,
+    passwordHash: crypto.randomUUID(), passwordSalt: crypto.randomUUID() });
+  assert.equal(lateChange.status, "conflict");
+  assert.equal(await dir.accountSessionsNotBefore(member.id), reset.notBefore);
   assert.equal((await dir.redeemAccountVerifyToken(hash, { passwordHash: member.passwordHash })).status, "sign_in_required");
   // The directory uses the current (empty) personal tenant and still rotates both memberships.
   const rotation = { accountId: member.id, tenantId: "outdated", notBefore: reset.notBefore };
@@ -486,6 +490,71 @@ test("account verification and recovery in workerd", { timeout: 180_000 }, async
     assert.equal((await ok<{ verified: boolean }>(route("status", session))).verified, true);
   });
 
+  for (const teams of [false, true]) {
+    await t.test(`signed-in password change with Teams ${teams ? "on" : "off"}`, async () => {
+      const headers: Record<string, string> = teams ? { "x-test-teams": "1" } : {};
+      const email = (teams ? "member" : "legacy") + ".change@example.org";
+      const person = await signup(email, {}, headers);
+      const login = (pwd: string) => admin("password-login", { email, password: pwd }, headers);
+      const other = await ok<Session>(login(password));
+      const next = crypto.randomUUID();
+      const input = { tenantId: person.tenantId, accountId: person.accountId, apiKey: person.apiKey, email,
+        currentPassword: password, password: next, issuedAt: Date.now() };
+      const change = (overrides = {}, limits = false) => route("password-change", { ...input, ...overrides },
+        limits ? { ...headers, "x-test-signin-limits": "1" } : headers);
+      const expectError = async (response: ReturnType<typeof change>, status: number, code: string) => {
+        const { error } = await ok<{ error: { code: string; retryAfterSeconds?: number } }>(response, status);
+        assert.equal(error.code, code);
+        if (status === 429) assert.ok(error.retryAfterSeconds && error.retryAfterSeconds > 0);
+      };
+      for (const fields of [{ tenantId: null }, { apiKey: 1 }, ...(teams ? [{ accountId: undefined }] : [])]) {
+        await expectError(change({ ...fields, password: "" }), 401, "unauthorized");
+      }
+      await expectError(change({ apiKey: crypto.randomUUID() }), 401, "unauthorized");
+      const google = await ok<Session & { accountId?: string }>(admin("oauth-login", {
+        email: "google." + email, provider: "google", externalId: email, emailVerified: true,
+      }, headers));
+      await expectError(change(google), 404, "account_not_found");
+      if (!teams) await expectError(change({ email: google.email }), 404, "account_not_found");
+
+      const named = await ok<{ token: string }>(worker.fetch(origin + "/v2/tokens", { method: "POST",
+        headers: { Authorization: "Bearer " + person.apiKey, "Content-Type": "application/json", ...headers },
+        body: JSON.stringify({ name: "automation" }) }), 201);
+      const verification = await tokenFrom(email, "verify");
+      await forgot(email);
+      const token = await tokenFrom(email, "reset");
+      const ip = { authContext: { ip: teams ? "192.0.2.42" : "192.0.2.40" } };
+      const otherIp = { authContext: { ip: teams ? "192.0.2.43" : "192.0.2.41" } };
+      for (const invalid of ["short", "x".repeat(257), null]) {
+        await expectError(change({ ...ip, password: invalid, currentPassword: "" }, true), 400, "invalid_password");
+      }
+      await expectError(change({ ...ip, currentPassword: next }, true), 403, "wrong_password");
+      await expectError(change({ ...otherIp, currentPassword: "x".repeat(257) }, true), 403, "wrong_password");
+      await expectError(change({ authContext: { ip: "192.0.2.44" }, currentPassword: null }, true), 429, "auth_rate_limited");
+      assert.equal((await me(other.apiKey)).status, 200);
+      assert.equal((await login(password)).status, 200);
+
+      const session = await ok<{ tenantId: string; apiKey: string; accountId?: string; sessionsNotBefore: number }>(
+        change({ ...ip, email: teams ? "unused@example.org" : email.toUpperCase() }, true));
+      assert.equal(session.tenantId, person.tenantId);
+      assert.equal(session.accountId, person.accountId);
+      assert.ok(session.sessionsNotBefore >= input.issuedAt);
+      await expectError(change({ ...ip, ...session, issuedAt: session.sessionsNotBefore, currentPassword: next }, true), 429, "auth_rate_limited");
+      assert.equal((await me(session.apiKey)).status, 200);
+      assert.equal((await me(other.apiKey)).status, 401);
+      assert.equal((await me(named.token)).status, 200);
+      assert.equal((await login(password)).status, 401);
+      assert.equal((await login(next)).status, 200);
+      assert.equal((await ok<{ verified: boolean }>(route("status", { ...session, email }, headers))).verified, false);
+      assert.equal((await ok<{ status: string }>(route("verify", { token: verification, password: next }, headers))).status, "verified");
+      assert.equal((await ok<{ status: string }>(route("reset-check", { token }))).status, "valid");
+
+      const recovered = await ok<Session & { sessionsNotBefore: number }>(route("reset", { token, password }, headers));
+      // A live key with an issue time from before reset still fails, before the password check.
+      await expectError(change({ ...recovered, issuedAt: recovered.sessionsNotBefore - 1, currentPassword: next }), 401, "unauthorized");
+    });
+  }
+
   await t.test("tokens expire at the injected deadline and stop matching after an address change", async () => {
     const { email, tenantId } = await signup("clock@example.com");
     const { id: accountId } = await ok<{ id: string }>(post("/_test/console-account", { identityKeys: ["email:" + email] }));
@@ -534,7 +603,8 @@ test("account verification and recovery in workerd", { timeout: 180_000 }, async
     assert.equal(provider.verified, true);
     assert.deepEqual(await forgot(person.email), { ok: true });
     assert.equal((await outbox()).length, count);
-    for (const [path, body] of [["resend", person], ["resend", { email: person.email }], ["verify", {}], ["reset-check", {}], ["reset", { password }]] as const) {
+    for (const [path, body] of [["resend", person], ["resend", { email: person.email }], ["verify", {}], ["reset-check", {}],
+      ["reset", { password }], ["password-change", { ...person, password, currentPassword: password }]] as const) {
       assert.equal((await ok<{ error: { code: string } }>(route(path, body), 503)).error.code, "account_email_unavailable");
     }
     await post("/_test/skew", false);

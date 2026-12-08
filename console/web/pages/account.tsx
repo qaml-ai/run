@@ -10,6 +10,7 @@ import { SettingsRow, SettingsRows, SettingsSection, SettingsSections } from "@/
 import { LinkPreviousAccount, LinkPreviousAccountResult } from "@/components/v1-migration";
 import { StatusBadge } from "@/components/status";
 import { EmailVerification } from "@/components/verify-email";
+import { ChangePassword } from "@/components/change-password";
 import { api, canonicalApiOrigin, type Me } from "@/lib/api";
 import { Link } from "@/lib/router";
 import { planLabel } from "@/lib/status";
@@ -38,6 +39,7 @@ export function AccountPage({ me }: { me: Me }) {
   const apiBase = `${canonicalApiOrigin()}/v2`;
   const address = me.email ?? me.login;
   const via = me.signIn ? SIGN_IN[me.signIn] : undefined;
+  const password = me.signIn === "password";
 
   async function signOut() {
     setBusy(true);
@@ -88,8 +90,15 @@ export function AccountPage({ me }: { me: Me }) {
           </SettingsRows>
         </SettingsSection>
 
-        <SettingsSection title="Sign-in" description="Sign out of this browser, or bring in an account you used before.">
+        <SettingsSection
+          title="Sign-in"
+          description={password
+            ? "Change your password, sign out of this browser, or bring in an account you used before."
+            : "Sign out of this browser, or bring in an account you used before."}
+        >
           <SettingsRows>
+            {/* Google and GitHub sign-ins have no password here to change. */}
+            {password && <SettingsRow label="Password" action><ChangePassword email={me.email} /></SettingsRow>}
             <SettingsRow label="This browser" action>
               <span>Your API keys keep working after you sign out.</span>
               <Button variant="outline" disabled={busy} onClick={() => void signOut()}>

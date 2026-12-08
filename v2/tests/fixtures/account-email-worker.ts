@@ -44,6 +44,10 @@ export class TenantDO extends BaseTenant {
     this.available("accountEmailStatus");
     return super.accountEmailStatus(input);
   }
+  override async passwordChangeAccount(input: Parameters<BaseTenant["passwordChangeAccount"]>[0]) {
+    this.available("passwordChangeAccount");
+    return super.passwordChangeAccount(input);
+  }
   override async lookupAccountEmail(email: string) {
     this.available("lookupAccountEmail");
     return super.lookupAccountEmail(email);
@@ -123,6 +127,9 @@ export default {
       return new Response(null, { status: 204 });
     }
     const vars = { ...env };
+    if (request.headers.has("x-test-signin-limits")) {
+      Object.assign(vars, { AUTH_RATE_LIMIT_ENABLED: "true", SIGNIN_IP_LIMIT: "2", SIGNIN_ACCOUNT_LIMIT: "2" });
+    }
     if (request.headers.get("x-test-teams") === "1") vars.TEAMS_ENABLED = "true";
     if (path === "/_test/fail-join" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
       await directory.failNextJoin(await request.json<JoinFailure>());

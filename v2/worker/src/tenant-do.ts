@@ -359,6 +359,14 @@ export class TenantDO extends DurableObject<Env> {
     return accountEmail.redeemAccountVerifyToken(tenant(this), hash, binding);
   }
   async checkAccountResetToken(hash: string) { return accountEmail.checkAccountResetToken(tenant(this), hash); }
+  async passwordChangeAccount(input: Parameters<typeof accountEmail.passwordChangeAccount>[1]) {
+    return accountEmail.passwordChangeAccount(tenant(this), input);
+  }
+  async changeAccountPassword(input: Parameters<typeof accountEmail.changeAccountPassword>[1]) {
+    const result = accountEmail.changeAccountPassword(tenant(this), input);
+    if (result.status === "changed") await this.alarmJobs.rearm();
+    return result;
+  }
   async redeemAccountResetToken(input: Parameters<typeof accountEmail.redeemAccountResetToken>[1]) {
     const result = accountEmail.redeemAccountResetToken(tenant(this), input);
     if (result.status === "reset") await this.alarmJobs.rearm();

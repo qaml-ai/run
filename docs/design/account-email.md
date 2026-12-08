@@ -248,3 +248,25 @@ forgot page with `next` carried through.
 9. Tests: an onboarding case for an invite signup with a password (no session, the email names the team, verify joins
    and lands on `/console/?joined=`), a reset with Teams on that signs out the person's other browsers in every team
    and nobody else's, then typecheck, the targeted files and the onboarding suite on the pool.
+
+## 10. Change password (signed in)
+
+`POST /console/auth/password/change` takes `{ currentPassword, password }` from the same-origin console.
+The Worker checks for a session, validates the new password (8 to 256 characters), then counts the attempt in
+the sign-in IP bucket. It checks the session key before looking up the password account. With Teams it uses
+the member's account ID. Without Teams it uses the cookie's email identity and checks the tenant.
+
+A missing or revoked session, or one issued before the account's last session end, gets 401 `unauthorized`.
+A bad new password gets 400 `invalid_password`. An account without a password gets 404 `account_not_found`.
+A wrong current password counts in the account's failed sign-in bucket and gets 403 `wrong_password`.
+Either bucket can return 429 `auth_rate_limited` with `retryAfterSeconds`.
+
+One directory transaction checks the verified hash again, writes the new password hash and salt, and schedules
+session rotation as in §5. A concurrent password update gets 409 `password_changed_elsewhere`.
+Email verification and outstanding email links keep their state. Rotation ends the other console sessions in
+every team. API keys, agent tokens and MCP grants keep working. The recovery job retries incomplete rotations.
+
+Ingress answers 200 `{ ok: true }` and refreshes the current browser's cookie in the same team, preserving its
+sign-in provider and identity. Its issue time is at least the rotation cutoff. Missing directory methods or an
+invalid replacement session get 503 `account_email_unavailable`. A missing legacy console key gets 409
+`account_changed`. A removed membership gets 401.

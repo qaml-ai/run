@@ -1118,11 +1118,11 @@ test("account email at the console ingress", async t => {
 
   await t.test("all mutations require the console header, same origin and a configured backend", async () => {
     const before = calls.length;
-    for (const path of new Set([...routes.filter(r => r.body).map(r => r.path), "password/reset"])) {
+    for (const path of new Set([...routes.filter(r => r.body).map(r => r.path), "password/reset", "password/change"])) {
       assert.equal((await auth(path, {}, "", "https://outside.test")).status, 403);
       const noHeader = await worker.fetch(new Request(origin + "/console/auth/" + path, { method: "POST", headers: { Origin: origin } }), env);
       assert.equal(noHeader.status, 403);
-      assert.equal((await auth(path, {}, "", origin, { ...env, ADMIN_SECRET: "" })).status, 503);
+      assert.equal((await auth(path, {}, signedIn, origin, { ...env, ADMIN_SECRET: "" })).status, 503);
     }
     assert.equal(calls.length, before);
   });
@@ -1135,12 +1135,54 @@ test("account email at the console ingress", async t => {
       ["password/forgot", "turnstile_failed", 403], ["password/forgot", "invalid_email", 400],
       ["password/reset/check", "account_email_unavailable", 503], ["password/reset", "invalid_password", 400],
       ["password/reset", "reset_link_invalid", 404], ["password/reset", "reset_link_used", 410],
+      ["password/change", "wrong_password", 403], ["password/change", "password_changed_elsewhere", 409],
+      ["password/change", "auth_rate_limited", 429],
     ] as const) {
       status = http;
       answer = { error: { code, message: code, ...(http === 429 && { retryAfterSeconds: 41 }) } };
       const res = await auth(path, path === "email" ? undefined : {}, signedIn);
       assert.equal(res.status, http);
       assert.deepEqual(await res.json(), answer);
+      assert.equal(res.headers.get("set-cookie"), null);
+    }
+  });
+
+  await t.test("changing a password refreshes the signed-in browser in its current team", async () => {
+    const path = "password/change";
+    const before = calls.length;
+    assert.equal((await auth(path, undefined, signedIn)).status, 405);
+    const missing = await auth(path, {});
+    assert.equal(missing.status, 401);
+    assert.deepEqual(await missing.json(), { error: { code: "unauthorized", message: "missing_session" } });
+    assert.equal(calls.length, before);
+
+    const passwords = { password: crypto.randomUUID(), currentPassword: crypto.randomUUID() };
+    const sessionsNotBefore = Date.now() + 2_000;
+    const apiKey = "cr_live_" + crypto.randomUUID();
+    status = 200;
+    for (const accountId of [undefined, person.accountId]) {
+      const claims = { ...person, accountId, provider: "github" as const, providerId: "123", identityVerified: true,
+        name: "Avery", login: "avery", verifiedEmails: [person.email], iat: accountId ? Date.now() - 60_000 : undefined, exp: Date.now() + 60_000 };
+      const incoming = "cr_console=" + await sealConsoleSession(claims, SESSION_SECRET);
+      answer = { tenantId: person.tenantId, accountId, apiKey, sessionsNotBefore };
+      const res = await auth(path, { ...forged, issuedAt: sessionsNotBefore, email: "other@example.com", ...passwords }, incoming);
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { ok: true });
+      const call = calls.at(-1)!;
+      assert.equal(call.path, "/v2/admin/console/account-email/password-change");
+      assert.ok(isDeepStrictEqual(call.body, { tenantId: person.tenantId, apiKey: person.apiKey, email: person.email,
+        ...(accountId && { accountId }), provider: claims.provider, authContext, issuedAt: claims.iat ?? 0, ...passwords }));
+      const value = cookiePair(getSetCookies(res), "cr_console").slice("cr_console=".length);
+      const updated = await openConsoleSession(value, SESSION_SECRET);
+      assert.ok(updated?.iat && updated.iat >= sessionsNotBefore);
+      assert.ok(isDeepStrictEqual({ ...updated, accountId: updated.accountId }, { ...claims, apiKey, iat: updated.iat }));
+    }
+    for (const invalid of [null, {}, { tenantId: person.tenantId }, { apiKey }, { accountId: "another-account", apiKey, tenantId: person.tenantId },
+      { apiKey, tenantId: "another-team" }]) {
+      answer = invalid && { ...invalid, sessionsNotBefore };
+      const res = await auth(path, passwords, signedIn);
+      assert.equal(res.status, 503);
+      assert.deepEqual(await res.json(), { error: { code: "account_email_unavailable", message: "invalid_session" } });
       assert.equal(res.headers.get("set-cookie"), null);
     }
   });

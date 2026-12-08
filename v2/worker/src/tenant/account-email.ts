@@ -1,12 +1,12 @@
 // V2-L5: proof and recovery for password console accounts. Only token hashes enter the directory.
 import { TOKEN_TTL_MS, type EmailPurpose } from "../account-email/tokens.ts";
 import { accountAddressVerified, ensureConsoleAccountTables, readConsoleAccountById } from "./accounts.ts";
-import { scheduleAccountSessionsEnd } from "./account-sessions.ts";
+import { accountSessionsNotBefore, scheduleAccountSessionsEnd } from "./account-sessions.ts";
 import type { Tenant } from "./context.ts";
 import { pendingInvite } from "./team-invites.ts";
 
 type Account = NonNullable<ReturnType<typeof readConsoleAccountById>>;
-type ResetAccount = Pick<Account, "id" | "tenantId" | "email" | "login" | "name" | "sealedConsoleKey">;
+export type PasswordAccount = Pick<Account, "id" | "tenantId" | "email" | "login" | "name" | "sealedConsoleKey">;
 type Provider = "github" | "google";
 type TokenRow = { account_id: string; email_norm: string; status: "used" | "replaced" | "live"; expires_at: number };
 type InvalidStatus = "invalid" | "used" | "replaced" | "expired";
@@ -56,19 +56,37 @@ export function lookupAccountEmail(t: Tenant, email: string): AddressLookup {
   return transaction(t, () => lookupAddress(t, email));
 }
 
-export function accountEmailStatus(t: Tenant, input: { tenantId: string; accountId?: string; email?: string }) {
+type SessionAccount = { tenantId: string; accountId?: string; email?: string };
+
+function readSessionAccount(t: Tenant, input: SessionAccount) {
+  if (!input.accountId && !input.email) return null;
+  const id = input.accountId ?? t.ctx.storage.sql.exec<{ account_id: string }>(
+    "SELECT account_id FROM console_identities WHERE identity_key = ?", `email:${input.email?.trim().toLowerCase()}`,
+  ).toArray()[0]?.account_id;
+  const account = id && readConsoleAccountById(t, id);
+  return account && (input.accountId || account.tenantId === input.tenantId) ? account : null;
+}
+
+export function accountEmailStatus(t: Tenant, input: SessionAccount) {
   return transaction(t, () => {
-    const id = input.accountId ?? t.ctx.storage.sql.exec<{ account_id: string }>(
-      "SELECT account_id FROM console_identities WHERE identity_key = ?", `email:${input.email?.trim().toLowerCase()}`,
-    ).toArray()[0]?.account_id;
-    const account = id && readConsoleAccountById(t, id);
-    if (!account || !account.email || (!input.accountId && account.tenantId !== input.tenantId)) return null;
+    const account = readSessionAccount(t, input);
+    if (!account?.email) return null;
+    const { id } = account;
     const method = account.passwordHash ? "password" : providersFor(t, id)[0];
     if (!method) return null;
     const { sentAt } = t.ctx.storage.sql.exec<{ sentAt: number | null }>(
       "SELECT max(created_at) AS sentAt FROM account_email_tokens WHERE account_id = ? AND purpose = 'verify'", id,
     ).one();
     return { accountId: id, email: account.email, method, verified: method !== "password" || accountAddressVerified(t, id), sentAt };
+  });
+}
+
+export function passwordChangeAccount(t: Tenant, input: SessionAccount) {
+  return transaction(t, () => {
+    const account = readSessionAccount(t, input);
+    if (!account?.email || !account.passwordHash || !account.passwordSalt) return null;
+    const { id, tenantId, email, passwordHash, passwordSalt } = account;
+    return { id, tenantId, email, passwordHash, passwordSalt, sessionsNotBefore: accountSessionsNotBefore(t, id) };
   });
 }
 
@@ -180,8 +198,25 @@ export function checkAccountResetToken(t: Tenant, hash: string, now = Date.now()
   });
 }
 
-export function redeemAccountResetToken(t: Tenant, input: { hash: string; passwordHash: string; passwordSalt: string }, now = Date.now()):
-  { status: InvalidStatus } | { status: "reset"; account: ResetAccount; notBefore: number } {
+type NewPassword = { passwordHash: string; passwordSalt: string };
+
+function writePasswordAndEndSessions(t: Tenant, account: Account, input: NewPassword, now: number) {
+  const { id, tenantId, email, login, name, sealedConsoleKey } = account;
+  t.ctx.storage.sql.exec("UPDATE console_accounts SET password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ?",
+    input.passwordHash, input.passwordSalt, now, id);
+  return { account: { id, tenantId, email, login, name, sealedConsoleKey }, notBefore: scheduleAccountSessionsEnd(t, id, tenantId, now) };
+}
+
+export function changeAccountPassword(t: Tenant, input: NewPassword & { accountId: string; expectedHash: string }) {
+  return transaction(t, () => {
+    const account = readConsoleAccountById(t, input.accountId);
+    if (!account || account.passwordHash !== input.expectedHash) return { status: "conflict" as const };
+    return { status: "changed" as const, ...writePasswordAndEndSessions(t, account, input, Date.now()) };
+  });
+}
+
+export function redeemAccountResetToken(t: Tenant, input: NewPassword & { hash: string }, now = Date.now()):
+  { status: InvalidStatus } | { status: "reset"; account: PasswordAccount; notBefore: number } {
   return transaction(t, () => {
     const token = readToken(t, "reset", input.hash);
     if (!token) return { status: "invalid" };
@@ -189,14 +224,9 @@ export function redeemAccountResetToken(t: Tenant, input: { hash: string; passwo
     const status = tokenStatus(row, now);
     if (status !== "valid") return { status };
     const sql = t.ctx.storage.sql;
-    sql.exec("UPDATE console_accounts SET password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ?", input.passwordHash, input.passwordSalt, now, account.id);
     markAccountEmailVerified(t, account.id, row.email_norm, now);
     sql.exec(`UPDATE account_email_tokens SET status = 'used', used_at = ? WHERE token_hash = ?
       OR (account_id = ? AND purpose = 'verify' AND status = 'live')`, now, input.hash, account.id);
-    const { id, tenantId, email, login, name, sealedConsoleKey } = account;
-    return {
-      status: "reset", account: { id, tenantId, email, login, name, sealedConsoleKey },
-      notBefore: scheduleAccountSessionsEnd(t, id, tenantId, now),
-    };
+    return { status: "reset", ...writePasswordAndEndSessions(t, account, input, now) };
   });
 }
