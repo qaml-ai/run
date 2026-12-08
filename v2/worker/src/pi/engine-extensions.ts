@@ -21,6 +21,7 @@ import { ApiError, type AgentConfig } from "../types.ts";
 import { sendsInstructionsVerbatim, systemPromptExtension } from "./agent-change.ts";
 import { createCamelFsExecutionEnv, createCloudflareImageProcessor, prewarmCamelFsVm, prewarmIdleTimeoutS, type CamelFsExecutionEnvOptions } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
+import { createCamelRunLengthGuardExtension } from "./length-guard.ts";
 import { createCamelRunOutputGraderExtension, normalizeOutputSchemaRetries } from "./output-grader.ts";
 import { createCamelRunOutcomeGraderExtension, type OutcomeEvaluation } from "./outcome-grader.ts";
 import { readRunOutcome, recordOutcomeEvaluation } from "./run-outcome.ts";
@@ -607,6 +608,18 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(
       createProviderRequestExtension({
         getOutputSchema: () => getOrRehydrateActiveTracker(t)?.outputSchema ?? null,
+      }),
+    );
+  }
+
+  // Before the graders: `onYield` takes the first result, and an empty answer at the output limit is not one to grade.
+  if (!snap.extension("camelrun-length-guard")) {
+    t.registry.install(
+      createCamelRunLengthGuardExtension({
+        onContinue: (ev) => {
+          const runId = getOrRehydrateActiveTracker(t)?.runId;
+          if (runId) t.host.recordAndBroadcastEvent(runId, "output_limit_continued", { runId, ...ev });
+        },
       }),
     );
   }

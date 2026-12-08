@@ -19,6 +19,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { nextBoundary, type AlarmJobs } from "../lib/alarm-jobs.ts";
+import { isEmptyAtOutputLimitEntry } from "./length-guard.ts";
 
 const BG = BACKGROUND_CONTEXT;
 
@@ -74,7 +75,13 @@ export interface PiKv {
 type SqliteStorage = Awaited<ReturnType<typeof openDurableObjectSqliteStorage>>;
 
 export type PiOperationResult =
-  | { readonly operationId: string; readonly status: "done"; readonly text?: string }
+  | {
+      readonly operationId: string;
+      readonly status: "done";
+      readonly text?: string;
+      /** The answer stopped at the model's output token limit with no text and no tool call (`length-guard.ts`). */
+      readonly emptyAtOutputLimit?: true;
+    }
   | {
       readonly operationId: string;
       readonly status: "unanswered";
@@ -493,7 +500,13 @@ export class PiHarnessHost {
     }
     if (settled.type === "write" || settled.answer === undefined) return { operationId, status: "done" };
     const page = await conversation.entries({ minEntryId: settled.answer, maxEntryId: settled.answer }, 1, undefined, BG);
-    return { operationId, status: "done", text: assistantText(page.items[0]) };
+    const answer = page.items[0];
+    return {
+      operationId,
+      status: "done",
+      text: assistantText(answer),
+      ...(isEmptyAtOutputLimitEntry(answer) ? { emptyAtOutputLimit: true as const } : {}),
+    };
   }
 
   /** True if `operationId` has already settled (`done` / `unanswered`) or has no submission record in pi. */

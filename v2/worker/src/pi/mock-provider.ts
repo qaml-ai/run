@@ -13,6 +13,7 @@ import {
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { randomId } from "../crypto.ts";
 import { estimateTokens } from "../types.ts";
+import { LENGTH_CONTINUATION_MARKER } from "./run-input-markers.ts";
 
 interface ParsedMockDirective {
   parallel: boolean;
@@ -55,6 +56,7 @@ function stripMockDirectives(text: string): string {
     .replace(/\[COST:[^\]]+\]/g, "")
     .replace(/\[DELAY:\d+\]/g, "")
     .replace(/\[THINK(?::\d+)?\]/g, "")
+    .replace(/\[LENGTH:\d+\]/g, "")
     .trim();
 }
 
@@ -374,6 +376,24 @@ function buildMockAssistantMessage(
       if (ident) {
         return reply([toCodemodeCall([{ name: nextDirective.name, ident, args: nextDirective.args }])], "toolUse", 12);
       }
+    }
+  }
+
+  // `[LENGTH:<n>]` in the run's prompt: the run's next <n> answers (after any directive calls) are thinking only and stop
+  // at the output limit (`length`), as a reasoning model that spends all of max_tokens thinking does. The output limit
+  // continuations camelRun appends are not the prompt, so the count spans them.
+  let promptIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]!.role === "user" && !userTextAt(i).startsWith(LENGTH_CONTINUATION_MARKER)) {
+      promptIdx = i;
+      break;
+    }
+  }
+  const lengthMatch = /\[LENGTH:(\d+)\]/.exec(userTextAt(promptIdx));
+  if (lengthMatch) {
+    const stopped = messages.slice(promptIdx + 1).filter((m) => m.role === "assistant" && m.stopReason === "length").length;
+    if (stopped < Number(lengthMatch[1])) {
+      return reply([{ type: "thinking", thinking: "Mock reasoning that runs out of room before any answer." }], "length", 16_384);
     }
   }
 

@@ -959,7 +959,11 @@ export function buildSessionEvents(input: {
         error: {
           message: run?.error?.message ?? "The run failed",
           retry_status: { type: "terminal" },
-          type: overBudget || code === "insufficient_credits" ? "billing_error" : "unknown_error",
+          type: overBudget || code === "insufficient_credits"
+            ? "billing_error"
+            : code === "max_output_tokens"
+              ? "model_request_failed_error"
+              : "unknown_error",
         },
         processed_at: iso(endedAt),
         type: "session.error",

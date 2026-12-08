@@ -11,6 +11,7 @@ import {
   type UserInput,
 } from "@earendil-works/pi-durable";
 import { compile, type JsonSchema } from "@earendil-works/pi-schema";
+import { LENGTH_CONTINUATION_MARKER } from "./run-input-markers.ts";
 
 /**
  * Deterministic output grader: the first "outcome" grader of a run.
@@ -153,10 +154,17 @@ function userText(entry: EntryRecord): string | null {
 /**
  * Corrective retries already spent in the current run: the correction inputs between the newest entry (at or below
  * `maxEntryId`) and the user input that started the run. Any other user input (the prompt, a steer) ends the scan,
- * so a new user message restarts the budget. `marker` is the prefix counted (the outcome grader counts its own). Pure function of the committed transcript, so a hook that runs again
- * after a crash or reopen sees the same count: a retry is neither counted twice nor skipped.
+ * so a new user message restarts the budget. `marker` is the prefix counted (the outcome grader counts its own). Inputs
+ * starting with a `transparent` prefix are stepped over: neither counted nor ending the scan (by default the output
+ * limit continuations of `length-guard.ts`, which carry on the same answer). Pure function of the committed transcript,
+ * so a hook that runs again after a crash or reopen sees the same count: a retry is neither counted twice nor skipped.
  */
-export async function countCorrections(read: DescendingEntryReader, maxEntryId?: EntryId, marker = CORRECTION_MARKER): Promise<number> {
+export async function countCorrections(
+  read: DescendingEntryReader,
+  maxEntryId?: EntryId,
+  marker = CORRECTION_MARKER,
+  transparent: readonly string[] = [LENGTH_CONTINUATION_MARKER],
+): Promise<number> {
   let count = 0;
   let cursor: Cursor | undefined;
   for (let pages = 0; pages < SCAN_MAX_PAGES; pages++) {
@@ -164,6 +172,7 @@ export async function countCorrections(read: DescendingEntryReader, maxEntryId?:
     for (const entry of page.items) {
       const text = userText(entry);
       if (text === null) continue;
+      if (transparent.some((prefix) => text.startsWith(prefix))) continue;
       if (!text.startsWith(marker)) return count;
       count += 1;
     }
