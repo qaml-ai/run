@@ -426,7 +426,8 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     `{ envKey, state: pending | ready | failed, error?: { code, message, logTail }, snapshotBytes?, buildMs?, buildPhases? }`;
     `buildPhases` has one entry per build stage that ended (`stage`: `single`, or `system` then `tenant`), in ms:
     `queueMs`, `containerStartMs` (the build container's cold start), `installMs` (as the sandbox timed it),
-    `statusWaitMs` (until the builder saw it end), `snapshotMs`, `totalMs`. A
+    `statusWaitMs` (until the builder saw it end), `snapshotMs`, `totalMs`, and `aptRetries` when an apt step ran
+    again because a download failed (a file that failed its hash check is fetched again, up to 3 runs per step). A
     command waits up to 10 minutes for a pending build and fails with `409 environment_failed` (with the install log's
     tail) on a failed one, or `503 environment_pending` after the wait: it never runs on the bare image. A VM is never
     reused under another environment. A backend without container snapshots (a local daemon override) refuses it

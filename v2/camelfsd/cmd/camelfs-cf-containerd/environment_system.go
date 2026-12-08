@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -431,7 +432,49 @@ var rootSystemEnv = []string{
 var (
 	aptNotFoundRE = regexp.MustCompile(`(?m)^E: (Unable to locate package .*|Package '[^']*' has no installation candidate|Version '[^']*' for '[^']*' was not found|Couldn't find any package by .*)$`)
 	aptErrorRE    = regexp.MustCompile(`(?m)^(E|Err|W): .*$`)
+	// aptFetchFailedRE: a download failed (a file whose hash or size did not match the signed Release, a mirror
+	// error, a dropped connection). apt fails such a step before dpkg runs, so running it again is safe.
+	aptFetchFailedRE = regexp.MustCompile(`(?m)^E: (Failed to fetch .*|Some index files failed to download.*|Unable to fetch some archives.*)$`)
 )
+
+// aptFetchAttempts is how often an apt step whose download failed is run; aptFetchRetryDelay the pause between runs.
+//
+// Why a retry: a limited-egress build container reaches the mirror only through the platform's outbound interception,
+// and that path sometimes hands apt a file of the right size with one region of its bytes wrong, although the gateway
+// received the right bytes (a platform bug, reported 2026-12-03). Dropping the hop-by-hop headers (withoutHopByHop,
+// container-do.ts) made it rarer, not gone. Prod, 2026-12-08, the 276 files (354 MB) of libreoffice, chromium and
+// xvfb: environment builds failed with "Hash Sum mismatch" 3 times in 12; an unprivileged apt download of the same
+// files in a sandbox through the gateway had a bad file in 4 runs of 9 (5 files of 2,484, with or without HTTP
+// pipelining); the same download with direct internet, 0 in 7. apt's Acquire::Retries does not cover it: apt retries
+// only transient failures, and a hash mismatch is not one.
+//
+// Why 3 runs: apt keeps every file that verified, so a rerun fetches only the one or two that failed; at the measured
+// ~0.2% of files bad, a second rerun is rarely needed and a third almost never. A failure that is not transient (a
+// 404, a blocked host) costs two quick reruns that download nothing new, and still fails with apt's message.
+var (
+	aptFetchAttempts   = 3
+	aptFetchRetryDelay = 2 * time.Second
+)
+
+// runAptFetching runs an apt step that downloads, again when it failed only because a download did. apt checks every
+// file against the signed Release whichever run fetched it, so a retry never installs a bad file.
+func (b *envBuilder) runAptFetching(ctx context.Context, step string, argv ...string) (string, int, error) {
+	for attempt := 1; ; attempt++ {
+		out, code, err := b.runRoot(ctx, step, argv...)
+		if err == nil || ctx.Err() != nil || attempt >= aptFetchAttempts || !aptFetchFailedRE.MatchString(out) {
+			return out, code, err
+		}
+		b.mu.Lock()
+		b.status.AptRetries++
+		b.mu.Unlock()
+		fmt.Fprintf(b.log, "a download failed; running %s again (attempt %d of %d)\n", step, attempt+1, aptFetchAttempts)
+		select {
+		case <-ctx.Done():
+			return out, code, err
+		case <-time.After(aptFetchRetryDelay):
+		}
+	}
+}
 
 // aptMessage is apt's own error lines, clipped.
 func aptMessage(out string) string {
@@ -618,7 +661,7 @@ func (b *envBuilder) aptInstall(ctx context.Context, sys *envSystemSpec, want []
 	pids := pidSet()
 	opts := aptOptions(sp.AptDir)
 	// --error-on=any: a source that fails to download or verify fails the update (apt otherwise warns and goes on).
-	out, code, err := b.runRoot(ctx, "apt-get update", append(append([]string{aptGetPath}, opts...), "update", "-q", "--error-on=any")...)
+	out, code, err := b.runAptFetching(ctx, "apt-get update", append(append([]string{aptGetPath}, opts...), "update", "-q", "--error-on=any")...)
 	if err != nil {
 		killNew(pids)
 		if ctx.Err() != nil {
@@ -627,7 +670,7 @@ func (b *envBuilder) aptInstall(ctx context.Context, sys *envSystemSpec, want []
 		return nil, nil, code, envErr(errPackageInstallFailed, "apt-get update from %s failed: %s", debianMirror, aptMessage(out))
 	}
 	args := append(append([]string{aptGetPath}, opts...), "install", "-y", "-q", "--no-install-recommends", "--no-remove")
-	out, code, err = b.runRoot(ctx, "apt-get install "+strings.Join(want, " "), append(args, want...)...)
+	out, code, err = b.runAptFetching(ctx, "apt-get install "+strings.Join(want, " "), append(args, want...)...)
 	killed := killNew(pids)
 	if len(killed) > 0 {
 		fmt.Fprintf(b.log, "killed %d process(es) the install left running\n", len(killed))

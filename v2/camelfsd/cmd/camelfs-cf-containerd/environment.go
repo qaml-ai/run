@@ -217,6 +217,8 @@ type envBuildStatus struct {
 	SystemInstalled []string `json:"systemInstalled,omitempty"`
 	// DurationMs is the build's wall time once it ended.
 	DurationMs int64 `json:"durationMs,omitempty"`
+	// AptRetries is how many apt steps ran again because a download failed (runAptFetching).
+	AptRetries int `json:"aptRetries,omitempty"`
 }
 
 type envBuilder struct {

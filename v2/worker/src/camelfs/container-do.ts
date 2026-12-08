@@ -1278,7 +1278,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       }
       let status: {
         state: string; error?: string; code?: string; logTail?: string; exitCode?: number; step?: string; stage?: string; systemInstalled?: string[];
-        durationMs?: number;
+        durationMs?: number; aptRetries?: number;
       } = { state: "running" };
       while (status.state === "running") {
         if (Date.now() > deadlineAt) {
@@ -1294,6 +1294,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       const installWallMs = Date.now() - installStartedAt;
       phase.installMs = status.durationMs ?? installWallMs;
       phase.statusWaitMs = Math.max(0, installWallMs - phase.installMs);
+      if (status.aptRetries) phase.aptRetries = status.aptRetries;
       if (status.state !== "ready") {
         await fail(status.code || "environment_build_failed", status.error ?? `The environment build ended ${status.state}`, status.logTail);
         return false;
