@@ -550,6 +550,7 @@ test("auto top-up through the Worker, TenantDO alarm and signed webhook", { time
       await a.turnOn();
       await a.hook("alarm");
       const pi = automatic ? a.intents()[0] : h.manual(a.id);
+      if (!automatic) await a.hook("checkout-order", { order: pi.metadata.order, credit: Number(pi.metadata.credit) });
       await h.webhook("payment_intent.succeeded", pi);
       await a.hook("flag", { on: false });
       const refund = { id: "re_fixture", payment_intent: pi.id, charge: "ch_fixture", status: "succeeded", currency: "usd", amount: pi.amount };
