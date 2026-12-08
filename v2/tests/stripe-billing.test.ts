@@ -40,11 +40,16 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
     const raw = JSON.stringify({ id: `evt_${randomUUID().replaceAll("-", "")}`, type, livemode: live, data: { object } });
     return deliver(raw, customSignature);
   };
-  const paid = (tenantId: string) => {
+  // A paid Checkout purchase: the PaymentIntent at Stripe, and the order the tenant wrote when it started Checkout.
+  const paid = async (tenantId: string, orderOwner: string | null = tenantId) => {
     const id = `pi_${randomUUID().replaceAll("-", "")}`;
     const intent = { id, livemode: false, amount: 1055, amount_received: 1055, currency: "usd", status: "succeeded",
       metadata: { purpose: "agent-runtime-credit", tenant: tenantId, order: randomUUID(), credit: "10000000" } };
     intents.set(id, intent);
+    if (orderOwner) {
+      const res = await worker.fetch(`${origin}/_test/checkout-order?tenant=${orderOwner}&order=${intent.metadata.order}&credit=10000000`, { method: "POST" });
+      assert.equal(res.status, 204);
+    }
     return intent;
   };
   const chargeFor = (intent: ObjectData, items: ObjectData[]) => {
@@ -117,7 +122,7 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
 
   await t.test("paid PI and Checkout deliveries share one durable credit receipt", async () => {
     const account = await tenant();
-    const intent = paid(account.tenantId);
+    const intent = await paid(account.tenantId);
     const session = { id: "cs_paid", livemode: false, mode: "payment", currency: "usd", payment_status: "unpaid", amount_total: 1055, payment_intent: intent.id, metadata: intent.metadata };
     await ok(await post("checkout.session.completed", session));
     assert.equal((await account.billing()).balanceUsd, 0);
@@ -135,7 +140,7 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
 
   await t.test("wrong purpose and failed payments do not grant credit; wrong amounts fail", async () => {
     const account = await tenant();
-    const intent = paid(account.tenantId);
+    const intent = await paid(account.tenantId);
     await ok(await post("payment_intent.succeeded", { ...intent, metadata: { ...intent.metadata, purpose: "other-product" } }));
     await ok(await post("payment_intent.payment_failed", intent));
     assert.equal((await post("payment_intent.succeeded", { ...intent, amount_received: 1000 })).status, 502);
@@ -143,9 +148,76 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
     assert.equal((await account.billing()).balanceUsd, 0);
   });
 
+  await t.test("a correctly signed event grants only what Stripe's own record of the payment says", async () => {
+    // Holding the webhook secret alone must not mint credit: every grant re-reads the PaymentIntent from Stripe.
+    const victim = await tenant();
+    const attacker = await tenant();
+    const conflict = async (response: Awaited<ReturnType<typeof worker.fetch>>) => {
+      assert.equal(response.status, 502, await response.clone().text());
+      assert.equal((await response.json() as ObjectData).error.code, "stripe_credit_conflict");
+    };
+    // 1. A payment Stripe has never seen: the lookup fails and nothing is credited.
+    const forged = { id: `pi_${randomUUID().replaceAll("-", "")}`, livemode: false, amount: 1055, amount_received: 1055, currency: "usd",
+      status: "succeeded", metadata: { purpose: "agent-runtime-credit", tenant: attacker.tenantId, order: randomUUID(), credit: "10000000" } };
+    const lookups = requests.length;
+    assert.equal((await post("payment_intent.succeeded", forged)).status, 502);
+    assert.deepEqual(requests.slice(lookups).map(req => [req.method, req.path]), [["GET", `/v1/payment_intents/${forged.id}`]]);
+    assert.equal((await post("checkout.session.completed", { id: "cs_forged", livemode: false, mode: "payment", currency: "usd",
+      payment_status: "paid", amount_total: 1055, payment_intent: forged.id, metadata: forged.metadata })).status, 502);
+    // 2. A real payment of another tenant, re-addressed: Stripe's metadata names the payer.
+    const real = await paid(victim.tenantId);
+    await conflict(await post("payment_intent.succeeded", { ...real, metadata: { ...real.metadata, tenant: attacker.tenantId } }));
+    await conflict(await post("checkout.session.completed", { id: "cs_readdressed", livemode: false, mode: "payment", currency: "usd",
+      payment_status: "paid", amount_total: 1055, payment_intent: real.id, metadata: { ...real.metadata, tenant: attacker.tenantId } }));
+    // 3. A bigger credit claimed for a real payment, with the amounts in the body to match.
+    const bigger = { ...real, amount: 105_500, amount_received: 105_500, metadata: { ...real.metadata, credit: "1000000000" } };
+    await conflict(await post("payment_intent.succeeded", bigger));
+    // 4. A payment Stripe has not collected yet.
+    const pending = await paid(attacker.tenantId);
+    Object.assign(pending, { status: "processing", amount_received: 0 });
+    await conflict(await post("payment_intent.succeeded", { ...pending, status: "succeeded", amount_received: 1055 }));
+    await conflict(await post("checkout.session.completed", { id: "cs_pending", livemode: false, mode: "payment", currency: "usd",
+      payment_status: "paid", amount_total: 1055, payment_intent: pending.id, metadata: pending.metadata }));
+    assert.equal((await attacker.billing()).balanceUsd, 0);
+    assert.equal((await victim.billing()).balanceUsd, 0);
+    // The genuine events still settle, once.
+    await ok(await post("payment_intent.succeeded", real));
+    await ok(await post("payment_intent.succeeded", real));
+    assert.equal((await victim.billing()).balanceUsd, 10);
+    Object.assign(pending, { status: "succeeded", amount_received: 1055 });
+    await ok(await post("payment_intent.succeeded", pending));
+    assert.equal((await attacker.billing()).balanceUsd, 10);
+  });
+
+  await t.test("a payment is credited only to the tenant that started its Checkout order", async () => {
+    // Someone holding our Stripe key can create a real, paid PaymentIntent and set its metadata. The tenant it names
+    // is credited only if that tenant holds the order, for the same credit.
+    const victim = await tenant();
+    const attacker = await tenant();
+    const conflict = async (response: Awaited<ReturnType<typeof worker.fetch>>) => {
+      assert.equal(response.status, 502, await response.clone().text());
+      assert.equal((await response.json() as ObjectData).error.code, "stripe_credit_conflict");
+    };
+    // No order anywhere, and the victim's order re-addressed to the attacker.
+    await conflict(await post("payment_intent.succeeded", await paid(attacker.tenantId, null)));
+    await conflict(await post("payment_intent.succeeded", await paid(attacker.tenantId, victim.tenantId)));
+    const session = async (intent: ObjectData) => ({ id: "cs_x", livemode: false, mode: "payment", currency: "usd", payment_status: "paid",
+      amount_total: 1055, payment_intent: intent.id, metadata: intent.metadata });
+    await conflict(await post("checkout.session.completed", await session(await paid(attacker.tenantId, null))));
+    // The attacker's own order, but for less credit than the payment claims.
+    const smaller = await paid(attacker.tenantId, null);
+    await worker.fetch(`${origin}/_test/checkout-order?tenant=${attacker.tenantId}&order=${smaller.metadata.order}&credit=5000000`, { method: "POST" });
+    await conflict(await post("payment_intent.succeeded", smaller));
+    assert.equal((await attacker.billing()).balanceUsd, 0);
+    assert.equal((await victim.billing()).balanceUsd, 0);
+    // The owner's own purchase settles.
+    await ok(await post("payment_intent.succeeded", await paid(victim.tenantId)));
+    assert.equal((await victim.billing()).balanceUsd, 10);
+  });
+
   await t.test("full refund debits once even across charge and refund deliveries", async () => {
     const account = await tenant();
-    const intent = paid(account.tenantId);
+    const intent = await paid(account.tenantId);
     await ok(await post("payment_intent.succeeded", intent));
     const refund = { id: "re_full", amount: 1055 };
     const charge = chargeFor(intent, [refund]);
@@ -160,7 +232,7 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
 
   await t.test("partial refunds use cumulative rounding, pagination and stable refund IDs", async () => {
     const account = await tenant();
-    const intent = paid(account.tenantId);
+    const intent = await paid(account.tenantId);
     await ok(await post("payment_intent.succeeded", intent));
     const items = [{ id: "re_part1", amount: 211 }, { id: "re_part2", amount: 317 }, { id: "re_part3", amount: 527 }];
     const charge = chargeFor(intent, items);
@@ -184,7 +256,7 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
 
   await t.test("lost disputes debit once and do not overlap prior refund credit", async () => {
     const account = await tenant();
-    const intent = paid(account.tenantId);
+    const intent = await paid(account.tenantId);
     await ok(await post("payment_intent.succeeded", intent));
     const refund = { id: "re_overlap", amount: 211 };
     await ok(await post("charge.refunded", chargeFor(intent, [refund])));
@@ -201,7 +273,7 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
 
   await t.test("a lost du_ dispute reverses the purchase", async () => {
     const account = await tenant();
-    const intent = paid(account.tenantId);
+    const intent = await paid(account.tenantId);
     await ok(await post("payment_intent.succeeded", intent));
     const dispute = { id: "du_lost", amount: 1055, currency: "usd", payment_intent: intent.id, status: "lost" };
     await ok(await post("charge.dispute.closed", dispute));
@@ -212,7 +284,7 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
 
   await t.test("two lost disputes on one charge each debit their share once", async () => {
     const account = await tenant();
-    const intent = paid(account.tenantId);
+    const intent = await paid(account.tenantId);
     await ok(await post("payment_intent.succeeded", intent));
     const charge = chargeFor(intent, []);
     const first = { id: "dp_first", charge: charge.id, amount: 211, currency: "usd", payment_intent: intent.id, status: "lost" };
@@ -230,7 +302,7 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
 
   await t.test("an unmatched reversal records the Stripe IDs and retries until the credit arrives", async () => {
     const account = await tenant();
-    const intent = paid(account.tenantId);
+    const intent = await paid(account.tenantId);
     const refund = { id: "re_early", amount: 1055 };
     const charge = chargeFor(intent, [refund]);
     const dispute = { id: "du_early", payment_intent: intent.id, currency: "usd", amount: 1055, status: "lost" };
@@ -253,7 +325,7 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
 
   await t.test("reinstated funds and a won dispute each record one point and acknowledge the event", async () => {
     const account = await tenant();
-    const intent = paid(account.tenantId);
+    const intent = await paid(account.tenantId);
     const dispute = { id: "dp_reinstated", payment_intent: intent.id, amount: 1055, currency: "usd", status: "lost" };
     await ok(await post("payment_intent.succeeded", intent));
     await ok(await post("charge.dispute.closed", dispute));
@@ -275,7 +347,7 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
 
   await t.test("credit and reversal storage failures remain retryable without lost or duplicate money", async () => {
     const account = await tenant();
-    const intent = paid(account.tenantId);
+    const intent = await paid(account.tenantId);
     await worker.fetch(`${origin}/_test/fail-credit?tenant=${account.tenantId}`, { method: "POST" });
     assert.equal((await post("payment_intent.succeeded", intent)).status, 500);
     assert.equal((await account.billing()).balanceUsd, 0);

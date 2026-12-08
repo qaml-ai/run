@@ -478,6 +478,12 @@ export interface AddCreditsInput {
   amountUsd: number;
   refId: string;
   autoTopUpCustomer?: string | null;
+  /**
+   * A Checkout purchase: this account must hold the order (`stripe_checkout_orders`, written when it started the
+   * Checkout) for the same credit and mode, so a Stripe payment whose metadata names this tenant is credited here only
+   * if this tenant actually started it (security review R3).
+   */
+  stripeOrder?: { orderId: string; creditMicros: number; live: boolean };
   note?: string;
   kind?: "topup" | "grant";
   /** An operator's adjustment: recorded in ops_audit with the balance before and after. */
@@ -493,6 +499,13 @@ export function addCreditsSync(t: Tenant, input: AddCreditsInput) {
   const profile = requireProfile(t);
   const refId = input.refId.trim();
   if (input.autoTopUpCustomer !== undefined) t.autoTopUp.assertCreditCustomer(input.autoTopUpCustomer, refId);
+  if (input.stripeOrder) {
+    const order = t.ctx.storage.sql.exec<{ credit_micros: number; live: number }>(
+      `SELECT credit_micros, live FROM stripe_checkout_orders WHERE order_id = ?1`, input.stripeOrder.orderId).toArray()[0];
+    if (!order || order.credit_micros !== input.stripeOrder.creditMicros || order.live !== Number(input.stripeOrder.live)) {
+      throw new ApiError(502, "stripe_credit_conflict", "This account did not start that Stripe purchase");
+    }
+  }
   const kind = input.kind === "grant" ? "grant" : "topup";
   const reserve = platformCreditReserve(t.env, profile.id);
   if (reserve && refId.startsWith(reserve.prefix)) {
