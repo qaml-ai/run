@@ -32,6 +32,7 @@ import type { RunStateRead } from "../../agent/runs.ts";
 import { waitForAgentDeletion, type AgentDeletionStatus } from "../../agent-deletion.ts";
 import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
+import { defaultOnError, nextKeepingRouteIndex } from "../../lib/hono-compat.ts";
 import { routePath } from "hono/route";
 import { getAgentStub, type WorkspaceSetupResult } from "../../agent/shared.ts";
 import { releasePreacquiredSlot, startPreparedRun } from "../../agent-run-start.ts";
@@ -2629,13 +2630,14 @@ async function memoryBetaGuard(c: C, next: () => Promise<void>): Promise<Respons
 
 export function createAnthropicCompatApp(internal: InternalFetch, direct: DirectHandlers): Hono<{ Bindings: Env }> {
   const app = new Hono<{ Bindings: Env }>();
+  app.onError(defaultOnError);
   // Every response carries a `request-id` (the SDK's `request_id`), success or error, and is logged with it. An error
   // response already has the id its body names; the rest get a fresh one.
   app.use("*", async (c, next) => {
     const started = Date.now();
     const ownId = newRequestId();
     requestIds.set(c.req.raw, ownId);
-    await next();
+    await nextKeepingRouteIndex(c, next);
     const set: Record<string, string> = {};
     let requestId = c.res.headers.get("request-id");
     if (!requestId) set["request-id"] = requestId = ownId;
