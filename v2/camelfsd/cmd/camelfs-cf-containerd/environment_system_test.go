@@ -66,6 +66,7 @@ log=__LOG__
 for a in "$@"; do
   case "$a" in
     update) [ -f __DIR__/update-fails ] && { echo "E: Failed to fetch https://deb.debian.org/debian/dists/trixie/InRelease  Could not resolve host"; exit 100; }
+      [ -f __DIR__/update-mismatch-once ] && { rm __DIR__/update-mismatch-once; echo "E: Failed to fetch https://deb.debian.org/debian/dists/trixie/main/binary-amd64/by-hash/SHA256/0f  Hash Sum mismatch"; echo "E: Some index files failed to download. They have been ignored, or old ones used instead."; exit 100; }
       exit 0 ;;
     install) sh __DIR__/install.sh; exit $? ;;
   esac
@@ -123,13 +124,13 @@ func newSystemFixture(t *testing.T, install string) *systemFixture {
 		DpkgStatus: filepath.Join(dir, "dpkg/status"), DpkgInfo: filepath.Join(dir, "dpkg/info"), Preload: filepath.Join(f.scan, "etc/ld.so.preload"),
 		Daemon: filepath.Join(dir, "daemon"), ScanRoot: f.scan, AptLists: filepath.Join(dir, "lists"), AptCache: filepath.Join(dir, "cache"),
 	}
-	oldApt, oldKeys, oldMayKill := aptGetPath, debianKeyrings, mayKillStray
-	aptGetPath, debianKeyrings = apt, []string{filepath.Join(dir, "keyrings/debian-archive-keyring.pgp")}
+	oldApt, oldKeys, oldDelay, oldMayKill := aptGetPath, debianKeyrings, aptFetchRetryDelay, mayKillStray
+	aptGetPath, debianKeyrings, aptFetchRetryDelay = apt, []string{filepath.Join(dir, "keyrings/debian-archive-keyring.pgp")}, 0
 	// As root on a shared machine, the build's sweep of new processes would kill whatever else started meanwhile (on
 	// the pool sprites, sprite-test's poll, so the run "vanished" without an exit code): only this test's own.
 	mayKillStray = descendsFromTest
 	t.Cleanup(func() {
-		aptGetPath, debianKeyrings, mayKillStray = oldApt, oldKeys, oldMayKill
+		aptGetPath, debianKeyrings, aptFetchRetryDelay, mayKillStray = oldApt, oldKeys, oldDelay, oldMayKill
 	})
 	return f
 }
@@ -266,14 +267,62 @@ func TestSystemInstallRunsAptAsRootWithSignatureChecks(t *testing.T) {
 	}
 }
 
-// A download failure fails the build on the first attempt, naming apt's error.
-func TestSystemInstallFailsOnDownloadErrorWithoutRetry(t *testing.T) {
+// A download that failed (here a file whose hash did not match, as the platform's outbound interception sometimes
+// delivers one to a limited-egress build) is fetched again, and the build reports how many apt steps ran again.
+func TestSystemInstallRetriesFailedDownloads(t *testing.T) {
+	// The install's first run fails its download; the second installs.
+	installOnce := `d=$(dirname "$0")
+if [ ! -f "$d/install-tried" ]; then : > "$d/install-tried"; echo "E: Failed to fetch https://deb.debian.org/debian/pool/main/u/units/units_2.24-1_amd64.deb  Hash Sum mismatch"; echo "E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?"; exit 100; fi
+` + installUnits
+	f := newSystemFixture(t, installOnce)
+	if err := os.WriteFile(filepath.Join(f.dir, "update-mismatch-once"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.b.start(systemSpec("units")); err != nil {
+		t.Fatal(err)
+	}
+	s := waitEnv(t, f.b)
+	if s.State != "ready" || strings.Join(s.SystemInstalled, ",") != "units=2.24-1" || s.AptRetries != 2 {
+		t.Fatalf("build: %+v", s)
+	}
+	log, _ := os.ReadFile(f.log)
+	calls := strings.Split(string(log), "ARGV ")[1:]
+	var kinds []string
+	for _, c := range calls {
+		if strings.Contains(c, " update ") {
+			kinds = append(kinds, "update")
+		} else if strings.Contains(c, " install ") {
+			kinds = append(kinds, "install")
+		}
+	}
+	if strings.Join(kinds, ",") != "update,update,install,install" {
+		t.Fatalf("apt calls %v", kinds)
+	}
+}
+
+// A download that fails every time fails the build after aptFetchAttempts, naming apt's error.
+func TestSystemInstallFailsAfterRepeatedDownloadFailures(t *testing.T) {
 	g := newSystemFixture(t, `echo "E: Failed to fetch https://deb.debian.org/debian/pool/main/u/units/units_2.24-1_amd64.deb  Hash Sum mismatch"; echo "E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?"; exit 100`)
 	if err := g.b.start(systemSpec("units")); err != nil {
 		t.Fatal(err)
 	}
 	s := waitEnv(t, g.b)
 	if s.State != "failed" || s.Code != errPackageInstallFailed || !strings.Contains(s.Error, "Hash Sum mismatch") {
+		t.Fatalf("build: %+v", s)
+	}
+	log, _ := os.ReadFile(g.log)
+	if n := strings.Count(string(log), " install "); n != aptFetchAttempts {
+		t.Fatalf("install ran %d times, want %d", n, aptFetchAttempts)
+	}
+}
+
+// A failure that is not a download (dpkg, a maintainer script) is not retried.
+func TestSystemInstallDoesNotRetryNonDownloadFailures(t *testing.T) {
+	g := newSystemFixture(t, `echo "E: Sub-process /usr/bin/dpkg returned an error code (1)"; exit 100`)
+	if err := g.b.start(systemSpec("units")); err != nil {
+		t.Fatal(err)
+	}
+	if s := waitEnv(t, g.b); s.State != "failed" || s.AptRetries != 0 {
 		t.Fatalf("build: %+v", s)
 	}
 	log, _ := os.ReadFile(g.log)
