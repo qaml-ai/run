@@ -11,9 +11,12 @@ import { AuthLayout } from "@/components/auth-layout";
 import { GoogleMark } from "@/components/brand";
 import { ErrorAlert } from "@/components/common";
 import { api, useApi } from "@/lib/api";
-import { acceptInvite, expiryLabel, joinedPath, namedAfter, ownsInvite, resendConfirmation, type InviteLookup, type Role } from "@/lib/team";
+import {
+  acceptInvite, expiryLabel, joinedPath, listTeams, namedAfter, ownsInvite, resendConfirmation, switchTeam,
+  type InviteLookup, type Role,
+} from "@/lib/team";
 import { signInError } from "@/pages/sign-in";
-import { PasswordForm, SignUpForm } from "@/pages/password-sign-in";
+import { acceptedNext, PasswordForm, SignUpForm } from "@/pages/password-sign-in";
 import { cn } from "@/lib/utils";
 
 interface Methods {
@@ -84,6 +87,8 @@ function joinError(caught: unknown, team: string, inviter: string | undefined): 
 
 /** Joining was refused for room, not for the invite or the account. */
 const LIMITS = new Set(["team_full", "team_membership_limit"]);
+/** The invite can't be used by anyone any more. */
+const ENDED = new Set(["team_invite_expired", "team_invite_revoked", "team_invite_used", "team_invite_not_found"]);
 
 type Provider = "github" | "google";
 /** Which button sent this tab to Google or GitHub, so a refusal can name it when the tab comes back. */
@@ -121,9 +126,10 @@ function readReturned(): Returned | undefined {
  */
 export function InvitePage({ token }: { token: string }) {
   const path = `/console/auth/invites/${encodeURIComponent(token)}`;
-  // While someone confirms their address (in their inbox, often another tab), keep looking, so this page moves on.
+  // While someone confirms their address (in their inbox, often another tab), keep looking, so this page moves on. A
+  // hidden tab catches up when it's back. Not more often: the server answers 60 lookups per 10 minutes from one address.
   const [waiting, setWaiting] = useState(false);
-  const lookup = useApi<InviteLookup>(path, waiting ? 4000 : undefined);
+  const lookup = useApi<InviteLookup>(path, waiting ? 20_000 : undefined);
   const teamsOff = lookup.error?.code === "teams_disabled";
   // A link that isn't an invite here (or a server with teams off) has nothing to find.
   const invite = lookup.data ?? (lookup.error?.status === 404 ? { status: "not_found" as const } : undefined);
@@ -199,7 +205,7 @@ export function InvitePage({ token }: { token: string }) {
       ) : state === "join" ? (
         <JoinSignedIn invite={invite} token={token} onEnded={recheck} returned={returned} />
       ) : state === "signed-out" ? (
-        <JoinSignedOut invite={invite} token={token} returned={returned} onPending={awaitConfirmation} />
+        <JoinSignedOut invite={invite} token={token} returned={returned} onPending={awaitConfirmation} onEnded={recheck} />
       ) : invite.status === "accepted" && waitedFor ? (
         <Confirmed team={waitedFor} />
       ) : (
@@ -407,11 +413,12 @@ const IconMark = ({ children }: { children: ReactNode }) => (
 );
 
 /**
- * The invited address isn't confirmed yet. The link in the confirmation email confirms it and joins the team in one
- * step. Right after signing up through this invite, that email is on its way. Otherwise (signing in before
- * confirming, or an older account) any email from before may be old or gone, so the page offers to send one. Each new
- * link replaces the last, so the page says to open the newest. Signed out, they can go back to the invite's choices;
- * signed in, they can switch account.
+ * The invited address isn't confirmed yet. For an account made through this invite (signed out until then), the link in
+ * the confirmation email confirms it and joins the team in one step. Signed in with an older account, the link only
+ * confirms the address, and this page, still looking, then offers Join. Right after signing up through this invite,
+ * that email is on its way. Otherwise (signing in before confirming, or an older account) any email from before may be
+ * old or gone, so the page offers to send one. Each new link replaces the last, so the page says to open the newest.
+ * Signed out, they can go back to the invite's choices; signed in, they can switch account.
  */
 function ConfirmEmail({ invite, token, sent: sentBefore, onChanged, onLeave }: {
   invite: InviteLookup;
@@ -458,13 +465,14 @@ function ConfirmEmail({ invite, token, sent: sentBefore, onChanged, onLeave }: {
   }
 
   const address = <span className="text-foreground font-medium break-words">{email}</span>;
+  const after = invite.signedIn ? `then come back here to join ${team}` : `and you'll join ${team} right away`;
   const note = outcome ? NOTES[outcome] : sentBefore ? "Not there? Check your spam folder." : undefined;
   return (
     <div className="flex flex-col gap-6">
       <Lead mark={<IconMark><Mail /></IconMark>} title={`Confirm your email to join ${team}`}>
         {sent
-          ? <p>We sent a link to {address}. Open it to confirm your address, and you'll join {team} right away.</p>
-          : <p>We'll email a link to {address}. Open it to confirm your address, and you'll join {team} right away.</p>}
+          ? <p>We sent a link to {address}. Open it to confirm your address, {after}.</p>
+          : <p>We'll email a link to {address}. Open it to confirm your address, {after}.</p>}
       </Lead>
       <div className="grid gap-3">
         {sent ? (
@@ -530,8 +538,14 @@ function AlreadyMember({ invite, token, onEnded }: { invite: InviteLookup; token
     setBusy(true);
     setError(undefined);
     try {
-      // You're on the team already: accepting switches this browser to it and changes nothing else.
-      await acceptInvite(token);
+      if (ownsInvite(invite) && invite.signedIn?.verified !== false) {
+        // You're on the team already: accepting uses up the invite, switches this browser to the team and changes
+        // nothing else.
+        await acceptInvite(token);
+      } else {
+        // The invite is for another address, so it isn't yours to use: just switch to the team.
+        await switchToTeamNamed(invite.team?.name);
+      }
       location.assign("/console/");
     } catch (caught) {
       const failed = joinError(caught, team, invite.inviter?.name?.trim() || undefined);
@@ -552,6 +566,16 @@ function AlreadyMember({ invite, token, onEnded }: { invite: InviteLookup; token
       </PixelButton>
     </div>
   );
+}
+
+/**
+ * Switches this browser to your team with this name. The invite names its team but doesn't identify it, so with two of
+ * yours named alike the console opens where you were.
+ */
+async function switchToTeamNamed(name: string | undefined) {
+  const { teams } = await listTeams();
+  const named = teams.filter(team => team.name === name);
+  if (named.length === 1 && !named[0].active) await switchTeam(named[0].id);
 }
 
 type Mode = "signup" | "signin";
@@ -578,12 +602,14 @@ function wrongAccountMessage(returned: Returned, email: string | undefined): { t
   };
 }
 
-function JoinSignedOut({ invite, token, returned, onPending }: {
+function JoinSignedOut({ invite, token, returned, onPending, onEnded }: {
   invite: InviteLookup;
   token: string;
   returned?: Returned;
   /** A password account that has to confirm its address first; `sent` when the email just went out. */
   onPending: (sent: boolean) => void;
+  /** The invite ended meanwhile: look again, and the page says how. */
+  onEnded: () => void;
 }) {
   const team = teamTitle(invite);
   const methods = useApi<Methods>("/console/auth/methods");
@@ -602,6 +628,8 @@ function JoinSignedOut({ invite, token, returned, onPending }: {
   });
   const m = methods.data;
   const providers = !!(m?.github || m?.google);
+  // A new email account has to confirm its address before it can join, so a server that can't send email makes none.
+  const signup = m?.signup !== false && invite.emailSignup !== false;
   // Back from Google or GitHub with the wrong account: the alert says which address to use (in place of the card), and
   // Google's button offers its account list again.
   const wrongProvider = returned?.code === "team_invite_wrong_account" && !!error;
@@ -623,15 +651,17 @@ function JoinSignedOut({ invite, token, returned, onPending }: {
   }
 
   // Signed in by email with the invite in hand, the server says where to go: the team, or back to this page to say why
-  // the invite couldn't be used. A new account isn't signed in yet: it confirms its address first (the email is on its
-  // way). A server that says none of that gets the invite accepted here.
+  // the invite couldn't be used, or an app's connection (ChatGPT, Codex, Claude) this browser started first. A new
+  // account isn't signed in yet: it confirms its address first (the email is on its way). A server that says none of
+  // that gets the invite accepted here.
   async function finish(result: { next?: string; pendingVerification?: boolean }) {
     if (result.pendingVerification) {
       onPending(mode === "signup");
       return;
     }
-    if (result.next?.startsWith("/console/?joined=") || result.next?.startsWith("/console/invite/")) {
-      location.assign(result.next);
+    const next = result.next;
+    if (next && (next.startsWith("/console/?joined=") || next.startsWith("/console/invite/") || acceptedNext(next, undefined))) {
+      location.assign(next);
       return;
     }
     try {
@@ -642,11 +672,24 @@ function JoinSignedOut({ invite, token, returned, onPending }: {
       location.assign(location.pathname);
     }
   }
-  // A password account that hasn't confirmed its address can't sign in through the invite until it does.
   const refused = (caught: unknown) => {
-    if ((caught as ApiError).code !== "team_invite_email_unverified") return false;
-    onPending(false);
-    return true;
+    const refusal = caught as ApiError;
+    // An account made through another invite waits on that one: the server sends it to that invite's page.
+    if (refusal.next?.startsWith("/console/invite/") && new URL(refusal.next, location.origin).pathname !== location.pathname) {
+      location.assign(refusal.next);
+      return true;
+    }
+    // A password account that hasn't confirmed its address can't sign in through the invite until it does.
+    if (refusal.code === "team_invite_email_unverified") {
+      onPending(false);
+      return true;
+    }
+    // The invite ended while the form was open.
+    if (refusal.code && ENDED.has(refusal.code)) {
+      onEnded();
+      return true;
+    }
+    return false;
   };
 
   return (
@@ -689,7 +732,7 @@ function JoinSignedOut({ invite, token, returned, onPending }: {
             <Collapsible open={showEmail}>
               <CollapsibleContent>
                 <div className="grid gap-4 pt-1">
-                  {mode === "signup" && m.signup !== false ? (
+                  {mode === "signup" && signup ? (
                     <SignUpForm
                       onSignedIn={() => undefined}
                       finish={finish}
@@ -713,9 +756,13 @@ function JoinSignedOut({ invite, token, returned, onPending }: {
                       turnstileSiteKey={m.turnstile_site_key}
                       submitLabel="Sign in and join"
                       focusOnOpen={emailOpen}
+                      // A reset needs email too; after it, sign-in comes back here.
+                      forgotPasswordHref={invite.emailSignup !== false
+                        ? `/console/forgot-password?next=${encodeURIComponent(`/console/invite/${encodeURIComponent(token)}`)}`
+                        : undefined}
                     />
                   )}
-                  {m.signup !== false && (
+                  {signup && (
                     <p className="text-muted-foreground text-center text-sm">
                       {mode === "signup" ? "Have a camelRun account? " : "New to camelRun? "}
                       <button type="button" className={cn(LINK, "cursor-pointer")} onClick={() => setMode(mode === "signup" ? "signin" : "signup")}>

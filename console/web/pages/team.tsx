@@ -26,7 +26,7 @@ import { cn } from "@/lib/utils";
 import { Link, useSearch } from "@/lib/router";
 import {
   inviteExpired, joinWords, listTeams, memberDetail, memberName, namedAfter, plural, removeMember, renameTeam, resendInvite,
-  revokeInvite, ROLE_LABELS, setRole, switchTeam, TEAM_NAME_MAX, TEAM_PATH, teamLabel, teamNameError,
+  revokeInvite, ROLE_LABELS, sendingPoll, setRole, switchTeam, TEAM_NAME_MAX, TEAM_PATH, teamErrorMessage, teamLabel, teamNameError,
   type Invite, type Member, type Team,
 } from "@/lib/team";
 
@@ -58,11 +58,11 @@ interface Confirming {
 const COLUMN = { table: "sm:table-fixed", role: "w-28", third: "w-40", actions: "w-12 sm:w-40" };
 
 export function TeamPage({ me }: { me: Me }) {
-  const [sending, setSending] = useState(false);
-  // While an email is on its way, the list asks again every 2 seconds until it says how it went.
-  const team = useApi<Team>(TEAM_PATH, sending ? 2000 : undefined);
+  const [poll, setPoll] = useState<number>();
+  // While an email is on its way, the list asks again until it says how it went: often at first, then now and then.
+  const team = useApi<Team>(TEAM_PATH, poll);
   const data = team.data;
-  useEffect(() => setSending(!!data?.invites.some(invite => invite.emailStatus === "sending")), [data]);
+  useEffect(() => setPoll(sendingPoll(data?.invites ?? [])), [data]);
 
   const search = useSearch();
   const [inviting, setInviting] = useState(false);
@@ -102,7 +102,7 @@ export function TeamPage({ me }: { me: Me }) {
       await work();
       await reload();
     } catch (caught) {
-      fail((caught as Error).message);
+      fail(teamErrorMessage(caught));
     }
   }
 

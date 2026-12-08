@@ -12,8 +12,11 @@ const memberUrl = `${TEAM_URL}/members/acct_sam`;
 const inviteUrl = `${TEAM_URL}/invites/${pendingInvite.id}`;
 const tokensUrl = "/console/v2/tokens";
 
-function renderTeam(team: Team, { inviteResult, tokens = [], failFirstLoad = false, failTokens = false, roleSaves }: {
+function renderTeam(team: Team, { inviteResult, joinedMeanwhile = [], resendResponse, tokens = [], failFirstLoad = false, failTokens = false, roleSaves }: {
   inviteResult?: InviteResult;
+  /** People who joined while the invite dialog was open (the team fills up between the room check and the send). */
+  joinedMeanwhile?: Team["members"];
+  resendResponse?: Response;
   tokens?: ApiToken[];
   failFirstLoad?: boolean;
   failTokens?: boolean;
@@ -37,8 +40,11 @@ function renderTeam(team: Team, { inviteResult, tokens = [], failFirstLoad = fal
       return failTokens ? Response.json({ error: "API keys unavailable" }, { status: 503 }) : Response.json({ tokens });
     }
     if (path === `${TEAM_URL}/invites` && init.method === "POST" && inviteResult) {
-      current = { ...current, invites: [...current.invites, ...inviteResult.invites] };
+      current = { ...current, members: [...current.members, ...joinedMeanwhile], invites: [...current.invites, ...inviteResult.invites] };
       return Response.json(inviteResult);
+    }
+    if (path === `${inviteUrl}/resend` && init.method === "POST" && resendResponse) {
+      return resendResponse;
     }
     if (path === inviteUrl && init.method === "DELETE") {
       current = { ...current, invites: current.invites.filter(invite => invite.id !== pendingInvite.id) };
@@ -287,7 +293,10 @@ describe("Team settings", () => {
 
   it("posts the selected role and shows each skipped address with its reason", async () => {
     const invite = { ...pendingInvite, id: "inv_pat", email: "pat@example.com", role: "admin" } as const;
-    const { fetch, user } = renderTeam(teamFixture(), { inviteResult: {
+    const team = teamFixture();
+    team.limits = { ...team.limits, maxMembers: 8 };
+    const joinedMeanwhile = ["lee", "ravi", "noor"].map(person => ({ ...team.members[2], accountId: `acct_${person}`, email: `${person}@example.com` }));
+    const { fetch, user } = renderTeam(team, { joinedMeanwhile, inviteResult: {
       invites: [invite],
       skipped: [
         { email: "sam@example.com", reason: "already_member" },
@@ -312,7 +321,37 @@ describe("Team settings", () => {
     expect(within(member).getByText("Already on the team")).toBeTruthy();
     expect(within(pending).getByText("taylor@example.com")).toBeTruthy();
     expect(within(pending).getByText("Already invited")).toBeTruthy();
-    expect(within(limit).getByText("No room: a team can have 20 open invites at once")).toBeTruthy();
+    expect(within(limit).getByText("No room: a team can have 8 people, counting open invites")).toBeTruthy();
+  });
+
+  it("says the team has sent too many invites when one is skipped for a limit with room left", async () => {
+    const { user } = renderTeam(teamFixture(), { inviteResult: {
+      invites: [{ ...pendingInvite, id: "inv_pat", email: "pat@example.com" }],
+      skipped: [{ email: "alex@example.com", reason: "limit" }],
+    } });
+    const dialog = await openInvites(user);
+    await user.click(dialog.getByLabelText("Email addresses"));
+    await user.paste("pat@example.com, alex@example.com");
+    await user.click(dialog.getByRole("button", { name: "Send 2 invites" }));
+    const results = within(await screen.findByRole("dialog", { name: "Invited 1 person" }));
+    const [limit] = within(results.getByRole("list", { name: "Not invited" })).getAllByRole("listitem");
+    expect(within(limit).getByText("Too many invites sent recently: try again later")).toBeTruthy();
+  });
+
+  it.each([
+    { retryAfter: 45, message: "Wait a minute before sending this invite again." },
+    { retryAfter: 1800, message: "Your team has sent a lot of invites recently. Try again later." },
+  ])("explains a resend refused with Retry-After $retryAfter", async ({ retryAfter, message }) => {
+    const { user } = renderTeam(teamFixture(), {
+      resendResponse: Response.json(
+        { error: { code: "team_invite_rate_limited", message: "Invite send limit reached" } },
+        { status: 429, headers: { "Retry-After": String(retryAfter) } },
+      ),
+    });
+    await user.click(await screen.findByRole("button", { name: "Actions for the invite to taylor@example.com" }));
+    await user.click(await screen.findByRole("menuitem", { name: /^Resend invite/ }));
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(screen.queryByText("Invite send limit reached")).toBeNull();
   });
 
   it("creates invite links and offers a copy button for each when email is unavailable", async () => {

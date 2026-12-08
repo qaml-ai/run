@@ -42,6 +42,7 @@ function renderInvite(invite: InviteLookup = validInvite, options: {
   authResponse?: Response;
   resendResponse?: Response;
   search?: string;
+  teams?: { id: string; name: string; role: "admin" | "member"; memberCount: number; active: boolean }[];
 } = {}) {
   let current = invite;
   let lookups = 0;
@@ -55,6 +56,7 @@ function renderInvite(invite: InviteLookup = validInvite, options: {
     if (path === "/console/auth/methods" && init.method === "GET") {
       return Response.json({ github: true, google: true, password: true, signup: true });
     }
+    if (path === "/console/auth/teams" && init.method === "GET") return Response.json({ teams: options.teams ?? [] });
     if (init.method === "POST") {
       if (path === `${lookupPath}/accept`) {
         if (++accepts === 1 && options.firstAcceptError) return options.firstAcceptError;
@@ -65,6 +67,7 @@ function renderInvite(invite: InviteLookup = validInvite, options: {
       if (path === "/console/auth/signup" || path === "/console/auth/password") return options.authResponse ?? Response.json({ next: joined });
       if (path === resendPath) return options.resendResponse ?? new Response(null, { status: 204 });
       if (path === "/console/auth/logout") return new Response(null, { status: 204 });
+      if (path === "/console/auth/teams/switch") return Response.json({ team: { ...team, role: "member" } });
     }
     throw new Error(`Unexpected request: ${init.method} ${path}`);
   });
@@ -89,14 +92,16 @@ async function submitEmailForm(label: string) {
   fireEvent.click(screen.getByRole("button", { name: label }));
 }
 
-function expectConfirmationText(start: "We'll email" | "We sent") {
+// Signed out, the account was made through this invite and confirming joins it; signed in, the invitee joins afterwards.
+function expectConfirmationText(start: "We'll email" | "We sent", signedIn = false) {
+  const after = signedIn ? "then come back here to join Northwind" : "and you'll join Northwind right away";
   expect(screen.getByText(/^(We'll email|We sent) a link to/).textContent).toBe(
-    `${start} a link to ${email}. Open it to confirm your address, and you'll join Northwind right away.`,
+    `${start} a link to ${email}. Open it to confirm your address, ${after}.`,
   );
 }
 
-function expectFirstSendButton() {
-  expectConfirmationText("We'll email");
+function expectFirstSendButton(signedIn = false) {
+  expectConfirmationText("We'll email", signedIn);
   expect(screen.getByRole("status").textContent).toBe("");
   const send = screen.getByRole("button", { name: "Email me a link" });
   expect(send.classList.contains("px-6")).toBe(true); // Hero size.
@@ -139,6 +144,24 @@ describe("Team invitation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     expect(screen.getByRole("button", { name: "Sign in and join" })).toBeTruthy();
     expect(screen.getByLabelText("Email")).toMatchObject({ value: email, readOnly: true });
+  });
+
+  it("links the email sign-in form to a password reset that comes back to the invite", async () => {
+    renderInvite();
+    await openEmailForm();
+    expect(screen.queryByRole("link", { name: "Forgot password?" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(screen.getByRole("link", { name: "Forgot password?" }).getAttribute("href"))
+      .toBe("/console/forgot-password?next=%2Fconsole%2Finvite%2Finvite_123");
+  });
+
+  it("only offers email sign-in when the server can't send email", async () => {
+    renderInvite({ ...validInvite, emailSignup: false });
+    await openEmailForm();
+    expect(screen.getByRole("button", { name: "Sign in and join" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Create account" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Create an account" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Forgot password?" })).toBeNull();
   });
 
   it.each([
@@ -264,10 +287,42 @@ describe("Team invitation", () => {
     expect(fetch).not.toHaveBeenCalledWith(`${lookupPath}/accept`, expect.anything());
   });
 
+  it("opens the other invite an unconfirmed account was made through", async () => {
+    const other = "/console/invite/invite_456?error=team_invite_email_unverified";
+    const { assign } = renderInvite(validInvite, {
+      authResponse: Response.json({ error: { code: "team_invite_email_unverified" }, next: other }, { status: 403 }),
+    });
+    await submitEmailForm("Sign in and join");
+    await waitFor(() => expect(assign).toHaveBeenCalledExactlyOnceWith(other));
+    expect(screen.queryByRole("heading", { name: "Confirm your email to join Northwind" })).toBeNull();
+  });
+
+  it("rechecks the invite when sign-up finds it has ended", async () => {
+    const { fetch, setLookup } = renderInvite(validInvite, {
+      authResponse: Response.json({
+        error: { code: "team_invite_expired", message: "Invite has expired" },
+        next: `${invitePath}?error=team_invite_expired`,
+      }, { status: 410 }),
+    });
+    setLookup({ status: "expired", inviter: validInvite.inviter, signedIn: null });
+    await submitEmailForm("Create account");
+    expect(await screen.findByRole("heading", { name: "This invite has expired" })).toBeTruthy();
+    expect(fetch.mock.calls.filter(([path]) => path === lookupPath)).toHaveLength(2);
+    expect(screen.queryByText("Invite has expired")).toBeNull();
+  });
+
+  it("follows an app connection that was waiting on sign-in", async () => {
+    const next = "/oauth/authorize?client_id=abc&state=xyz";
+    const { assign, fetch } = renderInvite(validInvite, { authResponse: Response.json({ ok: true, next }) });
+    await submitEmailForm("Sign in and join");
+    await waitFor(() => expect(assign).toHaveBeenCalledExactlyOnceWith(next));
+    expect(fetch).not.toHaveBeenCalledWith(`${lookupPath}/accept`, expect.anything());
+  });
+
   it("lets a signed-in owner with an unverified address request a link or switch accounts", async () => {
     renderInvite(unverifiedInvite);
     expect(await screen.findByRole("heading", { name: "Confirm your email to join Northwind" })).toBeTruthy();
-    const send = expectFirstSendButton();
+    const send = expectFirstSendButton(true);
     expect(screen.getByText("Signed in as")).toBeTruthy();
     expect(screen.getByTitle(email).textContent).toBe(email);
     expect(screen.getAllByRole("button")).toEqual([send, screen.getByRole("button", { name: "Switch account" })]);
@@ -282,14 +337,14 @@ describe("Team invitation", () => {
     if (sent) sessionStorage.setItem(sentKey, "1");
     const { fetch } = renderInvite(unverifiedInvite);
     const send = await screen.findByRole("button", { name: button });
-    expectConfirmationText(sent ? "We sent" : "We'll email");
+    expectConfirmationText(sent ? "We sent" : "We'll email", true);
     await act(async () => { fireEvent.click(send); });
 
     expect(fetch).toHaveBeenCalledWith(resendPath, expect.objectContaining({
       method: "POST", body: JSON.stringify({ teamInvite: token }),
     }));
     expect(screen.getByRole("status").textContent).toBe("Sent. Open the newest email from us, and check spam if it isn't there.");
-    expectConfirmationText("We sent");
+    expectConfirmationText("We sent", true);
     expect(sessionStorage.getItem(sentKey)).toBeTruthy();
     const countdown = screen.getByRole<HTMLButtonElement>("button", { name: "Send a new link in 1:00" });
     expect(countdown.disabled).toBe(true);
@@ -313,7 +368,7 @@ describe("Team invitation", () => {
     const send = await screen.findByRole("button", { name: "Email me a link" });
     await act(async () => { fireEvent.click(send); });
     expect(screen.getByRole<HTMLButtonElement>("button", { name: `Send a new link in ${clock}` }).disabled).toBe(true);
-    expectConfirmationText("We sent");
+    expectConfirmationText("We sent", true);
     expect(screen.getByRole("status").textContent).toBe("We sent one a moment ago. Open the newest email from us, and check spam if it isn't there.");
     expect(sessionStorage.getItem(sentKey)).toBeNull();
     await act(() => vi.advanceTimersByTimeAsync(((seconds ?? 60) - 1) * 1000));
@@ -343,7 +398,7 @@ describe("Team invitation", () => {
     ]);
   });
 
-  it("polls after four seconds and shows the joined team when the confirmation link was used", async () => {
+  it("polls after twenty seconds and shows the joined team when the confirmation link was used", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     sessionStorage.setItem(sentKey, "1");
     const { assign, fetch, setLookup } = renderInvite();
@@ -352,7 +407,7 @@ describe("Team invitation", () => {
     expect(screen.getByRole("heading", { name: "Confirm your email to join Northwind" })).toBeTruthy();
     fetch.mockClear();
     setLookup({ status: "accepted" });
-    await act(() => vi.advanceTimersByTimeAsync(3_999));
+    await act(() => vi.advanceTimersByTimeAsync(19_999));
     expect(fetch).not.toHaveBeenCalled();
     await act(() => vi.advanceTimersByTimeAsync(1));
     expect(fetch).toHaveBeenCalledWith(lookupPath, expect.objectContaining({ method: "GET" }));
@@ -491,6 +546,22 @@ describe("Team invitation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open Northwind" }));
     await waitFor(() => expect(assign).toHaveBeenCalledExactlyOnceWith("/console/"));
     expect(fetch).toHaveBeenCalledWith(`${lookupPath}/accept`, expect.objectContaining({ method: "POST" }));
+  });
+
+  it("switches to the team without using an invite meant for another address", async () => {
+    const { assign, fetch } = renderInvite({ ...mismatchedInvite, alreadyMember: true }, {
+      teams: [
+        { id: "tnt_own", name: "Pat", role: "admin", memberCount: 1, active: true },
+        { ...team, role: "member", memberCount: 6, active: false },
+      ],
+    });
+    expect(await screen.findByRole("heading", { name: "You're already on Northwind" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Open Northwind" }));
+    await waitFor(() => expect(assign).toHaveBeenCalledExactlyOnceWith("/console/"));
+    expect(fetch).toHaveBeenCalledWith("/console/auth/teams/switch", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ teamId: team.id }),
+    }));
+    expect(fetch).not.toHaveBeenCalledWith(`${lookupPath}/accept`, expect.anything());
   });
 
   describe.each([

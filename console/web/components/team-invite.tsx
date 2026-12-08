@@ -9,7 +9,7 @@ import { ErrorAlert } from "@/components/common";
 import { revealFirstInvalid } from "@/lib/focus";
 import {
   inviteExpired, inviteTeam, isEmail, namedAfter, plural, renameTeam, resendInvite, ROLE_DESCRIPTIONS, ROLE_LABELS, splitEmails,
-  TEAM_NAME_MAX, teamLabel, teamNameError,
+  TEAM_NAME_MAX, teamErrorMessage, teamLabel, teamNameError,
   type Invite, type InviteResult, type Role, type SkipReason, type Team,
 } from "@/lib/team";
 import { cn } from "@/lib/utils";
@@ -440,10 +440,14 @@ function SkippedRow({ skip, team, onChanged }: {
   const [state, setState] = useState<"idle" | "busy" | "done">("idle");
   const [error, setError] = useState<string>();
   const open = skip.reason === "already_invited" ? team.invites.find(invite => invite.email === skip.email) : undefined;
+  // Over a limit: the team's room (people and open invites), or, with room left, how many invite emails it may send.
+  const room = inviteRoom(team);
   const reason = skip.reason !== "limit" ? SKIPPED[skip.reason]
-    : inviteRoom(team).full === "people"
-      ? `No room: a team can have ${team.limits.maxMembers} people, counting open invites`
-      : `No room: a team can have ${team.limits.maxPendingInvites} open invites at once`;
+    : room.left > 0
+      ? "Too many invites sent recently: try again later"
+      : room.full === "people"
+        ? `No room: a team can have ${team.limits.maxMembers} people, counting open invites`
+        : `No room: a team can have ${team.limits.maxPendingInvites} open invites at once`;
   async function resend() {
     if (!open) return;
     setState("busy");
@@ -453,7 +457,7 @@ function SkippedRow({ skip, team, onChanged }: {
       await onChanged();
       setState("done");
     } catch (caught) {
-      setError((caught as Error).message);
+      setError(teamErrorMessage(caught));
       setState("idle");
     }
   }

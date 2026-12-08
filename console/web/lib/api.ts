@@ -14,11 +14,14 @@ export class ApiError extends Error {
   status: number;
   code?: string;
   retryAfter?: number;
-  constructor(status: number, message: string, code?: string, retryAfter?: number) {
+  /** Where the server says to go instead (a refused sign-in through a team invite names the invite's page). */
+  next?: string;
+  constructor(status: number, message: string, code?: string, retryAfter?: number, next?: string) {
     super(message);
     this.status = status;
     this.code = code;
     this.retryAfter = retryAfter;
+    this.next = next;
   }
 }
 
@@ -68,6 +71,7 @@ async function request<T>(
       message,
       code,
       Number.isFinite(retry) && retry > 0 ? retry : undefined,
+      typeof value?.next === "string" ? value.next : undefined,
     );
   }
   return { value: value as T, headers: response.headers };

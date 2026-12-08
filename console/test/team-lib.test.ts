@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { inviteRoom } from "../web/components/team-invite";
 import {
-  expiryLabel, isAdmin, isEmail, joinWords, namedAfter, ownsInvite, removeMember, roleOf, setRole, splitEmails, teamLabel, teamNameError, teamsOn,
+  expiryLabel, isAdmin, isEmail, joinWords, namedAfter, ownsInvite, removeMember, roleOf, sendingPoll, setRole, splitEmails, teamErrorMessage, teamLabel,
+  teamNameError, teamsOn,
 } from "../web/lib/team";
+import { ApiError } from "../web/lib/api";
 import { TEAM_NOW, pendingInvite, teamFixture, teamMe } from "./team-fixtures";
 
 describe("team helpers", () => {
@@ -179,5 +181,26 @@ describe("invite room", () => {
     team.limits.maxPendingInvites = 1;
     expect(inviteRoom(team, TEAM_NOW.getTime())).toEqual({ left: 0, full: "invites" });
     expect(inviteRoom({ ...team, invites: [] }, TEAM_NOW.getTime())).toEqual({ left: 1, full: "invites" });
+  });
+});
+
+describe("invite email limits and progress", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const sentAt = Date.parse(pendingInvite.expiresAt) - 7 * DAY;
+  const sending = { ...pendingInvite, emailStatus: "sending" as const };
+
+  it("asks again often just after a send, then now and then while retries run", () => {
+    expect(sendingPoll([pendingInvite], sentAt)).toBeUndefined();
+    expect(sendingPoll([sending], sentAt + 5_000)).toBe(2000);
+    expect(sendingPoll([sending], sentAt + 60_000)).toBe(30_000);
+    expect(sendingPoll([sending, { ...sending, id: "inv_new", expiresAt: new Date(sentAt + 7 * DAY + 90_000).toISOString() }], sentAt + 100_000)).toBe(2000);
+    expect(sendingPoll([sending], sentAt + 7 * DAY + 1)).toBeUndefined();
+  });
+
+  it("puts the invite send limits in words and passes other refusals through", () => {
+    expect(teamErrorMessage(new ApiError(429, "Invite send limit reached", "team_invite_rate_limited", 30))).toBe("Wait a minute before sending this invite again.");
+    expect(teamErrorMessage(new ApiError(429, "Invite send limit reached", "team_invite_rate_limited"))).toBe("Wait a minute before sending this invite again.");
+    expect(teamErrorMessage(new ApiError(429, "Invite send limit reached", "team_invite_rate_limited", 900))).toBe("Your team has sent a lot of invites recently. Try again later.");
+    expect(teamErrorMessage(new ApiError(409, "The team must keep at least one admin", "team_last_admin"))).toBe("The team must keep at least one admin");
   });
 });

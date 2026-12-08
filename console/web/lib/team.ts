@@ -62,16 +62,20 @@ export type InviteStatus = "valid" | "expired" | "revoked" | "accepted" | "not_f
 /** GET /console/auth/invites/:token. Team details come only with a valid invite. */
 export interface InviteLookup {
   status: InviteStatus;
-  team?: { name: string; id?: string };
+  team?: { name: string };
   inviter?: { name: string | null };
   email?: string;
   role?: Role;
   expiresAt?: string;
+  /** This server can email the confirmation link a new email account needs; without it, no new email accounts here. */
+  emailSignup?: boolean;
   /**
    * Who this browser is signed in as. Only an account that owns the invited address, confirmed, can join: `matches`
-   * says it owns it (a Google or GitHub account may own several), `verified` that the address is confirmed.
+   * says it owns it (any confirmed address of a Google or GitHub account, or an email account's own address before
+   * it's confirmed), `verified` that the invited address is confirmed on it. Both come with a valid invite only.
    */
   signedIn?: { name: string | null; email: string | null; matches?: boolean; verified?: boolean } | null;
+  /** Signed in and already on the team (the invite may still be another address's). */
   alreadyMember?: boolean;
 }
 
@@ -118,11 +122,24 @@ export const lookupInvite = (token: string) =>
 export const acceptInvite = (token: string) =>
   api<{ team: { id: string; name: string; role: Role } }>(`/console/auth/invites/${encodeURIComponent(token)}/accept`, { method: "POST", body: {} });
 /**
- * Emails a new link to confirm the invited address; opening it confirms the address and joins the team. Someone who
- * just signed up through the invite isn't signed in until then, so the invite says whose address it is.
+ * Emails a new link to confirm the invited address. Someone who just signed up through the invite isn't signed in
+ * until then, so the invite says whose address it is, and opening the link also joins the team. Signed in, it's the
+ * account's own address, and joining is a click on the invite page after.
  */
 export const resendConfirmation = (teamInvite: string) =>
-  api<{ sent: true; email: string }>("/console/auth/email/verify/resend", { method: "POST", body: { teamInvite } });
+  api<{ sent: true; email?: string }>("/console/auth/email/verify/resend", { method: "POST", body: { teamInvite } });
+
+/**
+ * A refusal in words: the server's own message, except for the limits on invite emails, which it states tersely. A
+ * resend waits a minute after the last email to that address; a team sends at most 30 an hour and 200 a day.
+ */
+export function teamErrorMessage(caught: unknown): string {
+  const error = caught as ApiError;
+  if (error.code !== "team_invite_rate_limited") return error.message;
+  return (error.retryAfter ?? 0) <= 60
+    ? "Wait a minute before sending this invite again."
+    : "Your team has sent a lot of invites recently. Try again later.";
+}
 
 // ---- Roles ----
 
@@ -236,6 +253,17 @@ export function expiryLabel(expiresAt: string, now = Date.now()): string {
   if (days === 0) return "Expires today";
   if (days === 1) return "Expires tomorrow";
   return `Expires in ${days} days`;
+}
+
+/**
+ * How often the Team page asks again while an invite email is on its way: every 2 seconds in the minute after it was
+ * sent, then every 30. A send that fails for a while is retried for about two and a half hours (1, 5, 30 and 120
+ * minutes apart) and reads as sending until then. Each send, first or again, sets the expiry 7 days out.
+ */
+export function sendingPoll(invites: Invite[], now = Date.now()): number | undefined {
+  const sending = invites.filter(invite => invite.emailStatus === "sending" && !inviteExpired(invite, now));
+  if (!sending.length) return undefined;
+  return sending.some(invite => now - (Date.parse(invite.expiresAt) - 7 * DAY) < 60_000) ? 2000 : 30_000;
 }
 
 /** Where the invite page takes the person once they're in: home, with the light "You joined" notice. */

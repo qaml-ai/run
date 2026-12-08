@@ -47,6 +47,8 @@ interface InviteFormProps {
   submitLabel?: string;
   /** Focus the first field left to fill once shown (the email is already in): the name to sign up, else the password. */
   focusOnOpen?: boolean;
+  /** Sign-in offers "Forgot password?" beside the Password label, opening this page. */
+  forgotPasswordHref?: string;
 }
 
 /** The email field; locked to the invited address, it reads as set (a lock, read-only) but still fills password managers. */
@@ -94,6 +96,7 @@ export function PasswordForm({
   onRefused,
   submitLabel = "Sign in with email",
   focusOnOpen = false,
+  forgotPasswordHref,
 }: {
   onSignedIn: () => void;
   next?: string;
@@ -153,7 +156,19 @@ export function PasswordForm({
       <ErrorAlert error={errorDisplay} title="Sign-in failed" className="mb-0" />
       <EmailField id="email" autoComplete="username" value={email} onChange={setEmail} locked={lockEmail && !!defaultEmail} />
       <div className="grid gap-1.5">
-        <Label htmlFor="password">Password</Label>
+        {forgotPasswordHref ? (
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor="password">Password</Label>
+            <a
+              href={forgotPasswordHref}
+              className="text-muted-foreground hover:text-foreground decoration-foreground/30 hover:decoration-foreground focus-visible:ring-ring text-[13px]/5 underline underline-offset-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+            >
+              Forgot password?
+            </a>
+          </div>
+        ) : (
+          <Label htmlFor="password">Password</Label>
+        )}
         <Input
           id="password"
           type="password"
