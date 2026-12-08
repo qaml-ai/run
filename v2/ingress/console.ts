@@ -941,6 +941,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         email: verifiedEmail,
         login: user.login,
         name: user.name ?? user.login,
+        // The API Worker reads the identity from GitHub with this token rather than trust the fields above (review R2).
+        proof: { githubAccessToken: tokenBody.access_token },
         ...(signupSource !== undefined ? { signupSource } : {}),
       });
       if (!acct.ok) return await refusedSignIn(acct.code, acct.message, clear);
@@ -1139,6 +1141,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         email: claims.email,
         login: claims.email,
         name: typeof claims.name === "string" ? claims.name : claims.email,
+        // The API Worker verifies Google's signed ID token itself rather than trust the fields above (review R2).
+        proof: { googleIdToken: tokenBody.id_token },
         ...(signupSource !== undefined ? { signupSource } : {}),
       });
       if (!acct.ok) return await refusedSignIn(acct.code, acct.message, clear);

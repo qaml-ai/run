@@ -177,6 +177,7 @@ import {
   handleVoiceCallTranscript,
 } from "./voice-api.ts";
 import { toolIdentityKeys, verifyToolCallbackToken } from "./tool-identity.ts";
+import { verifyConsoleOAuthProof } from "./console-oauth-proof.ts";
 import {
   ApiError,
   errorResponse,
@@ -2690,8 +2691,25 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
     signupSource?: unknown;
     ref?: unknown;
     from?: unknown;
+    proof?: unknown;
   }>(c);
   const provider = body.provider === "github" || body.provider === "google" ? body.provider : null;
+  if (provider) {
+    // Security review R2: the identity comes from the provider's proof, never from the body alone (console-oauth-proof.ts).
+    const proven = await verifyConsoleOAuthProof(c.env, provider, body.proof);
+    if (proven) {
+      const claimed = typeof body.externalId === "string" ? body.externalId.trim() : "";
+      if (claimed && claimed !== proven.externalId) {
+        throw new ApiError(403, "provider_proof_invalid", "The sign-in provider did not confirm this identity. Sign in again.");
+      }
+      Object.assign(body, {
+        externalId: proven.externalId, email: proven.email, emailVerified: proven.emailVerified, verifiedEmails: proven.verifiedEmails,
+        emailVerificationUnavailable: proven.emailVerificationUnavailable, login: proven.login, name: proven.name,
+      });
+    } else {
+      logEvent("console_oauth_login_unproven", { provider });
+    }
+  }
   const externalId = typeof body.externalId === "string" ? body.externalId.trim() : "";
   if (!provider || !externalId) {
     throw new ApiError(400, "invalid_request", "`provider` ('github' | 'google') and `externalId` are required");

@@ -148,6 +148,14 @@ export interface Env {
   /** "1": tests and local development may run without VAULT_SECRET on a fixed value (`vaultKeys` in crypto.ts); ignored on production runtimes. */
   ALLOW_DEV_VAULT_SECRET?: string;
   CONSOLE_SESSION_SECRET?: string;
+  /** `required`: console OAuth sign-in must carry the provider's proof (console-oauth-proof.ts). Unset: proof is checked when sent. */
+  CONSOLE_OAUTH_PROOF?: string;
+  /** The console's Google OAuth client id (the ingress's value): the audience a Google ID token proof must name. */
+  GOOGLE_CLIENT_ID?: string;
+  /** Tests only: Google issuer override (default https://accounts.google.com). */
+  GOOGLE_ISSUER?: string;
+  /** Tests only: GitHub API override (default https://api.github.com). */
+  GITHUB_API_URL?: string;
   SCAN_LOGIN_ADMIN_TOKEN?: string;
   SCAN_LOGIN_SECRET?: string;
   SCAN_LOGIN_USER?: string;

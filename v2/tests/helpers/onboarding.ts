@@ -417,6 +417,11 @@ export default {
       VAULT_SECRET,
       OPS_REPORT_SOURCE: "live",
       ALLOW_MOCK_MODELS: "1",
+      // Console sign-in proof (security review R2): the Worker checks the provider's proof against the same fakes.
+      CONSOLE_OAUTH_PROOF: "required",
+      GOOGLE_CLIENT_ID,
+      GOOGLE_ISSUER: base,
+      GITHUB_API_URL: `${base}/api`,
       ...options.vars,
     },
     send_email: options.emailBinding ? [{ name: "EMAIL", allowed_sender_addresses: ["no-reply@mail.camelai.com"] }] : [],

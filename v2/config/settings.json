@@ -478,6 +478,18 @@
       }
     },
     {
+      "name": "CONSOLE_OAUTH_PROOF",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "required: console Google/GitHub sign-in must carry the provider's proof (Google ID token or GitHub access token), checked by the API Worker. Unset: proof is checked when sent"
+    },
+    {
       "name": "TOOL_IDENTITY_PRIVATE_JWK",
       "kind": "secret",
       "workers": [
@@ -1134,7 +1146,10 @@
     {
       "name": "TEAMS_ENABLED",
       "kind": "var",
-      "workers": ["api", "tenant"],
+      "workers": [
+        "api",
+        "tenant"
+      ],
       "required": "optional",
       "feature": "teams",
       "default": "false",
@@ -1504,14 +1519,21 @@
       "name": "GOOGLE_CLIENT_ID",
       "kind": "var",
       "workers": [
+        "api",
         "ingress"
       ],
       "required": "optional",
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
-      "note": "Google OAuth client for console sign-in",
+      "note": "Google OAuth client for console sign-in; on the API Worker, the audience a console sign-in's ID token proof must name (same value)",
       "production": {
+        "api": {
+          "pending": "missing: needed before CONSOLE_OAUTH_PROOF=required (security review R2); same value as the ingress",
+          "owner": "Vercantez",
+          "since": "2026-12-08",
+          "source": "same-as:ingress"
+        },
         "ingress": {
           "required": true,
           "source": "cloudflare-only",
@@ -2113,6 +2135,7 @@
       "name": "GITHUB_API_URL",
       "kind": "var",
       "workers": [
+        "api",
         "ingress"
       ],
       "required": "test-only",
@@ -2125,6 +2148,7 @@
       "name": "GOOGLE_ISSUER",
       "kind": "var",
       "workers": [
+        "api",
         "ingress"
       ],
       "required": "test-only",

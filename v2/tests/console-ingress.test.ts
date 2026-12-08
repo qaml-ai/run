@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { test } from "node:test";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import worker from "../ingress/index.ts";
 import { openConsoleSession, pendingAuthorizeCookie, sealConsoleSession } from "../ingress/console.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
@@ -226,6 +226,7 @@ test("completes GitHub OAuth flow, seals HttpOnly cookie, and augments /console/
   assert.equal(cb.status, 302);
   assert.equal(cb.headers.get("location"), "/console/");
   const oauthCall = v2Calls.find((c) => c.path === "/v2/admin/console/oauth-login");
+  assert.deepEqual((oauthCall?.body as Record<string, unknown>)?.proof, { githubAccessToken: "gho_test_token" });
   assert.deepEqual((oauthCall?.body as Record<string, unknown>)?.signupSource, {
     ref: "run-slack",
     referrer: "example.org",
@@ -377,6 +378,9 @@ test("completes Google OIDC PKCE + nonce + RS256 JWKS verification flow", async 
           assert.equal(body.provider, "google");
           assert.equal(body.externalId, "google-sub-999");
           assert.equal(body.email, "founder@gmail.com");
+          // The provider's own proof travels with the claims: the API Worker verifies the ID token (review R2).
+          const proof = body.proof as { googleIdToken: string };
+          assert.equal(decodeJwt(proof.googleIdToken).sub, "google-sub-999");
           return Response.json({
             tenantId: "tnt_abcdef0123456789",
             apiKey,
