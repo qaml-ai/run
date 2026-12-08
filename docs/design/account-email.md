@@ -87,10 +87,10 @@ origin, like the other auth routes. All answers are `no-store`. Ingress calls ad
 |---|---|
 | `GET /console/auth/email` (signed in) | `{ email, method, verified, canSend, sentAt }` (`sentAt`: when the newest verify link was sent, or null). OAuth sessions answer `verified: true` without a directory call |
 | `POST /console/auth/email/verify/resend` | Signed in (live key): 202 `{ sent: true, email }`; 409 `email_already_verified`. Signed out, `{ email, turnstileToken? }`: 202 `{ sent: true }` for every well-formed address, sent only to an unverified password account. Both: 429; 503 `account_email_unavailable` |
-| `POST /console/auth/email/verify` `{ token }` | 200 `{ status, email?, signedIn, sameAccount, joined?, inviteError?, next? }`, `status` one of `verified`, `already_verified`, `expired`, `replaced`, `invalid`. `joined: { teamId, teamName }` sets the session cookie and `next` (§6) |
+| `POST /console/auth/email/verify` `{ token, password? }` | 200 `{ status, email?, signedIn, sameAccount, invite?, joined?, inviteError?, next? }`, `status` one of `verified`, `already_verified`, `expired`, `replaced`, `invalid`, `sign_in_required` (§6). `joined: { teamId, teamName }` sets the session cookie and `next` (§6). With `password`: 401 `unauthorized` when it's wrong, 429 with `retryAfterSeconds` |
 | `POST /console/auth/password/forgot` `{ email, turnstileToken? }` | 202 `{ ok: true }` for every well-formed address; 400 bad address; 403 challenge; 429 |
 | `POST /console/auth/password/reset/check` `{ token }` | 200 `{ status: "valid", email, expiresAt }` or `{ status }` with `expired`, `used`, `replaced`, `invalid` |
-| `POST /console/auth/password/reset` `{ token, password }` | 200 `{ ok: true, next }` and the session cookie; 400 `invalid_password`; 410 `reset_link_expired`, `reset_link_used` or `reset_link_replaced`; 404 `reset_link_invalid` |
+| `POST /console/auth/password/reset` `{ token, password }` | 200 `{ ok: true, tenant, next }` and the session cookie, or (Teams, an invite the team can't take yet) 200 `{ ok: true, signedIn: false, inviteError, invite? }` with no cookie; 400 `invalid_password`; 410 `reset_link_expired`, `reset_link_used` or `reset_link_replaced`; 404 `reset_link_invalid` |
 
 - A used or expired verify link for an account that is now verified answers `already_verified`.
 - `GET /console/auth/methods` gains `passwordReset`.
@@ -120,15 +120,22 @@ deleted: the next console request gets 401 and ingress clears the cookie.
   new key at their next sign-in. A historical `default` key (a real API key the person may use in scripts) is not
   deleted; the account moves to a fresh console key, and a browser still holding `default` keeps working. Rare; the
   token list shows that key.
-- **Teams on**: for each active membership, a tenant method `rotateMemberKey(accountId)` replaces that person's member
-  key (same role and `rev`, new key row, mirror updated in one transaction). Nobody else is affected. Built after the
-  Teams PRs merge, on their functions.
+- **Teams on**: for each active membership, a tenant method `rotateMemberKey(accountId, notBefore)` replaces that
+  person's member key (same role and `rev`, new key row, mirror updated in one transaction; idempotent through the
+  tenant's `member_key_rotated:<accountId>` mark). The legacy console key rotates too when the account still has one.
+  Nobody else is affected. A Teams session can also act on its account ID alone (land in a team after a 401, switch,
+  list teams, accept an invite), so rotating keys isn't enough: the redemption records
+  `account_sessions_not_before:<accountId>` in the directory, cookies carry their sign-in time (`iat`, kept across
+  team switches; cookies from before the field count as 0), and those routes answer 401 for a session signed in before
+  the reset. The reset's own cookie counts from the reset at the earliest.
 - If rotation fails (a tenant unreachable, or a Durable Object still on old code), the password is already changed,
   the person is signed in, and a directory `AlarmJobs` job (`directory:account-sessions-end`, `retry` policy) finishes
   the rotation. `logEvent("account_sessions_end_retry")`.
 - API keys, agent tokens and hosted MCP grants stay. They are credentials the person made on purpose and the console
-  lists them. Hosted MCP `/oauth/authorize` reads the cookie without checking its key today; after the Teams session
-  loader lands, check that it rejects a deleted key, and add that check if not.
+  lists them. Hosted MCP `/oauth/authorize` refuses a cookie whose console key no longer exists, or isn't that
+  account's key on that team, and sends the browser to sign-in, Teams on or off: ingress adds the key's SHA-256 to
+  `X-OAuth-Session` and the Worker checks it like an API call would (a header without it, from an older ingress, skips
+  the check).
 
 ## 6. Verified unlocks
 
@@ -144,10 +151,24 @@ deleted: the next console request gets 401 and ingress clears the cookie.
   `team_invite_email_unverified`. So:
   - The signup hook also covers the invite path, and that verification email names the team (template input
     `teamName`, read through the directory's `pendingPasswordInviteToken(accountId)` and the invite lookup).
-  - After the directory records the verified address, verify calls Teams' `acceptPendingInviteOnVerified(env,
-    accountId)` (`v2/worker/src/console-teams.ts`). `joined` carries a member `session`: ingress issues the cookie and
-    answers `next: /console/?joined=<teamId>`. `none` is the normal answer. `expired`, `revoked`, `accepted` and
-    `not_found` answer `verified` with `inviteError`, and the page explains that the invite needs renewing.
+  - **Only the person who chose the password joins.** Whoever signed up chose the password, and that may not be the
+    owner of the address. So the link joins a pending invite only (a) in the browser that did the invite signup (the
+    201 sets `cr_invite_signup`: sealed `{ accountId, exp }`, HttpOnly, SameSite=Lax, `Path=/console/auth`, 24 hours,
+    cleared on join or reset), or (b) after the account's password on the verify page. Otherwise the answer is
+    `sign_in_required` and nothing is written: the address isn't marked verified, since Teams' password sign-in joins a
+    pending invite once it is. The page asks for the password, with "Forgot password?" for an owner whose address
+    someone else signed up with: a reset proves the address, replaces the password, and joins. The password step needs
+    the link (no Turnstile) and counts like sign-in: the per-IP bucket, and the account's failed-attempt bucket on a
+    wrong password.
+  - Then verify calls Teams' `acceptPendingInviteOnVerified(env, accountId)` (`v2/worker/src/console-teams.ts`).
+    `joined` carries a member `session`: ingress issues the cookie and answers `next: /console/?joined=<teamId>`.
+    `none` is the normal answer. `expired`, `revoked`, `accepted` and `not_found` answer `verified` with
+    `inviteError`, and the page explains that the invite needs renewing.
+  - Joining can fail after the address is verified; verification still counts. 409 `team_full` and
+    `team_membership_limit` answer `inviteError` with that code (the page: the team can't take more people, ask the
+    person who invited you; or leave a team first). A Durable Object mid-update (`do_update_pending`,
+    `team_change_pending`, a deadline) answers `inviteError: "unavailable"`, keeps the pending invite, and the page
+    offers Try again. Reset says the same, without signing in.
   - People with a pending invite can't sign in to ask for another link, so resend also works signed out, by address
     (rate limited and enumeration-safe like forgot password).
 - **One reader for "verified"**: `console_accounts.email_verified` equal to the normalized `email` on a password
@@ -178,7 +199,9 @@ setting: the `EMAIL` binding already exists in production.
 
 ## 9. At the Teams rebase
 
-Built on `next` before the Teams PRs; these steps finish it once they merge.
+Built on `next` before the Teams PRs; these steps finish it once they merge. Status (2026-12-07): 1 to 6 and 8 to 9
+done in the account-email PR; 7 is the Teams console PR's, and its "Forgot password?" link lands on this module's
+forgot page with `next` carried through.
 
 1. Conflicts: `ensureColumns` for `email_verified`/`email_verified_at` (Teams adds the same two columns; keep one),
    `SessionPayload.accountId` (same field), `team_full`/`team_membership_limit` in `lib/error-codes.ts` (keep Teams'),
