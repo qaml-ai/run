@@ -28,6 +28,7 @@
   // when they differ (scripts/check-worker-config.ts, checkTenantPair).
   "vars": {
     "EMAIL_FROM": "camelRun <no-reply@mail.camelai.com>",
+    "TEAMS_ENABLED": "true",
     "DURABLE_TASK_ENGINE": "cloudflare_workflows",
     "OPS_INTERNAL_DOMAINS": "camelai.com,qaml.ai",
     "NEW_TENANT_QUOTAS_ENABLED": "false",
