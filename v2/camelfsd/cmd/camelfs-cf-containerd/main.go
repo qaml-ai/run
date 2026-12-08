@@ -1325,6 +1325,9 @@ func main() {
 	if err := hardenDaemon(); err != nil {
 		log.Fatalf("daemon isolation: %v", err)
 	}
+	// An environment's VMs share one snapshot: give this boot its own machine ID and SSH host keys before any tenant
+	// process runs (identity.go).
+	logIdentityRefresh(defaultIdentityPaths)
 	manifest, err := loadEnvManifest(defaultEnvPaths.Manifest)
 	if err != nil {
 		log.Fatalf("environment: %v", err)
