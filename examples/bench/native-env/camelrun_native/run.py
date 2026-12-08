@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -36,10 +37,10 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     result: dict = {"task": plan.task, "mode": a.mode, "instance": plan.instance, "notes": plan.notes, "unsupported": plan.unsupported,
                     "sandbox_summary": {"packages": plan.sandbox["packages"], "setup_steps": len(plan.sandbox["setup"]), "env_keys": sorted(plan.sandbox["env"])},
-                    "bootstrap_steps": len(plan.bootstrap), "seed_files": len(plan.seeds),
+                    "layout": plan.sandbox["layout"], "bootstrap_steps": len(plan.bootstrap), "seed_files": len(plan.seeds),
                     "verifier_bootstrap_steps": len(plan.verifier_bootstrap), "verifier_seed_files": len(plan.verifier_seeds)}
     if a.mode == "plan":
-        print(json.dumps({**result, "sandbox": {**plan.sandbox, "files": [f["path"] for f in plan.sandbox["files"]]}, "bootstrap": plan.bootstrap, "verifier_bootstrap": plan.verifier_bootstrap, "verifier_mounts": plan.verifier_mounts}, indent=2))
+        print(json.dumps({**result, "sandbox": {**plan.sandbox, "files": [f["path"] for f in plan.sandbox["files"]]}, "bootstrap": plan.bootstrap, "verifier_script": bridge.verifier_script(plan, bundle=False)}, indent=2))
         return 0
 
     key = f"bn-{slug(plan.task)}-{a.mode}-{int(time.time()) % 100000}"
@@ -86,20 +87,44 @@ def main() -> int:
                 result["outcome"] = "bootstrap_failed"
                 return finish(result, plan, 1)
         result["bootstrap"] = steps
+        t_boot = time.time()
+        vfiles = bridge.verifier_files(plan, task_dir)
         if a.mode == "oracle":
-            bridge.upload_dir(repo_id, task_dir / "solution", "/solution", holder)
+            # No model run, so no run-level verify: solve.sh and the verifier go through workflow wf.bash, on the
+            # same layout the agent's bash would see.
+            bridge.seed_repo(repo_id, [bridge.file_put("/solution/" + rel, f) for rel, f in bridge.collect_files(task_dir / "solution")], holder)
             t_s = time.time()
             r = bridge.bash(key, f"cd {plan.workdir} && bash /solution/solve.sh", 1170)
             result["solve"] = {"exit": r["exitCode"], "s": round(time.time() - t_s, 1), "tail": (r["stdout"] + r["stderr"])[-1500:]}
+            t_v = time.time()
+            bridge.seed_repo(repo_id, vfiles, holder)
+            v = bridge.bash(key, bridge.verifier_script(plan, bundle=False), plan.verifier_timeout + 1170)
+            result["verifier"] = {"exit": v["exitCode"], "tail": (v["stdout"] + v["stderr"])[-1800:], "error": v["error"], "s": round(time.time() - t_v, 1)}
         else:
+            # The verifier is the run's own verify step. Its files go in before the run as one encrypted bundle the
+            # agent cannot read (Harbor uploads tests/ only after the agent); the verify step alone gets the key.
+            with tempfile.TemporaryDirectory() as td:
+                enc, bundle_key = bridge.seal_bundle(vfiles, Path(td))
+                bridge.seed_repo(repo_id, [{"path": bridge.BUNDLE, "file": str(enc), "mode": 0o600}], holder)
+            script = bridge.verifier_script(plan, bundle=True)
+            verify = {"command": script, "timeoutSeconds": min(1170, plan.verifier_timeout + 300), "env": {"CR_BUNDLE_KEY": bundle_key}}
             t_s = time.time()
-            run = call("POST", f"/v2/agents/{key}/runs", {"prompt": plan.instruction, "spendLimitUsd": a.spend, "maxSteps": a.max_steps, "whileRunning": "queue", "wait": True}, timeout=3600)
-            result["run"] = {k: run.get(k) for k in ("id", "status", "costUsd", "usage", "turns", "text")}
+            run = call("POST", f"/v2/agents/{key}/runs", {"prompt": plan.instruction, "spendLimitUsd": a.spend, "maxSteps": a.max_steps,
+                                                         "whileRunning": "queue", "wait": True, "verify": verify}, timeout=3600)
+            for _ in range(720):   # `wait` may answer before the run (and its verify step) is terminal
+                if run.get("status") in ("completed", "failed", "cancelled"):
+                    break
+                time.sleep(5)
+                run = call("GET", f"/v2/agents/{key}/runs/{run['id']}")
+            result["run"] = {k: run.get(k) for k in ("id", "status", "usage", "turns", "text", "error")}
+            result["run"]["costUsd"] = (run.get("usage") or {}).get("costUsd")
             result["run"]["s"] = round(time.time() - t_s, 1)
-        v = bridge.run_verifier(key, repo_id, task_dir, plan, holder)
-        result["verifier"] = {"head": v["stdout"][:600], "reward": v["reward"], "exit": v["exitCode"], "tail": (v["stdout"])[-1800:], "error": v["error"], "bootstrap": v.get("bootstrap")}
-        result["outcome"] = "pass" if v["reward"].get("reward") == 1.0 else "fail"
-        result["timing_s"] = {"env_build": round(t_env - t0, 1), "total": round(time.time() - t0, 1)}
+            vr = run.get("verification") or {}
+            result["verifier"] = {"status": vr.get("status"), "exit": vr.get("exitCode"), "durationMs": vr.get("durationMs"), "error": vr.get("error"),
+                                  "tail": ((vr.get("stdout") or "") + (vr.get("stderr") or ""))[-1800:]}
+        result["verifier"]["reward"] = bridge.read_reward(repo_id)
+        result["outcome"] = "pass" if result["verifier"]["reward"].get("reward") == 1.0 else "fail"
+        result["timing_s"] = {"translate": plan.translate_s, "env_build": round(t_env - t0, 1), "bootstrap": round(t_boot - t_env, 1), "total": round(time.time() - t0, 1)}
         return finish(result, plan, 0)
     except Exception as e:  # noqa: BLE001  -- recorded, not lost (atrx-vep-crispr: a 502 mid-verifier)
         result["outcome"] = "error"

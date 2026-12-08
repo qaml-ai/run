@@ -1,21 +1,21 @@
 """Terminal-Bench task -> camelRun sandbox environment, run inside the sandbox (no task image, no relayed shell).
 
-What it does for one task directory (Harbor task format):
+For one task directory (Harbor task format):
 
-1. Reads `environment/Dockerfile` (and `tests/Dockerfile`, the verifier's image) with core's translator
-   (`v2/worker/src/lib/sandbox-dockerfile.ts`, run through node), and builds one camelRun sandbox environment:
-   apt -> `packages.system`, pip/npm -> packages, every other RUN and the build-time COPYs -> ordered `setup` steps,
-   Dockerfile ENV -> `env`. Heavy lifting stays in camelRun: the environment builds once, snapshots, and every VM boots
-   from the snapshot.
-2. Paths outside `/workspace` (`/app`, `/logs`, `/tests`, `/opt/venv`, ...) come from the layout namespace
-   (`assets/cr-enter.sh`): `unshare -Urm` + a bind-mounted root, entered by every bash command through `BASH_ENV`.
-   Task directories live in the workspace (`.root/<dir>`, committed, kept between VMs); installed software lives in the
-   environment snapshot.
-3. Seeds the task's COPY'd files into the workspace repository, replays the RUN steps that touch task directories.
-4. `oracle`: runs `solution/solve.sh`; `agent`: starts a camelRun run whose only tool is camelRun's own `bash`.
-5. Runs `tests/test.sh` in the same sandbox and parses `/logs/verifier/reward.{txt,json}` like Harbor.
+1. Translates `environment/Dockerfile` (and `tests/Dockerfile`, the verifier's image) with `POST /v2/sandbox/dockerfile`
+   and builds one camelRun environment from both: apt -> `packages.system`, pip/npm -> packages, the other RUN steps
+   -> ordered `setup`, ENV -> `env`. The environment builds once and every VM boots from its snapshot.
+2. Paths outside `/workspace` come from `sandbox.layout`: task directories (`/app`, `/logs`, `/tests`, `/solution`, the
+   Dockerfile's WORKDIR and COPY destinations) are workspace-backed (committed, kept between VMs); installed software
+   under `/opt` (`/opt/venv`, the stand-in venvs below) is env-backed (in the snapshot).
+3. Seeds the task's COPY'd files into the workspace repository and replays the RUN steps that work on them.
+4. `oracle`: runs `solution/solve.sh` (workflow `wf.bash`); `agent`: a camelRun run whose only tool is `bash`, with the
+   verifier as the run's `verify` step.
+5. The verifier (`verifier_script`) runs `tests/test.sh` like Harbor and leaves `/logs/verifier/reward.{txt,json}`.
 
-Everything goes through today's public API (`PUT /v2/agents`, `/v2/repos`, `/workflows` `wf.bash`, `/runs`).
+What stays here is benchmark-specific: Harbor task parsing, the separate-mode verifier's own "container", the apt
+Recommends resolver, the python:<version> stand-in venvs, and a BASH_ENV file for the Dockerfile's `ENV PATH` (which
+the sandbox API does not take).
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ import os
 import re
 import shlex
 import subprocess
+import tarfile
 import time
 import tomllib
 from dataclasses import dataclass, field
@@ -34,30 +35,54 @@ from pathlib import Path
 from .api import ApiError, call, put_raw
 
 HERE = Path(__file__).resolve().parent
-CORE = Path(os.environ.get("CAMELRUN_V2_DIR", HERE.parents[3] / "v2"))
 ASSETS = HERE / "assets"
-ENVROOT = "/opt/camelrun/env/root"   # backing store of static directories (assets/cr-enter.sh)
-# Directories that hold the task's mutable state: workspace-backed (committed, survive VM replacement).
-TASK_DIRS = ["/app", "/logs", "/tests", "/solution", "/results", "/output", "/root", "/task"]
+# Task directories Harbor's tasks use; the ones a task mentions become workspace-backed layout paths.
+TASK_DIRS = ["/app", "/logs", "/tests", "/solution", "/results", "/output", "/task"]
+ALWAYS = {"/app", "/logs", "/tests", "/solution"}
+# Top-level directories sandbox.layout refuses (API_V2.md sandbox.layout), and /opt (only its subdirectories map).
+NO_LAYOUT = re.compile(r"^/(bin|boot|dev|etc|home|lib\w*|proc|root|run|sbin|sys|tmp|usr|var|workspace|mnt|nix|snap|opt|srv|media)$")
 SIZES = [("standard-1", 0.5, 4096), ("standard-2", 1, 6144), ("standard-3", 2, 8192), ("standard-4", 4, 12288)]
-SYSTEM_TOP = re.compile(r"^/(usr|bin|sbin|lib|lib64|etc|var|proc|sys|dev|run|boot|srv|mnt|media|tmp|home)(/|$)")
-AGENT_VENV = "/opt/cr-usr-local"
-VERIFIER_VENV = "/opt/cr-verifier-local"
+AGENT_VENV = "/opt/cr-usr-local"           # the agent image's global python (python:<v> base): a venv on that version
+VERIFIER_VENV = "/opt/cr-verifier-local"   # the verifier image's
+UV_PYTHONS = "/opt/cr-uv-python"
+SHADOW = "/opt/cr-verifier-shadow"         # the verifier image's own copy of /opt directories both images write
+ENV_SH = "/opt/camelrun/env/cr/env.sh"
+CTX = ".dockerfile-context"
 SYSTEM_PATH = ("$PATH", "${PATH}", "/usr/local/bin", "/usr/bin", "/bin", "/usr/local/sbin", "/usr/sbin", "/sbin")
 RESERVED = {"HOME", "USER", "LOGNAME", "LANG", "PWD", "SHELL", "VIRTUAL_ENV", "NODE_PATH", "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOBIN", "GOTOOLCHAIN", "GEM_HOME", "GEM_PATH"}
-UV_INSTALL = re.compile(r"astral\.sh/uv/")
-
-
-def translate(dockerfile: Path) -> dict:
-    r = subprocess.run(
-        ["node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", str(CORE / "scripts/dockerfile-to-sandbox.ts"), str(dockerfile)],
-        capture_output=True, text=True, check=True,
-    )
-    return json.loads(r.stdout)["translation"]
+NEEDS_ROOT = re.compile(r"^(update-ca-certificates|ldconfig|update-alternatives|apt-get clean|dpkg-reconfigure|locale-gen|useradd|adduser|groupadd|usermod|chown|a2enmod|systemctl)\b")
+UV_INSTALL = re.compile(r"astral\.sh/uv/|^(cp|ln -s|install|mv) \S*/uvx?\b.*(/usr/local/bin|/\.local/bin)")
+EXPORTS = re.compile(r"^(?:export \w+='(?:[^']|'\\'')*'; )*")
+# python3 of the Debian/Ubuntu base images the tasks use (the sandbox's is Debian 13's 3.13)
+BASE_PYTHON = {"ubuntu:24.04": "3.12", "ubuntu:22.04": "3.10", "debian:bookworm": "3.11", "debian:bookworm-slim": "3.11", "debian:bullseye": "3.9"}
+BASE_PATH = 'export PATH="${CR_BASE_PATH:-$PATH}"; unset VIRTUAL_ENV; '
+VFRESH = ".cr-verifier"            # workspace directory staging the separate verifier's seeds
+VFRESH_DIR = "/tmp/cr-verifier"     # VM-local directory backing the separate verifier's fresh task directories
+BUNDLE = ".cr-verifier-bundle.enc"  # model runs: the verifier's files, encrypted until the verify step
 
 
 def b64(data: bytes) -> str:
     return base64.b64encode(data).decode()
+
+
+def under(path: str, dirs) -> bool:
+    return any(path == d or path.startswith(d.rstrip("/") + "/") for d in dirs)
+
+
+def mode_of(p: Path) -> int:
+    return 0o755 if os.access(p, os.X_OK) else 0o644
+
+
+def file_put(path: str, f: Path) -> dict:
+    """A repo put whose bytes are read from `f` when it is written (seed_repo). `path` is absolute in the sandbox; a
+    workspace-backed layout path /D is the workspace directory D."""
+    return {"path": path.lstrip("/"), "file": str(f), "mode": mode_of(f)}
+
+
+def collect_files(src: Path) -> list[tuple[str, Path]]:
+    if src.is_file():
+        return [("", src)]
+    return [(str(f.relative_to(src)), f) for f in sorted(src.rglob("*")) if f.is_file()]
 
 
 def pick_size(cpus: float, memory_mb: int) -> tuple[str, str | None]:
@@ -67,39 +92,64 @@ def pick_size(cpus: float, memory_mb: int) -> tuple[str, str | None]:
     return "standard-4", f"task wants {cpus} CPU / {memory_mb} MB; the largest instance is 4 vCPU / 12 GiB"
 
 
-@dataclass
-class Plan:
-    task: str
-    sandbox: dict
-    seeds: list[dict]            # repo puts: {path, base64, mode}
-    bootstrap: list[dict]        # runtime steps: {command, cwd}
-    workdir: str
-    notes: list[str] = field(default_factory=list)
-    unsupported: list[str] = field(default_factory=list)
-    instance: str = "standard-2"
-    instruction: str = ""
-    verifier_timeout: int = 600
-    agent_timeout: int = 3600
-    verifier_env: dict = field(default_factory=dict)
-    verifier_path: list = field(default_factory=list)
-    # The verifier's image is a separate container in Harbor: its COPYs into task directories and its RUN steps that
-    # touch them are applied when the verifier runs (after the agent, after /tests is uploaded), not at bootstrap.
-    verifier_seeds: list = field(default_factory=list)
-    verifier_bootstrap: list = field(default_factory=list)
-    verifier_mounts: str = ""
-    # environment_mode "separate": Harbor does not upload tests/; /tests is what the verifier image COPYs there
-    # (pretrain-shard-corruption: rewardkit imports every .py in /tests, and tests/generate_hidden_val.py is not one).
-    verifier_tests: list | None = None
-    # environment_mode "separate": task directories the verifier's image writes (atrx-vep-crispr: /app, where it unpacks
-    # its own /app/data) start fresh for the verifier, as in its own container, with the task's `artifacts` copied in.
-    verifier_fresh: list = field(default_factory=list)
-    artifacts: list = field(default_factory=list)
-    # Packages a Dockerfile installs with apt's default (recommends on); camelRun installs `--no-install-recommends`.
-    apt_recommends: list = field(default_factory=list)
+def translate(dockerfile: str, context: list[str], layout: dict | None = None) -> dict:
+    """`POST /v2/sandbox/dockerfile`. The build context is sent as names with empty text: the Worker then resolves each
+    COPY (order, ARG expansion, destination) into a step, and the bridge ships the real bytes itself (binary files and
+    files over the build context's limits go to the repository or `files`)."""
+    body: dict = {"dockerfile": dockerfile, "buildContext": {n: "" for n in context}}
+    if layout:
+        body["layout"] = layout
+    return call("POST", "/v2/sandbox/dockerfile", body)
 
 
-VFRESH = ".cr-verifier"            # workspace directory staging the separate verifier's seeds
-VFRESH_DIR = "/tmp/cr-verifier"     # VM-local directory backing the separate verifier's fresh task directories
+def parse_copy(cmd: str) -> list[tuple[str, str, bool]] | None:
+    """A translated COPY step (`cp -a '.dockerfile-context/<src>' '<dest>'`, joined with &&) -> [(src, dest, contents)].
+    `contents`: the source is a directory whose contents go into dest. None: not a COPY step."""
+    if not cmd.startswith("mkdir -p ") or f"{CTX}/" not in cmd:
+        return None
+    toks = shlex.split(cmd)
+    out = []
+    for i, t in enumerate(toks):
+        if t == "cp" and toks[i + 1] == "-a":
+            src, dest = toks[i + 2][len(CTX) + 1:], toks[i + 3]
+            contents = src == "." or src.endswith("/.")
+            out.append(("" if src == "." else src[:-2] if contents else src, dest, contents))
+    return out
+
+
+def env_at(dockerfile: str, line: int) -> list[tuple[str, str]]:
+    """The (name, value) pairs of the ENV instruction at `line`: the API reports ENV of names the sandbox sets itself
+    (PATH, VIRTUAL_ENV, ...) as unmapped, with the line, and drops them."""
+    lines = dockerfile.splitlines()
+    text, i = lines[line - 1], line
+    while text.rstrip().endswith("\\") and i < len(lines):
+        text, i = text.rstrip()[:-1] + " " + lines[i], i + 1
+    toks = shlex.split(text.strip()[3:].strip())
+    if toks and "=" not in toks[0]:
+        return [(toks[0], " ".join(toks[1:]))]
+    return [tuple(t.split("=", 1)) for t in toks if "=" in t]  # type: ignore[misc]
+
+
+def expand(v: str, known: dict[str, str]) -> str:
+    return re.sub(r"\$\{(\w+)\}|\$(\w+)", lambda m: m.group(0) if (m.group(1) or m.group(2)) == "PATH" else known.get(m.group(1) or m.group(2), m.group(0)), v)
+
+
+def reserved_env(dockerfile: str, tr: dict, known: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+    """The image's ENV PATH entries (outside the system ones, first first) and its other reserved ENV values."""
+    path: list[str] = []
+    other: dict[str, str] = {}
+    for u in tr["unmapped"]:
+        if u["instruction"] != "ENV" or not re.match(r"ENV \w+: the sandbox sets", u["reason"]):
+            continue
+        for k, v in env_at(dockerfile, u["line"]):
+            if k == "PATH":
+                new: list[str] = []
+                for part in expand(v, {**known, **other}).split(":"):
+                    new += path if part in ("$PATH", "${PATH}") else ([part] if part and part not in SYSTEM_PATH else [])
+                path = list(dict.fromkeys(new))
+            elif k in RESERVED:
+                other[k] = expand(v, {**known, **other})
+    return path, other
 
 
 def apt_takes_recommends(dockerfile: str) -> bool:
@@ -114,95 +164,168 @@ def apt_takes_recommends(dockerfile: str) -> bool:
     return False
 
 
-def under(path: str, dirs: list[str]) -> bool:
-    return any(path == d or path.startswith(d.rstrip("/") + "/") for d in dirs)
-
-
-def mode_of(p: Path) -> int:
-    return 0o755 if os.access(p, os.X_OK) else 0o644
-
-
-def file_put(path: str, f: Path) -> dict:
-    """A repo put whose bytes are read from `f` when it is written (seed_repo), not held in the plan."""
-    return {"path": path, "file": str(f), "mode": mode_of(f)}
-
-
-def collect_files(src: Path) -> list[tuple[str, Path]]:
-    if src.is_file():
-        return [("", src)]
-    return [(str(f.relative_to(src)), f) for f in sorted(src.rglob("*")) if f.is_file()]
+@dataclass
+class Plan:
+    task: str
+    sandbox: dict
+    seeds: list[dict]            # repo puts: {path, file, mode}
+    bootstrap: list[dict]        # runtime steps: {command, cwd}
+    workdir: str
+    notes: list[str] = field(default_factory=list)
+    unsupported: list[str] = field(default_factory=list)
+    instance: str = "standard-2"
+    instruction: str = ""
+    verifier_timeout: int = 600
+    verifier_env: dict = field(default_factory=dict)
+    verifier_path: list = field(default_factory=list)
+    # The verifier's image is a separate container in Harbor: its COPYs into task directories and its RUN steps that
+    # touch them are applied when the verifier runs (after the agent), not at bootstrap.
+    verifier_seeds: list = field(default_factory=list)
+    verifier_bootstrap: list = field(default_factory=list)
+    shadowed: list = field(default_factory=list)   # /opt directories the verifier sees its own copy of
+    # environment_mode "separate": Harbor does not upload tests/; /tests is what the verifier image COPYs there
+    # (pretrain-shard-corruption: rewardkit imports every .py in /tests, and tests/generate_hidden_val.py is not one).
+    verifier_tests: list | None = None
+    # environment_mode "separate": task directories the verifier's image writes (atrx-vep-crispr: /app, where it unpacks
+    # its own /app/data) start fresh for the verifier, as in its own container, with the task's `artifacts` copied in.
+    verifier_fresh: list = field(default_factory=list)
+    artifacts: list = field(default_factory=list)
+    # Packages a Dockerfile installs with apt's default (recommends on); camelRun installs `--no-install-recommends`.
+    apt_recommends: list = field(default_factory=list)
+    verifier_prefix: str = ""   # exports giving a verifier command its image's PATH and ENV
+    translate_s: float = 0.0
 
 
 def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
+    t_start = time.time()
     cfg = tomllib.loads((task_dir / "task.toml").read_text())
     envc = cfg.get("environment", {})
-    tr = translate(task_dir / "environment/Dockerfile")
-    vt = translate(task_dir / "tests/Dockerfile") if (task_dir / "tests/Dockerfile").exists() else None
-    workdir = tr["workdir"] if tr["workdir"] != "/" else "/app"
-    plan = Plan(task=task_dir.name, sandbox={}, seeds=[], bootstrap=[], workdir=workdir)
+    sides = {False: task_dir / "environment"}
+    if (task_dir / "tests/Dockerfile").exists():
+        sides[True] = task_dir / "tests"
+    text = {v: (d / "Dockerfile").read_text() for v, d in sides.items()}
+    ctx = {v: [rel for rel, _ in collect_files(d)] for v, d in sides.items()}
+    separate = True in sides and cfg.get("verifier", {}).get("environment_mode") == "separate"
+    plan = Plan(task=task_dir.name, sandbox={}, seeds=[], bootstrap=[], workdir="/app")
     plan.instruction = (task_dir / "instruction.md").read_text()
     plan.verifier_timeout = int(cfg.get("verifier", {}).get("timeout_sec", 600))
-    plan.agent_timeout = int(cfg.get("agent", {}).get("timeout_sec", 3600))
-    if vt is not None and cfg.get("verifier", {}).get("environment_mode") == "separate":
+    if separate:
         plan.verifier_tests = []
         plan.artifacts = [a if isinstance(a, str) else a.get("source", "") for a in cfg.get("artifacts", [])]
-    for df, t in ((task_dir / "environment/Dockerfile", tr), (task_dir / "tests/Dockerfile", vt)):
-        if t is not None and t["base"].get("family") in ("debian", "ubuntu") and apt_takes_recommends(df.read_text()):
-            plan.apt_recommends += [p for p in t["packages"]["system"] if p not in plan.apt_recommends]
     plan.instance, warn = pick_size(envc.get("cpus", 1), envc.get("memory_mb", 2048))
     if warn:
         plan.notes.append(warn)
-    plan.unsupported += [f"env L{u['line']} {u['instruction']}: {u['reason']}" for u in tr["unsupported"]]
-    if vt:
-        plan.unsupported += [f"tests L{u['line']} {u['instruction']}: {u['reason']}" for u in vt["unsupported"]]
 
-    task_dirs = sorted(set(TASK_DIRS + [workdir]) | {d for d in tr["dirs"] if not d.startswith("/opt/")} - {"/tmp"})
-    # A directory inside another task directory is already workspace-backed: binding it separately makes it a mount
-    # point, and `rm -rf` of it then fails with EBUSY (pretrain-shard-corruption: `rm -rf /app/data/raw`).
-    task_dirs = [d for d in task_dirs if not under(d, [x for x in task_dirs if x != d])]
-    static_dirs: list[str] = []
-    path_prefix: list[str] = []
-    system = list(tr["packages"]["system"])
-    pip = list(tr["packages"]["pip"])
-    npm = list(tr["packages"]["npm"])
-    env = dict(tr["env"])
-    files: list[dict] = [
-        {"path": "cr/cr-enter.sh", "data": b64((ASSETS / "cr-enter.sh").read_bytes())},
-        {"path": "cr/hook.sh", "data": b64((ASSETS / "hook.sh").read_bytes())},
-    ]
+    # Pass 1, no layout: which directories the Dockerfiles make, work in and copy to.
+    first = {v: translate(text[v], ctx[v]) for v in sides}
+    corpus = [plan.instruction, (task_dir / "task.toml").read_text(), *text.values()]
+    for d in ("tests", "solution"):
+        if (task_dir / d).is_dir():
+            corpus += [p.read_text(errors="replace") for _, p in collect_files(task_dir / d) if p.stat().st_size < 1 << 20]
+    tops = {d for d in TASK_DIRS if d in ALWAYS or re.search(rf"(?<![\w.-]){re.escape(d)}(/|\b)", "\n".join(corpus))}
+    static: list[str] = []
+    image_static: dict[bool, set] = {False: set(), True: set()}
+
+    def add_static(d: str, v: bool) -> None:
+        image_static[v].add(d)
+        if d not in static:
+            static.append(d)
+
+    def claim(path: str, v: bool, why: str) -> None:
+        if path.startswith("/opt/"):
+            if not path.startswith("/opt/camelrun"):
+                add_static("/".join(path.split("/")[:3]), v)
+            return
+        top = "/" + path.strip("/").split("/")[0]
+        if top != "/" and not NO_LAYOUT.match(top):
+            tops.add(top)
+        elif top not in ("/tmp", "/") and why:
+            plan.unsupported.append(f"{why} {path}: sandbox.layout cannot map {top} (system tree or /root)")
+
+    for v, r in first.items():
+        for p in (r.get("suggestedLayout") or {}).get("paths", {}):
+            if not NO_LAYOUT.match(p):
+                tops.add(p)
+        for u in r["unmapped"]:
+            m = re.match(r"runs in WORKDIR (\S+),", u["reason"]) or re.match(r"(?:COPY|ADD) to (\S+?):", u["reason"])
+            if m:
+                claim(m.group(1), v, f"{'tests' if v else 'env'} L{u['line']}")
+        # /opt directories the steps write, also through the image's reserved ENV (hof: `python3 -m venv "$VIRTUAL_ENV"`)
+        rpath, rvals = reserved_env(text[v], r, {})
+        for s in [*(x["command"] for x in (r["sandbox"] or {}).get("setup", [])), *rpath, *rvals.values()]:
+            for m in re.finditer(r"(?<![\w/.-])(/opt/[A-Za-z0-9_.-]+)", expand(s, rvals)):
+                claim(m.group(1), v, "")
+    wd = (first[False].get("suggestedLayout") or {}).get("workdir")
+    plan.workdir = wd if wd and under(wd, tops) else "/app"
+    task_dirs = sorted(tops)
+
+    # The image's global python (`python`, `pip`, `uv pip install --system`): a venv on the base image's Python version
+    # (uv downloads that Python), first on PATH after the image's own ENV PATH. Agent and verifier images each get theirs.
+    def py_version(v: bool) -> str | None:
+        b = first[v]["base"]
+        m = re.match(r"(\d+\.\d+)", b.get("tag") or "")
+        if b.get("image", "").endswith("python") and m:
+            return m.group(1)
+        steps = (first[v]["sandbox"] or {}).get("setup", [])
+        return "3.13" if any(re.search(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(\s|$)", s["command"]) for s in steps) else None
+
+    pyv = {v: py_version(v) for v in sides}
+    for v in sides:
+        if pyv[v]:
+            for d in (VERIFIER_VENV if v else AGENT_VENV, UV_PYTHONS):
+                add_static(d, v)
+    shared = sorted((image_static[True] & image_static[False]) - {UV_PYTHONS}) if True in sides else []
+    if shared:
+        add_static(SHADOW, True)
+        plan.shadowed = shared
+        plan.notes.append(f"verifier image has its own copy of {', '.join(shared)}")
+    paths = {d: {"source": "workspace"} for d in task_dirs} | {d: {"source": "env"} for d in static}
+    if len(paths) > 16:
+        raise RuntimeError(f"{len(paths)} layout paths ({', '.join(paths)}); sandbox.layout takes at most 16")
+    layout = {"paths": paths, "workdir": plan.workdir}
+
+    # Pass 2, with the layout: steps keep their WORKDIR, COPY destinations resolve.
+    second = {v: translate(text[v], ctx[v], layout) for v in sides}
+    plan.translate_s = round(time.time() - t_start, 1)
+    system: list[str] = []
+    pip: list[str] = []
+    npm: list[str] = []
+    for v, r in second.items():
+        label = "tests" if v else "env"
+        for u in r["unmapped"]:
+            # ENV PATH/VIRTUAL_ENV go to env.sh; COPY to /tmp is a setup step here
+            if not (u["instruction"] == "ENV" and re.match(r"ENV \w+: the sandbox sets", u["reason"])) and not re.match(r"(COPY|ADD) to /tmp/", u["reason"]):
+                plan.unsupported.append(f"{label} L{u['line']} {u['instruction']}: {u['reason']}")
+        pk = (r["sandbox"] or {}).get("packages", {})
+        system += [p for p in pk.get("system", []) if p not in system]
+        pip += [p for p in pk.get("pip", []) if p not in pip]
+        npm += [p for p in pk.get("npm", []) if p not in npm]
+        if r["base"].get("family") in ("debian", "ubuntu") and apt_takes_recommends(text[v]):
+            plan.apt_recommends += [p for p in pk.get("system", []) if p not in plan.apt_recommends]
+
+    env = dict((second[False]["sandbox"] or {}).get("env", {}))
+    agent_path, agent_exports = reserved_env(text[False], first[False], env)
+    agent_exports.pop("HOME", None)  # the sandbox user's home stays writable (Docker's /root is not mappable)
+    if True in sides:
+        venv_env = dict((second[True]["sandbox"] or {}).get("env", {}))
+        vpath, vres = reserved_env(text[True], first[True], venv_env)
+        vres.pop("HOME", None)
+        if separate:
+            # separate mode: the verifier image's ENV is its own container's (gsea-proteomics: its UV_SYSTEM_PYTHON=1
+            # must not send the agent's `uv pip install` to the system python)
+            plan.verifier_env = {**venv_env, **vres}
+        else:
+            plan.verifier_env = vres
+            env.update({k: x for k, x in venv_env.items() if k not in env})
+        # The base image's global python comes after the image's own ENV PATH entries, as /usr/local/bin in Docker
+        # (roy-polymorph-cn: `ENV PATH=/opt/venv/bin:$PATH` must win over the python:3.12 base's python).
+        plan.verifier_path = vpath + ([f"{VERIFIER_VENV}/bin"] if pyv[True] else [])
+    if pyv[False]:
+        agent_path.append(f"{AGENT_VENV}/bin")
+
+    files: list[dict] = []
     setup: list[dict] = []
-    py_ctx: dict[bool, bool] = {}   # is_verifier -> that Dockerfile's global python is a venv created here
-    seeded: set[str] = set()   # task directories a COPY has put files in so far
-    image_static: dict[bool, set] = {False: set(), True: set()}   # /opt dirs each image writes
-
-    def add_static(d: str, is_verifier: bool) -> None:
-        image_static[is_verifier].add(d)
-        if d not in static_dirs:
-            static_dirs.append(d)
-
-    def redirect(cmd: str, venv: str) -> str:
-        # Python environments at /usr/local (system) or /opt/<venv>: /usr/local is not writable, so it becomes a static
-        # directory of the environment, put first on PATH.
-        cmd = re.sub(r"(?<![\w/.-])/tmp/uv(?=\s|$)", "uv", cmd)  # `COPY --from=uv /uv /tmp/uv`: the image has uv
-        if re.search(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(?=\s|$)", cmd):
-            cmd = re.sub(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(?=\s|$)", f"UV_PROJECT_ENVIRONMENT={venv}", cmd)
-        return cmd
-
-    def step_exports(stepenv: dict, venv: str | None = None) -> str:
-        out = f"export PATH={venv}/bin:$PATH; " if venv else ""
-        for k, v in stepenv.items():
-            if k == "PATH":
-                parts = [x for x in v.split(":") if x and x not in SYSTEM_PATH]
-                if parts:
-                    out += f"export PATH={shlex.quote(':'.join(parts))}:$PATH; "
-            else:
-                out += f"export {k}={shlex.quote(v)}; "
-        return out
-
-    def pyv_for(is_verifier: bool) -> str | None:
-        if not py_ctx.get(is_verifier):
-            return None
-        return VERIFIER_VENV if is_verifier else AGENT_VENV
+    seeded: set[str] = set()
 
     def owner(path: str) -> str:
         return next(d for d in task_dirs if under(path, [d]))
@@ -211,116 +334,71 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
         if d not in ("/tests", "/logs") and d not in plan.verifier_fresh:
             plan.verifier_fresh.append(d)
 
-    def handle(tr_: dict, label: str, is_verifier: bool) -> None:
-        items = [("copy", c["line"], c) for c in tr_["copies"]] + [("run", s["line"], s) for s in tr_["setup"]]
-        for kind, _line, it in sorted(items, key=lambda x: x[1]):
-            if kind == "copy":
-                dest = it["destAbs"]
-                for s in it["srcs"]:
-                    src = task_dir / ("tests" if is_verifier else "environment") / s
-                    if not src.exists():
-                        plan.unsupported.append(f"{label} L{it['line']} COPY {s}: not in the task directory")
-                        continue
-                    for rel, f in collect_files(src):
-                        d = dest if not rel else (dest.rstrip("/") + "/" + rel)
-                        if it["dest"].endswith("/") and not rel:
-                            d = dest.rstrip("/") + "/" + f.name
-                        if is_verifier and under(d, ["/tests"]):
+    def redirect(cmd: str, venv: str, v: bool) -> str:
+        # `uv venv X --python python3`: the base image's python3, not the sandbox's 3.13 (glycan: ubuntu:24.04's 3.12; a
+        # venv on the wrong version is recreated by `uv sync`, and a layout path cannot be removed)
+        bp = BASE_PYTHON.get(f"{first[v]['base'].get('image')}:{first[v]['base'].get('tag')}")
+        if bp:
+            cmd = re.sub(r"--python[ =]python3(?=\s|$)", f"--python {bp}", cmd)
+        cmd = re.sub(r"(?<![\w/.-])/tmp/uv(?=\s|$)", "uv", cmd)  # `COPY --from=uv /uv /tmp/uv`: the image has uv
+        return re.sub(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(?=\s|$)", f"UV_PROJECT_ENVIRONMENT={venv}", cmd)
+
+    for v in sides:
+        venv = VERIFIER_VENV if v else AGENT_VENV
+        label = "tests" if v else "env"
+        if pyv[v]:
+            cmd = f"uv venv --seed --python {pyv[v]} {venv}"
+            if tuple(map(int, pyv[v].split("."))) < (3, 12):
+                # The official python:<3.12 images ship setuptools and wheel next to pip (3.12+ ship pip only); uv's seed
+                # gives the latest setuptools, which no longer has pkg_resources (pretrain-shard-corruption: litdata
+                # imports it). 79.0.1 is what python:3.11-slim@sha256:da047cb8... has (`pip list` in the image).
+                cmd += f" && uv pip install -q --python {venv}/bin/python setuptools==79.0.1 wheel"
+            setup.append({"command": cmd, "_v": v})
+        for s in (second[v]["sandbox"] or {}).get("setup", []):
+            cmd, cwd = s["command"], s.get("cwd")
+            copies = parse_copy(cmd)
+            if copies is not None:
+                for src, dest, contents in copies:
+                    base = sides[v] / src if src else sides[v]
+                    if contents:
+                        items = [(dest.rstrip("/") + "/" + rel, f) for rel, f in collect_files(base)]
+                    else:
+                        items = [((dest + base.name) if dest.endswith("/") else dest, base)]
+                    for d, f in items:
+                        if v and under(d, ["/tests"]):
                             if plan.verifier_tests is not None:
-                                plan.verifier_tests.append(file_put(".root" + d, f))
+                                plan.verifier_tests.append(file_put(d, f))
                             continue  # written when the verifier runs
                         if under(d, task_dirs):
-                            if is_verifier and plan.verifier_tests is not None:
+                            if v and separate:
                                 fresh(owner(d))
                             seeded.add(os.path.dirname(d.rstrip("/")) or "/")
-                            (plan.verifier_seeds if is_verifier else plan.seeds).append(file_put(".root" + d, f))
-                        elif d.startswith("/tmp/") or d.startswith("/opt/"):
-                            if d.startswith("/opt/"):
-                                add_static("/".join(d.split("/")[:3]), is_verifier)
-                            tmp = f"ctx/{len(files)}"
+                            (plan.verifier_seeds if v else plan.seeds).append(file_put(d, f))
+                        elif under(d, static) or d.startswith("/tmp/"):
+                            tmp = f"cr/ctx/{len(files)}"
                             files.append({"path": tmp, "data": b64(f.read_bytes())})
-                            setup.append({"command": f"mkdir -p {os.path.dirname(d)} && cp /workspace/{tmp} {d} && chmod {mode_of(f):o} {d}", "_v": is_verifier})
+                            setup.append({"command": f"mkdir -p {shlex.quote(os.path.dirname(d))} && cp {tmp} {shlex.quote(d)} && chmod {mode_of(f):o} {shlex.quote(d)}", "_v": v})
                         else:
-                            plan.unsupported.append(f"{label} L{it['line']} COPY to {d}: system path, no root to write it")
+                            plan.unsupported.append(f"{label} COPY to {d}: not a layout path")
+                continue
+            body = cmd[EXPORTS.match(cmd).end():]
+            if NEEDS_ROOT.match(body):
+                plan.notes.append(f"{label} `{body[:60]}` skipped: needs root, nothing to configure in a sandbox that runs as one user")
+                continue
+            if UV_INSTALL.search(body):
+                plan.notes.append(f"{label}: uv installer skipped (the sandbox image has uv)")
+                continue
+            cmd = redirect(cmd, venv, v)
+            touched = [d for d in task_dirs if re.search(rf"(^|\s|=|>){re.escape(d)}(/|\s|$)", body)]
+            if (cwd and under(cwd, [d for d in seeded if d != "/"])) or touched:
+                if v and separate:
+                    for d in touched + ([owner(cwd)] if cwd and under(cwd, task_dirs) else []):
+                        fresh(d)
+                (plan.verifier_bootstrap if v else plan.bootstrap).append({"command": cmd, "cwd": cwd or "/"})
             else:
-                cmd = it["command"]
-                skipped = re.match(r"^(update-ca-certificates|ldconfig|update-alternatives|apt-get clean|dpkg-reconfigure|locale-gen|useradd|adduser|groupadd|usermod|chown|a2enmod|systemctl)\b", cmd)
-                if skipped:
-                    plan.notes.append(f"{label} L{it['line']} `{cmd[:60]}` skipped: needs root, nothing to configure in a sandbox that runs as one user")
-                    continue
-                if UV_INSTALL.search(cmd) or re.match(r"^(cp|ln -s|install|mv) \S*/uvx?\b.*(/usr/local/bin|/\.local/bin)", cmd):
-                    plan.notes.append(f"{label} L{it['line']}: uv installer skipped (the sandbox image has uv)")
-                    continue
-                cmd = redirect(cmd, VERIFIER_VENV if is_verifier else AGENT_VENV)
-                for m in re.finditer(r"(?<![\w/.-])(/opt/[A-Za-z0-9_.-]+)", cmd + " " + " ".join(it["env"].values())):
-                    if m.group(1) != "/opt/camelrun":
-                        add_static(m.group(1), is_verifier)
-                touched = [d for d in task_dirs if d not in ("/root", "/tmp") and re.search(rf"(^|\s|=|>){re.escape(d)}(/|\s|$)", cmd)]
-                if under(it["cwd"], [d for d in seeded if d not in ("/root", "/tmp", "/")]) or touched:
-                    if is_verifier and plan.verifier_tests is not None:
-                        for d in touched + ([owner(it["cwd"])] if under(it["cwd"], task_dirs) else []):
-                            fresh(d)
-                    (plan.verifier_bootstrap if is_verifier else plan.bootstrap).append({"command": f'export PATH="$CR_BASE_PATH"; unset VIRTUAL_ENV; {step_exports(it["env"], pyv_for(is_verifier))}{cmd}', "cwd": it["cwd"]})
-                else:
-                    setup.append({"command": step_exports(it["env"], pyv_for(is_verifier)) + cmd, "cwd": None, "_v": is_verifier})
-
-    # The image's global python (`python`, `pip`, `uv pip install --system`): a venv in a static directory, first on
-    # PATH, on the Python version the base image has (uv downloads that Python into a static directory too). The agent's
-    # image and the verifier's image each get their own, as in Harbor, where they are separate containers.
-    def ensure_py(tr_: dict, venv: str) -> bool:
-        m = re.match(r"(\d+\.\d+)", tr_["base"]["tag"])
-        is_py = tr_["base"]["image"].endswith("python") and m
-        if not (is_py or any(re.search(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(\s|$)", x["command"]) for x in tr_["setup"])):
-            return False
-        static_dirs.extend(d for d in (venv, "/opt/cr-uv-python") if d not in static_dirs)
-        cmd = f"uv venv --seed --python {m.group(1) if is_py else '3.13'} {venv}"
-        if is_py and tuple(map(int, m.group(1).split("."))) < (3, 12):
-            # The official python:<3.12 images ship setuptools and wheel next to pip (3.12+ ship pip only); uv's seed
-            # gives the latest setuptools, which no longer has pkg_resources (pretrain-shard-corruption: litdata
-            # imports it). 79.0.1 is what python:3.11-slim@sha256:da047cb8... has (`pip list` in the image).
-            cmd += f" && uv pip install -q --python {venv}/bin/python setuptools==79.0.1 wheel"
-        setup.append({"command": cmd, "cwd": None, "_v": venv == VERIFIER_VENV})
-        return True
-
-    env.update({"UV_PYTHON_INSTALL_DIR": "/opt/cr-uv-python", "UV_CACHE_DIR": "/tmp/cr-uv-cache", "PIP_CACHE_DIR": "/tmp/cr-pip-cache", "PIP_BREAK_SYSTEM_PACKAGES": "1", "UV_BREAK_SYSTEM_PACKAGES": "1", "UV_VENV_CLEAR": "1", "TAR_OPTIONS": "--no-same-owner"})
-    agent_py = ensure_py(tr, AGENT_VENV)
-    py_ctx[False] = agent_py
-    handle(tr, "env", False)
-    if agent_py:
-        setup.append({"command": f"uv pip install --python {AGENT_VENV}/bin/python pip -q", "cwd": None})  # `uv sync` removes the seeded pip
-    verifier_env: dict[str, str] = {}
-    verifier_path: list[str] = []
-    if vt:
-        system += [p for p in vt["packages"]["system"] if p not in system]
-        pip += [p for p in vt["packages"]["pip"] if p not in pip]
-        verifier_py = ensure_py(vt, VERIFIER_VENV)
-        py_ctx[True] = verifier_py
-        handle(vt, "tests", True)
-        if verifier_py:
-            setup.append({"command": f"uv pip install --python {VERIFIER_VENV}/bin/python pip -q", "cwd": None, "_v": True})
-        for k, v in vt["env"].items():
-            if k == "PATH":
-                verifier_path += [x for x in v.split(":") if x and x not in verifier_path and x not in SYSTEM_PATH]
-            elif k in RESERVED or plan.verifier_tests is not None:
-                # separate mode: the verifier's image ENV is its own container's (gsea-proteomics: its
-                # UV_SYSTEM_PYTHON=1 must not send the agent's `uv pip install` to the system python)
-                verifier_env[k] = v
-            elif k not in env:
-                env[k] = v
-        # The base image's global python (/usr/local/bin) comes after the image's own ENV PATH entries, as in Docker
-        # (roy-polymorph-cn: `ENV PATH=/opt/venv/bin:$PATH` must win over the python:3.12 base's python).
-        if verifier_py:
-            verifier_path.append(f"{VERIFIER_VENV}/bin")
-    agent_exports: dict[str, str] = {}
-    for k in list(env):
-        if k == "PATH":
-            path_prefix += [x for x in env.pop(k).split(":") if x and x not in path_prefix and x not in SYSTEM_PATH]
-        elif k in RESERVED:
-            agent_exports[k] = env.pop(k)
-    if agent_py:
-        path_prefix.append(f"{AGENT_VENV}/bin")  # after the image's ENV PATH, like /usr/local/bin in Docker
-    plan.verifier_env = verifier_env
-    plan.verifier_path = verifier_path
+                setup.append({"command": cmd, **({"cwd": cwd} if cwd else {}), "_v": v})
+        if pyv[v]:
+            setup.append({"command": f"uv pip install --python {venv}/bin/python pip -q", "_v": v})  # `uv sync` removes the seeded pip
 
     if hoist_oracle_apt:
         sol = (task_dir / "solution/solve.sh").read_text() if (task_dir / "solution/solve.sh").exists() else ""
@@ -331,49 +409,126 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
                     plan.notes.append(f"oracle apt package {p} hoisted into the environment")
 
     def unmount_safe(cmd: str) -> str:
-        # A static directory is a mount point: `rm -rf` of it itself fails ("busy"), so empty it instead.
+        # A layout path is a mount point: `rm -rf` of it itself fails ("busy"), so empty it instead.
         def fix(m: re.Match) -> str:
             args = m.group(1).split()
-            keep = [x for x in args if x.rstrip("/") not in static_dirs]
-            emptied = [x.rstrip("/") for x in args if x.rstrip("/") in static_dirs]
+            # /root is the sandbox user's no-access home of root: cleanups there (`rm -rf /root/.cache/uv`) have nothing to do
+            keep = [x for x in args if x.rstrip("/") not in paths and not under(x, ["/root"])]
             out = [f"rm -rf {' '.join(keep)}"] if keep else []
-            out += [f"find {d} -mindepth 1 -delete" for d in emptied]
+            out += [f"find {x.rstrip('/')} -mindepth 1 -delete" for x in args if x.rstrip("/") in paths]
             return "; ".join(out) or "true"
-        return re.sub(r"rm -rf ((?:[^\s;&|]+ ?)+)", fix, cmd)
+        cmd = re.sub(r"rm -rf ((?:[^\s;&|]+ ?)+)", fix, cmd)
 
-    # /opt directories both images write (roy-polymorph-cn: both build /opt/venv, on different Pythons) are separate
-    # containers in Harbor: the verifier's commands see their own copy, bound over the agent's in their namespace.
-    for sd in plan.verifier_seeds:
-        if under(sd["path"][len(".root"):], plan.verifier_fresh):
-            sd["path"] = VFRESH + sd["path"][len(".root"):]
+        # `chmod -R 444 D` as root leaves D traversable to root; as the sandbox user it locks D (telecom-entity-
+        # resolution: `chmod -R 444 /app/data`). Directories keep x where they have r, as root effectively sees them.
+        def chmod(m: re.Match) -> str:
+            mode = int(m.group(1), 8)
+            if mode & 0o111:
+                return m.group(0)
+            dmode = mode | ((mode & 0o444) >> 2)
+            d = m.group(2).strip()
+            return f"chmod -R {dmode:o} {d} && find {d} ! -type d -exec chmod {m.group(1)} {{}} + "
+        return re.sub(r"chmod -R ([0-7]{3,4}) ((?:/[^\s;&|]+ ?)+?)(?=\s*(?:&&|;|\||$))", chmod, cmd)
+
+    # The image's own ENV for the verifier's commands (its PATH, VIRTUAL_ENV, separate-mode ENV), not the agent's.
+    vprefix = BASE_PATH + "".join(f"export {k}={shlex.quote(x)}; " for k, x in plan.verifier_env.items())
+    if plan.verifier_path:
+        vprefix += f"export PATH={shlex.quote(':'.join(plan.verifier_path))}:$PATH; "
+    plan.verifier_prefix = vprefix
+    for sd in plan.verifier_seeds:   # the separate verifier's seeds into its fresh directories: staged in the workspace
+        if under("/" + sd["path"], plan.verifier_fresh):
+            sd["path"] = VFRESH + "/" + sd["path"]
     if plan.verifier_fresh:
         plan.notes.append(f"separate verifier: fresh {', '.join(plan.verifier_fresh)} (artifacts: {', '.join(plan.artifacts) or 'none'})")
-    shared = sorted(image_static[True] & image_static[False])
-    if shared:
-        binds = " && ".join(f"mkdir -p {ENVROOT}/.verifier{d} && mount --bind {ENVROOT}/.verifier{d} {d}" for d in shared)
-        plan.verifier_mounts = f"{{ {binds}; }} || exit 97; "
-        plan.notes.append(f"verifier image has its own copy of {', '.join(shared)}")
     for st in setup:
         st["command"] = unmount_safe(st["command"])
         if st.pop("_v", False):
-            st["command"] = plan.verifier_mounts + st["command"]
-    for st in plan.bootstrap + plan.verifier_bootstrap:
+            st["command"] = in_verifier_ns(vprefix + st["command"], plan.shadowed) if plan.shadowed else vprefix + st["command"]
+    for st in plan.bootstrap:
         st["command"] = unmount_safe(st["command"])
-    files.append({"path": "cr/agent.sh", "data": b64("".join(f"export {k}={shlex.quote(v)}\n" for k, v in agent_exports.items()).encode())})
-    setup.insert(0, {"command": "mkdir -p /opt/camelrun/env/bin && printf '#!/bin/sh\\nexec uv tool uvx \"$@\"\\n' > /opt/camelrun/env/bin/uvx && chmod +x /opt/camelrun/env/bin/uvx", "cwd": None})  # `COPY --from=uv /uv /uvx`: the image has uv only
-    assets = ("install -D -m644 cr/agent.sh /opt/camelrun/env/cr/agent.sh && install -D -m755 cr/cr-enter.sh /opt/camelrun/env/cr/cr-enter.sh && install -D -m644 cr/hook.sh /opt/camelrun/env/cr/hook.sh")
-    env.update({"BASH_ENV": "/opt/camelrun/env/cr/hook.sh", "CR_LAYOUT": " ".join(task_dirs), "CR_STATIC": " ".join(static_dirs), "CR_PATH": ":".join(path_prefix)})
-    packages = {k: v for k, v in {"system": system, "pip": pip, "npm": npm}.items() if v}
-    plan.sandbox = {"packages": packages, "setup": [{"command": assets}] + setup + [{"command": "touch /opt/camelrun/env/cr/ready", "cwd": None}], "env": env, "files": files, "instanceType": plan.instance}
-    for s in plan.sandbox["setup"]:
-        if s.get("cwd") is None:
-            s.pop("cwd", None)
+    for st in plan.verifier_bootstrap:
+        st["command"] = vprefix + unmount_safe(st["command"])
+
+    # ENV PATH and the reserved names (VIRTUAL_ENV, ...): the sandbox API does not take them, so a BASH_ENV file sets
+    # them for every bash (agent tool, wf.bash, setup steps, verify), once per process tree.
+    env_sh = '[ -n "$CR_ENV_DONE" ] && return 0\nexport CR_ENV_DONE=1 CR_BASE_PATH="$PATH"\n'
+    if agent_path:
+        env_sh += f"export PATH={shlex.quote(':'.join(agent_path))}:\"$PATH\"\n"
+    env_sh += "".join(f"export {k}={shlex.quote(x)}\n" for k, x in agent_exports.items())
+    files.append({"path": "cr/env.sh", "data": b64(env_sh.encode())})
+    setup.insert(0, {"command": f"install -D -m644 cr/env.sh {ENV_SH} && mkdir -p /opt/camelrun/env/bin && printf '#!/bin/sh\\nexec uv tool uvx \"$@\"\\n' > /opt/camelrun/env/bin/uvx && chmod +x /opt/camelrun/env/bin/uvx"})  # `COPY --from=uv /uv /uvx`: the image has uv only
+    env.update({"BASH_ENV": ENV_SH, "UV_PYTHON_INSTALL_DIR": UV_PYTHONS, "UV_CACHE_DIR": "/tmp/cr-uv-cache", "PIP_CACHE_DIR": "/tmp/cr-pip-cache",
+                "PIP_BREAK_SYSTEM_PACKAGES": "1", "UV_BREAK_SYSTEM_PACKAGES": "1", "UV_VENV_CLEAR": "1", "TAR_OPTIONS": "--no-same-owner"})
+    packages = {k: x for k, x in {"system": system, "pip": pip, "npm": npm}.items() if x}
+    plan.sandbox = {"packages": packages, "setup": setup, "env": env, "files": files, "layout": layout, "instanceType": plan.instance}
     return plan
+
+
+def in_verifier_ns(cmd: str, shadowed: list[str], fresh: list[str] = (), run_tmpfs: bool = False) -> str:
+    """Runs `cmd` as the verifier's own container would see the filesystem: a user+mount namespace (uid 0 inside is the
+    sandbox user) where the verifier image's copies of shared /opt directories and fresh task directories are bound
+    over the agent's. Only the verifier uses this; everything else sees plain sandbox.layout paths."""
+    binds = [f"mkdir -p {SHADOW}{d} && mount --bind {SHADOW}{d} {d}" for d in shadowed]
+    binds += [f"mount --bind {VFRESH_DIR}{d} {d}" for d in fresh]
+    if run_tmpfs:
+        binds.append("mount -t tmpfs -o size=16m,mode=755 tmpfs /run")  # rewardkit wants a root-owned /run/<dir> parent
+    inner = ("{ " + " && ".join(binds) + "; } || exit 97; " if binds else "") + 'exec bash -c "$1"'
+    return f"unshare -Urm --kill-child bash -c {shlex.quote(inner)} _ {shlex.quote(cmd)}"
+
+
+def verifier_script(plan: Plan, bundle: bool) -> str:
+    """One bash script that does what Harbor's verifier does after the agent: (model runs) unpacks the verifier's
+    files, gives a separate-mode verifier its fresh task directories, runs the verifier image's runtime steps, runs
+    tests/test.sh from the task's working directory, and prints /logs/verifier's reward files."""
+    out = ["cd /workspace || exit 96"]
+    if bundle:
+        out.append(f"openssl enc -d -aes-256-cbc -pbkdf2 -pass env:CR_BUNDLE_KEY -in {BUNDLE} | tar -xzf - -C /workspace || {{ echo '##CR## verifier bundle did not unpack'; exit 95; }}; rm -f {BUNDLE}")
+    if plan.verifier_fresh:
+        # Fresh task directories live in /tmp, on the VM's disk: a second copy of a large task tree does not fit the
+        # workspace's 512 MiB writable layer (atrx-vep-crispr: two extracted VEP trees), and Harbor throws the
+        # verifier's container away too. Artifacts are copied from the agent's view first.
+        out += [f"rm -rf {VFRESH_DIR}"] + [f"mkdir -p {VFRESH_DIR}{d}" for d in plan.verifier_fresh]
+        out.append(f"if [ -d {VFRESH} ]; then cp -a {VFRESH}/. {VFRESH_DIR}/; fi")
+        for a in plan.artifacts:
+            if a and under(a, plan.verifier_fresh):
+                q = shlex.quote(a)
+                out.append(f"if [ -e {q} ]; then mkdir -p {VFRESH_DIR}{shlex.quote(os.path.dirname(a))} && cp -a {q} {VFRESH_DIR}{q}; fi")
+    inner = [f"( cd {shlex.quote(s['cwd'])} && {s['command']} ) || {{ echo \"##CR## verifier step {i + 1} failed: $?\"; exit 98; }}" for i, s in enumerate(plan.verifier_bootstrap)]
+    inner.append(f"{plan.verifier_prefix}mkdir -p /logs/verifier && cd {shlex.quote(plan.workdir)} && bash /tests/test.sh > /logs/verifier/test-stdout.txt 2>&1; echo $? > /logs/verifier/exit-code")
+    out.append(in_verifier_ns("\n".join(inner), plan.shadowed, plan.verifier_fresh, run_tmpfs=True))
+    out.append("rc=$?; echo '##REWARD_TXT##'; cat /logs/verifier/reward.txt 2>/dev/null; echo; echo '##REWARD_JSON##'; cat /logs/verifier/reward.json 2>/dev/null; echo; echo '##END##'; "
+               "echo \"verifier exit: $(cat /logs/verifier/exit-code 2>/dev/null)\"; tail -n 30 /logs/verifier/test-stdout.txt 2>/dev/null; exit $rc")
+    return "\n".join(out) + "\n"
+
+
+def verifier_files(plan: Plan, task_dir: Path) -> list[dict]:
+    """The files the verifier needs written after the agent: tests (all of tests/, or what a separate verifier's image
+    COPYs to /tests) and the verifier image's own seeds."""
+    tests = plan.verifier_tests if plan.verifier_tests is not None else [file_put("/tests/" + rel, f) for rel, f in collect_files(task_dir / "tests")]
+    return tests + plan.verifier_seeds
+
+
+def seal_bundle(puts: list[dict], workdir: Path) -> tuple[Path, str]:
+    """The verifier's files as one encrypted tar (model runs): written to the workspace before the run, unreadable to
+    the agent, unpacked by the verify step with the key only it gets (`verify.env`)."""
+    key = base64.urlsafe_b64encode(os.urandom(32)).decode()
+    tar = workdir / "bundle.tar.gz"
+    with tarfile.open(tar, "w:gz") as tf:
+        for p in puts:
+            ti = tf.gettarinfo(p["file"], arcname=p["path"])
+            ti.mode, ti.uid, ti.gid, ti.uname, ti.gname = p["mode"], 0, 0, "", ""
+            with open(p["file"], "rb") as fh:
+                tf.addfile(ti, fh)
+    enc = workdir / "bundle.enc"
+    subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-pass", "env:CR_BUNDLE_KEY", "-in", str(tar), "-out", str(enc)],
+                   check=True, env={**os.environ, "CR_BUNDLE_KEY": key})
+    tar.unlink()
+    return enc, key
 
 
 # --- camelRun API -----------------------------------------------------------------------------------------------
 
-def put_agent(key: str, plan: Plan, model: str, effort: str | None, instructions: str, repo_id: str | None, builtins: list[str], spend: float | None = None) -> dict:
+def put_agent(key: str, plan: Plan, model: str, effort: str | None, instructions: str, repo_id: str | None, builtins: list[str]) -> dict:
     body = {"model": model, "builtins": builtins, "instructions": instructions, "sandbox": plan.sandbox, "language": None}
     if repo_id:
         body["repoId"] = repo_id
@@ -385,7 +540,7 @@ def put_agent(key: str, plan: Plan, model: str, effort: str | None, instructions
 def wait_env(key: str, timeout: int = 1500, not_env: str | None = None) -> dict:
     """Waits for the agent's environment build; `not_env`: after a rebuild, ignore the previous environment's status."""
     t0 = time.time()
-    moved = not_env is None   # a build in progress was seen, or the environment changed
+    moved = not_env is None
     while time.time() - t0 < timeout:
         st = call("GET", f"/v2/agents/{key}").get("sandboxStatus") or {}
         done = st.get("state") in ("ready", "failed")
@@ -438,8 +593,6 @@ def bash(key: str, command: str, timeout_s: int = 1170) -> dict:
         if p["exitCode"] == 0 and p["stdout"].strip():
             code, _, out = p["stdout"].partition("@@\n")
             return {"status": "completed", "error": None, "exitCode": int(code.strip() or 1), "stdout": out, "stderr": ""}
-        if p["status"] == "failed" and not p["stdout"]:
-            continue
     _bash_short(key, f"pkill -f {job}/cmd.sh || true", 30)
     return {"status": "failed", "error": {"code": "timeout", "message": f"command exceeded {timeout_s}s"}, "exitCode": None, "stdout": "", "stderr": ""}
 
@@ -448,8 +601,6 @@ BLOB_THRESHOLD = 8 * 1024 * 1024        # files above this go up as blobs (PUT /
 BLOB_MAX = 500 * 1024 * 1024             # per-file limit of a blob upload
 WRITE_JSON_BYTES = 12_000_000            # inline base64 per write (JSON writes are capped at 32 MiB)
 WRITE_BLOB_BYTES = 384 * 1024 * 1024     # uploaded bytes named per write (a live write takes at most 512 MiB)
-
-
 SEED_RETRIES: list[str] = []   # blob_fetch_failed answers retried (reported in the job result)
 
 
@@ -506,9 +657,8 @@ def seed_repo(repo_id: str, puts: list[dict], holder: str | None = None) -> None
             if size > BLOB_THRESHOLD:
                 if blobs + size > WRITE_BLOB_BYTES:
                     flush()
-                put = {"path": p["path"], "blob": upload_blob(repo_id, p["file"], size), "mode": p["mode"]}
+                batch.append({"path": p["path"], "blob": upload_blob(repo_id, p["file"], size), "mode": p["mode"]})
                 blobs += size
-                batch.append(put)
                 continue
             p = {"path": p["path"], "base64": b64(Path(p["file"]).read_bytes()), "mode": p["mode"]}
         if inline + len(p["base64"]) > WRITE_JSON_BYTES:
@@ -518,9 +668,30 @@ def seed_repo(repo_id: str, puts: list[dict], holder: str | None = None) -> None
     flush()
 
 
-def upload_dir(key_repo: str, local: Path, dest: str, holder: str | None = None) -> None:
-    seed_repo(key_repo, [file_put(".root" + dest + "/" + rel, f) for rel, f in collect_files(local)], holder)
+def read_reward(repo_id: str) -> dict:
+    """The verifier's result like Harbor reads it: /logs/verifier/reward.txt (a float), else reward.json, read from the
+    committed workspace (`logs/verifier/`)."""
+    for name in ("reward.txt", "reward.json"):
+        try:
+            txt = (call("GET", f"/v2/repos/{repo_id}/files?path=logs/verifier/{name}").get("content") or "").strip()
+        except ApiError as e:
+            if e.status == 404:
+                continue
+            raise
+        res: dict = {"reward": None, "raw": txt, "from": f"logs/verifier/{name}"}
+        try:
+            if name == "reward.txt":
+                res["reward"] = float(txt.split()[0])
+            else:
+                doc = res["raw"] = json.loads(txt)
+                res["reward"] = float(doc["reward"]) if "reward" in doc else float(next(iter(doc.values())))
+        except (ValueError, IndexError, KeyError, StopIteration, TypeError, AttributeError):
+            pass
+        return res
+    return {"reward": None, "raw": None, "from": None}
 
+
+# --- apt Recommends -----------------------------------------------------------------------------------------------
 
 RECOMMENDS_CACHE = Path(os.environ.get("NATIVE_CACHE", Path.home() / ".cache/camelrun-native")) / "apt-recommends.json"
 
@@ -591,66 +762,3 @@ def resolve_recommends(key: str, plan: Plan, rebuild, rounds: int = 3, retries: 
         cache[k + ":skip"] = sorted(skipped)
         RECOMMENDS_CACHE.write_text(json.dumps(cache, indent=1))
     return added
-
-
-def parse_reward(out: str) -> dict:
-    """The verifier's result like Harbor reads it: /logs/verifier/reward.txt (a float) or reward.json."""
-    res: dict = {"reward": None, "raw": None}
-    m = re.search(r"##REWARD_TXT##\n(.*?)\n##REWARD_JSON##\n(.*?)\n##END##", out, re.S)
-    if not m:
-        return res
-    txt, js = m.group(1).strip(), m.group(2).strip()
-    if txt:
-        try:
-            res["reward"] = float(txt.split()[0])
-        except ValueError:
-            res["raw"] = txt
-    elif js:
-        try:
-            doc = json.loads(js)
-            res["raw"] = doc
-            res["reward"] = float(doc["reward"]) if isinstance(doc, dict) and "reward" in doc else (float(next(iter(doc.values()))) if isinstance(doc, dict) and doc else None)
-        except Exception:
-            res["raw"] = js
-    return res
-
-
-def run_verifier(key: str, repo_id: str, task_dir: Path, plan: Plan, holder: str | None = None) -> dict:
-    if plan.verifier_tests is None:
-        upload_dir(repo_id, task_dir / "tests", "/tests", holder)
-    else:
-        seed_repo(repo_id, plan.verifier_tests, holder)
-    seed_repo(repo_id, plan.verifier_seeds, holder)
-    mounts = plan.verifier_mounts
-    if plan.verifier_fresh:
-        # The separate verifier's own container: the task directories its image writes start empty, then get its
-        # seeds (staged in the workspace) and the task's artifacts (copied from the agent's view, before the fresh
-        # directories are bound over it). They live in /tmp, on the VM's disk: a second copy of a large task tree does
-        # not fit the workspace's 512 MiB writable layer (atrx-vep-crispr: two extracted VEP trees), and the
-        # verifier's container is thrown away in Harbor too.
-        prep = [f"rm -rf {VFRESH_DIR}"] + [f"mkdir -p {VFRESH_DIR}{d}" for d in plan.verifier_fresh]
-        prep.append(f"if [ -d /workspace/{VFRESH} ]; then cp -a /workspace/{VFRESH}/. {VFRESH_DIR}/; fi")
-        for a in plan.artifacts:
-            if a and under(a, plan.verifier_fresh):
-                q = shlex.quote(a)
-                prep.append(f"if [ -e {q} ]; then mkdir -p {VFRESH_DIR}{shlex.quote(os.path.dirname(a))} && cp -a {q} {VFRESH_DIR}{q}; fi")
-        r = bash(key, " && ".join(prep), 80)
-        if r["exitCode"] != 0:
-            return {"status": "failed", "error": {"code": "verifier_prepare_failed", "message": (r["stdout"] + r["stderr"])[-800:] or str(r["error"])}, "exitCode": r["exitCode"], "stdout": "", "stderr": "", "reward": {"reward": None, "raw": None}, "bootstrap": []}
-        binds = " && ".join(f"mount --bind {VFRESH_DIR}{d} {d}" for d in plan.verifier_fresh)
-        mounts += f"{{ {binds}; }} || exit 97; "
-    steps = []
-    for s in plan.verifier_bootstrap:
-        r = bash(key, f"{mounts}cd {s['cwd']} && {s['command']}", 1170)
-        steps.append({"cmd": s["command"][:200], "exit": r["exitCode"], "out": (r["stdout"] + r["stderr"])[-800:]})
-        if r["exitCode"] != 0:
-            return {"status": "failed", "error": {"code": "verifier_bootstrap_failed", "message": steps[-1]["out"]}, "exitCode": r["exitCode"], "stdout": "", "stderr": "", "reward": {"reward": None, "raw": None}, "bootstrap": steps}
-    vexp = mounts + "".join(f"export {k}={shlex.quote(v)}; " for k, v in plan.verifier_env.items())
-    vpath = f"export PATH={':'.join(plan.verifier_path)}:$PATH; " if plan.verifier_path else ""
-    cmd = (f"{vexp}{vpath}mkdir -p /logs/verifier && cd {plan.workdir} && (bash /tests/test.sh > /logs/verifier/test-stdout.txt 2>&1; echo $? > /logs/verifier/exit-code); "
-           "echo '##REWARD_TXT##'; cat /logs/verifier/reward.txt 2>/dev/null; echo; echo '##REWARD_JSON##'; cat /logs/verifier/reward.json 2>/dev/null; echo; echo '##END##'; "
-           "echo \"verifier exit: $(cat /logs/verifier/exit-code)\"; tail -n 30 /logs/verifier/test-stdout.txt")
-    out = bash(key, cmd, plan.verifier_timeout)
-    out["reward"] = parse_reward(out["stdout"])
-    out["bootstrap"] = steps
-    return out
