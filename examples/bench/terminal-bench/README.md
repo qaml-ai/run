@@ -37,6 +37,19 @@ harbor run -p tb41/tasks/music-harmony -e docker -n 1 -y -o jobs \
 
 Several tasks: `-p tb41/tasks -i music-harmony -i session-window-debug`.
 
+`scripts/run.sh <job> <shape> <model> <spend-usd> <transport> <task>...` wraps this (one trial at a time; `EFFORT`,
+`TB_TASKS`, `JOBS_DIR`, `AGENT_TIMEOUT_MULTIPLIER` in the environment), and `scripts/tally.py [jobs-dir]` prints a
+Markdown table of the trials (reward, wall time, turns, tool calls, tokens, cost) and the total cost.
+
+### Reasoning effort
+
+Harbor's `--effort <level>` is passed unchanged to the surface's own field: CMA `model: { id, effort }`, OpenAI
+`reasoning.effort`, native `thinkingLevel`. Without it each surface keeps its default, which differ: the CMA facade
+runs Claude models at Managed Agents' default effort (`thinkingLevel: medium` for Haiku 5.5), while the OpenAI
+facade sets no `reasoning.effort`, so `gpt-6-luna`/`gpt-6.2-sol` run with no thinking level. In the smoke run that
+made `gpt-6-luna` answer after a handful of calls with ~1,000 output tokens per task, so set `--effort` explicitly
+when comparing models. `summary.json` records both the asked effort and the agent's resulting `thinkingLevel`.
+
 ## Shapes, models and transports
 
 | `--ak shape=` | camelRun surface | creates | `-m` examples |
@@ -82,6 +95,7 @@ Every shape is watched the same way: `GET /v2/agents/<key>/runs/<runId>` until t
 | `transport` | `ws` | `ws`, `facade` |
 | `spend_limit_usd` | `2.0` | camelRun `spendLimitUsd` on the run (`budget` for CMA, `spend_control.limit` for OpenAI): the run stops when it is reached; the call in flight still bills |
 | `keep_agents` | `false` | leave the camelRun agent/session after the trial (default: delete it, and archive the CMA agent and delete its environment) |
+| `reasoning_effort` | unset | the same as Harbor's `--effort` (above) |
 | `camelrun_base_url` | `https://run.camelai.com` | or `CAMELRUN_BASE_URL` |
 | `poll_sec` | `2.0` | run status poll interval |
 | `input_wait_limit_sec` | `120` | `ws` only: a run waiting this long on a client input nobody serves is interrupted (it means the socket was not registered when a call came) |
@@ -147,5 +161,5 @@ cd examples/bench/terminal-bench/tests
   registers again at once, and the model may retry.
 - **Agent timeout.** Terminal-Bench 4.1 tasks allow 8 hours per agent. On a Harbor timeout the adapter
   interrupts the camelRun run and still writes the summary and cleans up.
-- **Facade defaults apply.** The CMA facade gives Claude models its default effort (`thinkingLevel: medium` for
-  Haiku 5.5); the adapter does not change it.
+- **Facade defaults apply** unless `--effort` is given (see Reasoning effort).
+- **Text only.** The tool returns text; a model that wants to look at an image (a PDF page rendered to PNG) cannot.

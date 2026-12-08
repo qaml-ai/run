@@ -186,6 +186,32 @@ class OpenAIShapeTest(unittest.IsolatedAsyncioTestCase):
         await api.aclose()
 
 
+class EffortTest(unittest.IsolatedAsyncioTestCase):
+    """--effort goes to each surface's own field, unchanged; without it nothing is sent (the surface default)."""
+
+    async def test_each_surface_field(self):
+        r = Router()
+        r.add("PUT", "/v2/agents/", lambda req: httpx.Response(201, json={"id": "agt_1"}))
+        r.add("POST", "/anthropic/v1/environments", {"id": "env_1"})
+        r.add("POST", "/anthropic/v1/agents", {"id": "agent_1"})
+        r.add("POST", "/anthropic/v1/sessions", {"id": "sesn_1", "camelrun_agent_key": "cma_sesn_1"})
+        r.add("POST", "/openai/v1/agents", {"id": "agent_2"})
+        r.add("POST", "/openai/v1/agents/sessions", {"id": "sess_1"})
+        api = make_api(r)
+        for cls in (shapes.NativeShape, shapes.CmaShape, shapes.OpenAIShape):
+            await cls(api, "m", 1.0, "l", noop, effort="high").create()
+            await cls(api, "m", 1.0, "l", noop).create()
+        native = r.bodies("PUT", "/v2/agents/")
+        self.assertEqual(native[0]["thinkingLevel"], "high")
+        self.assertNotIn("thinkingLevel", native[1])
+        cma = r.bodies("POST", "/anthropic/v1/agents")
+        self.assertEqual([b["model"] for b in cma], [{"id": "m", "effort": "high"}, "m"])
+        oai = [b for b in r.bodies("POST", "/openai/v1/agents") if "tools" in b]
+        self.assertEqual(oai[0]["reasoning"], {"effort": "high"})
+        self.assertNotIn("reasoning", oai[1])
+        await api.aclose()
+
+
 class WaitForRunTest(unittest.IsolatedAsyncioTestCase):
     async def test_reports_changes_until_terminal(self):
         r = Router()

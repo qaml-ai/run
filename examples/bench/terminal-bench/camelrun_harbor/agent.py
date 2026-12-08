@@ -21,6 +21,7 @@ from typing import Any, Literal
 from pydantic import Field
 
 from harbor.agents.base import BaseAgent
+from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.options import AgentOptions
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
@@ -61,7 +62,8 @@ class CamelRunOptions(AgentOptions):
 
 class CamelRunAgent(BaseAgent):
     options_model = CamelRunOptions
-    SUPPORTS_ATIF = True
+    # reasoning_effort: Harbor's --effort, passed to the surface's own effort field (see shapes.Shape).
+    capabilities = AgentCapabilities(atif=True, reasoning_effort=True)
     # Test seams: an httpx transport for the API and a WebSocket connect function (None: the real ones).
     _http_transport: Any = None
     _ws_connect: Any = None
@@ -109,7 +111,7 @@ class CamelRunAgent(BaseAgent):
 
             http = httpx.AsyncClient(base_url=base_url, transport=self._http_transport)
         api = Api(base_url, api_key, http=http)
-        shape = SHAPES[opts.shape](api, model, opts.spend_limit_usd, label, trace.emit)
+        shape = SHAPES[opts.shape](api, model, opts.spend_limit_usd, label, trace.emit, effort=opts.reasoning_effort)
         session: Session | None = None
         run: dict[str, Any] | None = None
         cleanup_log: list[str] = []
@@ -119,7 +121,7 @@ class CamelRunAgent(BaseAgent):
         facade_task: asyncio.Task | None = None
 
         trace.emit("trial_start", shape=opts.shape, transport=opts.transport, model=model, base_url=base_url,
-                   spend_limit_usd=opts.spend_limit_usd, adapter_version=ADAPTER_VERSION, instruction_chars=len(instruction))
+                   spend_limit_usd=opts.spend_limit_usd, reasoning_effort=opts.reasoning_effort, adapter_version=ADAPTER_VERSION, instruction_chars=len(instruction))
 
         async def exec_tool(name: str, args: Any, call_id: str) -> tuple[Any, str | None]:
             stats["tool_calls"] += 1
@@ -159,6 +161,7 @@ class CamelRunAgent(BaseAgent):
                 c = await shape.agent_config(session)
                 c = c if isinstance(c, dict) else {}
                 session.agent_id = session.agent_id or c.get("id")
+                stats["thinking_level"] = c.get("thinkingLevel")
                 trace.emit("agent_config", agent_id=c.get("id"), model=c.get("model"), thinking_level=c.get("thinkingLevel"),
                            builtins=c.get("builtins"), builtin_tools=c.get("builtinTools"), mcp_servers=c.get("mcpServers"),
                            tools=[{"name": t.get("name"), "client": t.get("client", False)} for t in c.get("tools", []) if isinstance(t, dict)])
@@ -287,6 +290,8 @@ class CamelRunAgent(BaseAgent):
             "cost_usd": usage.get("costUsd"),
             "agent_ms": usage.get("agentMs"),
             "spend_limit_usd": opts.spend_limit_usd,
+            "reasoning_effort": opts.reasoning_effort,
+            "thinking_level": stats.get("thinking_level"),
             "camelrun_agent_key": session.agent_key if session else None,
             "camelrun_agent_id": session.agent_id if session else None,
             "camelrun_run_id": session.run_id if session else None,

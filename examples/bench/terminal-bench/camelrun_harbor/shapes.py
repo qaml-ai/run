@@ -117,8 +117,12 @@ class Session:
 class Shape:
     name = "base"
 
-    def __init__(self, api: Api, model: str, spend_limit_usd: float, label: str, emit: Callable[..., None]):
+    def __init__(self, api: Api, model: str, spend_limit_usd: float, label: str, emit: Callable[..., None],
+                 effort: str | None = None):
         self.api, self.model, self.spend_limit_usd, self.label, self.emit = api, model, spend_limit_usd, label, emit
+        # Passed through unchanged to the surface's own field (native thinkingLevel, CMA model.effort, OpenAI
+        # reasoning.effort); None keeps the surface's default. The surface validates the value.
+        self.effort = effort
 
     async def create(self) -> Session:
         raise NotImplementedError
@@ -150,6 +154,8 @@ class NativeShape(Shape):
             "builtins": [],
             "tools": [{"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "parameters": TOOL_PARAMETERS}],
         }
+        if self.effort:
+            body["thinkingLevel"] = self.effort
         out = await self.api.json("PUT", f"/v2/agents/{key}", body, headers={"If-None-Match": "*"})
         return Session(shape=self.name, agent_key=key, agent_id=out.get("id"), created={"agent": key})
 
@@ -178,7 +184,7 @@ class CmaShape(Shape):
         try:
             agent, _ = await self._j("POST", "/agents", {
                 "name": f"tb-{self.label}",
-                "model": self.model,
+                "model": {"id": self.model, "effort": self.effort} if self.effort else self.model,
                 # No agent_toolset: the session agent gets no camelRun builtins, only this custom tool.
                 "tools": [{"type": "custom", "name": TOOL_NAME, "description": TOOL_DESCRIPTION, "input_schema": TOOL_PARAMETERS}],
             })
@@ -310,11 +316,14 @@ class OpenAIShape(Shape):
         return await self.api.request(method, self.base + path, body, **kw)
 
     async def create(self) -> Session:
-        agent, _ = await self._j("POST", "/agents", {
+        body: dict[str, Any] = {
             "name": f"tb-{self.label}",
             "model": self.model,
             "tools": [{"type": "function", "name": TOOL_NAME, "description": TOOL_DESCRIPTION, "parameters": TOOL_PARAMETERS}],
-        })
+        }
+        if self.effort:
+            body["reasoning"] = {"effort": self.effort}
+        agent, _ = await self._j("POST", "/agents", body)
         created = {"agent": agent["id"]}
         try:
             # No input yet: the WebSocket must be registered before the first turn can call the tool.
