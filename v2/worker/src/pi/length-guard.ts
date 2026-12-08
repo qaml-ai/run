@@ -20,6 +20,9 @@ import { LENGTH_CONTINUATION_MARKER } from "./run-input-markers.ts";
  * `MAX_LENGTH_CONTINUATIONS` such inputs in a run the empty answer is let stand, and settlement fails the run with
  * `max_output_tokens` (`engine-run-tracker.ts`): never a silent empty `completed`.
  *
+ * The guard is the backstop: at `xhigh` and `max` such models are also told the output limit and to leave answer
+ * headroom under it (`output-headroom.ts`), which makes this stop rarer but cannot rule it out.
+ *
  * The count is read from the committed transcript, so a hook that runs again after a crash or a Durable Object restart
  * sees the same number: a continuation is neither repeated nor skipped.
  */
