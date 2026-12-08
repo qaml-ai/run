@@ -255,6 +255,11 @@ export default {
   await call("legacy", { lineage: "lLegacy" });
   await write("lLegacy", "leg-small.txt", legSmall);
   await write("lLegacy", "leg-large.bin", legLarge);
+  // tA's own file from before the index (unique to tA): only the backfill can record it, and the purge must delete it.
+  await lineage("lALegacy", "tA");
+  await call("legacy", { lineage: "lALegacy" });
+  const aLegacy = randomBytes(280_000);
+  await write("lALegacy", "a-legacy.bin", aLegacy);
   await write("lA", "leg-small.txt", legSmall);
   await write("lA", "leg-large.bin", legLarge);
   // The checkpoint after a command: a 300 KB file goes up inline, a 1.5 MB one through /delta_blob.
@@ -274,7 +279,7 @@ export default {
 
   const H = {
     uSmall: blobHash(uSmall), uLarge: blobHash(uLarge), sSmall: blobHash(sSmall), sLarge: blobHash(sLarge),
-    legSmall: blobHash(legSmall), legLarge: blobHash(legLarge), uInline: blobHash(uInline), uBlob: blobHash(uBlob), u2Small: blobHash(u2Small),
+    legSmall: blobHash(legSmall), legLarge: blobHash(legLarge), aLegacy: blobHash(aLegacy), uInline: blobHash(uInline), uBlob: blobHash(uBlob), u2Small: blobHash(u2Small),
   };
   const all = Object.values(H);
   for (const [name, h] of Object.entries(H)) assert.ok((await r2([h]))[h], `${name} is in R2 before the purge`);
@@ -292,13 +297,9 @@ export default {
   await call("suspend", { tenant: "tA" });
   await gc({ op: "purge-tenant", tenantId: "tA", confirm: "tA", approve: true, confirmDelete: "yes" }, 409);
 
-  await purge("tA", true);
-  await untilWaiting("tA");
-  await passGrace();
-  // Fail closed: approved, past its grace, but the backfill has not completed, so the sweep refuses.
-  const refused = await gc({ op: "run-purge", owner: "tA", steps: 5 }, 409);
-  assert.equal(refused.error.code, "camelfs_gc_refused");
-  for (const h of all) assert.ok((await r2([h]))[h], "nothing deleted before the backfill completes");
+  // A purge waits for the backfill: before it, tA's objects from before the index would never be condemned.
+  const tooEarly = await gc({ op: "purge-tenant", tenantId: "tA", confirm: "tA" }, 409);
+  assert.equal(tooEarly.error.code, "camelfs_gc_refused");
 
   // The backfill: every lineage Durable Object, until each answers done; completion needs every listed one.
   await gc({ op: "backfill-start" });
@@ -307,22 +308,35 @@ export default {
   ids.push(await call<string>("object-id", { lineage: "never-created" }));
   const early = await gc({ op: "backfill-complete", listedIds: ids }, 409);
   assert.equal(early.error.code, "camelfs_gc_refused", "a listed lineage without a backfill blocks completion");
-  for (const objectId of ids) {
-    for (let i = 0; i < 100; i++) {
-      const r = await gc({ op: "backfill-lineage", objectId });
-      if (r.done) break;
+  const backfillAll = async () => {
+    for (const objectId of ids) {
+      for (let i = 0; i < 100; i++) {
+        const r = await gc({ op: "backfill-lineage", objectId });
+        if (r.done) break;
+      }
     }
-  }
-  await gc({ op: "backfill-complete", listedIds: ids });
+    await gc({ op: "backfill-complete", listedIds: ids });
+  };
+  await backfillAll();
+  assert.deepEqual((await owners([H.aLegacy]))[H.aLegacy]!.owners, ["tA"], "the backfill recorded tA's own legacy file");
+
+  await purge("tA", true);
+  await untilWaiting("tA");
+  await passGrace();
+  // Fail closed: approved and past its grace, but the backfill was reset (as after a rollback): the sweep refuses.
+  await gc({ op: "backfill-reset", note: "test" });
+  const refused = await gc({ op: "run-purge", owner: "tA", steps: 5 }, 409);
+  assert.equal(refused.error.code, "camelfs_gc_refused");
+  for (const h of all) assert.ok((await r2([h]))[h], "nothing deleted while the backfill is not complete");
+  await gc({ op: "backfill-start" });
+  await backfillAll();
   own = await owners([H.legSmall, H.legLarge, H.sSmall]);
   for (const h of [H.legSmall, H.legLarge]) assert.ok(own[h]!.owners.includes("tB"), "the backfill recorded the legacy lineage's tenant");
-  // The purge deleted tA's lineages before; its objects were condemned at unregister. The backfill re-registered the
-  // shared and legacy ones for tB only (tA can never register again).
   const done = await finish("tA");
   assert.equal(done.report.swept.mode, "delete");
   assert.ok(done.report.lineagesDeleted >= 2, `lA and lA2 deleted: ${JSON.stringify(done.report)}`);
   const after = await r2(all);
-  for (const name of ["uSmall", "uLarge", "uInline", "uBlob", "u2Small"] as const) assert.equal(after[H[name]], null, `${name} (unique to tA) is gone from R2`);
+  for (const name of ["uSmall", "uLarge", "uInline", "uBlob", "u2Small", "aLegacy"] as const) assert.equal(after[H[name]], null, `${name} (unique to tA) is gone from R2`);
   for (const name of ["sSmall", "sLarge", "legSmall", "legLarge"] as const) assert.ok(after[H[name]], `${name} (also tB's) stays`);
   assert.ok((await readR2("lB", "s-large.bin")).equals(sLarge), "tB still reads the shared file from R2");
   assert.ok((await readR2("lLegacy", "leg-large.bin")).equals(legLarge), "the legacy lineage still reads its file");

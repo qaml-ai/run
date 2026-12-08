@@ -42,7 +42,9 @@ is small, and its hot-path cost is a call made in parallel with one that is alre
   files and daemon-held blobs (in parallel with `admitObjects`, before the puts, `/delta_blob` copies and the gateway
   upload whose head deduplicates). A lineage remembers what it registered (`gc_registered`) and does not call again.
   A failed registration fails the write (it is retried like any storage failure): fail closed.
-- **Purge** (`POST /v2/admin/camelfs-gc` `purge-tenant`; the tenant must be manually suspended): the control instance
+- **Purge** (`POST /v2/admin/camelfs-gc` `purge-tenant`; the tenant must be manually suspended, and the backfill
+  complete: a purge deletes the tenant's lineages, and objects of theirs from before the index are only known once
+  they were backfilled): the control instance
   deletes the tenant's lineages (its repositories, plus every lineage that ever registered for it), marks the tenant
   dead in every shard (it can never register again), and condemns each object left with no owner. After the grace
   period (default 24 h) it sweeps: a **dry run** unless the purge was approved.

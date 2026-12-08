@@ -582,6 +582,14 @@ export class CamelfsObjectIndexDO extends DurableObject<Env> {
     if (!Number.isSafeInteger(graceMs) || graceMs < GC_MIN_GRACE_MS) {
       throw new ApiError(400, "invalid_request", `a grace period is at least ${GC_MIN_GRACE_MS} ms`);
     }
+    if (req.kind === "tenant" && !this.purgeRow(req.owner)) {
+      // A purge deletes the tenant's lineages first: before they were backfilled, its objects from before the index
+      // would never be registered, never condemned, and stay in R2.
+      const backfill = this.backfillState();
+      if (backfill.state !== "complete") {
+        throw new ApiError(409, "camelfs_gc_refused", `the object backfill is ${backfill.state}: a tenant purge waits for it to complete`);
+      }
+    }
     if (req.kind === "tenant") {
       // Only an account an operator suspended by hand: a purge never starts on a live account by a typo.
       const status = await getTenantStub(this.env, req.owner).getAbuseStatus();
