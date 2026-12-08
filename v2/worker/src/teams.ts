@@ -2,7 +2,7 @@ import { apiError } from "./lib/error-codes.ts";
 import { logEvent, retry, withTimeout } from "./lib/reliable.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "./tenant/shared.ts";
-import { teamsEnabled, type AuthContext, type Env } from "./types.ts";
+import type { AuthContext, Env } from "./types.ts";
 
 export const TEAM_LIMITS = { maxMembers: 100, maxPendingInvites: 50 } as const;
 export type TeamRole = "admin" | "member";
@@ -15,6 +15,10 @@ export type MembershipChange = { tenantId: string; accountId: string } & (
   | { action: "role"; role: TeamRole; actorId: string }
   | { action: "remove"; actorId: string; revokeKeys?: boolean }
 );
+
+export function teamsEnabled(env: Pick<Env, "TEAMS_ENABLED">): boolean {
+  return env.TEAMS_ENABLED === "true";
+}
 
 export async function teamRpc<T>(call: () => Promise<T>): Promise<T> {
   try {

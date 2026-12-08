@@ -41,10 +41,10 @@ import {
 import { logEvent, mapWithConcurrency, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
 import { recordOAuthTokenIssued } from "./funnel-analytics.ts";
 import { configuredScanLoginTenant } from "./scan-login.ts";
-import { teamRpc, type OAuthAccess, type OAuthCutoffs } from "./teams.ts";
+import { teamRpc, teamsEnabled, type OAuthAccess, type OAuthCutoffs } from "./teams.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "./tenant/shared.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
-import { ApiError, teamsEnabled, type Env } from "./types.ts";
+import { ApiError, type Env } from "./types.ts";
 
 export {
   isLegacyV1ClientId,

@@ -134,7 +134,7 @@ import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from ".
 import type { ConsoleAccountInput } from "./tenant/accounts.ts";
 import { inviteErrorPath, isTeamInviteError } from "../../shared/team-invites.ts";
 import { acceptPendingInviteOnVerified, acceptTeamInvite, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams, memberSession, teamInviteToken } from "./console-teams.ts";
-import { storeIssuedKey, teamRpc } from "./teams.ts";
+import { storeIssuedKey, teamRpc, teamsEnabled } from "./teams.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
 import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
@@ -172,7 +172,6 @@ import {
   errorResponse,
   extractApiError,
   isConsoleSignInKeyName,
-  teamsEnabled,
   normalizeCompactOnIdleConfig,
   toApiErrorResponse,
   type AgentUpsertInput,

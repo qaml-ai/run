@@ -4,10 +4,10 @@ import { emailConfigured } from "./email/index.ts";
 import { recordTeamMemberJoined } from "./funnel-analytics.ts";
 import { apiError } from "./lib/error-codes.ts";
 import { enforceAuthRateLimit, normalizeConsoleEmail } from "./signup-guard.ts";
-import { applyTeamRevision, teamRpc } from "./teams.ts";
+import { applyTeamRevision, teamRpc, teamsEnabled } from "./teams.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "./tenant/shared.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
-import { teamsEnabled, type Env } from "./types.ts";
+import type { Env } from "./types.ts";
 import type { ConsoleAccountInput } from "./tenant/accounts.ts";
 
 const directory = (env: Env) => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME);

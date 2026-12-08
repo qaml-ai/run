@@ -1,4 +1,5 @@
 import { accountEmailProofs, ensureConsoleAccountTables, saveConsoleAccountSync, type ConsoleAccountInput } from "./accounts.ts";
+import { normalizeConsoleEmail } from "../../../shared/console-email.ts";
 import { primaryHostname } from "../../../shared/public-hosts.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { openSecretBound, randomId, sealSecretBound, sha256Hex, toBase64Url, vaultSecret } from "../crypto.ts";
@@ -6,7 +7,6 @@ import { emailConfigured } from "../email/index.ts";
 import { recordTeamMemberJoined } from "../funnel-analytics.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { logEvent } from "../lib/reliable.ts";
-import { normalizeConsoleEmail } from "../signup-guard.ts";
 import { TEAM_LIMITS, type TeamRole } from "../teams.ts";
 import type { Tenant } from "./context.ts";
 import { backfill, changeMembershipSync, getMembership, listMemberships } from "./team-members.ts";

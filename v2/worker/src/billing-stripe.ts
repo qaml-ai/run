@@ -2,7 +2,8 @@ import { recordCamelRunAnalytics } from "./analytics.ts";
 import { authenticateRequest, assertTenantScope } from "./auth.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import type { AutoTopUpAction } from "./auto-top-up.ts";
-import { ApiError, extractApiError, teamsEnabled, type Env } from "./types.ts";
+import { teamsEnabled } from "./teams.ts";
+import { ApiError, extractApiError, type Env } from "./types.ts";
 import { verifyStripeSignature } from "./stripe-signature.ts";
 
 export const PURPOSE = "agent-runtime-credit";

@@ -27,6 +27,7 @@
   // These vars are camelrun-v2-prod's values for the names the tenant code reads: `npm run check:config` fails
   // when they differ (scripts/check-worker-config.ts, checkTenantPair).
   "vars": {
+    "EMAIL_FROM": "camelRun <no-reply@mail.camelai.com>",
     "DURABLE_TASK_ENGINE": "cloudflare_workflows",
     "OPS_INTERNAL_DOMAINS": "camelai.com,qaml.ai",
     "NEW_TENANT_QUOTAS_ENABLED": "false",
@@ -41,6 +42,7 @@
     "VOICE_PUBLIC_URL": "https://run.camelai.com",
     "BROWSER_DEFAULT_ENGINE": "kitesurf"
   },
+  "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["no-reply@mail.camelai.com"] }],
   "analytics_engine_datasets": [{ "binding": "ANALYTICS", "dataset": "camelrun_runs_prod" }],
   "workflows": [
     // Facade timers and abuse workflows started by TenantDO; their Workflow classes live on camelrun-v2-prod.

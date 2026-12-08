@@ -3,10 +3,10 @@ import { assertTenantScope, hasScope } from "./auth.ts";
 import { sweepTeamOAuthGrants } from "./oauth.ts";
 import { emailConfigured } from "./email/index.ts";
 import { API_ERROR_CODES, apiError, logEvent } from "./lib/reliable.ts";
-import { changeTeamMembership, TEAM_LIMITS, teamRpc, type TeamRole } from "./teams.ts";
+import { changeTeamMembership, TEAM_LIMITS, teamRpc, teamsEnabled, type TeamRole } from "./teams.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "./tenant/shared.ts";
-import { teamsEnabled, type AuthContext, type Env } from "./types.ts";
+import type { AuthContext, Env } from "./types.ts";
 
 type C = Context<{ Bindings: Env }>;
 type TenantRoute = (scope: string, opts: { disallowOAuth: true }, handle: (c: C, auth: AuthContext) => Promise<Response>) => (c: C) => Promise<Response>;

@@ -758,10 +758,6 @@ export interface StartRunInput {
   channelWatch?: { channelId: string; tenantId: string; stream: boolean };
 }
 
-export function teamsEnabled(env: Pick<Env, "TEAMS_ENABLED">): boolean {
-  return env.TEAMS_ENABLED === "true";
-}
-
 export const CONSOLE_SESSION_KEY_NAME = "console-session";
 export const CONSOLE_MEMBER_KEY_NAME = "console-member";
 export const SCAN_LOGIN_SESSION_KEY_NAME = "scan-login-session";
