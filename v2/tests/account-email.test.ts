@@ -107,7 +107,7 @@ test("account email rolling limits include normalized addresses, IPv6 prefixes a
   assert.equal(await takeEmailCapacity({ AUTH_RATE_LIMIT_ENABLED: "false" } as Env), true);
 });
 
-type Session = { email: string; apiKey: string; tenantId: string; name?: string; login?: string };
+type Session = { email: string; apiKey: string; tenantId: string; name?: string; login?: string; sessionsNotBefore?: number };
 type Mail = { to: string; text: string; tag: string };
 
 test("directory invite proofs and membership session rotation", async t => {
@@ -199,7 +199,9 @@ test("directory invite proofs and membership session rotation", async t => {
   for (const [id, old, role] of [[tenantId, memberKey, "member"], [secondTeamId, secondKey, "admin"]] as const) {
     const tenant = stub(id);
     assert.equal(await tenant.verifyApiKey(await sha256Hex(old)), null);
-    const mirror = await tenant.getMemberMirror(member.id);
+    // RPC results are proxies: compare and pass on plain fields.
+    const row = await tenant.getMemberMirror(member.id);
+    const mirror = row && { accountId: row.accountId, role: row.role, rev: row.rev };
     assert.deepEqual(mirror, { accountId: member.id, role, rev: 1 });
     const fresh = (await tenant.applyMember(mirror!)).apiKey!;
     assert.equal(await tenant.rotateMemberKey(member.id, reset.notBefore), false);
@@ -434,7 +436,8 @@ test("account verification and recovery in workerd", { timeout: 180_000 }, async
     assert.equal((await route("reset", { token: first, password: fresh })).status, 410);
     assert.equal((await route("reset", { token: "bad", password: fresh })).status, 404);
     const session = await ok<Session>(route("reset", { token, password: fresh }));
-    assert.deepEqual(Object.keys(session).sort(), ["apiKey", "email", "login", "name", "tenantId"]);
+    assert.deepEqual(Object.keys(session).sort(), ["apiKey", "email", "login", "name", "sessionsNotBefore", "tenantId"]);
+    assert.ok(typeof session.sessionsNotBefore === "number" && session.sessionsNotBefore <= Date.now());
     assert.equal(session.tenantId, person.tenantId);
     assert.equal((await me(person.apiKey)).status, 401);
     assert.equal((await me(session.apiKey)).status, 200);
