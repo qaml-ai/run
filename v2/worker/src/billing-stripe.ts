@@ -232,9 +232,12 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
         (automatic && !checkout && (stripeObjectId(object.customer) ?? null) !== customer)) {
       throw new ApiError(502, "stripe_credit_conflict", "The Stripe event does not match Stripe's record of the payment");
     }
-    // MONEY: both paid event types use the same durable ref; retries cannot add the credit twice.
+    // MONEY: both paid event types use the same durable ref; retries cannot add the credit twice. The tenant Stripe
+    // names must also own the purchase: its Checkout order, or (auto top-up) its saved Stripe customer, so a payment
+    // whose metadata was pointed at another tenant (someone with our Stripe key) is not credited there.
     await getTenantStub(env, paid.tenant).addCredits({ amountUsd: paid.creditMicros / 1e6, refId: `stripe:${intent.id}`, kind: "topup",
-      ...(automatic ? { note: "Auto top-up", autoTopUpCustomer: customer } : {}) });
+      ...(automatic ? { note: "Auto top-up", autoTopUpCustomer: customer }
+        : { stripeOrder: { orderId: intent.metadata.order, creditMicros: paid.creditMicros, live } }) });
   } else if (event.type === "charge.dispute.funds_reinstated" || (event.type === "charge.dispute.closed" && object.status === "won")) {
     recordCamelRunAnalytics(env, {
       event: "stripe_dispute_reinstated", tenantId: "", agentId: "",
