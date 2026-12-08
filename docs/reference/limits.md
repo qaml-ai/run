@@ -157,6 +157,10 @@ reading them and sending them input do not count; only runs do.
 | Inline (base64) file bytes in one message | 4 MiB in all, decoded; upload larger ones first (`PUT …/uploads/:requestId/:name`) and attach them by path |
 | A file attached by URL (`{url}`) | 64 MiB, fetched within 60 s, at most 3 redirects, public addresses only |
 | One file (upload, volume write) | 256 MiB |
+| A repo write (`POST /v2/repos/:id/write`) | 32 MiB of JSON (one Durable Object RPC, which Workers caps at 32 MiB); larger files are uploaded first (`PUT /v2/repos/:id/blobs/:hash`) and named by hash |
+| One repo file uploaded (`PUT /v2/repos/:id/blobs/:hash`) | 500 MiB: the request body the platform's edge accepts, under the 512 MiB a sandbox holds and checkpoints for one file |
+| Reading a repo file over 24 MiB (`GET /v2/repos/:id/files`) | in ranges (`offset`, `limit`) of at most 8 MiB |
+| A running sandbox's writable layer | 512 MiB (tmpfs, emptied when the sandbox stops); past it writes fail with "no space left on device" |
 | An upload's whole request | 15 minutes (other requests: 30 s without progress in the SDKs) |
 | Image the model sees natively | 5 MiB and 8,000 pixels a side (larger ones are described in text); sent at most 1,568 pixels a side, scaled down in the request |
 | PDF the model sees natively | 16 MiB and 100 pages |

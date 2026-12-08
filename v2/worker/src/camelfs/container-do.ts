@@ -1433,6 +1433,12 @@ export function daemonCallTimeoutMs(path: string, payload: unknown): number | un
     const size = (payload as { size?: number } | undefined)?.size;
     return typeof size === "number" && size > 0 ? 30_000 + Math.ceil(size / (1 << 20)) * 1_000 + 10_000 : undefined;
   }
+  if (path === "/apply_blob_ops") {
+    // The daemon fetches the named blobs within 30 s plus 1 s per MiB of them (main.go applyOps).
+    const ops = (payload as { ops?: Array<{ size?: number }> } | undefined)?.ops ?? [];
+    const bytes = ops.reduce((n, op) => n + (typeof op.size === "number" && op.size > 0 ? op.size : 0), 0);
+    return 30_000 + Math.ceil(bytes / (1 << 20)) * 1_000 + 10_000;
+  }
   if (!path.startsWith("/exec")) return undefined;
   const timeoutS = (payload as { timeoutS?: number } | undefined)?.timeoutS;
   if (typeof timeoutS !== "number" || !(timeoutS > 0)) return undefined;

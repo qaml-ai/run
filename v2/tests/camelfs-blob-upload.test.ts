@@ -143,6 +143,28 @@ describe("camelFS verified blob upload", () => {
     assert.equal(await storeVerifiedBlob(bucket, hash, data.byteLength, body), "exists");
     assert.ok(!pulled && !ops.some((o) => o.startsWith("put")));
   });
+
+  it("with proveExisting, hashes the whole body of an object already stored and writes nothing", async () => {
+    for (const size of [0, 5000, 3 * 1024 * 1024 + 5]) {
+      const { bucket, objects, ops } = memoryBucket();
+      const data = bytes(size);
+      const hash = objectHash(data);
+      objects.set(objectKey(hash), data);
+      assert.equal(await storeVerifiedBlob(bucket, hash, size, streamOf(data), 1024 * 1024, { proveExisting: true }), "exists");
+      assert.ok(!ops.some((o) => o.startsWith("put") || o.startsWith("mpu")), ops.join(", "));
+      // Someone who only knows the hash cannot pass the proof: wrong, short or long bodies are refused.
+      const wrong = new Uint8Array(data);
+      if (size > 0) wrong[size - 1] ^= 1;
+      for (const body of size > 0 ? [wrong, data.subarray(0, size - 1), new Uint8Array([...data, 0])] : [new Uint8Array([1])]) {
+        await assert.rejects(
+          storeVerifiedBlob(bucket, hash, size, streamOf(new Uint8Array(body)), 1024 * 1024, { proveExisting: true }),
+          (err: { status?: number; code?: string }) => err.status === 422 && err.code === "blob_mismatch",
+          `size ${size}, body ${body.byteLength}`,
+        );
+      }
+      assert.deepEqual(Buffer.from(objects.get(objectKey(hash))!), Buffer.from(data));
+    }
+  });
 });
 
 describe("camelFS container DO upload tickets", () => {

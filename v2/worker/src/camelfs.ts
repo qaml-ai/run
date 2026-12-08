@@ -32,10 +32,20 @@ export interface CamelFsWriteRequest {
     path: string;
     content?: string;
     base64?: string;
+    /**
+     * The object hash of a blob already uploaded to this repo (`PUT /v2/repos/:id/blobs/:hash`): the write names it
+     * instead of carrying the bytes, so a large file never travels in this request or its RPC.
+     */
+    blob?: string;
     mode?: number;
   }>;
   deletes?: string[];
   moves?: Array<{ from: string; to: string }>;
+}
+
+/** A lineage object still on code from before blob uploads (a deferred update): it updates when it next idles. */
+function blobsUpdating(): ApiError {
+  return new ApiError(503, "camelfs_updating", "This repository's storage is still updating to support blob uploads; retry in a minute");
 }
 
 export interface CamelFsWriteResponse {
@@ -486,9 +496,38 @@ export class CamelFsClient {
     await this.lineageStub(lineage).setHolderAccess({ holder, accessKey });
   }
 
+  /**
+   * Lets `lineage` name a blob the caller just uploaded whole (`PUT /v2/repos/:id/blobs/:hash`, verified against its
+   * hash on the way into R2). Only the Cloudflare backend stores uploads.
+   */
+  async stageUploadedBlob(lineage: string, hash: string, size: number): Promise<void> {
+    if (!this.nativeCloudflare) {
+      throw new ApiError(501, "blob_upload_unsupported", "Blob uploads need the Cloudflare camelFS backend");
+    }
+    try {
+      await this.lineageStub(lineage).stageUploadedBlob({ hash, size });
+    } catch (error) {
+      if (isMissingRpcMethod(error, "stageUploadedBlob")) throw blobsUpdating();
+      throw error;
+    }
+  }
+
   async write(lineage: string, req: CamelFsWriteRequest): Promise<CamelFsWriteResponse> {
     if (this.nativeCloudflare) {
+      // A write naming uploaded blobs goes through its own method: a lineage object still on code from before blob
+      // puts (deferred code updates) would otherwise take `blob` for an absent `content` and commit an empty file.
+      if (req.puts?.some((p) => p.blob !== undefined)) {
+        try {
+          return await this.lineageStub(lineage).writeWithBlobs(req);
+        } catch (error) {
+          if (isMissingRpcMethod(error, "writeWithBlobs")) throw blobsUpdating();
+          throw error;
+        }
+      }
       return this.lineageStub(lineage).write(req);
+    }
+    if (req.puts?.some((p) => p.blob !== undefined)) {
+      throw new ApiError(501, "blob_upload_unsupported", "Blob puts need the Cloudflare camelFS backend");
     }
     return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/write`, {
       lineage,
