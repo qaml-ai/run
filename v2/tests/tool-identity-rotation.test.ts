@@ -1,0 +1,111 @@
+/**
+ * Tool identity key rotation (two published keys) and MCP audience binding (security review R4/R5, 2026-12-08).
+ */
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { describe, it } from "node:test";
+import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, jwtVerify } from "jose";
+import {
+  mcpRuntimeAudience, signToolCallbackToken, signToolIdentity, toolIdentityKeys, verifyToolCallbackToken,
+} from "../worker/src/tool-identity.ts";
+import type { AgentConfig, Env } from "../worker/src/types.ts";
+
+const issuer = "https://run.example/v2";
+function keyPair(kid: string) {
+  const jwk = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
+  const { d: _d, ...publicJwk } = jwk;
+  return { privateJwk: JSON.stringify({ ...jwk, kid }), publicJwk: JSON.stringify({ ...publicJwk, kid }) };
+}
+const env = (vars: Partial<Env>) => ({ TOOL_IDENTITY_ISSUER: issuer, ...vars }) as Env;
+const agent = { id: "agt_1", tenantId: "tnt_a" } as AgentConfig;
+const code = async (promise: Promise<unknown>) => {
+  try { await promise; } catch (error) { return (error as { code?: string }).code; }
+  assert.fail("expected a refusal");
+};
+
+describe("tool identity JWKS rotation", () => {
+  const old = keyPair("tool-old");
+  const next = keyPair("tool-next");
+
+  it("publishes the signing key alone by default, and the next key ahead of the switch", () => {
+    assert.deepEqual(toolIdentityKeys(env({ TOOL_IDENTITY_PRIVATE_JWK: old.privateJwk })).keys.map(key => key.kid), ["tool-old"]);
+    const published = toolIdentityKeys(env({ TOOL_IDENTITY_PRIVATE_JWK: old.privateJwk, TOOL_IDENTITY_NEXT_PUBLIC_JWK: next.publicJwk })).keys;
+    assert.deepEqual(published.map(key => key.kid), ["tool-old", "tool-next"]);
+    for (const key of published) assert.equal("d" in key, false, "JWKS never carries a private part");
+  });
+
+  it("refuses a rotation slot holding a private key, or a kid reused for another key", async () => {
+    assert.equal(await code(Promise.resolve().then(() => toolIdentityKeys(env({
+      TOOL_IDENTITY_PRIVATE_JWK: old.privateJwk, TOOL_IDENTITY_NEXT_PUBLIC_JWK: next.privateJwk })))), "tool_identity_unavailable");
+    const clash = JSON.stringify({ ...JSON.parse(next.publicJwk), kid: "tool-old" });
+    assert.equal(await code(Promise.resolve().then(() => toolIdentityKeys(env({
+      TOOL_IDENTITY_PRIVATE_JWK: old.privateJwk, TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK: clash })))), "tool_identity_unavailable");
+    assert.equal(await code(Promise.resolve().then(() => toolIdentityKeys(env({
+      TOOL_IDENTITY_PRIVATE_JWK: old.privateJwk, TOOL_IDENTITY_NEXT_PUBLIC_JWK: "{" })))), "tool_identity_unavailable");
+  });
+
+  it("a verifier holding the expanded JWKS keeps verifying across the switch", async () => {
+    // Step 1 (expand): old signs, next is published. A verifier caches this set.
+    const before = env({ TOOL_IDENTITY_PRIVATE_JWK: old.privateJwk, TOOL_IDENTITY_NEXT_PUBLIC_JWK: next.publicJwk });
+    const cached = createLocalJWKSet(toolIdentityKeys(before));
+    // Step 2 (switch): next signs; old stays published as previous while its tokens live.
+    const after = env({ TOOL_IDENTITY_PRIVATE_JWK: next.privateJwk, TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK: old.publicJwk });
+    assert.deepEqual(toolIdentityKeys(after).keys.map(key => key.kid), ["tool-next", "tool-old"]);
+    const token = await signToolIdentity(after, agent, "https://tools.example/mcp");
+    assert.equal(decodeProtectedHeader(token).kid, "tool-next");
+    const { payload } = await jwtVerify(token, cached, { issuer, audience: "https://tools.example/mcp" });
+    assert.equal(payload.tenant, "tnt_a");
+  });
+
+  it("callback tokens verify by kid across the switch, and a key dropped from JWKS stops verifying at once", async () => {
+    const call = { runId: "run_1", callId: "call_1" };
+    const expires = Date.now() + 60_000;
+    const oldToken = await signToolCallbackToken(env({ TOOL_IDENTITY_PRIVATE_JWK: old.privateJwk }), agent, call, expires);
+    // Planned rotation: the previous key still answers its parked calls.
+    const planned = env({ TOOL_IDENTITY_PRIVATE_JWK: next.privateJwk, TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK: old.publicJwk });
+    assert.deepEqual(await verifyToolCallbackToken(planned, oldToken), { tenant: "tnt_a", agent: "agt_1", runId: "run_1", callId: "call_1" });
+    const newToken = await signToolCallbackToken(planned, agent, call, expires);
+    assert.equal((await verifyToolCallbackToken(planned, newToken)).callId, "call_1");
+    // Leaked key: rotated out with no previous slot. Its unexpired tokens are refused.
+    const emergency = env({ TOOL_IDENTITY_PRIVATE_JWK: next.privateJwk });
+    assert.equal(await code(verifyToolCallbackToken(emergency, oldToken)), "invalid_callback_token");
+    assert.equal((await verifyToolCallbackToken(emergency, newToken)).callId, "call_1");
+  });
+});
+
+describe("MCP runtime audience", () => {
+  const url = new URL("https://victim.example/mcp");
+
+  it("defaults to the server URL's origin and path", () => {
+    assert.equal(mcpRuntimeAudience({ name: "s" }, url, "tnt_a"), "https://victim.example/mcp");
+    assert.equal(mcpRuntimeAudience({ name: "s", audience: "" }, url, "tnt_a"), "https://victim.example/mcp");
+  });
+
+  it("keeps an http(s) audience on the server's own origin", () => {
+    assert.equal(mcpRuntimeAudience({ name: "s", audience: "https://victim.example/mcp" }, url, "tnt_a"), "https://victim.example/mcp");
+    assert.equal(mcpRuntimeAudience({ name: "s", audience: "https://victim.example/other" }, url, "tnt_a"), "https://victim.example/other");
+  });
+
+  it("refuses an http(s) audience naming another origin: the cross-tenant replay", async () => {
+    // An attacker's server at its own URL asks for a token aimed at the victim's MCP server.
+    const attacker = new URL("https://attacker.example/mcp");
+    for (const audience of ["https://victim.example/mcp", "http://victim.example/mcp", "https://victim.example.attacker.example/mcp", "https://x"]) {
+      assert.equal(await code(Promise.resolve().then(() => mcpRuntimeAudience({ name: "s", audience }, attacker, "tnt_evil"))), "invalid_mcp_audience");
+    }
+  });
+
+  it("tenant-qualifies an identifier audience, so another tenant cannot claim it", async () => {
+    assert.equal(mcpRuntimeAudience({ name: "s", audience: "acme-tools" }, url, "tnt_a"), "tnt_a:acme-tools");
+    assert.equal(mcpRuntimeAudience({ name: "s", audience: "api://acme" }, url, "tnt_a"), "tnt_a:api://acme");
+    assert.equal(mcpRuntimeAudience({ name: "s", audience: "tnt_a:acme-tools" }, url, "tnt_a"), "tnt_a:acme-tools");
+    assert.equal(mcpRuntimeAudience({ name: "s", audience: "urn:camelrun:tnt_a:aws" }, url, "tnt_a"), "urn:camelrun:tnt_a:aws");
+    assert.equal(mcpRuntimeAudience({ name: "s", audience: "urn:camelrun:tnt_a:aws" }, url, "tnt_evil"), "tnt_evil:urn:camelrun:tnt_a:aws");
+    // Another tenant naming the same identifier (or the first tenant's qualified form) gets its own qualification.
+    assert.equal(mcpRuntimeAudience({ name: "s", audience: "acme-tools" }, url, "tnt_evil"), "tnt_evil:acme-tools");
+    assert.equal(mcpRuntimeAudience({ name: "s", audience: "tnt_a:acme-tools" }, url, "tnt_evil"), "tnt_evil:tnt_a:acme-tools");
+    const pair = keyPair("tool-aud");
+    const token = await signToolIdentity(env({ TOOL_IDENTITY_PRIVATE_JWK: pair.privateJwk }), { id: "agt_x", tenantId: "tnt_evil" } as AgentConfig,
+      mcpRuntimeAudience({ name: "s", audience: "acme-tools" }, url, "tnt_evil"));
+    assert.equal(decodeJwt(token).aud, "tnt_evil:acme-tools");
+  });
+});

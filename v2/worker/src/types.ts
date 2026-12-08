@@ -200,6 +200,10 @@ export interface Env {
   CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES?: string;
   TOOL_IDENTITY_ISSUER?: string;
   TOOL_IDENTITY_PRIVATE_JWK?: string;
+  /** Rotation: the public JWK that will sign next, published in JWKS ahead of the switch (tool-identity.ts). */
+  TOOL_IDENTITY_NEXT_PUBLIC_JWK?: string;
+  /** Rotation: the public JWK that signed until the switch, published while its tokens live. Never a leaked key. */
+  TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK?: string;
   DEFAULT_MODEL?: string;
   BROWSER_DEFAULT_ENGINE?: string;
   /** Interactive Kitesurf sessions: Browser Run's CDP endpoint needs the account and an API token (only the Browser Run Write permission). */

@@ -496,6 +496,30 @@
       }
     },
     {
+      "name": "TOOL_IDENTITY_NEXT_PUBLIC_JWK",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "tool-identity",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Rotation only: public Ed25519 JWK of the next tool identity key, published in JWKS before the switch"
+    },
+    {
+      "name": "TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "tool-identity",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Rotation only: public Ed25519 JWK of the key that signed until a planned switch; never a leaked key"
+    },
+    {
       "name": "CAMELFS_SIGNING_KEY",
       "kind": "secret",
       "workers": [

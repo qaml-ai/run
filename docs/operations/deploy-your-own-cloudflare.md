@@ -190,6 +190,8 @@ Put each secret on every Worker the table names, with the same value.
 | `AGENTCORE_KEY_ID_SECRET` | Worker | Optional (AgentCore) | Tags new AgentCore access-key ids, so they survive a vault key rotation. Without it they are tagged under the vault key | `openssl rand -base64 32`, its own value |
 | `CONSOLE_SESSION_SECRET` | Worker, ingress | Console | Seals console session cookies. Without it on the ingress, sign-in answers `console_auth_unconfigured` | `openssl rand -base64 32` |
 | `TOOL_IDENTITY_PRIVATE_JWK` | Worker | Webhook tools, MCP runtime auth | Ed25519 private JWK with a `kid`; signs the identity token sent with custom tool and MCP calls. Its public key is served at `/v2/.well-known/jwks.json`. Missing or malformed: `tool_identity_unavailable` | The `node` command above |
+| `TOOL_IDENTITY_NEXT_PUBLIC_JWK` | Worker | Only while rotating the tool identity key | The public half (no `d`) of the key that will sign next, with its own `kid`: published in `/v2/.well-known/jwks.json` beside the signing key before the switch. See [Rotating the tool identity key](#rotating-the-tool-identity-key) | The public half of a new key |
+| `TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK` | Worker | Only right after a planned rotation | The public half of the key that signed until the switch: still published, and its callback tokens still accepted, while they live. Never set it to a leaked key | The old key's public half |
 | `CAMELFS_SIGNING_KEY` | Worker | Only with `CAMELFS_BACKEND=http` | Signs tokens to an external camelfsd. Not used on Cloudflare (`CAMELFS_BACKEND=cloudflare`) | `openssl rand -hex 32` (an Ed25519 seed) |
 | `TURNSTILE_SECRET` | Worker, ingress | Public sign-up | Turnstile Siteverify. See [Sign-up](#sign-up-and-abuse-controls) | The Turnstile widget |
 | `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` | Worker | At least one, or tenants' own keys | Platform model keys. See [Model provider keys](#model-provider-keys) | The provider's console |
@@ -203,6 +205,23 @@ Put each secret on every Worker the table names, with the same value.
 The secrets file is a flat JSON object of name to value, for example
 `{"ADMIN_SECRET": "…", "VAULT_SECRET": "…", "TOOL_IDENTITY_PRIVATE_JWK": "{\"kty\":\"OKP\",…}"}`. A deploy only adds
 or changes the secrets in the file; it never deletes others.
+
+### Rotating the tool identity key
+
+`TOOL_IDENTITY_PRIVATE_JWK` signs MCP runtime-identity tokens and webhook-tool callback tokens; customers' servers
+verify them against `/v2/.well-known/jwks.json` (served with `max-age=60`, but verifiers may hold keys longer). Rotate
+it in two deploys of the secrets, never by replacing it in place:
+
+1. Make a new key with a new `kid` (the `node` command above). Put its public half, the JSON without `d`, in
+   `TOOL_IDENTITY_NEXT_PUBLIC_JWK`. JWKS now lists both keys; the old one still signs.
+2. After verifiers have refreshed (an hour is generous; longer if integrators pin keys), put the new private key in
+   `TOOL_IDENTITY_PRIVATE_JWK` and delete `TOOL_IDENTITY_NEXT_PUBLIC_JWK`. For a planned rotation, put the old public
+   half in `TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK` until the longest callback wait has passed (24 hours plus a minute), then
+   delete it. **If the old key leaked, leave `TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK` unset**: the old key leaves JWKS at
+   once, and callback tokens it signed are refused even before they expire.
+
+A rotation slot holding a private key (`d`), or a `kid` reused for a different key, fails every signed call with
+`tool_identity_unavailable` rather than publish an ambiguous key set.
 
 ## Deploy
 

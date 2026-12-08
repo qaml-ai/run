@@ -192,7 +192,7 @@ runtime signs (EdDSA, keys at `GET /v2/.well-known/jwks.json`, valid for 2 minut
 | Claim | |
 | --- | --- |
 | `iss` | the runtime's issuer (`https://<host>/v2`) |
-| `aud` | the entry's `audience`, else the server URL's origin and path |
+| `aud` | the server URL's origin and path; or the entry's `audience`: an http(s) `audience` must be on the server URL's origin (else the call fails with `invalid_mcp_audience`), and any other `audience` is sent as `<tenant>:<audience>` unless it already starts with `<tenant>:` or `urn:camelrun:<tenant>:` |
 | `sub` | the agent's `toolIdentity.subject`, else the agent id |
 | `tenant`, `agent`, `definition?` | the account, the agent, its definition |
 | `ctx` | the agent's `toolIdentity.context`, when set |
@@ -202,7 +202,10 @@ runtime signs (EdDSA, keys at `GET /v2/.well-known/jwks.json`, valid for 2 minut
 | `origin` | a channel turn's channel, conversation and sender |
 
 `toolIdentity: { subject, context? }` is set on the agent upsert. Verify the token's signature, issuer, audience and
-expiry, and authorize from `sub`, `ctx` and `act`, never from ids in the model's arguments.
+expiry, **and that `tenant` is your account's tenant id**; then authorize from `sub`, `ctx` and `act`, never from ids in
+the model's arguments. One key signs every tenant's tokens, and `sub` and `ctx` are whatever the agent's tenant set:
+any tenant can make an agent that calls your URL, so without the `tenant` check another account's token can pass for
+one of yours. Pick keys from the JWKS by the token's `kid`: during a key rotation it publishes two keys.
 
 A runtime server can also ask for input mid-call: an approval (`agent-runtime/approval`) or an MCP elicitation becomes
 a pending input on the run, and the call resumes when it is answered. Plain MCP servers get only the `headers` you set.

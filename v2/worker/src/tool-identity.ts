@@ -4,6 +4,12 @@ import { ApiError, type AgentConfig, type Env } from "./types.ts";
 export type ToolApproval = { input: string; by: { id: string }; at: number };
 export type ToolCallIdentity = { runId: string; callId: string; actor?: string; approval?: ToolApproval; origin?: Record<string, unknown> };
 
+type PublicJwk = { kty: "OKP"; crv: "Ed25519"; x: string; kid: string; alg: "EdDSA"; use: "sig" };
+
+function invalidKey(): never {
+  throw new ApiError(503, "tool_identity_unavailable", "Invalid runtime tool signing key");
+}
+
 function signingKey(env: Env) {
   if (!env.TOOL_IDENTITY_ISSUER || !env.TOOL_IDENTITY_PRIVATE_JWK) {
     throw new ApiError(503, "tool_identity_unavailable", "Runtime tool identity is not configured");
@@ -12,17 +18,81 @@ function signingKey(env: Env) {
   try {
     jwk = JSON.parse(env.TOOL_IDENTITY_PRIVATE_JWK) ?? {};
   } catch {
-    throw new ApiError(503, "tool_identity_unavailable", "Invalid runtime tool signing key");
+    invalidKey();
   }
   const { kty, crv, x, d, kid } = jwk;
   if (kty !== "OKP" || crv !== "Ed25519" || typeof x !== "string" || typeof d !== "string" || typeof kid !== "string" || !kid) {
-    throw new ApiError(503, "tool_identity_unavailable", "Invalid runtime tool signing key");
+    invalidKey();
   }
-  return { issuer: env.TOOL_IDENTITY_ISSUER.replace(/\/+$/, ""), privateKey: { kty, crv, x, d, kid }, publicKey: { kty, crv, x, kid, alg: "EdDSA", use: "sig" } };
+  const publicKey: PublicJwk = { kty: "OKP", crv: "Ed25519", x, kid, alg: "EdDSA", use: "sig" };
+  return { issuer: env.TOOL_IDENTITY_ISSUER.replace(/\/+$/, ""), privateKey: { kty, crv, x, d, kid }, publicKey };
+}
+
+/**
+ * A public-only rotation slot: `TOOL_IDENTITY_NEXT_PUBLIC_JWK` (the key that will sign next, published ahead so verifiers
+ * already hold it when signing switches) or `TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK` (the key that signed until the switch,
+ * published while tokens it signed are still alive). Either is a public Ed25519 JWK with its own kid; a private part is
+ * refused, so a slot can never become a second signer.
+ */
+function rotationKey(raw: string | undefined): PublicJwk | null {
+  if (!raw?.trim()) return null;
+  let jwk: JWK;
+  try {
+    jwk = JSON.parse(raw) ?? {};
+  } catch {
+    invalidKey();
+  }
+  const { kty, crv, x, d, kid } = jwk;
+  if (kty !== "OKP" || crv !== "Ed25519" || typeof x !== "string" || d !== undefined || typeof kid !== "string" || !kid) {
+    invalidKey();
+  }
+  return { kty: "OKP", crv: "Ed25519", x, kid, alg: "EdDSA", use: "sig" };
+}
+
+/** Every key a verifier may meet: the signing key first, then the rotation slots. Duplicate kids are a broken rotation. */
+function publishedKeys(env: Env): PublicJwk[] {
+  const keys = [signingKey(env).publicKey];
+  for (const slot of [env.TOOL_IDENTITY_NEXT_PUBLIC_JWK, env.TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK]) {
+    const key = rotationKey(slot);
+    if (!key) continue;
+    if (keys.some(other => other.kid === key.kid)) {
+      // The same key twice is harmless; one kid for two different keys would make verification depend on the order.
+      if (keys.some(other => other.kid === key.kid && other.x !== key.x)) invalidKey();
+      continue;
+    }
+    keys.push(key);
+  }
+  return keys;
 }
 
 export function toolIdentityKeys(env: Env) {
-  return { keys: [signingKey(env).publicKey] };
+  return { keys: publishedKeys(env) };
+}
+
+/**
+ * The `aud` of an MCP server's identity token. One key signs for every tenant, so `aud` must name where the token was
+ * sent, not something another tenant can claim: without an `audience` it is the server URL's origin and path; an
+ * http(s) `audience` must be on that same origin (another origin is where a replay would go); any other `audience` is an
+ * identifier and is sent tenant-qualified, `<tenant>:<audience>` (unless it is already in the tenant's namespace,
+ * `<tenant>:…` or `urn:camelrun:<tenant>:…`), so one tenant cannot mint a token for an identifier
+ * another tenant's server accepts.
+ */
+export function mcpRuntimeAudience(server: { name: string; audience?: string }, url: URL, tenantId: string): string {
+  const own = `${url.origin}${url.pathname}`;
+  const audience = server.audience?.trim();
+  if (!audience) return own;
+  if (/^https?:\/\//i.test(audience)) {
+    let parsed: URL | null = null;
+    try { parsed = new URL(audience); } catch { /* refused below */ }
+    if (!parsed || parsed.origin !== url.origin) {
+      throw new ApiError(400, "invalid_mcp_audience",
+        `MCP server '${server.name}': an http(s) audience must be on the server's own origin (${url.origin})`);
+    }
+    return audience;
+  }
+  // Already in this tenant's namespace (`<tenant>:…`, or the documented `urn:camelrun:<tenant>:…`): sent as is.
+  if (audience.startsWith(`${tenantId}:`) || audience.startsWith(`urn:camelrun:${tenantId}:`)) return audience;
+  return `${tenantId}:${audience}`;
 }
 
 export async function signToolIdentity(env: Env, agent: AgentConfig, audience: string, call?: ToolCallIdentity) {
@@ -81,10 +151,16 @@ export async function signToolCallbackToken(env: Env, agent: Pick<AgentConfig, "
 
 /** Verifies a callback token's signature, issuer, audience and expiry. Throws `ApiError` 401 when it does not hold. */
 export async function verifyToolCallbackToken(env: Env, token: string): Promise<ToolCallbackClaims> {
-  const { issuer, publicKey } = signingKey(env);
+  const { issuer } = signingKey(env);
+  const keys = publishedKeys(env);
   try {
-    const key = await importJWK(publicKey, "EdDSA");
-    const { payload } = await jwtVerify(token, key, { issuer, audience: TOOL_CALLBACK_AUDIENCE, algorithms: ["EdDSA"] });
+    // By kid, among the published keys only: a token signed with a key that has left JWKS (a leaked key rotated out)
+    // fails here even while it is unexpired.
+    const { payload } = await jwtVerify(token, async (header) => {
+      const jwk = keys.find(key => key.kid === header.kid);
+      if (!jwk) throw new Error("unknown kid");
+      return importJWK(jwk, "EdDSA");
+    }, { issuer, audience: TOOL_CALLBACK_AUDIENCE, algorithms: ["EdDSA"] });
     const { tenant, agent, req, tcid } = payload as Record<string, unknown>;
     if (typeof tenant !== "string" || typeof agent !== "string" || typeof req !== "string" || typeof tcid !== "string") {
       throw new Error("incomplete claims");
