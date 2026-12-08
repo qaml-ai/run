@@ -15,10 +15,14 @@ import { LENGTH_CONTINUATION_MARKER } from "./run-input-markers.ts";
  * there. That answer is empty (thinking is not shown), and without this guard the run settled `completed` with it.
  *
  * The guard continues the run instead, through the `onYield` hook (a continuation of the same run, as the output grader
- * does): it appends a `LENGTH_CONTINUATION_MARKER` input that tells the model to keep its reasoning short and act, and
- * the request that answers it runs at a reduced thinking level (`continuationReasoning`). After
+ * does): it appends a `LENGTH_CONTINUATION_MARKER` input that asks for the next concrete step, the request that
+ * answers it runs at a reduced thinking level (`continuationReasoning`), and that request and every later one leave the
+ * stopped response out (`withoutContinuedLengthStops`). After
  * `MAX_LENGTH_CONTINUATIONS` such inputs in a run the empty answer is let stand, and settlement fails the run with
  * `max_output_tokens` (`engine-run-tracker.ts`): never a silent empty `completed`.
+ *
+ * The guard is the backstop: at `xhigh` and `max` such models are also told the output limit and to leave answer
+ * headroom under it (`output-headroom.ts`), which makes this stop rarer but cannot rule it out.
  *
  * The count is read from the committed transcript, so a hook that runs again after a crash or a Durable Object restart
  * sees the same number: a continuation is neither repeated nor skipped.
@@ -49,12 +53,18 @@ export function isEmptyAtOutputLimitEntry(entry: EntryRecord | undefined): boole
   return message?.role === "assistant" && isEmptyAtOutputLimit(message);
 }
 
+/**
+ * The guard's input. It says the stopped response was discarded and asks for the next concrete step; it does not ask
+ * the model to resume or recall its earlier reasoning. That reasoning is not sent back either
+ * (`withoutContinuedLengthStops`). On 2026-12-08 the continuation request that carried the stopped turn's ~128k-token
+ * thinking block, under a message asking to "continue from where you were", was refused by Anthropic's classifier
+ * (content_filter). Replays of the wording alone, without that block, were not refused (output-headroom replay, 21/21).
+ */
 export function lengthContinuationMessage(continuation: number, max: number): string {
   return [
-    `${LENGTH_CONTINUATION_MARKER} Your previous response reached the output token limit while you were still thinking,`,
-    "before you wrote any answer or tool call, so nothing from it was kept.",
-    "Continue the task from where you were: keep your reasoning brief, then act right away (make the next tool call,",
-    `or write your answer). Continuation ${continuation} of ${max}.`,
+    `${LENGTH_CONTINUATION_MARKER} Your previous response hit the output token limit before it produced an answer or a`,
+    "tool call, and it was discarded. Proceed with the task: take the next concrete step now (make a tool call or write",
+    `your answer), with brief reasoning. Continuation ${continuation} of ${max}.`,
   ].join(" ");
 }
 
@@ -80,6 +90,40 @@ const REASONING_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as 
  * continuation (its last message is the guard's input), the requested level otherwise. Levels at or below the cap,
  * "off" and unknown levels pass unchanged.
  */
+/** Whether a message is the guard's continuation input (a user message starting with `LENGTH_CONTINUATION_MARKER`). */
+export function isLengthContinuationInput(message: Message | undefined): boolean {
+  if (message?.role !== "user") return false;
+  const text = typeof message.content === "string"
+    ? message.content
+    : message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+  return text.startsWith(LENGTH_CONTINUATION_MARKER);
+}
+
+/**
+ * The request's messages without every response the guard continued: an assistant message that stopped empty at the
+ * output limit (`isEmptyAtOutputLimit`) and is followed, system messages aside, by the guard's continuation input. Such a
+ * response holds only thinking (up to `max_tokens` of it) and no tool call, so dropping it leaves no tool result without
+ * its call, and the request has two user messages in a row, which the Messages API joins into one turn.
+ *
+ * It is decided from the transcript alone, so every request after the stop, including one built again after a Durable
+ * Object restart, leaves out the same turns: the prefix stays the same from request to request (prompt cache), and the
+ * thinking blocks of later turns were made without the dropped one, so preserved thinking's history check sees no
+ * edit. The committed transcript keeps the stopped response; only the provider request goes without it.
+ *
+ * Returns the same array when nothing is dropped.
+ */
+export function withoutContinuedLengthStops<M extends Message>(messages: readonly M[]): readonly M[] {
+  let drop: Set<number> | undefined;
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]!;
+    if (message.role !== "assistant" || !isEmptyAtOutputLimit(message)) continue;
+    let next = i + 1;
+    while (next < messages.length && (messages[next] as { role: string }).role === "system") next++;
+    if (isLengthContinuationInput(messages[next])) (drop ??= new Set()).add(i);
+  }
+  return drop ? messages.filter((_, i) => !drop.has(i)) : messages;
+}
+
 export function continuationReasoning<T extends string | undefined>(
   messages: readonly Message[] | TranscriptContext["messages"],
   reasoning: T,
@@ -87,12 +131,7 @@ export function continuationReasoning<T extends string | undefined>(
   if (reasoning === undefined) return reasoning;
   const at = REASONING_ORDER.indexOf(reasoning as (typeof REASONING_ORDER)[number]);
   if (at <= REASONING_ORDER.indexOf(CONTINUATION_REASONING_CAP)) return reasoning;
-  const last = messages[messages.length - 1] as Message | undefined;
-  if (last?.role !== "user") return reasoning;
-  const text = typeof last.content === "string"
-    ? last.content
-    : last.content.map((part) => (part.type === "text" ? part.text : "")).join("");
-  return text.startsWith(LENGTH_CONTINUATION_MARKER) ? CONTINUATION_REASONING_CAP : reasoning;
+  return isLengthContinuationInput(messages[messages.length - 1] as Message | undefined) ? CONTINUATION_REASONING_CAP : reasoning;
 }
 
 export interface LengthGuardEvent {

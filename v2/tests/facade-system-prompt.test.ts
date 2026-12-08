@@ -24,6 +24,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { Miniflare } from "miniflare";
 import OpenAI from "openai";
 import { HISTORY_PROMPT_LINE, HISTORY_TOOL_NAMES } from "../worker/src/pi/history-core.ts";
+import { outputLimitNote } from "../worker/src/pi/output-headroom.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ADMIN = "facade-prompt-admin";
@@ -438,6 +439,8 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
       marker: body.messages.filter((m) => m.role === "system"),
       thinking: (body as { thinking?: unknown }).thinking,
       topLevel: (body as { output_config?: unknown }).output_config,
+      system: systemOf(body),
+      maxTokens: (body as { max_tokens?: unknown }).max_tokens,
     };
   };
   for (const [label, model, effort] of [
@@ -454,6 +457,21 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
       assert.deepEqual(got.marker, [{ role: "system", content: [], output_config: { effort } }]);
       assert.deepEqual(got.thinking, { type: "adaptive", display: "summarized", block_binding: { prefix_mismatch_behavior: "drop_block" } });
       assert.deepEqual(got.topLevel, { effort: "low" });
+      // Adaptive thinking has no thinking budget and max_tokens caps thinking and answer together, so at xhigh and max
+      // the model is told the limit actually sent and the answer headroom under it (output-headroom.ts). The agent's
+      // own system prompt still comes last, verbatim; other levels get no such section.
+      assert.equal(got.maxTokens, 128000);
+      const [system] = got.system;
+      assert.equal(got.system.length, 1);
+      assert.ok(system!.endsWith(`\n\n${SYSTEM}`), system);
+      if (effort === "xhigh" || effort === "max") {
+        const section = /<output_limit>\n([\s\S]*?)\n<\/output_limit>/.exec(system!)?.[1];
+        assert.ok(section, system);
+        assert.equal(section, outputLimitNote({ limit: got.maxTokens as number, headroom: 16_384, reasoningCeiling: (got.maxTokens as number) - 16_384 }));
+        assert.match(section!, /about 128,000 output tokens[\s\S]*at least 16,384 of those tokens[\s\S]*under about 111,616 tokens/);
+      } else {
+        assert.doesNotMatch(system!, /<output_limit>/);
+      }
     });
   }
 

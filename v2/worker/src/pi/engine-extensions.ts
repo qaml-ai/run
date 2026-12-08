@@ -22,6 +22,7 @@ import { sendsInstructionsVerbatim, systemPromptExtension } from "./agent-change
 import { createCamelFsExecutionEnv, createCloudflareImageProcessor, prewarmCamelFsVm, prewarmIdleTimeoutS, type CamelFsExecutionEnvOptions } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
 import { createCamelRunLengthGuardExtension } from "./length-guard.ts";
+import { outputHeadroomExtension } from "./output-headroom.ts";
 import { createCamelRunOutputGraderExtension, normalizeOutputSchemaRetries } from "./output-grader.ts";
 import { createCamelRunOutcomeGraderExtension, type OutcomeEvaluation } from "./outcome-grader.ts";
 import { readRunOutcome, recordOutcomeEvaluation } from "./run-outcome.ts";
@@ -1042,6 +1043,11 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   }
   if (!snap.extension("camelrun-codemode-attach-output")) {
     t.registry.install(createCodemodeAttachOutputExtension({ store: codemodeAttachmentStore }));
+  }
+  // The output limit and the answer headroom under it, for an adaptive-thinking Claude model at xhigh or max
+  // (output-headroom.ts). Facade agents get it too: camelRun, not their system prompt, sets the request's max_tokens.
+  if (!snap.extension("camelrun-output-headroom")) {
+    t.registry.install(outputHeadroomExtension((ref) => t.currentModels?.getModel(ref.provider, ref.modelId)));
   }
   // Last, so a facade agent's verbatim system prompt keeps the place pi gives `instructions`: after every other section.
   if (!snap.extension("camelrun-system-prompt")) {

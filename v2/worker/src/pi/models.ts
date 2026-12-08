@@ -103,7 +103,7 @@ import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts
 import { assertMockModelAllowed, isProductionRuntime } from "../lib/runtime-env.ts";
 import { readStoredPiImage } from "./image-storage.ts";
 import { createMockProvider } from "./mock-provider.ts";
-import { continuationReasoning } from "./length-guard.ts";
+import { continuationReasoning, withoutContinuedLengthStops } from "./length-guard.ts";
 
 function tenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
@@ -1461,9 +1461,17 @@ export function wrapStreamsWithOverrides(
     return out;
   };
 
+  // A response the length guard continued (thinking only, stopped at max_tokens) is never sent upstream again: it holds
+  // nothing usable, up to max_tokens of input, and replayed under the continuation it was refused (length-guard.ts).
+  const withoutLengthStops = (context: TranscriptContext): TranscriptContext => {
+    const messages = withoutContinuedLengthStops(context.messages);
+    return messages === context.messages ? context : ({ ...context, messages: [...messages] } as TranscriptContext);
+  };
+
   return {
-    stream: (model, context, options) => runWithPoisonedImageRetry("stream", model, context, options),
-    streamSimple: (model, context, options) => {
+    stream: (model, context, options) => runWithPoisonedImageRetry("stream", model, withoutLengthStops(context), options),
+    streamSimple: (model, rawContext, options) => {
+      const context = withoutLengthStops(rawContext);
       // A request answering an output limit continuation thinks less, to leave room under max_tokens (length-guard.ts).
       const reasoning = continuationReasoning(context.messages, options?.reasoning);
       return runWithPoisonedImageRetry(
