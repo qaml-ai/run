@@ -13,6 +13,7 @@ import {
 } from "../web/lib/account-email";
 import { ForgotPasswordPage, forgotProblem } from "../web/pages/forgot-password";
 import { linkStatusOf, passwordProblem, ResetPasswordPage } from "../web/pages/reset-password";
+import { PasswordForm } from "../web/pages/password-sign-in";
 import { SignIn } from "../web/pages/sign-in";
 import { VerifyEmailPage } from "../web/pages/verify-email";
 
@@ -767,16 +768,51 @@ describe("forgot password", () => {
     serve({ "/console/auth/methods": methods(false) });
     render(<SignIn onSignedIn={() => {}} />);
     await screen.findByLabelText("Email");
-    expect(screen.queryByRole("button", { name: "Forgot password?" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Forgot password?" })).toBeNull();
     cleanup();
 
     serve({ "/console/auth/methods": methods(true) });
     render(<SignIn onSignedIn={() => {}} />);
     fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "maya@example.com" } });
     expect(screen.getByLabelText("Password")).toBeTruthy();
-    fireEvent.click(await screen.findByRole("button", { name: "Forgot password?" }));
+    const link = await screen.findByRole("link", { name: "Forgot password?" });
+    expect(screen.getAllByRole("link", { name: "Forgot password?" })).toHaveLength(1);
+    fireEvent.click(link);
     expect(location.pathname).toBe("/console/forgot-password");
     expect(takeCarriedEmail()).toBe("maya@example.com");
+  });
+
+  it("from an invite's sign-in, opens the reset with the invited address and the invite as next", async () => {
+    const token = "inv_Q2x";
+    const next = `/console/invite/${token}`;
+    render(
+      <PasswordForm
+        onSignedIn={() => {}}
+        defaultEmail="maya@example.com"
+        lockEmail
+        teamInvite={token}
+        forgotPasswordHref={`/console/forgot-password?next=${encodeURIComponent(next)}`}
+      />,
+    );
+    // One "Forgot password?" on the form, even where the server can send resets.
+    expect(screen.getAllByRole("link", { name: "Forgot password?" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("link", { name: "Forgot password?" }));
+    expect(location.pathname).toBe("/console/forgot-password");
+    expect(new URLSearchParams(location.search).get("next")).toBe(next);
+    expect(takeCarriedEmail()).toBe("maya@example.com");
+
+    // The forgot page sends that next, so the reset email and the reset return to the invite.
+    const fetchMock = serve({
+      "/console/auth/methods": methods(true),
+      "/console/auth/password/forgot": () => json({ ok: true }, 202),
+    });
+    carryEmail("maya@example.com");
+    cleanup();
+    render(<ForgotPasswordPage />);
+    await screen.findByLabelText("Email");
+    fireEvent.click(screen.getByRole("button", { name: "Send reset link" }));
+    await screen.findByRole("heading", { name: "Check your email" });
+    expect(bodyOf(fetchMock, "/console/auth/password/forgot")).toEqual([{ email: "maya@example.com", next }]);
   });
 
   it("asks for a reset and answers the same either way", async () => {
