@@ -116,7 +116,9 @@ import {
   saveOutcome,
   type OutcomeDoc,
 } from "./outcomes.ts";
-import { environmentWorkspace, sessionWorkspace } from "./workspace.ts";
+import { environmentWorkspace, metadataIdleTimeout, sessionWorkspace } from "./workspace.ts";
+import { normalizeVmIdleTimeout } from "../../lib/vm-idle.ts";
+import { deploymentVmSize } from "../../lib/vm-size.ts";
 import { mountSkillRoutes, resolveSkillRefs, type SkillDeps } from "./skills.ts";
 import { getSkillStore } from "../../skills.ts";
 import {
@@ -2801,6 +2803,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       updated_at: now,
     };
     environmentWorkspace(environment.metadata); // validates camelrun.workspace / camelrun.read_only_paths
+    metadataIdleTimeout(environment.metadata, "environment"); // validates camelrun.idle_timeout_seconds
     await cma.tenant.compatPut(NS_ENV, environment.id, { environment });
     await hook(cma, "environment.created", environment.id);
     prebuildEnvironment(cma, environment);
@@ -2825,6 +2828,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     if (body.config !== undefined && body.config !== null) next.config = normalizeEnvConfig(body.config);
     if (body.metadata !== undefined) next.metadata = normalizeMetadata(body.metadata, env.metadata as Record<string, string>);
     environmentWorkspace(next.metadata);
+    metadataIdleTimeout(next.metadata, "environment");
     await cma.tenant.compatPut(NS_ENV, env.id as string, { environment: next });
     // Only an update that changed a field is an `environment.updated`, as at Anthropic.
     if (JSON.stringify({ ...next, updated_at: null }) !== JSON.stringify({ ...env, updated_at: null })) await hook(cma, "environment.updated", env.id as string);
@@ -2968,6 +2972,16 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     assertResourcesWritable(workspace, resourceInputs);
     assertRepositoriesWritable(workspace, githubInputs);
     const sandbox = policy.sandbox;
+    // The sandbox's idle window: the session's own metadata, else its environment's (`workspace.ts`).
+    const idleTimeoutSeconds = metadataIdleTimeout(body.metadata, "session") ?? metadataIdleTimeout(env?.metadata, "environment");
+    if (idleTimeoutSeconds !== undefined) {
+      // Checked before anything exists, at the size the session's sandbox runs at (the deployment's default).
+      try {
+        normalizeVmIdleTimeout(idleTimeoutSeconds, deploymentVmSize(cma.env), "metadata.camelrun.idle_timeout_seconds");
+      } catch (err) {
+        throw invalid(err instanceof Error ? err.message : String(err));
+      }
+    }
     // Every thread's web tools are bound by the environment's allowed hosts, the rostered agents' included.
     if (network) for (const r of rostered) assertWebDomainsWithinHosts(r, network.allowedHosts);
     // Each skill reference becomes a camelRun skill slug now: a pinned version's own slug, `latest` the newest one.
@@ -2986,7 +3000,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       ...camelConfigFor(snapshot, { model: route, skills: skillSlugs }),
       ...(network ? { network } : {}),
       ...(workspace ? { workspace } : {}),
-      ...(sandbox ? { sandbox } : {}),
+      ...(sandbox || idleTimeoutSeconds ? { sandbox: { ...sandbox, ...(idleTimeoutSeconds ? { idleTimeoutSeconds } : {}) } } : {}),
       ...(memoryStores.length > 0 ? { memoryStores } : {}),
     };
     // A model this account cannot pay for (no cash, not the starter credit's model, no key of its own) is refused now,

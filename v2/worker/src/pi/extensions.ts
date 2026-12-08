@@ -2417,6 +2417,8 @@ export function createCamelRunDelegateExtension(
       webTools,
       workspace,
       instanceType: config.instanceType ?? null,
+      // A child's VM idles as long as its parent's does.
+      vmIdleTimeoutS: config.vmIdleTimeoutS ?? null,
       egressSecrets: config.egressSecrets?.length ? config.egressSecrets : null,
       skills: defCfg?.skills ?? config.skills,
       compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,

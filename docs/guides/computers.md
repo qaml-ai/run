@@ -14,8 +14,10 @@ which is the agent's camelFS repository. This page says what that workspace is; 
   `/workspace`. A command's changes to `/workspace` are committed to the branch. `/tmp` is scratch inside the
   container and is never kept. A command times out after 60 seconds unless the call asks for longer (at most 1,170
   seconds).
-- **Lifetime**: the container starts on the first command and stops when idle (`CAMELFS_VM_IDLE_TIMEOUT_S`, 60
-  seconds by default). The files stay in the repository; processes and `/tmp` do not.
+- **Lifetime**: the container starts on the first command and stops when idle: 60 seconds after the last command for
+  new and unfunded accounts, 300 seconds for funded accounts, or the agent's own `sandbox.idleTimeoutSeconds` (60 to
+  540 seconds at the default size). The files stay in the repository; processes and `/tmp` do not. Idle time is not
+  billed.
 - **Code**: the `codemode` builtin runs JavaScript in a separate sandbox Worker, not in the container; with `files` its
   scripts have `fs.readFile`, `fs.writeFile` and `fs.readdir` on the workspace.
 

@@ -515,6 +515,11 @@ export interface AgentConfig {
    */
   instanceType?: VmSize;
   /**
+   * The workspace VM's idle window in seconds (`sandbox.idleTimeoutSeconds` on the API, lib/vm-idle.ts): how long a VM
+   * stays up after a command. Absent: the deployment's default for the account (60 s new and unfunded, 300 s funded).
+   */
+  vmIdleTimeoutS?: number;
+  /**
    * `environment_variable` vault credentials of the facades (`lib/egress-secrets.ts`): each is a placeholder in the
    * sandbox's environment, replaced by the egress gateway on requests to the credential's allowed hosts. Set only by
    * the facades (never the public `/v2` input); no secret.
@@ -565,10 +570,11 @@ export interface AgentUpsertInput {
   /** `{ readOnly?: boolean, readOnlyPaths?: string[], sessionDir?: boolean, memoryDir?: boolean }`; `null` makes the workspace writable again. */
   workspace?: WorkspaceAccess | null;
   /**
-   * `{ packages?, setup?, env?, files?, instanceType? }`: the environment and the VM's instance type (lib/vm-size.ts),
-   * replaced together; `null` returns to the bare image at the default instance type.
+   * `{ packages?, setup?, env?, files?, instanceType?, idleTimeoutSeconds? }`: the environment, the VM's instance type
+   * (lib/vm-size.ts) and its idle window (lib/vm-idle.ts), replaced together; `null` returns to the bare image at the
+   * default instance type and idle window.
    */
-  sandbox?: (SandboxEnvironment & { instanceType?: VmSize | null }) | null;
+  sandbox?: (SandboxEnvironment & { instanceType?: VmSize | null; idleTimeoutSeconds?: number | null }) | null;
   /** See `AgentConfig.delegateRoster`; `null` clears it. */
   delegateRoster?: DelegateRoster | null;
   /** Optional first run prompt to create + start an agent in a single HTTP request. */

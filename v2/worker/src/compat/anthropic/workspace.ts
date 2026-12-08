@@ -56,3 +56,21 @@ export function sessionWorkspace(environment: Json | null, sessionDirSupported: 
   if (sessionDirSupported) access.sessionDir = true;
   return hasWorkspacePolicy(access) ? access : undefined;
 }
+
+/**
+ * `metadata["camelrun.idle_timeout_seconds"]`: how long the session's sandbox stays up after a command, in seconds
+ * (camelRun's `sandbox.idleTimeoutSeconds`, lib/vm-idle.ts: 60 to 540 at the default size). On an environment it
+ * applies to every new session in it; on a session's own metadata at creation it wins over the environment's. Read
+ * when a session is created; the core upsert checks the bounds (`invalid_idle_timeout`).
+ */
+export const IDLE_TIMEOUT_KEY = "camelrun.idle_timeout_seconds";
+
+/** The idle window `metadata` asks for (undefined: none). Throws `invalid_request_error` on a value that is not a whole number. */
+export function metadataIdleTimeout(metadata: unknown, where: "environment" | "session"): number | undefined {
+  const md = (metadata && typeof metadata === "object" ? metadata : {}) as Record<string, unknown>;
+  const raw = md[IDLE_TIMEOUT_KEY];
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  const n = typeof raw === "number" ? raw : typeof raw === "string" && /^\d{1,6}$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
+  if (!Number.isInteger(n) || n <= 0) throw invalid(`${where} metadata.${IDLE_TIMEOUT_KEY} must be a whole number of seconds`);
+  return n;
+}

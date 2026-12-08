@@ -1,6 +1,7 @@
 /**
  * An agent's policy fields: `builtinTools`, `approvalRequired`, `network`, `webTools`, `workspace` and `sandbox` (its environment,
- * and `sandbox.instanceType`, the VM's size, held apart as `instanceType`).
+ * `sandbox.instanceType`, the VM's size, held apart as `instanceType`, and `sandbox.idleTimeoutSeconds`, the VM's idle
+ * window, held apart as `vmIdleTimeoutS`).
  *
  * An agent can be made from several layers of config: a definition, then a channel's config or an import's, then the
  * request. Every way of making an agent resolves these fields here, once, before its object is initialized, and uses
@@ -10,7 +11,8 @@
 import { ApiError, type AgentHistoryStoreBinding, type AgentMemoryStoreBinding, type AgentUpsertInput, type Env } from "../types.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "./network-policy.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "./sandbox-env.ts";
-import { isVmSize, normalizeInstanceType, VM_SIZES, type VmSize } from "./vm-size.ts";
+import { normalizeVmIdleTimeout } from "./vm-idle.ts";
+import { effectiveVmSize, isVmSize, normalizeInstanceType, VM_SIZES, type VmSize } from "./vm-size.ts";
 import { normalizeWebTools, type WebToolsPolicy } from "./web-tool-policy.ts";
 import { normalizeWorkspaceAccess, type WorkspaceAccess } from "./workspace-access.ts";
 
@@ -23,20 +25,33 @@ export interface AgentPolicy {
   sandbox?: SandboxEnvironment | null;
   /** `sandbox.instanceType`: null is the deployment's default (stored as none). Set whenever `sandbox` is. */
   instanceType?: VmSize | null;
+  /** `sandbox.idleTimeoutSeconds` (lib/vm-idle.ts): null is the deployment's default (stored as none). Set whenever `sandbox` is. */
+  vmIdleTimeoutS?: number | null;
 }
 
 /**
- * Splits a request's `sandbox` into its environment (`packages`, `setup`, `env`, `files`) and its `instanceType`. The
- * two are one object on the API, but only the environment is built and snapshotted: an environment's snapshot serves
- * every size. `sandbox` replaces both: one that names no `instanceType` returns to the default, `null` clears both.
+ * Splits a request's `sandbox` into its environment (`packages`, `setup`, `env`, `files`), its `instanceType` and its
+ * `idleTimeoutSeconds` (unvalidated here: its bounds depend on the size, `normalizeVmIdleTimeout`). They are one object
+ * on the API, but only the environment is built and snapshotted: an environment's snapshot serves every size and idle
+ * window. `sandbox` replaces them all: one that names no `instanceType` or `idleTimeoutSeconds` returns that one to the
+ * default, `null` clears every one.
  */
-export function splitSandboxInput(raw: unknown, field = "sandbox"): { environment: unknown; instanceType: VmSize | null } {
-  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) return { environment: raw ?? null, instanceType: null };
-  const { instanceType, ...environment } = raw as Record<string, unknown>;
+export function splitSandboxInput(
+  raw: unknown,
+  field = "sandbox",
+): { environment: unknown; instanceType: VmSize | null; idleTimeoutSeconds: unknown } {
+  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) {
+    return { environment: raw ?? null, instanceType: null, idleTimeoutSeconds: null };
+  }
+  const { instanceType, idleTimeoutSeconds, ...environment } = raw as Record<string, unknown>;
   if (instanceType !== undefined && instanceType !== null && !isVmSize(instanceType)) {
     throw new ApiError(400, "invalid_instance_type", `\`${field}.instanceType\` must be one of ${VM_SIZES.join(", ")}, or null for the default`);
   }
-  return { environment: Object.keys(environment).length ? environment : null, instanceType: (instanceType as VmSize | null | undefined) ?? null };
+  return {
+    environment: Object.keys(environment).length ? environment : null,
+    instanceType: (instanceType as VmSize | null | undefined) ?? null,
+    idleTimeoutSeconds: idleTimeoutSeconds ?? null,
+  };
 }
 
 /**
@@ -93,12 +108,15 @@ export function resolveAgentPolicy(env: InstanceTypeEnv, ...layers: Array<Partia
     if (layer.webTools !== undefined) out.webTools = normalizeWebTools(layer.webTools);
     if (layer.workspace !== undefined) out.workspace = layer.workspace === null ? null : normalizeWorkspaceAccess(layer.workspace);
     if (layer.sandbox !== undefined) {
-      const { environment, instanceType } = splitSandboxInput(layer.sandbox);
+      const { environment, instanceType, idleTimeoutSeconds } = splitSandboxInput(layer.sandbox);
       out.sandbox = normalizeSandboxEnvironment(environment);
       out.instanceType = instanceType;
+      out.vmIdleTimeoutS = idleTimeoutSeconds as number | null;
     }
   }
   if (out.instanceType) out.instanceType = normalizeInstanceType(out.instanceType, env);
+  // Validated against the size the agent's VMs will run at: a bigger size costs more per idle second, so idles less.
+  if (out.vmIdleTimeoutS !== undefined) out.vmIdleTimeoutS = normalizeVmIdleTimeout(out.vmIdleTimeoutS, effectiveVmSize(out.instanceType, env));
   return out;
 }
 

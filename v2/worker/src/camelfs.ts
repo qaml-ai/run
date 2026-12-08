@@ -140,6 +140,11 @@ export interface CamelFsVmExecRequest {
   envKey?: string;
   /** `vmSizeKey` of the size the caller runs at ("" or absent: the deployment's); another answers 410 `vm_stopped`. */
   sizeKey?: string;
+  /**
+   * The agent's idle window (`sandbox.idleTimeoutSeconds`, lib/vm-idle.ts): raises the running VM's (never lowers it),
+   * so a longer setting applies to a VM the agent already holds.
+   */
+  requestedIdleTimeoutS?: number;
   commit?: {
     author?: string;
     message?: string;
@@ -148,6 +153,11 @@ export interface CamelFsVmExecRequest {
 }
 
 export interface CamelFsVmExecResult {
+  /**
+   * The VM's lease after the command (the lineage extends it by the command's timeout, a grace and the VM's idle
+   * window); the agent keeps its cached VM session until then. Absent from a lineage before it.
+   */
+  leaseExpiresAt?: number;
   execId: string;
   exitCode: number;
   stdout: string;
@@ -722,6 +732,8 @@ export class CamelFsClient {
     size?: VmSize;
     /** Vault environment variables, substituted by the egress gateway (`lib/egress-secrets.ts`): native Cloudflare only. */
     egressSecrets?: EgressSecretBinding[];
+    /** The agent's idle window (`sandbox.idleTimeoutSeconds`, lib/vm-idle.ts); absent: the deployment's default for the account. */
+    requestedIdleTimeoutS?: number;
   }): Promise<CamelFsVmInfo> {
     if (req.network || req.egressSecrets?.length) this.assertCanLimitNetwork();
     if (req.size && (!this.nativeCloudflare || !vmSizesSupported(this.env))) {

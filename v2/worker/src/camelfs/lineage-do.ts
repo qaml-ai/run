@@ -37,6 +37,7 @@ import { normalizeNetworkPolicy, type NetworkPolicy } from "../lib/network-polic
 import { egressSecretsShellEnv, normalizeEgressSecrets, vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { effectiveVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
+import { clampVmIdleTimeoutS, VM_IDLE_TIMEOUT_HARD_MAX_S } from "../lib/vm-idle.ts";
 import { logEvent } from "../lib/reliable.ts";
 import {
   accessFromKey,
@@ -230,6 +231,8 @@ export interface CamelFsVmRow {
   billedMs: number;
   /** The instance type its container started at ("": a VM booted before sizes). */
   sizeKey: string;
+  /** Idle seconds after a command (the agent's `sandbox.idleTimeoutSeconds` or the account's default; 0: before the column). */
+  activeIdleTimeoutS: number;
 }
 
 interface ContainerExecResponse {
@@ -274,6 +277,11 @@ export interface BootVmInput {
    * nothing uses it; its first command raises its timeout to this one. Timeouts only grow while a VM runs.
    */
   activeIdleTimeoutS?: number;
+  /**
+   * The agent's own idle window (`sandbox.idleTimeoutSeconds`, lib/vm-idle.ts), which replaces the deployment's
+   * default for the account (activeIdleTimeoutFor). Clamped to the bounds for the VM's size.
+   */
+  requestedIdleTimeoutS?: number;
   leaseS?: number;
   env?: Record<string, string>;
   /** Egress limits for the VM's container (absent: unrestricted). A running VM under another policy is replaced. */
@@ -435,21 +443,31 @@ export interface CamelFsLineageStorageStats {
  *   FROM camelrun_runs_prod WHERE blob1 = 'vm_boot' AND timestamp > NOW() - INTERVAL '1' DAY GROUP BY result
  */
 /**
- * Idle seconds a VM that ran a command stays up for an account whose VM time no abuse quota counts (funded, staff or
- * operator accounts): `CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S`, 300 by default, so its next run within five minutes finds it
- * running. New and unfunded accounts keep the request's (`CAMELFS_VM_IDLE_TIMEOUT_S`, 60): their idle time counts toward
- * their daily VM minutes. Never below the request's. Costs the platform up to $0.0038 per idle period at standard-2.
+ * Idle seconds a VM stays up after a command.
+ *
+ * - The agent's own window (`sandbox.idleTimeoutSeconds`, `requested.agentS`), when it set one: for every account,
+ *   clamped to the bounds for the VM's size (lib/vm-idle.ts: 60 s to 540 s, less at sizes whose idle second costs
+ *   more). A new or unfunded account's idle seconds count toward its daily VM minutes, as the rest of its VM time does.
+ * - Otherwise, for an account whose VM time no abuse quota counts (funded, staff or operator accounts):
+ *   `CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S`, 300 by default, so its next run within five minutes finds it running.
+ * - Otherwise the request's (`CAMELFS_VM_IDLE_TIMEOUT_S`, 60): a new or unfunded account's idle time counts toward its
+ *   daily VM minutes.
+ *
+ * Never below the request's base timeout (a VM's timeout only grows while it runs). Idle time is the platform's cost:
+ * $0.00001584 a second at standard-2 (memory and disk; Cloudflare bills vCPU on active use only).
  */
 export function activeIdleTimeoutFor(
   env: Pick<Env, "CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S">,
   requested: number,
   // An admission from a TenantDO before this field (deferred updates) counts as counted: the short timeout.
   admission: { vmTimeCounted?: boolean } | void | undefined,
+  agent?: { agentS?: number; size: VmSize },
 ): number {
+  if (agent?.agentS && agent.agentS > 0) return Math.max(requested, clampVmIdleTimeoutS(agent.agentS, agent.size));
   if (!admission || admission.vmTimeCounted !== false) return requested;
   const n = Number(env.CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S ?? 300);
   const long = Number.isFinite(n) && n > 0 ? Math.floor(n) : 300;
-  return Math.max(requested, Math.min(long, 540));
+  return Math.max(requested, Math.min(long, VM_IDLE_TIMEOUT_HARD_MAX_S));
 }
 
 export const VM_BOOT_PHASES = [
@@ -2694,7 +2712,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         const alive = await this.probeVmSession(existing.vm_id);
         if (alive) {
           const reuseAdmission = await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(existing.vm_id,meta.lineage);
-          const reuseActiveIdleS = activeIdleTimeoutFor(this.env, activeIdleTimeoutS, reuseAdmission);
+          const reuseActiveIdleS = activeIdleTimeoutFor(this.env, activeIdleTimeoutS, reuseAdmission, {
+            agentS: req.requestedIdleTimeoutS,
+            size: isVmSize(existing.size_key) ? existing.size_key : effective,
+          });
           const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
           this.sql.exec(
             `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ?,
@@ -2878,7 +2899,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       throw err;
     }
 
-    const bootActiveIdleS = activeIdleTimeoutFor(this.env, activeIdleTimeoutS, admitted.status === "fulfilled" ? admitted.value : undefined);
+    const bootActiveIdleS = activeIdleTimeoutFor(this.env, activeIdleTimeoutS, admitted.status === "fulfilled" ? admitted.value : undefined, {
+      agentS: req.requestedIdleTimeoutS,
+      size: effective,
+    });
     this.sql.exec(
       `INSERT INTO vms (
          vm_id, ref, holder, lease_epoch, state, head_commit, vcpus, memory_mib,
@@ -3246,7 +3270,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     this.beginExec(vmId);
     try {
-      return { ...(await this.execVmLocked(vm, execId, req)), serverMs: Date.now() - calledAt };
+      const result = await this.execVmLocked(vm, execId, req);
+      // The lease the command extended, so the agent keeps its VM session (and does not stop the VM) until then.
+      const leaseExpiresAt = this.getVmRow(vmId)?.lease_expires_at;
+      return { ...result, ...(leaseExpiresAt ? { leaseExpiresAt } : {}), serverMs: Date.now() - calledAt };
     } finally {
       this.endExec(vmId);
       // Re-arm the reaper now that this VM counts as idle again (the alarm skips active execs).
@@ -3262,19 +3289,31 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     // ref leases must outlive it. Otherwise the idle reaper (60 s default) SIGKILLs anything longer.
     // busy_until is the durable form of activeExecs: a reaper on a fresh isolate honours it too.
     const keepAliveUntil = startedAt + timeoutS * 1000 + EXEC_LEASE_GRACE_MS;
+    // The agent's own idle window raises a VM it already holds (activeIdleTimeoutFor; never lowers it).
+    let requestedIdleS = 0;
+    if (req.requestedIdleTimeoutS && req.requestedIdleTimeoutS > 0) {
+      const size = isVmSize(vm.size_key) ? vm.size_key : effectiveVmSize(null, this.env);
+      requestedIdleS = clampVmIdleTimeoutS(req.requestedIdleTimeoutS, size);
+      this.sql.exec(`UPDATE vms SET active_idle_timeout_s = MAX(active_idle_timeout_s, ?) WHERE vm_id = ?`, requestedIdleS, vmId);
+    }
+    // The leases outlive the command by the VM's idle window, so the reaper stops an idle VM at its idle timeout, not
+    // at its lease: a lease ran 600 s from the VM's boot or reuse, so past that a VM with a 300 s or 540 s window was
+    // stopped about 180 s (timeout + grace) after its last command (idle-window experiment, 2026-12-08).
+    const idleS = Math.max(vm.idle_timeout_s, vm.active_idle_timeout_s ?? 0, requestedIdleS);
+    const leaseUntil = keepAliveUntil + idleS * 1000;
     // A command ran: a prewarmed VM's short idle timeout becomes the active one (activeIdleTimeoutS).
     this.sql.exec(
       `UPDATE vms SET last_active_at = ?, lease_expires_at = MAX(lease_expires_at, ?), busy_until = MAX(busy_until, ?),
          idle_timeout_s = MAX(idle_timeout_s, active_idle_timeout_s)
        WHERE vm_id = ?`,
       startedAt,
-      keepAliveUntil,
+      leaseUntil,
       keepAliveUntil,
       vmId,
     );
     this.sql.exec(
       `UPDATE refs SET lease_expires_at = MAX(lease_expires_at, ?) WHERE name = ? AND lease_holder = ? AND lease_epoch = ?`,
-      keepAliveUntil,
+      leaseUntil,
       vm.ref,
       vm.holder,
       vm.lease_epoch,
@@ -4433,6 +4472,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       busyUntil: vm.busy_until ?? 0,
       billedMs: vm.billed_ms ?? 0,
       sizeKey: vm.size_key ?? "",
+      activeIdleTimeoutS: vm.active_idle_timeout_s ?? 0,
     }));
   }
 

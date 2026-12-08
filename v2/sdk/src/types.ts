@@ -224,9 +224,11 @@ export interface AgentConfig {
   workspace?: WorkspaceAccess | null;
   /**
    * Packages and setup commands installed once as the sandbox user (every VM boots from the result), and the VM's
-   * `instanceType`. Replaced as a whole; `null` clears it (the bare image at the default instance type).
+   * `instanceType` and `idleTimeoutSeconds` (how long a VM stays up after a command: 60-540 s at `standard-2`, less at
+   * larger sizes; absent: the account's default). Replaced as a whole; `null` clears it (the bare image at the default
+   * instance type and idle window).
    */
-  sandbox?: (SandboxEnvironment & { instanceType?: SandboxInstanceType | null }) | null;
+  sandbox?: (SandboxEnvironment & { instanceType?: SandboxInstanceType | null; idleTimeoutSeconds?: number | null }) | null;
 }
 /**
  * A workspace VM size (see API_V2.md, `sandbox.instanceType`): `standard-2` (the default: 1 vCPU, 6 GiB, 12 GB),
@@ -380,8 +382,11 @@ export interface AgentSummary {
   browser?: BrowserConfig;
   search?: SearchConfig;
   workspace?: WorkspaceAccess;
-  /** The environment, if any, and the instance type the agent's VMs start at (always present on a single-agent read). */
-  sandbox?: SandboxEnvironment & { instanceType?: SandboxInstanceType };
+  /**
+   * The environment, if any, and the instance type the agent's VMs start at (always present on a single-agent read),
+   * and the idle window the agent set (absent: the account's default).
+   */
+  sandbox?: SandboxEnvironment & { instanceType?: SandboxInstanceType; idleTimeoutSeconds?: number };
   sandboxStatus?: SandboxEnvStatus;
   status?: "idle" | "running" | (string & {});
   activeRunId?: string | null;
