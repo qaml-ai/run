@@ -11,10 +11,10 @@ async function data(res: Response, expected = 200) {
   return value;
 }
 
-function assertOnlySessionExpiries(res: Response, inviteSignup = false) {
+function assertPendingSignupCookies(res: Response) {
   const all = res.headers.getSetCookie();
-  if (inviteSignup) assert.equal(all.filter(cookie => cookie.startsWith("cr_invite_signup=v2.")).length, 1);
-  const cookies = inviteSignup ? all.filter(cookie => !cookie.startsWith("cr_invite_signup=v2.")) : all;
+  assert.equal(all.filter(cookie => cookie.startsWith("cr_signup=v2.")).length, 1);
+  const cookies = all.filter(cookie => !cookie.startsWith("cr_signup=v2."));
   assert.ok(cookies.every(cookie => cookie.startsWith("cr_console=;") && cookie.split("; ").includes("Max-Age=0")));
   assert.deepEqual(cookies.map(cookie => /; Path=([^;]+)/.exec(cookie)?.[1]).sort(), ["/", "/console"]);
 }
@@ -57,13 +57,13 @@ test("team invite onboarding through ingress, with signup protections enabled", 
   await data(await guest.password("password", "owner@example.org"));
   assert.equal((await data(await guest.call("/console/v2/me"))).accountId, founderId);
   const signup = await guest.password("signup", "guest@example.org", { teamInvite: invited.token });
-  assertOnlySessionExpiries(signup, true);
+  assertPendingSignupCookies(signup);
   assert.deepEqual(await data(signup, 201), { next, pendingVerification: true });
   assert.equal((await data(await guest.call(invitePath))).signedIn, null);
   assert.equal((await guest.call("/console/v2/me")).status, 401);
   await data(await guest.password("password", "owner@example.org"));
   const signin = await guest.password("password", "guest@example.org");
-  assertOnlySessionExpiries(signin);
+  assertPendingSignupCookies(signin);
   assert.equal((await guest.call("/console/v2/me")).status, 401);
   const refusal = await data(signin, 403);
   assert.equal(refusal.error.code, "team_invite_email_unverified");

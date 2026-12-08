@@ -517,6 +517,67 @@ describe("verify email page, for an invite signup opened in another browser", ()
   });
 });
 
+describe("verify email page, for a password signup opened in a browser that isn't signed in to it", () => {
+  const signInRequired = { status: "sign_in_required", email: "maya@example.com", signedIn: false, sameAccount: false };
+  let tokens = 0;
+
+  it("asks for the password before verifying, says why, and names no team", async () => {
+    const token = `tok-verify-${++tokens}`;
+    const fetchMock = serve({
+      "/console/auth/email/verify": init => {
+        const body = JSON.parse(String(init?.body));
+        if (!body.password) return json(signInRequired);
+        if (body.password !== "correct horse battery") return json({ error: { code: "unauthorized", message: "Wrong password" } }, 401);
+        return json({ status: "verified", email: "maya@example.com", signedIn: false, sameAccount: false });
+      },
+    });
+    render(<VerifyEmailPage token={token} />);
+    expect(await screen.findByRole("heading", { name: "Verify your email" })).toBeTruthy();
+    expect(screen.getByText(/^For$/).textContent).toBe("For maya@example.com");
+    expect(screen.getByText(/^You opened this link/).textContent).toBe(
+      "You opened this link in a browser that isn't signed in to this account, so enter your password to confirm it's you.",
+    );
+    expect(screen.queryByText(/join/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Sign in and join" })).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "wrong password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Verify email" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("That password isn't right.");
+
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct horse battery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Verify email" }));
+    expect(await screen.findByRole("heading", { name: "Email verified" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(bodyOf(fetchMock, "/console/auth/email/verify")).toEqual([
+      { token }, { token, password: "wrong password" }, { token, password: "correct horse battery" },
+    ]);
+  });
+
+  it("offers a reset to an owner who never chose the password, which verifies too", async () => {
+    serve({ "/console/auth/email/verify": () => json(signInRequired) });
+    render(<VerifyEmailPage token={`tok-verify-${++tokens}`} />);
+    expect((await screen.findByText(/^Never chose a password\?/)).textContent)
+      .toBe("Never chose a password? Set one by email. That verifies your email too.");
+    fireEvent.click(screen.getByRole("button", { name: "Forgot password?" }));
+    expect(location.pathname).toBe("/console/forgot-password");
+    expect(takeCarriedEmail()).toBe("maya@example.com");
+    history.replaceState(null, "", "/console/");
+  });
+
+  it("says the server failed without blaming the password", async () => {
+    serve({
+      "/console/auth/email/verify": init => JSON.parse(String(init?.body)).password
+        ? json({ error: { code: "account_email_unavailable", message: "Unavailable" } }, 503)
+        : json(signInRequired),
+    });
+    render(<VerifyEmailPage token={`tok-verify-${++tokens}`} />);
+    fireEvent.change(await screen.findByLabelText("Password"), { target: { value: "correct horse battery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Verify email" }));
+    expect(await screen.findByText("Not verified")).toBeTruthy();
+    expect(screen.getByText("Something went wrong on our side. Try again.")).toBeTruthy();
+  });
+});
+
 describe("verify email page, signed out with a link that no longer works", () => {
   const methods = (siteKey: string | null = null) =>
     () => json({ github: true, google: true, password: true, signup: true, passwordReset: true, turnstile_site_key: siteKey });

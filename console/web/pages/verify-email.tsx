@@ -20,10 +20,11 @@ import { navigate } from "@/lib/router";
  * it, so link scanners can't), then says what happened, signed in or not. Works without a session.
  *
  * A password signup through a team invite has no session until this link: verifying joins the team and signs them in
- * (`joined`), or says why the invite didn't go through (`inviteError`). Opened in a browser that didn't sign up, the
- * link alone does nothing (`sign_in_required`): the account's password joins, and "Forgot password?" is the way on
- * for an owner whose address someone else signed up with. Signed out with an expired or replaced link, a new one goes
- * to the link's address, behind the Turnstile check.
+ * (`joined`), or says why the invite didn't go through (`inviteError`). Opened in a browser that didn't sign up and
+ * isn't signed in to the account, any password signup's link alone does nothing (`sign_in_required`): the account's
+ * password verifies (and joins), and "Forgot password?" is the way on for an owner whose address someone else signed
+ * up with. Signed out with an expired or replaced link, a new one goes to the link's address, behind the Turnstile
+ * check.
  */
 
 /**
@@ -157,7 +158,7 @@ function VerifyResult({ token, answer, onAnswer, onRetry }: {
   const invited = !!answer.invite;
 
   if (status === "sign_in_required") {
-    return <SignInToJoin token={token} email={answer.email} teamName={answer.invite?.teamName} onAnswer={onAnswer} />;
+    return <SignInToVerify token={token} email={answer.email} invited={invited} teamName={answer.invite?.teamName} onAnswer={onAnswer} />;
   }
   // After the password step (or "Try again") the address may have been verified on an earlier try.
   const done = status === "verified" || status === "already_verified";
@@ -333,14 +334,17 @@ function Joined({ answer }: { answer: VerifyAnswer }) {
 }
 
 /**
- * A signup through a team invite, opened in a browser that didn't sign up: the link alone neither verifies nor joins,
- * because whoever signed up chose the password, and that may not be the owner of the address. The account's password
- * finishes it here; an owner who never chose one (someone else signed up with their address) resets it instead, which
- * proves the address, replaces the password and joins. Like the reset form: a heading, the address, one field.
+ * A password signup's link, opened in a browser that didn't sign up and isn't signed in to the account: the link alone
+ * neither verifies nor joins, because whoever signed up chose the password, and that may not be the owner of the
+ * address. The account's password finishes it here (and joins, through an invite); an owner who never chose one
+ * (someone else signed up with their address) resets it instead, which proves the address and replaces the password.
+ * Like the reset form: a heading, the address, one field.
  */
-function SignInToJoin({ token, email, teamName, onAnswer }: {
+function SignInToVerify({ token, email, invited, teamName, onAnswer }: {
   token: string;
   email?: string;
+  /** A signup through a team invite: the password also joins the team. */
+  invited: boolean;
   teamName?: string | null;
   onAnswer: (answer: VerifyAnswer) => void;
 }) {
@@ -402,19 +406,20 @@ function SignInToJoin({ token, email, teamName, onAnswer }: {
     <div className="flex flex-col gap-6">
       <div className="flex flex-col items-center gap-2 text-center">
         <div aria-hidden="true" className="bg-card text-foreground mb-2 flex size-10 items-center justify-center border [&_svg]:size-5">
-          <UsersRound />
+          {invited ? <UsersRound /> : <Mail />}
         </div>
         <h1 ref={title} tabIndex={-1} className="text-xl/7 font-semibold tracking-tight text-balance [overflow-wrap:anywhere] outline-none">
-          {`Sign in to join ${together(heading || "your team")}`}
+          {invited ? `Sign in to join ${together(heading || "your team")}` : "Verify your email"}
         </h1>
         {email && <p className="text-muted-foreground text-sm/5 text-pretty">For <Address>{email}</Address></p>}
         <p className="text-muted-foreground text-sm/5 text-pretty">
-          You opened this link in a different browser from the one you signed up in, so enter your password to confirm
-          it's you.
+          {invited
+            ? "You opened this link in a different browser from the one you signed up in, so enter your password to confirm it's you."
+            : "You opened this link in a browser that isn't signed in to this account, so enter your password to confirm it's you."}
         </p>
       </div>
       <form onSubmit={submit} noValidate className="grid gap-4">
-        <ErrorAlert error={error} title="Not signed in" className="mb-0" />
+        <ErrorAlert error={error} title={invited ? "Not signed in" : "Not verified"} className="mb-0" />
         {limited && (
           <Alert role="status">
             <Hourglass />
@@ -452,11 +457,12 @@ function SignInToJoin({ token, email, teamName, onAnswer }: {
         </div>
         <Button size="lg" type="submit" variant={wait.left > 0 ? "outline" : "default"} className="w-full" disabled={busy || wait.left > 0}>
           {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
-          {countdownLabel("Sign in and join", wait.left)}
+          {countdownLabel(invited ? "Sign in and join" : "Verify email", wait.left)}
         </Button>
       </form>
       <p className="text-muted-foreground text-center text-sm/5 text-pretty">
-        Never chose a password? <TextLink onClick={forgot}>Set one by email</TextLink>. You'll still join {stop(team || "the team")}
+        Never chose a password? <TextLink onClick={forgot}>Set one by email</TextLink>.{" "}
+        {invited ? <>You'll still join {stop(team || "the team")}</> : "That verifies your email too."}
       </p>
     </div>
   );

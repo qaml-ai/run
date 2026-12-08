@@ -136,9 +136,10 @@ export function InvitePage({ token }: { token: string }) {
   const recheck = () => void lookup.reload();
   const [returned] = useState(readReturned);
   // Signed up (or signed in) with a password that isn't confirmed yet: there's no session until it is, so this tab
-  // remembers it, and reloading keeps saying to check the email.
-  const [pending, setPending] = useState<"sent" | "ask" | undefined>(() =>
-    stored(sentKey(token)) ? "sent" : returned?.code === "team_invite_email_unverified" ? "ask" : undefined);
+  // remembers it, and reloading keeps saying to check the email. Back from Google or GitHub with an address that isn't
+  // confirmed (`provider`), this browser holds no signup cookie, so the link asks for the password here too.
+  const [pending, setPending] = useState<"sent" | "ask" | "provider" | undefined>(() =>
+    stored(sentKey(token)) ? "sent" : returned?.code === "team_invite_email_unverified" ? "provider" : undefined);
   const awaitConfirmation = (sent: boolean) => {
     if (sent) store(sentKey(token), String(Date.now()));
     setPending(sent ? "sent" : "ask");
@@ -199,6 +200,7 @@ export function InvitePage({ token }: { token: string }) {
           invite={invite}
           token={token}
           sent={invite.signedIn ? !!stored(sentKey(token)) : pending === "sent"}
+          here={pending !== "provider"}
           onChanged={recheck}
           onLeave={invite.signedIn ? undefined : leavePending}
         />
@@ -420,10 +422,12 @@ const IconMark = ({ children }: { children: ReactNode }) => (
  * old or gone, so the page offers to send one. Each new link replaces the last, so the page says to open the newest.
  * Signed out, they can go back to the invite's choices; signed in, they can switch account.
  */
-function ConfirmEmail({ invite, token, sent: sentBefore, onChanged, onLeave }: {
+function ConfirmEmail({ invite, token, sent: sentBefore, here, onChanged, onLeave }: {
   invite: InviteLookup;
   token: string;
   sent: boolean;
+  /** Signed out: this browser signed up or gave the right password, so the link joins here without asking again. */
+  here: boolean;
   onChanged: () => void;
   onLeave?: () => void;
 }) {
@@ -465,14 +469,19 @@ function ConfirmEmail({ invite, token, sent: sentBefore, onChanged, onLeave }: {
   }
 
   const address = <span className="text-foreground font-medium break-words">{email}</span>;
-  const after = invite.signedIn ? `then come back to this invite to join ${team}` : `and you'll join ${team} right away`;
+  // Signed out, this browser signed up (or gave the right password): the link joins here at once, elsewhere after the password.
+  const open = invite.signedIn
+    ? `Open it to confirm your address, then come back to this invite to join ${team}.`
+    : here
+      ? `Open it in this browser to join ${team} right away; anywhere else, it asks for your password first.`
+      : `Open it to confirm your address and join ${team}; it asks for your password first.`;
   const note = outcome ? NOTES[outcome] : sentBefore ? "Not there? Check your spam folder." : undefined;
   return (
     <div className="flex flex-col gap-6">
       <Lead mark={<IconMark><Mail /></IconMark>} title={`Confirm your email to join ${team}`}>
         {sent
-          ? <p>We sent a link to {address}. Open it to confirm your address, {after}.</p>
-          : <p>We'll email a link to {address}. Open it to confirm your address, {after}.</p>}
+          ? <p>We sent a link to {address}. {open}</p>
+          : <p>We'll email a link to {address}. {open}</p>}
       </Lead>
       <div className="grid gap-3">
         {sent ? (

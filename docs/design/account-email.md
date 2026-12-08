@@ -93,6 +93,7 @@ origin, like the other auth routes. All answers are `no-store`. Ingress calls ad
 | `POST /console/auth/password/reset` `{ token, password }` | 200 `{ ok: true, tenant, next }` and the session cookie, or (Teams, an invite the team can't take yet) 200 `{ ok: true, signedIn: false, inviteError, invite? }` with no cookie; 400 `invalid_password`; 410 `reset_link_expired`, `reset_link_used` or `reset_link_replaced`; 404 `reset_link_invalid` |
 
 - A used or expired verify link for an account that is now verified answers `already_verified`.
+- Every password signup's 201 also sets the signup cookie `cr_signup` (§6), and verify reads it.
 - `GET /console/auth/methods` gains `passwordReset`.
 - `/console/verify-email/*` and `/console/reset-password/*` get `Referrer-Policy: no-referrer` (the token is in the
   path) and serve the SPA shell signed in or out. Pages call the POSTs; a GET never consumes a token, so link scanners
@@ -135,7 +136,9 @@ deleted: the next console request gets 401 and ingress clears the cookie.
   lists them. Hosted MCP `/oauth/authorize` refuses a cookie whose console key no longer exists, or isn't that
   account's key on that team, and sends the browser to sign-in, Teams on or off: ingress adds the key's SHA-256 to
   `X-OAuth-Session` and the Worker checks it like an API call would (a header without it, from an older ingress, skips
-  the check).
+  the check). Linking a v1 account (`/v2/admin/console/v1-link`) makes the same check, `consoleKeyCurrent`
+  (`v2/worker/src/console-key.ts`), and requires the digest: during a deploy, an older ingress's link is refused and
+  the person retries.
 
 ## 6. Verified unlocks
 
@@ -144,6 +147,27 @@ deleted: the next console request gets 401 and ingress clears the cookie.
   address equals the account's `email_verified`, and the provider identity has no account yet. The OAuth identity is
   saved on the password account and the person signs into its tenant: no new tenant, reservation or grant. Existing
   provider bindings stay authoritative, so an account split before verification stays split.
+- **Only the person who chose the password verifies.** Whoever signs up with a password chose it, and may not own the
+  address. Verifying lets a Google or GitHub sign-in for the address into that account (above) and joins a pending
+  team invite, so a click on the link alone verifies nothing. For every password signup, Teams on or off, the link
+  verifies only:
+  - (a) in the browser that signed up. Every password signup's 201 sets `cr_signup`: sealed `{ accountId, exp }`,
+    HttpOnly, SameSite=Lax, `Path=/console/auth`, 24 hours, cleared once the link verifies (a failed join keeps it,
+    for Try again) or on a reset. A Teams password sign-in refused as `team_invite_email_unverified` sets it too,
+    since the password was right.
+  - (b) in a browser signed in to that account. The Worker checks the cookie's key like `/oauth/authorize` does
+    (`consoleKeyCurrent`: the key exists and is that account's key on that team); a legacy Teams-off cookie, whose key
+    belongs to no account, must also match the account's team and address.
+  - (c) after the account's password on the verify page. The password step needs the link (no Turnstile) and counts
+    like sign-in: the per-IP bucket, and the account's failed-attempt bucket on a wrong password.
+
+  Otherwise the answer is `sign_in_required` and nothing is written: the address stays unverified and the link stays
+  usable (an expired or replaced link still says so, a used one is `invalid`, and an address already verified with no
+  pending invite answers `already_verified`). The page asks for the password, says why, and offers "Forgot
+  password?": a reset proves the address, replaces the password, ends the other sessions (§5) and joins a pending
+  invite. So when a stranger signs up with someone's address, the owner's click verifies nothing, the owner's Google
+  or GitHub sign-in gets an account of its own, and the owner's reset takes the account back and signs the stranger
+  out.
 - **Team invite Reply-To**: the invite email job passes `inviterEmail` (and Reply-To) only for a verified inviter.
   One condition in the Teams code, added at rebase (Teams design §14.6).
 - **Team invites need a verified address** (Teams spec §2, 2026-12-07). A password signup through an invite gets no
@@ -151,15 +175,10 @@ deleted: the next console request gets 401 and ingress clears the cookie.
   `team_invite_email_unverified`. So:
   - The signup hook also covers the invite path, and that verification email names the team (template input
     `teamName`, read through the directory's `pendingPasswordInviteToken(accountId)` and the invite lookup).
-  - **Only the person who chose the password joins.** Whoever signed up chose the password, and that may not be the
-    owner of the address. So the link joins a pending invite only (a) in the browser that did the invite signup (the
-    201 sets `cr_invite_signup`: sealed `{ accountId, exp }`, HttpOnly, SameSite=Lax, `Path=/console/auth`, 24 hours,
-    cleared on join or reset), or (b) after the account's password on the verify page. Otherwise the answer is
-    `sign_in_required` and nothing is written: the address isn't marked verified, since Teams' password sign-in joins a
-    pending invite once it is. The page asks for the password, with "Forgot password?" for an owner whose address
-    someone else signed up with: a reset proves the address, replaces the password, and joins. The password step needs
-    the link (no Turnstile) and counts like sign-in: the per-IP bucket, and the account's failed-attempt bucket on a
-    wrong password.
+  - The link joins only where it verifies (above), and a verified address matters here too: Teams' password sign-in
+    joins a pending invite once the address is verified. An address already verified with a pending invite still
+    needs (a), (b) or (c) to join from the link. The signed-out "Confirm your email to join" screen says the link
+    joins right away in this browser and asks for the password anywhere else.
   - Then verify calls Teams' `acceptPendingInviteOnVerified(env, accountId)` (`v2/worker/src/console-teams.ts`).
     `joined` carries a member `session`: ingress issues the cookie and answers `next: /console/?joined=<teamId>`.
     `none` is the normal answer. `expired`, `revoked`, `accepted` and `not_found` answer `verified` with
@@ -191,7 +210,11 @@ setting: the `EMAIL` binding already exists in production.
   `default` key left alone, rotation retry job, missing-method fallbacks, no address or token in logs.
 - `v2/tests/console-ingress.test.ts`: the routes, same-origin, `no-referrer` on token pages, the cookie on reset.
 - `v2/tests/onboarding-account-email.test.ts` (onboarding suite): signup sends the email (captured from a fake `EMAIL`
-  binding in the harness) and signup still succeeds when sending fails or hangs; verify from the link; status;
+  binding in the harness) and signup still succeeds when sending fails or hangs; verify from the link in the
+  signing-up browser (a), in a signed-in browser (b), with the password elsewhere (c), and nothing from a bare click;
+  the attack path (a stranger signs up with the owner's address: the owner's click verifies nothing, the owner's
+  Google sign-in gets its own account, the owner's reset takes the account and ends the stranger's password and
+  session); a stale key binds nothing and is refused by v1 linking; status;
   resend 429 then 409; forgot with identical answers; reset signs in and ends the old session; a Google sign-in with
   the verified address lands in the password account's tenant, while an unverified one still gets its own.
 - Updated: `console-accounts.test.ts` and `signup-policy.test.ts` for the linking rule; `config-docs.test.ts`

@@ -179,6 +179,10 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
   });
 
   await t.test("link a previous account: cross-provider, verified emails only, $5 cap per person", async () => {
+    const link = (session: Login, externalId: string, verifiedEmails: string[]) => admin("/v2/admin/console/v1-link", {
+      tenantId: session.tenantId, apiKeyHash: createHash("sha256").update(session.apiKey).digest("hex"),
+      provider: "github", externalId, verifiedEmails,
+    });
     const bob = await json<Login>(await login({ provider: "github", externalId: "4242", email: "bob@example.com", login: "bob-gh", verifiedEmails: [] }, "off"));
     // GitHub verified email bob@example.com matches the v1 email account at sign-in; github:4242 the GitHub one.
     const linked = await json<Login>(await login({ provider: "github", externalId: "4242", email: "bob@example.com", login: "bob-gh" }));
@@ -188,22 +192,22 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
 
     // Another account cannot take what bob's account already claimed.
     const other = await json<Login>(await login({ provider: "google", externalId: "g-new-bob", email: "bob2@example.com", login: "bob2@example.com" }));
-    const taken = await json<{ results: string[] }>(await admin("/v2/admin/console/v1-link", { tenantId: other.tenantId, provider: "github", externalId: "4242", verifiedEmails: ["bob@example.com"] }));
+    const taken = await json<{ results: string[] }>(await link(other, "4242", ["bob@example.com"]));
     assert.deepEqual(taken.results, ["elsewhere", "elsewhere"]);
     assert.equal((await state(other.tenantId)).balanceUsd, 0);
 
     // Both v1 accounts link, and the existing Google starter grant prevents a second grant.
     const fay = await json<Login>(await login({ provider: "google", externalId: "g-fay", email: "fay-google@example.com", login: "fay-google@example.com" }));
     assert.equal((await state(fay.tenantId)).balanceUsd, 0);
-    const viaLink = await json<{ matched: number; results: string[] }>(await admin("/v2/admin/console/v1-link", { tenantId: fay.tenantId, provider: "github", externalId: "600", verifiedEmails: ["fay@example.com"] }));
+    const viaLink = await json<{ matched: number; results: string[] }>(await link(fay, "600", ["fay@example.com"]));
     assert.deepEqual(viaLink.results, ["migrated", "migrated"]);
     assert.equal((await state(fay.tenantId)).balanceUsd, 0);
 
     const carolV2 = await json<Login>(await login({ provider: "google", externalId: "g-carol", email: "carol-other@example.com", login: "carol-other@example.com" }));
     // A matching GitHub username alone, or an unverified email, never merges.
-    const byLogin = await json<{ matched: number }>(await admin("/v2/admin/console/v1-link", { tenantId: carolV2.tenantId, provider: "github", externalId: "999", verifiedEmails: [] }));
+    const byLogin = await json<{ matched: number }>(await link(carolV2, "999", []));
     assert.equal(byLogin.matched, 0);
-    const proven = await json<{ matched: number; results: string[] }>(await admin("/v2/admin/console/v1-link", { tenantId: carolV2.tenantId, provider: "github", externalId: "999", verifiedEmails: ["carol@example.com"] }));
+    const proven = await json<{ matched: number; results: string[] }>(await link(carolV2, "999", ["carol@example.com"]));
     assert.deepEqual(proven.results, ["migrated"]);
     assert.equal((await state(carolV2.tenantId)).balanceUsd, 0);
   });

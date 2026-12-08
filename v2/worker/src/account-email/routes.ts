@@ -4,6 +4,7 @@ import { hashPassword, openSecret, sha256Hex, vaultSecret, verifyPassword } from
 import { validAddress } from "../email/validation.ts";
 import { emailConfigured } from "../email/index.ts";
 import type { AccountEmailRouteHelpers } from "../index.ts";
+import { consoleKeyCurrent } from "../console-key.ts";
 import { apiError, logEvent } from "../lib/reliable.ts";
 import { enforceAuthRateLimit, verifyTurnstile } from "../signup-guard.ts";
 import { teamsEnabled } from "../teams.ts";
@@ -116,7 +117,11 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
       }
       passwordHash = account.passwordHash;
     }
-    const result = await accounts.redeemAccountVerifyToken(hash, { signupAccountId, passwordHash });
+    // Signed in here: the cookie's key must be live for it to stand for its account, as on an API call.
+    const live = !!body.tenantId && typeof body.apiKey === "string" && await consoleKeyCurrent(c.env,
+      { tenantId: body.tenantId, accountId: body.accountId, apiKeyHash: await sha256Hex(body.apiKey) });
+    const session = live ? { tenantId: body.tenantId!, accountId: body.accountId, email: body.email ?? null } : undefined;
+    const result = await accounts.redeemAccountVerifyToken(hash, { signupAccountId, passwordHash, session });
     const { status, email } = result;
     const signedIn = !!body.tenantId;
     const sameAccount = signedIn && (body.accountId ? body.accountId === result.accountId :

@@ -61,7 +61,7 @@ export async function acceptTeamInvite(env: Env, token: string, accountId: strin
 
 export async function invitedSignup(env: Env, token: string, input: ConsoleAccountInput, method: string) {
   const { account, membership } = await teamRpc(() => directory(env).createAccountFromEmailInvite(token, input));
-  if (!membership) return { accountId: account.id, next: inviteErrorPath(token, "team_invite_email_unverified"), pendingVerification: true as const };
+  if (!membership) return { signupAccountId: account.id, next: inviteErrorPath(token, "team_invite_email_unverified"), pendingVerification: true as const };
   recordTeamMemberJoined(env, { tenantId: membership.tenantId, accountId: account.id, newAccount: true, method });
   const session = await memberSession(env, account.id, membership.tenantId, true);
   if (!session) throw unauthorized();

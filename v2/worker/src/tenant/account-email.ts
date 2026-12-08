@@ -110,7 +110,24 @@ function tokenStatus(row: TokenRow, now: number) {
   return row.status !== "live" ? row.status : row.expires_at <= now ? "expired" : "valid";
 }
 
-export type VerifyBinding = { signupAccountId?: string; passwordHash?: string };
+/**
+ * What shows the link was opened by whoever chose the account's password; without one, a click verifies nothing.
+ * - `signupAccountId`: the signup cookie of the browser that signed up.
+ * - `session`: a console session the Worker checked the key of, for that account (a legacy cookie: its team and
+ *   address).
+ * - `passwordHash`: the account's current hash, after the Worker checked the password typed on the verify page.
+ */
+export type VerifyBinding = {
+  signupAccountId?: string;
+  passwordHash?: string;
+  session?: { tenantId: string; accountId?: string; email?: string | null };
+};
+
+function sessionIsAccount(session: VerifyBinding["session"], account: { id: string; tenantId: string }, email: string) {
+  if (!session) return false;
+  if (session.accountId) return session.accountId === account.id;
+  return !!account.tenantId && session.tenantId === account.tenantId && session.email?.trim().toLowerCase() === email;
+}
 
 export function verifyTokenAccount(t: Tenant, hash: string) {
   ensureConsoleAccountTables(t);
@@ -131,13 +148,17 @@ export function redeemAccountVerifyToken(t: Tenant, hash: string, binding: Verif
     if (!token) return { status: "invalid" as const };
     const { row, account } = token;
     const bound = (!!binding.signupAccountId && binding.signupAccountId === account.id) ||
-      (!!binding.passwordHash && binding.passwordHash === account.passwordHash);
+      (!!binding.passwordHash && binding.passwordHash === account.passwordHash) ||
+      sessionIsAccount(binding.session, account, row.email_norm);
     const person = { accountId: account.id, tenantId: account.tenantId, email: row.email_norm, bound };
     const verified = accountAddressVerified(t, account.id);
     const status = tokenStatus(row, now);
     const invite = pendingInvite(t, account.id);
-    if (invite.status === "pending" && !bound) {
+    // Whoever signed up chose the password, and may not own the address: a click alone writes nothing, or the owner's
+    // click would verify a stranger's account (which a Google or GitHub sign-in then links into, or a team joins).
+    if (!bound && (invite.status === "pending" || !verified)) {
       if (!verified && (status === "expired" || status === "replaced")) return { status, ...person };
+      if (!verified && status === "used") return { status: "invalid" as const, ...person };
       return { status: "sign_in_required" as const, ...person };
     }
     const identity = { login: account.login, name: account.name,

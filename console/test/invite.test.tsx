@@ -92,16 +92,18 @@ async function submitEmailForm(label: string) {
   fireEvent.click(screen.getByRole("button", { name: label }));
 }
 
-// Signed out, the account was made through this invite and confirming joins it; signed in, the invitee joins afterwards.
-function expectConfirmationText(start: "We'll email" | "We sent", signedIn = false) {
-  const after = signedIn ? "then come back to this invite to join Northwind" : "and you'll join Northwind right away";
-  expect(screen.getByText(/^(We'll email|We sent) a link to/).textContent).toBe(
-    `${start} a link to ${email}. Open it to confirm your address, ${after}.`,
-  );
+// Signed out, this browser signed up (or gave the password) and the link joins here; signed in, the invitee joins afterwards.
+function expectConfirmationText(start: "We'll email" | "We sent", signedIn = false, here = true) {
+  const open = signedIn
+    ? "Open it to confirm your address, then come back to this invite to join Northwind."
+    : here
+      ? "Open it in this browser to join Northwind right away; anywhere else, it asks for your password first."
+      : "Open it to confirm your address and join Northwind; it asks for your password first.";
+  expect(screen.getByText(/^(We'll email|We sent) a link to/).textContent).toBe(`${start} a link to ${email}. ${open}`);
 }
 
-function expectFirstSendButton(signedIn = false) {
-  expectConfirmationText("We'll email", signedIn);
+function expectFirstSendButton(signedIn = false, here = true) {
+  expectConfirmationText("We'll email", signedIn, here);
   expect(screen.getByRole("status").textContent).toBe("");
   const send = screen.getByRole("button", { name: "Email me a link" });
   expect(send.classList.contains("px-6")).toBe(true); // Hero size.
@@ -230,7 +232,8 @@ describe("Team invitation", () => {
   it("offers to email the confirmation link after OAuth returns an unverified address", async () => {
     renderInvite(validInvite, { search: "?error=team_invite_email_unverified" });
     expect(await screen.findByRole("heading", { name: "Confirm your email to join Northwind" })).toBeTruthy();
-    expectFirstSendButton();
+    // This browser didn't sign up or give the password, so the link asks for it here too.
+    expectFirstSendButton(false, false);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(new URL(document.URL).search).toBe("");
   });

@@ -166,7 +166,9 @@ test("directory invite proofs and membership session rotation", async t => {
       invitedBy: owner.id, inviteId: "fixture" });
     return (await stub(id).applyMember(revision)).apiKey!;
   };
-  const memberKey = await add(tenantId, "member");
+  const revokedKey = await add(tenantId, "member");
+  assert.ok(await home.rotateMemberKey(member.id, 1));
+  const memberKey = (await home.applyMember({ accountId: member.id, role: "member", rev: 1 })).apiKey!;
   const secondKey = await add(secondTeamId, "admin");
   const ownerKey = (await home.applyMember({ accountId: owner.id, role: "admin", rev: 1 })).apiKey!;
   const session = { tenantId, accountId: member.id, apiKey: memberKey, email };
@@ -180,13 +182,14 @@ test("directory invite proofs and membership session rotation", async t => {
   assert.equal((await route("resend", session)).status, 202);
   const link = await newEmailToken();
   assert.ok(await dir.issueAccountEmailToken({ accountId: member.id, email, purpose: "verify", hash: link.hash }));
-  for (const accountId of [member.id, owner.id]) {
-    const res = await route("verify", { ...session, accountId, token: link.token });
+  for (const [accountId, apiKey] of [[member.id, revokedKey], [member.id, ownerKey], [owner.id, memberKey], [owner.id, ownerKey]]) {
+    const res = await route("verify", { ...session, accountId, apiKey, token: link.token });
     assert.equal(res.status, 200);
     const result = await res.json<{ status: string; signedIn: boolean; sameAccount: boolean }>();
     assert.equal(result.status, "sign_in_required");
     assert.equal(result.signedIn, true);
     assert.equal(result.sameAccount, accountId === member.id);
+    assert.equal((await dir.accountEmailStatus({ tenantId, accountId: member.id }))?.verified, false);
   }
   const resetHash = await member.issue("reset");
   const reset = await dir.redeemAccountResetToken({ hash: resetHash, passwordHash: crypto.randomUUID(), passwordSalt: crypto.randomUUID() });
@@ -261,7 +264,8 @@ test("account verification and recovery in workerd", { timeout: 180_000 }, async
     return match[3]!;
   };
   const password = crypto.randomUUID();
-  const signup = (email: string, body = {}, headers = {}) => ok<Session>(admin("password-signup", { email, password, ...body }, headers), 201);
+  const signup = (email: string, body = {}, headers = {}) => ok<Session & { accountId?: string; signupAccountId: string }>(
+    admin("password-signup", { email, password, ...body }, headers), 201);
   const oauth = (email: string, provider = "google") => ok<Session & { created: boolean }>(admin("oauth-login", { email, provider, externalId: provider + email, emailVerified: true }));
   const guards = { "x-test-auth-guards": "1" };
   const authContext = { ip: "2001:db8::1", hostname: "signup.test" };
@@ -281,7 +285,7 @@ test("account verification and recovery in workerd", { timeout: 180_000 }, async
         body: JSON.stringify({ emails: [email], role: "member" }),
       }));
       const teamInvite = new URL(team.invites[0]!.url).pathname.split("/").pop()!;
-      const { accountId } = await ok<{ accountId: string }>(admin("password-signup", { email, password, teamInvite }, teams), 201);
+      const { signupAccountId: accountId } = await ok<{ signupAccountId: string }>(admin("password-signup", { email, password, teamInvite }, teams), 201);
       const { token: expired, hash } = await newEmailToken();
       await ok(post("/_test/issue-at", { input: { purpose: "verify", email, accountId, hash }, now: Date.now() - TOKEN_TTL_MS.verify }));
       const stale = await ok<{ status: string; invite: { teamName: string } }>(route("verify", { token: expired }, teams));
@@ -328,7 +332,13 @@ test("account verification and recovery in workerd", { timeout: 180_000 }, async
       leaked: false, recordedSend: true, recordedFailure: true,
     });
     assert.equal((await verify(first)).status, "replaced");
-    const result = await verify(latest, person);
+    assert.ok(!("accountId" in person));
+    const { tenantId, email, apiKey } = person;
+    for (const session of [{ tenantId, apiKey, email: failed.email }, { tenantId: failed.tenantId, apiKey: failed.apiKey, email }]) {
+      assert.equal((await verify(latest, session)).status, "sign_in_required");
+      assert.equal((await ok<{ verified: boolean }>(route("status", person))).verified, false);
+    }
+    const result = await verify(latest, { tenantId, apiKey, email });
     assert.ok(result.status === "verified" && result.sameAccount && result.signedIn);
     assert.equal((await verify(latest)).status, "already_verified");
     assert.equal((await verify(first)).status, "already_verified");
@@ -348,8 +358,31 @@ test("account verification and recovery in workerd", { timeout: 180_000 }, async
     const split = await signup("split@example.com");
     const separate = await oauth(split.email);
     assert.notEqual(separate.tenantId, split.tenantId);
-    assert.equal((await verify(await tokenFrom(split.email, "verify"))).status, "verified");
+    const splitToken = await tokenFrom(split.email, "verify");
+    for (const binding of [{}, { signupAccountId: person.signupAccountId }]) {
+      assert.equal((await verify(splitToken, binding)).status, "sign_in_required");
+      assert.equal((await ok<{ verified: boolean }>(route("status", split))).verified, false);
+    }
+    assert.equal((await verify(splitToken, { signupAccountId: split.signupAccountId })).status, "verified");
     assert.equal((await oauth(split.email)).tenantId, separate.tenantId);
+  });
+
+  await t.test("an ordinary signup verifies with its member session or with the right password", async () => {
+    const teams = { "x-test-teams": "1" };
+    const member = await signup("member.session@example.com", {}, teams);
+    assert.ok(member.accountId && member.accountId === member.signupAccountId);
+    const token = await tokenFrom(member.email, "verify");
+    const session = { accountId: member.accountId, tenantId: member.tenantId, apiKey: member.apiKey, email: member.email };
+    const verified = await ok<{ status: string; sameAccount: boolean }>(route("verify", { token, ...session }, teams));
+    assert.ok(verified.status === "verified" && verified.sameAccount);
+
+    const person = await signup("password.proof@example.com");
+    const link = await tokenFrom(person.email, "verify");
+    const wrong = await ok<{ error: { code: string } }>(route("verify", { token: link, password: crypto.randomUUID() }), 401);
+    assert.equal(wrong.error.code, "unauthorized");
+    assert.equal((await ok<{ verified: boolean }>(route("status", person))).verified, false);
+    assert.equal((await verify(link, { password })).status, "verified");
+    assert.equal((await ok<{ verified: boolean }>(route("status", person))).verified, true);
   });
 
   await t.test("signup answers with delivery held and transient errors use the two backoffs", async () => {

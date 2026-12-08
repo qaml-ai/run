@@ -135,6 +135,7 @@ import { concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
 import type { ConsoleAccountInput } from "./tenant/accounts.ts";
 import { inviteErrorPath, isTeamInviteError } from "../../shared/team-invites.ts";
+import { consoleKeyCurrent } from "./console-key.ts";
 import { acceptPendingInviteOnVerified, acceptTeamInvite, assertSessionCurrent, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams, memberSession, teamInviteToken } from "./console-teams.ts";
 import { storeIssuedKey, teamRpc, teamsEnabled } from "./teams.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
@@ -2786,8 +2787,8 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
     const result = await invitedSignup(c.env, teamInvite, { tenantId: "", identityKeys: [`email:${email}`], email,
       login: email, name, passwordHash: hash, passwordSalt: salt }, "password");
     stage.claimed = true;
-    if ("pendingVerification" in result) {
-      queueSignupVerification(c.executionCtx, c.env, context.hostname || new URL(c.req.url).hostname, result.accountId, email);
+    if (result.pendingVerification) {
+      queueSignupVerification(c.executionCtx, c.env, context.hostname || new URL(c.req.url).hostname, result.signupAccountId, email);
     }
     return c.json(result, 201);
   }
@@ -2848,6 +2849,8 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
       login: saved.login,
       name: saved.name,
       created: true,
+      // For ingress's signup cookie: its verification link verifies in this browser without the password.
+      signupAccountId: saved.id,
     },
     201,
   );
@@ -2887,7 +2890,9 @@ app.post("/v2/admin/console/password-login", adminRoute(async (c) => {
         const failure = extractApiError(error);
         if (!failure || !isTeamInviteError(failure.code)) throw error;
         const { code, message, status } = failure;
-        return Response.json({ error: { code, message }, next: inviteErrorPath(token, code) },
+        // The password was right: this browser gets the signup cookie, so the verification link joins here in one click.
+        const signupAccountId = code === "team_invite_email_unverified" ? existing.id : undefined;
+        return Response.json({ error: { code, message }, next: inviteErrorPath(token, code), ...(signupAccountId && { signupAccountId }) },
           { status, headers: { "Cache-Control": "no-store" } });
       }
     }
@@ -2988,11 +2993,16 @@ function selfFetcher(c: { env: Env; executionCtx: Parameters<typeof app.fetch>[2
 // runs into the signed-in tenant. Only stable provider ids and provider-verified emails match, never a username.
 app.post("/v2/admin/console/v1-link", adminRoute(async (c) => {
   if (!v1MigrationEnabled(c.env)) throw new ApiError(409, "v1_migration_off", "Linking previous camelRun accounts is not enabled on this deployment.");
-  const body = await readOptionalJson<{ tenantId?: unknown; accountId?: unknown; provider?: unknown; externalId?: unknown; verifiedEmails?: unknown }>(c);
+  const body = await readOptionalJson<{ tenantId?: unknown; accountId?: unknown; apiKeyHash?: unknown; provider?: unknown; externalId?: unknown; verifiedEmails?: unknown }>(c);
   const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
   const provider = body.provider === "github" || body.provider === "google" ? body.provider : null;
   const externalId = typeof body.externalId === "string" ? body.externalId.trim() : "";
   if (!tenantId || !provider || !externalId) throw new ApiError(400, "invalid_request", "`tenantId`, `provider` and `externalId` are required");
+  // The signed-in cookie's key must still be that account's key on this team, as for an API call.
+  const accountClaim = typeof body.accountId === "string" ? body.accountId : undefined;
+  if (!await consoleKeyCurrent(c.env, { tenantId, accountId: accountClaim, apiKeyHash: typeof body.apiKeyHash === "string" ? body.apiKeyHash : undefined })) {
+    throw apiError("unauthorized", "Sign in before linking a previous account");
+  }
   if (teamsEnabled(c.env)) {
     const accountId = typeof body.accountId === "string" ? body.accountId : "";
     const member = accountId && await teamRpc(() => getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).getMembership(tenantId, accountId));

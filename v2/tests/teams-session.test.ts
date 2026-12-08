@@ -77,11 +77,21 @@ test("old cookies upgrade by identity, tenant changes take effect on the next re
   assert.equal((await (await getMe(preDemotion)).json() as any).team.role, "member");
   const demoted = await getMe(bob);
   assert.equal((await demoted.json() as any).team.role, "member");
-  const linkV1 = (accountId?: string) => h.fetch("/v2/admin/console/v1-link", { method: "POST", headers: { "X-Admin-Key": ADMIN_SECRET },
-    body: JSON.stringify({ accountId, tenantId: home.tenantId, provider: "google", externalId: "v1-proof" }) });
-  assert.equal((await linkV1("bob")).status, 403);
-  assert.equal((await linkV1()).status, 403);
-  assert.equal((await linkV1("alice")).status, 200);
+  const linkV1 = (accountId?: string, apiKey?: string) => h.fetch("/v2/admin/console/v1-link", { method: "POST", headers: { "X-Admin-Key": ADMIN_SECRET },
+    body: JSON.stringify({ accountId, tenantId: home.tenantId, provider: "google", externalId: "v1-proof",
+      apiKeyHash: apiKey && createHash("sha256").update(apiKey).digest("hex") }) });
+  const unauthorized = async (accountId: string, apiKey?: string) => {
+    const res = await linkV1(accountId, apiKey);
+    assert.equal(res.status, 401);
+    assert.equal((await res.json<{ error: { code: string } }>()).error.code, "unauthorized");
+  };
+  const bobKey = (await open(pair(demoted)!))!.apiKey;
+  const aliceKey = credentials[0]!;
+  await unauthorized("alice");
+  await unauthorized("alice", bobKey);
+  assert.equal((await linkV1("bob", bobKey)).status, 403);
+  assert.equal((await linkV1(undefined, home.apiKey)).status, 403);
+  assert.equal((await linkV1("alice", aliceKey)).status, 200);
   await change("bob", "remove");
   for (const cookie of [bob, pair(demoted)!]) {
     const rejected = await getMe(cookie);
@@ -125,6 +135,8 @@ test("old cookies upgrade by identity, tenant changes take effect on the next re
   await dir.saveConsoleAccount({ accountId: "password-user", tenantId: home.tenantId, email,
     identityKeys: ["email:" + email], passwordHash: "fixture", passwordSalt: "fixture" });
   assert.equal((await open(pair(await getMe(await old(email, { provider: "password" })))!))?.accountId, "password-user");
+  assert.ok(await stub(home.tenantId).rotateMemberKey("alice", Date.now()));
+  await unauthorized("alice", aliceKey);
 });
 
 test("off and older Workers pass the cookie through and cache discovery for one minute", async t => {

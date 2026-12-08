@@ -19,6 +19,72 @@ function mailLink(message: Message | undefined, page: "verify-email" | "reset-pa
   return { url, token: url.pathname.split("/").at(-1)! };
 }
 
+async function accountMail(stack: Stack, email: string, page: "verify-email" | "reset-password") {
+  const end = Date.now() + 8000;
+  for (;;) {
+    const res = await stack.admin("/_onboarding/email");
+    assert.equal(res.status, 200);
+    const { messages } = await res.json<Mailbox>();
+    const message = messages.find(m => m.to === email && m.text.includes("/console/" + page + "/"));
+    if (message) return { ...mailLink(message, page), text: message.text };
+    assert.ok(Date.now() < end, "expected an account email");
+    await delay(30);
+  }
+}
+
+async function recoverUnverifiedSignup(stack: Stack, teams: boolean) {
+  const email = "mailbox.owner@example.org";
+  const stranger = teamBrowser(stack);
+  const owner = teamBrowser(stack);
+  const password = crypto.randomUUID();
+  const profile = async (browser: typeof owner) => {
+    const res = await browser.call("/console/v2/me");
+    assert.equal(res.status, 200);
+    return res.json<{ tenantId: string; accountId?: string; signIn: string }>();
+  };
+  assert.equal((await stranger.password("signup", email, { password })).status, 201);
+  const original = await profile(stranger);
+  assert.match(original.tenantId, /^tnt_/);
+  assert.equal(original.signIn, "password");
+  assert.ok(stranger.jar.get("cr_signup"));
+
+  const verification = await accountMail(stack, email, "verify-email");
+  assert.equal((await owner.call(verification.url.pathname)).status, 200);
+  const click = await owner.call("/console/auth/email/verify", { token: verification.token });
+  assert.equal(click.status, 200);
+  assert.deepEqual(await click.json(), { email, status: "sign_in_required", signedIn: false, sameAccount: false });
+  const status = await stranger.call("/console/auth/email");
+  assert.equal(status.status, 200);
+  assert.equal((await status.json<{ verified: boolean }>()).verified, false);
+
+  const landed = await signUpWithProvider(stack, owner.jar, { provider: "google", id: "mailbox-owner", email });
+  assert.equal(landed.url.pathname, "/console/");
+  const google = await profile(owner);
+  assert.equal(google.signIn, "google");
+  assert.match(google.tenantId, /^tnt_/);
+  assert.notEqual(google.tenantId, original.tenantId);
+  if (teams) assert.ok(original.accountId && google.accountId && google.accountId !== original.accountId);
+
+  const forgot = await owner.call("/console/auth/password/forgot", { email, turnstileToken: TURNSTILE_PASS_RESET });
+  assert.equal(forgot.status, 202);
+  const recovery = await accountMail(stack, email, "reset-password");
+  assert.equal((await owner.call(recovery.url.pathname)).status, 200);
+  const reset = await owner.call("/console/auth/password/reset", { token: recovery.token, password: crypto.randomUUID() });
+  assert.equal(reset.status, 200);
+  assert.deepEqual(await reset.json(), { ok: true, tenant: original.tenantId, next: "/console/" });
+  const recovered = await profile(owner);
+  assert.equal(recovered.signIn, "password");
+  assert.equal(recovered.tenantId, original.tenantId);
+  if (teams) assert.equal(recovered.accountId, original.accountId);
+  const address = await owner.call("/console/auth/email");
+  assert.equal(address.status, 200);
+  assert.equal((await address.json<{ verified: boolean }>()).verified, true);
+  assert.equal((await stranger.call("/console/v2/me")).status, 401);
+  const oldPassword = await teamBrowser(stack).password("password", email, { password });
+  assert.equal(oldPassword.status, 401);
+  assert.equal((await oldPassword.json<{ error: { code: string } }>()).error.code, "unauthorized");
+}
+
 // Open consent before reset, so the POST uses a real outstanding CSRF token and cookie.
 async function consentAcrossReset(stack: Stack, jar: CookieJar) {
   const path = await registerConsentRequest(stack);
@@ -78,7 +144,7 @@ test("onboarding: password account verification and recovery through the console
     const data = await res.json<{ ok: boolean; tenant: string }>();
     assert.deepEqual(data, { ok: true, tenant: data.tenant });
     assert.match(data.tenant, /^tnt_/);
-    assert.ok(jar.get("cr_console"));
+    assert.ok(jar.get("cr_console") && jar.get("cr_signup"));
     return data.tenant;
   };
   const google = async (email: string, id: string, ip: string) => {
@@ -113,7 +179,7 @@ test("onboarding: password account verification and recovery through the console
     assert.equal(limited.code, "auth_rate_limited");
     assert.ok(limited.retryAfterSeconds > 0 && limited.retryAfterSeconds <= 60);
 
-    assert.equal((await stack.ingress(verification.url.pathname)).status, 200);
+    assert.equal((await teamBrowser(stack, jar).call(verification.url.pathname)).status, 200);
     const verified = await call(jar, "auth/email/verify", { token: verification.token });
     assert.equal(verified.status, 200);
     assert.deepEqual(await verified.json(), { status: "verified", email, signedIn: true, sameAccount: true });
@@ -182,6 +248,31 @@ test("onboarding: password account verification and recovery through the console
       await waitForMail();
     }
   });
+  await t.test("a second browser verifies with its session or with the password on the link page", async () => {
+    for (const proof of ["session", "password"]) {
+      const email = proof + ".browser@example.org";
+      const tenant = await signup(cookieJar(), email, proof === "session" ? "192.0.2.37" : "192.0.2.38");
+      const browser = teamBrowser(stack);
+      if (proof === "session") {
+        const login = await browser.password("password", email, { password });
+        assert.equal(login.status, 200);
+        assert.equal((await login.json<{ tenant: string }>()).tenant, tenant);
+        assert.ok(browser.jar.get("cr_console"));
+      }
+      assert.ok(!browser.jar.get("cr_signup"));
+      const { token, url } = await accountMail(stack, email, "verify-email");
+      assert.equal((await browser.call(url.pathname)).status, 200);
+      if (proof === "password") {
+        const unbound = await browser.call("/console/auth/email/verify", { token });
+        assert.equal(unbound.status, 200);
+        assert.deepEqual(await unbound.json(), { email, status: "sign_in_required", signedIn: false, sameAccount: false });
+      }
+      const verified = await browser.call("/console/auth/email/verify", proof === "session" ? { token } : { token, password });
+      assert.equal(verified.status, 200);
+      assert.deepEqual(await verified.json(), { email, status: "verified", signedIn: proof === "session", sameAccount: proof === "session" });
+    }
+  });
+  await t.test("a mailbox owner's click leaves Google separate until password recovery", () => recoverUnverifiedSignup(stack, false));
   assert.equal(stack.unexpectedOutbound.length, 0);
 });
 
@@ -197,18 +288,6 @@ test("onboarding: invited password accounts verify and recover through real emai
   const { tenant: teamId } = await signup.json<{ tenant: string }>();
   assert.equal((await owner.call("/console/v2/team", { name: teamName }, "PATCH")).status, 200);
 
-  const mail = async (email: string, page: "verify-email" | "reset-password") => {
-    const end = Date.now() + 8000;
-    for (;;) {
-      const res = await stack.admin("/_onboarding/email");
-      assert.equal(res.status, 200);
-      const { messages } = await res.json<Mailbox>();
-      const message = messages.find(m => m.to === email && m.text.includes("/console/" + page + "/"));
-      if (message) return { ...mailLink(message, page), text: message.text };
-      assert.ok(Date.now() < end, "expected an account email");
-      await delay(30);
-    }
-  };
   const invitedSignup = async (email: string) => {
     const browser = teamBrowser(stack);
     const { token } = await owner.invite(email);
@@ -216,9 +295,9 @@ test("onboarding: invited password accounts verify and recover through real emai
     const res = await browser.password("signup", email, { teamInvite: token, password });
     assert.equal(res.status, 201);
     const result = await res.json<{ pendingVerification: boolean; accountId?: string }>();
-    assert.ok(result.pendingVerification && !("accountId" in result));
-    assert.ok(!browser.jar.get("cr_console") && browser.jar.get("cr_invite_signup"));
-    const verification = await mail(email, "verify-email");
+    assert.ok(result.pendingVerification && !("accountId" in result) && !("signupAccountId" in result));
+    assert.ok(!browser.jar.get("cr_console") && browser.jar.get("cr_signup"));
+    const verification = await accountMail(stack, email, "verify-email");
     assert.ok(verification.text.includes(teamName) && verification.text.includes(inviterName));
     return { browser, password, verification };
   };
@@ -233,13 +312,13 @@ test("onboarding: invited password accounts verify and recover through real emai
     assert.ok(data.signedIn && data.joined.teamId === teamId && data.joined.teamName === teamName);
     assert.deepEqual(data.invite, { teamName, inviterName });
     assert.equal(data.next, "/console/?joined=" + teamId);
-    assert.ok(browser.jar.get("cr_console") && !browser.jar.get("cr_invite_signup"));
+    assert.ok(browser.jar.get("cr_console") && !browser.jar.get("cr_signup"));
     const me = await browser.call("/console/v2/me");
     assert.equal(me.status, 200);
     const profile = await me.json<{ accountId: string; tenantId: string }>();
     assert.ok(profile.accountId && profile.tenantId === teamId);
   };
-  const requiresPassword = async (browser: Browser, email: string, verification: Awaited<ReturnType<typeof mail>>) => {
+  const requiresPassword = async (browser: Browser, email: string, verification: Awaited<ReturnType<typeof accountMail>>) => {
     assert.equal((await browser.call(verification.url.pathname)).status, 200);
     const res = await verify(browser, verification.token);
     assert.equal(res.status, 200);
@@ -252,12 +331,12 @@ test("onboarding: invited password accounts verify and recover through real emai
     const res = await browser.password("password", email, { password });
     assert.equal(res.status, 403);
     assert.equal((await res.json<{ error: { code: string } }>()).error.code, "team_invite_email_unverified");
-    assert.ok(!browser.jar.get("cr_console"));
+    assert.ok(!browser.jar.get("cr_console") && browser.jar.get("cr_signup"));
   };
   const reset = async (browser: Browser, email: string, password: string) => {
     const forgot = await browser.call("/console/auth/password/forgot", { email, turnstileToken: TURNSTILE_PASS_RESET });
     assert.equal(forgot.status, 202);
-    const { token } = await mail(email, "reset-password");
+    const { token } = await accountMail(stack, email, "reset-password");
     const res = await browser.call("/console/auth/password/reset", { token, password, next: "/console/account" });
     assert.equal(res.status, 200);
     assert.ok(browser.jar.get("cr_console"));
@@ -267,6 +346,14 @@ test("onboarding: invited password accounts verify and recover through real emai
   await t.test("the signup browser can verify and join", async () => {
     const { browser, verification } = await invitedSignup("signup.browser@example.org");
     assert.equal((await browser.call(verification.url.pathname)).status, 200);
+    await joined(await verify(browser, verification.token), browser);
+  });
+
+  await t.test("a fresh browser can verify and join after signing in with the invite password", async () => {
+    const email = "signin.browser@example.org";
+    const { password, verification } = await invitedSignup(email);
+    const browser = teamBrowser(stack);
+    await refusedSignIn(browser, email, password);
     await joined(await verify(browser, verification.token), browser);
   });
 
@@ -336,5 +423,6 @@ test("onboarding: invited password accounts verify and recover through real emai
       assert.ok(!old.jar.get("cr_console"));
     }
   });
+  await t.test("a mailbox owner's Google account stays separate from the unverified team admin", () => recoverUnverifiedSignup(stack, true));
   assert.equal(stack.unexpectedOutbound.length, 0);
 });

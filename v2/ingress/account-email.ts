@@ -87,23 +87,27 @@ export async function handleAccountEmail(request: Request, url: URL, env: Consol
     const pending = await h.pendingAuthorize(request, env.CONSOLE_SESSION_SECRET!);
     const destination = pending ?? (account.joinedTeamId ? "/console/?joined=" + encodeURIComponent(account.joinedTeamId) : next ?? "/console/");
     const sessionHeaders = await passwordHeaders(env, url, account, h.signedInHeaders);
-    sessionHeaders.append("Set-Cookie", h.clearInviteSignup(url));
+    sessionHeaders.append("Set-Cookie", h.clearSignup(url));
     return Response.json({ ok: true, tenant: account.tenantId, next: destination }, { headers: sessionHeaders });
   }
   if (route === "verify") {
-    payload.signupAccountId = await h.readInviteSignup(request, env.CONSOLE_SESSION_SECRET!);
+    payload.signupAccountId = await h.readSignup(request, env.CONSOLE_SESSION_SECRET!);
     if (typeof body?.password === "string") payload.password = body.password;
     const result = await h.callV2AdminAccount<Verification>(env, url.origin, path, payload);
     if (!result.ok) return h.jsonError(result.status, result.code, result.message, { retryAfterSeconds: result.retryAfterSeconds });
     const { status, email, signedIn, sameAccount, inviteError, invite, joined } = result.data;
     const verified = { status, email, signedIn, sameAccount, inviteError,
       ...(invite && { invite: { teamName: invite.teamName, inviterName: invite.inviterName } }) };
-    if (!joined) return Response.json(verified, { headers });
+    if (!joined) {
+      // Verified, it has done its work. A join that failed keeps it: Try again needs it to join from this browser.
+      const done = (status === "verified" || status === "already_verified") && !inviteError;
+      return Response.json(verified, { headers: done ? { ...headers, "Set-Cookie": h.clearSignup(url) } : headers });
+    }
     // A member session from invite acceptance stays inside the encrypted cookie.
     const { teamId, teamName, session: member } = joined;
     if (!member?.apiKey || !member.accountId || member.tenantId !== teamId) return h.jsonError(503, "account_email_unavailable", "invalid_member_session");
     const memberHeaders = await passwordHeaders(env, url, { ...member, email: member.email ?? email }, h.signedInHeaders);
-    memberHeaders.append("Set-Cookie", h.clearInviteSignup(url));
+    memberHeaders.append("Set-Cookie", h.clearSignup(url));
     return Response.json({ ...verified, signedIn: true, joined: { teamId, teamName }, next: "/console/?joined=" + encodeURIComponent(teamId) }, { headers: memberHeaders });
   }
   const result = await h.callV2AdminAccount(env, url.origin, path, payload);
