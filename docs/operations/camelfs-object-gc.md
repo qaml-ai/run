@@ -82,7 +82,9 @@ again once the index is deployed. A rollback that keeps the index needs nothing.
 
 ## Operating it
 
-The commands need `CAMELRUN_ADMIN_KEY` (or `CAMELRUN_ADMIN_KEY_FILE`), and for `backfill` and `orphans`
+The commands need an ops Access service token in `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` (hosted: they call
+`/ops/v2/admin/camelfs-gc` through the ingress), or `CAMELRUN_ADMIN_KEY` (or `CAMELRUN_ADMIN_KEY_FILE`) for a Worker
+reached directly, and for `backfill` and `orphans`
 `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. From `v2/`:
 
 ```sh

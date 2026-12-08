@@ -67,7 +67,9 @@ and no key is removed while anything still needs it.
   `agents.camelai.dev`. Use a path the rule allows, for example a temporary allow rule for your IP address, and have
   it removed when the rotation is done. Give the script that address with `--url <base>` or `CAMELRUN_URL`. It has no
   default.
-- For the sweep, from `v2/`: `CAMELRUN_ADMIN_KEY_FILE` (a file holding the API Worker's `ADMIN_SECRET`), and
+- For the sweep, from `v2/`: on the hosted deployment an ops Access service token in `CF_ACCESS_CLIENT_ID` and
+  `CF_ACCESS_CLIENT_SECRET` (the script calls `/ops/v2/admin/vault-reseal` through the ingress; the API Worker has no
+  public route), or for a Worker reached directly `CAMELRUN_ADMIN_KEY_FILE` (a file holding its `ADMIN_SECRET`), and
   `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` with read access to Durable Object namespaces (the script lists
   object ids, as `scripts/camelfs-gc.mjs` does). It keeps its progress in a state file (`vault-reseal-<command>.json`,
   or `--state <file>`) and the step 1 baseline in `vault-reseal-baseline.json` (or `--baseline <file>`). Keep both

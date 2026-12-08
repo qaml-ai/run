@@ -217,6 +217,7 @@ async function verifyCloudflareAccess(request: Request, env: OpsEnv): Promise<Op
   if (!token) return null;
 
   let verifiedEmail: string | undefined;
+  let serviceToken: string | undefined;
   try {
     let jwks = jwksCache.get(issuer.origin);
     if (!jwks) {
@@ -231,11 +232,15 @@ async function verifyCloudflareAccess(request: Request, env: OpsEnv): Promise<Op
     });
     if (typeof payload.email === "string" && payload.email.trim()) {
       verifiedEmail = payload.email.trim().toLowerCase();
+    } else if (typeof payload.common_name === "string" && payload.common_name.trim()) {
+      // An Access service token (CF-Access-Client-Id/Secret, for operator scripts): the Access policy admitted it.
+      serviceToken = payload.common_name.trim();
     }
   } catch {
     return null;
   }
 
+  if (serviceToken) return { ok: true, viewer: `access-service-token:${serviceToken}`, method: "cloudflare_access" };
   if (!verifiedEmail) return null;
 
   const headerEmail = request.headers.get("cf-access-authenticated-user-email")?.trim().toLowerCase();
@@ -273,7 +278,9 @@ export async function authorizeOpsRequest(request: Request, env: OpsEnv): Promis
     if (session) {
       // V2-L3: legacy cookies can contain stored account metadata rather than
       // provider-verified identity. Require fresh sign-in on every ops route.
-      if (session.identityVerified !== true && session.provider !== "password") {
+      // Password sign-ins never reach /ops, whatever the account's linked identities prove.
+      if (session.provider === "password") return { ok: false, reason: "forbidden", viewer: session.email ?? undefined };
+      if (session.identityVerified !== true || (session.provider !== "google" && session.provider !== "github")) {
         return { ok: false, reason: "unauthenticated", reauthenticate: true };
       }
       return authorizeConsoleSessionOperator(request, env, session);
@@ -354,6 +361,49 @@ function injectAdminBase(html: string, base: string): string {
   return `${meta}\n${html}`;
 }
 
+/** `/ops/v2/<path>` reaches these API Worker routes, and only these. */
+const OPS_ADMIN_PASSTHROUGH = /^\/v2\/(?:admin\/.+|tenants|billing\/credits|health\/deep)$/;
+
+/**
+ * Operator scripts' door to the admin API now that the API Worker has no public route (security review R1):
+ * `/ops/v2/<path>` -> `/v2/<path>` for the paths above, with the ingress's `X-Admin-Key` and the Access identity as
+ * `X-Ops-Viewer`. The ONLY credential it accepts is a Cloudflare Access JWT for the ops Access application
+ * (`AGENT_ADMIN_ACCESS_TEAM` + `AGENT_ADMIN_ACCESS_AUD`: signature against the team's JWKS, issuer, audience, expiry),
+ * e.g. an Access service token's (`CF-Access-Client-Id`/`CF-Access-Client-Secret`). No admin key, no console cookie.
+ * Browser-shaped cross-site requests are refused, and writes must be JSON, so a browser's Access cookie cannot be
+ * ridden cross-site.
+ */
+async function handleOpsAdminPassthrough(request: Request, env: OpsEnv, url: URL, rawPathname: string): Promise<Response> {
+  const headers = { "Cache-Control": "no-store" };
+  const auth = await verifyCloudflareAccess(request, env).catch(() => null);
+  if (!auth) return Response.json({ error: "cloudflare_access_required" }, { status: 401, headers });
+  if (!auth.ok) return Response.json({ error: "admin_required" }, { status: 403, headers });
+  if (!env.ADMIN_SECRET) return Response.json({ error: "ops_unconfigured" }, { status: 503, headers });
+  const origin = request.headers.get("origin");
+  const site = request.headers.get("sec-fetch-site");
+  const isRead = request.method === "GET" || request.method === "HEAD";
+  if ((origin !== null && origin !== url.origin) || (site && site !== "same-origin" && site !== "none") ||
+      (!isRead && !(request.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json"))) {
+    return Response.json({ error: "cross_site" }, { status: 403, headers });
+  }
+  const target = resolveSafeProxyTarget(rawPathname.slice("/ops".length), "/v2", url.search, url.origin);
+  const decoded = resolveSafeProxyTarget(url.pathname.slice("/ops".length), "/v2", url.search, url.origin);
+  if (!target || !decoded || !OPS_ADMIN_PASSTHROUGH.test(target.pathname) || !OPS_ADMIN_PASSTHROUGH.test(decoded.pathname)) {
+    return Response.json({ error: "invalid_path" }, { status: 400, headers });
+  }
+  const forwardHeaders = new Headers({ "X-Admin-Key": env.ADMIN_SECRET, "X-Ops-Viewer": auth.viewer });
+  for (const name of ["accept", "content-type", "idempotency-key"]) {
+    const value = request.headers.get(name);
+    if (value) forwardHeaders.set(name, value);
+  }
+  const upstream = await env.V2.fetch(new Request(decoded, {
+    method: request.method, headers: forwardHeaders, body: isRead ? undefined : await request.arrayBuffer(),
+  }));
+  const out = new Headers(upstream.headers);
+  out.set("Cache-Control", "no-store");
+  return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: out });
+}
+
 export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<Response | null> {
   const url = new URL(request.url);
   const { pathname, search } = url;
@@ -379,6 +429,10 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
     !rawPathname.startsWith("/ops/")
   ) {
     return null;
+  }
+
+  if (pathname.startsWith("/ops/v2/") || rawPathname.startsWith("/ops/v2/")) {
+    return handleOpsAdminPassthrough(request, env, url, rawPathname);
   }
 
   const isApi =

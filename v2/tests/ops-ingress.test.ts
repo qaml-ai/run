@@ -643,3 +643,87 @@ test("an unavailable account lookup is a retryable 503, not a refusal", async ()
   assert.equal(response.status, 503);
   assert.equal(response.headers.get("set-cookie"), null);
 });
+
+test("a password console session is refused at /ops without an account lookup, even for an operator account", async () => {
+  let lookups = 0;
+  const env = {
+    ASSETS: createAssetsStub(), CONSOLE_SESSION_SECRET: SESSION_SECRET, ADMIN_SECRET, LEGACY_ECS_FALLBACK: "0",
+    ...CAMELAI_INGRESS, V2: { fetch: async () => { lookups++; return Response.json({ tenantId: "tnt_staff", accountId: "a",
+      verifiedEmails: ["staff@camelai.com"], githubLogin: null }); } },
+  };
+  for (const identityVerified of [true, undefined]) {
+    const token = await sealConsoleSession({ tenantId: "tnt_staff", apiKey: "cr_live_tnt_staff.real_key", email: "staff@camelai.com",
+      provider: "password", identityVerified, exp: Date.now() + 60_000 }, SESSION_SECRET);
+    const response = await worker.fetch(new Request("https://run.camelai.com/ops/api/me", { headers: { Cookie: `cr_console=${token}` } }), env);
+    assert.equal(response.status, 403);
+  }
+  // A verified cookie without a Google/GitHub provider signs in again.
+  const noProvider = await sealConsoleSession({ tenantId: "tnt_staff", apiKey: "cr_live_tnt_staff.real_key", email: "staff@camelai.com",
+    identityVerified: true, exp: Date.now() + 60_000 }, SESSION_SECRET);
+  assert.equal((await worker.fetch(new Request("https://run.camelai.com/ops/api/me", { headers: { Cookie: `cr_console=${noProvider}` } }), env)).status, 401);
+  assert.equal(lookups, 0);
+});
+
+test("/ops/v2/* reaches allowlisted admin routes with a Cloudflare Access JWT only", async (t) => {
+  const team = "https://camelai-passthrough.cloudflareaccess.com";
+  const aud = "cf-access-aud-ops-passthrough";
+  const { privateKey, publicKey } = await generateKeyPair("RS256");
+  const jwk = { ...(await exportJWK(publicKey)), kid: "cf-kid-pt", alg: "RS256", use: "sig" };
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url === `${team}/cdn-cgi/access/certs`) return Response.json({ keys: [jwk] });
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+  const jwt = (claims: Record<string, unknown>, audience = aud) => new SignJWT(claims)
+    .setProtectedHeader({ alg: "RS256", kid: "cf-kid-pt" }).setIssuer(team).setAudience(audience)
+    .setIssuedAt().setExpirationTime("5m").sign(privateKey);
+  const forwarded: Array<{ path: string; method: string; admin: string | null; viewer: string | null; tenant: string | null; body: string }> = [];
+  const env = {
+    ASSETS: createAssetsStub(), CONSOLE_SESSION_SECRET: SESSION_SECRET, ADMIN_SECRET, LEGACY_ECS_FALLBACK: "0",
+    AGENT_ADMIN_ACCESS_TEAM: team, AGENT_ADMIN_ACCESS_AUD: aud,
+    ...CAMELAI_INGRESS, V2: { async fetch(request: Request) {
+      const u = new URL(request.url);
+      forwarded.push({ path: u.pathname + u.search, method: request.method, admin: request.headers.get("x-admin-key"),
+        viewer: request.headers.get("x-ops-viewer"), tenant: request.headers.get("x-tenant-id"), body: await request.text() });
+      return Response.json({ ok: true });
+    } },
+  };
+  const call = (path: string, init: RequestInit = {}) => worker.fetch(new Request(`https://run.camelai.com${path}`, init), env);
+  const human = await jwt({ email: "ops@camelai.com" });
+  const service = await jwt({ common_name: "vault-reseal.access" });
+
+  // No Access JWT: refused, whatever else is sent (admin key, operator cookie, wrong audience).
+  const cookie = await sealConsoleSession({ tenantId: "tnt_x", apiKey: "cr_live_tnt_x.k", email: "ops@camelai.com", provider: "google",
+    identityVerified: true, exp: Date.now() + 60_000 }, SESSION_SECRET);
+  assert.equal((await call("/ops/v2/admin/email/outbox")).status, 401);
+  assert.equal((await call("/ops/v2/admin/email/outbox", { headers: { "X-Admin-Key": ADMIN_SECRET } })).status, 401);
+  assert.equal((await call("/ops/v2/admin/email/outbox", { headers: { Cookie: `cr_console=${cookie}` } })).status, 401);
+  assert.equal((await call("/ops/v2/admin/email/outbox", { headers: { "Cf-Access-Jwt-Assertion": await jwt({ email: "ops@camelai.com" }, "other-app") } })).status, 401);
+  assert.deepEqual(forwarded, []);
+
+  // A person or a service token through the ops Access app: forwarded with the ingress's admin key.
+  const get = await call("/ops/v2/admin/email/outbox?limit=5", { headers: { "Cf-Access-Jwt-Assertion": human, "X-Tenant-Id": "tnt_victim" } });
+  assert.equal(get.status, 200);
+  const post = await call("/ops/v2/tenants", { method: "POST", headers: { "Cf-Access-Jwt-Assertion": service, "Content-Type": "application/json",
+    "X-Admin-Key": "caller-supplied" }, body: JSON.stringify({ name: "t" }) });
+  assert.equal(post.status, 200);
+  assert.equal((await call("/ops/v2/billing/credits", { method: "POST", headers: { "Cf-Access-Jwt-Assertion": service,
+    "Content-Type": "application/json" }, body: "{}" })).status, 200);
+  assert.deepEqual(forwarded.map(f => [f.path, f.method, f.admin, f.viewer, f.tenant]), [
+    ["/v2/admin/email/outbox?limit=5", "GET", ADMIN_SECRET, "ops@camelai.com", null],
+    ["/v2/tenants", "POST", ADMIN_SECRET, "access-service-token:vault-reseal.access", null],
+    ["/v2/billing/credits", "POST", ADMIN_SECRET, "access-service-token:vault-reseal.access", null],
+  ]);
+  assert.equal(forwarded[1]!.body, JSON.stringify({ name: "t" }));
+
+  // Only the allowlisted paths, no traversal, and no browser-shaped cross-site or non-JSON writes.
+  for (const path of ["/ops/v2/tokens", "/ops/v2/agents/agt_x/history", "/ops/v2/admin/%2e%2e/tokens", "/ops/v2/admin/..%2ftokens", "/ops/v2/admin"]) {
+    assert.equal((await call(path, { headers: { "Cf-Access-Jwt-Assertion": human } })).status, 400, path);
+  }
+  assert.equal((await call("/ops/v2/tenants", { method: "POST", headers: { "Cf-Access-Jwt-Assertion": human,
+    "Content-Type": "text/plain" }, body: "{}" })).status, 403);
+  assert.equal((await call("/ops/v2/tenants", { method: "POST", headers: { "Cf-Access-Jwt-Assertion": human,
+    "Content-Type": "application/json", Origin: "https://evil.example" }, body: "{}" })).status, 403);
+  assert.equal((await call("/ops/v2/admin/email/outbox", { headers: { "Cf-Access-Jwt-Assertion": human, "Sec-Fetch-Site": "cross-site" } })).status, 403);
+  assert.equal(forwarded.length, 3);
+});

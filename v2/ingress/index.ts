@@ -118,7 +118,7 @@ async function forwardOAuthToV2(request: Request, env: Env, pathname: string): P
     const tenantId = session?.tenantId || parseTenantIdFromApiKey(session?.apiKey);
     if (session && tenantId) {
       let operator: Awaited<ReturnType<typeof authorizeConsoleSessionOperator>> | null = null;
-      if (session.identityVerified === true) {
+      if (session.identityVerified === true && (session.provider === "google" || session.provider === "github")) {
         try {
           operator = await authorizeConsoleSessionOperator(request, env, session);
         } catch {
