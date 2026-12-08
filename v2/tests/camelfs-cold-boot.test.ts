@@ -77,6 +77,8 @@ describe("camelRun v2 workspace cold boot", () => {
     return { status: res.status, body: (await res.json()) as { error?: { code: string; message: string } } & Record<string, unknown> };
   };
   const LIMITED = { allowedHosts: ["example.com"] };
+  // Every blob each VM's container asked the gateway for, in order.
+  const blobFetches = new Map<string, string[]>();
 
   before(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-v2-cold-boot-"));
@@ -87,7 +89,12 @@ describe("camelRun v2 workspace cold boot", () => {
       binaryPath: binPath,
       dataDir: tempDir,
       controlToken: DAEMON_TOKEN,
-      readBlob: (key, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(key)}/${hash}`),
+      readBlob: (key, hash) => {
+        const log = blobFetches.get(key) ?? [];
+        log.push(hash);
+        blobFetches.set(key, log);
+        return fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(key)}/${hash}`);
+      },
     });
     const workerPort = await getFreePort();
     workerUrl = `http://127.0.0.1:${workerPort}`;
@@ -166,6 +173,37 @@ describe("camelRun v2 workspace cold boot", () => {
     const running = (await vmsOf(a.repo.lineage)).filter((v) => v.state === "running");
     assert.equal(running.length, 1);
     assert.notEqual(running[0]!.vmId, vmA!.vmId);
+  });
+
+  it("prefetches the files the last boot on the ref read first, before the tree walk", { timeout: 90_000 }, async () => {
+    const t = await bashAgent("cold-hint");
+    const lineage = t.repo.lineage;
+    // a/ comes first in the tree walk, z/ last.
+    assert.match((await t.agent.run(
+      `[CALL:bash {"command":"mkdir -p a z && for i in $(seq 10 39); do echo cold-$i > a/f$i.txt; done && echo hot-file > z/hot.txt && echo made"}]`,
+    )).text, /made/);
+    const stopRunning = async () => {
+      for (const vm of (await vmsOf(lineage)).filter((v) => v.state === "running")) {
+        const res = await fetch(`${workerUrl}/_test/stop-vm/${encodeURIComponent(lineage)}/${encodeURIComponent(vm.vmId)}`, { method: "POST" });
+        assert.equal(res.status, 200);
+        await res.body?.cancel();
+      }
+    };
+    await stopRunning();
+    // This boot reads z/hot.txt first: the ref's hint.
+    assert.match((await t.agent.run(`[CALL:bash {"command":"cat z/hot.txt"}]`)).text, /hot-file/);
+    await stopRunning();
+    // The next boot reads nothing, so its prefetch alone asks for blobs: the hinted file comes first.
+    assert.match((await t.agent.run(`[CALL:bash {"command":"echo booted"}]`)).text, /booted/);
+    const running = (await vmsOf(lineage)).filter((v) => v.state === "running");
+    assert.equal(running.length, 1);
+    const hot = createHash("sha256").update("blob 9\0hot-file\n").digest("hex");
+    const fetched = await waitFor("the new VM's prefetch", async () => {
+      const log = blobFetches.get(running[0]!.vmId) ?? [];
+      return log.length >= 31 ? log : null;
+    });
+    assert.equal(fetched[0], hot, "the hinted file is fetched first");
+    assert.equal(fetched.filter((h) => h === hot).length, 1, "and only once");
   });
 
   it("boots a limited-network VM cold under its own policy (refused here: the local daemon cannot limit egress)", async () => {

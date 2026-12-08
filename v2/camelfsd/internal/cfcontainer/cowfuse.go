@@ -275,6 +275,7 @@ type CowFuseServer struct {
 	prefetch     atomic.Pointer[prefetcher] // set while a background prefetch runs (StartPrefetch)
 	demandActive atomic.Int32               // on-demand blob fetches in flight; prefetch yields to them
 	ranged       *rangedState               // chunked reads of large lower blobs (ranged.go)
+	touches      touchRecorder              // the committed files this boot read first (firsttouch.go)
 
 	negotiatedFlags  atomic.Uint32
 	negotiatedFlags2 atomic.Uint32
@@ -2012,6 +2013,7 @@ func (s *CowFuseServer) handleRead(ctx context.Context, unique, nodeid uint64, b
 	}
 
 	if hash != "" {
+		s.noteFirstTouch(nodeid)
 		buf := make([]byte, fuseOutHeaderSize+int(size))
 		if nr, ok := s.blobs.readAt(hash, buf[fuseOutHeaderSize:], int64(offset)); ok {
 			return finishReply(buf[:fuseOutHeaderSize+nr], unique, 0)

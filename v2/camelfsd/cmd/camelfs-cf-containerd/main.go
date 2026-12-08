@@ -350,6 +350,9 @@ type execResp struct {
 	StderrTruncated bool  `json:"stderrTruncated,omitempty"`
 	StdoutBytes     int64 `json:"stdoutBytes,omitempty"`
 	StderrBytes     int64 `json:"stderrBytes,omitempty"`
+	// FirstTouch: the committed files this boot has read so far, first read first, when the list grew since the last
+	// command (cfcontainer.TakeFirstTouch). The Worker keeps it as the next boot's prefetch hint.
+	FirstTouch []string `json:"firstTouch,omitempty"`
 }
 
 func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEnv map[string]string, timeoutS int) (*execResp, error) {
@@ -628,6 +631,9 @@ type mountRequest struct {
 	// Prefetch false: no background prefetch of the workspace's blobs after the mount (the Worker's switch,
 	// CAMELFS_PREFETCH=off). Absent: on.
 	Prefetch *bool `json:"prefetch,omitempty"`
+	// PrefetchHint: workspace-relative paths the prefetch fetches first, in order (the last boot's first touches on
+	// this ref). A hint only: an absent or stale one changes the prefetch's order, never what a read returns.
+	PrefetchHint []string `json:"prefetchHint,omitempty"`
 }
 
 func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
@@ -795,7 +801,9 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	d.mu.Unlock()
 	if req.Prefetch == nil || *req.Prefetch {
 		// The committed tree comes back lazily, one blob per file read; fetch it in the background, in batches.
-		mnt.StartPrefetch(cfcontainer.DefaultPrefetchConfig())
+		cfg := cfcontainer.DefaultPrefetchConfig()
+		cfg.Hint = req.PrefetchHint
+		mnt.StartPrefetch(cfg)
 	}
 
 	writeMountResponse(w, sess)
@@ -855,6 +863,7 @@ func (d *daemonServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "exec_failed", err.Error())
 		return
 	}
+	res.FirstTouch = sess.fuse.TakeFirstTouch()
 	if req.Collect == nil {
 		writeJSON(w, http.StatusOK, res)
 		return

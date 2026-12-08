@@ -33,6 +33,7 @@ import {
 import { reportEnvironmentRestoreFailed } from "./environments.ts";
 import { parseDeltaChunk, type ContainerDeltaResponse, type SkippedFile } from "./delta-wire.ts";
 import { startHedged } from "./boot-retry.ts";
+import { mergePrefetchHint, normalizeFirstTouch, parseStoredHint } from "./prefetch-hint.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "../lib/network-policy.ts";
 import { egressSecretsShellEnv, normalizeEgressSecrets, vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
@@ -248,6 +249,8 @@ interface ContainerExecResponse {
   deltaError?: { status?: number; code?: string; message?: string };
   /** The command's output left no room for the first chunk in this response: collect it with /collect_delta. */
   deltaDeferred?: boolean;
+  /** The committed files this boot has read so far, first read first (a prefetch hint; prefetch-hint.ts). */
+  firstTouch?: unknown;
 }
 
 interface WorkspaceFileOp {
@@ -758,6 +761,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         created_at INTEGER NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,
         next_attempt_at INTEGER NOT NULL
+      );
+
+      -- The committed files the last boots on a ref read first (prefetch-hint.ts): the next VM prefetches them first.
+      -- A hint only, one bounded row per ref.
+      CREATE TABLE IF NOT EXISTS prefetch_hints (
+        ref TEXT PRIMARY KEY,
+        paths_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
       );
     `);
     const metaColumns = new Set(
@@ -1364,6 +1375,35 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return info;
   }
 
+  /** The ref's prefetch hint for a VM's mount; [] when there is none or it cannot be read (never fails a boot). */
+  private readPrefetchHint(ref: string): string[] {
+    try {
+      const row = this.sql.exec<{ paths_json: string }>(`SELECT paths_json FROM prefetch_hints WHERE ref = ?`, ref).toArray()[0];
+      return parseStoredHint(row?.paths_json);
+    } catch (err) {
+      console.warn("camelfs: read prefetch hint failed", ref, err);
+      return [];
+    }
+  }
+
+  /** Keeps a command's `firstTouch` as the ref's prefetch hint, before the earlier one; never fails the command. */
+  private notePrefetchHint(ref: string, firstTouch: unknown): void {
+    try {
+      const newest = normalizeFirstTouch(firstTouch);
+      if (!newest.length) return;
+      const paths = mergePrefetchHint(newest, this.readPrefetchHint(ref));
+      this.sql.exec(
+        `INSERT INTO prefetch_hints (ref, paths_json, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(ref) DO UPDATE SET paths_json = excluded.paths_json, updated_at = excluded.updated_at`,
+        ref,
+        JSON.stringify(paths),
+        Date.now(),
+      );
+    } catch (err) {
+      console.warn("camelfs: store prefetch hint failed", ref, err);
+    }
+  }
+
   private getRefRow(name: string): RefRow | null {
     const rows = this.sql
       .exec(
@@ -1597,6 +1637,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       this.sql.exec(`DELETE FROM commit_index`);
       this.sql.exec(`DELETE FROM blob_index`);
       this.sql.exec(`DELETE FROM indexed_blob_trees`);
+      this.sql.exec(`DELETE FROM prefetch_hints`);
     });
     this.treeCache.clear();
     this.treeCacheBytes = 0;
@@ -1833,6 +1874,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (req.delete) {
       if (!existing) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
       this.sql.exec(`DELETE FROM refs WHERE name = ?`, refName);
+      this.sql.exec(`DELETE FROM prefetch_hints WHERE ref = ?`, refName);
       if (runningVm) {
         // The ref was deleted under this VM; stop and destroy the container so it is not orphaned.
         await this.stopVmInternal(runningVm.vm_id, false, { force: true });
@@ -2697,6 +2739,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       for (const r of [admitted, started]) if (r.status === "rejected") throw r.reason;
     }
 
+    // The files the last boots on this ref read first: the prefetch fetches them before walking the tree.
+    const prefetchHint = this.env.CAMELFS_PREFETCH === "off" ? [] : this.readPrefetchHint(refName);
     try {
       const mounted = await callContainerDaemon<{ access?: WorkspaceAccess; envKey?: string }>(this.env, vmId, "/mount", "POST", {
         vmId,
@@ -2714,6 +2758,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         ...(access.sessionDir ? { sessionDir: true } : {}),
         ...(access.memoryDir ? { memoryDir: true } : {}),
         ...(this.env.CAMELFS_PREFETCH === "off" ? { prefetch: false } : {}),
+        ...(prefetchHint.length ? { prefetchHint } : {}),
       }, { network });
       // The daemon echoes the access it mounted. An image from before read-only workspaces ignores the fields and
       // mounts writable: refuse it (the catch below destroys the container) rather than run writable.
@@ -3157,6 +3202,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       timeoutS,
       ...(collect ? { collect: DELTA_COLLECT_OPTIONS } : {}),
     });
+    if (execOut.firstTouch !== undefined) this.notePrefetchHint(vm.ref, execOut.firstTouch);
     const durationMs = Math.max(Date.now() - startedAt, 1);
     const execReturnedAt = Date.now();
     let commitTiming: ExecCommitTiming | undefined;

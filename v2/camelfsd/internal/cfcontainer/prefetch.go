@@ -16,10 +16,13 @@ import (
 // tree's blobs in the background after the mount, many per request (BatchBlobFetcher) and several requests at a
 // time, so most reads find their blob already on the container's disk (blobStore).
 //
-// Order: directory locality (a depth-first walk of the tree), and the directory a reader is waiting on first: a
-// read that misses moves its directory's subtree to the front (the newest miss first), since a reader importing a
-// package reads its siblings next. Bounds: bytes, time, free disk and Concurrency. On-demand reads never queue behind
-// it: they make their own request, and while one is in flight the prefetch keeps to half its requests.
+// Order: the files the previous boot on this ref read first, in the order it read them (Hint, recorded by
+// firsttouch.go), then directory locality (a depth-first walk of the tree). The directory a reader is waiting on
+// comes before both: a read that misses a file the hint does not hold moves its directory's subtree to the front (the
+// newest miss first), since a reader importing a package reads its siblings next. A miss on a hinted file moves
+// nothing: the reader is following the hint, and the hint's next files are the ones it reads next.
+// Bounds: bytes, time, free disk and Concurrency. On-demand reads never queue behind it: they make their own request,
+// and while one is in flight the prefetch keeps to half its requests.
 
 // BatchBlobFetcher fetches many blobs in one request.
 type BatchBlobFetcher interface {
@@ -49,7 +52,13 @@ type PrefetchConfig struct {
 	SingleConcurrency int
 	// MinFreeBytes stops the prefetch when the cache's disk has less free space than this.
 	MinFreeBytes int64
+	// Hint: workspace-relative paths to fetch first, in this order (the previous boot's first touches). Paths
+	// absent from the tree, or not committed files, are skipped; at most PrefetchMaxHint are used.
+	Hint []string
 }
+
+// PrefetchMaxHint bounds the paths a prefetch takes from its hint.
+const PrefetchMaxHint = 8192
 
 // DefaultPrefetchConfig is what the daemon runs after every mount.
 func DefaultPrefetchConfig() PrefetchConfig {
@@ -77,6 +86,8 @@ type PrefetchStats struct {
 	Singles      int64  `json:"singles"`
 	Errors       int64  `json:"errors"`
 	Boosts       int64  `json:"boosts"`
+	HintFiles    int    `json:"hintFiles"` // hinted files found in the tree (fetched first)
+	HintBytes    int64  `json:"hintBytes"`
 	BatchMode    bool   `json:"batchMode"`
 	ElapsedMs    int64  `json:"elapsedMs"`
 }
@@ -96,14 +107,17 @@ type prefetcher struct {
 	done   chan struct{}
 	start  time.Time
 
-	items []prefetchItem    // depth-first tree order
-	spans map[uint64][2]int // directory inode -> its subtree's [start, end) in items
-	batch BatchBlobFetcher  // nil: single fetches only
+	items  []prefetchItem      // depth-first tree order
+	hint   []prefetchItem      // the hint's files, in its order, before the walk
+	hinted map[string]struct{} // their hashes
+	spans  map[uint64][2]int   // directory inode -> its subtree's [start, end) in items
+	batch  BatchBlobFetcher    // nil: single fetches only
 
 	mu           sync.Mutex
 	cond         *sync.Cond
 	claimed      map[string]struct{}
 	cursor       int
+	hintNext     int
 	boosts       []prefetchSpan // a stack: the newest miss's directory first
 	boosted      map[uint64]struct{}
 	active       int
@@ -140,6 +154,7 @@ func (s *CowFuseServer) startPrefetch(cfg PrefetchConfig) {
 	}
 	s.mu.RLock()
 	p.walkLocked(s.root)
+	p.resolveHintLocked(cfg.Hint)
 	s.mu.RUnlock()
 	p.stats.State = "running"
 	p.stats.PlannedFiles = len(p.items)
@@ -175,10 +190,38 @@ func (p *prefetcher) walkLocked(n *cowNode) {
 		}
 		return
 	}
-	if n.isSymlink() || n.blobHash == "" || n.upperPath != "" || n.size == 0 {
+	if !prefetchable(n) {
 		return
 	}
 	p.items = append(p.items, prefetchItem{hash: n.blobHash, size: int64(n.size)})
+}
+
+// prefetchable: a committed file with bytes to fetch.
+func prefetchable(n *cowNode) bool {
+	return !n.isDir() && !n.isSymlink() && n.blobHash != "" && n.upperPath == "" && n.size > 0
+}
+
+// resolveHintLocked turns the hint's paths into blobs of this tree, in the hint's order, each blob once.
+func (p *prefetcher) resolveHintLocked(paths []string) {
+	if len(paths) > PrefetchMaxHint {
+		paths = paths[:PrefetchMaxHint]
+	}
+	for _, rel := range paths {
+		n := p.s.lookupPathLocked(rel)
+		if n == nil || n == p.s.root || !prefetchable(n) {
+			continue
+		}
+		if p.hinted == nil {
+			p.hinted = make(map[string]struct{})
+		}
+		if _, dup := p.hinted[n.blobHash]; dup {
+			continue
+		}
+		p.hinted[n.blobHash] = struct{}{}
+		p.hint = append(p.hint, prefetchItem{hash: n.blobHash, size: int64(n.size)})
+		p.stats.HintFiles++
+		p.stats.HintBytes += int64(n.size)
+	}
 }
 
 func (s *CowFuseServer) stopPrefetch() {
@@ -211,14 +254,21 @@ func (s *CowFuseServer) boostPrefetch(nodeid uint64) {
 	s.mu.RLock()
 	n := s.nodes[nodeid]
 	var dir uint64
+	var hash string
 	if n != nil {
 		dir = n.parent
+		hash = n.blobHash
 	}
 	s.mu.RUnlock()
 	if n == nil || dir == fuseRootID {
 		return // the root's subtree is the whole walk
 	}
 	p.mu.Lock()
+	if _, ok := p.hinted[hash]; ok && p.hintNext < len(p.hint) {
+		// The reader is following the hint: its next reads are the hint's next files, not this directory.
+		p.mu.Unlock()
+		return
+	}
 	if _, done := p.boosted[dir]; !done {
 		if sp, ok := p.spans[dir]; ok {
 			p.boosted[dir] = struct{}{}
@@ -334,7 +384,8 @@ func (p *prefetcher) next() []prefetchItem {
 	return out
 }
 
-// peekLocked returns the next unclaimed blob not yet held (boosted subtrees first), skipping the others.
+// peekLocked returns the next unclaimed blob not yet held (boosted subtrees first, then the hint, then the walk),
+// skipping the others.
 func (p *prefetcher) peekLocked() (prefetchItem, bool) {
 	for {
 		var idx int
@@ -345,6 +396,13 @@ func (p *prefetcher) peekLocked() (prefetchItem, bool) {
 				continue
 			}
 			idx = top.next
+		} else if p.hintNext < len(p.hint) {
+			it := p.hint[p.hintNext]
+			if _, ok := p.claimed[it.hash]; ok || p.s.blobs.has(it.hash) {
+				p.hintNext++
+				continue
+			}
+			return it, true
 		} else if p.cursor < len(p.items) {
 			idx = p.cursor
 		} else {
@@ -362,6 +420,10 @@ func (p *prefetcher) peekLocked() (prefetchItem, bool) {
 func (p *prefetcher) advanceLocked() {
 	if n := len(p.boosts); n > 0 {
 		p.boosts[n-1].next++
+		return
+	}
+	if p.hintNext < len(p.hint) {
+		p.hintNext++
 		return
 	}
 	p.cursor++
