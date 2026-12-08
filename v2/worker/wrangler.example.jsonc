@@ -20,6 +20,8 @@
   // No account_id: set CLOUDFLARE_ACCOUNT_ID, or add "account_id": "<your account id>".
   "vars": {
     "EMAIL_FROM": "camelRun <no-reply@mail.example.com>",
+    // Teams (invites, members, team switching). Set on the tenant script too; see docs/design/teams.md.
+    "TEAMS_ENABLED": "false",
     // Durable tasks (agent deletion, the ops rollup) run on Cloudflare Workflows, the "workflows" bindings below
     // (worker/src/lib/durable-task.ts; docs/operations/self-host.md#durable-tasks).
     "DURABLE_TASK_ENGINE": "cloudflare_workflows",
