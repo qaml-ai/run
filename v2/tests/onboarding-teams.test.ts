@@ -1,26 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  approveConsent, browse, cookieJar, mcpPost, tokenRequest, MCP_CLIENTS, ORIGIN, pkce, startOnboardingStack, TURNSTILE_PASS, TURNSTILE_PASS_SIGNIN,
+  approveConsent, browse, mcpPost, tokenRequest, MCP_CLIENTS, ORIGIN, pkce, startOnboardingStack, teamBrowser as browser, registerConsentRequest,
   type CookieJar, type Stack,
 } from "./helpers/onboarding.ts";
-
-function browser(stack: Stack, jar = cookieJar()) {
-  const call = async (path: string, body?: unknown, method = body === undefined ? "GET" : "POST") => jar.take(await stack.ingress(path, {
-    method, headers: { Cookie: jar.header(), Origin: ORIGIN, "X-Agent-Runtime-Console": "1", "Content-Type": "application/json" },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  }));
-  const password = (action: "password" | "signup", email: string, extra: Record<string, unknown> = {}) =>
-    call(`/console/auth/${action}`, { email, password: "onboarding-test-password",
-      turnstileToken: action === "signup" ? TURNSTILE_PASS : TURNSTILE_PASS_SIGNIN, ...extra });
-  const invite = async (email: string, role = "member") => {
-    const res = await call("/console/v2/team/invites", { emails: [email], role });
-    assert.equal(res.status, 200);
-    const row = (await res.json() as { invites: { id: string; url: string }[] }).invites[0]!;
-    return { id: row.id, token: new URL(row.url).pathname.split("/").pop()! };
-  };
-  return { jar, call, password, invite };
-}
 
 async function data(res: Response, expected = 200) {
   const value = await res.json() as Record<string, any>;
@@ -28,8 +11,10 @@ async function data(res: Response, expected = 200) {
   return value;
 }
 
-function assertOnlySessionExpiries(res: Response) {
-  const cookies = res.headers.getSetCookie();
+function assertPendingSignupCookies(res: Response) {
+  const all = res.headers.getSetCookie();
+  assert.equal(all.filter(cookie => cookie.startsWith("cr_signup=v2.")).length, 1);
+  const cookies = all.filter(cookie => !cookie.startsWith("cr_signup=v2."));
   assert.ok(cookies.every(cookie => cookie.startsWith("cr_console=;") && cookie.split("; ").includes("Max-Age=0")));
   assert.deepEqual(cookies.map(cookie => /; Path=([^;]+)/.exec(cookie)?.[1]).sort(), ["/", "/console"]);
 }
@@ -39,11 +24,7 @@ async function verifyPasswordEmail(stack: Stack, email: string, options: { hook?
 }
 
 async function pendingConsent(stack: Stack, jar: CookieJar) {
-  const client = await data(await stack.ingress("/oauth/register", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(MCP_CLIENTS.codex),
-  }), 201);
-  const path = "/oauth/authorize?" + new URLSearchParams({ response_type: "code", client_id: client.client_id,
-    redirect_uri: MCP_CLIENTS.codex.redirect_uris[0], code_challenge: pkce().challenge, code_challenge_method: "S256", resource: ORIGIN + "/mcp", state: "teams" });
+  const path = await registerConsentRequest(stack);
   assert.equal(jar.take(await stack.ingress(path)).status, 302);
   return path;
 }
@@ -76,13 +57,13 @@ test("team invite onboarding through ingress, with signup protections enabled", 
   await data(await guest.password("password", "owner@example.org"));
   assert.equal((await data(await guest.call("/console/v2/me"))).accountId, founderId);
   const signup = await guest.password("signup", "guest@example.org", { teamInvite: invited.token });
-  assertOnlySessionExpiries(signup);
+  assertPendingSignupCookies(signup);
   assert.deepEqual(await data(signup, 201), { next, pendingVerification: true });
   assert.equal((await data(await guest.call(invitePath))).signedIn, null);
   assert.equal((await guest.call("/console/v2/me")).status, 401);
   await data(await guest.password("password", "owner@example.org"));
   const signin = await guest.password("password", "guest@example.org");
-  assertOnlySessionExpiries(signin);
+  assertPendingSignupCookies(signin);
   assert.equal((await guest.call("/console/v2/me")).status, 401);
   const refusal = await data(signin, 403);
   assert.equal(refusal.error.code, "team_invite_email_unverified");

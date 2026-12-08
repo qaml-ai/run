@@ -17,6 +17,8 @@ import type { AccountSettingsPatch, AgentUpsertInput, Env, ProviderCredentials, 
 import type { AgentIndexEntry, AgentListEntry, AgentListOptions, AgentListPage, ApiKeyView, ChannelCreateInput, ChannelInternalRecord, ChannelView, FirstApiRun, OpsAuditEntry, OpsRegisteredTenant, OpsRollupCapture, OpsRollupWindow, PrepareAgentParams, PreparedAgent, RepoRecord, TenantProfile, V1MigrationClaim, V1MigrationNotice, V1MigrationNoticeEntry, VerifiedApiKey, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant/shared.ts";
 import type { Tenant } from "./tenant/context.ts";
 import * as abuse from "./tenant/abuse.ts";
+import * as accountEmail from "./tenant/account-email.ts";
+import * as accountSessions from "./tenant/account-sessions.ts";
 import * as accounts from "./tenant/accounts.ts";
 import * as agents from "./tenant/agents.ts";
 import * as channels from "./tenant/channels.ts";
@@ -168,6 +170,7 @@ export class TenantDO extends DurableObject<Env> {
   async commitPersonalTeam(accountId: string, tenantId: string) { return members.commitPersonalTeam(tenant(this), accountId, tenantId); }
   initPersonalTeam(input: Parameters<typeof accounts.initPersonalTeam>[1]) { return accounts.initPersonalTeam(tenant(this), input); }
   pendingPasswordInviteToken(accountId: string) { return invites.pendingPasswordInviteToken(tenant(this), accountId); }
+  async pendingAccountEmailInvite(accountId: string) { return invites.pendingAccountEmailInvite(tenant(this), accountId); }
   acceptPendingInviteOnVerified(accountId: string) { return invites.acceptPendingInviteOnVerified(tenant(this), accountId); }
   acceptVerifiedInvite(token: string, accountId: string) {
     return invites.acceptVerifiedInvite(tenant(this), token, accountId);
@@ -193,6 +196,7 @@ export class TenantDO extends DurableObject<Env> {
   async ackTeamSync(tenantId: string, accountId: string, rev: number) { return members.ackTeamSync(tenant(this), tenantId, accountId, rev); }
   async getAccountNames(ids: string[]) { return members.getAccountNames(tenant(this), ids); }
   applyMember(input: MemberRevision) { return keys.applyMember(tenant(this), input, input.revokeKeysRev ?? 0); }
+  rotateMemberKey(accountId: string, notBefore: number) { return keys.rotateMemberKey(tenant(this), accountId, notBefore); }
   async getMemberMirror(accountId: string) { return keys.getMemberMirror(tenant(this), accountId); }
   createTeamApiKey(input: Parameters<typeof keys.insertApiKey>[1], memberGrant: boolean) {
     return keys.createApiKey(tenant(this), input, memberGrant);
@@ -347,6 +351,22 @@ export class TenantDO extends DurableObject<Env> {
   deleteChannelEmailRoutes(channelId: string, tenantId: string): Promise<number> { return channels.deleteChannelEmailRoutes(tenant(this), channelId, tenantId); }
   deleteChannelRoute(channelId: string, tenantId?: string): Promise<boolean> { return channels.deleteChannelRoute(tenant(this), channelId, tenantId); }
   consoleIdentityInventory(): Promise<{ githubAliasOnlyAccounts: number }> { return accounts.consoleIdentityInventory(tenant(this)); }
+  async lookupAccountEmail(email: string) { return accountEmail.lookupAccountEmail(tenant(this), email); }
+  async accountEmailStatus(input: Parameters<typeof accountEmail.accountEmailStatus>[1]) { return accountEmail.accountEmailStatus(tenant(this), input); }
+  async issueAccountEmailToken(input: Parameters<typeof accountEmail.issueAccountEmailToken>[1]) { return accountEmail.issueAccountEmailToken(tenant(this), input); }
+  async verifyTokenAccount(hash: string) { return accountEmail.verifyTokenAccount(tenant(this), hash); }
+  async redeemAccountVerifyToken(hash: string, binding?: accountEmail.VerifyBinding) {
+    return accountEmail.redeemAccountVerifyToken(tenant(this), hash, binding);
+  }
+  async checkAccountResetToken(hash: string) { return accountEmail.checkAccountResetToken(tenant(this), hash); }
+  async redeemAccountResetToken(input: Parameters<typeof accountEmail.redeemAccountResetToken>[1]) {
+    const result = accountEmail.redeemAccountResetToken(tenant(this), input);
+    if (result.status === "reset") await this.alarmJobs.rearm();
+    return result;
+  }
+  rotateConsoleSessionKey(tenantId: string, notBefore: number) { return accountSessions.rotateConsoleSessionKey(tenant(this), tenantId, notBefore); }
+  finishAccountSessionsEnd(rotation: accountSessions.SessionRotation) { return accountSessions.finishAccountSessionsEnd(tenant(this), rotation); }
+  async accountSessionsNotBefore(accountId: string) { return accountSessions.accountSessionsNotBefore(tenant(this), accountId); }
   lookupConsoleAccount(input: Parameters<typeof accounts.lookupConsoleAccount>[1]): ReturnType<typeof accounts.lookupConsoleAccount> { return accounts.lookupConsoleAccount(tenant(this), input); }
   saveConsoleAccount(input: Parameters<typeof accounts.saveConsoleAccount>[1]): ReturnType<typeof accounts.saveConsoleAccount> { return accounts.saveConsoleAccount(tenant(this), input); }
   linkConsoleAccountToTenant(input: Parameters<typeof accounts.linkConsoleAccountToTenant>[1]): ReturnType<typeof accounts.linkConsoleAccountToTenant> { return accounts.linkConsoleAccountToTenant(tenant(this), input); }

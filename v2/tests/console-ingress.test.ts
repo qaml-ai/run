@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { test } from "node:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import worker from "../ingress/index.ts";
-import { openConsoleSession, sealConsoleSession } from "../ingress/console.ts";
+import { openConsoleSession, pendingAuthorizeCookie, sealConsoleSession } from "../ingress/console.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 
 const SESSION_SECRET = "test-console-session-secret-0123456789abcdef";
@@ -30,6 +32,17 @@ function cookiePair(cookies: string[], name: string): string {
   const match = cookies.find(c => c.startsWith(`${name}=`));
   assert.ok(match, `expected Set-Cookie for ${name}`);
   return match.split(";")[0]!;
+}
+
+function signupBinding(cookies: string[], accountId: string) {
+  const binding = cookies.filter(c => c.startsWith("cr_signup="));
+  assert.equal(binding.length, 1);
+  const [pair, ...attrs] = binding[0]!.split("; ");
+  assert.ok(pair!.startsWith("cr_signup=v2.") && !pair!.includes(accountId));
+  for (const attr of ["HttpOnly", "Secure", "SameSite=Lax", "Path=/console/auth", "Max-Age=86400"]) {
+    assert.ok(attrs.includes(attr), attr);
+  }
+  return pair!;
 }
 
 test("redirects / and /console to /console/ while preserving query strings", async () => {
@@ -110,6 +123,7 @@ test("advertises configured auth methods without API key sign-in", async () => {
     github: true,
     google: true,
     password: true,
+    passwordReset: false,
     signup: true,
     signup_mode: "open",
     turnstile_site_key: null,
@@ -171,6 +185,7 @@ test("completes GitHub OAuth flow, seals HttpOnly cookie, and augments /console/
             created: true,
           });
         }
+        if (u.pathname === "/v2/admin/console/v1-link") return Response.json({ matched: 1, results: ["migrated"] });
         if (u.pathname === "/v2/me") {
           assert.equal(request.headers.get("authorization"), `Bearer ${apiKey}`);
           assert.equal(request.headers.get("cookie"), null);
@@ -234,6 +249,24 @@ test("completes GitHub OAuth flow, seals HttpOnly cookie, and augments /console/
   assert.equal(meJson.email, "octocat@github.com");
   assert.equal(meJson.login, "octocat");
   assert.equal(meJson.signIn, "github");
+
+  const origin = "https://run.camelai.com";
+  const link = await worker.fetch(new Request(origin + "/console/auth/github", { method: "POST",
+    headers: { Origin: origin, Cookie: sessionCookie, "Content-Type": "application/json", "X-Agent-Runtime-Console": "1" },
+    body: JSON.stringify({ link: "v1" }),
+  }), env);
+  assert.equal(link.status, 200);
+  const linkState = new URL((await link.json<{ url: string }>()).url).searchParams.get("state");
+  assert.ok(linkState);
+  const linkCookies = getSetCookies(link);
+  const callback = await worker.fetch(new Request(origin + "/console/auth/callback?code=fixture&state=" + linkState, {
+    headers: { Cookie: [sessionCookie, cookiePair(linkCookies, "cr_oauth_state"), cookiePair(linkCookies, "cr_oauth_signup")].join("; ") },
+  }), env);
+  assert.equal(callback.status, 302);
+  assert.equal(callback.headers.get("location"), "/console/account?v1link=linked");
+  const claim = v2Calls.find(c => c.path === "/v2/admin/console/v1-link");
+  assert.ok(isDeepStrictEqual(claim?.body, { tenantId: opened.tenantId, apiKeyHash: createHash("sha256").update(apiKey).digest("hex"),
+    provider: "github", externalId: "4242", verifiedEmails: ["octocat@github.com"] }));
 });
 
 test("GitHub sessions never replace missing verified email with stored account email", async t => {
@@ -423,7 +456,7 @@ test("Google POST starts use only a valid directory address and tolerate an unav
   }
 });
 
-test("supports email/password signup, login, CSRF enforcement, and logout", async () => {
+test("supports email/password signup, login, CSRF enforcement, and logout", async t => {
   const ASSETS = createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } });
   const apiKey = "cr_live_tnt_1111222233334444.aa_secret";
 
@@ -435,10 +468,10 @@ test("supports email/password signup, login, CSRF enforcement, and logout", asyn
     ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request): Promise<Response> {
         const u = new URL(request.url);
-        const body = (await request.json().catch(() => ({}))) as { email?: string; password?: string };
+        const body = (await request.json().catch(() => ({}))) as { email?: string; password?: string; signupAccountId?: string };
         if (u.pathname === "/v2/admin/console/password-signup") {
           return Response.json(
-            { tenantId: "tnt_1111222233334444", apiKey, email: body.email, login: body.email, name: "Ada", created: true },
+            { tenantId: "tnt_1111222233334444", signupAccountId: "account-ada", apiKey, email: body.email, login: body.email, name: "Ada", created: true },
             { status: 201 },
           );
         }
@@ -447,6 +480,10 @@ test("supports email/password signup, login, CSRF enforcement, and logout", asyn
             return Response.json({ error: { code: "unauthorized", message: "Wrong email or password" } }, { status: 401 });
           }
           return Response.json({ tenantId: "tnt_1111222233334444", apiKey, email: body.email, login: body.email, name: "Ada" });
+        }
+        if (u.pathname === "/v2/admin/console/account-email/verify") {
+          assert.equal(body.signupAccountId, "account-ada");
+          return Response.json({ status: "verified", email: "ada@example.com", signedIn: false, sameAccount: false });
         }
         return Response.json({ ok: true });
       },
@@ -464,7 +501,7 @@ test("supports email/password signup, login, CSRF enforcement, and logout", asyn
   );
   assert.equal(blocked.status, 403);
 
-  // Signup sets cookie
+  // A Teams-off signup sets the binding alongside a legacy session.
   const signup = await worker.fetch(
     new Request("https://run.camelai.com/console/auth/signup", {
       method: "POST",
@@ -474,10 +511,25 @@ test("supports email/password signup, login, CSRF enforcement, and logout", asyn
     env,
   );
   assert.equal(signup.status, 201);
-  const signupCookie = cookiePair(getSetCookies(signup), "cr_console");
+  const cookies = getSetCookies(signup);
+  const binding = signupBinding(cookies, "account-ada");
+  const signupCookie = cookiePair(cookies, "cr_console");
   const signupSession = await openConsoleSession(signupCookie.slice("cr_console=".length), SESSION_SECRET);
   assert.equal(signupSession?.provider, "password");
   assert.equal(signupSession?.identityVerified, undefined);
+  assert.equal(signupSession?.accountId, undefined);
+
+  await t.test("verifying an ordinary signup clears the signup cookie", async () => {
+    const origin = "https://run.camelai.com";
+    const res = await worker.fetch(new Request(origin + "/console/auth/email/verify", { method: "POST",
+      headers: { Origin: origin, Cookie: binding, "Content-Type": "application/json", "X-Agent-Runtime-Console": "1" },
+      body: JSON.stringify({ token: "fixture" }),
+    }), env);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json<{ status: string }>()).status, "verified");
+    assert.ok(getSetCookies(res).some(c => c.startsWith("cr_signup=;") && c.split("; ").includes("Path=/console/auth") && c.split("; ").includes("Max-Age=0")),
+      "successful verification should expire cr_signup at /console/auth");
+  });
 
   // Wrong password -> 401
   const badLogin = await worker.fetch(
@@ -922,4 +974,221 @@ test("a stale provider callback leaves the newer sign-in's cookies alone and let
     );
     assert.equal(signedInWithNext.headers.get("location"), next);
   }
+});
+
+test("account email at the console ingress", async t => {
+  const origin = "https://run.camelai.com";
+  const authContext = { ip: "192.0.2.3", hostname: "run.camelai.com" };
+  const person = { tenantId: "tnt_fixture", accountId: "usr_fixture", email: "person@example.com", apiKey: "cr_live_fixture.key", provider: "password" as const };
+  const cookie = async (provider: "password" | "google" | "github") => "cr_console=" + await sealConsoleSession(
+    { ...person, provider, exp: Date.now() + 60_000 }, SESSION_SECRET);
+  const signedIn = await cookie("password");
+  const forged = { tenantId: "other", apiKey: "other", accountId: "other", signupAccountId: "other", provider: "google", authContext: {} };
+  const calls: { path: string; body: Record<string, unknown> }[] = [];
+  let answer: unknown;
+  let status = 200;
+  const env = {
+    ...CAMELAI_INGRESS, ADMIN_SECRET, CONSOLE_SESSION_SECRET: SESSION_SECRET,
+    ASSETS: createAssetsStub({ "/index.html": { body: "console shell", type: "text/html" } }),
+    V2: { async fetch(req: Request) {
+      assert.equal(req.method, "POST");
+      assert.ok(req.headers.get("x-admin-key") === ADMIN_SECRET);
+      calls.push({ path: new URL(req.url).pathname, body: await req.json() });
+      return Response.json(answer, { status });
+    } },
+  };
+  const auth = async (path: string, body?: Record<string, unknown>, session = "", source = origin, backend = env) => {
+    const res = await worker.fetch(new Request(origin + "/console/auth/" + path, {
+      method: body ? "POST" : "GET",
+      headers: { "X-Agent-Runtime-Console": "1", "Content-Type": "application/json", Origin: source, Cookie: session, "CF-Connecting-IP": authContext.ip },
+      ...(body && { body: JSON.stringify(body) }),
+    }), backend);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    return res;
+  };
+
+  await t.test("methods advertises recovery and OAuth status is local", async () => {
+    answer = { signupMode: "open", passwordReset: true };
+    assert.equal((await (await auth("methods")).json() as { passwordReset: boolean }).passwordReset, true);
+    const before = calls.length;
+    assert.equal((await auth("email")).status, 401);
+    for (const provider of ["google", "github"] as const) {
+      const res = await auth("email", undefined, await cookie(provider));
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { email: person.email, method: provider, verified: true, canSend: false, sentAt: null });
+    }
+    assert.equal(calls.length, before);
+  });
+
+  const token = "fixture";
+  const target = { email: "recovery@example.com", turnstileToken: "widget" };
+  const emailStatus = { email: person.email, method: "password", verified: false, canSend: true, sentAt: null };
+  const routes = [
+    { path: "email", admin: "status", session: signedIn, body: undefined, payload: person, reply: emailStatus, status: 200 },
+    { path: "email/verify/resend", admin: "resend", session: signedIn, body: { ...target, ...forged, teamInvite: token }, payload: person, reply: { sent: true, email: person.email }, status: 202 },
+    { path: "email/verify/resend", admin: "resend", body: { ...target, ...forged }, payload: target, reply: { sent: true }, status: 202 },
+    { path: "email/verify/resend", admin: "resend", body: { teamInvite: token, ...forged }, payload: { teamInvite: token }, reply: { sent: true }, status: 202 },
+    { path: "email/verify", admin: "verify", session: signedIn, body: { token, ...forged }, payload: { token, ...person }, reply: { status: "verified", signedIn: true, sameAccount: true }, status: 200 },
+    { path: "email/verify", admin: "verify", body: { token, ...forged }, payload: { token }, reply: { status: "already_verified", signedIn: false, sameAccount: false }, status: 200 },
+    { path: "email/verify", admin: "verify", body: { token }, payload: { token }, reply: { status: "replaced", signedIn: false, sameAccount: false, invite: { teamName: "Invited team", inviterName: null } }, status: 200 },
+    { path: "password/forgot", admin: "forgot", body: { ...target, next: "/console/settings" }, payload: { ...target, next: "/console/settings" }, reply: { ok: true }, status: 202 },
+    { path: "password/forgot", admin: "forgot", body: { ...target, ...forged, next: "https://outside.test" }, payload: target, reply: { ok: true }, status: 202 },
+    { path: "password/reset/check", admin: "reset-check", body: { token, ...forged }, payload: { token }, reply: { status: "valid", email: person.email, expiresAt: 123 }, status: 200 },
+  ];
+  await t.test("forwards only route inputs, trusted session fields and ingress context", async () => {
+    for (const r of routes) {
+      answer = r.reply;
+      status = r.status;
+      const res = await auth(r.path, r.body, r.session);
+      assert.equal(res.status, status);
+      assert.deepEqual(await res.json(), answer);
+      const call = calls.at(-1)!;
+      assert.equal(call.path, "/v2/admin/console/account-email/" + r.admin);
+      // Compare as a boolean so an assertion failure never prints a cookie credential.
+      assert.ok(isDeepStrictEqual(call.body, { ...r.payload, authContext }), r.path);
+    }
+  });
+
+  await t.test("an accepted invite returns the team and seals the member credential", async () => {
+    const teamId = "tnt_invited";
+    const teamName = "Invited team";
+    const member = { tenantId: teamId, accountId: person.accountId, apiKey: "cr_live_member.fixture", email: person.email, login: "member", name: "Member" };
+    const verified = { status: "verified", email: person.email, signedIn: false, sameAccount: false };
+    const invite = { teamName, inviterName: "Inviter" };
+    status = 201;
+    answer = { next: "/console/invite/fixture", pendingVerification: true, signupAccountId: person.accountId };
+    const signup = await auth("signup", { teamInvite: "fixture" });
+    assert.equal(signup.status, 201);
+    assert.deepEqual(await signup.json(), { next: "/console/invite/fixture", pendingVerification: true });
+    const cookies = getSetCookies(signup);
+    const binding = signupBinding(cookies, person.accountId);
+    assert.ok(cookies.every(c => !c.startsWith("cr_console=") || c.startsWith("cr_console=;")));
+    status = 200;
+    answer = { status: "sign_in_required", signedIn: false, sameAccount: false, email: person.email, invite };
+    const needsPassword = await auth("email/verify", { token, signupAccountId: person.accountId }, "cr_signup=tampered");
+    assert.ok(isDeepStrictEqual(await needsPassword.json(), answer));
+    assert.equal(calls.at(-1)!.body.signupAccountId, undefined);
+    // Both cookie formats use the same encryption key. The type and the sealed expiry are part of the proof.
+    for (const claims of [{ type: "signup", exp: Date.now() - 1 }, { type: "oauth_signup", exp: Date.now() + 10000 }]) {
+      const wrongCookie = await sealConsoleSession({ ...person, ...claims }, SESSION_SECRET);
+      await auth("email/verify", { token }, "cr_signup=" + wrongCookie);
+      assert.equal(calls.at(-1)!.body.signupAccountId, undefined);
+    }
+    const password = crypto.randomUUID();
+    answer = { ...verified, joined: { teamId, teamName, session: member } };
+    const res = await auth("email/verify", { token, password, signupAccountId: "different" }, binding);
+    assert.equal(res.status, 200);
+    assert.ok(isDeepStrictEqual(calls.at(-1)!.body, { token, password, signupAccountId: person.accountId, authContext }));
+    assert.ok(getSetCookies(res).some(c => c.startsWith("cr_signup=;") && c.includes("Max-Age=0") && c.includes("Path=/console/auth")));
+    assert.ok(isDeepStrictEqual(await res.json(), { ...verified, signedIn: true, joined: { teamId, teamName }, next: "/console/?joined=" + teamId }));
+    const sealed = cookiePair(getSetCookies(res), "cr_console").slice("cr_console=".length);
+    const session = await openConsoleSession(sealed, SESSION_SECRET);
+    assert.ok(session?.apiKey === member.apiKey && session.tenantId === teamId && session.accountId === member.accountId);
+    assert.ok(session.email === member.email && session.login === member.login && session.name === member.name);
+    for (const inviteError of ["expired", "team_full", "team_membership_limit", "unavailable"]) {
+      answer = { ...verified, invite, inviteError };
+      const refused = await auth("email/verify", { token });
+      assert.equal(refused.headers.get("set-cookie"), null);
+      assert.ok(isDeepStrictEqual(await refused.json(), answer));
+    }
+  });
+
+  await t.test("only a password sign-in refused for an unverified invite sets the signup binding", async () => {
+    for (const code of ["team_invite_email_unverified", "team_invite_wrong_account"]) {
+      status = 403;
+      const next = "/console/invite/fixture?error=" + code;
+      const error = { code, message: "Invite refused" };
+      answer = { error, next, signupAccountId: person.accountId };
+      const login = await auth("password", { email: person.email, password: "fixture-password" });
+      assert.equal(login.status, 403);
+      assert.deepEqual(await login.json(), { error, next });
+      const cookies = getSetCookies(login);
+      if (code === "team_invite_wrong_account") {
+        assert.ok(cookies.every(c => !c.startsWith("cr_signup=")));
+        continue;
+      }
+      const binding = signupBinding(cookies, person.accountId);
+      status = 200;
+      answer = { status: "verified", signedIn: false, sameAccount: false };
+      const res = await auth("email/verify", { token }, binding);
+      assert.equal(res.status, 200);
+      assert.equal(calls.at(-1)!.body.signupAccountId, person.accountId);
+    }
+  });
+
+  await t.test("all mutations require the console header, same origin and a configured backend", async () => {
+    const before = calls.length;
+    for (const path of new Set([...routes.filter(r => r.body).map(r => r.path), "password/reset"])) {
+      assert.equal((await auth(path, {}, "", "https://outside.test")).status, 403);
+      const noHeader = await worker.fetch(new Request(origin + "/console/auth/" + path, { method: "POST", headers: { Origin: origin } }), env);
+      assert.equal(noHeader.status, 403);
+      assert.equal((await auth(path, {}, "", origin, { ...env, ADMIN_SECRET: "" })).status, 503);
+    }
+    assert.equal(calls.length, before);
+  });
+
+  await t.test("propagates Worker errors and retry times", async () => {
+    for (const [path, code, http] of [
+      ["email", "account_not_found", 404], ["email/verify", "account_email_unavailable", 503],
+      ["email/verify", "unauthorized", 401], ["email/verify", "auth_rate_limited", 429],
+      ["email/verify/resend", "email_already_verified", 409], ["email/verify/resend", "auth_rate_limited", 429],
+      ["password/forgot", "turnstile_failed", 403], ["password/forgot", "invalid_email", 400],
+      ["password/reset/check", "account_email_unavailable", 503], ["password/reset", "invalid_password", 400],
+      ["password/reset", "reset_link_invalid", 404], ["password/reset", "reset_link_used", 410],
+    ] as const) {
+      status = http;
+      answer = { error: { code, message: code, ...(http === 429 && { retryAfterSeconds: 41 }) } };
+      const res = await auth(path, path === "email" ? undefined : {}, signedIn);
+      assert.equal(res.status, http);
+      assert.deepEqual(await res.json(), answer);
+      assert.equal(res.headers.get("set-cookie"), null);
+    }
+  });
+
+  await t.test("reset issues the password session and resolves the return destination", async () => {
+    status = 200;
+    const password = crypto.randomUUID();
+    const consent = "/oauth/authorize?client_id=test";
+    const pending = (await pendingAuthorizeCookie(consent, env, new URL(origin)))!.split(";")[0];
+    for (const [next, session, expectedNext, joinedTeamId] of [
+      ["/console/settings", "", "/console/settings"], ["https://outside.test", "", "/console/"],
+      ["/console/settings", pending, consent], ["/console/settings", "", "/console/?joined=" + person.tenantId, person.tenantId],
+      ["/console/settings", pending, consent, person.tenantId],
+    ] as const) {
+      answer = { ...person, login: person.email, name: "Person", joinedTeamId };
+      const res = await auth("password/reset", { token, password, next, ...forged }, session);
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { ok: true, tenant: person.tenantId, next: expectedNext });
+      const call = calls.at(-1)!;
+      assert.equal(call.path, "/v2/admin/console/account-email/reset");
+      assert.ok(isDeepStrictEqual(call.body, { token, password, authContext }));
+      const cookies = getSetCookies(res);
+      const value = cookiePair(cookies, "cr_console").slice("cr_console=".length);
+      const opened = await openConsoleSession(value, SESSION_SECRET);
+      assert.ok(opened?.apiKey === person.apiKey && opened.provider === "password" && opened.tenantId === person.tenantId && opened.accountId === person.accountId);
+      assert.ok(cookies.some(c => c.startsWith("cr_console=") && c.includes("HttpOnly") && c.includes("SameSite=Lax") && c.includes("Secure")));
+      assert.ok(cookies.some(c => c.startsWith("cr_oauth_pending=") && c.includes("Max-Age=0")));
+      assert.ok(cookies.some(c => c.startsWith("cr_signup=;") && c.includes("Max-Age=0")));
+    }
+    const invite = { teamName: "Invited team", inviterName: "Inviter" };
+    answer = { signedIn: false, inviteError: "unavailable", email: person.email, invite };
+    const noSession = await auth("password/reset", { token, password });
+    assert.equal(noSession.status, 200);
+    assert.deepEqual(await noSession.json(), { ok: true, signedIn: false, inviteError: "unavailable", invite });
+    assert.equal(noSession.headers.get("set-cookie"), null);
+  });
+
+  await t.test("verification and reset links serve the private shell signed in or out", async () => {
+    const before = calls.length;
+    for (const page of ["verify-email", "reset-password"]) for (const session of ["", signedIn]) {
+      const res = await worker.fetch(new Request(origin + "/console/" + page + "/fixture", { headers: { Cookie: session } }), env);
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), "console shell");
+      assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+      assert.equal(res.headers.get("cache-control"), "no-store");
+      assert.equal(res.headers.get("x-frame-options"), "DENY");
+      assert.match(res.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
+    }
+    assert.equal(calls.length, before);
+  });
 });

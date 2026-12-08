@@ -6,6 +6,7 @@ import { authorizeOperatorIdentity, handleOpsRequest, type OpsEnv } from "./ops.
 import { handleScanLoginMcpRequest, SCAN_LOGIN_MCP_PATH, type ScanLoginMcpEnv } from "./scan-login-mcp.ts";
 import { SCAN_LOGIN_PATH, scanLoginNotFound } from "../shared/scan-login.ts";
 import { publicHostnames, type PublicHostsEnv } from "../shared/public-hosts.ts";
+import { sha256Hex } from "../shared/sha256.ts";
 
 export interface Env extends ConsoleEnv, OpsEnv, ScanLoginMcpEnv, PublicHostsEnv {
   V2: { fetch(request: Request): Promise<Response> };
@@ -101,6 +102,7 @@ async function forwardOAuthToV2(request: Request, env: Env, pathname: string): P
       const operator = session.identityVerified === true ? authorizeOperatorIdentity(session, env, "console_session") : null;
       forwarded.headers.set("X-Admin-Key", env.ADMIN_SECRET);
       forwarded.headers.set("X-OAuth-Session", JSON.stringify({
+        apiKeyHash: await sha256Hex(session.apiKey),
         tenantId, accountId: session.accountId, email: operator?.ok ? operator.viewer : session.email ?? null,
         login: session.login ?? null, name: session.name ?? null,
         provider: session.identityVerified || session.provider === "password" ? session.provider ?? null : null,

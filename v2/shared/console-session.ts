@@ -47,6 +47,11 @@ export interface SessionPayload {
   identityVerified?: boolean;
   providerId?: string;
   verifiedEmails?: string[];
+  /**
+   * When this browser signed in (ms). Team switches keep it. An account's password reset refuses sessions issued
+   * before it; cookies from before this field count as 0.
+   */
+  iat?: number;
   exp: number;
 }
 
@@ -86,6 +91,7 @@ export async function openConsoleSession(token: string, secret: string, now = Da
       ...(parsed.identityVerified === true && Array.isArray(parsed.verifiedEmails)
         ? { verifiedEmails: parsed.verifiedEmails.filter((email): email is string => typeof email === "string" && email.includes("@")).slice(0, 100) }
         : {}),
+      ...(typeof parsed.iat === "number" && Number.isFinite(parsed.iat) ? { iat: parsed.iat } : {}),
       exp: parsed.exp,
     };
   } catch {
@@ -109,6 +115,6 @@ export async function createConsoleSessionCookie(
   url: URL,
 ): Promise<string> {
   const exp = payload.exp ?? Date.now() + SESSION_TTL_SECONDS * 1000;
-  const token = await sealConsoleSession({ ...payload, exp }, secret);
+  const token = await sealConsoleSession({ ...payload, iat: payload.iat ?? Date.now(), exp }, secret);
   return buildCookie(COOKIE_NAME, token, url, payload.exp === undefined ? SESSION_TTL_SECONDS : Math.max(0, Math.ceil((exp - Date.now()) / 1000)));
 }

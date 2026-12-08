@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { clearSessionCookies, handleConsoleRequest, openConsoleSession, sealConsoleSession, type ConsoleEnv, type SessionPayload } from "../ingress/console.ts";
 import { ADMIN_SECRET, AgentCoreWorld, createTenant } from "./helpers/agentcore-harness.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../worker/src/tenant/shared.ts";
 import type { TenantDO } from "../worker/src/tenant-do.ts";
-import { acceptPendingInviteOnVerified, acceptTeamInvite, consoleTeamSession, invitedSignup } from "../worker/src/console-teams.ts";
+import { acceptPendingInviteOnVerified, acceptTeamInvite, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams } from "../worker/src/console-teams.ts";
 import type { Env } from "../worker/src/types.ts";
 
 const secret = "team-session-test-fixture";
@@ -76,11 +77,21 @@ test("old cookies upgrade by identity, tenant changes take effect on the next re
   assert.equal((await (await getMe(preDemotion)).json() as any).team.role, "member");
   const demoted = await getMe(bob);
   assert.equal((await demoted.json() as any).team.role, "member");
-  const linkV1 = (accountId?: string) => h.fetch("/v2/admin/console/v1-link", { method: "POST", headers: { "X-Admin-Key": ADMIN_SECRET },
-    body: JSON.stringify({ accountId, tenantId: home.tenantId, provider: "google", externalId: "v1-proof" }) });
-  assert.equal((await linkV1("bob")).status, 403);
-  assert.equal((await linkV1()).status, 403);
-  assert.equal((await linkV1("alice")).status, 200);
+  const linkV1 = (accountId?: string, apiKey?: string) => h.fetch("/v2/admin/console/v1-link", { method: "POST", headers: { "X-Admin-Key": ADMIN_SECRET },
+    body: JSON.stringify({ accountId, tenantId: home.tenantId, provider: "google", externalId: "v1-proof",
+      apiKeyHash: apiKey && createHash("sha256").update(apiKey).digest("hex") }) });
+  const unauthorized = async (accountId: string, apiKey?: string) => {
+    const res = await linkV1(accountId, apiKey);
+    assert.equal(res.status, 401);
+    assert.equal((await res.json<{ error: { code: string } }>()).error.code, "unauthorized");
+  };
+  const bobKey = (await open(pair(demoted)!))!.apiKey;
+  const aliceKey = credentials[0]!;
+  await unauthorized("alice");
+  await unauthorized("alice", bobKey);
+  assert.equal((await linkV1("bob", bobKey)).status, 403);
+  assert.equal((await linkV1(undefined, home.apiKey)).status, 403);
+  assert.equal((await linkV1("alice", aliceKey)).status, 200);
   await change("bob", "remove");
   for (const cookie of [bob, pair(demoted)!]) {
     const rejected = await getMe(cookie);
@@ -124,6 +135,8 @@ test("old cookies upgrade by identity, tenant changes take effect on the next re
   await dir.saveConsoleAccount({ accountId: "password-user", tenantId: home.tenantId, email,
     identityKeys: ["email:" + email], passwordHash: "fixture", passwordSalt: "fixture" });
   assert.equal((await open(pair(await getMe(await old(email, { provider: "password" })))!))?.accountId, "password-user");
+  assert.ok(await stub(home.tenantId).rotateMemberKey("alice", Date.now()));
+  await unauthorized("alice", aliceKey);
 });
 
 test("off and older Workers pass the cookie through and cache discovery for one minute", async t => {
@@ -166,11 +179,39 @@ test("a missing tenant membership method fails closed", async () => {
   const env = { TEAMS_ENABLED: "true", TENANT_DO: { idFromName: (id: string) => id, get: () => ({
     landingMembership() { throw new Error("RPC receiver does not implement the method 'landingMembership'"); },
     verifyApiKey: () => ({ tenantId: "home" }),
+    accountSessionsNotBefore: () => 0,
     resolveLegacySessionAccount() { throw new Error("RPC receiver does not implement the method 'resolveLegacySessionAccount'"); },
   }) } } as unknown as Env;
   await assert.rejects(consoleTeamSession(env, { action: "landing", accountId: "alice" }), { code: "do_update_pending", status: 503 });
   await assert.rejects(consoleTeamSession(env, { action: "upgrade", tenantId: "home", apiKey: "fixture",
     provider: "google", email: "alice@example.org" }), { code: "do_update_pending", status: 503 });
+});
+
+test("a password reset ends sessions that act on the account ID alone", async () => {
+  const landed: string[] = [];
+  const env = { TEAMS_ENABLED: "true", AUTH_RATE_LIMIT_ENABLED: "false", TENANT_DO: { idFromName: (id: string) => id, get: () => ({
+    accountSessionsNotBefore: (accountId: string) => (accountId === "alice" ? 5_000 : 0),
+    landingMembership(accountId: string) { landed.push(accountId); return null; },
+    getMembership(_tenantId: string, accountId: string) { landed.push(accountId); return null; },
+    listAccountTeams: () => [],
+    lookupInvite: (_token: string, accountId?: string) => ({ status: "expired", accountId }),
+  }) } } as unknown as Env;
+  // Issued before the reset (or before sessions carried a sign-in time): refused before any membership is read.
+  for (const issuedAt of [undefined, 0, 4_999]) {
+    for (const body of [{ action: "landing" }, { action: "switch", teamId: "team" }]) {
+      await assert.rejects(consoleTeamSession(env, { ...body, accountId: "alice", issuedAt }), { code: "unauthorized", status: 401 });
+    }
+    await assert.rejects(listConsoleTeams(env, { accountId: "alice", issuedAt }), { code: "unauthorized", status: 401 });
+    // The invite page reads a refused session as signed out.
+    assert.deepEqual(await consoleInviteStatus(env, { token: "t", accountId: "alice", issuedAt, ip: "192.0.2.1" }), { status: "expired", accountId: undefined });
+  }
+  assert.deepEqual(landed, []);
+  // Issued at or after it, or for an account never reset: unchanged.
+  await assert.rejects(consoleTeamSession(env, { action: "landing", accountId: "alice", issuedAt: 5_000 }), { code: "unauthorized" });
+  await assert.rejects(consoleTeamSession(env, { action: "landing", accountId: "bob" }), { code: "unauthorized" });
+  assert.deepEqual(landed, ["alice", "bob"]);
+  assert.deepEqual(await listConsoleTeams(env, { accountId: "alice", issuedAt: 6_000 }), { teams: [] });
+  assert.deepEqual(await consoleInviteStatus(env, { token: "t", accountId: "alice", issuedAt: 6_000, ip: "192.0.2.1" }), { status: "expired", accountId: "alice" });
 });
 
 test("an older directory cannot consume an invite during rollout", async () => {
@@ -253,6 +294,28 @@ test("OAuth checks fail closed during a Teams rollout and fall back only on a mi
   failure = null;
   assert.equal(await check(), false);
   assert.equal(oldChecks, 1);
+});
+
+test("authorize forwards the key digest for legacy and member cookies", async () => {
+  const { default: ingress } = await import("../ingress/index.ts");
+  const tenantId = "tnt_digest";
+  const apiKey = "cr_live_" + tenantId + "." + crypto.randomUUID();
+  const digest = createHash("sha256").update(apiKey).digest("hex");
+  for (const accountId of [undefined, "member"]) {
+    const url = new URL("https://digest.example.org/oauth/authorize");
+    const cookie = await sealConsoleSession({ apiKey, tenantId, accountId, exp: Date.now() + 60_000 }, secret);
+    const response = await ingress.fetch(new Request(url, { headers: { Cookie: "cr_console=" + cookie } }), {
+      PUBLIC_HOSTNAMES: url.host, ADMIN_SECRET, CONSOLE_SESSION_SECRET: secret, ASSETS: assets, V2: { async fetch(req) {
+        if (new URL(req.url).pathname === "/v2/admin/console/session") return Response.json({ teamsEnabled: false });
+        const raw = req.headers.get("X-OAuth-Session");
+        assert.ok(raw && !raw.includes(apiKey));
+        const session = JSON.parse(raw);
+        assert.ok(session.apiKeyHash === digest && session.accountId === accountId && session.tenantId === tenantId);
+        return new Response("consent");
+      } },
+    });
+    assert.equal(response.status, 200);
+  }
 });
 
 test("authorize treats a legacy cookie refused by the loader as signed out and preserves the pending request", async () => {

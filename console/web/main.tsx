@@ -22,7 +22,10 @@ import { finishSetup, homePage, setSetupAccount, startFrom, useOnboarding, useSe
 import { navigate, usePath, useSearch } from "@/lib/router";
 import { isAdmin, roleOf, teamLabel, teamsOn } from "@/lib/team";
 import { cn } from "@/lib/utils";
+import { AccountEmailNotices } from "@/components/verify-email";
+import { accountEmailPage } from "@/lib/account-email";
 import { AccountPage } from "@/pages/account";
+import { AccountEmailRoute } from "@/pages/account-email";
 import { AgentPage } from "@/pages/agent";
 import { AgentsPage } from "@/pages/agents";
 import { BillingPage } from "@/pages/billing";
@@ -67,6 +70,9 @@ export function App() {
   // An explicit sign-in must remain reachable even when a console session exists.
   // In particular, OAuth may need a new provider identity while preserving `next`.
   if (path === "sign-in") return <SignIn onSignedIn={() => void me.reload()} />;
+  // Links from account emails and "Forgot password?" work signed in or out.
+  const emailPage = accountEmailPage(path);
+  if (emailPage) return <AccountEmailRoute page={emailPage} />;
   if (me.loading && !me.data) return <Spinner />;
   // A suspended account still signs in, so its owner sees why nothing else works.
   if (!me.data && me.error?.code === "tenant_suspended") return <Suspended message={me.error.message} />;
@@ -267,6 +273,8 @@ function Console({ me }: { me: Me }) {
                   Members can't change auto top-up, so the notice is for admins. */}
               <AutoTopUpAlert billing={billing.data} hide={!admin || route.page === "billing" || (!!billing.data && balanceNoticeShows(billing.data))} onChanged={billing.reload} />
               <V1MigrationBanner />
+              {/* Account shows the email's status itself; Get started keeps the first session to its steps. */}
+              <AccountEmailNotices me={me} hideVerify={starting || route.page === "account"} />
               {route.tabs === "integrations" && !starting && <IntegrationsHeader active={path} />}
               {/* Tabs inside one agent or repository keep the page mounted. */}
               <PageErrorBoundary key={pageKey}>

@@ -5,6 +5,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
+import { carryEmail, takeCarriedEmail } from "@/lib/account-email";
+import { navigate } from "@/lib/router";
 import { Turnstile } from "@/components/turnstile";
 import type { SignupSource } from "@/lib/signup-source";
 
@@ -47,7 +49,7 @@ interface InviteFormProps {
   submitLabel?: string;
   /** Focus the first field left to fill once shown (the email is already in): the name to sign up, else the password. */
   focusOnOpen?: boolean;
-  /** Sign-in offers "Forgot password?" beside the Password label, opening this page. */
+  /** Sign-in offers "Forgot password?" beside the Password label, opening this page (a console path). */
   forgotPasswordHref?: string;
 }
 
@@ -97,13 +99,18 @@ export function PasswordForm({
   submitLabel = "Sign in with email",
   focusOnOpen = false,
   forgotPasswordHref,
+  forgotPassword = false,
 }: {
   onSignedIn: () => void;
   next?: string;
   secondary?: boolean;
   turnstileSiteKey?: string | null;
+  /** Offer "Forgot password?" (the server can send reset emails), keeping this page's `?next=`. */
+  forgotPassword?: boolean;
 } & InviteFormProps) {
-  const [email, setEmail] = useState(defaultEmail ?? "");
+  // "Sign in as …" from a verification link fills in the address it was for, unless an invite sets it.
+  const [email, setEmail] = useState(() => defaultEmail ?? takeCarriedEmail());
+  const forgotHref = forgotPasswordHref ?? (forgotPassword ? `/console/forgot-password${location.search}` : undefined);
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   // The server turned the email and password down (not just an empty form).
@@ -156,15 +163,10 @@ export function PasswordForm({
       <ErrorAlert error={errorDisplay} title="Sign-in failed" className="mb-0" />
       <EmailField id="email" autoComplete="username" value={email} onChange={setEmail} locked={lockEmail && !!defaultEmail} />
       <div className="grid gap-1.5">
-        {forgotPasswordHref ? (
+        {forgotHref ? (
           <div className="flex items-center justify-between gap-2">
             <Label htmlFor="password">Password</Label>
-            <a
-              href={forgotPasswordHref}
-              className="text-muted-foreground hover:text-foreground decoration-foreground/30 hover:decoration-foreground focus-visible:ring-ring text-[13px]/5 underline underline-offset-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-            >
-              Forgot password?
-            </a>
+            <ForgotPasswordLink href={forgotHref} email={email} />
           </div>
         ) : (
           <Label htmlFor="password">Password</Label>
@@ -191,6 +193,27 @@ export function PasswordForm({
         {submitLabel}
       </Button>
     </form>
+  );
+}
+
+/**
+ * "Forgot password?" beside the Password label: the reset request opens with the email typed so far. A link, so it can
+ * open in a new tab too (without the email then).
+ */
+function ForgotPasswordLink({ href, email }: { href: string; email: string }) {
+  return (
+    <a
+      href={href}
+      onClick={event => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        carryEmail(email);
+        navigate(href.replace(/^\/console\//, ""));
+      }}
+      className="text-muted-foreground hover:text-foreground decoration-foreground/30 hover:decoration-foreground focus-visible:ring-ring text-[13px]/5 underline underline-offset-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+    >
+      Forgot password?
+    </a>
   );
 }
 

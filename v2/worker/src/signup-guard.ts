@@ -1,4 +1,5 @@
 import { randomId, sha256Hex } from "./crypto.ts";
+import { apiError } from "./lib/error-codes.ts";
 import { ApiError, type Env } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 
@@ -50,7 +51,7 @@ export function warnAbuseConfiguration(env: Pick<Env, "TURNSTILE_SITE_KEY" | "TU
 
 export async function verifyTurnstile(
   env: Pick<Env, "TURNSTILE_SITE_KEY" | "TURNSTILE_SECRET">,
-  input: { token: unknown; ip: string; hostname: string; action: "signup" | "signin" },
+  input: { token: unknown; ip: string; hostname: string; action: "signup" | "signin" | "verify_resend" | "password_reset" },
 ): Promise<void> {
   warnAbuseConfiguration(env);
   if (!env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET) return;
@@ -121,19 +122,25 @@ export async function enforceAuthRateLimit(env: Env, input: { kind: "signup" | "
   if (input.kind === "signup" && Number.isSafeInteger(input.asn) && input.asn! > 0) dimensions.push(["asn", String(input.asn), positive(env.SIGNUP_ASN_LIMIT, 200)]);
   // Successful sign-ins never consume or consult an account's failed-attempt bucket.
   if (input.kind === "signin" && input.failed && input.account) dimensions.push(["account", input.account.trim().toLowerCase(), positive(env.SIGNIN_ACCOUNT_LIMIT, 10)]);
-  for (const [dimension, value, limit] of dimensions) {
-    let result: { allowed: boolean; retryAfter: number };
+  const retryAfterSeconds = await takeAuthBuckets(env, input.kind, dimensions.map(([dimension, value, limit]) => ({ dimension, value, limit, windowMs })));
+  if (retryAfterSeconds !== null) throw apiError("auth_rate_limited", `Too many ${input.kind === "invite_lookup" ? "invite lookup" : input.kind === "signup" ? "signup" : "sign-in"} attempts. Try again in ${retryAfterSeconds} seconds.`, { retryAfterSeconds });
+}
+
+export type AuthBucket = { dimension: string; value: string; limit: number; windowMs: number };
+
+export async function takeAuthBuckets(env: Env, kind: string, buckets: AuthBucket[]): Promise<number | null> {
+  for (const { dimension, value, limit, windowMs } of buckets) {
     try {
       if (!env.SIGNUP_GUARD_DO) throw new Error("Missing limiter binding");
-      const hash = await sha256Hex(`${input.kind}:${dimension}:${value}`);
-      result = await env.SIGNUP_GUARD_DO.getByName(`rate:${hash}`).take(limit, windowMs);
+      const hash = await sha256Hex(`${kind}:${dimension}:${value}`);
+      const result = await env.SIGNUP_GUARD_DO.getByName(`rate:${hash}`).take(limit, windowMs);
+      if (!result.allowed) return result.retryAfter;
     } catch {
-      console.error({ message: "Authentication limiter storage unavailable; request allowed", code: "auth_limiter_fail_open", kind: input.kind, dimension });
-      recordCriticalSignal(env.ANALYTICS, "auth_limiter_fail_open", { detail: `${input.kind} ${dimension}` });
-      continue;
+      console.error({ message: "Authentication limiter storage unavailable; request allowed", code: "auth_limiter_fail_open", kind, dimension });
+      recordCriticalSignal(env.ANALYTICS, "auth_limiter_fail_open", { detail: `${kind} ${dimension}` });
     }
-    if (!result.allowed) throw new ApiError(429, "auth_rate_limited", `Too many ${input.kind === "invite_lookup" ? "invite lookup" : input.kind === "signup" ? "signup" : "sign-in"} attempts. Try again in ${result.retryAfter} seconds.`);
   }
+  return null;
 }
 
 function inviteDirectory(env: Env) {

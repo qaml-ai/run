@@ -53,6 +53,8 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
     open?: boolean;
     signup_mode?: "open" | "oauth_only" | "invite";
     turnstile_site_key?: string | null;
+    /** The server can email reset links: offer "Forgot password?". */
+    passwordReset?: boolean;
   }>("/console/auth/methods");
   const [mode, setMode] = useState<Mode>(() => (location.pathname === MODE_PATHS.signup ? "signup" : "signin"));
   const choose = (chosen: Mode) => {
@@ -157,7 +159,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
             {shown === "signup" && methods.data?.signup ? (
               <SignUpForm onSignedIn={onSignedIn} next={next} source={source} secondary={providers} turnstileSiteKey={siteKey} inviteCode={inviteCode} />
             ) : shown === "signin" ? (
-              <PasswordForm onSignedIn={onSignedIn} next={next} secondary={providers} turnstileSiteKey={siteKey} />
+              <PasswordForm onSignedIn={onSignedIn} next={next} secondary={providers} turnstileSiteKey={siteKey} forgotPassword={!!methods.data?.passwordReset} />
             ) : null}
             {(providers || methods.data.signup || shown !== "signin") && (
               <p className="text-muted-foreground text-center text-sm">

@@ -54,8 +54,9 @@ async function request<T>(
   let value: any = undefined;
   try { value = text ? JSON.parse(text) : undefined; } catch { value = text; }
   if (!response.ok) {
-    const retry = Number(response.headers.get("Retry-After"));
     const errObj = value?.error;
+    // A rate limit says when to try again in its body (`retryAfterSeconds`, auth routes) or in Retry-After.
+    const retry = Number(errObj?.retryAfterSeconds ?? value?.retryAfterSeconds ?? response.headers.get("Retry-After"));
     const message = typeof errObj === "string"
       ? errObj
       : typeof errObj?.message === "string"

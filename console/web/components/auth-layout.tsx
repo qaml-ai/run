@@ -6,8 +6,12 @@ import { RunLogo } from "@/components/ui/logo";
 import { useArtTheme } from "@/hooks/use-art-theme";
 import { cn } from "@/lib/utils";
 
-/** Sign-in: the form on the left; from lg, camelRun's dithered current and headline on the right. */
-export function AuthLayout({ children }: { children: ReactNode }) {
+/**
+ * Sign-in: the form on the left; from lg, camelRun's dithered current and headline on the right. `anchor="top"` pins
+ * the column a fixed distance from the top instead of centring it, for pages whose content grows in place (an error,
+ * "Didn't get it?"), so nothing moves under the pointer.
+ */
+export function AuthLayout({ children, anchor = "center" }: { children: ReactNode; anchor?: "center" | "top" }) {
   const theme = useArtTheme();
   return (
     <div className="grid min-h-dvh lg:grid-cols-2">
@@ -15,7 +19,7 @@ export function AuthLayout({ children }: { children: ReactNode }) {
         <div className="flex justify-center md:justify-start">
           <RunLogo className="text-lg" />
         </div>
-        <div className="flex flex-1 items-center justify-center">
+        <div className={cn("flex flex-1 justify-center", anchor === "top" ? "items-start pt-[min(14dvh,8rem)] md:pt-[min(20dvh,11rem)]" : "items-center")}>
           <div className="w-full max-w-xs">{children}</div>
         </div>
       </div>

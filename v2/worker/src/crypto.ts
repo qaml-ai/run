@@ -1,6 +1,8 @@
 import { importPKCS8, SignJWT } from "jose";
 import { ApiError, type Env } from "./types.ts";
 import { isProductionRuntime } from "./lib/runtime-env.ts";
+import { bytesToHex, sha256Hex } from "../../shared/sha256.ts";
+export { bytesToHex, sha256Hex };
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -12,14 +14,6 @@ const ED25519_PKCS8_PREFIX = new Uint8Array([
 
 const vaultKeyCache = new Map<string, Promise<CryptoKey>>();
 const ed25519KeyCache = new Map<string, Promise<{ kid: string; key: CryptoKey }>>();
-
-export function bytesToHex(bytes: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i]!.toString(16).padStart(2, "0");
-  }
-  return out;
-}
 
 export function hexToBytes(hex: string): Uint8Array {
   const clean = hex.trim();
@@ -56,11 +50,6 @@ export function randomId(prefix: string, byteLength = 12): string {
   const buf = new Uint8Array(byteLength);
   crypto.getRandomValues(buf);
   return `${prefix}_${bytesToHex(buf)}`;
-}
-
-export async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
-  return bytesToHex(new Uint8Array(digest));
 }
 
 export function constantTimeEqual(a: string, b: string): boolean {
