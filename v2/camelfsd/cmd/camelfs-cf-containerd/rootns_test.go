@@ -450,3 +450,38 @@ func TestRootUsersServices(t *testing.T) {
 		t.Error("the service wrote the container's /tmp: it runs outside the sandbox root")
 	}
 }
+
+// An environment's layout (/app from the workspace, /logs scratch) is at the same paths in a root users VM: the
+// sandbox root binds each layout target, so the shell starts in the workdir, /app writes are workspace writes, and
+// root inside owns them.
+func TestRootUsersLayout(t *testing.T) {
+	requireRootFuse(t)
+	t.Cleanup(func() { setActiveEnv(nil) })
+	lr := tenantReachableRoot(t)
+	owner := tenantFileOwner()
+	if err := makeLayoutDir(lr, "/app", owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lr, "app", "main.py"), []byte("print('hi')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Lchown(filepath.Join(lr, "app", "main.py"), int(owner.UID), int(owner.GID))
+	setActiveEnv(&envManifest{EnvKey: "env:test-root-users-layout", Layout: &envLayoutSpec{
+		Paths:   map[string]layoutPath{"/app": {Source: "workspace"}, "/logs": {Source: "tmp"}},
+		Workdir: "/app",
+	}})
+	d := dedicatedDaemon(tenantReachableRoot(t))
+	d.layoutRoot = lr
+	sess := mountRootUsers(t, d, "vm_root_users_layout", []any{})
+	app, logs := filepath.Join(lr, "app"), filepath.Join(lr, "logs")
+	got := mustRun(t, sess, "pwd -P; cat main.py; echo out > result.txt; stat -c %U result.txt; echo log > "+logs+"/a.log; id -u")
+	if got != app+"\nprint('hi')\nroot\n0" {
+		t.Fatalf("layout inside the sandbox: %q", got)
+	}
+	if raw, err := os.ReadFile(filepath.Join(sess.mountDir, "app", "result.txt")); err != nil || string(raw) != "out\n" {
+		t.Errorf("/app write did not reach the workspace: %q %v", raw, err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(logs, "a.log")); err != nil || string(raw) != "log\n" {
+		t.Errorf("/logs write did not reach the layout directory: %q %v", raw, err)
+	}
+}
