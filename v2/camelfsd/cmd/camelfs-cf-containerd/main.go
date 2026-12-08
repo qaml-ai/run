@@ -500,6 +500,20 @@ type vmSession struct {
 	memoryDir bool
 	// blobs holds the large files of collected chunks until the Worker read them (delta_blobs.go).
 	blobs *deltaBlobStore
+	// services: the session's background services (services.go), nil without any.
+	services    *serviceSupervisor
+	servicesKey string
+}
+
+// close ends the session's services, then its shell and mount.
+func (s *vmSession) close() {
+	s.services.Stop()
+	if s.shell != nil {
+		s.shell.Close()
+	}
+	if s.fuse != nil {
+		_ = s.fuse.Close()
+	}
 }
 
 type daemonServer struct {
@@ -518,6 +532,9 @@ type daemonServer struct {
 	sessionLinkPath   string
 	memoryLinkPath    string
 	workspaceLinkPath string
+	// servicesDir holds the services' logs and status.json (a dedicated container: containerServicesDir); empty: a
+	// services directory beside each session's workspace.
+	servicesDir string
 }
 
 func newDaemonServer(rootDir string) *daemonServer {
@@ -628,6 +645,11 @@ type mountRequest struct {
 	// Prefetch false: no background prefetch of the workspace's blobs after the mount (the Worker's switch,
 	// CAMELFS_PREFETCH=off). Absent: on.
 	Prefetch *bool `json:"prefetch,omitempty"`
+	// Services: background processes the daemon starts after the mount and supervises until the unmount
+	// (services.go). ServicesKey is echoed in the response, so the Worker can tell a daemon that started them from
+	// one that ignored the field.
+	Services    []serviceSpec `json:"services,omitempty"`
+	ServicesKey string        `json:"servicesKey,omitempty"`
 }
 
 func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
@@ -652,6 +674,14 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if err := validateServices(req.Services); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if len(req.Services) > 0 && req.ServicesKey == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "servicesKey is required with services")
+		return
+	}
 	// A retried mount returns the existing session, including its dirty workspace
 	// and shell. Serialize creation and unmount cleanup so retries cannot replace
 	// an active workspace or race removal of an earlier session's directory.
@@ -662,7 +692,8 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	occupied := len(d.sessions) != 0
 	if existing != nil {
 		d.mu.Unlock()
-		if !existing.fuse.Access().Equal(access) || existing.sessionDir != req.SessionDir || existing.memoryDir != req.MemoryDir {
+		if !existing.fuse.Access().Equal(access) || existing.sessionDir != req.SessionDir || existing.memoryDir != req.MemoryDir ||
+			existing.servicesKey != req.ServicesKey {
 			// A retry must not change what the session may write; the Worker boots a new VM instead.
 			writeErr(w, http.StatusConflict, "access_mismatch", "vm session is mounted with another read-only policy")
 			return
@@ -793,6 +824,29 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	d.sessions[req.VMID] = sess
 	mounted = true
 	d.mu.Unlock()
+	if len(req.Services) > 0 {
+		dir := d.servicesDir
+		if dir == "" {
+			dir = filepath.Join(baseDir, "services")
+		}
+		// Commands find the services' logs and status.json through CAMELRUN_SERVICES_DIR (the shell starts at its first
+		// command, after this).
+		shell.envDefaults["CAMELRUN_SERVICES_DIR"] = dir
+		sup := newServiceSupervisor(dir, mountDir, shell.home, shell.envDefaults, req.Env, req.ServicesKey, req.Services)
+		if err := sup.start(); err != nil {
+			// The VM must not run without the services it was asked for: refuse the mount (the Worker destroys it).
+			log.Printf(`{"event":"camelfs_services_start_failed","vmId":%q,"error":%q}`, req.VMID, err.Error())
+			d.mu.Lock()
+			delete(d.sessions, req.VMID)
+			d.mu.Unlock()
+			shell.Close()
+			_ = mnt.Close()
+			_ = os.RemoveAll(baseDir)
+			writeErr(w, http.StatusInternalServerError, "services_start_failed", err.Error())
+			return
+		}
+		sess.services, sess.servicesKey = sup, req.ServicesKey
+	}
 	if req.Prefetch == nil || *req.Prefetch {
 		// The committed tree comes back lazily, one blob per file read; fetch it in the background, in batches.
 		mnt.StartPrefetch(cfcontainer.DefaultPrefetchConfig())
@@ -817,7 +871,9 @@ func writeMountResponse(w http.ResponseWriter, sess *vmSession) {
 		"fsMode":   sess.fuse.ModeName(),
 		"access":   mountedAccess{WorkspaceAccess: sess.fuse.Access(), SessionDir: sess.sessionDir, SessionLink: sess.sessionLink, MemoryDir: sess.memoryDir},
 		"envKey":   mountedEnvKey(),
-		"stats":    sess.fuse.Server.Stats(),
+		// The services this session runs ("" none); the Worker refuses a mount that does not echo its key.
+		"servicesKey": sess.servicesKey,
+		"stats":       sess.fuse.Server.Stats(),
 	})
 }
 
@@ -846,7 +902,30 @@ func (d *daemonServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
 		return
 	}
-	res, err := sess.shell.Exec(r.Context(), req.Command, req.Cwd, req.Env, req.TimeoutS)
+	// A session's first commands wait for its services' first readiness, within the command's own timeout (one second
+	// of it is always left to the command). Then the command runs whatever state they are in.
+	timeoutS := req.TimeoutS
+	if timeoutS <= 0 {
+		timeoutS = 60
+	}
+	var serviceNotes []string
+	if limit := sess.services.WaitLimit(); sess.services != nil {
+		if max := time.Duration(timeoutS-1) * time.Second; limit > max {
+			limit = max
+		}
+		waitStart := time.Now()
+		serviceNotes = sess.services.AwaitSettled(r.Context(), limit)
+		if waited := int(time.Since(waitStart) / time.Second); waited > 0 {
+			timeoutS -= waited
+			if timeoutS < 1 {
+				timeoutS = 1
+			}
+		}
+	}
+	res, err := sess.shell.Exec(r.Context(), req.Command, req.Cwd, req.Env, timeoutS)
+	if err == nil && len(serviceNotes) > 0 {
+		res.Stderr = strings.Join(serviceNotes, "\n") + "\n" + res.Stderr
+	}
 	if err != nil {
 		if errors.Is(err, errShellClosed) {
 			writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
@@ -1330,12 +1409,7 @@ func (d *daemonServer) handleUnmount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
-	if sess.shell != nil {
-		sess.shell.Close()
-	}
-	if sess.fuse != nil {
-		_ = sess.fuse.Close()
-	}
+	sess.close()
 	if sess.baseDir != "" {
 		_ = os.RemoveAll(sess.baseDir)
 	}
@@ -1403,6 +1477,9 @@ func main() {
 	srv := newDaemonServer(rootDir)
 	srv.containerProcessScope = useContainerProcessScope
 	srv.sessionLinkPath, srv.memoryLinkPath, srv.workspaceLinkPath = sessionLinkPath, memoryLinkPath, workspaceLinkPath
+	if useContainerProcessScope {
+		srv.servicesDir = containerServicesDir
+	}
 	if err := os.MkdirAll(rootDir, 0o711); err != nil {
 		log.Fatalf("mkdir data-dir: %v", err)
 	}
@@ -1422,12 +1499,7 @@ func main() {
 		}
 		srv.mu.Unlock()
 		for _, s := range all {
-			if s.shell != nil {
-				s.shell.Close()
-			}
-			if s.fuse != nil {
-				_ = s.fuse.Close()
-			}
+			s.close()
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()

@@ -27,6 +27,7 @@ import { createCamelRunOutcomeGraderExtension, type OutcomeEvaluation } from "./
 import { readRunOutcome, recordOutcomeEvaluation } from "./run-outcome.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { allowsNoHost, urlHostAllowed } from "../lib/network-policy.ts";
+import { sandboxBuildSpec, sandboxServices } from "../lib/sandbox-env.ts";
 import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
 import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordFilesChanged, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolTracker } from "./engine-billing.ts";
 import { prepareHistoryIndex } from "./engine-history.ts";
@@ -157,6 +158,7 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     resolveEnvironment: () => t.resolveSandboxEnvironment(ENVIRONMENT_COMMAND_WAIT_MS),
     getInstanceType: () => t.host.getConfig().instanceType,
     getIdleTimeoutS: () => t.host.getConfig().vmIdleTimeoutS,
+    getServices: () => sandboxServices(t.host.getConfig().sandbox),
     getResolvedSkills: () => getResolvedSkills(t),
     onFilesChanged: (files) => recordFilesChanged(t, files),
     onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
@@ -338,8 +340,10 @@ export function prewarmVm(t: Engine, cfg: AgentConfig, trigger: "run" | "upsert"
 /** The ready environment of this agent's `sandbox` (null: none, the bare image); see readySandboxEnvironment. */
 export async function resolveSandboxEnvironment(t: Engine, waitMs: number): Promise<VmEnvironment | null> {
   const cfg = t.host.getConfig();
-  if (!cfg.sandbox) return null;
-  return readySandboxEnvironment(t.host.env, cfg.tenantId, cfg.sandbox, cfg.network, waitMs);
+  // A sandbox of services alone builds nothing: its VMs boot the bare image and start the services.
+  const build = sandboxBuildSpec(cfg.sandbox);
+  if (!build) return null;
+  return readySandboxEnvironment(t.host.env, cfg.tenantId, build, cfg.network, waitMs);
 }
 
 /**

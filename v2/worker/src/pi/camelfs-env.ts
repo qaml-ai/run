@@ -39,6 +39,7 @@ import { type NetworkPolicy } from "../lib/network-policy.ts";
 import { vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
 import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
+import { sandboxServicesKey, type SandboxService } from "../lib/sandbox-env.ts";
 
 /**
  * The instance type a command's VM time is billed at: the one the lineage reports its VM ran at. An external camelfsd
@@ -180,6 +181,8 @@ export interface CamelFsClientLike {
     size?: VmSize;
     egressSecrets?: EgressSecretBinding[];
     requestedIdleTimeoutS?: number;
+    services?: SandboxService[];
+    servicesKey?: string;
   }): Promise<CamelFsVmInfo>;
   execVm(vmId: string, lineage: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult>;
   /** Throws when the backend cannot limit a VM's network (see `CamelFsClient.assertCanLimitNetwork`). */
@@ -230,6 +233,8 @@ export interface CamelFsExecutionEnvOptions {
    * raises its window (never lowers it).
    */
   getIdleTimeoutS?: () => number | undefined;
+  /** The agent's background services (`sandbox.services`), started with every VM it boots. */
+  getServices?: () => SandboxService[] | undefined;
   getResolvedSkills?: () => Promise<SkillRecord[]>;
   /** Optional pre-built or mocked CamelFS client (defaults to `new CamelFsClient(env, tenantId)`). */
   client?: CamelFsClientLike;
@@ -277,8 +282,11 @@ function vmRequestFor(opts: CamelFsExecutionEnvOptions, environment: { envKey: s
   // The agent's own instance type (absent: the deployment's default), applied when its VM boots.
   const size = opts.getInstanceType?.() ?? null;
   const requestedIdleTimeoutS = opts.getIdleTimeoutS?.();
+  const services = opts.getServices?.() ?? [];
+  const servicesKey = sandboxServicesKey(services);
   const vmAccess = {
     ...(requestedIdleTimeoutS ? { requestedIdleTimeoutS } : {}),
+    ...(services.length ? { services, servicesKey } : {}),
     ...(hasWorkspacePolicy(access) ? { access } : {}),
     ...(environment ? { environment } : {}),
     ...(size ? { size } : {}),
@@ -286,8 +294,8 @@ function vmRequestFor(opts: CamelFsExecutionEnvOptions, environment: { envKey: s
   };
   // The policy a VM must run under, confirmed by the lineage DO on every boot; a cached VM is reused only when it
   // was booted under the same one (a cache entry from before policies counts as unrestricted and writable).
-  const policy = sandboxPolicyKeys(network, access, environment?.envKey, vmSizeKey(size), egressSecrets);
-  return { network, egressSecrets, access, size, vmAccess, policy, policyKey: sandboxPolicyKey(policy) };
+  const policy = sandboxPolicyKeys(network, access, environment?.envKey, vmSizeKey(size), egressSecrets, servicesKey);
+  return { network, egressSecrets, access, size, servicesKey, vmAccess, policy, policyKey: sandboxPolicyKey(policy) };
 }
 
 /** Seconds a prewarmed VM nobody has run a command on stays up (the first command raises it to the usual idle timeout). */
@@ -1070,7 +1078,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         const environment = (await opts.resolveEnvironment?.()) ?? null;
         const environmentWaitMs = environment ? Date.now() - envWaitStartedAt : 0;
         const vmReq = vmRequestFor(opts, environment);
-        const { access, size, policyKey } = vmReq;
+        const { access, size, policyKey, servicesKey } = vmReq;
         const usable = (v: { leaseExpiresAt: number } | null) => v !== null && v.leaseExpiresAt > Date.now() + 5_000;
         let session = opts.getVmSession?.(branch, policyKey) ?? null;
         // Without a VM of its own, a command waits for a prewarm in flight, which saves the VM it would boot (a failed
@@ -1120,6 +1128,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           envKey: environment?.envKey ?? "",
           sizeKey: vmSizeKey(size),
           ...(vmReq.vmAccess.requestedIdleTimeoutS ? { requestedIdleTimeoutS: vmReq.vmAccess.requestedIdleTimeoutS } : {}),
+          ...(servicesKey ? { servicesKey } : {}),
           commit: {
             author: `agent:${opts.agentId}`,
             message: `bash: ${commandStr.slice(0, 72)}`,

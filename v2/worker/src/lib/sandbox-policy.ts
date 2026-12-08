@@ -28,6 +28,11 @@ export interface SandboxPolicyKeys {
    * before sizes echoes none, so it can never start a sized VM at the default size.
    */
   sizeKey?: string;
+  /**
+   * `sandboxServicesKey` of the background services the VM starts ("" or absent: none). Code from before services
+   * echoes none, so it can never boot a VM without the services it was asked for.
+   */
+  servicesKey?: string;
 }
 
 export function sandboxPolicyKeys(
@@ -37,17 +42,21 @@ export function sandboxPolicyKeys(
   sizeKey?: string | null,
   /** A VM's bound vault environment variables: part of its egress key (`vmEgressKey`). */
   egressSecrets?: readonly EgressSecretBinding[] | null,
+  servicesKey?: string | null,
 ): SandboxPolicyKeys {
   return {
     networkKey: vmEgressKey(network, egressSecrets),
     accessKey: workspaceAccessKey(access ?? {}),
     ...(envKey ? { envKey } : {}),
     ...(sizeKey ? { sizeKey } : {}),
+    ...(servicesKey ? { servicesKey } : {}),
   };
 }
 
 /** One string for all ("" when the VM is unrestricted, writable and bare): what a cached VM session is keyed by. */
 export function sandboxPolicyKey(keys: SandboxPolicyKeys): string {
+  // Services extend the key only when there are some, so the keys of VMs without them stay as they were.
+  if (keys.servicesKey) return `${keys.networkKey}|${keys.accessKey}|${keys.envKey ?? ""}|${keys.sizeKey ?? ""}|${keys.servicesKey}`;
   if (keys.sizeKey) return `${keys.networkKey}|${keys.accessKey}|${keys.envKey ?? ""}|${keys.sizeKey}`;
   if (keys.envKey) return `${keys.networkKey}|${keys.accessKey}|${keys.envKey}`;
   return keys.networkKey || keys.accessKey ? `${keys.networkKey}|${keys.accessKey}` : "";
@@ -68,15 +77,19 @@ export function assertSandboxPolicyConfirmed(
   const envGot = applied?.envKey ?? "";
   const sizeWant = expected.sizeKey ?? "";
   const sizeGot = applied?.sizeKey ?? "";
+  const servicesWant = expected.servicesKey ?? "";
+  const servicesGot = applied?.servicesKey ?? "";
   const missing = (want: string, got: string | undefined) => want !== "" && got === undefined;
   if (missing(expected.networkKey, applied?.networkKey) || missing(expected.accessKey, applied?.accessKey) ||
     missing(envWant, applied?.envKey) || missing(sizeWant, applied?.sizeKey) || net !== expected.networkKey ||
-    acc !== expected.accessKey || envGot !== envWant || sizeGot !== sizeWant) {
+    acc !== expected.accessKey || envGot !== envWant || sizeGot !== sizeWant || missing(servicesWant, applied?.servicesKey) ||
+    servicesGot !== servicesWant) {
     throw new ApiError(
       503,
       "sandbox_policy_unconfirmed",
       `${where} did not confirm the sandbox policy (network '${expected.networkKey || "unrestricted"}', workspace ` +
-        `'${expected.accessKey || "writable"}', environment '${envWant || "bare image"}', instance type '${sizeWant || "default"}'); refused rather than run ` +
+        `'${expected.accessKey || "writable"}', environment '${envWant || "bare image"}', instance type '${sizeWant || "default"}'` +
+        `${servicesWant ? `, services '${servicesWant}'` : ""}); refused rather than run ` +
         "without it. Retry: a rollout may be in progress",
     );
   }

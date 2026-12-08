@@ -252,6 +252,32 @@ as `pins` and `pinnedAt` on every rebuild. An environment of system packages alo
 status carries `envProtocol: 2`; the Worker refuses a holder status without it for such an environment
 (`503 sandbox_policy_unconfirmed`), and the agent's object must report sandbox policy 6 before such a config is stored.
 
+### Services (Cloudflare container daemon)
+
+`/mount` takes `services: [{ name, command, cwd?, env?, ready?: { command?, port?, timeoutS? }, restart? }]` with
+`servicesKey` (the Worker's `sandboxServicesKey`, required with services), and echoes `servicesKey` ("" without
+services). The Worker refuses a mount with services whose response does not echo the key (`503
+sandbox_policy_unconfirmed`): a daemon from before services ignores the fields. A retried mount with another key is
+`409 access_mismatch`; invalid services are `400 invalid_request` and mount nothing; a services directory that cannot
+be made is `500 services_start_failed` and unmounts.
+
+- The daemon starts each service after the mount as the tenant (`bash --noprofile --norc -c`, started in `/` and
+  changing into `cwd` itself, like the shell), with the shell's environment, the mount's `env` and the service's own,
+  in a process group of its own. Output goes to `<dir>/<name>.log` through a pipe the daemon copies, rotated at 1 MiB
+  to `<name>.log.1`; `<dir>/status.json` is rewritten on every state change. `<dir>` is `/run/camelrun/services` in a
+  dedicated container (`--container-process-scope`), else `<session>/services`; it is root-owned `0755`, files `0644`,
+  opened with `O_NOFOLLOW`. The shell gets `CAMELRUN_SERVICES_DIR=<dir>`.
+- Readiness is checked every 250 ms (a ready command at most 5 s per try, as the tenant; a port with a 500 ms TCP dial).
+  At its `timeoutS` (default 30) from the mount a service that is not ready becomes `unready` and is still checked.
+  An exit restarts it under `restart` after 1 s, doubling to 30 s, back to 1 s after a run of 60 s; on each exit the
+  rest of its process group is killed.
+- `/exec` waits until every service settled (ready, past its ready timeout, or exited for good), at most the longest
+  ready timeout from the mount and `timeoutS - 1` s, and takes the wait off the command's timeout. It then runs the
+  command and prepends one line per service that is not ready to its `stderr`.
+- `/unmount` (and the daemon's SIGTERM) stops the services first: SIGTERM to each group, SIGKILL after 5 s.
+- `POST /services { vmId, logs?: { name, tailBytes? } }` → `{ services: [status], log?: { name, tail } }` (`tailBytes`
+  default 64 KiB, at most 256 KiB, the older file first when the current one is shorter); `404 service_not_found`.
+
 ### Workspace deltas (Cloudflare container daemon)
 
 The Worker collects a VM's changes in two phases: `/collect_delta` (`twoPhase: true`) or the `collect` of `/exec`

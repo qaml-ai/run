@@ -26,6 +26,8 @@ which is the agent's camelFS repository. This page says what that workspace is; 
 - `workspace: { readOnly | readOnlyPaths }` makes all or part of `/workspace` read-only, for `bash` and every other
   write path.
 - `network: { allowedHosts, packageManagers? }` limits the container's egress.
+- `sandbox.services` starts long-running processes (a database, a cache) with every VM and keeps them running while it
+  is up: see `sandbox.services` in the [v2 API reference](../../v2/docs/API_V2.md).
 - `sandbox: { packages, setup, env, files }` builds an environment (packages and setup commands) that every container
   of the agent boots from.
 

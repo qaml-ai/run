@@ -317,6 +317,68 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     await camel.close();
   });
 
+  it("starts the agent's services with every VM: they outlive a command's timeout, stop with the reaped VM and start again on the next boot", async () => {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "cf-vm-services-tenant", initialCreditsUsd: 50 });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    const repo = await camel.repos.create({ name: "services-repo" });
+    const port = await getFreePort();
+    const deadPort = await getFreePort();
+    const agent = await camel.agents.upsert("cf-services", {
+      model: "mock/default",
+      repoId: repo.repoId,
+      builtins: ["files", "bash"],
+      sandbox: {
+        services: [
+          // State outside /workspace: a service's files in the workspace would be committed after every command.
+          { name: "web", command: `mkdir -p /tmp/web-${port} && cd /tmp/web-${port} && echo served > index.html && exec python3 -m http.server ${port} --bind 127.0.0.1`, ready: { port } },
+          { name: "broken", command: "echo oops; exit 1", ready: { port: deadPort, timeoutS: 2 } },
+        ],
+      },
+    });
+    const got = await camel.agents.get("cf-services");
+    assert.equal(got.summary.sandbox?.services?.length, 2);
+    assert.equal(got.summary.sandboxStatus, undefined, "services alone build no environment");
+
+    const probe = `curl -s http://127.0.0.1:${port}/index.html; python3 -c 'import json,os; print(*[s["name"]+"="+s["state"] for s in json.load(open(os.environ["CAMELRUN_SERVICES_DIR"]+"/status.json"))["services"]])'`;
+    const r1 = await agent.run(`Query [CALL:bash ${JSON.stringify({ command: probe })}]`);
+    assert.equal(r1.status, "completed");
+    assert.match(r1.text, /served/);
+    assert.match(r1.text, /web=ready/);
+    // The broken one never wedges a command: it waited at most its 2 s ready timeout, then ran, and says why.
+    assert.match(r1.text, /service \\?"broken\\?" is not ready/);
+    assert.match(r1.text, /broken\.log/);
+
+    // A command that times out kills its own processes, never a service.
+    const r2 = await agent.run(`Slow [CALL:bash {"command":"sleep 30","timeout":1}]`);
+    assert.equal(r2.status, "completed");
+    const r3 = await agent.run(`Again [CALL:bash ${JSON.stringify({ command: `curl -s http://127.0.0.1:${port}/index.html` })}]`);
+    assert.match(r3.text, /served/);
+    const first = (await adminVms(repo.lineage)).filter((v) => v.state === "running");
+    assert.equal(first.length, 1);
+
+    // Idle: the reaper stops the VM, services and all (they never count as activity).
+    const deadline = Date.now() + (IDLE_TIMEOUT_S + 10) * 1000;
+    while ((await adminVms(repo.lineage)).some((v) => v.state === "running")) {
+      assert.ok(Date.now() < deadline, "the idle VM with services was not reaped");
+      await sleep(250);
+    }
+    await assert.rejects(fetch(`http://127.0.0.1:${port}/index.html`), "the service stopped with its VM");
+
+    // The next command boots a new VM, which starts the services again.
+    const r4 = await agent.run(`After idle [CALL:bash ${JSON.stringify({ command: `curl -s http://127.0.0.1:${port}/index.html` })}]`);
+    assert.match(r4.text, /served/);
+    const running = (await adminVms(repo.lineage)).filter((v) => v.state === "running");
+    assert.equal(running.length, 1);
+    assert.notEqual(running[0]!.vmId, first[0]!.vmId);
+
+    // Without services the next command runs on a VM without them (the one with services is replaced).
+    await camel.agents.upsert("cf-services", { sandbox: null });
+    const r5 = await agent.run(`Plain [CALL:bash ${JSON.stringify({ command: `curl -s -m 2 http://127.0.0.1:${port}/index.html; echo rc=$?; echo dir=[$CAMELRUN_SERVICES_DIR]` })}]`);
+    assert.match(r5.text, /rc=7/);
+    assert.match(r5.text, /dir=\[\]/);
+    await camel.close();
+  });
+
   it("prewarms a bash agent's VM at upsert and run start, while its prewarms get used, and never without bash", async () => {
     const { apiKey } = await CamelRun.createTenant({
       baseUrl: workerUrl,

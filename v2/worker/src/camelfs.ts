@@ -5,6 +5,7 @@ import { ApiError, type Env, type RpcStub } from "./types.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import type { NetworkPolicy } from "./lib/network-policy.ts";
 import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
+import type { SandboxService } from "./lib/sandbox-env.ts";
 import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./lib/workspace-access.ts";
 import { vmSizesSupported, type VmSize } from "./lib/vm-size.ts";
 import { FetchError, fetchChecked } from "./lib/reliable.ts";
@@ -114,6 +115,8 @@ export interface CamelFsVmInfo {
   envKey?: string;
   /** `vmSizeKey` of the size its container started at (absent from code before sizes). */
   sizeKey?: string;
+  /** `sandboxServicesKey` of the services it runs (absent from code before services). */
+  servicesKey?: string;
   /** How long the lineage DO spent on the call (its own clock): the caller's wait minus this is the RPC hop. */
   serverMs?: number;
   /** Idle seconds the VM stays up after a command (`vms.active_idle_timeout_s`); absent from code before it. */
@@ -145,6 +148,11 @@ export interface CamelFsVmExecRequest {
    * so a longer setting applies to a VM the agent already holds.
    */
   requestedIdleTimeoutS?: number;
+  /**
+   * `sandboxServicesKey` of the services the caller runs with. Sent only with services; a VM with other services (or
+   * none) answers 410 `vm_stopped`.
+   */
+  servicesKey?: string;
   commit?: {
     author?: string;
     message?: string;
@@ -734,7 +742,13 @@ export class CamelFsClient {
     egressSecrets?: EgressSecretBinding[];
     /** The agent's idle window (`sandbox.idleTimeoutSeconds`, lib/vm-idle.ts); absent: the deployment's default for the account. */
     requestedIdleTimeoutS?: number;
+    /** Background services the VM starts (`sandbox.services`) and their key (`sandboxServicesKey`): native Cloudflare only. */
+    services?: SandboxService[];
+    servicesKey?: string;
   }): Promise<CamelFsVmInfo> {
+    if (req.services?.length && !this.nativeCloudflare) {
+      throw new ApiError(501, "services_unsupported", "This camelfs backend cannot run sandbox services; they need the Cloudflare Containers backend");
+    }
     if (req.network || req.egressSecrets?.length) this.assertCanLimitNetwork();
     if (req.size && (!this.nativeCloudflare || !vmSizesSupported(this.env))) {
       throw new ApiError(501, "instance_type_unsupported", "This camelfs backend cannot start a VM at a chosen instance type (it needs Cloudflare Containers with CAMELFS_VM_SIZES=on)");

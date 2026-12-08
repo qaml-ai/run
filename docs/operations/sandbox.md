@@ -65,6 +65,14 @@ fresh from the committed head. Details are in `v2/README.md` and
   itself rather than through `fusermount3`, and it refuses to start if the image
   has an `/etc/ld.so.preload`.
 
+**Services.** An agent's `sandbox.services` are started by the daemon with every VM, after the mount, as uid 1000 in
+process groups of their own, and supervised until the VM stops (`v2/camelfsd/cmd/camelfs-cf-containerd/services.go`):
+restarts with 1-30 s backoff, logs rotated at 1 MiB under `/run/camelrun/services` (root-owned), a VM's first commands
+wait for their readiness within the command's timeout. They don't count as activity for the idle reaper, so they never
+keep a VM up; a new VM starts them again. A service shares the container's CPU and memory with the agent's commands:
+nothing bounds its memory but the instance type (a runaway service can get the container OOM-killed, which is a lost
+VM: the next command boots a fresh one).
+
 **Limits.**
 
 - A command's timeout defaults to 60 s and is capped at 1,170 s
