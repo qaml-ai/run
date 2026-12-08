@@ -55,7 +55,8 @@ function Value({ first, second }: { first: ReactNode; second?: ReactNode }) {
   );
 }
 
-function CapRow({ billing, spend, onChange }: { billing: Billing; spend: number | undefined; onChange(): void }) {
+/** `onChange` missing: the cap shows without its button (a member's view). */
+function CapRow({ billing, spend, onChange }: { billing: Billing; spend: number | undefined; onChange?: () => void }) {
   const control = billing.monthlyCapControl;
   const cap = billing.monthlyCapUsd;
   const reached = capReached(billing, spend);
@@ -91,7 +92,7 @@ function CapRow({ billing, spend, onChange }: { billing: Billing; spend: number 
         : reached && `New runs can't start until ${nextMonthStart()} (UTC)`}
     />
   );
-  if (!control?.selfServe) return <SettingsRow label={label}>{value}</SettingsRow>;
+  if (!control?.selfServe || !onChange) return <SettingsRow label={label}>{value}</SettingsRow>;
   return (
     <SettingsRow label={label} action>
       {value}
@@ -108,17 +109,23 @@ function CapRow({ billing, spend, onChange }: { billing: Billing; spend: number 
  * changes it here; camelRun-managed billing shows it read-only. Older servers leave the field out, and then the cap
  * stays in the Credit card's footer as before.
  */
-export function MonthlyCapSection({ billing, spend, reload }: { billing: Billing; spend: number | undefined; reload(): Promise<void> }) {
+export function MonthlyCapSection({ billing, spend, reload, canChange = true }: {
+  billing: Billing;
+  spend: number | undefined;
+  reload(): Promise<void>;
+  /** False for a team's members: they see the cap, and admins change it. */
+  canChange?: boolean;
+}) {
   const [changing, setChanging] = useState(false);
   const control = billing.monthlyCapControl;
   if (!control) return null;
   return (
     <SettingsSection
       title="Spending"
-      description={control.selfServe ? "Set the most your agents can spend in a month." : "The most your agents can spend in a month."}
+      description={control.selfServe && canChange ? "Set the most your agents can spend in a month." : "The most your agents can spend in a month."}
     >
       <SettingsRows>
-        <CapRow billing={billing} spend={spend} onChange={() => setChanging(true)} />
+        <CapRow billing={billing} spend={spend} onChange={canChange ? () => setChanging(true) : undefined} />
       </SettingsRows>
       {changing && <CapDialog billing={billing} spend={spend} onClose={() => setChanging(false)} reload={reload} />}
     </SettingsSection>

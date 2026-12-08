@@ -59,8 +59,18 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   red pixel when credit is low or gone; it never holds an Add credit button. While setup is open, Get started's
   progress card sits above the nav ("1/3 · Next: Create an API key"). The desktop sidebar starts at 1024px; below
   that, a 56px top bar and the nav in a left sheet.
-- **Settings** is its own place, opening on API keys (`/settings/api-keys`, `models`, `billing`, `account`, in that
-  order): the sidebar swaps to its pages with "Back to console".
+- **Settings** is its own place, opening on API keys (`/settings/api-keys`, `models`, `billing`, `team`, `account`, in
+  that order): the sidebar swaps to its pages with "Back to console".
+- **Teams** show only when `/v2/me` has `team` (servers turn them on). They stay quiet for a team of one: Team is a
+  Settings page; the team's name sits under yours in the account menu when it has a name of its own (not just
+  yours, as older teams are named), and the menu lists your teams to switch only when you're on more than one, each
+  with an ink-filled mark so a team never reads as a person. A team named after its founder reads "Ana Ruiz's team"
+  everywhere (Team page, invite dialog, invite page, email) and counts as not named yet.
+  Admins get Invite people in the account menu (`settings/team?invite=1`); invites are listed for admins only, each
+  row with at most one inline action (Resend when expired, Copy link when the email failed or wasn't sent). An
+  invite link (`/console/invite/:token`) is a sign-in moment, in the sign-in layout, signed in or not; joining lands
+  on home with a "You joined …" notice (`?joined=<teamId>`). Members see Billing but don't change it: one "Admins
+  manage billing" note, no Add credit, no card or change buttons, and notices ask them to ask an admin instead.
 - **Home** (`/console/`) is Get started until its three steps are done or skipped (a per-account flag in localStorage;
   `web/lib/onboarding.ts`), then Overview. `/start` always opens Get started; `?start=code` opens step 3.
 - **URLs:** an agent's tabs (`/agents/:id/runs|files|schedules|settings`, none is Chat), a repository's
@@ -186,7 +196,9 @@ name an API term when someone needs it. En dash "–" for an empty value.
 | an agent | "An agent is one ongoing conversation with its own memory and files. Make one per job, or one per user or ticket when each needs its own memory." Said once, in `web/lib/agents.ts` (`AGENT_IS`, `AGENT_PATTERNS`) |
 | the agent's `key` | **Name** ("Your code uses this name to find the agent") |
 | an agent a channel made | its channel's name, then the conversation, muted ("support-slack · C05SUPPORT_…"); a channel's test agent isn't listed |
-| tenant | **account**, "Account ID" |
+| tenant | **account**, "Account ID"; to the people on it, the **team** |
+| team roles | **Admin** and **Member**, said once (`ROLE_DESCRIPTIONS` in `web/lib/team.ts`): "Admins manage people and billing." Never owner, seat or user |
+| inviting | **Invite people**; an unanswered one is an **invite**, its link the **invite link**; **Resend**, **Revoke** (never cancel or delete); adding people is **free**, so say so where you invite |
 | built-in suites | **Tools** |
 | provider key, BYOK | **your own model key**; "provider key" on Models only |
 | model providers | their proper names (`web/lib/providers.ts`); `openai` is **OpenAI** (an API key), `openai-codex` is **ChatGPT plan** (Codex models, a ChatGPT access token) |

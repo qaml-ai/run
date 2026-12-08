@@ -1,8 +1,8 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { SidebarContent } from "../web/components/app-sidebar";
 import { MainNav, SettingsNav } from "../web/components/console-nav";
-import { BUILD_NAV, SETTINGS_ITEM, SETTINGS_NAV, WATCH_NAV, documentTitle, redirectFor, routeFor, type Route } from "../web/lib/nav";
+import { BUILD_NAV, SETTINGS_ITEM, SETTINGS_NAV, WATCH_NAV, documentTitle, inviteToken, redirectFor, routeFor, type Route } from "../web/lib/nav";
 import { codeSteps } from "../web/lib/onboarding";
 
 afterEach(() => cleanup());
@@ -11,12 +11,12 @@ describe("v2 console navigation", () => {
   it("lists the main nav in two fixed groups", () => {
     expect(WATCH_NAV.map(item => item.label)).toEqual(["Overview", "Agents", "Usage"]);
     expect(BUILD_NAV.map(item => item.label)).toEqual(["Definitions", "Repositories", "Integrations"]);
-    expect(SETTINGS_NAV.map(item => item.label)).toEqual(["API keys", "Models", "Billing", "Account"]);
+    expect(SETTINGS_NAV.map(item => item.label)).toEqual(["API keys", "Models", "Billing", "Team", "Account"]);
     expect(SETTINGS_ITEM.label).toBe("Settings");
 
     expect(WATCH_NAV.map(item => item.to)).toEqual(["", "agents", "usage"]);
     expect(BUILD_NAV.map(item => item.to)).toEqual(["definitions", "repos", "integrations/channels"]);
-    expect(SETTINGS_NAV.map(item => item.to)).toEqual(["settings/api-keys", "settings/models", "settings/billing", "settings/account"]);
+    expect(SETTINGS_NAV.map(item => item.to)).toEqual(["settings/api-keys", "settings/models", "settings/billing", "settings/team", "settings/account"]);
     expect(SETTINGS_ITEM.to).toBe("settings/api-keys");
   });
 
@@ -47,6 +47,7 @@ describe("v2 console navigation", () => {
       "settings/api-keys": { page: "api-keys", area: "settings", nav: "settings/api-keys" },
       "settings/models": { page: "models", area: "settings", nav: "settings/models" },
       "settings/billing": { page: "billing", area: "settings", nav: "settings/billing" },
+      "settings/team": { page: "team", area: "settings", nav: "settings/team" },
       "settings/nope": notFound,
       "settings/constructor": notFound,
       nope: notFound,
@@ -66,6 +67,7 @@ describe("v2 console navigation", () => {
       ["models", "", "settings/models"],
       ["billing", "", "settings/billing"],
       ["billing", "?checkout=success&session=cs_1", "settings/billing?checkout=success&session=cs_1"],
+      ["team", "?invite=1", "settings/team?invite=1"],
       ["account", "", "settings/account"],
       ["settings", "", "settings/api-keys"],
       ["settings", "?source=menu", "settings/api-keys?source=menu"],
@@ -86,12 +88,25 @@ describe("v2 console navigation", () => {
     }
 
     const currentPaths = [
-      "", "overview", "agents", "agents/agt_1/runs", "settings/billing",
+      "", "overview", "agents", "agents/agt_1/runs", "settings/billing", "settings/team",
       "integrations/channels", "start", "nope", "constructor", "toString",
     ];
     for (const path of currentPaths) {
       expect(redirectFor(path, ""), `/console/${path}`).toBeUndefined();
     }
+  });
+
+  it("extracts and decodes a token from a single invite path segment", () => {
+    expect(inviteToken("invite/token_123")).toBe("token_123");
+    expect(inviteToken("invite/a%2Fb%2Bc")).toBe("a/b+c");
+    for (const path of ["", "invite", "invite/", "invite/token/extra", "settings/team"]) {
+      expect(inviteToken(path), path).toBeUndefined();
+    }
+  });
+
+  it("handles malformed percent encoding in an invite path without throwing", () => {
+    expect(inviteToken("invite/%")).toBe("%");
+    expect(inviteToken("invite/abc%E2%8")).toBe("abc%E2%8");
   });
 
   it("titles browser tabs by place", () => {
@@ -129,13 +144,20 @@ describe("v2 console navigation", () => {
     expect(link("Overview").getAttribute("aria-current")).toBe("page");
     overview.unmount();
 
-    render(<SettingsNav current="settings/api-keys" />);
+    render(<SettingsNav current="settings/api-keys" teams />);
     expect(link("Back to console").getAttribute("href")).toBe("/console/");
     expect(link("Account").getAttribute("href")).toBe("/console/settings/account");
     expect(link("API keys").getAttribute("href")).toBe("/console/settings/api-keys");
     expect(link("API keys").getAttribute("aria-current")).toBe("page");
     expect(link("Models").getAttribute("href")).toBe("/console/settings/models");
     expect(link("Billing").getAttribute("href")).toBe("/console/settings/billing");
+    expect(link("Team").getAttribute("href")).toBe("/console/settings/team");
+  });
+
+  it("keeps the other Settings links when teams are off", () => {
+    render(<SettingsNav current="settings/api-keys" teams={false} />);
+    const nav = within(screen.getByRole("navigation", { name: "Settings" }));
+    expect(nav.getAllByRole("link").map(link => link.textContent)).toEqual(["API keys", "Models", "Billing", "Account"]);
   });
 
   it("shows Get started's progress card with the next step's short label, and hides it once every step is done", () => {

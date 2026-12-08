@@ -72,14 +72,17 @@ function TableFooter({ className, ...props }: React.ComponentProps<"tfoot">) {
   )
 }
 
-/** 44px at least; `lines={2}` for a row whose name has a second line (52px). */
+/**
+ * 44px at least; `lines={2}` for a row whose name has a second line (52px). While the row's menu is open the row stays
+ * tinted, so a menu that opens upward over other rows still shows whose it is.
+ */
 function TableRow({ className, lines = 1, ...props }: React.ComponentProps<"tr"> & { lines?: 1 | 2 }) {
   return (
     <tr
       data-slot="table-row"
       data-lines={lines}
       className={cn(
-        "hover:bg-muted/50 data-[state=selected]:bg-muted border-b transition-colors",
+        "hover:bg-muted/50 has-data-popup-open:bg-muted data-[state=selected]:bg-muted border-b transition-colors",
         lines === 2 ? "h-13" : "h-11",
         className
       )}

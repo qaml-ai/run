@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from "react";
-import { Loader2 } from "lucide-react";
+import { useState, type FormEvent, type ReactNode } from "react";
+import { Loader2, Lock } from "lucide-react";
 import { ErrorAlert } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -30,18 +30,80 @@ function finishSignIn(accepted: string | undefined, onSignedIn: () => void) {
   onSignedIn();
 }
 
+/** What an invite page adds to the email forms: the invited address, the invite itself, and where to go after. */
+interface InviteFormProps {
+  /** The email field starts with this address (an invite's). */
+  defaultEmail?: string;
+  /** Keep the email at `defaultEmail`: an invite works only for the address it was sent to. */
+  lockEmail?: boolean;
+  /** A team invite's token: the server accepts it once you're in. */
+  teamInvite?: string;
+  /** Replaces the usual landing after sign-in; gets the server's answer. Throws to show an error. */
+  finish?: (result: { next?: string; pendingVerification?: boolean }) => Promise<void> | void;
+  /** Gets a refusal first; true when it took care of it (the form then shows no error). */
+  onRefused?: (caught: unknown) => boolean;
+  /** A line under the button: what happens next. */
+  footnote?: ReactNode;
+  submitLabel?: string;
+  /** Focus the first field left to fill once shown (the email is already in): the name to sign up, else the password. */
+  focusOnOpen?: boolean;
+  /** Sign-in offers "Forgot password?" beside the Password label, opening this page. */
+  forgotPasswordHref?: string;
+}
+
+/** The email field; locked to the invited address, it reads as set (a lock, read-only) but still fills password managers. */
+function EmailField({ id, autoComplete, value, onChange, locked }: {
+  id: string;
+  autoComplete: string;
+  value: string;
+  onChange: (value: string) => void;
+  locked?: boolean;
+}) {
+  return (
+    <div className="grid gap-1.5">
+      <Label htmlFor={id}>Email</Label>
+      <div className="relative">
+        <Input
+          id={id}
+          type="email"
+          autoComplete={autoComplete}
+          value={value}
+          readOnly={locked}
+          aria-describedby={locked ? `${id}-locked` : undefined}
+          className={locked ? "bg-muted/60 dark:bg-muted/40 cursor-default pr-8 focus-visible:border-input focus-visible:ring-0" : undefined}
+          onChange={event => onChange(event.target.value)}
+        />
+        {locked && (
+          <>
+            <Lock aria-hidden="true" className="text-muted-foreground pointer-events-none absolute top-1/2 right-2.5 size-3.5 -translate-y-1/2" />
+            <span id={`${id}-locked`} className="sr-only">The invite is for this address.</span>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function PasswordForm({
   onSignedIn,
   next,
   secondary = false,
   turnstileSiteKey,
+  defaultEmail,
+  lockEmail = false,
+  teamInvite,
+  finish,
+  onRefused,
+  submitLabel = "Sign in with email",
+  focusOnOpen = false,
+  forgotPasswordHref,
 }: {
   onSignedIn: () => void;
   next?: string;
   secondary?: boolean;
   turnstileSiteKey?: string | null;
-}) {
-  const [email, setEmail] = useState("");
+} & InviteFormProps) {
+  const [email, setEmail] = useState(defaultEmail ?? "");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   // The server turned the email and password down (not just an empty form).
@@ -61,12 +123,20 @@ export function PasswordForm({
     setError("");
     setRefused(false);
     try {
-      const result = await api<{ next?: string }>("/console/auth/password", {
+      const result = await api<{ next?: string; pendingVerification?: boolean }>("/console/auth/password", {
         method: "POST",
-        body: { email: email.trim(), password, ...(next ? { next } : {}), ...(turnstileSiteKey ? { turnstileToken } : {}) },
+        body: {
+          email: email.trim(),
+          password,
+          ...(next ? { next } : {}),
+          ...(teamInvite ? { teamInvite } : {}),
+          ...(turnstileSiteKey ? { turnstileToken } : {}),
+        },
       });
-      finishSignIn(acceptedNext(result.next, next), onSignedIn);
+      if (finish) await finish(result);
+      else finishSignIn(acceptedNext(result.next, next), onSignedIn);
     } catch (caught) {
+      if (onRefused?.(caught)) return;
       setError((caught as Error).message);
       setRefused(true);
       setPassword("");
@@ -84,22 +154,26 @@ export function PasswordForm({
   return (
     <form onSubmit={submit} className="grid gap-4">
       <ErrorAlert error={errorDisplay} title="Sign-in failed" className="mb-0" />
+      <EmailField id="email" autoComplete="username" value={email} onChange={setEmail} locked={lockEmail && !!defaultEmail} />
       <div className="grid gap-1.5">
-        <Label htmlFor="email">Email</Label>
-        <Input
-          id="email"
-          type="email"
-          autoComplete="username"
-          value={email}
-          onChange={event => setEmail(event.target.value)}
-        />
-      </div>
-      <div className="grid gap-1.5">
-        <Label htmlFor="password">Password</Label>
+        {forgotPasswordHref ? (
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor="password">Password</Label>
+            <a
+              href={forgotPasswordHref}
+              className="text-muted-foreground hover:text-foreground decoration-foreground/30 hover:decoration-foreground focus-visible:ring-ring text-[13px]/5 underline underline-offset-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+            >
+              Forgot password?
+            </a>
+          </div>
+        ) : (
+          <Label htmlFor="password">Password</Label>
+        )}
         <Input
           id="password"
           type="password"
           autoComplete="current-password"
+          autoFocus={focusOnOpen}
           value={password}
           onChange={event => setPassword(event.target.value)}
         />
@@ -114,7 +188,7 @@ export function PasswordForm({
         disabled={busy}
       >
         {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
-        Sign in with email
+        {submitLabel}
       </Button>
     </form>
   );
@@ -127,6 +201,14 @@ export function SignUpForm({
   secondary = false,
   turnstileSiteKey,
   inviteCode,
+  defaultEmail,
+  lockEmail = false,
+  teamInvite,
+  finish,
+  onRefused,
+  footnote,
+  submitLabel = "Create account",
+  focusOnOpen = false,
 }: {
   onSignedIn: () => void;
   next?: string;
@@ -135,9 +217,9 @@ export function SignUpForm({
   secondary?: boolean;
   turnstileSiteKey?: string | null;
   inviteCode?: string;
-}) {
+} & InviteFormProps) {
   const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
+  const [email, setEmail] = useState(defaultEmail ?? "");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -153,21 +235,24 @@ export function SignUpForm({
     setBusy(true);
     setError("");
     try {
-      const result = await api<{ next?: string }>("/console/auth/signup", {
+      const result = await api<{ next?: string; pendingVerification?: boolean }>("/console/auth/signup", {
         method: "POST",
         body: {
           email: email.trim(),
           password,
           ...(turnstileSiteKey ? { turnstileToken } : {}),
           ...(inviteCode ? { inviteCode } : {}),
+          ...(teamInvite ? { teamInvite } : {}),
           ...(name.trim() ? { name: name.trim() } : {}),
           ...(next ? { next } : {}),
           ...(source?.ref ? { ref: source.ref } : {}),
           ...(source?.from ? { from: source.from } : {}),
         },
       });
-      finishSignIn(acceptedNext(result.next, next), onSignedIn);
+      if (finish) await finish(result);
+      else finishSignIn(acceptedNext(result.next, next), onSignedIn);
     } catch (caught) {
+      if (onRefused?.(caught)) return;
       setError((caught as Error).message);
     } finally {
       setBusy(false);
@@ -184,20 +269,12 @@ export function SignUpForm({
           id="signup-name"
           type="text"
           autoComplete="name"
+          autoFocus={focusOnOpen}
           value={name}
           onChange={event => setName(event.target.value)}
         />
       </div>
-      <div className="grid gap-1.5">
-        <Label htmlFor="signup-email">Email</Label>
-        <Input
-          id="signup-email"
-          type="email"
-          autoComplete="email"
-          value={email}
-          onChange={event => setEmail(event.target.value)}
-        />
-      </div>
+      <EmailField id="signup-email" autoComplete="email" value={email} onChange={setEmail} locked={lockEmail && !!defaultEmail} />
       <div className="grid gap-1.5">
         <Label htmlFor="signup-password">Password</Label>
         <Input
@@ -218,8 +295,9 @@ export function SignUpForm({
         disabled={busy || Boolean(turnstileSiteKey && !turnstileToken)}
       >
         {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
-        Create account
+        {submitLabel}
       </Button>
+      {footnote && <p className="text-muted-foreground -mt-1 text-center text-xs/4 text-balance">{footnote}</p>}
     </form>
   );
 }

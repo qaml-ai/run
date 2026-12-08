@@ -179,11 +179,13 @@ export const balanceNoticeShows = (billing: Billing) =>
  * out, or when a new account's starter credit is nearly gone. Low credit of its own only changes the sidebar row.
  * Billing hides it: that page says the same thing beside the balance.
  */
-export function BalanceAlert({ billing, hide, hideEmpty }: {
+export function BalanceAlert({ billing, hide, hideEmpty, canAddCredit = true }: {
   billing?: Billing;
   hide?: boolean;
   /** Leave out the out-of-credit notice only: Get started's step 1 says it beside its disabled Send. */
   hideEmpty?: boolean;
+  /** False for a team's members: admins add credit, so the notice asks them to ask one. */
+  canAddCredit?: boolean;
 }) {
   if (!billing || hide) return null;
   if (onStarterCredit(billing)) {
@@ -197,14 +199,18 @@ export function BalanceAlert({ billing, hide, hideEmpty }: {
         <AlertDescription>
           <span className="font-mono">{formatUsd(starterCredit(billing))}</span> left for agents on{" "}
           <span className="font-mono">{billing.starterCreditModel ?? STARTER_MODEL}</span>
-          {days !== undefined && <>, {lasts(days)} at your recent spend</>}. Add credit to keep them running and use every
-          included model.
+          {days !== undefined && <>, {lasts(days)} at your recent spend</>}.{" "}
+          {canAddCredit
+            ? "Add credit to keep them running and use every included model."
+            : "To keep them running, ask an admin to add credit."}
         </AlertDescription>
-        <AlertAction>
-          <Link to="settings/billing?add=credit" className={cn(buttonVariants({ size: "sm" }))}>
-            Add credit
-          </Link>
-        </AlertAction>
+        {canAddCredit && (
+          <AlertAction>
+            <Link to="settings/billing?add=credit" className={cn(buttonVariants({ size: "sm" }))}>
+              Add credit
+            </Link>
+          </AlertAction>
+        )}
       </Alert>
     );
   }
@@ -218,12 +224,14 @@ export function BalanceAlert({ billing, hide, hideEmpty }: {
       <AlertDescription>
         {infra > 0
           ? `You also have ${formatUsd(infra)} of free credit for agents that use your own model key.`
-          : "Agents on included models can't run until you add more."}
+          : canAddCredit ? "Agents on included models can't run until you add more." : "Agents on included models can't run until an admin adds more."}
       </AlertDescription>
       <AlertAction>
-        <Link to="settings/billing?add=credit" className={cn(buttonVariants({ size: "sm" }))}>
-          Add credit
-        </Link>
+        {canAddCredit && (
+          <Link to="settings/billing?add=credit" className={cn(buttonVariants({ size: "sm" }))}>
+            Add credit
+          </Link>
+        )}
         <Link to="settings/models" className={cn(buttonVariants({ size: "sm", variant: "outline" }))}>
           {infra > 0 ? "Add a model key" : "Use your own model key"}
         </Link>

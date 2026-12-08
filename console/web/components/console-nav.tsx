@@ -83,7 +83,8 @@ export function FootNav() {
 }
 
 /** The Settings area's sidebar: the way back, the eyebrow, then its four pages. */
-export function SettingsNav({ current }: { current?: string }) {
+/** With teams off (no `team` on `/v2/me`) there is no Team page. */
+export function SettingsNav({ current, teams = true }: { current?: string; teams?: boolean }) {
   return (
     <div className="flex flex-col">
       <Link to="" className={navItem(false)}>
@@ -94,7 +95,7 @@ export function SettingsNav({ current }: { current?: string }) {
         <Eyebrow>Settings</Eyebrow>
       </div>
       <nav aria-label="Settings" className="flex flex-col gap-0.5">
-        {SETTINGS_NAV.map(item => <NavLink key={item.to} item={item} active={current === item.to} />)}
+        {SETTINGS_NAV.filter(item => teams || item.to !== "settings/team").map(item => <NavLink key={item.to} item={item} active={current === item.to} />)}
       </nav>
     </div>
   );

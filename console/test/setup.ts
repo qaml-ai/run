@@ -14,6 +14,12 @@ HTMLCanvasElement.prototype.getContext = (() => null) as typeof HTMLCanvasElemen
 // The shared chat follows streamed content and links to pending inputs.
 Element.prototype.scrollTo ??= function () {};
 Element.prototype.scrollIntoView ??= function () {};
+// jsdom lacks CSS.escape, which the invite list uses to scroll to a newly invited address.
+if (!globalThis.CSS?.escape) {
+  const escape = (value: string) =>
+    Array.from(value, char => "\\" + (char.codePointAt(0) || 0xfffd).toString(16) + " ").join("");
+  Object.assign(globalThis, { CSS: { ...globalThis.CSS, escape } });
+}
 
 // Base UI forwards switch clicks to the form input with a PointerEvent.
 window.PointerEvent ??= class PointerEvent extends MouseEvent {

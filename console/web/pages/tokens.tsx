@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { Children, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Check, Loader2, Plus, RotateCw, Trash2 } from "lucide-react";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -44,7 +44,18 @@ const NO_TEST_MODE = "Every key is live: there's no test mode.";
 /** A server that starts agents and sends them runs needs these three. */
 const DEFAULT_SCOPES: string[] = ["agent:admin", "agent:run", "agent:read"];
 
+/** A key a team member made with full access (`member`): everything a member can do, so not people or billing. */
+const memberKey = (scopes: string[] | undefined) => !!scopes?.includes("member") && !scopes.includes("*");
+
+/**
+ * Everything the account can do, people and billing included. A member key is "Member access" to everyone, members
+ * too: it's all they have, but "Full access" on a team means an admin's.
+ */
 const fullAccess = (scopes: string[] | undefined) => !scopes?.length || scopes.includes("*");
+
+const accessLabel = (scopes: string[]) => fullAccess(scopes) ? "Full access" : memberKey(scopes) ? "Member access" : "Limited access";
+
+const MEMBER_ACCESS = "Everything a member can do, including making keys. Not people or billing.";
 
 /**
  * The key's short form for the table: "cr_live_…8f3a…". The API keeps only the key's beginning (account, key id and
@@ -63,6 +74,7 @@ const joined = (items: string[]) => items.length < 2 ? items.join("") : `${items
 /** What a new key can do, as the end of a sentence. */
 function accessSentence(scopes: string[]) {
   if (fullAccess(scopes)) return "It can do everything your account can.";
+  if (memberKey(scopes)) return "It can do everything a member can, including making keys. Not people or billing.";
   const known = SCOPES.filter(entry => scopes.includes(entry.scope)).map(entry => entry.label.toLowerCase());
   const other = scopes.filter(scope => !SCOPES.some(entry => entry.scope === scope));
   return `It can only ${joined([...known, ...other])}.`;
@@ -102,14 +114,19 @@ function RevokeDialog({ token, open, onOpenChange, onConfirm }: {
   );
 }
 
-function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
+function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke, member = false }: {
   rotating?: ApiToken;
   onClose: () => void;
   onCreated: () => void;
   /** Revokes a key and reloads the list; throws when the API refuses. */
   onRevoke: (token: ApiToken) => Promise<void>;
+  /** A team member makes keys that can do what they can, which leaves out people and billing. */
+  member?: boolean;
 }) {
-  const limitedBefore = !!rotating && !fullAccess(rotating.scopes);
+  // A member's first choice is Member access (as much as they have). So is an admin's when they rotate a member key:
+  // Full access would give the new key more than the old one had.
+  const memberRotation = !member && !!rotating && memberKey(rotating.scopes);
+  const limitedBefore = !!rotating && !fullAccess(rotating.scopes) && !memberKey(rotating.scopes);
   const [name, setName] = useState(rotating ? `${rotating.name} (new)` : "");
   const [access, setAccess] = useState<"full" | "limited">(limitedBefore ? "limited" : "full");
   const [scopes, setScopes] = useState<string[]>(limitedBefore ? rotating.scopes : DEFAULT_SCOPES);
@@ -149,9 +166,9 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
     try {
       const result = await api<{ token: string; scopes?: string[] }>("/v2/tokens", {
         method: "POST",
-        body: limited ? { name: name.trim(), scopes: chosen } : { name: name.trim() },
+        body: limited ? { name: name.trim(), scopes: chosen } : memberRotation ? { name: name.trim(), scopes: ["member"] } : { name: name.trim() },
       });
-      setCreated({ token: result.token, scopes: result.scopes ?? (limited ? chosen : ["*"]) });
+      setCreated({ token: result.token, scopes: result.scopes ?? (limited ? chosen : member || memberRotation ? ["member"] : ["*"]) });
       onCreated();
     } catch (caught) {
       setError((caught as Error).message);
@@ -221,7 +238,7 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
               <DialogTitle>{rotating ? `Rotate ${rotating.name}` : "New API key"}</DialogTitle>
               <DialogDescription>
                 {rotating
-                  ? `It starts with the same access as ${rotating.name}. You'll see the key once, then you can revoke the old one.`
+                  ? `The new key starts with the same access as ${rotating.name}. You'll see it once, then you can revoke the old one.`
                   : "Give it a name you'll recognize later. You'll see the key once."}
               </DialogDescription>
             </DialogHeader>
@@ -248,7 +265,11 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
                 onValueChange={value => setAccess(value as "full" | "limited")}
                 className="grid-cols-2 gap-2"
               >
-                <RadioGroupCard value="full" title="Full access" description="Everything your account can do, including making other keys." />
+                <RadioGroupCard
+                  value="full"
+                  title={member || memberRotation ? "Member access" : "Full access"}
+                  description={member || memberRotation ? MEMBER_ACCESS : "Everything your account can do, including making other keys."}
+                />
                 <RadioGroupCard value="limited" title="Limited" description="Only what you choose." />
               </RadioGroup>
               <Collapsible open={limited}>
@@ -368,8 +389,35 @@ function ScopeTags({ scopes }: { scopes: string[] }) {
   );
 }
 
+/**
+ * A key's facts on a phone, with "·" between them. Each fact keeps its "·" in front, and the line is shifted left by
+ * one "·" and clipped, so the "·" in front of whatever starts a line (the first, or one that wrapped) is out of view:
+ * no line starts or ends with one.
+ */
+function PhoneLine({ children }: { children: ReactNode }) {
+  return (
+    <span className="text-muted-foreground mt-0.5 block overflow-hidden text-[13px]/[18px] sm:hidden">
+      <span className="-ml-4 flex flex-wrap items-center">
+        {Children.toArray(children).map((fact, index) => (
+          <span key={index} className="whitespace-nowrap"><span aria-hidden="true" className="inline-block w-4 text-center">·</span>{fact}</span>
+        ))}
+      </span>
+    </span>
+  );
+}
+
 function Access({ scopes }: { scopes: string[] }) {
   if (fullAccess(scopes)) return <span>Full access</span>;
+  if (memberKey(scopes)) {
+    return (
+      <Tooltip>
+        <TooltipTrigger delay={300} render={<span tabIndex={0} />} className="focus-visible:ring-ring focus-visible:ring-offset-background cursor-default underline decoration-dotted decoration-muted-foreground/60 underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-offset-2">
+          Member access
+        </TooltipTrigger>
+        <TooltipContent side="top">{MEMBER_ACCESS}</TooltipContent>
+      </Tooltip>
+    );
+  }
   return <ScopeTags scopes={scopes} />;
 }
 
@@ -386,7 +434,7 @@ function KeyHint({ prefix }: { prefix: string }) {
 }
 
 /** Settings › API keys. `tenant` is no longer shown here (the Account ID lives on Settings › Account). */
-export function TokensPage(_props: { tenant?: string }) {
+export function TokensPage({ role, you }: { tenant?: string; role?: "admin" | "member"; you?: string }) {
   const tokensRes = useApi<{ tokens: ApiToken[] }>("/v2/tokens");
   const [creating, setCreating] = useState<Creating>();
   const [revoking, setRevoking] = useState<ApiToken>();
@@ -397,6 +445,9 @@ export function TokensPage(_props: { tenant?: string }) {
   const raw = tokensRes.data?.tokens;
   const tokens = raw ? userTokens(raw) : undefined;
   const empty = tokens?.length === 0;
+  // On a team, who made each key. When any key says, every row makes room for the line, so the rows stay one height.
+  const madeBy = tokens?.some(token => madeByName(token));
+  function madeByName(token: ApiToken) { return you && token.createdBy?.accountId === you ? "you" : token.createdBy?.name ?? undefined; }
 
   async function revokeKey(token: ApiToken) {
     await api(`/v2/tokens/${encodeURIComponent(token.id)}`, { method: "DELETE" });
@@ -459,16 +510,21 @@ export function TokensPage(_props: { tenant?: string }) {
                 </TableHeader>
                 <TableBody>
                   {tokens.map(token => (
-                    <TableRow key={token.id} className="max-sm:h-auto">
+                    <TableRow key={token.id} className="max-sm:h-auto" lines={madeBy ? 2 : undefined}>
                       <TableCell className="max-sm:py-2.5 max-sm:whitespace-normal">
                         <TableName className="max-sm:break-words max-sm:whitespace-normal">{token.name}</TableName>
-                        <span className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[13px]/[18px] sm:hidden">
-                          <span className="font-mono text-xs whitespace-nowrap">{keyHint(token.prefix)}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{fullAccess(token.scopes) ? "Full access" : "Limited access"}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{token.lastUsedAt ? <>Used <RelativeTime value={token.lastUsedAt} /></> : "Never used"}</span>
-                        </span>
+                        {/* On a team, who made a key tells an admin whose it is (and what to clean up when they leave). */}
+                        {madeByName(token) && (
+                          <span className="text-muted-foreground block truncate text-[13px]/[18px] max-sm:hidden">Made by {madeByName(token)}</span>
+                        )}
+                        <PhoneLine>
+                          <span className="font-mono text-xs">{keyHint(token.prefix)}</span>
+                          {accessLabel(token.scopes)}
+                          {token.lastUsedAt ? <>Used <RelativeTime value={token.lastUsedAt} /></> : "Never used"}
+                        </PhoneLine>
+                        {madeByName(token) && (
+                          <span className="text-muted-foreground mt-0.5 block text-[13px]/[18px] break-words sm:hidden">Made by {madeByName(token)}</span>
+                        )}
                       </TableCell>
                       <TableCell className="hidden sm:table-cell"><KeyHint prefix={token.prefix} /></TableCell>
                       {/* Its width comes from the column, never from the tags: they fit the line instead. */}
@@ -512,6 +568,7 @@ export function TokensPage(_props: { tenant?: string }) {
           onClose={() => setCreating(undefined)}
           onCreated={() => void tokensRes.reload()}
           onRevoke={revokeKey}
+          member={role === "member"}
         />
       )}
       <RevokeDialog

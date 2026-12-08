@@ -264,7 +264,13 @@ function useCardReturn(onDone: () => void) {
 }
 
 /** Settings › Billing's Auto top-up section. The caller renders it only when `/v2/billing` reports `autoTopUp`. */
-export function AutoTopUpSection({ state, billing, reload }: { state: AutoTopUp; billing: Billing; reload: () => void }) {
+export function AutoTopUpSection({ state, billing, reload, canChange = true }: {
+  state: AutoTopUp;
+  billing: Billing;
+  reload: () => void;
+  /** False for a team's members: they see how auto top-up is set, and admins change it. */
+  canChange?: boolean;
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [editing, setEditing] = useState(false);
@@ -345,6 +351,25 @@ export function AutoTopUpSection({ state, billing, reload }: { state: AutoTopUp;
   } else {
     status = "Off";
   }
+  // A member sees whether it's on and what it does; the card and the fee are the admins' business.
+  if (!canChange) {
+    return (
+      <SettingsSection title="Auto top-up" description="When credit runs low, the team's saved card can add more. Admins set it up.">
+        <SettingsRows>
+          <SettingsRow label="Status">
+            <span className="text-foreground">
+              {state.enabled ? (
+                <>
+                  On: adds <span className="font-mono tabular-nums">{formatUsd(state.amountUsd)}</span> when credit falls below{" "}
+                  <span className="font-mono tabular-nums">{formatUsd(state.thresholdUsd)}</span>
+                </>
+              ) : "Off"}
+            </span>
+          </SettingsRow>
+        </SettingsRows>
+      </SettingsSection>
+    );
+  }
 
   return (
     <SettingsSection
@@ -374,9 +399,9 @@ export function AutoTopUpSection({ state, billing, reload }: { state: AutoTopUp;
           </span>
           {control}
         </SettingsRow>
-        <SettingsRow label="Card" action>
+        <SettingsRow label="Card" action={canChange}>
           <span>{state.card ? <span className="text-foreground"><CardName card={state.card} /></span> : "No card saved"}</span>
-          {state.card ? (
+          {!canChange ? null : state.card ? (
             <div className="flex gap-2">
               <Button variant="outline" disabled={busy} onClick={() => void addCard()}>Replace</Button>
               <Button variant="outline" disabled={busy} onClick={() => setRemoving(true)}>Remove</Button>
@@ -394,19 +419,19 @@ export function AutoTopUpSection({ state, billing, reload }: { state: AutoTopUp;
               <span className="font-mono tabular-nums">{formatUsd(billing.monthlyCapUsd)}</span> monthly cap.
             </InfoTip>
           </>}
-          action
+          action={canChange}
         >
           <span>
             <span className="text-foreground block">
               Add <span className="font-mono tabular-nums">{formatUsd(state.amountUsd)}</span> when credit falls below{" "}
               <span className="font-mono tabular-nums">{formatUsd(state.thresholdUsd)}</span>
             </span>
-            <span className="block">
+            <span className="text-muted-foreground block">
               Charges <span className="font-mono tabular-nums">{formatUsd(topUpCharge(state.amountUsd).total)}</span> each time,
               with the processing fee
             </span>
           </span>
-          <Button variant="outline" disabled={busy} onClick={() => setEditing(true)}>Change</Button>
+          {canChange && <Button variant="outline" disabled={busy} onClick={() => setEditing(true)}>Change</Button>}
         </SettingsRow>
       </SettingsRows>
       {editing && <TopUpDialog state={state} balanceUsd={balance} onClose={() => setEditing(false)} onSaved={reload} />}

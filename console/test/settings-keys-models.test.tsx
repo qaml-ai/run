@@ -1,11 +1,16 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiToken, Model, ProviderEntry } from "../web/lib/api";
+import type { Role } from "../web/lib/team";
 import { PROVIDERS, providerName, secretLabel } from "../web/lib/providers";
 import { ModelsPage } from "../web/pages/models";
 import { tagsThatFit, TokensPage } from "../web/pages/tokens";
+import { samKey } from "./team-fixtures";
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+
+const memberAccessDescription = "Everything a member can do, including making keys. Not people or billing.";
+const createdMemberDescription = "You won't see it again. It can do everything a member can, including making keys. Not people or billing.";
 
 const backendKey: ApiToken = {
   id: "key_1",
@@ -16,13 +21,14 @@ const backendKey: ApiToken = {
   lastUsedAt: null,
 };
 
-function renderTokens(tokens: ApiToken[]) {
+function renderTokens(tokens: ApiToken[], role: Role = "admin") {
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
     if (path === "/console/v2/tokens" && init?.method === "GET") return json({ tokens });
+    if (path === "/console/v2/tokens" && init?.method === "POST") return json({ token: "test-key" });
     throw new Error(`Unexpected request: ${init?.method} ${path}`);
   });
   vi.stubGlobal("fetch", fetch);
-  render(<TokensPage />);
+  render(<TokensPage role={role} />);
   return fetch;
 }
 
@@ -48,6 +54,36 @@ afterEach(() => {
 });
 
 describe("API key scopes on one line", () => {
+  it("shows a member their key's access, last use and creator", async () => {
+    renderTokens([samKey, { ...backendKey, scopes: [], createdBy: null }], "member");
+
+    const memberKey = within(await screen.findByRole("row", { name: /Build server/ }));
+    expect(memberKey.getByRole("cell", { name: "Member access" })).toBeTruthy();
+    const nameCell = memberKey.getByRole("cell", { name: /^Build server/ });
+    expect(within(nameCell).getAllByText("Made by Sam Lee")).toHaveLength(2);
+    for (const fact of ["cr_live_…sam_", "Member access", "Never used"]) {
+      expect(nameCell.textContent).toContain(fact);
+    }
+    const legacyKey = within(screen.getByRole("row", { name: /Backend/ }));
+    expect(legacyKey.getByRole("cell", { name: "Full access" })).toBeTruthy();
+    expect(legacyKey.queryByText(/^Made by/)).toBeNull();
+  });
+
+  it("shows Member access on desktop and phone and explains the scope to an admin", async () => {
+    renderTokens([samKey], "admin");
+    const row = within(await screen.findByRole("row", { name: /Build server/ }));
+    const phone = within(row.getByRole("cell", { name: /^Build server/ }));
+    expect(phone.getByText("Member access")).toBeTruthy();
+
+    const access = within(row.getByRole("cell", { name: "Member access" })).getByText("Member access");
+    fireEvent.focus(access);
+    fireEvent.mouseEnter(access);
+    fireEvent.mouseMove(access);
+    expect(await screen.findByText(memberAccessDescription, {
+      selector: "[data-slot=tooltip-content]",
+    })).toBeTruthy();
+  });
+
   it("fits as many tags as leave room for +N, and always the first", () => {
     expect(tagsThatFit([80, 70, 75], 24, 300)).toBe(3);
     // 80 + 4 + 70 + 4 + 24 = 182 fits in 190; the third would not.
@@ -101,6 +137,41 @@ describe("revoking a key", () => {
 });
 
 describe("New key", () => {
+  it("offers Member access first and explains the created key to a member", async () => {
+    renderTokens([samKey], "member");
+    fireEvent.click(await screen.findByRole("button", { name: "New key" }));
+    const dialog = within(screen.getByRole("dialog", { name: "New API key" }));
+    const access = within(dialog.getByRole("radiogroup", { name: "Access" }));
+    const member = access.getByRole("radio", { name: /^Member access/, checked: true });
+    expect(access.getAllByRole("radio")[0]).toBe(member);
+    expect(within(member).getByText(memberAccessDescription)).toBeTruthy();
+    fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: "Deploys" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Create key" }));
+
+    const created = within(await screen.findByRole("dialog", { name: "Copy your key now" }));
+    expect(created.getByText(createdMemberDescription)).toBeTruthy();
+  });
+
+  it("keeps member access when an admin rotates a member key", async () => {
+    const fetch = renderTokens([samKey], "admin");
+    fireEvent.click(await screen.findByRole("button", { name: "Actions for Build server" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^Rotate key/ }));
+
+    const dialog = within(await screen.findByRole("dialog", { name: "Rotate Build server" }));
+    expect(dialog.getByText("The new key starts with the same access as Build server. You'll see it once, then you can revoke the old one.")).toBeTruthy();
+    const access = within(dialog.getByRole("radiogroup", { name: "Access" }));
+    const member = access.getByRole("radio", { name: /^Member access/, checked: true });
+    expect(access.getAllByRole("radio")[0]).toBe(member);
+    expect(within(member).getByText(memberAccessDescription)).toBeTruthy();
+    fireEvent.click(dialog.getByRole("button", { name: "Create key" }));
+
+    const created = within(await screen.findByRole("dialog", { name: "Copy your key now" }));
+    expect(created.getByText(createdMemberDescription)).toBeTruthy();
+    expect(writes(fetch)).toEqual([["/console/v2/tokens", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ name: "Build server (new)", scopes: ["member"] }),
+    })]]);
+  });
+
   it("checks on Create: a missing name says so at the field and takes focus, and nothing is sent", async () => {
     const fetch = renderTokens([backendKey]);
     fireEvent.click(await screen.findByRole("button", { name: "New key" }));

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { CircleCheck, Info, Plus, TriangleAlert } from "lucide-react";
+import { CircleCheck, Info, Plus, TriangleAlert, Users } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -22,6 +22,7 @@ import { api, useApi, type Billing, type LedgerEntry, type Me, type UsageRespons
 import { formatDateTime, formatUsd } from "@/lib/format";
 import { Link, useSearch } from "@/lib/router";
 import { planLabel } from "@/lib/status";
+import { isAdmin, joinWords, memberName, TEAM_PATH, teamsOn, type Team } from "@/lib/team";
 import { cn } from "@/lib/utils";
 
 // A checkout (or credit support adds) is "Credit added": "top-up" is kept for the automatic kind.
@@ -111,6 +112,23 @@ function AddCreditDialog({ onClose }: { onClose(): void }) {
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/**
+ * A member's Billing: they see the team's credit and spending, and admins change them. Said once, at the top, naming
+ * the admins when the team has loaded; the buttons that change billing aren't shown.
+ */
+function AdminsManageBilling({ team }: { team?: Team }) {
+  const admins = (team?.members ?? []).filter(member => member.role === "admin" && !member.you).map(memberName);
+  return (
+    <Alert role="note" className="mb-6">
+      <Users />
+      <AlertTitle>Admins manage billing</AlertTitle>
+      <AlertDescription>
+        You can see the team's credit and spending. To add credit or change these settings, ask {admins.length ? joinWords(admins, "or") : "an admin"}.
+      </AlertDescription>
+    </Alert>
   );
 }
 
@@ -259,16 +277,19 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
     if (returned === "success") void billing.reload();
   }, [returned, billing.reload]);
 
-  // Every "Add credit" link in the console lands here with ?add=credit: open the dialog, then drop the param.
+  // Every "Add credit" link in the console lands here with ?add=credit: open the dialog, then drop the param. A member
+  // can't add credit, so for them the page's notice says who can.
+  const admin = isAdmin(me);
+  const team = useApi<Team>(admin ? undefined : TEAM_PATH);
   useEffect(() => {
     const params = new URLSearchParams(search);
     if (params.get("add") !== "credit") return;
-    setAddingCredit(true);
+    if (admin) setAddingCredit(true);
     params.delete("add");
     const query = params.toString();
     window.history.replaceState(window.history.state, "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
     window.dispatchEvent(new PopStateEvent("popstate"));
-  }, [search]);
+  }, [search, admin]);
 
   function dismissReturn() {
     const url = new URL(window.location.href);
@@ -303,6 +324,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
         description="Prepaid credit for your agents' model calls and running time."
       />
       <ErrorAlert error={billing.error} />
+      {!admin && <AdminsManageBilling team={team.data} />}
       {addingCredit && <AddCreditDialog onClose={() => setAddingCredit(false)} />}
       {(returned === "success" || returned === "cancelled") && (
         <CheckoutReturn result={returned} onRefresh={() => void billing.reload()} onDismiss={dismissReturn} />
@@ -400,22 +422,24 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                     </div>
                   )}
                 </div>
-                <div className="flex shrink-0 flex-col items-start gap-2 sm:items-end">
-                  <Button variant={reached ? "outline" : "default"} onClick={() => setAddingCredit(true)}><Plus data-icon="inline-start" />Add credit</Button>
-                  {empty && (
-                    <Link to="settings/models" className={cn(LINK, "text-[13px]/5")}>
-                      {infra > 0 ? "or add a model key" : "or use your own model key"}
-                    </Link>
-                  )}
-                </div>
+                {(admin || empty) && (
+                  <div className="flex shrink-0 flex-col items-start gap-2 sm:items-end">
+                    {admin && <Button variant={reached ? "outline" : "default"} onClick={() => setAddingCredit(true)}><Plus data-icon="inline-start" />Add credit</Button>}
+                    {empty && (
+                      <Link to="settings/models" className={cn(LINK, "text-[13px]/5")}>
+                        {admin ? (infra > 0 ? "or add a model key" : "or use your own model key") : (infra > 0 ? "Add a model key" : "Use your own model key")}
+                      </Link>
+                    )}
+                  </div>
+                )}
               </CardContent>
             </Card>
           </SettingsSection>
-          <MonthlyCapSection billing={data} spend={monthSpend} reload={billing.reload} />
-          {data.autoTopUp && <AutoTopUpSection state={data.autoTopUp} billing={data} reload={billing.reload} />}
+          <MonthlyCapSection billing={data} spend={monthSpend} reload={billing.reload} canChange={admin} />
+          {data.autoTopUp && <AutoTopUpSection state={data.autoTopUp} billing={data} reload={billing.reload} canChange={admin} />}
           <SettingsSection
             title="Plan and limits"
-            description={<>What your account can run. To raise a limit, email <a href={`mailto:${SUPPORT}`} className={LINK}>{SUPPORT}</a>.</>}
+            description={<>{teamsOn(me) ? "What the team can run." : "What your account can run."} To raise a limit, email <a href={`mailto:${SUPPORT}`} className={LINK}>{SUPPORT}</a>.</>}
           >
             <SettingsRows>
               <SettingsRow label="Plan"><StatusBadge tone="outline">{planLabel(tier)}</StatusBadge></SettingsRow>

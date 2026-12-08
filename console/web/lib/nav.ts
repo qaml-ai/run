@@ -11,6 +11,7 @@ import {
   Plug,
   Settings,
   UserRound,
+  Users,
   type LucideIcon,
 } from "lucide-react";
 
@@ -41,6 +42,7 @@ export const SETTINGS_NAV: NavItem[] = [
   { to: "settings/api-keys", label: "API keys", icon: KeyRound },
   { to: "settings/models", label: "Models", icon: Cpu },
   { to: "settings/billing", label: "Billing", icon: CreditCard },
+  { to: "settings/team", label: "Team", icon: Users },
   { to: "settings/account", label: "Account", icon: UserRound },
 ];
 
@@ -59,7 +61,7 @@ export const REPO_TABS = ["files", "history"] as const;
 
 export type Page =
   | "overview" | "start" | "agents" | "agent" | "usage" | "definitions" | "repos" | "repo"
-  | "channels" | "webhooks" | "account" | "api-keys" | "models" | "billing" | "not-found";
+  | "channels" | "webhooks" | "account" | "api-keys" | "models" | "billing" | "team" | "not-found";
 
 export interface Route {
   page: Page;
@@ -76,8 +78,23 @@ export interface Route {
   title: string;
 }
 
-const SETTINGS_PAGES = { account: "Account", "api-keys": "API keys", models: "Models", billing: "Billing" } as const;
+const SETTINGS_PAGES = { account: "Account", "api-keys": "API keys", models: "Models", billing: "Billing", team: "Team" } as const;
 const NOT_FOUND: Route = { page: "not-found", area: "console", title: "Page not found" };
+
+/**
+ * An invite link (`/console/invite/<token>`): the page anyone who opens the link sees, signed in or not, outside the
+ * console's frame. The token, or undefined for any other path.
+ */
+export function inviteToken(path: string): string | undefined {
+  const match = /^invite\/([^/]+)$/.exec(path);
+  if (!match) return undefined;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    // A link cut off mid-escape ("%E2%8") still opens the invite page, which says the link doesn't work.
+    return match[1];
+  }
+}
 
 /** What a path (relative to /console/, no trailing slash) shows. Unknown paths are not found. */
 export function routeFor(path: string): Route {
@@ -129,6 +146,7 @@ const MOVED: Record<string, string> = {
   models: "settings/models",
   billing: "settings/billing",
   account: "settings/account",
+  team: "settings/team",
   telemetry: "settings/account",
   channels: "integrations/channels",
   webhooks: "integrations/webhooks",
