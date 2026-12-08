@@ -218,6 +218,7 @@ export const API_ERROR_CODES = {
   invalid_email: { status: 400 },
   invalid_environment: { status: 400 },
   invalid_extract_mode: { status: 400 },
+  invalid_idle_timeout: { status: 400 },
   invalid_image: { status: 400 },
   invalid_instance_type: { status: 400 },
   invalid_invite: { status: 400 },

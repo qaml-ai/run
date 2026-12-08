@@ -179,6 +179,7 @@ export interface CamelFsClientLike {
     environment?: { envKey: string; snapshotId: string };
     size?: VmSize;
     egressSecrets?: EgressSecretBinding[];
+    requestedIdleTimeoutS?: number;
   }): Promise<CamelFsVmInfo>;
   execVm(vmId: string, lineage: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult>;
   /** Throws when the backend cannot limit a VM's network (see `CamelFsClient.assertCanLimitNetwork`). */
@@ -223,6 +224,12 @@ export interface CamelFsExecutionEnvOptions {
    * another size is not reused: the next command syncs and replaces it.
    */
   getInstanceType?: () => VmSize | undefined;
+  /**
+   * The agent's idle window in seconds (`sandbox.idleTimeoutSeconds`, lib/vm-idle.ts), read per command; absent: the
+   * deployment's default for the account. Not part of the VM's policy: a running VM is reused, and a boot or reuse
+   * raises its window (never lowers it).
+   */
+  getIdleTimeoutS?: () => number | undefined;
   getResolvedSkills?: () => Promise<SkillRecord[]>;
   /** Optional pre-built or mocked CamelFS client (defaults to `new CamelFsClient(env, tenantId)`). */
   client?: CamelFsClientLike;
@@ -269,7 +276,9 @@ function vmRequestFor(opts: CamelFsExecutionEnvOptions, environment: { envKey: s
   const access = opts.getWorkspaceAccess?.();
   // The agent's own instance type (absent: the deployment's default), applied when its VM boots.
   const size = opts.getInstanceType?.() ?? null;
+  const requestedIdleTimeoutS = opts.getIdleTimeoutS?.();
   const vmAccess = {
+    ...(requestedIdleTimeoutS ? { requestedIdleTimeoutS } : {}),
     ...(hasWorkspacePolicy(access) ? { access } : {}),
     ...(environment ? { environment } : {}),
     ...(size ? { size } : {}),
@@ -1110,6 +1119,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           accessKey: workspaceAccessKey(access),
           envKey: environment?.envKey ?? "",
           sizeKey: vmSizeKey(size),
+          ...(vmReq.vmAccess.requestedIdleTimeoutS ? { requestedIdleTimeoutS: vmReq.vmAccess.requestedIdleTimeoutS } : {}),
           commit: {
             author: `agent:${opts.agentId}`,
             message: `bash: ${commandStr.slice(0, 72)}`,
@@ -1123,6 +1133,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         opts.onVmExecStart?.(execRequest.timeoutS ?? 60);
         let execRes: CamelFsVmExecResult;
         const execStartedAt = Date.now();
+        let execVmId = session.vmId;
         try {
           execRes = await cfs.execVm(session.vmId, lineage, execRequest);
         } catch (execErr) {
@@ -1148,6 +1159,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             // The usual way back after an idle stop: this boot is the command's wait too (vmBootMs), as a first boot is.
             bootMs += retryBootMs;
             opts.onVmWait?.({ environmentWaitMs: 0, bootMs: retryBootMs });
+            execVmId = retryVm.vmId;
             execRes = await cfs.execVm(retryVm.vmId, lineage, execRequest);
           } else {
             return err(
@@ -1160,6 +1172,11 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           }
         }
 
+        // The command extended the VM's lease by its idle window: keep the session (the agent's alarm stops a VM whose
+        // session lease ends) as long as the lineage keeps the VM, not 600 s from its boot.
+        if (execRes.leaseExpiresAt && execRes.leaseExpiresAt > (session.vmId === execVmId ? session.leaseExpiresAt : 0)) {
+          opts.saveVmSession?.(branch, execVmId, execRes.leaseExpiresAt, policyKey);
+        }
         // Where a command's wait goes: the repository, the boot (and its RPC hop), the exec (and its hop). The hops are
         // the caller's wait minus the lineage DO's own time (serverMs), so no two clocks are compared.
         const execMs = Date.now() - execStartedAt;

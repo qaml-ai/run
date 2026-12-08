@@ -156,6 +156,7 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     getWorkspaceAccess: () => t.host.getConfig().workspace,
     resolveEnvironment: () => t.resolveSandboxEnvironment(ENVIRONMENT_COMMAND_WAIT_MS),
     getInstanceType: () => t.host.getConfig().instanceType,
+    getIdleTimeoutS: () => t.host.getConfig().vmIdleTimeoutS,
     getResolvedSkills: () => getResolvedSkills(t),
     onFilesChanged: (files) => recordFilesChanged(t, files),
     onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),

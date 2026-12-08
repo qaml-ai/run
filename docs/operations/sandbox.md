@@ -72,8 +72,27 @@ fresh from the committed head. Details are in `v2/README.md` and
 - Output keeps 512 KiB from the head and 512 KiB from the tail of each stream,
   and the Worker reads at most 8 MiB of one daemon response
   (`v2/worker/src/lib/exec-output.ts`).
-- An idle VM is reaped after `CAMELFS_VM_IDLE_TIMEOUT_S`, 60 s by default. A
-  running command keeps its VM out of every reaper.
+- An idle VM is reaped after its idle window, counted from its last command:
+  `CAMELFS_VM_IDLE_TIMEOUT_S` (60 s) for new and unfunded accounts,
+  `CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S` (300 s) for funded, staff and operator
+  accounts, or the agent's own `sandbox.idleTimeoutSeconds`
+  (`v2/worker/src/lib/vm-idle.ts`). A running command keeps its VM out of every
+  reaper, and each command extends the VM's lease past its idle window, so the
+  lease never stops a VM before its idle timeout. A stopped VM's processes and `/tmp` are gone; the next command boots a
+  new one (production, 7 days to 2026-12-08: p50 1.0 s, p95 8.8 s from the
+  image; p50 5.3 s, p95 19.7 s from an environment's snapshot).
+- Idle time is camelRun's cost, never billed. Cloudflare bills a container's
+  vCPU only while it is in use, so an idle second costs memory and disk only:
+  $0.00001584 at `standard-2` ($0.00095 a minute, $0.057 an hour), $0.00001056
+  at `standard-1`, $0.00002112 at `standard-3`, $0.0000314 at `standard-4`.
+- `sandbox.idleTimeoutSeconds` is 60 s at least (the short default; a VM's
+  window only grows while it runs) and at most what one idle period costs for
+  a cent at the VM's size, within 540 s (the VM's 600 s ref lease and its
+  container's 10-minute orphan guard): 540 s at `standard-1` and `standard-2`,
+  473 s at `standard-3`, 318 s at `standard-4`. A cent is 1.5 times the mean
+  model cost of a production run that used a VM (7 days to 2026-12-08:
+  $0.0066). A new or unfunded account may set it too; its idle seconds count
+  toward its daily VM minutes, as the rest of its VM time does.
 - VM time is metered in milliseconds and billed at Cloudflare's cost for the sandbox's instance type, with no margin:
   $0.00003584 per second at `standard-2` (the default), $0.00002056 at `standard-1`, up to $0.0001114 at `standard-4`
   (`v2/worker/src/lib/vm-size.ts`).

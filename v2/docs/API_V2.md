@@ -479,6 +479,17 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     billed per command at the size's Cloudflare cost with no margin (`docs/pricing.md`): per second $0.00002056 at
     `standard-1`, $0.00003584 at `standard-2`, $0.00006112 at `standard-3`, $0.0001114 at `standard-4`. Run usage
     itemizes it as `vmUsd` and `vmMsByInstanceType`.
+  - `sandbox.idleTimeoutSeconds` is how long the agent's VM stays up after its last command, in whole seconds: from 60
+    to 540 at `standard-1` and `standard-2`, to 473 at `standard-3` and to 318 at `standard-4` (an idle period costs
+    camelRun at most a cent at the VM's size; `v2/worker/src/lib/vm-idle.ts`). Absent, the account's default applies:
+    60 s for new and unfunded accounts (`CAMELFS_VM_IDLE_TIMEOUT_S`), 300 s for funded, staff and operator accounts
+    (`CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S`). A command within the window finds the VM running, with its processes and
+    `/tmp`; after it, the VM's workspace is committed, the VM stops and the next command boots a new one. Idle time is
+    never billed; for a new or unfunded account it counts toward the daily VM minutes. Any other value (out of range
+    for the size, not a whole number) is `400 invalid_idle_timeout`. It is replaced with the rest of `sandbox` (one
+    without it returns to the default), is reported on the upsert response and `GET /v2/agents/:idOrKey` only when set,
+    and is not part of the VM's policy: a longer window applies to a running VM at the agent's next command, a shorter
+    one at its next VM. Delegated children idle as long as their parent.
   - In the sandbox `/workspace` is the workspace root (a link to the VM's workspace mount), for `bash` as for the
     file tools; a read-only policy holds through it.
   - `workspace: { sessionDir: true }` (alone or with a read-only policy) gives the sandbox Claude Managed Agents'

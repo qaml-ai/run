@@ -43,6 +43,7 @@ import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHis
 import { registerHistoryStoreRoutes } from "./history-store-routes.ts";
 import { registerMemoryStoreRoutes } from "./memory-store-routes.ts";
 import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
+import { normalizeVmIdleTimeout } from "./lib/vm-idle.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { normalizeSandboxEnvironment } from "./lib/sandbox-env.ts";
@@ -1397,11 +1398,15 @@ export async function upsertKeyedAgent(
     input.workspace = normalizeWorkspaceAccess(input.workspace);
   }
   if (input.sandbox !== undefined) {
-    // `sandbox` is the environment and the VM's instance type, set together (lib/agent-policy.ts splits them).
+    // `sandbox` is the environment, the VM's instance type and its idle window, set together (lib/agent-policy.ts
+    // splits them).
     const split = splitSandboxInput(input.sandbox);
     const environment = normalizeSandboxEnvironment(split.environment);
     const instanceType = normalizeInstanceType(split.instanceType, env);
-    input.sandbox = environment || instanceType ? { ...environment, ...(instanceType ? { instanceType } : {}) } : null;
+    const idleTimeoutSeconds = normalizeVmIdleTimeout(split.idleTimeoutSeconds, effectiveVmSize(instanceType, env));
+    input.sandbox = environment || instanceType || idleTimeoutSeconds
+      ? { ...environment, ...(instanceType ? { instanceType } : {}), ...(idleTimeoutSeconds ? { idleTimeoutSeconds } : {}) }
+      : null;
     if (environment && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
@@ -1713,7 +1718,12 @@ export async function upsertKeyedAgent(
       engine: "pi",
       created: prep.created,
       // The environment and the instance type the agent's VMs start at (the default when it names none).
-      sandbox: { ...(initResult.config.sandbox ?? {}), instanceType: effectiveVmSize(initResult.config.instanceType, env) },
+      sandbox: {
+        ...(initResult.config.sandbox ?? {}),
+        instanceType: effectiveVmSize(initResult.config.instanceType, env),
+        // Only when the agent set it: the default depends on the account (lib/vm-idle.ts).
+        ...(initResult.config.vmIdleTimeoutS ? { idleTimeoutSeconds: initResult.config.vmIdleTimeoutS } : {}),
+      },
       ...(sandboxStatus ? { sandboxStatus } : {}),
       ...(initResult.run ? { run: initResult.run } : {}),
     },
@@ -1754,12 +1764,17 @@ app.get("/v2/agents/:idOrKey", agentRoute("read", async (c, { stub, defaultModel
   const sandboxStatus = state.sandbox
     ? (await sandboxEnvironmentStatus(c.env, state.tenantId, state.sandbox, state.network).catch(() => null)) ?? { state: "pending" }
     : undefined;
-  const { instanceType, ...rest } = state;
+  const { instanceType, vmIdleTimeoutS, ...rest } = state;
   return c.json(redactAgentConfigFields({
     ...rest,
     model: followsDefault ? "camelrun/default" : state.model,
-    // The environment and the instance type the agent's VMs start at (the default when it names none).
-    sandbox: { ...(state.sandbox ?? {}), instanceType: effectiveVmSize(instanceType, c.env) },
+    // The environment and the instance type the agent's VMs start at (the default when it names none), and the idle
+    // window it set (absent: the deployment's default for the account, lib/vm-idle.ts).
+    sandbox: {
+      ...(state.sandbox ?? {}),
+      instanceType: effectiveVmSize(instanceType, c.env),
+      ...(vmIdleTimeoutS ? { idleTimeoutSeconds: vmIdleTimeoutS } : {}),
+    },
     ...(sandboxStatus ? { sandboxStatus } : {}),
   }));
 }));
