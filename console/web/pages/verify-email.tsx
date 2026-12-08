@@ -341,7 +341,7 @@ function Joined({ answer }: { answer: VerifyAnswer }) {
 function SignInToJoin({ token, email, teamName, onAnswer }: {
   token: string;
   email?: string;
-  teamName?: string;
+  teamName?: string | null;
   onAnswer: (answer: VerifyAnswer) => void;
 }) {
   // Cut shorter in the heading, so it stays within two lines on a phone.
