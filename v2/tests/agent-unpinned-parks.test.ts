@@ -224,6 +224,8 @@ describe("AgentDO unpinned parks", () => {
       ]);
       assert.equal(primaryPaused.status, "input_required");
       assert.equal(followerPaused.status, "input_required");
+      // The pause starts no later than here; it ends when the answer is sent (pausedMs is a lower bound of it).
+      const pausedAt = Date.now();
 
       const pausedState = await eventually(async () => {
         const s = await w.inspect(humanAgent.id);
@@ -258,13 +260,20 @@ describe("AgentDO unpinned parks", () => {
       await delay(1_100);
       const inputId = primaryPaused.inputs?.[0]?.id;
       assert.ok(inputId);
+      const pausedMs = Date.now() - pausedAt;
       const answered = await humanAgent.answerInput(inputId, {
         answer: "yes, ship it",
         wait: true,
       });
       assert.equal(answered.status, "completed");
       const humanAgentMs = answered.usage.agentMs ?? 0;
-      assert.ok(humanAgentMs > 0 && humanAgentMs < 850, `human pause leaked into agentMs: ${humanAgentMs}`);
+      // Relative to the run's own wall time, not a fixed bound (a slow CI runner spends more than 850 ms on the turns
+      // themselves): a leaked pause would make agentMs about the whole wall time.
+      const wallMs = Date.now() - answered.startedAt;
+      assert.ok(
+        humanAgentMs > 0 && humanAgentMs < wallMs - pausedMs + 250,
+        `human pause leaked into agentMs: ${humanAgentMs} (wall ${wallMs}, paused >= ${pausedMs})`,
+      );
 
       const finalFollower = await eventually(async () => {
         const r = await humanAgent.getRun(followerPaused.id);
