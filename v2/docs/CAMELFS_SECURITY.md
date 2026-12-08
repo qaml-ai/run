@@ -231,6 +231,11 @@ supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon 
   but cannot unmount or remount the daemon's to uncover what they hide (the masked data directory, the read-only
   workspace), and a non-recursive bind cannot reveal locked submounts.
 
+- **Services.** An agent's `sandbox.services` in a root-users VM start through the same helper, as root of a user
+  namespace with the same mapping, in the VM's root (`services.go`). Every helper start (shell or service) is
+  serialized and runs under the tenant-process freeze. The services' logs directory (`/run/camelrun/services`, in the
+  container's `/run`) is bound read-only, nosuid, nodev, noexec into the tenant's fresh `/run`.
+
 **Escape paths and why they are closed.**
 
 - **The daemon process.** Signals need a matching uid or `CAP_KILL` in the daemon's user namespace: root inside is

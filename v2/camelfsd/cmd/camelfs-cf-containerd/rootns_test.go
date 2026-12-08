@@ -412,3 +412,41 @@ func TestRootUsersShellRestartKeepsLeftovers(t *testing.T) {
 		t.Errorf("leftover process %s after the restart: state %q (want running)", pid, got)
 	}
 }
+
+// Services of a root users VM run in its root as root of a user namespace, like its commands: they can add users and
+// drop to them, see the same /tmp, and their logs directory is readable (not writable) from the commands.
+func TestRootUsersServices(t *testing.T) {
+	requireRootFuse(t)
+	d := dedicatedDaemon(tenantReachableRoot(t))
+	const vm = "vm_root_users_svc"
+	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": vm, "tree": []any{}, "rootUsers": true, "servicesKey": "s1",
+		"services": []any{map[string]any{"name": "db",
+			"command": "useradd -u 10005 svcuser; id -u > /tmp/svc-ready; exec su svcuser -c 'echo started; exec sleep 1000'",
+			"ready":   map[string]any{"command": "test -s /tmp/svc-ready", "timeoutS": 20}}}})
+	requireRootUsers(t, code, out)
+	t.Cleanup(func() { daemonCall(t, d.handleUnmount, "/unmount", map[string]any{"vmId": vm}) })
+	sess, _ := d.getSession(vm)
+	// Through /exec, which waits for the services' readiness.
+	run := func(cmd string) string {
+		t.Helper()
+		code, out := daemonCall(t, d.handleExec, "/exec", map[string]any{"vmId": vm, "command": cmd, "timeoutS": 60})
+		if code != http.StatusOK {
+			t.Fatalf("exec %q: %d %v", cmd, code, out)
+		}
+		return strings.TrimSpace(fmt.Sprint(out["stdout"])) + "|" + strings.TrimSpace(fmt.Sprint(out["stderr"]))
+	}
+	if got := run("cat /tmp/svc-ready; sleep 0.5; pgrep -u svcuser -x sleep >/dev/null && echo sleeping-as-svcuser; id -un svcuser"); got != "0\nsleeping-as-svcuser\nsvcuser|" {
+		t.Errorf("service as root inside, dropping to uid 10005: %q", got)
+	}
+	if got := run(`ls "$CAMELRUN_SERVICES_DIR"; touch "$CAMELRUN_SERVICES_DIR/x" 2>/dev/null && echo WRITABLE; true`); !strings.Contains(got, "db.log") || strings.Contains(got, "WRITABLE") {
+		t.Errorf("services directory inside: %q", got)
+	}
+	pid := sess.services.Statuses()[0].Pid
+	if p, err := readTenantProcess(pid); err != nil || !isTenantUID(p.uid) {
+		t.Errorf("service process %d: %+v %v", pid, p, err)
+	}
+	// It wrote the sandbox's /tmp, not the container's.
+	if _, err := os.Stat("/tmp/svc-ready"); err == nil {
+		t.Error("the service wrote the container's /tmp: it runs outside the sandbox root")
+	}
+}

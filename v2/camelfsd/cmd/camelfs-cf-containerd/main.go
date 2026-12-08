@@ -240,27 +240,7 @@ func (p *persistentShell) ensureStartedLocked() error {
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
-	thaw := func() {}
-	if p.sandbox != nil {
-		// No tenant process runs while the helper still sees the container's root (rootns.go).
-		var err error
-		if thaw, err = freezeTenantProcesses(); err != nil {
-			_ = stdinR.Close()
-			_ = stdinW.Close()
-			_ = stdoutR.Close()
-			_ = stdoutW.Close()
-			_ = stderrR.Close()
-			_ = stderrW.Close()
-			return err
-		}
-	}
-	startErr := startTenantCommand(cmd)
-	if p.sandbox != nil {
-		if startErr == nil {
-			waitExeced(cmd.Process.Pid, 5*time.Second)
-		}
-		thaw()
-	}
+	startErr := startSandboxed(cmd, p.sandbox)
 	// Parent always closes the child ends after Start.
 	_ = stdinR.Close()
 	_ = stdoutW.Close()
@@ -933,14 +913,26 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		// command, after this).
 		shell.envDefaults["CAMELRUN_SERVICES_DIR"] = dir
 		sup := newServiceSupervisor(dir, mountDir, shell.home, shell.envDefaults, req.Env, req.ServicesKey, req.Services)
-		if err := sup.start(); err != nil {
+		// Root users: services run as root of the VM's user namespace in its root, like its commands.
+		sup.sandbox = sess.sandbox
+		err := sup.start()
+		if err == nil && sess.sandbox != nil {
+			// The services' logs and status.json live in the container's /run, which the sandbox's root does not
+			// show: bind that one directory in, read-only.
+			err = sess.sandbox.bindReadOnly(dir)
+		}
+		if err != nil {
 			// The VM must not run without the services it was asked for: refuse the mount (the Worker destroys it).
 			log.Printf(`{"event":"camelfs_services_start_failed","vmId":%q,"error":%q}`, req.VMID, err.Error())
 			d.mu.Lock()
 			delete(d.sessions, req.VMID)
 			d.mu.Unlock()
-			sess.close() // the shell, the layout's bind mounts, the workspace
-			_ = os.RemoveAll(baseDir)
+			sess.services = sup
+			// The services, the shell, the sandbox root, the layout's bind mounts, the workspace. Never remove the session
+			// directory while a sandbox root under it is still mounted.
+			if sess.close() {
+				_ = os.RemoveAll(baseDir)
+			}
 			writeErr(w, http.StatusInternalServerError, "services_start_failed", err.Error())
 			return
 		}

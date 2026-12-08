@@ -80,8 +80,9 @@ that own nothing). The VM gets a root filesystem of its own: each top-level dire
 read-only clone of an allowlisted image directory (`/run` and `/tmp` are new), so `useradd`, `apt-get install` and `chown` work and the image never changes. The
 daemon's uid 0 is not mapped, so the tenant's root cannot signal, trace or read the daemon, and the daemon's data
 directory is masked. Code: `v2/camelfsd/cmd/camelfs-cf-containerd/rootns.go`; threat model:
-`v2/docs/CAMELFS_SECURITY.md`, "Root users". Measured on Cloudflare (`standard-2`, after the security
-review's fixes): +10 ms at mount, +4 ms at shell start, nothing per command.
+`v2/docs/CAMELFS_SECURITY.md`, "Root users". In such a VM, services start in the same root as root of a user
+namespace, and their logs directory is visible read-only. Measured on Cloudflare (`standard-2`, after the security
+review's fixes): +13 ms at mount, +6 ms at shell start, nothing per command.
 
 **Limits.**
 

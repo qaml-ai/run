@@ -33,6 +33,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -702,4 +703,46 @@ func waitExeced(pid int, timeout time.Duration) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// sandboxStartMu serializes helper starts: one freeze at a time, so a concurrent freeze never stops another helper
+// before it has passed pivot_root.
+var sandboxStartMu sync.Mutex
+
+// startSandboxed starts a tenant command (configured by configureTenant*, and by configureCommand when sbx is set). In
+// a root users VM no other tenant process runs while the helper still sees the container's root: they are stopped
+// until it has executed the tenant program (security review L3). Without a sandbox it is startTenantCommand.
+func startSandboxed(cmd *exec.Cmd, sbx *sandboxRoot) error {
+	if sbx == nil {
+		return startTenantCommand(cmd)
+	}
+	sandboxStartMu.Lock()
+	defer sandboxStartMu.Unlock()
+	thaw, err := freezeTenantProcesses()
+	if err != nil {
+		return err
+	}
+	defer thaw()
+	if err := startTenantCommand(cmd); err != nil {
+		return err
+	}
+	waitExeced(cmd.Process.Pid, 5*time.Second)
+	return nil
+}
+
+// bindReadOnly shows a directory of the container (the services' logs) in the sandbox's root at the same path,
+// read-only, nosuid, nodev, noexec. The commands' shell sees it; it must be bound before that shell starts.
+func (s *sandboxRoot) bindReadOnly(path string) error {
+	dst := filepath.Join(s.root, path)
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	if err := unix.Mount(path, dst, "", unix.MS_BIND, ""); err != nil {
+		return fmt.Errorf("bind %s: %w", path, err)
+	}
+	flags := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC)
+	if err := unix.Mount("", dst, "", flags, ""); err != nil {
+		return fmt.Errorf("make %s read-only: %w", dst, err)
+	}
+	return nil
 }

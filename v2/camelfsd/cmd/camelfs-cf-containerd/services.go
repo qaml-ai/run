@@ -176,6 +176,8 @@ type serviceSupervisor struct {
 	stopOnce  sync.Once
 	wg        sync.WaitGroup
 	statusMu  sync.Mutex
+	// sandbox: a root users VM's root (rootns.go); its services start there as root of a user namespace.
+	sandbox *sandboxRoot
 }
 
 func newServiceSupervisor(dir, workspace, home string, defaults, initEnv map[string]string, key string, specs []serviceSpec) *serviceSupervisor {
@@ -297,6 +299,9 @@ func (sup *serviceSupervisor) tenantCommand(spec serviceSpec, command string) *e
 		env[k] = v
 	}
 	configureTenantCommandWithDefaults(cmd, sup.home, sup.defaults, env)
+	if sup.sandbox != nil {
+		sup.sandbox.configureCommand(cmd)
+	}
 	return cmd
 }
 
@@ -384,7 +389,7 @@ func (sup *serviceSupervisor) runOnce(s *supervisedService, logw io.Writer, read
 		return 0, err
 	}
 	cmd.Stdout, cmd.Stderr = pw, pw
-	if err := startTenantCommand(cmd); err != nil {
+	if err := startSandboxed(cmd, sup.sandbox); err != nil {
 		_ = pr.Close()
 		_ = pw.Close()
 		return 0, fmt.Errorf("start: %w", err)
@@ -507,7 +512,7 @@ func (sup *serviceSupervisor) check(spec serviceSpec, exited <-chan struct{}) bo
 	}
 	cmd := sup.tenantCommand(spec, r.Command)
 	cmd.Stdout, cmd.Stderr = nil, nil
-	if err := startTenantCommand(cmd); err != nil {
+	if err := startSandboxed(cmd, sup.sandbox); err != nil {
 		return false
 	}
 	done := make(chan error, 1)
