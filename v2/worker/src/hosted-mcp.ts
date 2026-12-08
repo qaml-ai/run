@@ -1,3 +1,4 @@
+import { tenantKeyAuth } from "./lib/scopes.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -410,8 +411,6 @@ async function authenticateMcpRequest(
       );
       if (!oauth) return unauthorized();
       const tenantStub = getTenantStub(env, oauth.tenantId);
-      const [profile] = await Promise.all([tenantStub.getProfile(), tenantStub.assertAccountAccess()]);
-      if (!profile) return unauthorized();
       auth = { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes };
       if (!hasScope(auth, agentIdOrKey !== undefined ? "agent:run" : ["mcp", "agents"])) {
         return forbidden(
@@ -461,7 +460,7 @@ async function authenticateMcpRequest(
       } else {
         const verified = await getTenantStub(env, creds.tenantId).verifyApiKey(creds.tokenHash);
         if (!verified) return unauthorized();
-        auth = { kind: "tenant", tenantId: verified.tenantId, keyId: verified.keyId, scopes: verified.scopes };
+        auth = tenantKeyAuth(verified);
         if (!hasScope(auth, ["mcp", "agents"])) return forbidden("API key lacks required scope for tenant MCP access");
         trustedResponder = true;
         runCreds = { kind: "tenant", tenantId: verified.tenantId, tokenHash: creds.tokenHash };

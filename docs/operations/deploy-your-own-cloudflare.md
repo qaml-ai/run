@@ -300,7 +300,7 @@ All in the example configs; you only change resource names.
 | `VOICE_CALL_DO` | Durable Object `VoiceCallDO` | API | Voice | Missing: `voice_unavailable` |
 | `AGENTCORE_DO` | Durable Object `AgentCoreDO` | API | AgentCore API | The AWS Bedrock AgentCore compatibility API |
 | `CHANNEL_DO` | Durable Object `ChannelDO` | API | Channels | Slack, Telegram and email channels. Missing: adapter channels answer `channels_unavailable` |
-| `EMAIL` | Email Service `send_email` | API | Product email | Onboard the sending domain and include the `EMAIL_FROM` address in `allowed_sender_addresses`. The admin test returns `503 email_not_configured` if the binding is missing |
+| `EMAIL` | Email Service `send_email` | API and separate tenant Worker | Product email | Onboard the sending domain and include the `EMAIL_FROM` address in `allowed_sender_addresses`. The admin test returns `503 email_not_configured` if the binding is missing |
 | `CHANNEL_EMAIL` | Email Service `send_email` | API | Email channels | For channel replies, onboard the sending domain and append `{ "name": "CHANNEL_EMAIL" }` to the `send_email` array. Missing: `channel_email_not_configured` |
 | `AGENT_DELETION_WORKFLOW` | Workflow `AgentDeletionWorkflow` | API | Agent deletion | `DELETE /v2/agents/:idOrKey` answers `202` and this Workflow finishes the deletion (`DURABLE_TASK_ENGINE=cloudflare_workflows`). `wrangler deploy` creates the Workflow (named `<worker name>-agent-deletion` in the examples; a name is unique per account). Missing: `workflows_not_configured` |
 | `OPENAI_AUTOMATION_WORKFLOW` | Workflow `OpenAIAutomationWorkflow` | API | OpenAI Agents API | One occurrence of a `new_session` automation, started by the tenant's timer. With `DURABLE_TASK_ENGINE=cloudflare_workflows`. Missing: such automations answer `workflows_not_configured` |
@@ -379,7 +379,9 @@ need no key.
 ### Product email
 
 `EMAIL_FROM` defaults to `camelRun <no-reply@mail.camelai.com>`. In your own deployment, set it to an address on your
-onboarded domain and update the `EMAIL` binding's sender allowlist to match. To test delivery, send
+onboarded domain and update the `EMAIL` binding's sender allowlist to match. If `TenantDO` runs in a separate Worker,
+give it the same `EMAIL` binding, sender allowlist and `EMAIL_FROM`. The directory object sends team invitations.
+To test delivery from the API Worker, send
 `POST /v2/admin/email/test` with `X-Admin-Key` and a JSON body containing `to`.
 
 ### Channels
@@ -459,6 +461,7 @@ boot without that confirmation fails with `503 sandbox_policy_unconfirmed` (expe
 
 | Name | Default | What it does |
 | --- | --- | --- |
+| `TEAMS_ENABLED` | `false` | Deploy the Workers with Teams off. At least 24 hours later, with the updated ingress in place, set `true` on the API Worker and on the tenant Worker if deployed separately. Allow 30 days for old cookies to expire before the cleanup deploy |
 | `SIGNUP_MODE` | `open` | `open`, `oauth_only` or `invite`. Set it on the API Worker and the ingress, to the same value |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET` | none | Turnstile on password sign-up and sign-in, on both Workers (`TURNSTILE_SECRET` is a secret). Without both, challenges are skipped and the Worker logs `turnstile_unconfigured` |
 | `AUTH_RATE_LIMIT_ENABLED` | `true` | `false` turns off the sign-up and sign-in rate counters |
@@ -487,6 +490,10 @@ Put the site key in both configs' `vars` as `TURNSTILE_SITE_KEY`, and the secret
 `npx wrangler secret put TURNSTILE_SECRET -c worker/wrangler.mine.jsonc`, then the same with `-c ingress/wrangler.mine.jsonc`.
 
 ### Console and ops
+
+With `TEAMS_ENABLED=true` on the API Worker, ingress serves `GET /console/auth/teams`,
+`POST /console/auth/teams/switch`, `GET /console/auth/invites/:token` and `POST /console/auth/invites/:token/accept`.
+The request and response formats are in `v2/docs/API_V2.md`.
 
 Ingress settings. Password sign-in needs only `ADMIN_SECRET` and `CONSOLE_SESSION_SECRET` on the ingress.
 

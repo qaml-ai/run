@@ -1079,6 +1079,16 @@
       "note": "Tests only; ignored in production"
     },
     {
+      "name": "TEAMS_ENABLED",
+      "kind": "var",
+      "workers": ["api", "tenant"],
+      "required": "optional",
+      "feature": "teams",
+      "default": "false",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Set to true to enable Teams after the Durable Object rollout"
+    },
+    {
       "name": "SIGNUP_MODE",
       "kind": "var",
       "workers": [
@@ -2316,7 +2326,8 @@
       "kind": "binding",
       "binding": "send_email",
       "workers": [
-        "api"
+        "api",
+        "tenant"
       ],
       "required": "feature",
       "feature": "product email",
@@ -2328,7 +2339,8 @@
       "name": "EMAIL_FROM",
       "kind": "var",
       "workers": [
-        "api"
+        "api",
+        "tenant"
       ],
       "required": "optional",
       "feature": "product email",
@@ -2338,6 +2350,9 @@
       "production": {
         "api": {
           "source": "config"
+        },
+        "tenant": {
+          "source": "config"
         }
       }
     },
@@ -2345,7 +2360,8 @@
       "name": "EMAIL_OUTBOX",
       "kind": "var",
       "workers": [
-        "api"
+        "api",
+        "tenant"
       ],
       "required": "test-only",
       "feature": "product email",

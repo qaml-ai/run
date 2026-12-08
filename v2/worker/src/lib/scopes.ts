@@ -1,7 +1,12 @@
 import { ApiError, type AuthContext } from "../types.ts";
 
-export function scopeGrants(held: readonly string[], target: string): boolean {
+export function tenantKeyAuth(verified: Omit<AuthContext, "kind">): AuthContext {
+  return { ...verified, kind: "tenant" };
+}
+
+export function scopeGrants(held: readonly string[], target: string, memberGrant = false): boolean {
   if (held.includes("*")) return true;
+  if (memberGrant && held.includes("member") && !["admin", "billing:write", "team:write"].includes(target)) return true;
   if (target === "*") return false;
   if (held.includes(target)) return true;
   const colon = target.indexOf(":");
@@ -18,7 +23,7 @@ export function hasScope(auth: AuthContext, required: string | readonly string[]
   if (auth.kind === "admin") return true;
   const held = auth.scopes ?? [];
   const needed = Array.isArray(required) ? required : [required];
-  return needed.some((req) => scopeGrants(held, req));
+  return needed.some((req) => scopeGrants(held, req, auth.memberGrant));
 }
 
 export const AGENT_TOKEN_SCOPES = ["agent:run", "agent:read", "agent:input"] as const;
@@ -47,6 +52,12 @@ export function assertCanMintScopes(auth: AuthContext, requestedScopes: readonly
   const held = auth.scopes ?? [];
   if (held.includes("*")) return;
   for (const requested of requestedScopes) {
+    if (auth.memberGrant && held.includes("member")) {
+      if (["*", "admin", "billing:write", "team:write", "billing:*", "team:*"].includes(requested)) {
+        throw new ApiError(403, "forbidden", `Members cannot mint scope '${requested}'`);
+      }
+      continue;
+    }
     if (requested === "*") {
       throw new ApiError(403, "forbidden", "Scoped API keys cannot mint wildcard (*) tokens");
     }
@@ -62,7 +73,7 @@ export function assertCanMintScopes(auth: AuthContext, requestedScopes: readonly
       }
       continue;
     }
-    if (!scopeGrants(held, requested)) {
+    if (!scopeGrants(held, requested, auth.memberGrant)) {
       throw new ApiError(
         403,
         "forbidden",

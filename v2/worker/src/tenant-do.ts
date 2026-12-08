@@ -22,6 +22,10 @@ import * as agents from "./tenant/agents.ts";
 import * as channels from "./tenant/channels.ts";
 import * as cmaEndpoints from "./tenant/cma-webhooks.ts";
 import * as compat from "./tenant/compat.ts";
+import * as invites from "./tenant/team-invites.ts";
+import type { TeamRole } from "./teams.ts";
+import * as members from "./tenant/team-members.ts";
+import type { MemberRevision, MembershipChange, OAuthAccess, OAuthCutoffs } from "./teams.ts";
 import * as keys from "./tenant/keys.ts";
 import * as ledger from "./tenant/ledger.ts";
 import * as ops from "./tenant/ops.ts";
@@ -104,6 +108,7 @@ export class TenantDO extends DurableObject<Env> {
   getAbuseStatus(): Promise<AbuseStatus> { return abuse.getAbuseStatus(tenant(this)); }
   markAbuseOperator(kind:"operator"|"operator_made", operator?:string): Promise<AbuseStatus> { return abuse.markAbuseOperator(tenant(this), kind, operator); }
   assertAbuseAdmission(): Promise<void> { return abuse.assertAbuseAdmission(tenant(this)); }
+  async checkOAuthAccess(input: OAuthAccess) { return abuse.checkOAuthAccess(tenant(this), input); }
   assertAccountAccess(): Promise<void> { return abuse.assertAccountAccess(tenant(this)); }
   admitAbuseRun(id: string): Promise<void> { return abuse.admitAbuseRun(tenant(this), id); }
   admitAbuseStorage(objects: Array<{key:string;bytes:number}>): Promise<void> { return abuse.admitAbuseStorage(tenant(this), objects); }
@@ -143,7 +148,58 @@ export class TenantDO extends DurableObject<Env> {
   assertModelCostResolved(model: string): Promise<void> { return ledger.assertModelCostResolved(tenant(this), model); }
   listPendingCosts(): ReturnType<typeof ledger.listPendingCosts> { return ledger.listPendingCosts(tenant(this)); }
   operatorResolvePendingCost(input: Parameters<typeof ledger.operatorResolvePendingCost>[1]): ReturnType<typeof ledger.operatorResolvePendingCost> { return ledger.operatorResolvePendingCost(tenant(this), input); }
-  verifyApiKey(keyHash: string): Promise<{ tenantId: string; keyId: string; scopes: string[] } | null> { return keys.verifyApiKey(tenant(this), keyHash); }
+  getTeamRoster(tenantId: string, viewer: string | null, canWrite: boolean) { return invites.teamRoster(tenant(this), tenantId, viewer, canWrite); }
+  async getTeamMember(tenantId: string, accountId: string, viewer: string) {
+    return invites.memberViews(tenant(this), tenantId, viewer, accountId)[0] ?? null;
+  }
+  createTeamInvites(tenantId: string, actorId: string, emails: string[], role: TeamRole) { return invites.createTeamInvites(tenant(this), tenantId, actorId, emails, role); }
+  resendTeamInvite(tenantId: string, actorId: string, id: string) { return invites.resendTeamInvite(tenant(this), tenantId, actorId, id); }
+  revokeTeamInvite(tenantId: string, actorId: string, id: string) { return invites.revokeTeamInvite(tenant(this), tenantId, actorId, id); }
+  lookupInvite(token: string, accountId?: string) { return invites.lookupInvite(tenant(this), token, accountId); }
+  saveTeamSignIn(input: accounts.ConsoleAccountInput) { return accounts.saveTeamSignIn(tenant(this), input); }
+  async resolveLegacySessionAccount(provider: "google" | "github" | "password", email: string | null, providerId?: string) {
+    return accounts.resolveLegacySessionAccount(tenant(this), provider, email, providerId);
+  }
+  createAccountFromEmailInvite(token: string, input: accounts.ConsoleAccountInput) { return invites.createAccountFromEmailInvite(tenant(this), token, input); }
+  async listAccountTeams(accountId: string) { return members.listAccountTeams(tenant(this), accountId); }
+  async landingMembership(accountId: string) { return members.landingMembership(tenant(this), accountId); }
+  async rememberTeam(tenantId: string, accountId: string, rev: number) { return members.rememberTeam(tenant(this), tenantId, accountId, rev); }
+  async reservePersonalTeam(accountId: string, proposed: string, email: string) { return members.reservePersonalTeam(tenant(this), accountId, proposed, email); }
+  async commitPersonalTeam(accountId: string, tenantId: string) { return members.commitPersonalTeam(tenant(this), accountId, tenantId); }
+  initPersonalTeam(input: Parameters<typeof accounts.initPersonalTeam>[1]) { return accounts.initPersonalTeam(tenant(this), input); }
+  pendingPasswordInviteToken(accountId: string) { return invites.pendingPasswordInviteToken(tenant(this), accountId); }
+  acceptPendingInviteOnVerified(accountId: string) { return invites.acceptPendingInviteOnVerified(tenant(this), accountId); }
+  acceptVerifiedInvite(token: string, accountId: string) {
+    return invites.acceptVerifiedInvite(tenant(this), token, accountId);
+  }
+  removeMemberWithKeys(tenantId: string, accountId: string, actorId: string) {
+    return members.changeMembership(tenant(this), { action: "remove", tenantId, accountId, actorId, revokeKeys: true });
+  }
+  // A directory on an older release must refuse a change before mutating membership without its OAuth cutoff.
+  changeMembershipWithOAuthCutoffs(input: MembershipChange) { return members.changeMembership(tenant(this), input); }
+  applyMemberWithOAuthCutoffs(input: MemberRevision & OAuthCutoffs) {
+    return keys.applyMember(tenant(this), input, input.revokeKeysRev ?? 0, input);
+  }
+  applyMemberWithKeyRevocation(input: MemberRevision, revokeKeysRev: number) { return keys.applyMember(tenant(this), input, revokeKeysRev); }
+  async renameTeam(actorId: string, name: string) { return members.renameTeam(tenant(this), actorId, name); }
+  async recordTeamAudit(actorId: string, action: string, ids: string[], value: string | null) {
+    accounts.requireProfile(tenant(this));
+    ops.recordOpsAuditSync(tenant(this), ids.map(field => ({ action, field, oldValue: null, newValue: value })), `account:${actorId}`, null);
+  }
+  async listMemberships(accountId: string) { return members.listMemberships(tenant(this), accountId); }
+  async listTeamMembers(tenantId: string) { return members.listTeamMembers(tenant(this), tenantId); }
+  async getMembership(tenantId: string, accountId: string) { return members.getMembership(tenant(this), tenantId, accountId); }
+  changeMembership(input: MembershipChange) { return members.changeMembership(tenant(this), input); }
+  async ackTeamSync(tenantId: string, accountId: string, rev: number) { return members.ackTeamSync(tenant(this), tenantId, accountId, rev); }
+  async getAccountNames(ids: string[]) { return members.getAccountNames(tenant(this), ids); }
+  applyMember(input: MemberRevision) { return keys.applyMember(tenant(this), input, input.revokeKeysRev ?? 0); }
+  async getMemberMirror(accountId: string) { return keys.getMemberMirror(tenant(this), accountId); }
+  createTeamApiKey(input: Parameters<typeof keys.insertApiKey>[1], memberGrant: boolean) {
+    return keys.createApiKey(tenant(this), input, memberGrant);
+  }
+  listVisibleTokens() { return keys.listApiKeys(tenant(this), true); }
+  async deleteVisibleToken(id: string, activeId?: string) { return keys.deleteVisibleToken(tenant(this), id, activeId); }
+  verifyApiKey(keyHash: string): Promise<VerifiedApiKey["auth"] | null> { return keys.verifyApiKey(tenant(this), keyHash); }
   verifyAgentToken(agentId: string, tokenHash: string): Promise<{ tenantId: string; agentId: string } | null> { return keys.verifyAgentToken(tenant(this), agentId, tokenHash); }
   createApiKey(input: Parameters<typeof keys.insertApiKey>[1]): Promise<ApiKeyView> { return keys.createApiKey(tenant(this), input); }
   ensureConsoleSessionKey(tenantId: string, name: string, credits: { initialStarterCreditUsd?: number; initialInfraCreditUsd?: number }): Promise<string> { return keys.ensureConsoleSessionKey(tenant(this), tenantId, name, credits); }

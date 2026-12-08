@@ -269,11 +269,11 @@ export const TENANT_SCRIPT_ENV: readonly string[] = [
   "CAMELFS_DEV_TOKEN", "CAMELFS_LINEAGE_DO", "CAMELFS_SIGNING_KEY", "CAMELFS_TEST_HOOKS", "CAMELFS_URL",
   "CAMELFS_VM_IDLE_TIMEOUT_S", "CAMELFS_VM_SIZES", "CANARY_FIRST_COMMAND_MINUTES", "CANARY_TENANT_KEY",
   "CF_ANALYTICS_ACCOUNT_ID", "CF_ANALYTICS_API_TOKEN", "CODEMODE_SANDBOX", "CONSOLE_SESSION_SECRET", "DEFAULT_MODEL",
-  "DURABLE_TASK_DO", "DURABLE_TASK_ENGINE", "EVENTS_QUEUE", "MEDIA_BUCKET", "NEW_TENANT_DAYS",
+  "DURABLE_TASK_DO", "DURABLE_TASK_ENGINE", "EMAIL", "EMAIL_FROM", "EMAIL_OUTBOX", "EVENTS_QUEUE", "MEDIA_BUCKET", "NEW_TENANT_DAYS",
   "NEW_TENANT_QUOTAS_ENABLED", "NEW_TENANT_R2_BYTES", "NEW_TENANT_RUNS_PER_DAY", "NEW_TENANT_VM_MINUTES_PER_DAY",
   "OPENAI_AUTOMATION_WORKFLOW", "OPENROUTER_API_KEY", "OPS_ABUSE_ALERT_TENANT_ID", "OPS_INTERNAL_DOMAINS",
   "PENDING_COST_RETRY_BASE_MS", "SIGNUP_GUARD_DO", "STRIPE_AUTO_TOP_UP", "STRIPE_BILLING_URL", "STRIPE_MODE",
-  "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "TENANT_DO", "VAULT_SECRET", "VOICE_PUBLIC_URL",
+  "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "TEAMS_ENABLED", "TENANT_DO", "VAULT_SECRET", "VOICE_PUBLIC_URL",
 ];
 
 /** A config whose Worker is the camelfs script (built from worker/src/entry-camelfs.ts). */
@@ -337,7 +337,7 @@ export function checkCamelfsPair(main: Record<string, unknown>, camelfs: Record<
 
 /**
  * The API Worker config and its tenant script's config, as a pair: the same runtime, account, shared vars, buckets,
- * queue producer, analytics dataset and workflows; cross-script DO bindings point to each class's owner; both are in
+ * product email, queue producer, analytics dataset and workflows; cross-script DO bindings point to each class's owner; both are in
  * the tenant transfer's end state (scripts/do-split-configs.mjs).
  */
 export function checkTenantPair(main: Record<string, unknown>, tenant: Record<string, unknown>): string[] {
@@ -356,6 +356,15 @@ export function checkTenantPair(main: Record<string, unknown>, tenant: Record<st
   }
   for (const key of ["account_id", "compatibility_date", "compatibility_flags"]) {
     if (JSON.stringify(main[key]) !== JSON.stringify(tenant[key])) errors.push(`${name}: ${key} differs from ${mainName}`);
+  }
+  const productEmail = (c: Record<string, unknown>) => {
+    const email = Array.isArray(c.send_email) ? c.send_email.find((b) => b.name === "EMAIL") : undefined;
+    if (!email) return undefined;
+    const senders = email.allowed_sender_addresses;
+    return { allowed_sender_addresses: Array.isArray(senders) ? senders.toSorted() : senders };
+  };
+  if (JSON.stringify(productEmail(main)) !== JSON.stringify(productEmail(tenant))) {
+    errors.push(`${name}: EMAIL binding and allowed_sender_addresses must match ${mainName}`);
   }
   const bucket = (c: Record<string, unknown>, bName: string) =>
     ((c.r2_buckets ?? []) as Array<{ binding?: string; bucket_name?: string }>).find((b) => b.binding === bName)?.bucket_name;
@@ -430,7 +439,7 @@ function main(argv: string[]): number {
       if (!main) report.notes.push(`tenant script; its API Worker config was not given, so the pair was not checked`);
       else {
         report.errors.push(...checkTenantPair(main.config, config));
-        report.notes.push(`tenant script of ${main.file}: vars, buckets, queue, workflows, dataset, runtime and the transfer end state checked`);
+        report.notes.push(`tenant script of ${main.file}: vars, product email, buckets, queue, workflows, dataset, runtime and the transfer end state checked`);
       }
       return report;
     }

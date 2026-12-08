@@ -64,6 +64,7 @@ export interface IdpIdentity {
   email: string;
   name?: string;
   emailVerified?: boolean;
+  verifiedSecondaryEmails?: string[];
 }
 
 export interface Stack {
@@ -206,7 +207,7 @@ function lastUserText(body: Record<string, unknown>): string {
   return "";
 }
 
-export async function startOnboardingStack(t: TestContext, options: { vars?: Record<string, string> } = {}): Promise<Stack> {
+export async function startOnboardingStack(t: TestContext, options: { vars?: Record<string, string>; emailBinding?: boolean } = {}): Promise<Stack> {
   // ---- Fake identity providers and the Luna upstream, one local server ----
   const { privateKey, publicKey } = await generateKeyPair("RS256");
   const jwk: JWK = { ...(await exportJWK(publicKey)), kid: "onboarding-key", alg: "RS256", use: "sig" };
@@ -273,7 +274,8 @@ export async function startOnboardingStack(t: TestContext, options: { vars?: Rec
       if (url.pathname === "/api/user") {
         return json(200, { id: Number(identity.id), login: identity.email.split("@")[0], name: identity.name ?? null, email: null });
       }
-      return json(200, [{ email: identity.email, primary: true, verified: identity.emailVerified ?? true }]);
+      return json(200, [{ email: identity.email, primary: true, verified: identity.emailVerified ?? true },
+        ...(identity.verifiedSecondaryEmails ?? []).map(email => ({ email, primary: false, verified: true }))]);
     }
     // Azure OpenAI Luna (Responses API)
     if (url.pathname.endsWith("/openai/v1/responses")) {
@@ -312,13 +314,19 @@ export async function startOnboardingStack(t: TestContext, options: { vars?: Rec
   const dir = mkdtempSync(join(tmpdir(), "camelrun-onboarding-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const config = join(dir, "wrangler.json");
-  // The production entry point plus one test-only route: age an OAuth authorization code past its 10 minutes
-  // (workerd's clock cannot be moved from here).
+  // The test entry point can expire OAuth codes and simulate account-email recording a verified address.
   const wrapper = join(dir, "onboarding-entry.ts");
   const entry = JSON.stringify(fileURLToPath(new URL("../../worker/src/index.ts", import.meta.url)));
   const sandboxEntry = JSON.stringify(fileURLToPath(new URL("../../codemode-sandbox/src/index.ts", import.meta.url)));
+  const teamsEntry = JSON.stringify(fileURLToPath(new URL("../../worker/src/console-teams.ts", import.meta.url)));
   writeFileSync(wrapper, `
-import worker from ${entry};
+import worker, { TenantDO as ProductionTenant } from ${entry};
+import { acceptPendingInviteOnVerified } from ${teamsEntry};
+export class TenantDO extends ProductionTenant {
+  verifyPasswordEmailForTest(email: string) {
+    return this.ctx.storage.sql.exec("UPDATE console_accounts SET email_verified=lower(trim(email)), email_verified_at=? WHERE email=? AND password_hash IS NOT NULL RETURNING id", Date.now(), email).one().id;
+  }
+}
 export * from ${entry};
 export { CodemodeSandbox } from ${sandboxEntry};
 async function sha256Hex(value: string): Promise<string> {
@@ -329,6 +337,13 @@ export default {
   ...worker,
   async fetch(request: Request, env: any, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/_onboarding/verify-password-email" && request.method === "POST" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
+      const directory = env.TENANT_DO.getByName("__console_accounts__");
+      const { email, hook } = await request.json();
+      const id = await directory.verifyPasswordEmailForTest(email);
+      if (hook === false) return Response.json({ status: "verified" });
+      return Response.json(await acceptPendingInviteOnVerified(env, id));
+    }
     if (url.pathname === "/_onboarding/expire-oauth-code" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
       const key = \`oauth/codes/\${await sha256Hex(url.searchParams.get("code") ?? "")}.json\`;
       const record = await env.MEDIA_BUCKET.get(key);
@@ -372,6 +387,7 @@ export default {
       ALLOW_MOCK_MODELS: "1",
       ...options.vars,
     },
+    send_email: options.emailBinding ? [{ name: "EMAIL", allowed_sender_addresses: ["no-reply@mail.camelai.com"] }] : [],
     r2_buckets: [
       { binding: "MEDIA_BUCKET", bucket_name: "onboarding-media" },
       { binding: "CAMELFS_BUCKET", bucket_name: "onboarding-camelfs" },
@@ -529,7 +545,7 @@ export async function signUpWithProvider(stack: Stack, jar: CookieJar, identity:
 }
 
 /** The consent page for an authorize URL, approved. Returns the client callback URL (code or error). */
-export async function approveConsent(stack: Stack, jar: CookieJar, authorizePath: string, opts: { origin?: string; decision?: "allow" | "deny" } = {}): Promise<URL> {
+export async function approveConsent(stack: Pick<Stack, "ingress">, jar: CookieJar, authorizePath: string, opts: { origin?: string; decision?: "allow" | "deny" } = {}): Promise<URL> {
   const origin = opts.origin ?? ORIGIN;
   const consent = jar.take(await stack.ingress(authorizePath, { origin, headers: { Cookie: jar.header() } }));
   const html = await consent.text();
@@ -574,7 +590,7 @@ export async function callTool(stack: Stack, token: string, name: string, args: 
   return JSON.parse(text);
 }
 
-export async function tokenRequest(stack: Stack, params: Record<string, string>, origin = ORIGIN): Promise<{ status: number; body: Record<string, any> }> {
+export async function tokenRequest(stack: Pick<Stack, "ingress">, params: Record<string, string>, origin = ORIGIN): Promise<{ status: number; body: Record<string, any> }> {
   const res = await stack.ingress("/oauth/token", {
     origin,
     method: "POST",

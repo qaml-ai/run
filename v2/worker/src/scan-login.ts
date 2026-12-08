@@ -21,7 +21,7 @@ function isPrimaryOrigin(origin: string, env: Env): boolean {
   return !!host && origin === `https://${host}`;
 }
 
-function configuredAccount(env: Env): string | null {
+export function configuredScanLoginTenant(env: Env): string | null {
   const tenantId = env.SCAN_LOGIN_USER?.trim();
   return tenantId && isScanLoginTenantId(tenantId) ? tenantId : null;
 }
@@ -41,7 +41,7 @@ async function hasAccountConflict(env: Env, tenantId: string): Promise<boolean> 
 // V2-L7: The route is reached via the dedicated edge Worker service binding.
 export async function handleScanLogin(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
-  const tenantId = configuredAccount(env);
+  const tenantId = configuredScanLoginTenant(env);
   const settings = loginSettings(env);
   if (request.method !== "GET" || !isPrimaryOrigin(url.origin, env) || !tenantId || !settings) {
     return scanLoginNotFound();
@@ -67,7 +67,7 @@ function adminJson(result: object, status = 200): Response {
 }
 
 export async function handleScanLoginAdmin(request: Request, env: Env): Promise<Response> {
-  const tenantId = configuredAccount(env);
+  const tenantId = configuredScanLoginTenant(env);
   const adminToken = env.SCAN_LOGIN_ADMIN_TOKEN;
   if (!tenantId || !adminToken?.trim() || adminToken === env.ADMIN_SECRET
       || adminToken === env.SCAN_LOGIN_SECRET?.trim() || adminToken === env.CONSOLE_SESSION_SECRET

@@ -11,7 +11,7 @@
  * - Rotating refresh tokens with 10-second concurrent retry grace window
  * - RFC 7009 Token Revocation (`POST /oauth/revoke`)
  *
- * Zero Durable Object RPC methods are added so this works immediately under deferred DO updates.
+ * Tenant membership and suspension are checked before a grant can be issued, refreshed or used.
  */
 
 import { normalizeHostedOrigin, publicHostnames, type PublicHostsEnv } from "../../shared/public-hosts.ts";
@@ -38,9 +38,12 @@ import {
   LEGACY_V1_OAUTH_ISSUER,
   resolveOAuthAuthorizeIssuer,
 } from "./oauth-issuer.ts";
-import { mapWithConcurrency, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
+import { logEvent, mapWithConcurrency, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
 import { recordOAuthTokenIssued } from "./funnel-analytics.ts";
-import { getTenantStub } from "./tenant-rpc.ts";
+import { configuredScanLoginTenant } from "./scan-login.ts";
+import { teamRpc, teamsEnabled, type OAuthAccess, type OAuthCutoffs } from "./teams.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME } from "./tenant/shared.ts";
+import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { ApiError, type Env } from "./types.ts";
 
 export {
@@ -106,6 +109,7 @@ export interface OAuthClientRecord {
 interface OAuthCodeRecord {
   codeHash: string;
   tenantId: string;
+  accountId?: string;
   email: string | null;
   login: string | null;
   provider?: OAuthUserSession["provider"];
@@ -127,6 +131,7 @@ interface OAuthCodeRecord {
 export interface OAuthGrantRecord {
   grantId: string;
   tenantId: string;
+  accountId?: string;
   clientId: string;
   clientName: string;
   clientKind: McpClientKind;
@@ -158,6 +163,7 @@ interface OAuthTokenRecord {
 
 export interface OAuthUserSession {
   tenantId: string;
+  accountId?: string;
   email?: string | null;
   login?: string | null;
   name?: string | null;
@@ -480,6 +486,7 @@ export function oauthProtectedResourceDocument(
 
 type CsrfBinding = {
   tenantId: string;
+  accountId?: string;
   clientId: string;
   redirectUri: string;
   codeChallenge: string;
@@ -489,7 +496,7 @@ type CsrfBinding = {
 function csrfHmac(env: Env, nonce: string, expStr: string, binding: CsrfBinding): Promise<string> {
   return hmacBase64Url(
     vaultSecret(env),
-    `oauth-csrf:${nonce}:${expStr}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}:${binding.resource ?? ""}`,
+    `oauth-csrf:${nonce}:${expStr}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}:${binding.resource ?? ""}${binding.accountId ? ":" + binding.accountId : ""}`,
   );
 }
 
@@ -534,6 +541,7 @@ function getVerifiedConsoleSession(env: Env, request: Request): OAuthUserSession
     if (typeof parsed.tenantId !== "string" || !parsed.tenantId.trim()) return null;
     return {
       tenantId: parsed.tenantId.trim(),
+      accountId: typeof parsed.accountId === "string" && parsed.accountId.trim() ? parsed.accountId.trim() : undefined,
       email: typeof parsed.email === "string" ? parsed.email : null,
       login: typeof parsed.login === "string" ? parsed.login : null,
       name: typeof parsed.name === "string" ? parsed.name : null,
@@ -724,6 +732,7 @@ type IssuedTokens = {
 async function issueTokensForGrant(
   env: Env,
   grant: OAuthGrantRecord,
+  grantEtag?: string,
 ): Promise<{ tokens: IssuedTokens; tokenKeys: [string, string] }> {
   const now = Date.now();
   const accessToken = `${OAUTH_ACCESS_PREFIX}${randomBase64Url(32)}`;
@@ -745,7 +754,9 @@ async function issueTokensForGrant(
   await Promise.all([
     storePutJson(env, tokenKey(accessHash), accessRecord),
     storePutJson(env, tokenKey(refreshHash), refreshRecord),
-    storePutJson(env, grantKey(grant.tenantId, grant.grantId), { ...grant, usedAt: now }),
+    grantEtag === undefined
+      ? storePutJson(env, grantKey(grant.tenantId, grant.grantId), { ...grant, usedAt: now })
+      : storePutJsonIfMatch(env, grantKey(grant.tenantId, grant.grantId), { ...grant, usedAt: now }, grantEtag),
   ]);
 
   return {
@@ -830,6 +841,23 @@ function requireGrantResource(params: URLSearchParams, resource: string | null |
   }
 }
 
+/** During Deploy 1 an older tenant only knows the suspension check. A flag rollback still uses stored cutoffs. */
+export async function checkOAuthAccess(env: Env, tenantId: string, access: OAuthAccess): Promise<boolean> {
+  const tenant = getTenantStub(env, tenantId);
+  if (teamsEnabled(env)) return teamRpc(() => tenant.checkOAuthAccess(access));
+  try {
+    return await tenant.checkOAuthAccess(access);
+  } catch (error) {
+    if (!isMissingRpcMethod(error, "checkOAuthAccess")) throw error;
+    const [profile] = await Promise.all([tenant.getProfile(), tenant.assertAccountAccess()]);
+    return !!profile;
+  }
+}
+
+function grantAccess(env: Env, record: OAuthGrantRecord | OAuthCodeRecord) {
+  return checkOAuthAccess(env, record.tenantId, { accountId: record.accountId, issuedAt: record.createdAt });
+}
+
 /**
  * Verifies an opaque `aro_...` OAuth access token from R2, returning the bound tenant/grant
  * and updating `grant.usedAt` at most once every 5 minutes so R2 writes stay tiny.
@@ -848,8 +876,9 @@ export async function resolveOAuthAccessToken(
     return null;
   }
 
-  const grant = await storeGetJson<OAuthGrantRecord>(env, grantKey(record.tenantId, record.grantId));
-  if (!grant || grant.revokedAt != null) {
+  const stored = await storeGetJsonVersioned<OAuthGrantRecord>(env, grantKey(record.tenantId, record.grantId));
+  const grant = stored?.value;
+  if (!stored || !grant || grant.revokedAt != null) {
     return null;
   }
   if (typeof expectedResource === "string") {
@@ -877,12 +906,14 @@ export async function resolveOAuthAccessToken(
     }
   }
 
+  if (!await grantAccess(env, grant)) return null;
+
   // Throttled usedAt update (at most once per 5 minutes)
   if (!grant.usedAt || now - grant.usedAt >= USED_AT_THROTTLE_MS) {
-    const touchPromise = storePutJson(env, grantKey(grant.tenantId, grant.grantId), {
+    const touchPromise = storePutJsonIfMatch(env, grantKey(grant.tenantId, grant.grantId), {
       ...grant,
       usedAt: now,
-    }).catch(() => {});
+    }, stored.etag).catch(() => {});
     if (ctx) ctx.waitUntil(touchPromise);
     else await touchPromise;
   }
@@ -916,6 +947,33 @@ export function listAllOAuthGrants(env: Env): Promise<OAuthGrantRecord[]> {
 /** Lists OAuth grant records for a single tenant from R2. */
 export function listTenantOAuthGrants(env: Env, tenantId: string): Promise<OAuthGrantRecord[]> {
   return listOAuthGrantsByPrefix(env, `oauth/grants/${tenantId}/`);
+}
+
+/** Best-effort reporting cleanup. Tenant cutoffs also cover racing writes and grants beyond this page. */
+export async function sweepTeamOAuthGrants(env: Env, tenantId: string, accountId: string, cutoffs: OAuthCutoffs) {
+  if (!cutoffs.removedGrantCutoff && !cutoffs.legacyGrantCutoff) return;
+  const fields = { tenantId, accountId };
+  try {
+    await withTimeout(async signal => {
+      const page = await requireMediaBucket(env).list({ prefix: `oauth/grants/${tenantId}/`, limit: 100 });
+      let revoked = 0;
+      let conflicts = 0;
+      await mapWithConcurrency(page.objects, 4, async ({ key }) => {
+        signal.throwIfAborted();
+        const stored = await storeGetJsonVersioned<OAuthGrantRecord>(env, key);
+        if (!stored || stored.value.revokedAt != null) return;
+        const grant = stored.value;
+        if (grant.accountId && grant.accountId !== accountId) return;
+        const cutoff = grant.accountId ? cutoffs.removedGrantCutoff : cutoffs.legacyGrantCutoff;
+        if (!cutoff || grant.createdAt > cutoff) return;
+        if (await storePutJsonIfMatch(env, key, { ...grant, revokedAt: Date.now() }, stored.etag)) revoked++;
+        else conflicts++;
+      });
+      logEvent("team_oauth_grants_swept", { ...fields, revoked, conflicts, truncated: page.truncated });
+    }, 3_000, "sweep team OAuth grants");
+  } catch {
+    logEvent("team_oauth_grant_sweep_failed", fields);
+  }
 }
 
 function oauthRoute(
@@ -1076,8 +1134,12 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     const session = getVerifiedConsoleSession(c.env, c.req.raw);
     const signIn = `/console/sign-in?next=${encodeURIComponent(`/oauth/authorize?${params.toString()}`)}`;
     const ops = isOpsMcpResource(authReq.resource);
-    if (!session || (ops && !session.provider)) {
-      return new Response(null, { status: 302, headers: { Location: signIn, "Cache-Control": "no-store" } });
+    const issuedAt = Date.now();
+    const signedOut = () => new Response(null, { status: 302, headers: { Location: signIn, "Cache-Control": "no-store" } });
+    if (!session || (ops && !session.provider)) return signedOut();
+    if (teamsEnabled(c.env) && !session.accountId && session.tenantId !== configuredScanLoginTenant(c.env)) return signedOut();
+    if (session.accountId && !await checkOAuthAccess(c.env, session.tenantId, { accountId: session.accountId, issuedAt })) {
+      return signedOut();
     }
     if (ops && !session.opsAuthorized) {
       return c.html(
@@ -1091,12 +1153,13 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     }
     const csrfBinding: CsrfBinding = {
       tenantId: session.tenantId,
+      accountId: session.accountId,
       clientId: authReq.client.clientId,
       redirectUri: authReq.redirectUri,
       codeChallenge: authReq.codeChallenge,
       resource: authReq.resource,
     };
-    return { authReq, session, csrfBinding, signIn };
+    return { authReq, session, csrfBinding, signIn, issuedAt };
   };
 
   app.get("/oauth/authorize", async (c) => {
@@ -1109,6 +1172,21 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     const csrf = await mintCsrfToken(c.env, csrfBinding);
     const destination = escapeHtml(destinationOf(authReq.redirectUri));
     const displayIdentity = session.email || session.login || session.name || session.tenantId;
+    let teamName: string | null = null;
+    let teamLines = "";
+    if (teamsEnabled(c.env) && session.accountId) {
+      const accountId = session.accountId;
+      const [profile, memberships] = await Promise.all([
+        getTenantStub(c.env, session.tenantId).getProfile(),
+        teamRpc(() => getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listMemberships(accountId)),
+      ]);
+      if (!profile) return c.redirect(signIn, 302);
+      teamName = [...profile.name].slice(0, 60).join("");
+      if (memberships.length > 1) {
+        teamLines = `<p class="muted">To connect another of your teams, switch to it in the camelRun console first, then connect again.</p>`;
+      }
+    }
+    const onTeam = teamName === null ? "" : ` on <strong>${escapeHtml(teamName)}</strong>`;
     const scopes = authReq.scope.split(/\s+/).filter(Boolean);
     const hiddenInputs = [...params.entries()]
       .map(([k, v]) => `<input type="hidden" name="${escapeHtml(k)}" value="${escapeHtml(v)}">`)
@@ -1128,7 +1206,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     const html = renderHtmlPage(
       "Connect",
       `<h1>Connect ${escapeHtml(authReq.client.clientName)}?</h1>
-<p class="muted">Signed in as <strong>${escapeHtml(displayIdentity)}</strong> · <a href="${escapeHtml(signIn)}">Use another account</a></p>
+<p class="muted">Signed in as <strong>${escapeHtml(displayIdentity)}</strong>${onTeam} · <a href="${escapeHtml(signIn)}">Use another account</a></p>${teamLines}
 <p class="destination">Access goes to<br><strong><code>${destination}</code></strong></p>
 <div class="scopes">${scopes.map((s) => `<span class="scope">${escapeHtml(s)}</span>`).join("")}</div>
 <p>An application calling itself <strong>${escapeHtml(authReq.client.clientName)}</strong> <span class="muted">(unverified)</span> is asking to ${permission}. It acts for this account until you revoke it.</p>
@@ -1173,7 +1251,7 @@ ${hiddenInputs}
 
     const prepared = await prepareAuthorize(c, params);
     if (prepared instanceof Response) return prepared;
-    const { authReq, session, csrfBinding } = prepared;
+    const { authReq, session, csrfBinding, issuedAt } = prepared;
 
     const cookies = parseCookies(c.req.header("cookie") ?? null);
     if (!(await verifyCsrfToken(c.env, csrfToken, cookies[CSRF_COOKIE_NAME], csrfBinding))) {
@@ -1191,10 +1269,10 @@ ${hiddenInputs}
 
     const code = `${OAUTH_CODE_PREFIX}${randomBase64Url(32)}`;
     const codeHash = await sha256Hex(code);
-    const now = Date.now();
     const codeRecord: OAuthCodeRecord = {
       codeHash,
       tenantId: session.tenantId,
+      accountId: session.accountId,
       email: session.email ?? null,
       login: session.login ?? null,
       provider: session.provider ?? null,
@@ -1205,8 +1283,8 @@ ${hiddenInputs}
       redirectUri: authReq.redirectUri,
       codeChallenge: authReq.codeChallenge,
       scope: authReq.scope,
-      createdAt: now,
-      expiresAt: now + AUTH_CODE_MS,
+      createdAt: issuedAt,
+      expiresAt: issuedAt + AUTH_CODE_MS,
     };
     await storePutJson(c.env, codeKey(codeHash), codeRecord);
     return redirectWithOAuthParams(c, authReq, issuer, { code });
@@ -1251,19 +1329,18 @@ ${hiddenInputs}
         throw new OAuthError("invalid_grant", "The code is unknown, used or expired");
       }
 
-      // Consume the code (single-use): only the request whose conditional write lands may mint tokens.
       const now = Date.now();
+      if (!await grantAccess(c.env, record)) throw new OAuthError("invalid_grant", "The account no longer has access");
+      // Consume the code (single-use): only the request whose conditional write lands may mint tokens.
       const grantId = `grt_${randomHex(12)}`;
       if (!(await storePutJsonIfMatch(c.env, codeKey(hash), { ...record, consumedAt: now, grantId }, stored.etag))) {
         throw new OAuthError("invalid_grant", "The code is unknown, used or expired");
-      }
-      if (!(await getTenantStub(c.env, record.tenantId).getProfile())) {
-        throw new OAuthError("invalid_grant", "The account no longer exists");
       }
 
       const grant: OAuthGrantRecord = {
         grantId,
         tenantId: record.tenantId,
+        accountId: record.accountId,
         clientId: client.clientId,
         clientName: client.clientName,
         clientKind: client.clientKind,
@@ -1272,7 +1349,8 @@ ${hiddenInputs}
         login: record.login,
         provider: record.provider ?? null,
         resource: record.resource ?? null,
-        createdAt: now,
+        // A cutoff can reach the tenant after exchange. It applies to the original authorization.
+        createdAt: record.createdAt,
         usedAt: now,
         revokedAt: null,
       };
@@ -1300,8 +1378,9 @@ ${hiddenInputs}
         throw new OAuthError("invalid_grant", "The refresh token expired; connect again");
       }
 
-      const grant = await storeGetJson<OAuthGrantRecord>(c.env, grantKey(tokenRec.tenantId, tokenRec.grantId));
-      if (!grant || grant.revokedAt != null) {
+      const storedGrant = await storeGetJsonVersioned<OAuthGrantRecord>(c.env, grantKey(tokenRec.tenantId, tokenRec.grantId));
+      const grant = storedGrant?.value;
+      if (!storedGrant || !grant || grant.revokedAt != null || !await grantAccess(c.env, grant)) {
         throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
       }
       requireGrantResource(form, grant.resource, c.env);
@@ -1321,7 +1400,7 @@ ${hiddenInputs}
 
       // Rotate: only the request whose conditional write marks the old token used keeps its new tokens. A concurrent
       // loser deletes what it minted and answers with the winner's successor (the grace-window behaviour).
-      const { tokens, tokenKeys } = await issueTokensForGrant(c.env, grant);
+      const { tokens, tokenKeys } = await issueTokensForGrant(c.env, grant, storedGrant.etag);
       const rotated = { ...tokenRec, usedAt: now, successor: await sealSuccessor(presented, tokens) };
       if (!(await storePutJsonIfMatch(c.env, tokenKey(hash), rotated, storedToken.etag))) {
         await Promise.all(tokenKeys.map((key) => storeDelete(c.env, key)));

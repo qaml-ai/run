@@ -25,6 +25,7 @@
  * Lifecycle and run events go to `deployment-events.ts` for webhooks. `DELETE /v1/deployments/{id}` is a camelRun
  * addition (the Console's delete); the rest is the vendor's API.
  */
+import { storeIssuedKey } from "../../teams.ts";
 import type { Context, Hono } from "hono";
 import { getAgentStub } from "../../agent/shared.ts";
 import { mintTenantApiKey, openSecret, sealSecret, vaultSecret } from "../../crypto.ts";
@@ -753,7 +754,8 @@ export function registerDeploymentRoutes(app: Hono<{ Bindings: Env }>, h: Deploy
     const now = nowIso();
     // The deployment's own key: each run creates its session as a request would, after this request's key is gone.
     const key = await mintTenantApiKey(cma.auth.tenantId);
-    await cma.tenant.createApiKey({ id: key.id, name: `anthropic-deployment:${id}`, prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+    await storeIssuedKey(cma.env, cma.tenant, cma.auth, { id: key.id, name: `anthropic-deployment:${id}`, prefix: key.prefix, keyHash: key.keyHash,
+      scopes: cma.auth.scopes });
     const d: DeploymentDoc = {
       deployment: {
         id, agent, archived_at: null, budget, created_at: now, description, environment_id: environmentId, initial_events: initialEvents,

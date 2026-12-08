@@ -1,7 +1,7 @@
 // TenantDO profile and settings, the first API run, v1 migration, scan-login and console accounts.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Tenant } from "./context.ts";
-import { createConsoleSessionCookie } from "../../../shared/console-session.ts";
+import { createConsoleSessionCookie, type ConsoleProvider } from "../../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../../shared/scan-login.ts";
 import { mintTenantApiKey, randomId } from "../crypto.ts";
 import { STARTER_CREDIT_MODEL, isStarterCreditModel, type PlatformBilling } from "../starter-credit.ts";
@@ -12,7 +12,7 @@ import { applyInfraCreditGrantSync, starterModelSettings, starterOnly } from "./
 import { abuseControls } from "./abuse.ts";
 import { countBusyAgents } from "./agents.ts";
 import { findSealedProviderRow, insertApiKey } from "./keys.ts";
-import { ensureColumns, ensureSql, neverInitialized } from "./runtime.ts";
+import { ensureColumns, ensureMemberMirror, ensureSql, neverInitialized } from "./runtime.ts";
 import { refuseTenantBindingPending, tenantBindingPending } from "./transfer-window.ts";
 import { type BillingMode, type FirstApiRun, type TenantProfile, type V1MigrationClaim, type V1MigrationNotice, type V1MigrationNoticeEntry, type VerifiedApiKey, isScanLoginTenantId, roundUsd } from "./shared.ts";
 
@@ -104,25 +104,34 @@ export function recordFirstApiKeyRun(t: Tenant, credential: "agent_token" | Veri
 
 // ---- 1. Tenant Lifecycle & Auth ----
 
-export async function initTenant(t: Tenant, input: {
-    tenantId: string;
-    name: string;
-    tier?: string;
-    initialCreditsUsd?: number;
-    initialStarterCreditUsd?: number;
-    starterCreditModel?: string;
-    /** BYOK infra (VM time) starter credit, granted in the same transaction that creates the tenant. */
-    initialInfraCreditUsd?: number;
-    monthlyCapUsd?: number;
-    concurrencyLimit?: number;
-    rateLimitRpm?: number;
-    keyId: string;
-    keyPrefix: string;
-    keyHash: string;
-    consoleSession?: boolean;
-    /** `internal` only for a tenant created as kind operator (one of camelAI's own products). */
-    billingMode?: BillingMode;
-  }): Promise<TenantProfile> {
+type TenantInit = {
+  tenantId: string;
+  name: string;
+  tier?: string;
+  initialCreditsUsd?: number;
+  initialStarterCreditUsd?: number;
+  starterCreditModel?: string;
+  /** BYOK infra (VM time) starter credit, granted in the same transaction that creates the tenant. */
+  initialInfraCreditUsd?: number;
+  monthlyCapUsd?: number;
+  concurrencyLimit?: number;
+  rateLimitRpm?: number;
+  consoleSession?: boolean;
+  /** `internal` only for a tenant created as kind operator (one of camelAI's own products). */
+  billingMode?: BillingMode;
+};
+type InitialKey = { keyId: string; keyPrefix: string; keyHash: string };
+
+export async function initTenant(t: Tenant, input: TenantInit & InitialKey) {
+  return initializeProfile(t, input, input);
+}
+
+/** A retry uses the existing profile and grants. The directory issues the member key after the account is saved. */
+export async function initPersonalTeam(t: Tenant, input: TenantInit) {
+  return readProfileOrNull(t) ?? initializeProfile(t, input, null);
+}
+
+function initializeProfile(t: Tenant, input: TenantInit, key: InitialKey | null): TenantProfile {
   ensureSql(t);
   const now = Date.now();
   const initialCredits = Number(input.initialCreditsUsd ?? 0);
@@ -149,12 +158,13 @@ export async function initTenant(t: Tenant, input: {
       now,
       input.billingMode === "internal" ? "internal" : "prepaid",
     );
-    t.ctx.storage.sql.exec(
+    ensureMemberMirror(t.ctx.storage.sql);
+    if (key) t.ctx.storage.sql.exec(
       `INSERT INTO api_keys (id, name, prefix, key_hash, scopes_json, created_at)
          VALUES (?1, ?5, ?2, ?3, '["*"]', ?4)`,
-      input.keyId,
-      input.keyPrefix,
-      input.keyHash,
+      key.keyId,
+      key.keyPrefix,
+      key.keyHash,
       now,
       input.consoleSession ? CONSOLE_SESSION_KEY_NAME : "default",
     );
@@ -188,7 +198,7 @@ export async function initTenant(t: Tenant, input: {
     );
   });
 
-  t.lastKeyTouchAt.set(input.keyId, now);
+  if (key) t.lastKeyTouchAt.set(key.keyId, now);
   return requireProfile(t);
 }
 
@@ -481,6 +491,39 @@ export function ensureConsoleAccountTables(t: Tenant): void {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS team_members (
+        tenant_id TEXT NOT NULL, account_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        rev INTEGER NOT NULL,
+        joined_at INTEGER NOT NULL, invited_by TEXT, invite_id TEXT, invited_email TEXT,
+        removed_at INTEGER, removed_by TEXT,
+        PRIMARY KEY (tenant_id, account_id));
+      CREATE INDEX IF NOT EXISTS idx_team_members_account ON team_members(account_id);
+      CREATE INDEX IF NOT EXISTS idx_console_accounts_tenant ON console_accounts(tenant_id);
+      CREATE TABLE IF NOT EXISTS team_invites (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL, email TEXT NOT NULL, email_norm TEXT NOT NULL,
+        role TEXT NOT NULL, invited_by TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        token_sealed TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        accepted_by TEXT, accepted_at INTEGER, revoked_by TEXT, revoked_at INTEGER,
+        email_status TEXT NOT NULL,
+        email_attempts INTEGER NOT NULL DEFAULT 0, email_next_at INTEGER, email_error TEXT,
+        last_send_at INTEGER);
+      CREATE INDEX IF NOT EXISTS idx_team_invites_tenant ON team_invites(tenant_id, status);
+      CREATE INDEX IF NOT EXISTS idx_team_invites_due ON team_invites(email_next_at) WHERE email_status = 'sending';
+      CREATE INDEX IF NOT EXISTS idx_team_invites_expiry ON team_invites(expires_at) WHERE status='pending';
+      CREATE INDEX IF NOT EXISTS idx_team_invites_retention ON team_invites(updated_at) WHERE status<>'pending';
+      CREATE TABLE IF NOT EXISTS team_invite_old_tokens (token_hash TEXT PRIMARY KEY, invite_id TEXT NOT NULL, replaced_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_team_invite_old_id ON team_invite_old_tokens(invite_id);
+      CREATE TABLE IF NOT EXISTS team_email_sends (tenant_id TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_team_email_sends ON team_email_sends(tenant_id, at);
+      CREATE INDEX IF NOT EXISTS idx_team_email_sends_at ON team_email_sends(at);
+      CREATE TABLE IF NOT EXISTS team_sync (tenant_id TEXT NOT NULL, account_id TEXT NOT NULL, rev INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, PRIMARY KEY (tenant_id, account_id));
       DROP INDEX IF EXISTS idx_console_accounts_email;
       CREATE INDEX IF NOT EXISTS idx_console_accounts_email_lookup
         ON console_accounts(email) WHERE email IS NOT NULL;
@@ -529,6 +572,11 @@ export function ensureConsoleAccountTables(t: Tenant): void {
         summary_json TEXT
       );
     `);
+  ensureColumns(t.ctx.storage.sql, "team_members", [["revoke_keys_rev", "INTEGER"],
+    ["removed_grant_cutoff", "INTEGER"], ["legacy_grant_cutoff", "INTEGER"]]);
+  // The account-email verification flow owns writes to email_verified and email_verified_at.
+  ensureColumns(t.ctx.storage.sql, "console_accounts", [["last_team_id", "TEXT"], ["first_tenant_id", "TEXT"],
+    ["pending_tenant_id", "TEXT"], ["pending_invite_id", "TEXT"], ["email_verified", "TEXT"], ["email_verified_at", "INTEGER"]]);
   ensureColumns(t.ctx.storage.sql, "ops_tenants", [["signup_source_json", "TEXT"]]);
   t.consoleAccountsSchemaReady = true;
 }
@@ -657,6 +705,21 @@ export function saveConsoleIdentityProof(t: Tenant, keys: string[], accountId: s
   t.ctx.storage.sql.exec("INSERT INTO console_identity_proofs(identity_key, account_id, verified_emails) VALUES (?, ?, ?) ON CONFLICT(identity_key) DO UPDATE SET account_id=excluded.account_id, verified_emails=excluded.verified_emails", key, accountId, JSON.stringify(emails));
 }
 
+/** Proof belongs to the account and its currently bound immutable provider identities. */
+export function accountEmailProofs(t: Tenant, accountId: string) {
+  const sql = t.ctx.storage.sql;
+  const account = sql.exec<{ email: string | null; name: string | null; password: number; email_verified: string | null }>(
+    "SELECT email, name, password_hash IS NOT NULL AS password, email_verified FROM console_accounts WHERE id=?", accountId).toArray()[0];
+  if (!account) return null;
+  const verified = new Set(sql.exec<{ email: string }>(`SELECT e.value AS email FROM console_identity_proofs p
+    JOIN console_identities i USING(identity_key, account_id), json_each(p.verified_emails) e
+    WHERE p.account_id=? AND (p.identity_key LIKE 'google:%' OR p.identity_key LIKE 'github:%') AND e.type='text'`,
+    accountId).toArray().map(row => row.email.trim().toLowerCase()));
+  const emailNorm = account.email?.trim().toLowerCase();
+  if (account.password && emailNorm && account.email_verified === emailNorm) verified.add(emailNorm);
+  return { email: account.email, name: account.name, password: !!account.password, emailNorm, verified };
+}
+
 export function assertConsoleOAuthLink(t: Tenant, account: NonNullable<ReturnType<typeof readConsoleAccountById>>, keys: string[]): void {
   const oauthKey = consoleOAuthKey(t, keys);
   if (!oauthKey || !account.passwordHash) return;
@@ -738,6 +801,23 @@ export async function consoleIdentityInventory(t: Tenant): Promise<{ githubAlias
   return { githubAliasOnlyAccounts: Number(row.count) };
 }
 
+export function resolveLegacySessionAccount(t: Tenant, provider: ConsoleProvider, email: string | null, providerId?: string) {
+  ensureConsoleAccountTables(t);
+  if (provider === "github" && providerId !== undefined) {
+    return findConsoleAccountByIdentityKeys(t, [`github:${providerId}`])?.id ?? null;
+  }
+  if (!email) return null;
+  if (provider === "password") {
+    const account = findConsoleAccountByIdentityKeys(t, [`email:${email}`]);
+    return account?.passwordHash ? account.id : null;
+  }
+  // The shared OAuth email alias can belong to an account that signs in with another provider.
+  const row = t.ctx.storage.sql.exec<{ account_id: string }>(`SELECT a.account_id FROM console_identities a JOIN console_accounts c ON c.id=a.account_id
+    WHERE a.identity_key=? AND EXISTS (SELECT 1 FROM console_identities i
+      WHERE i.account_id=a.account_id AND i.identity_key GLOB ?)`, `oauth_email:${email}`, `${provider}:?*`).toArray()[0];
+  return row?.account_id ?? null;
+}
+
 export async function lookupConsoleAccount(t: Tenant, input: {
     identityKeys: string[];
     email?: string | null;
@@ -782,146 +862,158 @@ export async function lookupConsoleAccount(t: Tenant, input: {
   return null;
 }
 
-export async function saveConsoleAccount(t: Tenant, input: {
-    accountId?: string;
-    tenantId: string;
-    identityKeys: string[];
-    email?: string | null;
-    login?: string | null;
-    name?: string | null;
-    passwordHash?: string | null;
-    passwordSalt?: string | null;
-    sealedConsoleKey?: string | null;
-    replaceConsoleKey?: boolean;
-    previousSealedConsoleKey?: string | null;
-    requireNewEmail?: boolean;
-    verifiedEmails?: string[];
-    unclaimedGithubLogin?: string | null;
-    rejectPasswordLink?: boolean;
-  }): Promise<{
-    id: string;
-    tenantId: string;
-    email: string | null;
-    login: string | null;
-    name: string | null;
-    sealedConsoleKey: string | null;
-    created: boolean;
-  }> {
+export type ConsoleAccountInput = {
+  accountId?: string;
+  tenantId: string;
+  identityKeys: string[];
+  email?: string | null;
+  login?: string | null;
+  name?: string | null;
+  passwordHash?: string | null;
+  passwordSalt?: string | null;
+  sealedConsoleKey?: string | null;
+  replaceConsoleKey?: boolean;
+  previousSealedConsoleKey?: string | null;
+  requireNewEmail?: boolean;
+  verifiedEmails?: string[];
+  unclaimedGithubLogin?: string | null;
+  rejectPasswordLink?: boolean;
+};
+
+export async function saveConsoleAccount(t: Tenant, input: ConsoleAccountInput) {
   ensureConsoleAccountTables(t);
-  const now = Date.now();
+  return t.ctx.storage.transactionSync(() => saveConsoleAccountSync(t, input));
+}
+
+/** A concurrent sign-in may have finished creating this person's home since identity lookup. */
+export async function saveTeamSignIn(t: Tenant, input: ConsoleAccountInput) {
+  ensureConsoleAccountTables(t);
   return t.ctx.storage.transactionSync(() => {
-    let existing = input.accountId ? readConsoleAccountById(t, input.accountId) : null;
-    if (!existing) {
-      existing = findConsoleAccountByIdentityKeys(t, input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : input.identityKeys, input.verifiedEmails);
+    if (input.accountId) {
+      const current = readConsoleAccountById(t, input.accountId);
+      if (!current) throw new ApiError(409, "account_changed", "Account changed during sign-in");
+      input = { ...input, tenantId: current.tenantId };
     }
-    if (!existing && input.email) {
-      const row = t.ctx.storage.sql
-        .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 AND (?2 = 0 OR password_hash IS NULL) LIMIT 1`, input.email, input.rejectPasswordLink ? 1 : 0)
-        .toArray()[0];
-      if (row) existing = readConsoleAccountById(t, row.id);
-    }
-
-    if (input.requireNewEmail && existing) {
-      throw new ApiError(409, "email_exists", "An account with this email already exists");
-    }
-    if (existing && existing.tenantId !== input.tenantId) {
-      throw new ApiError(409, "account_changed", "This account changed during sign-in. Please sign in again.");
-    }
-    if (existing) {
-      assertConsoleOAuthLink(t, existing, input.identityKeys);
-      if (input.accountId && consoleOAuthKey(t, input.identityKeys)) {
-        const current = findConsoleAccountByIdentityKeys(t, input.identityKeys, input.verifiedEmails);
-        if (!current || current.id !== existing.id) {
-          throw new ApiError(409, "identity_changed", "This sign-in identity changed during sign-in. Please sign in again.");
-        }
-      }
-    }
-
-    const bindsImmutableGithubId = input.identityKeys.some((k) => k.startsWith("github:"));
-
-    if (existing) {
-      const oauthKey = consoleOAuthKey(t, input.identityKeys);
-      const stableMatch = oauthKey && t.ctx.storage.sql.exec("SELECT 1 FROM console_identities WHERE identity_key = ? AND account_id = ?", oauthKey, existing.id).toArray().length > 0;
-      const skippedEmails = new Set<string>();
-      const identityKeys = input.identityKeys.filter(key => {
-        if (!stableMatch || (!key.startsWith("email:") && !key.startsWith("oauth_email:"))) return true;
-        const owner = t.ctx.storage.sql.exec<{ account_id: string }>("SELECT account_id FROM console_identities WHERE identity_key = ?", key).toArray()[0];
-        if (!owner || owner.account_id === existing.id) return true;
-        skippedEmails.add(key.slice(key.startsWith("oauth_email:") ? "oauth_email:".length : "email:".length));
-        console.warn({ code: "oauth_email_identity_conflict", message: "Stable provider sign-in retained; conflicting email link skipped" });
-        return false;
-      });
-      const nextEmail = existing.email ?? (input.email && !skippedEmails.has(input.email) ? input.email : null);
-      const nextLogin = input.login ?? existing.login ?? null;
-      const nextName = input.name ?? existing.name ?? null;
-      const nextPasswordHash = input.passwordHash ?? existing.passwordHash ?? null;
-      const nextPasswordSalt = input.passwordSalt ?? existing.passwordSalt ?? null;
-      // If concurrent sign-ins repaired the same key, keep the first committed replacement.
-      const replaceKey = input.replaceConsoleKey && (input.previousSealedConsoleKey === undefined ||
-        input.previousSealedConsoleKey === existing.sealedConsoleKey);
-      const nextKey = replaceKey && input.sealedConsoleKey
-        ? input.sealedConsoleKey : existing.sealedConsoleKey ?? input.sealedConsoleKey ?? null;
-      t.ctx.storage.sql.exec(
-        `UPDATE console_accounts
-           SET email = ?1, login = ?2, name = ?3, password_hash = ?4, password_salt = ?5,
-               sealed_console_key = ?6, updated_at = ?7
-           WHERE id = ?8`,
-        nextEmail,
-        nextLogin,
-        nextName,
-        nextPasswordHash,
-        nextPasswordSalt,
-        nextKey,
-        now,
-        existing.id,
-      );
-      for (const key of identityKeys) {
-        if (!key) continue;
-        saveConsoleIdentity(t, key, existing.id, now);
-      }
-      saveConsoleIdentityProof(t, input.identityKeys, existing.id, input.verifiedEmails);
-      if (bindsImmutableGithubId) t.ctx.storage.sql.exec("DELETE FROM console_identities WHERE account_id = ? AND identity_key LIKE 'github_login:%'", existing.id);
-      return {
-        id: existing.id,
-        tenantId: existing.tenantId,
-        email: nextEmail,
-        login: nextLogin,
-        name: nextName,
-        sealedConsoleKey: nextKey,
-        created: false,
-      };
-    }
-
-    const accountId = input.accountId || randomId("usr", 8);
-    t.ctx.storage.sql.exec(
-      `INSERT INTO console_accounts
-          (id, tenant_id, email, login, name, password_hash, password_salt, sealed_console_key, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)`,
-      accountId,
-      input.tenantId,
-      input.email ?? null,
-      input.login ?? null,
-      input.name ?? null,
-      input.passwordHash ?? null,
-      input.passwordSalt ?? null,
-      input.sealedConsoleKey ?? null,
-      now,
-    );
-    for (const key of input.identityKeys) {
-      if (!key) continue;
-      saveConsoleIdentity(t, key, accountId, now);
-    }
-    saveConsoleIdentityProof(t, input.identityKeys, accountId, input.verifiedEmails);
-    return {
-      id: accountId,
-      tenantId: input.tenantId,
-      email: input.email ?? null,
-      login: input.login ?? null,
-      name: input.name ?? null,
-      sealedConsoleKey: input.sealedConsoleKey ?? null,
-      created: true,
-    };
+    const account = saveConsoleAccountSync(t, input);
+    if (account.created && account.tenantId) t.ctx.storage.sql.exec(
+      "UPDATE console_accounts SET first_tenant_id=? WHERE id=?", account.tenantId, account.id);
+    return account;
   });
+}
+
+export function saveConsoleAccountSync(t: Tenant, input: ConsoleAccountInput) {
+  const now = Date.now();
+  let existing = input.accountId ? readConsoleAccountById(t, input.accountId) : null;
+  if (!existing) {
+    existing = findConsoleAccountByIdentityKeys(t, input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : input.identityKeys, input.verifiedEmails);
+  }
+  if (!existing && input.email) {
+    const row = t.ctx.storage.sql
+      .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 AND (?2 = 0 OR password_hash IS NULL) LIMIT 1`, input.email, input.rejectPasswordLink ? 1 : 0)
+      .toArray()[0];
+    if (row) existing = readConsoleAccountById(t, row.id);
+  }
+
+  if (input.requireNewEmail && existing) {
+    throw new ApiError(409, "email_exists", "An account with this email already exists");
+  }
+  if (existing && existing.tenantId !== input.tenantId) {
+    throw new ApiError(409, "account_changed", "This account changed during sign-in. Please sign in again.");
+  }
+  if (existing) {
+    assertConsoleOAuthLink(t, existing, input.identityKeys);
+    if (input.accountId && consoleOAuthKey(t, input.identityKeys)) {
+      const current = findConsoleAccountByIdentityKeys(t, input.identityKeys, input.verifiedEmails);
+      if (!current || current.id !== existing.id) {
+        throw new ApiError(409, "identity_changed", "This sign-in identity changed during sign-in. Please sign in again.");
+      }
+    }
+  }
+
+  const bindsImmutableGithubId = input.identityKeys.some((k) => k.startsWith("github:"));
+
+  if (existing) {
+    const oauthKey = consoleOAuthKey(t, input.identityKeys);
+    const stableMatch = oauthKey && t.ctx.storage.sql.exec("SELECT 1 FROM console_identities WHERE identity_key = ? AND account_id = ?", oauthKey, existing.id).toArray().length > 0;
+    const skippedEmails = new Set<string>();
+    const identityKeys = input.identityKeys.filter(key => {
+      if (!stableMatch || (!key.startsWith("email:") && !key.startsWith("oauth_email:"))) return true;
+      const owner = t.ctx.storage.sql.exec<{ account_id: string }>("SELECT account_id FROM console_identities WHERE identity_key = ?", key).toArray()[0];
+      if (!owner || owner.account_id === existing.id) return true;
+      skippedEmails.add(key.slice(key.startsWith("oauth_email:") ? "oauth_email:".length : "email:".length));
+      console.warn({ code: "oauth_email_identity_conflict", message: "Stable provider sign-in retained; conflicting email link skipped" });
+      return false;
+    });
+    const nextEmail = existing.email ?? (input.email && !skippedEmails.has(input.email) ? input.email : null);
+    const nextLogin = input.login ?? existing.login ?? null;
+    const nextName = input.name ?? existing.name ?? null;
+    const nextPasswordHash = input.passwordHash ?? existing.passwordHash ?? null;
+    const nextPasswordSalt = input.passwordSalt ?? existing.passwordSalt ?? null;
+    // If concurrent sign-ins repaired the same key, keep the first committed replacement.
+    const replaceKey = input.replaceConsoleKey && (input.previousSealedConsoleKey === undefined ||
+      input.previousSealedConsoleKey === existing.sealedConsoleKey);
+    const nextKey = replaceKey && input.sealedConsoleKey
+      ? input.sealedConsoleKey : existing.sealedConsoleKey ?? input.sealedConsoleKey ?? null;
+    t.ctx.storage.sql.exec(
+      `UPDATE console_accounts
+         SET email = ?1, login = ?2, name = ?3, password_hash = ?4, password_salt = ?5,
+             sealed_console_key = ?6, updated_at = ?7
+         WHERE id = ?8`,
+      nextEmail,
+      nextLogin,
+      nextName,
+      nextPasswordHash,
+      nextPasswordSalt,
+      nextKey,
+      now,
+      existing.id,
+    );
+    for (const key of identityKeys) {
+      if (!key) continue;
+      saveConsoleIdentity(t, key, existing.id, now);
+    }
+    saveConsoleIdentityProof(t, input.identityKeys, existing.id, input.verifiedEmails);
+    if (bindsImmutableGithubId) t.ctx.storage.sql.exec("DELETE FROM console_identities WHERE account_id = ? AND identity_key LIKE 'github_login:%'", existing.id);
+    return {
+      id: existing.id,
+      tenantId: existing.tenantId,
+      email: nextEmail,
+      login: nextLogin,
+      name: nextName,
+      sealedConsoleKey: nextKey,
+      created: false,
+    };
+  }
+
+  const accountId = input.accountId || randomId("usr", 8);
+  t.ctx.storage.sql.exec(
+    `INSERT INTO console_accounts
+        (id, tenant_id, email, login, name, password_hash, password_salt, sealed_console_key, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)`,
+    accountId,
+    input.tenantId,
+    input.email ?? null,
+    input.login ?? null,
+    input.name ?? null,
+    input.passwordHash ?? null,
+    input.passwordSalt ?? null,
+    input.sealedConsoleKey ?? null,
+    now,
+  );
+  for (const key of input.identityKeys) {
+    if (!key) continue;
+    saveConsoleIdentity(t, key, accountId, now);
+  }
+  saveConsoleIdentityProof(t, input.identityKeys, accountId, input.verifiedEmails);
+  return {
+    id: accountId,
+    tenantId: input.tenantId,
+    email: input.email ?? null,
+    login: input.login ?? null,
+    name: input.name ?? null,
+    sealedConsoleKey: input.sealedConsoleKey ?? null,
+    created: true,
+  };
 }
 
 export async function linkConsoleAccountToTenant(t: Tenant, input: {
@@ -941,7 +1033,7 @@ export async function linkConsoleAccountToTenant(t: Tenant, input: {
   return t.ctx.storage.transactionSync(() => {
     const existing = t.ctx.storage.sql
       .exec<{ id: string; email: string | null; login: string | null; name: string | null; sealed_console_key: string | null }>(
-        `SELECT id, email, login, name, sealed_console_key FROM console_accounts WHERE tenant_id = ?1 LIMIT 1`,
+        `SELECT id, email, login, name, sealed_console_key FROM console_accounts WHERE tenant_id = ?1 ORDER BY created_at, id LIMIT 1`,
         input.tenantId,
       )
       .toArray()[0];

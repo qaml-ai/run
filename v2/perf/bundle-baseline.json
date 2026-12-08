@@ -1,18 +1,18 @@
 {
   "tolerance": 0.1,
-  "measuredAt": "2026-12-04",
-  "commit": "a106399b8",
+  "measuredAt": "2026-12-07",
+  "commit": "42be867a2",
   "workers": {
     "worker": {
       "config": "worker/wrangler.production.jsonc",
-      "rawKiB": 5474.87,
-      "gzipKiB": 1463.31,
+      "rawKiB": 5320.24,
+      "gzipKiB": 1465.95,
       "ceilingGzipKiB": 3072
     },
     "ingress": {
       "config": "ingress/wrangler.jsonc",
-      "rawKiB": 60.62,
-      "gzipKiB": 19.36,
+      "rawKiB": 70.08,
+      "gzipKiB": 22.13,
       "ceilingGzipKiB": 1024
     },
     "ops-mcp": {
@@ -23,8 +23,8 @@
     },
     "svg-renderer": {
       "config": "svg-renderer/wrangler.jsonc",
-      "rawKiB": 11609.47,
-      "gzipKiB": 5700.55,
+      "rawKiB": 11609.59,
+      "gzipKiB": 5700.6,
       "ceilingGzipKiB": 8192
     },
     "codemode-sandbox": {

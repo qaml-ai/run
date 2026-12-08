@@ -127,6 +127,7 @@ export class AgentCoreWorld {
             TenantDO: { type: "durable-object", storage: "sqlite" },
             AgentDO: { type: "durable-object", storage: "sqlite" },
             VoiceCallDO: { type: "durable-object", storage: "sqlite" },
+            DurableTaskDO: { type: "durable-object", storage: "sqlite" },
             AgentCoreDO: { type: "durable-object", storage: "sqlite" },
           },
           env: {
@@ -137,6 +138,7 @@ export class AgentCoreWorld {
             TENANT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "TenantDO" },
             AGENT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "AgentDO" },
             VOICE_CALL_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "VoiceCallDO" },
+            DURABLE_TASK_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "DurableTaskDO" },
             AGENTCORE_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "AgentCoreDO" },
             MEDIA_BUCKET: { type: "r2", name: "agentcore-media" },
           },

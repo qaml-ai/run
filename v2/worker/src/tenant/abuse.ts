@@ -1,5 +1,6 @@
 // TenantDO abuse controls: identity, run/storage/VM admission, suspension and the abuse workflows.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
+import type { OAuthAccess } from "../teams.ts";
 import type { Tenant } from "./context.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { deliverWebhookMessage } from "../webhooks.ts";
@@ -130,6 +131,17 @@ export async function assertAbuseAdmission(t: Tenant): Promise<void> { (await en
 export async function assertAccountAccess(t: Tenant): Promise<void> {
   if (neverInitialized(t)) return;
   assertNotManuallySuspended(t.ctx.storage.sql);
+}
+
+export function checkOAuthAccess(t: Tenant, { accountId, issuedAt }: OAuthAccess): boolean {
+  if (neverInitialized(t) || !readProfileOrNull(t)) return false;
+  const sql = t.ctx.storage.sql;
+  assertNotManuallySuspended(sql);
+  if (accountId && !sql.exec("SELECT 1 FROM team_members WHERE account_id=? AND role IN ('admin','member')",
+    accountId).toArray().length) return false;
+  const key = accountId ? `team_grant_cutoff:${accountId}` : "team_legacy_grant_cutoff";
+  const cutoff = sql.exec<{ v: string }>("SELECT v FROM tenant_kv WHERE k=?", key).toArray()[0];
+  return !cutoff || issuedAt > Number(cutoff.v);
 }
 
 export async function admitAbuseRun(t: Tenant, id: string): Promise<void> { (await ensureAbuseIdentity(t)).admitRun(id); }

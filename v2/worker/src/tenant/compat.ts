@@ -2,7 +2,7 @@
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Tenant } from "./context.ts";
 import { COMPAT_TIMER_RETRY_MS, COMPAT_TIMERS_PER_ALARM, compatTimerHandler } from "../lib/compat-timers.ts";
-import { hasScope } from "../lib/scopes.ts";
+import { tenantKeyAuth, hasScope } from "../lib/scopes.ts";
 import { refreshVaultCredential, type VaultOAuthTokenRequest, type VaultOAuthTokenResult } from "../compat/vault-oauth.ts";
 import { ApiError, type AuthContext } from "../types.ts";
 import { TENANT_COMPAT_TIMERS_JOB } from "./shared.ts";
@@ -436,7 +436,7 @@ export interface CompatAuthorizeResult {
 export async function compatAuthorize(t: Tenant, params: CompatAuthorizeParams): Promise<CompatAuthorizeResult> {
   const verified = await t.verifyApiKey(params.tokenHash);
   if (!verified) throw new ApiError(401, "unauthorized", "Invalid API key");
-  const auth: AuthContext = { kind: "tenant", tenantId: verified.tenantId, keyId: verified.keyId, scopes: verified.scopes };
+  const auth: AuthContext = tenantKeyAuth(verified);
   if (!hasScope(auth, params.scope)) return { auth, scopeDenied: true, docs: [] };
   const docs: Array<Record<string, unknown> | null> = [];
   for (const d of params.docs ?? []) docs.push(await t.compatGet(d.namespace, d.id));

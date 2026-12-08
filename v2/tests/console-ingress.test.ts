@@ -363,6 +363,7 @@ test("completes Google OIDC PKCE + nonce + RS256 JWKS verification flow", async 
   assert.equal(start.status, 302);
   const authLoc = new URL(start.headers.get("location")!);
   assert.equal(authLoc.origin, issuer);
+  assert.equal(authLoc.searchParams.has("login_hint"), false);
   assert.equal(authLoc.searchParams.get("redirect_uri"), "https://run.camelai.com/console/auth/google/callback");
   assert.equal(authLoc.searchParams.get("code_challenge_method"), "S256");
   const state = authLoc.searchParams.get("state")!;
@@ -385,6 +386,41 @@ test("completes Google OIDC PKCE + nonce + RS256 JWKS verification flow", async 
   assert.equal(opened?.email, "founder@gmail.com");
   assert.equal(opened?.login, "founder@gmail.com");
   assert.equal(opened?.identityVerified, true);
+});
+
+test("Google POST starts use only a valid directory address and tolerate an unavailable invite lookup", async t => {
+  const origin = "https://run.camelai.com";
+  const issuer = "https://google-invite.test";
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    authorization_endpoint: issuer + "/auth", token_endpoint: issuer + "/token", jwks_uri: issuer + "/jwks",
+  }));
+  const cases = [
+    { token: "valid", lookup: () => Response.json({ status: "valid", email: " Guest@Example.org " }), hint: "guest@example.org" },
+    { token: "invalid-email", lookup: () => Response.json({ status: "valid", email: "invalid" }), hint: null },
+    { token: "revoked", lookup: () => Response.json({ status: "revoked", email: "guest@example.org" }), hint: null },
+    { token: "teams-off", lookup: () => new Response(null, { status: 404 }), hint: null },
+    { token: "outage", lookup: () => { throw new Error("directory unavailable"); }, hint: null },
+    { token: undefined, lookup: () => { throw new Error("unexpected lookup"); }, hint: null },
+  ];
+  for (const { token, lookup, hint } of cases) {
+    const calls: [string, unknown][] = [];
+    const env = { ...CAMELAI_INGRESS, ASSETS: createAssetsStub({}), ADMIN_SECRET, CONSOLE_SESSION_SECRET: SESSION_SECRET,
+      GOOGLE_CLIENT_ID: "client", GOOGLE_CLIENT_SECRET: "fixture", GOOGLE_ISSUER: issuer,
+      V2: { async fetch(req: Request) {
+        calls.push([new URL(req.url).pathname, await req.json()]);
+        return lookup();
+      } } };
+    const response = await worker.fetch(new Request(origin + "/console/auth/google", {
+      method: "POST", headers: { Origin: origin, "X-Agent-Runtime-Console": "1", "Content-Type": "application/json",
+        "CF-Connecting-IP": "192.0.2.31" },
+      body: JSON.stringify({ teamInvite: token, email: "request@example.org", login_hint: "request@example.org" }),
+    }), env);
+    assert.equal(response.status, 200);
+    const authorization = new URL((await response.json() as { url: string }).url);
+    assert.equal(authorization.origin, issuer);
+    assert.equal(authorization.searchParams.get("login_hint"), hint);
+    assert.deepEqual(calls, token ? [["/v2/admin/console/invite-status", { token, ip: "192.0.2.31" }]] : []);
+  }
 });
 
 test("supports email/password signup, login, CSRF enforcement, and logout", async () => {

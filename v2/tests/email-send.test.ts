@@ -29,6 +29,22 @@ test("sendEmail forwards a structured message and returns the provider receipt",
     { status: "sent", messageId: "" });
 });
 
+test("fromName is sanitized for the binding and memory outbox and always uses the configured address", async t => {
+  const outbox = env({ EMAIL_OUTBOX: "memory" });
+  t.after(() => { memoryOutbox(outbox)!.length = 0; });
+  for (const [input, expected] of [
+    ["  A\r\n<d>a  \"' B\u0085 ", "Ada B"], [" <>\t", ""], ["🍐".repeat(70), "🍐".repeat(64)],
+  ] as const) {
+    let from: unknown;
+    const configured = env({ EMAIL_FROM: "product@example.org", EMAIL: { send: async value => { from = (value as { from: unknown }).from; return {}; } } });
+    const mail = { ...message, fromName: input };
+    assert.equal((await sendEmail(configured, mail)).status, "sent");
+    assert.deepEqual(from, expected ? { email: "product@example.org", name: expected } : "product@example.org");
+    await sendEmail(outbox, mail);
+    assert.equal(memoryOutbox(outbox)!.at(-1)?.fromName, expected || undefined);
+  }
+});
+
 test("configuration and sending ignore the memory outbox on production runtimes", async () => {
   for (const values of [{}, { EMAIL_OUTBOX: "off" }, { EMAIL_OUTBOX: "memory", STRIPE_MODE: "live" },
     { EMAIL_OUTBOX: "memory", CAMELFS_BACKEND: "cloudflare" }] as const) {

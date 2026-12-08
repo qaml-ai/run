@@ -221,6 +221,21 @@ describe("DO script split configs (tenant)", () => {
     assert.match(checkTenantPair(main, badDo).join("\n"), /CODEMODE_SANDBOX must bind CodemodeSandbox/);
   });
 
+  it("requires the tenant to match the API Worker's product email binding and allowed senders", () => {
+    const otherBinding = { ...tenant, send_email: [{ name: "CHANNEL_EMAIL" }] };
+    assert.match(checkTenantPair(main, otherBinding).join("\n"), /EMAIL binding and allowed_sender_addresses must match/);
+    const otherSender = { ...tenant, send_email: [{ name: "EMAIL", allowed_sender_addresses: ["other@example.com"] }] };
+    assert.match(checkTenantPair(main, otherSender).join("\n"), /EMAIL binding and allowed_sender_addresses must match/);
+    assert.deepEqual(checkTenantPair({ ...main, send_email: [] }, otherBinding), []);
+  });
+
+  it("requires TEAMS_ENABLED on the tenant when the API Worker enables Teams", () => {
+    const enabled = { ...main, vars: { ...main.vars, TEAMS_ENABLED: "true" } };
+    const { TEAMS_ENABLED: _flag, ...vars } = tenant.vars;
+    assert.match(checkTenantPair(enabled, { ...tenant, vars }).join("\n"), /TEAMS_ENABLED .* is read by the tenant code but not set/);
+    assert.deepEqual(checkTenantPair(enabled, { ...tenant, vars: { ...tenant.vars, TEAMS_ENABLED: "true" } }), []);
+  });
+
   it("the API Worker's own checks still pass on the end-state production config", () => {
     assert.deepEqual(checkWorkerConfig("prod", main).errors, []);
   });

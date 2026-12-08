@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import ingressWorker, { type Env } from "../ingress/index.ts";
+import { handleScanLoginEdge } from "../scan-login-edge/worker.ts";
+import { createConsoleSessionCookie } from "../shared/console-session.ts";
+import { ADMIN_SECRET, AgentCoreWorld } from "./helpers/agentcore-harness.ts";
+import { approveConsent, cookieJar, MCP_CLIENTS, pkce, tokenRequest } from "./helpers/onboarding.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 import { withOpsMcp } from "./helpers/ops-mcp.ts";
 
@@ -50,6 +54,50 @@ function rpc(env: Env, method: string, params: unknown = {}, options: { path?: s
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   }), env);
 }
+
+test("the configured scan login can consent to hosted MCP and receive tokens with Teams enabled", async t => {
+  const world = new AgentCoreWorld();
+  t.after(() => world.dispose());
+  const ip = "192.0.2.1";
+  const vars = { ...CAMELAI_INGRESS, TEAMS_ENABLED: "true", SCAN_LOGIN_USER: accountId, SCAN_LOGIN_IPS: ip + "/32",
+    SCAN_LOGIN_SECRET: "scan-login-test", SCAN_LOGIN_ADMIN_TOKEN: admin, CONSOLE_SESSION_SECRET: "scan-session-test" };
+  const { mf } = await world.start(vars);
+  const V2 = { fetch: async (req: Request) => mf.dispatchFetch(req.url, {
+    method: req.method, headers: [...req.headers], body: req.body ? await req.arrayBuffer() : undefined, redirect: "manual",
+  }) as unknown as Promise<Response> };
+  const env = { ...vars, V2, ADMIN_SECRET };
+  const stack = { ingress: (path: string, init?: RequestInit) => ingressWorker.fetch(new Request(origin + path, init), env) };
+  const scanAdmin = (action: string) => V2.fetch(new Request(origin + "/__scan/admin", { method: "POST",
+    headers: { Authorization: "Bearer " + admin, "Content-Type": "application/json" }, body: JSON.stringify({ action }) }));
+  assert.equal((await scanAdmin("account_create")).status, 200);
+  const mint = await scanAdmin("token_mint");
+  assert.equal(mint.status, 200);
+  const { token } = await mint.json() as { token: string };
+  const jar = cookieJar();
+  const login = jar.take(await handleScanLoginEdge(new Request(origin + "/__scan/login?t=" + token,
+    { headers: { "CF-Connecting-IP": ip } }), env));
+  assert.equal(login.status, 303);
+
+  const registration = await stack.ingress("/oauth/register", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(MCP_CLIENTS.codex) });
+  assert.equal(registration.status, 201);
+  const { client_id } = await registration.json() as { client_id: string };
+  const { challenge, verifier } = pkce();
+  const redirect_uri = MCP_CLIENTS.codex.redirect_uris[0];
+  const path = "/oauth/authorize?" + new URLSearchParams({ client_id, redirect_uri, response_type: "code",
+    code_challenge: challenge, code_challenge_method: "S256", resource: origin + "/mcp" });
+  const other = "tnt_scan_" + "c".repeat(32);
+  const otherCookie = await createConsoleSessionCookie({ tenantId: other, apiKey: `cr_live_${other}.fixture` },
+    vars.CONSOLE_SESSION_SECRET, new URL(origin));
+  const signedOut = await stack.ingress(path, { headers: { Cookie: otherCookie.split(";")[0]! } });
+  assert.equal(signedOut.status, 302);
+  assert.equal(new URL(signedOut.headers.get("location")!, origin).pathname, "/console/sign-in");
+  const code = (await approveConsent(stack, jar, path)).searchParams.get("code");
+  assert.ok(code);
+  const tokens = await tokenRequest(stack, { client_id, redirect_uri, grant_type: "authorization_code", code, code_verifier: verifier });
+  assert.equal(tokens.status, 200);
+  assert.ok(tokens.body.access_token && tokens.body.refresh_token);
+});
 
 test("scan admin MCP is disabled by default and requires its own bearer", async () => {
   const { env, calls } = environment();

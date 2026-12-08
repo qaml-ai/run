@@ -2,6 +2,8 @@ import { randomId, sha256Hex } from "./crypto.ts";
 import { ApiError, type Env } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 
+export { normalizeConsoleEmail } from "../../shared/console-email.ts";
+
 export type SignupMode = "open" | "oauth_only" | "invite";
 
 export function signupMode(env: Pick<Env, "SIGNUP_MODE">): SignupMode {
@@ -111,11 +113,11 @@ export function authRateLimitIp(ip: string): string {
   } catch { return ip; }
 }
 
-export async function enforceAuthRateLimit(env: Env, input: { kind: "signup" | "signin"; ip: string; asn?: number; account?: string; failed?: boolean }): Promise<void> {
+export async function enforceAuthRateLimit(env: Env, input: { kind: "signup" | "signin" | "invite_lookup"; ip: string; asn?: number; account?: string; failed?: boolean }): Promise<void> {
   if (env.AUTH_RATE_LIMIT_ENABLED === "false") return;
-  const windowMs = input.kind === "signup" ? 3_600_000 : positive(env.SIGNIN_WINDOW_SECONDS, 900) * 1000;
+  const windowMs = input.kind === "invite_lookup" ? 600_000 : input.kind === "signup" ? 3_600_000 : positive(env.SIGNIN_WINDOW_SECONDS, 900) * 1000;
   const dimensions: Array<[string, string, number]> = [];
-  if (!input.failed) dimensions.push(["ip", authRateLimitIp(input.ip), positive(input.kind === "signup" ? env.SIGNUP_IP_LIMIT : env.SIGNIN_IP_LIMIT, input.kind === "signup" ? 3 : 30)]);
+  if (!input.failed) dimensions.push(["ip", authRateLimitIp(input.ip), input.kind === "invite_lookup" ? 60 : positive(input.kind === "signup" ? env.SIGNUP_IP_LIMIT : env.SIGNIN_IP_LIMIT, input.kind === "signup" ? 3 : 30)]);
   if (input.kind === "signup" && Number.isSafeInteger(input.asn) && input.asn! > 0) dimensions.push(["asn", String(input.asn), positive(env.SIGNUP_ASN_LIMIT, 200)]);
   // Successful sign-ins never consume or consult an account's failed-attempt bucket.
   if (input.kind === "signin" && input.failed && input.account) dimensions.push(["account", input.account.trim().toLowerCase(), positive(env.SIGNIN_ACCOUNT_LIMIT, 10)]);
@@ -130,7 +132,7 @@ export async function enforceAuthRateLimit(env: Env, input: { kind: "signup" | "
       recordCriticalSignal(env.ANALYTICS, "auth_limiter_fail_open", { detail: `${input.kind} ${dimension}` });
       continue;
     }
-    if (!result.allowed) throw new ApiError(429, "auth_rate_limited", `Too many ${input.kind === "signup" ? "signup" : "sign-in"} attempts. Try again in ${result.retryAfter} seconds.`);
+    if (!result.allowed) throw new ApiError(429, "auth_rate_limited", `Too many ${input.kind === "invite_lookup" ? "invite lookup" : input.kind === "signup" ? "signup" : "sign-in"} attempts. Try again in ${result.retryAfter} seconds.`);
   }
 }
 

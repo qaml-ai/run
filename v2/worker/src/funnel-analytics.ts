@@ -23,6 +23,13 @@ export function recordAccountSignedUp(
   });
 }
 
+/** Team joins use the account id, sign-in method and a 0/1 new-account count. */
+export function recordTeamMemberJoined(env: AnalyticsTarget,
+  input: { tenantId: string; accountId: string; newAccount: boolean; method: string }) {
+  recordCamelRunAnalytics(env, { event: "team_member_joined", tenantId: input.tenantId, agentId: input.accountId,
+    model: input.method, itemCount: Number(input.newAccount) });
+}
+
 /** A console signup refused before an account existed: no tenant, the API error's code and HTTP status. */
 export function recordSignupRefused(env: AnalyticsTarget, provider: SignupProvider, error: unknown): void {
   const status = error instanceof ApiError ? error.status : 500;

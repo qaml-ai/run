@@ -6,6 +6,9 @@ import * as cmaWebhooks from "../compat/anthropic/webhook-store.ts";
 import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
 import { foldAgentKey } from "../lib/agent-key-prefix.ts";
 import type { AlarmJob, AlarmJobOutcome } from "../lib/alarm-jobs.ts";
+import { INVITE_EMAIL_JOB } from "./team-invites.ts";
+import { runInviteEmailJob } from "./team-invite-email.ts";
+import { replayTeamSync, TEAM_SYNC_JOB } from "./team-members.ts";
 import { abuseAlarm } from "./abuse.ts";
 import { readProfileOrNull } from "./accounts.ts";
 import { drainTenantWebhookOutbox } from "./cma-webhooks.ts";
@@ -40,6 +43,12 @@ export const LEGACY_FIRST_API_RUN_KV = "first_api_run";
 
 /** A job that threw runs again this much later (or sooner, when a caller asked for it while it ran). */
 export const TENANT_JOB_RETRY_MS = 60_000;
+
+export function ensureMemberMirror(sql: SqlStorage): void {
+  sql.exec(`CREATE TABLE IF NOT EXISTS team_members (
+    account_id TEXT PRIMARY KEY, role TEXT NOT NULL, rev INTEGER NOT NULL,
+    key_id TEXT, key_sealed TEXT, updated_at INTEGER NOT NULL)`);
+}
 
 export function ensureSql(t: Tenant): void {
   if (t.schemaReady) return;
@@ -268,6 +277,9 @@ export function ensureSql(t: Tenant): void {
     `);
   const sql = t.ctx.storage.sql;
   // V2-L12: keep only the latest delivery on each existing endpoint.
+  ensureColumns(sql, "api_keys", [["account_id", "TEXT"], ["created_by_account_id", "TEXT"]]);
+  // The directory also runs ensureSql (e.g. on an alarm). Its team_members has a different primary key.
+  if (sql.exec("SELECT 1 FROM tenant_profile LIMIT 1").toArray().length) ensureMemberMirror(sql);
   ensureColumns(sql, "webhooks", [
     ["last_delivery_json", "TEXT"],
     ["last_delivery_at", "INTEGER"],
@@ -470,6 +482,10 @@ export async function alarm(t: Tenant): Promise<void> {
 }
 
 export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutcome> {
+  if (job.id === TEAM_SYNC_JOB || job.id === INVITE_EMAIL_JOB) {
+    const at = job.id === TEAM_SYNC_JOB ? await replayTeamSync(t) : await runInviteEmailJob(t);
+    return at === null ? undefined : { rescheduleAt: at };
+  }
   const id=job.id as TenantAlarmJobId;
   t.runningJobs.set(id,null);
   let next:number|null;

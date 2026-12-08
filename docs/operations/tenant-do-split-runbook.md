@@ -30,7 +30,9 @@ namespace ids unchanged, and no `tenant_binding_pending` observed. PR #1699 merg
     Workflows TenantDO starts (`OPENAI_AUTOMATION_WORKFLOW`, `ANTHROPIC_DEPLOYMENT_WORKFLOW`, `ABUSE_STOP_WORKFLOW`,
     `ABUSE_UNSUSPEND_WORKFLOW`) back to `camelrun-v2-prod`, binds `CAMELFS_LINEAGE_DO` and `CAMELFS_CONTAINER_DO` to
     `camelrun-v2-prod-camelfs`, binds `CODEMODE_SANDBOX` to `camelrun-v2-codemode-sandbox`, and shares `MEDIA_BUCKET`,
-    `CAMELFS_BUCKET`, `EVENTS_QUEUE` (producer only) and `ANALYTICS`.
+    `CAMELFS_BUCKET`, `EVENTS_QUEUE` (producer only) and `ANALYTICS`. The directory object sends team invitations
+    using the same `EMAIL` binding, sender allowlist and `EMAIL_FROM` as the API Worker. Set `TEAMS_ENABLED=true`
+    on both scripts when enabling Teams.
   - `camelrun-v2-prod-camelfs` binds `TENANT_DO` with `script_name: "camelrun-v2-prod-tenant"` (updated from
     `camelrun-v2-prod` right after the transfer commits).
 - `v2/scripts/do-split-configs.mjs` derives each deploy's config from those files
@@ -43,7 +45,7 @@ namespace ids unchanged, and no `tenant_binding_pending` observed. PR #1699 merg
   resets itself once via `ctx.abort` 50 ms later so its next call wakes on step `f4`. Callers using `getTenantStub`
   retry `tenant_binding_pending` (and the matching `ctx.abort` error on any in-flight call caught in the reset,
   including auth) with a fresh stub and exponential backoff for up to 30 s.
-- `npm run check:config` (`checkTenantPair`, `checkCamelfsPair`) fails when shared vars, buckets, queue, workflows,
+- `npm run check:config` (`checkTenantPair`, `checkCamelfsPair`) fails when shared vars, product email, buckets, queue, workflows,
   analytics, runtime or cross-script DO bindings drift. `tests/do-script-split.test.ts` keeps the tenant script's
   static closure under 450 KiB and free of `pi-ai`/`zod`/`agent-do.ts`/provider SDKs.
 - `.github/workflows/deploy.yml` deploys `camelrun-v2-prod-tenant`, then `camelrun-v2-prod-camelfs`, then
