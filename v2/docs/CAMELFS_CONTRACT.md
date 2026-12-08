@@ -207,6 +207,32 @@ image builds again.
   container, and refuses a `/mount` whose `envKey` differs (`503 sandbox_policy_unconfirmed`). A container that fails to
   start from the snapshot (expired after 30 days without a restore) makes the holder build again; that boot fails.
 
+### Path layout (protocol 9)
+
+`/env/install` also takes `layout: { paths: { "<abs>": { source: "workspace" | "env" | "tmp", path? } }, workdir? }`
+(validated again by the daemon, `layout.go validateLayout`, as `lib/sandbox-layout.ts` does: absolute clean paths of at
+most 4 plain names, 1 to 16, not nested, none of, inside none of, above none of the system's and the sandbox's own trees).
+
+- Build: before the files and setup steps, the daemon (root) makes each path a tenant-owned directory (missing parents
+  root-owned 0755); a path the image already has (anything but a directory the tenant owns) fails the build. A setup
+  step's `cwd` may be a layout path. After the steps, `tmp` directories are emptied (as the tenant), and a `workspace`
+  directory holding more than 64 MiB fails the build. The manifest records the layout: `{ envKey, env, pathPrefix,
+  layout }`.
+- Mount: a daemon whose manifest has a layout refuses a mount outside a dedicated container (`409 layout_unsupported`).
+  After the workspace is mounted, for each path in order: the directory is made if missing (same rule); a `workspace`
+  source makes the workspace's directory (`path`, default the layout path without its `/`; tenant-owned), seeds it from
+  the snapshot's directory when it is empty and the snapshot's is not (`cp -a`, run as the tenant, never followed by a
+  root process), and bind-mounts it on the layout path. A read-only workspace without the directory gets no bind.
+  Every path the daemon resolves as root (the layout path from `/`, the workspace directory from the mount directory)
+  is walked one component at a time from a held directory fd with `openat2(RESOLVE_NO_SYMLINKS |
+  RESOLVE_NO_MAGICLINKS | RESOLVE_BENEATH)` and `O_PATH|O_NOFOLLOW|O_DIRECTORY`, inside the workspace also
+  `RESOLVE_NO_XDEV`: a symlink in any component, or a mount inside the workspace, fails the mount, and the bind is
+  made from those fds (`open_tree(OPEN_TREE_CLONE)` + `move_mount`), so a component swapped for a link after the
+  check changes nothing. The build makes its layout directories the same way. Any failure fails the mount (`500 layout_failed`). `/unmount` detaches the binds (`MNT_DETACH|UMOUNT_NOFOLLOW`) before the
+  workspace. The shell starts in `workdir` when the layout has one. The layout is made before the mount's services
+  start, so services see its paths; a failed services start undoes the layout's binds with the session. Each mount logs `camelfs_layout_applied` with
+  its duration.
+
 ### System packages (protocol 8)
 
 `/env/install` also takes `system: { packages, pins?, pinnedAt? }` (Debian names, `name` or `name=version`; `pins`:

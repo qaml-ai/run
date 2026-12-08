@@ -80,9 +80,12 @@ def run_body(
     spend_limit_usd: Optional[float],
     actor: Optional[str],
     browser_credentials: Optional[Sequence[Mapping[str, Any]]] = None,
+    verify: Union[str, Mapping[str, Any], None, bool] = None,
 ) -> Dict[str, Any]:
     # browser_credentials: short-lived [{origin, headers?, cookies?}] for this run's browser sessions, one exact origin each.
-    return compact(
+    # verify: a command (or {command, timeoutSeconds?, env?, cwd?}) run in the sandbox after the agent's turns and
+    # recorded as the run's `verification`; None leaves the agent's default, False sends null (no verify step).
+    body = compact(
         {
             "prompt": prompt,
             "wait": wait,
@@ -94,8 +97,12 @@ def run_body(
             "spendLimitUsd": spend_limit_usd,
             "actor": actor,
             "browserCredentials": list(browser_credentials) if browser_credentials is not None else None,
+            "verify": verify if verify is not False else None,
         }
     )
+    if verify is False:
+        body["verify"] = None
+    return body
 
 
 def history_params(after: Optional[int], before: Union[int, str, None], limit: Optional[int]) -> Dict[str, Any]:

@@ -21,7 +21,9 @@ import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 import { readDefaultMemoryStoreId } from "./workspace.ts";
 
-export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "vmIdleTimeoutS" | "egressSecrets" | "history" | "memoryStores" | "historyStores">> & {
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "vmIdleTimeoutS" | "egressSecrets" | "history" | "memoryStores" | "historyStores" | "verify">> & {
+  /** The runs' default verify step (normalized by the Worker, lib/run-verify.ts); `null` clears it. */
+  verify?: AgentConfig["verify"] | null;
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
   history?: { enabled?: boolean } | null;
   /** Attached core memory stores; `null` or `[]` clears them. */
@@ -188,6 +190,10 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
         ? normalizeWorkspaceAccess(incoming.workspace)
         : existing?.workspace;
       return hasWorkspacePolicy(workspace) ? { workspace } : {};
+    })(),
+    ...(() => {
+      const verify = incoming.verify !== undefined ? incoming.verify : existing?.verify;
+      return verify ? { verify } : {};
     })(),
     ...(() => {
       // Normalized by the Worker (normalizeSandboxEnvironment); stored as given.
@@ -526,6 +532,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     ...(cfg.search ? { search: cfg.search } : {}),
     ...(hasWorkspacePolicy(cfg.workspace) ? { workspace: cfg.workspace } : {}),
     ...(cfg.sandbox ? { sandbox: cfg.sandbox } : {}),
+    ...(cfg.verify ? { verify: cfg.verify } : {}),
     // Absent: the deployment's default (the Worker reports the effective one as `sandbox.instanceType`).
     ...(cfg.instanceType ? { instanceType: cfg.instanceType } : {}),
     ...(cfg.vmIdleTimeoutS ? { vmIdleTimeoutS: cfg.vmIdleTimeoutS } : {}),

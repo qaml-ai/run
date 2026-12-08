@@ -22,6 +22,7 @@ import { type ActiveRunRow, type ActiveRunTracker, BG, type RunProgressEvent } f
 import { hasModelOutput, markRunSpeed } from "./run-speed.ts";
 import { flushSettlement } from "./engine-billing.ts";
 import { recordEntryMeta } from "./engine-history.ts";
+import { runVerification } from "./engine-verify.ts";
 
 export interface PiRunProgress {
   lastEntryId: number;
@@ -820,6 +821,18 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
       const outputLimitError = result.status === "done" && !postRunSpendError && result.emptyAtOutputLimit
         ? maxOutputTokensError()
         : null;
+
+      // The run's verify step, after the agent's turns and before the run is terminal: in the same sandbox, with its
+      // own timeout. Not for a cancelled run or one over its spend limit; its result never changes the run's status.
+      const cancelledByCaller = tracker.aborted || (result.status !== "done" && result.reason === "aborted");
+      if (!postRunSpendError && !cancelledByCaller) {
+        // TODO(bash-cap workstream): a verifier longer than the concurrency slot's lease (600 s) is not renewed while
+        // the run settles (engine-billing.ts renewConcurrencySlotIfDue skips a settling tracker).
+        await runVerification(t, tracker).catch((err: unknown) => {
+          console.error(JSON.stringify({ event: "run_verification_failed", runId: tracker.runId, error: err instanceof Error ? err.message : String(err) }));
+        });
+      }
+
       // An outcome the grader could not evaluate fails the run: the answer stood, but no verdict was made.
       const graderError = result.status === "done" && !postRunSpendError && !outputLimitError
         ? readRunOutcome(t.host.ctx.storage.sql, tracker.runId)?.evaluations.at(-1)?.error

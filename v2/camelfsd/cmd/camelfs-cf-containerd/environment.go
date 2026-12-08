@@ -34,6 +34,8 @@ import (
 type envPaths struct {
 	Root     string // tenant-owned prefix
 	Manifest string // root-owned
+	// LayoutRoot is where layout paths are made ("": the container's root; tests use a temporary directory).
+	LayoutRoot string
 }
 
 var defaultEnvPaths = envPaths{Root: "/opt/camelrun/env", Manifest: "/etc/camelrun/env.json"}
@@ -83,6 +85,8 @@ type envSpec struct {
 	System          *envSystemSpec `json:"system,omitempty"`
 	Stage           string         `json:"stage,omitempty"`
 	SystemInstalled bool           `json:"systemInstalled,omitempty"`
+	// Layout: absolute directories every tenant command sees (layout.go); made before the setup steps.
+	Layout *envLayoutSpec `json:"layout,omitempty"`
 }
 
 // envManifest is what a VM restored from the environment's snapshot applies to tenant commands.
@@ -91,6 +95,8 @@ type envManifest struct {
 	Env    map[string]string `json:"env"`
 	// PathPrefix is prepended to the tenant's PATH.
 	PathPrefix []string `json:"pathPrefix"`
+	// Layout is applied by every mount of a VM restored from the snapshot (layout.go).
+	Layout *envLayoutSpec `json:"layout,omitempty"`
 }
 
 var (
@@ -162,6 +168,9 @@ func validateEnvSpec(s *envSpec) error {
 		}
 	}
 	if err := validateSystemSpec(s); err != nil {
+		return err
+	}
+	if err := validateLayout(s.Layout); err != nil {
 		return err
 	}
 	if len(s.Setup) > 50 {
@@ -385,6 +394,12 @@ func (b *envBuilder) install(ctx context.Context, spec envSpec) (*envManifest, i
 			return nil, 0, err
 		}
 	}
+	if spec.Layout != nil {
+		b.setStep("layout")
+		if err := prepareBuildLayout(b.paths.LayoutRoot, spec.Layout, owner); err != nil {
+			return nil, 0, &envError{code: errBuildFailed, msg: err.Error()}
+		}
+	}
 	// No tenant process has run in this container yet, so nothing under the prefix can be a planted link.
 	for _, f := range spec.Files {
 		data, err := base64.StdEncoding.DecodeString(f.Data)
@@ -422,7 +437,7 @@ func (b *envBuilder) install(ctx context.Context, spec envSpec) (*envManifest, i
 	for k, v := range spec.Env {
 		manifestEnv[k] = v
 	}
-	m := &envManifest{EnvKey: spec.EnvKey, Env: manifestEnv, PathPrefix: pathPrefix}
+	m := &envManifest{EnvKey: spec.EnvKey, Env: manifestEnv, PathPrefix: pathPrefix, Layout: spec.Layout}
 	installEnv := map[string]string{
 		"PIP_NO_INPUT": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1",
 		"npm_config_update_notifier": "false", "npm_config_fund": "false", "npm_config_audit": "false",
@@ -564,9 +579,26 @@ func (b *envBuilder) install(ctx context.Context, spec envSpec) (*envManifest, i
 		} else if strings.HasPrefix(c.Cwd, "/workspace/") {
 			dir = filepath.Join(work, strings.TrimPrefix(c.Cwd, "/workspace/"))
 		}
+		if spec.Layout != nil && b.paths.LayoutRoot != "" {
+			for k := range spec.Layout.Paths {
+				if isUnder(c.Cwd, k) {
+					dir = layoutTarget(b.paths.LayoutRoot, c.Cwd)
+				}
+			}
+		}
 		if code, err := run(fmt.Sprintf("setup command %d", i+1), dir, "bash", "--noprofile", "--norc", "-e", "-c", c.Command); err != nil {
 			return nil, code, err
 		}
+	}
+	// tmp-backed layout directories start empty on every VM; workspace-backed ones seed new workspaces (bounded).
+	if dirs := tmpLayoutDirs(b.paths.LayoutRoot, spec.Layout); len(dirs) > 0 {
+		if code, err := run("empty tmp layout paths", home, append(append([]string{"find"}, dirs...), "-mindepth", "1", "-delete")...); err != nil {
+			return nil, code, err
+		}
+	}
+	b.setStep("check layout")
+	if err := checkBuildLayoutSeed(b.paths.LayoutRoot, spec.Layout); err != nil {
+		return nil, 1, err
 	}
 	// After the tenant's commands ran, the prefix may hold links they planted: the cleanup runs as the tenant too.
 	// The scratch workspace goes, and download caches, which only make the snapshot (and every restore) larger.

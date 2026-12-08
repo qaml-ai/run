@@ -332,6 +332,7 @@ class AgentHandle:
         spend_limit_usd: Optional[float] = None,
         actor: Optional[str] = None,
         browser_credentials: Optional[Sequence[Mapping[str, Any]]] = None,
+        verify: Union[str, Mapping[str, Any], None, bool] = None,
         throw_on_error: bool = True,
     ) -> RunRecord:
         """Start a run. With ``wait`` (the default), return once it is no longer queued or running.
@@ -350,6 +351,7 @@ class AgentHandle:
             spend_limit_usd=spend_limit_usd,
             actor=actor,
             browser_credentials=browser_credentials,
+            verify=verify,
         )
         run = cast(RunRecord, self._client._request("POST", f"{self._path}/runs", json=body))
         if wait:
@@ -374,6 +376,7 @@ class AgentHandle:
         spend_limit_usd: Optional[float] = None,
         actor: Optional[str] = None,
         browser_credentials: Optional[Sequence[Mapping[str, Any]]] = None,
+        verify: Union[str, Mapping[str, Any], None, bool] = None,
     ) -> RunRecord:
         """Start a run without waiting (``wait: false``); returns the queued/running record."""
         body = b.run_body(
@@ -387,6 +390,7 @@ class AgentHandle:
             spend_limit_usd=spend_limit_usd,
             actor=actor,
             browser_credentials=browser_credentials,
+            verify=verify,
         )
         return cast(RunRecord, self._client._request("POST", f"{self._path}/runs", json=body))
 
@@ -402,6 +406,7 @@ class AgentHandle:
         spend_limit_usd: Optional[float] = None,
         actor: Optional[str] = None,
         browser_credentials: Optional[Sequence[Mapping[str, Any]]] = None,
+        verify: Union[str, Mapping[str, Any], None, bool] = None,
         throw_on_error: bool = False,
     ) -> "RunStream":
         """Start a run and iterate over its events until it settles.
@@ -421,6 +426,7 @@ class AgentHandle:
             spend_limit_usd=spend_limit_usd,
             actor=actor,
             browser_credentials=browser_credentials,
+            verify=verify,
         )
         return RunStream(self, body, throw_on_error)
 

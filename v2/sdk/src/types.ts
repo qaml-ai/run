@@ -229,6 +229,8 @@ export interface AgentConfig {
    * instance type and idle window).
    */
   sandbox?: (SandboxEnvironment & { instanceType?: SandboxInstanceType | null; idleTimeoutSeconds?: number | null }) | null;
+  /** The default verify step of the agent's runs (see `RunOptions.verify`); `null` clears it. */
+  verify?: RunVerifySpec | string | null;
 }
 /**
  * A workspace VM size (see API_V2.md, `sandbox.instanceType`): `standard-2` (the default: 1 vCPU, 6 GiB, 12 GB),
@@ -237,12 +239,71 @@ export interface AgentConfig {
 export type SandboxInstanceType = "standard-1" | "standard-2" | "standard-3" | "standard-4";
 /** A sandbox environment (see API_V2.md, `sandbox`). */
 export interface SandboxEnvironment {
-  packages?: { pip?: string[]; npm?: string[]; cargo?: string[]; go?: string[] };
+  packages?: { system?: string[]; pip?: string[]; npm?: string[]; cargo?: string[]; go?: string[] };
   setup?: Array<string | { command: string; cwd?: string }>;
   env?: Record<string, string>;
   files?: Array<{ path: string; data: string }>;
   /** Background services every VM starts and supervises (see API_V2.md, `sandbox.services`); not built into the snapshot. */
   services?: SandboxService[];
+  /** Absolute directories every command of the sandbox sees (/app, /logs, ...); see API_V2.md, `sandbox.layout`. */
+  layout?: SandboxLayout;
+  /**
+   * A Dockerfile to translate into packages, setup, env and files (see API_V2.md, `sandbox.dockerfile`). Lines the
+   * sandbox does not reproduce are a 400 unless `dockerfileStrict: false`, which keeps them as `dockerfileUnmapped`.
+   */
+  dockerfile?: string;
+  /** The files COPY and ADD read, context-relative path to UTF-8 text (with `dockerfile`; not stored as such). */
+  buildContext?: Record<string, string>;
+  dockerfileStrict?: boolean;
+  /** Output only: the Dockerfile lines accepted with `dockerfileStrict: false`. */
+  dockerfileUnmapped?: DockerfileUnmapped[];
+}
+/** `workspace`: a workspace directory, committed; `env`: the environment snapshot's; `tmp`: empty on every VM start. */
+export interface SandboxLayoutPath {
+  source: "workspace" | "env" | "tmp";
+  /** workspace: the workspace-relative directory (default: the layout path without its leading '/'). */
+  path?: string;
+}
+export interface SandboxLayout {
+  paths: Record<string, SandboxLayoutPath | SandboxLayoutPath["source"]>;
+  /** Where the sandbox's shell starts (a layout path or inside one); default /workspace. */
+  workdir?: string;
+}
+export interface DockerfileUnmapped {
+  line: number;
+  instruction: string;
+  reason: string;
+}
+/** `POST /v2/sandbox/dockerfile`: a Dockerfile's translation, nothing stored. */
+export interface DockerfileTranslation {
+  sandbox: SandboxEnvironment | null;
+  unmapped: DockerfileUnmapped[];
+  ignored: Array<{ line: number; instruction: string; args: string }>;
+  base: { ref: string; image: string; tag: string; digest?: string; family: string };
+  suggestedLayout: SandboxLayout | null;
+}
+/** A run's verify step (see API_V2.md, "Verify step"). */
+export interface RunVerifySpec {
+  command: string;
+  /** 1 to 1170 (default 600). */
+  timeoutSeconds?: number;
+  env?: Record<string, string>;
+  cwd?: string;
+}
+export interface RunVerification {
+  status: "running" | "passed" | "failed" | "timed_out" | "error";
+  command: string;
+  startedAt: number;
+  durationMs?: number;
+  exitCode?: number;
+  stdout?: string;
+  stderr?: string;
+  stdoutBytes?: number;
+  stderrBytes?: number;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
+  error?: { code: string; message: string };
+
 }
 /** A long-running process the sandbox starts with every VM (a database, a cache, an app server). */
 export interface SandboxService {
@@ -375,6 +436,8 @@ export interface AgentDeleteOptions {
 }
 
 export interface AgentSummary {
+  /** The default verify step of the agent's runs, when set. */
+  verify?: RunVerifySpec;
   /** The model the agent runs on now; `model` is `camelrun/default` for one that follows the account default. */
   effectiveModel?: string;
   /** Its model key set, if any. */
@@ -439,6 +502,8 @@ export interface RunOptions {
   supersedeInputs?: boolean;
   /** Short-lived browser tokens for this run's browser sessions, each for one exact origin; never stored past the run. */
   browserCredentials?: RunBrowserCredential[];
+  /** A command run in the sandbox after the agent's turns, recorded as `verification`; `null` skips the agent's default. */
+  verify?: RunVerifySpec | string | null;
   throwOnError?: boolean;
   signal?: AbortSignal;
 }
@@ -528,6 +593,9 @@ export interface RunRecord<TOutput = unknown> {
   output: TOutput | null;
   /** Present when the run had an `outputSchema`: how the final answer fared against it. */
   outputGrade?: OutputGrade;
+  /** The run's verify step and, once it ran, its result. */
+  verify?: RunVerifySpec;
+  verification?: RunVerification;
   batchedInto: string | null;
   inputs: HumanInput[];
   toolCalls: RunToolCall[];

@@ -21,6 +21,8 @@
 import { createHash } from "node:crypto";
 import { ApiError } from "../types.ts";
 import { isDenylist, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
+import { DOCKERFILE_CONTEXT_DIR, dockerfileToSandbox, type DockerfileUnmapped } from "./sandbox-dockerfile.ts";
+import { normalizeSandboxLayout, type SandboxLayout } from "./sandbox-layout.ts";
 
 export const PACKAGE_KINDS = ["pip", "npm", "cargo", "go", "gem"] as const;
 export type PackageKind = (typeof PACKAGE_KINDS)[number];
@@ -77,6 +79,58 @@ export interface SandboxEnvironment {
   files?: SandboxFile[];
   /** Background services started with every VM (not built into the snapshot). */
   services?: SandboxService[];
+  /** Absolute directories every command sees (/app, /logs, ...): lib/sandbox-layout.ts. */
+  layout?: SandboxLayout;
+  /**
+   * The Dockerfile this environment was translated from (kept, and part of the environment's key). packages, setup,
+   * env and files are its translation (lib/sandbox-dockerfile.ts dockerfileToSandbox).
+   */
+  dockerfile?: string;
+  /** false: the Dockerfile's unmapped lines were accepted (`dockerfileUnmapped`); absent: they are refused (400). */
+  dockerfileStrict?: false;
+  /** Output only: the Dockerfile lines the sandbox does not reproduce, accepted with `dockerfileStrict: false`. */
+  dockerfileUnmapped?: DockerfileUnmapped[];
+}
+
+/** A Dockerfile's size limit (`sandbox.dockerfile`, `POST /v2/sandbox/dockerfile`). */
+export const MAX_DOCKERFILE_BYTES = 256 * 1024;
+
+/** `buildContext`: context-relative path to UTF-8 text (the files COPY and ADD read). */
+export function normalizeBuildContext(raw: unknown, field: string): Record<string, string> {
+  if (raw === null || raw === undefined) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) throw invalid(`\`${field}\` must be an object of path to file text`);
+  const out: Record<string, string> = {};
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > MAX_BUILD_FILES) throw invalid(`\`${field}\` holds at most ${MAX_BUILD_FILES} files`);
+  for (const [k, v] of entries) {
+    const clean = k.replace(/^\.\/+/, "");
+    if (!clean || clean.startsWith("/") || clean.split("/").some((s) => s === "" || s === "." || s === "..") || clean.includes("\0")) {
+      throw invalid(`\`${field}\`: '${k.slice(0, 100)}' must be a relative path inside the build context`);
+    }
+    if (typeof v !== "string") throw invalid(`\`${field}.${clean.slice(0, 100)}\` must be the file's text (UTF-8)`);
+    out[clean] = v;
+  }
+  return out;
+}
+
+/** The build context a stored translation carries in `files` (a GET's sandbox sent back unchanged). */
+function contextFromFiles(files: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!Array.isArray(files)) return out;
+  for (const f of files) {
+    const { path, data } = (f ?? {}) as Record<string, unknown>;
+    if (typeof path !== "string" || typeof data !== "string" || !path.startsWith(DOCKERFILE_CONTEXT_DIR + "/")) continue;
+    try {
+      out[path.slice(DOCKERFILE_CONTEXT_DIR.length + 1)] = new TextDecoder().decode(Uint8Array.from(atob(data), (c) => c.charCodeAt(0)));
+    } catch {
+      // Not base64: the plain validation below reports it.
+    }
+  }
+  return out;
+}
+
+export function formatUnmapped(unmapped: readonly DockerfileUnmapped[]): string {
+  return unmapped.slice(0, 20).map((u) => `line ${u.line} ${u.instruction}: ${u.reason}`).join("; ") + (unmapped.length > 20 ? `; and ${unmapped.length - 20} more` : "");
 }
 
 export const MAX_PACKAGES = 500;
@@ -182,8 +236,81 @@ export function normalizeSandboxEnvironment(raw: unknown, field = "sandbox"): Sa
   }
   const r = raw as Record<string, unknown>;
   for (const k of Object.keys(r)) {
-    if (!["packages", "setup", "env", "files", "services"].includes(k)) throw invalid(`\`${field}.${k}\` is not a sandbox field`);
+    if (!["packages", "setup", "env", "files", "layout", "dockerfile", "dockerfileStrict", "dockerfileUnmapped", "buildContext", "services"].includes(k)) {
+      throw invalid(`\`${field}.${k}\` is not a sandbox field`);
+    }
   }
+  const layout = normalizeSandboxLayout(r.layout, `${field}.layout`);
+  // Services run on every VM and are not built (sandboxBuildSpec leaves them out of the environment's key).
+  const services = r.services !== undefined && r.services !== null ? normalizeServices(r.services, `${field}.services`) : [];
+  if (r.dockerfile !== undefined && r.dockerfile !== null) {
+    const out = normalizeDockerfileEnvironment(r, layout, field);
+    if (services.length) out.services = services;
+    return checkSandboxSize(out, field);
+  }
+  if (r.buildContext !== undefined && r.buildContext !== null) throw invalid(`\`${field}.buildContext\` goes with \`${field}.dockerfile\``);
+  if (r.dockerfileStrict !== undefined && r.dockerfileStrict !== null) throw invalid(`\`${field}.dockerfileStrict\` goes with \`${field}.dockerfile\``);
+  const out = normalizePlainEnvironment(r, field);
+  if (layout) out.layout = layout;
+  if (services.length) out.services = services;
+  checkSandboxSize(out, field);
+  return Object.keys(out).length ? out : null;
+}
+
+function checkSandboxSize(out: SandboxEnvironment, field: string): SandboxEnvironment {
+  if (new TextEncoder().encode(JSON.stringify(out)).length > MAX_SANDBOX_JSON_BYTES) {
+    throw invalid(`\`${field}\` is larger than ${MAX_SANDBOX_JSON_BYTES} bytes as JSON`);
+  }
+  return out;
+}
+
+/**
+ * `sandbox.dockerfile`: the Dockerfile is translated here (packages, setup, env, files), and the stored environment
+ * is that translation plus the Dockerfile itself. `env` given beside it wins over the Dockerfile's ENV; `packages`,
+ * `setup` and `files` beside it must be its translation (a GET's sandbox sent back), never something else, so the
+ * Dockerfile stays the one source. Lines the sandbox does not reproduce are a 400 listing them, unless
+ * `dockerfileStrict: false` accepts them (stored and returned as `dockerfileUnmapped`).
+ */
+function normalizeDockerfileEnvironment(r: Record<string, unknown>, layout: SandboxLayout | null, field: string): SandboxEnvironment {
+  const text = r.dockerfile;
+  if (typeof text !== "string" || !text.trim() || new TextEncoder().encode(text).length > MAX_DOCKERFILE_BYTES || text.includes("\0")) {
+    throw invalid(`\`${field}.dockerfile\` must be the Dockerfile's text, at most ${MAX_DOCKERFILE_BYTES} bytes`);
+  }
+  if (r.dockerfileStrict !== undefined && r.dockerfileStrict !== null && typeof r.dockerfileStrict !== "boolean") {
+    throw invalid(`\`${field}.dockerfileStrict\` must be a boolean`);
+  }
+  const strict = r.dockerfileStrict !== false;
+  const context = r.buildContext !== undefined && r.buildContext !== null
+    ? normalizeBuildContext(r.buildContext, `${field}.buildContext`)
+    : contextFromFiles(r.files);
+  const t = dockerfileToSandbox(text, { buildContext: context, layoutPaths: layout ? Object.keys(layout.paths) : [] });
+  if (strict && t.unmapped.length) {
+    throw new ApiError(
+      400,
+      "dockerfile_unmapped",
+      `\`${field}.dockerfile\` has ${t.unmapped.length} line(s) the sandbox does not reproduce: ${formatUnmapped(t.unmapped)}. ` +
+        `Fix them, or send \`${field}.dockerfileStrict: false\` to accept them (POST /v2/sandbox/dockerfile shows the translation)`,
+    );
+  }
+  const env = { ...t.sandbox.env, ...((r.env && typeof r.env === "object" && !Array.isArray(r.env)) ? r.env as Record<string, unknown> : {}) };
+  if (r.env !== undefined && r.env !== null && (typeof r.env !== "object" || Array.isArray(r.env))) throw invalid(`\`${field}.env\` must be an object of variables`);
+  const translated = normalizePlainEnvironment({ ...t.sandbox, env }, field);
+  // packages, setup and files beside the Dockerfile: only its own translation (a round trip), compared normalized.
+  for (const k of ["packages", "setup", "files"] as const) {
+    if (r[k] === undefined || r[k] === null) continue;
+    const given = normalizePlainEnvironment({ [k]: r[k] }, field)[k];
+    if (canonical(given ?? null) !== canonical(translated[k] ?? null)) {
+      throw invalid(`\`${field}.${k}\` beside \`${field}.dockerfile\`: set it in the Dockerfile (the stored ${k} are the Dockerfile's translation)`);
+    }
+  }
+  const out: SandboxEnvironment = { ...translated, ...(layout ? { layout } : {}), dockerfile: text };
+  if (!strict) out.dockerfileStrict = false;
+  if (t.unmapped.length) out.dockerfileUnmapped = t.unmapped;
+  return out;
+}
+
+/** packages, setup, env and files of a sandbox definition (the fields a build installs). */
+function normalizePlainEnvironment(r: Record<string, unknown>, field: string): SandboxEnvironment {
   const out: SandboxEnvironment = {};
   if (r.packages !== undefined && r.packages !== null) {
     if (typeof r.packages !== "object" || Array.isArray(r.packages)) {
@@ -267,14 +394,7 @@ export function normalizeSandboxEnvironment(raw: unknown, field = "sandbox"): Sa
     if (total > MAX_BUILD_FILES_BYTES) throw invalid(`\`${field}.files\` hold at most ${MAX_BUILD_FILES_BYTES} bytes of base64`);
     if (files.length) out.files = files;
   }
-  if (r.services !== undefined && r.services !== null) {
-    const services = normalizeServices(r.services, `${field}.services`);
-    if (services.length) out.services = services;
-  }
-  if (new TextEncoder().encode(JSON.stringify(out)).length > MAX_SANDBOX_JSON_BYTES) {
-    throw invalid(`\`${field}\` is larger than ${MAX_SANDBOX_JSON_BYTES} bytes as JSON`);
-  }
-  return Object.keys(out).length ? out : null;
+  return out;
 }
 
 function normalizeCommand(v: unknown, field: string): string {

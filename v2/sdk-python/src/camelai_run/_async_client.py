@@ -333,6 +333,7 @@ class AsyncAgentHandle:
         spend_limit_usd: Optional[float] = None,
         actor: Optional[str] = None,
         browser_credentials: Optional[Sequence[Mapping[str, Any]]] = None,
+        verify: Union[str, Mapping[str, Any], None, bool] = None,
         throw_on_error: bool = True,
     ) -> RunRecord:
         """Start a run. With ``wait`` (the default), return once it is no longer queued or running.
@@ -351,6 +352,7 @@ class AsyncAgentHandle:
             spend_limit_usd=spend_limit_usd,
             actor=actor,
             browser_credentials=browser_credentials,
+            verify=verify,
         )
         run = cast(RunRecord, await self._client._request("POST", f"{self._path}/runs", json=body))
         if wait:
@@ -375,6 +377,7 @@ class AsyncAgentHandle:
         spend_limit_usd: Optional[float] = None,
         actor: Optional[str] = None,
         browser_credentials: Optional[Sequence[Mapping[str, Any]]] = None,
+        verify: Union[str, Mapping[str, Any], None, bool] = None,
     ) -> RunRecord:
         """Start a run without waiting (``wait: false``); returns the queued/running record."""
         body = b.run_body(
@@ -388,6 +391,7 @@ class AsyncAgentHandle:
             spend_limit_usd=spend_limit_usd,
             actor=actor,
             browser_credentials=browser_credentials,
+            verify=verify,
         )
         return cast(RunRecord, await self._client._request("POST", f"{self._path}/runs", json=body))
 
@@ -403,6 +407,7 @@ class AsyncAgentHandle:
         spend_limit_usd: Optional[float] = None,
         actor: Optional[str] = None,
         browser_credentials: Optional[Sequence[Mapping[str, Any]]] = None,
+        verify: Union[str, Mapping[str, Any], None, bool] = None,
         throw_on_error: bool = False,
     ) -> "AsyncRunStream":
         """Start a run and iterate over its events until it settles.
@@ -422,6 +427,7 @@ class AsyncAgentHandle:
             spend_limit_usd=spend_limit_usd,
             actor=actor,
             browser_credentials=browser_credentials,
+            verify=verify,
         )
         return AsyncRunStream(self, body, throw_on_error)
 

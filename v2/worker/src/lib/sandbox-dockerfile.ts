@@ -414,3 +414,156 @@ export function sandboxFromTranslation(t: DockerfileTranslation): {
     env,
   };
 }
+
+/** One Dockerfile line the sandbox cannot reproduce as written: the API's `unmapped` entries. */
+export interface DockerfileUnmapped {
+  line: number;
+  instruction: string;
+  reason: string;
+}
+
+/** The sandbox definition of a Dockerfile (before normalizeSandboxEnvironment) and what of it does not map. */
+export interface DockerfileSandbox {
+  sandbox: {
+    packages: { system?: string[]; pip?: string[]; npm?: string[] };
+    setup: { command: string; cwd?: string }[];
+    env: Record<string, string>;
+    files: { path: string; data: string }[];
+  };
+  unmapped: DockerfileUnmapped[];
+  ignored: { line: number; instruction: string; args: string }[];
+  base: DockerfileTranslation["base"];
+  /** The layout the Dockerfile's directories suggest (WORKDIR, COPY destinations, `mkdir`), workspace-backed. */
+  suggestedLayout: { paths: Record<string, { source: "workspace" }>; workdir?: string } | null;
+}
+
+/** Where COPY'd build-context files go in the build's scratch workspace (`sandbox.files`). */
+export const DOCKERFILE_CONTEXT_DIR = ".dockerfile-context";
+
+/** Names the sandbox sets itself (lib/sandbox-env.ts RESERVED_ENV_NAMES, CAMELFS_*): kept out of `env`. */
+const RESERVED_ENV = /^(PATH|HOME|USER|LOGNAME|LANG|PWD|SHELL|CAMELRUN_ENV|NODE_PATH|VIRTUAL_ENV|CARGO_HOME|RUSTUP_HOME|GOPATH|GOBIN|GOTOOLCHAIN|GEM_HOME|GEM_PATH)$|^CAMELFS_/;
+
+/** Programs a setup step (uid 1000, no root, no_new_privs) cannot run as the Dockerfile meant them. */
+const NEEDS_ROOT = /(^|[\s;&|(])(apt-get|apt|apk|yum|dnf|microdnf|zypper|useradd|adduser|groupadd|addgroup|usermod|chown\s+(-\S+\s+)*root|sudo|su)(\s|$)/;
+
+function shQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function base64Utf8(s: string): string {
+  const bytes = new TextEncoder().encode(s);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+function underAny(p: string, dirs: readonly string[]): boolean {
+  return dirs.some((d) => p === d || p.startsWith(d.endsWith("/") ? d : d + "/"));
+}
+
+/**
+ * Translates a Dockerfile into a sandbox definition (`AgentConfig.sandbox`): packages, ordered setup steps (RUN and
+ * COPY in Dockerfile order), env and the COPY'd build-context files. `layoutPaths` are the sandbox's layout paths:
+ * a step whose WORKDIR is one of them (or below) keeps it; any other WORKDIR outside /workspace is reported, since
+ * the step then runs in the build's scratch directory. `buildContext` maps context-relative paths to UTF-8 text.
+ */
+export function dockerfileToSandbox(text: string, opts: { buildContext?: Record<string, string>; layoutPaths?: readonly string[] } = {}): DockerfileSandbox {
+  const t = translateDockerfile(text);
+  const layout = opts.layoutPaths ?? [];
+  const ctx = opts.buildContext ?? {};
+  const unmapped: DockerfileUnmapped[] = t.unsupported.map((u) => ({ ...u }));
+  const add = (line: number, instruction: string, reason: string) => {
+    if (!unmapped.some((u) => u.line === line && u.reason === reason)) unmapped.push({ line, instruction, reason });
+  };
+  const ins = parseDockerfile(text);
+  const fromLine = ins.find((i) => i.op === "FROM")?.line ?? 1;
+  if (!ins.some((i) => i.op === "FROM")) add(1, "FROM", "no FROM line: not a Dockerfile");
+  if (["alpine", "fedora", "conda", "cuda", "gpu-ml"].includes(t.base.family)) {
+    add(fromLine, "FROM", `base image ${t.base.ref} (${t.base.family}): the sandbox is one Debian 13 image without GPUs; its packages and tools differ`);
+  }
+  // ENV of a name the sandbox sets itself (PATH, HOME, ...) has no effect.
+  let stage = 0;
+  for (const i of ins) {
+    if (i.op === "FROM") stage++;
+    if (stage !== 1 || i.op !== "ENV") continue;
+    for (const [k] of envPairs(i.args)) {
+      if (RESERVED_ENV.test(k)) add(i.line, "ENV", `ENV ${k}: the sandbox sets ${k} itself (the environment's directories come first on PATH)`);
+    }
+  }
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(t.env)) if (!RESERVED_ENV.test(k)) env[k] = v;
+
+  type Step = { line: number; command: string; cwd?: string };
+  const steps: Step[] = [];
+  for (const s of t.setup) {
+    let cwd: string | undefined;
+    if (s.cwd === "/workspace" || s.cwd.startsWith("/workspace/") || underAny(s.cwd, layout)) cwd = s.cwd;
+    else if (s.cwd !== "/") {
+      add(s.line, "RUN", `runs in WORKDIR ${s.cwd}, which is not a sandbox layout path: add it to \`sandbox.layout.paths\`, or the step runs in the build's scratch directory`);
+    }
+    const m = NEEDS_ROOT.exec(s.command);
+    if (m) add(s.line, "RUN", `runs ${m[2]!.split(/\s/)[0]}, which needs root: setup steps run as the sandbox user (uid 1000); Debian packages go in \`packages.system\``);
+    // ARG values and ENV values of the time (a later ENV does not apply to an earlier step), as Docker gives them.
+    const exports = Object.entries(s.env).filter(([k, v]) => !RESERVED_ENV.test(k) && env[k] !== v);
+    const prefix = exports.map(([k, v]) => `export ${k}=${shQuote(v)}; `).join("");
+    steps.push({ line: s.line, command: prefix + s.command, ...(cwd && cwd !== "/workspace" ? { cwd } : {}) });
+  }
+  const files: { path: string; data: string }[] = [];
+  const ctxPaths = Object.keys(ctx);
+  for (const c of t.copies) {
+    if (c.srcs.some((s) => /[*?[]/.test(s))) {
+      add(c.line, c.op, "a wildcard source: list the files");
+      continue;
+    }
+    const cmds: string[] = [];
+    let missing = "";
+    const dest = c.destAbs;
+    const many = c.srcs.length > 1 || dest.endsWith("/");
+    for (const raw of c.srcs) {
+      const src = raw.replace(/^\.\/+/, "").replace(/\/+$/, "");
+      const isRoot = src === "" || src === ".";
+      const dirEntries = ctxPaths.filter((p) => isRoot || p.startsWith(src + "/"));
+      if (!isRoot && Object.hasOwn(ctx, src)) {
+        files.push({ path: `${DOCKERFILE_CONTEXT_DIR}/${src}`, data: base64Utf8(ctx[src]!) });
+        const d = dest.replace(/\/$/, "");
+        cmds.push(many ? `mkdir -p ${shQuote(d)} && cp -a ${shQuote(`${DOCKERFILE_CONTEXT_DIR}/${src}`)} ${shQuote(d + "/")}` : `mkdir -p "$(dirname ${shQuote(d)})" && cp -a ${shQuote(`${DOCKERFILE_CONTEXT_DIR}/${src}`)} ${shQuote(d)}`);
+      } else if (dirEntries.length) {
+        for (const p of dirEntries) {
+          if (!files.some((f) => f.path === `${DOCKERFILE_CONTEXT_DIR}/${p}`)) files.push({ path: `${DOCKERFILE_CONTEXT_DIR}/${p}`, data: base64Utf8(ctx[p]!) });
+        }
+        const d = dest.replace(/\/$/, "") || "/";
+        cmds.push(`mkdir -p ${shQuote(d)} && cp -a ${shQuote(isRoot ? `${DOCKERFILE_CONTEXT_DIR}/.` : `${DOCKERFILE_CONTEXT_DIR}/${src}/.`)} ${shQuote(d === "/" ? "/" : d + "/")}`);
+      } else {
+        missing = raw;
+        break;
+      }
+    }
+    if (missing) {
+      add(c.line, c.op, `${c.op} ${missing}: not in \`buildContext\` (pass the file's text there, or write it to the agent's repository)`);
+      continue;
+    }
+    if (!(dest.startsWith("/workspace/") || dest === "/workspace" || underAny(dest.replace(/\/$/, ""), layout))) {
+      add(c.line, c.op, `${c.op} to ${dest}: not a sandbox layout path or /workspace, so the build cannot write there (add it to \`sandbox.layout.paths\`)`);
+    }
+    // COPY runs from the build's scratch workspace, where `files` are.
+    steps.push({ line: c.line, command: cmds.join(" && ") });
+  }
+  steps.sort((a, b) => a.line - b.line);
+  const packages: DockerfileSandbox["sandbox"]["packages"] = {};
+  if (t.packages.system.length) packages.system = t.packages.system;
+  if (t.packages.pip.length) packages.pip = t.packages.pip;
+  if (t.packages.npm.length) packages.npm = t.packages.npm;
+  // The suggested layout: the top-level directories the Dockerfile makes, outside system trees, workspace-backed.
+  const tops = [...new Set(t.dirs.filter((d) => !d.startsWith("/workspace")).map((d) => "/" + d.split("/")[1]!))].sort();
+  const suggestedLayout = tops.length
+    ? { paths: Object.fromEntries(tops.slice(0, 16).map((p) => [p, { source: "workspace" as const }])), ...(t.workdir !== "/" && underAny(t.workdir, tops) ? { workdir: t.workdir } : {}) }
+    : null;
+  unmapped.sort((a, b) => a.line - b.line);
+  return {
+    sandbox: { packages, setup: steps.map(({ command, cwd }) => ({ command, ...(cwd ? { cwd } : {}) })), env, files },
+    unmapped,
+    ignored: t.ignored,
+    base: t.base,
+    suggestedLayout,
+  };
+}
