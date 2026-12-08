@@ -125,6 +125,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
         {"path": "cr/hook.sh", "data": b64((ASSETS / "hook.sh").read_bytes())},
     ]
     setup: list[dict] = []
+    py_ctx: dict[bool, bool] = {}   # is_verifier -> that Dockerfile's global python is a venv created here
+    seeded: set[str] = set()   # task directories a COPY has put files in so far
 
     def redirect(cmd: str, venv: str) -> str:
         # Python environments at /usr/local (system) or /opt/<venv>: /usr/local is not writable, so it becomes a static
@@ -133,6 +135,22 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
         if re.search(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(?=\s|$)", cmd):
             cmd = re.sub(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(?=\s|$)", f"UV_PROJECT_ENVIRONMENT={venv}", cmd)
         return cmd
+
+    def step_exports(stepenv: dict, venv: str | None = None) -> str:
+        out = f"export PATH={venv}/bin:$PATH; " if venv else ""
+        for k, v in stepenv.items():
+            if k == "PATH":
+                parts = [x for x in v.split(":") if x and x not in SYSTEM_PATH]
+                if parts:
+                    out += f"export PATH={shlex.quote(':'.join(parts))}:$PATH; "
+            elif k in RESERVED:
+                out += f"export {k}={shlex.quote(v)}; "
+        return out
+
+    def pyv_for(is_verifier: bool) -> str | None:
+        if not py_ctx.get(is_verifier):
+            return None
+        return VERIFIER_VENV if is_verifier else AGENT_VENV
 
     def handle(tr_: dict, label: str, is_verifier: bool) -> None:
         items = [("copy", c["line"], c) for c in tr_["copies"]] + [("run", s["line"], s) for s in tr_["setup"]]
@@ -151,6 +169,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
                         if is_verifier and under(d, ["/tests"]):
                             continue  # tests/ is uploaded when the verifier runs
                         if under(d, task_dirs):
+                            seeded.add(os.path.dirname(d.rstrip("/")) or "/")
                             plan.seeds.append({"path": ".root" + d, "base64": b64(f.read_bytes()), "mode": mode_of(f)})
                         elif d.startswith("/tmp/") or d.startswith("/opt/"):
                             if d.startswith("/opt/"):
@@ -172,13 +191,13 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
                     plan.notes.append(f"{label} L{it['line']}: uv installer skipped (the sandbox image has uv)")
                     continue
                 cmd = redirect(cmd, VERIFIER_VENV if is_verifier else AGENT_VENV)
-                for m in re.finditer(r"(?<![\w/.-])(/opt/[A-Za-z0-9_.-]+)", cmd):
+                for m in re.finditer(r"(?<![\w/.-])(/opt/[A-Za-z0-9_.-]+)", cmd + " " + " ".join(it["env"].values())):
                     if m.group(1) != "/opt/camelrun" and m.group(1) not in static_dirs:
                         static_dirs.append(m.group(1))
-                if under(it["cwd"], [d for d in task_dirs if d not in ("/root", "/tmp")]) or any(re.search(rf"(^|\s|=|>){re.escape(d)}(/|\s|$)", cmd) for d in task_dirs if d not in ("/root", "/tmp")):
-                    plan.bootstrap.append({"command": cmd, "cwd": it["cwd"]})
+                if under(it["cwd"], [d for d in seeded if d not in ("/root", "/tmp", "/")]) or any(re.search(rf"(^|\s|=|>){re.escape(d)}(/|\s|$)", cmd) for d in task_dirs if d not in ("/root", "/tmp")):
+                    plan.bootstrap.append({"command": f'export PATH="$CR_BASE_PATH"; unset VIRTUAL_ENV; {step_exports(it["env"], pyv_for(is_verifier))}{cmd}', "cwd": it["cwd"]})
                 else:
-                    setup.append({"command": cmd, "cwd": None})
+                    setup.append({"command": step_exports(it["env"], pyv_for(is_verifier)) + cmd, "cwd": None})
 
     # The image's global python (`python`, `pip`, `uv pip install --system`): a venv in a static directory, first on
     # PATH, on the Python version the base image has (uv downloads that Python into a static directory too). The agent's
@@ -194,6 +213,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
 
     env.update({"UV_PYTHON_INSTALL_DIR": "/opt/cr-uv-python", "UV_CACHE_DIR": "/tmp/cr-uv-cache", "PIP_CACHE_DIR": "/tmp/cr-pip-cache", "PIP_BREAK_SYSTEM_PACKAGES": "1", "UV_BREAK_SYSTEM_PACKAGES": "1"})
     agent_py = ensure_py(tr, AGENT_VENV)
+    py_ctx[False] = agent_py
     handle(tr, "env", False)
     if agent_py:
         setup.append({"command": f"uv pip install --python {AGENT_VENV}/bin/python pip -q", "cwd": None})  # `uv sync` removes the seeded pip
@@ -203,6 +223,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
         system += [p for p in vt["packages"]["system"] if p not in system]
         pip += [p for p in vt["packages"]["pip"] if p not in pip]
         verifier_py = ensure_py(vt, VERIFIER_VENV)
+        py_ctx[True] = verifier_py
         if verifier_py:
             verifier_path.append(f"{VERIFIER_VENV}/bin")
         handle(vt, "tests", True)
@@ -250,10 +271,11 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
     for st in plan.bootstrap:
         st["command"] = unmount_safe(st["command"])
     files.append({"path": "cr/agent.sh", "data": b64("".join(f"export {k}={shlex.quote(v)}\n" for k, v in agent_exports.items()).encode())})
+    setup.insert(0, {"command": "mkdir -p /opt/camelrun/env/bin && printf '#!/bin/sh\\nexec uv tool uvx \"$@\"\\n' > /opt/camelrun/env/bin/uvx && chmod +x /opt/camelrun/env/bin/uvx", "cwd": None})  # `COPY --from=uv /uv /uvx`: the image has uv only
     assets = ("install -D -m644 cr/agent.sh /opt/camelrun/env/cr/agent.sh && install -D -m755 cr/cr-enter.sh /opt/camelrun/env/cr/cr-enter.sh && install -D -m644 cr/hook.sh /opt/camelrun/env/cr/hook.sh")
     env.update({"BASH_ENV": "/opt/camelrun/env/cr/hook.sh", "CR_LAYOUT": " ".join(task_dirs), "CR_STATIC": " ".join(static_dirs), "CR_PATH": ":".join(path_prefix)})
     packages = {k: v for k, v in {"system": system, "pip": pip, "npm": npm}.items() if v}
-    plan.sandbox = {"packages": packages, "setup": [{"command": assets}] + [s if s.get("cwd") is None else s for s in setup], "env": env, "files": files, "instanceType": plan.instance}
+    plan.sandbox = {"packages": packages, "setup": [{"command": assets}] + setup + [{"command": "touch /opt/camelrun/env/cr/ready", "cwd": None}], "env": env, "files": files, "instanceType": plan.instance}
     for s in plan.sandbox["setup"]:
         if s.get("cwd") is None:
             s.pop("cwd", None)
@@ -298,13 +320,35 @@ def workflow(key: str, code: str, timeout: int = 1500) -> dict:
     raise TimeoutError("workflow did not finish")
 
 
-def bash(key: str, command: str, timeout_s: int = 1170, cwd: str | None = None) -> dict:
-    opts = {"timeoutSeconds": min(timeout_s, 1170)}
-    if cwd:
-        opts["cwd"] = cwd
-    r = workflow(key, f"const r = await wf.bash({json.dumps(command)}, {json.dumps(opts)}); return r;", timeout_s + 120)
+def _bash_short(key: str, command: str, timeout_s: int) -> dict:
+    r = workflow(key, f"const r = await wf.bash({json.dumps(command)}, {json.dumps({'timeoutSeconds': timeout_s})}); return r;", timeout_s + 60)
     res = r.get("result") or {}
     return {"status": r.get("status"), "error": r.get("error"), "exitCode": res.get("exitCode"), "stdout": res.get("stdout", ""), "stderr": res.get("stderr", "")}
+
+
+def bash(key: str, command: str, timeout_s: int = 1170) -> dict:
+    """Runs a command in the agent's sandbox. A workflow step is cut at 120 s by the platform whatever `timeoutSeconds`
+    says (measured), so anything longer runs detached in the VM and is polled with short calls (which also keep the VM
+    from idling out)."""
+    if timeout_s <= 90:
+        return _bash_short(key, command, timeout_s)
+    job = f"/tmp/cr-job-{int(time.time() * 1000) % 10**9}"
+    start = (f"mkdir -p {job} && echo {b64(command.encode())} | base64 -d > {job}/cmd.sh && "
+             f"(setsid nohup bash -c 'bash {job}/cmd.sh > {job}/out 2>&1; echo $? > {job}/exit' > /dev/null 2>&1 < /dev/null &) ; echo started")
+    r = _bash_short(key, start, 60)
+    if r["exitCode"] != 0:
+        return r
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        time.sleep(8)
+        p = _bash_short(key, f"cat {job}/exit 2>/dev/null && echo @@ && cat {job}/out", 60)
+        if p["exitCode"] == 0 and p["stdout"].strip():
+            code, _, out = p["stdout"].partition("@@\n")
+            return {"status": "completed", "error": None, "exitCode": int(code.strip() or 1), "stdout": out, "stderr": ""}
+        if p["status"] == "failed" and not p["stdout"]:
+            continue
+    _bash_short(key, f"pkill -f {job}/cmd.sh || true", 30)
+    return {"status": "failed", "error": {"code": "timeout", "message": f"command exceeded {timeout_s}s"}, "exitCode": None, "stdout": "", "stderr": ""}
 
 
 def seed_repo(repo_id: str, puts: list[dict], holder: str | None = None, batch_bytes: int = 6_000_000) -> None:

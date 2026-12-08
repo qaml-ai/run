@@ -42,8 +42,13 @@ for D in $CR_LAYOUT; do
   mkdir -p "$CR_STATE$D" "$NR$D"
   mount --bind "$CR_STATE$D" "$NR$D"
 done
-[ -f /opt/camelrun/env/cr/agent.sh ] && . /opt/camelrun/env/cr/agent.sh
-[ -n "$CR_PATH" ] && export PATH="$CR_PATH:$PATH"
+export CR_BASE_PATH="$PATH"
+# The image's ENV (PATH, VIRTUAL_ENV, ...) applies once the environment is built; build steps and bootstrap steps get
+# the ENV in effect at their own Dockerfile line instead (the bridge exports it per step).
+if [ -f /opt/camelrun/env/cr/ready ]; then
+  [ -f /opt/camelrun/env/cr/agent.sh ] && . /opt/camelrun/env/cr/agent.sh
+  [ -n "$CR_PATH" ] && export PATH="$CR_PATH:$PATH"
+fi
 export CR_ENTERED=1 HOME=/root
 mkdir -p "$NR/root" 2>/dev/null || true
 exec /usr/sbin/chroot "$NR" "$@"
