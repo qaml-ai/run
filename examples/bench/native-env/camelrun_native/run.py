@@ -173,9 +173,8 @@ def main() -> int:
             result["verifier"] = {"status": vr.get("status"), "exit": vr.get("exitCode"), "durationMs": vr.get("durationMs"), "error": vr.get("error"),
                                   "tail": ((vr.get("stdout") or "") + (vr.get("stderr") or ""))[-1800:]}
         result["verifier"]["reward"] = bridge.read_reward(repo_id)
+        # like Harbor, still graded after an agent timeout; `wall_timeout: true` stays as a separate flag
         result["outcome"] = "pass" if result["verifier"]["reward"].get("reward") == 1.0 else "fail"
-        if result.get("wall_timeout"):
-            result["outcome"] = "wall_timeout"
         result["timing_s"] = {"translate": plan.translate_s, "env_build": round(t_env - t0, 1), "bootstrap": round(t_boot - t_env, 1), "total": round(time.time() - t0, 1)}
         return finish(result, plan, 0)
     except Exception as e:  # noqa: BLE001  -- recorded, not lost (atrx-vep-crispr: a 502 mid-verifier)
