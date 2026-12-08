@@ -237,7 +237,7 @@ describe("example configs (wrangler.example.jsonc) match production", () => {
       // `migrations`. It is compared with production as one script: both transfers' f1 configs combined
       // (scripts/do-split-configs.mjs), and by its classes, not their declaration.
       const split = production === "worker/wrangler.production.jsonc";
-      const prod = split
+      const combined = split
         ? stepConfig(
             "f1",
             stepConfig("f1", configOf(production), configOf("worker/wrangler.production-camelfs.jsonc"), "camelfs").config,
@@ -245,6 +245,25 @@ describe("example configs (wrangler.example.jsonc) match production", () => {
             "tenant",
           ).config
         : configOf(production);
+      // Classes born in the camelfs script (never transferred, so not in the f1 view), e.g. CamelfsObjectIndexDO, are
+      // local classes of a one-script deployment too: production binds them from the camelfs script.
+      const camelfsConfig = configOf("worker/wrangler.production-camelfs.jsonc");
+      type Exp = Record<string, { type?: string; state?: string; storage?: string }>;
+      const native = split
+        ? Object.entries((camelfsConfig.exports ?? {}) as Exp)
+          .filter(([cls, e]) => e.type === "durable-object" && (e.state ?? "created") === "created" && !(cls in ((combined.exports ?? {}) as Exp)))
+        : [];
+      const nativeNames = new Set(native.map(([cls]) => cls));
+      const combinedDos = combined.durable_objects as { bindings?: Array<{ class_name?: string; script_name?: string }> } | undefined;
+      const prod = !native.length ? combined : {
+        ...combined,
+        exports: { ...((combined.exports ?? {}) as Exp), ...Object.fromEntries(native) },
+        durable_objects: {
+          ...combinedDos,
+          bindings: (combinedDos?.bindings ?? []).map((b) =>
+            nativeNames.has(b.class_name ?? "") && b.script_name === camelfsConfig.name ? (({ script_name: _s, ...rest }) => rest)(b) : b),
+        },
+      };
       assert.equal(ex.account_id, undefined, `${example} must not name an account`);
       for (const key of ["main", "compatibility_date", "compatibility_flags", ...(split ? [] : ["migrations"]), "rules", "limits", "assets"]) {
         assert.deepEqual(ex[key], prod[key], `${example}: ${key} differs from ${production}`);

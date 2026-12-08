@@ -297,6 +297,7 @@ All in the example configs; you only change resource names.
 | `SIGNUP_GUARD_DO` | Durable Object `SignupGuardDO` | API | Required | Sign-up reservations, invites, rate counters |
 | `CAMELFS_LINEAGE_DO` | Durable Object `CamelfsLineageDO` | API | Required | camelFS repos, refs and objects. Missing: `camelfs_not_configured` |
 | `CAMELFS_CONTAINER_DO` | Durable Object `CamelfsContainerDO` + container | API | Required | The workspace container `bash` runs in. Missing: `compute_not_configured` |
+| `CAMELFS_OBJECT_INDEX_DO` | Durable Object `CamelfsObjectIndexDO` | API | Optional | Which tenants hold each camelFS object: tenant purge and the R2 sweep (`docs/operations/camelfs-object-gc.md`). Missing: objects are never deleted from R2 |
 | `VOICE_CALL_DO` | Durable Object `VoiceCallDO` | API | Voice | Missing: `voice_unavailable` |
 | `AGENTCORE_DO` | Durable Object `AgentCoreDO` | API | AgentCore API | The AWS Bedrock AgentCore compatibility API |
 | `CHANNEL_DO` | Durable Object `ChannelDO` | API | Channels | Slack, Telegram and email channels. Missing: adapter channels answer `channels_unavailable` |

@@ -45,7 +45,9 @@
       // Abuse accounting and vault credentials: TenantDO runs in camelrun-v2-prod-tenant.
       { "name": "TENANT_DO", "class_name": "TenantDO", "script_name": "camelrun-v2-prod-tenant" },
       { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO" },
-      { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO" }
+      { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO" },
+      // camelFS object index (worker/src/camelfs/object-index.ts): object owners, tenant purge, R2 sweep.
+      { "name": "CAMELFS_OBJECT_INDEX_DO", "class_name": "CamelfsObjectIndexDO" }
     ]
   },
   "containers": [
@@ -66,7 +68,8 @@
   ],
   "exports": {
     "CamelfsLineageDO": { "type": "durable-object", "storage": "sqlite" },
-    "CamelfsContainerDO": { "type": "durable-object", "storage": "sqlite" }
+    "CamelfsContainerDO": { "type": "durable-object", "storage": "sqlite" },
+    "CamelfsObjectIndexDO": { "type": "durable-object", "storage": "sqlite" }
   },
   "account_id": "85bbd288051330fb51ee1c86031a299b",
   "keep_vars": true,

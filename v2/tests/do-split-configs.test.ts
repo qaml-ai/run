@@ -94,9 +94,10 @@ describe("DO script split configs (camelfs)", () => {
   it("cancel drops the receiving entries and the container application, and keeps TenantDO", () => {
     const { script, config } = stepConfig("cancel", main, camelfs, "camelfs");
     assert.equal(script, "camelfs");
-    assert.deepEqual(config.exports, {});
+    // Only the transferred classes go; the object index was born in this script and stays.
+    assert.deepEqual(config.exports, { CamelfsObjectIndexDO: { type: "durable-object", storage: "sqlite" } });
     assert.equal(app(config), undefined);
-    assert.deepEqual(bindings(config).map((b) => b.name), ["TENANT_DO"]);
+    assert.deepEqual(bindings(config).map((b) => b.name), ["TENANT_DO", "CAMELFS_OBJECT_INDEX_DO"]);
   });
 
   it("image-build swaps the pinned digest for the Dockerfile and nothing else", () => {

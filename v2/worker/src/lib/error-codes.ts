@@ -87,6 +87,9 @@ export const API_ERROR_CODES = {
   builtin_unavailable: { status: 400 },
   /** A camelFS object woken on a Worker version without its DO bindings (a script transfer; camelfs/transfer-window.ts). */
   camelfs_binding_pending: { status: 503, retryable: true },
+  camelfs_gc_not_configured: { status: 503 },
+  camelfs_gc_owner_deleted: { status: 409 },
+  camelfs_gc_refused: { status: 409 },
   camelfs_not_configured: { status: 503 },
   camelfs_response_too_large: { status: 502 },
   camelfs_timeout: { status: 504, retryable: true },
@@ -177,6 +180,7 @@ export const API_ERROR_CODES = {
   forbidden: { status: 403 },
   history_store_member_not_found: { status: 404 },
   history_store_not_found: { status: 404 },
+  fork_cross_tenant_refused: { status: 403 },
   fork_import_refused: { status: 403 },
   fork_point_invalid: { status: 404 },
   fork_point_running: { status: 409 },

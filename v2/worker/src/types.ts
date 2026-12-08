@@ -13,6 +13,7 @@ import type { SandboxEnvironment } from "./lib/sandbox-env.ts";
 import type { DelegateRoster } from "./lib/delegate-roster.ts";
 import type { VmSize } from "./lib/vm-size.ts";
 import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
+import type { CamelfsObjectIndexDO } from "./camelfs/object-index.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
 import type { BrowserConfig } from "./browser.ts";
 import type { SearchConfig } from "./pi/web-search.ts";
@@ -135,6 +136,8 @@ export interface Env {
   VOICE_CALL_DO?: DurableObjectNamespace<VoiceCallDO>;
   CAMELFS_LINEAGE_DO?: DurableObjectNamespace<CamelfsLineageDO>;
   CAMELFS_CONTAINER_DO?: DurableObjectNamespace<CamelfsContainerDO>;
+  /** camelFS object index (camelfs/object-index.ts): object owners, tenant purge, R2 sweep. Unbound: nothing is ever swept. */
+  CAMELFS_OBJECT_INDEX_DO?: DurableObjectNamespace<CamelfsObjectIndexDO>;
   CODEMODE_SANDBOX: DurableObjectNamespace;
   ADMIN_SECRET: string;
   VAULT_SECRET: string;
