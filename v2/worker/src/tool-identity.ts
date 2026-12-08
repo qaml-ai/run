@@ -95,6 +95,26 @@ export function mcpRuntimeAudience(server: { name: string; audience?: string }, 
   return `${tenantId}:${audience}`;
 }
 
+/**
+ * The audience actually signed. `MCP_AUDIENCE_POLICY=observe` (rollout only) keeps the old behavior (the entry's
+ * `audience` as given, else the URL) and logs `mcp_runtime_audience_change` for every call the new rule would change or
+ * refuse, so operators can find affected servers before enforcing. Anything else enforces `mcpRuntimeAudience`.
+ */
+export function mcpSignedAudience(env: Pick<Env, "MCP_AUDIENCE_POLICY">, server: { name: string; audience?: string }, url: URL, tenantId: string): string {
+  if (env.MCP_AUDIENCE_POLICY !== "observe") return mcpRuntimeAudience(server, url, tenantId);
+  const legacy = server.audience ?? `${url.origin}${url.pathname}`;
+  let next: string;
+  try {
+    next = mcpRuntimeAudience(server, url, tenantId);
+  } catch {
+    next = "(refused: invalid_mcp_audience)";
+  }
+  if (next !== legacy) {
+    console.warn(JSON.stringify({ event: "mcp_runtime_audience_change", tenantId, server: server.name, origin: url.origin, audience: legacy, next }));
+  }
+  return legacy;
+}
+
 export async function signToolIdentity(env: Env, agent: AgentConfig, audience: string, call?: ToolCallIdentity) {
   const { issuer, privateKey } = signingKey(env);
   const key = await importJWK(privateKey, "EdDSA");

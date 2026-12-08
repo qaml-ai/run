@@ -204,6 +204,8 @@ export interface Env {
   TOOL_IDENTITY_NEXT_PUBLIC_JWK?: string;
   /** Rotation: the public JWK that signed until the switch, published while its tokens live. Never a leaked key. */
   TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK?: string;
+  /** Rollout only: `observe` signs MCP audiences the old way and logs what the new rule would change (tool-identity.ts). */
+  MCP_AUDIENCE_POLICY?: string;
   DEFAULT_MODEL?: string;
   BROWSER_DEFAULT_ENGINE?: string;
   /** Interactive Kitesurf sessions: Browser Run's CDP endpoint needs the account and an API token (only the Browser Run Write permission). */

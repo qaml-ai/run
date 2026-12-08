@@ -10,3 +10,6 @@ server URL's own origin (otherwise the call fails with `400 invalid_mcp_audience
 as `<tenant>:<audience>` unless it already starts with `<tenant>:` or `urn:camelrun:<tenant>:`. Before, any tenant
 could get a validly signed token aimed at another customer's MCP server. The tools guide now tells verifiers to check
 the `tenant` claim. See `docs/guides/tools.md`.
+
+Before enforcing on a deployment with existing MCP servers, `MCP_AUDIENCE_POLICY=observe` keeps the old `aud` and logs
+`mcp_runtime_audience_change` for each call the new rule would change or refuse, naming the tenant and server.

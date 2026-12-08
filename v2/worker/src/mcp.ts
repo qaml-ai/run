@@ -8,7 +8,7 @@ import { mcpUrlKey } from "./compat/vaults.ts";
 import { toolImageContent } from "./tool-images.ts";
 import { z } from "zod";
 import { lazy } from "./lib/lazy.ts";
-import { mcpRuntimeAudience, signToolIdentity, type ToolCallIdentity } from "./tool-identity.ts";
+import { mcpSignedAudience, signToolIdentity, type ToolCallIdentity } from "./tool-identity.ts";
 import { ApiError, type AgentConfig, type Env, type LlmToolSchema, type McpServerSpec } from "./types.ts";
 
 type McpIdentity = {
@@ -86,7 +86,7 @@ async function mcpRpcCall(
   const safeUrl = assertSafeWebhookUrl(server.url, identity.env);
   if (server.auth) {
     if (server.auth.type !== "runtime") throw new ApiError(400, "invalid_tool_auth", "Unsupported MCP authentication");
-    const audience = mcpRuntimeAudience(server, safeUrl, identity.agent.tenantId);
+    const audience = mcpSignedAudience(identity.env, server, safeUrl, identity.agent.tenantId);
     headers.set("Authorization", `Bearer ${await signToolIdentity(identity.env, identity.agent, audience, identity.call)}`);
   }
 

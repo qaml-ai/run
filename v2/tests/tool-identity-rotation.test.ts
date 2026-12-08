@@ -6,7 +6,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { describe, it } from "node:test";
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, jwtVerify } from "jose";
 import {
-  mcpRuntimeAudience, signToolCallbackToken, signToolIdentity, toolIdentityKeys, verifyToolCallbackToken,
+  mcpRuntimeAudience, mcpSignedAudience, signToolCallbackToken, signToolIdentity, toolIdentityKeys, verifyToolCallbackToken,
 } from "../worker/src/tool-identity.ts";
 import type { AgentConfig, Env } from "../worker/src/types.ts";
 
@@ -107,5 +107,29 @@ describe("MCP runtime audience", () => {
     const token = await signToolIdentity(env({ TOOL_IDENTITY_PRIVATE_JWK: pair.privateJwk }), { id: "agt_x", tenantId: "tnt_evil" } as AgentConfig,
       mcpRuntimeAudience({ name: "s", audience: "acme-tools" }, url, "tnt_evil"));
     assert.equal(decodeJwt(token).aud, "tnt_evil:acme-tools");
+  });
+});
+
+describe("MCP audience observe mode", () => {
+  it("signs the old audience and logs what enforcement would change; unset enforces", async (t) => {
+    const logged: string[] = [];
+    t.mock.method(console, "warn", (line: string) => { logged.push(line); });
+    const attacker = new URL("https://attacker.example/mcp");
+    const observe = { MCP_AUDIENCE_POLICY: "observe" };
+    assert.equal(mcpSignedAudience(observe, { name: "s", audience: "https://victim.example/mcp" }, attacker, "tnt_evil"), "https://victim.example/mcp");
+    assert.equal(mcpSignedAudience(observe, { name: "s", audience: "acme" }, attacker, "tnt_a"), "acme");
+    assert.equal(mcpSignedAudience(observe, { name: "s" }, attacker, "tnt_a"), "https://attacker.example/mcp");
+    assert.deepEqual(logged.map(line => JSON.parse(line).next), ["(refused: invalid_mcp_audience)", "tnt_a:acme"]);
+    assert.equal(JSON.parse(logged[0]!).tenantId, "tnt_evil");
+    assert.equal(await code(Promise.resolve().then(() => mcpSignedAudience({}, { name: "s", audience: "https://victim.example/mcp" }, attacker, "tnt_evil"))), "invalid_mcp_audience");
+    assert.equal(mcpSignedAudience({}, { name: "s", audience: "acme" }, attacker, "tnt_a"), "tnt_a:acme");
+  });
+
+  it("a bad rotation slot breaks JWKS and callback verification, not signing", async () => {
+    const pair = keyPair("tool-cur");
+    const broken = env({ TOOL_IDENTITY_PRIVATE_JWK: pair.privateJwk, TOOL_IDENTITY_NEXT_PUBLIC_JWK: pair.privateJwk.replace("tool-cur", "tool-n") });
+    const token = await signToolCallbackToken(broken, agent, { runId: "r", callId: "c" }, Date.now() + 60_000);
+    assert.ok(await signToolIdentity(broken, agent, "https://tools.example/mcp"));
+    assert.equal(await code(verifyToolCallbackToken(broken, token)), "tool_identity_unavailable");
   });
 });
