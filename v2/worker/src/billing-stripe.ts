@@ -218,12 +218,23 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
       object.status !== "succeeded" || object.amount_received !== info.totalCents || object.amount !== info.totalCents) || object.currency !== "usd") {
       throw new ApiError(502, "invalid_stripe_event", "Stripe paid amount does not match the credit purchase");
     }
-    const intent = stripeId(checkout ? object.payment_intent : object.id, "pi");
-    const automatic = object.metadata.auto_top_up === "1";
-    const customer = automatic && checkout ? (await paymentIntent(env, intent)).customer : object.customer;
+    // MONEY: the signed body only names the payment. Credit is granted from Stripe's own record of it, fetched with our
+    // key, so a leaked webhook secret cannot mint credit: a forged event names either no real payment (the lookup
+    // fails) or a real, paid one whose tenant, amount and order Stripe already holds.
+    const intent = await paymentIntent(env, checkout ? object.payment_intent : object.id);
+    const paid = purchase(intent, live);
+    const automatic = intent.metadata?.auto_top_up === "1";
+    const customer = stripeObjectId(intent.customer) ?? null;
+    if (!paid || intent.status !== "succeeded" || intent.currency !== "usd" ||
+        intent.amount !== paid.totalCents || intent.amount_received !== paid.totalCents ||
+        paid.tenant !== info.tenant || paid.creditMicros !== info.creditMicros ||
+        intent.metadata.order !== object.metadata.order || automatic !== (object.metadata.auto_top_up === "1") ||
+        (automatic && !checkout && (stripeObjectId(object.customer) ?? null) !== customer)) {
+      throw new ApiError(502, "stripe_credit_conflict", "The Stripe event does not match Stripe's record of the payment");
+    }
     // MONEY: both paid event types use the same durable ref; retries cannot add the credit twice.
-    await getTenantStub(env, info.tenant).addCredits({ amountUsd: info.creditMicros / 1e6, refId: `stripe:${intent}`, kind: "topup",
-      ...(automatic ? { note: "Auto top-up", autoTopUpCustomer: typeof customer === "string" ? customer : customer?.id ?? null } : {}) });
+    await getTenantStub(env, paid.tenant).addCredits({ amountUsd: paid.creditMicros / 1e6, refId: `stripe:${intent.id}`, kind: "topup",
+      ...(automatic ? { note: "Auto top-up", autoTopUpCustomer: customer } : {}) });
   } else if (event.type === "charge.dispute.funds_reinstated" || (event.type === "charge.dispute.closed" && object.status === "won")) {
     recordCamelRunAnalytics(env, {
       event: "stripe_dispute_reinstated", tenantId: "", agentId: "",
