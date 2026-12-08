@@ -200,7 +200,7 @@ export function PasswordForm({
  * "Forgot password?" beside the Password label: the reset request opens with the email typed so far. A link, so it can
  * open in a new tab too (without the email then).
  */
-function ForgotPasswordLink({ href, email }: { href: string; email: string }) {
+export function ForgotPasswordLink({ href, email }: { href: string; email: string }) {
   return (
     <a
       href={href}

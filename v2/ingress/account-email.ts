@@ -36,6 +36,7 @@ const routes = new Map<string, string>([
   ["/console/auth/password/forgot", "forgot"],
   ["/console/auth/password/reset/check", "reset-check"],
   ["/console/auth/password/reset", "reset"],
+  ["/console/auth/password/change", "change"],
 ]);
 
 export async function handleAccountEmail(request: Request, url: URL, env: ConsoleEnv, hasAuthBackend: boolean, h: AccountEmailHelpers) {
@@ -45,9 +46,10 @@ export async function handleAccountEmail(request: Request, url: URL, env: Consol
   if (request.method !== method) return h.jsonError(405, "method_not_allowed", "method_not_allowed");
   if (method === "POST" && !h.isSameOriginMutation(request, url)) return h.jsonError(403, "forbidden", "forbidden");
 
-  const session = route === "status" || route === "verify" || route === "resend"
+  const session = route === "status" || route === "verify" || route === "resend" || route === "change"
     ? await h.readConsoleSessionFromRequest(request, env) : null;
   const headers = { "Cache-Control": "no-store" };
+  if (route === "change" && !session) return h.jsonError(401, "unauthorized", "missing_session");
   if (route === "status") {
     if (!session) return h.jsonError(401, "unauthorized", "missing_session");
     if (session.provider === "google" || session.provider === "github") {
@@ -70,7 +72,24 @@ export async function handleAccountEmail(request: Request, url: URL, env: Consol
   if (route === "verify" || route === "reset" || route === "reset-check") payload.token = body?.token;
   if (route === "forgot") payload.next = next;
   if (route === "reset") payload.password = body?.password;
-  const path = `/v2/admin/console/account-email/${route}`;
+  const path = `/v2/admin/console/account-email/${route === "change" ? "password-change" : route}`;
+  if (route === "change" && session) {
+    Object.assign(payload, { issuedAt: session.iat ?? 0, currentPassword: body?.currentPassword, password: body?.password });
+    const result = await h.callV2AdminAccount<{ tenantId: string; accountId?: string; apiKey: string; sessionsNotBefore: number }>(
+      env, url.origin, path, payload,
+    );
+    if (!result.ok) return h.jsonError(result.status, result.code, result.message, { retryAfterSeconds: result.retryAfterSeconds });
+    const { tenantId, accountId, apiKey, sessionsNotBefore } = result.data ?? {};
+    if (!tenantId || tenantId !== session.tenantId || typeof apiKey !== "string" || !apiKey ||
+        (accountId !== undefined && accountId !== session.accountId) || !Number.isFinite(sessionsNotBefore)) {
+      return h.jsonError(503, "account_email_unavailable", "invalid_session");
+    }
+    const cookie = await createConsoleSessionCookie(
+      { ...session, tenantId, apiKey, accountId: accountId ?? session.accountId, iat: Math.max(Date.now(), sessionsNotBefore) },
+      env.CONSOLE_SESSION_SECRET!, url,
+    );
+    return Response.json({ ok: true }, { headers: h.signedInHeaders(cookie, url) });
+  }
   if (route === "reset") {
     type Reset = (PasswordAccount & { joinedTeamId?: string }) |
       { apiKey?: undefined; signedIn: false; inviteError: string; invite?: Invite };

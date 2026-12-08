@@ -5,9 +5,11 @@ import { validAddress } from "../email/validation.ts";
 import { emailConfigured } from "../email/index.ts";
 import type { AccountEmailRouteHelpers } from "../index.ts";
 import { consoleKeyCurrent } from "../console-key.ts";
+import { memberSession } from "../console-teams.ts";
 import { apiError, logEvent } from "../lib/reliable.ts";
 import { enforceAuthRateLimit, verifyTurnstile } from "../signup-guard.ts";
 import { teamsEnabled } from "../teams.ts";
+import type { PasswordAccount } from "../tenant/account-email.ts";
 import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import type { Env } from "../types.ts";
 import { limitEmailRedemption, limitEmailRequest, limitEmailRequestIp } from "./limits.ts";
@@ -19,10 +21,16 @@ type Ctx = Context<{ Bindings: Env }>;
 type Body = {
   tenantId?: string; accountId?: string; apiKey?: string; email?: string; provider?: string;
   token?: unknown; teamInvite?: unknown; signupAccountId?: unknown; password?: unknown; turnstileToken?: unknown; next?: unknown;
+  currentPassword?: unknown; issuedAt?: unknown;
   authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
 };
 
 function unavailable() { return apiError("account_email_unavailable", "account_email_unavailable"); }
+
+function newPassword(value: unknown) {
+  if (typeof value !== "string" || value.length < 8 || value.length > 256) throw apiError("invalid_password", "invalid_password");
+  return value;
+}
 
 async function cookieStatus(env: Env, body: Body) {
   if (!body.tenantId) throw apiError("unauthorized", "missing_session");
@@ -36,6 +44,21 @@ async function cookieStatus(env: Env, body: Body) {
 
 export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers: AccountEmailRouteHelpers) {
   const { adminRoute, readOptionalJson, consoleAuthContext, normalizeConsoleEmail, ensureTenantConsoleKey } = helpers;
+  async function finishPasswordRotation(env: Env, account: PasswordAccount, notBefore: number) {
+    const { id, tenantId, name, email, sealedConsoleKey } = account;
+    const legacy = !teamsEnabled(env);
+    let apiKey: string | undefined;
+    try {
+      const sealed = await directory(env).finishAccountSessionsEnd({ accountId: id, tenantId, notBefore });
+      if (legacy && sealed) apiKey = await openSecret(sealed, vaultSecret(env));
+    } catch {
+      // The password transaction scheduled a retry. Keep the browser signed in during a key-owner upgrade.
+      logEvent("account_sessions_end_retry");
+      if (legacy && tenantId) apiKey = (await ensureTenantConsoleKey(env, tenantId, name || email || tenantId, sealedConsoleKey)).apiKey;
+    }
+    if (legacy && !apiKey) throw apiError("account_changed", "account_changed");
+    return apiKey;
+  }
   function requestEmail(raw: unknown) {
     const email = normalizeConsoleEmail(raw);
     if (!validAddress(email)) throw apiError("invalid_email", "invalid_email");
@@ -157,33 +180,52 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
     return c.json(await directory(c.env).checkAccountResetToken(await emailTokenHash(body.token)));
   });
 
+  post("password-change", async (c, body, auth) => {
+    const { tenantId, accountId, apiKey, issuedAt, currentPassword } = body;
+    const teams = teamsEnabled(c.env);
+    if (typeof tenantId !== "string" || !tenantId || typeof apiKey !== "string" || !apiKey ||
+        (teams && (typeof accountId !== "string" || !accountId))) throw apiError("unauthorized", "missing_session");
+    const password = newPassword(body.password);
+    await enforceAuthRateLimit(c.env, { kind: "signin", ...auth });
+    if (!await consoleKeyCurrent(c.env, { tenantId, accountId, apiKeyHash: await sha256Hex(apiKey) })) {
+      throw apiError("unauthorized", "invalid_session");
+    }
+    const accounts = directory(c.env);
+    const account = await accounts.passwordChangeAccount({ tenantId, accountId: teams ? accountId : undefined,
+      email: typeof body.email === "string" ? body.email : undefined });
+    if (!account) throw apiError("account_not_found", "account_not_found");
+    if (account.sessionsNotBefore && !(typeof issuedAt === "number" && Number.isFinite(issuedAt) && issuedAt >= account.sessionsNotBefore)) {
+      throw apiError("unauthorized", "invalid_session");
+    }
+    if (typeof currentPassword !== "string" || currentPassword.length > 256 ||
+        !await verifyPassword(currentPassword, account.passwordHash, account.passwordSalt)) {
+      await enforceAuthRateLimit(c.env, { kind: "signin", ...auth, account: account.email, failed: true });
+      throw apiError("wrong_password", "Wrong current password");
+    }
+    const { hash: passwordHash, salt: passwordSalt } = await hashPassword(password);
+    const res = await accounts.changeAccountPassword({ accountId: account.id, expectedHash: account.passwordHash, passwordHash, passwordSalt });
+    if (res.status === "conflict") throw apiError("password_changed_elsewhere", "The password was changed elsewhere");
+    const legacyKey = await finishPasswordRotation(c.env, res.account, res.notBefore);
+    if (!teams) return c.json({ tenantId, apiKey: legacyKey, sessionsNotBefore: res.notBefore });
+    const member = await memberSession(c.env, account.id, tenantId);
+    if (!member) throw apiError("unauthorized", "invalid_session");
+    return c.json({ tenantId, accountId: member.accountId, apiKey: member.apiKey, sessionsNotBefore: res.notBefore });
+  });
+
   post("reset", async (c, body, auth) => {
     await limitEmailRedemption(c.env, auth.ip);
-    if (typeof body.password !== "string" || body.password.length < 8 || body.password.length > 256) {
-      throw apiError("invalid_password", "invalid_password");
-    }
-    const { hash: passwordHash, salt: passwordSalt } = await hashPassword(body.password);
+    const { hash: passwordHash, salt: passwordSalt } = await hashPassword(newPassword(body.password));
     const accounts = directory(c.env);
     const res = await accounts.redeemAccountResetToken({ hash: await emailTokenHash(body.token), passwordHash, passwordSalt });
     if (res.status !== "reset") {
       const code = `reset_link_${res.status}` as const;
       throw apiError(code, code);
     }
-    const { id, tenantId, email, login, name, sealedConsoleKey } = res.account;
-    const enabled = teamsEnabled(c.env);
+    const { id, tenantId, email, login, name } = res.account;
     const profile = { email, login: login ?? email, name };
-    let apiKey: string | undefined;
-    try {
-      const sealed = await accounts.finishAccountSessionsEnd({ accountId: id, tenantId, notBefore: res.notBefore });
-      if (!enabled && sealed) apiKey = await openSecret(sealed, vaultSecret(c.env));
-    } catch {
-      // Redemption already scheduled the directory job. Sign in even during a key-owner upgrade.
-      logEvent("account_sessions_end_retry");
-      if (!enabled && tenantId) apiKey = (await ensureTenantConsoleKey(c.env, tenantId, name || email || tenantId, sealedConsoleKey)).apiKey;
-    }
     const sessionsNotBefore = res.notBefore;
-    if (!enabled) {
-      if (!apiKey) throw apiError("account_changed", "account_changed");
+    const apiKey = await finishPasswordRotation(c.env, res.account, sessionsNotBefore);
+    if (!teamsEnabled(c.env)) {
       return c.json({ tenantId, apiKey, ...profile, sessionsNotBefore });
     }
     // Only a signup through an invite joins here; any other account signs in as usual.

@@ -308,6 +308,7 @@ export const API_ERROR_CODES = {
   ops_rollup_pending: { status: 503, retryable: true },
   ops_window_not_rolled_up: { status: 400 },
   output_schema_invalid: { status: 422 },
+  password_changed_elsewhere: { status: 409 },
   payload_too_large: { status: 413 },
   pending_cost_not_found: { status: 404 },
   proactive_limit: { status: 429 },
@@ -432,6 +433,7 @@ export const API_ERROR_CODES = {
   workspace_read_only: { status: 403 },
   workspace_read_only_unsupported: { status: 501 },
   workspace_session_dir_unsupported: { status: 501 },
+  wrong_password: { status: 403 },
 } as const satisfies Record<string, ApiErrorCodeInfo>;
 
 export type ApiErrorCode = keyof typeof API_ERROR_CODES;

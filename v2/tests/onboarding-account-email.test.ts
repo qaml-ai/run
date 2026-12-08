@@ -424,5 +424,40 @@ test("onboarding: invited password accounts verify and recover through real emai
     }
   });
   await t.test("a mailbox owner's Google account stays separate from the unverified team admin", () => recoverUnverifiedSignup(stack, true));
+
+  await t.test("changing a password in a shared team keeps that browser and signs out older browsers in both teams", async () => {
+    const email = "change.browser@example.org";
+    const currentPassword = crypto.randomUUID();
+    const password = crypto.randomUUID();
+    const personal = teamBrowser(stack);
+    const changing = teamBrowser(stack);
+    const shared = teamBrowser(stack);
+    assert.equal((await personal.password("signup", email, { password: currentPassword })).status, 201);
+    const verification = await accountMail(stack, email, "verify-email");
+    assert.equal((await verify(personal, verification.token)).status, 200);
+    assert.equal((await changing.password("password", email, { password: currentPassword })).status, 200);
+    const { token } = await owner.invite(email);
+    assert.equal((await changing.call("/console/auth/invites/" + token + "/accept", {})).status, 200);
+    assert.equal((await shared.password("password", email, { password: currentPassword })).status, 200);
+    const team = async (browser: Browser) => {
+      const me = await browser.call("/console/v2/me");
+      assert.equal(me.status, 200);
+      return (await me.json<{ tenantId: string }>()).tenantId;
+    };
+    assert.notEqual(await team(personal), teamId);
+    assert.equal(await team(shared), teamId);
+    const changed = await changing.call("/console/auth/password/change", { currentPassword, password });
+    assert.equal(changed.status, 200);
+    assert.deepEqual(await changed.json(), { ok: true });
+    assert.equal(await team(changing), teamId);
+    assert.equal(await team(owner), teamId);
+    for (const old of [personal, shared]) {
+      assert.equal((await old.call("/console/auth/teams")).status, 401);
+      assert.equal((await old.call("/console/v2/me")).status, 401);
+      assert.ok(!old.jar.get("cr_console"));
+    }
+    assert.equal((await personal.password("password", email, { password: currentPassword })).status, 401);
+    assert.equal((await personal.password("password", email, { password })).status, 200);
+  });
   assert.equal(stack.unexpectedOutbound.length, 0);
 });
