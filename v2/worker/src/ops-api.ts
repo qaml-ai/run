@@ -80,7 +80,10 @@ import {
   mergeV1SignupSources,
   type OpsHistoryTenant,
 } from "./ops-v1-history.ts";
-import { ApiError, type Env } from "./types.ts";
+import { ApiError, extractApiError, type Env } from "./types.ts";
+import { openSecret, parseTenantApiKeyTenant, sha256Hex, vaultKeys } from "./crypto.ts";
+import { sessionCurrent } from "./console-teams.ts";
+import { teamsEnabled } from "./teams.ts";
 import {
   loadRollupTenants,
   opsReportSource,
@@ -2270,6 +2273,34 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       login: identity.login,
       provider: identity.provider,
     });
+  });
+
+  // Security review R6: /ops authorizes a console cookie from the account behind its API key, read here, never from the
+  // identity fields inside the cookie. A cookie sealed with a leaked CONSOLE_SESSION_SECRET therefore needs a live key
+  // of an operator's own account as well. Signed-out-everywhere sessions are refused like everywhere else.
+  app.post("/v2/admin/ops/console-identity", async (c) => {
+    const body = await readOptionalJson<{ apiKey?: unknown; issuedAt?: unknown }>(c);
+    const apiKey = typeof body.apiKey === "string" ? body.apiKey : "";
+    const tenantId = apiKey ? parseTenantApiKeyTenant(apiKey) : null;
+    const refused = () => c.json({ error: "invalid_session" }, 401);
+    if (!tenantId) return refused();
+    let accountId: string | undefined;
+    try {
+      accountId = (await getTenantStub(c.env, tenantId).verifyApiKey(await sha256Hex(apiKey)))?.accountId;
+    } catch (error) {
+      // A suspended account's key (403) is refused like a revoked one; an outage stays an outage.
+      if (extractApiError(error)?.status === 403) return refused();
+      throw error;
+    }
+    const directory = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
+    if (!accountId && !teamsEnabled(c.env)) {
+      // Without teams a console key is not bound to an account: it must be the tenant's one console account's own key.
+      const legacy = await directory.legacyConsoleAccount(tenantId);
+      if (legacy && await openSecret(legacy.sealedConsoleKey, vaultKeys(c.env)) === apiKey) accountId = legacy.id;
+    }
+    if (!accountId || !await sessionCurrent(c.env, accountId, body.issuedAt)) return refused();
+    const identity = await directory.consoleOperatorIdentity(accountId);
+    return identity ? c.json(identity) : refused();
   });
 
   app.get("/v2/admin/ops/me", (c) =>

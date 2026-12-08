@@ -24,6 +24,24 @@ function createAssetsStub() {
   };
 }
 
+type AccountIdentity = { verifiedEmails?: string[]; githubLogin?: string | null };
+
+/**
+ * The API Worker's `/v2/admin/ops/console-identity`, answered from a fixture directory keyed by the cookie's API key.
+ * /ops trusts what this returns, never the identity fields sealed in the cookie (security review R6).
+ */
+function withAccounts(accounts: Record<string, AccountIdentity>, next: (request: Request) => Promise<Response>) {
+  return async (request: Request): Promise<Response> => {
+    if (new URL(request.url).pathname !== "/v2/admin/ops/console-identity") return next(request);
+    assert.equal(request.headers.get("x-admin-key"), ADMIN_SECRET);
+    const { apiKey } = await request.json() as { apiKey: string };
+    const account = accounts[apiKey];
+    if (!account) return Response.json({ error: "invalid_session" }, { status: 401 });
+    return Response.json({ tenantId: apiKey.slice("cr_live_".length, apiKey.indexOf(".")), accountId: `acct_${apiKey.length}`,
+      verifiedEmails: account.verifiedEmails ?? [], githubLogin: account.githubLogin ?? null });
+  };
+}
+
 test("unauthenticated browser requests to /ops redirect to /console/?next=/ops/ and /ops/api/* returns 401", async () => {
   const env = {
     ASSETS: createAssetsStub(),
@@ -135,7 +153,11 @@ test("non-operator signed-in users and unverified password signups get 403 Forbi
     CONSOLE_SESSION_SECRET: SESSION_SECRET,
     ADMIN_SECRET,
     LEGACY_ECS_FALLBACK: "0",
-    ...CAMELAI_INGRESS, V2: { fetch: async () => new Response("unexpected", { status: 500 }) },
+    ...CAMELAI_INGRESS, V2: { fetch: withAccounts({
+      "cr_live_tnt_outsider.abc_secret": { verifiedEmails: ["user@gmail.com"] },
+      // A password account's own address is never provider proof.
+      "cr_live_tnt_pw_spoof.abc_secret": {},
+    }, async () => new Response("unexpected", { status: 500 })) },
   };
 
   // External Gmail user -> 403 HTML on /ops/, 403 JSON on /ops/api/*
@@ -196,7 +218,10 @@ test("allows @camelai.com / @qaml.ai OAuth, OPS_ALLOWED_EMAILS, OPS_ALLOWED_GITH
     OPS_ALLOWED_GITHUB: "MikeyS",
     LEGACY_ECS_FALLBACK: "0",
     ...CAMELAI_INGRESS, V2: {
-      async fetch(request: Request): Promise<Response> {
+      fetch: withAccounts({
+        "cr_live_tnt_team.abc_secret": { verifiedEmails: ["alex@camelai.com"] },
+        "cr_live_tnt_gh.abc_secret": { githubLogin: "mikeys" },
+      }, async (request: Request): Promise<Response> => {
         const u = new URL(request.url);
         captured.push({
           path: u.pathname + u.search,
@@ -206,7 +231,7 @@ test("allows @camelai.com / @qaml.ai OAuth, OPS_ALLOWED_EMAILS, OPS_ALLOWED_GITH
           cookie: request.headers.get("cookie"),
         });
         return Response.json({ ok: true, viewer: request.headers.get("x-ops-viewer") });
-      },
+      }),
     },
   };
 
@@ -494,10 +519,10 @@ test("rejects encoded dot-segment, encoded slash/backslash, and malformed percen
     ADMIN_SECRET,
     LEGACY_ECS_FALLBACK: "0",
     ...CAMELAI_INGRESS, V2: {
-      async fetch(request: Request): Promise<Response> {
+      fetch: withAccounts({ "cr_live_tnt_team.abc_secret": { verifiedEmails: ["operator@camelai.com"] } }, async (request: Request) => {
         forwarded.push(new URL(request.url).pathname);
         return Response.json({ ok: true });
-      },
+      }),
     },
   };
 
@@ -568,4 +593,53 @@ test("rejects encoded dot-segment, encoded slash/backslash, and malformed percen
   );
   assert.equal(validRes.status, 200);
   assert.deepEqual(forwarded, ["/v2/admin/ops/growth"]);
+});
+
+test("a cookie's own identity fields never authorize /ops: only the account behind its live key does", async () => {
+  // A cookie sealed with the real CONSOLE_SESSION_SECRET (as a leak would allow), claiming an operator's verified email.
+  const proxied: string[] = [];
+  const env = {
+    ASSETS: createAssetsStub(), CONSOLE_SESSION_SECRET: SESSION_SECRET, ADMIN_SECRET, LEGACY_ECS_FALLBACK: "0",
+    OPS_ALLOWED_GITHUB: "operator-login",
+    ...CAMELAI_INGRESS, V2: { fetch: withAccounts({
+      "cr_live_tnt_attacker.real_key": { verifiedEmails: ["attacker@gmail.com"] },
+      "cr_live_tnt_staff.real_key": { verifiedEmails: ["personal@example.com", "staff@camelai.com"] },
+    }, async (request: Request) => { proxied.push(new URL(request.url).pathname); return Response.json({ viewer: request.headers.get("x-ops-viewer") }); }) },
+  };
+  const cookie = async (apiKey: string, claims: Record<string, unknown> = {}) => `cr_console=${await sealConsoleSession({
+    tenantId: apiKey.slice("cr_live_".length, apiKey.indexOf(".")), apiKey, email: "ceo@camelai.com", login: "operator-login",
+    provider: "google", identityVerified: true, verifiedEmails: ["ceo@camelai.com"], exp: Date.now() + 60_000, ...claims,
+  }, SESSION_SECRET)}`;
+  const get = async (path: string, value: string) =>
+    ({ response: await worker.fetch(new Request(`https://run.camelai.com${path}`, { headers: { Cookie: value } }), env) });
+
+  // 1. A key that is not live (made up, revoked or another tenant's guess): sign in again, cookies cleared.
+  const forged = await get("/ops/api/me", await cookie("cr_live_tnt_ceo.made_up"));
+  assert.equal(forged.response.status, 401);
+  assert.deepEqual(await forged.response.json(), { error: "sign_in_required" });
+  assert.equal(forged.response.headers.getSetCookie().length, 2);
+  // 2. A live key of the attacker's own account, under a cookie claiming the operator's email and GitHub login.
+  const own = await get("/ops/api/me", await cookie("cr_live_tnt_attacker.real_key"));
+  assert.equal(own.response.status, 403);
+  assert.deepEqual(await own.response.json(), { error: "admin_required" });
+  const page = await get("/ops/", await cookie("cr_live_tnt_attacker.real_key", { provider: "github" }));
+  assert.equal(page.response.status, 403);
+  assert.match(await page.response.text(), /attacker@gmail\.com/);
+  assert.deepEqual(proxied, [], "nothing reached the ops API");
+  // 3. A real operator account: the viewer is the account's own verified address, whatever the cookie says.
+  const staff = await get("/ops/api/me", await cookie("cr_live_tnt_staff.real_key", { email: "someone-else@camelai.com" }));
+  assert.equal(staff.response.status, 200);
+  assert.deepEqual(await staff.response.json(), { viewer: "staff@camelai.com" });
+});
+
+test("an unavailable account lookup is a retryable 503, not a refusal", async () => {
+  const env = {
+    CONSOLE_SESSION_SECRET: SESSION_SECRET, ADMIN_SECRET, LEGACY_ECS_FALLBACK: "0",
+    ...CAMELAI_INGRESS, V2: { fetch: async () => new Response("unavailable", { status: 503 }) },
+  };
+  const token = await sealConsoleSession({ tenantId: "tnt_staff", apiKey: "cr_live_tnt_staff.real_key", email: "staff@camelai.com",
+    provider: "google", identityVerified: true, exp: Date.now() + 60_000 }, SESSION_SECRET);
+  const response = await worker.fetch(new Request("https://run.camelai.com/ops/api/me", { headers: { Cookie: `cr_console=${token}` } }), env);
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get("set-cookie"), null);
 });

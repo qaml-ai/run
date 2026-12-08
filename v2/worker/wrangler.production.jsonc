@@ -214,16 +214,10 @@
   },
   "workers_dev": false,
   "preview_urls": false,
-  "routes": [
-    {
-      "pattern": "run.camelai.com/v2",
-      "zone_name": "camelai.com"
-    },
-    {
-      "pattern": "run.camelai.com/v2/*",
-      "zone_name": "camelai.com"
-    }
-  ],
+  // No routes (security review R1, 2026-12-08): every public request reaches this Worker through camelrun-v2-ingress
+  // (run.camelai.com/*, agents.camelai.dev/*) over its V2 service binding. The ingress strips X-Admin-Key, X-Tenant-Id,
+  // X-OAuth-Session and X-Ops-Viewer from every request it forwards, so admin access exists only where the ingress
+  // injects it after its own checks. A direct route here would bypass that.
   "observability": {
     "enabled": true,
     "redact_query_string": true,

@@ -39,6 +39,29 @@ interface RpcBody {
   };
 }
 
+const CONSOLE_IDENTITY_PATH = "/v2/admin/ops/console-identity";
+type FixtureAccount = { verifiedEmails?: string[]; githubLogin?: string | null };
+
+/** A console key that names its fixture account: the stand-in directory below answers from it. */
+function fixtureKey(tenantId: string, account: FixtureAccount): string {
+  return `cr_live_${tenantId}.${Buffer.from(JSON.stringify(account)).toString("base64url")}`;
+}
+
+/**
+ * The API Worker's account lookup for console cookies (security review R6): /ops authorizes from the account behind
+ * the cookie's key, never from the cookie's own identity fields. Not recorded as a backend call.
+ */
+async function consoleIdentity(request: Request): Promise<Response> {
+  assert.equal(request.headers.get("x-admin-key"), ADMIN_SECRET);
+  const { apiKey } = await request.json() as { apiKey: string };
+  const dot = apiKey.indexOf(".");
+  let account: FixtureAccount;
+  try { account = JSON.parse(Buffer.from(apiKey.slice(dot + 1), "base64url").toString()) as FixtureAccount; }
+  catch { return Response.json({ error: "invalid_session" }, { status: 401 }); }
+  return Response.json({ tenantId: apiKey.slice("cr_live_".length, dot), accountId: "acct_fixture",
+    verifiedEmails: account.verifiedEmails ?? [], githubLogin: account.githubLogin ?? null });
+}
+
 function environment(body: unknown = { ok: true }, status = 200) {
   const calls: Request[] = [];
   const env: Env = {
@@ -46,6 +69,7 @@ function environment(body: unknown = { ok: true }, status = 200) {
     CONSOLE_SESSION_SECRET: SESSION_SECRET,
     ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request): Promise<Response> {
+        if (new URL(request.url).pathname === CONSOLE_IDENTITY_PATH) return consoleIdentity(request);
         calls.push(request);
         return Response.json(body, { status });
       },
@@ -88,7 +112,8 @@ function rpc(env: Env, method: string, params: unknown = {}, headers: HeadersIni
 async function sessionCookie(email: string, provider: "google" | "password" = "google") {
   const token = await sealConsoleSession({
     tenantId: "tnt_mcp_test",
-    apiKey: "cr_live_tnt_mcp_test.test_only",
+    // The directory holds this email as Google-verified; a password account has no provider proof.
+    apiKey: fixtureKey("tnt_mcp_test", { verifiedEmails: provider === "google" ? [email.toLowerCase()] : [] }),
     email,
     provider,
     identityVerified: true,
@@ -287,6 +312,7 @@ test("ops authorization clears both session cookie paths whenever the issuer req
         CONSOLE_SESSION_SECRET: SESSION_SECRET,
         ...CAMELAI_INGRESS, V2: {
           async fetch(request: Request): Promise<Response> {
+            if (new URL(request.url).pathname === CONSOLE_IDENTITY_PATH) return consoleIdentity(request);
             calls.push(request);
             return new Response(null, {
               status: 302,
@@ -344,8 +370,12 @@ test("OAuth operator eligibility is derived from the verified session and the ex
     env.OPS_ALLOWED_EMAILS = allowEmails;
     env.AGENT_ADMIN_EMAILS = adminEmails;
     env.OPS_ALLOWED_GITHUB = allowGithub;
+    // The account's provider-proved identity, as the directory would hold it after that sign-in.
+    const oauth = session.provider === "google" || session.provider === "github";
+    const account = { verifiedEmails: oauth && session.email ? [session.email.toLowerCase()] : [],
+      githubLogin: session.provider === "github" ? session.login ?? null : null };
     const token = await sealConsoleSession({
-      tenantId: "tnt_eligibility_test", apiKey: "cr_live_tnt_eligibility_test.test_only",
+      tenantId: "tnt_eligibility_test", apiKey: fixtureKey("tnt_eligibility_test", account),
       exp: Date.now() + 60_000, ...session,
     }, SESSION_SECRET);
     await worker.fetch(new Request(`https://run.camelai.com/oauth/authorize?resource=${encodeURIComponent(ENDPOINT)}`, {
@@ -785,4 +815,23 @@ test("ops MCP authorizes in the ingress and hands the ops-mcp Worker only the op
   const text = await failing.text();
   assert.deepEqual(JSON.parse(text), { error: "ops_mcp_unavailable" });
   assert.ok(!text.includes(ADMIN_SECRET));
+});
+
+test("OAuth operator eligibility ignores the cookie's identity claims and follows the account's own", async () => {
+  // A cookie sealed with the real session secret, claiming a verified operator email for an account that has none.
+  const { env, calls } = environment();
+  const token = await sealConsoleSession({
+    tenantId: "tnt_forged", apiKey: fixtureKey("tnt_forged", { verifiedEmails: ["attacker@example.com"] }),
+    provider: "google", email: "ceo@camelai.com", verifiedEmails: ["ceo@camelai.com"], identityVerified: true, exp: Date.now() + 60_000,
+  }, SESSION_SECRET);
+  await worker.fetch(new Request(`https://run.camelai.com/oauth/authorize?resource=${encodeURIComponent(ENDPOINT)}`, {
+    headers: { Cookie: `cr_console=${token}` },
+  }), env);
+  assert.equal(calls.length, 1);
+  const forwarded = JSON.parse(calls[0]!.headers.get("x-oauth-session")!) as { opsAuthorized: boolean };
+  assert.equal(forwarded.opsAuthorized, false);
+  // And /ops/mcp itself refuses the same cookie.
+  const response = await rpc(env, "tools/call", { name: "tenants" }, { Cookie: `cr_console=${token}` });
+  assert.equal(response.status, 403);
+  assert.equal(calls.length, 1);
 });
