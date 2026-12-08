@@ -7,7 +7,7 @@ import worker from "../ingress/index.ts";
 import { authorizeOperatorIdentity } from "../ingress/ops.ts";
 import { checkWorkerConfig } from "../scripts/check-worker-config.ts";
 import { normalizeHostedOrigin, primaryHostname, publicHostnames } from "../shared/public-hosts.ts";
-import { openSecret, sealSecret, vaultMacHex, vaultSecret } from "../worker/src/crypto.ts";
+import { openSecret, sealSecret, vaultMacHex, vaultKeys } from "../worker/src/crypto.ts";
 import { ApiError } from "../worker/src/types.ts";
 
 describe("PUBLIC_HOSTNAMES", () => {
@@ -80,19 +80,19 @@ describe("VAULT_SECRET", () => {
   };
 
   it("is used exactly as set, everywhere", () => {
-    assert.equal(vaultSecret({ VAULT_SECRET: "s3cret ", CAMELFS_BACKEND: "cloudflare" }), "s3cret ");
-    assert.equal(vaultSecret({ VAULT_SECRET: "s3cret", ALLOW_DEV_VAULT_SECRET: "1" }), "s3cret");
+    assert.equal(vaultKeys({ VAULT_SECRET: "s3cret ", CAMELFS_BACKEND: "cloudflare" }).current, "s3cret ");
+    assert.equal(vaultKeys({ VAULT_SECRET: "s3cret", ALLOW_DEV_VAULT_SECRET: "1" }).current, "s3cret");
   });
 
   it("is required on a production runtime, with or without the development flag", () => {
-    assert.equal(code(() => vaultSecret({ CAMELFS_BACKEND: "cloudflare" })), "vault_secret_missing");
-    assert.equal(code(() => vaultSecret({ STRIPE_MODE: "live", ALLOW_DEV_VAULT_SECRET: "1" })), "vault_secret_missing");
-    assert.equal(code(() => vaultSecret({ CAMELFS_BACKEND: "cloudflare", ALLOW_DEV_VAULT_SECRET: "1", VAULT_SECRET: "" })), "vault_secret_missing");
+    assert.equal(code(() => vaultKeys({ CAMELFS_BACKEND: "cloudflare" })), "vault_secret_missing");
+    assert.equal(code(() => vaultKeys({ STRIPE_MODE: "live", ALLOW_DEV_VAULT_SECRET: "1" })), "vault_secret_missing");
+    assert.equal(code(() => vaultKeys({ CAMELFS_BACKEND: "cloudflare", ALLOW_DEV_VAULT_SECRET: "1", VAULT_SECRET: "" })), "vault_secret_missing");
   });
 
   it("has a development value only behind ALLOW_DEV_VAULT_SECRET=1 off production", () => {
-    assert.equal(code(() => vaultSecret({})), "vault_secret_missing");
-    assert.equal(typeof vaultSecret({ ALLOW_DEV_VAULT_SECRET: "1" }), "string");
+    assert.equal(code(() => vaultKeys({})), "vault_secret_missing");
+    assert.equal(typeof vaultKeys({ ALLOW_DEV_VAULT_SECRET: "1" }).current, "string");
   });
 
   it("sealing and unsealing refuse an empty secret", async () => {

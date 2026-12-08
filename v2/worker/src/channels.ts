@@ -1,5 +1,5 @@
 import { getAgentStub } from "./agent/shared.ts";
-import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
+import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret, vaultKeys } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
@@ -544,8 +544,8 @@ export async function createChannelRecord(
   }
   const adapterRecord: ChannelAdapterRecord = {
     adapter, scope, ...(keyTemplate ? { keyTemplate } : {}), access, limits, settings, account, status,
-    sealedCredentials: credentials ? await sealSecret(JSON.stringify(credentials), vaultSecret(env)) : null,
-    sealedWebhookSecret: await sealSecret(secret, vaultSecret(env)),
+    sealedCredentials: credentials ? await sealSecret(JSON.stringify(credentials), vaultKeys(env)) : null,
+    sealedWebhookSecret: await sealSecret(secret, vaultKeys(env)),
     maskedCredentials: credentials ? maskCredentials(credentials) : {},
   };
   const view = await tenantStub.createRoutedChannel({
@@ -606,7 +606,7 @@ export async function updateChannelRecord(
   const save = async (adapterRecord?: ChannelAdapterRecord) => {
     const channel = adapterRecord || env.CHANNEL_DO ? getChannelStub(env, channelId) : undefined;
     if (secret !== undefined) {
-      const sealed = await sealSecret(secret, vaultSecret(env));
+      const sealed = await sealSecret(secret, vaultKeys(env));
       const replaced = await tenantStub.replaceChannelSecret(channelId, sealed);
       if (!replaced) throw new ApiError(404, "not_found", "Channel not found");
     }
@@ -654,16 +654,16 @@ export async function updateChannelRecord(
     statusReason = undefined;
   }
   if (reconnect && adapter !== "http") {
-    const current = credentials ?? (runtime.sealedCredentials ? JSON.parse(await openSecret(runtime.sealedCredentials, vaultSecret(env))) as Record<string, string> : null);
+    const current = credentials ?? (runtime.sealedCredentials ? JSON.parse(await openSecret(runtime.sealedCredentials, vaultKeys(env))) as Record<string, string> : null);
     if (!current && getAdapter(adapter).manifest.secrets.length) {
       throw new ApiError(400, "invalid_request", "Send credentials to activate this channel");
     }
-    const secret = runtime.sealedWebhookSecret ? await openSecret(runtime.sealedWebhookSecret, vaultSecret(env)) : webhookSecret();
+    const secret = runtime.sealedWebhookSecret ? await openSecret(runtime.sealedWebhookSecret, vaultKeys(env)) : webhookSecret();
     account = await connectAdapter(env, adapter, { channelId, credentials: current ?? {}, settings, webhookUrl: channelWebhookUrl(origin, channelId), secret });
     status = "active";
     statusReason = undefined;
     if (credentials) {
-      sealedCredentials = await sealSecret(JSON.stringify(credentials), vaultSecret(env));
+      sealedCredentials = await sealSecret(JSON.stringify(credentials), vaultKeys(env));
       masked = maskCredentials(credentials);
     }
   }

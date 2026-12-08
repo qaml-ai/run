@@ -1,7 +1,7 @@
 import { abuseMeteredBucket } from "./abuse-storage.ts";
 import { Buffer } from "node:buffer";
 import { SVG_RENDER_LIMITS as LIMITS } from "../../svg-renderer/limits.ts";
-import { computeRawHmacHex, constantTimeEqual, randomId, vaultSecret } from "./crypto.ts";
+import { computeRawHmacHex, sealingSecret, verifyWithVaultKeys, type VaultEnv, randomId, vaultKeys } from "./crypto.ts";
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
 import { ApiError, jsonResponse, type Env } from "./types.ts";
 
@@ -9,23 +9,19 @@ const MEDIA_ID_RE = /^img_[A-Za-z0-9_-]{1,64}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 export const MEDIA_SIGNED_URL_TTL_SECONDS = 3600;
 
-function mediaSigningSecret(env: Pick<Env, "VAULT_SECRET">): string {
-  return vaultSecret(env);
-}
-
 export async function signMediaUrlParams(
-  env: Pick<Env, "VAULT_SECRET">,
+  env: VaultEnv,
   mediaId: string,
   tenantId: string,
   ttlSeconds = MEDIA_SIGNED_URL_TTL_SECONDS,
 ): Promise<{ exp: number; sig: string; expiresAt: string }> {
   const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
-  const sig = await computeRawHmacHex(`camelrun-media-v2:${mediaId}:${tenantId}:${exp}`, mediaSigningSecret(env));
+  const sig = await computeRawHmacHex(`camelrun-media-v2:${mediaId}:${tenantId}:${exp}`, sealingSecret(vaultKeys(env)));
   return { exp, sig, expiresAt: new Date(exp * 1000).toISOString() };
 }
 
 export async function verifyMediaUrlSignature(
-  env: Pick<Env, "VAULT_SECRET">,
+  env: VaultEnv,
   mediaId: string,
   tenantId: string,
   expParam: string | null | undefined,
@@ -39,8 +35,8 @@ export async function verifyMediaUrlSignature(
   if (!Number.isSafeInteger(exp) || exp < nowSec) {
     return { valid: false, remainingSeconds: 0 };
   }
-  const expected = await computeRawHmacHex(`camelrun-media-v2:${mediaId}:${tenantId}:${exp}`, mediaSigningSecret(env));
-  if (!constantTimeEqual(sigParam.toLowerCase(), expected)) {
+  const message = `camelrun-media-v2:${mediaId}:${tenantId}:${exp}`;
+  if (!await verifyWithVaultKeys(vaultKeys(env), sigParam.toLowerCase(), secret => computeRawHmacHex(message, secret))) {
     return { valid: false, remainingSeconds: 0 };
   }
   return { valid: true, remainingSeconds: Math.max(1, exp - nowSec) };

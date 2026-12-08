@@ -184,7 +184,10 @@ Put each secret on every Worker the table names, with the same value.
 | Secret | Workers | Need | What it is for | How to get it |
 | --- | --- | --- | --- | --- |
 | `ADMIN_SECRET` | Worker, ingress | Required | The admin key (`X-Admin-Key`): creating tenants, `/v2/admin/*`, and the ingress's calls to the Worker | `openssl rand -base64 32` |
-| `VAULT_SECRET` | Worker | Required | Seals provider keys and other stored secrets. Unset, sealing and unsealing fail with `vault_secret_missing` (`check:config` reminds you). Changing it later makes every sealed key unreadable | `openssl rand -base64 32` |
+| `VAULT_SECRET` | API, tenant, camelFS | Required | Current vault key for stored secrets. All three Workers use the same value. | `openssl rand -base64 32` |
+| `VAULT_SECRET_NEXT` | API, tenant, camelFS | Optional | Second vault key. All three Workers can open values under either configured key. | `openssl rand -base64 32` |
+| `VAULT_SEAL_KEY` | API, tenant, camelFS | Optional plain var | Selects the key for new seals and signatures. Defaults to `current`. Use `next` when the second key is configured on all three scripts. | `current` or `next` |
+| `AGENTCORE_KEY_ID_SECRET` | API | Optional | Independent secret for minting AgentCore access-key ids. An existing vault-derived id verifies while its vault key remains configured. | A separate `openssl rand -base64 32` value |
 | `CONSOLE_SESSION_SECRET` | Worker, ingress | Console | Seals console session cookies. Without it on the ingress, sign-in answers `console_auth_unconfigured` | `openssl rand -base64 32` |
 | `TOOL_IDENTITY_PRIVATE_JWK` | Worker | Webhook tools, MCP runtime auth | Ed25519 private JWK with a `kid`; signs the identity token sent with custom tool and MCP calls. Its public key is served at `/v2/.well-known/jwks.json`. Missing or malformed: `tool_identity_unavailable` | The `node` command above |
 | `CAMELFS_SIGNING_KEY` | Worker | Only with `CAMELFS_BACKEND=http` | Signs tokens to an external camelfsd. Not used on Cloudflare (`CAMELFS_BACKEND=cloudflare`) | `openssl rand -hex 32` (an Ed25519 seed) |

@@ -224,6 +224,11 @@ const RECORD_COLS = "r.seq, r.record_id, r.strategy_id, r.namespace, r.text, r.m
 interface QueryStats { rowsRead: number; rowsReturned: number; bytes: number }
 
 export class AgentCoreDO extends DurableObject<Env> {
+  async vaultResealStep(input: import("../../lib/vault-reseal.ts").ResealInput) {
+    const { vaultResealStep } = await import("../../lib/vault-reseal.ts");
+    return vaultResealStep(this.ctx.storage, this.env, "AgentCoreDO", input);
+  }
+
   private readonly sql: SqlStorage;
   private schemaReady = false;
   private alarmArmed = false;

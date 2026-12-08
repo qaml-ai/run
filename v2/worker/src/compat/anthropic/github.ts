@@ -21,7 +21,7 @@
  * - Rotation (`POST /v1/sessions/{id}/resources/{resource_id}` with `authorization_token`) re-seals the token; the
  *   gateway reads it on each request, so the next git request uses the new token, in the same VM.
  */
-import { openSecretBound, sealSecretBound, vaultSecret } from "../../crypto.ts";
+import { openSecretBound, sealSecretBound, vaultKeys } from "../../crypto.ts";
 import {
   GITHUB_TOKEN_ENV_PREFIX,
   GITHUB_TOKEN_HOSTS,
@@ -173,7 +173,7 @@ const tokenAad = (tenantId: string, resourceId: string) => `github-token:${tenan
 
 /** Seals and stores a resource's token (null: none, so a push fails until one is set). */
 export async function storeGitHubToken(env: Env, tenant: TenantStub, tenantId: string, sessionId: string, resourceId: string, token: string | null): Promise<void> {
-  const sealed = token === null ? null : await sealSecretBound(token, vaultSecret(env), tokenAad(tenantId, resourceId));
+  const sealed = token === null ? null : await sealSecretBound(token, vaultKeys(env), tokenAad(tenantId, resourceId));
   await tenant.compatPut(NS_GITHUB_TOKEN, resourceId, { token: { resource_id: resourceId, session_id: sessionId, sealed, updated_at: new Date().toISOString() } }, sessionId);
 }
 
@@ -199,7 +199,7 @@ export async function resolveGitHubTokens(
       ok: true,
       networking: { type: "limited", allowed_hosts: [...GITHUB_TOKEN_HOSTS] },
       injection: { header: true, body: false },
-      open: () => openSecretBound(sealed, vaultSecret(env), tokenAad(tenantId, b.credentialId)),
+      open: () => openSecretBound(sealed, vaultKeys(env), tokenAad(tenantId, b.credentialId)),
     });
   });
 }

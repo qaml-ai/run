@@ -3,7 +3,7 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { teamsEnabled } from "../teams.ts";
 import { accountAddressVerified, ensureConsoleAccountTables, readConsoleAccountById, saveConsoleAccount } from "./accounts.ts";
 import type { Tenant } from "./context.ts";
-import { mintTenantApiKey, sealSecret, vaultSecret } from "../crypto.ts";
+import { mintTenantApiKey, sealSecret, vaultKeys } from "../crypto.ts";
 import { CONSOLE_SESSION_KEY_NAME } from "../types.ts";
 
 export const END_SESSIONS_JOB = "directory:account-sessions-end";
@@ -19,7 +19,7 @@ export function rotateConsoleSessionKey(t: Tenant, tenantId: string, notBefore: 
     if (!saved || saved.rotatedThrough === undefined || saved.rotatedThrough < notBefore ||
         !keys.some(key => key.id === saved.id && key.name === CONSOLE_SESSION_KEY_NAME)) {
       const key = await mintTenantApiKey(tenantId);
-      const sealed = await sealSecret(key.token, vaultSecret(t.env));
+      const sealed = await sealSecret(key.token, vaultKeys(t.env));
       current = { id: key.id, sealed, rotatedThrough: Math.max(saved?.rotatedThrough ?? 0, notBefore) };
       // A retry checks the tenant row before it reuses the saved key.
       t.ctx.storage.kv.put("console_session_key", current);

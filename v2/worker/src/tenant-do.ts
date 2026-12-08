@@ -46,6 +46,11 @@ function tenant(self: TenantDO): Tenant {
 }
 
 export class TenantDO extends DurableObject<Env> {
+  async vaultResealStep(input: import("./lib/vault-reseal.ts").ResealInput) {
+    const { vaultResealStep } = await import("./lib/vault-reseal.ts");
+    return vaultResealStep(this.ctx.storage, this.env, "TenantDO", input);
+  }
+
   /** transfer-window.ts: whether this object already scheduled its reset. */
   private readonly bindingPending: { abortScheduled?: boolean } = {};
   constructor(ctx: DurableObjectState, env: Env) {

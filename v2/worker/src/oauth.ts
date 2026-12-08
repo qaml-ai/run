@@ -26,7 +26,9 @@ import {
   fromBase64Url,
   sha256Hex,
   toBase64Url,
-  vaultSecret,
+  vaultKeys,
+  sealingSecret,
+  verifyWithVaultKeys,
 } from "./crypto.ts";
 import {
   MCP_CLIENT_KINDS,
@@ -495,20 +497,20 @@ type CsrfBinding = {
   resource: string | null;
 };
 
-function csrfHmac(env: Env, nonce: string, expStr: string, binding: CsrfBinding): Promise<string> {
+function csrfHmac(secret: string, nonce: string, expStr: string, binding: CsrfBinding): Promise<string> {
   return hmacBase64Url(
-    vaultSecret(env),
+    secret,
     `oauth-csrf:${nonce}:${expStr}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}:${binding.resource ?? ""}${binding.accountId ? ":" + binding.accountId : ""}`,
   );
 }
 
-async function mintCsrfToken(env: Env, binding: CsrfBinding): Promise<{ token: string; nonce: string }> {
+export async function mintCsrfToken(env: Env, binding: CsrfBinding): Promise<{ token: string; nonce: string }> {
   const nonce = randomBase64Url(18);
   const exp = String(Date.now() + CSRF_TTL_MS);
-  return { token: `${nonce}.${exp}.${await csrfHmac(env, nonce, exp, binding)}`, nonce };
+  return { token: `${nonce}.${exp}.${await csrfHmac(sealingSecret(vaultKeys(env)), nonce, exp, binding)}`, nonce };
 }
 
-async function verifyCsrfToken(
+export async function verifyCsrfToken(
   env: Env,
   token: string | null,
   cookieNonce: string | undefined,
@@ -521,7 +523,7 @@ async function verifyCsrfToken(
   const exp = Number(expStr);
   if (!nonce || !expStr || !providedMac || !Number.isFinite(exp) || exp <= Date.now()) return false;
   if (cookieNonce !== undefined && !constantTimeEqual(cookieNonce, nonce)) return false;
-  return constantTimeEqual(providedMac, await csrfHmac(env, nonce, expStr, binding));
+  return verifyWithVaultKeys(vaultKeys(env), providedMac, secret => csrfHmac(secret, nonce, expStr, binding));
 }
 
 function normalizeScope(raw: string | null | undefined): string {

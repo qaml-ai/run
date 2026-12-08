@@ -1,6 +1,6 @@
 import app, { TenantDO as BaseTenantDO } from "../../worker/src/index.ts";
 import { AUTO_TOP_UP_JOB, type AutoTopUp, type AutoTopUpAuth } from "../../worker/src/auto-top-up.ts";
-import { mintTenantApiKey, openSecret, vaultSecret } from "../../worker/src/crypto.ts";
+import { mintTenantApiKey, openSecret, vaultKeys } from "../../worker/src/crypto.ts";
 import { extractApiError, toApiErrorResponse, type Env } from "../../worker/src/types.ts";
 
 export { AgentDO, VoiceCallDO } from "../../worker/src/index.ts";
@@ -112,7 +112,7 @@ export default {
           }
           await tenant.setEnablingKey(enabling.id);
           result = { api: key.token, enabling: enabling.token, reader: reader.token, runner: runner.token,
-            console: await openSecret(sealed, vaultSecret(env)), keyIds: { enabling: enabling.id, api: key.id } };
+            console: await openSecret(sealed, vaultKeys(env)), keyIds: { enabling: enabling.id, api: key.id } };
           break;
         }
         case "snapshot": result = await tenant.snapshot(); break;

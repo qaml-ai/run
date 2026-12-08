@@ -19,7 +19,7 @@
  * `UnrecognizedClientException`.
  */
 import { authenticateRequest } from "../../auth.ts";
-import { openSecretBound, sealSecretBound, vaultMacHex, vaultSecret } from "../../crypto.ts";
+import { openSecretBound, sealSecretBound, vaultMacHex, verifyVaultMacHex, vaultKeys } from "../../crypto.ts";
 import type { AuthContext, Env, RpcStub } from "../../types.ts";
 import { AwsError } from "./errors.ts";
 import { assertFacadeCaller } from "./policy.ts";
@@ -59,8 +59,14 @@ function authRequest(origin: string, bearer: string): Request {
 
 const invalidToken = () => new AwsError(403, "UnrecognizedClientException", "The security token included in the request is invalid.");
 
+function dedicatedTag(secret: string, message: string): Promise<string> {
+  return vaultMacHex(secret, `camelrun-agentcore-akid-v1:${AKID_MAC_PURPOSE}`, message).then(mac => mac.slice(0, 24));
+}
+
 async function accessKeyTag(env: Env, tenantId: string, random: string): Promise<string> {
-  return (await vaultMacHex(vaultSecret(env), AKID_MAC_PURPOSE, `${tenantId}\n${random}`)).slice(0, 24);
+  const message = `${tenantId}\n${random}`;
+  if (env.AGENTCORE_KEY_ID_SECRET) return dedicatedTag(env.AGENTCORE_KEY_ID_SECRET, message);
+  return (await vaultMacHex(vaultKeys(env), AKID_MAC_PURPOSE, message)).slice(0, 24);
 }
 
 /**
@@ -70,8 +76,10 @@ async function accessKeyTag(env: Env, tenantId: string, random: string): Promise
 export async function verifiedAccessKeyTenant(env: Env, accessKeyId: string): Promise<string | null> {
   const m = AKID_RE.exec(accessKeyId);
   if (!m) return null;
-  const expected = await accessKeyTag(env, m[1]!, m[2]!);
-  return timingSafeEqualHex(expected, m[3]!) ? m[1]! : null;
+  const message = `${m[1]}\n${m[2]}`;
+  const legacy = await verifyVaultMacHex(vaultKeys(env), AKID_MAC_PURPOSE, message, m[3]!, 24);
+  const dedicated = env.AGENTCORE_KEY_ID_SECRET && timingSafeEqualHex(await dedicatedTag(env.AGENTCORE_KEY_ID_SECRET, message), m[3]!);
+  return dedicated || legacy ? m[1]! : null;
 }
 
 export async function mintAccessKeyId(env: Env, tenantId: string): Promise<string> {
@@ -90,16 +98,14 @@ function sealAad(tenantId: string, accessKeyId: string): string {
 
 /** Seal an access key's secret and wrapped API key, bound (AES-GCM AAD) to this tenant and access-key id. */
 export async function sealAccessKey(env: Env, tenantId: string, accessKeyId: string, secret: string, apiKey: string): Promise<string> {
-  return sealSecretBound(JSON.stringify({ v: SEAL_VERSION, tenantId, accessKeyId, secret, apiKey }), vaultSecret(env), sealAad(tenantId, accessKeyId));
+  return sealSecretBound(JSON.stringify({ v: SEAL_VERSION, tenantId, accessKeyId, secret, apiKey }), vaultKeys(env), sealAad(tenantId, accessKeyId));
 }
 
 /**
- * Open a sealed access-key record for exactly this tenant and id. Only `b1.` (AAD-bound) records open: this code
- * never shipped another format, so anything else, including plain `sealSecret` output, is refused.
+ * Open a sealed access-key record for exactly this tenant and id. The bound record authenticates its tenant and access-key id.
  */
 export async function openAccessKey(env: Env, tenantId: string, accessKeyId: string, sealed: string): Promise<{ secret: string; apiKey: string }> {
-  if (!sealed.startsWith("b1.")) throw new Error("unsupported sealed record format");
-  const v = JSON.parse(await openSecretBound(sealed, vaultSecret(env), sealAad(tenantId, accessKeyId))) as Record<string, unknown>;
+  const v = JSON.parse(await openSecretBound(sealed, vaultKeys(env), sealAad(tenantId, accessKeyId))) as Record<string, unknown>;
   if (v.v !== SEAL_VERSION || v.tenantId !== tenantId || v.accessKeyId !== accessKeyId || typeof v.secret !== "string" || typeof v.apiKey !== "string") {
     throw new Error("sealed record identity mismatch");
   }

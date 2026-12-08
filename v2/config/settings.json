@@ -388,7 +388,7 @@
       "feature": "core",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
-      "note": "Seals provider keys and other stored secrets; missing on a production runtime: vault_secret_missing. Changing it makes them unreadable",
+      "note": "Current vault sealing key. For key rotation see docs/operations/vault-key-rotation.md.",
       "production": {
         "api": {
           "required": true,
@@ -403,6 +403,46 @@
           "source": "same-as:api"
         }
       }
+    },
+    {
+      "name": "VAULT_SECRET_NEXT",
+      "kind": "secret",
+      "workers": [
+        "api",
+        "camelfs",
+        "tenant"
+      ],
+      "required": "optional",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Optional second vault key for key rotation."
+    },
+    {
+      "name": "VAULT_SEAL_KEY",
+      "kind": "var",
+      "workers": [
+        "api",
+        "camelfs",
+        "tenant"
+      ],
+      "required": "optional",
+      "feature": "core",
+      "default": "current",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Slot used for new seals and signatures. Accepts current or next."
+    },
+    {
+      "name": "AGENTCORE_KEY_ID_SECRET",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Independent signing secret for new AgentCore access-key ids."
     },
     {
       "name": "CONSOLE_SESSION_SECRET",
@@ -1094,7 +1134,10 @@
     {
       "name": "TEAMS_ENABLED",
       "kind": "var",
-      "workers": ["api", "tenant"],
+      "workers": [
+        "api",
+        "tenant"
+      ],
       "required": "optional",
       "feature": "teams",
       "default": "false",

@@ -4,7 +4,7 @@ import type { Tenant } from "./context.ts";
 import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverWebhookMessage, WebhookRetryableError } from "../webhooks.ts";
 import * as cmaWebhooks from "../compat/anthropic/webhook-store.ts";
 import type { CmaWebhookEvent } from "../compat/anthropic/webhook-events.ts";
-import { vaultSecret } from "../crypto.ts";
+import { vaultKeys } from "../crypto.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
 import { extractApiError, type QueueMessagePayload } from "../types.ts";
@@ -147,7 +147,7 @@ export async function enqueueWebhookDelivery(
 
 export async function createCmaWebhookEndpoint(t: Tenant, input: { url: string; name?: string; description?: string; enabledEvents: string[] }) {
   requireProfile(t);
-  return cmaWebhooks.createCmaWebhookEndpoint(t.ctx.storage.sql, vaultSecret(t.env), input);
+  return cmaWebhooks.createCmaWebhookEndpoint(t.ctx.storage.sql, vaultKeys(t.env), input);
 }
 
 export async function listCmaWebhookEndpoints(t: Tenant): Promise<cmaWebhooks.CmaWebhookEndpointView[]> {
@@ -172,7 +172,7 @@ export async function deleteCmaWebhookEndpoint(t: Tenant, id: string): Promise<b
 
 export async function regenerateCmaWebhookSecret(t: Tenant, id: string): Promise<string | null> {
   requireProfile(t);
-  return cmaWebhooks.regenerateCmaWebhookSecret(t.ctx.storage.sql, vaultSecret(t.env), id);
+  return cmaWebhooks.regenerateCmaWebhookSecret(t.ctx.storage.sql, vaultKeys(t.env), id);
 }
 
 export async function getCmaWebhookTarget(t: Tenant, id: string): Promise<cmaWebhooks.CmaWebhookTarget | null> {

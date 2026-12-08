@@ -1,6 +1,6 @@
 import { consoleEmailNext } from "../../../shared/account-email.ts";
 import type { Context, Hono } from "hono";
-import { hashPassword, openSecret, sha256Hex, vaultSecret, verifyPassword } from "../crypto.ts";
+import { hashPassword, openSecret, sha256Hex, vaultKeys, verifyPassword } from "../crypto.ts";
 import { validAddress } from "../email/validation.ts";
 import { emailConfigured } from "../email/index.ts";
 import type { AccountEmailRouteHelpers } from "../index.ts";
@@ -50,7 +50,7 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
     let apiKey: string | undefined;
     try {
       const sealed = await directory(env).finishAccountSessionsEnd({ accountId: id, tenantId, notBefore });
-      if (legacy && sealed) apiKey = await openSecret(sealed, vaultSecret(env));
+      if (legacy && sealed) apiKey = await openSecret(sealed, vaultKeys(env));
     } catch {
       // The password transaction scheduled a retry. Keep the browser signed in during a key-owner upgrade.
       logEvent("account_sessions_end_retry");

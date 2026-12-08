@@ -15,7 +15,7 @@ import { CompatError, invalid, notFound } from "./errors.ts";
 import { emitCmaWebhooks, type CmaWebhookEvent } from "./webhook-events.ts";
 import { newId, normalizeMetadata, type Json } from "./mapping.ts";
 import { askVaultOAuthToken, probeMcpServer } from "../vault-oauth.ts";
-import { openSecretBound, vaultSecret } from "../../crypto.ts";
+import { openSecretBound, vaultKeys } from "../../crypto.ts";
 
 type C = Context<{ Bindings: Env }>;
 
@@ -163,7 +163,7 @@ async function validateOAuthCredential(s: VaultScope, cred: CredentialRecord): P
   const done = (status: "valid" | "invalid" | "unknown", mcpProbe: Json | null, refresh: Json | null) =>
     ({ ...base, mcp_probe: mcpProbe, refresh, status, validated_at: new Date().toISOString() });
   if (cred.archived_at || !cred.sealed) return done("invalid", null, null);
-  const token = await openSecretBound(cred.sealed, vaultSecret(s.env), `vault-credential:${s.tenantId}:${s.prefix}:${cred.id}`);
+  const token = await openSecretBound(cred.sealed, vaultKeys(s.env), `vault-credential:${s.tenantId}:${s.prefix}:${cred.id}`);
   const probe = await probeMcpServer(s.env, cred.mcp_server_url, `Bearer ${token}`);
   if (probe.ok) return done("valid", null, null);
   const mcpProbe = { http_response: probe.http, method: "initialize" };

@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { test } from "node:test";
+import ts from "typescript";
 import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";
 
 const SRC = join(import.meta.dirname, "..", "worker", "src");
@@ -170,4 +171,20 @@ test("every new ApiError(status, code) in worker/src matches the error-code regi
     t.diagnostic(`mismatch ${code}: registry ${registry[code].status}, also ${statuses.map((s) => `${s} at ${seen.get(code)!.get(s)!.join(", ")}`).join("; ")}`);
   }
   assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("vault key material is read only by crypto.ts", () => {
+  for (const { file, text } of sources()) {
+    if (file === "crypto.ts" || file === "types.ts") continue;
+    const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+    function check(node: ts.Node) {
+      const property = ts.isPropertyAccessExpression(node) ? node.name : ts.isElementAccessExpression(node) ? node.argumentExpression
+        : ts.isBindingElement(node) ? node.propertyName ?? node.name : undefined;
+      if (property && (ts.isIdentifier(property) || ts.isStringLiteralLike(property))) {
+        assert.ok(!["VAULT_SECRET", "VAULT_SECRET_NEXT"].includes(property.text), file);
+      }
+      ts.forEachChild(node, check);
+    }
+    check(source);
+  }
 });

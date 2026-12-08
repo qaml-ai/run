@@ -190,7 +190,7 @@ export function sdkClients(h: Harness, key: { accessKeyId: string; secretAccessK
 }
 
 /** Send a raw SigV4-signed POST to the facade, signed by the AWS SDK's signer, with optional extra headers. */
-export async function signedFetch(h: Harness, path: string, opts: { accessKeyId: string; secret: string; body?: string; headers?: Record<string, string>; query?: Record<string, string> }): Promise<Response> {
+export async function signedFetch(h: Pick<Harness, "origin">, path: string, opts: { accessKeyId: string; secret: string; body?: string; headers?: Record<string, string>; query?: Record<string, string> }): Promise<Response> {
   const u = new URL(`${h.origin}${path}`);
   const body = opts.body ?? "{}";
   const signer = new SignatureV4({ credentials: { accessKeyId: opts.accessKeyId, secretAccessKey: opts.secret }, region: "us-east-1", service: "bedrock-agentcore", sha256: Sha256, uriEscapePath: true, applyChecksum: true });

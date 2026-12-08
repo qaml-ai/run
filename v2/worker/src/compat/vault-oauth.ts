@@ -28,7 +28,7 @@
  *   `mcp_oauth_refresh_failed`; the credential is not marked and the next call tries again.
  * - a 401 with no refresh configured: `mcp_oauth_reauth_required` (the server rejected the only token there is).
  */
-import { openSecretBound, sealSecretBound, vaultSecret } from "../crypto.ts";
+import { openSecretBound, sealSecretBound, vaultKeys } from "../crypto.ts";
 import { EGRESS_DEADLINES, withDeadline } from "../lib/egress.ts";
 import { readResponseTextBounded } from "../lib/exec-output.ts";
 import { fetchWithoutRedirects, type Fetcher } from "../lib/no-redirect.ts";
@@ -304,7 +304,7 @@ export async function refreshVaultCredential(deps: RefreshDeps, req: VaultOAuthT
   if (!cred || cred.archived_at || !cred.sealed) return fail("mcp_oauth_refresh_failed", req.credentialId, "it was archived or deleted");
   if (cred.auth_type !== "mcp_oauth" || !cred.oauth) return fail("mcp_oauth_refresh_failed", req.credentialId, "it is not an mcp_oauth credential");
   if (req.urlKey !== undefined && req.urlKey !== cred.url_key) return fail("mcp_oauth_refresh_failed", req.credentialId, "it is bound to another MCP server URL");
-  const secret = vaultSecret(deps.env);
+  const secret = vaultKeys(deps.env);
   const aad = credentialAad(req.tenantId, req.facade, cred.id);
   const current = await openSecretBound(cred.sealed, secret, aad);
   const oauth = cred.oauth;

@@ -152,6 +152,12 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
   // The vault secret: a Worker secret, never a var, and no development value on a production runtime.
   const production = str("CAMELFS_BACKEND") === "cloudflare" || str("STRIPE_MODE") === "live";
   if (production && "VAULT_SECRET" in vars) report.errors.push("VAULT_SECRET is in vars: it must be a Worker secret (wrangler secret put VAULT_SECRET)");
+  for (const name of ["VAULT_SECRET_NEXT", "AGENTCORE_KEY_ID_SECRET"]) {
+    if (production && name in vars) report.errors.push(`${name} must be a Worker secret in production`);
+  }
+  if (str("VAULT_SEAL_KEY") === "next" && !vars.VAULT_SECRET_NEXT) {
+    report.notes.push("VAULT_SEAL_KEY=next requires VAULT_SECRET_NEXT. Check the Worker secret if it is supplied outside this config.");
+  }
   if (production && "ALLOW_DEV_VAULT_SECRET" in vars) report.errors.push("ALLOW_DEV_VAULT_SECRET is set on a production runtime (CAMELFS_BACKEND=cloudflare or STRIPE_MODE=live), where it is ignored: remove it");
   report.notes.push(
     "VAULT_SECRET" in vars
@@ -253,7 +259,7 @@ export const CAMELFS_SCRIPT_ENV: readonly string[] = [
   "CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES", "CAMELFS_PREFETCH", "CAMELFS_SIGNING_KEY", "CAMELFS_TEST_HOOKS",
   "CAMELFS_URL", "CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S", "CAMELFS_VM_IDLE_TIMEOUT_S", "CAMELFS_VM_SIZES",
   "NEW_TENANT_DAYS", "NEW_TENANT_QUOTAS_ENABLED", "NEW_TENANT_R2_BYTES", "NEW_TENANT_RUNS_PER_DAY",
-  "NEW_TENANT_VM_MINUTES_PER_DAY", "OPS_INTERNAL_DOMAINS", "STRIPE_MODE", "TENANT_DO", "VAULT_SECRET",
+  "NEW_TENANT_VM_MINUTES_PER_DAY", "OPS_INTERNAL_DOMAINS", "STRIPE_MODE", "TENANT_DO", "VAULT_SECRET", "VAULT_SECRET_NEXT", "VAULT_SEAL_KEY",
 ];
 
 /**
@@ -273,7 +279,7 @@ export const TENANT_SCRIPT_ENV: readonly string[] = [
   "NEW_TENANT_QUOTAS_ENABLED", "NEW_TENANT_R2_BYTES", "NEW_TENANT_RUNS_PER_DAY", "NEW_TENANT_VM_MINUTES_PER_DAY",
   "OPENAI_AUTOMATION_WORKFLOW", "OPENROUTER_API_KEY", "OPS_ABUSE_ALERT_TENANT_ID", "OPS_INTERNAL_DOMAINS",
   "PENDING_COST_RETRY_BASE_MS", "SIGNUP_GUARD_DO", "STRIPE_AUTO_TOP_UP", "STRIPE_BILLING_URL", "STRIPE_MODE",
-  "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "TEAMS_ENABLED", "TENANT_DO", "VAULT_SECRET", "VOICE_PUBLIC_URL",
+  "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "TEAMS_ENABLED", "TENANT_DO", "VAULT_SECRET", "VAULT_SECRET_NEXT", "VAULT_SEAL_KEY", "VOICE_PUBLIC_URL",
 ];
 
 /** A config whose Worker is the camelfs script (built from worker/src/entry-camelfs.ts). */
@@ -301,6 +307,10 @@ function classOwner(main: Record<string, unknown>, cls: string): string {
  * the camelfs vars are the API config's values; every var the camelfs code reads that the API config sets is set;
  * TenantDO is bound by script_name to its owning script; both are in the transfer's end state (scripts/do-split-configs.mjs).
  */
+function configValue(name: string, value: unknown): string {
+  return ["VAULT_SECRET", "VAULT_SECRET_NEXT", "AGENTCORE_KEY_ID_SECRET"].includes(name) ? "(redacted)" : JSON.stringify(value);
+}
+
 export function checkCamelfsPair(main: Record<string, unknown>, camelfs: Record<string, unknown>): string[] {
   const errors: string[] = [];
   const mainName = String(main.name);
@@ -309,11 +319,11 @@ export function checkCamelfsPair(main: Record<string, unknown>, camelfs: Record<
   const vars = (camelfs.vars ?? {}) as Record<string, unknown>;
   for (const [k, v] of Object.entries(vars)) {
     if (!(k in mainVars)) errors.push(`${name}: var ${k} is not set in ${mainName}; the camelfs script only repeats the API Worker's vars`);
-    else if (mainVars[k] !== v) errors.push(`${name}: var ${k} is ${JSON.stringify(v)}, ${mainName} has ${JSON.stringify(mainVars[k])}`);
+    else if (mainVars[k] !== v) errors.push(`${name}: var ${k} is ${configValue(k, v)}, ${mainName} has ${configValue(k, mainVars[k])}`);
     if (!CAMELFS_SCRIPT_ENV.includes(k)) errors.push(`${name}: var ${k} is not read by the camelfs code (CAMELFS_SCRIPT_ENV)`);
   }
   for (const k of CAMELFS_SCRIPT_ENV) {
-    if (k in mainVars && !(k in vars)) errors.push(`${name}: var ${k} (${JSON.stringify(mainVars[k])} in ${mainName}) is read by the camelfs code but not set`);
+    if (k in mainVars && !(k in vars)) errors.push(`${name}: var ${k} (${configValue(k, mainVars[k])} in ${mainName}) is read by the camelfs code but not set`);
   }
   for (const key of ["account_id", "compatibility_date", "compatibility_flags"]) {
     if (JSON.stringify(main[key]) !== JSON.stringify(camelfs[key])) errors.push(`${name}: ${key} differs from ${mainName}`);
@@ -348,11 +358,11 @@ export function checkTenantPair(main: Record<string, unknown>, tenant: Record<st
   const vars = (tenant.vars ?? {}) as Record<string, unknown>;
   for (const [k, v] of Object.entries(vars)) {
     if (!(k in mainVars)) errors.push(`${name}: var ${k} is not set in ${mainName}; the tenant script only repeats the API Worker's vars`);
-    else if (mainVars[k] !== v) errors.push(`${name}: var ${k} is ${JSON.stringify(v)}, ${mainName} has ${JSON.stringify(mainVars[k])}`);
+    else if (mainVars[k] !== v) errors.push(`${name}: var ${k} is ${configValue(k, v)}, ${mainName} has ${configValue(k, mainVars[k])}`);
     if (!TENANT_SCRIPT_ENV.includes(k)) errors.push(`${name}: var ${k} is not read by the tenant code (TENANT_SCRIPT_ENV)`);
   }
   for (const k of TENANT_SCRIPT_ENV) {
-    if (k in mainVars && !(k in vars)) errors.push(`${name}: var ${k} (${JSON.stringify(mainVars[k])} in ${mainName}) is read by the tenant code but not set`);
+    if (k in mainVars && !(k in vars)) errors.push(`${name}: var ${k} (${configValue(k, mainVars[k])} in ${mainName}) is read by the tenant code but not set`);
   }
   for (const key of ["account_id", "compatibility_date", "compatibility_flags"]) {
     if (JSON.stringify(main[key]) !== JSON.stringify(tenant[key])) errors.push(`${name}: ${key} differs from ${mainName}`);
