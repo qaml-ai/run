@@ -35,6 +35,7 @@ from .api import ApiError, call
 HERE = Path(__file__).resolve().parent
 CORE = Path(os.environ.get("CAMELRUN_V2_DIR", HERE.parents[3] / "v2"))
 ASSETS = HERE / "assets"
+ENVROOT = "/opt/camelrun/env/root"   # backing store of static directories (assets/cr-enter.sh)
 # Directories that hold the task's mutable state: workspace-backed (committed, survive VM replacement).
 TASK_DIRS = ["/app", "/logs", "/tests", "/solution", "/results", "/output", "/root", "/task"]
 SIZES = [("standard-1", 0.5, 4096), ("standard-2", 1, 6144), ("standard-3", 2, 8192), ("standard-4", 4, 12288)]
@@ -80,6 +81,14 @@ class Plan:
     agent_timeout: int = 3600
     verifier_env: dict = field(default_factory=dict)
     verifier_path: list = field(default_factory=list)
+    # The verifier's image is a separate container in Harbor: its COPYs into task directories and its RUN steps that
+    # touch them are applied when the verifier runs (after the agent, after /tests is uploaded), not at bootstrap.
+    verifier_seeds: list = field(default_factory=list)
+    verifier_bootstrap: list = field(default_factory=list)
+    verifier_mounts: str = ""
+    # environment_mode "separate": Harbor does not upload tests/; /tests is what the verifier image COPYs there
+    # (pretrain-shard-corruption: rewardkit imports every .py in /tests, and tests/generate_hidden_val.py is not one).
+    verifier_tests: list | None = None   # shell prefix: binds the verifier's own copy of /opt dirs both images write
 
 
 def under(path: str, dirs: list[str]) -> bool:
@@ -106,6 +115,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
     plan.instruction = (task_dir / "instruction.md").read_text()
     plan.verifier_timeout = int(cfg.get("verifier", {}).get("timeout_sec", 600))
     plan.agent_timeout = int(cfg.get("agent", {}).get("timeout_sec", 3600))
+    if vt is not None and cfg.get("verifier", {}).get("environment_mode") == "separate":
+        plan.verifier_tests = []
     plan.instance, warn = pick_size(envc.get("cpus", 1), envc.get("memory_mb", 2048))
     if warn:
         plan.notes.append(warn)
@@ -114,6 +125,9 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
         plan.unsupported += [f"tests L{u['line']} {u['instruction']}: {u['reason']}" for u in vt["unsupported"]]
 
     task_dirs = sorted(set(TASK_DIRS + [workdir]) | {d for d in tr["dirs"] if not d.startswith("/opt/")} - {"/tmp"})
+    # A directory inside another task directory is already workspace-backed: binding it separately makes it a mount
+    # point, and `rm -rf` of it then fails with EBUSY (pretrain-shard-corruption: `rm -rf /app/data/raw`).
+    task_dirs = [d for d in task_dirs if not under(d, [x for x in task_dirs if x != d])]
     static_dirs: list[str] = []
     path_prefix: list[str] = []
     system = list(tr["packages"]["system"])
@@ -127,6 +141,12 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
     setup: list[dict] = []
     py_ctx: dict[bool, bool] = {}   # is_verifier -> that Dockerfile's global python is a venv created here
     seeded: set[str] = set()   # task directories a COPY has put files in so far
+    image_static: dict[bool, set] = {False: set(), True: set()}   # /opt dirs each image writes
+
+    def add_static(d: str, is_verifier: bool) -> None:
+        image_static[is_verifier].add(d)
+        if d not in static_dirs:
+            static_dirs.append(d)
 
     def redirect(cmd: str, venv: str) -> str:
         # Python environments at /usr/local (system) or /opt/<venv>: /usr/local is not writable, so it becomes a static
@@ -167,18 +187,18 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
                         if it["dest"].endswith("/") and not rel:
                             d = dest.rstrip("/") + "/" + f.name
                         if is_verifier and under(d, ["/tests"]):
-                            continue  # tests/ is uploaded when the verifier runs
+                            if plan.verifier_tests is not None:
+                                plan.verifier_tests.append({"path": ".root" + d, "base64": b64(f.read_bytes()), "mode": mode_of(f)})
+                            continue  # written when the verifier runs
                         if under(d, task_dirs):
                             seeded.add(os.path.dirname(d.rstrip("/")) or "/")
-                            plan.seeds.append({"path": ".root" + d, "base64": b64(f.read_bytes()), "mode": mode_of(f)})
+                            (plan.verifier_seeds if is_verifier else plan.seeds).append({"path": ".root" + d, "base64": b64(f.read_bytes()), "mode": mode_of(f)})
                         elif d.startswith("/tmp/") or d.startswith("/opt/"):
                             if d.startswith("/opt/"):
-                                top = "/".join(d.split("/")[:3])
-                                if top not in static_dirs:
-                                    static_dirs.append(top)
+                                add_static("/".join(d.split("/")[:3]), is_verifier)
                             tmp = f"ctx/{len(files)}"
                             files.append({"path": tmp, "data": b64(f.read_bytes())})
-                            setup.append({"command": f"mkdir -p {os.path.dirname(d)} && cp /workspace/{tmp} {d} && chmod {mode_of(f):o} {d}"})
+                            setup.append({"command": f"mkdir -p {os.path.dirname(d)} && cp /workspace/{tmp} {d} && chmod {mode_of(f):o} {d}", "_v": is_verifier})
                         else:
                             plan.unsupported.append(f"{label} L{it['line']} COPY to {d}: system path, no root to write it")
             else:
@@ -192,12 +212,12 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
                     continue
                 cmd = redirect(cmd, VERIFIER_VENV if is_verifier else AGENT_VENV)
                 for m in re.finditer(r"(?<![\w/.-])(/opt/[A-Za-z0-9_.-]+)", cmd + " " + " ".join(it["env"].values())):
-                    if m.group(1) != "/opt/camelrun" and m.group(1) not in static_dirs:
-                        static_dirs.append(m.group(1))
+                    if m.group(1) != "/opt/camelrun":
+                        add_static(m.group(1), is_verifier)
                 if under(it["cwd"], [d for d in seeded if d not in ("/root", "/tmp", "/")]) or any(re.search(rf"(^|\s|=|>){re.escape(d)}(/|\s|$)", cmd) for d in task_dirs if d not in ("/root", "/tmp")):
-                    plan.bootstrap.append({"command": f'export PATH="$CR_BASE_PATH"; unset VIRTUAL_ENV; {step_exports(it["env"], pyv_for(is_verifier))}{cmd}', "cwd": it["cwd"]})
+                    (plan.verifier_bootstrap if is_verifier else plan.bootstrap).append({"command": f'export PATH="$CR_BASE_PATH"; unset VIRTUAL_ENV; {step_exports(it["env"], pyv_for(is_verifier))}{cmd}', "cwd": it["cwd"]})
                 else:
-                    setup.append({"command": step_exports(it["env"], pyv_for(is_verifier)) + cmd, "cwd": None})
+                    setup.append({"command": step_exports(it["env"], pyv_for(is_verifier)) + cmd, "cwd": None, "_v": is_verifier})
 
     # The image's global python (`python`, `pip`, `uv pip install --system`): a venv in a static directory, first on
     # PATH, on the Python version the base image has (uv downloads that Python into a static directory too). The agent's
@@ -208,7 +228,13 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
         if not (is_py or any(re.search(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(\s|$)", x["command"]) for x in tr_["setup"])):
             return False
         static_dirs.extend(d for d in (venv, "/opt/cr-uv-python") if d not in static_dirs)
-        setup.append({"command": f"uv venv --seed --python {m.group(1) if is_py else '3.13'} {venv}", "cwd": None})
+        cmd = f"uv venv --seed --python {m.group(1) if is_py else '3.13'} {venv}"
+        if is_py and tuple(map(int, m.group(1).split("."))) < (3, 12):
+            # The official python:<3.12 images ship setuptools and wheel next to pip (3.12+ ship pip only); uv's seed
+            # gives the latest setuptools, which no longer has pkg_resources (pretrain-shard-corruption: litdata
+            # imports it). 79.0.1 is what python:3.11-slim@sha256:da047cb8... has (`pip list` in the image).
+            cmd += f" && uv pip install -q --python {venv}/bin/python setuptools==79.0.1 wheel"
+        setup.append({"command": cmd, "cwd": None, "_v": venv == VERIFIER_VENV})
         return True
 
     env.update({"UV_PYTHON_INSTALL_DIR": "/opt/cr-uv-python", "UV_CACHE_DIR": "/tmp/cr-uv-cache", "PIP_CACHE_DIR": "/tmp/cr-pip-cache", "PIP_BREAK_SYSTEM_PACKAGES": "1", "UV_BREAK_SYSTEM_PACKAGES": "1", "UV_VENV_CLEAR": "1", "TAR_OPTIONS": "--no-same-owner"})
@@ -224,11 +250,9 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
         pip += [p for p in vt["packages"]["pip"] if p not in pip]
         verifier_py = ensure_py(vt, VERIFIER_VENV)
         py_ctx[True] = verifier_py
-        if verifier_py:
-            verifier_path.append(f"{VERIFIER_VENV}/bin")
         handle(vt, "tests", True)
         if verifier_py:
-            setup.append({"command": f"uv pip install --python {VERIFIER_VENV}/bin/python pip -q", "cwd": None})
+            setup.append({"command": f"uv pip install --python {VERIFIER_VENV}/bin/python pip -q", "cwd": None, "_v": True})
         for k, v in vt["env"].items():
             if k == "PATH":
                 verifier_path += [x for x in v.split(":") if x and x not in verifier_path and x not in SYSTEM_PATH]
@@ -236,14 +260,18 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
                 env[k] = v
             elif k in RESERVED:
                 verifier_env[k] = v
-    if agent_py:
-        path_prefix.insert(0, f"{AGENT_VENV}/bin")
+        # The base image's global python (/usr/local/bin) comes after the image's own ENV PATH entries, as in Docker
+        # (roy-polymorph-cn: `ENV PATH=/opt/venv/bin:$PATH` must win over the python:3.12 base's python).
+        if verifier_py:
+            verifier_path.append(f"{VERIFIER_VENV}/bin")
     agent_exports: dict[str, str] = {}
     for k in list(env):
         if k == "PATH":
             path_prefix += [x for x in env.pop(k).split(":") if x and x not in path_prefix and x not in SYSTEM_PATH]
         elif k in RESERVED:
             agent_exports[k] = env.pop(k)
+    if agent_py:
+        path_prefix.append(f"{AGENT_VENV}/bin")  # after the image's ENV PATH, like /usr/local/bin in Docker
     plan.verifier_env = verifier_env
     plan.verifier_path = verifier_path
 
@@ -266,9 +294,18 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
             return "; ".join(out) or "true"
         return re.sub(r"rm -rf ((?:[^\s;&|]+ ?)+)", fix, cmd)
 
+    # /opt directories both images write (roy-polymorph-cn: both build /opt/venv, on different Pythons) are separate
+    # containers in Harbor: the verifier's commands see their own copy, bound over the agent's in their namespace.
+    shared = sorted(image_static[True] & image_static[False])
+    if shared:
+        binds = " && ".join(f"mkdir -p {ENVROOT}/.verifier{d} && mount --bind {ENVROOT}/.verifier{d} {d}" for d in shared)
+        plan.verifier_mounts = f"{{ {binds}; }} || exit 97; "
+        plan.notes.append(f"verifier image has its own copy of {', '.join(shared)}")
     for st in setup:
         st["command"] = unmount_safe(st["command"])
-    for st in plan.bootstrap:
+        if st.pop("_v", False):
+            st["command"] = plan.verifier_mounts + st["command"]
+    for st in plan.bootstrap + plan.verifier_bootstrap:
         st["command"] = unmount_safe(st["command"])
     files.append({"path": "cr/agent.sh", "data": b64("".join(f"export {k}={shlex.quote(v)}\n" for k, v in agent_exports.items()).encode())})
     setup.insert(0, {"command": "mkdir -p /opt/camelrun/env/bin && printf '#!/bin/sh\\nexec uv tool uvx \"$@\"\\n' > /opt/camelrun/env/bin/uvx && chmod +x /opt/camelrun/env/bin/uvx", "cwd": None})  # `COPY --from=uv /uv /uvx`: the image has uv only
@@ -392,12 +429,23 @@ def parse_reward(out: str) -> dict:
 
 
 def run_verifier(key: str, repo_id: str, task_dir: Path, plan: Plan, holder: str | None = None) -> dict:
-    upload_dir(repo_id, task_dir / "tests", "/tests", holder)
-    vexp = "".join(f"export {k}={shlex.quote(v)}; " for k, v in plan.verifier_env.items())
+    if plan.verifier_tests is None:
+        upload_dir(repo_id, task_dir / "tests", "/tests", holder)
+    else:
+        seed_repo(repo_id, plan.verifier_tests, holder)
+    seed_repo(repo_id, plan.verifier_seeds, holder)
+    steps = []
+    for s in plan.verifier_bootstrap:
+        r = bash(key, f"{plan.verifier_mounts}cd {s['cwd']} && {s['command']}", 1170)
+        steps.append({"cmd": s["command"][:200], "exit": r["exitCode"], "out": (r["stdout"] + r["stderr"])[-800:]})
+        if r["exitCode"] != 0:
+            return {"status": "failed", "error": {"code": "verifier_bootstrap_failed", "message": steps[-1]["out"]}, "exitCode": r["exitCode"], "stdout": "", "stderr": "", "reward": {"reward": None, "raw": None}, "bootstrap": steps}
+    vexp = plan.verifier_mounts + "".join(f"export {k}={shlex.quote(v)}; " for k, v in plan.verifier_env.items())
     vpath = f"export PATH={':'.join(plan.verifier_path)}:$PATH; " if plan.verifier_path else ""
     cmd = (f"{vexp}{vpath}mkdir -p /logs/verifier && cd {plan.workdir} && (bash /tests/test.sh > /logs/verifier/test-stdout.txt 2>&1; echo $? > /logs/verifier/exit-code); "
            "echo '##REWARD_TXT##'; cat /logs/verifier/reward.txt 2>/dev/null; echo; echo '##REWARD_JSON##'; cat /logs/verifier/reward.json 2>/dev/null; echo; echo '##END##'; "
            "echo \"verifier exit: $(cat /logs/verifier/exit-code)\"; tail -n 30 /logs/verifier/test-stdout.txt")
     out = bash(key, cmd, plan.verifier_timeout)
     out["reward"] = parse_reward(out["stdout"])
+    out["bootstrap"] = steps
     return out

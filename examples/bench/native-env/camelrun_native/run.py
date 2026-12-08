@@ -36,9 +36,10 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     result: dict = {"task": plan.task, "mode": a.mode, "instance": plan.instance, "notes": plan.notes, "unsupported": plan.unsupported,
                     "sandbox_summary": {"packages": plan.sandbox["packages"], "setup_steps": len(plan.sandbox["setup"]), "env_keys": sorted(plan.sandbox["env"])},
-                    "bootstrap_steps": len(plan.bootstrap), "seed_files": len(plan.seeds)}
+                    "bootstrap_steps": len(plan.bootstrap), "seed_files": len(plan.seeds),
+                    "verifier_bootstrap_steps": len(plan.verifier_bootstrap), "verifier_seed_files": len(plan.verifier_seeds)}
     if a.mode == "plan":
-        print(json.dumps({**result, "sandbox": {**plan.sandbox, "files": [f["path"] for f in plan.sandbox["files"]]}, "bootstrap": plan.bootstrap}, indent=2))
+        print(json.dumps({**result, "sandbox": {**plan.sandbox, "files": [f["path"] for f in plan.sandbox["files"]]}, "bootstrap": plan.bootstrap, "verifier_bootstrap": plan.verifier_bootstrap, "verifier_mounts": plan.verifier_mounts}, indent=2))
         return 0
 
     key = f"bn-{slug(plan.task)}-{a.mode}-{int(time.time()) % 100000}"
@@ -60,7 +61,8 @@ def main() -> int:
         steps = []
         for s in plan.bootstrap:
             r = bridge.bash(key, f"cd {s['cwd']} && {s['command']}", 1170)
-            steps.append({"cmd": s["command"][:200], "exit": r["exitCode"], "err": (r["stderr"] or "")[-500:]})
+            # a long command runs detached and its stderr is folded into stdout: keep the tail of both
+            steps.append({"cmd": s["command"][:200], "exit": r["exitCode"], "out": ((r["stdout"] or "") + (r["stderr"] or ""))[-1500:], "error": r.get("error")})
             if r["exitCode"] != 0:
                 result["bootstrap"] = steps
                 result["outcome"] = "bootstrap_failed"
@@ -77,7 +79,7 @@ def main() -> int:
             result["run"] = {k: run.get(k) for k in ("id", "status", "costUsd", "usage", "turns", "text")}
             result["run"]["s"] = round(time.time() - t_s, 1)
         v = bridge.run_verifier(key, repo_id, task_dir, plan, holder)
-        result["verifier"] = {"head": v["stdout"][:600], "reward": v["reward"], "exit": v["exitCode"], "tail": (v["stdout"])[-1800:], "error": v["error"]}
+        result["verifier"] = {"head": v["stdout"][:600], "reward": v["reward"], "exit": v["exitCode"], "tail": (v["stdout"])[-1800:], "error": v["error"], "bootstrap": v.get("bootstrap")}
         result["outcome"] = "pass" if v["reward"].get("reward") == 1.0 else "fail"
         result["timing_s"] = {"env_build": round(t_env - t0, 1), "total": round(time.time() - t0, 1)}
         return finish(result, plan, 0)
