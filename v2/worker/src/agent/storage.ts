@@ -360,6 +360,9 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["baseline_entry_id", "INTEGER"],
     ["pi_progress_json", "TEXT"],
     ["output_schema_retries", "INTEGER"],
+    // A run's verify step and its result (lib/run-verify.ts).
+    ["verify_json", "TEXT"],
+    ["verification_json", "TEXT"],
     ["output_grade_json", "TEXT"],
     ["outcome_json", "TEXT"],
     ["billing_model", "TEXT"],

@@ -111,6 +111,10 @@ class AgentConfig(TypedDict, total=False):
     browser: Optional[JSONObject]
     search: Optional[JSONObject]
     language: Optional[str]
+    # The sandbox environment: packages, setup, env, files, layout, dockerfile (see API_V2.md), and instanceType.
+    sandbox: Optional[JSONObject]
+    # The default verify step of the agent's runs: a command or {command, timeoutSeconds?, env?, cwd?}.
+    verify: Union[str, JSONObject, None]
 
 
 class _AgentSummaryRequired(TypedDict):
@@ -121,6 +125,7 @@ class _AgentSummaryRequired(TypedDict):
 class AgentSummary(_AgentSummaryRequired, total=False):
     """An agent as ``PUT``/``GET /v2/agents/...`` and ``GET /v2/agents`` return it."""
 
+    verify: "RunVerifySpec"
     agentToken: str
     repoId: Optional[str]
     lineage: Optional[str]
@@ -192,6 +197,32 @@ class OutputGrade(TypedDict, total=False):
     errors: List[str]
 
 
+class RunVerifySpec(TypedDict, total=False):
+    """A run's verify step: a command run in the sandbox after the agent's turns (see API_V2.md)."""
+
+    command: str
+    timeoutSeconds: int
+    env: Dict[str, str]
+    cwd: str
+
+
+class RunVerification(TypedDict, total=False):
+    """The verify step's result: ``status`` is passed, failed, timed_out, error or running."""
+
+    status: str
+    command: str
+    startedAt: int
+    durationMs: int
+    exitCode: int
+    stdout: str
+    stderr: str
+    stdoutBytes: int
+    stderrBytes: int
+    stdoutTruncated: bool
+    stderrTruncated: bool
+    error: Dict[str, str]
+
+
 class _RunRecordRequired(TypedDict):
     id: str
     status: RunStatus
@@ -207,6 +238,8 @@ class RunRecord(_RunRecordRequired, total=False):
     text: str
     output: Any
     outputGrade: OutputGrade
+    verify: RunVerifySpec
+    verification: RunVerification
     batchedInto: Optional[str]
     inputs: List[HumanInput]
     toolCalls: List[RunToolCall]

@@ -111,7 +111,8 @@ func startNoNewPrivs(cmd *exec.Cmd) error {
 // daemonProtocol 6: the session directory (`sessionDir` in the mount request and response, /mnt/session).
 // daemonProtocol 7: memory store mounts (`memoryDir` in the mount request and response, /mnt/memory).
 // daemonProtocol 8: system packages in /env/install (`system`, `stage`, `systemInstalled`; `code` in /env/status).
-const daemonProtocol = "8"
+// daemonProtocol 9: the environment's path layout (`layout` in /env/install; applied by every mount, layout.go).
+const daemonProtocol = "9"
 
 func (d *daemonServer) handler(token string) http.Handler {
 	mux := http.NewServeMux()

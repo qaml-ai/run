@@ -183,6 +183,7 @@ type persistentShell struct {
 	stdout          *bufio.Reader
 	stderr          *bufio.Reader
 	baseDir         string
+	workdir         string            // where the shell starts (the environment's layout workdir); empty: baseDir
 	home            string            // HOME; the workspace unless that is read-only
 	envDefaults     map[string]string // under the environment's manifest and initEnv (packageCacheEnv)
 	initEnv         map[string]string
@@ -248,7 +249,11 @@ func (p *persistentShell) ensureStartedLocked() error {
 	}
 	// Now a separate program, the shell changes into the workspace without holding up the daemon.
 	// It exits if it cannot, as a failed start did; OLDPWD stays unset, as in a shell started there.
-	if _, err := io.WriteString(stdinW, "cd -- "+shellQuote(p.baseDir)+" || exit 125\nunset OLDPWD\n"); err != nil {
+	start := p.baseDir
+	if p.workdir != "" {
+		start = p.workdir
+	}
+	if _, err := io.WriteString(stdinW, "cd -- "+shellQuote(start)+" || exit 125\nunset OLDPWD\n"); err != nil {
 		_ = stdinW.Close()
 		_ = stdoutR.Close()
 		_ = stderrR.Close()
@@ -503,6 +508,8 @@ type vmSession struct {
 	// services: the session's background services (services.go), nil without any.
 	services    *serviceSupervisor
 	servicesKey string
+	// layout: the bind mounts the environment's layout made for this VM (layout.go), undone before the workspace.
+	layout []layoutMount
 }
 
 // close ends the session's services, then its shell and mount.
@@ -511,6 +518,8 @@ func (s *vmSession) close() {
 	if s.shell != nil {
 		s.shell.Close()
 	}
+	// The layout's bind mounts go before the workspace they point into.
+	undoLayout(s.layout)
 	if s.fuse != nil {
 		_ = s.fuse.Close()
 	}
@@ -535,6 +544,8 @@ type daemonServer struct {
 	// servicesDir holds the services' logs and status.json (a dedicated container: containerServicesDir); empty: a
 	// services directory beside each session's workspace.
 	servicesDir string
+	// layoutRoot is where an environment's layout paths are made ("": the container's root; tests set a directory).
+	layoutRoot string
 }
 
 func newDaemonServer(rootDir string) *daemonServer {
@@ -708,6 +719,12 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "memory_dir_unsupported", "memoryDir needs a dedicated container (--container-process-scope) to link "+memoryLinkPath)
 		return
 	}
+	if m := currentEnv(); m != nil && m.Layout != nil && !d.containerProcessScope {
+		// Layout paths are container-global, as /mnt/memory is: refuse rather than mount without them.
+		d.mu.Unlock()
+		writeErr(w, http.StatusConflict, "layout_unsupported", "the environment's layout needs a dedicated container (--container-process-scope)")
+		return
+	}
 	if d.containerProcessScope && occupied {
 		d.mu.Unlock()
 		writeErr(w, http.StatusConflict, "container_occupied", "a dedicated container accepts one VM session")
@@ -819,6 +836,21 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		}
 		sess.memoryDir = true
 	}
+	if m := currentEnv(); m != nil && m.Layout != nil {
+		mounts, took, err := applyLayout(d.layoutRoot, m.Layout, mountDir, shell.home, tenantFileOwner(), func(rel string) bool { return !access.DeniesWrite(rel) })
+		if err != nil {
+			undoLayout(mounts)
+			_ = mnt.Close()
+			_ = os.RemoveAll(baseDir)
+			writeErr(w, http.StatusInternalServerError, "layout_failed", err.Error())
+			return
+		}
+		sess.layout = mounts
+		if m.Layout.Workdir != "" {
+			shell.workdir = layoutTarget(d.layoutRoot, m.Layout.Workdir)
+		}
+		log.Printf(`{"event":"camelfs_layout_applied","vmId":%q,"paths":%d,"binds":%d,"ms":%d}`, req.VMID, len(m.Layout.Paths), len(mounts), took.Milliseconds())
+	}
 	d.mu.Lock()
 	delete(d.mounting, req.VMID)
 	d.sessions[req.VMID] = sess
@@ -839,8 +871,7 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 			d.mu.Lock()
 			delete(d.sessions, req.VMID)
 			d.mu.Unlock()
-			shell.Close()
-			_ = mnt.Close()
+			sess.close() // the shell, the layout's bind mounts, the workspace
 			_ = os.RemoveAll(baseDir)
 			writeErr(w, http.StatusInternalServerError, "services_start_failed", err.Error())
 			return

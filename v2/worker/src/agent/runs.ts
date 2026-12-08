@@ -1,5 +1,6 @@
 // AgentDO runs: rows and records, the run queue and execution, run starts, pending inputs and aborts.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import { normalizeRunVerify, type RunVerification, type RunVerifySpec } from "../lib/run-verify.ts";
 import type { Agent } from "./context.ts";
 import { scheduleKeepResident } from "./maintenance.ts";
 import { emitRunFollowups } from "./followup.ts";
@@ -48,6 +49,8 @@ export function readRunRowOrNull(t: Agent, runId: string) {
       output_json: string | null;
       output_grade_json: string | null;
       outcome_json: string | null;
+      verify_json?: string | null;
+      verification_json?: string | null;
       tool_calls_json: string;
       files_changed_json: string;
       usage_json: string;
@@ -205,6 +208,8 @@ export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnTyp
     output: row.output_json ? JSON.parse(row.output_json) : null,
     ...(row.output_grade_json ? { outputGrade: JSON.parse(row.output_grade_json) as OutputGrade } : {}),
     ...(row.outcome_json ? { outcome: runOutcomeView(row.outcome_json) } : {}),
+    ...(row.verify_json ? { verify: JSON.parse(row.verify_json) as RunVerifySpec } : {}),
+    ...(row.verification_json ? { verification: JSON.parse(row.verification_json) as RunVerification } : {}),
     batchedInto: row.batched_into,
     inputs,
     toolCalls: liveOverlay ? liveOverlay.toolCalls : (JSON.parse(row.tool_calls_json) as ToolCallSummary[]),
@@ -444,6 +449,11 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   if (outcome && whileRunning === "steer") {
     throw new ApiError(400, "invalid_outcome", "A run with an outcome must use whileRunning: queue");
   }
+  // The run's own verify step, else the agent's default; `null` turns the default off (lib/run-verify.ts).
+  const verify = body.verify !== undefined ? normalizeRunVerify(body.verify) : (cfg.verify ?? null);
+  if (verify && whileRunning === "steer") {
+    throw new ApiError(400, "invalid_verify", "A run with a verify step must use whileRunning: queue");
+  }
   const idempotencyKey = body.idempotencyKey?.trim() || null;
 
   if (idempotencyKey) {
@@ -554,7 +564,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
 
   if (hints) {
     // A turn waiting behind another one takes fresh billing (and default/credentials if default-mode) when it starts.
-    const batchWindow = cfg.queue.mode === "batch" && cfg.queue.windowMs > 0 && spendLimitUsd == null && actor == null && !outcome;
+    const batchWindow = cfg.queue.mode === "batch" && cfg.queue.windowMs > 0 && spendLimitUsd == null && actor == null && !outcome && !verify;
     const queuedBehind = batchWindow || t.activeRunId !== null || t.ctx.storage.sql.exec(
       "SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') AND batched_into IS NULL LIMIT 1",
     ).toArray().length > 0;
@@ -571,8 +581,8 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   const now = Date.now();
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)`,
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)`,
       runId,
       idempotencyKey,
       whileRunning,
@@ -589,6 +599,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       outcome ? JSON.stringify({ ...outcome, evaluations: [] }) : null,
       sessionBudgetUsd ?? null,
       body.supersedeInputs !== false ? 1 : 0,
+      verify ? JSON.stringify(verify) : null,
     );
     if (body.channelWatch) {
       if (body.channelWatch.tenantId !== cfg.tenantId) throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
@@ -704,15 +715,16 @@ export async function drainRunQueue(t: Agent): Promise<void> {
             spend_limit_usd: number | null;
             actor: string | null;
             has_outcome: number;
+            has_verify: number;
           }>(
-            `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome FROM runs WHERE status = 'queued' ORDER BY started_at ASC`,
+            `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome, verify_json IS NOT NULL AS has_verify FROM runs WHERE status = 'queued' ORDER BY started_at ASC`,
           )
           .toArray();
       let queued = readQueued();
       if (queued.length === 0) break;
 
       const canBatch = (run: (typeof queued)[number]) =>
-        run.spend_limit_usd === null && run.actor === null && !run.has_outcome;
+        run.spend_limit_usd === null && run.actor === null && !run.has_outcome && !run.has_verify;
       if (canBatch(queued[0]!) && cfg.queue.mode === "batch" && cfg.queue.windowMs > 0) {
         await new Promise((r) => setTimeout(r, Math.min(cfg.queue.windowMs, 5_000)));
         if (t.destroying || !t.sqlReady) break;

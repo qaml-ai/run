@@ -49,6 +49,8 @@ import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
 import { normalizeVmIdleTimeout } from "./lib/vm-idle.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
+import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
+import { normalizeRunVerify, type RunVerifySpec } from "./lib/run-verify.ts";
 import { normalizeSandboxEnvironment, sandboxBuildSpec } from "./lib/sandbox-env.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
@@ -728,6 +730,15 @@ app.get("/v2/models", tenantRoute(["models:read", "agent:read"], async (c, auth)
     availableOnly: !include.includes("unavailable") && c.req.query("available") !== "false",
     keyScope: c.req.query("keyScope"),
   }));
+}));
+
+// Dockerfile to sandbox environment, without side effects: what `sandbox.dockerfile` would store, and the lines it
+// does not reproduce (lib/sandbox-dockerfile-api.ts).
+app.post("/v2/sandbox/dockerfile", tenantRoute(["agent:read", "agent:write"], async (c) => {
+  const body = await c.req.json().catch(() => {
+    throw new ApiError(400, "invalid_request", "The body must be JSON: { dockerfile, buildContext?, layout? }");
+  });
+  return c.json(translateDockerfileRequest(body));
 }));
 
 app.get("/v2/usage", tenantRoute("billing:read", { disallowOAuth: true }, async (c, auth) => {
@@ -1426,6 +1437,9 @@ export async function upsertKeyedAgent(
   if (input.delegateRoster !== undefined) {
     input.delegateRoster = normalizeDelegateRoster(input.delegateRoster);
   }
+  if (input.verify !== undefined) {
+    input.verify = normalizeRunVerify(input.verify);
+  }
   if (input.browser !== undefined) {
     input.browser = normalizeBrowserConfig(input.browser);
   }
@@ -1655,6 +1669,7 @@ export async function upsertKeyedAgent(
               ? normalizeSearchConfig(defCfg.search)
               : undefined,
         ...(input.delegateRoster !== undefined ? { delegateRoster: input.delegateRoster } : {}),
+        ...(input.verify !== undefined ? { verify: input.verify as RunVerifySpec | null } : {}),
         ...(opts.egressSecrets !== undefined ? { egressSecrets: opts.egressSecrets } : {}),
       },
       hasInitialPrompt

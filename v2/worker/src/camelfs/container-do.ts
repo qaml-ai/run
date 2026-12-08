@@ -132,9 +132,10 @@ const UPLOAD_TICKET_TTL_MS = 5 * 60_000;
  * 4: read-only workspaces; 5: environments (/env/install, `envKey` in the mount); 6: Claude Managed Agents' session
  * directory (sessionDir: /mnt/session) and `/workspace` as the workspace root; 7: Claude Managed Agents' memory store
  * mounts (memoryDir: /mnt/memory); 8: system packages (`system`, `stage`, `systemInstalled` in /env/install, `code` in
- * /env/status). The Worker replaces a container on another daemon.
+ * /env/status); 9: the environment's path layout (`layout` in /env/install, applied by every mount). The Worker
+ * replaces a container on another daemon.
  */
-export const DAEMON_PROTOCOL = 8;
+export const DAEMON_PROTOCOL = 9;
 
 /**
  * The batch blob endpoint, `POST http://camelfs.internal/objects/batch` with `{"hashes": [...]}`: at most
@@ -1263,6 +1264,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         setup: stage === "system" ? [] : row.spec.setup ?? [],
         files: stage === "system" ? [] : row.spec.files ?? [],
         env: row.spec.env ?? {},
+        ...(stage !== "system" && row.spec.layout ? { layout: row.spec.layout } : {}),
         shellEnv: row.network && !mirrorOnly ? LIMITED_EGRESS_SHELL_ENV : {},
         timeoutS: ENV_INSTALL_TIMEOUT_S,
         ...(system.length ? { system: { packages: system, ...(pins ? { pins: pins.pins, pinnedAt: pins.at } : {}) } } : {}),

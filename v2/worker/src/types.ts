@@ -10,6 +10,7 @@ import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { WorkspaceAccess } from "./lib/workspace-access.ts";
 import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import type { SandboxEnvironment } from "./lib/sandbox-env.ts";
+import type { RunVerification, RunVerifySpec } from "./lib/run-verify.ts";
 import type { DelegateRoster } from "./lib/delegate-roster.ts";
 import type { VmSize } from "./lib/vm-size.ts";
 import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
@@ -453,6 +454,8 @@ export interface AgentConfig {
   id: string;
   tenantId: string;
   key: string;
+  /** The default `verify` of this agent's runs (lib/run-verify.ts); a run's own `verify` (or `null`) wins. */
+  verify?: RunVerifySpec;
   engine?: AgentEngine;
   model: string;
   thinkingLevel?: AgentChange["thinkingLevel"];
@@ -580,6 +583,8 @@ export interface AgentUpsertInput {
   sandbox?: (SandboxEnvironment & { instanceType?: VmSize | null; idleTimeoutSeconds?: number | null }) | null;
   /** See `AgentConfig.delegateRoster`; `null` clears it. */
   delegateRoster?: DelegateRoster | null;
+  /** The default `verify` of the agent's runs (see `StartRunInput.verify`); `null` clears it. */
+  verify?: RunVerifySpec | string | null;
   /** Optional first run prompt to create + start an agent in a single HTTP request. */
   prompt?: string;
   idempotencyKey?: string;
@@ -710,6 +715,9 @@ export interface RunRecord {
   outputGrade?: OutputGrade;
   /** Present for runs started with an `outcome`: its id, iterations and the grader's evaluations so far. */
   outcome?: RunOutcomeView;
+  /** The run's verify step (its own, or the agent's default), and its result once it ran (lib/run-verify.ts). */
+  verify?: RunVerifySpec;
+  verification?: RunVerification;
   batchedInto: string | null;
   inputs: PendingInputView[];
   toolCalls: ToolCallSummary[];
@@ -744,6 +752,11 @@ export interface StartRunInput {
    * (`pi/outcome-grader.ts`). `maxIterations` defaults to 3, at most 20. Runs with an outcome are never batched.
    */
   outcome?: Partial<OutcomeSpec> | null;
+  /**
+   * A command run in the agent's sandbox after its turns end, recorded on the run as `verification`
+   * (lib/run-verify.ts). Absent: the agent's default; `null`: none. Runs with one are never batched.
+   */
+  verify?: RunVerifySpec | string | null;
   actor?: string;
   keyScope?: string | null;
   files?: RunFile[];

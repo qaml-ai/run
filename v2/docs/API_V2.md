@@ -513,6 +513,61 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     without it returns to the default), is reported on the upsert response and `GET /v2/agents/:idOrKey` only when set,
     and is not part of the VM's policy: a longer window applies to a running VM at the agent's next command, a shorter
     one at its next VM. Delegated children idle as long as their parent.
+  - `sandbox.layout: { paths: { "<abs path>": { source: "workspace" | "env" | "tmp", path? } }, workdir? }` gives every
+    command of the sandbox absolute directories, as a Docker image has them (`/app`, `/logs`, `/opt/venv`): the agent's
+    `bash`, workflow `wf.bash` steps, setup commands, `sandbox.services` (started after the layout is made, so a service may use `/app` as its `cwd`) and a run's `verify` all see them, as uid 1000 (owned by it, so
+    writable). Sources: `workspace` is the workspace directory `path` (default: the layout path without its leading
+    `/`), bind-mounted at the layout path, so writes there are workspace writes, committed and kept like any other,
+    and `pwd -P`/`realpath` answer the layout path; what the environment's build left in that directory seeds the
+    workspace's directory while it is empty (a Docker named volume's first use; at most 64 MiB, or the build fails).
+    `env` is a directory of the environment's snapshot: what the build installed there is on every VM; writes are lost
+    when the VM stops (installed software, such as a venv). `tmp` is an empty directory on every VM start (logs,
+    scratch). `workdir` (a layout path or inside one) is where the sandbox's shell starts instead of `/workspace`. The
+    layout is part of the environment (its key; a layout alone builds a small environment): the build makes the
+    directories before the setup steps (a setup step may use one as its `cwd`), and each VM's sandbox daemon makes them
+    once at mount, as root, in the VM's own mount namespace, so commands pay nothing per call (no wrapper or re-exec;
+    measured: an exec of `true` takes the same ~0.2 ms with and without a layout, and the mount ~2 ms more). A path is
+    absolute and clean, at most 4 levels of `[A-Za-z0-9._+-]` names, 1 to 16 of them, not nested in another, and
+    none of, inside none of, and above none of `/bin /boot /dev /etc /home /lib* /proc /root /run /sbin /sys /tmp /usr
+    /var /workspace /mnt/session /mnt/memory /opt/camelrun /nix /snap` (`400` otherwise); a path the image already has
+    fails the build. Example: `{ "paths": { "/app": { "source": "workspace" }, "/logs": { "source": "tmp" },
+    "/opt/venv": { "source": "env" } }, "workdir": "/app" }`.
+  - `sandbox.dockerfile` (the Dockerfile's text, at most 256 KiB), with `buildContext?: { "<path>": "<UTF-8 text>" }`
+    (the files `COPY`/`ADD` read) and `layout?`, sets the environment from a Dockerfile: it is translated by the Worker
+    (`worker/src/lib/sandbox-dockerfile.ts`) into `packages` (`apt-get install` of plain names to `system`, `pip
+    install`, `npm install -g`), ordered `setup` steps (each `RUN` that is not an install, with the `ARG` and `ENV`
+    values of its time; each `COPY` as a copy from `files`), `env` (`ENV`, but not names the sandbox sets itself, such
+    as `PATH`) and `files` (the build context, under `.dockerfile-context/`). The stored `sandbox` is the translation
+    plus `dockerfile` (and the environment's key covers the Dockerfile's text, so any change to it is a new build).
+    `env` beside it wins over the Dockerfile's `ENV`; `packages`, `setup` and `files` beside it must be its own
+    translation (a GET's `sandbox` sent back), anything else is a `400`. Lines the sandbox does not reproduce (a second
+    stage, `COPY --from`, `ADD <url>`, `USER` other than root, `RUN --mount`, a `RUN` that needs root such as `apt-get`
+    beyond a plain install or `useradd`, a non-Debian or GPU base image, a `WORKDIR` or `COPY` destination outside the
+    layout and `/workspace`, a `COPY` source not in `buildContext`, an `ENV` of a reserved name) refuse the upsert with
+    `400 dockerfile_unmapped`, whose message lists them as `line N INSTRUCTION: reason`, unless
+    `dockerfileStrict: false`, which accepts them and stores them as `sandbox.dockerfileUnmapped: [{ line, instruction,
+    reason }]` (returned by the upsert and `GET`). `CMD`, `ENTRYPOINT`, `EXPOSE` and the like have no effect (nothing
+    starts a service from an image). The base image is not pulled: the sandbox is its one Debian 13 image.
+  - `POST /v2/sandbox/dockerfile` (`agent:read` or `agent:write`) translates without side effects:
+    `{ dockerfile, buildContext?, layout? }` answers `{ sandbox, unmapped: [{ line, instruction, reason }], ignored:
+    [{ line, instruction, args }], base: { ref, image, tag, digest?, family }, suggestedLayout }`. `sandbox` is what an
+    agent would store (less `dockerfile`), `suggestedLayout` workspace-backed paths for the directories the Dockerfile
+    makes (WORKDIR, COPY destinations, `mkdir`) with its WORKDIR, or `null`.
+    ```json
+    POST /v2/sandbox/dockerfile
+    { "dockerfile": "FROM python:3.12-slim\nRUN pip install requests\nWORKDIR /app\nCOPY main.py /app/\nRUN python main.py",
+      "buildContext": { "main.py": "print('hi')" },
+      "layout": { "paths": { "/app": { "source": "workspace" } }, "workdir": "/app" } }
+    200
+    { "sandbox": { "packages": { "pip": ["requests"] },
+                   "setup": [ { "command": "mkdir -p '/app' && cp -a '.dockerfile-context/main.py' '/app/'" },
+                              { "command": "python main.py", "cwd": "/app" } ],
+                   "files": [ { "path": ".dockerfile-context/main.py", "data": "cHJpbnQoJ2hpJyk=" } ],
+                   "layout": { "paths": { "/app": { "source": "workspace" } }, "workdir": "/app" } },
+      "unmapped": [], "ignored": [],
+      "base": { "ref": "python:3.12-slim", "image": "python", "tag": "3.12-slim", "family": "debian" },
+      "suggestedLayout": { "paths": { "/app": { "source": "workspace" } }, "workdir": "/app" } }
+    ```
   - In the sandbox `/workspace` is the workspace root (a link to the VM's workspace mount), for `bash` as for the
     file tools; a read-only policy holds through it.
   - `workspace: { sessionDir: true }` (alone or with a read-only policy) gives the sandbox Claude Managed Agents'
@@ -697,6 +752,14 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   "outputGrade": { "status": "valid | invalid | unchecked", "attempts": 2, "retries": 1, "maxRetries": 0, "errors": [] }
   ```
   `attempts` is the number of answers graded (`retries + 1`); `errors` lists the final answer's problems (at most 10) when `invalid`; `unchecked` means the schema itself could not be compiled, so nothing was enforced. `outputGrade` is present on the `RunRecord` only for runs with an `outputSchema`. Each answer sent back for a retry also emits an `output_graded` event (`{ runId, attempt, status, errors, retrying, retries, maxRetries }`), and `run_completed` carries the final `outputGrade`. `POST /v2/runs` (stateless) is unaffected.
+
+  **Verify step.** `verify: { command, timeoutSeconds?, env?, cwd? }` (or a command string) on `POST /v2/agents/:idOrKey/runs` runs `command` with `bash` in the agent's own sandbox after the agent's turns end and before the run is terminal: the same VM image, environment, layout and workspace the agent left, through the same exec path as the `bash` tool (the agent need not have `bash`). `timeoutSeconds` is 1 to 1170 (default 600); `env` holds non-secret variables (the vault's variables apply as to any command); `cwd` defaults to the layout's `workdir`, else `/workspace`. It runs in a subshell, so the agent's shell keeps its directory and variables. It is the platform's command: no tool call, nothing in the conversation, and its result never changes the run's `status` (a failing verifier leaves a completed run completed). It runs unless the run was cancelled or went over its spend limit. Its sandbox time is billed with the run like any command, and its workspace changes are committed like a `bash` call's. The run record carries `verify` (the spec) and `verification`:
+  ```json
+  "verification": { "status": "passed | failed | timed_out | error | running", "command": "bash tests/test.sh", "startedAt": 1765190000000,
+                    "durationMs": 5120, "exitCode": 0, "stdout": "...", "stderr": "...", "stdoutBytes": 912, "stderrBytes": 0,
+                    "stdoutTruncated": true, "error": { "code": "...", "message": "..." } }
+  ```
+  `exitCode` is absent on `timed_out` and `error` (`error` says why the command could not run, such as `insufficient_credits`; a step interrupted by an agent restart is `verify_interrupted` and is never run twice; a sandbox that never answers ends the step at its timeout plus the 10-minute environment wait and a 5-minute boot allowance (at most 24 minutes, under the stalled-run watchdog) as `verify_deadline_exceeded`, so the run always finishes). A run without `verify` (and no agent default) has no verify step at all: nothing runs and nothing is added to its time. Each stream keeps its first 8 KiB and last 24 KiB (the middle replaced by a marker; the sandbox's own exec output bound applies first); `stdoutBytes`/`stderrBytes` are the sizes received. A `run_verification` event (`{ runId, ...verification }`) is sent when the step starts (`status: "running"`) and when it ends, before `run_completed`/`run_failed`, on the events API, SSE and WebSocket. `PUT /v2/agents/:key` takes `verify` as the default of the agent's runs (`null` clears it; `GET` shows it); a run's own `verify`, or `verify: null`, wins. Runs with a verify step must use `whileRunning: "queue"` and are never batched. Invalid specs are `400 invalid_verify`. A verifier longer than 10 minutes does not renew the account's concurrency slot while it runs.
 
   **Outcomes (rubric grading).** `outcome: { id, description, rubric, maxIterations? }` grades each final answer with a separate request to the agent's own model (system prompt `OUTCOME_GRADER_SYSTEM_PROMPT` in `worker/src/pi/outcome-grader.ts`; one user message with the description, the rubric, the run's work log and the answer; no tools, no conversation). The grader answers `satisfied`, `needs_revision` or `failed`. On `needs_revision` the explanation goes back to the model as a new input of the same run (it starts with `[outcome grader]`) and the next answer is graded again; on the last iteration (`maxIterations`, default 3, 1 to 20) it reads `max_iterations_reached` and the model gets one ungraded turn to wrap up. `satisfied` and `failed` end the run with the answer. The prompt is yours: the Claude facade sends the description and the rubric. Grader requests are billed to the run and count toward `spendLimitUsd`. A grader request that fails twice, or answers without a verdict, ends the run `failed` with code `outcome_grader_failed`; no verdict is made up. The run record carries `outcome: { id, maxIterations, evaluations: [{ iteration, startedAt, endedAt?, result?, explanation?, usage?, error? }] }`, and each evaluation's start and end emit an `outcome_evaluation` event. Runs with an outcome must use `whileRunning: "queue"` and are never batched. `id` is the caller's (1-128 of `[A-Za-z0-9_-]`); `description` is at most 20,000 characters, `rubric` at most 100,000.
 

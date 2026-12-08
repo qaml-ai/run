@@ -5,7 +5,7 @@ import { verifyWebhook } from "./webhooks.ts";
 import {
   CamelRunError, type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDeleteOptions, type AgentDeletion, type AgentDefinition, type AgentListPage, type AgentSummary, type ListAgentsOptions,
   type ApiToken, type BillingInfo, type BillingOptions, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
-  type DecisionRequest, type DecisionResult, type DefinitionConfig, type FetchLike,
+  type DecisionRequest, type DecisionResult, type DefinitionConfig, type DockerfileTranslation, type FetchLike, type SandboxLayout,
   type GenerateImageInput, type ImageRecord, type ListModelsOptions, type ListSkillsOptions, type ModelInfo, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoCommit,
   type RepoDiffOptions, type RepoDiffResult, type RepoEntry, type RepoGrepMatch, type RepoInfo, type RepoLeaseRefInput,
   type RepoLeaseRefResult, type RepoReadResult, type RepoUpdateRefInput, type RepoUpdateRefResult,
@@ -156,6 +156,12 @@ export class CamelRun {
       this.requestJson("GET", `/v2/skills/${encodeSkillSlug(slug)}`),
     delete: (slug: string): Promise<{ ok: boolean; deleted: boolean }> =>
       this.requestJson("DELETE", `/v2/skills/${encodeSkillSlug(slug)}`),
+  };
+
+  /** Sandbox helpers: `translateDockerfile` answers what `sandbox.dockerfile` would store, with nothing stored. */
+  readonly sandbox = {
+    translateDockerfile: (input: { dockerfile: string; buildContext?: Record<string, string>; layout?: SandboxLayout }): Promise<DockerfileTranslation> =>
+      this.requestJson("POST", "/v2/sandbox/dockerfile", input),
   };
 
   readonly repos = {
