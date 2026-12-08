@@ -46,7 +46,7 @@ import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
 import { normalizeVmIdleTimeout } from "./lib/vm-idle.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
-import { normalizeSandboxEnvironment } from "./lib/sandbox-env.ts";
+import { normalizeSandboxEnvironment, sandboxBuildSpec } from "./lib/sandbox-env.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
 import {
@@ -1407,7 +1407,7 @@ export async function upsertKeyedAgent(
     input.sandbox = environment || instanceType || idleTimeoutSeconds
       ? { ...environment, ...(instanceType ? { instanceType } : {}), ...(idleTimeoutSeconds ? { idleTimeoutSeconds } : {}) }
       : null;
-    if (environment && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
+    if (sandboxBuildSpec(environment) && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
   }
@@ -1567,7 +1567,7 @@ export async function upsertKeyedAgent(
     // The policy fields as the definition and the request resolve them (lib/agent-policy.ts): the policy check, the
     // stored config and the environment build all use these.
     const policy = resolveAgentPolicy(env, defCfg, input);
-    if (policy.sandbox && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
+    if (sandboxBuildSpec(policy.sandbox) && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
       await cleanupClaim(true);
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
@@ -1699,8 +1699,9 @@ export async function upsertKeyedAgent(
     }
   }
   // The environment builds once per account and image; saving the agent starts it (and retries a failed build).
-  const sandboxStatus = initResult.config.sandbox
-    ? await ensureSandboxEnvironment(env, initResult.config.tenantId, initResult.config.sandbox, initResult.config.network, { retry: input.sandbox !== undefined })
+  const buildSpec = sandboxBuildSpec(initResult.config.sandbox);
+  const sandboxStatus = buildSpec
+    ? await ensureSandboxEnvironment(env, initResult.config.tenantId, buildSpec, initResult.config.network, { retry: input.sandbox !== undefined })
     : undefined;
 
   return {
@@ -1761,8 +1762,9 @@ function agentRoute(
 app.get("/v2/agents/:idOrKey", agentRoute("read", async (c, { stub, defaultModel }) => {
   // MCP and webhook tool headers are write-only: agent tokens with agent:read are handed to browsers.
   const { followsDefault, ...state } = await stub.getState(defaultModel);
-  const sandboxStatus = state.sandbox
-    ? (await sandboxEnvironmentStatus(c.env, state.tenantId, state.sandbox, state.network).catch(() => null)) ?? { state: "pending" }
+  const buildSpec = sandboxBuildSpec(state.sandbox);
+  const sandboxStatus = buildSpec
+    ? (await sandboxEnvironmentStatus(c.env, state.tenantId, buildSpec, state.network).catch(() => null)) ?? { state: "pending" }
     : undefined;
   const { instanceType, vmIdleTimeoutS, ...rest } = state;
   return c.json(redactAgentConfigFields({

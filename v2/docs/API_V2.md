@@ -462,6 +462,29 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     reused under another environment. A backend without container snapshots (a local daemon override) refuses it
     (`501 environment_unsupported`). Limits: 500 packages per manager, 50 setup commands of up to 64 KiB, 100
     variables, 100 files (768 KiB of base64), 1 MiB as JSON in all, a 12-minute install.
+  - `sandbox.services: { name, command, cwd?, env?, ready?: { command | port, timeoutS? }, restart? }[]` (at most 8)
+    are long-running processes (a database, a cache, an app server) that every VM of the agent starts when its workspace
+    mounts: on its first boot, and again on every later boot (after the idle stop, a lost container or a policy change),
+    so a command never finds them missing. The sandbox daemon supervises them: each runs as the sandbox user (uid 1000,
+    `no_new_privs`, the shell's environment plus its `env`) with `bash -c` in `cwd` (default `/workspace`), in a process
+    group of its own, so a command's timeout never kills it. `restart` is `always` (the default), `on-failure` (not
+    after exit 0) or `never`; restarts back off from 1 s to 30 s. A VM's first commands wait for every service's first
+    readiness (`ready.command` exits 0, or `ready.port` accepts on 127.0.0.1; without `ready`, once started), at most its
+    `ready.timeoutS` (default 30, at most 300) from the mount and never past the command's own timeout; then the command
+    runs whatever state they are in, and its stderr starts with `camelrun: service "<name>" is not ready (...)` for each
+    one that is not. Output goes to `$CAMELRUN_SERVICES_DIR/<name>.log` (`/run/camelrun/services`, root-owned,
+    readable; rotated at 1 MiB with one older file kept) and `$CAMELRUN_SERVICES_DIR/status.json` holds each service's
+    `state` (`starting`, `ready`, `unready`, `backoff`, `exited`, `stopped`), `pid`, `restarts`, `exitCode` and
+    `readyMs`. Services never count as activity: the VM stops on command idleness as before, services and all. Keep
+    their data outside `/workspace` (`/tmp`, say): workspace files are committed after every command, and anything
+    else is gone when the VM stops, so a service's command should initialize its data when it is missing. Do slow,
+    one-time work in `setup` instead: data initialized there is in the snapshot every VM starts from (on the pilot,
+    Postgres 17 from `packages.system` was ready 0.4 s after the mount with `initdb` in `setup`, 1.5-3 s with `initdb`
+    in the service's command; it used about 63 MiB of memory). Services
+    are not built into the environment's snapshot (changing them never rebuilds it; a sandbox of services alone builds
+    nothing) but they are part of the VM's policy: a VM with other services is replaced, and the daemon must confirm
+    them (`503 sandbox_policy_unconfirmed` otherwise). There is no `user`: commands have one uid. A backend without
+    Cloudflare Containers answers `501 services_unsupported`.
   - `sandbox.instanceType` sizes the agent's VM: `standard-2` (the default: 1 vCPU, 6 GiB memory, 12 GB disk),
     `standard-1` (the cheaper option: 1/2 vCPU, 4 GiB, 8 GB), `standard-3` (2 vCPU, 8 GiB, 16 GB) or `standard-4` (4 vCPU, 12 GiB, 20 GB),
     Cloudflare Containers' instance types. It may stand alone (`sandbox: { instanceType: "standard-2" }`, the bare
@@ -504,7 +527,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     policy 5 and daemon protocol 7, and is confirmed by the daemon; only the Cloudflare Containers backend links it (an
     external `CAMELFS_URL` backend answers `501 workspace_memory_dir_unsupported`).
   - Sandbox policies are confirmed, never assumed. The agent's object, the lineage, the container and the daemon each
-    echo the `network`, `workspace`, `sandbox` environment and `sandbox.instanceType` they applied (the instance type needs AgentDO policy 7); a missing or different echo (code from before the policy,
+    echo the `network`, `workspace`, `sandbox` environment, `sandbox.services` and `sandbox.instanceType` they applied (the instance type needs AgentDO policy 7); a missing or different echo (code from before the policy,
     during a rollout) is refused with `503 sandbox_policy_unconfirmed`, before any command runs. An unrestricted,
     writable agent needs no echo.
   - `search: { provider?, fallback?: string[] }` (or `null`) picks `web_search`'s provider: `cloudflare-ceramic`,

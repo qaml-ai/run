@@ -331,6 +331,7 @@ export const API_ERROR_CODES = {
   run_not_found: { status: 404 },
   sandbox_policy_unconfirmed: { status: 503, retryable: true },
   sandbox_update_pending: { status: 503, retryable: true },
+  services_unsupported: { status: 501 },
   settlement_failed: { status: 503, retryable: true },
   settlement_pending: { status: 503, retryable: true },
   signup_identity_conflict: { status: 409 },

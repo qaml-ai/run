@@ -5,7 +5,7 @@
 import { ApiError, type Env } from "../types.ts";
 import { isBindingPending } from "./transfer-window.ts";
 import type { NetworkPolicy } from "../lib/network-policy.ts";
-import { sandboxEnvKey, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
+import { sandboxBuildSpec, sandboxEnvKey, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 import { environmentHolderName, type VmEnvironment } from "./container-do.ts";
 
 type HolderStatus = SandboxEnvStatus & { snapshotId?: string };
@@ -16,6 +16,11 @@ function holder(env: Env, tenantId: string, envKey: string) {
     throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
   }
   return ns.get(ns.idFromName(environmentHolderName(tenantId, envKey)));
+}
+
+/** What the holder builds: the sandbox without its services (callers check sandboxBuildSpec for an environment first). */
+function buildSpec(spec: SandboxEnvironment): SandboxEnvironment {
+  return sandboxBuildSpec(spec) ?? {};
 }
 
 /** Starts the environment's build if it has none for this image yet (`retry` also after a failure); returns its state. */
@@ -30,7 +35,7 @@ export async function ensureSandboxEnvironment(
   const { snapshotId: _hidden, ...status } = await holder(env, tenantId, envKey).environmentEnsure({
     tenantId,
     envKey,
-    spec,
+    spec: buildSpec(spec),
     network: network ?? null,
     ...(opts.retry ? { retry: true } : {}),
   }) as HolderStatus;
@@ -75,7 +80,7 @@ export async function readySandboxEnvironment(
 ): Promise<VmEnvironment> {
   const envKey = await sandboxEnvKey(spec, network);
   const deadline = Date.now() + waitMs;
-  const input = { tenantId, envKey, spec, network: network ?? null };
+  const input = { tenantId, envKey, spec: buildSpec(spec), network: network ?? null };
   for (;;) {
     // The holder answers as soon as the build ends (environmentAwait), so the VM boots right after the snapshot.
     // Use a fresh stub each attempt: a binding-pending reset evicts the previous instance.

@@ -18,6 +18,7 @@
  * An environment is `pending` until built, then `ready` or `failed` (with the install log's tail). A command never
  * falls back to the bare image: it waits for a pending environment and fails on a failed one.
  */
+import { createHash } from "node:crypto";
 import { ApiError } from "../types.ts";
 import { isDenylist, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
 
@@ -42,6 +43,31 @@ export type SandboxPackages = Partial<Record<PackageKind, string[]>> & {
   system?: string[];
 };
 
+/** How the sandbox knows a service is up: a command that exits 0, or a TCP port on 127.0.0.1 that accepts. */
+export interface SandboxServiceReady {
+  command?: string;
+  port?: number;
+  /** How long a VM's first commands wait for it (default 30, at most 300); the command's own timeout bounds it too. */
+  timeoutS?: number;
+}
+
+/**
+ * A long-running process every VM of the agent starts when its workspace mounts (a boot, a re-wake after the idle
+ * stop) and the sandbox daemon supervises until the VM stops (camelfsd `services.go`). It runs as the sandbox user,
+ * with the shell's environment and its own `env`, in `cwd` (default `/workspace`). Its output goes to
+ * `/run/camelrun/services/<name>.log` (rotated at 1 MiB, one older file kept); `/run/camelrun/services/status.json`
+ * holds every service's state. Not part of the environment's build: changing services never rebuilds the snapshot.
+ */
+export interface SandboxService {
+  name: string;
+  command: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  ready?: SandboxServiceReady;
+  /** `always` (the default), `on-failure` (not after exit 0) or `never`. Restarts back off from 1 s to 30 s. */
+  restart?: "always" | "on-failure" | "never";
+}
+
 export interface SandboxEnvironment {
   packages?: SandboxPackages;
   setup?: SandboxSetupCommand[];
@@ -49,6 +75,8 @@ export interface SandboxEnvironment {
   env?: Record<string, string>;
   /** Files placed in the build's scratch workspace for the setup commands (not kept). */
   files?: SandboxFile[];
+  /** Background services started with every VM (not built into the snapshot). */
+  services?: SandboxService[];
 }
 
 export const MAX_PACKAGES = 500;
@@ -60,9 +88,18 @@ export const MAX_BUILD_FILES_BYTES = 768 * 1024;
 /** The whole definition is stored with the agent's config and the environment's holder (one storage value each). */
 export const MAX_SANDBOX_JSON_BYTES = 1024 * 1024;
 
+/**
+ * Services per agent. Each is a supervised process with a 2 MiB log at most; 8 covers a compose stack of a database,
+ * a cache and a few app processes (the largest Terminal-Bench 4.1 stack has 4) and bounds the daemon's work per VM.
+ */
+export const MAX_SERVICES = 8;
+export const MAX_SERVICE_READY_TIMEOUT_S = 300;
+const SERVICE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const SERVICE_RESTART = ["always", "on-failure", "never"] as const;
+
 /** Variables the sandbox sets itself; an environment cannot set them. */
 export const RESERVED_ENV_NAMES = new Set([
-  "PATH", "HOME", "USER", "LOGNAME", "LANG", "PWD", "SHELL", "CAMELRUN_ENV", "NODE_PATH", "VIRTUAL_ENV", "CARGO_HOME",
+  "PATH", "HOME", "USER", "LOGNAME", "LANG", "PWD", "SHELL", "CAMELRUN_ENV", "CAMELRUN_SERVICES_DIR", "NODE_PATH", "VIRTUAL_ENV", "CARGO_HOME",
   "RUSTUP_HOME", "GOPATH", "GOBIN", "GOTOOLCHAIN", "GEM_HOME", "GEM_PATH",
 ]);
 
@@ -145,7 +182,7 @@ export function normalizeSandboxEnvironment(raw: unknown, field = "sandbox"): Sa
   }
   const r = raw as Record<string, unknown>;
   for (const k of Object.keys(r)) {
-    if (!["packages", "setup", "env", "files"].includes(k)) throw invalid(`\`${field}.${k}\` is not a sandbox field`);
+    if (!["packages", "setup", "env", "files", "services"].includes(k)) throw invalid(`\`${field}.${k}\` is not a sandbox field`);
   }
   const out: SandboxEnvironment = {};
   if (r.packages !== undefined && r.packages !== null) {
@@ -230,10 +267,102 @@ export function normalizeSandboxEnvironment(raw: unknown, field = "sandbox"): Sa
     if (total > MAX_BUILD_FILES_BYTES) throw invalid(`\`${field}.files\` hold at most ${MAX_BUILD_FILES_BYTES} bytes of base64`);
     if (files.length) out.files = files;
   }
+  if (r.services !== undefined && r.services !== null) {
+    const services = normalizeServices(r.services, `${field}.services`);
+    if (services.length) out.services = services;
+  }
   if (new TextEncoder().encode(JSON.stringify(out)).length > MAX_SANDBOX_JSON_BYTES) {
     throw invalid(`\`${field}\` is larger than ${MAX_SANDBOX_JSON_BYTES} bytes as JSON`);
   }
   return Object.keys(out).length ? out : null;
+}
+
+function normalizeCommand(v: unknown, field: string): string {
+  if (typeof v !== "string" || v.trim() === "" || new TextEncoder().encode(v).length > MAX_SETUP_COMMAND_BYTES || v.includes("\0")) {
+    throw invalid(`\`${field}\` must be a non-empty command of at most ${MAX_SETUP_COMMAND_BYTES} bytes`);
+  }
+  return v;
+}
+
+/** Validates `sandbox.services`: `[{ name, command, cwd?, env?, ready?: { command | port, timeoutS? }, restart? }]`. */
+export function normalizeServices(raw: unknown, field = "sandbox.services"): SandboxService[] {
+  if (!Array.isArray(raw) || raw.length > MAX_SERVICES) throw invalid(`\`${field}\` must be an array of at most ${MAX_SERVICES} services`);
+  const names = new Set<string>();
+  return raw.map((item, i) => {
+    const at = `${field}[${i}]`;
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw invalid(`\`${at}\` must be { name, command, cwd?, env?, ready?, restart? }`);
+    const { name, command, cwd, env, ready, restart, ...rest } = item as Record<string, unknown>;
+    if (Object.keys(rest).length) throw invalid(`\`${at}.${Object.keys(rest)[0]}\` is not a service field`);
+    if (typeof name !== "string" || !SERVICE_NAME_RE.test(name)) {
+      throw invalid(`\`${at}.name\` must be 1-63 lower-case letters, digits, '-' and '_', starting with a letter or digit`);
+    }
+    if (names.has(name)) throw invalid(`\`${at}.name\`: '${name}' is already a service`);
+    names.add(name);
+    const svc: SandboxService = { name, command: normalizeCommand(command, `${at}.command`) };
+    if (cwd !== undefined && cwd !== null) {
+      if (typeof cwd !== "string" || !cwd.startsWith("/") || cwd.includes("\0") || cwd.length > 1024) throw invalid(`\`${at}.cwd\` must be an absolute path`);
+      if (cwd !== "/workspace") svc.cwd = cwd;
+    }
+    if (env !== undefined && env !== null) {
+      if (typeof env !== "object" || Array.isArray(env)) throw invalid(`\`${at}.env\` must be an object of variables`);
+      const entries = Object.entries(env as Record<string, unknown>);
+      if (entries.length > MAX_ENV_VARS) throw invalid(`\`${at}.env\` holds at most ${MAX_ENV_VARS} variables`);
+      const vars: Record<string, string> = {};
+      for (const [k, v] of entries) {
+        if (!validEnvName(k)) throw invalid(`\`${at}.env.${k.slice(0, 100)}\`: not an allowed variable name`);
+        if (typeof v !== "string" || v.includes("\0") || v.length > 32 * 1024) throw invalid(`\`${at}.env.${k}\` must be a string of at most 32 KiB`);
+        vars[k] = v;
+      }
+      if (entries.length) svc.env = vars;
+    }
+    if (ready !== undefined && ready !== null) {
+      if (typeof ready !== "object" || Array.isArray(ready)) throw invalid(`\`${at}.ready\` must be { command } or { port }, with an optional timeoutS`);
+      const { command: rc, port, timeoutS, ...rr } = ready as Record<string, unknown>;
+      if (Object.keys(rr).length) throw invalid(`\`${at}.ready.${Object.keys(rr)[0]}\` is not a ready field`);
+      const hasCommand = rc !== undefined && rc !== null;
+      const hasPort = port !== undefined && port !== null;
+      if (hasCommand === hasPort) throw invalid(`\`${at}.ready\` needs exactly one of command or port`);
+      const r: SandboxServiceReady = {};
+      if (hasCommand) r.command = normalizeCommand(rc, `${at}.ready.command`);
+      if (hasPort) {
+        if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) throw invalid(`\`${at}.ready.port\` must be a TCP port (1-65535)`);
+        r.port = port;
+      }
+      if (timeoutS !== undefined && timeoutS !== null) {
+        if (typeof timeoutS !== "number" || !Number.isInteger(timeoutS) || timeoutS < 1 || timeoutS > MAX_SERVICE_READY_TIMEOUT_S) {
+          throw invalid(`\`${at}.ready.timeoutS\` must be whole seconds from 1 to ${MAX_SERVICE_READY_TIMEOUT_S}`);
+        }
+        r.timeoutS = timeoutS;
+      }
+      svc.ready = r;
+    }
+    if (restart !== undefined && restart !== null) {
+      if (!(SERVICE_RESTART as readonly unknown[]).includes(restart)) throw invalid(`\`${at}.restart\` must be one of ${SERVICE_RESTART.join(", ")}`);
+      if (restart !== "always") svc.restart = restart as SandboxService["restart"];
+    }
+    return svc;
+  });
+}
+
+/** The part of a sandbox that is built into a snapshot (everything but `services`); null when nothing is. */
+export function sandboxBuildSpec(env: SandboxEnvironment | null | undefined): SandboxEnvironment | null {
+  if (!env) return null;
+  const { services: _services, ...build } = env;
+  return Object.keys(build).length ? build : null;
+}
+
+/** The services a sandbox starts with every VM ([]: none). */
+export function sandboxServices(env: SandboxEnvironment | null | undefined): SandboxService[] {
+  return env?.services ?? [];
+}
+
+/**
+ * The key of a VM's services ("" none): a VM booted with other services is replaced, and the daemon echoes the key it
+ * started (`servicesKey` in its mount response), so a daemon that ignores services never runs the VM without them.
+ */
+export function sandboxServicesKey(services: readonly SandboxService[] | null | undefined): string {
+  if (!services?.length) return "";
+  return `svc-${createHash("sha256").update(canonical({ v: 1, services })).digest("hex").slice(0, 32)}`;
 }
 
 /**
@@ -273,7 +402,8 @@ function canonical(v: unknown): string {
  * daemon protocol it names a snapshot (`CamelfsContainerDO` environment holders).
  */
 export async function sandboxEnvKey(env: SandboxEnvironment, network: NetworkPolicy | null | undefined): Promise<string> {
-  const bytes = new TextEncoder().encode(canonical({ v: 1, env, network: sandboxNetworkKey(network) }));
+  // Services are not built into the snapshot: they never change the key.
+  const bytes = new TextEncoder().encode(canonical({ v: 1, env: sandboxBuildSpec(env) ?? {}, network: sandboxNetworkKey(network) }));
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   return `env-${Array.from(digest.slice(0, 16), (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }

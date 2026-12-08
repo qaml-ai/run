@@ -241,6 +241,21 @@ export interface SandboxEnvironment {
   setup?: Array<string | { command: string; cwd?: string }>;
   env?: Record<string, string>;
   files?: Array<{ path: string; data: string }>;
+  /** Background services every VM starts and supervises (see API_V2.md, `sandbox.services`); not built into the snapshot. */
+  services?: SandboxService[];
+}
+/** A long-running process the sandbox starts with every VM (a database, a cache, an app server). */
+export interface SandboxService {
+  /** 1-63 of `a-z0-9_-`; its log is `$CAMELRUN_SERVICES_DIR/<name>.log`. */
+  name: string;
+  command: string;
+  /** Absolute; default `/workspace`. */
+  cwd?: string;
+  env?: Record<string, string>;
+  /** Exactly one of `command` (exits 0 once ready) or `port` (127.0.0.1 accepts); `timeoutS` 1-300, default 30. */
+  ready?: { command?: string; port?: number; timeoutS?: number };
+  /** Default `always`; restarts back off from 1 s to 30 s. */
+  restart?: "always" | "on-failure" | "never";
 }
 /** An environment's build: `pending` until built, then `ready` or `failed` (with the install log's tail). */
 export interface SandboxEnvStatus {
