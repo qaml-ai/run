@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { AutoTopUp, AUTO_TOP_UP_JOB, type AutoTopUpAction, type AutoTopUpAuth } from "./auto-top-up.ts";
+import { vaultKeyStatus } from "./crypto.ts";
 import { newActivation } from "./lib/isolate-first.ts";
 import type { RunReport } from "./pi/run-report-outbox.ts";
 import type { ChannelRuntimeConfig } from "./channels/types.ts";
@@ -46,6 +47,8 @@ function tenant(self: TenantDO): Tenant {
 }
 
 export class TenantDO extends DurableObject<Env> {
+  vaultKeyStatus() { return vaultKeyStatus(this.env); }
+
   async vaultResealStep(input: import("./lib/vault-reseal.ts").ResealInput) {
     const { vaultResealStep } = await import("./lib/vault-reseal.ts");
     return vaultResealStep(this.ctx.storage, this.env, "TenantDO", input);

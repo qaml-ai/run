@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { openSecretBound } from "../worker/src/crypto.ts";
 import {
-  CURRENT_TOOL_HEADER_KEY_ID,
+  currentToolHeaderKeyId,
   headerSealState,
   needsHeaderSealing,
   openConfigHeaders,
@@ -47,7 +47,7 @@ describe("sealing helpers", () => {
     assertNoSecret(JSON.stringify(sealed), "sealed config");
     assert.deepEqual(cfg.mcpServers[0]!.headers.Authorization, MCP_TOKEN, "input changed");
     const value = sealed.mcpServers[0]!.headers!.Authorization!;
-    assert.match(value, new RegExp(`^crsh1\\.${await CURRENT_TOOL_HEADER_KEY_ID(VAULT)}\\.b1\\.`));
+    assert.match(value, new RegExp(`^crsh1\\.${await currentToolHeaderKeyId(VAULT)}\\.b1\\.`));
     assert.equal(headerSealState(sealed), "vs1");
     assert.equal(headerSealState(cfg), "plain");
     assert.equal(headerSealState({ tools: [{ name: "bare" }] }), "");

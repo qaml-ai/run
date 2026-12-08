@@ -1134,10 +1134,7 @@
     {
       "name": "TEAMS_ENABLED",
       "kind": "var",
-      "workers": [
-        "api",
-        "tenant"
-      ],
+      "workers": ["api", "tenant"],
       "required": "optional",
       "feature": "teams",
       "default": "false",

@@ -14,6 +14,7 @@ with the [Quickstart](../quickstart.md) and [Concepts](../concepts.md) instead.
 - [Scan login](scan-login.md) covers provisioning, one-time tokens, and removing access for an authorized scanner.
 - [DO script split runbook](do-script-split-runbook.md): moving CamelfsLineageDO and CamelfsContainerDO to `camelrun-v2-prod-camelfs` (the four-deploy transfer, secrets, verification, the reverse transfer as rollback, the 2026-12-05 rehearsal)
 - [Tenant DO script split runbook](tenant-do-split-runbook.md): moving TenantDO and SignupGuardDO to `camelrun-v2-prod-tenant` (transfer sequence, secrets, camelfs rebind, transfer-window resilience, rollback)
+- [Rotating the vault sealing key](vault-key-rotation.md): replacing `VAULT_SECRET` without breaking stored secrets (the next key, the re-seal sweep, promotion, rollback)
 - [Deploying into your own Cloudflare account](deploy-your-own-cloudflare.md): resources, configs, secrets, deploy order, upgrades, troubleshooting
 - [Self-hosting](self-host.md): running v2 without some or all of Cloudflare's products
 - [Persistence](persistence.md): transcripts, history chunks, journals, retries, idle unload, limits per node and tenant

@@ -1,4 +1,4 @@
-// Only these runtime-owned fields are rewritten. The separate format scan also visits customer-authored data.
+// The sweep opens only these runtime-owned fields.
 import { configJsonSealState, isSealedHeaderValue } from "./tool-header-seal.ts";
 
 export type VaultNamespace = "TenantDO" | "AgentDO" | "ChannelDO" | "AgentCoreDO";
@@ -38,6 +38,7 @@ function object(value: unknown): Json {
 }
 
 export type VaultField = { path: string[]; old: string; aad?: string; header?: string; tenant?: string; replace(value: string): void };
+export class MalformedVaultRow extends Error {}
 export type SiteRow = Record<string, SqlStorageValue>;
 
 // Extract setters from a freshly parsed copy. The caller repeats this on the current row inside its CAS transaction.
@@ -45,6 +46,7 @@ export function fieldsOf(table: string, col: string, row: SiteRow, tenant: strin
   let value = String(row[col]);
   const fields: VaultField[] = [];
   let encode = () => value;
+  let waitingUntil: number | null = null;
   function field(doc: Json, key: string, path: string[], aad?: string) {
     if (typeof doc[key] === "string" && doc[key]) fields.push({
       path: [...path, key], old: doc[key] as string, aad, replace: updated => { doc[key] = updated; },
@@ -65,7 +67,7 @@ export function fieldsOf(table: string, col: string, row: SiteRow, tenant: strin
   }
 
   if (["config_json", "agent_config_json", "doc_json", "record", "message_json", "v"].includes(col)) {
-    if (table === "kv" && row.k !== "config") return { fields, encode };
+    if (table === "kv" && row.k !== "config") return { fields, encode, waitingUntil };
     const doc = object(JSON.parse(value));
     encode = () => JSON.stringify(doc);
     if (col === "config_json" || col === "agent_config_json") {
@@ -80,8 +82,14 @@ export function fieldsOf(table: string, col: string, row: SiteRow, tenant: strin
     } else if (col === "message_json" && doc.kind === "channel_reply") {
       field(doc, "sealedSecret", []);
     } else if (table === "pi_tasks") {
-      const parked = object(object(object(doc.state).checkpoint).checkpoint);
-      field(parked, "sealedState", ["state", "checkpoint", "checkpoint"]);
+      const state = object(doc.state);
+      // Pi sleeps for signals or a deadline, and waits for joined tasks. Abort marks cancel either park.
+      if ((state.status === "sleeping" || state.status === "waiting") && !doc.abortRequested
+          && !(typeof state.until === "number" && state.until <= Date.now())) {
+        const parked = object(object(state.checkpoint).checkpoint);
+        field(parked, "sealedState", ["state", "checkpoint", "checkpoint"]);
+        waitingUntil = typeof state.until === "number" ? state.until : null;
+      }
     } else if (table === "compat_docs") {
       const ns = String(row.namespace);
       if (ns === "oai.agent" || ns === "oai.session") field(doc, "sealed", []);
@@ -105,12 +113,12 @@ export function fieldsOf(table: string, col: string, row: SiteRow, tenant: strin
     if (table === "ac_access_keys") {
       const id = String(row.access_key_id);
       const match = /^CRAK_([A-Za-z0-9_-]{1,64})_[0-9a-f]{40}$/.exec(id);
-      if (!match) throw new Error("Malformed access-key id");
+      if (!match) throw new MalformedVaultRow("Malformed access-key id");
       aad = `camelrun/agentcore-access-key\u0000v1\u0000${match[1]}\u0000${id}`;
     }
-    fields.push({ path: [], aad, old: value, replace: updated => { value = updated; } });
+    if (value) fields.push({ path: [], aad, old: value, replace: updated => { value = updated; } });
   }
-  return { fields, encode };
+  return { fields, encode, waitingUntil };
 }
 
 export function headerStateUpdate(col: string, encoded: string, hasState: boolean) {

@@ -22,6 +22,7 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
+import { vaultKeyStatus } from "../crypto.ts";
 import { logEvent } from "../lib/reliable.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { chunkIndexKey, objectKey } from "./objects.ts";
@@ -184,6 +185,9 @@ const emptyReport = (): PurgeReport => ({
 });
 
 export class CamelfsObjectIndexDO extends DurableObject<Env> {
+  /** Vault key fingerprints as the camelfs script sees them (`POST /v2/admin/vault-reseal`, op status). */
+  vaultKeyStatus() { return vaultKeyStatus(this.env); }
+
   private readonly sql: SqlStorage;
   /** Deletions in flight on this shard, by hash: a register of the same hash waits for its one. */
   private readonly deleting = new Map<string, Promise<void>>();

@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// Usage: node scripts/vault-reseal.mjs status|dry-run|run|verify [--namespace TenantDO] [--state file] [--concurrency 4]
+// Usage: node scripts/vault-reseal.mjs status|dry-run|run|verify [--namespace TenantDO] [--state file] [--concurrency 4] [--accept-unopenable n] [--accept-waiting]
 // Override discovery with VAULT_RESEAL_<CLASS IN UPPERCASE>_NAMESPACE or set VAULT_RESEAL_API_SCRIPT / VAULT_RESEAL_TENANT_SCRIPT.
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
 const { positionals, values: flags } = parseArgs({ allowPositionals: true, options: {
   namespace: { type: "string" }, state: { type: "string" }, concurrency: { type: "string", default: "4" },
+  "accept-unopenable": { type: "string", default: "0" }, "accept-waiting": { type: "boolean" },
 } });
 const [command] = positionals;
 const base = (process.env.CAMELRUN_URL || "https://run.camelai.com").replace(/\/$/, "");
@@ -16,8 +17,15 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function request(name, url, options) {
   for (let i = 0; ; i++) {
     const res = await fetch(url, { ...options, redirect: "error", signal: AbortSignal.timeout(120_000) }).catch(() => null);
-    if (res?.ok) return res.json();
-    if (i === 4 || (res && res.status !== 429 && res.status < 500)) throw new Error(`${name}: HTTP ${res?.status ?? "unavailable"}`);
+    if (res?.ok) {
+      try { return await res.json(); }
+      catch { throw new Error(`${name} returned invalid JSON`); }
+    }
+    if (i === 4 || (res && res.status !== 429 && res.status < 500)) {
+      const body = res && name === "vault-reseal" ? await res.json().catch(() => null) : null;
+      const message = body?.error?.message;
+      throw new Error(typeof message === "string" ? message.slice(0, 200) : `${name}: HTTP ${res?.status ?? "unavailable"}`);
+    }
     await sleep(500 * 2 ** i);
   }
 }
@@ -58,24 +66,75 @@ async function* list(id) {
 function sum(target, source) {
   for (const [key, value] of Object.entries(source)) target[key] = (target[key] ?? 0) + value;
 }
+const counters = ["resealed", "wouldReseal", "waiting", "unopenable", "failed"];
+function emptyCounts() {
+  return { values: {}, resealed: 0, wouldReseal: 0, waiting: 0, waitingUntil: null, unopenable: 0, failed: 0,
+    found: {}, unopenableFormats: {}, failures: [] };
+}
+function addCounts(target, source, namespace) {
+  for (const n of counters) target[n] += source[n];
+  if (source.waitingUntil !== null) target.waitingUntil = Math.max(target.waitingUntil ?? 0, source.waitingUntil);
+  sum(target.values, source.values);
+  for (const metric of ["found", "unopenableFormats"]) {
+    for (const [site, formats] of Object.entries(source[metric])) {
+      sum(target[metric][namespace ? namespace + "/" + site : site] ??= {}, formats);
+    }
+  }
+  for (const f of source.failures.slice(0, 20 - target.failures.length)) {
+    target.failures.push(namespace ? { namespace, ...f } : f);
+  }
+}
+
+function unexpectedFormats(counts, ring) {
+  const allowed = new Set([`v2:${ring.sealing}`, `b2:${ring.sealing}`, `crsh1:${ring.sealing}`]);
+  if (ring.sealing === ring.current) for (const legacy of ["v1", "b1", "crsh1:vs1"]) allowed.add(legacy);
+  let total = 0;
+  for (const [site, formats] of Object.entries(counts.found)) {
+    for (const [format, n] of Object.entries(formats)) {
+      if (!allowed.has(format)) total += Math.max(0, n - (counts.unopenableFormats[site]?.[format] ?? 0));
+    }
+  }
+  return total;
+}
+
 async function main() {
   if (positionals.length !== 1 || !["status", "dry-run", "run", "verify"].includes(command)) throw new Error("Expected status, dry-run, run or verify");
   const concurrency = Number(flags.concurrency);
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new Error("Invalid concurrency");
   const names = flags.namespace ? [flags.namespace] : Object.keys(classes);
   if (names.some(name => !Object.hasOwn(classes, name))) throw new Error("Unknown namespace");
-  const ring = await admin({ op: "status" });
-  if (command === "status") { console.log(JSON.stringify(ring)); return; }
+  const accepted = Number(flags["accept-unopenable"]);
+  if (!/^\d+$/.test(flags["accept-unopenable"]) || !Number.isSafeInteger(accepted)) throw new Error("Invalid --accept-unopenable count");
+  const status = await admin({ op: "status" });
+  if (command === "status") { console.log(JSON.stringify(status, null, 2)); return; }
+  console.error(JSON.stringify(status));
+  const ring = status.api;
+  if (!ring?.sealing) throw new Error("API key status unavailable");
+  if (command !== "dry-run") {
+    for (const name of ["tenant", "camelfs"]) {
+      const other = status[name];
+      if (name === "camelfs" && other?.error === "not bound") continue;
+      if (!other || other.error || ["current", "next", "sealing"].some(k => other[k] !== ring[k])) {
+        throw new Error(`Cannot ${command}: ${name} key ring unavailable or different from api`);
+      }
+    }
+  }
   if (command === "verify" && ring.current === ring.next) {
     throw new Error("The current and next slots have the same fingerprint. Status cannot identify the active slot for verification.");
   }
 
   const ids = await discover(names);
   const path = flags.state || `vault-reseal-${command}.json`;
-  const scope = JSON.stringify([base, command, process.env.CLOUDFLARE_ACCOUNT_ID, ids, ring]);
-  let state = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : null;
+  const scope = JSON.stringify([base, command, process.env.CLOUDFLARE_ACCOUNT_ID, ids, status]);
+  let state;
+  if (existsSync(path)) {
+    const saved = readFileSync(path, "utf8");
+    try { state = JSON.parse(saved); }
+    catch { throw new Error("Invalid JSON in vault reseal state file"); }
+  }
   if (state && !state.complete && state.scope !== scope) throw new Error("State file belongs to a different operation, deployment or key ring");
-  if (!state || state.complete) state = { scope, complete: false, objects: {}, totals: { values: {}, resealed: 0, wouldReseal: 0, failed: 0, found: {}, failures: [] } };
+  if (!state || state.complete) state = { scope, complete: false, objects: {},
+    totals: { ...emptyCounts(), unexpectedFormats: 0, failedObjects: [] } };
   const totals = state.totals;
   function save() {
     writeFileSync(path + ".tmp", JSON.stringify(state), { mode: 0o600 });
@@ -83,15 +142,42 @@ async function main() {
   }
   async function visit(namespace, objectId) {
     const key = namespace + "/" + objectId;
-    while (state.objects[key] !== true) {
-      const step = await admin({ op: "object", namespace, objectId, dryRun: command !== "run", cursor: state.objects[key] });
-      if (step.sealingKey !== ring.sealing) throw new Error(`${namespace} has a different sealing key from the API Worker`);
-      sum(totals.values, step.values);
-      for (const n of ["resealed", "wouldReseal", "failed"]) totals[n] += step[n];
-      for (const [location, formats] of Object.entries(step.found)) sum(totals.found[namespace + "/" + location] ??= {}, formats);
-      for (const f of step.failures.slice(0, 20 - totals.failures.length)) totals.failures.push({ namespace, site: f.site, reason: f.reason });
-      if (!step.done && !step.cursor) throw new Error("Incomplete step did not return a cursor");
-      state.objects[key] = step.done || step.cursor;
+    const progress = state.objects[key] ??= { counts: emptyCounts() };
+    while (!progress.done) {
+      let step;
+      try {
+        step = await admin({ op: "object", namespace, objectId, dryRun: command !== "run",
+          ...(command !== "run" && { scan: true }), cursor: progress.cursor });
+        if (step.sealingKey !== ring.sealing) throw new Error(`${namespace} has a different sealing key from the API Worker`);
+        if (!step.done && (!step.cursor || step.cursor === progress.cursor)) throw new Error("Incomplete step did not advance its cursor");
+        if (counters.some(n => !Number.isSafeInteger(step[n]) || step[n] < 0)
+            || (step.waitingUntil !== null && (typeof step.waitingUntil !== "number" || !Number.isFinite(new Date(step.waitingUntil).getTime())))
+            || !step.values || !step.found || !step.unopenableFormats || !Array.isArray(step.failures)) throw new Error("Invalid vault reseal report");
+        addCounts(progress.counts, step);
+      } catch (error) {
+        const message = (error instanceof Error ? error.message : String(error)).slice(0, 200);
+        if (message.includes("Invalid vault reseal cursor") && !progress.restarted) {
+          progress.restarted = true;
+          delete progress.cursor;
+          // A fresh pass recounts observations. Writes already acknowledged by this run still count.
+          const written = progress.counts.resealed;
+          progress.counts = emptyCounts();
+          progress.counts.resealed = written;
+          progress.counts.wouldReseal = written;
+          save();
+          continue;
+        }
+        progress.error = { namespace, objectId, message };
+        totals.failedObjects.push(progress.error);
+      }
+      if (progress.error || step.done) {
+        addCounts(totals, progress.counts, namespace);
+        totals.unexpectedFormats += unexpectedFormats(progress.counts, ring);
+        state.objects[key] = progress.error ? { done: true, error: progress.error } : { done: true };
+        save();
+        return;
+      }
+      progress.cursor = step.cursor;
       save();
     }
   }
@@ -100,7 +186,7 @@ async function main() {
     visited = 0;
     for (const name of names) {
       for await (const page of list(ids[name])) {
-        const todo = page.filter(id => state.objects[name + "/" + id] !== true);
+        const todo = page.filter(id => !state.objects[name + "/" + id]?.done);
         visited += todo.length;
         let next = 0;
         const workers = Array.from({ length: Math.min(concurrency, todo.length) }, async () => {
@@ -113,9 +199,15 @@ async function main() {
   } while (visited);
   state.complete = true;
   save();
-  console.log(JSON.stringify({ objects: Object.keys(state.objects).length, ...totals }, null, 2));
-  const wrongFormat = ring.sealing !== ring.current && Object.values(totals.found).some(counts => Object.keys(counts)
-    .some(format => ![`v2:${ring.sealing}`, `b2:${ring.sealing}`, `crsh1:${ring.sealing}`].includes(format)));
-  if (totals.failed || (command === "verify" && (wrongFormat || totals.wouldReseal || Object.keys(totals.values).some(id => id !== ring.sealing)))) process.exitCode = 1;
+  const objects = Object.keys(state.objects).length;
+  const waitingUntil = totals.waitingUntil === null ? null : new Date(totals.waitingUntil).toISOString();
+  const otherFailures = totals.failed - totals.unopenable;
+  console.log(JSON.stringify({ objects, ...totals, waitingUntil, otherFailures }, null, 2));
+  const values = Object.entries(totals.values).map(([id, n]) => `${id}=${n}`).join(", ") || "none";
+  console.log(`Objects visited ${objects} | values by key ${values} | resealed ${totals.resealed} (would reseal ${totals.wouldReseal}) | waiting ${totals.waiting} (latest expiry ${waitingUntil ?? "none recorded"}) | unopenable ${totals.unopenable} | other failures ${otherFailures} | unexpected formats ${totals.unexpectedFormats} | failed objects ${totals.failedObjects.length}`);
+  const failedVerification = command === "verify"
+    ? totals.unopenable > accepted || (totals.waiting > 0 && !flags["accept-waiting"]) || totals.wouldReseal > 0 || totals.unexpectedFormats > 0
+    : totals.unopenable > 0;
+  if (totals.failedObjects.length || otherFailures || failedVerification) process.exitCode = 1;
 }
 main().catch(error => { console.error(error.message); process.exitCode = 1; });

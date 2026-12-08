@@ -174,6 +174,18 @@ function vaultSecretMissing(): ApiError {
   return new ApiError(503, "vault_secret_missing", "VAULT_SECRET is not set on this deployment: set it as a Worker secret (wrangler secret put VAULT_SECRET)");
 }
 
+/**
+ * The vault key ring (docs/operations/vault-key-rotation.md). `VAULT_SECRET` is the current key (or the development
+ * value under `ALLOW_DEV_VAULT_SECRET=1` off a production runtime; otherwise unset is `vault_secret_missing`).
+ * `VAULT_SECRET_NEXT` is an optional next key, and `VAULT_SEAL_KEY` (`current`, the default, or `next`) picks the key
+ * that seals new values and signs. A key's id is the first 8 bytes of SHA-256 over a fixed label and the key, in hex.
+ *
+ * Formats: sealed with the current key, exactly as before key rotation existed: `v1.<iv>.<ct>` (`sealSecret`) and
+ * `b1.<iv>.<ct>` (`sealSecretBound`, `aad` authenticated). Sealed with the next key: `v2.<id>.<iv>.<ct>` and
+ * `b2.<id>.<iv>.<ct>`, with the key id authenticated as additional data. A value with an id opens only with the
+ * configured key of that id (`vault_key_missing` when neither holds it); one without tries the current key, then
+ * the next; the GCM tag decides. A plain string argument instead of a ring is one key, sealing `v1.`/`b1.`.
+ */
 export interface VaultKeys {
   current: string;
   next: string | null;
@@ -219,6 +231,14 @@ export function vaultKeyId(secret: string): Promise<string> {
   return id;
 }
 
+/** Public fingerprints for comparing Worker configuration during a rotation. */
+export async function vaultKeyStatus(env: VaultEnv) {
+  const keys = vaultKeys(env);
+  const current = await vaultKeyId(keys.current);
+  const next = keys.next && await vaultKeyId(keys.next);
+  return { current, next, sealing: keys.seal === "next" && next ? next : current, ...(keys.warning && { warning: keys.warning }) };
+}
+
 export async function keyForId(keys: KeyInput, id: string): Promise<string | undefined> {
   for (const secret of configuredKeys(keys)) if (await vaultKeyId(secret) === id) return secret;
 }
@@ -251,10 +271,15 @@ async function seal(plaintext: string, keys: KeyInput, aad?: string): Promise<st
   return `${aad === undefined ? "v" : "b"}${kid ? `2.${kid}` : "1"}.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ciphertext))}`;
 }
 
+/** AES-GCM under the sealing key: `v1.` with the current key, `v2.<id>.` with the next one. */
 export function sealSecret(plaintext: string, keys: KeyInput): Promise<string> {
   return seal(plaintext, keys);
 }
 
+/**
+ * Like `sealSecret`, with `aad` authenticated as AES-GCM additional data: the ciphertext opens only with the same
+ * `aad`, so a sealed value moved to another record (whose identity is the aad) fails to decrypt. `b1.` or `b2.<id>.`.
+ */
 export function sealSecretBound(plaintext: string, keys: KeyInput, aad: string): Promise<string> {
   return seal(plaintext, keys, aad);
 }
@@ -300,6 +325,10 @@ export async function openSecretBound(sealed: string, keys: KeyInput, aad: strin
   return (await open(sealed, keys, aad)).plaintext;
 }
 
+export async function openingKeyId(sealed: string, keys: KeyInput): Promise<string> {
+  return vaultKeyId((await open(sealed, keys)).secret);
+}
+
 export async function openBoundWithKeyId(sealed: string, keys: KeyInput, aad: string) {
   const { plaintext, secret } = await open(sealed, keys, aad);
   return { plaintext, keyId: await vaultKeyId(secret) };
@@ -307,6 +336,7 @@ export async function openBoundWithKeyId(sealed: string, keys: KeyInput, aad: st
 
 export interface ResealResult { value: string; keyId: string; changed: boolean }
 
+/** The value under the sealing key: unchanged (same string) when the key that opens it is already the sealing key. */
 async function reseal(value: string, keys: KeyInput, aad?: string): Promise<ResealResult> {
   const { plaintext, secret } = await open(value, keys, aad);
   const keyId = await vaultKeyId(secret);
@@ -322,6 +352,7 @@ export function resealSecretBound(sealed: string, keys: KeyInput, aad: string): 
   return reseal(sealed, keys, aad);
 }
 
+/** HMAC-SHA256(key derived from the sealing key and `purpose`, message), hex. For self-authenticating ids. */
 export async function vaultMacHex(keys: KeyInput, purpose: string, message: string): Promise<string> {
   const secret = sealingSecret(keys);
   if (!secret) throw vaultSecretMissing();
@@ -330,6 +361,7 @@ export async function vaultMacHex(keys: KeyInput, purpose: string, message: stri
   return bytesToHex(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(message))));
 }
 
+/** Whether `candidate` equals `sign(key)` for any configured key (current or next), compared in constant time. */
 export async function verifyWithVaultKeys(keys: KeyInput, candidate: string, sign: (key: string) => Promise<string>): Promise<boolean> {
   const expected = await Promise.all(configuredKeys(keys).map(sign));
   let matches = 0;

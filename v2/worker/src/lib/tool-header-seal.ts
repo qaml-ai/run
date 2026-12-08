@@ -19,7 +19,7 @@ export const SEALED_HEADER_PREFIX = "crsh1.";
 
 export type ToolHeaderSealEnv = VaultEnv;
 
-export async function CURRENT_TOOL_HEADER_KEY_ID(env: ToolHeaderSealEnv): Promise<string> {
+export async function currentToolHeaderKeyId(env: ToolHeaderSealEnv): Promise<string> {
   const keys = vaultKeys(env);
   return keys.seal === "current" ? "vs1" : vaultKeyId(sealingSecret(keys));
 }
@@ -75,7 +75,7 @@ async function openValue(env: ToolHeaderSealEnv, tenantId: string, owner: Header
 }
 
 async function sealPlainHeader(env: ToolHeaderSealEnv, tenantId: string, header: string, value: string): Promise<string> {
-  const kid = await CURRENT_TOOL_HEADER_KEY_ID(env);
+  const kid = await currentToolHeaderKeyId(env);
   const inner = await sealSecretBound(value, sealingSecret(vaultKeys(env)), aad(kid, tenantId, header));
   return `${SEALED_HEADER_PREFIX}${kid}.${inner}`;
 }

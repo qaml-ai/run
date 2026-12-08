@@ -430,11 +430,11 @@ export async function updateChannel(t: Tenant, channelId: string, patch: {
   if (!row) return null;
   const agentConfigJson = patch.agentConfig !== undefined
     ? await sealConfigJson(t.env, profile.id, JSON.stringify(patch.agentConfig))
-    : row.agent_config_json;
+    : null;
   t.ctx.storage.sql.exec(
-    `UPDATE channels SET name = ?2, definition_slug = ?3, agent_config_json = ?4,
+    `UPDATE channels SET name = ?2, definition_slug = ?3, agent_config_json = coalesce(?4, agent_config_json),
          adapter_json = coalesce(?5, adapter_json), sealed_credentials = coalesce(?6, sealed_credentials),
-         status = coalesce(?7, status), status_reason = ?8, headers_sealed_by = ?9
+         status = coalesce(?7, status), status_reason = ?8, headers_sealed_by = coalesce(?9, headers_sealed_by)
        WHERE id = ?1`,
     channelId,
     patch.name?.trim() || row.name,
@@ -444,7 +444,7 @@ export async function updateChannel(t: Tenant, channelId: string, patch: {
     patch.adapterRecord?.sealedCredentials ?? null,
     patch.adapterRecord?.status ?? null,
     patch.adapterRecord ? patch.adapterRecord.statusReason ?? null : row.status_reason,
-    configJsonSealState(agentConfigJson),
+    agentConfigJson === null ? null : configJsonSealState(agentConfigJson),
   );
   const updated = readChannelRow(t, channelId)!;
   return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };

@@ -7,8 +7,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
-import { openSecret, sealSecret, vaultKeyId } from "../worker/src/crypto.ts";
+import { openSecretBound, openSecret, sealSecretBound, sealSecret, vaultKeyId } from "../worker/src/crypto.ts";
 import { vaultResealStep, type StepReport } from "../worker/src/lib/vault-reseal.ts";
+import { credentialAad, refreshVaultCredential } from "../worker/src/compat/vault-oauth.ts";
+import type { Env } from "../worker/src/types.ts";
 import { signedFetch } from "./helpers/agentcore-harness.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
@@ -23,8 +25,20 @@ test("SQLite reseal steps preserve concurrent changes and report parked checkpoi
   t.after(() => sql.db.close());
   sql.exec("CREATE TABLE browser_profiles (id INTEGER PRIMARY KEY, sealed TEXT)");
   sql.exec("INSERT INTO browser_profiles VALUES (1, ?), (2, ?)", legacy, legacy);
-  sql.exec("CREATE TABLE pi_tasks (id TEXT PRIMARY KEY, record TEXT)");
-  sql.exec("INSERT INTO pi_tasks VALUES ('parked', ?)", JSON.stringify({ state: { checkpoint: { checkpoint: { sealedState: legacy } } } }));
+  sql.exec("CREATE TABLE pi_tasks (id INTEGER PRIMARY KEY, status TEXT, record TEXT)");
+  const latest = Date.now() + 86_400_000;
+  const unavailable = await sealSecret(value, fresh());
+  function task(status: string, sealedState: string, until?: number, abortRequested = false) {
+    const state = { status, until, checkpoint: { phase: "parked", checkpoint: { sealedState } } };
+    sql.exec("INSERT INTO pi_tasks(status, record) VALUES (?, ?)", status, JSON.stringify({ state, abortRequested }));
+  }
+  task("sleeping", legacy, latest);
+  task("sleeping", legacy, latest - 1000);
+  task("waiting", legacy);
+  task("sleeping", concurrent, latest + 1000);
+  task("sleeping", unavailable, Date.now() - 1);
+  task("sleeping", unavailable, latest, true);
+  for (const status of ["terminal", "completing", "running", "pending"]) task(status, unavailable, latest);
   const kv = new Map([[kvKey, legacy]]);
   let racing = true;
   const storage = {
@@ -41,24 +55,154 @@ test("SQLite reseal steps preserve concurrent changes and report parked checkpoi
 
   async function pass() {
     let cursor: string | undefined;
-    let failed = 0, resealed = 0, scannedCheckpoint = 0;
+    let failed = 0, resealed = 0, waiting = 0, waitingUntil = 0, unopenable = 0, values = 0;
     do {
-      const step = await vaultResealStep(storage, env, "AgentDO", { cursor, limit: 1 });
+      const step = await vaultResealStep(storage, env, "AgentDO", { cursor, limit: 1, scan: true });
       const raw = JSON.stringify(step);
-      for (const secret of [current, next, kvKey, value, legacy, concurrent]) assert.ok(!raw.includes(secret));
-      for (const detail of step.failures) assert.deepEqual(detail, { site: "pi_tasks.record", reason: "pi_checkpoint_update_unavailable" });
+      for (const secret of [current, next, kvKey, value, legacy, concurrent, unavailable]) assert.ok(!raw.includes(secret));
+      assert.equal(step.found["pi_tasks.record"], undefined);
+      for (const detail of step.failures) assert.deepEqual(detail, { site: "pi_tasks.record", reason: "unopenable" });
       failed += step.failed;
+      unopenable += step.unopenable;
       resealed += step.resealed;
-      scannedCheckpoint += step.found["pi_tasks.record"]?.v1 ?? 0;
+      waiting += step.waiting;
+      waitingUntil = Math.max(waitingUntil, step.waitingUntil ?? 0);
+      values += Object.values(step.values).reduce((n, m) => n + m, 0);
       cursor = step.cursor;
     } while (cursor);
-    return { failed, resealed, scannedCheckpoint };
+    return { failed, resealed, waiting, waitingUntil, unopenable, values };
   }
-  assert.deepEqual(await pass(), { failed: 1, resealed: 1, scannedCheckpoint: 1 });
-  assert.deepEqual(await pass(), { failed: 1, resealed: 0, scannedCheckpoint: 1 });
+  const expected = { failed: 0, resealed: 1, waiting: 3, waitingUntil: latest, unopenable: 0, values: 6 };
+  assert.deepEqual(await pass(), expected);
+  task("sleeping", unavailable, latest);
+  assert.deepEqual(await pass(), { ...expected, resealed: 0, failed: 1, unopenable: 1 });
   const rows = sql.exec<{ sealed: string }>("SELECT sealed FROM browser_profiles ORDER BY id").toArray();
   assert.ok(rows[0]?.sealed === concurrent);
   assert.ok(await openSecret(rows[1]!.sealed, next) === value);
+});
+
+test("SQLite format scan is opt-in, skips conversation tables and budgets SQL and KV rows together", async t => {
+  const env = { VAULT_SECRET: fresh(), VAULT_SECRET_NEXT: fresh(), VAULT_SEAL_KEY: "next" };
+  const sealed = await sealSecret(fresh(), env.VAULT_SECRET);
+  const sql = nodeSqlStorage();
+  t.after(() => sql.db.close());
+  for (const table of ["pi_entries", "pi_conversations", "pi_submissions", "pi_documents", "pi_document_revisions",
+    "pi_entry_meta", "messages", "compactions", "camelrun_history_turns", "camelrun_history_fts", "events"]) {
+    sql.exec(`CREATE TABLE ${table}(body TEXT)`);
+    sql.exec(`INSERT INTO ${table} VALUES (?)`, sealed);
+  }
+  sql.exec("CREATE TABLE notes(id TEXT PRIMARY KEY, body TEXT) WITHOUT ROWID");
+  sql.exec("INSERT INTO notes VALUES ('a', 'plain'), ('b', ?), ('c', ?)", sealed, sealed);
+  const keys = ["a", "b", "c"];
+  let lists = 0;
+  const storage = { sql, kv: { list({ startAfter, limit }: { startAfter?: string; limit: number }) {
+    lists++;
+    return new Map(keys.filter(k => !startAfter || k > startAfter).slice(0, limit).map(k => [k, sealed]));
+  } } } as unknown as DurableObjectStorage;
+  const skip = await vaultResealStep(storage, env, "AgentDO", { limit: 1 });
+  assert.ok(skip.done);
+  assert.deepEqual(skip.found, {});
+  assert.equal(lists, 0);
+  const opts = { limit: 1, scan: true, scanRows: 2 };
+  const step = (cursor?: string) => vaultResealStep(storage, env, "AgentDO", { ...opts, cursor });
+  const first = await step();
+  assert.deepEqual(first.found, { "notes.body": { v1: 1 } }); // The plain row consumes one scan row.
+  const second = await step(first.cursor);
+  assert.deepEqual(second.found, { "notes.body": { v1: 1 }, "kv:other": { v1: 1 } });
+  const third = await step(second.cursor);
+  assert.deepEqual(third.found, { "kv:other": { v1: 2 } });
+  assert.ok((await step(third.cursor)).done);
+  await assert.rejects(vaultResealStep(storage, env, "AgentDO", { scanRows: 10001 }), /scanRows/);
+});
+
+test("SQLite TenantDO reseals the console session key with the format scan disabled", async t => {
+  const env = { VAULT_SECRET: fresh(), VAULT_SECRET_NEXT: fresh(), VAULT_SEAL_KEY: "next" };
+  const value = fresh();
+  let record = { id: "console", sealed: await sealSecret(value, env.VAULT_SECRET) };
+  const sql = nodeSqlStorage();
+  t.after(() => sql.db.close());
+  const storage = { sql, kv: {
+    get(name: string) { assert.equal(name, "console_session_key"); return record; },
+    put(name: string, next: typeof record) { assert.equal(name, "console_session_key"); record = next; },
+  }, transactionSync: (fn: () => void) => fn() } as unknown as DurableObjectStorage;
+  const result = await vaultResealStep(storage, env, "TenantDO", {});
+  assert.ok(result.done);
+  assert.equal(result.resealed, 1);
+  assert.deepEqual(result.found, {});
+  assert.ok(await openSecret(record.sealed, env.VAULT_SECRET_NEXT) === value);
+});
+
+test("SQLite scan defaults to 2000 examined rows in pages of at most 500", async t => {
+  const env = { VAULT_SECRET: fresh() };
+  const sealed = await sealSecret(fresh(), env.VAULT_SECRET);
+  const sql = nodeSqlStorage();
+  t.after(() => sql.db.close());
+  sql.exec("CREATE TABLE notes(body TEXT)");
+  sql.exec("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < 2001) INSERT INTO notes SELECT ? FROM n", sealed);
+  const sizes: number[] = [];
+  const storage = { sql: { exec(query: string, ...args: SqlStorageValue[]) {
+    if (query.includes(" GLOB '*crsh1.*'")) sizes.push(Number(args.at(-1)));
+    return sql.exec(query, ...args);
+  } }, kv: { list: () => new Map() } } as unknown as DurableObjectStorage;
+  const first = await vaultResealStep(storage, env, "AgentDO", { scan: true, limit: 1 });
+  assert.deepEqual(sizes, [500, 500, 500, 500]);
+  assert.deepEqual(first.found, { "notes.body": { v1: 2000 } });
+  const last = await vaultResealStep(storage, env, "AgentDO", { scan: true, cursor: first.cursor });
+  assert.ok(last.done);
+  assert.deepEqual(last.found, { "notes.body": { v1: 1 } });
+});
+
+test("SQLite malformed rows and unopenable ciphertext are separate failures", async t => {
+  const env = { VAULT_SECRET: fresh() };
+  const sql = nodeSqlStorage();
+  t.after(() => sql.db.close());
+  const storage = { sql, kv: { get: () => undefined, list: () => new Map() } } as unknown as DurableObjectStorage;
+  sql.exec("CREATE TABLE compat_docs(namespace TEXT, id TEXT, doc_json TEXT, PRIMARY KEY(namespace,id))");
+  sql.exec("INSERT INTO compat_docs VALUES ('oai.session', 'id', '{')");
+  sql.exec("CREATE TABLE webhooks(id TEXT PRIMARY KEY, sealed_secret TEXT)");
+  sql.exec("INSERT INTO webhooks VALUES ('id', ?)", await sealSecret(fresh(), fresh()));
+  const tenant = await vaultResealStep(storage, env, "TenantDO", { scan: true });
+  assert.equal(tenant.failed, 2);
+  assert.equal(tenant.unopenable, 1);
+  assert.deepEqual(tenant.unopenableFormats, { "webhooks.sealed_secret": { v1: 1 } });
+  assert.deepEqual(tenant.failures, [{ site: "compat_docs.doc_json", reason: "malformed" }, { site: "webhooks.sealed_secret", reason: "unopenable" }]);
+  sql.exec("CREATE TABLE ac_access_keys(access_key_id TEXT PRIMARY KEY, sealed TEXT)");
+  sql.exec("INSERT INTO ac_access_keys VALUES ('invalid', ?)", await sealSecret(fresh(), env.VAULT_SECRET));
+  const core = await vaultResealStep(storage, env, "AgentCoreDO", {});
+  assert.deepEqual(core.failures, [{ site: "ac_access_keys.sealed", reason: "malformed" }]);
+  assert.equal(core.unopenable, 0);
+});
+
+test("SQLite OAuth refresh keeps fields resealed while the token exchange was in flight", async t => {
+  const env = { VAULT_SECRET: fresh(), VAULT_SECRET_NEXT: fresh(), VAULT_SEAL_KEY: "next" };
+  const aad = credentialAad("tenant", "cma", "credential");
+  const sql = nodeSqlStorage();
+  t.after(() => sql.db.close());
+  sql.exec("CREATE TABLE tenant_profile(id INTEGER PRIMARY KEY, tenant_id TEXT)");
+  sql.exec("INSERT INTO tenant_profile VALUES (1, 'tenant')");
+  sql.exec("CREATE TABLE compat_docs(namespace TEXT, id TEXT, doc_json TEXT, PRIMARY KEY(namespace,id))");
+  const refresh = fresh(), client = fresh(), access = fresh();
+  const initial = { id: "credential", auth_type: "mcp_oauth", updated_at: 1,
+    sealed: await sealSecretBound(fresh(), env.VAULT_SECRET, aad),
+    oauth: { expires_at: 1, sealed_refresh: await sealSecretBound(refresh, env.VAULT_SECRET, aad + ":refresh"),
+      sealed_client_secret: await sealSecretBound(client, env.VAULT_SECRET, aad + ":client_secret"),
+      refresh: { client_id: "app", token_endpoint: "https://auth.example.com/token", token_endpoint_auth: "client_secret_post" } } };
+  sql.exec("INSERT INTO compat_docs VALUES ('cma.vault_credential','credential',?)", JSON.stringify({ credential: initial }));
+  const get = () => JSON.parse(sql.exec<{doc_json: string}>("SELECT doc_json FROM compat_docs").one().doc_json);
+  const storage = { sql, kv: { get: () => undefined }, transactionSync: (fn: () => void) => fn() } as unknown as DurableObjectStorage;
+  const result = await refreshVaultCredential({ env: env as Env, get,
+    cas: (_ns, _id, _rev, credential) => { sql.exec("UPDATE compat_docs SET doc_json=?", JSON.stringify({ credential })); return true; },
+    fetcher: async () => {
+      const r = await vaultResealStep(storage, env, "TenantDO", {});
+      assert.equal(r.resealed, 3);
+      return Response.json({ access_token: access, token_type: "Bearer" });
+    },
+  }, { tenantId: "tenant", facade: "cma", credentialId: "credential", reason: "expiring" });
+  assert.ok(result.ok);
+  const saved = get().credential;
+  assert.ok(await openSecretBound(saved.sealed, env.VAULT_SECRET_NEXT, aad) === access);
+  assert.ok(await openSecretBound(saved.oauth.sealed_refresh, env.VAULT_SECRET_NEXT, aad + ":refresh") === refresh);
+  assert.ok(await openSecretBound(saved.oauth.sealed_client_secret, env.VAULT_SECRET_NEXT, aad + ":client_secret") === client);
 });
 
 test("a resumable vault reseal preserves API credentials across promotion", { timeout: 240_000 }, async t => {
@@ -88,7 +232,7 @@ test("a resumable vault reseal preserves API credentials across promotion", { ti
   const origin = `http://127.0.0.1:${(endpoint.address() as { port: number }).port}`;
   const dir = mkdtempSync(join(tmpdir(), "vault-key-rotation-"));
   const forbidden = [a, b, admin, dedicated, header, token, provider];
-  const bindings = { TENANT_DO: "TenantDO", AGENT_DO: "AgentDO", AGENTCORE_DO: "AgentCoreDO", CHANNEL_DO: "ChannelDO", SIGNUP_GUARD_DO: "SignupGuardDO", CODEMODE_SANDBOX: "CodemodeSandbox" };
+  const bindings = { CAMELFS_OBJECT_INDEX_DO: "CamelfsObjectIndexDO", TENANT_DO: "TenantDO", AGENT_DO: "AgentDO", AGENTCORE_DO: "AgentCoreDO", CHANNEL_DO: "ChannelDO", SIGNUP_GUARD_DO: "SignupGuardDO", CODEMODE_SANDBOX: "CodemodeSandbox" };
   let worker: Awaited<ReturnType<typeof unstable_startWorker>> | undefined;
   async function start(vars: Record<string, string>) {
     await worker?.dispose();
@@ -140,15 +284,16 @@ test("a resumable vault reseal preserves API credentials across promotion", { ti
   const denied = await worker!.fetch("http://fixture.test/v2/admin/vault-reseal", { method: "POST", body: '{"op":"status"}' });
   assert.equal(denied.status, 401);
   const first = await vaultKeyId(a), second = await vaultKeyId(b);
-  assert.deepEqual(await sweep({ op: "status" }), { current: first, next: second, sealing: second });
+  const ring = { current: first, next: second, sealing: second };
+  assert.deepEqual(await sweep({ op: "status" }), { api: ring, tenant: ring, camelfs: ring });
   async function pass(dryRun: boolean, expected: string, restart = false) {
-    let resealed = 0, would = 0, counted = 0, steps = 0;
+    let resealed = 0, would = 0, counted = 0;
     const formats = new Set<string>();
     for (const [namespace, objectId] of Object.entries(ids)) {
       let cursor: string | undefined;
       let local = 0;
       do {
-        const r = await sweep({ op: "object", namespace, objectId, dryRun, cursor, limit: restart && !resealed ? 1 : 32 }) as StepReport;
+        const r = await sweep({ op: "object", namespace, objectId, dryRun, scan: dryRun, cursor, limit: restart && !resealed ? 1 : 32 }) as StepReport;
         for (const [k, n] of Object.entries(r.values)) {
           assert.ok(k === expected, "unexpected opening key");
           local += n;
@@ -157,13 +302,13 @@ test("a resumable vault reseal preserves API credentials across promotion", { ti
         assert.equal(r.failed, 0);
         assert.ok(r.done || r.cursor && r.cursor !== cursor);
         cursor = r.cursor;
-        would += r.wouldReseal; resealed += r.resealed; steps++;
+        would += r.wouldReseal; resealed += r.resealed;
         if (restart && r.resealed > 0 && cursor) { restart = false; await start(rotation); }
       } while (cursor);
       assert.ok(local > 0, namespace);
       counted += local;
     }
-    assert.ok(steps > Object.keys(ids).length);
+    assert.ok(!restart, "persisted sweep resumed after a write");
     return { resealed, would, counted, formats };
   }
   const dry = await pass(true, first);
@@ -174,7 +319,9 @@ test("a resumable vault reseal preserves API credentials across promotion", { ti
   assert.equal(run.resealed, dry.counted);
   const again = await pass(false, second);
   assert.equal(again.resealed, 0);
-  assert.deepEqual([...again.formats].sort(), ["b2:" + second, "crsh1:" + second, "v2:" + second]);
+  const verify = await pass(true, second);
+  assert.equal(verify.would, 0);
+  assert.deepEqual([...verify.formats].sort(), ["b2:" + second, "crsh1:" + second, "v2:" + second]);
   await start({ VAULT_SECRET: b, AGENTCORE_KEY_ID_SECRET: dedicated });
   const checked = await api(`${credPath}/${cred.id}/mcp_oauth_validate`, {});
   assert.ok(checked.status === "valid" && tokenSeen);

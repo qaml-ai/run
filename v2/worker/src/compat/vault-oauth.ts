@@ -311,10 +311,20 @@ export async function refreshVaultCredential(deps: RefreshDeps, req: VaultOAuthT
   const currentResult: VaultOAuthTokenResult = { ok: true, authorization: `Bearer ${current}`, expiresAt: oauth.expires_at, refreshed: false };
   if (req.reason === "expiring" && !needsRefreshSoon(oauth, now())) return currentResult;
   if (req.reason === "unauthorized" && req.staleAuthorization !== undefined && req.staleAuthorization !== `Bearer ${current}`) return currentResult;
+  // A sweep can reseal fields without changing the credential revision while the token exchange is in flight.
+  const revision = cred.updated_at;
+  function saveRefresh(updatedAt: number, patch: Partial<OAuthState>, sealed?: string): boolean {
+    const stored = deps.get(ns, req.credentialId)?.credential as StoredOAuthCredential | undefined;
+    if (!stored?.oauth || stored.updated_at !== revision) return false;
+    return deps.cas(ns, stored.id, stored.updated_at, {
+      ...stored, ...(sealed !== undefined && { sealed }), oauth: { ...stored.oauth, ...patch },
+      updated_at: Math.max(updatedAt, stored.updated_at + 1),
+    });
+  }
   if (!oauth.refresh || !oauth.sealed_refresh) {
     if (req.reason === "unauthorized" && !oauth.reauth_required_at) {
-      const next = { ...cred, oauth: { ...oauth, reauth_required_at: now() }, updated_at: Math.max(now(), cred.updated_at + 1) };
-      deps.cas(ns, cred.id, cred.updated_at, next);
+      const at = now();
+      saveRefresh(at, { reauth_required_at: at });
     }
     return fail("mcp_oauth_reauth_required", cred.id, "the MCP server rejected the access token and the credential has no refresh token", { status: "no_refresh_token", http_response: null });
   }
@@ -324,24 +334,14 @@ export async function refreshVaultCredential(deps: RefreshDeps, req: VaultOAuthT
   const refreshToken = await openSecretBound(oauth.sealed_refresh, secret, refreshAad(aad));
   const clientSecret = oauth.sealed_client_secret ? await openSecretBound(oauth.sealed_client_secret, secret, clientSecretAad(aad)) : null;
   const result = await exchangeRefreshToken(deps.env, oauth.refresh, { refreshToken, clientSecret }, { fetcher: deps.fetcher, now });
-  // The stored credential may have changed while the exchange ran (an update, an archive): the caller's values win.
-  const latest = (deps.get(ns, cred.id)?.credential ?? null) as StoredOAuthCredential | null;
-  const unchanged = latest !== null && latest.updated_at === cred.updated_at;
   const at = now();
   if (result.ok) {
-    const next: StoredOAuthCredential = {
-      ...cred,
-      sealed: await sealSecretBound(result.accessToken, secret, aad),
-      oauth: {
-        ...oauth,
-        expires_at: result.expiresAt,
-        sealed_refresh: result.refreshToken ? await sealSecretBound(result.refreshToken, secret, refreshAad(aad)) : oauth.sealed_refresh,
-        reauth_required_at: null,
-        last_refresh: { at, status: "succeeded", http_status: 200 },
-      },
-      updated_at: Math.max(at, cred.updated_at + 1),
+    const sealed = await sealSecretBound(result.accessToken, secret, aad);
+    const patch: Partial<OAuthState> = {
+      expires_at: result.expiresAt, reauth_required_at: null, last_refresh: { at, status: "succeeded", http_status: 200 },
     };
-    if (unchanged && deps.cas(ns, cred.id, cred.updated_at, next)) {
+    if (result.refreshToken) patch.sealed_refresh = await sealSecretBound(result.refreshToken, secret, refreshAad(aad));
+    if (saveRefresh(at, patch, sealed)) {
       console.log(JSON.stringify({ event: "vault_oauth_refreshed", facade: req.facade, credentialId: cred.id, reason: req.reason, rotated: Boolean(result.refreshToken), expiresInS: result.expiresAt ? Math.round((result.expiresAt - at) / 1000) : null }));
       return { ok: true, authorization: `Bearer ${result.accessToken}`, expiresAt: result.expiresAt, refreshed: true };
     }
@@ -352,14 +352,8 @@ export async function refreshVaultCredential(deps: RefreshDeps, req: VaultOAuthT
   }
   const refused = result.kind === "refused";
   console.warn(JSON.stringify({ event: "vault_oauth_refresh_failed", facade: req.facade, credentialId: cred.id, reason: req.reason, refused, httpStatus: result.http?.status_code ?? null }));
-  if (unchanged) {
-    const next: StoredOAuthCredential = {
-      ...cred,
-      oauth: { ...oauth, ...(refused ? { reauth_required_at: at } : {}), last_refresh: { at, status: result.status, http_status: result.http?.status_code ?? null } },
-      updated_at: Math.max(at, cred.updated_at + 1),
-    };
-    deps.cas(ns, cred.id, cred.updated_at, next);
-  }
+  saveRefresh(at, { ...(refused && { reauth_required_at: at }),
+    last_refresh: { at, status: result.status, http_status: result.http?.status_code ?? null } });
   if (refused) await deps.onRefreshRefused?.({ id: cred.id, vault_id: cred.vault_id });
   return fail(refused ? "mcp_oauth_reauth_required" : "mcp_oauth_refresh_failed", cred.id, result.reason, { status: result.status, http_response: result.http });
 }

@@ -1,15 +1,18 @@
-import { openSecretBound, resealSecret, resealSecretBound, sealSecretBound, sealingSecret, vaultKeyId, vaultKeys, type ResealResult, type VaultEnv, type VaultKeys } from "../crypto.ts";
+import { openingKeyId, openSecretBound, resealSecret, resealSecretBound, sealSecretBound, sealingSecret, vaultKeyId, vaultKeys, type ResealResult, type VaultEnv, type VaultKeys } from "../crypto.ts";
 import { ApiError } from "../types.ts";
 import { apiError } from "./reliable.ts";
 import { resealToolHeader } from "./tool-header-seal.ts";
-import { fieldsOf, headerStateUpdate, vaultSites, type VaultField, type SiteRow, type VaultNamespace } from "./vault-reseal-sites.ts";
+import { MalformedVaultRow, fieldsOf, headerStateUpdate, vaultSites, type VaultField, type SiteRow, type VaultNamespace } from "./vault-reseal-sites.ts";
 
-export interface ResealInput { dryRun?: boolean; cursor?: string; limit?: number }
+export interface ResealInput { dryRun?: boolean; cursor?: string; limit?: number; scan?: boolean; scanRows?: number }
 export interface StepReport {
   done: boolean; cursor?: string; sealingKey: string; values: Record<string, number>;
   resealed: number; wouldReseal: number; failed: number; failures: Array<{site: string; reason: string}>;
-  found: Record<string, Record<string, number>>;
+  waiting: number; waitingUntil: number | null; unopenable: number;
+  found: Formats; unopenableFormats: Formats;
 }
+
+type Formats = Record<string, Record<string, number>>;
 
 type Phase = "known" | "console" | "scan" | "kv";
 interface Position { phase: Phase; site: string; after?: string; partial?: string; skip?: number }
@@ -27,20 +30,29 @@ async function position(keys: VaultKeys, aad: string, cursor?: string): Promise<
 
 function count(hist: Record<string, number>, key: string) { hist[key] = (hist[key] ?? 0) + 1; }
 
-function failure(r: StepReport, site: string, error: unknown) {
-  const reason = error instanceof ApiError && ["vault_key_missing", "tool_header_key_unknown"].includes(error.code)
-    ? "key_missing" : "unopenable";
-  count(r.values, reason);
+function failure(r: StepReport, site: string, error: unknown, sealed?: string) {
+  let reason = "unopenable";
+  if (error instanceof SyntaxError || error instanceof MalformedVaultRow) reason = "malformed";
+  else if (site !== "pi_tasks.record" && error instanceof ApiError && ["vault_key_missing", "tool_header_key_unknown"].includes(error.code)) reason = "key_missing";
+  if (reason === "unopenable") {
+    r.unopenable++;
+    // Verify can discount the same known field in the format scan when an operator accepts a baseline.
+    if (sealed && site !== "pi_tasks.record") {
+      const location = site === "kv:console_session_key.sealed" ? "kv:console_session_key" : site;
+      scanText(r.unopenableFormats, location, sealed, true);
+    }
+  }
   r.failed++;
   if (r.failures.length < 20) r.failures.push({ site, reason });
 }
 
 // Match the entire header first so its inner b1 never counts a second time. GCM includes a 16-byte tag.
 const formatPattern = /(?<![\w.-])(?:crsh1\.(vs\d{1,4}|[a-f0-9]{16})\.b1|([vb]2)\.([a-f0-9]{16})|([vb]1))\.[\w-]{16}\.[\w-]{22,}(?![\w-])/g;
-function scanText(r: StepReport, site: string, text: string) {
+function scanText(found: Formats, site: string, text: string, wholeField = false) {
   for (const match of text.matchAll(formatPattern)) {
+    if (wholeField && match[0] !== text) continue;
     const format = match[1] ? "crsh1:" + match[1] : match[2] ? match[2] + ":" + match[3] : match[4]!;
-    count(r.found[site] ??= {}, format);
+    count(found[site] ??= {}, format);
   }
 }
 
@@ -52,7 +64,7 @@ function scanKv(r: StepReport, key: string, value: unknown) {
   const seen = new Set<object>();
   while (pending.length) {
     const item = pending.pop();
-    if (typeof item === "string") scanText(r, site, item);
+    if (typeof item === "string") scanText(r.found, site, item);
     else if (item && typeof item === "object" && !seen.has(item) && !ArrayBuffer.isView(item) && !(item instanceof ArrayBuffer)) {
       seen.add(item);
       const entries = item instanceof Map || item instanceof Set ? item.entries() : Object.entries(item);
@@ -64,11 +76,34 @@ function scanKv(r: StepReport, key: string, value: unknown) {
 type Info = { name: string; type: string; pk: number };
 type Table = { name: string; sql: string };
 
+// AgentDO stores messages and transcripts in pi_entries. Its derived history index uses contentless FTS5.
+const excludedAgentTables = new Set([
+  "pi_tasks", // The known-site pass checks live checkpoints against the key ring.
+  "pi_entries", // Conversation messages, including tool calls and results.
+  "messages", // Transcript rows left by the pre-pi AgentDO.
+  "compactions", // Summaries of those legacy transcript rows.
+  "pi_conversations", // Pi conversation records and ownership links.
+  "pi_submissions", // Submitted conversation input.
+  "pi_documents", // Pi document identities and scopes.
+  "pi_document_revisions", // Document snapshots and deltas.
+  "pi_entry_meta", // Run and repository metadata for transcript entries.
+  "events", // Run event stream, including conversation deltas.
+  "camelrun_history_turns", // Search metadata for indexed turns.
+  "camelrun_history_state", // Index progress for those turns.
+  "camelrun_history_fts", // Contentless full-text index of the transcript.
+  "camelrun_history_fts_config", // FTS index configuration.
+  "camelrun_history_fts_data", // FTS index blocks.
+  "camelrun_history_fts_idx", // FTS term index.
+  "camelrun_history_fts_docsize", // Token counts for indexed turns.
+]);
+
 export async function vaultResealStep(storage: DurableObjectStorage, env: VaultEnv, ns: VaultNamespace, input: ResealInput, invalidate?: (table: string) => void): Promise<StepReport> {
   const keys = vaultKeys(env);
   let budget = input.limit ?? 64;
   if (!Number.isSafeInteger(budget) || budget < 1 || budget > 1000) throw apiError("invalid_request", "limit must be an integer from 1 to 1000");
-  const r: StepReport = { done: false, sealingKey: await vaultKeyId(sealingSecret(keys)), values: {}, failed: 0, failures: [], resealed: 0, wouldReseal: 0, found: {} };
+  let scanBudget = input.scanRows ?? 2000;
+  if (!Number.isSafeInteger(scanBudget) || scanBudget < 1 || scanBudget > 10000) throw apiError("invalid_request", "scanRows must be an integer from 1 to 10000");
+  const r: StepReport = { done: false, sealingKey: await vaultKeyId(sealingSecret(keys)), values: {}, failed: 0, failures: [], resealed: 0, wouldReseal: 0, waiting: 0, waitingUntil: null, unopenable: 0, found: {}, unopenableFormats: {} };
   const sql = storage.sql;
   const tables = sql.exec<Table>("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT GLOB '_cf_*' AND name NOT GLOB 'sqlite_*' ORDER BY name").toArray();
   const schemas = new Map<string, Info[]>();
@@ -93,32 +128,43 @@ export async function vaultResealStep(storage: DurableObjectStorage, env: VaultE
     const meta = infos.filter(c => c.pk > 0).map(c => c.name);
     const select = [...new Set([col, ...meta])].map(quote).join(",");
     const source = quote(table.name);
-    const row = sql.exec<SiteRow>(`SELECT CAST(rowid AS TEXT) AS rid, ${select} FROM ${source} WHERE rowid > CAST(? AS INTEGER)
-      ORDER BY rowid LIMIT 1`, p.after ?? "-9223372036854775808").toArray()[0];
+    const after = p.after ?? "-9223372036854775808";
+    // The status index lets each seek skip settled tasks without fetching their records.
+    const parked = table.name === "pi_tasks" && infos.some(c => c.name === "status");
+    const seek = (status: string) => `SELECT MIN(rowid) FROM ${source} WHERE status='${status}' AND rowid > CAST(? AS INTEGER)`;
+    const predicate = parked ? `rowid IN ((${seek("sleeping")}), (${seek("waiting")}))` : "rowid > CAST(? AS INTEGER)";
+    const row = sql.exec<SiteRow>(`SELECT CAST(rowid AS TEXT) AS rid, ${select} FROM ${source} WHERE ${predicate}
+      ORDER BY rowid LIMIT 1`, ...(parked ? [after, after] : [after])).toArray()[0];
     if (!row) return true;
     const rid = String(row.rid);
     let skip = p.partial === rid ? p.skip ?? 0 : 0;
     budget--;
-    if (typeof row[col] === "string" && row[col]) {
+    if (typeof row[col] === "string") {
       try {
-        const fields = fieldsOf(table.name, col, row, tenant).fields;
+        const { fields, waitingUntil } = fieldsOf(table.name, col, row, tenant);
         const n = Math.min(fields.length, skip + budget + 1);
         const changed: Array<{ field: VaultField; result: ResealResult }> = [];
         for (let i = skip; i < n; i++) {
           if (i > skip) budget--;
           const field = fields[i]!;
           try {
+            if (table.name === "pi_tasks") {
+              // Pi keeps parked task records resident. Only the task can advance its checkpoint.
+              const keyId = await openingKeyId(field.old, keys);
+              count(r.values, keyId);
+              if (keyId !== r.sealingKey) {
+                r.waiting++;
+                if (waitingUntil !== null) r.waitingUntil = Math.max(r.waitingUntil ?? 0, waitingUntil);
+              }
+              continue;
+            }
             const result = await rotate(field);
             count(r.values, result.keyId);
             if (result.changed) {
               r.wouldReseal++;
-              if (table.name === "pi_tasks") {
-                // Pi pins task records until settlement. A SQLite write cannot update its resident checkpoint.
-                r.failed++;
-                if (r.failures.length < 20) r.failures.push({ site, reason: "pi_checkpoint_update_unavailable" });
-              } else if (!input.dryRun) changed.push({ field, result });
+              if (!input.dryRun) changed.push({ field, result });
             }
-          } catch (err) { failure(r, site, err); }
+          } catch (err) { failure(r, site, err, input.scan ? field.old : undefined); }
         }
         if (changed.length) storage.transactionSync(() => {
           const where = ["rowid=CAST(? AS INTEGER)", ...meta.map(k => quote(k) + " IS ?")].join(" AND ");
@@ -146,7 +192,10 @@ export async function vaultResealStep(storage: DurableObjectStorage, env: VaultE
         });
         skip = n;
         if (skip < fields.length) { p.partial = rid; p.skip = skip; return false; }
-      } catch (err) { failure(r, site, err); }
+      } catch (err) {
+        if (!(err instanceof SyntaxError || err instanceof MalformedVaultRow)) throw err;
+        failure(r, site, err);
+      }
     }
     p.after = rid;
     delete p.partial;
@@ -158,7 +207,12 @@ export async function vaultResealStep(storage: DurableObjectStorage, env: VaultE
     .filter(col => columns(table.name).some(info => info.name === col)).map(col => ({ table, col, name: table.name + "." + col })))
     .sort((a, b) => a.name < b.name ? -1 : 1);
 
-  while (budget > 0 && !r.done) {
+  const scanTables = ns === "AgentDO" ? tables.filter(t => !excludedAgentTables.has(t.name)) : tables;
+  while (!r.done) {
+    if (p.phase === "scan" || p.phase === "kv") {
+      if (!input.scan) { r.done = true; break; }
+      if (scanBudget === 0) break;
+    } else if (budget === 0) break;
     if (p.phase === "known") {
       const site = knownSites.find(s => s.name >= p.site);
       if (!site) { p = { phase: "console", site: "" }; continue; }
@@ -169,8 +223,10 @@ export async function vaultResealStep(storage: DurableObjectStorage, env: VaultE
         const name = "console_session_key";
         const old = storage.kv.get<{ sealed: string }>(name)?.sealed;
         if (old) {
-          try {
-            const result = await resealSecret(old, keys);
+          let result: ResealResult | undefined;
+          try { result = await resealSecret(old, keys); }
+          catch (err) { failure(r, "kv:console_session_key.sealed", err, input.scan ? old : undefined); }
+          if (result) {
             count(r.values, result.keyId);
             if (result.changed) {
               r.wouldReseal++;
@@ -179,13 +235,13 @@ export async function vaultResealStep(storage: DurableObjectStorage, env: VaultE
                 if (current?.sealed === old) { storage.kv.put(name, { ...current, sealed: result.value }); r.resealed++; }
               });
             }
-          } catch (err) { failure(r, "kv:console_session_key.sealed", err); }
+          }
         }
       }
       budget--;
       p = { phase: "scan", site: "" };
     } else if (p.phase === "scan") {
-      const table = tables.find(t => t.name >= p.site);
+      const table = scanTables.find(t => t.name >= p.site);
       if (!table) { p = { phase: "kv", site: "" }; continue; }
       if (table.name !== p.site) advance(table.name);
       const infos = columns(table.name);
@@ -200,24 +256,31 @@ export async function vaultResealStep(storage: DurableObjectStorage, env: VaultE
         return `CASE WHEN ${c} GLOB '*[vb][12].*' OR ${c} GLOB '*crsh1.*' THEN ${c} END AS ${c}`;
       });
       // Keep the SQL read bounded even for tables where no rows match the prefilter.
-      const size = Math.min(budget, 8);
+      const size = Math.min(scanBudget, 500);
       const where = p.after === undefined ? "" : `WHERE ${id} > ${withoutRowid ? "?" : "CAST(? AS INTEGER)"}`;
       const rows = sql.exec<SiteRow>(`SELECT CAST(${id} AS TEXT) AS _position, ${projection.join(",")} FROM ${quote(table.name)} ${where} ORDER BY ${id} LIMIT ?`,
-        ...(p.after === undefined ? [] : [p.after]), size).toArray();
-      for (const row of rows) for (const { name } of cols) {
-        if (typeof row[name] === "string") scanText(r, table.name + "." + name, row[name]);
+        ...(p.after === undefined ? [] : [p.after]), size);
+      let read = 0;
+      for (const row of rows) {
+        for (const { name } of cols) {
+          if (typeof row[name] === "string") scanText(r.found, table.name + "." + name, row[name]);
+        }
+        p.after = String(row._position);
+        read++;
       }
-      budget -= Math.max(1, rows.length);
-      if (rows.length < size) advance(table.name + "\u0000");
-      else p.after = String(rows.at(-1)!._position);
+      scanBudget -= read;
+      if (read < size) advance(table.name + "\u0000");
     } else {
-      const rows = storage.kv.list({ startAfter: p.after, limit: budget });
+      const size = Math.min(scanBudget, 500);
+      const rows = storage.kv.list({ startAfter: p.after, limit: size });
+      let read = 0;
       for (const [key, value] of rows) {
+        read++;
         scanKv(r, key, value);
         p.after = key;
-        budget--;
       }
-      r.done = budget > 0;
+      scanBudget -= read;
+      r.done = read < size;
     }
   }
   // A resumable KV or WITHOUT ROWID position can contain a customer-selected key.
