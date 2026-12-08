@@ -48,6 +48,7 @@ def main() -> int:
     repo_id = repo["repoId"]
     try:
         instructions = f"You are working in a Linux sandbox. The task's working directory is {plan.workdir}. Use the bash tool."
+        cached = bridge.apply_cached_recommends(plan)
         agent = bridge.put_agent(key, plan, a.model, a.effort, instructions, repo_id, ["bash"])
         holder = agent["id"]
         st = bridge.wait_env(key)
@@ -56,6 +57,23 @@ def main() -> int:
             result["env"]["error"] = st.get("error")
             result["outcome"] = "env_failed"
             return finish(result, plan, 1)
+
+        def rebuild(system: list[str]) -> dict:
+            prev = (call("GET", f"/v2/agents/{key}").get("sandboxStatus") or {}).get("envKey")
+            saved = plan.sandbox["packages"]["system"]
+            plan.sandbox["packages"]["system"] = system
+            try:
+                bridge.put_agent(key, plan, a.model, a.effort, instructions, repo_id, ["bash"])
+            finally:
+                plan.sandbox["packages"]["system"] = saved
+            return bridge.wait_env(key, not_env=prev)
+
+        t_r = time.time()
+        added = bridge.resolve_recommends(key, plan, rebuild)
+        result["apt_recommends"] = {"cached": cached, "added": added, "s": round(time.time() - t_r, 1)}
+        if added:
+            st = call("GET", f"/v2/agents/{key}").get("sandboxStatus") or {}
+            result["env"]["rebuilt"] = {k: st.get(k) for k in ("state", "buildMs", "snapshotBytes", "envKey")}
         t_env = time.time()
         bridge.seed_repo(repo_id, plan.seeds, holder)
         steps = []
@@ -83,6 +101,12 @@ def main() -> int:
         result["outcome"] = "pass" if v["reward"].get("reward") == 1.0 else "fail"
         result["timing_s"] = {"env_build": round(t_env - t0, 1), "total": round(time.time() - t0, 1)}
         return finish(result, plan, 0)
+    except Exception as e:  # noqa: BLE001  -- recorded, not lost (atrx-vep-crispr: a 502 mid-verifier)
+        result["outcome"] = "error"
+        result["error"] = f"{type(e).__name__}: {e}"[:2000]
+        result["timing_s"] = {"total": round(time.time() - t0, 1)}
+        finish(result, plan, 1)
+        raise
     finally:
         if not a.keep:
             try:
@@ -96,6 +120,8 @@ def main() -> int:
 
 
 def finish(result: dict, plan, code: int) -> int:
+    if bridge.SEED_RETRIES:
+        result["seed_retries"] = bridge.SEED_RETRIES
     path = OUT / f"{result['task']}.{result['mode']}.json"
     path.write_text(json.dumps(result, indent=2))
     print(json.dumps({k: result.get(k) for k in ("task", "mode", "outcome", "timing_s")}), "->", path)

@@ -30,3 +30,21 @@ def call(method: str, path: str, body: object | None = None, timeout: float = 90
     except urllib.error.HTTPError as e:
         raise ApiError(e.code, e.read().decode(errors="replace")) from None
     return json.loads(raw) if raw else {}
+
+
+def put_raw(path: str, file: str, size: int, timeout: float = 1800) -> dict:
+    """PUT a file's raw bytes, streamed from disk (never read whole), with Content-Length."""
+    key = os.environ.get("CAMELRUN_API_KEY")
+    if not key:
+        raise RuntimeError("CAMELRUN_API_KEY is not set")
+    with open(file, "rb") as fh:
+        req = urllib.request.Request(BASE_URL + path, data=fh, method="PUT")
+        req.add_header("Authorization", "Bearer " + key)
+        req.add_header("Content-Type", "application/octet-stream")
+        req.add_header("Content-Length", str(size))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read().decode()
+        except urllib.error.HTTPError as e:
+            raise ApiError(e.code, e.read().decode(errors="replace")) from None
+    return json.loads(raw) if raw else {}
