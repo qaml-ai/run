@@ -547,12 +547,15 @@ def resolve_recommends(key: str, plan: Plan, rebuild, rounds: int = 3, retries: 
     build installed (assets/recommends.pl, in the sandbox), adds them to `packages.system` and rebuilds, until none is
     missing. apt skips a Recommends it cannot install (atrx-vep-crispr: bioperl's `blast2`, not in trixie) and takes
     the next alternative; the build refuses it (`environment_package_not_found`), so the bridge does the same: falls
-    back to the next alternative or drops it, and rebuilds. The result is cached by package set. Returns the packages
-    added."""
+    back to the next alternative or drops it, and rebuilds. The result (added and skipped packages) is cached by package
+    set. Returns the packages added."""
     if not plan.apt_recommends:
         return []
     added: list[str] = []
-    skipped: set[str] = set()
+    cache = json.loads(RECOMMENDS_CACHE.read_text()) if RECOMMENDS_CACHE.exists() else {}
+    k = _recommends_key(plan)
+    skipped: set[str] = set(cache.get(k + ":skip", []))
+    known_skips = set(skipped)
     system = plan.sandbox["packages"].setdefault("system", [])
     script = b64((ASSETS / "recommends.pl").read_bytes())
     for _ in range(rounds):
@@ -582,11 +585,10 @@ def resolve_recommends(key: str, plan: Plan, rebuild, rounds: int = 3, retries: 
         new = [p for p in picks if p not in system]
         system += new
         added += new
-    if added:
+    if added or skipped != known_skips:
         RECOMMENDS_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        cache = json.loads(RECOMMENDS_CACHE.read_text()) if RECOMMENDS_CACHE.exists() else {}
-        k = _recommends_key(plan)
         cache[k] = cache.get(k, []) + [p for p in added if p not in cache.get(k, [])]
+        cache[k + ":skip"] = sorted(skipped)
         RECOMMENDS_CACHE.write_text(json.dumps(cache, indent=1))
     return added
 
