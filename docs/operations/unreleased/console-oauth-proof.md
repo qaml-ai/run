@@ -9,3 +9,6 @@ With `CONSOLE_OAUTH_PROOF=required` on the API Worker, a sign-in without proof i
 `401 provider_proof_required`, so the admin key alone can no longer fetch an account's console key. Rollout: set
 `GOOGLE_CLIENT_ID` on the API Worker, deploy, then set `CONSOLE_OAUTH_PROOF=required`. See
 `docs/operations/deploy-your-own-cloudflare.md` (Console and ops).
+
+Production now runs with `CONSOLE_OAUTH_PROOF=required`, and `GOOGLE_CLIENT_ID` is a required secret on
+`camelrun-v2-prod` (the ingress's value).

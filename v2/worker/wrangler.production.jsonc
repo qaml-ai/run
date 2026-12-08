@@ -28,6 +28,9 @@
     // Staff email domains: exempt from new-tenant quotas, staff in ops.
     "OPS_INTERNAL_DOMAINS": "camelai.com,qaml.ai",
     "SIGNUP_MODE": "open",
+    // Console Google/GitHub sign-in must carry the provider's proof, checked here against GOOGLE_CLIENT_ID (a secret,
+    // the ingress's value) and GitHub (worker/src/console-oauth-proof.ts; security review R2).
+    "CONSOLE_OAUTH_PROOF": "required",
     // v1 account claims at console sign-in (docs/V1_MIGRATION.md). "claim" turns them on; the export is in MEDIA_BUCKET.
     "V1_MIGRATION": "claim",
     "NEW_TENANT_QUOTAS_ENABLED": "false",
@@ -202,6 +205,7 @@
       "CAMELFS_SIGNING_KEY",
       "ELEVENLABS_API_KEY",
       "GEMINI_API_KEY",
+      "GOOGLE_CLIENT_ID",
       "OPENAI_API_KEY",
       "OPENROUTER_API_KEY",
       "STRIPE_SECRET_KEY",

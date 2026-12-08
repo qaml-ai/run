@@ -1529,10 +1529,10 @@
       "note": "Google OAuth client for console sign-in; on the API Worker, the audience a console sign-in's ID token proof must name (same value)",
       "production": {
         "api": {
-          "pending": "missing: needed before CONSOLE_OAUTH_PROOF=required (security review R2); same value as the ingress",
-          "owner": "Vercantez",
-          "since": "2026-12-08",
-          "source": "same-as:ingress"
+          "required": true,
+          "source": "same-as:ingress",
+          "deployedAs": "secret",
+          "note": "the audience of console sign-in ID token proofs (CONSOLE_OAUTH_PROOF=required)"
         },
         "ingress": {
           "required": true,
