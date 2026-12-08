@@ -5,7 +5,9 @@
  * from the provider here, not from the request body:
  * - Google: the ID token's RS256 signature against Google's published keys, its issuer, our client id as audience, a
  *   recent `iat`, and `email_verified`.
- * - GitHub: `GET /user` (and `/user/emails` for verified addresses) with the access token.
+ * - GitHub: `POST /applications/{GITHUB_CLIENT_ID}/token` with our app's client id and secret proves the token was issued
+ *   to camelRun's own OAuth app (a token some other app obtained for the same person is refused), and names the user;
+ *   then `GET /user` and `/user/emails` with the token.
  *
  * `CONSOLE_OAUTH_PROOF=required` refuses a sign-in without proof. Until then (the expand step of the rollout: the
  * ingress sends proof first), a request without proof keeps the old behavior and is logged.
@@ -13,7 +15,7 @@
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import { ApiError, type Env } from "./types.ts";
 
-type ProofEnv = Pick<Env, "CONSOLE_OAUTH_PROOF" | "GOOGLE_CLIENT_ID" | "GOOGLE_ISSUER" | "GITHUB_API_URL">;
+type ProofEnv = Pick<Env, "CONSOLE_OAUTH_PROOF" | "GOOGLE_CLIENT_ID" | "GOOGLE_ISSUER" | "GITHUB_API_URL" | "GITHUB_CLIENT_ID" | "GITHUB_CLIENT_SECRET">;
 
 export type ProvenOAuthIdentity = {
   provider: "github" | "google";
@@ -96,10 +98,29 @@ async function verifyGoogle(env: ProofEnv, idToken: string): Promise<ProvenOAuth
 
 async function verifyGithub(env: ProofEnv, accessToken: string): Promise<ProvenOAuthIdentity> {
   const api = (env.GITHUB_API_URL ?? "https://api.github.com").replace(/\/+$/, "");
+  const clientId = env.GITHUB_CLIENT_ID?.trim(), clientSecret = env.GITHUB_CLIENT_SECRET;
+  let appUserId: number | null = null;
+  if (clientId && clientSecret) {
+    // The token must be one GitHub issued to our OAuth app, not any token for the same person.
+    const check = await getJson(`${api}/applications/${encodeURIComponent(clientId)}/token`, {
+      method: "POST",
+      headers: { Authorization: `Basic ${btoa(`${clientId}:${clientSecret}`)}`, Accept: "application/vnd.github+json",
+        "Content-Type": "application/json", "User-Agent": "camelrun-v2-worker" },
+      body: JSON.stringify({ access_token: accessToken }),
+    }, "GitHub");
+    const grant = check.body as { app?: { client_id?: unknown }; user?: { id?: unknown } } | null;
+    if (check.status !== 200 || grant?.app?.client_id !== clientId || typeof grant.user?.id !== "number") throw refused();
+    appUserId = grant.user.id;
+  } else if (consoleOAuthProofRequired(env)) {
+    throw new ApiError(503, "console_oauth_unconfigured", "GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not set on the API Worker");
+  } else {
+    console.warn(JSON.stringify({ event: "console_oauth_github_app_unchecked" }));
+  }
   const headers = { Authorization: `Bearer ${accessToken}`, Accept: "application/vnd.github+json", "User-Agent": "camelrun-v2-worker" };
   const user = await getJson(`${api}/user`, { headers }, "GitHub");
   const profile = user.body as { id?: unknown; login?: unknown; name?: unknown } | null;
   if (user.status !== 200 || typeof profile?.id !== "number" || typeof profile.login !== "string" || !profile.login) throw refused();
+  if (appUserId !== null && appUserId !== profile.id) throw refused();
   // As at the ingress: without GitHub's email list only an existing provider identity may sign in.
   let emails: Array<{ email?: unknown; primary?: unknown; verified?: unknown }> = [];
   let emailVerificationUnavailable = false;

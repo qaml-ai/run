@@ -519,7 +519,8 @@ key, so the API Worker reads the identity from the provider's proof rather than 
 | Name | Kind | What it does |
 | --- | --- | --- |
 | `GOOGLE_CLIENT_ID` | var | The same Google client id as on the ingress: the audience a Google ID token proof must name |
-| `CONSOLE_OAUTH_PROOF` | var | `required`: a Google or GitHub console sign-in without the provider's proof (Google's ID token, or the GitHub access token) is refused with `401 provider_proof_required`. Unset: proof is checked when the ingress sends it, and a sign-in without it is logged (`console_oauth_login_unproven`). Set `GOOGLE_CLIENT_ID` first, then deploy an ingress that sends proof, then set this |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | var, secret | The same GitHub OAuth app as on the ingress: a GitHub proof must be a token GitHub issued to this app (`POST /applications/{client_id}/token`), not any token for the same person. GitHub allows two client secrets, so the Worker can get its own |
+| `CONSOLE_OAUTH_PROOF` | var | `required`: a Google or GitHub console sign-in without the provider's proof (Google's ID token, or the GitHub access token) is refused with `401 provider_proof_required`. Unset: proof is checked when the ingress sends it, and a sign-in without it is logged (`console_oauth_login_unproven`). Set `GOOGLE_CLIENT_ID`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` first, then deploy an ingress that sends proof, then set this |
 
 ### Long-term analytics
 

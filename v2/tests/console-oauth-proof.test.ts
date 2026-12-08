@@ -17,18 +17,29 @@ const ADMIN_KEY = "test-admin-secret-console-oauth-proof";
 const GOOGLE = "https://google.proof.test";
 const GITHUB = "https://github-api.proof.test";
 const CLIENT_ID = "console-client.apps.googleusercontent.com";
+const GH_CLIENT = "console-github-client";
+const GH_SECRET = "console-github-secret";
 
 test("console OAuth sign-in requires the provider's proof and takes the identity from it", { timeout: 120_000 }, async t => {
   const { privateKey, publicKey } = await generateKeyPair("RS256");
   const jwk = { ...(await exportJWK(publicKey)), kid: "google-kid", alg: "RS256", use: "sig" };
   const githubTokens = new Map<string, { id: number; login: string; name: string; emails: Array<{ email: string; primary: boolean; verified: boolean }> }>();
   let githubDown = false;
+  // Tokens GitHub issued to some other OAuth app: /user answers for them, our app's token check does not.
+  const foreignTokens = new Set<string>();
   const outbound = async (request: Request) => {
     const url = new URL(request.url);
     if (url.origin === GOOGLE && url.pathname === "/.well-known/openid-configuration") return Response.json({ jwks_uri: `${GOOGLE}/certs` });
     if (url.origin === GOOGLE && url.pathname === "/certs") return Response.json({ keys: [jwk] });
     if (url.origin === GITHUB) {
       if (githubDown) return new Response("unavailable", { status: 503 });
+      if (url.pathname === `/applications/${GH_CLIENT}/token` && request.method === "POST") {
+        if (request.headers.get("authorization") !== `Basic ${btoa(`${GH_CLIENT}:${GH_SECRET}`)}`) return Response.json({}, { status: 401 });
+        const token = ((await request.json()) as { access_token: string }).access_token;
+        const user = githubTokens.get(token);
+        if (!user || foreignTokens.has(token)) return Response.json({ message: "Not Found" }, { status: 404 });
+        return Response.json({ app: { client_id: GH_CLIENT }, user: { id: user.id, login: user.login } });
+      }
       const user = githubTokens.get(request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "");
       if (!user) return Response.json({ message: "Bad credentials" }, { status: 401 });
       if (url.pathname === "/user") return Response.json({ id: user.id, login: user.login, name: user.name });
@@ -48,7 +59,7 @@ test("console OAuth sign-in requires the provider's proof and takes the identity
     vars: {
       SIGNUP_MODE: "open", AUTH_RATE_LIMIT_ENABLED: "false", ADMIN_SECRET: ADMIN_KEY, VAULT_SECRET: "test-vault-secret-console-oauth-proof",
       CAMELFS_URL: "http://127.0.0.1:9", CONSOLE_OAUTH_PROOF: "required", GOOGLE_CLIENT_ID: CLIENT_ID, GOOGLE_ISSUER: GOOGLE,
-      GITHUB_API_URL: GITHUB,
+      GITHUB_API_URL: GITHUB, GITHUB_CLIENT_ID: GH_CLIENT, GITHUB_CLIENT_SECRET: GH_SECRET,
     },
     durable_objects: { bindings: [
       { name: "TENANT_DO", class_name: "TenantDO" }, { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
@@ -117,6 +128,10 @@ test("console OAuth sign-in requires the provider's proof and takes the identity
   githubTokens.set("gho_other", { id: 7, login: "other", name: "Other", emails: [] });
   await refused(await login({ provider: "github", externalId: "4242", proof: { githubAccessToken: "gho_other" } }), 403, "provider_proof_invalid");
   await refused(await login({ provider: "github", externalId: "4242", email: "octocat@example.com", emailVerified: true }), 401, "provider_proof_required");
+  // A real token for the same person, issued to another OAuth app (a third-party app the victim authorized): refused.
+  githubTokens.set("gho_other_app", { id: 4242, login: "octocat", name: "The Octocat", emails: [{ email: "octocat@example.com", primary: true, verified: true }] });
+  foreignTokens.add("gho_other_app");
+  await refused(await login({ provider: "github", proof: { githubAccessToken: "gho_other_app" } }), 403, "provider_proof_invalid");
   // A GitHub outage is retryable, not a refusal.
   githubDown = true;
   await refused(await login({ provider: "github", proof: { githubAccessToken: "gho_octocat" } }), 503, "provider_verification_unavailable");
