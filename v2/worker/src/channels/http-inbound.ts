@@ -1,5 +1,5 @@
 import { getAgentStub } from "../agent/shared.ts";
-import { openSecret, vaultSecret } from "../crypto.ts";
+import { openSecret, vaultKeys } from "../crypto.ts";
 import { ApiError, extractApiError, type ChannelWebhookSettings, type Env, type QueueMessagePayload } from "../types.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { endUserAgentKey, ensureChannelAgent, legacyAgentKey } from "./agents.ts";
@@ -52,7 +52,7 @@ export async function processHttpInbound(
   let signatureVerified = false;
   if (!input.authenticatedTenantId && record.sealedSecret) {
     try {
-      await verifyChannelSignature(input.rawBody, input.headers, await openSecret(record.sealedSecret, vaultSecret(env)), record.webhookSettings);
+      await verifyChannelSignature(input.rawBody, input.headers, await openSecret(record.sealedSecret, vaultKeys(env)), record.webhookSettings);
     } catch (error) {
       deps.log("rejected", { detail: extractApiError(error)?.code ?? "invalid_signature" });
       throw error;

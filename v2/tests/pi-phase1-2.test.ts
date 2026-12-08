@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -41,6 +42,7 @@ import {
   createCamelRunBillingExtension,
   createCamelRunCodingExtension,
   createCamelRunHumanExtension,
+  createCamelRunMcpExtension,
   createCamelRunSkillsExtension,
   HumanInputSignal,
   type BillingUsageEvent,
@@ -54,7 +56,7 @@ import {
   resolveAzurePlatformConfig,
 } from "../worker/src/pi/models.ts";
 import { getSkillStore, type SkillRecord } from "../worker/src/skills.ts";
-import { ApiError, type Env, type ProviderCredentials } from "../worker/src/types.ts";
+import { ApiError, type AgentConfig, type Env, type ProviderCredentials } from "../worker/src/types.ts";
 import { createFakeR2Bucket } from "./helpers/fake-r2.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -762,6 +764,51 @@ test("Phase 2: pi-durable Harness runs coding tools (write -> edit -> read) and 
     assert.match(text, /hello pi-durable/);
   }
 });
+
+for (const tagged of [false, true]) {
+  test(`a parked MCP input resumes with a tool error after retiring its ${tagged ? "tagged" : "legacy"} key`, { timeout: 15_000 }, async t => {
+    const state = randomUUID();
+    const env = makeBaseEnv({
+      ...(tagged && { VAULT_SECRET_NEXT: randomUUID(), VAULT_SEAL_KEY: "next" }),
+      TOOL_IDENTITY_ISSUER: "https://runtime.example",
+      TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ kid: "fixture", ...generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" }) }),
+    });
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+      const { method } = JSON.parse(String(init.body));
+      if (method === "tools/list") return Response.json({ result: { tools: [{ name: "lookup" }] } });
+      calls++;
+      return Response.json({ result: { resultType: "input_required", requestState: state,
+        inputRequests: { form: { method: "elicitation/create", params: { mode: "form", message: "Continue?", requestedSchema: {} } } } } });
+    });
+    const registry = createRegistry();
+    let input: HumanInputRequiredEvent | undefined;
+    const agent = { id: "agent", tenantId: "tenant", mcpServers: [{ name: "crm", url: "https://crm.example/mcp", auth: { type: "runtime" } }] } as AgentConfig;
+    registry.install(createCamelRunHumanExtension());
+    registry.install(await createCamelRunMcpExtension({ env, agent, onInputRequired: event => { input = event; } }));
+    const models = await buildPiModels({ env, tenantId: agent.tenantId, credentialLookup: async () => null });
+    const harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
+    t.after(() => harness.close(BACKGROUND_CONTEXT));
+    const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model: { provider: "mock", modelId: "default" } } });
+    const submission = await root.submit({ type: "input", content: "[CALL:crm__lookup({})]" }, BACKGROUND_CONTEXT);
+    const parked = await waitFor(() => input);
+    env.VAULT_SECRET = randomUUID();
+    delete env.VAULT_SECRET_NEXT;
+    delete env.VAULT_SEAL_KEY;
+    await harness.signal(parked.taskId as never, HumanInputSignal, parked.inputId, { action: "accept", at: Date.now() }, BACKGROUND_CONTEXT);
+    assert.equal((await submission.wait(BACKGROUND_CONTEXT)).status, "done");
+    const { messages } = await root.context(BACKGROUND_CONTEXT);
+    const result = messages.find(m => m.role === "toolResult" && m.toolName === "crm__lookup");
+    assert.ok(result?.role === "toolResult" && result.isError);
+    const diagnostic = result.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
+    const expected = tagged ? /A stored secret was sealed with vault key [a-f0-9]{16}, which this deployment does not have/
+      : /Stored secret does not open with any configured vault key/;
+    assert.ok(expected.test(diagnostic));
+    assert.ok(!JSON.stringify(messages).includes(state));
+    assert.equal(messages.at(-1)?.role, "assistant");
+    assert.equal(calls, 1);
+  });
+}
 
 test("Phase 2: pi-durable Harness supports HumanInputSignal ToolPark pause & resume for ask_human and requiresApproval", async (t) => {
   const env = makeBaseEnv();

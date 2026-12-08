@@ -13,8 +13,9 @@
  * credentials of a vault can never share a URL. Every secret (a token, an access token, a refresh token, a client
  * secret) is sealed with VAULT_SECRET (AES-GCM) bound to the tenant, the credential id and the secret's role: the
  * ciphertext opens only for that record and that field. Reads never return one; archiving a credential drops them.
- * An `mcp_oauth` credential is written compare-and-set on its `updated_at` (`TenantDO.vaultCredentialCas`), so an
- * update and a refresh running at once never overwrite each other's tokens. An `environment_variable` credential
+ * An `mcp_oauth` credential is written compare-and-set on its `updated_at` and its sealed fields
+ * (`TenantDO.vaultCredentialCas`), so an update and a refresh running at once never overwrite each other's tokens, and
+ * an update never writes back a value the vault re-seal sweep replaced meanwhile. An `environment_variable` credential
  * claims `env:<secret_name>` in `<prefix>.vault_key`, so its name is unique among a vault's active credentials.
  *
  * Use: when a session starts (and again before each turn the facade starts, so a rotated, refreshed, archived or
@@ -25,7 +26,7 @@
  * An `mcp_oauth` token that expires within `REFRESH_MARGIN_MS` is refreshed before the turn, and the server also gets
  * a `vaultOAuth` reference, with which the agent's MCP client asks for a refresh when the server answers 401.
  */
-import { openSecretBound, sealSecretBound, vaultSecret } from "../crypto.ts";
+import { openSecretBound, sealSecretBound, vaultKeys } from "../crypto.ts";
 import { resolveGitHubTokens } from "./anthropic/github.ts";
 import {
   MAX_EGRESS_SECRETS,
@@ -42,6 +43,7 @@ import type { Env, McpServerSpec } from "../types.ts";
 import {
   askVaultOAuthToken,
   clientSecretAad,
+  credentialSealedFields,
   needsRefreshSoon,
   refreshAad,
   type OAuthRefreshConfig,
@@ -404,7 +406,7 @@ export async function createCredential(
       : s.errors.conflict(`The vault already has an active credential for ${input.url.url}; archive it to replace it`, "mcp_server_url");
   }
   const now = Date.now();
-  const secret = vaultSecret(s.env);
+  const secret = vaultKeys(s.env);
   const bound = aad(s, input.id);
   const cred: CredentialRecord = {
     id: input.id,
@@ -443,7 +445,7 @@ export async function createCredential(
 /** The OAuth fields of `cred` with `patch` applied (secrets sealed). New secrets clear the re-authorization mark. */
 async function applyOAuthPatch(s: VaultScope, cred: CredentialRecord, patch: OAuthPatch): Promise<Pick<CredentialRecord, "sealed" | "oauth">> {
   const oauth: OAuthState = { ...cred.oauth! };
-  const secret = vaultSecret(s.env);
+  const secret = vaultKeys(s.env);
   const bound = aad(s, cred.id);
   let sealed = cred.sealed;
   if (patch.accessToken !== undefined) sealed = await sealSecretBound(patch.accessToken, secret, bound);
@@ -487,7 +489,7 @@ export async function updateCredential(
     if (patch.metadata !== undefined) next.metadata = patch.metadata;
     if (patch.networking !== undefined) next.networking = patch.networking;
     if (patch.injection !== undefined) next.injection_location = patch.injection;
-    if (patch.token !== undefined) next.sealed = await sealSecretBound(patch.token, vaultSecret(s.env), aad(s, cred.id));
+    if (patch.token !== undefined) next.sealed = await sealSecretBound(patch.token, vaultKeys(s.env), aad(s, cred.id));
     await putCredential(s, next);
     return next;
   }
@@ -506,9 +508,9 @@ export async function updateCredential(
 
 async function casCredential(s: VaultScope, expected: CredentialRecord, next: CredentialRecord): Promise<boolean> {
   const tenant = s.tenant as unknown as {
-    vaultCredentialCas(ns: string, id: string, expectedUpdatedAt: number, credential: CredentialRecord, parent: string): Promise<boolean>;
+    vaultCredentialCas(ns: string, id: string, expectedUpdatedAt: number, credential: CredentialRecord, parent: string, expectedSealed?: Array<string | null>): Promise<boolean>;
   };
-  return tenant.vaultCredentialCas(nsCredential(s), expected.id, expected.updated_at, next, expected.vault_id);
+  return tenant.vaultCredentialCas(nsCredential(s), expected.id, expected.updated_at, next, expected.vault_id, credentialSealedFields(expected));
 }
 
 /** Archives a credential: its secrets are purged and its URL freed for a replacement; the record stays. */
@@ -661,7 +663,7 @@ export async function bearerHeaders(s: VaultScope, bound: Map<string, Credential
   const out = new Map<string, string>();
   for (const [name, cred] of bound) {
     if (!cred.sealed) continue;
-    out.set(name, `Bearer ${await openSecretBound(cred.sealed, vaultSecret(s.env), aad(s, cred.id))}`);
+    out.set(name, `Bearer ${await openSecretBound(cred.sealed, vaultKeys(s.env), aad(s, cred.id))}`);
   }
   return out;
 }
@@ -782,7 +784,7 @@ export async function resolveEgressCredentials(
         ok: true,
         networking: c.networking ?? { type: "limited", allowed_hosts: [] },
         injection: c.injection_location ?? { header: true, body: false },
-        open: () => openSecretBound(sealed, vaultSecret(env), credentialAad(tenantId, prefix, c.id)),
+        open: () => openSecretBound(sealed, vaultKeys(env), credentialAad(tenantId, prefix, c.id)),
       });
     });
   }

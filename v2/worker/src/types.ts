@@ -142,7 +142,10 @@ export interface Env {
   CODEMODE_SANDBOX: DurableObjectNamespace;
   ADMIN_SECRET: string;
   VAULT_SECRET: string;
-  /** "1": tests and local development may run without VAULT_SECRET on a fixed value (`vaultSecret` in crypto.ts); ignored on production runtimes. */
+  VAULT_SECRET_NEXT?: string;
+  VAULT_SEAL_KEY?: string;
+  AGENTCORE_KEY_ID_SECRET?: string;
+  /** "1": tests and local development may run without VAULT_SECRET on a fixed value (`vaultKeys` in crypto.ts); ignored on production runtimes. */
   ALLOW_DEV_VAULT_SECRET?: string;
   CONSOLE_SESSION_SECRET?: string;
   SCAN_LOGIN_ADMIN_TOKEN?: string;

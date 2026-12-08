@@ -4,7 +4,7 @@ import type { Tenant } from "./context.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "../channels/types.ts";
 import { parseWebhookEvents, storedWebhookEvents } from "../webhooks.ts";
-import { mintChannelId, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "../crypto.ts";
+import { mintChannelId, parseChannelTenantId, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import { configJsonNeedsSealing, configJsonSealState, sealConfigJson } from "../lib/tool-header-seal.ts";
 import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings } from "../types.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, type ChannelAdapterRecord, type ChannelCreateInput, type ChannelInternalRecord, type ChannelRow, type ChannelView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type WebhookTargetRow, type WebhookView, type WebhookViewRow, adapterJsonOf } from "./shared.ts";
@@ -93,7 +93,7 @@ export async function createWebhook(t: Tenant, input: {
   const events = parseWebhookEvents(input.events);
   const id = randomId("wh", 8);
   const secret = input.secret?.trim() || randomId("whsec", 16);
-  const sealedSecret = await sealSecret(secret, vaultSecret(t.env));
+  const sealedSecret = await sealSecret(secret, vaultKeys(t.env));
   const createdAt = Date.now();
 
   t.ctx.storage.sql.exec(
@@ -321,7 +321,7 @@ export async function createChannel(t: Tenant, input: ChannelCreateInput): Promi
     : input.kind === "slack" || input.kind === "email" ? input.kind : "http";
   const name = input.name?.trim() || `${kind}-${id}`;
   const sealedSecret = input.secret
-    ? await sealSecret(input.secret, vaultSecret(t.env))
+    ? await sealSecret(input.secret, vaultKeys(t.env))
     : null;
   const createdAt = Date.now();
   // MCP and webhook header values sealed at rest (V2-L16). The channel's ChannelDO keeps them sealed, and
@@ -430,11 +430,11 @@ export async function updateChannel(t: Tenant, channelId: string, patch: {
   if (!row) return null;
   const agentConfigJson = patch.agentConfig !== undefined
     ? await sealConfigJson(t.env, profile.id, JSON.stringify(patch.agentConfig))
-    : row.agent_config_json;
+    : null;
   t.ctx.storage.sql.exec(
-    `UPDATE channels SET name = ?2, definition_slug = ?3, agent_config_json = ?4,
+    `UPDATE channels SET name = ?2, definition_slug = ?3, agent_config_json = coalesce(?4, agent_config_json),
          adapter_json = coalesce(?5, adapter_json), sealed_credentials = coalesce(?6, sealed_credentials),
-         status = coalesce(?7, status), status_reason = ?8, headers_sealed_by = ?9
+         status = coalesce(?7, status), status_reason = ?8, headers_sealed_by = coalesce(?9, headers_sealed_by)
        WHERE id = ?1`,
     channelId,
     patch.name?.trim() || row.name,
@@ -444,7 +444,7 @@ export async function updateChannel(t: Tenant, channelId: string, patch: {
     patch.adapterRecord?.sealedCredentials ?? null,
     patch.adapterRecord?.status ?? null,
     patch.adapterRecord ? patch.adapterRecord.statusReason ?? null : row.status_reason,
-    configJsonSealState(agentConfigJson),
+    agentConfigJson === null ? null : configJsonSealState(agentConfigJson),
   );
   const updated = readChannelRow(t, channelId)!;
   return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };

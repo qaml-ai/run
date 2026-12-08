@@ -2,7 +2,7 @@ import { accountEmailProofs, ensureConsoleAccountTables, saveConsoleAccountSync,
 import { normalizeConsoleEmail } from "../../../shared/console-email.ts";
 import { primaryHostname } from "../../../shared/public-hosts.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
-import { openSecretBound, randomId, sealSecretBound, sha256Hex, toBase64Url, vaultSecret } from "../crypto.ts";
+import { openSecretBound, randomId, sealSecretBound, sha256Hex, toBase64Url, vaultKeys } from "../crypto.ts";
 import { emailConfigured } from "../email/index.ts";
 import { recordTeamMemberJoined } from "../funnel-analytics.ts";
 import { apiError } from "../lib/error-codes.ts";
@@ -31,12 +31,12 @@ export const inviteSelect = "SELECT i.*, a.name AS inviter_name FROM team_invite
 
 async function newToken(t: Tenant, id: string) {
   const token = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-  const [hash, sealed] = await Promise.all([sha256Hex(token), sealSecretBound(token, vaultSecret(t.env), id)]);
+  const [hash, sealed] = await Promise.all([sha256Hex(token), sealSecretBound(token, vaultKeys(t.env), id)]);
   return { id, hash, sealed };
 }
 
 export async function inviteUrl(t: Tenant, row: InviteRow) {
-  const token = await openSecretBound(row.token_sealed, vaultSecret(t.env), row.id);
+  const token = await openSecretBound(row.token_sealed, vaultKeys(t.env), row.id);
   return `${row.origin}/console/invite/${token}`;
 }
 
@@ -355,7 +355,7 @@ export async function pendingPasswordInviteToken(t: Tenant, accountId: string) {
   ensureConsoleAccountTables(t);
   const pending = pendingInvite(t, accountId, true);
   if (pending.status !== "pending" || listMemberships(t, accountId).length) return null;
-  return openSecretBound(pending.row.token_sealed, vaultSecret(t.env), pending.row.id);
+  return openSecretBound(pending.row.token_sealed, vaultKeys(t.env), pending.row.id);
 }
 
 export async function acceptPendingInviteOnVerified(t: Tenant, accountId: string) {

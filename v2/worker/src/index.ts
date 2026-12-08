@@ -31,6 +31,7 @@ import {
 import { CamelFsClient } from "./camelfs.ts";
 import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
+import { registerVaultResealRoute } from "./vault-reseal-routes.ts";
 import { registerCamelfsGcRoutes } from "./camelfs-gc-routes.ts";
 import { registerObjects } from "./camelfs/object-index.ts";
 import { objectKey, storeVerifiedBlob } from "./camelfs/objects.ts";
@@ -85,7 +86,7 @@ import {
   sealSecret,
   sha256Hex,
   verifyPassword,
-  vaultSecret,
+  vaultKeys,
 } from "./crypto.ts";
 import { runDecisionClassifier, type DecisionEndpointRequest } from "./decisions.ts";
 import {
@@ -1467,7 +1468,7 @@ export async function upsertKeyedAgent(
   assertValidToolIdentity(identity);
   const candidateAgentId = opts.candidateAgentId ?? randomId("agt", 8);
   const minted = await mintAgentToken(creds.tenantId, candidateAgentId);
-  const candidateSealedToken = await sealSecret(minted.token, vaultSecret(env));
+  const candidateSealedToken = await sealSecret(minted.token, vaultKeys(env));
 
   const hasInitialPrompt = typeof input.prompt === "string";
   const preacquireRunId =
@@ -1526,7 +1527,7 @@ export async function upsertKeyedAgent(
     ? prep.created
       ? minted.token
       : prep.sealedToken
-        ? await openSecret(prep.sealedToken, vaultSecret(env))
+        ? await openSecret(prep.sealedToken, vaultKeys(env))
         : undefined
     : undefined;
 
@@ -2526,14 +2527,14 @@ async function ensureTenantConsoleKey(
   if (!tenantId) throw apiError("missing_tenant", "Missing tenant identifier");
   const tenantStub = getTenantStub(env, tenantId);
   if (existingSealedKey) {
-    const apiKey = await openSecret(existingSealedKey, vaultSecret(env));
+    const apiKey = await openSecret(existingSealedKey, vaultKeys(env));
     if (await tenantStub.verifyApiKey(await sha256Hex(apiKey))) {
       return { apiKey, sealedConsoleKey: existingSealedKey, rotated: false };
     }
   }
   const owner = getTenantStub(env, `__console_session_key__:${tenantId}`);
   const sealedConsoleKey = await owner.ensureConsoleSessionKey(tenantId, displayName, credits);
-  return { apiKey: await openSecret(sealedConsoleKey, vaultSecret(env)), sealedConsoleKey, rotated: existingSealedKey !== null };
+  return { apiKey: await openSecret(sealedConsoleKey, vaultKeys(env)), sealedConsoleKey, rotated: existingSealedKey !== null };
 }
 
 async function committedConsoleKey(
@@ -2546,7 +2547,7 @@ async function committedConsoleKey(
   // An older directory may return the revoked key. The replacement already authenticates.
   if (!savedKey || savedKey === key.sealedConsoleKey || (key.rotated && savedKey === previousKey)) return key.apiKey;
   // Another login committed first. Only its key is handed out.
-  const winner = await openSecret(savedKey, vaultSecret(env));
+  const winner = await openSecret(savedKey, vaultKeys(env));
   return await getTenantStub(env, tenantId).verifyApiKey(await sha256Hex(winner)) ? winner : key.apiKey;
 }
 
@@ -3218,6 +3219,7 @@ app.post("/v2/admin/ops/v1-migration/:v1tenant", adminRoute(async (c) => {
 
 registerOpsRoutes(app);
 registerCamelfsGcRoutes(app, adminRoute);
+registerVaultResealRoute(app, adminRoute);
 
 /**
  * A sub-app mounted at `prefix` (as `app.route` does: the prefix is stripped) whose module loads on its first request,

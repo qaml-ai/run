@@ -3,7 +3,7 @@ import { bytesToBase64 } from "../camelfs/objects.ts";
 import { configJsonNeedsSealing, sealConfigJson } from "../lib/tool-header-seal.ts";
 import { getAgentStub } from "../agent/shared.ts";
 import { CamelFsClient } from "../camelfs.ts";
-import { openSecret, randomId, vaultSecret } from "../crypto.ts";
+import { openSecret, randomId, vaultKeys } from "../crypto.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, extractApiError, type Env, type QueueMessagePayload, type RunFile, type RunRecord } from "../types.ts";
 import { adapterAgentKey, ensureChannelAgent } from "./agents.ts";
@@ -129,6 +129,11 @@ interface OutboxPartJson {
 }
 
 export class ChannelDO extends DurableObject<Env> {
+  async vaultResealStep(input: import("../lib/vault-reseal.ts").ResealInput) {
+    const { vaultResealStep } = await import("../lib/vault-reseal.ts");
+    return vaultResealStep(this.ctx.storage, this.env, "ChannelDO", input, () => { this.cfg = null; this.secretsCache = null; });
+  }
+
   private sqlReady = false;
   private cfg: ChannelRuntimeConfig | null = null;
   private secretsCache: { key: string; credentials: Record<string, string>; webhookSecret: string } | null = null;
@@ -319,9 +324,9 @@ export class ChannelDO extends DurableObject<Env> {
     const key = `${cfg.sealedCredentials ?? ""}|${cfg.sealedWebhookSecret ?? ""}`;
     if (this.secretsCache?.key === key) return this.secretsCache;
     const credentials = cfg.sealedCredentials
-      ? (JSON.parse(await openSecret(cfg.sealedCredentials, vaultSecret(this.env))) as Record<string, string>)
+      ? (JSON.parse(await openSecret(cfg.sealedCredentials, vaultKeys(this.env))) as Record<string, string>)
       : {};
-    const webhookSecret = cfg.sealedWebhookSecret ? await openSecret(cfg.sealedWebhookSecret, vaultSecret(this.env)) : "";
+    const webhookSecret = cfg.sealedWebhookSecret ? await openSecret(cfg.sealedWebhookSecret, vaultKeys(this.env)) : "";
     this.secretsCache = { key, credentials, webhookSecret };
     return this.secretsCache;
   }

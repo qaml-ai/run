@@ -25,6 +25,8 @@ export interface BrowserSessionEnv extends BrowserEnv {
   /** Tests only (never in production): the base of the Browser Run CDP endpoint instead of api.cloudflare.com. */
   BROWSER_RUN_API_BASE?: string;
   VAULT_SECRET: string;
+  VAULT_SECRET_NEXT?: string;
+  VAULT_SEAL_KEY?: string;
 }
 
 export interface SessionDriver {

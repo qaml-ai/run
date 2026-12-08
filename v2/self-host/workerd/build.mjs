@@ -90,6 +90,9 @@ const api :Workerd.Worker = (
     ${[
       fromEnv("ADMIN_SECRET"),
       fromEnv("VAULT_SECRET"),
+      fromEnv("VAULT_SECRET_NEXT"),
+      fromEnv("VAULT_SEAL_KEY"),
+      fromEnv("AGENTCORE_KEY_ID_SECRET"),
       fromEnv("TOOL_IDENTITY_PRIVATE_JWK"),
       fromEnv("TOOL_IDENTITY_ISSUER"),
       fromEnv("DEFAULT_MODEL"),

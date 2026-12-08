@@ -24,7 +24,7 @@ import { MAX_PARKED_RESULT_BYTES } from "../../pi/custom-tool-parks.ts";
 import { CamelFsClient } from "../../camelfs.ts";
 import { modelImageInput } from "../../pi/models.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
-import { mintTenantApiKey, openSecret, randomId, sealSecret, vaultSecret } from "../../crypto.ts";
+import { mintTenantApiKey, openSecret, randomId, sealSecret, vaultKeys } from "../../crypto.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
 import { getTenantStub } from "../../tenant-rpc.ts";
 import { durableTask } from "../../lib/durable-task.ts";
@@ -276,12 +276,12 @@ function listOf(data: Json[], hasMore: boolean): Json {
 
 async function sealSecrets(ctx: Ctx, secrets: McpSecrets): Promise<string | null> {
   if (Object.keys(secrets).length === 0) return null;
-  return sealSecret(JSON.stringify(secrets), vaultSecret(ctx.env));
+  return sealSecret(JSON.stringify(secrets), vaultKeys(ctx.env));
 }
 
 async function openSecrets(ctx: Ctx, sealed: string | null): Promise<McpSecrets> {
   if (!sealed) return {};
-  return JSON.parse(await openSecret(sealed, vaultSecret(ctx.env))) as McpSecrets;
+  return JSON.parse(await openSecret(sealed, vaultKeys(ctx.env))) as McpSecrets;
 }
 
 // ---- Agents ----
@@ -1643,7 +1643,7 @@ async function deliverNewSession(
   if (!keySealed || !requestSealed || !origin) {
     return { status: "failed", session_id: null, error: { code: "automation_incomplete", message: "The automation's saved session request is missing; update its target." } };
   }
-  const secret = vaultSecret(env);
+  const secret = vaultKeys(env);
   const [token, request] = await Promise.all([openSecret(keySealed, secret), openSecret(requestSealed, secret)]);
   const res = await internal(
     new Request(`${origin}/openai/v1/agents/sessions`, {
@@ -2737,7 +2737,7 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     await ctx.tenant.compatTimerSet(NS_AUTOMATION, String(d.automation.id), active ? nextOccurrence(d.automation, Date.now()) : null);
   };
   const sealRequest = async (ctx: Ctx, d: AutomationDoc, request: Json) => {
-    d.camel.requestSealed = await sealSecret(JSON.stringify(request), vaultSecret(ctx.env));
+    d.camel.requestSealed = await sealSecret(JSON.stringify(request), vaultKeys(ctx.env));
     d.camel.origin = ctx.origin;
   };
   app.post("/agents/automations", h(async (ctx, c) => {
@@ -2756,7 +2756,7 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
       await storeIssuedKey(ctx.env, ctx.tenant, ctx.auth, { id: key.id, name: `openai-automation:${id}`, prefix: key.prefix, keyHash: key.keyHash,
         scopes: ctx.auth.scopes });
       d.camel.keyId = key.id;
-      d.camel.keySealed = await sealSecret(key.token, vaultSecret(ctx.env));
+      d.camel.keySealed = await sealSecret(key.token, vaultKeys(ctx.env));
       await sealRequest(ctx, d, request);
     }
     try {

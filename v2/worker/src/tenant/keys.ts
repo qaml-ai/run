@@ -3,7 +3,7 @@
 import type { Tenant } from "./context.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { assertNotManuallySuspended } from "../abuse-controls.ts";
-import { mintTenantApiKey, openSecret, sealSecret, vaultSecret } from "../crypto.ts";
+import { mintTenantApiKey, openSecret, sealSecret, vaultKeys } from "../crypto.ts";
 import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
 import type { OAuthCutoffs, MemberRevision } from "../teams.ts";
 import { ApiError, CONSOLE_MEMBER_KEY_NAME, CONSOLE_SESSION_KEY_NAME, isConsoleSignInKeyName, type DeclaredModelSpec, type ProviderApiStyle, type ProviderCredentials } from "../types.ts";
@@ -183,7 +183,7 @@ export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRev
   // Crypto yields. Recheck the revision and key inside the transaction before using this candidate.
   const needsFresh = role !== "removed" && (!before || (rev > before.rev && (!before.keyId || rev > before.rev + 1)));
   const candidate = needsFresh ? await mintTenantApiKey(tenantId) : null;
-  const candidateSealed = candidate && await sealSecret(candidate.token, vaultSecret(t.env));
+  const candidateSealed = candidate && await sealSecret(candidate.token, vaultKeys(t.env));
   const result = t.ctx.storage.transactionSync(() => {
     // Carry cutoffs across retries and coalesced revisions, including a rejoin before the alarm ran.
     for (const [key, at] of [[`team_grant_cutoff:${accountId}`, cutoffs?.removedGrantCutoff],
@@ -225,7 +225,7 @@ export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRev
       key_sealed=excluded.key_sealed, updated_at=excluded.updated_at`, accountId, role, rev, keyId, sealed, Date.now());
     return { status: "applied" as const, rev, sealed };
   });
-  return { status: result.status, rev: result.rev, apiKey: result.sealed ? await openSecret(result.sealed, vaultSecret(t.env)) : null };
+  return { status: result.status, rev: result.rev, apiKey: result.sealed ? await openSecret(result.sealed, vaultKeys(t.env)) : null };
 }
 
 export async function rotateMemberKey(t: Tenant, accountId: string, notBefore: number) {
@@ -241,7 +241,7 @@ export async function rotateMemberKey(t: Tenant, accountId: string, notBefore: n
   };
   if (!needsRotation()) return false;
   const key = await mintTenantApiKey(profile.id);
-  const sealed = await sealSecret(key.token, vaultSecret(t.env));
+  const sealed = await sealSecret(key.token, vaultKeys(t.env));
   return t.ctx.storage.transactionSync(() => {
     const row = needsRotation();
     if (!row?.keyId || !sql.exec("DELETE FROM api_keys WHERE id=? AND account_id=?", row.keyId, accountId).rowsWritten) return false;
@@ -268,7 +268,7 @@ export async function ensureConsoleSessionKey(t: Tenant, tenantId: string, name:
       if (saved && active) return saved.sealed;
     }
     const key = await mintTenantApiKey(tenantId);
-    const sealed = await sealSecret(key.token, vaultSecret(t.env));
+    const sealed = await sealSecret(key.token, vaultKeys(t.env));
     // Save first. After interruption, membership in api_keys decides whether this key was issued.
     t.ctx.storage.kv.put("console_session_key", { id: key.id, sealed });
     if (profile) {
@@ -350,10 +350,10 @@ export async function setProviderSecret(t: Tenant, provider: string, apiKey: str
   requireProfile(t);
   const norm = provider.toLowerCase();
   const scope = options?.scope?.trim() || null;
-  const sealed = apiKey ? await sealSecret(apiKey, vaultSecret(t.env)) : "";
+  const sealed = apiKey ? await sealSecret(apiKey, vaultKeys(t.env)) : "";
   const sealedHeaders = options?.headers !== undefined
     ? (options.headers && Object.keys(options.headers).length > 0
-      ? await sealSecret(JSON.stringify(options.headers), vaultSecret(t.env))
+      ? await sealSecret(JSON.stringify(options.headers), vaultKeys(t.env))
       : null)
     : undefined;
   const apiStyle = options?.apiStyle === undefined ? undefined : (options.apiStyle ?? null);
@@ -424,11 +424,11 @@ export async function getProviderSecret(t: Tenant, provider: string, scope?: str
 
 export async function openProviderCredentials(t: Tenant, row: SealedProviderRow): Promise<ProviderCredentials> {
   const headers = row.sealed_headers_json
-    ? JSON.parse(await openSecret(row.sealed_headers_json, vaultSecret(t.env))) as Record<string, string>
+    ? JSON.parse(await openSecret(row.sealed_headers_json, vaultKeys(t.env))) as Record<string, string>
     : undefined;
   return {
     provider: row.provider,
-    apiKey: row.sealed_api_key ? await openSecret(row.sealed_api_key, vaultSecret(t.env)) : "",
+    apiKey: row.sealed_api_key ? await openSecret(row.sealed_api_key, vaultKeys(t.env)) : "",
     baseUrl: row.base_url,
     ...(row.model_aliases_json && { modelAliases: JSON.parse(row.model_aliases_json) as Record<string, string> }),
     ...(headers && Object.keys(headers).length > 0 && { headers }),

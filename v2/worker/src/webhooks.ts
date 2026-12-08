@@ -1,7 +1,7 @@
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { fetchWithoutRedirects, UnexpectedRedirect } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { openSecret, randomId, signStandardWebhook, signWebhookPayload, vaultSecret } from "./crypto.ts";
+import { openSecret, randomId, signStandardWebhook, signWebhookPayload, vaultKeys } from "./crypto.ts";
 import { CMA_WEBHOOK_TEST_EVENT, cmaWebhookData, cmaWebhookEnvelope } from "./compat/anthropic/webhook-events.ts";
 import { DISABLED_INVALID_ADDRESS, DISABLED_REDIRECT } from "./compat/anthropic/webhook-store.ts";
 import type { WebhookDelivery, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant-do.ts";
@@ -252,7 +252,7 @@ async function sendToWebhook(
     }
     throw error;
   }
-  const secret = await openSecret(hook.sealedSecret, vaultSecret(env));
+  const secret = await openSecret(hook.sealedSecret, vaultKeys(env));
   let headers: Record<string, string>;
   if (scheme === "standard") {
     // Standard Webhooks (Managed Agents): the timestamp is the attempt's, signed again on every retry.
@@ -473,7 +473,7 @@ export async function deliverChannelReplyMessage(
   };
 
   if (item.sealedSecret) {
-    const secret = await openSecret(item.sealedSecret, vaultSecret(env));
+    const secret = await openSecret(item.sealedSecret, vaultKeys(env));
     const { signature } = await signWebhookPayload(payload, secret);
     headers["X-CamelRun-Signature"] = signature;
   }

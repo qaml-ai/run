@@ -4,7 +4,7 @@ import { ensureAccountEmailTables, lookupAddress } from "./account-email.ts";
 import type { Tenant } from "./context.ts";
 import { createConsoleSessionCookie, type ConsoleProvider } from "../../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../../shared/scan-login.ts";
-import { mintTenantApiKey, randomId } from "../crypto.ts";
+import { constantTimeEqual, mintTenantApiKey, openSecret, randomId, vaultKeys } from "../crypto.ts";
 import { STARTER_CREDIT_MODEL, isStarterCreditModel, type PlatformBilling } from "../starter-credit.ts";
 import { assertModelNotRetired, getProviderLookupCandidates } from "../model-ids.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../browser.ts";
@@ -909,6 +909,15 @@ export type ConsoleAccountInput = {
 
 export async function saveConsoleAccount(t: Tenant, input: ConsoleAccountInput) {
   ensureConsoleAccountTables(t);
+  if (input.replaceConsoleKey && input.accountId && input.previousSealedConsoleKey) {
+    // The directory and the key owner may have independently re-sealed the same key since this login read it.
+    const current = readConsoleAccountById(t, input.accountId)?.sealedConsoleKey;
+    if (current && current !== input.previousSealedConsoleKey) {
+      const keys = vaultKeys(t.env);
+      const [before, now] = await Promise.all([openSecret(input.previousSealedConsoleKey, keys), openSecret(current, keys)]);
+      if (constantTimeEqual(before, now)) input = { ...input, previousSealedConsoleKey: current };
+    }
+  }
   return t.ctx.storage.transactionSync(() => saveConsoleAccountSync(t, input));
 }
 

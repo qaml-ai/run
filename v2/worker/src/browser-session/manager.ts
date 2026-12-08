@@ -23,7 +23,7 @@ import {
   type BrowserProviderId,
   type BrowserUsage,
 } from "../browser.ts";
-import { openSecret, randomId, sealSecret, vaultSecret } from "../crypto.ts";
+import { openSecret, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import { CDP_PAGE_SCRIPTS, CdpClosedError, CdpCommandError, CdpConnection, CdpTimeoutError, type CdpEvent } from "../lib/cdp.ts";
 import { createKeyedSerializer } from "../lib/reliable.ts";
 import { ApiError } from "../types.ts";
@@ -698,7 +698,7 @@ export class BrowserSessionManager {
           }
         } else if (row.sealedState) {
           // Not connected (an eviction, or the idle reaper): the last state saved with the session is the profile.
-          const state = JSON.parse(await openSecret(row.sealedState, vaultSecret(this.host.env))) as SavedState;
+          const state = JSON.parse(await openSecret(row.sealedState, vaultKeys(this.host.env))) as SavedState;
           await this.writeProfile(row.profile, state.cookies, state.storage);
           profileSaved = true;
         } else {
@@ -947,7 +947,7 @@ export class BrowserSessionManager {
 
   async putRunCredentials(runId: string, creds: OriginCredential[]): Promise<void> {
     if (creds.length === 0) return;
-    const sealed = await sealSecret(JSON.stringify(creds), vaultSecret(this.host.env));
+    const sealed = await sealSecret(JSON.stringify(creds), vaultKeys(this.host.env));
     this.store.putRunCredentials(runId, sealed, creds.map((c) => c.origin), this.now());
   }
 
@@ -955,7 +955,7 @@ export class BrowserSessionManager {
     if (!runId) return [];
     const rec = this.store.getRunCredentials(runId);
     if (!rec) return [];
-    return JSON.parse(await openSecret(rec.sealed, vaultSecret(this.host.env))) as OriginCredential[];
+    return JSON.parse(await openSecret(rec.sealed, vaultKeys(this.host.env))) as OriginCredential[];
   }
 
   private async recordCredentials(): Promise<OriginCredential[]> {
@@ -982,7 +982,7 @@ export class BrowserSessionManager {
   private async loadProfile(live: Live, name: string): Promise<{ cookies: number; origins: number } | null> {
     const rec = this.store.getProfile(name);
     if (!rec) return null;
-    const state = JSON.parse(await openSecret(rec.sealed, vaultSecret(this.host.env))) as { cookies: Array<Record<string, unknown>>; storage: Record<string, Record<string, string>> };
+    const state = JSON.parse(await openSecret(rec.sealed, vaultKeys(this.host.env))) as { cookies: Array<Record<string, unknown>>; storage: Record<string, Record<string, string>> };
     await this.restoreState(live, { cookies: state.cookies, storage: state.storage, url: null });
     return { cookies: state.cookies.length, origins: Object.keys(state.storage).length };
   }
@@ -997,7 +997,7 @@ export class BrowserSessionManager {
     if (json.length > SESSION_LIMITS.maxProfileBytes) {
       throw new ApiError(413, "browser_profile_too_large", `browser_profile_too_large: profile '${name}' would be ${json.length} bytes (limit ${SESSION_LIMITS.maxProfileBytes})`);
     }
-    const sealed = await sealSecret(json, vaultSecret(this.host.env));
+    const sealed = await sealSecret(json, vaultKeys(this.host.env));
     this.store.putProfile(name, sealed, Object.keys(storage), cookies.length, this.now());
   }
 
@@ -1135,7 +1135,7 @@ export class BrowserSessionManager {
       await this.applyCredentials(id, live, ctx.runId);
       if (live.mode === "rebuilt") {
         if (row.sealedState) {
-          const state = JSON.parse(await openSecret(row.sealedState, vaultSecret(this.host.env))) as SavedState;
+          const state = JSON.parse(await openSecret(row.sealedState, vaultKeys(this.host.env))) as SavedState;
           await this.restoreState(live, state);
           if (state.url && /^(https?|data):/.test(state.url)) await this.navigateTo(id, live, state.url, SESSION_LIMITS.defaultActionTimeoutMs);
           const current = live.current;
@@ -1676,7 +1676,7 @@ export class BrowserSessionManager {
       try {
         if (!live.driver.persistent) {
           const saved = await this.captureState(id, live, state.url ?? null);
-          patch.sealedState = await sealSecret(JSON.stringify(saved), vaultSecret(this.host.env));
+          patch.sealedState = await sealSecret(JSON.stringify(saved), vaultKeys(this.host.env));
         } else {
           await this.captureStorage(live);
         }

@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { AutoTopUp, AUTO_TOP_UP_JOB, type AutoTopUpAction, type AutoTopUpAuth } from "./auto-top-up.ts";
+import { vaultKeyStatus } from "./crypto.ts";
 import { newActivation } from "./lib/isolate-first.ts";
 import type { RunReport } from "./pi/run-report-outbox.ts";
 import type { ChannelRuntimeConfig } from "./channels/types.ts";
@@ -46,6 +47,13 @@ function tenant(self: TenantDO): Tenant {
 }
 
 export class TenantDO extends DurableObject<Env> {
+  vaultKeyStatus() { return vaultKeyStatus(this.env); }
+
+  async vaultResealStep(input: import("./lib/vault-reseal.ts").ResealInput) {
+    const { vaultResealStep } = await import("./lib/vault-reseal.ts");
+    return vaultResealStep(this.ctx.storage, this.env, "TenantDO", input);
+  }
+
   /** transfer-window.ts: whether this object already scheduled its reset. */
   private readonly bindingPending: { abortScheduled?: boolean } = {};
   constructor(ctx: DurableObjectState, env: Env) {
@@ -247,7 +255,7 @@ export class TenantDO extends DurableObject<Env> {
   listDefinitions(): ReturnType<typeof agents.listDefinitions> { return agents.listDefinitions(tenant(this)); }
   deleteDefinition(slug: string): Promise<boolean> { return agents.deleteDefinition(tenant(this), slug); }
   compatPut(namespace: string, id: string, doc: Record<string, unknown>, parent?: string | null, opts?: { ifAbsent?: boolean; createdAt?: number }): Promise<{ createdAt: number; updatedAt: number; written: boolean }> { return compat.compatPut(tenant(this), namespace, id, doc, parent, opts); }
-  vaultCredentialCas(namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string): Promise<boolean> { return compat.vaultCredentialCas(tenant(this), namespace, id, expectedUpdatedAt, credential, parent); }
+  vaultCredentialCas(namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string, expectedSealed?: Array<string | null>): Promise<boolean> { return compat.vaultCredentialCas(tenant(this), namespace, id, expectedUpdatedAt, credential, parent, expectedSealed); }
   vaultOAuthToken(req: VaultOAuthTokenRequest): Promise<VaultOAuthTokenResult> { return compat.vaultOAuthToken(tenant(this), req); }
   compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null> { return compat.compatGet(tenant(this), namespace, id); }
   compatList(namespace: string, opts?: { parent?: string | null; limit?: number; after?: string; afterId?: string | null; order?: "asc" | "desc" }): Promise<{ docs: Array<Record<string, unknown>>; next: string | null }> { return compat.compatList(tenant(this), namespace, opts); }

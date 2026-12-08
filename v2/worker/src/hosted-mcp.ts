@@ -11,7 +11,7 @@ import { assertTenantScope, hasScope, parseRequestCredentials } from "./auth.ts"
 import { DEFAULT_BILLING_LIMIT, MAX_BILLING_LIMIT, readBillingView } from "./billing-activity.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mcpCredentialOf, recordMcpAnswer, type McpCredential } from "./funnel-analytics.ts";
-import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultSecret } from "./crypto.ts";
+import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultKeys } from "./crypto.ts";
 import { resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
@@ -1286,7 +1286,7 @@ function createTenantMcpServer(
 
     const candidateAgentId = randomId("agt", 8);
     const minted = await mintAgentToken(tenantId, candidateAgentId);
-    const candidateSealedToken = await sealSecret(minted.token, vaultSecret(env));
+    const candidateSealedToken = await sealSecret(minted.token, vaultKeys(env));
 
     const prep = runCreds.kind === "oauth"
       ? await prepareOAuthAgentUpsert(trimmedKey, input, candidateAgentId, minted.tokenHash, candidateSealedToken)

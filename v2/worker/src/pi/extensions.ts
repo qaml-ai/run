@@ -57,7 +57,7 @@ import {
 } from "../browser.ts";
 import { sessionFormCall, sessionToolRegistrations, withSessionForm, type BrowserSessionToolOptions } from "../browser-session/extension.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
-import { mintAgentToken, openSecret, randomId, sealSecret, vaultSecret } from "../crypto.ts";
+import { mintAgentToken, openSecret, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import {
   boundResponseBody,
   EGRESS_DEADLINES,
@@ -1812,7 +1812,7 @@ function buildStatelessMcpTool(
           };
         } else {
           const requestState = api.checkpoint.sealedState
-            ? await openSecret(api.checkpoint.sealedState, vaultSecret(options.env))
+            ? await openSecret(api.checkpoint.sealedState, vaultKeys(options.env))
             : undefined;
           const action: "accept" | "decline" =
             val.action === "decline" || val.approved === false ? "decline" : "accept";
@@ -1860,7 +1860,7 @@ function buildStatelessMcpTool(
         }
         const sealedState =
           !isApproval && error.requestState !== undefined
-            ? await sealSecret(error.requestState, vaultSecret(options.env))
+            ? await sealSecret(error.requestState, vaultKeys(options.env))
             : undefined;
         const mode: SignedMcpCheckpoint["mode"] = elicitation ? elicitation.mode : "approval";
         await options.onInputRequired?.({
@@ -2089,7 +2089,7 @@ async function upsertChildAgent(
 
   if (!existingId) {
     const { token, tokenHash } = await mintAgentToken(tenantId, id);
-    const sealedToken = await sealSecret(token, vaultSecret(env));
+    const sealedToken = await sealSecret(token, vaultKeys(env));
     await tenantStub.upsertAgentIndex({
       id,
       key,

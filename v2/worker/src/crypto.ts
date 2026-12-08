@@ -1,5 +1,6 @@
 import { importPKCS8, SignJWT } from "jose";
 import { ApiError, type Env } from "./types.ts";
+import { logEvent } from "./lib/reliable.ts";
 import { isProductionRuntime } from "./lib/runtime-env.ts";
 import { bytesToHex, sha256Hex } from "../../shared/sha256.ts";
 export { bytesToHex, sha256Hex };
@@ -161,6 +162,9 @@ const DEV_VAULT_SECRET = "default-dev-vault-secret";
 
 export interface VaultEnv {
   VAULT_SECRET?: string;
+  VAULT_SECRET_NEXT?: string;
+  VAULT_SEAL_KEY?: string;
+  AGENTCORE_KEY_ID_SECRET?: string;
   ALLOW_DEV_VAULT_SECRET?: string;
   CAMELFS_BACKEND?: string;
   STRIPE_MODE?: string;
@@ -171,14 +175,72 @@ function vaultSecretMissing(): ApiError {
 }
 
 /**
- * The secret that seals stored credentials: `VAULT_SECRET`, exactly as set. Unset, it is the development value only
- * with `ALLOW_DEV_VAULT_SECRET=1` off a production runtime (Cloudflare camelFS or live Stripe); otherwise it throws
- * `vault_secret_missing`. There is no other fallback.
+ * The vault key ring (docs/operations/vault-key-rotation.md). `VAULT_SECRET` is the current key (or the development
+ * value under `ALLOW_DEV_VAULT_SECRET=1` off a production runtime; otherwise unset is `vault_secret_missing`).
+ * `VAULT_SECRET_NEXT` is an optional next key, and `VAULT_SEAL_KEY` (`current`, the default, or `next`) picks the key
+ * that seals new values and signs. A key's id is the first 8 bytes of SHA-256 over a fixed label and the key, in hex.
+ *
+ * Formats: sealed with the current key, exactly as before key rotation existed: `v1.<iv>.<ct>` (`sealSecret`) and
+ * `b1.<iv>.<ct>` (`sealSecretBound`, `aad` authenticated). Sealed with the next key: `v2.<id>.<iv>.<ct>` and
+ * `b2.<id>.<iv>.<ct>`, with the key id authenticated as additional data. A value with an id opens only with the
+ * configured key of that id (`vault_key_missing` when neither holds it); one without tries the current key, then
+ * the next; the GCM tag decides. A plain string argument instead of a ring is one key, sealing `v1.`/`b1.`.
  */
-export function vaultSecret(env: VaultEnv): string {
-  if (env.VAULT_SECRET) return env.VAULT_SECRET;
-  if (env.ALLOW_DEV_VAULT_SECRET === "1" && !isProductionRuntime(env)) return DEV_VAULT_SECRET;
-  throw vaultSecretMissing();
+export interface VaultKeys {
+  current: string;
+  next: string | null;
+  seal: "current" | "next";
+  warning?: string;
+}
+
+let warnedAboutSealSlot = false;
+
+export function vaultKeys(env: VaultEnv): VaultKeys {
+  const current = env.VAULT_SECRET || (env.ALLOW_DEV_VAULT_SECRET === "1" && !isProductionRuntime(env) ? DEV_VAULT_SECRET : null);
+  if (!current) throw vaultSecretMissing();
+  const next = env.VAULT_SECRET_NEXT || null;
+  const slot = env.VAULT_SEAL_KEY || "current";
+  if (slot === "current" || (slot === "next" && next)) return { current, next, seal: slot };
+  const warning = "Invalid vault sealing slot configuration. Using the current key.";
+  if (!warnedAboutSealSlot) {
+    warnedAboutSealSlot = true;
+    logEvent("vault_seal_slot_fallback", { warning }, { level: "warn" });
+  }
+  return { current, next, seal: "current", warning };
+}
+
+type KeyInput = VaultKeys | string;
+
+export function sealingSecret(keys: KeyInput): string {
+  return typeof keys === "string" ? keys : keys.seal === "next" && keys.next ? keys.next : keys.current;
+}
+
+function configuredKeys(keys: KeyInput): string[] {
+  if (typeof keys === "string") return [keys];
+  return keys.next && keys.next !== keys.current ? [keys.current, keys.next] : [keys.current];
+}
+
+const keyIds = new Map<string, Promise<string>>();
+
+export function vaultKeyId(secret: string): Promise<string> {
+  let id = keyIds.get(secret);
+  if (!id) {
+    id = sha256Hex(`camelrun-vault-key-id-v1\u0000${secret}`).then(hash => hash.slice(0, 16));
+    keyIds.set(secret, id);
+  }
+  return id;
+}
+
+/** Public fingerprints for comparing Worker configuration during a rotation. */
+export async function vaultKeyStatus(env: VaultEnv) {
+  const keys = vaultKeys(env);
+  const current = await vaultKeyId(keys.current);
+  const next = keys.next && await vaultKeyId(keys.next);
+  return { current, next, sealing: keys.seal === "next" && next ? next : current, ...(keys.warning && { warning: keys.warning }) };
+}
+
+export async function keyForId(keys: KeyInput, id: string): Promise<string | undefined> {
+  for (const secret of configuredKeys(keys)) if (await vaultKeyId(secret) === id) return secret;
 }
 
 async function deriveVaultKey(vaultSecret: string): Promise<CryptoKey> {
@@ -195,65 +257,120 @@ async function deriveVaultKey(vaultSecret: string): Promise<CryptoKey> {
   return cached;
 }
 
-export async function sealSecret(plaintext: string, vaultSecret: string): Promise<string> {
-  const key = await deriveVaultKey(vaultSecret);
-  const iv = new Uint8Array(12);
-  crypto.getRandomValues(iv);
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
-    key,
-    encoder.encode(plaintext),
-  );
-  return `v1.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ciphertext))}`;
+function additionalData(kid: string | null, aad?: string): BufferSource | undefined {
+  if (!kid) return aad === undefined ? undefined : encoder.encode(aad) as BufferSource;
+  return encoder.encode(aad === undefined ? `camelrun-vault-v2\u0000${kid}` : `camelrun-vault-b2\u0000${kid}\u0000${aad}`) as BufferSource;
 }
 
-export async function openSecret(sealed: string, vaultSecret: string): Promise<string> {
-  const parts = sealed.split(".");
-  if (parts.length !== 3 || parts[0] !== "v1") {
-    throw new Error("Malformed sealed secret");
-  }
-  const key = await deriveVaultKey(vaultSecret);
-  const iv = fromBase64Url(parts[1]!);
-  const cipher = fromBase64Url(parts[2]!);
-  const plainBuf = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: iv as BufferSource },
-    key,
-    cipher as BufferSource,
-  );
-  return decoder.decode(plainBuf);
+async function seal(plaintext: string, keys: KeyInput, aad?: string): Promise<string> {
+  const secret = sealingSecret(keys);
+  const kid = typeof keys !== "string" && keys.seal === "next" && keys.next ? await vaultKeyId(secret) : null;
+  const key = await deriveVaultKey(secret);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: additionalData(kid, aad) }, key, encoder.encode(plaintext));
+  return `${aad === undefined ? "v" : "b"}${kid ? `2.${kid}` : "1"}.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ciphertext))}`;
+}
+
+/** AES-GCM under the sealing key: `v1.` with the current key, `v2.<id>.` with the next one. */
+export function sealSecret(plaintext: string, keys: KeyInput): Promise<string> {
+  return seal(plaintext, keys);
 }
 
 /**
  * Like `sealSecret`, with `aad` authenticated as AES-GCM additional data: the ciphertext opens only with the same
- * `aad`, so a sealed value moved to another record (whose identity is the aad) fails to decrypt. Format `b1.<iv>.<ct>`.
+ * `aad`, so a sealed value moved to another record (whose identity is the aad) fails to decrypt. `b1.` or `b2.<id>.`.
  */
-export async function sealSecretBound(plaintext: string, vaultSecret: string, aad: string): Promise<string> {
-  const key = await deriveVaultKey(vaultSecret);
-  const iv = new Uint8Array(12);
-  crypto.getRandomValues(iv);
-  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: encoder.encode(aad) }, key, encoder.encode(plaintext));
-  return `b1.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ciphertext))}`;
+export function sealSecretBound(plaintext: string, keys: KeyInput, aad: string): Promise<string> {
+  return seal(plaintext, keys, aad);
 }
 
-export async function openSecretBound(sealed: string, vaultSecret: string, aad: string): Promise<string> {
+export function sealedKeyIdOf(sealed: string): string | null {
+  return /^[vb]2\.([a-f0-9]{16})\./.exec(sealed)?.[1] ?? null;
+}
+
+async function open(sealed: string, keys: KeyInput, aad?: string): Promise<{ plaintext: string; secret: string }> {
+  if (keys === "") throw vaultSecretMissing();
+  const family = aad === undefined ? "v" : "b";
   const parts = sealed.split(".");
-  if (parts.length !== 3 || parts[0] !== "b1") throw new Error("Malformed sealed secret");
-  const key = await deriveVaultKey(vaultSecret);
-  const plainBuf = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: fromBase64Url(parts[1]!) as BufferSource, additionalData: encoder.encode(aad) },
-    key,
-    fromBase64Url(parts[2]!) as BufferSource,
-  );
-  return decoder.decode(plainBuf);
+  const kid = sealedKeyIdOf(sealed);
+  if (kid ? parts[0] !== family + "2" || parts.length !== 4 : parts[0] !== family + "1" || parts.length !== 3) {
+    throw new Error("Malformed sealed secret");
+  }
+  let candidates = configuredKeys(keys);
+  if (kid) {
+    const matched = await keyForId(keys, kid);
+    if (!matched) throw new ApiError(500, "vault_key_missing", `A stored secret was sealed with vault key ${kid}, which this deployment does not have`);
+    candidates = [matched];
+  }
+  const iv = fromBase64Url(parts.at(-2)!);
+  const ciphertext = fromBase64Url(parts.at(-1)!);
+  const algorithm = { name: "AES-GCM", iv: iv as BufferSource, additionalData: additionalData(kid, aad) };
+  for (const secret of candidates) {
+    const key = await deriveVaultKey(secret);
+    try {
+      const plain = await crypto.subtle.decrypt(algorithm, key, ciphertext as BufferSource);
+      return { plaintext: decoder.decode(plain), secret };
+    } catch {
+      // The next configured key may open a legacy value.
+    }
+  }
+  throw new Error(kid ? "Stored secret failed authentication with its vault key" : "Stored secret does not open with any configured vault key");
 }
 
-/** HMAC-SHA256(key derived from the vault secret and `purpose`, message), hex. For self-authenticating ids. */
-export async function vaultMacHex(vaultSecret: string, purpose: string, message: string): Promise<string> {
-  if (!vaultSecret) throw vaultSecretMissing();
-  const effective = vaultSecret;
-  const raw = await crypto.subtle.digest("SHA-256", encoder.encode(`camelrun-vault-mac:${purpose}:${effective}`));
+export async function openSecret(sealed: string, keys: KeyInput): Promise<string> {
+  return (await open(sealed, keys)).plaintext;
+}
+
+export async function openSecretBound(sealed: string, keys: KeyInput, aad: string): Promise<string> {
+  return (await open(sealed, keys, aad)).plaintext;
+}
+
+export async function openingKeyId(sealed: string, keys: KeyInput): Promise<string> {
+  return vaultKeyId((await open(sealed, keys)).secret);
+}
+
+export async function openBoundWithKeyId(sealed: string, keys: KeyInput, aad: string) {
+  const { plaintext, secret } = await open(sealed, keys, aad);
+  return { plaintext, keyId: await vaultKeyId(secret) };
+}
+
+export interface ResealResult { value: string; keyId: string; changed: boolean }
+
+/** The value under the sealing key: unchanged (same string) when the key that opens it is already the sealing key. */
+async function reseal(value: string, keys: KeyInput, aad?: string): Promise<ResealResult> {
+  const { plaintext, secret } = await open(value, keys, aad);
+  const keyId = await vaultKeyId(secret);
+  const changed = keyId !== await vaultKeyId(sealingSecret(keys));
+  return { value: changed ? await seal(plaintext, keys, aad) : value, keyId, changed };
+}
+
+export function resealSecret(sealed: string, keys: KeyInput): Promise<ResealResult> {
+  return reseal(sealed, keys);
+}
+
+export function resealSecretBound(sealed: string, keys: KeyInput, aad: string): Promise<ResealResult> {
+  return reseal(sealed, keys, aad);
+}
+
+/** HMAC-SHA256(key derived from the sealing key and `purpose`, message), hex. For self-authenticating ids. */
+export async function vaultMacHex(keys: KeyInput, purpose: string, message: string): Promise<string> {
+  const secret = sealingSecret(keys);
+  if (!secret) throw vaultSecretMissing();
+  const raw = await crypto.subtle.digest("SHA-256", encoder.encode(`camelrun-vault-mac:${purpose}:${secret}`));
   const key = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return bytesToHex(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(message))));
+}
+
+/** Whether `candidate` equals `sign(key)` for any configured key (current or next), compared in constant time. */
+export async function verifyWithVaultKeys(keys: KeyInput, candidate: string, sign: (key: string) => Promise<string>): Promise<boolean> {
+  const expected = await Promise.all(configuredKeys(keys).map(sign));
+  let matches = 0;
+  for (const mac of expected) matches |= Number(constantTimeEqual(candidate, mac));
+  return matches !== 0;
+}
+
+export function verifyVaultMacHex(keys: KeyInput, purpose: string, message: string, candidate: string, length = 64): Promise<boolean> {
+  return verifyWithVaultKeys(keys, candidate, async secret => (await vaultMacHex(secret, purpose, message)).slice(0, length));
 }
 
 export async function signWebhookPayload(

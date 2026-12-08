@@ -233,6 +233,8 @@ export type CamelFsClientEnv = Pick<Env, "CAMELFS_URL" | "CAMELFS_SIGNING_KEY" |
       | "CAMELFS_VM_SIZES"
       | "CAMELFS_TEST_HOOKS"
       | "CAMELFS_VM_IDLE_TIMEOUT_S"
+      | "VAULT_SECRET_NEXT"
+      | "VAULT_SEAL_KEY"
       | "VAULT_SECRET"
     >
   >;

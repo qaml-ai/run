@@ -28,7 +28,7 @@
 import { storeIssuedKey } from "../../teams.ts";
 import type { Context, Hono } from "hono";
 import { getAgentStub } from "../../agent/shared.ts";
-import { mintTenantApiKey, openSecret, sealSecret, vaultSecret } from "../../crypto.ts";
+import { mintTenantApiKey, openSecret, sealSecret, vaultKeys } from "../../crypto.ts";
 import { durableTask } from "../../lib/durable-task.ts";
 import { deploymentSlotTaskId, fireAnthropicDeployment, nextDeploymentOccurrence as nextOccurrence, NS_DEPLOYMENT, type DeploymentSlot } from "./deployment-timer.ts";
 export { deploymentSlotTaskId, fireAnthropicDeployment, nextOccurrence, NS_DEPLOYMENT, type DeploymentSlot };
@@ -355,7 +355,7 @@ async function checkResources(h: DeploymentHelpers, cma: DeploymentCma, raw: unk
     const { authorization_token: _token, ...rest } = r as Json;
     return rest;
   });
-  return { public: shown, sealed: await sealSecret(JSON.stringify(raw), vaultSecret(cma.env)) };
+  return { public: shown, sealed: await sealSecret(JSON.stringify(raw), vaultKeys(cma.env)) };
 }
 
 async function checkVaults(cma: DeploymentCma, raw: unknown): Promise<string[]> {
@@ -511,7 +511,7 @@ async function facade(
   body?: unknown,
   idempotencyKey?: string,
 ): Promise<{ status: number; json: Json | null; message: string }> {
-  const token = await openSecret(d.camel.keySealed, vaultSecret(env));
+  const token = await openSecret(d.camel.keySealed, vaultKeys(env));
   let res: Response;
   try {
     res = await internal(
@@ -560,7 +560,7 @@ export async function createRunSession(
   retryable: boolean,
 ): Promise<DeliveryOutcome> {
   const p = d.deployment;
-  const resources = d.camel.resourcesSealed ? JSON.parse(await openSecret(d.camel.resourcesSealed, vaultSecret(env))) as Json[] : [];
+  const resources = d.camel.resourcesSealed ? JSON.parse(await openSecret(d.camel.resourcesSealed, vaultKeys(env))) as Json[] : [];
   const body: Json = {
     agent: p.agent,
     environment_id: p.environment_id,
@@ -761,7 +761,7 @@ export function registerDeploymentRoutes(app: Hono<{ Bindings: Env }>, h: Deploy
         id, agent, archived_at: null, budget, created_at: now, description, environment_id: environmentId, initial_events: initialEvents,
         metadata, name, paused_reason: null, resources: resources.public, schedule, updated_at: now, vault_ids: vaultIds,
       },
-      camel: { keyId: key.id, keySealed: await sealSecret(key.token, vaultSecret(cma.env)), origin: cma.origin, resourcesSealed: resources.sealed },
+      camel: { keyId: key.id, keySealed: await sealSecret(key.token, vaultKeys(cma.env)), origin: cma.origin, resourcesSealed: resources.sealed },
     };
     try {
       await saveDoc(cma.tenant, d);

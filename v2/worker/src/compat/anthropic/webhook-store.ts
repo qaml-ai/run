@@ -7,7 +7,7 @@
  * Anthropic returns it. Delivery recording keeps only the latest attempt per endpoint, as the native table does
  * (V2-L12), and an auto-disable (a redirect, an address that is not public) sets `state` and `disabled_reason`.
  */
-import { mintStandardWebhookSecret, randomId, sealSecret, sha256Hex } from "../../crypto.ts";
+import { type VaultKeys, mintStandardWebhookSecret, randomId, sealSecret, sha256Hex } from "../../crypto.ts";
 import type { WebhookDelivery, WebhookDeliveryResult } from "../../tenant-do.ts";
 import { ApiError, type QueueMessagePayload } from "../../types.ts";
 import { cmaWebhookData, cmaWebhookExtraKeys, isCmaWebhookEventType, type CmaWebhookEvent } from "./webhook-events.ts";
@@ -133,7 +133,7 @@ function checkText(value: unknown, field: string, max: number): string {
 
 export async function createCmaWebhookEndpoint(
   sql: SqlStorage,
-  vault: string,
+  vault: string | VaultKeys,
   input: { url: string; name?: string; description?: string; enabledEvents: string[] },
 ): Promise<{ endpoint: CmaWebhookEndpointView; signingSecret: string }> {
   if (typeof input.url !== "string" || !input.url) throw new ApiError(400, "invalid_request", "url is required");
@@ -204,7 +204,7 @@ export function deleteCmaWebhookEndpoint(sql: SqlStorage, id: string): boolean {
 }
 
 /** A new signing secret: the old one stops working at once, and this is the only time the new one is returned. */
-export async function regenerateCmaWebhookSecret(sql: SqlStorage, vault: string, id: string): Promise<string | null> {
+export async function regenerateCmaWebhookSecret(sql: SqlStorage, vault: string | VaultKeys, id: string): Promise<string | null> {
   const exists = sql.exec("SELECT 1 FROM cma_webhook_endpoints WHERE id = ?1", id).toArray().length > 0;
   if (!exists) return null;
   const secret = mintStandardWebhookSecret();

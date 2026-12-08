@@ -32,6 +32,11 @@ function agent(self: AgentDO): Agent {
 }
 
 export class AgentDO extends DurableObject<Env> {
+  async vaultResealStep(input: import("./lib/vault-reseal.ts").ResealInput) {
+    const { vaultResealStep } = await import("./lib/vault-reseal.ts");
+    return vaultResealStep(this.ctx.storage, this.env, "AgentDO", input, table => { if (table === "config") this.cachedConfig = null; });
+  }
+
   private sqlReady = false;
   private cachedConfig: AgentConfig | null = null;
   private preRunHints = new Map<string, StartRunHints & { refreshSlot?: boolean }>();

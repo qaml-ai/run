@@ -2,7 +2,7 @@
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import { CamelFsClient } from "../camelfs.ts";
-import { mintAgentToken, randomId, sealSecret, vaultSecret } from "../crypto.ts";
+import { mintAgentToken, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import type { ForkPage } from "../pi/agent-engine.ts";
 import { importChunks } from "../pi/migrate.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
@@ -348,7 +348,7 @@ export async function forkAgent(t: Agent, body?: {
     sourceCfg.tenantId,
     newAgentId,
   );
-  const sealedToken = await sealSecret(agentToken, vaultSecret(t.env));
+  const sealedToken = await sealSecret(agentToken, vaultKeys(t.env));
   const now = Date.now();
 
   await tenantStub.upsertAgentIndex({
