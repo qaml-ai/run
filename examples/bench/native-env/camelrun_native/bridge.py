@@ -143,7 +143,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
                 parts = [x for x in v.split(":") if x and x not in SYSTEM_PATH]
                 if parts:
                     out += f"export PATH={shlex.quote(':'.join(parts))}:$PATH; "
-            elif k in RESERVED:
+            else:
                 out += f"export {k}={shlex.quote(v)}; "
         return out
 
@@ -211,7 +211,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
         setup.append({"command": f"uv venv --seed --python {m.group(1) if is_py else '3.13'} {venv}", "cwd": None})
         return True
 
-    env.update({"UV_PYTHON_INSTALL_DIR": "/opt/cr-uv-python", "UV_CACHE_DIR": "/tmp/cr-uv-cache", "PIP_CACHE_DIR": "/tmp/cr-pip-cache", "PIP_BREAK_SYSTEM_PACKAGES": "1", "UV_BREAK_SYSTEM_PACKAGES": "1"})
+    env.update({"UV_PYTHON_INSTALL_DIR": "/opt/cr-uv-python", "UV_CACHE_DIR": "/tmp/cr-uv-cache", "PIP_CACHE_DIR": "/tmp/cr-pip-cache", "PIP_BREAK_SYSTEM_PACKAGES": "1", "UV_BREAK_SYSTEM_PACKAGES": "1", "UV_VENV_CLEAR": "1", "TAR_OPTIONS": "--no-same-owner"})
     agent_py = ensure_py(tr, AGENT_VENV)
     py_ctx[False] = agent_py
     handle(tr, "env", False)
