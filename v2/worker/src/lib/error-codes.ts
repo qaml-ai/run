@@ -431,6 +431,7 @@ export const API_ERROR_CODES = {
   unknown_conversation: { status: 404 },
   unknown_elevenlabs_agent: { status: 404 },
   unknown_model: { status: 400 },
+  unknown_thread: { status: 404 },
   unknown_tool: { status: 404 },
   upgrade_required: { status: 426 },
   upload_failed: { status: 409 },
