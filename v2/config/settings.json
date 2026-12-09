@@ -525,7 +525,7 @@
       "workers": [
         "api"
       ],
-      "required": "optional",
+      "required": "internal",
       "feature": "tool-identity",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
