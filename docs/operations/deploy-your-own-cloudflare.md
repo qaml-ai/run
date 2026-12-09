@@ -313,14 +313,6 @@ it in two deploys of the secrets, never by replacing it in place:
    delete it. **If the old key leaked, leave `TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK` unset**: the old key leaves JWKS at
    once, and callback tokens it signed are refused even before they expire.
 
-### Rotating the WAG signing key
-
-`WAG_SIGNING_PRIVATE_JWK` signs workload authorization grants; authorization servers that trust your issuer fetch its
-keys from `<issuer>/jwks.json` (`max-age=60`; they also refetch when a grant names a `kid` they don't hold). Rotate it
-the same two-step way, with `WAG_SIGNING_NEXT_PUBLIC_JWK` and `WAG_SIGNING_PREVIOUS_PUBLIC_JWK`. A grant lives 30
-seconds, so the previous slot can go a minute after the switch, and a leaked key leaves at once. Never reuse the tool
-identity key here: the two are separate on purpose.
-
 How long "refreshed" takes: the JWKS response has `max-age=60`, but verifiers cache on their own terms. The camelRun
 SDK verifiers (`verifyRuntimeToken`, `serveTools`) keep a key set for up to 300 seconds, and integrators may cache
 longer, so wait several minutes at the very least; give integrators who pin keys notice and an hour or more.
@@ -329,6 +321,17 @@ A rotation slot holding a private key (`d`), or a `kid` reused for a different k
 signing key still signs MCP and webhook-tool tokens. It breaks verification on our side instead: `GET
 /v2/.well-known/jwks.json` and `/v2/tool-callbacks/:callId` answer `503 tool_identity_unavailable` until the slot is
 fixed, rather than publish an ambiguous key set. Check the JWKS right after setting a slot.
+
+### Rotating the WAG signing key
+
+`WAG_SIGNING_PRIVATE_JWK` signs workload authorization grants; authorization servers that trust your issuer fetch its
+keys from `<issuer>/jwks.json` (`max-age=60`; they also refetch when a grant names a `kid` they don't hold). Rotate it
+the same two-step way, with `WAG_SIGNING_NEXT_PUBLIC_JWK` and `WAG_SIGNING_PREVIOUS_PUBLIC_JWK`. A grant lives 30
+seconds, so the previous slot can go a minute after the switch, and a leaked key leaves at once. Never reuse the tool
+identity key here: the two are separate on purpose.
+If a WAG key or slot is malformed (not P-256, a private part in a public slot, one `kid` for two keys, a key pair that
+does not match), every issuer's `<issuer>/.well-known/openid-configuration` and `<issuer>/jwks.json` answer
+`503 wag_unavailable` and no grant is signed, until the secret is fixed.
 
 ## Deploy
 
@@ -808,7 +811,7 @@ Errors name what is missing. In a run they are in `error.code`; from the API, in
 | `browser_not_configured` | No `BROWSER` binding | Add `"browser": {"binding": "BROWSER"}` |
 | `browser_provider_not_configured` | `browser: {provider: "cdp"}` without a `cdp` provider record | `PUT /v2/providers/cdp` |
 | `tool_identity_unavailable` | `TOOL_IDENTITY_ISSUER` or `TOOL_IDENTITY_PRIVATE_JWK` missing or not an Ed25519 JWK with `kid` | Generate it as in [Secrets](#secrets) |
-| `wag_unavailable` | `WAG_ISSUER_BASE_URL` or `WAG_ISSUER_MODE` is malformed (the reason is logged as `wag_issuer_misconfigured`, never the value) | Set them as in [Core settings](#core-settings) |
+| `wag_unavailable` | `WAG_SIGNING_PRIVATE_JWK` missing or not a usable P-256 JWK with `kid`, a broken rotation slot, or `WAG_ISSUER_BASE_URL` / `WAG_ISSUER_MODE` malformed (the reason is logged as `wag_issuer_misconfigured`, never the value) | Generate the key as in [Secrets](#secrets); set the vars as in [Core settings](#core-settings) |
 | `camelfs_not_configured`, `compute_not_configured` | The camelFS Durable Objects or container are not bound | Copy `durable_objects`, `containers` and `migrations` from the example |
 | `media_bucket_unconfigured` | No `MEDIA_BUCKET` | Bind the R2 bucket |
 | `image_conversion_unavailable` | No `IMAGES` binding | Add `"images": {"binding": "IMAGES"}` |

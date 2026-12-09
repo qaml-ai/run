@@ -53,7 +53,8 @@ Header: `alg: ES256`, `typ: oauth-wag+jwt`, `kid`. Claims:
 
 An AS should check `iss` against the registered issuer, the signature with the key `kid` names (ES256 only), `typ`,
 `aud`, `nbf`/`exp`, that `resource` is an MCP server this customer may use, `aud_tenant` if it uses one, `scope`, and
-`jti` replay. Never authorize on anything but `iss` and `sub`.
+`jti` replay. Identify the caller only by `iss` together with `sub` (never `sub` alone, `agent_id` or display
+metadata), and decide what it may do from that identity together with `resource`, `scope` and `aud_tenant`.
 
 All tenants' issuers on run.camelai.com share the deployment's signing key. What separates tenants is `iss`: camelRun
 signs a grant only for the issuer of the account whose agent connects, so an AS that checks `iss` (as the draft

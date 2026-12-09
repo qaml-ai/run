@@ -17,7 +17,7 @@
  * server checks is what partitions tenants (draft §6.3), and camelRun signs only for the issuer recorded on the
  * credential of the tenant whose agent connects.
  */
-import { importJWK, SignJWT, type JWK } from "jose";
+import { importJWK, jwtVerify, SignJWT, type JWK } from "jose";
 import { ApiError, type Env } from "./types.ts";
 import { DEPLOYMENT_ISSUER_ID, TENANT_ISSUER_ID_RE, wagIssuerConfig, wagIssuerUrl, WagNotConfiguredError } from "./credentials/wag.ts";
 
@@ -47,23 +47,31 @@ function parseJwk(raw: string, what: string): JWK {
   return unavailable(`${what} is not a JSON object`);
 }
 
+/** A kid: printable ASCII without spaces, 1 to 256 characters (it goes in every grant's header). */
+const KID_RE = /^[\x21-\x7e]{1,256}$/;
+/**
+ * A JWK that declares `alg` or `use` must declare ES256 and `sig`: an ECDH or encryption key put in the wrong secret is
+ * refused, not relabeled. Node and WebCrypto exports declare neither.
+ */
+const signingUse = (alg: unknown, use: unknown) => (alg === undefined || alg === WAG_ALG) && (use === undefined || use === "sig");
+
 function signingKey(env: Env): { privateKey: JWK & { kid: string }; publicKey: PublicJwk } {
   const raw = env.WAG_SIGNING_PRIVATE_JWK?.trim();
   if (!raw) unavailable("Workload authorization grants are not configured (WAG_SIGNING_PRIVATE_JWK is not set)");
-  const { kty, crv, x, y, d, kid } = parseJwk(raw, "WAG_SIGNING_PRIVATE_JWK");
-  if (kty !== "EC" || crv !== "P-256" || typeof x !== "string" || typeof y !== "string" || typeof d !== "string" || typeof kid !== "string" || !kid ||
-    !B64URL_32.test(x) || !B64URL_32.test(y) || !B64URL_32.test(d)) {
-    unavailable("WAG_SIGNING_PRIVATE_JWK must be an EC P-256 private JWK with a kid");
+  const { kty, crv, x, y, d, kid, alg, use } = parseJwk(raw, "WAG_SIGNING_PRIVATE_JWK");
+  if (kty !== "EC" || crv !== "P-256" || typeof x !== "string" || typeof y !== "string" || typeof d !== "string" || typeof kid !== "string" || !KID_RE.test(kid) ||
+    !B64URL_32.test(x) || !B64URL_32.test(y) || !B64URL_32.test(d) || !signingUse(alg, use)) {
+    unavailable("WAG_SIGNING_PRIVATE_JWK must be an EC P-256 private JWK for ES256 signing with a kid");
   }
   return { privateKey: { kty, crv, x, y, d, kid }, publicKey: { kty: "EC", crv: "P-256", x, y, kid, alg: WAG_ALG, use: "sig" } };
 }
 
 function rotationKey(raw: string | undefined, what: string): PublicJwk | null {
   if (!raw?.trim()) return null;
-  const { kty, crv, x, y, d, kid } = parseJwk(raw, what);
-  if (kty !== "EC" || crv !== "P-256" || typeof x !== "string" || typeof y !== "string" || d !== undefined || typeof kid !== "string" || !kid ||
-    !B64URL_32.test(x) || !B64URL_32.test(y)) {
-    unavailable(`${what} must be a public EC P-256 JWK (no private part) with a kid`);
+  const { kty, crv, x, y, d, kid, alg, use } = parseJwk(raw, what);
+  if (kty !== "EC" || crv !== "P-256" || typeof x !== "string" || typeof y !== "string" || d !== undefined || typeof kid !== "string" || !KID_RE.test(kid) ||
+    !B64URL_32.test(x) || !B64URL_32.test(y) || !signingUse(alg, use)) {
+    unavailable(`${what} must be a public EC P-256 JWK for ES256 (no private part) with a kid`);
   }
   return { kty: "EC", crv: "P-256", x, y, kid, alg: WAG_ALG, use: "sig" };
 }
@@ -85,6 +93,38 @@ export function wagJwks(env: Env): { keys: PublicJwk[] } {
   return { keys };
 }
 
+/**
+ * The key set, each key proven usable: on the curve (WebCrypto import), and the signing key's private part matching
+ * its public one (a probe signature verified). A key that fails is `wag_unavailable`, before any metadata points at
+ * it and before any grant. Proofs are remembered per key value, in memory, for the isolate's life.
+ */
+const proven = new Map<string, Promise<boolean>>();
+async function prove(cacheKey: string, check: () => Promise<boolean>): Promise<boolean> {
+  let p = proven.get(cacheKey);
+  if (!p) {
+    p = check().catch(() => false);
+    proven.set(cacheKey, p);
+  }
+  return p;
+}
+
+export async function usableWagJwks(env: Env): Promise<{ keys: PublicJwk[] }> {
+  const jwks = wagJwks(env);
+  const { privateKey, publicKey } = signingKey(env);
+  const pairOk = await prove(`pair ${JSON.stringify(privateKey)}`, async () => {
+    const priv = await importJWK(privateKey, WAG_ALG);
+    const pub = await importJWK(publicKey, WAG_ALG);
+    const probe = await new SignJWT({}).setProtectedHeader({ alg: WAG_ALG }).sign(priv);
+    await jwtVerify(probe, pub, { algorithms: [WAG_ALG] });
+    return true;
+  });
+  if (!pairOk) unavailable("WAG_SIGNING_PRIVATE_JWK is not a usable P-256 key pair");
+  for (const key of jwks.keys.slice(1)) {
+    if (!(await prove(`pub ${JSON.stringify(key)}`, async () => Boolean(await importJWK(key, WAG_ALG))))) unavailable(`The rotation key '${key.kid}' is not a usable P-256 public key`);
+  }
+  return jwks;
+}
+
 /** What a grant asserts. `issuer` is the credential's recorded issuer; `audience` the authorization server's issuer. */
 export interface WagGrantInput {
   issuer: string;
@@ -102,8 +142,26 @@ export interface WagGrantInput {
  * reused), in the WIMSE form Anthropic uses: `wimse://<issuer host and path>/agent/<agent id>`.
  */
 export function wagSubject(issuer: string, agentId: string): string {
+  if (!agentId.trim()) throw new ApiError(500, "wag_grant_invalid", "A grant's subject needs an agent id");
   const u = new URL(issuer);
   return `wimse://${u.host}${u.pathname.replace(/\/+$/, "")}/agent/${encodeURIComponent(agentId)}`;
+}
+
+/** Every claim a grant must carry is there: `iss` an https URL without query or fragment (draft-02 §5.1), the rest non-blank. */
+function assertGrantInput(input: WagGrantInput): void {
+  const invalid = (what: string): never => {
+    throw new ApiError(500, "wag_grant_invalid", `A grant cannot be signed: ${what}`);
+  };
+  let iss: URL | null = null;
+  try {
+    iss = new URL(input.issuer);
+  } catch {}
+  if (!iss || (iss.protocol !== "https:" && !(iss.protocol === "http:" && iss.hostname === "127.0.0.1")) || iss.search || iss.hash || input.issuer.includes("?") || input.issuer.includes("#")) {
+    invalid("the issuer is not an https URL without query or fragment");
+  }
+  for (const [name, v] of [["audience", input.audience], ["subject", input.subject], ["workspace", input.workspace], ["agent id", input.agentId]] as const) {
+    if (typeof v !== "string" || !v.trim()) invalid(`its ${name} is empty`);
+  }
 }
 
 /** Seconds `nbf` is set before `iat`, for an authorization server whose clock runs behind (as Anthropic's grants do). */
@@ -119,8 +177,14 @@ export const wagTenantClaim = (issuer: string) => issuer.replace(/\/+$/, "").spl
  */
 export async function signWagGrant(env: Env, input: WagGrantInput, nowMs = Date.now()): Promise<string> {
   const { privateKey } = signingKey(env);
-  if (!input.audience) throw new ApiError(500, "wag_grant_invalid", "A grant needs the authorization server's issuer as its audience");
-  const key = await importJWK(privateKey, WAG_ALG);
+  assertGrantInput(input);
+  await usableWagJwks(env);
+  let key: Awaited<ReturnType<typeof importJWK>>;
+  try {
+    key = await importJWK(privateKey, WAG_ALG);
+  } catch {
+    unavailable("WAG_SIGNING_PRIVATE_JWK is not a usable P-256 key pair");
+  }
   const iat = Math.floor(nowMs / 1000);
   return new SignJWT({
     tenant: wagTenantClaim(input.issuer),

@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, jwtVerify } from "jose";
 import { unstable_startWorker } from "wrangler";
 import {
-  GRANT_LIFETIME_S, NBF_SKEW_S, WAG_TYP, issuerForPath, signWagGrant, wagIssuerMetadata, wagJwks, wagSubject, wagTenantClaim,
+  GRANT_LIFETIME_S, NBF_SKEW_S, WAG_TYP, issuerForPath, signWagGrant, usableWagJwks, wagIssuerMetadata, wagJwks, wagSubject, wagTenantClaim,
 } from "../worker/src/wag-issuer.ts";
 import type { Env } from "../worker/src/types.ts";
 import { CamelRun } from "../sdk/src/index.ts";
@@ -62,7 +62,7 @@ describe("wag grants", () => {
     assert.equal(claims.iat, iat);
     assert.equal(claims.nbf, iat - NBF_SKEW_S);
     assert.equal(claims.exp, iat + GRANT_LIFETIME_S);
-    assert.ok(GRANT_LIFETIME_S <= 45, "Anthropic's cap");
+    assert.ok(Number(claims.exp) - Number(claims.iat) <= 45 && Number(claims.exp) - Number(claims.nbf) <= 45, "Anthropic's 45 s cap, from iat and from nbf");
     assert.match(String(claims.jti), /^[0-9a-f-]{36}$/);
     // Optional claims are absent, not empty; every grant has its own jti.
     const bare = decodeJwt(await signWagGrant(env({}), input, now));
@@ -92,6 +92,53 @@ describe("wag grants", () => {
     }
   });
 
+  it("refuses a grant with a blank claim or an issuer with a query, and a kid, alg or use that is not for ES256 signing", async () => {
+    const refusedWith = async (p: Promise<unknown>) => {
+      try {
+        await p;
+      } catch (err) {
+        return (err as { code?: string }).code;
+      }
+      return "signed";
+    };
+    for (const bad of [{ audience: "  " }, { agentId: "" }, { subject: " " }, { workspace: "" }, { issuer: `${ISSUER}?x=1` }, { issuer: `${ISSUER}#f` }, { issuer: "not a url" }]) {
+      assert.equal(await refusedWith(signWagGrant(env({}), { ...input, ...bad })), "wag_grant_invalid", JSON.stringify(bad));
+    }
+    assert.throws(() => wagSubject(ISSUER, " "), (err: unknown) => (err as { code?: string }).code === "wag_grant_invalid");
+    const base = JSON.parse(old.privateJwk) as Record<string, unknown>;
+    for (const patch of [{ kid: "   " }, { kid: "a b" }, { alg: "ECDH-ES" }, { use: "enc" }, { alg: "ES384" }]) {
+      assert.equal(code(() => wagJwks(env({ WAG_SIGNING_PRIVATE_JWK: JSON.stringify({ ...base, ...patch }) }))), "wag_unavailable", JSON.stringify(patch));
+    }
+    assert.equal(wagJwks(env({ WAG_SIGNING_PRIVATE_JWK: JSON.stringify({ ...base, alg: "ES256", use: "sig" }) })).keys.length, 1, "a declared ES256/sig is fine");
+    // A key pair whose private part is another key's: refused before any grant or metadata.
+    const other = JSON.parse(next.privateJwk) as Record<string, unknown>;
+    const mismatched = env({ WAG_SIGNING_PRIVATE_JWK: JSON.stringify({ ...base, d: other.d }) });
+    assert.equal(await refusedWith(usableWagJwks(mismatched)), "wag_unavailable");
+    assert.equal(await refusedWith(signWagGrant(mismatched, input)), "wag_unavailable");
+    // Coordinates that are not on the curve.
+    const offCurve = env({ WAG_SIGNING_PRIVATE_JWK: JSON.stringify({ ...base, x: other.x }) });
+    assert.equal(await refusedWith(usableWagJwks(offCurve)), "wag_unavailable");
+    assert.equal(await refusedWith(usableWagJwks(env({}))), "signed", "a good key is usable");
+  });
+
+  it("never echoes a private part, whatever the slot", () => {
+    const d = String(JSON.parse(old.privateJwk).d);
+    for (const vars of [
+      { WAG_SIGNING_NEXT_PUBLIC_JWK: next.privateJwk },
+      { WAG_SIGNING_PREVIOUS_PUBLIC_JWK: old.privateJwk },
+      { WAG_SIGNING_PRIVATE_JWK: `${old.privateJwk.slice(0, -1)},` },
+      { WAG_SIGNING_PRIVATE_JWK: JSON.stringify({ ...JSON.parse(old.privateJwk), crv: "P-384" }) },
+    ]) {
+      try {
+        wagJwks(env(vars));
+        assert.fail("expected a refusal");
+      } catch (err) {
+        assert.equal((err as { code?: string }).code, "wag_unavailable");
+        assert.ok(!String((err as Error).message).includes(d) && !String((err as Error).message).includes(String(JSON.parse(next.privateJwk).d)));
+      }
+    }
+  });
+
   it("publishes rotation slots (public only), refuses a private slot or a reused kid, and verifies across the switch", async () => {
     assert.deepEqual(wagJwks(env({})).keys.map((k) => k.kid), ["wag-old"]);
     const expanded = env({ WAG_SIGNING_NEXT_PUBLIC_JWK: next.publicJwk });
@@ -103,6 +150,12 @@ describe("wag grants", () => {
     assert.equal(code(() => wagJwks(env({ WAG_SIGNING_NEXT_PUBLIC_JWK: next.privateJwk }))), "wag_unavailable");
     const clash = JSON.stringify({ ...JSON.parse(next.publicJwk), kid: "wag-old" });
     assert.equal(code(() => wagJwks(env({ WAG_SIGNING_PREVIOUS_PUBLIC_JWK: clash }))), "wag_unavailable");
+    // NEXT and PREVIOUS with one kid for two keys; the same key twice is published once.
+    const third = keyPair("wag-third");
+    const thirdAsNext = JSON.stringify({ ...JSON.parse(third.publicJwk), kid: "wag-next" });
+    assert.equal(code(() => wagJwks(env({ WAG_SIGNING_NEXT_PUBLIC_JWK: next.publicJwk, WAG_SIGNING_PREVIOUS_PUBLIC_JWK: thirdAsNext }))), "wag_unavailable");
+    assert.deepEqual(wagJwks(env({ WAG_SIGNING_NEXT_PUBLIC_JWK: next.publicJwk, WAG_SIGNING_PREVIOUS_PUBLIC_JWK: next.publicJwk })).keys.map((k) => k.kid), ["wag-old", "wag-next"]);
+    assert.deepEqual(wagJwks(env({ WAG_SIGNING_NEXT_PUBLIC_JWK: old.publicJwk })).keys.map((k) => k.kid), ["wag-old"]);
     // An AS caching the expanded set keeps verifying when next starts signing.
     const cached = createLocalJWKSet(wagJwks(expanded));
     const switched = env({ WAG_SIGNING_PRIVATE_JWK: next.privateJwk, WAG_SIGNING_PREVIOUS_PUBLIC_JWK: old.publicJwk });

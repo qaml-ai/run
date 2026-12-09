@@ -544,6 +544,42 @@
       "note": "Rotation only: public Ed25519 JWK of the key that signed until a planned switch; never a leaked key"
     },
     {
+      "name": "WAG_SIGNING_PRIVATE_JWK",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "wag",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "EC P-256 private JWK (with kid) that signs workload authorization grants (ES256); separate from the tool identity key"
+    },
+    {
+      "name": "WAG_SIGNING_NEXT_PUBLIC_JWK",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "wag",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Rotation only: public P-256 JWK of the next grant signing key, published in issuers' JWKS before the switch"
+    },
+    {
+      "name": "WAG_SIGNING_PREVIOUS_PUBLIC_JWK",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "wag",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Rotation only: public P-256 JWK of the key that signed grants until a planned switch; never a leaked key"
+    },
+    {
       "name": "MCP_AUDIENCE_POLICY",
       "kind": "var",
       "workers": [

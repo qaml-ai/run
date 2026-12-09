@@ -238,7 +238,7 @@ registerDurableWorkflows({
   abuse_stop: AbuseStopWorkflow, abuse_unsuspend: AbuseUnsuspendWorkflow,
 });
 import { scheduleOpsRollup } from "./ops-rollup.ts";
-import { issuerForPath, wagIssuerMetadata, wagJwks } from "./wag-issuer.ts";
+import { issuerForPath, usableWagJwks, wagIssuerMetadata } from "./wag-issuer.ts";
 export { AgentCoreDO } from "./compat/agentcore/store.ts";
 
 const app = new Hono<{ Bindings: Env }>();
@@ -346,19 +346,19 @@ app.get("/v2/.well-known/jwks.json", (c) => c.json(toolIdentityKeys(c.env), 200,
 // (`<issuer>/.well-known/openid-configuration`), and at the RFC 8414 §3 location, `/.well-known/<suffix>` inserted
 // between the host and the issuer's path, for both suffixes the draft's §6.1 allows. All three return the same
 // document; its `issuer` is the issuer exactly, as the AS must compare it. Unknown issuers are a 404.
-const wagMetadata = (c: Context<{ Bindings: Env }>) => {
+const wagMetadata = async (c: Context<{ Bindings: Env }>) => {
   const issuer = issuerForPath(c.env, c.req.param("id") ?? "");
   if (!issuer) return errorResponse(404, "not_found", "No such grant issuer");
   // The keys must be valid before anything points at them: a broken key is a named 503, not metadata without keys.
-  wagJwks(c.env);
+  await usableWagJwks(c.env);
   return c.json(wagIssuerMetadata(issuer), 200, { "Cache-Control": "public, max-age=60" });
 };
 app.get("/v2/issuers/:id/.well-known/openid-configuration", wagMetadata);
 app.get("/.well-known/openid-configuration/v2/issuers/:id", wagMetadata);
 app.get("/.well-known/oauth-authorization-server/v2/issuers/:id", wagMetadata);
-app.get("/v2/issuers/:id/jwks.json", (c) => {
+app.get("/v2/issuers/:id/jwks.json", async (c) => {
   if (!issuerForPath(c.env, c.req.param("id") ?? "")) return errorResponse(404, "not_found", "No such grant issuer");
-  return c.json(wagJwks(c.env), 200, { "Cache-Control": "public, max-age=60" });
+  return c.json(await usableWagJwks(c.env), 200, { "Cache-Control": "public, max-age=60" });
 });
 
 // ---- Internal Native Cloudflare camelFS Admin Endpoints ----
