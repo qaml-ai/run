@@ -12,6 +12,7 @@ import {
   renderRefresh, updateCredential, type CredentialRecord, type OAuthPatch, type SessionMcpServer, type TenantStub,
   type VaultErrors, type VaultRecord, type VaultScope,
 } from "./vaults.ts";
+import { WAG_AUTH_FIELDS, WagNotConfiguredError, issuerFor, parseWagAuth } from "../credentials/wag.ts";
 
 type C = Context<{ Bindings: Env }>;
 type Json = Record<string, unknown>;
@@ -80,6 +81,11 @@ export function renderCredentialAuth(c: CredentialRecord, opts: { includeInjecti
   if (c.auth_type === "mcp_oauth") {
     return { type: "mcp_oauth", expires_at: c.oauth?.expires_at ? new Date(c.oauth.expires_at).toISOString() : null, mcp_server_url: c.mcp_server_url, refresh: renderRefresh(c) };
   }
+  if (c.auth_type === "wag") {
+    // Archived: Anthropic's shape has no scope, aud_tenant or issuer.
+    if (c.archived_at) return { type: "wag", mcp_server_url: c.mcp_server_url };
+    return { type: "wag", mcp_server_url: c.mcp_server_url, scope: c.wag?.scope ?? null, aud_tenant: c.wag?.aud_tenant ?? null, issuer: c.wag?.issuer ?? null };
+  }
   if (c.auth_type === "environment_variable") {
     return {
       type: "environment_variable", secret_name: c.secret_name ?? "", networking: c.networking ?? { type: "limited", allowed_hosts: [] },
@@ -140,6 +146,8 @@ export interface SharedVaultRoutesOpts<T> {
     futureExpiry: boolean; wildcards: boolean; quotedErrors: boolean; oauth: OAuthPatchOpts;
     parseInjection?: (raw: unknown, current: InjectionLocation | null) => InjectionLocation;
     strictEnvAuth?: boolean; refuseUrlChange?: boolean; requireTokenOnUpdate?: boolean;
+    /** The facade offers the core's `wag` credentials (Claude Managed Agents; OpenAI has no such type). */
+    wag?: boolean;
     vaultNameRequired: boolean; refuseArchivedVaultUpdate?: boolean; ignoreNullVaultNameUpdate?: boolean;
     mergeMetadata?: boolean; credentialNameRequired: boolean; allowCredentialNameUpdate?: boolean;
   };
@@ -151,7 +159,7 @@ export interface SharedVaultRoutesOpts<T> {
   };
 }
 
-function parseCreateCredentialInput<T>(s: VaultScope, body: Json, opts: SharedVaultRoutesOpts<T>): Parameters<typeof createCredential>[2] {
+async function parseCreateCredentialInput<T>(s: VaultScope, body: Json, opts: SharedVaultRoutesOpts<T>): Promise<Parameters<typeof createCredential>[2]> {
   const auth = body.auth as Json | undefined;
   const a = opts.authOpts;
   if (!auth || typeof auth !== "object" || Array.isArray(auth)) throw s.errors.invalid(msg(a.quotedErrors, "auth", "is required"), "auth");
@@ -167,8 +175,27 @@ function parseCreateCredentialInput<T>(s: VaultScope, body: Json, opts: SharedVa
     const token = parseBearerToken(s, auth.secret_value, "auth.secret_value");
     return { id, name: (credName(a.credentialNameRequired) ?? null) as string | null, metadata: opts.normalizeMetadata(body.metadata), token, env: { secretName, networking, injection } };
   }
+  if (auth.type === "wag" && a.wag) {
+    // The core's `wag` kind (credentials/wag.ts): no secret, so nothing but these fields is accepted.
+    for (const k of Object.keys(auth)) if (!(WAG_AUTH_FIELDS as readonly string[]).includes(k)) throw s.errors.invalid(`Unknown parameter: 'auth.${k}'.`, `auth.${k}`);
+    const wag = parseWagAuth(s, auth);
+    const url = parseMcpServerUrl(s, wag.rawUrl, "auth.mcp_server_url");
+    let issuer: string;
+    try {
+      issuer = await issuerFor(s.env, s.tenant);
+    } catch (err) {
+      if (err instanceof WagNotConfiguredError) throw s.errors.invalid(err.message, "auth.type");
+      throw err;
+    }
+    return {
+      id, name: (credName(a.credentialNameRequired) ?? null) as string | null, metadata: opts.normalizeMetadata(body.metadata), url,
+      wag: { scope: wag.scope, aud_tenant: wag.audTenant, issuer },
+    };
+  }
   if (auth.type !== "static_bearer" && auth.type !== "mcp_oauth") {
-    throw s.errors.invalid(msg(a.quotedErrors, "auth.type", "must be 'static_bearer', 'mcp_oauth' or 'environment_variable'", "must be static_bearer, mcp_oauth or environment_variable"), "auth.type");
+    throw a.wag
+      ? s.errors.invalid(msg(a.quotedErrors, "auth.type", "must be 'static_bearer', 'mcp_oauth', 'environment_variable' or 'wag'", "must be static_bearer, mcp_oauth, environment_variable or wag"), "auth.type")
+      : s.errors.invalid(msg(a.quotedErrors, "auth.type", "must be 'static_bearer', 'mcp_oauth' or 'environment_variable'", "must be static_bearer, mcp_oauth or environment_variable"), "auth.type");
   }
   const name = a.credentialNameRequired ? (credName(true) as string) : undefined;
   const url = parseMcpServerUrl(s, auth.mcp_server_url, "auth.mcp_server_url");
@@ -188,7 +215,10 @@ function parseUpdateCredentialPatch<T>(s: VaultScope, cred: CredentialRecord, bo
     if (auth.type !== cred.auth_type) {
       throw s.errors.invalid(msg(a.quotedErrors, "auth.type", `must match the credential's type ('${cred.auth_type}')`, `must be the credential's type (${cred.auth_type})`), "auth.type");
     }
-    if (cred.auth_type === "environment_variable") {
+    if (cred.auth_type === "wag") {
+      // Every `wag` auth field is immutable (Anthropic): archive the credential and create a new one.
+      for (const k of Object.keys(auth)) if (k !== "type") locked(`auth.${k}`);
+    } else if (cred.auth_type === "environment_variable") {
       if (a.strictEnvAuth) {
         for (const k of Object.keys(auth)) {
           if (k === "secret_name" || k === "networking") locked(`auth.${k}`);
@@ -264,7 +294,7 @@ export function registerSharedVaultRoutes<T>(opts: SharedVaultRoutesOpts<T>): vo
   app.post(p("/:id/credentials"), writeRoute(async (c, ctx) => {
     const s = opts.scope(ctx);
     const vault = await getVault(s, vaultParamId(c, s, "id", "vault"));
-    const cred = await createCredential(s, vault, parseCreateCredentialInput(s, await opts.readBody(c), opts));
+    const cred = await createCredential(s, vault, await parseCreateCredentialInput(s, await opts.readBody(c), opts));
     await opts.hooks?.onCredentialCreated?.(ctx, cred);
     return reply(c, opts.renderCredential(cred));
   }));

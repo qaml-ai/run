@@ -2,8 +2,9 @@
  * Vaults for the compatibility facades (`/anthropic/v1/vaults`, `/openai/v1/vaults`): a vault holds credentials for MCP
  * servers, and a session that names the vault (`vault_ids`) sends each credential to the MCP server it is bound to.
  *
- * camelRun supports three credential types: two bound to one MCP server URL, a static bearer token (`static_bearer`)
- * and an OAuth access token that camelRun refreshes (`mcp_oauth`, `compat/vault-oauth.ts`); and `environment_variable`,
+ * camelRun supports four credential types: three bound to one MCP server URL, a static bearer token (`static_bearer`),
+ * an OAuth access token that camelRun refreshes (`mcp_oauth`, `compat/vault-oauth.ts`) and a workload authorization
+ * grant (`wag`, `credentials/wag.ts`: no stored secret; camelRun signs a grant per connection); and `environment_variable`,
  * a secret the sandbox sees only as a placeholder in an environment variable, which the egress gateway replaces with
  * the secret on requests to the credential's allowed hosts (`lib/egress-secrets.ts`).
  *
@@ -35,6 +36,7 @@
 import { sealSecretBound, vaultKeys } from "../crypto.ts";
 import { MAX_EGRESS_SECRETS, type CredentialNetworking, type InjectionLocation } from "../lib/egress-secrets.ts";
 import { credentialAad, isEnvCredential, openCredentialValue, parseBearerToken, sealCredentialValue, type CredentialRecord } from "../credentials/store.ts";
+import type { WagState } from "../credentials/wag.ts";
 
 // The shared credentials core (credentials/): re-exported for the facades' existing importers.
 export { MAX_CREDENTIAL_HOSTS, parseBearerToken, parseCredentialNetworking, parseSecretName, type CredentialRecord } from "../credentials/store.ts";
@@ -312,7 +314,9 @@ export async function createCredential(
       token: string;
       /** `environment_variable`: keyed by `secret_name` (unique per vault), no URL. */
       env: { secretName: string; networking: CredentialNetworking; injection: InjectionLocation };
-    },
+    } |
+    /** `wag`: bound to its URL like a bearer; no secret (`credentials/wag.ts`). */
+    { id: string; name: string | null; metadata: Record<string, string>; url: { url: string; key: string }; wag: WagState },
 ): Promise<CredentialRecord> {
   if (vault.archived_at) throw s.errors.invalid(`Vault '${vault.id}' is archived`);
   const active = (await allCredentials(s, vault.id)).filter((c) => !c.archived_at);
@@ -334,14 +338,15 @@ export async function createCredential(
     vault_id: vault.id,
     name: input.name,
     metadata: input.metadata,
-    auth_type: "oauth" in input ? "mcp_oauth" : "env" in input ? "environment_variable" : "static_bearer",
+    auth_type: "oauth" in input ? "mcp_oauth" : "env" in input ? "environment_variable" : "wag" in input ? "wag" : "static_bearer",
     mcp_server_url: "env" in input ? "" : input.url.url,
     url_key: key,
     ...("env" in input ? { secret_name: input.env.secretName, networking: input.env.networking, injection_location: input.env.injection } : {}),
     created_at: now,
     updated_at: now,
     archived_at: null,
-    sealed: await sealCredentialValue(s.env, s.tenantId, s.prefix, input.id, "oauth" in input ? input.oauth.accessToken : input.token),
+    sealed: "wag" in input ? null : await sealCredentialValue(s.env, s.tenantId, s.prefix, input.id, "oauth" in input ? input.oauth.accessToken : input.token),
+    ...("wag" in input ? { wag: input.wag } : {}),
   };
   if ("oauth" in input) {
     const r = input.oauth.refresh;
@@ -404,6 +409,9 @@ export async function updateCredential(
   },
 ): Promise<CredentialRecord> {
   if (cred.archived_at) throw s.errors.invalid(`Credential '${cred.id}' is archived`);
+  if (cred.auth_type === "wag" && (patch.token !== undefined || patch.oauth || patch.networking || patch.injection)) {
+    throw s.errors.invalid(`Credential '${cred.id}' is a wag credential: its auth cannot be changed (archive it and create a new one)`, "auth");
+  }
   if (cred.auth_type !== "mcp_oauth") {
     const next: CredentialRecord = { ...cred, updated_at: Date.now() };
     if (patch.name !== undefined) next.name = patch.name;
@@ -442,6 +450,8 @@ export async function archiveCredential(s: VaultScope, cred: CredentialRecord): 
     ...cred,
     sealed: null,
     ...(cred.oauth ? { oauth: { ...cred.oauth, sealed_refresh: null, sealed_client_secret: null } } : {}),
+    // Anthropic's archived `wag` credential has no scope, aud_tenant or issuer.
+    ...(cred.wag ? { wag: { scope: null, aud_tenant: null, issuer: null } } : {}),
     archived_at: now,
     updated_at: now,
   };

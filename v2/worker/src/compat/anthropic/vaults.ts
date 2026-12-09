@@ -115,7 +115,7 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
     authOpts: {
       futureExpiry: true, wildcards: true, quotedErrors: false,
       oauth: { futureExpiry: true, clearExpiryOnNewToken: false, emptyStringClearsScope: true, enforceAuthMethodMatch: false, quotedErrors: false },
-      parseInjection: parseInjectionLocation, refuseUrlChange: true, vaultNameRequired: true, refuseArchivedVaultUpdate: true,
+      parseInjection: parseInjectionLocation, refuseUrlChange: true, wag: true, vaultNameRequired: true, refuseArchivedVaultUpdate: true,
       ignoreNullVaultNameUpdate: true, mergeMetadata: true, credentialNameRequired: false, allowCredentialNameUpdate: true,
     },
     hooks: {

@@ -10,6 +10,7 @@ import { openSecretBound, sealSecretBound, vaultKeys } from "../crypto.ts";
 import { secretNameProblem, type CredentialNetworking, type InjectionLocation } from "../lib/egress-secrets.ts";
 import type { Env } from "../types.ts";
 import type { OAuthState } from "../compat/vault-oauth.ts";
+import type { WagState } from "./wag.ts";
 
 /** Where a sealed credential lives: a facade's vaults (`cma` Claude, `oai` OpenAI) or the native API (`v2`). */
 export type CredentialSource = "cma" | "oai" | "v2";
@@ -42,7 +43,7 @@ export interface CredentialRecord {
   vault_id: string;
   name: string | null;
   metadata: Record<string, string>;
-  auth_type: "static_bearer" | "mcp_oauth" | "environment_variable";
+  auth_type: "static_bearer" | "mcp_oauth" | "environment_variable" | "wag";
   /** As the caller wrote it (after the SSRF check); "" for an `environment_variable` credential. */
   mcp_server_url: string;
   /** The URL as matched (`mcpUrlKey`), or `env:<secret_name>`: the key claimed in `<prefix>.vault_key`. */
@@ -54,14 +55,18 @@ export interface CredentialRecord {
   created_at: number;
   updated_at: number;
   archived_at: number | null;
-  /** The sealed token (an `mcp_oauth` credential's access token); null once archived. Never rendered. */
+  /** The sealed token (an `mcp_oauth` credential's access token); null once archived, always null for `wag`. Never rendered. */
   sealed: string | null;
   /** `mcp_oauth` only: expiry, refresh configuration and its sealed secrets (`compat/vault-oauth.ts`). */
   oauth?: OAuthState;
+  /** `wag` only: what grants for it ask for and the issuer they name (`credentials/wag.ts`). No secret is stored. */
+  wag?: WagState;
 }
 
 
 export const isEnvCredential = (c: CredentialRecord) => c.auth_type === "environment_variable";
+/** A `wag` credential: bound to an MCP server like a bearer, but nothing sealed (a grant is signed per connection). */
+export const isWagCredential = (c: CredentialRecord) => c.auth_type === "wag";
 
 /** A bearer token as stored: 1 to 8192 characters, no line breaks or NUL (it becomes a header value). */
 export function parseBearerToken(s: CredentialParseErrors, raw: unknown, param: string): string {

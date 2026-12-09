@@ -109,7 +109,7 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
         main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
         compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-        vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default" },
+        vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default", WAG_ISSUER_BASE_URL: "https://run.example.test/v2" },
         durable_objects: {
           bindings: [
             { name: "TENANT_DO", class_name: "TenantDO" },
@@ -588,6 +588,63 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
     noSecret("session retrieve", await client.beta.sessions.retrieve(session.id));
     noSecret("events", (await client.beta.sessions.events.list(session.id)).data);
     noSecret("native agent after", (await native(session.id)).text);
+  });
+
+  it("stores wag credentials (no secret) with the tenant's issuer, immutable auth and Anthropic's archived shape", async () => {
+    const v = await client.beta.vaults.create({ display_name: "wag" });
+    const create = (vault: string, auth: Record<string, unknown>, c = client) => c.beta.vaults.credentials.create(vault, { display_name: "Tickets", auth } as never);
+    const cred = await create(v.id, { type: "wag", mcp_server_url: `${mcpBase}/wag`, scope: "tickets:read tickets:write", aud_tenant: "acme-prod" });
+    assert.match(cred.id, /^vcrd_01[0-9A-Za-z]{22}$/);
+    const auth = cred.auth as unknown as Record<string, unknown>;
+    assert.deepEqual(Object.keys(auth).sort(), ["aud_tenant", "issuer", "mcp_server_url", "scope", "type"]);
+    assert.equal(auth.type, "wag");
+    assert.equal(auth.mcp_server_url, `${mcpBase}/wag`);
+    assert.equal(auth.scope, "tickets:read tickets:write");
+    assert.equal(auth.aud_tenant, "acme-prod");
+    assert.match(String(auth.issuer), /^https:\/\/run\.example\.test\/v2\/issuers\/iss_[a-z0-9]{26}$/);
+    assert.deepEqual(await client.beta.vaults.credentials.retrieve(cred.id, { vault_id: v.id }), cred);
+
+    // Optional fields render as null; every wag credential of a tenant names the same issuer, another tenant's another.
+    const v2 = await client.beta.vaults.create({ display_name: "wag 2" });
+    const bare = (await create(v2.id, { type: "wag", mcp_server_url: `${mcpBase}/wag` })).auth as unknown as Record<string, unknown>;
+    assert.deepEqual(bare, { type: "wag", mcp_server_url: `${mcpBase}/wag`, scope: null, aud_tenant: null, issuer: auth.issuer });
+    const ov = await otherClient.beta.vaults.create({ display_name: "other" });
+    const other = (await create(ov.id, { type: "wag", mcp_server_url: `${mcpBase}/wag` }, otherClient)).auth as unknown as Record<string, unknown>;
+    assert.match(String(other.issuer), /\/issuers\/iss_[a-z0-9]{26}$/);
+    assert.notEqual(other.issuer, auth.issuer);
+
+    // Refusals: a secret or unknown field, the CMA limits, a second credential for the URL, any auth change.
+    const bad = async (body: Record<string, unknown>, re: RegExp) =>
+      assert.rejects(create(v.id, body), (err: unknown) => err instanceof Anthropic.BadRequestError && re.test(err.message), JSON.stringify(body));
+    await bad({ type: "wag", mcp_server_url: `${mcpBase}/x`, token: "t" }, /auth\.token/);
+    await bad({ type: "wag", mcp_server_url: `${mcpBase}/x`, aud_tenant: "has space" }, /aud_tenant/);
+    await bad({ type: "wag", mcp_server_url: `${mcpBase}/x`, scope: Array.from({ length: 17 }, (_, i) => `s${i}`).join(" ") }, /scope/);
+    await bad({ type: "wag", mcp_server_url: "https://10.0.0.1/mcp" }, /mcp_server_url/);
+    await bad({ type: "wag", mcp_server_url: `https://mcp.example.com/${"a".repeat(2048)}` }, /2047/);
+    await assert.rejects(create(v.id, { type: "wag", mcp_server_url: `${mcpBase}/wag/` }), (err: unknown) => err instanceof Anthropic.ConflictError);
+    for (const field of ["scope", "aud_tenant", "mcp_server_url", "issuer"]) {
+      await assert.rejects(
+        client.beta.vaults.credentials.update(cred.id, { vault_id: v.id, auth: { type: "wag", [field]: "x" } } as never),
+        (err: unknown) => err instanceof Anthropic.BadRequestError && /cannot be changed/.test(err.message),
+        field,
+      );
+    }
+    await assert.rejects(
+      client.beta.vaults.credentials.mcpOAuthValidate(cred.id, { vault_id: v.id }),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /not an mcp_oauth credential/.test(err.message),
+    );
+    // Name and metadata still change; the auth stays.
+    const renamed = await client.beta.vaults.credentials.update(cred.id, { vault_id: v.id, display_name: "Tickets 2", metadata: { team: "ops" }, auth: { type: "wag" } } as never);
+    assert.equal(renamed.display_name, "Tickets 2");
+    assert.deepEqual(renamed.auth, cred.auth);
+
+    // Archived: no scope, aud_tenant or issuer; the URL is free for a replacement.
+    const archived = await client.beta.vaults.credentials.archive(cred.id, { vault_id: v.id });
+    assert.ok(archived.archived_at);
+    assert.deepEqual(archived.auth, { type: "wag", mcp_server_url: `${mcpBase}/wag` });
+    const again = (await create(v.id, { type: "wag", mcp_server_url: `${mcpBase}/wag`, scope: "tickets:read" })).auth as unknown as Record<string, unknown>;
+    assert.equal(again.issuer, auth.issuer);
+    assert.equal(again.scope, "tickets:read");
   });
 
   it("never logs a vault token", () => {
