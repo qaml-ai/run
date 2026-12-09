@@ -9,6 +9,7 @@
 import { apiError } from "../lib/error-codes.ts";
 import type {
   AgentConfig,
+  AgentUpsertInput,
   BuiltinSuite,
   CustomToolSpec,
   McpServerSpec,
@@ -123,9 +124,10 @@ export interface SwarmWorkerConfig {
   network?: AgentConfig["network"] | null;
   webTools?: AgentConfig["webTools"] | null;
   workspace?: AgentConfig["workspace"] | null;
-  sandbox?: AgentConfig["sandbox"] | null;
+  sandbox?: AgentUpsertInput["sandbox"];
   instanceType?: AgentConfig["instanceType"] | null;
   vmIdleTimeoutS?: AgentConfig["vmIdleTimeoutS"] | null;
+  vmPrewarm?: AgentConfig["vmPrewarm"] | null;
   history?: { enabled?: boolean } | null;
 }
 

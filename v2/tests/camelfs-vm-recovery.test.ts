@@ -413,9 +413,13 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     assert.equal(vms.length, 1, `one VM booted: ${JSON.stringify(vms)}`);
     assert.equal(vms[0]!.idleTimeoutS, IDLE_TIMEOUT_S, "the command raised the prewarmed VM to the active idle timeout");
 
-    // A bash agent that never runs a command gets two prewarms, then none until it runs one.
+    // In default "auto" mode, upsert does not speculatively boot a VM; the first two non-bash runs prewarm and
+    // then a third unused prewarm is skipped until the agent runs a command.
     const idleRepo = await camel.repos.create({ name: "prewarm-idle-repo" });
     const idle = await camel.agents.upsert("cf-prewarm-idle", { model: "mock/default", repoId: idleRepo.repoId, builtins: ["files", "bash"] });
+    await sleep(600);
+    assert.deepEqual(await adminVms(idleRepo.lineage), [], "default auto mode does not boot a VM on upsert alone");
+    assert.equal((await idle.run("Just say hello")).status, "completed");
     await waitForVms(idleRepo.lineage, 1);
     await sleep((IDLE_TIMEOUT_S + 2) * 1000); // reaped
     assert.equal((await idle.run("Just say hello")).status, "completed");

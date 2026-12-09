@@ -230,12 +230,16 @@ export interface AgentConfig {
   /** Read-only workspace or read-only subtrees, enforced by the sandbox's mounts (bash included); `null` clears it. */
   workspace?: WorkspaceAccess | null;
   /**
-   * Packages and setup commands installed once as the sandbox user (every VM boots from the result), and the VM's
-   * `instanceType` and `idleTimeoutSeconds` (how long a VM stays up after a command: 60-540 s at `standard-2`, less at
-   * larger sizes; absent: the account's default). Replaced as a whole; `null` clears it (the bare image at the default
-   * instance type and idle window).
+   * Packages and setup commands installed once as the sandbox user (every VM boots from the result), plus the VM's
+   * `instanceType`, `idleTimeoutSeconds` (how long a VM stays up after a command: 60-540 s at `standard-2`, less at
+   * larger sizes; absent: the account's default), and `prewarm` (`"auto"` | `"always"` | `"never"`, default `"auto"`).
+   * Replaced as a whole; `null` clears it (the bare image at the default instance type, idle window, and prewarm mode).
    */
-  sandbox?: (SandboxEnvironment & { instanceType?: SandboxInstanceType | null; idleTimeoutSeconds?: number | null }) | null;
+  sandbox?: (SandboxEnvironment & {
+    instanceType?: SandboxInstanceType | null;
+    idleTimeoutSeconds?: number | null;
+    prewarm?: SandboxPrewarmMode | null;
+  }) | null;
   /** The default verify step of the agent's runs (see `RunOptions.verify`); `null` clears it. */
   verify?: RunVerifySpec | string | null;
   /** Concurrency and delegation settings (`{ maxParallel?: number }`); `null` clears back to defaults. */
@@ -246,6 +250,8 @@ export interface AgentConfig {
  * `standard-1` (the cheaper option: 1/2 vCPU, 4 GiB, 8 GB), `standard-3` (2 vCPU, 8 GiB, 16 GB), `standard-4` (4 vCPU, 12 GiB, 20 GB).
  */
 export type SandboxInstanceType = "standard-1" | "standard-2" | "standard-3" | "standard-4";
+/** Workspace VM prewarm policy (`sandbox.prewarm`): `"auto"` (default), `"always"`, or `"never"`. */
+export type SandboxPrewarmMode = "auto" | "always" | "never";
 /** A sandbox environment (see API_V2.md, `sandbox`). */
 export interface SandboxEnvironment {
   packages?: { system?: string[]; pip?: string[]; npm?: string[]; cargo?: string[]; go?: string[] };
@@ -477,9 +483,13 @@ export interface AgentSummary {
   delegate?: DelegateConfig;
   /**
    * The environment, if any, and the instance type the agent's VMs start at (always present on a single-agent read),
-   * and the idle window the agent set (absent: the account's default).
+   * plus the idle window and prewarm mode when explicitly set.
    */
-  sandbox?: SandboxEnvironment & { instanceType?: SandboxInstanceType; idleTimeoutSeconds?: number };
+  sandbox?: SandboxEnvironment & {
+    instanceType?: SandboxInstanceType;
+    idleTimeoutSeconds?: number;
+    prewarm?: SandboxPrewarmMode;
+  };
   sandboxStatus?: SandboxEnvStatus;
   status?: "idle" | "running" | (string & {});
   activeRunId?: string | null;

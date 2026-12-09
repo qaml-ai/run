@@ -12,6 +12,7 @@ import { ApiError, type AgentConfig, type AgentHistoryStoreBinding, type AgentMe
 import { normalizeNetworkPolicy, type NetworkPolicy } from "./network-policy.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "./sandbox-env.ts";
 import { normalizeVmIdleTimeout } from "./vm-idle.ts";
+import { normalizeVmPrewarm, type VmPrewarmMode } from "./vm-prewarm.ts";
 import { effectiveVmSize, isVmSize, normalizeInstanceType, VM_SIZES, type VmSize } from "./vm-size.ts";
 import { normalizeWebTools, type WebToolsPolicy } from "./web-tool-policy.ts";
 import { normalizeWorkspaceAccess, type WorkspaceAccess } from "./workspace-access.ts";
@@ -27,30 +28,35 @@ export interface AgentPolicy {
   instanceType?: VmSize | null;
   /** `sandbox.idleTimeoutSeconds` (lib/vm-idle.ts): null is the deployment's default (stored as none). Set whenever `sandbox` is. */
   vmIdleTimeoutS?: number | null;
+  /** `sandbox.prewarm` (lib/vm-prewarm.ts): null is the default (`"auto"`, stored as none). Set whenever `sandbox` is. */
+  vmPrewarm?: VmPrewarmMode | null;
 }
 
 /**
- * Splits a request's `sandbox` into its environment (`packages`, `setup`, `env`, `files`), its `instanceType` and its
- * `idleTimeoutSeconds` (unvalidated here: its bounds depend on the size, `normalizeVmIdleTimeout`). They are one object
- * on the API, but only the environment is built and snapshotted: an environment's snapshot serves every size and idle
- * window. `sandbox` replaces them all: one that names no `instanceType` or `idleTimeoutSeconds` returns that one to the
- * default, `null` clears every one.
+ * Splits a request's `sandbox` into its environment (`packages`, `setup`, `env`, `files`, `layout`, `services`), its
+ * `instanceType`, its `idleTimeoutSeconds` (unvalidated here: its bounds depend on the size, `normalizeVmIdleTimeout`),
+ * and its `prewarm` mode (`normalizeVmPrewarm`). They are one object on the API, but only the environment is built and
+ * snapshotted: an environment's snapshot serves every size, idle window, and prewarm mode. `sandbox` replaces them all:
+ * one that names no `instanceType`, `idleTimeoutSeconds`, or `prewarm` returns that one to the default; `null` clears
+ * every one.
  */
 export function splitSandboxInput(
   raw: unknown,
   field = "sandbox",
-): { environment: unknown; instanceType: VmSize | null; idleTimeoutSeconds: unknown } {
+): { environment: unknown; instanceType: VmSize | null; idleTimeoutSeconds: unknown; prewarm: VmPrewarmMode | null } {
   if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) {
-    return { environment: raw ?? null, instanceType: null, idleTimeoutSeconds: null };
+    return { environment: raw ?? null, instanceType: null, idleTimeoutSeconds: null, prewarm: null };
   }
-  const { instanceType, idleTimeoutSeconds, ...environment } = raw as Record<string, unknown>;
+  const { instanceType, idleTimeoutSeconds, prewarm, ...environment } = raw as Record<string, unknown>;
   if (instanceType !== undefined && instanceType !== null && !isVmSize(instanceType)) {
     throw new ApiError(400, "invalid_instance_type", `\`${field}.instanceType\` must be one of ${VM_SIZES.join(", ")}, or null for the default`);
   }
+  const normalizedPrewarm = normalizeVmPrewarm(prewarm, `${field}.prewarm`);
   return {
     environment: Object.keys(environment).length ? environment : null,
     instanceType: (instanceType as VmSize | null | undefined) ?? null,
     idleTimeoutSeconds: idleTimeoutSeconds ?? null,
+    prewarm: normalizedPrewarm,
   };
 }
 
@@ -108,10 +114,11 @@ export function resolveAgentPolicy(env: InstanceTypeEnv, ...layers: Array<Partia
     if (layer.webTools !== undefined) out.webTools = normalizeWebTools(layer.webTools);
     if (layer.workspace !== undefined) out.workspace = layer.workspace === null ? null : normalizeWorkspaceAccess(layer.workspace);
     if (layer.sandbox !== undefined) {
-      const { environment, instanceType, idleTimeoutSeconds } = splitSandboxInput(layer.sandbox);
+      const { environment, instanceType, idleTimeoutSeconds, prewarm } = splitSandboxInput(layer.sandbox);
       out.sandbox = normalizeSandboxEnvironment(environment);
       out.instanceType = instanceType;
       out.vmIdleTimeoutS = idleTimeoutSeconds as number | null;
+      out.vmPrewarm = prewarm;
     }
   }
   if (out.instanceType) out.instanceType = normalizeInstanceType(out.instanceType, env);

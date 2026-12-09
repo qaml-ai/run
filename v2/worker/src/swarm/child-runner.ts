@@ -25,6 +25,7 @@ import { DeadlineError, logEvent, sleep, withTimeout } from "../lib/reliable.ts"
 import { normalizeSandboxEnvironment, sandboxBuildSpec } from "../lib/sandbox-env.ts";
 import { effectiveVmSize, normalizeInstanceType } from "../lib/vm-size.ts";
 import { normalizeVmIdleTimeout } from "../lib/vm-idle.ts";
+import { normalizeVmPrewarm } from "../lib/vm-prewarm.ts";
 import { combineWebTools } from "../lib/web-tool-policy.ts";
 import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
 import { hasWorkspacePolicy, isRestricted } from "../lib/workspace-access.ts";
@@ -74,6 +75,7 @@ export type SwarmProjectedParentConfig = Pick<
   | "language"
   | "instanceType"
   | "vmIdleTimeoutS"
+  | "vmPrewarm"
   | "history"
   | "repoId"
   | "lineage"
@@ -95,6 +97,7 @@ export function projectParentConfig(cfg: AgentConfig): SwarmProjectedParentConfi
     ...(cfg.language !== undefined ? { language: cfg.language } : {}),
     ...(cfg.instanceType !== undefined ? { instanceType: cfg.instanceType } : {}),
     ...(cfg.vmIdleTimeoutS !== undefined ? { vmIdleTimeoutS: cfg.vmIdleTimeoutS } : {}),
+    ...(cfg.vmPrewarm !== undefined ? { vmPrewarm: cfg.vmPrewarm } : {}),
     ...(cfg.history !== undefined ? { history: cfg.history } : {}),
     repoId: cfg.repoId,
     lineage: cfg.lineage,
@@ -233,6 +236,9 @@ export function validateSwarmWorkerConfig(env: Env, cfg: Partial<SwarmWorkerConf
   if (cfg.vmIdleTimeoutS !== undefined && cfg.vmIdleTimeoutS !== null) {
     const resolvedSize = cfg.instanceType ? normalizeInstanceType(cfg.instanceType, env) : null;
     normalizeVmIdleTimeout(cfg.vmIdleTimeoutS, effectiveVmSize(resolvedSize, env), "vmIdleTimeoutS");
+  }
+  if (cfg.vmPrewarm !== undefined && cfg.vmPrewarm !== null) {
+    normalizeVmPrewarm(cfg.vmPrewarm, "vmPrewarm");
   }
   if (cfg.approvalRequired !== undefined) {
     normalizeApprovalRequired(cfg.approvalRequired);
@@ -457,6 +463,20 @@ async function resolveOrCreateWorkerAgent(
                 ? normalizeVmIdleTimeout(defCfg.vmIdleTimeoutS, effectiveVmSize(mergedInstanceType ?? null, env), "vmIdleTimeoutS")
                 : null)
             : parentCfg?.vmIdleTimeoutS;
+  // Swarm / ephemeral workflow workers skip speculative upsert/run prewarm in `"auto"` mode (via `parentAgentId`)
+  // unless their own config or definition explicitly opts into `sandbox.prewarm: "always"`.
+  const mergedVmPrewarm =
+    resolvedOverridePolicy.vmPrewarm !== undefined
+      ? resolvedOverridePolicy.vmPrewarm
+      : overrides.vmPrewarm !== undefined
+        ? normalizeVmPrewarm(overrides.vmPrewarm, "vmPrewarm")
+        : resolvedDefPolicy.vmPrewarm !== undefined
+          ? resolvedDefPolicy.vmPrewarm
+          : defCfg?.vmPrewarm !== undefined
+            ? normalizeVmPrewarm(defCfg.vmPrewarm, "vmPrewarm")
+            : parentCfg?.vmPrewarm === "never"
+              ? "never"
+              : null;
 
   const agentId = randomId("agt", 8);
   const wantsFork = Boolean(options?.fork || options?.forkRepo);
@@ -590,6 +610,8 @@ async function resolveOrCreateWorkerAgent(
     ...(mergedSandbox !== undefined ? { sandbox: mergedSandbox } : {}),
     ...(mergedInstanceType !== undefined ? { instanceType: mergedInstanceType } : {}),
     ...(mergedVmIdleTimeoutS !== undefined ? { vmIdleTimeoutS: mergedVmIdleTimeoutS } : {}),
+    vmPrewarm: mergedVmPrewarm,
+    parentAgentId: parentContext?.parentAgentId ?? `swarm:${tenantId}`,
     ...((overrides.history ?? defCfg?.history ?? parentCfg?.history)?.enabled === false
       ? { history: { enabled: false as const } }
       : {}),
@@ -708,6 +730,7 @@ async function startSwarmChildRun(params: {
       preacquiredSlot: true,
       defaultModel: slot.defaultModel,
       prefetchedBalanceUsd: slot.balanceUsd,
+      activeBusyAgents: slot.active,
     };
     started = await childStub.startRun(startBody, hints);
   } catch (err) {
