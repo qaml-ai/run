@@ -349,7 +349,10 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
 }
 
   ensureColumns(t.ctx.storage.sql, "config", [["headers_sealed_by", "TEXT"]]);
-  ensureColumns(t.ctx.storage.sql, "vm_session", [["policy_key", "TEXT NOT NULL DEFAULT ''"]]);
+  ensureColumns(t.ctx.storage.sql, "vm_session", [
+    ["policy_key", "TEXT NOT NULL DEFAULT ''"],
+    ["lineage", "TEXT NOT NULL DEFAULT ''"],
+  ]);
   ensureColumns(t.ctx.storage.sql, "schedules", [["time_zone", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "app_webhook_deliveries", [["required", "INTEGER NOT NULL DEFAULT 1"]]);
   const addedRunsCols = ensureColumns(t.ctx.storage.sql, "runs", [
