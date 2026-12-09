@@ -23,6 +23,20 @@ export const FORBIDDEN_ACCOUNT_IDS = new Set([
   "85bbd288051330fb51ee1c86031a299b", // camelAI production
 ]);
 
+/**
+ * Signs that an account is one of camelAI's own (production, staging, pilot...): preflight refuses it with no
+ * override. Only one camelAI account ID is public, so the script and zone names catch the others.
+ */
+export const CAMELAI_WORKER_SCRIPTS = [
+  "camelrun-v2-prod",
+  "camelrun-v2-ingress",
+  "camelrun-v2-prod-tenant",
+  "camelrun-v2-prod-camelfs",
+  "chiridion-app",
+  "chiridion-app-staging",
+] as const;
+export const CAMELAI_ZONES = ["camelai.com", "camelai.dev", "qaml.ai"] as const;
+
 export const SUPPORTED_MODEL_KEY_ENV: Record<string, string> = {
   openrouter: "OPENROUTER_API_KEY",
   openai: "OPENAI_API_KEY",
@@ -68,6 +82,10 @@ export interface DeployOptions {
   smoke: boolean;
   dryRun: boolean;
   yes: boolean;
+  /** Generate new core secrets even though `<instance>-api` already exists (sealed tenant data becomes unreadable). */
+  resetSecrets?: boolean;
+  /** Create a new operator tenant even though one named "operator" already exists. */
+  newOperator?: boolean;
 }
 
 export interface SecretBundle {
@@ -99,6 +117,8 @@ export interface PreflightResult {
   d1Available: boolean;
   workersSubdomain: string | null;
   existing: ExistingResources;
+  /** Names of every Worker script in the account (from GET /workers/scripts). */
+  workerScripts: string[];
 }
 
 export interface SmokeRunMetrics {
@@ -248,14 +268,20 @@ export function buildWranglerEnv(
 ): NodeJS.ProcessEnv {
   assertSafeAccountId(creds.accountId);
   if (!creds.apiToken.trim()) throw new Error("Cloudflare API token is empty.");
-  const clean: NodeJS.ProcessEnv = { ...baseEnv };
-  for (const key of Object.keys(clean)) {
-    if (key.startsWith("CLOUDFLARE_") || key.startsWith("CF_")) delete clean[key];
-  }
+  const clean = scrubCloudflareEnv(baseEnv);
   clean.CLOUDFLARE_API_TOKEN = creds.apiToken;
   clean.CLOUDFLARE_ACCOUNT_ID = creds.accountId;
   clean.WRANGLER_SEND_METRICS = "false";
   clean.CI = "1";
+  return clean;
+}
+
+/** A copy of `baseEnv` without any CLOUDFLARE_* / CF_* variable (no token, no account). */
+export function scrubCloudflareEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of Object.keys(clean)) {
+    if (key.startsWith("CLOUDFLARE_") || key.startsWith("CF_")) delete clean[key];
+  }
   return clean;
 }
 
@@ -363,6 +389,36 @@ export function ensureSecrets(
   return { secrets: next as SecretBundle, secretsPath, createdKeys, reusedKeys, missingModelKey };
 }
 
+const CORE_SECRET_KEYS = ["ADMIN_SECRET", "VAULT_SECRET", "CONSOLE_SESSION_SECRET", "TOOL_IDENTITY_PRIVATE_JWK"] as const;
+
+/**
+ * HIGH-1: refuses to mint new core secrets for an instance whose API Worker already exists in the account
+ * (another machine, a lost or different state dir). Uploading a fresh VAULT_SECRET would make every sealed tenant
+ * secret unreadable and log out the operator. `resetSecrets` overrides with a warning. Returns the warning, if any.
+ */
+export function assertSecretsSafeForExistingInstance(input: {
+  stateDir: string;
+  apiWorkerName: string;
+  workerScripts: string[];
+  resetSecrets?: boolean;
+}): string | null {
+  if (!input.workerScripts.includes(input.apiWorkerName)) return null;
+  const secretsPath = join(input.stateDir, "secrets.json");
+  const { createdKeys } = ensureSecrets(input.stateDir, null, undefined, { dryRun: true });
+  const wouldCreate = CORE_SECRET_KEYS.filter((k) => createdKeys.includes(k));
+  if (wouldCreate.length === 0) return null;
+  const state = existsSync(secretsPath) ? `${secretsPath} lacks ${wouldCreate.join(", ")}` : `${secretsPath} is missing`;
+  if (input.resetSecrets) {
+    return `--reset-secrets: ${input.apiWorkerName} already exists but ${state}; generating new ${wouldCreate.join(", ")}. ` +
+      "Every sealed tenant secret (provider keys and other vault data) becomes unreadable, and existing console sessions and the old ADMIN_SECRET stop working.";
+  }
+  throw new Error(
+    `Existing instance found: Worker ${input.apiWorkerName} already exists in this account, but ${state}. ` +
+      `Restore the original secrets.json to ${secretsPath} (or pass --state-dir pointing at it) and re-run. ` +
+      "Generating new secrets would make sealed tenant data unreadable. Only if that data is already lost, re-run with --reset-secrets.",
+  );
+}
+
 export function splitWorkerSecrets(
   secrets: SecretBundle,
   modelSecretKey: string | null,
@@ -463,6 +519,8 @@ export function renderWranglerConfigs(input: RenderConfigsInput): RenderedConfig
   apiVars.VOICE_PUBLIC_URL = origin;
   apiVars.DEFAULT_MODEL = input.defaultModel.trim();
   apiVars.OPS_REPORT_SOURCE = noD1 ? "live" : "d1";
+  // Not camelAI production: deep health counts only the settings every deployment needs.
+  apiVars.DEPLOYMENT_KIND = "self_host";
   // Drop example.com placeholder email sender so a fresh account without Email Service configured deploys cleanly.
   delete apiVars.EMAIL_FROM;
   api.cfg.vars = apiVars;
@@ -575,14 +633,9 @@ export function renderWranglerConfigs(input: RenderConfigsInput): RenderedConfig
       };
     });
   }
-  if (input.mode.kind === "domain") {
-    api.cfg.routes = [
-      { pattern: `${host}/v2`, zone_name: input.mode.zone },
-      { pattern: `${host}/v2/*`, zone_name: input.mode.zone },
-    ];
-  } else {
-    delete api.cfg.routes;
-  }
+  // Security review R1: the API Worker is never public, in either mode. All traffic goes through the ingress,
+  // which strips X-Admin-Key, X-Tenant-Id and the internal headers before its V2 service binding.
+  delete api.cfg.routes;
 
   // 4. ops-mcp
   const opsMcp = loadExample("ops-mcp");
@@ -608,6 +661,7 @@ export function renderWranglerConfigs(input: RenderConfigsInput): RenderedConfig
   }
   const ingressVars: Record<string, unknown> = { ...((ingress.cfg.vars ?? {}) as Record<string, unknown>) };
   ingressVars.PUBLIC_HOSTNAMES = host;
+  ingressVars.INGRESS_ROOT_REDIRECT_URL = "/console/";
   ingressVars.INGRESS_DOCS_REDIRECT_URL = "/SKILL.md";
   ingressVars.OPS_ADMIN_KEY_DOOR = "on";
   ingress.cfg.vars = ingressVars;
@@ -671,6 +725,7 @@ interface CfApiResponse<T> {
   ok: boolean;
   result: T;
   errors: Array<{ code?: number; message?: string }>;
+  resultInfo?: { page?: number; per_page?: number; total_pages?: number; count?: number; cursor?: string };
 }
 
 async function cfApi<T>(
@@ -693,13 +748,94 @@ async function cfApi<T>(
     success?: boolean;
     result?: T;
     errors?: Array<{ code?: number; message?: string }>;
+    result_info?: CfApiResponse<T>["resultInfo"];
   };
   return {
     status: res.status,
     ok: res.ok && payload.success !== false,
     result: payload.result as T,
     errors: Array.isArray(payload.errors) ? payload.errors : [],
+    ...(payload.result_info && typeof payload.result_info === "object" ? { resultInfo: payload.result_info } : {}),
   };
+}
+
+const MAX_LIST_PAGES = 100;
+
+/**
+ * Reads every page of a Cloudflare list endpoint (`page`/`per_page` with `result_info.total_pages`, or R2's
+ * `cursor`). `extract` turns one page's `result` into items. Fails like the first failing page.
+ */
+async function cfListAll<R, I>(
+  runner: Runner,
+  apiToken: string,
+  path: string,
+  extract: (result: R) => I[],
+  opts: { perPage: number; cursor?: boolean },
+): Promise<CfApiResponse<I[]>> {
+  const items: I[] = [];
+  let cursor: string | undefined;
+  for (let page = 1; page <= MAX_LIST_PAGES; page++) {
+    const sep = path.includes("?") ? "&" : "?";
+    const query = opts.cursor
+      ? `per_page=${opts.perPage}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`
+      : `page=${page}&per_page=${opts.perPage}`;
+    const res = await cfApi<R>(runner, apiToken, "GET", `${path}${sep}${query}`);
+    if (!res.ok) return { ...res, result: items };
+    const got = res.result === undefined || res.result === null ? [] : extract(res.result);
+    items.push(...got);
+    const info = res.resultInfo;
+    if (opts.cursor) {
+      cursor = info?.cursor || undefined;
+      if (!cursor || got.length === 0) break;
+    } else {
+      if (got.length === 0) break;
+      if (typeof info?.total_pages === "number" ? page >= info.total_pages : got.length < opts.perPage) break;
+    }
+  }
+  return { status: 200, ok: true, result: items, errors: [] };
+}
+
+function r2BucketsOf(result: { buckets?: Array<{ name?: string }> } | Array<{ name?: string }>): string[] {
+  const raw = Array.isArray(result) ? result : (result?.buckets ?? []);
+  return raw.map((b) => String(b?.name ?? "")).filter(Boolean);
+}
+
+function queueNamesOf(result: Array<{ queue_name?: string }>): string[] {
+  return Array.isArray(result) ? result.map((q) => String(q?.queue_name ?? "")).filter(Boolean) : [];
+}
+
+function d1DatabasesOf(result: Array<{ name?: string; uuid?: string }>): Array<{ name: string; uuid: string }> {
+  return Array.isArray(result)
+    ? result
+        .filter((db) => typeof db?.name === "string" && typeof db?.uuid === "string")
+        .map((db) => ({ name: db.name!, uuid: db.uuid! }))
+    : [];
+}
+
+/** All R2 bucket names starting with `<instance>-` (filtered server-side, every page). */
+export function listInstanceR2Buckets(runner: Runner, apiToken: string, accountId: string, instance: string) {
+  return cfListAll(runner, apiToken, `/accounts/${accountId}/r2/buckets?name_contains=${encodeURIComponent(`${instance}-`)}`, r2BucketsOf, {
+    perPage: 1000,
+    cursor: true,
+  });
+}
+
+/** Every queue name in the account (every page). */
+export function listAllQueues(runner: Runner, apiToken: string, accountId: string) {
+  return cfListAll(runner, apiToken, `/accounts/${accountId}/queues`, queueNamesOf, { perPage: 100 });
+}
+
+/** D1 databases matching `name` (filtered server-side, every page), with their UUIDs. */
+export function listD1ByName(runner: Runner, apiToken: string, accountId: string, name: string) {
+  return cfListAll(runner, apiToken, `/accounts/${accountId}/d1/database?name=${encodeURIComponent(name)}`, d1DatabasesOf, {
+    perPage: 100,
+  });
+}
+
+/** Cloudflare's "already exists" answers to an R2, Queue or D1 create. */
+export function isAlreadyExistsError(res: { status: number; errors: Array<{ code?: number; message?: string }> }): boolean {
+  if (res.status === 409) return true;
+  return res.errors.some((e) => e.code === 10004 || e.code === 11009 || e.code === 7502 || /already (exists|taken|in use)/i.test(e.message ?? ""));
 }
 
 function isAuthError(res: CfApiResponse<unknown>): boolean {
@@ -721,8 +857,9 @@ export async function runPreflight(
   runner: Runner,
   accountId: string,
   apiToken: string,
-  opts: { noD1: boolean; mode: DeployMode },
+  opts: { noD1: boolean; mode: DeployMode; instance?: string },
 ): Promise<PreflightResult> {
+  const instance = validateInstanceName(opts.instance ?? "camelrun");
   const missingPermissions: string[] = [];
   const warnings: string[] = [];
 
@@ -740,6 +877,7 @@ export async function runPreflight(
       d1Available: false,
       workersSubdomain: null,
       existing: { r2Buckets: [], queues: [], d1Databases: [] },
+      workerScripts: [],
     };
   }
   if (verify.result?.status && verify.result.status !== "active") {
@@ -747,18 +885,45 @@ export async function runPreflight(
   }
 
   // 2. Cheap read-only list calls in parallel.
-  const [scriptsRes, r2Res, queuesRes, d1Res, containersRes, subdomainRes] = await Promise.all([
-    cfApi<unknown[]>(runner, apiToken, "GET", `/accounts/${accountId}/workers/scripts`),
-    cfApi<{ buckets?: Array<{ name?: string }> } | Array<{ name?: string }>>(
-      runner, apiToken, "GET", `/accounts/${accountId}/r2/buckets`,
-    ),
-    cfApi<Array<{ queue_name?: string }>>(runner, apiToken, "GET", `/accounts/${accountId}/queues`),
+  // R2 and D1 are looked up by this instance's names and Queues read every page, so an account with many
+  // resources never hides an existing `<instance>-*` one past page 1.
+  const [scriptsRes, r2Res, queuesRes, d1Res, containersRes, subdomainRes, ...zoneRes] = await Promise.all([
+    cfApi<Array<{ id?: string }>>(runner, apiToken, "GET", `/accounts/${accountId}/workers/scripts`),
+    listInstanceR2Buckets(runner, apiToken, accountId, instance),
+    listAllQueues(runner, apiToken, accountId),
     opts.noD1
-      ? Promise.resolve<CfApiResponse<Array<{ name?: string; uuid?: string }>>>({ status: 200, ok: true, result: [], errors: [] })
-      : cfApi<Array<{ name?: string; uuid?: string }>>(runner, apiToken, "GET", `/accounts/${accountId}/d1/database?per_page=100`),
+      ? Promise.resolve<CfApiResponse<Array<{ name: string; uuid: string }>>>({ status: 200, ok: true, result: [], errors: [] })
+      : listD1ByName(runner, apiToken, accountId, `${instance}-ops`),
     cfApi<unknown>(runner, apiToken, "GET", `/accounts/${accountId}/containers/applications`),
     cfApi<{ subdomain?: string }>(runner, apiToken, "GET", `/accounts/${accountId}/workers/subdomain`),
+    ...CAMELAI_ZONES.map((zone) =>
+      cfApi<Array<{ name?: string }>>(runner, apiToken, "GET", `/zones?name=${encodeURIComponent(zone)}&account.id=${accountId}`),
+    ),
   ]);
+
+  const workerScripts = scriptsRes.ok && Array.isArray(scriptsRes.result)
+    ? scriptsRes.result.map((s) => String(s?.id ?? "")).filter(Boolean)
+    : [];
+  // camelAI's own accounts are refused outright (no override): a known production script or zone is enough.
+  const camelSigns = workerScripts.filter((n) => (CAMELAI_WORKER_SCRIPTS as readonly string[]).includes(n)).map((n) => `Worker script ${n}`);
+  let zonesChecked = true;
+  CAMELAI_ZONES.forEach((zone, i) => {
+    const res = zoneRes[i]!;
+    if (!res.ok) {
+      zonesChecked = false;
+      return;
+    }
+    if (Array.isArray(res.result) && res.result.some((z) => String(z?.name ?? "").toLowerCase() === zone)) camelSigns.push(`zone ${zone}`);
+  });
+  if (camelSigns.length > 0) {
+    throw new Error(
+      `Refusing to deploy: account ${accountId} looks like a camelAI account (${camelSigns.join(", ")}). ` +
+        "This installer is for your own Cloudflare account; pass a different --account-id and a token for that account.",
+    );
+  }
+  if (!zonesChecked) {
+    warnings.push("Could not list zones with this token (no Zone: Read); skipped the camelAI-zone check. The Worker-script check still ran.");
+  }
 
   if (!scriptsRes.ok) {
     missingPermissions.push(`Workers Scripts: Edit (GET /workers/scripts -> ${cfErrorText(scriptsRes.errors, scriptsRes.status)})`);
@@ -797,16 +962,9 @@ export async function runPreflight(
     missingPermissions.push(`Workers Scripts: Edit / Account Settings: Read (GET /workers/subdomain -> ${cfErrorText(subdomainRes.errors, subdomainRes.status)})`);
   }
 
-  const rawBuckets = r2Res.ok ? (Array.isArray(r2Res.result) ? r2Res.result : (r2Res.result?.buckets ?? [])) : [];
-  const r2Buckets = rawBuckets.map((b) => String(b.name ?? "")).filter(Boolean);
-  const queues = queuesRes.ok && Array.isArray(queuesRes.result)
-    ? queuesRes.result.map((q) => String(q.queue_name ?? "")).filter(Boolean)
-    : [];
-  const d1Databases = d1Available && d1Res.ok && Array.isArray(d1Res.result)
-    ? d1Res.result
-        .filter((db) => typeof db.name === "string" && typeof db.uuid === "string")
-        .map((db) => ({ name: db.name!, uuid: db.uuid! }))
-    : [];
+  const r2Buckets = r2Res.ok ? r2Res.result : [];
+  const queues = queuesRes.ok ? queuesRes.result : [];
+  const d1Databases = d1Available && d1Res.ok ? d1Res.result : [];
 
   return {
     missingPermissions,
@@ -814,6 +972,7 @@ export async function runPreflight(
     d1Available,
     workersSubdomain,
     existing: { r2Buckets, queues, d1Databases },
+    workerScripts,
   };
 }
 
@@ -1073,7 +1232,7 @@ export function formatDryRunPlan(opts: DeployOptions, names: ResourceNames, v2Di
   const configsDir = join(stateDir, "configs");
   const isUpgrade = existsSync(join(stateDir, "secrets.json"));
   const hasOperator = existsSync(join(stateDir, "operator.json"));
-  const adminTenantPath = opts.mode.kind === "workers-dev" ? "/ops/v2/tenants" : "/v2/tenants";
+  const adminTenantPath = "/ops/v2/tenants";
   const configs = renderWranglerConfigs({
     names,
     accountId: opts.accountId,
@@ -1110,7 +1269,12 @@ export function formatDryRunPlan(opts: DeployOptions, names: ResourceNames, v2Di
     `State dir:      ${stateDir}`,
     ``,
     `Preflight (read-only; fails before creating anything if permissions are missing):`,
-    `  Verify token, then list Workers scripts, R2 buckets, Queues, ${opts.noD1 ? "(D1 skipped), " : "D1 databases, "}Containers, and workers.dev subdomain`,
+    `  Verify token, then list Workers scripts, R2 buckets (${names.instance}-*, every page), Queues (every page), ${opts.noD1 ? "(D1 skipped), " : `D1 (${names.d1.ops} by name), `}Containers, and workers.dev subdomain`,
+    `  Refuse camelAI accounts (Worker scripts ${CAMELAI_WORKER_SCRIPTS.join(", ")}; zones ${CAMELAI_ZONES.join(", ")})`,
+    `  Refuse to generate new secrets if ${names.workers.worker} already exists but secrets.json is missing or incomplete${opts.resetSecrets ? " (OVERRIDDEN by --reset-secrets: sealed tenant data becomes unreadable)" : " (override: --reset-secrets)"}`,
+    ``,
+    `Account-wide changes (not prefixed "${names.instance}-"):`,
+    `  ${accountWideChangeText(opts.mode)}`,
     ``,
     `Resources (idempotent: list first, create only if missing; only touches "${names.instance}-*" names; never deletes; no KV):`,
     `  R2 buckets:   ${names.r2.media}, ${names.r2.camelfs}`,
@@ -1122,9 +1286,9 @@ export function formatDryRunPlan(opts: DeployOptions, names: ResourceNames, v2Di
     `Generated configs (from v2/*/wrangler.example.jsonc -> ${configsDir}):`,
     `  1. ${names.workers["codemode-sandbox"]} (workers_dev=false)`,
     `  2. ${names.workers["svg-renderer"]} (workers_dev=false, FONT_BUCKET=${names.r2.media})`,
-    `  3. ${names.workers.worker} (workers_dev=false${opts.mode.kind === "domain" ? `, routes=${host}/v2*` : ", no routes — via ingress V2 binding"}, OPS_REPORT_SOURCE=${opts.noD1 ? "live" : "d1"}, check-worker-config=ok)`,
+    `  3. ${names.workers.worker} (workers_dev=false, no routes — reached only via the ingress V2 binding, DEPLOYMENT_KIND=self_host, OPS_REPORT_SOURCE=${opts.noD1 ? "live" : "d1"}, check-worker-config=ok)`,
     `  4. ${names.workers["ops-mcp"]} (workers_dev=false)`,
-    `  5. ${names.workers.ingress} (${opts.mode.kind === "workers-dev" ? "workers_dev=true" : `workers_dev=false, route=${host}/*`})`,
+    `  5. ${names.workers.ingress} (${opts.mode.kind === "workers-dev" ? "workers_dev=true" : `workers_dev=false, route=${host}/*`}, GET / -> /console/)`,
     ``,
     `Secrets (${join(stateDir, "secrets.json")}, mode 0600; existing values reused, never rotated):`,
     `  API Worker:   ${secretList}`,
@@ -1142,11 +1306,43 @@ export function formatDryRunPlan(opts: DeployOptions, names: ResourceNames, v2Di
     `  8. Build console/dist (only if missing or stale)`,
     `  9. Deploy ${names.workers.ingress}`,
     ` 10. Poll GET ${origin}/healthz until 200 JSON (up to 120s for new workers.dev routing)`,
-    ` 11. ${hasOperator ? "Skip operator tenant creation (operator.json already exists)" : `Create operator tenant via POST ${origin}${adminTenantPath} -> ${join(stateDir, "operator.json")} (mode 0600)`}`,
+    ` 11. ${hasOperator ? "Skip operator tenant creation (operator.json already exists)" : `${opts.newOperator ? "" : `Stop if GET ${origin}/ops/v2/admin/ops/tenants lists a tenant named "operator" (override: --new-operator); else `}create operator tenant via POST ${origin}${adminTenantPath} (X-Admin-Key door) -> ${join(stateDir, "operator.json")} (mode 0600, raw response saved first)`}`,
     ` 12. Health checks: GET ${origin}/v2/health and GET ${origin}/healthz`,
     ...(opts.smoke ? [` 13. Smoke test (--smoke): mock/default agent bash write + read-back persistence check`] : []),
   ];
   return lines.join("\n");
+}
+
+/**
+ * Looks for an existing tenant named "operator" via the ingress's /ops/v2 door. Returns its tenant id (or "name
+ * operator"), or null. Fails closed: if the list can't be read, the installer stops rather than mint a duplicate.
+ */
+export async function findOperatorTenant(runner: Runner, publicUrl: string, adminSecret: string): Promise<string | null> {
+  const url = `${publicUrl}/ops/v2/admin/ops/tenants?source=live`;
+  const res = await runner.fetch(url, { headers: { "X-Admin-Key": adminSecret, Accept: "application/json" } });
+  if (!res.ok) {
+    const text = (await res.text().catch(() => "")).slice(0, 200);
+    throw new Error(
+      `Could not check for an existing operator tenant (GET ${url} returned HTTP ${res.status}${text ? `: ${text}` : ""}). ` +
+        "Fix that, or re-run with --new-operator to create one without the check.",
+    );
+  }
+  const body = (await res.json().catch(() => null)) as { tenants?: Array<{ tenantId?: unknown; name?: unknown }> } | null;
+  if (!body || !Array.isArray(body.tenants)) throw new Error(`GET ${url} did not return a tenants list.`);
+  const hit = body.tenants.find((t) => t?.name === "operator");
+  if (!hit) return null;
+  return typeof hit.tenantId === "string" ? hit.tenantId : "name operator";
+}
+
+/** The one change outside `<instance>-*`: claiming the account's workers.dev subdomain, only with the explicit flag. */
+export function accountWideChangeText(mode: DeployMode): string {
+  if (mode.kind === "workers-dev" && mode.subdomain) {
+    return `ACCOUNT-WIDE: if the account has no workers.dev subdomain yet, claim "${mode.subdomain}.workers.dev" for the whole account (--workers-dev-subdomain); every Worker in the account shares it`;
+  }
+  if (mode.kind === "workers-dev") {
+    return "none (the account must already have a workers.dev subdomain; pass --workers-dev-subdomain <name> to claim one, an account-wide change)";
+  }
+  return "none";
 }
 
 export async function runDeploy(
@@ -1266,13 +1462,21 @@ export async function runDeploy(
 
     // 2. Preflight token & API permission check before creating anything.
     const preflight = await step("preflight", async () => {
-      const result = await runPreflight(runner, accountId, apiToken, { noD1: opts.noD1, mode: opts.mode });
+      const result = await runPreflight(runner, accountId, apiToken, { noD1: opts.noD1, mode: opts.mode, instance: names.instance });
       for (const w of result.warnings) log(`WARNING: ${w}`);
       if (result.missingPermissions.length > 0) {
         throw new Error(
           `Preflight failed — missing Cloudflare API token permissions:\n${result.missingPermissions.map((m) => `  - ${m}`).join("\n")}`,
         );
       }
+      // HIGH-1: never mint new core secrets for an API Worker that already exists (checked before any change).
+      const resetWarning = assertSecretsSafeForExistingInstance({
+        stateDir,
+        apiWorkerName: names.workers.worker,
+        workerScripts: result.workerScripts,
+        resetSecrets: opts.resetSecrets,
+      });
+      if (resetWarning) log(`WARNING: ${resetWarning}`);
       d1Enabled = result.d1Available;
       if (!d1Enabled) {
         log(`WARNING: D1 disabled (${opts.noD1 ? "--no-d1" : "D1 auth unavailable"}); ops reports will run live (OPS_REPORT_SOURCE=live).`);
@@ -1301,17 +1505,34 @@ export async function runDeploy(
       const created: string[] = [];
       const reused: string[] = [...plan.existingR2.map((b) => `r2:${b}`), ...plan.existingQueues.map((q) => `queue:${q}`)];
 
+      // "Already exists" on a create means a listing missed it: reuse it after confirming it by name.
       for (const bucket of plan.createR2) {
         assertOwnedResourceName(names.instance, bucket);
         const res = await cfApi(runner, apiToken, "POST", `/accounts/${accountId}/r2/buckets`, { name: bucket });
-        if (!res.ok) throw new Error(`Failed to create R2 bucket ${bucket}: ${cfErrorText(res.errors, res.status)}`);
-        created.push(`r2:${bucket}`);
+        if (res.ok) {
+          created.push(`r2:${bucket}`);
+          continue;
+        }
+        if (!isAlreadyExistsError(res)) throw new Error(`Failed to create R2 bucket ${bucket}: ${cfErrorText(res.errors, res.status)}`);
+        const got = await cfApi(runner, apiToken, "GET", `/accounts/${accountId}/r2/buckets/${encodeURIComponent(bucket)}`);
+        if (!got.ok) {
+          throw new Error(`R2 bucket ${bucket} already exists but could not be read: ${cfErrorText(got.errors, got.status)}`);
+        }
+        reused.push(`r2:${bucket}`);
       }
       for (const queue of plan.createQueues) {
         assertOwnedResourceName(names.instance, queue);
         const res = await cfApi(runner, apiToken, "POST", `/accounts/${accountId}/queues`, { queue_name: queue });
-        if (!res.ok) throw new Error(`Failed to create Queue ${queue}: ${cfErrorText(res.errors, res.status)}`);
-        created.push(`queue:${queue}`);
+        if (res.ok) {
+          created.push(`queue:${queue}`);
+          continue;
+        }
+        if (!isAlreadyExistsError(res)) throw new Error(`Failed to create Queue ${queue}: ${cfErrorText(res.errors, res.status)}`);
+        const all = await listAllQueues(runner, apiToken, accountId);
+        if (!all.ok || !all.result.includes(queue)) {
+          throw new Error(`Queue ${queue} already exists but was not found by name: ${cfErrorText(all.errors, all.status)}`);
+        }
+        reused.push(`queue:${queue}`);
       }
       let dbId: string | null = plan.existingD1Id;
       if (d1Enabled) {
@@ -1320,11 +1541,20 @@ export async function runDeploy(
           const res = await cfApi<{ uuid?: string }>(runner, apiToken, "POST", `/accounts/${accountId}/d1/database`, {
             name: names.d1.ops,
           });
-          if (!res.ok || !res.result?.uuid) {
+          if (res.ok && res.result?.uuid) {
+            dbId = res.result.uuid;
+            created.push(`d1:${names.d1.ops}`);
+          } else if (!res.ok && isAlreadyExistsError(res)) {
+            const found = await listD1ByName(runner, apiToken, accountId, names.d1.ops);
+            const hit = found.ok ? found.result.find((db) => db.name === names.d1.ops) : undefined;
+            if (!hit) {
+              throw new Error(`D1 database ${names.d1.ops} already exists but was not found by name: ${cfErrorText(found.errors, found.status)}`);
+            }
+            dbId = hit.uuid;
+            reused.push(`d1:${names.d1.ops}`);
+          } else {
             throw new Error(`Failed to create D1 database ${names.d1.ops}: ${cfErrorText(res.errors, res.status)}`);
           }
-          dbId = res.result.uuid;
-          created.push(`d1:${names.d1.ops}`);
         } else {
           reused.push(`d1:${names.d1.ops}`);
         }
@@ -1426,11 +1656,13 @@ export async function runDeploy(
       if (!check.stale) {
         return { value: undefined, detail: check.reason, skipped: true };
       }
+      // The console build needs no Cloudflare credentials: strip every CLOUDFLARE_* / CF_* variable.
+      const buildEnv = scrubCloudflareEnv(baseEnv);
       if (!existsSync(join(repoRoot, "node_modules"))) {
-        const ci = await runner.exec("npm", ["ci"], { cwd: repoRoot, env: baseEnv });
+        const ci = await runner.exec("npm", ["ci"], { cwd: repoRoot, env: buildEnv });
         if (ci.status !== 0) throw new Error(`root npm ci failed (exit ${ci.status}):\n${ci.stderr || ci.stdout}`);
       }
-      const build = await runner.exec("npm", ["run", "build:console"], { cwd: repoRoot, env: baseEnv });
+      const build = await runner.exec("npm", ["run", "build:console"], { cwd: repoRoot, env: buildEnv });
       if (build.status !== 0) throw new Error(`npm run build:console failed (exit ${build.status}):\n${build.stderr || build.stdout}`);
       return { value: undefined, detail: `built console/dist (${check.reason})` };
     });
@@ -1460,9 +1692,21 @@ export async function runDeploy(
       if (existsSync(operatorPath)) {
         return { value: undefined, detail: `${operatorPath} already exists`, skipped: true };
       }
-      // In workers.dev mode, /v2/* passes through the ingress which strips X-Admin-Key (R1);
-      // /ops/v2/tenants accepts X-Admin-Key when OPS_ADMIN_KEY_DOOR=on and Cloudflare Access is not configured.
-      const endpoint = opts.mode.kind === "workers-dev" ? `${publicUrl}/ops/v2/tenants` : `${publicUrl}/v2/tenants`;
+      // The API Worker has no public route (R1) and the ingress strips X-Admin-Key from /v2/*, so both modes use the
+      // ingress's /ops/v2 door (X-Admin-Key accepted with OPS_ADMIN_KEY_DOOR=on and no Cloudflare Access).
+      // An existing "operator" tenant means its key is lost (operator.json is the only copy): never mint a second one
+      // silently.
+      if (!opts.newOperator) {
+        const existing = await findOperatorTenant(runner, publicUrl, secrets.ADMIN_SECRET);
+        if (existing) {
+          throw new Error(
+            `An operator tenant already exists (${existing}) but ${operatorPath} is missing, and its API key cannot be recovered. ` +
+              `Restore operator.json to ${operatorPath} if you have a copy; or mint a new key for that tenant with POST /v2/tokens using any key it still has ` +
+              "(or from the console signed in as it); or re-run with --new-operator to create a second operator tenant.",
+          );
+        }
+      }
+      const endpoint = `${publicUrl}/ops/v2/tenants`;
       const res = await runner.fetch(endpoint, {
         method: "POST",
         headers: {
@@ -1475,7 +1719,19 @@ export async function runDeploy(
         const text = (await res.text().catch(() => "")).slice(0, 300);
         throw new Error(`POST ${endpoint} returned HTTP ${res.status}${text ? `: ${text}` : ""}`);
       }
-      const data = await res.json();
+      // Save the raw body before parsing: if parsing fails the key is still on disk, not lost.
+      const raw = await res.text();
+      writeFileSync(operatorPath, raw, { mode: 0o600 });
+      chmodSync(operatorPath, 0o600);
+      let data: { apiKey?: unknown };
+      try {
+        data = JSON.parse(raw) as { apiKey?: unknown };
+      } catch {
+        throw new Error(`POST ${endpoint} returned a body that is not JSON; it was saved as-is to ${operatorPath}.`);
+      }
+      if (typeof data?.apiKey !== "string" || !data.apiKey) {
+        throw new Error(`POST ${endpoint} response has no apiKey; it was saved as-is to ${operatorPath}.`);
+      }
       writeFileSync(operatorPath, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
       chmodSync(operatorPath, 0o600);
       return { value: undefined, detail: `saved to ${operatorPath} (mode 0600)` };
@@ -1573,6 +1829,8 @@ export interface ParsedCliFlags {
   smoke: boolean;
   dryRun: boolean;
   yes: boolean;
+  resetSecrets: boolean;
+  newOperator: boolean;
   help: boolean;
 }
 
@@ -1583,6 +1841,8 @@ export function parseCliArgs(argv: string[]): ParsedCliFlags {
     smoke: false,
     dryRun: false,
     yes: false,
+    resetSecrets: false,
+    newOperator: false,
     help: false,
   };
   const nextVal = (i: number, flag: string): string => {
@@ -1598,6 +1858,8 @@ export function parseCliArgs(argv: string[]): ParsedCliFlags {
     else if (arg === "--smoke") flags.smoke = true;
     else if (arg === "--dry-run") flags.dryRun = true;
     else if (arg === "--yes" || arg === "-y") flags.yes = true;
+    else if (arg === "--reset-secrets") flags.resetSecrets = true;
+    else if (arg === "--new-operator") flags.newOperator = true;
     else if (arg === "--instance") flags.instance = nextVal(i++, arg);
     else if (arg === "--account-id") flags.accountId = nextVal(i++, arg);
     else if (arg === "--token-file") flags.tokenFile = nextVal(i++, arg);
@@ -1620,7 +1882,8 @@ Options:
   --account-id <id>               Your 32-hex Cloudflare account ID (required)
   --token-file <path>             File containing your Cloudflare API token (required; never read from env)
   --workers-dev                   Deploy public ingress on <instance>-ingress.<subdomain>.workers.dev
-  --workers-dev-subdomain <name>  Subdomain to claim if the account does not have one yet
+  --workers-dev-subdomain <name>  Claim this workers.dev subdomain if the account has none (ACCOUNT-WIDE change;
+                                  never claimed without this flag)
   --domain <host>                 Custom hostname (requires --zone; mutually exclusive with --workers-dev)
   --zone <zone>                   Cloudflare zone name for --domain (for example example.com)
   --default-model <provider/id>   Default model (openrouter/*, openai/*, anthropic/*, gemini/*, mock/*, cloudflare/*)
@@ -1629,6 +1892,9 @@ Options:
   --smoke                         After deploy, run a mock/default bash + camelFS persistence smoke test
   --state-dir <path>              State directory (default: ~/.camelrun-deploy/<instance>)
   --dry-run                       Print the full deployment plan without calling Cloudflare or writing files
+  --reset-secrets                 Generate new secrets even though <instance>-api exists and secrets.json is missing
+                                  (DANGER: sealed tenant data, e.g. provider keys, becomes unreadable)
+  --new-operator                  Create an operator tenant even though one named "operator" already exists
   --yes                           Skip interactive confirmation prompt
   -h, --help                      Show this help
 `;
@@ -1692,7 +1958,11 @@ async function resolveOptionsFromCli(argv: string[]): Promise<DeployOptions | nu
     }
 
     if (!flags.dryRun && !flags.yes && interactive) {
-      const confirm = (await ask(`Deploy instance "${instance}" to account ${accountId}? (y/N)`, "n")).toLowerCase();
+      const accountWide = accountWideChangeText(mode);
+      const confirm = (await ask(
+        `Deploy instance "${instance}" to account ${accountId}?${accountWide.startsWith("ACCOUNT-WIDE") ? `\n  ${accountWide}\n` : ""} (y/N)`,
+        "n",
+      )).toLowerCase();
       if (confirm !== "y" && confirm !== "yes") {
         throw new Error("Cancelled by user.");
       }
@@ -1710,6 +1980,8 @@ async function resolveOptionsFromCli(argv: string[]): Promise<DeployOptions | nu
       smoke: flags.smoke,
       dryRun: flags.dryRun,
       yes: flags.yes,
+      resetSecrets: flags.resetSecrets,
+      newOperator: flags.newOperator,
     };
   } finally {
     rl?.close();

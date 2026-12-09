@@ -17,6 +17,8 @@ import {
   runPreflight,
   runSmokeTest,
   waitForEndpointReady,
+  resolveWorkersDevSubdomain,
+  accountWideChangeText,
   type DeployOptions,
   type Runner,
 } from "../scripts/byo-deploy.ts";
@@ -156,6 +158,8 @@ describe("byo-deploy config rendering", () => {
       const ingVars = rendered.ingress.vars as Record<string, string>;
       assert.equal(ingVars.PUBLIC_HOSTNAMES, host);
       assert.equal(ingVars.OPS_ADMIN_KEY_DOOR, "on");
+      assert.equal(ingVars.INGRESS_ROOT_REDIRECT_URL, "/console/");
+      assert.equal(apiVars.DEPLOYMENT_KIND, "self_host");
 
       // Service & DO script_name bindings match renamed Workers
       assert.deepEqual(rendered.ingress.services, [
@@ -197,11 +201,12 @@ describe("byo-deploy config rendering", () => {
 
       assert.equal(rendered.ingress.workers_dev, false);
       assert.deepEqual(rendered.ingress.routes, [{ pattern: "agents.corp.example/*", zone_name: "corp.example" }]);
+      // Security review R1: the API Worker is never public, in domain mode too.
       assert.equal(rendered.worker.workers_dev, false);
-      assert.deepEqual(rendered.worker.routes, [
-        { pattern: "agents.corp.example/v2", zone_name: "corp.example" },
-        { pattern: "agents.corp.example/v2/*", zone_name: "corp.example" },
-      ]);
+      assert.equal(rendered.worker.routes, undefined);
+      for (const k of ["codemode-sandbox", "svg-renderer", "ops-mcp"] as const) assert.equal(rendered[k].routes, undefined, k);
+      assert.equal((rendered.worker.vars as Record<string, string>).DEPLOYMENT_KIND, "self_host");
+      assert.equal((rendered.ingress.vars as Record<string, string>).INGRESS_ROOT_REDIRECT_URL, "/console/");
 
       // --no-d1: no OPS_DB binding, OPS_REPORT_SOURCE=live, OPS_ROLLUP_WORKFLOW dropped
       assert.equal(rendered.worker.d1_databases, undefined);
@@ -264,6 +269,19 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     missingR2Perm?: boolean;
     subdomain?: string;
     initialHealth404s?: number;
+    /** Worker script names GET /workers/scripts returns (besides "unrelated-worker"). */
+    scripts?: string[];
+    /** Zone names the account has (GET /zones?name=). `zonesForbidden` makes zone listing a 403. */
+    zones?: string[];
+    zonesForbidden?: boolean;
+    /** Page size for the fake Queues listing (pagination). */
+    queuePageSize?: number;
+    /** Existing tenants GET /ops/v2/admin/ops/tenants returns. */
+    tenants?: Array<{ tenantId: string; name: string }>;
+    /** Raw body of the tenant-creation response. */
+    tenantBody?: string;
+    /** The first listing of R2/Queues/D1 misses everything (as if past page 1); creates then answer "already exists". */
+    staleFirstListing?: boolean;
   } = {}) {
     const r2 = new Set(opts.r2 ?? []);
     const queues = new Set(opts.queues ?? []);
@@ -272,6 +290,13 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     const fetchCalls: Array<{ method: string; url: string; body?: string }> = [];
     let smokeWrittenMarker = "";
     let remainingHealth404s = opts.initialHealth404s ?? 0;
+    const tenants = [...(opts.tenants ?? [])];
+    const listed = new Set<string>();
+    const stale = (kind: string): boolean => {
+      if (!opts.staleFirstListing || listed.has(kind)) return false;
+      listed.add(kind);
+      return true;
+    };
 
     const runner: Runner = {
       exec(cmd, args, execOpts) {
@@ -279,17 +304,27 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
         if (cmd === "docker") return { status: 0, stdout: "27.0.0\n", stderr: "" };
         return { status: 0, stdout: "ok\n", stderr: "" };
       },
-      async fetch(url, init) {
+      async fetch(rawUrl, init) {
         const method = init?.method ?? "GET";
         const body = typeof init?.body === "string" ? init.body : undefined;
-        fetchCalls.push({ method, url, body });
-        assert.notEqual(method, "DELETE", `Installer must never issue DELETE (${url})`);
+        fetchCalls.push({ method, url: rawUrl, body });
+        assert.notEqual(method, "DELETE", `Installer must never issue DELETE (${rawUrl})`);
+        const parsed = new URL(rawUrl);
+        const url = parsed.origin + parsed.pathname;
+        const q = parsed.searchParams;
 
         if (url.endsWith("/tokens/verify")) {
           return Response.json({ success: true, result: { status: "active" } });
         }
         if (url.endsWith("/workers/scripts")) {
-          return Response.json({ success: true, result: [{ id: "unrelated-worker" }] });
+          return Response.json({ success: true, result: ["unrelated-worker", ...(opts.scripts ?? [])].map((id) => ({ id })) });
+        }
+        if (url.endsWith("/zones")) {
+          if (opts.zonesForbidden) {
+            return Response.json({ success: false, errors: [{ code: 9109, message: "Unauthorized to access requested resource" }] }, { status: 403 });
+          }
+          const name = q.get("name");
+          return Response.json({ success: true, result: (opts.zones ?? []).filter((z) => z === name).map((z) => ({ name: z })) });
         }
         if (url.endsWith("/containers/applications")) {
           return Response.json({ success: true, result: [] });
@@ -301,18 +336,40 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
           if (opts.missingR2Perm) {
             return Response.json({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }, { status: 403 });
           }
-          return Response.json({ success: true, result: { buckets: [...r2].map((name) => ({ name })) } });
+          const contains = q.get("name_contains") ?? "";
+          if (stale("r2")) return Response.json({ success: true, result: { buckets: [] } });
+          return Response.json({ success: true, result: { buckets: [...r2].filter((n) => n.includes(contains)).map((name) => ({ name })) } });
+        }
+        if (/\/r2\/buckets\/[^/]+$/.test(url) && method === "GET") {
+          const name = decodeURIComponent(url.split("/").pop()!);
+          return r2.has(name)
+            ? Response.json({ success: true, result: { name } })
+            : Response.json({ success: false, errors: [{ code: 10006, message: "bucket not found" }] }, { status: 404 });
         }
         if (url.endsWith("/r2/buckets") && method === "POST") {
           const { name } = JSON.parse(body!) as { name: string };
+          if (r2.has(name)) {
+            return Response.json({ success: false, errors: [{ code: 10004, message: "The bucket you tried to create already exists" }] }, { status: 409 });
+          }
           r2.add(name);
           return Response.json({ success: true, result: { name } });
         }
         if (url.endsWith("/queues") && method === "GET") {
-          return Response.json({ success: true, result: [...queues].map((queue_name) => ({ queue_name })) });
+          const size = opts.queuePageSize ?? 100;
+          const page = Number(q.get("page") ?? "1");
+          const all = stale("queues") ? [] : [...queues];
+          const total_pages = Math.max(1, Math.ceil(all.length / size));
+          return Response.json({
+            success: true,
+            result: all.slice((page - 1) * size, page * size).map((queue_name) => ({ queue_name })),
+            result_info: { page, per_page: size, total_pages },
+          });
         }
         if (url.endsWith("/queues") && method === "POST") {
           const { queue_name } = JSON.parse(body!) as { queue_name: string };
+          if (queues.has(queue_name)) {
+            return Response.json({ success: false, errors: [{ code: 11009, message: "Queue name is already taken" }] }, { status: 409 });
+          }
           queues.add(queue_name);
           return Response.json({ success: true, result: { queue_name } });
         }
@@ -320,24 +377,34 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
           if (opts.d1AuthError) {
             return Response.json({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }, { status: 403 });
           }
+          const name = q.get("name");
+          if (stale("d1")) return Response.json({ success: true, result: [] });
           return Response.json({
             success: true,
-            result: [...d1.entries()].map(([name, uuid]) => ({ name, uuid })),
+            result: [...d1.entries()].filter(([n]) => !name || n.includes(name)).map(([n, uuid]) => ({ name: n, uuid })),
           });
         }
         if (url.endsWith("/d1/database") && method === "POST") {
           const { name } = JSON.parse(body!) as { name: string };
+          if (d1.has(name)) {
+            return Response.json({ success: false, errors: [{ code: 7502, message: "A database with that name already exists" }] }, { status: 400 });
+          }
           const uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
           d1.set(name, uuid);
           return Response.json({ success: true, result: { name, uuid } });
         }
-        if (url.endsWith("/ops/v2/tenants") || url.endsWith("/v2/tenants")) {
+        if (url.endsWith("/ops/v2/admin/ops/tenants") && method === "GET") {
+          return Response.json({ tenants: tenants.map((t) => ({ ...t, kind: "operator" })), snapshot: { source: "live" } });
+        }
+        if (url.endsWith("/ops/v2/tenants") && method === "POST") {
           if (remainingHealth404s > 0) {
             return new Response("<html><title>404 Not Found</title></html>", {
               status: 404,
               headers: { "Content-Type": "text/html" },
             });
           }
+          tenants.push({ tenantId: "tnt_operator", name: "operator" });
+          if (opts.tenantBody !== undefined) return new Response(opts.tenantBody, { status: 201 });
           return Response.json({ id: "tnt_operator", apiKey: "cr_live_tnt_operator.secretkey" }, { status: 201 });
         }
         if (url.endsWith("/healthz") && remainingHealth404s > 0) {
@@ -378,7 +445,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
         throw new Error(`Unexpected fetch: ${method} ${url}`);
       },
     };
-    return { runner, execCalls, fetchCalls, r2, queues, d1 };
+    return { runner, execCalls, fetchCalls, r2, queues, d1, tenants };
   }
 
   it("preflight reports missing permissions before creating anything", async () => {
@@ -553,6 +620,218 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     }
   });
 
+  function freshEnv(prefix: string) {
+    const tmp = makeTempDir(prefix);
+    const tokenFile = join(tmp, "cf.token");
+    writeFileSync(tokenFile, "fake-token\n");
+    const fakeRepo = join(tmp, "repo");
+    mkdirSync(join(fakeRepo, "console/dist"), { recursive: true });
+    writeFileSync(join(fakeRepo, "console/dist/index.html"), "<html></html>");
+    writeFileSync(join(fakeRepo, "console/dist/SKILL.md"), "# skill");
+    writeFileSync(join(fakeRepo, "console/dist/llms-full.txt"), "llms");
+    const opts: DeployOptions = {
+      instance: "acme",
+      accountId: FAKE_ACCOUNT,
+      tokenFile,
+      mode: { kind: "workers-dev" },
+      defaultModel: "mock/default",
+      stateDir: join(tmp, "state"),
+      noD1: false,
+      smoke: false,
+      dryRun: false,
+      yes: true,
+    };
+    return { tmp, fakeRepo, opts, cleanup: () => rmSync(tmp, { recursive: true, force: true }) };
+  }
+
+  it("refuses camelAI accounts by Worker script or zone name before creating anything (no override)", async () => {
+    for (const signal of [{ scripts: ["camelrun-v2-prod"] }, { scripts: ["chiridion-app-staging"] }, { zones: ["qaml.ai"] }, { zones: ["camelai.dev"] }]) {
+      const mock = makeMockRunner(signal);
+      await assert.rejects(
+        runPreflight(mock.runner, FAKE_ACCOUNT, "t", { noD1: false, mode: { kind: "workers-dev" }, instance: "acme" }),
+        /looks like a camelAI account/,
+        JSON.stringify(signal),
+      );
+      assert.equal(mock.fetchCalls.some((c) => c.method !== "GET"), false);
+    }
+    // Same refusal through runDeploy, even with every override flag.
+    const env = freshEnv("byo-camel-");
+    try {
+      const mock = makeMockRunner({ scripts: ["camelrun-v2-ingress"] });
+      await assert.rejects(
+        runDeploy({ ...env.opts, resetSecrets: true, newOperator: true }, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
+        /looks like a camelAI account \(Worker script camelrun-v2-ingress\)/,
+      );
+      assert.equal(mock.fetchCalls.some((c) => c.method !== "GET"), false);
+      assert.equal(mock.execCalls.filter((c) => c.cmd !== "docker").length, 0);
+    } finally {
+      env.cleanup();
+    }
+    // A token that cannot list zones skips the zone part with a note; the script check still ran.
+    const noZones = makeMockRunner({ zonesForbidden: true });
+    const pf = await runPreflight(noZones.runner, FAKE_ACCOUNT, "t", { noD1: false, mode: { kind: "workers-dev" }, instance: "acme" });
+    assert.deepEqual(pf.missingPermissions, []);
+    assert.ok(pf.warnings.some((w) => /skipped the camelAI-zone check/.test(w)));
+    const zoneUrls = noZones.fetchCalls.filter((c) => c.url.includes("/zones?")).map((c) => new URL(c.url).searchParams.get("name"));
+    assert.deepEqual(zoneUrls.sort(), ["camelai.com", "camelai.dev", "qaml.ai"]);
+  });
+
+  it("refuses to mint new secrets when <instance>-api exists but secrets.json is missing; --reset-secrets overrides with a warning", async () => {
+    const env = freshEnv("byo-secretguard-");
+    try {
+      const mock = makeMockRunner({ scripts: ["acme-api"] });
+      const secretsPath = join(env.opts.stateDir, "secrets.json");
+      await assert.rejects(
+        runDeploy(env.opts, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
+        (err: Error) => err.message.includes("Existing instance found") && err.message.includes(secretsPath) && err.message.includes("--reset-secrets"),
+      );
+      assert.equal(existsSync(secretsPath), false, "no secrets generated");
+      assert.equal(mock.fetchCalls.some((c) => c.method === "POST"), false, "nothing created");
+      assert.equal(mock.execCalls.filter((c) => c.cmd !== "docker").length, 0, "nothing deployed");
+
+      // An incomplete secrets.json (VAULT_SECRET lost) is refused too, naming the missing key.
+      writeFileSync(secretsPath, JSON.stringify({ ADMIN_SECRET: "a", CONSOLE_SESSION_SECRET: "c", TOOL_IDENTITY_PRIVATE_JWK: "{}" }));
+      await assert.rejects(
+        runDeploy(env.opts, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
+        /lacks VAULT_SECRET/,
+      );
+      rmSync(secretsPath);
+
+      const logs: string[] = [];
+      const res = await runDeploy({ ...env.opts, resetSecrets: true }, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: (l) => logs.push(l) });
+      assert.equal(res.ok, true);
+      assert.ok(logs.some((l) => l.startsWith("WARNING: --reset-secrets") && /sealed tenant secret .* unreadable/.test(l)));
+      assert.ok(existsSync(secretsPath));
+
+      // With complete secrets.json, an existing API Worker is a normal upgrade (no flag needed).
+      const again = await runDeploy(env.opts, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} });
+      assert.equal(again.ok, true);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("reads every page of Queues, looks up R2/D1 by name, and treats 'already exists' on create as reuse", async () => {
+    const queues = Array.from({ length: 7 }, (_, i) => `other-q-${i}`).concat(["acme-events"]);
+    const mock = makeMockRunner({ queues, queuePageSize: 3, r2: ["acme-media", "zzz-other"], d1: [{ name: "acme-ops", uuid: "d1-existing-uuid" }] });
+    const pf = await runPreflight(mock.runner, FAKE_ACCOUNT, "t", { noD1: false, mode: { kind: "workers-dev" }, instance: "acme" });
+    assert.ok(pf.existing.queues.includes("acme-events"), "found on page 3");
+    assert.equal(mock.fetchCalls.filter((c) => new URL(c.url).pathname.endsWith("/queues")).length, 3);
+    assert.deepEqual(pf.existing.r2Buckets, ["acme-media"]);
+    assert.ok(mock.fetchCalls.some((c) => c.url.includes("/r2/buckets?name_contains=acme-")));
+    assert.deepEqual(pf.existing.d1Databases, [{ name: "acme-ops", uuid: "d1-existing-uuid" }]);
+    assert.ok(mock.fetchCalls.some((c) => c.url.includes("/d1/database?name=acme-ops")));
+
+    // Listings that miss existing resources: the creates answer "already exists" and the run reuses them.
+    const env = freshEnv("byo-exists-");
+    try {
+      const stale = makeMockRunner({
+        r2: ["acme-media", "acme-camelfs"],
+        queues: ["acme-events", "acme-events-dlq"],
+        d1: [{ name: "acme-ops", uuid: "d1-existing-uuid" }],
+        staleFirstListing: true,
+      });
+      const res = await runDeploy(env.opts, { runner: stale.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} });
+      assert.equal(res.ok, true);
+      const detail = res.steps.find((s) => s.name === "provision-resources")!.detail;
+      assert.match(detail, /reused .*r2:acme-media.*r2:acme-camelfs.*queue:acme-events.*d1:acme-ops/);
+      assert.doesNotMatch(detail, /created/);
+      const workerCfg = JSON.parse(readFileSync(join(env.opts.stateDir, "configs/worker.json"), "utf8")) as { d1_databases: Array<{ database_id: string }> };
+      assert.equal(workerCfg.d1_databases[0]!.database_id, "d1-existing-uuid", "D1 uuid captured by name lookup");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("bootstraps the operator via /ops/v2 in both modes, refuses a second operator tenant, and saves the raw response first", async () => {
+    for (const mode of [{ kind: "workers-dev" as const }, { kind: "domain" as const, domain: "run.acme.example", zone: "acme.example" }]) {
+      const env = freshEnv("byo-op-");
+      try {
+        const mock = makeMockRunner();
+        const res = await runDeploy({ ...env.opts, mode }, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} });
+        assert.equal(res.ok, true);
+        const posts = mock.fetchCalls.filter((c) => c.method === "POST" && c.url.includes("tenants")).map((c) => new URL(c.url).pathname);
+        assert.deepEqual(posts, ["/ops/v2/tenants"], mode.kind);
+        const ingressCfg = JSON.parse(readFileSync(join(env.opts.stateDir, "configs/worker.json"), "utf8")) as Record<string, unknown>;
+        assert.equal(ingressCfg.routes, undefined, "API Worker has no public route");
+      } finally {
+        env.cleanup();
+      }
+    }
+
+    const env = freshEnv("byo-op2-");
+    try {
+      const mock = makeMockRunner({ tenants: [{ tenantId: "tnt_old", name: "operator" }] });
+      await assert.rejects(
+        runDeploy(env.opts, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
+        (err: Error) => err.message.includes("operator tenant already exists (tnt_old)") && err.message.includes("--new-operator") && err.message.includes("POST /v2/tokens"),
+      );
+      assert.equal(mock.fetchCalls.some((c) => c.method === "POST" && c.url.endsWith("/ops/v2/tenants")), false, "no second operator minted");
+
+      const ok = await runDeploy({ ...env.opts, newOperator: true }, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} });
+      assert.equal(ok.ok, true);
+      assert.equal(mock.fetchCalls.filter((c) => c.method === "POST" && c.url.endsWith("/ops/v2/tenants")).length, 1);
+    } finally {
+      env.cleanup();
+    }
+
+    const bad = freshEnv("byo-op3-");
+    try {
+      const mock = makeMockRunner({ tenantBody: "{\"apiKey\":\"cr_live_x.truncated" });
+      await assert.rejects(
+        runDeploy(bad.opts, { runner: mock.runner, repoRoot: bad.fakeRepo, baseEnv: {}, log: () => {} }),
+        /not JSON; it was saved as-is/,
+      );
+      const operatorPath = join(bad.opts.stateDir, "operator.json");
+      assert.equal(readFileSync(operatorPath, "utf8"), "{\"apiKey\":\"cr_live_x.truncated");
+      assert.equal(statSync(operatorPath).mode & 0o777, 0o600);
+    } finally {
+      bad.cleanup();
+    }
+  });
+
+  it("builds the console without any CLOUDFLARE_* / CF_* variable", async () => {
+    const env = freshEnv("byo-console-");
+    try {
+      rmSync(join(env.fakeRepo, "console/dist/index.html"));
+      mkdirSync(join(env.fakeRepo, "node_modules"));
+      const mock = makeMockRunner();
+      await runDeploy(env.opts, {
+        runner: mock.runner,
+        repoRoot: env.fakeRepo,
+        baseEnv: { PATH: "/usr/bin", CLOUDFLARE_API_TOKEN: "ambient", CLOUDFLARE_ACCOUNT_ID: PROD_ACCOUNT, CF_API_KEY: "k" },
+        log: () => {},
+      });
+      const build = mock.execCalls.find((c) => c.cmd === "npm" && c.args.join(" ") === "run build:console");
+      assert.ok(build, "console build ran");
+      assert.deepEqual(Object.keys(build.env).filter((k) => k.startsWith("CLOUDFLARE_") || k.startsWith("CF_")), []);
+      assert.equal(build.env.PATH, "/usr/bin");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("claims the account-wide workers.dev subdomain only with --workers-dev-subdomain", async () => {
+    const calls: string[] = [];
+    const runner: Runner = {
+      exec() {
+        throw new Error("unused");
+      },
+      async fetch(url, init) {
+        calls.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
+        if ((init?.method ?? "GET") === "GET") return Response.json({ success: false, errors: [{ code: 10007, message: "not found" }] }, { status: 404 });
+        return Response.json({ success: true, result: { subdomain: "claimed" } });
+      },
+    };
+    await assert.rejects(resolveWorkersDevSubdomain(runner, FAKE_ACCOUNT, "t"), /no workers\.dev subdomain yet/);
+    assert.equal(calls.some((c) => c.startsWith("PUT")), false, "never claimed without the flag");
+    assert.equal(await resolveWorkersDevSubdomain(runner, FAKE_ACCOUNT, "t", "claimed"), "claimed");
+    assert.ok(calls.includes(`PUT /client/v4/accounts/${FAKE_ACCOUNT}/workers/subdomain`));
+    assert.match(accountWideChangeText({ kind: "workers-dev", subdomain: "myorg" }), /^ACCOUNT-WIDE: .*myorg\.workers\.dev/);
+    assert.match(accountWideChangeText({ kind: "workers-dev" }), /^none/);
+    assert.equal(accountWideChangeText({ kind: "domain", domain: "a.example", zone: "example" }), "none");
+  });
+
   it("--dry-run calls nothing, writes nothing, and prints the complete plan for both modes", async () => {
     const tmp = makeTempDir("byo-dry-");
     const tokenFile = join(tmp, "cf.token");
@@ -572,7 +851,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
 
     try {
       for (const mode of [
-        { kind: "workers-dev" as const },
+        { kind: "workers-dev" as const, subdomain: "myorg" },
         { kind: "domain" as const, domain: "run.example.org", zone: "example.org" },
       ]) {
         const lines: string[] = [];
@@ -598,6 +877,15 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
         assert.match(out, /DRY RUN/);
         assert.match(out, /check-worker-config=ok/);
         assert.match(out, /Smoke test/);
+        if (mode.kind === "workers-dev") assert.match(out, /ACCOUNT-WIDE: .*"myorg\.workers\.dev"/);
+        else assert.doesNotMatch(out, /ACCOUNT-WIDE/);
+        assert.match(out, /no routes — reached only via the ingress V2 binding/);
+        assert.doesNotMatch(out, /routes=.*\/v2\*/);
+        assert.match(out, /POST https:\/\/\S+\/ops\/v2\/tenants/);
+        assert.match(out, /tenant named "operator"/);
+        assert.match(out, /Refuse camelAI accounts/);
+        assert.match(out, /--reset-secrets/);
+        assert.match(out, /Account-wide changes/);
         assert.equal(out.includes("cfat_dry_run_secret_token"), false);
         assert.equal(out.includes("sk-openai-dry-run-secret"), false);
       }
@@ -616,6 +904,10 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
       assert.equal(parsed.smoke, true);
       assert.equal(parsed.dryRun, true);
       assert.equal(parsed.workersDev, true);
+      const flagged = parseCliArgs(["--reset-secrets", "--new-operator"]);
+      assert.equal(flagged.resetSecrets, true);
+      assert.equal(flagged.newOperator, true);
+      assert.equal(parseCliArgs([]).resetSecrets, false);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

@@ -11,7 +11,7 @@ import { sha256Hex } from "../shared/sha256.ts";
 export interface Env extends ConsoleEnv, OpsEnv, ScanLoginMcpEnv, PublicHostsEnv {
   V2: { fetch(request: Request): Promise<Response> };
   AGENT_OPENAI_APPS_CHALLENGE?: string;
-  /** Optional redirect target for `GET /` (default: `/console/` when `ASSETS` is bound, else `https://camelai.com/run`). */
+  /** Optional redirect target for `GET /` (default: `https://camelai.com/run`; `npm run byo:deploy` sets `/console/`). */
   INGRESS_ROOT_REDIRECT_URL?: string;
   /** Optional redirect target for `GET /docs` and `/docs/*` (default: `https://camelai.com/docs/camelrun/overview`). */
   INGRESS_DOCS_REDIRECT_URL?: string;

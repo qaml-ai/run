@@ -159,14 +159,20 @@ export function checkWorkerConfig(deployed: string, present: Iterable<DeployedNa
   return result;
 }
 
-/** The production Worker's missing required and pending names, for `GET /v2/health/deep`. */
+/**
+ * The production Worker's missing required and pending names, for `GET /v2/health/deep`. A deployment that is not
+ * camelAI production (`DEPLOYMENT_KIND=self_host`, set by `npm run byo:deploy`) counts only the names every deployment
+ * needs (settings.json `required: "required"` that production also requires), and nothing pending.
+ */
 export function missingWorkerConfig(env: object): { required: string[]; optional: string[] } {
   const required: string[] = [];
   const optional: string[] = [];
   const values = env as Record<string, unknown>;
+  const selfHost = typeof values.DEPLOYMENT_KIND === "string" && values.DEPLOYMENT_KIND.trim() === "self_host";
   for (const s of workerSettings("api")) {
     const need = s.production?.api;
     if (!need?.required && !need?.pending) continue;
+    if (selfHost && !(need.required && s.required === "required")) continue;
     if (isSet(values[s.name])) continue;
     (need.required ? required : optional).push(s.name);
   }

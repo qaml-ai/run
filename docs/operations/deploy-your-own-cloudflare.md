@@ -17,6 +17,11 @@ It runs preflight permission checks first, creates only missing resources prefix
 anything, ignores unrelated Workers/buckets/zones), generates secrets once, deploys all five Workers in order, and
 bootstraps the operator tenant.
 
+It refuses camelAI's own Cloudflare accounts, with no override: the production account ID, and any account with a
+Worker script named `camelrun-v2-prod`, `camelrun-v2-ingress`, `camelrun-v2-prod-tenant`, `camelrun-v2-prod-camelfs`,
+`chiridion-app` or `chiridion-app-staging`, or a zone named `camelai.com`, `camelai.dev` or `qaml.ai`. The zone part
+needs **Zone: Read**; without it, preflight skips that part and says so.
+
 **Prerequisites:**
 
 - Cloudflare **Workers Paid** account with **R2** enabled once in the dashboard.
@@ -40,12 +45,20 @@ npm run byo:deploy -- \
   --smoke
 ```
 
-Only the ingress Worker is public (`<instance>-ingress.<subdomain>.workers.dev`, `workers_dev: true`); the API Worker
-and helper Workers stay private (`workers_dev: false`, no routes) and receive traffic through the ingress `V2` service
-binding. Any unlisted `*.workers.dev` hostname is refused with `403 host_not_allowed`. Because the ingress strips
-`X-Admin-Key` on `/v2/*`, the installer enables `OPS_ADMIN_KEY_DOOR=on` on the rendered ingress config so admin calls
-without Cloudflare Access go to `/ops/v2/*` (for example `POST /ops/v2/tenants` and `POST /ops/v2/billing/credits`).
-Once Cloudflare Access (`AGENT_ADMIN_ACCESS_TEAM` / `AGENT_ADMIN_ACCESS_AUD`) is configured, Access always wins.
+Only the ingress Worker is public (`<instance>-ingress.<subdomain>.workers.dev`, `workers_dev: true`). The account must
+already have a workers.dev subdomain. `--workers-dev-subdomain <name>` claims one when it has none. That is an
+**account-wide** change (every Worker in the account shares the subdomain), so it only happens with that flag, and the
+dry-run plan and confirm prompt list it.
+
+In both modes the API Worker and helper Workers stay private (`workers_dev: false`, no routes; security review R1)
+and get traffic only through the ingress `V2` service binding, so the ingress's header stripping always applies.
+Any unlisted `*.workers.dev` hostname is refused with `403 host_not_allowed`. Because the ingress strips
+`X-Admin-Key` on `/v2/*`, the installer enables `OPS_ADMIN_KEY_DOOR=on` on the rendered ingress config. Admin calls
+without Cloudflare Access then go to `/ops/v2/*` (for example `POST /ops/v2/tenants`, which the installer uses to
+create the operator tenant in both modes, and `POST /ops/v2/billing/credits`). Once Cloudflare Access
+(`AGENT_ADMIN_ACCESS_TEAM` / `AGENT_ADMIN_ACCESS_AUD`) is configured, Access always wins. The installer also sets
+`INGRESS_ROOT_REDIRECT_URL=/console/` (so `GET /` opens your console) and `DEPLOYMENT_KIND=self_host` on the API Worker
+(so `GET /v2/health/deep` checks only settings every deployment needs, not camelAI production's list).
 
 **Option 2 — custom domain on a Cloudflare zone:**
 
@@ -70,7 +83,9 @@ npm run byo:deploy -- \
 **State and upgrades:**
 
 - State lives in `~/.camelrun-deploy/<instance>/` (override with `--state-dir`), mode `0700`: `secrets.json` (mode `0600`), `operator.json` (mode `0600`), rendered Wrangler `configs/`, and `last-run.json` (step timings, health, and smoke status; never secret values).
-- **Re-running the same command upgrades in place**: it reuses existing secrets (never regenerates `VAULT_SECRET`), re-renders configs from the current `wrangler.example.jsonc` templates so new bindings and migrations flow through, skips creating existing resources, redeploys every Worker, and keeps `operator.json`.
+- **Re-running the same command upgrades in place**: it reuses existing secrets (never regenerates `VAULT_SECRET`), re-renders configs from the current `wrangler.example.jsonc` templates so new bindings and migrations flow through, skips creating existing resources, redeploys every Worker, and keeps `operator.json`. R2 buckets and the D1 database are looked up by name and Queues read every page, so a large account never hides an existing resource; a create that answers "already exists" reuses it.
+- **Keep `secrets.json` safe.** If `<instance>-api` already exists in the account but `secrets.json` is missing or incomplete (another machine, a lost or different `--state-dir`), the installer stops and names the path to restore. New secrets would make every sealed tenant secret (provider keys and other vault data) unreadable and end existing console sessions. If that data is already lost, `--reset-secrets` generates new secrets anyway and warns.
+- **Keep `operator.json` safe.** It is the only copy of the operator API key: the installer writes the raw response there (mode `0600`) before parsing it. If `operator.json` is missing but a tenant named `operator` exists, the installer stops instead of minting a second one. Restore the file, or mint a new key for that tenant with `POST /v2/tokens` using a key it still has (or from the console), or pass `--new-operator` to create another operator tenant.
 
 The rest of this page is the manual step-by-step guide and complete settings reference.
 
@@ -439,6 +454,7 @@ All in the example configs; you only change resource names.
 | `CAMELFS_URL` | `http://127.0.0.1:8790` | An external camelfsd, with `CAMELFS_BACKEND=http` (self-hosting) |
 | `AGENTCORE_COMPAT_ENABLED` | on | `false`, `0`, `off` or `no` answers 404 on the AgentCore routes |
 | `V1_MIGRATION` | `off` | camelAI's own v1 account claims (`claim`). Leave it `off` |
+| `DEPLOYMENT_KIND` | unset | `self_host`: this deployment is not camelAI production, so `GET /v2/health/deep` reports only settings every deployment needs (`ADMIN_SECRET`, `VAULT_SECRET`, `CAMELFS_BACKEND`, `DURABLE_TASK_ENGINE`) as missing, not camelAI's Azure, ElevenLabs, Turnstile and other keys. The `byo:deploy` installer sets it; set it on a manual deploy too |
 
 ### Model provider keys
 
@@ -600,7 +616,7 @@ Ingress settings. Password sign-in needs only `ADMIN_SECRET` and `CONSOLE_SESSIO
 | `OPS_ALLOWED_GITHUB` | var | GitHub logins allowed into `/ops` |
 | `AGENT_ADMIN_ACCESS_TEAM`, `AGENT_ADMIN_ACCESS_AUD` | var | Cloudflare Access in front of `/ops`: `https://<team>.cloudflareaccess.com` and the Access application's AUD tag |
 | `AGENT_OPENAI_APPS_CHALLENGE` | var | camelAI's OpenAI Apps domain verification. Leave it unset |
-| `INGRESS_ROOT_REDIRECT_URL` | var | Optional redirect target for `GET /` on the ingress (absolute `http(s)` URL or root-relative path; defaults to `/console/` when `ASSETS` is bound, else `https://camelai.com/run`) |
+| `INGRESS_ROOT_REDIRECT_URL` | var | Optional redirect target for `GET /` on the ingress (absolute `http(s)` URL or root-relative path; default `https://camelai.com/run`). The `byo:deploy` installer sets `/console/`; set the same on a manual deploy to open your console |
 | `INGRESS_DOCS_REDIRECT_URL` | var | Optional redirect target for `GET /docs` and `/docs/*` (and the `docs` field in 404 JSON; defaults to `https://camelai.com/docs/camelrun/overview`) |
 | `OPS_ADMIN_KEY_DOOR` | var | Explicit self-host opt-in (`on`, default `off`): allows `X-Admin-Key` on `/ops/v2/*` (without `X-Internal-Ops-Door`) only when Cloudflare Access is unset. Ignored whenever `AGENT_ADMIN_ACCESS_TEAM` or `AGENT_ADMIN_ACCESS_AUD` is configured. Never set in production |
 
