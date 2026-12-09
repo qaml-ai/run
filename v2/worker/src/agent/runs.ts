@@ -32,7 +32,7 @@ import { PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist, watchRunForParent } from "./delegation.ts";
 import { broadcastEphemeralEvent } from "./events.ts";
 import { assertNotForkSeeding, sealStoredHeaders } from "./storage.ts";
-import { prepareGitHubRepos, readMemoryMounts } from "./workspace.ts";
+import { readMemoryMounts } from "./workspace.ts";
 
 export const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
@@ -1143,9 +1143,6 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
         hints = undefined;
       }
     }
-
-    // Native `githubRepos`: cloned before the turn (agent/workspace.ts); failures are run warnings.
-    if (cfg.githubRepos?.length) await prepareGitHubRepos(t, runId);
 
     const files: Array<{ lineage: string; file: RunFile }> = [];
     for (const id of [runId, ...batchedFollowerIds]) {

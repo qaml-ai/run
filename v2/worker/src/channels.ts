@@ -13,6 +13,7 @@ import { getAdapter, isAdapterId, type AdapterId } from "./channels/registry.ts"
 import { processHttpInbound } from "./channels/http-inbound.ts";
 import { sharedBeyondOwner } from "./channels/channel-do-pure.ts";
 import { extractApiError } from "./types.ts";
+import { refuseGitHubRepos } from "./lib/github-repos.ts";
 import { DEFAULT_LIMITS, EMAIL_DEFAULT_LIMITS, type ChannelAccess, type ChannelLimits, type ChannelRuntimeConfig } from "./channels/types.ts";
 
 export type { ChannelView };
@@ -130,6 +131,7 @@ function stringList(value: unknown, field: string): string[] {
 }
 
 function withNormalizedLanguage(agentConfig: AgentUpsertInput | undefined): AgentUpsertInput | undefined {
+  refuseGitHubRepos(agentConfig, "a channel's agentConfig");
   return agentConfig?.language !== undefined
     ? { ...agentConfig, language: languageInput(agentConfig.language) }
     : agentConfig;
@@ -603,6 +605,7 @@ export async function updateChannelRecord(
       if (input[field] != null && typeof input[field] !== "string") throw new ApiError(400, "invalid_request", `${field} must be a string`);
     }
   }
+  refuseGitHubRepos(input.agentConfig, "a channel's agentConfig");
   const save = async (adapterRecord?: ChannelAdapterRecord) => {
     const channel = adapterRecord || env.CHANNEL_DO ? getChannelStub(env, channelId) : undefined;
     if (secret !== undefined) {

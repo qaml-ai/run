@@ -297,6 +297,11 @@ describe("Managed Agents github_repository resources with the official Anthropic
     assert.equal(bad.status, 400);
     assert.match(await bad.text(), /githubRepos\[0\]\.url/);
 
+    // Definitions cannot seal a token: refused.
+    const def = await fetch(`${workerUrl}/v2/definitions/with-repo`, { method: "PUT", headers: h, body: JSON.stringify({ model: "mock/echo", githubRepos: [{ url: "https://github.com/org/app", token: GH_TOKEN }] }) });
+    assert.equal(def.status, 400);
+    noSecret("definition refusal", await def.text());
+
     const created = await put("native-coder", { model: "mock/echo", builtins: ["bash"], instructions: "Fix bugs.", githubRepos: [{ url: "https://github.com/org/app", token: GH_TOKEN }] });
     assert.ok(created.ok, await created.clone().text());
     noSecret("native upsert", await created.text());
@@ -324,6 +329,17 @@ describe("Managed Agents github_repository resources with the official Anthropic
     });
     noSecret("run events", warning);
     assert.match(warning, /repository_clone_error/);
+
+    // A fork does not share the source's sealed tokens.
+    const fork = await fetch(`${workerUrl}/v2/agents/native-coder/fork`, { method: "POST", headers: h, body: JSON.stringify({ key: "native-coder-fork" }) });
+    if (fork.ok) {
+      const f = await get("native-coder-fork");
+      noSecret("fork", f.text);
+      assert.equal(f.body.githubRepos, undefined);
+      assert.equal((f.body.egressSecrets ?? []).filter((x) => x.kind === "github").length, 0);
+    } else {
+      assert.fail(`fork failed: ${fork.status} ${await fork.text()}`);
+    }
 
     // Detached: the binding leaves the sandbox.
     assert.ok((await put("native-coder", { githubRepos: null })).ok);

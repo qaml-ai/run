@@ -364,8 +364,14 @@ export async function forkAgent(t: Agent, body?: {
   });
 
   // Header values travel opened (the child may still run code from before sealing) and the child seals its own.
+  // GitHub repos are not carried over: their sealed tokens belong to the source agent (one owner per token row). The
+  // fork's workspace keeps the clones; attaching them again (`githubRepos`) gives the fork tokens of its own.
+  const { githubRepos: sourceRepos, ...sourceRest } = await configForRpc(t, sourceCfg);
+  const repoIds = new Set((sourceRepos ?? []).map((r) => r.id));
+  const forkSecrets = (sourceRest.egressSecrets ?? []).filter((b) => !(b.kind === "github" && repoIds.has(b.credentialId)));
   const forkedConfig: AgentConfig = {
-    ...(await configForRpc(t, sourceCfg)),
+    ...sourceRest,
+    ...(sourceRest.egressSecrets ? { egressSecrets: forkSecrets.length ? forkSecrets : undefined } : {}),
     model,
     id: newAgentId,
     key: newKey,

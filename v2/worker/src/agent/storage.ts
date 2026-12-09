@@ -7,7 +7,7 @@ import { broadcastEphemeralEvent, dispatchWebSocketTool, findSocketForTool } fro
 import { runAgentDreamNow } from "./dreams.ts";
 import { failRunsForCrashLoop, scheduleKeepResident, startAlarmJobs } from "./maintenance.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, materializeRunRecordOrNull, notifyRunWaiters, waitForRunSettlement } from "./runs.ts";
-import { applyMemoryMountMutation, readMemoryMounts } from "./workspace.ts";
+import { applyMemoryMountMutation, prepareGitHubRepos, readMemoryMounts } from "./workspace.ts";
 import { resumeInterruptedWorkflows } from "./workflows.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
@@ -65,6 +65,7 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       readConfigOrNull: () => t.readConfigOrNull(),
       isDestroying: () => t.destroying,
       ensureAgentRepository: () => t.ensureAgentRepository(),
+      prepareGitHubRepos: (runId) => prepareGitHubRepos(t, runId),
       ensureAgentLineage: () => t.ensureAgentLineage(),
       onMemoryToolMutation: (mutation) => applyMemoryMountMutation(t, mutation),
       runAgentDreamNow: () => runAgentDreamNow(t),

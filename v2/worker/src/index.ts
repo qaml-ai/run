@@ -52,7 +52,7 @@ import { normalizeVmIdleTimeout } from "./lib/vm-idle.ts";
 import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import { egressSecretsKey, type EgressSecretBinding } from "./lib/egress-secrets.ts";
-import { normalizeGitHubReposInput } from "./lib/github-repos.ts";
+import { normalizeGitHubReposInput, refuseGitHubRepos } from "./lib/github-repos.ts";
 import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
 import { normalizeRunVerify, type RunVerifySpec } from "./lib/run-verify.ts";
 import { normalizeSandboxEnvironment, sandboxBuildSpec } from "./lib/sandbox-env.ts";
@@ -847,6 +847,7 @@ app.put("/v2/definitions/:slug", tenantRoute("*", { allowAdmin: true }, async (c
   const createOnly = createOnlyRequested(c.req.raw);
   const slug = c.req.param("slug")!;
   const config = (await c.req.json()) as AgentUpsertInput;
+  refuseGitHubRepos(config, "definitions");
   const normalizeField = <K extends keyof AgentUpsertInput>(key: K, fn: (val: never) => AgentUpsertInput[K] | null | undefined) => {
     if (config[key] === undefined) return;
     const normalized = fn(config[key] as never);
@@ -1370,6 +1371,26 @@ function assertValidToolIdentity(identity: AgentUpsertInput["toolIdentity"]) {
   }
 }
 
+function withoutGitHubRepos(input: AgentUpsertInput): AgentUpsertInput {
+  if (input.githubRepos === undefined) return input;
+  const { githubRepos: _repos, ...rest } = input;
+  return rest;
+}
+
+/** `AgentDO.githubReposVersion` answers 1 from the code that knows `githubRepos`; older code has no such method. */
+async function assertAgentSupportsGitHubRepos(stub: ReturnType<typeof getAgentStub>): Promise<void> {
+  let v: number | null = null;
+  try {
+    v = await stub.githubReposVersion();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/githubReposVersion|not a function|does not exist|no such method/i.test(msg)) throw err;
+  }
+  if (v !== 1) {
+    throw new ApiError(503, "github_repos_unavailable", "This agent runs code from before githubRepos (a rollout is in progress); nothing was changed. Retry shortly.");
+  }
+}
+
 /** Options for `upsertKeyedAgent`: the route's create-only flag, and what the Managed Agents facade passes (see `compat/anthropic/routes.ts`). */
 export interface UpsertKeyedAgentOptions {
   /** `If-None-Match: *`: claim a new key, or fail with `412 agent_exists` and write nothing (V2-L22). */
@@ -1515,7 +1536,8 @@ export async function upsertKeyedAgent(
     tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
     agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
     key,
-    input,
+    // GitHub tokens never cross into the TenantDO's preparation (it does not use them).
+    input: withoutGitHubRepos(input),
     defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
     candidateAgentId,
     candidateTokenHash: minted.tokenHash,
@@ -1659,6 +1681,9 @@ export async function upsertKeyedAgent(
       resolvedVerify = restoreVerifySpec(resolvedVerify, [existingVerify, defVerify]);
     }
 
+    // An agent object on code from before `githubRepos` (deferred updates during a rollout) would drop the field:
+    // refused before anything is written or any run starts.
+    if (normalizedGitHubRepos !== undefined) await assertAgentSupportsGitHubRepos(agentStub);
     initResult = await agentStub.initAgent(
       {
         id: prep.agentId,
@@ -1753,7 +1778,8 @@ export async function upsertKeyedAgent(
         : undefined,
     );
   } catch (err) {
-    await cleanupClaim(Boolean(opts.createOnly) || extractApiError(err)?.code === "redacted_value_unmatched");
+    const code = extractApiError(err)?.code;
+    await cleanupClaim(Boolean(opts.createOnly) || code === "redacted_value_unmatched" || code === "github_repos_unavailable");
     throw err;
   }
   opts.mark?.("init");
@@ -1763,11 +1789,6 @@ export async function upsertKeyedAgent(
   if (opts.egressSecrets !== undefined && egressSecretsKey(opts.egressSecrets) !== egressSecretsKey(initResult.config.egressSecrets)) {
     await cleanupClaim(true);
     throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the session's sandbox credentials (a rollout is in progress); retry shortly");
-  }
-  // An agent object on code from before `githubRepos` (deferred updates during a rollout) drops the field: refused,
-  // never answered as attached.
-  if (normalizedGitHubRepos?.length && !initResult.config.githubRepos?.length) {
-    throw new ApiError(503, "github_repos_unavailable", "This agent runs code from before githubRepos (a rollout is in progress); the repositories were not attached. Retry shortly.");
   }
   if (!opts.compatPut && (normalizedHistoryStores !== undefined || (prep.created && defCfg?.historyStores !== undefined))) {
     const hCtx = { env, tenantId: initResult.config.tenantId, tenant: tenantStub };

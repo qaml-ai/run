@@ -53,6 +53,8 @@ export interface PiAgentHost {
   /** A channel turn's origin, stored with the run (absent for every other run). */
   runOrigin?(runId: string): Record<string, unknown> | undefined;
   isDestroying(): boolean;
+  /** Native `githubRepos`: clones what is not cloned yet, after `run_started` (agent/workspace.ts). */
+  prepareGitHubRepos?(runId: string): Promise<void>;
   ensureAgentRepository(): Promise<{ repoId: string; lineage: string; branch: string }>;
   /**
    * The lineage and branch the workspace VM boots on, without waiting for the repository record (a new agent's own

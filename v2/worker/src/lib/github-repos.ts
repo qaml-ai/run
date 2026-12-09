@@ -102,7 +102,7 @@ export function parseGitHubRepo(
   if (typeof raw.url !== "string" || raw.url.length < 1 || raw.url.length > 2048) throw invalid(`${f.url}: must be a string of 1-2048 characters`);
   const m = URL_RE.exec(raw.url);
   if (!m || m[2]!.endsWith(".git") || m[2] === "." || m[2] === "..") {
-    throw invalid(`${f.url}: must be a GitHub repository URL of the form https://github.com/<owner>/<repo>, without a .git suffix (got '${raw.url.slice(0, 200)}')`);
+    throw invalid(`${f.url}: must be a GitHub repository URL of the form https://github.com/<owner>/<repo>, without a .git suffix (got '${raw.url.includes("@") ? "[a URL with credentials, not shown]" : raw.url.slice(0, 200)}')`);
   }
   const repo = m[2]!;
   let token: string | null = null;
@@ -168,20 +168,23 @@ export function assertDistinctMounts(paths: string[], field = V2_FIELDS.mountPat
 }
 
 /** Why the sandbox under `network` cannot reach github.com, or undefined when it can. */
-export function githubUnreachable(network: NetworkPolicy | null | undefined, subject = "The session's environment networking"): string | undefined {
+export function githubUnreachable(network: NetworkPolicy | null | undefined, native = false): string | undefined {
   if (!network) return undefined;
-  const ok = isDenylist(network) ? hostAllowed("github.com", network) : hostMatches("github.com", sandboxAllowedHosts(network));
-  return ok
-    ? undefined
-    : `${subject} does not let the sandbox reach github.com (add it to allowed_hosts), so the repository was not cloned`;
+  const deny = isDenylist(network);
+  const ok = deny ? hostAllowed("github.com", network) : hostMatches("github.com", sandboxAllowedHosts(network));
+  if (ok) return undefined;
+  return native
+    ? `The agent's network policy does not let the sandbox reach github.com (${deny ? "remove it from network.blockedHosts" : "add it to network.allowedHosts"}), so the repository was not cloned`
+    : "The session's environment networking does not let the sandbox reach github.com (add it to allowed_hosts), so the repository was not cloned";
 }
 
 /** A new repo id (`sesrsc_` and 24 random characters). */
 export function newGitHubRepoId(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(18));
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return GITHUB_REPO_ID_PREFIX + btoa(bin).replace(/[^A-Za-z0-9]/g, "").slice(0, 24).padEnd(24, "0");
+  const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  let out = "";
+  // 248 = 4 * 62: rejection sampling keeps every character uniform.
+  while (out.length < 24) for (const b of crypto.getRandomValues(new Uint8Array(32))) if (b < 248 && out.length < 24) out += alphabet[b % 62];
+  return GITHUB_REPO_ID_PREFIX + out;
 }
 
 /** The sandbox variable of a repo's placeholder. */
@@ -259,7 +262,14 @@ export function cloneScript(m: GitHubMount): string {
     "export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never",
     `dest=${shq(m.mountPath)}`,
     `helper=${shq(helper)}`,
-    `if [ -d "$dest/.git" ]; then echo "already cloned at $dest"; exit 0; fi`,
+    // A clone already there (the workspace keeps it; a repo attached again, or a fork's) is reused only if it is this
+    // repository, and its credential helper is pointed at this attachment's variable.
+    `if [ -d "$dest/.git" ]; then`,
+    `  have="$(git -C "$dest" config --get remote.origin.url 2>/dev/null)"`,
+    `  if [ "$have" != ${shq(`${m.url}.git`)} ] && [ "$have" != ${shq(m.url)} ]; then echo "$dest already holds another repository" >&2; exit ${EXIT_NOT_EMPTY}; fi`,
+    `  git -C "$dest" config --local credential.helper '' && git -C "$dest" config --local credential.https://github.com.helper "$helper" || exit ${EXIT_CLONE}`,
+    `  echo "already cloned at $dest"; exit 0`,
+    "fi",
     `if [ -e "$dest" ] && [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then echo "$dest already exists and is not empty" >&2; exit ${EXIT_NOT_EMPTY}; fi`,
     `mkdir -p "$(dirname "$dest")" || exit ${EXIT_CLONE}`,
     `${clone} || { rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
@@ -342,6 +352,9 @@ export interface AgentGitHubRepoInput {
   checkout?: Checkout | null;
 }
 
+/** A validated `githubRepos` entry: `keepToken` when the request left `token` out. */
+export type AgentGitHubRepoUpsert = GitHubRepoInput & { keepToken?: boolean };
+
 /** One repo as an agent's config keeps it (no token, no placeholder: its binding is in `egressSecrets`). */
 export interface AgentGitHubRepo {
   /** `sesrsc_…`: the token document's id and the binding's `credentialId`. */
@@ -352,8 +365,18 @@ export interface AgentGitHubRepo {
   hasToken: boolean;
 }
 
+/**
+ * Definitions and channels store their config as given (only headers are sealed), so they cannot hold a token:
+ * `githubRepos` belongs on the agent (`PUT /v2/agents/:key`), which seals it.
+ */
+export function refuseGitHubRepos(config: { githubRepos?: unknown } | null | undefined, where: string): void {
+  if (config?.githubRepos !== undefined && config.githubRepos !== null) {
+    throw v2Invalid(`githubRepos: not supported on ${where}; set it on the agent (PUT /v2/agents/:key), which seals the token`);
+  }
+}
+
 /** Validates `githubRepos` (null or empty: none). Mount paths may not overlap. */
-export function normalizeGitHubReposInput(raw: unknown): GitHubRepoInput[] | null {
+export function normalizeGitHubReposInput(raw: unknown): AgentGitHubRepoUpsert[] | null {
   if (raw === null) return null;
   if (!Array.isArray(raw) || raw.length > MAX_GITHUB_REPOSITORIES) {
     throw v2Invalid(`githubRepos: must be an array of at most ${MAX_GITHUB_REPOSITORIES} repositories (or null)`);
@@ -362,7 +385,9 @@ export function normalizeGitHubReposInput(raw: unknown): GitHubRepoInput[] | nul
     if (!r || typeof r !== "object" || Array.isArray(r)) throw v2Invalid(`githubRepos[${i}]: must be an object`);
     const o = r as Json;
     const fields = { url: `githubRepos[${i}].url`, token: `githubRepos[${i}].token`, mountPath: `githubRepos[${i}].mountPath`, checkout: `githubRepos[${i}].checkout` };
-    return parseGitHubRepo({ url: o.url, token: o.token, mountPath: o.mountPath, checkout: o.checkout }, fields);
+    const parsed = parseGitHubRepo({ url: o.url, token: o.token, mountPath: o.mountPath, checkout: o.checkout }, fields);
+    // `token` omitted keeps the stored one; `null` clears it.
+    return { ...parsed, keepToken: o.token === undefined };
   });
   assertDistinctMounts(out.map((r) => r.mountPath), "githubRepos.mountPath");
   return out.length ? out : null;
@@ -374,7 +399,7 @@ export function normalizeGitHubReposInput(raw: unknown): GitHubRepoInput[] | nul
  * are the documents to (re)seal; `removed` the ids whose documents go once the config is written.
  */
 export function planAgentGitHubRepos(
-  incoming: GitHubRepoInput[] | null,
+  incoming: AgentGitHubRepoUpsert[] | null,
   existing: readonly AgentGitHubRepo[] | undefined,
   existingSecrets: readonly EgressSecretBinding[] | undefined,
 ): { repos: AgentGitHubRepo[]; bindings: EgressSecretBinding[]; tokens: Array<{ id: string; token: string | null }>; removed: string[] } {
@@ -386,10 +411,15 @@ export function planAgentGitHubRepos(
     const prev = existing?.find((e) => e.url === r.url && e.mountPath === r.mountPath && !kept.has(e.id));
     const prevBinding = prev && existingSecrets?.find((b) => b.kind === "github" && b.credentialId === prev.id);
     if (prev && prevBinding) {
+      // The clone is made once: a new checkout would be claimed but never checked out.
+      if (JSON.stringify(prev.checkout) !== JSON.stringify(r.checkout)) {
+        throw v2Invalid(`githubRepos: the checkout of ${r.url} at ${r.mountPath} cannot change once attached; switch branches with git in the workspace, or attach it at another mountPath`);
+      }
       kept.add(prev.id);
-      repos.push({ id: prev.id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken: r.token !== null || prev.hasToken });
+      const keep = r.token === null && r.keepToken === true;
+      repos.push({ id: prev.id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken: keep ? prev.hasToken : r.token !== null });
       bindings.push(prevBinding);
-      if (r.token !== null) tokens.push({ id: prev.id, token: r.token });
+      if (!keep) tokens.push({ id: prev.id, token: r.token });
       continue;
     }
     const id = newGitHubRepoId();
@@ -421,7 +451,7 @@ export function agentInstructionsWithRepos(instructions: string, repos: readonly
   if (!repos?.length) return instructions;
   const hints = [
     "Before your first commit, set an identity if git has none (git config user.name / user.email).",
-    "For gh, run in a repository's directory: export GH_TOKEN=\"$(printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill | sed -n 's/^password=//p')\"",
+    ...(repos.some((r) => r.hasToken) ? ["For gh, run in a repository's directory: export GH_TOKEN=\"$(printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill | sed -n 's/^password=//p')\""] : []),
   ].join("\n");
   return [instructions, `${githubNote(repos.map(agentRepoMount), "this workspace")}\n${hints}`].filter(Boolean).join("\n\n");
 }

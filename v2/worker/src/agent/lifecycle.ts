@@ -13,7 +13,7 @@ import { assertRootUsersSupported, hasWorkspacePolicy, normalizeWorkspaceAccess 
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
 import { normalizeDelegateConfig, normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
-import { NS_GITHUB_TOKEN, planAgentGitHubRepos, storeGitHubToken, withGitHubRepoBindings, type GitHubRepoInput } from "../lib/github-repos.ts";
+import { NS_GITHUB_TOKEN, planAgentGitHubRepos, storeGitHubToken, withGitHubRepoBindings, type AgentGitHubRepoUpsert } from "../lib/github-repos.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { restoreVerifySpec } from "../lib/redact.ts";
 import { syncAgentMemoryStoreRefs } from "../memory-stores.ts";
@@ -36,7 +36,7 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
   /** The facades' vault environment variables (`lib/egress-secrets.ts`); `null` removes them. */
   egressSecrets?: AgentConfig["egressSecrets"] | null;
   /** GitHub repositories, validated by the Worker (lib/github-repos.ts), tokens included; `null` detaches them all. */
-  githubRepos?: GitHubRepoInput[] | null;
+  githubRepos?: AgentGitHubRepoUpsert[] | null;
   /** `null` returns to the bare image. */
   sandbox?: AgentConfig["sandbox"] | null;
   /** `null` returns to the deployment's default instance type. */
@@ -72,16 +72,24 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
   toolIdentity?: AgentConfig["toolIdentity"] | null;
 };
 
+/** Set before this agent first seals a GitHub token: its deletion then deletes every token it owns (orphans too). */
+export const GITHUB_TOKENS_WRITTEN_KV = "github_tokens_written";
+
 /**
- * `githubRepos` of an upsert against the current config (lib/github-repos.ts `planAgentGitHubRepos`): each new or
- * changed token is sealed into the TenantDO (parent: the agent) before the config that binds it is written.
+ * The upsert's new or rotated GitHub tokens, sealed into the TenantDO (parent: the agent) once the whole config is
+ * valid and before the config that binds them is written. The seal awaits the TenantDO, so a config another call
+ * wrote meanwhile is a retryable `409 agent_busy`, and this call's new token rows are deleted again.
  */
-async function sealGitHubRepoTokens(t: Agent, tenantId: string, agentId: string, repos: GitHubRepoInput[] | null): Promise<ReturnType<typeof planAgentGitHubRepos>> {
-  const current = t.readConfigOrNull();
-  const plan = planAgentGitHubRepos(repos, current?.githubRepos, current?.egressSecrets);
-  const tenant = getTenantStub(t.env, tenantId);
-  for (const { id, token } of plan.tokens) await storeGitHubToken(t.env, tenant, tenantId, agentId, id, token);
-  return plan;
+async function sealGitHubRepoTokens(t: Agent, merged: AgentConfig, existing: AgentConfig | null, plan: ReturnType<typeof planAgentGitHubRepos>): Promise<void> {
+  if (plan.tokens.length === 0) return;
+  t.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, '1')", GITHUB_TOKENS_WRITTEN_KV);
+  const tenant = getTenantStub(t.env, merged.tenantId);
+  for (const { id, token } of plan.tokens) await storeGitHubToken(t.env, tenant, merged.tenantId, merged.id, id, token);
+  if ((t.readConfigOrNull()?.updatedAt ?? null) !== (existing?.updatedAt ?? null)) {
+    const known = new Set((existing?.githubRepos ?? []).map((r) => r.id));
+    for (const { id } of plan.tokens) if (!known.has(id)) await tenant.compatDelete(NS_GITHUB_TOKEN, id).catch(() => false);
+    throw new ApiError(409, "agent_busy", "The agent's config changed while its GitHub tokens were sealed; retry the request");
+  }
 }
 
 // ---- Native Durable Object RPC Methods ----
@@ -92,8 +100,9 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
   // Headers are sealed before the config is read, so nothing awaits between the read and the write below.
   await sealStoredHeaders(t);
   incoming = await sealConfigHeaders(t.env, incoming.tenantId, incoming);
-  const repoPlan = incoming.githubRepos !== undefined ? await sealGitHubRepoTokens(t, incoming.tenantId, incoming.id, incoming.githubRepos) : null;
   const existing = t.readConfigOrNull();
+  // GitHub repos are planned now (no await); their tokens are sealed once the whole config is valid, below.
+  const repoPlan = incoming.githubRepos !== undefined ? planAgentGitHubRepos(incoming.githubRepos, existing?.githubRepos, existing?.egressSecrets) : null;
   const requestedModel = incoming.model ?? (existing ? undefined : incoming.initialModel);
   // Every create and model change lands here (the API, Hosted MCP, channels, delegated children, the facades): a
   // model its provider retired is refused before anything is written, never replaced.
@@ -271,7 +280,8 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       const repoIds = (existing?.githubRepos ?? []).map((r) => r.id);
       if (repoPlan || repoIds.length) {
         const kept = repoPlan ? repoPlan.bindings : (existing?.egressSecrets ?? []).filter((b) => b.kind === "github" && repoIds.includes(b.credentialId));
-        secrets = withGitHubRepoBindings(secrets, repoIds, kept);
+        // Validated as merged: at most MAX_EGRESS_SECRETS, unique names and placeholders.
+        secrets = normalizeEgressSecrets(withGitHubRepoBindings(secrets, repoIds, kept)) ?? undefined;
       }
       return secrets?.length ? { egressSecrets: secrets } : {};
     })(),
@@ -294,6 +304,7 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       "`network` cannot limit the `browser` builtin yet; remove `browser` from `builtins` or clear `network`",
     );
   }
+  if (repoPlan) await sealGitHubRepoTokens(t, merged, existing, repoPlan);
   const needsIndexSync = Boolean(existing && (incoming.model !== undefined || incoming.keyScope !== undefined));
   let written: AgentConfig;
   if (needsIndexSync) {
@@ -326,7 +337,9 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       (written.lineage ?? null) !== (existing.lineage ?? null) ||
       (written.repoId ?? null) !== (existing.repoId ?? null)
     ) {
-      // The agent points at a different repository or lineage: drop cached VM sessions from the old lineage.
+      // The agent points at a different repository or lineage: drop cached VM sessions from the old lineage, and
+      // the setup steps done there (its `githubRepos` are cloned into the new workspace at the next run).
+      t.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = 'workspace_setup_done'`);
       if (written.lineage) {
         t.ctx.storage.sql.exec(`DELETE FROM vm_session WHERE lineage != ?1`, written.lineage);
       } else {
@@ -336,10 +349,14 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     noteConfigEdit(t, existing, written);
   }
   if (needsIndexSync) await t.alarmJobs.rearm();
-  // Detached repos' tokens go once the config no longer binds them.
+  // Detached repos' tokens go once the config no longer binds them (one that fails here goes with the agent).
   if (repoPlan?.removed.length) {
     const tenant = getTenantStub(t.env, written.tenantId);
-    for (const id of repoPlan.removed) await tenant.compatDelete(NS_GITHUB_TOKEN, id);
+    for (const id of repoPlan.removed) {
+      await tenant.compatDelete(NS_GITHUB_TOKEN, id).catch((err: unknown) => {
+        console.warn("github token delete failed", written.id, err instanceof Error ? err.message : String(err));
+      });
+    }
   }
   // Keep tenant-side attachment refs in sync so agent deletion never deletes a default memory store shared by another agent.
   const prevStoreIds = (existing?.memoryStores ?? []).map((b) => b.storeId);

@@ -1,6 +1,7 @@
 // PiAgentEngine workflow steps: bash, setup and commit commands, registered tools.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
+import { renewConcurrencySlotForCommand } from "./engine-billing.ts";
 import type { TextContent } from "@earendil-works/pi-ai";
 import { ROOT_CONVERSATION_ID, type TaskId, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { CamelFsClient } from "../camelfs.ts";
@@ -158,6 +159,8 @@ export async function executeBashStep(t: Engine, command: string, opts?: Record<
  * tools the agent has, and not part of its conversation.
  */
 export async function executeSetupCommand(t: Engine, command: string, timeoutSeconds: number): Promise<{ exitCode: number; stdout: string; stderr: string; billableMs?: number }> {
+  // During a run (native `githubRepos`), its concurrency lease must outlive the step; outside one this is a no-op.
+  renewConcurrencySlotForCommand(t, timeoutSeconds);
   return runSandboxCommand(t, t.host.getConfig(), command, { timeoutSeconds });
 }
 

@@ -10,6 +10,7 @@ import { assertModelNotRetired, concreteModelId, getProviderLookupCandidates } f
 import { foldAgentKey, prefixRangeEnd } from "../lib/agent-key-prefix.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../browser.ts";
 import { ApiError, extractApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput, type AuthContext, type ProviderCredentials } from "../types.ts";
+import { refuseGitHubRepos } from "../lib/github-repos.ts";
 import { type AgentIndexEntry, type AgentListEntry, type AgentListOptions, type AgentListPage, type PrepareAgentParams, type PreparedAgent, type SealedProviderRow, type TenantProfile, type VerifiedApiKey, extractAgentFeatureKeys, parsePaginationCursor } from "./shared.ts";
 import { ensureAbuseIdentity } from "./abuse.ts";
 import { readProfileOrNull, recordFirstApiKeyRun, requireProfile } from "./accounts.ts";
@@ -269,6 +270,7 @@ export async function checkRateLimit(t: Tenant, bucketKey = "api", cost = 1): Pr
 // ---- 4. Definitions ----
 
 export function normalizeDefinitionConfig(t: Tenant, config: AgentUpsertInput): AgentUpsertInput {
+  refuseGitHubRepos(config, "definitions");
   const normalizedConfig: AgentUpsertInput = { ...config };
   if (normalizedConfig.language !== undefined) {
     const normalizedLanguage = languageInput(normalizedConfig.language);

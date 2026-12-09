@@ -246,8 +246,9 @@ export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }>
       );
     }
   }
-  // Native `githubRepos`: their sealed tokens (lib/github-repos.ts) go with the agent.
-  if (cfgBeforeWipe?.githubRepos?.length) {
+  // Native `githubRepos`: every sealed token the agent wrote (lib/github-repos.ts) goes with it, attached or not.
+  const wroteGitHubTokens = t.ctx.storage.sql.exec(`SELECT 1 FROM runtime_kv WHERE k = 'github_tokens_written' LIMIT 1`).toArray().length > 0;
+  if (cfgBeforeWipe && (wroteGitHubTokens || cfgBeforeWipe.githubRepos?.length)) {
     await getTenantStub(t.env, cfgBeforeWipe.tenantId).compatDeleteByParent(NS_GITHUB_TOKEN, cfgBeforeWipe.id);
   }
   await deleteUnrecordedLineage(t);

@@ -95,8 +95,13 @@ export function redactAgentConfigFields<T extends {
   tools?: unknown;
   verify?: unknown;
   lastRun?: unknown;
+  githubRepos?: unknown;
 }>(obj: T): T {
   const copy = { ...obj };
+  // A token is never read back (stored configs do not hold one; this is the backstop).
+  if (Array.isArray(copy.githubRepos)) {
+    copy.githubRepos = copy.githubRepos.map((r) => (r && typeof r === "object" ? (({ token: _t, ...rest }) => rest)(r as Record<string, unknown>) : r));
+  }
   delete copy.agentToken;
   delete copy.sealedToken;
   if (Array.isArray(copy.mcpServers)) copy.mcpServers = copy.mcpServers.map((s) => redactSecretObject(s));

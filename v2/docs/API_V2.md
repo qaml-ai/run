@@ -420,11 +420,17 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     (`CMA_GITHUB_TOKEN_<id>=camelrun_ph_…`) that the egress gateway replaces with the token only on HTTPS requests to
     `github.com` and `api.github.com`, in headers (also inside git's `Authorization: Basic`). Anywhere else the
     placeholder goes out as it is. Saving again with the same `url` and `mountPath` keeps the repository (no new
-    clone, no new VM); a `token` given then replaces the stored one from the next git request on, and no `token`
-    keeps it. Read back as `githubRepos: [{ id, url, mountPath, checkout, hasToken }]`, never the token. Deleting the
+    clone, no new VM); a `token` given then replaces the stored one from the next git request on, `token: null`
+    clears it, and no `token` keeps it. Its `checkout` cannot change once attached (`400`; switch branches with git,
+    or use another `mountPath`). A clone already at `mountPath` (attached again, or a fork's workspace) is reused as
+    it is if it is the same repository, with its credentials pointed at the new attachment; another repository there
+    is a `github_clone_failed` warning. The clone runs after `run_started`, under the run's concurrency lease, and a
+    run cancelled meanwhile sends nothing to the model. Definitions and channels' `agentConfig` refuse `githubRepos`
+    (`400 invalid_request`: they cannot seal a token), and `POST /v2/agents/:idOrKey/fork` does not copy it (the fork
+    attaches its own). Read back as `githubRepos: [{ id, url, mountPath, checkout, hasToken }]`, never the token. Deleting the
     agent deletes its tokens; detaching a repository deletes its token and leaves its files in the workspace. For up
     to a day after a deploy, an agent whose object still runs older code answers `503 github_repos_unavailable` and
-    attaches nothing. See "Quickstart: a coding agent with a GitHub repo" below.
+    changes nothing (no config written, no run started). See "Quickstart: a coding agent with a GitHub repo" below.
   - `workspace: { readOnly?: boolean, readOnlyPaths?: string[] }` (or `null` to make it writable again) makes the
     agent's `/workspace` read-only, enforced by the sandbox's mounts rather than by tool selection, so it holds for
     `bash` and everything a command runs (`git`, compilers, `python`, a remount attempt). `readOnly: true`: nothing

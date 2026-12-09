@@ -234,11 +234,13 @@ export async function prepareGitHubRepos(t: Agent, runId: string): Promise<void>
   const cfg = t.requireConfig();
   const repos = cfg.githubRepos ?? [];
   if (repos.length === 0) return;
-  const unreachable = githubUnreachable(cfg.network, "The agent's network policy");
-  if (unreachable) {
+  const unreachable = githubUnreachable(cfg.network, true);
+  // Warned only while something is left to clone.
+  if (unreachable && repos.some((r) => !readSetupDone(t).has(cloneStepId(r.id)))) {
     recordAndBroadcastEvent(t, runId, "run_warning", { runId, code: "github_unreachable", message: unreachable });
     return;
   }
+  if (unreachable) return;
   const out = await runWorkspaceSetup(t, repos.map((r) => cloneStep(r.id, agentRepoMount(r))));
   for (const res of out.results) {
     if (res.ok) continue;

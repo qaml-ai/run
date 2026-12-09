@@ -11,12 +11,15 @@ import {
   agentRepoMount,
   cloneScript,
   githubBinding,
+  githubUnreachable,
+  refuseGitHubRepos,
   normalizeGitHubReposInput,
   planAgentGitHubRepos,
   storeGitHubToken,
   withGitHubRepoBindings,
 } from "../worker/src/lib/github-repos.ts";
 import { resolveEgressCredentials } from "../worker/src/compat/vaults.ts";
+import { redactAgentConfigFields } from "../worker/src/lib/redact.ts";
 import { normalizeEgressSecrets, substituteEgressSecrets, type EgressSecretBinding } from "../worker/src/lib/egress-secrets.ts";
 import type { Env } from "../worker/src/types.ts";
 
@@ -42,8 +45,8 @@ describe("githubRepos input", () => {
   it("validates with the v2 field names, defaults mountPath, and refuses overlaps and bad shapes", () => {
     const out = normalizeGitHubReposInput([{ url: "https://github.com/acme/app", token: TOKEN }, { url: "https://github.com/acme/lib", mountPath: "/workspace/vendor/lib", checkout: { type: "branch", name: "main" } }]);
     assert.deepEqual(out, [
-      { url: "https://github.com/acme/app", repo: "app", token: TOKEN, mountPath: "/workspace/app", checkout: null },
-      { url: "https://github.com/acme/lib", repo: "lib", token: null, mountPath: "/workspace/vendor/lib", checkout: { type: "branch", name: "main" } },
+      { url: "https://github.com/acme/app", repo: "app", token: TOKEN, mountPath: "/workspace/app", checkout: null, keepToken: false },
+      { url: "https://github.com/acme/lib", repo: "lib", token: null, mountPath: "/workspace/vendor/lib", checkout: { type: "branch", name: "main" }, keepToken: true },
     ]);
     assert.equal(normalizeGitHubReposInput(null), null);
     assert.equal(normalizeGitHubReposInput([]), null);
@@ -52,6 +55,8 @@ describe("githubRepos input", () => {
     assert.throws(() => normalizeGitHubReposInput([{ url: "https://github.com/a/b", token: "has space" }]), /githubRepos\[0\]\.token/);
     assert.throws(() => normalizeGitHubReposInput([{ url: "https://github.com/a/b", mountPath: "/tmp/b" }]), /githubRepos\[0\]\.mountPath/);
     assert.throws(() => normalizeGitHubReposInput([{ url: "https://github.com/a/b" }, { url: "https://github.com/c/b" }]), /overlaps/);
+    // A URL with credentials in it is never echoed back.
+    assert.throws(() => normalizeGitHubReposInput([{ url: `https://${TOKEN}@github.com/a/b` }]), (e: Error) => !e.message.includes(TOKEN) && /credentials, not shown/.test(e.message));
     assert.throws(() => normalizeGitHubReposInput(Array.from({ length: 17 }, (_, i) => ({ url: `https://github.com/a/r${i}` }))), /at most 16/);
   });
 });
@@ -85,6 +90,11 @@ describe("githubRepos upsert merge", () => {
     assert.deepEqual(again.removed, [one.repos[1]!.id]);
     const rotated = planAgentGitHubRepos(normalizeGitHubReposInput([{ url: "https://github.com/acme/app", token: TOKEN2 }]), one.repos, secrets);
     assert.deepEqual(rotated.tokens, [{ id: one.repos[0]!.id, token: TOKEN2 }]);
+    // `token: null` clears the stored token (sealed as none); a changed checkout is refused.
+    const nulled = planAgentGitHubRepos(normalizeGitHubReposInput([{ url: "https://github.com/acme/app", token: null }]), one.repos, secrets);
+    assert.deepEqual(nulled.tokens, [{ id: one.repos[0]!.id, token: null }]);
+    assert.equal(nulled.repos[0]!.hasToken, false);
+    assert.throws(() => planAgentGitHubRepos(normalizeGitHubReposInput([{ url: "https://github.com/acme/app", checkout: { type: "branch", name: "dev" } }]), one.repos, secrets), /checkout .* cannot change/);
     const cleared = planAgentGitHubRepos(null, one.repos, secrets);
     assert.deepEqual(cleared.repos, []);
     assert.deepEqual(cleared.removed.sort(), one.repos.map((r) => r.id).sort());
@@ -106,10 +116,30 @@ describe("githubRepos upsert merge", () => {
     assert.match(text, /^Be concise\.\n\nGitHub repositories cloned into this workspace/);
     assert.match(text, /https:\/\/github\.com\/acme\/docs at \/workspace\/docs/);
     assert.equal(agentInstructionsWithRepos("Be concise.", undefined), "Be concise.");
+    assert.match(text, /GH_TOKEN/);
+    assert.doesNotMatch(agentInstructionsWithRepos("", repos.filter((r) => !r.hasToken)), /GH_TOKEN/, "no gh hint without a token");
     // The clone never holds the token; it names the variable.
     const script = cloneScript(agentRepoMount(repos[0]!));
     assert.ok(!script.includes(TOKEN));
     assert.ok(script.includes(`$${agentRepoMount(repos[0]!).envName}`));
+    // An existing clone is reused only if it is this repository, and its helper is pointed at this attachment.
+    const reuse = script.slice(script.indexOf('if [ -d "$dest/.git" ]'), script.indexOf("\nfi", script.indexOf('if [ -d "$dest/.git" ]')));
+    assert.match(reuse, /remote\.origin\.url/);
+    assert.match(reuse, /credential\.https:\/\/github\.com\.helper/);
+  });
+
+  it("names the v2 network fields when the agent cannot reach github.com, and keeps the CMA message", () => {
+    assert.match(githubUnreachable({ allowedHosts: ["api.notion.com"] }, true)!, /network\.allowedHosts/);
+    assert.match(githubUnreachable({ allowedHosts: [], blockedHosts: ["github.com"] }, true)!, /network\.blockedHosts/);
+    assert.match(githubUnreachable({ allowedHosts: ["api.notion.com"] })!, /allowed_hosts/);
+  });
+
+  it("refuses githubRepos where a token cannot be sealed, and never reads one back", () => {
+    assert.throws(() => refuseGitHubRepos({ githubRepos: [{ url: "https://github.com/a/b", token: TOKEN }] }, "definitions"), /not supported on definitions/);
+    refuseGitHubRepos({ githubRepos: null }, "definitions");
+    refuseGitHubRepos(undefined, "definitions");
+    const red = redactAgentConfigFields({ githubRepos: [{ url: "https://github.com/a/b", token: TOKEN }] });
+    assert.ok(!JSON.stringify(red).includes(TOKEN));
   });
 });
 
