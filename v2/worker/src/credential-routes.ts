@@ -1,9 +1,10 @@
 /**
  * Native proxied credentials (`/v2/credentials*`, `credentials/native.ts`): thin JSON routes. Tenant API keys only:
  * OAuth tokens and agent-scoped tokens are refused (a browser or a connected app never manages secrets). Writes need
- * `credential:write`, reads `credential:read` (or write). As for providers (`/v2/providers`), a team member's session
- * key holds them (`lib/scopes.ts` member grant); a scoped API key holds them only when minted with them. No read
- * returns a value, a sealed value or a placeholder.
+ * `credential:write`, reads `credential:read` (or write). A team admin's key (`*`) holds them; a team member's
+ * session key does not (`lib/scopes.ts` withholds them from the member grant, and a member cannot mint them); a
+ * scoped API key holds them only when minted with them. Attaching a credential to an agent or a definition needs one
+ * of them too. No read returns a value, a sealed value or a placeholder.
  */
 import type { Context, Hono } from "hono";
 import {

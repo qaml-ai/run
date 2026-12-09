@@ -217,6 +217,45 @@ export function vaultCredentialCasSync(t: Tenant, namespace: string, id: string,
 }
 
 /**
+ * Native credentials (`credentials/native.ts`): a key's claim and its record are written, and deleted, together.
+ *
+ * - Create: claims `key` for `record` and writes the record in one transaction. A claim naming a record that does
+ *   not exist (left by code from before this) is taken over; a live one is not (false: another create won).
+ * - Delete: only while `key` still names `id` and the record exists, writes the tombstone and removes the record
+ *   and the claim in one transaction, so a concurrent re-create of the key is never orphaned (false: changed).
+ */
+export async function nativeCredentialCreate(t: Tenant, key: string, record: Record<string, unknown> & { id: string }): Promise<boolean> {
+  requireProfile(t);
+  return t.ctx.storage.transactionSync(() => {
+    const claim = compatGetSync(t, "v2.credential_key", key);
+    const claimedId = claim && typeof claim.credential_id === "string" ? claim.credential_id : null;
+    if (claimedId && compatGetSync(t, "v2.credential", claimedId)) return false;
+    compatPutSync(t, "v2.credential_key", key, { credential_id: record.id });
+    compatPutSync(t, "v2.credential", record.id, { credential: record });
+    return true;
+  });
+}
+
+export async function nativeCredentialDelete(t: Tenant, key: string, id: string, tombstone: Record<string, unknown>): Promise<boolean> {
+  requireProfile(t);
+  return t.ctx.storage.transactionSync(() => {
+    const claim = compatGetSync(t, "v2.credential_key", key);
+    if (!claim || claim.credential_id !== id || !compatGetSync(t, "v2.credential", id)) return false;
+    compatPutSync(t, "v2.credential_tombstone", id, { tombstone });
+    t.ctx.storage.sql.exec(`DELETE FROM compat_docs WHERE namespace = 'v2.credential' AND id = ?1`, id);
+    t.ctx.storage.sql.exec(`DELETE FROM compat_docs WHERE namespace = 'v2.credential_key' AND id = ?1`, key);
+    return true;
+  });
+}
+
+function compatGetSync(t: Tenant, namespace: string, id: string): Record<string, unknown> | null {
+  const row = t.ctx.storage.sql
+    .exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1`, namespace, id)
+    .toArray()[0];
+  return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
+}
+
+/**
  * A vault `mcp_oauth` credential's access token, refreshed first when `req` calls for it. Concurrent requests for one
  * credential share one refresh, so a rotating refresh token is spent once.
  */

@@ -2535,7 +2535,8 @@ export function createCamelRunDelegateExtension(
       egressSecrets: await childEgressSecrets(
         { env, tenantId: config.tenantId, tenant: tenantStub },
         config.egressSecrets,
-        defEntry ? defCfg : null,
+        // A child named for a definition that is gone is not an inline child: none of the parent's native credentials.
+        defSlug ? (defCfg ?? {}) : null,
         config.network ?? defCfg?.network ?? null,
       ),
       egressSecretsRebind: true,

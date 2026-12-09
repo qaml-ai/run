@@ -281,6 +281,8 @@ export class TenantDO extends DurableObject<Env> {
   compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null> { return compat.compatGet(tenant(this), namespace, id); }
   compatList(namespace: string, opts?: { parent?: string | null; limit?: number; after?: string; afterId?: string | null; order?: "asc" | "desc" }): Promise<{ docs: Array<Record<string, unknown>>; next: string | null }> { return compat.compatList(tenant(this), namespace, opts); }
   compatDelete(namespace: string, id: string): Promise<boolean> { return compat.compatDelete(tenant(this), namespace, id); }
+  nativeCredentialCreate(key: string, record: Record<string, unknown> & { id: string }): Promise<boolean> { return compat.nativeCredentialCreate(tenant(this), key, record); }
+  nativeCredentialDelete(key: string, id: string, tombstone: Record<string, unknown>): Promise<boolean> { return compat.nativeCredentialDelete(tenant(this), key, id, tombstone); }
   compatGetMany(namespace: string, ids: string[]): Promise<Array<Record<string, unknown> | null>> { return compat.compatGetMany(tenant(this), namespace, ids); }
   compatBatch(ops: Array<{ namespace: string; id: string; doc?: Record<string, unknown> | null; parent?: string | null }>): Promise<void> { return compat.compatBatch(tenant(this), ops); }
   compatDeleteSkillVersion(params: Parameters<typeof compat.compatDeleteSkillVersion>[1]): ReturnType<typeof compat.compatDeleteSkillVersion> { return compat.compatDeleteSkillVersion(tenant(this), params); }

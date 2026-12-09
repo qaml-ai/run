@@ -24,13 +24,14 @@ import {
   MAX_EGRESS_SECRETS,
   MAX_GIT_HOSTS,
   NATIVE_CREDENTIAL_ID_RE,
+  egressSecretsKey,
   isEgressPlaceholder,
   newEgressPlaceholder,
   nativeEnvNameProblem,
   type EgressSecretBinding,
 } from "../lib/egress-secrets.ts";
 import { MIN_MASK_CHARS } from "../lib/egress-mask.ts";
-import { isDenylist, normalizeHostPattern, sandboxAllowedHosts, type NetworkPolicy } from "../lib/network-policy.ts";
+import { hostMatches, isDenylist, normalizeHostPattern, sandboxAllowedHosts, type NetworkPolicy } from "../lib/network-policy.ts";
 import { credentialHostRuleProblem } from "../lib/public-suffix.ts";
 import type { getTenantStub } from "../tenant-do.ts";
 import { ApiError, type AuthContext, type Env } from "../types.ts";
@@ -328,8 +329,6 @@ export async function putCredential(
         throw new ApiError(409, "credential_limit", `An account holds at most ${MAX_CREDENTIALS_PER_TENANT} credentials`);
       }
       const id = newCredentialId();
-      const claimed = await ctx.tenant.compatPut(NS_CREDENTIAL_KEY, key, { credential_id: id }, null, { ifAbsent: true });
-      if (!claimed.written) continue; // Another create won the key: read it and update instead.
       const now = Date.now();
       const record: NativeCredentialRecord = {
         id,
@@ -344,12 +343,9 @@ export async function putCredential(
         rotated_at: now,
         sealed: await sealCredentialValue(ctx.env, ctx.tenantId, "v2", id, input.value),
       };
-      try {
-        await ctx.tenant.compatPut(NS_CREDENTIAL, id, { credential: record });
-      } catch (err) {
-        await ctx.tenant.compatDelete(NS_CREDENTIAL_KEY, key).catch(() => false);
-        throw err;
-      }
+      // The key's claim and the record in one transaction (a claim left without its record is taken over).
+      const created = await atomic(() => (ctx.tenant as unknown as AtomicTenant).nativeCredentialCreate(key, record as unknown as Record<string, unknown> & { id: string }));
+      if (!created) continue; // Another create won the key: read it and update instead.
       await recordAudit(ctx, { actor, action: "create", credential: key, credentialId: id });
       return { record, created: true };
     }
@@ -375,13 +371,33 @@ export async function putCredential(
   throw new ApiError(409, "credential_changed", `Credential '${key}' changed while it was being written; retry`);
 }
 
-/** Deletes `key`: the record goes, its hosts stay as a tombstone (no value), the key is free for a new credential. */
+/**
+ * Deletes `key`: the record goes, its hosts stay as a tombstone (no value), the key is free for a new credential. One
+ * transaction, and only while the key still names the record read here (a concurrent re-create is never orphaned).
+ */
 export async function deleteCredential(ctx: NativeCtx, key: string, actor: string): Promise<void> {
   const rec = await getCredential(ctx, key);
-  await ctx.tenant.compatPut(NS_CREDENTIAL_TOMBSTONE, rec.id, { tombstone: { id: rec.id, key, allowed_hosts: rec.allowed_hosts, deleted_at: Date.now() } });
-  await ctx.tenant.compatDelete(NS_CREDENTIAL, rec.id);
-  await ctx.tenant.compatDelete(NS_CREDENTIAL_KEY, key);
+  const tombstone = { id: rec.id, key, allowed_hosts: rec.allowed_hosts, deleted_at: Date.now() };
+  const deleted = await atomic(() => (ctx.tenant as unknown as AtomicTenant).nativeCredentialDelete(key, rec.id, tombstone));
+  if (!deleted) throw new ApiError(409, "credential_changed", `Credential '${key}' changed while it was being deleted; retry`);
   await recordAudit(ctx, { actor, action: "delete", credential: key, credentialId: rec.id });
+}
+
+interface AtomicTenant {
+  nativeCredentialCreate(key: string, record: Record<string, unknown> & { id: string }): Promise<boolean>;
+  nativeCredentialDelete(key: string, id: string, tombstone: Record<string, unknown>): Promise<boolean>;
+}
+
+/** A TenantDO on code from before these methods does not have them: 503, retry (never a non-atomic fallback). */
+async function atomic(fn: () => Promise<boolean>): Promise<boolean> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof Error && /nativeCredential(Create|Delete)|does not (exist|implement)|not a function|no such method/i.test(err.message)) {
+      throw new ApiError(503, "sandbox_policy_unconfirmed", "The account's object runs code from before native credentials; retry: a rollout may be in progress");
+    }
+    throw err;
+  }
 }
 
 // ---- Attachments ----
@@ -440,9 +456,19 @@ interface ResolvedEntry {
   git?: { username: string };
 }
 
-/** True when the network policy lets the sandbox reach at least one host `rule` names. */
+/**
+ * True when the network policy lets the sandbox reach at least one host `rule` names. Under a denylist that is every
+ * rule but an exact host the list blocks, or a wildcard a blocked wildcard covers (`*.a.example.com` under
+ * `*.example.com`).
+ */
 export function credentialHostReachable(rule: string, network: NetworkPolicy | null | undefined): boolean {
-  if (!network || isDenylist(network)) return true;
+  if (!network) return true;
+  if (isDenylist(network)) {
+    const blocked = network.blockedHosts.map((h) => h.toLowerCase());
+    if (!rule.startsWith("*.")) return !hostMatches(rule, blocked);
+    const suffix = rule.slice(1);
+    return !blocked.some((p) => p.startsWith("*.") && suffix.endsWith(p.slice(1)));
+  }
   const allowed = sandboxAllowedHosts(network);
   if (!rule.startsWith("*.")) {
     return allowed.some((p) => (p.startsWith("*.") ? rule.endsWith(p.slice(1)) && rule.length > p.length - 1 : p === rule));
@@ -530,19 +556,83 @@ export function attachmentChanges(before: readonly EgressSecretBinding[], after:
 /**
  * A delegated child's bindings (pi `delegate`, swarm workers): an inline child (no definition) inherits its parent's;
  * a definition child gets its definition's native credentials and its parent's session (facade) bindings, which
- * belong to the whole session. The child's AgentDO gives each its own placeholder (`egressSecretsRebind`).
+ * belong to the whole session. A child named for a definition that is gone gets no native credentials (never its
+ * parent's as if it were inline). The child's AgentDO gives each its own placeholder (`egressSecretsRebind`).
  */
 export async function childEgressSecrets(
   ctx: NativeCtx,
   parent: readonly EgressSecretBinding[] | undefined,
   definition: { credentials?: unknown } | null | undefined,
   network: NetworkPolicy | null | undefined,
+  sandboxEnv?: Record<string, string> | null,
 ): Promise<EgressSecretBinding[] | null> {
   const inherited = [...(parent ?? [])];
-  if (!definition) return inherited.length ? inherited : null;
+  if (!definition) {
+    if (sandboxEnv) {
+      const clash = inherited.find((b) => Object.hasOwn(sandboxEnv, b.name));
+      if (clash) throw new ApiError(400, "credential_env_conflict", `Variable '${clash.name}' is both a credential and in \`sandbox.env\``);
+    }
+    return inherited.length ? inherited : null;
+  }
   const own = normalizeCredentialAttachments(definition.credentials, "definition.credentials");
-  const native = own ? await resolveNativeBindings(ctx, { definition: own }, { network }) : [];
+  const native = own ? await resolveNativeBindings(ctx, { definition: own }, { network, sandboxEnv: sandboxEnv ?? null }) : [];
   const facade = inherited.filter((b) => b.facade !== "v2" && !native.some((n) => n.name === b.name));
-  const all = [...facade, ...native].sort((a, b) => a.name.localeCompare(b.name));
+  const all = combineBindings(facade, native);
   return all.length ? all : null;
+}
+
+/**
+ * Facade (session vault) bindings beside native ones: a variable bound by both is `400 credential_env_conflict`, and
+ * an agent binds at most `MAX_EGRESS_SECRETS`. Sorted by name.
+ */
+export function combineBindings(base: readonly EgressSecretBinding[], native: readonly EgressSecretBinding[]): EgressSecretBinding[] {
+  const taken = new Set(base.map((b) => b.name));
+  const clash = native.find((b) => taken.has(b.name));
+  if (clash) throw new ApiError(400, "credential_env_conflict", `Variable '${clash.name}' is bound twice (a session vault credential and a native credential)`);
+  const combined = [...base, ...native];
+  if (combined.length > MAX_EGRESS_SECRETS) throw invalid(`An agent binds at most ${MAX_EGRESS_SECRETS} credentials (these are ${combined.length})`);
+  return combined.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** True when `list` attaches at least one credential (a `{ credential: null }` removal does not). */
+export function attachesCredential(list: readonly CredentialAttachment[] | null | undefined): boolean {
+  return Boolean(list?.some((a) => a.credential !== null));
+}
+
+/** The 503 of an object on code from before native credentials: retry once the rollout is through. */
+export function credentialsUnconfirmed(what = "The agent's object"): ApiError {
+  return new ApiError(503, "sandbox_policy_unconfirmed", `${what} runs code from before native credentials; refused rather than run without them. Retry: a rollout may be in progress`);
+}
+
+/** Throws 503 unless the AgentDO stored exactly the bindings and attachments it was sent. */
+export function assertCredentialsConfirmed(config: { egressSecrets?: EgressSecretBinding[]; credentials?: unknown }, bindings: readonly EgressSecretBinding[] | undefined, attachments: unknown): void {
+  const bindingsOk = bindings === undefined || egressSecretsKey(config.egressSecrets) === egressSecretsKey(bindings);
+  const want = Array.isArray(attachments) && attachments.length ? attachments : null;
+  const attachmentsOk = attachments === undefined || JSON.stringify(config.credentials ?? null) === JSON.stringify(want);
+  if (!bindingsOk || !attachmentsOk) {
+    throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not confirm its credentials; refused rather than run without them. Retry: a rollout may be in progress");
+  }
+}
+
+/**
+ * The bindings of an agent made from a definition outside `PUT /v2/agents/:key` (Hosted MCP's `upsert_agent`, channel
+ * agents): the definition's credentials under the agent's own attachments, beside its facade bindings, as that route
+ * resolves them. Undefined when neither the definition nor the agent binds a native credential (nothing to send).
+ */
+export async function definitionAgentBindings(
+  ctx: NativeCtx,
+  definitionCredentials: unknown,
+  state: { egressSecrets?: EgressSecretBinding[]; credentials?: unknown; network?: NetworkPolicy | null; sandbox?: { env?: Record<string, string> } | null } | null,
+  policy: { network?: NetworkPolicy | null; sandbox?: { env?: Record<string, string> } | null },
+): Promise<EgressSecretBinding[] | undefined> {
+  const definition = normalizeCredentialAttachments(definitionCredentials, "definition.credentials") ?? [];
+  const own = normalizeCredentialAttachments(state?.credentials, "credentials");
+  const hadNative = Boolean(own?.length) || Boolean(state?.egressSecrets?.some((b) => b.facade === "v2"));
+  if (!attachesCredential(definition) && !hadNative) return undefined;
+  const native = await resolveNativeBindings(ctx, { definition, agent: own }, {
+    network: policy.network !== undefined ? policy.network : state?.network,
+    sandboxEnv: (policy.sandbox !== undefined ? policy.sandbox : state?.sandbox)?.env ?? null,
+    previous: state?.egressSecrets,
+  });
+  return combineBindings((state?.egressSecrets ?? []).filter((b) => b.facade !== "v2"), native);
 }

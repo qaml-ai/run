@@ -614,7 +614,7 @@ async function resolveOrCreateWorkerAgent(
     ...(mergedVmIdleTimeoutS !== undefined ? { vmIdleTimeoutS: mergedVmIdleTimeoutS } : {}),
     vmPrewarm: mergedVmPrewarm,
     // Inline workers inherit the parent's credentials, definition workers use their definition's; own placeholders.
-    egressSecrets: await childEgressSecrets({ env, tenantId, tenant: tenantStub }, parentCfg?.egressSecrets, definitionSlug ? (defCfg as { credentials?: unknown } | null) : null, mergedNetwork),
+    egressSecrets: await childEgressSecrets({ env, tenantId, tenant: tenantStub }, parentCfg?.egressSecrets, definitionSlug ? ((defCfg as { credentials?: unknown } | null) ?? {}) : null, mergedNetwork, mergedSandbox?.env ?? null),
     egressSecretsRebind: true,
     parentAgentId: parentContext?.parentAgentId ?? `swarm:${tenantId}`,
     ...((overrides.history ?? defCfg?.history ?? parentCfg?.history)?.enabled === false
