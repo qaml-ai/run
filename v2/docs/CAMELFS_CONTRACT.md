@@ -349,6 +349,13 @@ the other side (no protocol change).
   The cache lives in the daemon's memory: a restarted daemon hashes every file once again. A process that writes
   through a long-lived shared `mmap` of a workspace file without moving its mtime is not seen until the file changes
   otherwise (git has the same limit).
+- Every path is collected, the workspace's own `.git` included (until 2026-12-09 a top-level `.git` was left out, a
+  rule from the v1 design that kept it on a disk image v2 does not have, so `git init` at `/workspace` was lost at
+  the next boot). A tree stores files, not empty directories, so `/mount` gives every `.git` directory that holds a
+  `HEAD` file `refs/` and `objects/` in the lower layer when the tree has none (git refuses a `.git` without them: a
+  fresh `git init`, or a repository whose refs `git gc` packed). They are not changes and are never collected. File
+  tools keep hiding `.git`: workspace `ls`, daemon grep and the facades' file lists leave it out, and layout and
+  facade uploads cannot target it.
 - One walk of the upper layer serves every chunk of a collect: the daemon keeps the last chunk's scan for the chunk
   whose `afterPath` continues it, while no ack and no `/apply_ops` moved the baseline, for at most 2 minutes. Files
   are read when their chunk is built; a file created after the walk is reported by the next collect.
