@@ -425,6 +425,8 @@ export const API_ERROR_CODES = {
   unknown_model: { status: 400 },
   unknown_tool: { status: 404 },
   upgrade_required: { status: 426 },
+  upload_failed: { status: 409 },
+  upload_part_refused: { status: 409 },
   url_not_allowed: { status: 403 },
   usage_charge_not_found: { status: 409 },
   v1_account_needs_sign_in: { status: 409 },

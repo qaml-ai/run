@@ -330,6 +330,16 @@ the other side (no protocol change).
   `502 blob_upload_failed` otherwise. The lineage DO then checks the object with an R2 `head`. On a daemon without the
   endpoint (`404`), a container DO without `takeBlobUpload`, or any failed upload, the lineage DO reads the blob
   through `/delta_blob` as before.
+  A blob over 8 MiB goes as concurrent parts under the same ticket (daemons and Workers from 2026-12-09; the answer
+  then carries `parts`): `POST .../uploads/<objectHash>/parts` with `X-Camelfs-Upload-Size` begins it (`201 {
+  partBytes, parts, inFlight }`, or `200 exists` when the object is stored already), up to four `PUT
+  .../parts/<n>` (each exactly `partBytes`, the last shorter) are in flight at once, and `POST .../complete` ends it
+  (`201`). The container DO puts each part to R2 as it arrives but hashes the parts in order, answers a part only once
+  it is hashed, and completes the multipart upload only after the whole object verified (`422` and an abort
+  otherwise). It answers `503` for a part ahead of its turn while it holds 48 MiB of parts (the daemon sends it
+  again), never for the next part. A gateway without the routes answers `404` and the daemon sends the blob whole;
+  after any other failure the daemon abandons the part upload (`DELETE .../parts`) and sends it whole under the same
+  ticket.
 - `/collect_delta` with `"binary": true` (two-phase only; daemons from 2026-12-05) answers `Content-Type:
   application/vnd.camelfs.delta-v1`: a 4-byte big-endian length, that many bytes of the JSON answer whose file puts
   carry `offset` and `length` into the data section instead of `base64`, then the data section (the files' raw bytes,
