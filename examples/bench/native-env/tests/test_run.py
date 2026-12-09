@@ -147,6 +147,26 @@ class TestBaseImagePython(unittest.TestCase):
         self.assertIsNone(B.playwright_python({"image": "python", "tag": "3.12-slim"}))
 
 
+class TestUbuntuFontconfig(unittest.TestCase):
+    def test_subpixel_rgb_replaces_debians_none(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            conf_d, avail = Path(tmp, "etc/fonts/conf.d"), Path(tmp, "usr/share/fontconfig/conf.avail")
+            conf_d.mkdir(parents=True)
+            avail.mkdir(parents=True)
+            for n in ("10-sub-pixel-none.conf", "10-sub-pixel-rgb.conf", "10-hinting-slight.conf"):
+                (avail / n).write_text(n)
+            for n in ("10-sub-pixel-none.conf", "10-hinting-slight.conf"):
+                (conf_d / n).symlink_to(avail / n)
+            cmd = B.UBUNTU_FONTCONFIG.replace("/etc/", f"{tmp}/etc/").replace("/usr/", f"{tmp}/usr/")
+            subprocess.run(["bash", "-c", cmd], check=True, timeout=10)
+            subprocess.run(["bash", "-c", cmd], check=True, timeout=10)   # idempotent
+            self.assertEqual(sorted(p.name for p in conf_d.iterdir()), ["10-hinting-slight.conf", "10-sub-pixel-rgb.conf"])
+            self.assertEqual((conf_d / "10-sub-pixel-rgb.conf").read_text(), "10-sub-pixel-rgb.conf")
+        # no fontconfig installed: nothing to do
+        subprocess.run(["bash", "-c", B.UBUNTU_FONTCONFIG.replace("/etc/fonts", "/nonexistent/fonts")], check=True, timeout=10)
+
+
 class TestBuildCaches(unittest.TestCase):
     def test_verifier_drops_bridge_caches_after_its_image_steps(self):
         plan = B.Plan(task="t", sandbox={}, seeds=[], bootstrap=[], workdir="/app",
