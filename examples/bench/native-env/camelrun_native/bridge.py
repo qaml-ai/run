@@ -365,7 +365,7 @@ class Plan:
     translate_s: float = 0.0
 
 
-def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
+def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool = False) -> Plan:
     t_start = time.time()
     cfg = tomllib.loads((task_dir / "task.toml").read_text())
     envc = cfg.get("environment", {})
@@ -603,7 +603,11 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
                 continue
             body = cmd[EXPORTS.match(cmd).end():]
             if NEEDS_ROOT.match(body):
-                plan.notes.append(f"{label} `{body[:60]}` skipped: needs root, nothing to configure in a sandbox that runs as one user")
+                if root_users:
+                    (plan.verifier_bootstrap if v else plan.bootstrap).append({"command": redirect(cmd, venv, v), "cwd": cwd or "/"})
+                    plan.notes.append(f"{label} `{body[:60]}` deferred to runtime bootstrap (rootUsers)")
+                else:
+                    plan.notes.append(f"{label} `{body[:60]}` skipped: needs root, nothing to configure in a sandbox that runs as one user")
                 continue
             if UV_INSTALL.search(body):
                 plan.notes.append(f"{label}: uv installer skipped (the sandbox image has uv)")
@@ -633,16 +637,19 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
                     system.append(p)
                     plan.notes.append(f"oracle apt package {p} hoisted into the environment")
 
-    def unmount_safe(cmd: str) -> str:
+    def unmount_safe(cmd: str, non_root: bool = True) -> str:
         # A layout path is a mount point: `rm -rf` of it itself fails ("busy"), so empty it instead.
         def fix(m: re.Match) -> str:
             args = m.group(1).split()
-            # /root is the sandbox user's no-access home of root: cleanups there (`rm -rf /root/.cache/uv`) have nothing to do
-            keep = [x for x in args if x.rstrip("/") not in paths and not under(x, ["/root"])]
+            # /root is the sandbox user's no-access home of root in non-root mode: cleanups there (`rm -rf /root/.cache/uv`) have nothing to do
+            keep = [x for x in args if x.rstrip("/") not in paths and (not non_root or not under(x, ["/root"]))]
             out = [f"rm -rf {' '.join(keep)}"] if keep else []
             out += [f"find {x.rstrip('/')} -mindepth 1 -delete" for x in args if x.rstrip("/") in paths]
             return "; ".join(out) or "true"
         cmd = re.sub(r"rm -rf ((?:[^\s;&|]+ ?)+)", fix, cmd)
+
+        if not non_root:
+            return cmd
 
         # `chmod -R 444 D` as root leaves D traversable to root; as the sandbox user it locks D (telecom-entity-
         # resolution: `chmod -R 444 /app/data`). Directories keep x where they have r, as root effectively sees them.
@@ -666,13 +673,13 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
     if plan.verifier_fresh:
         plan.notes.append(f"separate verifier: fresh {', '.join(plan.verifier_fresh)} (artifacts: {', '.join(plan.artifacts) or 'none'})")
     for st in setup:
-        st["command"] = unmount_safe(st["command"])
+        st["command"] = unmount_safe(st["command"], non_root=True)
         if st.pop("_v", False):
             st["command"] = in_verifier_ns(vprefix + st["command"], plan.shadowed) if plan.shadowed else vprefix + st["command"]
     for st in plan.bootstrap:
-        st["command"] = unmount_safe(st["command"])
+        st["command"] = unmount_safe(st["command"], non_root=not root_users)
     for st in plan.verifier_bootstrap:
-        st["command"] = vprefix + unmount_safe(st["command"])
+        st["command"] = vprefix + unmount_safe(st["command"], non_root=not root_users)
 
     # ENV PATH and the reserved names (VIRTUAL_ENV, ...): the sandbox API does not take them, so a BASH_ENV file sets
     # them for every bash (agent tool, wf.bash, setup steps, verify), once per process tree.
@@ -690,19 +697,26 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
     return plan
 
 
-def in_verifier_ns(cmd: str, shadowed: list[str], fresh: list[str] = (), run_tmpfs: bool = False) -> str:
+def in_verifier_ns(cmd: str, shadowed: list[str], fresh: list[str] = (), run_tmpfs: bool = False, root_users: bool = False) -> str:
     """Runs `cmd` as the verifier's own container would see the filesystem: a user+mount namespace (uid 0 inside is the
     sandbox user) where the verifier image's copies of shared /opt directories and fresh task directories are bound
-    over the agent's. Only the verifier uses this; everything else sees plain sandbox.layout paths."""
+    over the agent's. Under `root_users`, the VM already runs as real root in a multi-UID user namespace with a fresh
+    root-owned `/run` tmpfs, so omit `unshare -Ur` (which would collapse the UID map and mask root mode) and `/run`
+    remounting; only enter a private mount namespace (`unshare -m`) if `shadowed` or `fresh` binds are needed."""
     binds = [f"mkdir -p {SHADOW}{d} && mount --bind {SHADOW}{d} {d}" for d in shadowed]
     binds += [f"mount --bind {VFRESH_DIR}{d} {d}" for d in fresh]
+    if root_users:
+        if not binds:
+            return cmd
+        inner = "{ " + " && ".join(binds) + '; } || exit 97; exec bash -c "$1"'
+        return f"unshare -m --kill-child bash -c {shlex.quote(inner)} _ {shlex.quote(cmd)}"
     if run_tmpfs:
         binds.append("mount -t tmpfs -o size=16m,mode=755 tmpfs /run")  # rewardkit wants a root-owned /run/<dir> parent
     inner = ("{ " + " && ".join(binds) + "; } || exit 97; " if binds else "") + 'exec bash -c "$1"'
     return f"unshare -Urm --kill-child bash -c {shlex.quote(inner)} _ {shlex.quote(cmd)}"
 
 
-def verifier_script(plan: Plan, bundle: bool) -> str:
+def verifier_script(plan: Plan, bundle: bool, root_users: bool = False) -> str:
     """One bash script that does what Harbor's verifier does after the agent: (model runs) unpacks the verifier's
     files, gives a separate-mode verifier its fresh task directories, runs the verifier image's runtime steps, runs
     tests/test.sh from the task's working directory, and prints /logs/verifier's reward files."""
@@ -721,7 +735,7 @@ def verifier_script(plan: Plan, bundle: bool) -> str:
                 out.append(f"if [ -e {q} ]; then mkdir -p {VFRESH_DIR}{shlex.quote(os.path.dirname(a))} && cp -a {q} {VFRESH_DIR}{q}; fi")
     inner = [f"( cd {shlex.quote(s['cwd'])} && {s['command']} ) || {{ echo \"##CR## verifier step {i + 1} failed: $?\"; exit 98; }}" for i, s in enumerate(plan.verifier_bootstrap)]
     inner.append(f"{plan.verifier_prefix}mkdir -p /logs/verifier && cd {shlex.quote(plan.workdir)} && bash /tests/test.sh > /logs/verifier/test-stdout.txt 2>&1; echo $? > /logs/verifier/exit-code")
-    out.append(in_verifier_ns("\n".join(inner), plan.shadowed, plan.verifier_fresh, run_tmpfs=True))
+    out.append(in_verifier_ns("\n".join(inner), plan.shadowed, plan.verifier_fresh, run_tmpfs=not root_users, root_users=root_users))
     out.append("rc=$?; echo '##REWARD_TXT##'; cat /logs/verifier/reward.txt 2>/dev/null; echo; echo '##REWARD_JSON##'; cat /logs/verifier/reward.json 2>/dev/null; echo; echo '##END##'; "
                "echo \"verifier exit: $(cat /logs/verifier/exit-code 2>/dev/null)\"; tail -n 30 /logs/verifier/test-stdout.txt 2>/dev/null; exit $rc")
     return "\n".join(out) + "\n"
@@ -754,13 +768,19 @@ def seal_bundle(puts: list[dict], workdir: Path) -> tuple[Path, str]:
 
 # --- camelRun API -----------------------------------------------------------------------------------------------
 
-def put_agent(key: str, plan: Plan, model: str, effort: str | None, instructions: str, repo_id: str | None, builtins: list[str]) -> dict:
-    body = {"model": model, "builtins": builtins, "instructions": instructions, "sandbox": plan.sandbox, "language": None}
+def agent_payload(plan: Plan, model: str, effort: str | None, instructions: str, repo_id: str | None, builtins: list[str], root_users: bool = False) -> dict:
+    body: dict = {"model": model, "builtins": builtins, "instructions": instructions, "sandbox": plan.sandbox, "language": None}
     if repo_id:
         body["repoId"] = repo_id
     if effort:
         body["thinkingLevel"] = effort
-    return call("PUT", f"/v2/agents/{key}", body)
+    if root_users:
+        body["workspace"] = {"rootUsers": True}
+    return body
+
+
+def put_agent(key: str, plan: Plan, model: str, effort: str | None, instructions: str, repo_id: str | None, builtins: list[str], root_users: bool = False) -> dict:
+    return call("PUT", f"/v2/agents/{key}", agent_payload(plan, model, effort, instructions, repo_id, builtins, root_users=root_users))
 
 
 def wait_env(key: str, timeout: int = 1500, not_env: str | None = None) -> dict:

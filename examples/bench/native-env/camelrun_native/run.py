@@ -34,6 +34,10 @@ def slug(name: str) -> str:
     return re.sub(r"[^a-z0-9-]", "-", name.lower())[:40]
 
 
+def env_root_users() -> bool:
+    return os.environ.get("CAMELRUN_ROOT_USERS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["plan", "oracle", "agent"])
@@ -45,19 +49,24 @@ def main() -> int:
     ap.add_argument("--wall-timeout", type=float, help="agent mode: seconds from run start before the run is cancelled (default: task.toml [agent].timeout_sec)")
     ap.add_argument("--keep", action="store_true", help="keep the agent and repo")
     ap.add_argument("--hoist-oracle-apt", action="store_true", help="oracle mode: install the apt packages solve.sh installs into the environment")
+    ap.add_argument("--root-users", action="store_true", default=env_root_users(), help="create the task agent with workspace.rootUsers=true (or set CAMELRUN_ROOT_USERS=1)")
     a = ap.parse_args()
 
     task_dir = a.task.resolve()
     if a.wall_timeout is None:
         a.wall_timeout = float(tomllib.loads((task_dir / "task.toml").read_text()).get("agent", {}).get("timeout_sec", 28800))
-    plan = bridge.plan_task(task_dir, hoist_oracle_apt=a.hoist_oracle_apt or a.mode == "oracle")
+    plan = bridge.plan_task(task_dir, hoist_oracle_apt=a.hoist_oracle_apt or a.mode == "oracle", root_users=a.root_users)
     OUT.mkdir(parents=True, exist_ok=True)
-    result: dict = {"task": plan.task, "mode": a.mode, "instance": plan.instance, "notes": plan.notes, "unsupported": plan.unsupported,
+    result: dict = {"task": plan.task, "mode": a.mode, "root_users": a.root_users, "instance": plan.instance, "notes": plan.notes, "unsupported": plan.unsupported,
                     "sandbox_summary": {"packages": plan.sandbox["packages"], "setup_steps": len(plan.sandbox["setup"]), "env_keys": sorted(plan.sandbox["env"])},
                     "layout": plan.sandbox["layout"], "bootstrap_steps": len(plan.bootstrap), "seed_files": len(plan.seeds),
                     "verifier_bootstrap_steps": len(plan.verifier_bootstrap), "verifier_seed_files": len(plan.verifier_seeds)}
     if a.mode == "plan":
-        print(json.dumps({**result, "sandbox": {**plan.sandbox, "files": [f["path"] for f in plan.sandbox["files"]]}, "bootstrap": plan.bootstrap, "verifier_script": bridge.verifier_script(plan, bundle=False)}, indent=2))
+        out = {**result, "sandbox": {**plan.sandbox, "files": [f["path"] for f in plan.sandbox["files"]]}, "bootstrap": plan.bootstrap,
+               "verifier_script": bridge.verifier_script(plan, bundle=False, root_users=a.root_users)}
+        if a.root_users:
+            out["workspace"] = {"rootUsers": True}
+        print(json.dumps(out, indent=2))
         return 0
 
     key = f"bn-{slug(plan.task)}-{a.mode}-{int(time.time()) % 100000}"
@@ -98,7 +107,7 @@ def main() -> int:
     try:
         instructions = f"You are working in a Linux sandbox. The task's working directory is {plan.workdir}. Use the bash tool."
         cached = bridge.apply_cached_recommends(plan)
-        agent = bridge.put_agent(key, plan, a.model, a.effort, instructions, repo_id, ["bash"])
+        agent = bridge.put_agent(key, plan, a.model, a.effort, instructions, repo_id, ["bash"], root_users=a.root_users)
         holder = agent["id"]
         st = bridge.wait_env(key)
         result["env"] = {k: st.get(k) for k in ("state", "buildMs", "snapshotBytes", "envKey")}
@@ -112,7 +121,7 @@ def main() -> int:
             saved = plan.sandbox["packages"]["system"]
             plan.sandbox["packages"]["system"] = system
             try:
-                bridge.put_agent(key, plan, a.model, a.effort, instructions, repo_id, ["bash"])
+                bridge.put_agent(key, plan, a.model, a.effort, instructions, repo_id, ["bash"], root_users=a.root_users)
             finally:
                 plan.sandbox["packages"]["system"] = saved
             return bridge.wait_env(key, not_env=prev)
@@ -146,7 +155,7 @@ def main() -> int:
             result["solve"] = {"exit": r["exitCode"], "s": round(time.time() - t_s, 1), "tail": (r["stdout"] + r["stderr"])[-1500:]}
             t_v = time.time()
             bridge.seed_repo(repo_id, vfiles, holder)
-            v = bridge.bash(key, bridge.verifier_script(plan, bundle=False), plan.verifier_timeout + 1170)
+            v = bridge.bash(key, bridge.verifier_script(plan, bundle=False, root_users=a.root_users), plan.verifier_timeout + 1170)
             result["verifier"] = {"exit": v["exitCode"], "tail": (v["stdout"] + v["stderr"])[-1800:], "error": v["error"], "s": round(time.time() - t_v, 1)}
         else:
             # The verifier is the run's own verify step. Its files go in before the run as one encrypted bundle the
@@ -154,7 +163,7 @@ def main() -> int:
             with tempfile.TemporaryDirectory() as td:
                 enc, bundle_key = bridge.seal_bundle(vfiles, Path(td))
                 bridge.seed_repo(repo_id, [{"path": bridge.BUNDLE, "file": str(enc), "mode": 0o600}], holder)
-            script = bridge.verifier_script(plan, bundle=True)
+            script = bridge.verifier_script(plan, bundle=True, root_users=a.root_users)
             verify = {"command": script, "timeoutSeconds": min(1170, plan.verifier_timeout + 300), "env": {"CR_BUNDLE_KEY": bundle_key}}
             t_s = time.time()
             # wait=false: the run id comes back at once, so a timeout or a signal can always cancel it
