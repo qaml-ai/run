@@ -512,6 +512,7 @@ export function raiseCmaThreadCreated(t: Engine, handleId: string): void {
 }
 
 export async function deliverSignal<T>(t: Engine, taskId: number, token: import("@earendil-works/pi-durable").SignalToken<T>, key: string, value: T): Promise<import("@earendil-works/pi-durable").SignalResult> {
+  await t.ensureStarted();
   const result = await t.harness.signal(taskId as import("@earendil-works/pi-durable").TaskId, token, key, value);
   await reattachActiveTracker(t);
   return result;

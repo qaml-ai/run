@@ -267,7 +267,7 @@ See [Multi-agent](../guides/multi-agent.md).
 | Limit | Value |
 | --- | --- |
 | Delegation depth (`delegate.maxDepth`) | 2 by default (a parent, its children and theirs); 1–5 |
-| `delegate` calls in flight per run (`delegate.maxParallel`) | 4 by default, 1–64; more wait their turn; node and tenant capacity limits still apply |
+| `delegate` calls in flight per parent agent (`delegate.maxParallel`) | 16 by default, 1–100; excess calls queue durably in FIFO order until a running child settles; tenant busy-agent limits still apply. Default 16 fits under Free tier's 50 busy-agent cap (17 slots per parent), stays in the measured flat commit-latency region of a shared `CamelfsLineageDO` (10–25 concurrent writers at ~170–250 ms p50), uses ~130 subrequests per wave (<2% of Cloudflare's 10,000 paid subrequest limit), and bounds parallel spend overshoot before the 2× runaway backstop fires. Max 100 matches our measured 100-worker `TenantDO` fan-out (100/100 in 7.5 s, <10% of the subrequest cap, 40% of Tier 1's 250 busy-agent limit) |
 | A sub-agent's spend | what its parent's run and agent spend limits have left when it starts, as its run's spend limit; what it spent counts against both |
 | A sub-agent's lifetime | a day (86,400 s), as a scratch agent's; one named by key (`{ agent }`) is yours and keeps its own |
 | A `delegate` task | 100,000 characters; inline `instructions` 32,000 |

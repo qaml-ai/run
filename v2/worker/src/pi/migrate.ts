@@ -495,6 +495,12 @@ export function mapPiHistoryMessage(
     const content: Record<string, unknown> = {};
     if (text) content.text = text;
     if (toolCalls.length > 0) content.toolCalls = toolCalls;
+    if (msg.stopReason === "aborted" || msg.stopReason === "error") {
+      content.stopReason = msg.stopReason;
+      if (msg.stopReason === "error" && typeof msg.errorMessage === "string" && msg.errorMessage) {
+        content.errorMessage = msg.errorMessage;
+      }
+    }
     if (em?.meta && Object.keys(em.meta).length > 0) {
       content.meta = em.meta;
     }

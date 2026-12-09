@@ -83,6 +83,9 @@ export class TenantDO extends BaseTenantDO {
       case "suspend": await this.suspendAbuse("billing test", "ops"); break;
       case "legacy-schema": this.ctx.storage.sql.exec("ALTER TABLE auto_top_up DROP COLUMN revision"); break;
       case "empty-table": this.ctx.storage.sql.exec("DELETE FROM auto_top_up"); break;
+      // The order a Checkout purchase in this account would have written (prepareStripeCheckout).
+      case "checkout-order": this.ctx.storage.sql.exec(`INSERT INTO stripe_checkout_orders (request_id, live, order_id, credit_micros,
+        billing_url, created_at) VALUES (?1, 0, ?2, ?3, 'https://auto-top-up.test/console/billing', ?4)`, crypto.randomUUID(), data.order, data.credit, Date.now()); break;
       default: throw new Error("Unknown model step");
     }
     return { ...await this.snapshot(), code };

@@ -242,9 +242,9 @@ export interface CamelFsExecutionEnvOptions {
   tmpEntries?: Map<string, TmpScratchEntry>;
   onFilesChanged?: (files: string[]) => void;
   onRepoCommit?: (repoId: string, commit: string) => void | Promise<void>;
-  /** The cached VM for `branch`, only when it was booted under `policyKey` (`sandboxPolicyKey`). */
-  getVmSession?: (branch: string, policyKey: string) => { vmId: string; leaseExpiresAt: number } | null;
-  saveVmSession?: (branch: string, vmId: string, leaseExpiresAt: number, policyKey: string) => void;
+  /** The cached VM for `(lineage, branch)`, only when it was booted under `policyKey` (`sandboxPolicyKey`). */
+  getVmSession?: (branch: string, policyKey: string, lineage: string) => { vmId: string; leaseExpiresAt: number } | null;
+  saveVmSession?: (branch: string, vmId: string, leaseExpiresAt: number, policyKey: string, lineage: string) => void;
   clearVmSession?: (branch: string, vmId: string) => void;
   /** A bash command is about to be dispatched for up to timeoutS (keeps the run's concurrency lease alive). */
   onVmExecStart?: (timeoutS: number) => void;
@@ -326,9 +326,24 @@ async function bootAndSaveVm(
   });
   const bootMs = Date.now() - bootStartedAt;
   assertSandboxPolicyConfirmed("the workspace VM", req.policy, vm);
-  opts.saveVmSession?.(branch, vm.vmId, vm.leaseExpiresAt, req.policyKey);
+  opts.saveVmSession?.(branch, vm.vmId, vm.leaseExpiresAt, req.policyKey, lineage);
   if (vm.activeIdleTimeoutS) opts.onVmActiveIdle?.(vm.activeIdleTimeoutS);
   return { vm, bootMs };
+}
+
+/**
+ * Whether an `execVm` error means the cached VM id is gone on this lineage so clearing `vm_session` and booting fresh
+ * once is safe. Matches `410 vm_stopped` / `vm_lost` and a `404 not_found` naming the missing VM id (never a 404 for a
+ * missing lineage, ref, path or blob).
+ */
+function isMissingVmExecError(apiErr: { status: number; code: string; message: string }, vmId: string): boolean {
+  if (apiErr.status === 410) {
+    return apiErr.code === "vm_stopped" || apiErr.code === "vm_lost";
+  }
+  if (apiErr.status === 404 && apiErr.code === "not_found") {
+    return (Boolean(vmId) && apiErr.message.includes(vmId)) || /^vm\s+not\s+found$/i.test(apiErr.message.trim());
+  }
+  return false;
 }
 
 /**
@@ -1080,7 +1095,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         const vmReq = vmRequestFor(opts, environment);
         const { access, size, policyKey, servicesKey } = vmReq;
         const usable = (v: { leaseExpiresAt: number } | null) => v !== null && v.leaseExpiresAt > Date.now() + 5_000;
-        let session = opts.getVmSession?.(branch, policyKey) ?? null;
+        let session = opts.getVmSession?.(branch, policyKey, lineage) ?? null;
         // Without a VM of its own, a command waits for a prewarm in flight, which saves the VM it would boot (a failed
         // prewarm is the prewarm's to log). With one, it runs at once: a prewarm reusing that VM adds nothing, and if the
         // VM has idled out the retry below waits in the lineage for the prewarm's boot. A wait counts as this command's
@@ -1090,7 +1105,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           const prewarmAt = Date.now();
           await opts.awaitVmPrewarm();
           prewarmWaitMs = Date.now() - prewarmAt;
-          session = opts.getVmSession?.(branch, policyKey) ?? null;
+          session = opts.getVmSession?.(branch, policyKey, lineage) ?? null;
         }
         let bootMs = prewarmWaitMs >= 50 ? prewarmWaitMs : 0;
         let ownBootMs = 0;
@@ -1158,9 +1173,10 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             );
           }
           // vm_stopped: the reaper took the VM between commands. vm_lost: the container restarted
-          // and the daemon no longer has the session (the lineage marks the row lost). Neither ran
+          // and the daemon no longer has the session (the lineage marks the row lost). 404 for this
+          // VM id: the cached session points at a VM that does not exist in this lineage. None ran
           // the command, and a new boot starts from the last committed workspace, so retry once.
-          if (apiErr.status === 410 && (apiErr.code === "vm_stopped" || apiErr.code === "vm_lost")) {
+          if (isMissingVmExecError(apiErr, session.vmId)) {
             opts.clearVmSession?.(branch, session.vmId);
             const { vm: retryVm, bootMs: retryBootMs } = await bootAndSaveVm(cfs, opts, lineage, branch, vmReq);
             // The cached VM was gone: this command's VM is the fresh boot, whatever the cache said.
@@ -1169,7 +1185,15 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             bootMs += retryBootMs;
             opts.onVmWait?.({ environmentWaitMs: 0, bootMs: retryBootMs });
             execVmId = retryVm.vmId;
-            execRes = await cfs.execVm(retryVm.vmId, lineage, execRequest);
+            try {
+              execRes = await cfs.execVm(retryVm.vmId, lineage, execRequest);
+            } catch (retryErr) {
+              const retryApiErr = extractApiError(retryErr);
+              if (!retryApiErr || retryApiErr.status >= 500 || isMissingVmExecError(retryApiErr, retryVm.vmId)) {
+                opts.clearVmSession?.(branch, retryVm.vmId);
+              }
+              throw retryErr;
+            }
           } else {
             return err(
               new ExecutionError(
@@ -1184,7 +1208,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         // The command extended the VM's lease by its idle window: keep the session (the agent's alarm stops a VM whose
         // session lease ends) as long as the lineage keeps the VM, not 600 s from its boot.
         if (execRes.leaseExpiresAt && execRes.leaseExpiresAt > (session.vmId === execVmId ? session.leaseExpiresAt : 0)) {
-          opts.saveVmSession?.(branch, execVmId, execRes.leaseExpiresAt, policyKey);
+          opts.saveVmSession?.(branch, execVmId, execRes.leaseExpiresAt, policyKey, lineage);
         }
         // Where a command's wait goes: the repository, the boot (and its RPC hop), the exec (and its hop). The hops are
         // the caller's wait minus the lineage DO's own time (serverMs), so no two clocks are compared.
@@ -1194,7 +1218,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           event: "camelfs_bash_timing",
           bootSource,
           agentId: opts.agentId,
-          vmId: session.vmId,
+          vmId: execVmId,
           repoMs,
           ...(repoWaitMs >= 5 ? { repoWaitMs } : {}),
           bootMs,
@@ -1220,7 +1244,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           // workspace and the next command re-collects them; the model must know not to trust the
           // repo view for these files and to stop if it keeps happening.
           const lost = execRes.commit.error.code === "vm_lost";
-          if (lost) opts.clearVmSession?.(branch, session.vmId);
+          if (lost) opts.clearVmSession?.(branch, execVmId);
           const note = lost
             ? `\ncamelfs: the command ran, but the sandbox was lost before its file changes were committed ` +
               `(${execRes.commit.error.code}). Those changes are gone: the workspace is back at the last commit. ` +

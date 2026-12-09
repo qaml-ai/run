@@ -1,6 +1,7 @@
 // AgentDO runs: rows and records, the run queue and execution, run starts, pending inputs and aborts.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import { normalizeRunVerify, type RunVerification, type RunVerifySpec } from "../lib/run-verify.ts";
+import { redactVerifySpec, restoreVerifySpec } from "../lib/redact.ts";
 import type { Agent } from "./context.ts";
 import { scheduleKeepResident } from "./maintenance.ts";
 import { emitRunFollowups } from "./followup.ts";
@@ -208,7 +209,7 @@ export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnTyp
     output: row.output_json ? JSON.parse(row.output_json) : null,
     ...(row.output_grade_json ? { outputGrade: JSON.parse(row.output_grade_json) as OutputGrade } : {}),
     ...(row.outcome_json ? { outcome: runOutcomeView(row.outcome_json) } : {}),
-    ...(row.verify_json ? { verify: JSON.parse(row.verify_json) as RunVerifySpec } : {}),
+    ...(row.verify_json ? { verify: redactVerifySpec(JSON.parse(row.verify_json) as RunVerifySpec) } : {}),
     ...(row.verification_json ? { verification: JSON.parse(row.verification_json) as RunVerification } : {}),
     batchedInto: row.batched_into,
     inputs,
@@ -450,7 +451,13 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     throw new ApiError(400, "invalid_outcome", "A run with an outcome must use whileRunning: queue");
   }
   // The run's own verify step, else the agent's default; `null` turns the default off (lib/run-verify.ts).
-  const verify = body.verify !== undefined ? normalizeRunVerify(body.verify) : (cfg.verify ?? null);
+  const normalizedVerify = body.verify !== undefined ? normalizeRunVerify(body.verify) : undefined;
+  if (normalizedVerify && whileRunning === "steer") {
+    throw new ApiError(400, "invalid_verify", "A run with a verify step must use whileRunning: queue");
+  }
+  const verify = normalizedVerify !== undefined
+    ? restoreVerifySpec(normalizedVerify, [cfg.verify], { requireSameCommandAndCwd: true })
+    : (cfg.verify ?? null);
   if (verify && whileRunning === "steer") {
     throw new ApiError(400, "invalid_verify", "A run with a verify step must use whileRunning: queue");
   }

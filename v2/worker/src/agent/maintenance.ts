@@ -7,7 +7,7 @@ import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import { takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "../lib/alarm-jobs.ts";
 import { parentNotificationDueAt } from "../pi/parent-notify-outbox.ts";
 import { SLOT_RELEASE_JOB_FN } from "../pi/agent-engine.ts";
-import { VM_ACTIVE_IDLE_KEY } from "../pi/engine-extensions.ts";
+import { delegateSlotsDueAt, VM_ACTIVE_IDLE_KEY } from "../pi/engine-extensions.ts";
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "../pi/harness-host.ts";
 import { deliverDueSettlements, closeRunAgentSegmentSql, reconcileUnsettledRuns, settlementDueAt } from "../pi/settlement-outbox.ts";
 import { DREAM_SETTLEMENT_JOB, DREAM_SETTLEMENT_JOB_FN, DREAM_STEP_JOB_FN, drainDreamRunnerSettlements, hasActiveDreamJob, readDreamIdleCooldownUntil, runDreamStepJob, startIdleAgentDream } from "./dreams.ts";
@@ -129,6 +129,12 @@ export async function nextPeriodicWorkAt(
 
   const parentNotifyDue = parentNotificationsExist(t) ? parentNotificationDueAt(sql) : null;
   if (parentNotifyDue !== null) candidates.push(parentNotifyDue);
+
+  const delegateSlotDue = delegateSlotsDueAt(sql, cfg, now);
+  if (delegateSlotDue !== null) {
+    if (forDueCheck && delegateSlotDue <= now) return now;
+    candidates.push(delegateSlotDue);
+  }
 
   // A parked run's watch resumes after its deadline, so a wake that never comes is still reported.
   const parkedDue = parkedWaitsExist(t)
@@ -638,19 +644,24 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
     });
     if (stopping()) return;
     t.ctx.waitUntil(t.drainRunQueue());
+    if (t.ctx.storage.sql.exec(`SELECT 1 FROM delegate_slots LIMIT 1`).toArray().length > 0) {
+      await t.ensurePiEngine().promoteWaitingDelegateSlots().catch(() => {});
+      if (stopping()) return;
+    }
 
     // 2. Clean up expired VM session leases
     const expiredVms = t.ctx.storage.sql
-      .exec<{ branch: string; vm_id: string }>(
-        `SELECT branch, vm_id FROM vm_session WHERE lease_expires_at <= ?1`,
+      .exec<{ branch: string; vm_id: string; lineage: string }>(
+        `SELECT branch, vm_id, lineage FROM vm_session WHERE lease_expires_at <= ?1`,
         now,
       )
       .toArray();
     for (const vm of expiredVms) {
       t.ctx.storage.sql.exec(`DELETE FROM vm_session WHERE branch = ?1`, vm.branch);
-      if (cfg.lineage) {
+      const vmLineage = vm.lineage || cfg.lineage;
+      if (vmLineage) {
         const cfs = new CamelFsClient(t.env, cfg.tenantId);
-        await cfs.stopVm(vm.vm_id, cfg.lineage).catch(() => {});
+        await cfs.stopVm(vm.vm_id, vmLineage).catch(() => {});
         if (stopping()) return;
       }
     }

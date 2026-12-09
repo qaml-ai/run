@@ -199,6 +199,13 @@ export type BrowserConfig = ({ provider: "cloudflare"; engine?: "kitesurf" | "ch
 /** A short-lived browser token for one run, applied to one exact origin only (`browserCredentials` on a run). */
 export interface RunBrowserCredential { origin: string; headers?: Record<string, string>; cookies?: Record<string, string>; }
 
+export interface DelegateConfig {
+  /** Maximum concurrent in-flight `delegate` child runs started by this agent (1–100, default 16). */
+  maxParallel?: number;
+  /** Default branch policy for delegated/spawned children (`"new"` default, or `"shared"`). */
+  defaultBranch?: "new" | "shared";
+}
+
 export interface AgentConfig {
   engine?: AgentEngine;
   model?: string;
@@ -231,6 +238,8 @@ export interface AgentConfig {
   sandbox?: (SandboxEnvironment & { instanceType?: SandboxInstanceType | null; idleTimeoutSeconds?: number | null }) | null;
   /** The default verify step of the agent's runs (see `RunOptions.verify`); `null` clears it. */
   verify?: RunVerifySpec | string | null;
+  /** Concurrency and delegation settings (`{ maxParallel?: number }`); `null` clears back to defaults. */
+  delegate?: DelegateConfig | null;
 }
 /**
  * A workspace VM size (see API_V2.md, `sandbox.instanceType`): `standard-2` (the default: 1 vCPU, 6 GiB, 12 GB),
@@ -287,6 +296,10 @@ export interface RunVerifySpec {
   command: string;
   /** 1 to 1170 (default 600). */
   timeoutSeconds?: number;
+  /**
+   * Environment variables for the command. API reads return each key with `"***"`; sending `"***"` back on agent or
+   * definition updates (or a run with the same `command` and `cwd` as the agent default) keeps the saved value.
+   */
   env?: Record<string, string>;
   cwd?: string;
 }
@@ -460,6 +473,8 @@ export interface AgentSummary {
   browser?: BrowserConfig;
   search?: SearchConfig;
   workspace?: WorkspaceAccess;
+  /** Concurrency and delegation settings when explicitly configured. */
+  delegate?: DelegateConfig;
   /**
    * The environment, if any, and the instance type the agent's VMs start at (always present on a single-agent read),
    * and the idle window the agent set (absent: the account's default).

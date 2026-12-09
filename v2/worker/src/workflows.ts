@@ -12,7 +12,7 @@ export interface WorkflowHostCallbacks {
   runAgentStep(prompt: string, opts?: Record<string, unknown>): Promise<unknown>;
   runBashStep(command: string, opts?: Record<string, unknown>): Promise<unknown>;
   runCommitStep(message: string): Promise<unknown>;
-  runToolStep(toolName: string, args: Record<string, unknown>): Promise<unknown>;
+  runToolStep(toolName: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
 }
 
 export interface WorkflowExecutionSummary {
@@ -261,7 +261,7 @@ export async function executeAgentWorkflow(
             ? (payload.args as Record<string, unknown>)
             : {};
         return runCached(scopePrefix, `tool:${name}`, { name, args }, () =>
-          clock.step(() => callbacks.runToolStep(name, args)),
+          clock.step(() => callbacks.runToolStep(name, args, deadline.signal)),
         );
       }
 

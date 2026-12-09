@@ -2,7 +2,7 @@ import { CREDENTIAL_PROVIDER_PREFIX, validateCredentialRecordUpsert } from "./br
 import { registerTeamRoutes } from "./team-routes.ts";
 import { checkSpeedAlert } from "./speed.ts";
 import { SVG_RENDER_LIMITS } from "../../svg-renderer/limits.ts";
-import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
+import { redactAgentConfigFields, redactDefinition, redactRunRecord, restoreDefinitionForWrite, restoreVerifySpec, verifyHasRedactedValue } from "./lib/redact.ts";
 import {
   handleMediaDeleteRequest,
   handleMediaUploadRequest,
@@ -40,7 +40,7 @@ import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeE
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
+import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { AGENT_DEFAULT_STORE_PREFIX } from "./memory-stores.ts";
 import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHistoryStoreIfPresent, historyErrorToApiError } from "./history-stores.ts";
@@ -856,6 +856,8 @@ app.put("/v2/definitions/:slug", tenantRoute("*", { allowAdmin: true }, async (c
   // Validated here too: a delegated child applies its definition's lists as stored (combineWebTools).
   normalizeField("webTools", normalizeWebTools);
   normalizeField("compactOnIdle", normalizeCompactOnIdleConfig);
+  normalizeField("verify", normalizeRunVerify);
+  normalizeField("delegate", normalizeDelegateConfig);
   const tenant = getTenantStub(c.env, auth.tenantId);
   const restored = await restoreDefinitionForWrite(tenant, slug, config, c.req.query("secretsFrom"));
   const saved = createOnly
@@ -1439,6 +1441,9 @@ export async function upsertKeyedAgent(
   if (input.delegateRoster !== undefined) {
     input.delegateRoster = normalizeDelegateRoster(input.delegateRoster);
   }
+  if (input.delegate !== undefined) {
+    input.delegate = normalizeDelegateConfig(input.delegate);
+  }
   if (input.verify !== undefined) {
     input.verify = normalizeRunVerify(input.verify);
   }
@@ -1616,6 +1621,14 @@ export async function upsertKeyedAgent(
       }
     }
 
+    const defVerify = defCfg?.verify !== undefined ? normalizeRunVerify(defCfg.verify) : undefined;
+    let resolvedVerify: RunVerifySpec | null | undefined =
+      input.verify !== undefined ? (input.verify as RunVerifySpec | null) : defVerify;
+    if (verifyHasRedactedValue(resolvedVerify)) {
+      const existingVerify = prep.created ? undefined : (await agentStub.getState()).verify;
+      resolvedVerify = restoreVerifySpec(resolvedVerify, [existingVerify, defVerify]);
+    }
+
     initResult = await agentStub.initAgent(
       {
         id: prep.agentId,
@@ -1671,7 +1684,15 @@ export async function upsertKeyedAgent(
               ? normalizeSearchConfig(defCfg.search)
               : undefined,
         ...(input.delegateRoster !== undefined ? { delegateRoster: input.delegateRoster } : {}),
-        ...(input.verify !== undefined ? { verify: input.verify as RunVerifySpec | null } : {}),
+        ...((input.delegate !== undefined ? input.delegate : defCfg?.delegate) !== undefined
+          ? {
+              delegate:
+                input.delegate !== undefined
+                  ? input.delegate
+                  : normalizeDelegateConfig(defCfg?.delegate),
+            }
+          : {}),
+        ...(resolvedVerify !== undefined ? { verify: resolvedVerify } : {}),
         ...(opts.egressSecrets !== undefined ? { egressSecrets: opts.egressSecrets } : {}),
       },
       hasInitialPrompt
@@ -1698,7 +1719,7 @@ export async function upsertKeyedAgent(
         : undefined,
     );
   } catch (err) {
-    await cleanupClaim(Boolean(opts.createOnly));
+    await cleanupClaim(Boolean(opts.createOnly) || extractApiError(err)?.code === "redacted_value_unmatched");
     throw err;
   }
   opts.mark?.("init");
@@ -1755,7 +1776,7 @@ export async function upsertKeyedAgent(
         ...(initResult.config.vmIdleTimeoutS ? { idleTimeoutSeconds: initResult.config.vmIdleTimeoutS } : {}),
       },
       ...(sandboxStatus ? { sandboxStatus } : {}),
-      ...(initResult.run ? { run: initResult.run } : {}),
+      ...(initResult.run ? { run: redactRunRecord(initResult.run) } : {}),
     },
     status: prep.created ? 201 : 200,
   };
@@ -1927,16 +1948,30 @@ async function startAgentRun(request: Request, env: Env, ctx: Pick<ExecutionCont
     preacquireRunId,
   });
   return Response.json(
-    await startPreparedRun(env, ctx, creds.tenantId, prep, preacquireRunId, (stub, hints) => stub.startRun(body, hints)),
+    redactRunRecord(
+      await startPreparedRun(env, ctx, creds.tenantId, prep, preacquireRunId, async (stub, hints) => {
+        if (body.verify !== undefined) {
+          const normalized = normalizeRunVerify(body.verify);
+          if (normalized && body.whileRunning !== "steer" && verifyHasRedactedValue(normalized)) {
+            const current = await stub.getState();
+            body.verify = restoreVerifySpec(normalized, [current.verify], { requireSameCommandAndCwd: true });
+          }
+        }
+        return stub.startRun(body, hints);
+      }),
+    ),
   );
 }
 
 app.post("/v2/agents/:idOrKey/runs", (c) => startAgentRun(c.req.raw, c.env, c.executionCtx, c.req.param("idOrKey")));
 
-app.get("/v2/agents/:idOrKey/runs", agentRoute("read", async (c, { stub }) => c.json(await stub.getRunState())));
+app.get("/v2/agents/:idOrKey/runs", agentRoute("read", async (c, { stub }) => {
+  const state = await stub.getRunState();
+  return c.json({ ...state, runs: state.runs.map(redactRunRecord) });
+}));
 
 app.get("/v2/agents/:idOrKey/runs/:runId", agentRoute("read", async (c, { stub }) =>
-  c.json(await stub.getRun(param(c, "runId"), c.req.query("by") === "idempotency-key")),
+  c.json(redactRunRecord(await stub.getRun(param(c, "runId"), c.req.query("by") === "idempotency-key"))),
 ));
 
 app.post("/v2/agents/:idOrKey/abort", agentRoute("run", async (c, { stub }) =>
@@ -2056,11 +2091,11 @@ app.post("/v2/agents/:idOrKey/inputs/:inputId", agentRoute("input", async (c, { 
   if (body.actor !== undefined && auth.kind !== "tenant") {
     throw new ApiError(403, "forbidden", "A tenant credential is required to set the input actor");
   }
-  return c.json(await stub.respondToInput(param(c, "inputId"), body, auth.kind === "tenant"));
+  return c.json(redactRunRecord(await stub.respondToInput(param(c, "inputId"), body, auth.kind === "tenant")));
 }));
 
 app.get("/v2/agents/:idOrKey/inputs", agentRoute("read", async (c, { stub }) =>
-  c.json({ runs: await stub.getRunsWithPendingInputs() }),
+  c.json({ runs: (await stub.getRunsWithPendingInputs()).map(redactRunRecord) }),
 ));
 
 app.post("/v2/agents/:idOrKey/schedules", agentRoute("admin", async (c, { stub }) => {

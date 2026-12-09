@@ -10,6 +10,139 @@ import { normalizeCheckpointRef } from "./workflow-guards.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 import { BG } from "./engine-shared.ts";
 import { buildExecutionEnv, ensureExtensionsInstalled, ensureMcpExtensionReady, resolveEnabledTools } from "./engine-extensions.ts";
+import { ChildRunSettled, DelegateSlotAvailable } from "./park-signals.ts";
+
+/** Signal types a workflow tool step (`executeRegisteredTool`) can wait on without human or client interaction. */
+const WORKFLOW_WAITABLE_SIGNALS = new Set<string>([ChildRunSettled.name, DelegateSlotAvailable.name]);
+const MAX_STANDALONE_PARKS = 4;
+const MAX_STANDALONE_SIGNAL_BUFFER = 1024;
+const MAX_TIMER_MS = 2_147_483_647;
+
+type StandaloneSignalState = { kind: "value"; value: unknown } | { kind: "expired" };
+
+interface StandalonePark {
+  kind: "sleep";
+  checkpoint?: unknown;
+  until?: number;
+  signals?: Array<{ signal: string; key: string }>;
+}
+
+function isWorkflowWaitablePark(out: unknown): out is StandalonePark {
+  if (!out || typeof out !== "object" || (out as { kind?: unknown }).kind !== "sleep") return false;
+  const signals = (out as { signals?: unknown }).signals;
+  if (!Array.isArray(signals) || signals.length === 0) return false;
+  return signals.every(
+    (s) =>
+      s &&
+      typeof s === "object" &&
+      typeof (s as { signal?: unknown }).signal === "string" &&
+      typeof (s as { key?: unknown }).key === "string" &&
+      WORKFLOW_WAITABLE_SIGNALS.has((s as { signal: string }).signal),
+  );
+}
+
+/**
+ * Delivers a signal to a standalone workflow tool call (`executeRegisteredTool`, taskId = 0). Buffers the value when
+ * it arrives before the tool returns its `{ kind: "sleep" }` park (e.g. a fast child run finishing mid-call).
+ */
+export function deliverStandaloneSignal(
+  t: Engine,
+  signalName: string,
+  key: string,
+  value: unknown,
+): "delivered" | "duplicate" {
+  const mapKey = `${signalName}\0${key}`;
+  let slot = t.standaloneSignals.get(mapKey);
+  if (slot && slot.value !== undefined) return "duplicate";
+  if (slot && slot.waiters.size > 0) {
+    const waiters = [...slot.waiters];
+    slot.waiters.clear();
+    // All active waiters receive the value now; remove the entry so an in-isolate retry never reads a stale signal.
+    t.standaloneSignals.delete(mapKey);
+    for (const wake of waiters) wake(value);
+    return "delivered";
+  }
+  if (!slot) {
+    slot = { waiters: new Set() };
+    t.standaloneSignals.set(mapKey, slot);
+  }
+  slot.value = value;
+  if (t.standaloneSignals.size > MAX_STANDALONE_SIGNAL_BUFFER) {
+    for (const [k, entry] of t.standaloneSignals) {
+      if (entry.waiters.size === 0) {
+        t.standaloneSignals.delete(k);
+        if (t.standaloneSignals.size <= MAX_STANDALONE_SIGNAL_BUFFER) break;
+      }
+    }
+  }
+  return "delivered";
+}
+
+function waitForStandaloneSignals(
+  t: Engine,
+  signals: ReadonlyArray<{ signal: string; key: string }>,
+  timeoutMs: number,
+  abortSignal?: AbortSignal,
+): Promise<{ mapKey: string; state: StandaloneSignalState; aborted?: boolean }> {
+  if (abortSignal?.aborted) {
+    return Promise.resolve({
+      mapKey: `${signals[0]!.signal}\0${signals[0]!.key}`,
+      state: { kind: "expired" },
+      aborted: true,
+    });
+  }
+  for (const s of signals) {
+    const mapKey = `${s.signal}\0${s.key}`;
+    const existing = t.standaloneSignals.get(mapKey);
+    if (existing && existing.value !== undefined) {
+      const value = existing.value;
+      // Consume buffered early delivery so a later retry with the same key never sees stale state.
+      if (existing.waiters.size === 0) {
+        t.standaloneSignals.delete(mapKey);
+      } else {
+        existing.value = undefined;
+      }
+      return Promise.resolve({ mapKey, state: { kind: "value", value } });
+    }
+  }
+  const firstKey = `${signals[0]!.signal}\0${signals[0]!.key}`;
+  if (timeoutMs <= 0) {
+    return Promise.resolve({ mapKey: firstKey, state: { kind: "expired" } });
+  }
+  return new Promise((resolve) => {
+    const cleanups: Array<() => void> = [];
+    let settled = false;
+    const finish = (mapKey: string, state: StandaloneSignalState, aborted?: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (abortSignal && onAbort) abortSignal.removeEventListener("abort", onAbort);
+      for (const cleanup of cleanups) cleanup();
+      resolve({ mapKey, state, ...(aborted ? { aborted: true } : {}) });
+    };
+    const onAbort = abortSignal
+      ? () => finish(firstKey, { kind: "expired" }, true)
+      : undefined;
+    if (abortSignal && onAbort) abortSignal.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => finish(firstKey, { kind: "expired" }), Math.min(timeoutMs, MAX_TIMER_MS));
+    for (const s of signals) {
+      const mapKey = `${s.signal}\0${s.key}`;
+      let slot = t.standaloneSignals.get(mapKey);
+      if (!slot) {
+        slot = { waiters: new Set() };
+        t.standaloneSignals.set(mapKey, slot);
+      }
+      const onValue = (value: unknown) => finish(mapKey, { kind: "value", value });
+      slot.waiters.add(onValue);
+      cleanups.push(() => {
+        slot!.waiters.delete(onValue);
+        if (slot!.waiters.size === 0 && slot!.value === undefined) {
+          t.standaloneSignals.delete(mapKey);
+        }
+      });
+    }
+  });
+}
 
 export async function executeBashStep(t: Engine, command: string, opts?: Record<string, unknown>): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string; billableMs?: number }> {
   const cfg = t.host.getConfig();
@@ -92,7 +225,7 @@ export async function executeCommitStep(t: Engine, message: string): Promise<{ r
   });
 }
 
-export async function executeRegisteredTool(t: Engine, toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false): Promise<unknown> {
+export async function executeRegisteredTool(t: Engine, toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false, abortSignal?: AbortSignal): Promise<unknown> {
   const cfg = t.host.getConfig();
   await ensureExtensionsInstalled(t, cfg);
   if ((cfg.mcpServers?.length ?? 0) > 0) {
@@ -122,22 +255,68 @@ export async function executeRegisteredTool(t: Engine, toolName: string, args: R
     standaloneModel: vmBilling?.model,
     onStandaloneSettlement: (p) => pendingSettlements.push(p),
   });
+  const memos = new Map<string, unknown>();
+  const signals = new Map<string, StandaloneSignalState>();
+  let wake: { reason: "woken" | "expired" } | undefined;
+  let checkpoint: unknown;
   const fakeApi = {
     callId,
     conversationId: ROOT_CONVERSATION_ID,
     taskId: 0 as TaskId,
     env: execEnv,
     now: () => Date.now(),
-    memo: async <T>(_key: string, val: T) => val,
-    readSignal: async () => undefined,
+    get wake() {
+      return wake;
+    },
+    get checkpoint() {
+      return checkpoint;
+    },
+    // pi-durable's `api.memo` has two overloads: 2-arg get `(key, ctx)` and 3-arg set-if-absent `(key, value, ctx)`.
+    // Returning arg 2 unconditionally broke 2-arg getters by handing `ctx` (`BG`) back as the memoized value.
+    memo: async <T>(key: string, ...rest: unknown[]): Promise<T | undefined> => {
+      if (rest.length >= 2) {
+        if (!memos.has(key)) memos.set(key, rest[0]);
+      }
+      return memos.get(key) as T | undefined;
+    },
+    readSignal: async (token: { name: string }, key: string) => signals.get(`${token.name}\0${key}`),
     snapshot: async () => undefined,
   };
   try {
-    const out = await t.standaloneTool.run(!insideActiveRun, () => entry.tool.execute(args as never, fakeApi as never, BG));
-    if (out && typeof out === "object" && "kind" in out && (out.kind === "sleep" || out.kind === "wait")) {
-      throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive input`);
+    let out: unknown;
+    for (let parkCount = 0; ; parkCount++) {
+      out = await t.standaloneTool.run(!insideActiveRun, () => entry.tool.execute(args as never, fakeApi as never, BG));
+      if (!out || typeof out !== "object" || !("kind" in out) || (out.kind !== "sleep" && out.kind !== "wait")) {
+        break;
+      }
+      if (!isWorkflowWaitablePark(out)) {
+        throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive input`);
+      }
+      if (parkCount >= MAX_STANDALONE_PARKS) {
+        throw new Error(`Tool '${toolName}' parked too many times`);
+      }
+      const until = typeof out.until === "number" && Number.isFinite(out.until) ? out.until : Date.now();
+      const waited = await waitForStandaloneSignals(t, out.signals!, Math.max(0, until - Date.now()), abortSignal);
+      if (waited.aborted) {
+        checkpoint = out.checkpoint;
+        if (typeof entry.tool.cancel === "function") {
+          await entry.tool.cancel(args as never, fakeApi as never, BG).catch(() => undefined);
+        }
+        const reason = abortSignal?.reason;
+        throw reason instanceof Error ? reason : new Error(String(reason ?? `Tool '${toolName}' aborted`));
+      }
+      signals.set(waited.mapKey, waited.state);
+      checkpoint = out.checkpoint;
+      wake = { reason: waited.state.kind === "value" ? "woken" : "expired" };
     }
     const result = out as ToolExecutionResult;
+    if (result.isError) {
+      const errText = (result.output ?? [])
+        .filter((b): b is TextContent => b.type === "text" && typeof b.text === "string")
+        .map((b) => b.text)
+        .join("\n");
+      throw new Error(result.diagnostics?.[0]?.message || errText || `Tool '${toolName}' failed`);
+    }
     if (result.structuredOutput !== undefined) {
       return result.structuredOutput;
     }
