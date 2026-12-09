@@ -115,8 +115,9 @@ func TestOverlayUpperOnDiskStartsEmpty(t *testing.T) {
 	if len(r.Delta.Puts) != 0 || len(r.Delta.Deletes) != 0 {
 		t.Fatalf("fresh mount has a delta: puts=%v deletes=%v", putPaths(r.Delta), r.Delta.Deletes)
 	}
-	if st, err := os.Stat(sess.UpperDir); err != nil || st.Sys().(*unix.Stat_t).Uid != 1000 {
-		t.Fatalf("upper owner: %v %v", st, err)
+	var st unix.Stat_t
+	if err := unix.Stat(sess.UpperDir, &st); err != nil || st.Uid != 1000 || st.Gid != 1000 {
+		t.Fatalf("upper owner = %d:%d (%v), want 1000:1000", st.Uid, st.Gid, err)
 	}
 }
 
