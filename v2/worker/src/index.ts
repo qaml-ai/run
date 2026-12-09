@@ -42,6 +42,7 @@ import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
+import { registerSwarmRoutes } from "./swarm/routes.ts";
 import { AGENT_DEFAULT_STORE_PREFIX } from "./memory-stores.ts";
 import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHistoryStoreIfPresent, historyErrorToApiError } from "./history-stores.ts";
 import { registerHistoryStoreRoutes } from "./history-store-routes.ts";
@@ -928,6 +929,7 @@ app.delete("/v2/skills/:slug{.+}", tenantRoute(async (c, auth) => {
 // ---- 1c. Core Memory Stores (`/v2/memory-stores`) and Dream Jobs (`/v2/dreams`) ----
 registerMemoryStoreRoutes(app, tenantRoute);
 registerDreamRoutes(app, tenantRoute);
+registerSwarmRoutes(app, tenantRoute);
 
 // ---- 1d. Core History Stores (`/v2/history-stores`) ----
 registerHistoryStoreRoutes(app, tenantRoute);

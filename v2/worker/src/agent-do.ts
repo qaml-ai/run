@@ -23,6 +23,7 @@ import * as schedules from "./agent/schedules.ts";
 import * as storage from "./agent/storage.ts";
 import * as workflows from "./agent/workflows.ts";
 import * as workspace from "./agent/workspace.ts";
+import * as swarmBatch from "./swarm/batch-engine.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
 export { getAgentStub, type WorkspaceSetupStep, type WorkspaceSetupResult, type OpsHealthRun } from "./agent/shared.ts";
@@ -192,6 +193,11 @@ export class AgentDO extends DurableObject<Env> {
   stopAllWorkflows(): Promise<number> { return Promise.resolve(workflows.stopAllWorkflows(agent(this))); }
   hasOpenWorkflows(): Promise<boolean> { return Promise.resolve(workflows.hasOpenWorkflows(agent(this))); }
   private executeWorkflowInternal(body: workflows.RunWorkflowBody, insideActiveRun: boolean, onStarted?: (record: WorkflowRecord, alarmArmed?: Promise<void>) => void): Promise<WorkflowRecord> { return workflows.executeWorkflowInternal(agent(this), body, insideActiveRun, onStarted); }
+  startSwarm(params: Parameters<typeof swarmBatch.startSwarm>[1]): ReturnType<typeof swarmBatch.startSwarm> { return swarmBatch.startSwarm(agent(this), params); }
+  getSwarm(opts: Parameters<typeof swarmBatch.getSwarm>[1]): ReturnType<typeof swarmBatch.getSwarm> { return swarmBatch.getSwarm(agent(this), opts); }
+  getSwarmItem(tenantId: string, index: number): ReturnType<typeof swarmBatch.getSwarmItem> { return swarmBatch.getSwarmItem(agent(this), tenantId, index); }
+  cancelSwarm(tenantId: string): ReturnType<typeof swarmBatch.cancelSwarm> { return swarmBatch.cancelSwarm(agent(this), tenantId); }
+  deleteSwarm(tenantId: string): ReturnType<typeof swarmBatch.deleteSwarm> { return swarmBatch.deleteSwarm(agent(this), tenantId); }
   triggerDream(): ReturnType<typeof maintenance.triggerDream> { return maintenance.triggerDream(agent(this)); }
   enqueueDreamJob(spec: Parameters<typeof dreams.enqueueDreamJob>[1]): ReturnType<typeof dreams.enqueueDreamJob> { return dreams.enqueueDreamJob(agent(this), spec); }
   cancelLocalDreamJob(jobId: string): ReturnType<typeof dreams.cancelLocalDreamJob> { return dreams.cancelLocalDreamJob(agent(this), jobId); }

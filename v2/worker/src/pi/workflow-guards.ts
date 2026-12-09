@@ -6,9 +6,10 @@ import { ApiError, type AgentConfig, type CustomToolSpec } from "../types.ts";
  * Tools directly callable by the model (`callers: ["model", "tools"]`).
  * Note: `{ kind: "sleep" }` parking tools (`delegate`, `wait_agent`, and parking custom tools) stay directly callable;
  * `ask_human` is model-only (`MODEL_ONLY_PARKING_TOOL_NAMES`) until codemode can park and resume; `spawn_agent` and
- * `send_message` remain codemode-only. Workflow lifecycle tools (`run_workflow`, `get_workflow`, `stop_workflow`) are
- * opt-in via `builtins: ["workflows"]` and directly model-callable so the model can launch/inspect/stop background
- * workflow programs in one turn without double-escaping JS scripts inside `codemode` (matching CMA dynamic workflows).
+ * `send_message` remain codemode-only. Workflow lifecycle tools (`run_workflow`, `get_workflow`, `stop_workflow`) and
+ * swarm leader tools (`map_agents`, `run_agents`, `get_swarm_result`) are opt-in via `builtins: ["workflows"]` /
+ * `builtins: ["swarm"]` and directly model-callable so models can orchestrate fan-outs in one turn without
+ * double-escaping scripts inside `codemode` (matching CMA dynamic workflows).
  */
 export const DIRECT_MODEL_TOOL_NAMES: ReadonlySet<string> = new Set([
   "codemode",
@@ -21,6 +22,9 @@ export const DIRECT_MODEL_TOOL_NAMES: ReadonlySet<string> = new Set([
   "ask_human",
   "delegate",
   "wait_agent",
+  "map_agents",
+  "run_agents",
+  "get_swarm_result",
   "run_workflow",
   "get_workflow",
   "stop_workflow",
@@ -145,6 +149,7 @@ function enabledBySuite(
     (name === "ask_human" && builtins.has("human")) ||
     (extensionName === "camelrun-browser" && builtins.has("browser")) ||
     (extensionName === "camelrun-delegate" && builtins.has("delegate")) ||
+    (extensionName === "camelrun-swarm" && builtins.has("swarm")) ||
     (name === "web_fetch" && builtins.has("web_fetch")) ||
     (name === "web_search" && builtins.has("web_search")) ||
     ((name === "run_workflow" || name === "get_workflow" || name === "stop_workflow") && builtins.has("workflows"))

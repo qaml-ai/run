@@ -136,7 +136,7 @@ export interface BillingInfo {
 export interface AddCreditsInput { amountUsd: number; refId?: string; note?: string; adminKey: string; }
 
 export type BuiltinCategory =
-  | "files" | "images" | "browser" | "bash" | "codemode" | "delegate" | "workflows" | "web_search" | "web_fetch" | "human" | "skills" | "tool_search"
+  | "files" | "images" | "browser" | "bash" | "codemode" | "delegate" | "swarm" | "workflows" | "web_search" | "web_fetch" | "human" | "skills" | "tool_search"
   | (string & {});
 
 export interface McpServerConfig {
@@ -747,6 +747,171 @@ export interface WorkflowRunResult<TResult = unknown> {
   /** @deprecated never set by the runtime; read `workflowId`. */
   id?: string;
   [key: string]: unknown;
+}
+
+// ---- Swarms / Fan-out Batches ----
+
+export type SwarmBranchMode = "new" | "inherit" | (string & {});
+
+export interface SwarmWorkerConfig {
+  model?: string;
+  instructions?: string;
+  keyScope?: string | null;
+  language?: string | null;
+  builtins?: BuiltinCategory[];
+  builtinTools?: string[];
+  skills?: string[];
+  tools?: ToolDefinition[];
+  mcpServers?: McpServerConfig[];
+  repoId?: string | null;
+  branch?: string;
+  spendLimitUsd?: number;
+  maxSteps?: number;
+  browser?: BrowserConfig | null;
+  search?: SearchConfig | null;
+  workspace?: WorkspaceAccess | null;
+  sandbox?: SandboxEnvironment | null;
+}
+
+export type SwarmTarget =
+  | string
+  | { agent: string }
+  | ({ definition: string } & Partial<SwarmWorkerConfig>)
+  | { config: SwarmWorkerConfig };
+
+export interface SwarmItemInput {
+  prompt?: string;
+  input?: unknown;
+  target?: SwarmTarget;
+  metadata?: Record<string, unknown> | null;
+  outputSchema?: Record<string, unknown> | null;
+  spendLimitUsd?: number;
+  timeoutSeconds?: number;
+  branch?: SwarmBranchMode;
+  fork?: boolean;
+  forkRepo?: boolean;
+  keepAgent?: boolean;
+  maxSteps?: number;
+}
+
+export interface SwarmCreateInput {
+  target?: SwarmTarget;
+  items: Array<SwarmItemInput | string>;
+  concurrency?: number;
+  outputSchema?: Record<string, unknown> | null;
+  /** Total spend budget for the whole swarm. */
+  spendLimitUsd?: number;
+  /** Alias for `spendLimitUsd`. */
+  budgetUsd?: number;
+  /** Default per-child spend limit (overridable per item). */
+  itemSpendLimitUsd?: number;
+  timeoutSeconds?: number;
+  branch?: SwarmBranchMode;
+  fork?: boolean;
+  forkRepo?: boolean;
+  keepAgents?: boolean;
+  idempotencyKey?: string;
+  metadata?: Record<string, unknown> | null;
+  wait?: boolean;
+}
+
+export type SwarmStatus = "running" | "completed" | "failed" | "cancelled";
+export type SwarmItemStatus = "pending" | "running" | "completed" | "failed" | "cancelled" | "skipped";
+
+export interface SwarmProgress {
+  total: number;
+  pending: number;
+  running: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+  skipped: number;
+}
+
+export interface SwarmAggregateUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number;
+  vmMs: number;
+  agentMs: number;
+}
+
+export interface SwarmItemRecord<TOutput = unknown> {
+  index: number;
+  status: SwarmItemStatus;
+  metadata: Record<string, unknown> | null;
+  agentId: string | null;
+  agentKey: string | null;
+  runId: string | null;
+  text: string | null;
+  output: TOutput;
+  summary: string | null;
+  usage: RunUsage | null;
+  costUsd: number;
+  branch: string | null;
+  filesChanged: string[];
+  error: { code: string; message: string } | null;
+  startedAt: number | null;
+  endedAt: number | null;
+}
+
+export interface SwarmSummary {
+  id: string;
+  status: SwarmStatus;
+  idempotencyKey: string | null;
+  target: SwarmTarget | null;
+  concurrency: number;
+  progress: SwarmProgress;
+  costUsd: number;
+  spendLimitUsd: number | null;
+  itemSpendLimitUsd: number | null;
+  budgetExceeded: boolean;
+  usage: SwarmAggregateUsage;
+  metadata: Record<string, unknown> | null;
+  createdAt: number;
+  startedAt: number;
+  endedAt: number | null;
+  cancelledAt: number | null;
+  error: { code: string; message: string } | null;
+}
+
+export interface SwarmDetail<TOutput = unknown> extends SwarmSummary {
+  items: Array<SwarmItemRecord<TOutput>>;
+  nextCursor: string | null;
+}
+
+export interface SwarmIndexEntry {
+  id: string;
+  idempotencyKey: string | null;
+  status: SwarmStatus;
+  totalItems: number;
+  completedItems: number;
+  failedItems: number;
+  costUsd: number;
+  createdAt: number;
+  endedAt: number | null;
+}
+
+export interface SwarmGetOptions {
+  includeItems?: boolean;
+  limit?: number;
+  cursor?: string;
+  status?: SwarmItemStatus;
+}
+
+export interface SwarmListOptions {
+  limit?: number;
+  status?: SwarmStatus;
+}
+
+export interface SwarmWaitOptions {
+  pollIntervalMs?: number;
+  timeoutMs?: number;
+  includeItems?: boolean;
+  limit?: number;
+  signal?: AbortSignal;
 }
 
 export interface TranscribeInput {

@@ -63,7 +63,7 @@ const ELICIT_PREFIX = "input:";
 const TERMINAL_EVENT_TYPES = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
 
 const BUILTIN_SUITES = [
-  "files", "images", "browser", "bash", "codemode", "delegate", "workflows",
+  "files", "images", "browser", "bash", "codemode", "delegate", "swarm", "workflows",
   "web_search", "web_fetch", "human", "skills", "tool_search", "history",
 ] as const satisfies readonly BuiltinSuite[];
 

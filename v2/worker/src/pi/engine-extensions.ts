@@ -4,6 +4,7 @@ import type { Engine } from "./engine-context.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { createChannelToolExtension } from "../channels/agent-tool.ts";
+import { createCamelRunSwarmExtension } from "../swarm/extension.ts";
 import { requireProductionBinding } from "../lib/runtime-env.ts";
 import { defineExtension, defineTool, section, type Extension, type TaskId, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
@@ -1233,6 +1234,39 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
             : null;
         },
       }),
+      ),
+    );
+  }
+
+  if (!snap.extension("camelrun-swarm")) {
+    t.registry.install(
+      applyCodemodeCallers(
+        createCamelRunSwarmExtension({
+          env: t.host.env,
+          getConfig: () => t.host.getConfig(),
+          getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
+          getRunBudgetUsd: () => {
+            const tracker = getOrRehydrateActiveTracker(t);
+            if (!tracker) return undefined;
+            const limit = tracker.spendLimitUsd;
+            if (limit === null || !Number.isFinite(limit) || limit < 0) return undefined;
+            return { limitUsd: limit, spentUsd: Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8)) };
+          },
+          recordSwarmSpendUsd: (costUsd, swarmId) => {
+            if (!Number.isFinite(costUsd) || costUsd <= 0) return;
+            const tracker = getOrRehydrateActiveTracker(t);
+            if (!tracker) return;
+            const key = `swarm:${swarmId}`;
+            const roundedCost = Number(costUsd.toFixed(8));
+            const prev = tracker.delegatedRunCosts[key] ?? 0;
+            const delta = roundedCost > prev ? Number((roundedCost - prev).toFixed(8)) : 0;
+            if (delta > 0) {
+              tracker.delegatedRunCosts[key] = roundedCost;
+              tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + delta).toFixed(8));
+              persistTrackerProgress(t, tracker);
+            }
+          },
+        }),
       ),
     );
   }
