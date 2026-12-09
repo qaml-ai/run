@@ -29,9 +29,12 @@ container. Here the task's environment is rebuilt as a camelRun **sandbox enviro
     expansion and destination. The bridge ships the bytes itself: to the workspace repository for task directories
     (binary and large files, blobs up to 500 MiB), or to `files` for `/opt` and `/tmp`. `buildContext` is text-only
     and limited to 768 KiB.
-- **Build steps versus runtime steps:** RUN steps that work on the copied task files run after seeding, through
-  `wf.bash`. Steps that need root (`useradd`, `chown`, `update-ca-certificates`, ...) and uv installers are skipped,
-  and each skip is listed in the plan's `notes`.
+- **Build steps versus runtime steps:** every sandbox VM runs its commands as root of its own user namespace
+  (`v2/docs/CAMELFS_SECURITY.md` "Root users"; `workspace.rootUsers` is deprecated and the bridge does not send it,
+  `--root-users`/`CAMELRUN_ROOT_USERS` are accepted and do nothing), but the environment build still runs its setup
+  steps as uid 1000. So RUN steps that work on the copied task files, and steps that need root (`useradd`, `chown`,
+  `update-ca-certificates`, ...), run after seeding, as root, through `wf.bash`; uv installers are skipped. Each is
+  listed in the plan's `notes`. Unit tests: `python3 -m unittest discover -s tests`.
 - **`ENV PATH`, `VIRTUAL_ENV` and the other reserved names:** the API reports them as unmapped and drops them. The
   bridge reads their values at the reported lines and writes `/opt/camelrun/env/cr/env.sh`, which `BASH_ENV` sources
   once per process tree. That file is all that remains of the old layout namespace; its `cr-enter.sh`/`hook.sh` are

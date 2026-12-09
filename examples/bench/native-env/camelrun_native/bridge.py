@@ -369,7 +369,7 @@ class Plan:
     translate_s: float = 0.0
 
 
-def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool = False) -> Plan:
+def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool = True) -> Plan:
     t_start = time.time()
     cfg = tomllib.loads((task_dir / "task.toml").read_text())
     envc = cfg.get("environment", {})
@@ -637,7 +637,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             if NEEDS_ROOT.match(body):
                 if root_users:
                     (plan.verifier_bootstrap if v else plan.bootstrap).append({"command": redirect(cmd, venv, v), "cwd": cwd or "/"})
-                    plan.notes.append(f"{label} `{body[:60]}` deferred to runtime bootstrap (rootUsers)")
+                    plan.notes.append(f"{label} `{body[:60]}` deferred to runtime bootstrap (runs as root; the build runs as uid 1000)")
                 else:
                     plan.notes.append(f"{label} `{body[:60]}` skipped: needs root, nothing to configure in a sandbox that runs as one user")
                 continue
@@ -789,7 +789,7 @@ def in_verifier_ns(cmd: str, shadowed: list[str], fresh: list[str] = (), run_tmp
     return f"unshare -Urm --kill-child bash -c {shlex.quote(inner)} _ {shlex.quote(cmd)}"
 
 
-def verifier_script(plan: Plan, bundle: bool, root_users: bool = False) -> str:
+def verifier_script(plan: Plan, bundle: bool, root_users: bool = True) -> str:
     """One bash script that does what Harbor's verifier does after the agent: (model runs) unpacks the verifier's
     files, gives a separate-mode verifier its fresh task directories, runs the verifier image's runtime steps, runs
     tests/test.sh from the task's working directory, and prints /logs/verifier's reward files."""
@@ -854,18 +854,18 @@ def seal_bundle(puts: list[dict], workdir: Path) -> tuple[Path, str]:
 
 # --- camelRun API -----------------------------------------------------------------------------------------------
 
-def agent_payload(plan: Plan, model: str, effort: str | None, instructions: str, repo_id: str | None, builtins: list[str], root_users: bool = False) -> dict:
+def agent_payload(plan: Plan, model: str, effort: str | None, instructions: str, repo_id: str | None, builtins: list[str], root_users: bool = True) -> dict:
+    """The agent upsert. `root_users` is kept for callers and ignored: `workspace.rootUsers` is deprecated (every
+    Cloudflare VM is root of its user namespace) and the bridge no longer sends it."""
     body: dict = {"model": model, "builtins": builtins, "instructions": instructions, "sandbox": plan.sandbox, "language": None}
     if repo_id:
         body["repoId"] = repo_id
     if effort:
         body["thinkingLevel"] = effort
-    if root_users:
-        body["workspace"] = {"rootUsers": True}
     return body
 
 
-def put_agent(key: str, plan: Plan, model: str, effort: str | None, instructions: str, repo_id: str | None, builtins: list[str], root_users: bool = False) -> dict:
+def put_agent(key: str, plan: Plan, model: str, effort: str | None, instructions: str, repo_id: str | None, builtins: list[str], root_users: bool = True) -> dict:
     return call("PUT", f"/v2/agents/{key}", agent_payload(plan, model, effort, instructions, repo_id, builtins, root_users=root_users))
 
 

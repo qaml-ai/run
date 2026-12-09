@@ -133,5 +133,28 @@ class TestVerifierScriptFixes(unittest.TestCase):
         self.assertIn("/opt/camelrun/env/npm/bin/$_n", script)
 
 
+class TestAlwaysRoot(unittest.TestCase):
+    """Every sandbox VM is root of its user namespace: no `workspace.rootUsers`, no `unshare -Ur` in the verifier."""
+
+    def _plan(self, **kw):
+        return B.Plan(task="t", sandbox={"packages": {}}, seeds=[], bootstrap=[], workdir="/app", **kw)
+
+    def test_payload_never_sends_deprecated_root_users(self):
+        body = B.agent_payload(self._plan(), "m", None, "i", "repo", ["bash"])
+        self.assertNotIn("workspace", body)
+        body = B.agent_payload(self._plan(), "m", None, "i", "repo", ["bash"], root_users=True)
+        self.assertNotIn("workspace", body)
+
+    def test_default_verifier_keeps_the_vm_uid_map(self):
+        script = B.verifier_script(self._plan(verifier_fresh=["/app"]), bundle=False)
+        self.assertNotIn("unshare -Ur", script)
+        self.assertNotIn("mount -t tmpfs", script)
+        self.assertIn("unshare -m --kill-child", script)
+        self.assertNotIn("unshare", B.verifier_script(self._plan(), bundle=False))
+
+    def test_root_users_flag_is_a_no_op(self):
+        self.assertTrue(R.ROOT_USERS)
+
+
 if __name__ == "__main__":
     unittest.main()

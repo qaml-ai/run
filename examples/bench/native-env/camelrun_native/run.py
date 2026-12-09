@@ -42,8 +42,10 @@ def make_agent_key(task: str, mode: str, now: float | None = None) -> str:
     return f"bn-{slug(task)[:32]}-{mode}-{ts}-{secrets.token_hex(3)}"
 
 
-def env_root_users() -> bool:
-    return os.environ.get("CAMELRUN_ROOT_USERS", "").strip().lower() in ("1", "true", "yes", "on")
+# Every Cloudflare sandbox VM runs its commands as root of its own user namespace (CAMELFS_SECURITY.md "Root users");
+# `workspace.rootUsers` is deprecated and ignored. The bridge always plans for that mode; --root-users and
+# CAMELRUN_ROOT_USERS are accepted (older orchestrators pass them) and change nothing.
+ROOT_USERS = True
 
 
 def main() -> int:
@@ -57,8 +59,9 @@ def main() -> int:
     ap.add_argument("--wall-timeout", type=float, help="agent mode: seconds from run start before the run is cancelled (default: task.toml [agent].timeout_sec)")
     ap.add_argument("--keep", action="store_true", help="keep the agent and repo")
     ap.add_argument("--hoist-oracle-apt", action="store_true", help="oracle mode: install the apt packages solve.sh installs into the environment")
-    ap.add_argument("--root-users", action="store_true", default=env_root_users(), help="create the task agent with workspace.rootUsers=true (or set CAMELRUN_ROOT_USERS=1)")
+    ap.add_argument("--root-users", action="store_true", help="deprecated, no effect: every sandbox VM runs as root of its user namespace")
     a = ap.parse_args()
+    a.root_users = ROOT_USERS
 
     task_dir = a.task.resolve()
     if a.wall_timeout is None:
@@ -72,8 +75,6 @@ def main() -> int:
     if a.mode == "plan":
         out = {**result, "sandbox": {**plan.sandbox, "files": [f["path"] for f in plan.sandbox["files"]]}, "bootstrap": plan.bootstrap,
                "verifier_script": bridge.verifier_script(plan, bundle=False, root_users=a.root_users)}
-        if a.root_users:
-            out["workspace"] = {"rootUsers": True}
         print(json.dumps(out, indent=2))
         return 0
 
