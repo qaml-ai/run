@@ -36,6 +36,9 @@ export class AgentDO extends RuntimeAgentDO {
       children: hasTable("children")
         ? rows(`SELECT id, child_agent_id, child_agent_key, status FROM children`)
         : [],
+      delegateSlots: hasTable("delegate_slots")
+        ? rows(`SELECT slot_id, task_id, state FROM delegate_slots`)
+        : [],
       stepCacheCount: hasTable("step_cache")
         ? Number(sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM step_cache`).one().n)
         : 0,

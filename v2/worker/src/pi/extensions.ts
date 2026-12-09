@@ -2775,7 +2775,7 @@ export function createCamelRunDelegateExtension(
         }
         let first: Awaited<ReturnType<typeof startChild>>;
         try {
-          first = await startChild(args, { plan, taskId: api.taskId });
+          first = await startChild(args, { plan, taskId: api.taskId }, wfIds);
         } catch (err) {
           options.releaseDelegateSlot?.(plan.handleId);
           throw err;

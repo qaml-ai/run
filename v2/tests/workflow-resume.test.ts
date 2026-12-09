@@ -583,6 +583,7 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
       }>;
       runs: Array<{ id: string; idempotency_key: string | null; status: string; prompt: string }>;
       children: Array<{ id: string; child_agent_id: string; child_agent_key: string; status: string }>;
+      delegateSlots: Array<{ slot_id: string; task_id: number; state: string }>;
       stepCacheCount: number;
       jobs: string[];
       alarm: number | null;
@@ -763,6 +764,89 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
       `child must have exactly 2 runs (spawn_agent + reattached send_message), got ${JSON.stringify(childAfter.runs)}`,
     );
     assert.equal(childAfter.runs[1]!.id, done.result?.workRunId);
+  });
+
+  await t.test("in-flight wf.tool('delegate') reattaches across parent DO restart with deterministic wftool_ handleId and consumed standaloneSignals", async () => {
+    const parent = await camel.agents.upsert("wf-resume-delegate-parent", {
+      model: "mock/default",
+      builtins: ["delegate"],
+      delegate: { maxParallel: 1 },
+      tools: [
+        { name: "count_side_effect", description: "Counts calls", parameters: countParams, url: `${toolUrl}/tool/count` },
+      ],
+    });
+    const code = `
+      const s1 = await wf.tool("count_side_effect", { tag: "del-s1" });
+      const d1 = await wf.tool("delegate", { prompt: "[DELAY:1200] delegated part one" });
+      const [d2, d3] = await wf.parallel([
+        () => wf.tool("delegate", { prompt: "[DELAY:300] delegated part two" }),
+        () => wf.tool("delegate", { prompt: "[DELAY:300] delegated part three" }),
+      ]);
+      const s3 = await wf.tool("count_side_effect", { tag: "del-s3" });
+      return {
+        s1: s1.count,
+        d1ChildId: d1.childAgentId,
+        d1RunId: d1.runId,
+        d1Text: d1.text,
+        d2Text: d2.text,
+        d3Text: d3.text,
+        s3: s3.count,
+      };
+    `;
+
+    const started = await parent.runWorkflow(code, { idempotencyKey: "resume-delegate-1", wait: false });
+    assert.equal(started.status, "running");
+
+    // Wait until step 1 finished and d1's child agent + run are active.
+    const d1ChildId = await until(
+      async () => {
+        const p = await peek(parent.id);
+        const child = p.children[0];
+        if (!child || (toolCounts.get("del-s1") ?? 0) < 1) return null;
+        const cp = await peek(child.child_agent_id);
+        return cp.runs.length >= 1 ? child.child_agent_id : null;
+      },
+      (id) => id !== null,
+      "delegate step d1 child run to start",
+    );
+
+    // Crash and restart the PARENT DO while wf.tool("delegate") is parked on ChildRunSettled!
+    await resetAgent(parent.id);
+    await wakeAgent(parent.id);
+
+    const done = await until(
+      () =>
+        parent.getWorkflow<{
+          s1: number;
+          d1ChildId: string;
+          d1RunId: string;
+          d1Text: string;
+          d2Text: string;
+          d3Text: string;
+          s3: number;
+        }>(started.workflowId!),
+      (r) => r.status !== "running",
+      "resumed delegate workflow to complete",
+    );
+    assert.equal(done.status, "completed", JSON.stringify(done.error));
+    assert.ok((done.resumeCount ?? 0) >= 1);
+    assert.equal(toolCounts.get("del-s1"), 1, "step 1 must replay from cache");
+    assert.equal(toolCounts.get("del-s3"), 1, "step 3 must run once");
+    assert.equal(done.result?.d1ChildId, d1ChildId);
+    assert.match(done.result?.d1Text ?? "", /delegated part one/);
+    assert.match(done.result?.d2Text ?? "", /delegated part two/);
+    assert.match(done.result?.d3Text ?? "", /delegated part three/);
+
+    const childAfter = await peek(d1ChildId!);
+    assert.equal(
+      childAfter.runs.length,
+      1,
+      `d1 child must have exactly 1 run (reattached, not duplicated), got ${JSON.stringify(childAfter.runs)}`,
+    );
+    assert.equal(childAfter.runs[0]!.id, done.result?.d1RunId);
+
+    const parentAfter = await peek(parent.id);
+    assert.equal(parentAfter.delegateSlots.length, 0, "all delegate_slots must be released after workflow settles");
   });
 
   await t.test("bounded retry cap stops a crash-looping workflow after WF_MAX_RESUME_ATTEMPTS with workflow_resume_limit", async () => {
