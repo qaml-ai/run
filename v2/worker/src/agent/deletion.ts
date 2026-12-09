@@ -100,6 +100,7 @@ export async function beginDeletion(t: Agent, input: { v: 1; tenantId: string; a
   writeDeletion(t, record);
   t.destroying = true;
   rejectAllWorkflowWaiters(t, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
+  t.stopAllWorkflows();
   // Active runs stop now; the first step cancels again and waits for them.
   t.ctx.waitUntil(t.abortRuns().catch((error) => {
     console.error({ message: "cancelling runs at deletion start failed", agentId: cfg.id, error: error instanceof Error ? error.message : String(error) });

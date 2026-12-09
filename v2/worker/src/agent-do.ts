@@ -182,8 +182,13 @@ export class AgentDO extends DurableObject<Env> {
   listSchedules(): Promise<{ schedules: ScheduleRecord[] }> { return schedules.listSchedules(agent(this)); }
   createSchedule(body: Parameters<typeof schedules.createSchedule>[1]): Promise<ScheduleRecord> { return schedules.createSchedule(agent(this), body); }
   deleteSchedule(scheduleId: string): Promise<{ deleted: true }> { return schedules.deleteSchedule(agent(this), scheduleId); }
-  runWorkflow(body: workflows.RunWorkflowBody): Promise<WorkflowRecord> { return workflows.runWorkflow(agent(this), body); }
+  runWorkflow(body: workflows.RunWorkflowBody, insideActiveRun = false): Promise<WorkflowRecord> { return workflows.runWorkflow(agent(this), body, insideActiveRun); }
   getWorkflow(workflowId: string): Promise<WorkflowRecord> { return workflows.getWorkflow(agent(this), workflowId); }
+  listWorkflows(opts?: Parameters<typeof workflows.listWorkflows>[1]): Promise<{ workflows: WorkflowRecord[] }> { return workflows.listWorkflows(agent(this), opts); }
+  cancelWorkflow(workflowId: string): Promise<WorkflowRecord> { return workflows.cancelWorkflow(agent(this), workflowId); }
+  resumeWorkflow(workflowId: string, opts?: { budgetUsd?: number | null }): Promise<WorkflowRecord> { return Promise.resolve(workflows.resumeWorkflow(agent(this), workflowId, opts)); }
+  resumeIdleWorkflows(newBudgetUsd?: number | null): Promise<{ resumed: number }> { return Promise.resolve(workflows.resumeIdleWorkflows(agent(this), newBudgetUsd)); }
+  stopAllWorkflows(): Promise<number> { return Promise.resolve(workflows.stopAllWorkflows(agent(this))); }
   private executeWorkflowInternal(body: workflows.RunWorkflowBody, insideActiveRun: boolean, onStarted?: (record: WorkflowRecord, alarmArmed?: Promise<void>) => void): Promise<WorkflowRecord> { return workflows.executeWorkflowInternal(agent(this), body, insideActiveRun, onStarted); }
   triggerDream(): ReturnType<typeof maintenance.triggerDream> { return maintenance.triggerDream(agent(this)); }
   enqueueDreamJob(spec: Parameters<typeof dreams.enqueueDreamJob>[1]): ReturnType<typeof dreams.enqueueDreamJob> { return dreams.enqueueDreamJob(agent(this), spec); }

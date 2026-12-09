@@ -10,7 +10,7 @@ import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import { imageLimits } from "@earendil-works/pi-durable/tools";
-import { num, obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { createCodemodeAttachOutputExtension, createCodemodeAttachmentsExtension, sqlAttachmentStore, sqlNestedCallStore } from "./codemode-attachments.ts";
 import { parsePiModelRef } from "../model-ids.ts";
 import { defaultVmIdleTimeoutS } from "../camelfs.ts";
@@ -575,11 +575,27 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
     defineTool({
       name: "run_workflow",
       description:
-        "Execute a deterministic replay-cached workflow script with `wf.agent`, `wf.parallel`, `wf.bash`, `wf.commit`, `wf.sleep`, `wf.tool`, `wf.step`.",
+        "Execute a deterministic replay-cached workflow script with `wf.run`, `wf.map`, `wf.phase`, `wf.parallel`, `wf.agent`, `wf.bash`, `wf.commit`, `wf.sleep`, `wf.tool`, `wf.step`. Set `wait: false` to run in the background and receive a follow-up turn when it finishes.",
       parameters: obj(
         {
           code: str({ description: "JavaScript workflow body" }),
           idempotencyKey: opt(str({ description: "Optional idempotency scope key" })),
+          wait: opt(bool({ description: "Wait for completion (default true) or false to run in the background" })),
+          name: opt(str({ description: "Optional workflow name (<= 128 chars)" })),
+          description: opt(str({ description: "Optional workflow description (<= 512 chars)" })),
+          phases: opt(
+            arr(
+              obj({
+                id: opt(str({ description: "Optional phase id" })),
+                name: str({ description: "Phase name" }),
+                description: opt(str({ description: "Optional phase description" })),
+              }),
+              { description: "Optional declared phases tracked by `wf.phase(nameOrId, fn)`" },
+            ),
+          ),
+          budgetUsd: opt(num({ description: "Optional workflow spend cap in USD" })),
+          timeoutSeconds: opt(num({ description: "Optional wall-clock timeout in seconds (up to 86400)" })),
+          maxChildren: opt(num({ description: "Optional maximum child runs started by this workflow" })),
         },
         { open: true },
       ),
@@ -590,7 +606,48 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
         const res = await host.runWorkflow({
           code: args.code,
           ...(args.idempotencyKey ? { idempotencyKey: args.idempotencyKey } : {}),
+          ...(args.wait !== undefined ? { wait: args.wait } : {}),
+          ...(args.name ? { name: args.name } : {}),
+          ...(args.description !== undefined ? { description: args.description } : {}),
+          ...(args.phases ? { phases: args.phases } : {}),
+          ...(args.budgetUsd !== undefined ? { budgetUsd: args.budgetUsd } : {}),
+          ...(args.timeoutSeconds !== undefined ? { timeoutSeconds: args.timeoutSeconds } : {}),
+          ...(args.maxChildren !== undefined ? { maxChildren: args.maxChildren } : {}),
         });
+        return {
+          output: [{ type: "text", text: JSON.stringify(res ?? null) }],
+          structuredOutput: JSON.parse(JSON.stringify(res ?? null)),
+        };
+      },
+    }) as unknown as ToolRegistration,
+    defineTool({
+      name: "get_workflow",
+      description: "Read the current status, phases, cost, and result of a workflow started on this agent.",
+      parameters: obj({
+        workflowId: str({ description: "Workflow ID returned by `run_workflow`" }),
+      }),
+      async execute(args) {
+        if (!host.getWorkflow) {
+          throw new Error("Workflow inspection is not configured on this agent");
+        }
+        const res = await host.getWorkflow(args.workflowId);
+        return {
+          output: [{ type: "text", text: JSON.stringify(res ?? null) }],
+          structuredOutput: JSON.parse(JSON.stringify(res ?? null)),
+        };
+      },
+    }) as unknown as ToolRegistration,
+    defineTool({
+      name: "stop_workflow",
+      description: "Stop a running or idle workflow started on this agent.",
+      parameters: obj({
+        workflowId: str({ description: "Workflow ID returned by `run_workflow`" }),
+      }),
+      async execute(args) {
+        if (!host.cancelWorkflow) {
+          throw new Error("Workflow cancellation is not configured on this agent");
+        }
+        const res = await host.cancelWorkflow(args.workflowId);
         return {
           output: [{ type: "text", text: JSON.stringify(res ?? null) }],
           structuredOutput: JSON.parse(JSON.stringify(res ?? null)),

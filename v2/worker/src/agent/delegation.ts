@@ -94,11 +94,12 @@ export async function listChildAgents(t: Agent, limit = 1000): Promise<Array<{
     parentRunId: string | null;
     status: string;
     result: unknown;
+    workflowRunId: string | null;
   }>> {
   t.ensureSql();
   return t.ctx.storage.sql
-    .exec<{ id: string; child_agent_id: string; child_agent_key: string; parent_run_id: string | null; status: string; result_json: string | null }>(
-      "SELECT id, child_agent_id, child_agent_key, parent_run_id, status, result_json FROM children ORDER BY rowid LIMIT ?1",
+    .exec<{ id: string; child_agent_id: string; child_agent_key: string; parent_run_id: string | null; status: string; result_json: string | null; workflow_run_id: string | null }>(
+      "SELECT id, child_agent_id, child_agent_key, parent_run_id, status, result_json, workflow_run_id FROM children ORDER BY rowid LIMIT ?1",
       Math.max(1, Math.min(1000, Math.floor(limit))),
     )
     .toArray()
@@ -109,6 +110,7 @@ export async function listChildAgents(t: Agent, limit = 1000): Promise<Array<{
       parentRunId: r.parent_run_id,
       status: r.status,
       result: r.result_json ? (JSON.parse(r.result_json) as unknown) : null,
+      workflowRunId: r.workflow_run_id ?? null,
     }));
 }
 

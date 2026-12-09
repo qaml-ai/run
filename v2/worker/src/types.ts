@@ -542,6 +542,11 @@ export interface AgentConfig {
   /** Concurrency and delegation settings (`delegate.maxParallel`: 1–100, default 16). */
   delegate?: DelegateConfig;
   /**
+   * Restricts `wf.run` inside dynamic workflows to listed definitions (`lib/delegate-roster.ts`): set by the
+   * Claude Managed Agents facade from `multiagent.workflows` or directly on native agents. Absent: unrestricted.
+   */
+  workflowRoster?: DelegateRoster;
+  /**
    * The workspace VM's instance type (`sandbox.instanceType` on the API, lib/vm-size.ts). Absent: the deployment's
    * default (`CAMELFS_CONTAINER_INSTANCE`, `standard-1`), which is never stored.
    */
@@ -611,6 +616,8 @@ export interface AgentUpsertInput {
   delegateRoster?: DelegateRoster | null;
   /** Concurrency and delegation settings (`{ maxParallel?: number }`); `null` returns to defaults. */
   delegate?: DelegateConfig | null;
+  /** See `AgentConfig.workflowRoster`; `null` clears it. */
+  workflowRoster?: DelegateRoster | null;
   /** The default `verify` of the agent's runs (see `StartRunInput.verify`); `null` clears it. */
   verify?: RunVerifySpec | string | null;
   /** Optional first run prompt to create + start an agent in a single HTTP request. */
