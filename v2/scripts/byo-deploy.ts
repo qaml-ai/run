@@ -1031,49 +1031,111 @@ export async function resolveWorkersDevSubdomain(
 
 const DEFAULT_READY_INTERVAL_MS = 3_000;
 const DEFAULT_READY_TIMEOUT_MS = 120_000;
+const DEFAULT_READY_CONSECUTIVE = 3;
+const DEFAULT_HEALTH_RETRY_INTERVAL_MS = 3_000;
+const DEFAULT_HEALTH_RETRY_TIMEOUT_MS = 60_000;
+
+type Sleep = (ms: number) => Promise<void>;
+const realSleep: Sleep = (ms) => new Promise<void>((r) => setTimeout(r, ms));
 
 /**
- * Polls `GET <publicUrl>/healthz` until it returns HTTP 200 with JSON `{ ok: true }`.
- * Newly deployed `*.workers.dev` scripts can return Cloudflare's HTML 404 briefly before routing goes live.
+ * Polls `GET <publicUrl>/healthz` until it returns HTTP 200 with JSON `{ ok: true }` on
+ * `consecutive` polls in a row (default 3). A brand-new `*.workers.dev` host is eventually
+ * consistent across Cloudflare edges: one edge can serve the worker while the next still serves
+ * Cloudflare's HTML 404, so a single 200 is not proof the route is live. Any non-200 resets the streak.
  */
 export async function waitForEndpointReady(
   runner: Runner,
   publicUrl: string,
-  opts: { intervalMs?: number; timeoutMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+  opts: { intervalMs?: number; timeoutMs?: number; consecutive?: number; sleep?: Sleep } = {},
 ): Promise<{ attempts: number; waitedMs: number }> {
   const intervalMs = opts.intervalMs ?? DEFAULT_READY_INTERVAL_MS;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
-  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const consecutive = Math.max(1, opts.consecutive ?? DEFAULT_READY_CONSECUTIVE);
+  const sleep = opts.sleep ?? realSleep;
   const start = Date.now();
   let attempts = 0;
+  let streak = 0;
   let lastReason = "no response";
 
   while (true) {
     attempts++;
+    let ok = false;
     try {
       const res = await runner.fetch(`${publicUrl}/healthz`, { headers: { Accept: "application/json" } });
       if (res.ok) {
         const ct = (res.headers.get("content-type") ?? "").toLowerCase();
         const json = (await res.json().catch(() => null)) as { ok?: unknown } | null;
-        if (json && json.ok === true) {
-          return { attempts, waitedMs: Date.now() - start };
-        }
-        lastReason = `HTTP ${res.status} (${ct || "non-json"}, ok!=true)`;
+        if (json && json.ok === true) ok = true;
+        else lastReason = `HTTP ${res.status} (${ct || "non-json"}, ok!=true)`;
       } else {
         lastReason = `HTTP ${res.status}`;
       }
     } catch (err) {
       lastReason = err instanceof Error ? err.message : String(err);
     }
+    streak = ok ? streak + 1 : 0;
+    if (streak >= consecutive) return { attempts, waitedMs: Date.now() - start };
 
     const elapsed = Date.now() - start;
     if (elapsed >= timeoutMs) {
       throw new Error(
-        `Timed out waiting for ${publicUrl}/healthz after ${attempts} attempts (${(elapsed / 1000).toFixed(1)}s; last: ${lastReason})`,
+        `Timed out waiting for ${publicUrl}/healthz after ${attempts} attempts (${(elapsed / 1000).toFixed(1)}s; ` +
+          `needed ${consecutive} consecutive 200 JSON responses, got ${streak}; last: ${lastReason})`,
       );
     }
     await sleep(Math.min(intervalMs, Math.max(1, timeoutMs - elapsed)));
   }
+}
+
+/**
+ * Checks `GET /v2/health` and `GET /healthz` return 200 JSON `{ ok: true }`. Retries HTTP 404, 5xx,
+ * network errors and non-JSON bodies (workers.dev propagation) every `intervalMs` for up to `timeoutMs`
+ * of retry waiting; other statuses and JSON without `ok: true` fail immediately. The retry budget is
+ * counted in sleeps so it is deterministic under an injected `sleep`.
+ */
+export async function verifyHealth(
+  runner: Runner,
+  publicUrl: string,
+  opts: { intervalMs?: number; timeoutMs?: number; sleep?: Sleep } = {},
+): Promise<{ attempts: number }> {
+  const intervalMs = Math.max(1, opts.intervalMs ?? DEFAULT_HEALTH_RETRY_INTERVAL_MS);
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_HEALTH_RETRY_TIMEOUT_MS;
+  const sleep = opts.sleep ?? realSleep;
+  let waitedMs = 0;
+  let attempts = 0;
+
+  for (const path of ["/v2/health", "/healthz"]) {
+    const url = `${publicUrl}${path}`;
+    while (true) {
+      attempts++;
+      let reason = "no response";
+      let res: Response | undefined;
+      try {
+        res = await runner.fetch(url, { headers: { Accept: "application/json" } });
+      } catch (err) {
+        reason = err instanceof Error ? err.message : String(err);
+      }
+      if (res) {
+        const json = (await res.json().catch(() => null)) as { ok?: unknown } | null;
+        if (res.ok && json?.ok === true) break;
+        const retryable = res.status === 404 || res.status >= 500 || (res.ok && json === null);
+        if (!retryable) {
+          throw new Error(res.ok ? `GET ${url} did not return { ok: true }` : `GET ${url} returned HTTP ${res.status}`);
+        }
+        reason = `HTTP ${res.status}${json === null ? " (non-JSON)" : ""}`;
+      }
+      if (waitedMs >= timeoutMs) {
+        throw new Error(
+          `GET ${url} still failing after ${(waitedMs / 1000).toFixed(0)}s of retries (${attempts} attempts; last: ${reason})`,
+        );
+      }
+      const wait = Math.min(intervalMs, timeoutMs - waitedMs);
+      waitedMs += wait;
+      await sleep(wait);
+    }
+  }
+  return { attempts };
 }
 
 interface SmokeRunPayload {
@@ -1326,9 +1388,9 @@ export function formatDryRunPlan(opts: DeployOptions, names: ResourceNames, v2Di
     `  7. Deploy ${names.workers["ops-mcp"]}`,
     `  8. Build console/dist (only if missing or stale)`,
     `  9. Deploy ${names.workers.ingress}`,
-    ` 10. Poll GET ${origin}/healthz until 200 JSON (up to 120s for new workers.dev routing)`,
+    ` 10. Poll GET ${origin}/healthz until 3 consecutive 200 JSON (up to 120s for new workers.dev routing)`,
     ` 11. ${hasOperator ? "Skip operator tenant creation (operator.json already exists)" : `${opts.newOperator ? "" : `Stop if GET ${origin}/ops/v2/admin/ops/tenants lists a tenant named "operator" (override: --new-operator); else `}create operator tenant via POST ${origin}${adminTenantPath} (X-Admin-Key door) -> ${join(stateDir, "operator.json")} (mode 0600, raw response saved first)`}`,
-    ` 12. Health checks: GET ${origin}/v2/health and GET ${origin}/healthz`,
+    ` 12. Health checks: GET ${origin}/v2/health and GET ${origin}/healthz (retry 404/5xx/non-JSON up to 60s)`,
     ...(opts.smoke ? [` 13. Smoke test (--smoke): mock/default agent bash write + read-back persistence check`] : []),
   ];
   return lines.join("\n");
@@ -1374,7 +1436,8 @@ export async function runDeploy(
     repoRoot?: string;
     baseEnv?: NodeJS.ProcessEnv;
     log?: (line: string) => void;
-    readyPoll?: { intervalMs?: number; timeoutMs?: number; sleep?: (ms: number) => Promise<void> };
+    readyPoll?: { intervalMs?: number; timeoutMs?: number; consecutive?: number; sleep?: Sleep };
+    healthRetry?: { intervalMs?: number; timeoutMs?: number; sleep?: Sleep };
   } = {},
 ): Promise<RunSummary> {
   const runner = deps.runner ?? defaultRunner;
@@ -1781,13 +1844,11 @@ export async function runDeploy(
 
     // 10. Verify health endpoints.
     await step("verify-health", async () => {
-      for (const path of ["/v2/health", "/healthz"]) {
-        const res = await runner.fetch(`${publicUrl}${path}`);
-        if (!res.ok) throw new Error(`GET ${publicUrl}${path} returned HTTP ${res.status}`);
-        const json = (await res.json().catch(() => ({}))) as { ok?: boolean };
-        if (json.ok !== true) throw new Error(`GET ${publicUrl}${path} did not return { ok: true }`);
-      }
-      return { value: undefined, detail: `GET ${publicUrl}/v2/health and /healthz returned 200 ok` };
+      const { attempts } = await verifyHealth(runner, publicUrl, deps.healthRetry);
+      return {
+        value: undefined,
+        detail: `GET ${publicUrl}/v2/health and /healthz returned 200 ok (${attempts} ${attempts === 1 ? "request" : "requests"})`,
+      };
     });
 
     // 11. Optional --smoke test (bash + camelFS persistence via mock/default).
