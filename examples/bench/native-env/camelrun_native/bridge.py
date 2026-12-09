@@ -69,6 +69,9 @@ PLAYWRIGHT_BROWSERS = "/opt/ms-playwright"   # the playwright/python image's /ms
 PLAYWRIGHT_DEPS = ["libnss3", "libnspr4", "libatk1.0-0t64", "libatk-bridge2.0-0t64", "libcups2t64", "libdrm2", "libxkbcommon0",
                    "libxcomposite1", "libxdamage1", "libxfixes3", "libxrandr2", "libgbm1", "libpango-1.0-0", "libcairo2",
                    "libasound2t64", "libatspi2.0-0t64", "libxshmfence1", "fonts-liberation"]
+# fedora package -> Debian trixie package ("" = the sandbox image has it)
+FEDORA_DEBIAN = {"gcc-c++": "g++", "procps-ng": "procps", "nextpnr": "nextpnr-ecp5", "python3": "", "python3-devel": "python3-dev",
+                 "openssl-devel": "libssl-dev", "zlib-devel": "zlib1g-dev", "which": "debianutils", "xz": "xz-utils"}
 MAMBA_PREFIX = "/opt/conda"           # mambaorg/micromamba's MAMBA_ROOT_PREFIX
 MICROMAMBA_URL = "https://github.com/mamba-org/micromamba-releases/releases/download/1.5.10-0/micromamba-linux-64"
 # Installers into root's home at build (rustup -> /root/.cargo, elan -> /root/.elan; ENV PATH names them): the build
@@ -374,6 +377,8 @@ def system_writes(cmd: str) -> list[str]:
     `-o`/`-C`/`--prefix` targets, the destination of `ln`/`cp`/`mv`/`install`, and what `mkdir`/`touch`/`chmod`/
     `chown`/`sed -i` name. Cleanups (`rm -rf /root/.cache/uv`) do not count: they have nothing to do at build."""
     out = [m.group(1) for m in re.finditer(rf"""(?:\d?>>?|\btee(?:\s+-a)?|\s-o|\s-C|--prefix[= ])\s*['"]?({SYS_TREE})""", cmd)]
+    # `uv pip install --target "$site"` (retro-console-soc: the system python's site directory)
+    out += ["$" + m.group(1) for m in re.finditer(r"""\bpip\s+install\b[^;&|]*--target[= ]\s*['"]?\$\{?(\w+)""", cmd)]
     out += [m.group(1) for m in re.finditer(rf"""\bopen\(\s*\\?['"]({SYS_TREE})\\?['"]\s*,\s*\\?['"][wax]""", cmd)]   # python -c "open('/etc/x', 'w')"
     for seg in re.split(r"&&|\|\||;|\||\n|\$\(|`", cmd):
         w = _shell_words(seg.strip())
@@ -785,6 +790,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         label = "tests" if v else "env"
         for u in r["unmapped"]:
             # ENV PATH/VIRTUAL_ENV go to env.sh; COPY to /tmp is a setup step here
+            if r["base"].get("family") == "fedora" and (u["instruction"] == "FROM" or "runs dnf" in u["reason"]):
+                continue   # the dnf install maps to Debian packages below
             if not (u["instruction"] == "ENV" and re.match(r"ENV \w+: the sandbox sets", u["reason"])) and not re.match(r"(COPY|ADD) to /tmp/", u["reason"]) \
                     and not HANDLED_UNMAPPED.match(u["reason"]) and not (v in mamba and u["reason"].startswith("base image mambaorg/micromamba")):
                 plan.unsupported.append(f"{label} L{u['line']} {u['instruction']}: {u['reason']}")
@@ -913,6 +920,13 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
                     plan.notes.append(f"{label} COPY to {', '.join(sorted({os.path.dirname(c.split()[-1]) for c in sys_copies}))}: copied as root after seeding (staged in /workspace/{SYS_STAGE})")
                 continue
             body = cmd[EXPORTS.match(cmd).end():]
+            if first[v]["base"].get("family") == "fedora" and re.match(r"^dnf\s+(-\S+\s+)*install\b", body):
+                # fedora:<v> (retro-console-soc): its packages by their Debian names (FEDORA_DEBIAN), from trixie
+                names = [w for w in re.split(r"&&|;", body)[0].split()[2:] if not w.startswith("-")]
+                debs = [FEDORA_DEBIAN.get(n, n) for n in names]
+                system += [d for d in debs if d and d not in system]
+                plan.notes.append(f"{label} fedora `dnf install`: Debian packages {', '.join(d for d in debs if d)}")
+                continue
             if UV_INSTALL.search(body):
                 plan.notes.append(f"{label}: uv installer skipped (the sandbox image has uv)")
                 continue

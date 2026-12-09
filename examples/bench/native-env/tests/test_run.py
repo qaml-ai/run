@@ -170,6 +170,10 @@ class TestBuildVersusRuntime(unittest.TestCase):
         self.assertEqual(B.system_writes("ln -s /usr/lib/*/libnss_wrapper.so /opt/libnss_wrapper.so"), ["/opt/libnss_wrapper.so"])
         self.assertEqual(B.system_writes("ln -s /opt/venv/bin/python /opt/venv/bin/python3"), [])
 
+    def test_pip_target_variable_is_a_system_write(self):
+        self.assertEqual(B.system_writes('uv pip install --target "$verifier_site" --no-deps -r r.txt'), ["$verifier_site"])
+        self.assertEqual(B.system_writes("uv pip install -r r.txt"), [])
+
     def test_idempotent_users(self):
         out = B.idempotent_users("useradd -m -s /bin/bash coq && echo 'coq ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers")
         self.assertTrue(out.startswith("{ id -u coq >/dev/null 2>&1 || useradd "))
