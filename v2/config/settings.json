@@ -1553,15 +1553,14 @@
       "note": "Its secret",
       "production": {
         "api": {
-          "pending": "missing: needed before CONSOLE_OAUTH_PROOF=required (security review R2): GitHub proofs must be tokens of this app; same value as the ingress",
-          "owner": "Vercantez",
-          "since": "2026-12-08",
-          "source": "same-as:ingress"
+          "required": true,
+          "source": "aws:camelrun/v2/production/worker#GITHUB_CLIENT_SECRET",
+          "note": "same value as the ingress; console sign-in GitHub proofs must be tokens issued to this app"
         },
         "ingress": {
           "required": true,
-          "source": "cloudflare-only",
-          "note": "no copy outside the Worker (Varlock spike #1693); a new one comes from the GitHub OAuth app's settings"
+          "source": "same-as:api",
+          "note": "same value as the API Worker; a new one comes from the GitHub OAuth app's settings"
         }
       }
     },

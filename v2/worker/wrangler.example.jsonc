@@ -33,6 +33,9 @@
     "OPS_INTERNAL_DOMAINS": "",
     // Sign-up: invite-only until you open it (open | oauth_only | invite).
     "SIGNUP_MODE": "invite",
+    // Console Google/GitHub sign-in must carry the provider's proof. Set the ingress's GOOGLE_CLIENT_ID (Google sign-in)
+    // and GITHUB_CLIENT_ID + GITHUB_CLIENT_SECRET (GitHub sign-in) on this Worker too.
+    "CONSOLE_OAUTH_PROOF": "required",
     // camelAI's own v1 account migration. Leave it off.
     "V1_MIGRATION": "off",
     "NEW_TENANT_QUOTAS_ENABLED": "true",

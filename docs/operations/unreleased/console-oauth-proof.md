@@ -14,3 +14,6 @@ change that strips `X-Admin-Key` everywhere and by rotating `ADMIN_SECRET`: `POS
 `/v2/admin/console/v1-link` and `/link` (which trust the body's verified emails), and `/v2/admin/console/account-email/*`.
 Rollout: set `GOOGLE_CLIENT_ID`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` on the API Worker, deploy, then set
 `CONSOLE_OAUTH_PROOF=required`. See `docs/operations/deploy-your-own-cloudflare.md` (Console and ops).
+
+Production now runs with `CONSOLE_OAUTH_PROOF=required`, and `GOOGLE_CLIENT_ID`, `GITHUB_CLIENT_ID` and
+`GITHUB_CLIENT_SECRET` are required secrets on `camelrun-v2-prod` (the ingress's OAuth apps).
