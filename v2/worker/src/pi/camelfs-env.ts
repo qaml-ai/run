@@ -36,7 +36,7 @@ import {
 import { randomId } from "../crypto.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
 import { type NetworkPolicy } from "../lib/network-policy.ts";
-import { vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
+import { isPreNativeBindingRejection, vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
 import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { sandboxServicesKey, type SandboxService } from "../lib/sandbox-env.ts";
@@ -61,7 +61,7 @@ export function billedInstanceType(
 }
 import type { SkillRecord } from "../skills.ts";
 import { deniesRemove, deniesWrite, hasWorkspacePolicy, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
-import { extractApiError, type Env, type VmBootSource } from "../types.ts";
+import { ApiError, extractApiError, type Env, type VmBootSource } from "../types.ts";
 import { vmBootSourceOf } from "./run-speed.ts";
 
 /** Longest bash command the platform runs (matches camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S); bounds what a model can ask for. */
@@ -317,15 +317,25 @@ async function bootAndSaveVm(
   idleTimeoutS?: number,
 ): Promise<{ vm: CamelFsVmInfo; bootMs: number }> {
   const bootStartedAt = Date.now();
-  const vm = await cfs.ensureVm({
-    lineage,
-    ref: branch,
-    holder: opts.agentId,
-    leaseS: 600,
-    ...(idleTimeoutS !== undefined ? { idleTimeoutS } : {}),
-    ...(req.network ? { network: req.network } : {}),
-    ...req.vmAccess,
-  });
+  let vm: CamelFsVmInfo;
+  try {
+    vm = await cfs.ensureVm({
+      lineage,
+      ref: branch,
+      holder: opts.agentId,
+      leaseS: 600,
+      ...(idleTimeoutS !== undefined ? { idleTimeoutS } : {}),
+      ...(req.network ? { network: req.network } : {}),
+      ...req.vmAccess,
+    });
+  } catch (err) {
+    // A CamelfsLineageDO on code from before native credentials refuses a `v2` binding: retryable, like a policy it
+    // did not confirm, never a 400 (and never a VM without the binding).
+    if (isPreNativeBindingRejection(err)) {
+      throw new ApiError(503, "sandbox_policy_unconfirmed", "The workspace VM's object runs code from before native credentials; refused rather than run without them. Retry: a rollout may be in progress");
+    }
+    throw err;
+  }
   const bootMs = Date.now() - bootStartedAt;
   assertSandboxPolicyConfirmed("the workspace VM", req.policy, vm);
   opts.saveVmSession?.(branch, vm.vmId, vm.leaseExpiresAt, req.policyKey, lineage);
