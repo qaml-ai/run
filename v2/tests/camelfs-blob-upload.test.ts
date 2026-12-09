@@ -48,7 +48,7 @@ if (!(crypto as unknown as { DigestStream?: unknown }).DigestStream) {
   (crypto as unknown as { DigestStream: unknown }).DigestStream = DigestStream;
 }
 
-const { storeVerifiedBlob, objectKey } = await import("../worker/src/camelfs/objects.ts");
+const { storeVerifiedBlob, objectKey, chunkIndexKey, VerifiedPartUpload, VERIFIED_BLOB_PART_BYTES } = await import("../worker/src/camelfs/objects.ts");
 const { CamelfsContainerDO } = await import("../worker/src/camelfs/container-do.ts");
 
 const objectHash = (data: Uint8Array) => createHash("sha256").update(`blob ${data.byteLength}\0`).update(data).digest("hex");
@@ -59,7 +59,7 @@ function memoryBucket() {
   const ops: string[] = [];
   const bucket = {
     async head(key: string) { ops.push(`head ${key}`); const o = objects.get(key); return o ? { size: o.byteLength } : null; },
-    async put(key: string, data: Uint8Array) { ops.push(`put ${key}`); objects.set(key, new Uint8Array(data)); return {}; },
+    async put(key: string, data: Uint8Array | string) { ops.push(`put ${key}`); objects.set(key, typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data)); return {}; },
     async createMultipartUpload(key: string) {
       ops.push(`mpu ${key}`);
       const parts = new Map<number, Uint8Array>();
@@ -200,5 +200,161 @@ describe("camelFS container DO upload tickets", () => {
     assert.equal((await dobj.receiveBlobUpload(hash, ticket, data.byteLength, streamOf(wrong))).status, 422);
     assert.equal(objects.size, 0);
     assert.equal((await dobj.receiveBlobUpload(hash, ticket, data.byteLength, streamOf(data))).status, 201);
+  });
+});
+
+describe("camelFS verified part upload", () => {
+  const MiB = 1024 * 1024;
+  const partsOf = (data: Uint8Array, partBytes: number) =>
+    Array.from({ length: Math.ceil(data.byteLength / partBytes) }, (_, i) => data.subarray(i * partBytes, (i + 1) * partBytes));
+
+  it("takes parts concurrently and out of order, and stores the object (with its chunk index) only on complete", async () => {
+    const { bucket, objects, ops } = memoryBucket();
+    const data = bytes(17 * MiB + 123); // three 8 MiB parts, past the chunk-index size
+    const hash = objectHash(data);
+    const u = await VerifiedPartUpload.begin(bucket, hash, data.byteLength);
+    assert.ok(u !== "exists");
+    assert.equal(u.parts, 3);
+    const parts = partsOf(data, VERIFIED_BLOB_PART_BYTES);
+    // The last part arrives first and waits for the others to be hashed.
+    const done = [3, 1, 2].map((n) => u.part(n, streamOf(new Uint8Array(parts[n - 1]!))));
+    await Promise.all(done);
+    assert.ok(!objects.has(objectKey(hash)), "nothing is visible before complete");
+    assert.equal(await u.complete(), "stored");
+    assert.deepEqual(Buffer.from(objects.get(objectKey(hash))!), Buffer.from(data));
+    const index = JSON.parse(new TextDecoder().decode(objects.get(chunkIndexKey(hash))!));
+    assert.equal(index.chunks.length, 3);
+    assert.equal(index.chunks[2], createHash("sha256").update(parts[2]!).digest("hex"));
+    assert.ok(!ops.some((o) => o.startsWith("abort")), ops.join(", "));
+  });
+
+  it("refuses bytes that do not hash to the claimed object and aborts, leaving nothing under the hash", async () => {
+    const { bucket, objects, ops } = memoryBucket();
+    const data = bytes(3 * MiB + 5);
+    const hash = objectHash(data);
+    const wrong = new Uint8Array(data);
+    wrong[2 * MiB + 7] ^= 1;
+    const u = await VerifiedPartUpload.begin(bucket, hash, data.byteLength, MiB);
+    assert.ok(u !== "exists");
+    await Promise.all(partsOf(wrong, MiB).map((p, i) => u.part(i + 1, streamOf(new Uint8Array(p)))));
+    await assert.rejects(u.complete(), (err: { status?: number; code?: string }) => err.status === 422 && err.code === "blob_mismatch");
+    assert.ok(!objects.has(objectKey(hash)));
+    assert.ok(ops.includes(`abort ${objectKey(hash)}`), ops.join(", "));
+  });
+
+  it("refuses a part of the wrong length, twice, or outside the window, and fails the upload", async () => {
+    const data = bytes(20 * MiB);
+    const hash = objectHash(data);
+    const parts = partsOf(data, MiB);
+    for (const bad of ["short", "twice", "window", "missing"] as const) {
+      const { bucket, objects } = memoryBucket();
+      const u = await VerifiedPartUpload.begin(bucket, hash, data.byteLength, MiB);
+      assert.ok(u !== "exists");
+      if (bad === "short") await assert.rejects(u.part(1, streamOf(parts[0]!.slice(1))), /not 1048576 bytes/);
+      if (bad === "twice") {
+        await u.part(1, streamOf(new Uint8Array(parts[0]!)));
+        await assert.rejects(u.part(1, streamOf(new Uint8Array(parts[0]!))), /sent twice/);
+      }
+      if (bad === "window") await assert.rejects(u.part(15, streamOf(new Uint8Array(parts[14]!))), /window/);
+      if (bad === "missing") {
+        for (let n = 1; n < parts.length; n++) await u.part(n, streamOf(new Uint8Array(parts[n - 1]!)));
+        await assert.rejects(u.complete(), /19 of 20 parts/);
+      } else {
+        // Failed: later parts and complete are refused.
+        await assert.rejects(u.part(2, streamOf(new Uint8Array(parts[1]!))), /failed/);
+        await assert.rejects(u.complete());
+      }
+      assert.equal(objects.size, 0, bad);
+    }
+  });
+
+  it("a part waiting for its turn fails when the upload is aborted", async () => {
+    const { bucket } = memoryBucket();
+    const data = bytes(3 * MiB);
+    const u = await VerifiedPartUpload.begin(bucket, objectHash(data), data.byteLength, MiB);
+    assert.ok(u !== "exists");
+    const waiting = u.part(2, streamOf(data.slice(MiB, 2 * MiB)));
+    await new Promise((r) => setTimeout(r, 10));
+    await u.abort("test");
+    await assert.rejects(waiting, /test/);
+  });
+
+  it("answers exists for an object already stored", async () => {
+    const { bucket, objects } = memoryBucket();
+    const data = bytes(3 * MiB);
+    const hash = objectHash(data);
+    objects.set(objectKey(hash), data);
+    assert.equal(await VerifiedPartUpload.begin(bucket, hash, data.byteLength, MiB), "exists");
+  });
+});
+
+describe("camelFS container DO part uploads", () => {
+  const MiB = 1024 * 1024;
+  function containerDo() {
+    const { bucket, objects, ops } = memoryBucket();
+    const ctx = { id: { toString: () => "c1", equals: () => true }, storage: {}, exports: {}, waitUntil() {} };
+    const dobj = new CamelfsContainerDO(ctx as never, { CAMELFS_BUCKET: bucket } as never);
+    return { dobj, objects, ops };
+  }
+
+  it("begins, takes concurrent parts and completes under one ticket, used once", async () => {
+    const { dobj, objects } = containerDo();
+    const data = bytes(2 * VERIFIED_BLOB_PART_BYTES + 99);
+    const hash = objectHash(data);
+    assert.equal((await dobj.beginBlobPartUpload(hash, "upl_forged", data.byteLength)).status, 403, "no ticket");
+    const { ticket } = await dobj.takeBlobUpload(hash, data.byteLength);
+    assert.equal((await dobj.beginBlobPartUpload(hash, ticket, data.byteLength + 1)).status, 403, "another size");
+    const begun = await dobj.beginBlobPartUpload(hash, ticket, data.byteLength);
+    assert.equal(begun.status, 201);
+    const plan = await begun.json() as { partBytes: number; parts: number; inFlight: number };
+    assert.deepEqual([plan.partBytes, plan.parts], [VERIFIED_BLOB_PART_BYTES, 3]);
+    const part = (n: number) => data.slice((n - 1) * plan.partBytes, n * plan.partBytes);
+    assert.equal((await dobj.receiveBlobPart(hash, "upl_forged", 1, part(1).byteLength, streamOf(part(1)))).status, 403);
+    const answers = await Promise.all([2, 3, 1].map((n) => dobj.receiveBlobPart(hash, ticket, n, part(n).byteLength, streamOf(part(n)))));
+    assert.deepEqual(answers.map((r) => r.status), [200, 200, 200]);
+    assert.equal((await dobj.completeBlobPartUpload(hash, ticket)).status, 201);
+    assert.deepEqual(Buffer.from(objects.get(objectKey(hash))!), Buffer.from(data));
+    assert.equal((await dobj.beginBlobPartUpload(hash, ticket, data.byteLength)).status, 403, "a ticket is used once");
+  });
+
+  it("a wrong part length fails the upload; the ticket still stores the file whole", async () => {
+    const { dobj, objects } = containerDo();
+    const data = bytes(VERIFIED_BLOB_PART_BYTES + MiB);
+    const hash = objectHash(data);
+    const { ticket } = await dobj.takeBlobUpload(hash, data.byteLength);
+    assert.equal((await dobj.beginBlobPartUpload(hash, ticket, data.byteLength)).status, 201);
+    assert.equal((await dobj.receiveBlobPart(hash, ticket, 2, 10, streamOf(new Uint8Array(10)))).status, 422);
+    assert.equal((await dobj.completeBlobPartUpload(hash, ticket)).status, 403, "the part upload is gone");
+    assert.equal(objects.size, 0);
+    assert.equal((await dobj.receiveBlobUpload(hash, ticket, data.byteLength, streamOf(data))).status, 201);
+    assert.deepEqual(Buffer.from(objects.get(objectKey(hash))!), Buffer.from(data));
+  });
+
+  it("answers exists without a part upload for an object already stored", async () => {
+    const { dobj, objects } = containerDo();
+    const data = bytes(VERIFIED_BLOB_PART_BYTES + 1);
+    const hash = objectHash(data);
+    objects.set(objectKey(hash), data);
+    const { ticket } = await dobj.takeBlobUpload(hash, data.byteLength);
+    const r = await dobj.beginBlobPartUpload(hash, ticket, data.byteLength);
+    assert.equal(r.status, 200);
+    assert.equal(await r.text(), "exists");
+  });
+
+  it("refuses a part ahead of its turn as busy once it holds too many part bytes, never the next part", async () => {
+    const { dobj } = containerDo();
+    const data = bytes(10 * VERIFIED_BLOB_PART_BYTES);
+    const hash = objectHash(data);
+    const { ticket } = await dobj.takeBlobUpload(hash, data.byteLength);
+    assert.equal((await dobj.beginBlobPartUpload(hash, ticket, data.byteLength)).status, 201);
+    const part = (n: number) => data.slice((n - 1) * VERIFIED_BLOB_PART_BYTES, n * VERIFIED_BLOB_PART_BYTES);
+    // Parts 2..7 (48 MiB) wait for part 1; part 8 is refused as busy; part 1 is still taken, and then the rest go.
+    const waiting = [2, 3, 4, 5, 6, 7].map((n) => dobj.receiveBlobPart(hash, ticket, n, VERIFIED_BLOB_PART_BYTES, streamOf(part(n))));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal((await dobj.receiveBlobPart(hash, ticket, 8, VERIFIED_BLOB_PART_BYTES, streamOf(part(8)))).status, 503);
+    assert.equal((await dobj.receiveBlobPart(hash, ticket, 1, VERIFIED_BLOB_PART_BYTES, streamOf(part(1)))).status, 200);
+    assert.deepEqual((await Promise.all(waiting)).map((r) => r.status), [200, 200, 200, 200, 200, 200]);
+    for (const n of [8, 9, 10]) assert.equal((await dobj.receiveBlobPart(hash, ticket, n, VERIFIED_BLOB_PART_BYTES, streamOf(part(n)))).status, 200);
+    assert.equal((await dobj.completeBlobPartUpload(hash, ticket)).status, 201);
   });
 });

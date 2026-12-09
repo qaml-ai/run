@@ -172,6 +172,8 @@ type CommitTiming = {
   hotWriteMs: number;
   /** Blobs the daemon sent straight to R2 (the rest went through /delta_blob). */
   blobUploads: number;
+  /** Parts of those uploads the daemon sent concurrently (0: each went as one stream). */
+  blobParts: number;
   files: number;
   bytes: number;
   blobs: number;
@@ -190,7 +192,7 @@ export type ExecCommitTiming = CommitTiming & {
 };
 
 function newCommitTiming(): CommitTiming {
-  return { daemonCollectMs: 0, daemonEncodeMs: 0, collectWaitMs: 0, decodeHashMs: 0, admitMs: 0, largePutMs: 0, blobCopyMs: 0, hotWriteMs: 0, blobUploads: 0, files: 0, bytes: 0, blobs: 0, blobBytes: 0 };
+  return { daemonCollectMs: 0, daemonEncodeMs: 0, collectWaitMs: 0, decodeHashMs: 0, admitMs: 0, largePutMs: 0, blobCopyMs: 0, hotWriteMs: 0, blobUploads: 0, blobParts: 0, files: 0, bytes: 0, blobs: 0, blobBytes: 0 };
 }
 
 /** Runs fn over items with at most `limit` in flight; the first failure rejects once all started calls settled. */
@@ -333,7 +335,9 @@ const LIVE_BLOB_WRITE_MAX_BYTES = 512 * 1024 * 1024;
 // fits), at most DELTA_BLOB_MIN_BYTES of base64, so the response stays under the 8 MiB read bound
 // (EXEC_OUTPUT_LIMITS.daemonResponseBytes). An older daemon reads maxBytes as raw bytes and ignores the blob options.
 const DELTA_CHUNK_MAX_BYTES = 6 * 1024 * 1024;
-const DELTA_CHUNK_MAX_PUTS = 400;
+// 1000, not 400: each chunk costs a daemon round trip, a tenant admission call and a transaction, and 10,000 small
+// files were 25 chunks (1.4 s of checkpoint on prod, 2026-12-09). A chunk of small files stays bounded by maxBytes.
+const DELTA_CHUNK_MAX_PUTS = 1000;
 // Files of at least this size travel apart from the chunk: the daemon keeps their bytes and they are read in
 // DELTA_BLOB_RANGE_BYTES ranges (base64 under the read bound; also R2's multipart part size, at least 5 MiB). Not lower:
 // on the pilot (2026-12-05) sending 934 files of 300 KB through gateway uploads (each a ticket, a daemon call and a head
@@ -4011,7 +4015,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       (async () => {
         // DELTA_BLOB_COPIES at a time: at most that many ranges (5 MiB each) of large files are in this isolate at once.
         await forEachLimit(blobs, DELTA_BLOB_COPIES, async (b) => {
-          if (await this.uploadDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size)) timing.blobUploads++;
+          if (await this.uploadDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size, timing)) timing.blobUploads++;
           else await this.copyDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size);
         });
         if (blobs.length > 0) blobsRead?.();
@@ -4057,7 +4061,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    * from before uploads (remembered per VM), or an upload that failed. The caller then copies the blob through
    * /delta_blob, as before, so a failure here costs time, never the commit. Each fallback is logged.
    */
-  private async uploadDeltaBlob(vmId: string, deltaId: string, objectHash: string, size: number): Promise<boolean> {
+  private async uploadDeltaBlob(vmId: string, deltaId: string, objectHash: string, size: number, timing?: CommitTiming): Promise<boolean> {
     const ns = this.env.CAMELFS_CONTAINER_DO;
     if (this.env.CAMELFS_CONTAINER_URL || !ns || this.blobUploadUnsupported.has(vmId)) return false;
     const unsupported = (why: string) => {
@@ -4073,7 +4077,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       return unsupported(`container DO: ${err instanceof Error ? err.message : String(err)}`);
     }
     try {
-      await this.vmDaemon(vmId, "/delta_blob_upload", { vmId, deltaId, objectHash, ticket, size });
+      const res = await this.vmDaemon<{ parts?: number }>(vmId, "/delta_blob_upload", { vmId, deltaId, objectHash, ticket, size });
+      if (timing && typeof res?.parts === "number" && res.parts > 1) timing.blobParts += res.parts;
     } catch (err) {
       if (isVmLostError(err)) throw err;
       if (err instanceof ApiError && (err.status === 404 || err.code === "blob_upload_unsupported")) {

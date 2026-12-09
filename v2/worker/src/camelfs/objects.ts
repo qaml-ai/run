@@ -279,6 +279,168 @@ export async function storeVerifiedBlob(
   }
 }
 
+/**
+ * Parts of one verified upload that may be ahead of the part being hashed. The daemon keeps PART_UPLOAD_IN_FLIGHT
+ * parts in flight and a part is answered only once it is hashed, so a part is never more than that far ahead; the
+ * slack covers nothing but refuses a caller that does not keep the window.
+ */
+export const PART_UPLOAD_IN_FLIGHT = 4;
+export const PART_UPLOAD_MAX_AHEAD = 2 * PART_UPLOAD_IN_FLIGHT;
+
+/**
+ * One untrusted upload of `size` bytes claimed to hash to `hash`, sent as concurrent parts of `partBytes` (all but
+ * the last). One stream through the container's outbound interception carries about 12 MB/s (prod, 2026-12-09: a
+ * 256 MiB file took 20.8 s to check in); parts in parallel carry several times that. The trust model is
+ * storeVerifiedBlob's: each part goes to R2 as a part of a multipart upload as soon as it arrived, but the whole
+ * object's hash is taken over the parts in order (a part that arrives early waits, held in memory, for the ones
+ * before it), and the upload is completed, making the object visible under `hash`, only after every byte was hashed
+ * and matched; otherwise it is aborted. A part that fails poisons the upload: the caller starts over (whole).
+ */
+export class VerifiedPartUpload {
+  readonly parts: number;
+  private hashedThrough = 0; // parts 1..hashedThrough are hashed
+  private readonly turns = new Map<number, () => void>();
+  private readonly digest = new crypto.DigestStream("SHA-256");
+  private readonly hasher = this.digest.getWriter();
+  private readonly uploaded = new Map<number, R2UploadedPart>();
+  private readonly chunkHashes: string[] = [];
+  private readonly seen = new Set<number>();
+  private failed: Error | null = null;
+  private done = false;
+
+  private readonly bucket: R2Bucket;
+  private readonly upload: R2MultipartUpload;
+  readonly hash: string;
+  readonly size: number;
+  readonly partBytes: number;
+
+  private constructor(bucket: R2Bucket, hash: string, size: number, partBytes: number, upload: R2MultipartUpload) {
+    this.bucket = bucket;
+    this.hash = hash;
+    this.size = size;
+    this.partBytes = partBytes;
+    this.upload = upload;
+    this.parts = Math.ceil(size / partBytes);
+  }
+
+  /** "exists": the object is stored already (nothing to send). Sizes of one part or less are a whole put's. */
+  static async begin(bucket: R2Bucket, hash: string, size: number, partBytes = VERIFIED_BLOB_PART_BYTES): Promise<VerifiedPartUpload | "exists"> {
+    if (!/^[0-9a-f]{64}$/.test(hash) || !Number.isSafeInteger(size) || size <= partBytes || partBytes < 1) {
+      throw new ApiError(400, "invalid_request", `a part upload names a 64-hex object hash and a size over ${partBytes} bytes`);
+    }
+    if (Math.ceil(size / partBytes) > 10_000) throw new ApiError(400, "invalid_request", "too many parts");
+    if (await bucket.head(objectKey(hash))) return "exists";
+    const upload = await bucket.createMultipartUpload(objectKey(hash), { customMetadata: { kind: "blob" } });
+    const u = new VerifiedPartUpload(bucket, hash, size, partBytes, upload);
+    await u.hasher.write(encoder.encode(`blob ${size}\0`));
+    return u;
+  }
+
+  /** Bytes part `n` (1-based) must hold. */
+  partLength(n: number): number {
+    return n < this.parts ? this.partBytes : this.size - (this.parts - 1) * this.partBytes;
+  }
+
+  /** Whether part `n` would be hashed at once (it is the next one): such a part is never refused for memory. */
+  isNext(n: number): boolean {
+    return n === this.hashedThrough + 1;
+  }
+
+  get failure(): Error | null {
+    return this.failed;
+  }
+
+  /**
+   * Receives part `n`: exactly partLength(n) bytes, read whole, put to R2, and hashed in its turn. Resolves once both
+   * are done. Throws ApiError 422 (wrong length), 409 (out of order or window, again, or the upload failed already).
+   */
+  async part(n: number, body: ReadableStream<Uint8Array>): Promise<void> {
+    if (this.failed || this.done) {
+      await body.cancel().catch(() => {});
+      throw new ApiError(409, "upload_failed", this.failed ? `the upload failed: ${this.failed.message}` : "the upload is complete");
+    }
+    if (!Number.isSafeInteger(n) || n < 1 || n > this.parts || this.seen.has(n) || n > this.hashedThrough + PART_UPLOAD_MAX_AHEAD) {
+      await body.cancel().catch(() => {});
+      throw this.fail(new ApiError(409, "upload_part_refused", `part ${n} of ${this.parts} is out of order, outside the window, or sent twice`));
+    }
+    this.seen.add(n);
+    try {
+      const want = this.partLength(n);
+      const data = await readExactly(body, want);
+      if (!data) throw new ApiError(422, "blob_mismatch", `part ${n} is not ${want} bytes`);
+      const put = this.upload.uploadPart(n, data);
+      put.catch(() => {}); // awaited below; a failure while waiting for the turn must not surface as unhandled
+      if (n > this.hashedThrough + 1) await new Promise<void>((resolve) => this.turns.set(n, resolve));
+      if (this.failed) throw this.failed;
+      await this.hasher.write(data);
+      if (this.size >= CHUNK_INDEX_MIN_BYTES && this.partBytes === CHUNK_INDEX_CHUNK_BYTES) this.chunkHashes[n - 1] = toHex(await crypto.subtle.digest("SHA-256", data));
+      this.hashedThrough = n;
+      const next = this.turns.get(n + 1);
+      if (next) { this.turns.delete(n + 1); next(); }
+      this.uploaded.set(n, await put);
+    } catch (err) {
+      throw this.fail(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  /** Completes the upload when every part arrived and the bytes hash to `hash`; aborts it otherwise (422). */
+  async complete(): Promise<"stored"> {
+    if (this.failed) throw this.failed;
+    if (this.uploaded.size !== this.parts || this.hashedThrough !== this.parts) {
+      throw this.fail(new ApiError(422, "blob_mismatch", `the upload has ${this.uploaded.size} of ${this.parts} parts`));
+    }
+    await this.hasher.close();
+    const got = toHex(await this.digest.digest);
+    if (got !== this.hash) throw this.fail(new ApiError(422, "blob_mismatch", `the upload hashes to ${got}, not ${this.hash}`));
+    try {
+      await this.upload.complete([...this.uploaded.keys()].sort((a, b) => a - b).map((n) => this.uploaded.get(n)!));
+    } catch (err) {
+      throw this.fail(err instanceof Error ? err : new Error(String(err)));
+    }
+    this.done = true;
+    // Written only now that the whole object verified and is stored.
+    if (this.chunkHashes.length === this.parts) {
+      await putChunkIndex(this.bucket, { v: 1, hash: this.hash, size: this.size, chunkBytes: this.partBytes, chunks: this.chunkHashes });
+    }
+    return "stored";
+  }
+
+  /** Aborts the upload (idempotent); parts waiting for their turn fail. */
+  async abort(why = "aborted"): Promise<void> {
+    if (this.done) return;
+    this.fail(new ApiError(409, "upload_failed", why));
+  }
+
+  private fail(err: Error): Error {
+    if (!this.failed && !this.done) {
+      this.failed = err;
+      for (const resolve of this.turns.values()) resolve();
+      this.turns.clear();
+      this.hasher.abort(err).catch(() => {});
+      this.upload.abort().catch(() => {});
+    }
+    return err;
+  }
+}
+
+/** Reads exactly `length` bytes of a stream into one buffer; null when it holds fewer or more. */
+async function readExactly(body: ReadableStream<Uint8Array>, length: number): Promise<Uint8Array | null> {
+  const reader = body.getReader();
+  const out = new Uint8Array(length);
+  let n = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return n === length ? out : null;
+      if (value.byteLength > length - n) return null;
+      out.set(value, n);
+      n += value.byteLength;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 export async function putObjectsParallel(
   bucket: R2Bucket,
   items: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }>,
