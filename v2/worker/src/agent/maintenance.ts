@@ -21,7 +21,7 @@ import { INDEX_MODEL_SYNC_FN, MEMORY_SYNC_JOB, PARK_WATCH_GRACE_MS, RUN_STALL_AF
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist } from "./delegation.ts";
 import { deliverDueAppWebhooks } from "./delivery.ts";
 import { syncIndexedModel } from "./lifecycle.ts";
-import { finalizeFollowers, followerIdsFor, materializeRunRecord, notifyRunWaiters, queuedRunSupersedingInput, reportStalledRuns, unstickRunQueue, watchableRuns } from "./runs.ts";
+import { finalizeFollowers, followerIdsFor, materializeRunRecord, nextEnqueuingRecoveryAt, notifyRunWaiters, queuedRunSupersedingInput, recoverEnqueuingRuns, reportStalledRuns, unstickRunQueue, watchableRuns } from "./runs.ts";
 import { reportAlarmJobFailure } from "./storage.ts";
 import { resumeInterruptedWorkflows, WORKFLOW_ACTIVE_FN } from "./workflows.ts";
 
@@ -148,10 +148,19 @@ export async function nextPeriodicWorkAt(
 
   let queued: boolean | undefined;
   const isQueued = () => (queued ??= hasQueuedRun(t));
+  let drainableQueued: boolean | undefined;
+  const isDrainableQueued = () => (drainableQueued ??= hasDrainableQueuedRun(t));
+  const enqueuingDue = nextEnqueuingRecoveryAt(t, now);
+
+  // A run whose AgentDO crashed in the narrow window before acquireOrEnqueueRun settled: retry after grace/backoff.
+  if (enqueuingDue !== null) {
+    if (forDueCheck && enqueuingDue <= now) return now;
+    candidates.push(enqueuingDue);
+  }
 
   // A queued message that supersedes an open question: the next tick lets it (`unstickRunQueue`). At most once a
   // minute, so a supersede that keeps failing does not spin the alarm.
-  if (isQueued() && queuedRunSupersedingInput(t)) {
+  if (isDrainableQueued() && queuedRunSupersedingInput(t)) {
     const at = Math.max(now, (supersedeTickAt.get(t) ?? 0) + MAINTENANCE_BUSY_RETRY_MS);
     if (forDueCheck && at <= now) {
       supersedeTickAt.set(t, now);
@@ -164,7 +173,7 @@ export async function nextPeriodicWorkAt(
     if (watchableRuns(t, now).some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) return now;
     if (
       !t.activeRunId &&
-      isQueued() &&
+      isDrainableQueued() &&
       sql.exec(`SELECT 1 FROM runs WHERE status = 'input_required' AND batched_into IS NULL LIMIT 1`).toArray().length === 0
     ) {
       return now;
@@ -567,6 +576,13 @@ export function hasQueuedRun(t: Agent): boolean {
   return t.ctx.storage.sql.exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`).toArray().length > 0;
 }
 
+/** True when at least one queued run is locally drainable (not waiting in TenantDO's admission queue). */
+export function hasDrainableQueuedRun(t: Agent): boolean {
+  return t.ctx.storage.sql
+    .exec(`SELECT 1 FROM runs WHERE status = 'queued' AND (admission_state IS NULL OR admission_state = 'admitted') LIMIT 1`)
+    .toArray().length > 0;
+}
+
 /** A run waiting for an answer (`input_required`). Its pi task stays open, so pi's root conversation is busy. */
 export function hasInputRequiredRun(t: Agent): boolean {
   return t.ctx.storage.sql
@@ -678,6 +694,12 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
         await cfs.stopVm(vm.vm_id, vmLineage).catch(() => {});
         if (stopping()) return;
       }
+    }
+
+    const enqueuingDue = nextEnqueuingRecoveryAt(t, now);
+    if (enqueuingDue !== null && enqueuingDue <= now) {
+      await recoverEnqueuingRuns(t, now);
+      if (stopping()) return;
     }
 
     // 3. Fire due schedules

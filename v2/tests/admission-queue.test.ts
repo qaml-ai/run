@@ -1,0 +1,934 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import { CamelRun } from "../sdk/src/index.ts";
+
+interface WorkerHandle {
+  fetch: typeof fetch;
+  dispose: () => Promise<void>;
+}
+
+async function startQueueWorker(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  opts?: { persistDir?: string; autoDispose?: boolean },
+): Promise<{ worker: WorkerHandle; configPath: string; origin: string; admin: string }> {
+  const dir = mkdtempSync(join(tmpdir(), "admission-queue-test-"));
+  const configPath = join(dir, "wrangler.json");
+  const admin = "fixture-queue-admin";
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      name: "admission-queue-test",
+      main: fileURLToPath(new URL("./fixtures/admission-queue-worker.ts", import.meta.url)),
+      compatibility_date: "2026-11-05",
+      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+      vars: {
+        ADMIN_SECRET: admin,
+        VAULT_SECRET: "fixture-queue-vault-32-bytes-minimum!",
+        DEFAULT_MODEL: "mock/default",
+      },
+      durable_objects: {
+        bindings: [
+          { name: "TENANT_DO", class_name: "TenantDO" },
+          { name: "AGENT_DO", class_name: "AgentDO" },
+          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
+        ],
+      },
+      migrations: [
+        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+      ],
+    }),
+  );
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const worker = (await unstable_startWorker({
+    config: configPath,
+    dev: {
+      persist: opts?.persistDir ?? false,
+      logLevel: "none",
+    },
+  })) as unknown as WorkerHandle;
+  if (opts?.autoDispose !== false) {
+    t.after(() => worker.dispose());
+  }
+  return { worker, configPath, origin: "https://queue.test", admin };
+}
+
+function makeHelpers(worker: WorkerHandle, origin: string) {
+  const fetcher = worker.fetch.bind(worker) as unknown as typeof fetch;
+  const api = async (apiKey: string, path: string, init?: { method?: string; body?: unknown }) => {
+    const res = await fetcher(`${origin}${path}`, {
+      method: init?.method ?? (init?.body !== undefined ? "POST" : "GET"),
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        ...(init?.body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+      signal: AbortSignal.timeout(30_000),
+    });
+    const text = await res.text();
+    return { status: res.status, json: text ? JSON.parse(text) : null };
+  };
+  const fixture = async (tenantId: string, action: string, body: Record<string, unknown> = {}) => {
+    const res = await fetcher(`${origin}/_queue_fixture/${tenantId}/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await res.text();
+    return { status: res.status, json: text ? JSON.parse(text) : null };
+  };
+  const agentFixture = async (agentId: string, action: string, body: Record<string, unknown> = {}) => {
+    const res = await fetcher(`${origin}/_agent_fixture/${agentId}/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await res.text();
+    return { status: res.status, json: text ? JSON.parse(text) : null };
+  };
+  return { fetcher, api, fixture, agentFixture };
+}
+
+async function pollUntilTerminal(
+  api: ReturnType<typeof makeHelpers>["api"],
+  apiKey: string,
+  path: string,
+  timeoutMs = 30_000,
+): Promise<Record<string, any>> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await api(apiKey, path);
+    assert.equal(res.status, 200, `${path}: ${JSON.stringify(res.json)}`);
+    if (res.json.status === "completed" || res.json.status === "failed" || res.json.status === "cancelled") {
+      return res.json;
+    }
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  throw new Error(`Timed out waiting for ${path}`);
+}
+
+test("admission queue: 20 queue-able runs with limit=3 never fail, respect concurrency cap, preserve FIFO order, and non-queue still gets 429", { timeout: 120_000 }, async (t) => {
+  const { worker, origin, admin } = await startQueueWorker(t);
+  const { fetcher, api, fixture } = makeHelpers(worker, origin);
+  const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-fifo", initialCreditsUsd: 10 });
+
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 3 })).status, 200);
+
+  // Create 20 worker agents + 1 extra agent for the non-queue 429 check.
+  await Promise.all(
+    Array.from({ length: 21 }, (_, i) =>
+      api(owner.apiKey, `/v2/agents/w-${i}`, { method: "PUT", body: { model: "mock/default" } }).then((res) => {
+        assert.equal(res.status, 201, `upsert w-${i}: ${JSON.stringify(res.json)}`);
+      }),
+    ),
+  );
+
+  // Start 20 queue-able runs sequentially (so submission order 0..19 is deterministic) with wait:false and [DELAY:250].
+  const submitted: Array<{ idx: number; runId: string; status: number; body: Record<string, any> }> = [];
+  for (let i = 0; i < 20; i++) {
+    const res = await api(owner.apiKey, `/v2/agents/w-${i}/runs`, {
+      body: { prompt: `[DELAY:250] task-${i}`, wait: false, admission: "queue" },
+    });
+    assert.ok(res.status === 200 || res.status === 202, `run ${i} unexpected status ${res.status}: ${JSON.stringify(res.json)}`);
+    submitted.push({ idx: i, runId: res.json.id, status: res.status, body: res.json });
+  }
+
+  // First 3 should be immediately admitted (200), remaining 17 should be 202 queued with queuedAt and queuePosition.
+  const accepted202 = submitted.filter((s) => s.status === 202);
+  assert.ok(accepted202.length >= 10, `expected most runs past limit=3 to return 202, got ${accepted202.length}`);
+  for (const item of accepted202) {
+    assert.equal(item.body.status, "queued");
+    assert.equal(typeof item.body.queuedAt, "number");
+    assert.equal(typeof item.body.queuePosition, "number");
+    assert.ok(item.body.queuePosition >= 1);
+  }
+
+  // While the queue is full/active, a non-queue run on w-20 MUST still get 429 concurrency_limit_exceeded.
+  const rejected = await api(owner.apiKey, "/v2/agents/w-20/runs", {
+    body: { prompt: "no queue", wait: false },
+  });
+  assert.equal(rejected.status, 429, `expected 429 without admission:queue, got ${rejected.status}: ${JSON.stringify(rejected.json)}`);
+  assert.equal(rejected.json.error?.code, "concurrency_limit_exceeded");
+
+  // Visibility: GET /v2/me, GET /v2/billing, and GET run on the tail run show queued status & counts.
+  const meMid = await api(owner.apiKey, "/v2/me");
+  assert.equal(meMid.status, 200);
+  assert.ok(meMid.json.busyAgents.active <= 3, `active exceeded limit 3: ${JSON.stringify(meMid.json.busyAgents)}`);
+  assert.equal(meMid.json.busyAgents.limit, 3);
+  assert.ok(meMid.json.busyAgents.queued >= 1, `expected queued >= 1, got ${JSON.stringify(meMid.json.busyAgents)}`);
+
+  const billingMid = await api(owner.apiKey, "/v2/billing");
+  assert.equal(billingMid.status, 200);
+  assert.ok(billingMid.json.busyAgents.busy <= 3);
+  assert.ok(billingMid.json.busyAgents.queued >= 1);
+
+  const tail = submitted[submitted.length - 1]!;
+  const tailView = await api(owner.apiKey, `/v2/agents/w-${tail.idx}/runs/${tail.runId}`);
+  assert.equal(tailView.status, 200);
+  assert.equal(tailView.json.status, "queued");
+  assert.equal(typeof tailView.json.queuedAt, "number");
+  assert.equal(typeof tailView.json.queuePosition, "number");
+
+  // Sample active concurrency while draining to confirm busy never exceeds 3.
+  let maxObservedActive = meMid.json.busyAgents.active;
+  let stopSampling = false;
+  const sampler = (async () => {
+    while (!stopSampling) {
+      const m = await api(owner.apiKey, "/v2/me");
+      if (m.status === 200) {
+        maxObservedActive = Math.max(maxObservedActive, m.json.busyAgents.active);
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  })();
+
+  // Wait for all 20 runs to complete.
+  const settled = await Promise.all(
+    submitted.map((s) => pollUntilTerminal(api, owner.apiKey, `/v2/agents/w-${s.idx}/runs/${s.runId}`, 30_000)),
+  );
+  stopSampling = true;
+  await sampler;
+
+  assert.ok(maxObservedActive <= 3, `max observed active ${maxObservedActive} exceeded limit 3`);
+  for (let i = 0; i < settled.length; i++) {
+    assert.equal(settled[i]!.status, "completed", `run ${i} failed: ${JSON.stringify(settled[i])}`);
+    assert.match(settled[i]!.text, new RegExp(`task-${i}`));
+  }
+
+  // FIFO check: average completion time of first wave of queued runs (indices 3..8) must precede the last wave (indices 14..19).
+  const avgEnded = (slice: Array<Record<string, any>>) =>
+    slice.reduce((sum, r) => sum + Number(r.endedAt ?? 0), 0) / slice.length;
+  const earlyQueuedAvg = avgEnded(settled.slice(3, 9));
+  const lateQueuedAvg = avgEnded(settled.slice(14, 20));
+  assert.ok(
+    earlyQueuedAvg < lateQueuedAvg,
+    `FIFO violated: early queued avg endedAt (${earlyQueuedAvg}) >= late queued avg endedAt (${lateQueuedAvg})`,
+  );
+
+  // Queue and busy counts return to 0.
+  const meEnd = await api(owner.apiKey, "/v2/me");
+  assert.equal(meEnd.json.busyAgents.active, 0);
+  assert.equal(meEnd.json.busyAgents.queued, 0);
+});
+
+test("admission queue: cancel queued agent run, abort queued run, and idempotencyKey dedup while queued", { timeout: 60_000 }, async (t) => {
+  const { worker, origin, admin } = await startQueueWorker(t);
+  const { fetcher, api, fixture } = makeHelpers(worker, origin);
+  const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-cancel", initialCreditsUsd: 10 });
+
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 1 })).status, 200);
+  // Hold the single slot manually so queued runs stay parked while we test cancel & idempotency.
+  assert.equal((await fixture(owner.tenantId, "acquire", { runId: "blocker-1", agentId: "agt-blocker", ttlMs: 60_000 })).status, 200);
+
+  for (const key of ["q1", "q2", "q3"]) {
+    assert.equal((await api(owner.apiKey, `/v2/agents/${key}`, { method: "PUT", body: { model: "mock/default" } })).status, 201);
+  }
+
+  const r1 = await api(owner.apiKey, "/v2/agents/q1/runs", { body: { prompt: "first", admission: "queue", idempotencyKey: "idem-q1" } });
+  const r2 = await api(owner.apiKey, "/v2/agents/q2/runs", { body: { prompt: "second", admission: "queue" } });
+  const r3 = await api(owner.apiKey, "/v2/agents/q3/runs", { body: { prompt: "third", admission: "queue" } });
+  assert.equal(r1.status, 202);
+  assert.equal(r2.status, 202);
+  assert.equal(r3.status, 202);
+  assert.equal(r1.json.queuePosition, 1);
+  assert.equal(r2.json.queuePosition, 2);
+  assert.equal(r3.json.queuePosition, 3);
+
+  // Idempotency retry while queued returns the SAME run id with 202 and does not enqueue a duplicate!
+  const r1Dup = await api(owner.apiKey, "/v2/agents/q1/runs", { body: { prompt: "first", admission: "queue", idempotencyKey: "idem-q1" } });
+  assert.equal(r1Dup.status, 202);
+  assert.equal(r1Dup.json.id, r1.json.id);
+  assert.equal((await api(owner.apiKey, "/v2/me")).json.busyAgents.queued, 3);
+
+  // Cancel q2 directly via POST /v2/agents/:key/runs/:runId/cancel.
+  const cancelRes = await api(owner.apiKey, `/v2/agents/q2/runs/${r2.json.id}/cancel`, { method: "POST" });
+  assert.equal(cancelRes.status, 200, JSON.stringify(cancelRes.json));
+  assert.equal(cancelRes.json.status, "cancelled");
+
+  // Queue depth drops to 2 and q3 moves up to position 2!
+  assert.equal((await api(owner.apiKey, "/v2/me")).json.busyAgents.queued, 2);
+  const r3View = await api(owner.apiKey, `/v2/agents/q3/runs/${r3.json.id}`);
+  assert.equal(r3View.json.status, "queued");
+  assert.equal(r3View.json.queuePosition, 2);
+
+  // Abort q1 via POST /v2/agents/:key/abort.
+  const abortRes = await api(owner.apiKey, "/v2/agents/q1/abort", { method: "POST", body: {} });
+  assert.equal(abortRes.status, 200);
+  assert.ok(abortRes.json.cancelledRunIds.includes(r1.json.id));
+
+  // Wait briefly for abort's eager releaseSlot, then release blocker -> only q3 should run and complete!
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal((await api(owner.apiKey, "/v2/me")).json.busyAgents.queued, 1);
+
+  assert.equal((await fixture(owner.tenantId, "release", { runId: "blocker-1" })).status, 200);
+  const q3Done = await pollUntilTerminal(api, owner.apiKey, `/v2/agents/q3/runs/${r3.json.id}`);
+  assert.equal(q3Done.status, "completed");
+  assert.match(q3Done.text, /third/);
+
+  // Cancelled runs stayed cancelled.
+  assert.equal((await api(owner.apiKey, `/v2/agents/q1/runs/${r1.json.id}`)).json.status, "cancelled");
+  assert.equal((await api(owner.apiKey, `/v2/agents/q2/runs/${r2.json.id}`)).json.status, "cancelled");
+});
+
+test("admission queue: bounded depth (429 admission_queue_full) and bounded age (admission_queue_timeout)", { timeout: 60_000 }, async (t) => {
+  const { worker, origin, admin } = await startQueueWorker(t);
+  const { fetcher, api, fixture } = makeHelpers(worker, origin);
+  const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-bounds", initialCreditsUsd: 10 });
+
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 1 })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "queueLimits", { maxDepth: 2, maxAgeMs: 400 })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "acquire", { runId: "hold-1", agentId: "agt-hold", ttlMs: 60_000 })).status, 200);
+
+  for (const key of ["b1", "b2", "b3"]) {
+    assert.equal((await api(owner.apiKey, `/v2/agents/${key}`, { method: "PUT", body: { model: "mock/default" } })).status, 201);
+  }
+
+  const r1 = await api(owner.apiKey, "/v2/agents/b1/runs", { body: { prompt: "one", admission: "queue" } });
+  const r2 = await api(owner.apiKey, "/v2/agents/b2/runs", { body: { prompt: "two", admission: "queue" } });
+  assert.equal(r1.status, 202);
+  assert.equal(r2.status, 202);
+
+  // 3rd queued run exceeds maxDepth=2 -> 429 admission_queue_full!
+  const r3 = await api(owner.apiKey, "/v2/agents/b3/runs", { body: { prompt: "three", admission: "queue" } });
+  assert.equal(r3.status, 429, `expected 429 admission_queue_full, got ${r3.status}: ${JSON.stringify(r3.json)}`);
+  assert.equal(r3.json.error?.code, "admission_queue_full");
+
+  // Wait past maxAgeMs=400ms and fire the TenantDO alarm -> b1 and b2 expire with admission_queue_timeout!
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal((await fixture(owner.tenantId, "alarm")).status, 200);
+
+  const b1Done = await pollUntilTerminal(api, owner.apiKey, `/v2/agents/b1/runs/${r1.json.id}`);
+  const b2Done = await pollUntilTerminal(api, owner.apiKey, `/v2/agents/b2/runs/${r2.json.id}`);
+  assert.equal(b1Done.status, "failed");
+  assert.equal(b1Done.error?.code, "admission_queue_timeout");
+  assert.equal(b2Done.status, "failed");
+  assert.equal(b2Done.error?.code, "admission_queue_timeout");
+  assert.equal((await api(owner.apiKey, "/v2/me")).json.busyAgents.queued, 0);
+});
+
+test("admission queue: stateless runs (POST /v2/runs) stay on reject (429) path and refuse admission: queue", { timeout: 60_000 }, async (t) => {
+  const { worker, origin, admin } = await startQueueWorker(t);
+  const { fetcher, api, fixture } = makeHelpers(worker, origin);
+  const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-stateless", initialCreditsUsd: 10 });
+
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 1 })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "acquire", { runId: "hold-s", agentId: "agt-hold-s", ttlMs: 60_000 })).status, 200);
+
+  // Without admission, POST /v2/runs still gets 429 concurrency_limit_exceeded.
+  const rej = await api(owner.apiKey, "/v2/runs", { body: { input: "no queue", model: "mock/default" } });
+  assert.equal(rej.status, 429);
+  assert.equal(rej.json.error?.code, "concurrency_limit_exceeded");
+
+  // With admission: "queue", POST /v2/runs returns 400 invalid_request (agent runs support queueing; stateless runs stay on 429).
+  const bad = await api(owner.apiKey, "/v2/runs", { body: { input: "stateless-q", model: "mock/default", admission: "queue" } });
+  assert.equal(bad.status, 400, JSON.stringify(bad.json));
+  assert.equal(bad.json.error?.code, "invalid_request");
+
+  // Once slot is released, POST /v2/runs succeeds normally.
+  assert.equal((await fixture(owner.tenantId, "release", { runId: "hold-s" })).status, 200);
+  const ok = await api(owner.apiKey, "/v2/runs", { body: { input: "stateless-ok", model: "mock/default" } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.equal(ok.json.status, "completed");
+  assert.match(ok.json.text, /stateless-ok/);
+});
+
+test("admission queue: funding guard rejects unfunded enqueue and fails queued work if credit runs out while queued", { timeout: 60_000 }, async (t) => {
+  const { worker, origin, admin } = await startQueueWorker(t);
+  const { fetcher, api, fixture } = makeHelpers(worker, origin);
+
+  // 1. Unfunded tenant ($0) cannot enqueue a paid model run.
+  const broke = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-broke", initialCreditsUsd: 0 });
+  assert.equal((await fixture(broke.tenantId, "limit", { limit: 1 })).status, 200);
+  assert.equal((await fixture(broke.tenantId, "acquire", { runId: "hold-b", agentId: "agt-hb", ttlMs: 60_000 })).status, 200);
+  assert.equal((await api(broke.apiKey, "/v2/agents/paid-broke", { method: "PUT", body: { model: "azure/gpt-6.1-terra" } })).status, 201);
+
+  const brokeRun = await api(broke.apiKey, "/v2/agents/paid-broke/runs", {
+    body: { prompt: "hi", admission: "queue" },
+  });
+  assert.equal(brokeRun.status, 402, `expected 402 insufficient_credits, got ${brokeRun.status}: ${JSON.stringify(brokeRun.json)}`);
+  assert.equal(brokeRun.json.error?.code, "insufficient_credits");
+  assert.equal((await api(broke.apiKey, "/v2/me")).json.busyAgents.queued, 0);
+
+  // 2. Funded tenant queues a paid model run, then credit runs out while queued -> drain fails it with insufficient_credits!
+  const funded = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-funded", initialCreditsUsd: 1 });
+  assert.equal((await fixture(funded.tenantId, "limit", { limit: 1 })).status, 200);
+  assert.equal((await fixture(funded.tenantId, "acquire", { runId: "hold-f", agentId: "agt-hf", ttlMs: 60_000 })).status, 200);
+  assert.equal((await api(funded.apiKey, "/v2/agents/paid-funded", { method: "PUT", body: { model: "azure/gpt-6.1-terra" } })).status, 201);
+
+  const queuedPaid = await api(funded.apiKey, "/v2/agents/paid-funded/runs", {
+    body: { prompt: "hi", admission: "queue" },
+  });
+  assert.equal(queuedPaid.status, 202, JSON.stringify(queuedPaid.json));
+  assert.equal(queuedPaid.json.status, "queued");
+
+  // Drain the tenant's balance to $0 while the run sits in the queue.
+  assert.equal((await fixture(funded.tenantId, "settle", { costUsd: 1, refId: "drain-balance-1" })).status, 200);
+  assert.equal((await api(funded.apiKey, "/v2/me")).json.balanceUsd, 0);
+
+  // Release the held slot -> TenantDO drains the queue, sees $0 balance, fails the queued run with insufficient_credits!
+  assert.equal((await fixture(funded.tenantId, "release", { runId: "hold-f" })).status, 200);
+  const paidDone = await pollUntilTerminal(api, funded.apiKey, `/v2/agents/paid-funded/runs/${queuedPaid.json.id}`);
+  assert.equal(paidDone.status, "failed");
+  assert.equal(paidDone.error?.code, "insufficient_credits");
+  assert.equal((await api(funded.apiKey, "/v2/me")).json.busyAgents.queued, 0);
+});
+
+test("admission queue: parallel delegate children over concurrency limit queue and all complete", { timeout: 90_000 }, async (t) => {
+  const { worker, origin, admin } = await startQueueWorker(t);
+  const { fetcher, api, fixture } = makeHelpers(worker, origin);
+  const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-delegate", initialCreditsUsd: 10 });
+
+  // Concurrency limit 3: parent takes 1 slot, leaving 2 slots for 6 parallel children -> 4 children must queue!
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 3 })).status, 200);
+  assert.equal((await api(owner.apiKey, "/v2/agents/leader", { method: "PUT", body: { model: "mock/default", builtins: ["delegate"] } })).status, 201);
+
+  const escapeArgs = (value: Record<string, unknown>) =>
+    JSON.stringify(value).replaceAll("[", "\\u005b").replaceAll("]", "\\u005d");
+  const calls = Array.from({ length: 6 }, (_, i) =>
+    `[PARALLEL_CALL:delegate(${escapeArgs({ prompt: `[DELAY:150] child-${i}`, key: `del-child-${i}` })})]`).join(" ");
+
+  const res = await api(owner.apiKey, "/v2/agents/leader/runs", {
+    body: { prompt: `${calls} Done.`, wait: true },
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.json));
+  assert.equal(res.json.status, "completed", JSON.stringify(res.json));
+  const delegateCalls = (res.json.toolCalls ?? []).filter((c: { name: string }) => c.name === "delegate");
+  assert.equal(delegateCalls.length, 6);
+  for (const c of delegateCalls) {
+    assert.equal(c.ok, true, `delegate call failed: ${JSON.stringify(c)}`);
+  }
+});
+
+test("admission queue: survives a full TenantDO / workerd restart with SQLite persistence", { timeout: 90_000 }, async (t) => {
+  const persistDir = mkdtempSync(join(tmpdir(), "admission-queue-persist-"));
+  t.after(() => rmSync(persistDir, { recursive: true, force: true }));
+
+  // Boot instance 1 with persisted DO SQLite.
+  const first = await startQueueWorker(t, { persistDir, autoDispose: false });
+  const h1 = makeHelpers(first.worker, first.origin);
+  const owner = await CamelRun.createTenant({ baseUrl: first.origin, fetch: h1.fetcher, adminKey: first.admin, name: "queue-restart", initialCreditsUsd: 10 });
+
+  assert.equal((await h1.fixture(owner.tenantId, "limit", { limit: 2 })).status, 200);
+  assert.equal((await h1.fixture(owner.tenantId, "acquire", { runId: "hold-r1", agentId: "agt-hr1", ttlMs: 60_000 })).status, 200);
+  assert.equal((await h1.fixture(owner.tenantId, "acquire", { runId: "hold-r2", agentId: "agt-hr2", ttlMs: 60_000 })).status, 200);
+
+  const runIds: Array<{ key: string; runId: string }> = [];
+  for (let i = 0; i < 5; i++) {
+    const key = `restart-w-${i}`;
+    assert.equal((await h1.api(owner.apiKey, `/v2/agents/${key}`, { method: "PUT", body: { model: "mock/default" } })).status, 201);
+    const res = await h1.api(owner.apiKey, `/v2/agents/${key}/runs`, {
+      body: { prompt: `after-restart-${i}`, admission: "queue" },
+    });
+    assert.equal(res.status, 202, JSON.stringify(res.json));
+    assert.equal(res.json.queuePosition, i + 1);
+    runIds.push({ key, runId: res.json.id });
+  }
+  assert.equal((await h1.api(owner.apiKey, "/v2/me")).json.busyAgents.queued, 5);
+
+  // Completely dispose workerd (kills TenantDO and all AgentDO isolates in memory).
+  await first.worker.dispose();
+
+  // Boot fresh instance 2 against the SAME persisted SQLite storage.
+  const second = await startQueueWorker(t, { persistDir });
+  const h2 = makeHelpers(second.worker, second.origin);
+
+  // All 5 queued runs survived in TenantDO SQLite!
+  const meAfter = await h2.api(owner.apiKey, "/v2/me");
+  assert.equal(meAfter.status, 200);
+  assert.equal(meAfter.json.busyAgents.active, 2);
+  assert.equal(meAfter.json.busyAgents.queued, 5);
+
+  // Release the 2 held slots on the fresh TenantDO -> all 5 queued runs drain and complete!
+  assert.equal((await h2.fixture(owner.tenantId, "release", { runId: "hold-r1" })).status, 200);
+  assert.equal((await h2.fixture(owner.tenantId, "release", { runId: "hold-r2" })).status, 200);
+
+  const results = await Promise.all(
+    runIds.map(({ key, runId }) => pollUntilTerminal(h2.api, owner.apiKey, `/v2/agents/${key}/runs/${runId}`, 30_000)),
+  );
+  for (let i = 0; i < results.length; i++) {
+    assert.equal(results[i]!.status, "completed", `run ${i}: ${JSON.stringify(results[i])}`);
+    assert.match(results[i]!.text, new RegExp(`after-restart-${i}`));
+  }
+  assert.equal((await h2.api(owner.apiKey, "/v2/me")).json.busyAgents.queued, 0);
+});
+
+test("admission queue: spendLimitUsd enforces on queued runs, PUT with prompt queues (202), SDK polls 202 to completion, and raising concurrencyLimit drains immediately", { timeout: 60_000 }, async (t) => {
+  const { worker, origin, admin } = await startQueueWorker(t);
+  const { fetcher, api, fixture } = makeHelpers(worker, origin);
+  const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-spend-sdk", initialCreditsUsd: 10 });
+  const camel = new CamelRun({ baseUrl: origin, fetch: fetcher, apiKey: owner.apiKey });
+  t.after(() => camel.close());
+
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 1 })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "acquire", { runId: "hold-sp", agentId: "agt-hsp", ttlMs: 60_000 })).status, 200);
+
+  // 1. PUT /v2/agents/:key with prompt + admission: "queue" returns 202 with run queued.
+  const putRes = await api(owner.apiKey, "/v2/agents/put-queued", {
+    method: "PUT",
+    body: {
+      model: "mock/default",
+      builtins: ["files"],
+      prompt: `[COST:0.08] [CALL:read({"path":"/a"})] [CALL:read({"path":"/b"})] [CALL:read({"path":"/c"})] go`,
+      admission: "queue",
+      wait: false,
+    },
+  });
+  assert.equal(putRes.status, 202, JSON.stringify(putRes.json));
+  assert.equal(putRes.json.run?.status, "queued");
+  assert.equal(putRes.json.run?.queuePosition, 1);
+
+  // 2. Queued run with tight spendLimitUsd stops when its spend crosses the limit after dequeueing.
+  assert.equal((await api(owner.apiKey, "/v2/agents/spend-q", { method: "PUT", body: { model: "mock/default", builtins: ["files"] } })).status, 201);
+  const spendQueued = await api(owner.apiKey, "/v2/agents/spend-q/runs", {
+    body: {
+      prompt: `[COST:0.08] [CALL:read({"path":"/a"})] [CALL:read({"path":"/b"})] [CALL:read({"path":"/c"})] go`,
+      spendLimitUsd: 0.1,
+      admission: "queue",
+    },
+  });
+  assert.equal(spendQueued.status, 202, JSON.stringify(spendQueued.json));
+  assert.equal(spendQueued.json.queuePosition, 2);
+
+  // 3. SDK agent.run(..., { admission: "queue" }) transparently polls through 202 queued -> completed!
+  const sdkAgent = await camel.agents.upsert("sdk-q", { model: "mock/default" });
+  const sdkRunPromise = sdkAgent.run("sdk-queued-reply", { admission: "queue" });
+
+  // Wait briefly for SDK run to enter queue at position 3, then raise concurrencyLimit to 4 -> drains immediately without releasing hold-sp!
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    if ((await api(owner.apiKey, "/v2/me")).json.busyAgents.queued >= 3) break;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  assert.equal((await api(owner.apiKey, "/v2/me")).json.busyAgents.queued, 3);
+
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 4 })).status, 200);
+
+  const [putDone, spendDone, sdkDone] = await Promise.all([
+    pollUntilTerminal(api, owner.apiKey, `/v2/agents/put-queued/runs/${putRes.json.run.id}`),
+    pollUntilTerminal(api, owner.apiKey, `/v2/agents/spend-q/runs/${spendQueued.json.id}`),
+    sdkRunPromise,
+  ]);
+  assert.equal(putDone.status, "completed");
+  assert.equal(spendDone.status, "failed", JSON.stringify(spendDone));
+  assert.equal(spendDone.error?.code, "spend_limit_exceeded");
+  assert.equal(sdkDone.status, "completed");
+  assert.match(sdkDone.text, /sdk-queued-reply/);
+
+  assert.equal((await fixture(owner.tenantId, "release", { runId: "hold-sp" })).status, 200);
+});
+
+test("admission queue: deferred DO rollout isMissingRpcMethod fallbacks on delegate, agent run, and /cancel", { timeout: 60_000 }, async (t) => {
+  const { worker, origin, admin } = await startQueueWorker(t);
+  const { fetcher, api, fixture, agentFixture } = makeHelpers(worker, origin);
+  const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-rpc-fallback", initialCreditsUsd: 10 });
+
+  const parent = await api(owner.apiKey, "/v2/agents/rpc-leader", { method: "PUT", body: { model: "mock/default", builtins: ["delegate"] } });
+  assert.equal(parent.status, 201);
+  const solo = await api(owner.apiKey, "/v2/agents/rpc-solo", { method: "PUT", body: { model: "mock/default" } });
+  assert.equal(solo.status, 201);
+
+  // Simulate an older TenantDO still on prior code during 24h deferred rollout (missing acquireOrEnqueueRun).
+  assert.equal((await fixture(owner.tenantId, "failAcquire", { mode: "missing_rpc" })).status, 200);
+
+  // 1. Production delegate calls fall back cleanly to legacy admitAbuseRun + acquireSlot!
+  const escapeArgs = (value: Record<string, unknown>) =>
+    JSON.stringify(value).replaceAll("[", "\\u005b").replaceAll("]", "\\u005d");
+  const delRes = await api(owner.apiKey, "/v2/agents/rpc-leader/runs", {
+    body: { prompt: `[CALL:delegate(${escapeArgs({ prompt: "fallback-child-ok", key: "rpc-child" })})] Done.`, wait: true },
+  });
+  assert.equal(delRes.status, 200, JSON.stringify(delRes.json));
+  assert.equal(delRes.json.status, "completed", JSON.stringify(delRes.json));
+  assert.equal(delRes.json.toolCalls?.[0]?.ok, true);
+
+  // 2. Direct agent run with admission: "queue" (even without preacquired slot) falls back cleanly too.
+  const soloRes = await api(owner.apiKey, "/v2/agents/rpc-solo/runs", {
+    body: { prompt: "fallback-solo-ok", admission: "queue", wait: true },
+  });
+  assert.equal(soloRes.status, 200, JSON.stringify(soloRes.json));
+  assert.equal(soloRes.json.status, "completed");
+  assert.match(soloRes.json.text, /fallback-solo-ok/);
+
+  // 3. /cancel against an older AgentDO missing cancelRun returns 503 do_update_pending.
+  assert.equal((await agentFixture(solo.json.id, "setMissingCancel", { missingCancel: true })).status, 200);
+  const cancelRes = await api(owner.apiKey, `/v2/agents/rpc-solo/runs/${soloRes.json.id}/cancel`, { method: "POST" });
+  assert.equal(cancelRes.status, 503, JSON.stringify(cancelRes.json));
+  assert.equal(cancelRes.json.error?.code, "do_update_pending");
+});
+
+test("admission queue: send_message(wait: true) waits for child reply and idempotencyKey wait: true blocks until settlement", { timeout: 60_000 }, async (t) => {
+  const { worker, origin, admin } = await startQueueWorker(t);
+  const { fetcher, api, fixture, agentFixture } = makeHelpers(worker, origin);
+  const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-wait-semantics", initialCreditsUsd: 10 });
+
+  // 1. send_message(wait: true) must NOT return { status: "queued", text: "" }!
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 3 })).status, 200);
+  assert.equal((await api(owner.apiKey, "/v2/agents/msg-leader", { method: "PUT", body: { model: "mock/default", builtins: ["delegate"] } })).status, 201);
+  const escapeArgs = (value: Record<string, unknown>) =>
+    JSON.stringify(value).replaceAll("[", "\\u005b").replaceAll("]", "\\u005d");
+
+  const spawnAndMsg = await api(owner.apiKey, "/v2/agents/msg-leader/runs", {
+    body: {
+      prompt: [
+        `[CALL:spawn_agent(${escapeArgs({ key: "msg-child", prompt: "init-child" })})]`,
+        `[CALL:send_message(${escapeArgs({ childId: "msg-child", prompt: "[DELAY:120] child-direct-reply", wait: true })})]`,
+        "Finished.",
+      ].join(" "),
+      wait: true,
+    },
+  });
+  assert.equal(spawnAndMsg.status, 200, JSON.stringify(spawnAndMsg.json));
+  assert.equal(spawnAndMsg.json.status, "completed", JSON.stringify(spawnAndMsg.json));
+  // Verify the send_message tool result in the leader's history actually received the child's reply text, not queued/empty!
+  const hist = await api(owner.apiKey, "/v2/agents/msg-leader/history");
+  assert.equal(hist.status, 200);
+  const rawHist = JSON.stringify(hist.json);
+  assert.match(rawHist, /child-direct-reply/, `send_message(wait: true) did not receive child reply in history: ${rawHist}`);
+
+  // 2. IdempotencyKey retry with wait: true (and no admission: "queue", matching wf.agent resume on AgentDO.startRun)
+  // blocks until the queued run completes instead of returning early with status: "queued".
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 1 })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "acquire", { runId: "hold-idem", agentId: "agt-hi", ttlMs: 60_000 })).status, 200);
+  const idemAgent = await api(owner.apiKey, "/v2/agents/idem-wait", { method: "PUT", body: { model: "mock/default" } });
+  assert.equal(idemAgent.status, 201);
+
+  const first = await api(owner.apiKey, "/v2/agents/idem-wait/runs", {
+    body: { prompt: "settled-after-wait", admission: "queue", idempotencyKey: "wf-resume-key" },
+  });
+  assert.equal(first.status, 202);
+  assert.equal(first.json.status, "queued");
+
+  let secondSettled = false;
+  const secondPromise = agentFixture(idemAgent.json.id, "startRun", {
+    input: { prompt: "settled-after-wait", wait: true, idempotencyKey: "wf-resume-key" },
+  }).then((res) => {
+    secondSettled = true;
+    return res;
+  });
+
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(secondSettled, false, "idempotent wait:true retry must block while run is in waiting_slot");
+
+  assert.equal((await fixture(owner.tenantId, "release", { runId: "hold-idem" })).status, 200);
+  const second = await secondPromise;
+  assert.equal(second.status, 200, JSON.stringify(second.json));
+  assert.equal(second.json.id, first.json.id);
+  assert.equal(second.json.status, "completed");
+  assert.match(second.json.text, /settled-after-wait/);
+});
+
+test("admission queue: zero lease leaks on cancel-vs-enqueue tombstone, concurrent cancel, dispatching idempotency, and batch restart", { timeout: 60_000 }, async (t) => {
+  const { worker, origin, admin } = await startQueueWorker(t);
+  const { fetcher, api, fixture, agentFixture } = makeHelpers(worker, origin);
+  const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-leaks", initialCreditsUsd: 10 });
+
+  // 1. Tombstone check (Blocker 3a): releaseSlot(runId) BEFORE acquireOrEnqueueRun(runId) returns cancelled and inserts 0 leases.
+  assert.equal((await fixture(owner.tenantId, "release", { runId: "tomb-run-1" })).status, 200);
+  const tombRes = await fixture(owner.tenantId, "acquireOrEnqueue", { runId: "tomb-run-1", agentId: "agt-tomb" });
+  assert.equal(tombRes.status, 200);
+  assert.equal(tombRes.json.status, "cancelled");
+  const afterTomb = await fixture(owner.tenantId, "inspectQueue");
+  assert.equal(afterTomb.json.activeLeases.length, 0);
+  assert.equal(afterTomb.json.queueRows.length, 0);
+
+  // 2. Concurrent cancel while acquireOrEnqueueRun is in flight releases any admitted slot cleanly (Blocker 3a).
+  const raceAgent = await api(owner.apiKey, "/v2/agents/race-cancel", { method: "PUT", body: { model: "mock/default" } });
+  assert.equal(raceAgent.status, 201);
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 1 })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "acquire", { runId: "hold-race", agentId: "agt-hrace", ttlMs: 60_000 })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "delayAcquire", { delayMs: 250 })).status, 200);
+
+  const enqueuePromise = api(owner.apiKey, "/v2/agents/race-cancel/runs", {
+    body: { prompt: "will-be-cancelled-mid-enqueue", admission: "queue", wait: false },
+  });
+  // Poll briefly until the enqueuing row is inserted in AgentDO, then cancel it while acquireOrEnqueueRun is delayed.
+  let raceRunId = "";
+  for (let i = 0; i < 30; i++) {
+    const st = await api(owner.apiKey, "/v2/agents/race-cancel/runs");
+    if (st.json?.runs?.[0]?.id) {
+      raceRunId = st.json.runs[0].id;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(raceRunId, "expected enqueuing run row to appear in AgentDO");
+  const cancelMid = await api(owner.apiKey, `/v2/agents/race-cancel/runs/${raceRunId}/cancel`, { method: "POST" });
+  assert.equal(cancelMid.status, 200);
+  assert.equal(cancelMid.json.status, "cancelled");
+  await enqueuePromise;
+  assert.equal((await fixture(owner.tenantId, "delayAcquire", { delayMs: 0 })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "release", { runId: "hold-race" })).status, 200);
+  await new Promise((r) => setTimeout(r, 100));
+  const afterRace = await fixture(owner.tenantId, "inspectQueue");
+  assert.equal(afterRace.json.activeLeases.length, 0, `leaked active_leases after cancel race: ${JSON.stringify(afterRace.json)}`);
+  assert.equal(afterRace.json.queueRows.length, 0, `leaked queueRows after cancel race: ${JSON.stringify(afterRace.json)}`);
+
+  // 3. Idempotent acquireOrEnqueueRun hitting a 'dispatching' row deletes the stale row (Minor 9).
+  assert.equal((await fixture(owner.tenantId, "acquire", { runId: "hold-disp", agentId: "agt-hdisp", ttlMs: 60_000 })).status, 200);
+  const enqDisp = await fixture(owner.tenantId, "acquireOrEnqueue", { runId: "disp-run-1", agentId: "agt-disp" });
+  assert.equal(enqDisp.json.status, "queued");
+  assert.equal((await fixture(owner.tenantId, "markDispatching", { runId: "disp-run-1" })).status, 200);
+  const idemDisp = await fixture(owner.tenantId, "acquireOrEnqueue", { runId: "disp-run-1", agentId: "agt-disp" });
+  assert.equal(idemDisp.json.status, "admitted");
+  const afterDisp = await fixture(owner.tenantId, "inspectQueue");
+  assert.equal(afterDisp.json.queueRows.length, 0, `stale dispatching row not deleted: ${JSON.stringify(afterDisp.json)}`);
+  assert.equal((await fixture(owner.tenantId, "release", { runId: "disp-run-1" })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "release", { runId: "hold-disp" })).status, 200);
+
+  // 4. Batch-mode restart leak (Blocker 3b): wiping preRunHints before drainRunQueue batches followers still releases follower leases!
+  const batchAgent = await api(owner.apiKey, "/v2/agents/batch-restart", {
+    method: "PUT",
+    body: { model: "mock/default", queue: { mode: "batch", windowMs: 300 } },
+  });
+  assert.equal(batchAgent.status, 201);
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 1 })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "acquire", { runId: "hold-batch", agentId: "agt-hbatch", ttlMs: 60_000 })).status, 200);
+
+  const b1 = await api(owner.apiKey, "/v2/agents/batch-restart/runs", { body: { prompt: "batch-one", admission: "queue" } });
+  const b2 = await api(owner.apiKey, "/v2/agents/batch-restart/runs", { body: { prompt: "batch-two", admission: "queue" } });
+  assert.equal(b1.status, 202);
+  assert.equal(b2.status, 202);
+
+  // Release holder -> both b1 and b2 are admitted onto batch-restart (both acquire leases in active_leases).
+  // Immediately clear AgentDO's in-memory preRunHints during the 300ms batch window (simulating an AgentDO restart).
+  assert.equal((await fixture(owner.tenantId, "release", { runId: "hold-batch" })).status, 200);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal((await agentFixture(batchAgent.json.id, "clearPreRunHints")).status, 200);
+
+  const [b1Done, b2Done] = await Promise.all([
+    pollUntilTerminal(api, owner.apiKey, `/v2/agents/batch-restart/runs/${b1.json.id}`),
+    pollUntilTerminal(api, owner.apiKey, `/v2/agents/batch-restart/runs/${b2.json.id}`),
+  ]);
+  assert.equal(b1Done.status, "completed");
+  assert.equal(b2Done.status, "completed");
+  assert.equal(b2Done.batchedInto, b1Done.id);
+  await new Promise((r) => setTimeout(r, 100));
+  const afterBatch = await fixture(owner.tenantId, "inspectQueue");
+  assert.equal(afterBatch.json.activeLeases.length, 0, `leaked batched follower lease: ${JSON.stringify(afterBatch.json)}`);
+});
+
+test("admission queue: waiting_slot does not supersede input_required, enqueuing recovery backs off and expires, delayed BYOK re-checks credits, and run_files cleans up on 429", { timeout: 60_000 }, async (t) => {
+  const { worker, origin, admin } = await startQueueWorker(t);
+  const { fetcher, api, fixture, agentFixture } = makeHelpers(worker, origin);
+  const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-hardening", initialCreditsUsd: 1 });
+
+  // 1. Major 7: a waiting_slot run must NOT supersede a live input_required run until admitted.
+  const inpAgent = await api(owner.apiKey, "/v2/agents/inp-guard", {
+    method: "PUT",
+    body: { model: "mock/default", builtins: ["human"] },
+  });
+  assert.equal(inpAgent.status, 201, JSON.stringify(inpAgent.json));
+  const parkedRun = await api(owner.apiKey, "/v2/agents/inp-guard/runs", {
+    body: { prompt: `Hold [CALL:ask_human {"question":"Proceed?"}]`, wait: true },
+  });
+  assert.equal(parkedRun.status, 200);
+  assert.equal(parkedRun.json.status, "input_required", JSON.stringify(parkedRun.json));
+
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 1 })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "acquire", { runId: "hold-inp", agentId: "agt-hinp", ttlMs: 60_000 })).status, 200);
+
+  const waitingRun = await api(owner.apiKey, "/v2/agents/inp-guard/runs", {
+    body: { prompt: "should-wait-before-superseding", admission: "queue", supersedeInputs: true },
+  });
+  assert.equal(waitingRun.status, 202);
+  assert.equal(waitingRun.json.status, "queued");
+
+  // Run periodic tasks while waitingRun is still waiting_slot -> parkedRun MUST remain input_required!
+  assert.equal((await agentFixture(inpAgent.json.id, "runPeriodic")).status, 200);
+  const stillParked = await api(owner.apiKey, `/v2/agents/inp-guard/runs/${parkedRun.json.id}`);
+  assert.equal(stillParked.json.status, "input_required", `waiting_slot prematurely superseded input_required: ${JSON.stringify(stillParked.json)}`);
+
+  // Release holder -> waitingRun is admitted, supersedes parkedRun, and completes!
+  assert.equal((await fixture(owner.tenantId, "release", { runId: "hold-inp" })).status, 200);
+  const waitingDone = await pollUntilTerminal(api, owner.apiKey, `/v2/agents/inp-guard/runs/${waitingRun.json.id}`);
+  assert.equal(waitingDone.status, "completed");
+  assert.match(waitingDone.text, /should-wait-before-superseding/);
+
+  // 2. Major 6: recoverEnqueuingRuns respects 5s grace window, backs off on 5xx, and expires aged-out rows.
+  const recAgent = await api(owner.apiKey, "/v2/agents/rec-backoff", { method: "PUT", body: { model: "mock/default" } });
+  assert.equal(recAgent.status, 201);
+  const now = Date.now();
+  // Fresh row (<5s old) -> scheduled >= startedAt + 5_000, not immediately recovered.
+  await agentFixture(recAgent.json.id, "insertEnqueuingRun", { runId: "enq-fresh", startedAt: now });
+  const freshState = await agentFixture(recAgent.json.id, "enqueuingState", { runId: "enq-fresh" });
+  assert.ok(freshState.json.nextDueAt >= now + 4_500, `expected >= 5s grace window, got ${freshState.json.nextDueAt - now}ms`);
+
+  // Stale row (>5s old) with TenantDO 5xx -> exponential backoff (attempt 1 -> >= 4.5s retry delay).
+  await fixture(owner.tenantId, "failAcquire", { mode: "server_error" });
+  await agentFixture(recAgent.json.id, "insertEnqueuingRun", { runId: "enq-5xx", startedAt: now - 10_000 });
+  await agentFixture(recAgent.json.id, "runPeriodic");
+  const retryState = await agentFixture(recAgent.json.id, "enqueuingState", { runId: "enq-5xx" });
+  assert.equal(retryState.json.retry?.attempts, 1, JSON.stringify(retryState.json));
+  assert.ok(retryState.json.retry.nextRetryAt >= Date.now() + 3_000, `expected >=5s backoff, got ${JSON.stringify(retryState.json)}`);
+
+  // Aged-out row (>1h old) -> fails immediately with admission_queue_timeout!
+  await agentFixture(recAgent.json.id, "insertEnqueuingRun", { runId: "enq-old", startedAt: now - 3_700_000 });
+  await agentFixture(recAgent.json.id, "runPeriodic");
+  const oldRun = await api(owner.apiKey, "/v2/agents/rec-backoff/runs/enq-old");
+  assert.equal(oldRun.json.status, "failed");
+  assert.equal(oldRun.json.error?.code, "admission_queue_timeout");
+  await fixture(owner.tenantId, "failAcquire", { mode: null });
+
+  // 3. Minor 10: enqueue failure (429 admission_queue_full) inside AgentDO cleans up run_files as well as runs.
+  const filesAgent = await api(owner.apiKey, "/v2/agents/files-cleanup", {
+    method: "PUT",
+    body: { model: "mock/default" },
+  });
+  assert.equal(filesAgent.status, 201);
+  assert.equal((await agentFixture(filesAgent.json.id, "setLineage", { lineage: "lin-cleanup-1" })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 1 })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "acquire", { runId: "hold-f10", agentId: "agt-hf10", ttlMs: 60_000 })).status, 200);
+  // Let authorizeAndPrepareRun pass fast-path (queue has room), then fail acquireOrEnqueueRun with 429 admission_queue_full
+  // so AgentDO inserts runs + run_files and executes its rollback transaction!
+  assert.equal((await fixture(owner.tenantId, "failAcquire", { mode: "queue_full" })).status, 200);
+
+  const fullWithFile = await api(owner.apiKey, "/v2/agents/files-cleanup/runs", {
+    body: {
+      prompt: "has-attachment",
+      admission: "queue",
+      files: [{ path: "doc.txt", commit: "a".repeat(64), contentType: "text/plain" }],
+    },
+  });
+  assert.equal(fullWithFile.status, 429, JSON.stringify(fullWithFile.json));
+  assert.equal(fullWithFile.json.error?.code, "admission_queue_full");
+  const counts = await agentFixture(filesAgent.json.id, "countRunFiles");
+  assert.equal(counts.json.runFiles, 0, `orphaned run_files row: ${JSON.stringify(counts.json)}`);
+  assert.equal(counts.json.runs, 0, `orphaned runs row: ${JSON.stringify(counts.json)}`);
+
+  assert.equal((await fixture(owner.tenantId, "failAcquire", { mode: null })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "release", { runId: "hold-f10" })).status, 200);
+
+  // 4. Major 8: delayed BYOK run admitted with a batch window strips stale prefetchedBalanceUsd and re-checks live credits!
+  const setKey = await api(owner.apiKey, "/v2/providers/openai", {
+    method: "PUT",
+    body: { apiKey: "sk-test-byok-dummy-key-1234567890" },
+  });
+  assert.equal(setKey.status, 200, JSON.stringify(setKey.json));
+  const byokAgent = await api(owner.apiKey, "/v2/agents/byok-delayed", {
+    method: "PUT",
+    body: { model: "openai/gpt-5.4", queue: { mode: "batch", windowMs: 350 } },
+  });
+  assert.equal(byokAgent.status, 201, JSON.stringify(byokAgent.json));
+
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 1 })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "acquire", { runId: "hold-byok", agentId: "agt-hbyok", ttlMs: 60_000 })).status, 200);
+  const byokQueued = await api(owner.apiKey, "/v2/agents/byok-delayed/runs", {
+    body: { prompt: "delayed-byok-turn", admission: "queue" },
+  });
+  assert.equal(byokQueued.status, 202, JSON.stringify(byokQueued.json));
+
+  // Release holder so TenantDO admits byokQueued with balanceUsd=1, then immediately drain balance to $0 during the 350ms batch window!
+  assert.equal((await fixture(owner.tenantId, "release", { runId: "hold-byok" })).status, 200);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal((await fixture(owner.tenantId, "settle", { costUsd: 1, refId: "drain-byok-m8" })).status, 200);
+
+  const byokDone = await pollUntilTerminal(api, owner.apiKey, `/v2/agents/byok-delayed/runs/${byokQueued.json.id}`);
+  assert.equal(byokDone.status, "failed", JSON.stringify(byokDone));
+  assert.equal(byokDone.error?.code, "insufficient_credits", `expected fresh balance re-check to fail insufficient_credits, got ${JSON.stringify(byokDone)}`);
+});
+
+test("admission queue: /cancel and queued 202 redact verify.env secrets, and wf.agent queued behind tenant limit survives AgentDO restart and resumes", { timeout: 90_000 }, async (t) => {
+  const { worker, origin, admin } = await startQueueWorker(t);
+  const { fetcher, api, fixture, agentFixture } = makeHelpers(worker, origin);
+  const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-redact-wf", initialCreditsUsd: 10 });
+
+  assert.equal((await fixture(owner.tenantId, "limit", { limit: 1 })).status, 200);
+  assert.equal((await fixture(owner.tenantId, "acquire", { runId: "hold-rwf", agentId: "agt-hrwf", ttlMs: 60_000 })).status, 200);
+
+  // 1. Blocker 4b: queued 202 response and POST /v2/agents/:key/runs/:runId/cancel must redact verify.env secrets!
+  const secretAgent = await api(owner.apiKey, "/v2/agents/redact-cancel", { method: "PUT", body: { model: "mock/default" } });
+  assert.equal(secretAgent.status, 201);
+  const secretVal = "super-secret-verify-token-999";
+  const queuedWithVerify = await api(owner.apiKey, "/v2/agents/redact-cancel/runs", {
+    body: {
+      prompt: "has-verify-secret",
+      admission: "queue",
+      verify: { command: "echo ok", env: { API_TOKEN: secretVal } },
+    },
+  });
+  assert.equal(queuedWithVerify.status, 202, JSON.stringify(queuedWithVerify.json));
+  assert.equal(queuedWithVerify.json.verify?.env?.API_TOKEN, "***");
+  assert.ok(!JSON.stringify(queuedWithVerify.json).includes(secretVal), "202 response leaked verify.env secret");
+
+  const cancelledWithVerify = await api(owner.apiKey, `/v2/agents/redact-cancel/runs/${queuedWithVerify.json.id}/cancel`, { method: "POST" });
+  assert.equal(cancelledWithVerify.status, 200, JSON.stringify(cancelledWithVerify.json));
+  assert.equal(cancelledWithVerify.json.status, "cancelled");
+  assert.equal(cancelledWithVerify.json.verify?.env?.API_TOKEN, "***");
+  assert.ok(!JSON.stringify(cancelledWithVerify.json).includes(secretVal), "/cancel response leaked verify.env secret");
+
+  // 2. Durable workflow wf.agent step queued behind tenant concurrency limit -> AgentDO restarts -> workflow resumes and gets real result!
+  const wfAgent = await api(owner.apiKey, "/v2/agents/wf-queued-resume", { method: "PUT", body: { model: "mock/default" } });
+  assert.equal(wfAgent.status, 201);
+
+  const wfStart = await api(owner.apiKey, "/v2/agents/wf-queued-resume/workflows", {
+    body: {
+      code: `const r = await wf.agent("wf-queued-real-answer"); return { runId: r.id, status: r.status, text: r.text };`,
+      idempotencyKey: "wf-queued-restart-1",
+      wait: false,
+    },
+  });
+  assert.equal(wfStart.status, 202, JSON.stringify(wfStart.json));
+  const workflowId = wfStart.json.workflowId as string;
+  assert.ok(workflowId);
+
+  // Wait until wf.agent's run has entered TenantDO's admission queue (status: "queued", busyAgents.queued === 1).
+  let queuedRunId = "";
+  const qDeadline = Date.now() + 15_000;
+  while (Date.now() < qDeadline) {
+    const me = await api(owner.apiKey, "/v2/me");
+    const runs = await api(owner.apiKey, "/v2/agents/wf-queued-resume/runs");
+    if (me.json?.busyAgents?.queued === 1 && runs.json?.runs?.[0]?.status === "queued") {
+      queuedRunId = runs.json.runs[0].id;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  assert.ok(queuedRunId, "expected wf.agent step run to queue behind tenant concurrency limit");
+
+  // Restart AgentDO (genuine ctx.abort isolate eviction) while the wf.agent run is still queued!
+  await agentFixture(wfAgent.json.id, "evict").catch(() => {});
+  await new Promise((r) => setTimeout(r, 100));
+
+  // Reading the workflow on the fresh isolate triggers automatic resume (#1744).
+  // The resumed workflow re-calls wf.agent with the same deterministic idempotencyKey and MUST wait for settlement (not return queued/empty!).
+  const wfMid = await api(owner.apiKey, `/v2/agents/wf-queued-resume/workflows/${workflowId}`);
+  assert.equal(wfMid.status, 200, JSON.stringify(wfMid.json));
+  assert.equal(wfMid.json.status, "running", `resumed workflow must stay running while run is queued, got: ${JSON.stringify(wfMid.json)}`);
+  assert.ok((wfMid.json.resumeCount ?? 0) >= 1, `expected resumeCount >= 1, got ${JSON.stringify(wfMid.json)}`);
+
+  // Give the resumed workflow a moment to reattach to the queued run, then verify it has NOT completed prematurely.
+  await new Promise((r) => setTimeout(r, 250));
+  const wfStillWaiting = await api(owner.apiKey, `/v2/agents/wf-queued-resume/workflows/${workflowId}`);
+  assert.equal(wfStillWaiting.json.status, "running", `resumed workflow returned early before slot freed: ${JSON.stringify(wfStillWaiting.json)}`);
+
+  // Release the held tenant slot -> queued run drains, executes, and the resumed workflow completes with the real answer!
+  assert.equal((await fixture(owner.tenantId, "release", { runId: "hold-rwf" })).status, 200);
+
+  let wfDone: Record<string, any> | null = null;
+  const doneDeadline = Date.now() + 25_000;
+  while (Date.now() < doneDeadline) {
+    const res = await api(owner.apiKey, `/v2/agents/wf-queued-resume/workflows/${workflowId}`);
+    assert.equal(res.status, 200);
+    if (res.json.status === "completed" || res.json.status === "failed") {
+      wfDone = res.json;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  assert.ok(wfDone, "timed out waiting for resumed workflow to complete");
+  assert.equal(wfDone.status, "completed", JSON.stringify(wfDone));
+  assert.ok((wfDone.resumeCount ?? 0) >= 1, JSON.stringify(wfDone));
+  assert.equal(wfDone.result?.runId, queuedRunId);
+  assert.equal(wfDone.result?.status, "completed");
+  assert.match(String(wfDone.result?.text ?? ""), /wf-queued-real-answer/);
+
+  // Confirm only 1 run was ever created on wf-queued-resume (idempotent reattach, zero duplicate starts).
+  const finalRuns = await api(owner.apiKey, "/v2/agents/wf-queued-resume/runs");
+  assert.equal(finalRuns.json.runs.length, 1, `expected 1 run, got ${JSON.stringify(finalRuns.json.runs)}`);
+});

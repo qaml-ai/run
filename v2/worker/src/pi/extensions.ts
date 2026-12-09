@@ -2560,6 +2560,7 @@ export function createCamelRunDelegateExtension(
     const startBody = {
       prompt: args.prompt,
       wait: false,
+      admission: "queue" as const,
       ...(stepIdempotencyKey ? { idempotencyKey: stepIdempotencyKey } : {}),
       ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
     };
@@ -2897,6 +2898,7 @@ export function createCamelRunDelegateExtension(
       const out = await getAgentStub(options.env, child.childAgentId).startRun({
         prompt: args.prompt,
         whileRunning,
+        ...(args.wait ? {} : { admission: "queue" as const }),
         wait: Boolean(args.wait ?? false),
         ...(typeof api?.callId === "string" && api.callId.startsWith("wftool_")
           ? { idempotencyKey: `wf:${api.callId}` }

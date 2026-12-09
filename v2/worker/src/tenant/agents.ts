@@ -13,6 +13,7 @@ import { ApiError, extractApiError, normalizeCompactOnIdleConfig, type AgentUpse
 import { type AgentIndexEntry, type AgentListEntry, type AgentListOptions, type AgentListPage, type PrepareAgentParams, type PreparedAgent, type SealedProviderRow, type TenantProfile, type VerifiedApiKey, extractAgentFeatureKeys, parsePaginationCursor } from "./shared.ts";
 import { ensureAbuseIdentity } from "./abuse.ts";
 import { readProfileOrNull, recordFirstApiKeyRun, requireProfile } from "./accounts.ts";
+import { claimAndScheduleAdmissionDrainSync, executeDrainPlan, hasPendingAdmissionQueueSync, hasQueuedAdmissionRowsSync, tryAcquireSlotFastPathSync, type DrainPlan } from "./admission-queue.ts";
 import { compatPutSync } from "./compat.ts";
 import { findSealedProviderRow, openProviderCredentials, verifyAgentTokenSync, verifyApiKeySync } from "./keys.ts";
 import { starterModelSettings } from "./ledger.ts";
@@ -49,7 +50,7 @@ export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId:
     .toArray();
 
   const currentActive = countBusyAgents(t, now);
-  if (existingAgentLease.length === 0 && currentActive >= limit) {
+  if (existingAgentLease.length === 0 && (currentActive >= limit || hasQueuedAdmissionRowsSync(t, now))) {
     throw new ApiError(
       429,
       "concurrency_limit_exceeded",
@@ -141,8 +142,10 @@ export async function releaseSlot(
   const now = Date.now();
   const canApplyReport = Boolean(reportOpts && !neverInitialized(t) && readProfileOrNull(t));
   let reportAckSeq: number | undefined;
+  let drainPlan: DrainPlan | null = null;
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, runId);
+    t.ctx.storage.sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, runId);
     t.ctx.storage.kv.put(`slot_released:${runId}`, now + SLOT_RELEASE_TOMBSTONE_MS);
     // Drop expired tombstones so the kv doesn't grow without bound.
     for (const [k, v] of t.ctx.storage.kv.list<number>({ prefix: "slot_released:" })) {
@@ -152,7 +155,13 @@ export async function releaseSlot(
       applyRunReportsSync(t, reportOpts.agentId, [reportOpts.report], now);
       reportAckSeq = reportOpts.report.seq;
     }
+    if (hasPendingAdmissionQueueSync(t)) {
+      drainPlan = claimAndScheduleAdmissionDrainSync(t, now);
+    }
   });
+  if (drainPlan) {
+    t.ctx.waitUntil(executeDrainPlan(t, drainPlan));
+  }
   return {
     released: true,
     ...(reportAckSeq !== undefined ? { reportAckSeq } : {}),
@@ -605,9 +614,14 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     let sealedProviderRow: SealedProviderRow | null = null;
 
     if (params.preacquireRunId) {
-      const slot = acquireSlotSync(t, profile, params.preacquireRunId, agentId);
-      slotAcquired = true;
-      activeBusyAgents = slot.active;
+      if (params.allowQueue) {
+        slotAcquired = tryAcquireSlotFastPathSync(t, profile, params.preacquireRunId, agentId);
+        if (slotAcquired) activeBusyAgents = countBusyAgents(t);
+      } else {
+        const slot = acquireSlotSync(t, profile, params.preacquireRunId, agentId);
+        slotAcquired = true;
+        activeBusyAgents = slot.active;
+      }
       const lookup = getProviderLookupCandidates(t.env, concrete, keyScope);
       if (!lookup.isMock) {
         sealedProviderRow = findSealedProviderRow(t, lookup.candidates, keyScope);
@@ -688,6 +702,8 @@ export interface AuthorizeAndPrepareRunParams {
   operation?: "read" | "run" | "input" | "admin";
   includeProviderCredentials?: boolean;
   preacquireRunId?: string;
+  /** When true, over-limit runs defer to TenantDO's admission queue instead of failing with 429 concurrency_limit_exceeded. */
+  allowQueue?: boolean;
 }
 
 export interface AuthorizeAndPrepareRunResult {
@@ -773,20 +789,39 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
   }
 
   // A run start is admitted here, in the same call, instead of by the agent's own admitAbuseRun round trip. Before
-  // the slot: a refused run must not hold one.
-  let runAdmitted = false;
-  if (params.operation === "run" && params.preacquireRunId) {
-    (await ensureAbuseIdentity(t)).admitRun(params.preacquireRunId);
-    runAdmitted = true;
-  }
+  // the slot: a refused run must not hold one. When allowQueue is true, check queue capacity first so a full queue
+  // doesn't consume daily run quota.
   let slotAcquired = false;
   let activeBusyAgents: number | undefined;
-  if (params.preacquireRunId) {
-    const slot = acquireSlotSync(t, profile, params.preacquireRunId, agentId);
+  let runAdmitted = false;
+  if (params.preacquireRunId && params.allowQueue) {
+    slotAcquired = tryAcquireSlotFastPathSync(t, profile, params.preacquireRunId, agentId);
+    if (slotAcquired) activeBusyAgents = countBusyAgents(t);
+    if (params.operation === "run") {
+      try {
+        (await ensureAbuseIdentity(t)).admitRun(params.preacquireRunId);
+        runAdmitted = true;
+      } catch (err) {
+        if (slotAcquired) {
+          t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, params.preacquireRunId);
+        }
+        throw err;
+      }
+    }
     if (runAdmitted && auth.kind === "agent") recordFirstApiKeyRun(t, "agent_token");
     else if (runAdmitted && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
-    slotAcquired = true;
-    activeBusyAgents = slot.active;
+  } else {
+    if (params.operation === "run" && params.preacquireRunId) {
+      (await ensureAbuseIdentity(t)).admitRun(params.preacquireRunId);
+      runAdmitted = true;
+    }
+    if (params.preacquireRunId) {
+      const slot = acquireSlotSync(t, profile, params.preacquireRunId, agentId);
+      if (runAdmitted && auth.kind === "agent") recordFirstApiKeyRun(t, "agent_token");
+      else if (runAdmitted && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
+      slotAcquired = true;
+      activeBusyAgents = slot.active;
+    }
   }
 
   const wantProvider = params.includeProviderCredentials ?? Boolean(params.preacquireRunId);
@@ -1081,6 +1116,7 @@ export async function detachAgentHistoryStores(t: Tenant, agentId: string): Prom
 
 export async function deleteAgentIndex(t: Tenant, agentId: string): Promise<void> {
   if (!readProfileOrNull(t)) return;
+  let drainPlan: DrainPlan | null = null;
   t.ctx.storage.transactionSync(() => {
     const sql = t.ctx.storage.sql;
     sql.exec("DELETE FROM agents_index WHERE id = ?", agentId);
@@ -1091,5 +1127,14 @@ export async function deleteAgentIndex(t: Tenant, agentId: string): Promise<void
     detachAgentHistoryStoresSync(t, agentId);
     // The agent's browser sessions were closed. Drop any lease whose release never arrived.
     sql.exec("DELETE FROM browser_session_leases WHERE agent_id = ?", agentId);
+    // Drop any queued admission entries and active leases for the deleted agent and drain freed slots.
+    sql.exec("DELETE FROM admission_queue WHERE agent_id = ?", agentId);
+    const freed = sql.exec("DELETE FROM active_leases WHERE agent_id = ?", agentId).rowsWritten > 0;
+    if (freed && hasPendingAdmissionQueueSync(t)) {
+      drainPlan = claimAndScheduleAdmissionDrainSync(t, Date.now());
+    }
   });
+  if (drainPlan) {
+    t.ctx.waitUntil(executeDrainPlan(t, drainPlan));
+  }
 }

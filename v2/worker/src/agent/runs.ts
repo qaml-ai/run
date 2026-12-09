@@ -20,8 +20,12 @@ import { closeRunAgentSegmentSql } from "../pi/settlement-outbox.ts";
 import { PI_ACTIVE_JOB } from "../pi/harness-host.ts";
 import { deliverRunReports, enqueueRunReport } from "../pi/run-report-outbox.ts";
 import { parseRunFiles } from "../run-files.ts";
-import { getTenantStub } from "../tenant-rpc.ts";
-import { ApiError, emptyUsage, extractApiError, type AgentConfig, type Env, type PendingInputView, type RunFile, type RunRecord, type RunStatus, type RunUsage, type StartRunHints, type StartRunInput, type ToolCallSummary } from "../types.ts";
+import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
+import { assertByokInfraFunds, platformCreditReserve } from "../tenant/shared.ts";
+import { isMockModel } from "../lib/runtime-env.ts";
+import { apiError, withTimeout } from "../lib/reliable.ts";
+import { resolveTenantByokProvider } from "../pi/models.ts";
+import { ApiError, emptyUsage, extractApiError, type AgentConfig, type Env, type PendingInputView, type ProviderCredentials, type RunFile, type RunRecord, type RunStatus, type RunUsage, type StartRunHints, type StartRunInput, type ToolCallSummary } from "../types.ts";
 import { needsHeaderSealing } from "../lib/tool-header-seal.ts";
 import { readWatchableRuns } from "./alarm-sources.ts";
 import { PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
@@ -33,6 +37,7 @@ import { readMemoryMounts } from "./workspace.ts";
 export const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
   "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop", "model_retired",
+  "admission_queue_timeout",
 ]);
 
 export function readRunRowOrNull(t: Agent, runId: string) {
@@ -57,8 +62,11 @@ export function readRunRowOrNull(t: Agent, runId: string) {
       usage_json: string;
       error_json: string | null;
       max_steps: number;
+      spend_limit_usd?: number | null;
       started_at: number;
       ended_at: number | null;
+      admission_state?: string | null;
+      queued_at?: number | null;
     }>(`SELECT * FROM runs WHERE id = ?1 LIMIT 1`, runId)
     .toArray();
   return rows[0] ?? null;
@@ -175,7 +183,7 @@ function readInputRowsByRun(t: Agent, runIds: readonly string[]): Map<string, In
 }
 
 /** `inputRows`: the run's inputs when the caller read them already (`readInputRowsByRun`), else they are read here. */
-export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnType<typeof readRunRowOrNull>>, cfg: AgentConfig, inputRows?: InputRow[]): RunRecord {
+export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnType<typeof readRunRowOrNull>>, cfg: AgentConfig, inputRows?: InputRow[], queuePosition?: number): RunRecord {
   const runId = row.id;
 
   inputRows ??= t.ctx.storage.sql
@@ -199,6 +207,7 @@ export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnTyp
 
   const rawVerify = row.verify_json ? (JSON.parse(row.verify_json) as RunVerifySpec) : undefined;
   const rawVerification = row.verification_json ? (JSON.parse(row.verification_json) as RunVerification) : undefined;
+  const queuedAt = row.queued_at !== undefined && row.queued_at !== null ? Number(row.queued_at) : undefined;
 
   return {
     id: row.id,
@@ -207,6 +216,8 @@ export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnTyp
     idempotencyKey: row.idempotency_key,
     startedAt: row.started_at,
     ...(row.ended_at === null ? {} : { endedAt: row.ended_at }),
+    ...(queuedAt !== undefined ? { queuedAt } : {}),
+    ...(row.status === "queued" && queuePosition !== undefined ? { queuePosition } : {}),
     status: row.status as RunStatus,
     text: liveOverlay ? liveOverlay.text : row.text,
     output: row.output_json ? JSON.parse(row.output_json) : null,
@@ -406,6 +417,53 @@ export function expirePendingInputRow(t: Agent, inp: { id: string; run_id: strin
 
 // ---- Serialized Queue, Batching & Steering over PiAgentEngine ----
 
+/**
+ * Stores pre-run hints for `runId`, stripping prefetched billing / balance whenever another open run is
+ * already ahead on this agent (or a batch window will delay start) so a delayed run always re-checks live
+ * credits before calling a model.
+ */
+function storePreRunHints(
+  t: Agent,
+  cfg: AgentConfig,
+  runId: string,
+  hints: StartRunHints,
+  opts: {
+    spendLimitUsd: number | null;
+    actor: string | null;
+    hasOutcome: boolean;
+    hasVerify: boolean;
+  },
+): void {
+  const batchWindow =
+    cfg.queue.mode === "batch" &&
+    cfg.queue.windowMs > 0 &&
+    opts.spendLimitUsd == null &&
+    opts.actor == null &&
+    !opts.hasOutcome &&
+    !opts.hasVerify;
+  const queuedBehind =
+    batchWindow ||
+    t.activeRunId !== null ||
+    t.ctx.storage.sql
+      .exec(
+        `SELECT 1 FROM runs
+           WHERE id <> ?1
+             AND status IN ('queued', 'running', 'input_required')
+             AND batched_into IS NULL
+           LIMIT 1`,
+        runId,
+      )
+      .toArray().length > 0;
+  if (queuedBehind && requestsDefaultModel(cfg.model)) {
+    t.preRunHints.set(runId, { runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true });
+  } else if (queuedBehind) {
+    const { prefetchedBilling: _b, prefetchedBalanceUsd: _bal, ...freshBillingHints } = hints;
+    t.preRunHints.set(runId, freshBillingHints);
+  } else {
+    t.preRunHints.set(runId, hints);
+  }
+}
+
 export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> {
   assertNotForkSeeding(t);
   if (t.destroying) {
@@ -417,6 +475,10 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   const cfg = t.requireConfig();
   const prompt = String(body.prompt ?? "");
   const whileRunning = body.whileRunning === "steer" ? "steer" : "queue";
+  if (body.admission !== undefined && body.admission !== "reject" && body.admission !== "queue") {
+    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
+  }
+  const admission = body.admission ?? "reject";
   const wait = body.wait !== undefined ? Boolean(body.wait) : true;
   // 0 = unlimited turns (stored in NOT NULL max_steps column for backwards-compatible DO SQLite schema);
   // explicit positive maxSteps still enforces a per-run turn cap (any positive integer).
@@ -468,13 +530,20 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
 
   if (idempotencyKey) {
     const existing = t.ctx.storage.sql
-      .exec<{ id: string }>(
-        `SELECT id FROM runs WHERE idempotency_key = ?1 LIMIT 1`,
+      .exec<{ id: string; status: string; admission_state: string | null }>(
+        `SELECT id, status, admission_state FROM runs WHERE idempotency_key = ?1 LIMIT 1`,
         idempotencyKey,
       )
       .toArray();
     if (existing[0]) {
       releaseUnusedPreacquiredHint(t, cfg.tenantId, hints);
+      if (
+        (!wait || (admission === "queue" && !hints?.waitForQueued)) &&
+        existing[0].status === "queued" &&
+        (existing[0].admission_state === "waiting_slot" || existing[0].admission_state === "enqueuing")
+      ) {
+        return getRun(t, existing[0].id);
+      }
       if (wait) {
         const rec = materializeRunRecord(t, existing[0].id);
         if (rec.status === "running" && !t.activeRunId) {
@@ -561,6 +630,237 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   }
 
   const runId = hints?.runId ?? randomId("run", 8);
+  const useTenantQueue = admission === "queue" && !hints?.preacquiredSlot;
+
+  if (useTenantQueue) {
+    // Also guard BYOK runs with zero funds so an unfunded BYOK tenant cannot queue unbounded runs.
+    const resolvedCfg = await engine.resolveDefaultConfig(cfg, hints?.defaultModel);
+    if (!isMockModel(resolvedCfg.model) && !platformCreditReserve(t.env, cfg.tenantId)) {
+      const provider = await resolveTenantByokProvider(t.env, cfg.tenantId, resolvedCfg.model, hints?.prefetchedProvider, keyScope);
+      if (provider.isByok) {
+        await assertByokInfraFunds(t.env, cfg.tenantId, hints?.prefetchedBalanceUsd);
+      }
+    }
+
+    const now = Date.now();
+    t.ctx.storage.transactionSync(() => {
+      t.ctx.storage.sql.exec(
+        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at)
+           VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'enqueuing', ?8)`,
+        runId,
+        idempotencyKey,
+        whileRunning,
+        prompt,
+        body.outputSchema ? JSON.stringify(body.outputSchema) : null,
+        JSON.stringify(emptyUsage()),
+        maxSteps,
+        now,
+        spendLimitUsd ?? null,
+        actor ?? null,
+        outputSchemaRetries,
+        keyScope,
+        body.origin ? JSON.stringify(body.origin) : null,
+        outcome ? JSON.stringify({ ...outcome, evaluations: [] }) : null,
+        sessionBudgetUsd ?? null,
+        body.supersedeInputs !== false ? 1 : 0,
+        verify ? JSON.stringify(verify) : null,
+      );
+      if (body.channelWatch) {
+        if (body.channelWatch.tenantId !== cfg.tenantId) throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
+        t.mayHaveChannelWatches = true;
+        t.ctx.storage.sql.exec(
+          `INSERT INTO channel_run_watches (run_id, channel_id, tenant_id, created_at, stream) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(run_id) DO NOTHING`,
+          runId, body.channelWatch.channelId, body.channelWatch.tenantId, now, body.channelWatch.stream ? 1 : 0,
+        );
+      }
+      if (files.length > 0) {
+        t.ctx.storage.sql.exec(
+          `INSERT INTO run_files (run_id, files_json) VALUES (?1, ?2)`,
+          runId,
+          JSON.stringify({ lineage: cfg.lineage, files }),
+        );
+      }
+    });
+
+    let adm: Awaited<ReturnType<ReturnType<typeof getTenantStub>["acquireOrEnqueueRun"]>>;
+    t.enqueuingRuns.add(runId);
+    try {
+      adm = await getTenantStub(t.env, cfg.tenantId).acquireOrEnqueueRun({
+        runId,
+        agentId: cfg.id,
+        keyScope,
+        model: resolvedCfg.model,
+        skipAbuseAdmit: Boolean(hints?.runAdmitted && hints.runId === runId),
+        includeProviderCredentials: !hints?.prefetchedProvider,
+      });
+    } catch (err) {
+      if (isMissingRpcMethod(err, "acquireOrEnqueueRun")) {
+        // Deferred DO rollout fallback: TenantDO is still on an older release without the admission queue.
+        // Clear admission_state so this run proceeds on the legacy admitAbuseRun + local queue + acquireSlot path.
+        const cleared = t.ctx.storage.sql.exec(
+          `UPDATE runs SET admission_state = NULL, queued_at = NULL
+             WHERE id = ?1 AND status = 'queued' AND admission_state = 'enqueuing'`,
+          runId,
+        );
+        if (cleared.rowsWritten === 0) {
+          return materializeRunRecord(t, runId);
+        }
+        if (!(hints?.runAdmitted && hints.runId === runId)) {
+          try {
+            await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId);
+          } catch (abuseErr) {
+            t.ctx.storage.transactionSync(() => {
+              t.ctx.storage.sql.exec(`DELETE FROM run_files WHERE run_id = ?1`, runId);
+              t.ctx.storage.sql.exec(`DELETE FROM channel_run_watches WHERE run_id = ?1`, runId);
+              t.ctx.storage.sql.exec(`DELETE FROM runs WHERE id = ?1 AND status = 'queued'`, runId);
+            });
+            throw abuseErr;
+          }
+        }
+        if (body.supersedeInputs !== false) {
+          const closedIds = await engine.supersedePendingInputRuns(actor);
+          for (const closedId of closedIds) {
+            const followers = followerIdsFor(t, closedId);
+            if (followers.length > 0) {
+              finalizeFollowers(t, materializeRunRecord(t, closedId), followers);
+              for (const fid of followers) notifyRunWaiters(t, fid);
+            }
+          }
+        }
+        if (hints) {
+          storePreRunHints(t, cfg, runId, hints, {
+            spendLimitUsd: spendLimitUsd ?? null,
+            actor: actor ?? null,
+            hasOutcome: Boolean(outcome),
+            hasVerify: Boolean(verify),
+          });
+        }
+        broadcastEphemeralEvent(t, runId, "run_queued", {
+          runId,
+          queueMode: cfg.queue.mode,
+        });
+        if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
+        const generation = t.storageGeneration;
+        const settlement = wait ? waitForRunSettlement(t, runId) : undefined;
+        await t.scheduleNextAlarm();
+        if (t.storageGeneration !== generation) {
+          if (settlement) return settlement;
+          throw new ApiError(409, "agent_deleting", "The agent was deleted while queuing the run");
+        }
+        t.ctx.waitUntil(t.drainRunQueue());
+        return settlement ?? materializeRunRecord(t, runId);
+      }
+
+      t.ctx.storage.transactionSync(() => {
+        t.ctx.storage.sql.exec(`DELETE FROM run_files WHERE run_id = ?1`, runId);
+        t.ctx.storage.sql.exec(`DELETE FROM channel_run_watches WHERE run_id = ?1`, runId);
+        t.ctx.storage.sql.exec(`DELETE FROM runs WHERE id = ?1 AND status = 'queued' AND admission_state = 'enqueuing'`, runId);
+      });
+      throw err;
+    } finally {
+      t.enqueuingRuns.delete(runId);
+    }
+
+    if (adm.status === "cancelled") {
+      return materializeRunRecord(t, runId);
+    }
+
+    if (adm.status === "queued") {
+      const updated = t.ctx.storage.sql.exec(
+        `UPDATE runs SET admission_state = 'waiting_slot', queued_at = ?1
+           WHERE id = ?2 AND status = 'queued' AND admission_state = 'enqueuing'`,
+        adm.queuedAt,
+        runId,
+      );
+      if (updated.rowsWritten === 0) {
+        const current = readRunRowOrNull(t, runId);
+        if (!current || current.status === "cancelled" || current.status === "completed" || current.status === "failed") {
+          releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId, preacquiredSlot: true });
+        } else if (wait && hints?.waitForQueued) {
+          return waitForRunSettlement(t, runId);
+        }
+        return current ? materializeRunRecordFromRow(t, current, cfg) : materializeRunRecord(t, runId);
+      }
+      broadcastEphemeralEvent(t, runId, "run_queued", {
+        runId,
+        queueMode: cfg.queue.mode,
+        queuedAt: adm.queuedAt,
+        queuePosition: adm.queuePosition,
+      });
+      if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
+      if (wait && hints?.waitForQueued) {
+        return waitForRunSettlement(t, runId);
+      }
+      const row = readRunRowOrThrow(t, runId);
+      return materializeRunRecordFromRow(
+        t,
+        row,
+        cfg,
+        undefined,
+        row.status === "queued" && row.admission_state === "waiting_slot" ? adm.queuePosition : undefined,
+      );
+    }
+
+    // Slot was immediately available: verify the run was not cancelled while acquireOrEnqueueRun was in flight.
+    const admittedUpdate = t.ctx.storage.sql.exec(
+      `UPDATE runs SET admission_state = 'admitted', queued_at = NULL
+         WHERE id = ?1 AND status = 'queued' AND admission_state = 'enqueuing'`,
+      runId,
+    );
+    if (admittedUpdate.rowsWritten === 0) {
+      const current = readRunRowOrNull(t, runId);
+      if (!current || current.status === "cancelled" || current.status === "completed" || current.status === "failed") {
+        releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId, preacquiredSlot: true });
+      }
+      return current ? materializeRunRecordFromRow(t, current, cfg) : materializeRunRecord(t, runId);
+    }
+
+    if (body.supersedeInputs !== false) {
+      const closedIds = await engine.supersedePendingInputRuns(actor);
+      for (const closedId of closedIds) {
+        const followers = followerIdsFor(t, closedId);
+        if (followers.length > 0) {
+          finalizeFollowers(t, materializeRunRecord(t, closedId), followers);
+          for (const fid of followers) notifyRunWaiters(t, fid);
+        }
+      }
+    }
+    storePreRunHints(
+      t,
+      cfg,
+      runId,
+      {
+        ...(hints ?? {}),
+        runId,
+        preacquiredSlot: true,
+        defaultModel: adm.defaultModel,
+        prefetchedBalanceUsd: adm.balanceUsd,
+        prefetchedProvider: adm.prefetchedProvider ?? hints?.prefetchedProvider,
+      },
+      {
+        spendLimitUsd: spendLimitUsd ?? null,
+        actor: actor ?? null,
+        hasOutcome: Boolean(outcome),
+        hasVerify: Boolean(verify),
+      },
+    );
+    broadcastEphemeralEvent(t, runId, "run_queued", {
+      runId,
+      queueMode: cfg.queue.mode,
+    });
+    if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
+    const generation = t.storageGeneration;
+    const settlement = wait ? waitForRunSettlement(t, runId) : undefined;
+    await t.scheduleNextAlarm();
+    if (t.storageGeneration !== generation) {
+      if (settlement) return settlement;
+      throw new ApiError(409, "agent_deleting", "The agent was deleted while queuing the run");
+    }
+    t.ctx.waitUntil(t.drainRunQueue());
+    return settlement ?? materializeRunRecord(t, runId);
+  }
+
   // The Worker's authorizeAndPrepareRun admits a run it prepared; anything else is admitted here.
   if (!(hints?.runAdmitted && hints.runId === runId)) await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId);
 
@@ -577,19 +877,12 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   }
 
   if (hints) {
-    // A turn waiting behind another one takes fresh billing (and default/credentials if default-mode) when it starts.
-    const batchWindow = cfg.queue.mode === "batch" && cfg.queue.windowMs > 0 && spendLimitUsd == null && actor == null && !outcome && !verify;
-    const queuedBehind = batchWindow || t.activeRunId !== null || t.ctx.storage.sql.exec(
-      "SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') AND batched_into IS NULL LIMIT 1",
-    ).toArray().length > 0;
-    if (queuedBehind && requestsDefaultModel(cfg.model)) {
-      t.preRunHints.set(runId, { runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true });
-    } else if (queuedBehind) {
-      const { prefetchedBilling: _b, prefetchedBalanceUsd: _bal, ...freshBillingHints } = hints;
-      t.preRunHints.set(runId, freshBillingHints);
-    } else {
-      t.preRunHints.set(runId, hints);
-    }
+    storePreRunHints(t, cfg, runId, hints, {
+      spendLimitUsd: spendLimitUsd ?? null,
+      actor: actor ?? null,
+      hasOutcome: Boolean(outcome),
+      hasVerify: Boolean(verify),
+    });
   }
 
   const now = Date.now();
@@ -665,10 +958,12 @@ export function queuedRunSupersedingInput(t: Agent): { runId: string; actor: str
   const row = t.ctx.storage.sql
     .exec<{ id: string; actor: string | null }>(
       `SELECT q.id, q.actor FROM runs q
-         WHERE q.status = 'queued' AND EXISTS (
-           SELECT 1 FROM runs r WHERE r.status = 'input_required' AND r.batched_into IS NULL AND (
-             (q.supersedes_inputs = 1 AND (q.actor IS NULL OR r.actor IS NULL OR q.actor = r.actor))
-             OR (q.supersedes_inputs IS NULL AND q.actor IS NOT NULL AND q.actor = r.actor AND q.started_at >= r.started_at)))
+         WHERE q.status = 'queued'
+           AND (q.admission_state IS NULL OR q.admission_state = 'admitted')
+           AND EXISTS (
+             SELECT 1 FROM runs r WHERE r.status = 'input_required' AND r.batched_into IS NULL AND (
+               (q.supersedes_inputs = 1 AND (q.actor IS NULL OR r.actor IS NULL OR q.actor = r.actor))
+               OR (q.supersedes_inputs IS NULL AND q.actor IS NOT NULL AND q.actor = r.actor AND q.started_at >= r.started_at)))
          ORDER BY q.started_at ASC, q.rowid ASC LIMIT 1`,
     )
     .toArray()[0];
@@ -730,8 +1025,9 @@ export async function drainRunQueue(t: Agent): Promise<void> {
             actor: string | null;
             has_outcome: number;
             has_verify: number;
+            admission_state: string | null;
           }>(
-            `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome, verify_json IS NOT NULL AS has_verify FROM runs WHERE status = 'queued' ORDER BY started_at ASC`,
+            `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome, verify_json IS NOT NULL AS has_verify, admission_state FROM runs WHERE status = 'queued' AND (admission_state IS NULL OR admission_state = 'admitted') ORDER BY started_at ASC`,
           )
           .toArray();
       let queued = readQueued();
@@ -759,12 +1055,16 @@ export async function drainRunQueue(t: Agent): Promise<void> {
           if (followerHints) {
             t.preRunHints.delete(f.id);
             releaseUnusedPreacquiredHint(t, cfg.tenantId, followerHints);
+          } else if (f.admission_state === "admitted") {
+            // AgentDO may have restarted between admitQueuedRun and drainRunQueue, wiping in-memory preRunHints.
+            // Release the durable TenantDO lease unconditionally so the follower's slot never leaks for 600 s.
+            releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId: f.id, preacquiredSlot: true });
           }
         }
         t.ctx.storage.transactionSync(() => {
           for (const f of joining) {
             t.ctx.storage.sql.exec(
-              `UPDATE runs SET status = 'running', batched_into = ?1 WHERE id = ?2`,
+              `UPDATE runs SET status = 'running', batched_into = ?1, admission_state = NULL WHERE id = ?2`,
               primary.id,
               f.id,
             );
@@ -927,7 +1227,7 @@ export function logRunLifecycle(t: Agent, runId: string, event: string, code?: s
 }
 
 export function watchableRuns(t: Agent, now = Date.now()): Array<{ id: string; status: string; started_at: number }> {
-  return readWatchableRuns(t.ctx.storage.sql, parkedWaitsExist(t), now - PARK_WATCH_GRACE_MS);
+  return readWatchableRuns(t.ctx.storage.sql, parkedWaitsExist(t), now - PARK_WATCH_GRACE_MS, true);
 }
 
 const TERMINAL_RUN_REPORT_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled"]);
@@ -1214,7 +1514,7 @@ export async function startDelegatedRun(t: Agent, body: StartRunInput, parent: {
   if (parent.tenantId !== cfg.tenantId) {
     throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only delegate within its own tenant");
   }
-  const rec = await t.startRun({ ...body, wait: false });
+  const rec = await t.startRun({ ...body, wait: false, admission: body.admission ?? "queue" });
   if (!isParentWaitSettled(rec.status)) watchRunForParent(t, rec.id, parent, cfg.tenantId);
   return rec;
 }
@@ -1228,14 +1528,26 @@ export async function appendPassiveNote(t: Agent, text: string, meta?: Record<st
 
 export async function getRun(t: Agent, runId: string, byIdempotencyKey = false): Promise<RunRecord> {
   t.ensureSql();
+  let targetId = runId;
   if (byIdempotencyKey) {
     const row = t.ctx.storage.sql
       .exec<{ id: string }>("SELECT id FROM runs WHERE idempotency_key = ?1", runId)
       .toArray()[0];
     if (!row) throw new ApiError(404, "run_not_found", "No run for that idempotency key");
-    return materializeRunRecord(t, row.id);
+    targetId = row.id;
   }
-  return materializeRunRecord(t, runId);
+  const row = readRunRowOrThrow(t, targetId);
+  const cfg = t.requireConfig();
+  let queuePosition: number | undefined;
+  if (row.status === "queued" && row.admission_state === "waiting_slot") {
+    const pos = await withTimeout(
+      () => getTenantStub(t.env, cfg.tenantId).getAdmissionQueuePosition(row.id),
+      2_000,
+      "get admission queue position",
+    ).catch(() => null);
+    if (pos) queuePosition = pos.queuePosition;
+  }
+  return materializeRunRecordFromRow(t, row, cfg, undefined, queuePosition);
 }
 
 /** What getRunState answers. With `since`: `runs` holds only the window's runs changed since that version (and every
@@ -1314,7 +1626,22 @@ export async function getRunState(t: Agent, opts?: { since?: string }): Promise<
   let runs: RunRecord[] = [];
   if (wanted.length) {
     const cfg = t.requireConfig();
-    runs = wanted.map((row) => materializeRunRecordFromRow(t, row, cfg, inputs.get(row.id)));
+    const positions = new Map<string, number>();
+    const waitingSlotRows = wanted.filter((row) => row.status === "queued" && row.admission_state === "waiting_slot");
+    if (waitingSlotRows.length > 0) {
+      const tenantStub = getTenantStub(t.env, cfg.tenantId);
+      await Promise.all(
+        waitingSlotRows.map(async (row) => {
+          const pos = await withTimeout(
+            () => tenantStub.getAdmissionQueuePosition(row.id),
+            2_000,
+            "get admission queue position",
+          ).catch(() => null);
+          if (pos) positions.set(row.id, pos.queuePosition);
+        }),
+      );
+    }
+    runs = wanted.map((row) => materializeRunRecordFromRow(t, row, cfg, inputs.get(row.id), positions.get(row.id)));
   }
   return { cursor, activeRunId: reportedActiveRunId(t), runs, version, ...(delta ? { ids: rows.map((row) => row.id) } : {}) };
 }
@@ -1366,6 +1693,20 @@ export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; superse
     }
   }
   const hasParentNotifications = parentNotificationsExist(t);
+  if (!body?.keepQueued && res.cancelledRunIds.length > 0) {
+    const cfg = t.readConfigOrNull();
+    if (cfg) {
+      const tenantStub = getTenantStub(t.env, cfg.tenantId);
+      t.ctx.waitUntil(
+        Promise.allSettled(
+          res.cancelledRunIds.map(async (runId) => {
+            await tenantStub.releaseSlot(runId);
+            await t.alarmJobs.cancel(`${SLOT_RELEASE_JOB_FN}:${runId}`).catch(() => {});
+          }),
+        ),
+      );
+    }
+  }
   if (!t.destroying && (body?.keepQueued || hasParentNotifications)) {
     await t.scheduleNextAlarm().catch((error: unknown) => {
       console.error("scheduleNextAlarm failed in abortRuns", error instanceof Error ? error.message : String(error));
@@ -1462,6 +1803,358 @@ export async function respondToInput(t: Agent, inputId: string, body?: { approve
   } finally {
     if (t.inputResumeWork === work) {
       t.inputResumeWork = null;
+    }
+  }
+}
+
+// ---- Tenant Admission Queue callbacks & per-run cancel ----
+
+/**
+ * Called by `TenantDO` when a busy-agent slot has been atomically claimed for `runId`.
+ * Idempotent: returns `{ ok: true, status: "already_started" }` if the run already began,
+ * or `{ ok: false, reason }` if the agent is deleting or the run was already cancelled/finished.
+ */
+export async function admitQueuedRun(
+  t: Agent,
+  runId: string,
+  hints?: {
+    defaultModel?: string;
+    balanceUsd?: number;
+    prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
+  },
+): Promise<{ ok: true; status: "started" | "already_started" } | { ok: false; reason: "gone" | "already_terminal" }> {
+  if (t.destroying) return { ok: false, reason: "gone" };
+  t.ensureSql();
+  const cfg = t.readConfigOrNull();
+  if (!cfg) return { ok: false, reason: "gone" };
+
+  const row = readRunRowOrNull(t, runId);
+  if (!row) return { ok: false, reason: "gone" };
+  if (row.status === "completed" || row.status === "failed" || row.status === "cancelled") {
+    return { ok: false, reason: "already_terminal" };
+  }
+  if (row.status === "running" || row.status === "input_required") {
+    return { ok: true, status: "already_started" };
+  }
+
+  const wasWaiting = row.admission_state === "waiting_slot" || row.admission_state === "enqueuing";
+  if (wasWaiting) {
+    t.ctx.storage.sql.exec(
+      `UPDATE runs SET admission_state = 'admitted' WHERE id = ?1 AND status = 'queued'`,
+      runId,
+    );
+    t.enqueuingRetryState.delete(runId);
+    storePreRunHints(
+      t,
+      cfg,
+      runId,
+      {
+        runId,
+        preacquiredSlot: true,
+        defaultModel: hints?.defaultModel,
+        prefetchedBalanceUsd: hints?.balanceUsd,
+        prefetchedProvider: hints?.prefetchedProvider,
+      },
+      {
+        spendLimitUsd: row.spend_limit_usd ?? null,
+        actor: row.actor ?? null,
+        hasOutcome: row.outcome_json !== null,
+        hasVerify: (row.verify_json ?? null) !== null,
+      },
+    );
+  }
+  await t.scheduleNextAlarm();
+  t.ctx.waitUntil(t.drainRunQueue());
+  return { ok: true, status: wasWaiting ? "started" : "already_started" };
+}
+
+/**
+ * Called by `TenantDO` when a queued run expires (`admission_queue_timeout`) or fails live funding /
+ * suspension checks while waiting in the admission queue.
+ */
+export async function failQueuedRun(
+  t: Agent,
+  runId: string,
+  code: string,
+  message: string,
+): Promise<{ failed: boolean }> {
+  if (t.destroying) return { failed: false };
+  t.ensureSql();
+  const cfg = t.readConfigOrNull();
+  if (!cfg) return { failed: false };
+
+  const now = Date.now();
+  let didFinish = false;
+  t.ctx.storage.transactionSync(() => {
+    const updated = t.ctx.storage.sql.exec(
+      `UPDATE runs SET status = 'failed', admission_state = NULL, error_json = ?1, ended_at = ?2
+         WHERE id = ?3 AND status = 'queued' AND admission_state IN ('waiting_slot', 'enqueuing')`,
+      JSON.stringify({ code, message }),
+      now,
+      runId,
+    );
+    if (updated.rowsWritten > 0) {
+      didFinish = true;
+      t.recordAndBroadcastEvent(runId, "run_failed", { runId, error: { code, message } });
+    }
+  });
+  if (!didFinish) return { failed: false };
+
+  t.preRunHints.delete(runId);
+  t.enqueuingRetryState.delete(runId);
+  t.recordTerminalRunAnalytics(runId);
+  const rec = materializeRunRecord(t, runId);
+  const followers = followerIdsFor(t, runId);
+  if (followers.length > 0) {
+    finalizeFollowers(t, rec, followers);
+    for (const fid of followers) notifyRunWaiters(t, fid);
+  }
+  notifyRunWaiters(t, runId);
+  if (parentNotificationsExist(t)) {
+    await t.scheduleNextAlarm().catch(() => {});
+    t.ctx.waitUntil(drainParentNotifications(t));
+  }
+  return { failed: true };
+}
+
+/**
+ * Cancels a single run (`POST /v2/agents/:idOrKey/runs/:runId/cancel`).
+ * Works on runs waiting in TenantDO's admission queue, locally queued runs, and active runs.
+ */
+export async function cancelRun(t: Agent, runId: string): Promise<RunRecord> {
+  t.ensureSql();
+  const cfg = t.requireConfig();
+  const row = readRunRowOrThrow(t, runId);
+  if (row.status === "cancelled") {
+    return materializeRunRecord(t, runId);
+  }
+  if (row.status === "completed" || row.status === "failed") {
+    throw apiError("run_changed", `Run '${runId}' is already ${row.status}`);
+  }
+  if (row.status === "running" || row.status === "input_required") {
+    await abortRuns(t, { keepQueued: true });
+    return materializeRunRecord(t, runId);
+  }
+
+  // status === 'queued' (either waiting in TenantDO admission queue or locally queued in AgentDO)
+  const now = Date.now();
+  const errorObj = { code: "cancelled", message: "Cancelled via cancel" };
+  let didCancel = false;
+  t.ctx.storage.transactionSync(() => {
+    const res = t.ctx.storage.sql.exec(
+      `UPDATE runs SET status = 'cancelled', admission_state = NULL, error_json = ?1, ended_at = ?2
+         WHERE id = ?3 AND status = 'queued'`,
+      JSON.stringify(errorObj),
+      now,
+      runId,
+    );
+    if (res.rowsWritten > 0) {
+      didCancel = true;
+      t.alarmJobs.pushSync({
+        id: `${SLOT_RELEASE_JOB_FN}:${runId}`,
+        fn: SLOT_RELEASE_JOB_FN,
+        time: now,
+        payload: { runId },
+        retry: "retry",
+      });
+    }
+  });
+
+  if (didCancel) {
+    t.preRunHints.delete(runId);
+    t.enqueuingRetryState.delete(runId);
+    t.recordTerminalRunAnalytics(runId);
+    t.recordAndBroadcastEvent(runId, "run_cancelled", { runId });
+    notifyRunWaiters(t, runId);
+    // Eagerly remove from TenantDO's admission_queue & active_leases; alarm job retries if this fails.
+    try {
+      await withTimeout(
+        () => getTenantStub(t.env, cfg.tenantId).releaseSlot(runId),
+        2_000,
+        "release cancelled queued run slot",
+      );
+      await t.alarmJobs.cancel(`${SLOT_RELEASE_JOB_FN}:${runId}`).catch(() => {});
+    } catch {
+      await t.alarmJobs.rearm().catch(() => {});
+    }
+    if (parentNotificationsExist(t)) {
+      await t.scheduleNextAlarm().catch(() => {});
+      t.ctx.waitUntil(drainParentNotifications(t));
+    }
+  }
+  return materializeRunRecord(t, runId);
+}
+
+/** Grace window before recovering an `enqueuing` row so in-flight `enqueueOrRunPi` finishes without racing. */
+export const ENQUEUING_RECOVERY_GRACE_MS = 5_000;
+const ENQUEUING_RETRY_BASE_MS = 5_000;
+const ENQUEUING_RETRY_MAX_MS = 300_000;
+const ENQUEUING_MAX_RECOVERY_ATTEMPTS = 10;
+/** Matches `DEFAULT_MAX_ADMISSION_QUEUE_AGE_MS` in `tenant/admission-queue.ts` without a runtime import cycle. */
+const ENQUEUING_MAX_AGE_MS = 60 * 60_000;
+
+/**
+ * Earliest timestamp at which an orphaned `admission_state = 'enqueuing'` row is due for recovery
+ * (skipping rows currently awaiting `acquireOrEnqueueRun` in this isolate and honoring exponential backoff).
+ */
+export function nextEnqueuingRecoveryAt(t: Agent, _now = Date.now()): number | null {
+  const rows = t.ctx.storage.sql
+    .exec<{ id: string; started_at: number }>(
+      `SELECT id, started_at FROM runs WHERE status = 'queued' AND admission_state = 'enqueuing' ORDER BY started_at ASC LIMIT 20`,
+    )
+    .toArray();
+  let earliest: number | null = null;
+  for (const row of rows) {
+    if (t.enqueuingRuns.has(row.id)) continue;
+    const retryAt = t.enqueuingRetryState.get(row.id)?.nextRetryAt ?? 0;
+    const dueAt = Math.max(Number(row.started_at) + ENQUEUING_RECOVERY_GRACE_MS, retryAt);
+    if (earliest === null || dueAt < earliest) earliest = dueAt;
+  }
+  return earliest;
+}
+
+/**
+ * Recovery backstop for any run left in `admission_state = 'enqueuing'` if this AgentDO crashed
+ * between inserting the row and receiving `TenantDO.acquireOrEnqueueRun`'s reply.
+ * Skips in-flight enqueues and rows inside the 5 s grace window, applies exponential backoff on
+ * transient 5xx errors, falls back cleanly on `isMissingRpcMethod`, and expires runs past max age/attempts.
+ */
+export async function recoverEnqueuingRuns(t: Agent, now = Date.now()): Promise<void> {
+  if (t.destroying || !t.sqlReady) return;
+  const cfg = t.readConfigOrNull();
+  if (!cfg) return;
+  const rows = t.ctx.storage.sql
+    .exec<{
+      id: string;
+      billing_key_scope: string | null;
+      started_at: number;
+      spend_limit_usd: number | null;
+      actor: string | null;
+      has_outcome: number;
+      has_verify: number;
+    }>(
+      `SELECT id, billing_key_scope, started_at, spend_limit_usd, actor,
+              outcome_json IS NOT NULL AS has_outcome,
+              verify_json IS NOT NULL AS has_verify
+         FROM runs
+        WHERE status = 'queued' AND admission_state = 'enqueuing'
+        ORDER BY started_at ASC LIMIT 20`,
+    )
+    .toArray();
+  if (rows.length === 0) return;
+
+  const tenantStub = getTenantStub(t.env, cfg.tenantId);
+  const resolvedCfg = await t.ensurePiEngine().resolveDefaultConfig(cfg).catch(() => cfg);
+  for (const row of rows) {
+    if (t.destroying) return;
+    if (t.enqueuingRuns.has(row.id)) continue;
+    const retry = t.enqueuingRetryState.get(row.id);
+    const dueAt = Math.max(Number(row.started_at) + ENQUEUING_RECOVERY_GRACE_MS, retry?.nextRetryAt ?? 0);
+    if (dueAt > now) continue;
+
+    if (now - Number(row.started_at) >= ENQUEUING_MAX_AGE_MS || (retry?.attempts ?? 0) >= ENQUEUING_MAX_RECOVERY_ATTEMPTS) {
+      t.enqueuingRetryState.delete(row.id);
+      await failQueuedRun(
+        t,
+        row.id,
+        "admission_queue_timeout",
+        "Run exceeded the maximum time allowed to enter the tenant admission queue.",
+      );
+      continue;
+    }
+
+    t.enqueuingRuns.add(row.id);
+    try {
+      const adm = await tenantStub.acquireOrEnqueueRun({
+        runId: row.id,
+        agentId: cfg.id,
+        keyScope: row.billing_key_scope ?? cfg.keyScope ?? null,
+        model: resolvedCfg.model,
+        skipAbuseAdmit: false,
+      });
+      t.enqueuingRetryState.delete(row.id);
+      if (adm.status === "cancelled") {
+        continue;
+      }
+      if (adm.status === "admitted") {
+        const updated = t.ctx.storage.sql.exec(
+          `UPDATE runs SET admission_state = 'admitted', queued_at = NULL
+             WHERE id = ?1 AND status = 'queued' AND admission_state = 'enqueuing'`,
+          row.id,
+        );
+        if (updated.rowsWritten === 0) {
+          const current = readRunRowOrNull(t, row.id);
+          if (!current || current.status === "cancelled" || current.status === "completed" || current.status === "failed") {
+            releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId: row.id, preacquiredSlot: true });
+          }
+          continue;
+        }
+        storePreRunHints(
+          t,
+          cfg,
+          row.id,
+          {
+            runId: row.id,
+            preacquiredSlot: true,
+            defaultModel: adm.defaultModel,
+            prefetchedBalanceUsd: adm.balanceUsd,
+          },
+          {
+            spendLimitUsd: row.spend_limit_usd,
+            actor: row.actor,
+            hasOutcome: Boolean(row.has_outcome),
+            hasVerify: Boolean(row.has_verify),
+          },
+        );
+        t.ctx.waitUntil(t.drainRunQueue());
+      } else {
+        const updated = t.ctx.storage.sql.exec(
+          `UPDATE runs SET admission_state = 'waiting_slot', queued_at = ?1
+             WHERE id = ?2 AND status = 'queued' AND admission_state = 'enqueuing'`,
+          adm.queuedAt,
+          row.id,
+        );
+        if (updated.rowsWritten === 0) {
+          const current = readRunRowOrNull(t, row.id);
+          if (!current || current.status === "cancelled" || current.status === "completed" || current.status === "failed") {
+            releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId: row.id, preacquiredSlot: true });
+          }
+        }
+      }
+    } catch (err) {
+      if (isMissingRpcMethod(err, "acquireOrEnqueueRun")) {
+        t.enqueuingRetryState.delete(row.id);
+        const cleared = t.ctx.storage.sql.exec(
+          `UPDATE runs SET admission_state = NULL, queued_at = NULL
+             WHERE id = ?1 AND status = 'queued' AND admission_state = 'enqueuing'`,
+          row.id,
+        );
+        if (cleared.rowsWritten > 0) {
+          t.ctx.waitUntil(t.drainRunQueue());
+        }
+        continue;
+      }
+      const api = extractApiError(err);
+      if (api && api.status >= 400 && api.status < 500) {
+        t.enqueuingRetryState.delete(row.id);
+        await failQueuedRun(t, row.id, api.code, api.message);
+      } else {
+        const attempts = (retry?.attempts ?? 0) + 1;
+        if (attempts >= ENQUEUING_MAX_RECOVERY_ATTEMPTS) {
+          t.enqueuingRetryState.delete(row.id);
+          await failQueuedRun(
+            t,
+            row.id,
+            "admission_queue_timeout",
+            "Run could not be admitted to the tenant queue after repeated retries.",
+          );
+        } else {
+          const delayMs = Math.min(ENQUEUING_RETRY_BASE_MS * 2 ** (attempts - 1), ENQUEUING_RETRY_MAX_MS);
+          t.enqueuingRetryState.set(row.id, { attempts, nextRetryAt: Date.now() + delayMs });
+        }
+      }
+    } finally {
+      t.enqueuingRuns.delete(row.id);
     }
   }
 }

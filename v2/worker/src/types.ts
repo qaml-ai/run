@@ -652,6 +652,8 @@ export interface AgentUpsertInput {
   prompt?: string;
   idempotencyKey?: string;
   whileRunning?: "queue" | "steer";
+  /** Over the tenant's busy-agents limit: `"reject"` (default, 429) or `"queue"` (202, FIFO per tenant). */
+  admission?: RunAdmissionMode;
   wait?: boolean;
   outputSchema?: Record<string, unknown> | null;
   /** Corrective retries when the answer does not match `outputSchema` (default 0 = never retry, opt-in up to 5). */
@@ -664,6 +666,8 @@ export interface AgentUpsertInput {
    */
   modelNeedsChoosing?: string;
 }
+
+export type RunAdmissionMode = "reject" | "queue";
 
 export type RunStatus =
   | "queued"
@@ -771,6 +775,10 @@ export interface RunRecord {
   idempotencyKey: string | null;
   startedAt: number;
   endedAt?: number;
+  /** Epoch ms when the run entered the per-tenant admission queue (present if the run waited for a tenant slot). */
+  queuedAt?: number;
+  /** 1-based FIFO position in the per-tenant admission queue while `status === "queued"`. */
+  queuePosition?: number;
   status: RunStatus;
   text: string;
   output: unknown;
@@ -825,6 +833,8 @@ export interface StartRunInput {
   files?: RunFile[];
   idempotencyKey?: string;
   whileRunning?: "queue" | "steer";
+  /** Over the tenant's busy-agents limit: `"reject"` (default, 429) or `"queue"` (202, FIFO per tenant). */
+  admission?: RunAdmissionMode;
   wait?: boolean;
   outputSchema?: Record<string, unknown> | null;
   /** Corrective retries when the answer does not match `outputSchema` (default 0 = never retry, opt-in up to 5). */
@@ -893,6 +903,8 @@ export interface StartRunHints {
   runAdmitted?: boolean;
   /** Busy agent count reported by `TenantDO.acquireSlot` at run admission (used by `"auto"` VM prewarm burst gating). */
   activeBusyAgents?: number;
+  /** Internal: when `admission: "queue"` and `wait: true`, await settlement instead of returning `queued` (used by `wf.agent`). */
+  waitForQueued?: boolean;
 }
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";

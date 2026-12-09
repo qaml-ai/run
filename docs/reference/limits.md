@@ -124,6 +124,27 @@ At the limit, a run (a prompt, `continue` or `execute`) gets 429 with `Retry-Aft
 Amounts are micro-USD. The SDKs retry it after `Retry-After`, like any 429. Creating agents,
 reading them and sending them input do not count; only runs do.
 
+### Admission queue (v2)
+
+In camelRun v2, an agent run request (`POST /v2/agents/:idOrKey/runs` or `PUT /v2/agents/:key` with a `prompt`) may pass
+`"admission": "queue"` instead of failing with `429 concurrency_limit_exceeded` at the busy-agents limit. Delegated
+children (`delegate`, `spawn_agent`, and async `send_message` with `wait: false`) use `"admission": "queue"` by default.
+Over the limit, the run is accepted (`202`) with `status: "queued"`, `queuedAt` and a 1-based `queuePosition`, stored
+durably in the account's Durable Object SQLite, and started FIFO as slots free. `GET /v2/me` and `GET /v2/billing`
+report the queued count in `busyAgents.queued`. Without `"admission": "queue"`, over-limit runs still return
+`429 concurrency_limit_exceeded`. Stateless runs (`POST /v2/runs`) remain on the reject (`429`) path for now and return
+`400 invalid_request` if passed `"admission": "queue"`.
+
+| Limit | Value | Why |
+| --- | --- | --- |
+| Queued runs per account | **2,000** (`429 admission_queue_full`) | An agent-run entry is ~250 bytes in `TenantDO` SQLite (~500 KiB at 2,000 rows, sub-ms `queuePosition` counts), while giving Tier 1 (250 busy agents) 8 full concurrency waves of headroom for swarms without unbounded backlog growth. |
+| Maximum queued age | **1 hour** (3,600 s; run fails with `admission_queue_timeout`) | While entries wait, `TenantDO` runs a 30 s safety-net alarm (~120 wakeups/hour). Capping wait time at 1 hour bounds idle alarm cost, keeps work within run/delegation timeouts, and avoids abandoned runs waking up days later. |
+
+Funding and spend-limit checks still apply: an account with no balance or at its monthly cap receives `402` at
+enqueue time (and cannot queue work), and queued runs whose account runs out of credit while waiting fail with
+`insufficient_credits` or `monthly_cap_exceeded` on dequeue before calling a model. Queued runs can be cancelled
+with `POST /v2/agents/:idOrKey/runs/:runId/cancel` or `POST /v2/agents/:idOrKey/abort`.
+
 ## Runs and requests
 
 | Limit | Value |

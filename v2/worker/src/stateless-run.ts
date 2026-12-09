@@ -95,6 +95,8 @@ export interface StatelessRunInput {
   tools?: CustomToolSpec[];
   maxSteps?: number;
   spendLimitUsd?: number;
+  /** Stateless runs only support `"reject"` (429 when over limit); `"queue"` is supported on agent runs. */
+  admission?: "reject";
 }
 
 export async function executeStatelessRun(
