@@ -7,13 +7,12 @@ import { BG, type ActiveRunTracker } from "./engine-shared.ts";
 import { buildExecutionEnv, ENVIRONMENT_COMMAND_WAIT_MS } from "./engine-extensions.ts";
 import { extractApiError } from "../types.ts";
 import {
-  DEFAULT_VERIFY_TIMEOUT_S,
+  formatVerifyExecErrorMessage,
+  runVerifyCommand,
   scrubRunVerification,
   scrubVerifyOutput,
   verificationResult,
-  verifyCwd,
   verifyDeadlineMs,
-  verifyScript,
   withDeadline,
   type RunVerification,
   type RunVerifySpec,
@@ -70,8 +69,6 @@ export async function runVerification(t: Engine, tracker: ActiveRunTracker): Pro
 }
 
 async function execVerify(t: Engine, spec: RunVerifySpec, startedAt: number): Promise<RunVerification> {
-  let stdout = "";
-  let stderr = "";
   const pending: Promise<void>[] = [];
   try {
     const cfg = t.host.getConfig();
@@ -83,30 +80,17 @@ async function execVerify(t: Engine, spec: RunVerifySpec, startedAt: number): Pr
       onStandaloneSettlement: (p) => pending.push(p),
     });
     const defaultCwd = cfg.sandbox?.layout?.workdir ?? "/workspace";
-    const res = await execEnv.exec(
-      verifyScript(spec),
-      {
-        cwd: verifyCwd(spec, defaultCwd),
-        timeout: spec.timeoutSeconds ?? DEFAULT_VERIFY_TIMEOUT_S,
-        onOutput: (chunk, _ctx, meta) => {
-          if (meta?.stream === "stderr") stderr += chunk;
-          else stdout += chunk;
-        },
-      },
-      BG,
-    );
-    if (!res.ok) {
-      if (res.error.code === "timeout") return verificationResult(spec, startedAt, { stdout, stderr, timedOut: true });
-      return verificationResult(spec, startedAt, { stdout, stderr, error: { code: "verify_exec_failed", message: res.error.message || "The command could not run" } });
-    }
-    return verificationResult(spec, startedAt, { exitCode: res.value.exitCode, stdout, stderr });
+    return await runVerifyCommand(execEnv, spec, defaultCwd, startedAt, BG);
   } catch (err) {
     const apiErr = extractApiError(err);
     const rawMessage = apiErr?.message ?? (err instanceof Error ? err.message : String(err));
     return verificationResult(spec, startedAt, {
-      stdout,
-      stderr,
-      error: { code: apiErr?.code ?? "verify_exec_failed", message: scrubVerifyOutput(rawMessage, spec.env).slice(0, 2000) },
+      stdout: "",
+      stderr: "",
+      error: {
+        code: apiErr?.code ?? "verify_exec_failed",
+        message: formatVerifyExecErrorMessage(rawMessage, spec.env, "", ""),
+      },
     });
   } finally {
     if (pending.length) await Promise.all(pending).catch(() => {});

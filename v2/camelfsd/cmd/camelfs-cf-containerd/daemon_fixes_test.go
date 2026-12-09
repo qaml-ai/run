@@ -358,3 +358,84 @@ func TestVMIDValidationAndDuplicateMountPreservation(t *testing.T) {
 		t.Fatalf("concurrent mount status = %d, want 409 (%s)", rec2.Code, rec2.Body.String())
 	}
 }
+
+func TestPersistentShellEarlyExitReturnsExitCodeAndBoundedOutput(t *testing.T) {
+	dir := shellTestWorkspace(t)
+	sh := newPersistentShell(dir, nil)
+	defer sh.Close()
+
+	// 1. Command explicitly exits the persistent shell before the sentinel: must return real exit code + output, not EOF.
+	res, err := sh.Exec(context.Background(), "printf 'out-before-exit\\n'; printf 'err-before-exit\\n' >&2; exit 42", "", nil, 10)
+	if err != nil {
+		t.Fatalf("early exit returned error (want exit code 42): %v", err)
+	}
+	if res.ExitCode != 42 || res.TimedOut {
+		t.Fatalf("early exit code/timedOut = %d/%v, want 42/false", res.ExitCode, res.TimedOut)
+	}
+	if res.Stdout != "out-before-exit\n" || res.Stderr != "err-before-exit\n" {
+		t.Fatalf("early exit output = (%q, %q), want (%q, %q)", res.Stdout, res.Stderr, "out-before-exit\n", "err-before-exit\n")
+	}
+
+	// Next command on the same persistentShell must cleanly respawn bash and succeed.
+	next, err := sh.Exec(context.Background(), "echo recovered-after-exit", "", nil, 10)
+	if err != nil || next.ExitCode != 0 || next.Stdout != "recovered-after-exit\n" {
+		t.Fatalf("post-exit recovery exec = %+v, %v", next, err)
+	}
+
+	// 2. Previous command leaves set -e enabled; subsequent failing command exits bash before sentinel.
+	if _, err := sh.Exec(context.Background(), "set -e", "", nil, 10); err != nil {
+		t.Fatalf("set -e failed: %v", err)
+	}
+	errexitRes, err := sh.Exec(context.Background(), "echo before-fail; echo fail-detail >&2; (exit 7)", "", nil, 10)
+	if err != nil {
+		t.Fatalf("errexit returned error (want exit code 7): %v", err)
+	}
+	if errexitRes.ExitCode != 7 {
+		t.Fatalf("errexit code = %d, want 7", errexitRes.ExitCode)
+	}
+	if errexitRes.Stdout != "before-fail\n" || errexitRes.Stderr != "fail-detail\n" {
+		t.Fatalf("errexit output = (%q, %q)", errexitRes.Stdout, errexitRes.Stderr)
+	}
+
+	// 3. Process killed by a signal (SIGTERM -> 128 + 15 = 143) before sentinel.
+	sigRes, err := sh.Exec(context.Background(), "echo before-sig; echo dying >&2; kill -TERM $$", "", nil, 10)
+	if err != nil {
+		t.Fatalf("signaled shell returned error (want exit code 143): %v", err)
+	}
+	if sigRes.ExitCode != 143 {
+		t.Fatalf("signaled exit code = %d, want 143", sigRes.ExitCode)
+	}
+	if sigRes.Stdout != "before-sig\n" || sigRes.Stderr != "dying\n" {
+		t.Fatalf("signaled output = (%q, %q)", sigRes.Stdout, sigRes.Stderr)
+	}
+
+	// 4. Huge output before early exit stays bounded (head + tail truncation).
+	bigRes, err := sh.Exec(context.Background(), "head -c 1572864 /dev/zero | tr '\\0' 'Z'; exit 9", "", nil, 15)
+	if err != nil {
+		t.Fatalf("big early exit returned error: %v", err)
+	}
+	if bigRes.ExitCode != 9 || !bigRes.StdoutTruncated || bigRes.StdoutBytes != 1572864 {
+		t.Fatalf("big early exit = code:%d trunc:%v bytes:%d", bigRes.ExitCode, bigRes.StdoutTruncated, bigRes.StdoutBytes)
+	}
+
+	// 5. HTTP /exec endpoint returns 200 with exitCode and output (never 500 exec_failed: EOF).
+	d := newDaemonServer(t.TempDir())
+	d.sessions["vm_early_exit"] = &vmSession{
+		vmID:     "vm_early_exit",
+		baseDir:  filepath.Dir(dir),
+		mountDir: dir,
+		shell:    sh,
+	}
+	rec := httptest.NewRecorder()
+	d.handleExec(rec, httptest.NewRequest(http.MethodPost, "/exec", strings.NewReader(`{"vmId":"vm_early_exit","command":"echo http-out; echo http-err >&2; exit 13","timeoutS":10}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HTTP /exec early exit returned %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	var got execResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode /exec response: %v (%s)", err, rec.Body.String())
+	}
+	if got.ExitCode != 13 || got.Stdout != "http-out\n" || got.Stderr != "http-err\n" {
+		t.Fatalf("HTTP /exec early exit = %+v", got)
+	}
+}

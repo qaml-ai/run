@@ -383,7 +383,13 @@ func (s *localVMSession) ensureShellLocked() error {
 		if err != nil {
 			var exitErr *exec.ExitError
 			if errors.As(err, &exitErr) {
-				code = exitErr.ExitCode()
+				if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+					code = 128 + int(ws.Signal())
+				} else if ec := exitErr.ExitCode(); ec >= 0 {
+					code = ec
+				} else {
+					code = 1
+				}
 			} else {
 				code = 1
 			}

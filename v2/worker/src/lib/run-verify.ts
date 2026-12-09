@@ -9,7 +9,9 @@
  * path's per-command limit (MAX_VERIFY_TIMEOUT_S), in a subshell so the agent's shell keeps its own directory and
  * variables (verifyScript).
  */
-import { ApiError } from "../types.ts";
+import type { Context } from "@earendil-works/chord/context";
+import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
+import { ApiError, extractApiError } from "../types.ts";
 import { DeadlineError, withTimeout } from "./reliable.ts";
 import { validEnvName } from "./sandbox-env.ts";
 import {
@@ -118,11 +120,15 @@ export function verifyCwd(spec: RunVerifySpec, defaultCwd: string): string {
  * The script the sandbox runs after entering verifyCwd: the command in a subshell with its variables, then the agent's
  * shell goes back to the directory it was in (the exec path's `cd` left it in OLDPWD), so the agent's next command
  * starts where it left off, with its own variables. The script's status is the command's.
+ *
+ * Resets `errexit`/`nounset` in the wrapper and `errexit`/`nounset`/`errtrace`/`pipefail` inside the subshell so shell
+ * options left behind by an agent's earlier bash commands cannot abort the verifier or kill the persistent shell before
+ * the daemon captures its exit code and sentinel.
  */
 export function verifyScript(spec: RunVerifySpec): string {
   const exports = Object.entries(spec.env ?? {}).map(([k, v]) => `export ${k}=${shQuote(v)}\n`).join("");
-  return `__camelrun_verify_back=$OLDPWD\n(\n${exports}${spec.command}\n)\n__camelrun_verify_rc=$?\n` +
-    `cd -- "$__camelrun_verify_back" 2>/dev/null\nunset __camelrun_verify_back\n(exit $__camelrun_verify_rc)`;
+  return `set +e +u\n__camelrun_verify_back=\${OLDPWD-}\n(\nset +e +u +E +o pipefail\n${exports}${spec.command}\n)\n__camelrun_verify_rc=$?\n` +
+    `if [ -n "$__camelrun_verify_back" ]; then cd -- "$__camelrun_verify_back" 2>/dev/null || true; fi\nunset __camelrun_verify_back\n(exit $__camelrun_verify_rc)`;
 }
 
 /** A stream as the run keeps it: head and tail, the middle replaced by a marker. */
@@ -134,6 +140,128 @@ export function boundOutput(text: string): { text: string; bytes: number; trunca
   const tail = dec.decode(bytes.subarray(bytes.length - VERIFY_OUTPUT_TAIL_BYTES));
   const omitted = bytes.length - VERIFY_OUTPUT_HEAD_BYTES - VERIFY_OUTPUT_TAIL_BYTES;
   return { text: `${head}\n[verify: output truncated, ${omitted} bytes omitted]\n${tail}`, bytes: bytes.length, truncated: true };
+}
+
+/** Max characters kept in a verify error message (including any appended stdout/stderr tail). */
+export const VERIFY_ERROR_MESSAGE_MAX_CHARS = 2000;
+const VERIFY_ERROR_TAIL_MAX_CHARS = 800;
+
+function tailSnippet(scrubbed: string, maxChars: number): string {
+  const trimmed = scrubbed.trim();
+  if (!trimmed) return "";
+  if (trimmed.length <= maxChars) return trimmed;
+  return `...${trimmed.slice(-(maxChars - 3))}`;
+}
+
+/**
+ * Formats a `verify_exec_failed` error message so callers never see a bare `"EOF"`: expands bare EOF,
+ * scrubs `verify.env` values via the existing scrub path before slicing, and appends a bounded tail of
+ * captured stderr/stdout when present.
+ */
+export function formatVerifyExecErrorMessage(
+  rawMessage: string | undefined,
+  env: Record<string, string> | undefined,
+  stdout: string,
+  stderr: string,
+  exitCode?: number,
+): string {
+  const needles = verifyEnvScrubNeedles(env);
+  const cleaned = scrubWithNeedles((rawMessage ?? "").trim(), needles);
+  let base: string;
+  if (!cleaned) {
+    base = "The command could not run";
+  } else if (cleaned === "EOF") {
+    base = exitCode !== undefined
+      ? `The sandbox exec stream closed unexpectedly (EOF, exit code ${exitCode})`
+      : "The sandbox exec stream closed unexpectedly (EOF) without reporting an exit code";
+  } else {
+    base = exitCode !== undefined ? `${cleaned} (exit code ${exitCode})` : cleaned;
+  }
+
+  // Scrub full streams BEFORE slicing the tail so a secret spanning the tail cut never leaks.
+  const errTail = tailSnippet(scrubWithNeedles(stderr, needles), VERIFY_ERROR_TAIL_MAX_CHARS);
+  const outTail = tailSnippet(scrubWithNeedles(stdout, needles), VERIFY_ERROR_TAIL_MAX_CHARS);
+  const parts = [base];
+  if (errTail) parts.push(`stderr tail: ${errTail}`);
+  if (outTail) parts.push(`stdout tail: ${outTail}`);
+  const combined = parts.join("\n");
+  if (combined.length <= VERIFY_ERROR_MESSAGE_MAX_CHARS) return combined;
+  return `${combined.slice(0, VERIFY_ERROR_MESSAGE_MAX_CHARS - 3)}...`;
+}
+
+function extractExitCode(value: unknown): number | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const direct = (value as { exitCode?: unknown }).exitCode;
+  if (typeof direct === "number" && Number.isInteger(direct) && direct >= 0) return direct;
+  const cause = (value as { cause?: unknown }).cause;
+  if (cause && typeof cause === "object" && cause !== value) {
+    const nested = (cause as { exitCode?: unknown }).exitCode;
+    if (typeof nested === "number" && Number.isInteger(nested) && nested >= 0) return nested;
+  }
+  return undefined;
+}
+
+/**
+ * Runs a verify spec against `execEnv`, returning a scrubbed, bounded `RunVerification`.
+ * If the exec error carries a real process exit code (e.g. an exec stream that closed when the
+ * process exited), records that exit code and output as `passed`/`failed` instead of `verify_exec_failed`.
+ * Otherwise replaces opaque messages (like bare `"EOF"`) with a descriptive message plus a bounded,
+ * scrubbed stdout/stderr tail.
+ */
+export async function runVerifyCommand(
+  execEnv: Pick<ExecutionEnv, "exec">,
+  spec: RunVerifySpec,
+  defaultCwd: string,
+  startedAt: number,
+  context: Context,
+): Promise<RunVerification> {
+  let stdout = "";
+  let stderr = "";
+  try {
+    const res = await execEnv.exec(
+      verifyScript(spec),
+      {
+        cwd: verifyCwd(spec, defaultCwd),
+        timeout: spec.timeoutSeconds ?? DEFAULT_VERIFY_TIMEOUT_S,
+        onOutput: (chunk, _ctx, meta) => {
+          if (meta?.stream === "stderr") stderr += chunk;
+          else stdout += chunk;
+        },
+      },
+      context,
+    );
+    if (!res.ok) {
+      if (res.error.code === "timeout") return verificationResult(spec, startedAt, { stdout, stderr, timedOut: true });
+      const exitCode = extractExitCode(res.error);
+      if (exitCode !== undefined) {
+        return verificationResult(spec, startedAt, { exitCode, stdout, stderr });
+      }
+      return verificationResult(spec, startedAt, {
+        stdout,
+        stderr,
+        error: {
+          code: "verify_exec_failed",
+          message: formatVerifyExecErrorMessage(res.error.message, spec.env, stdout, stderr),
+        },
+      });
+    }
+    return verificationResult(spec, startedAt, { exitCode: res.value.exitCode, stdout, stderr });
+  } catch (err) {
+    const exitCode = extractExitCode(err);
+    if (exitCode !== undefined) {
+      return verificationResult(spec, startedAt, { exitCode, stdout, stderr });
+    }
+    const apiErr = extractApiError(err);
+    const rawMessage = apiErr?.message ?? (err instanceof Error ? err.message : String(err));
+    return verificationResult(spec, startedAt, {
+      stdout,
+      stderr,
+      error: {
+        code: apiErr?.code ?? "verify_exec_failed",
+        message: formatVerifyExecErrorMessage(rawMessage, spec.env, stdout, stderr),
+      },
+    });
+  }
 }
 
 /** The recorded result of a command that ran (or timed out), with `verify.env` values scrubbed before bounding. */

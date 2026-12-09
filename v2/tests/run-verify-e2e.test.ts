@@ -583,4 +583,62 @@ describe("run verify step and Dockerfile translation (native API, local camelfsd
     assert.equal(JSON.stringify(failRes.body).includes(marker), false);
     assert.equal(JSON.stringify(failEvents.body).includes(marker), false);
   });
+
+  it("reports real exit code and scrubbed output instead of verify_exec_failed: EOF when shell options or signals end the shell", async () => {
+    const { call, camel } = await tenant("verify-no-eof");
+    const repo = await camel.repos.create({ name: "verify-no-eof-repo" });
+    const put = await call("PUT", "/v2/agents/eof-verifier", { model: "mock/default", repoId: repo.repoId, builtins: ["files", "bash"] });
+    assert.equal(put.status, 201, JSON.stringify(put.body));
+
+    const marker = "cr-eof-secret-marker-991a";
+
+    // Case 1: Agent leaves `set -euo pipefail` enabled in the persistent shell; verifier checks a missing file and exits 7.
+    const r1 = await call("POST", "/v2/agents/eof-verifier/runs", {
+      prompt: `Enable strict shell ${bashCall("set -euo pipefail && echo armed")}`,
+      verify: {
+        command: 'cat /nonexistent-reward-file 2>/dev/null; echo "graded-out=$CR_BUNDLE_KEY"; echo "graded-err=$CR_BUNDLE_KEY" >&2; exit 7',
+        timeoutSeconds: 60,
+        env: { CR_BUNDLE_KEY: marker },
+      },
+      wait: true,
+    });
+    assert.equal(r1.status, 200, JSON.stringify(r1.body).slice(0, 800));
+    assert.equal(r1.body.status, "completed");
+    assert.equal(r1.body.verification.status, "failed", JSON.stringify(r1.body.verification));
+    assert.equal(r1.body.verification.exitCode, 7, JSON.stringify(r1.body.verification));
+    assert.equal(r1.body.verification.error, undefined);
+    assert.match(r1.body.verification.stdout, /graded-out=\*\*\*/);
+    assert.match(r1.body.verification.stderr, /graded-err=\*\*\*/);
+    assert.equal(JSON.stringify(r1.body).includes(marker), false);
+
+    // Case 2: Verifier kills the persistent shell process group (SIGTERM -> 143) after printing output containing a secret.
+    const r2 = await call("POST", "/v2/agents/eof-verifier/runs", {
+      prompt: "Just finish",
+      verify: {
+        command: 'echo "before-sig=$CR_BUNDLE_KEY"; echo "err-sig=$CR_BUNDLE_KEY" >&2; kill -TERM 0',
+        timeoutSeconds: 60,
+        env: { CR_BUNDLE_KEY: marker },
+      },
+      wait: true,
+    });
+    assert.equal(r2.status, 200, JSON.stringify(r2.body).slice(0, 800));
+    assert.equal(r2.body.status, "completed");
+    assert.equal(r2.body.verification.status, "failed", JSON.stringify(r2.body.verification));
+    assert.equal(r2.body.verification.exitCode, 143, JSON.stringify(r2.body.verification));
+    assert.equal(r2.body.verification.error, undefined);
+    assert.match(r2.body.verification.stdout, /before-sig=\*\*\*/);
+    assert.match(r2.body.verification.stderr, /err-sig=\*\*\*/);
+    assert.equal(JSON.stringify(r2.body).includes(marker), false);
+
+    // Follow-up run on the same agent/VM still succeeds cleanly after shell respawn.
+    const r3 = await call("POST", "/v2/agents/eof-verifier/runs", {
+      prompt: "Check recovery",
+      verify: { command: "echo recovered", timeoutSeconds: 60 },
+      wait: true,
+    });
+    assert.equal(r3.status, 200, JSON.stringify(r3.body).slice(0, 800));
+    assert.equal(r3.body.verification.status, "passed", JSON.stringify(r3.body.verification));
+    assert.equal(r3.body.verification.exitCode, 0);
+    assert.equal(r3.body.verification.stdout, "recovered\n");
+  });
 });
