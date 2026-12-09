@@ -60,14 +60,14 @@ function normalizeWorkflowRecord(
 }
 
 function notifyWorkflowWaiters(t: Agent, workflowId: string, record: WorkflowRecord): void {
-  const waiters = t.workflowWaiters.get(workflowId);
+  const waiters = t.workflowWaiters?.get(workflowId);
   if (!waiters || waiters.length === 0) return;
   t.workflowWaiters.delete(workflowId);
   for (const w of waiters) w.resolve(record);
 }
 
 function rejectWorkflowWaiters(t: Agent, workflowId: string, err: unknown): void {
-  const waiters = t.workflowWaiters.get(workflowId);
+  const waiters = t.workflowWaiters?.get(workflowId);
   if (!waiters || waiters.length === 0) return;
   t.workflowWaiters.delete(workflowId);
   for (const w of waiters) w.reject(err);
@@ -75,7 +75,7 @@ function rejectWorkflowWaiters(t: Agent, workflowId: string, err: unknown): void
 
 /** Reject every `wait: true` caller attached to an active workflow (used when agent deletion starts). */
 export function rejectAllWorkflowWaiters(t: Agent, err: unknown): void {
-  if (t.workflowWaiters.size === 0) return;
+  if (!t.workflowWaiters || t.workflowWaiters.size === 0) return;
   const all = [...t.workflowWaiters.values()];
   t.workflowWaiters.clear();
   for (const list of all) {
