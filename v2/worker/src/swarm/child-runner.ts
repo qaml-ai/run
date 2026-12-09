@@ -81,7 +81,7 @@ export type SwarmProjectedParentConfig = Pick<
   | "approvalRequired"
 >;
 
-export function projectParentConfig(cfg: AgentConfig): SwarmProjectedParentConfig {
+export function projectParentConfig(cfg: AgentConfig | SwarmProjectedParentConfig): SwarmProjectedParentConfig {
   return {
     id: cfg.id,
     key: cfg.key,

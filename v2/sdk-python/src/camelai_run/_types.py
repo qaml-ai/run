@@ -344,3 +344,101 @@ class WebhookEvent(TypedDict):
     tenantId: str
     createdAt: int
     data: JSONObject
+
+
+# ---- Workflows & Swarms ---------------------------------------------------------------------
+
+SwarmStatus = Literal["running", "completed", "failed", "cancelled"]
+SwarmItemStatus = Literal["pending", "running", "completed", "failed", "cancelled", "skipped"]
+
+
+class WorkflowRunResult(TypedDict, total=False):
+    """``POST``/``GET /v2/agents/:idOrKey/workflows...``."""
+
+    workflowId: str
+    scope: str
+    status: str
+    result: Any
+    output: Any
+    logs: List[str]
+    stepsExecuted: int
+    cachedSteps: int
+    error: Optional[RunError]
+    startedAt: int
+    endedAt: Optional[int]
+
+
+class SwarmProgress(TypedDict):
+    total: int
+    pending: int
+    running: int
+    completed: int
+    failed: int
+    cancelled: int
+    skipped: int
+
+
+class SwarmAggregateUsage(TypedDict, total=False):
+    inputTokens: int
+    outputTokens: int
+    cacheReadTokens: int
+    cacheWriteTokens: int
+    costUsd: float
+    vmMs: int
+    agentMs: int
+
+
+class SwarmItemRecord(TypedDict, total=False):
+    index: int
+    status: SwarmItemStatus
+    metadata: Optional[JSONObject]
+    agentId: Optional[str]
+    agentKey: Optional[str]
+    runId: Optional[str]
+    text: Optional[str]
+    output: Any
+    summary: Optional[str]
+    usage: Optional[RunUsage]
+    costUsd: float
+    branch: Optional[str]
+    filesChanged: List[str]
+    error: Optional[RunError]
+    startedAt: Optional[int]
+    endedAt: Optional[int]
+
+
+class SwarmSummary(TypedDict, total=False):
+    id: str
+    status: SwarmStatus
+    idempotencyKey: Optional[str]
+    target: Any
+    concurrency: int
+    progress: SwarmProgress
+    costUsd: float
+    spendLimitUsd: Optional[float]
+    itemSpendLimitUsd: Optional[float]
+    budgetExceeded: bool
+    usage: SwarmAggregateUsage
+    metadata: Optional[JSONObject]
+    createdAt: int
+    startedAt: int
+    endedAt: Optional[int]
+    cancelledAt: Optional[int]
+    error: Optional[RunError]
+
+
+class SwarmDetail(SwarmSummary, total=False):
+    items: List[SwarmItemRecord]
+    nextCursor: Optional[str]
+
+
+class SwarmIndexEntry(TypedDict, total=False):
+    id: str
+    idempotencyKey: Optional[str]
+    status: SwarmStatus
+    totalItems: int
+    completedItems: int
+    failedItems: int
+    costUsd: float
+    createdAt: int
+    endedAt: Optional[int]

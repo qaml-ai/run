@@ -291,6 +291,7 @@ export type BuiltinSuite =
   | "bash"
   | "codemode"
   | "delegate"
+  | "swarm"
   | "workflows"
   | "web_search"
   | "web_fetch"

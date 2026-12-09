@@ -28,15 +28,25 @@ from ._types import (
     RunRecord,
     RunStatus,
     RunUsage,
+    SwarmAggregateUsage,
+    SwarmDetail,
+    SwarmIndexEntry,
+    SwarmItemRecord,
+    SwarmItemStatus,
+    SwarmProgress,
+    SwarmStatus,
+    SwarmSummary,
     TenantInfo,
     ToolDefinition,
     WebhookDelivery,
     WebhookEndpoint,
     WebhookEvent,
     WebhookTestResult,
+    WorkflowRunResult,
 )
 from ._version import __version__
 from ._webhooks import compute_signature, verify_webhook
+from ._workflows import workflow_map_script
 
 __all__ = [
     "AgentConfig",
@@ -62,6 +72,14 @@ __all__ = [
     "RunStatus",
     "RunStream",
     "RunUsage",
+    "SwarmAggregateUsage",
+    "SwarmDetail",
+    "SwarmIndexEntry",
+    "SwarmItemRecord",
+    "SwarmItemStatus",
+    "SwarmProgress",
+    "SwarmStatus",
+    "SwarmSummary",
     "TERMINAL_EVENT_TYPES",
     "TenantInfo",
     "ToolDefinition",
@@ -70,7 +88,9 @@ __all__ = [
     "WebhookEvent",
     "WebhookTestResult",
     "WebhookVerificationError",
+    "WorkflowRunResult",
     "__version__",
     "compute_signature",
     "verify_webhook",
+    "workflow_map_script",
 ]

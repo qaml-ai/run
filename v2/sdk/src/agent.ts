@@ -292,15 +292,66 @@ export class AgentHandle {
 
   /**
    * Runs a workflow script. By default it answers when the script ends; with `wait: false` it answers at once with
-   * the `running` record (`workflowId`), which `getWorkflow` reads until it is `completed` or `failed`.
+   * the `running` record (`workflowId`), which `getWorkflow` reads until it is `completed`, `stopped`, or `failed`.
    */
-  runWorkflow<TResult = unknown>(code: string, options?: { idempotencyKey?: string; wait?: boolean }): Promise<WorkflowRunResult<TResult>> {
-    return this.transport.requestJson("POST", `${this.basePath}/workflows`, { code, idempotencyKey: options?.idempotencyKey, wait: options?.wait ?? true });
+  runWorkflow<TResult = unknown>(
+    code: string,
+    options?: {
+      idempotencyKey?: string;
+      wait?: boolean;
+      name?: string;
+      description?: string | null;
+      phases?: Array<{ id?: string; name: string; description?: string | null }>;
+      budgetUsd?: number | null;
+      timeoutSeconds?: number;
+      maxChildren?: number;
+      pauseOnBudget?: boolean;
+    },
+  ): Promise<WorkflowRunResult<TResult>> {
+    return this.transport.requestJson("POST", `${this.basePath}/workflows`, {
+      code,
+      wait: options?.wait ?? true,
+      ...(options?.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
+      ...(options?.name !== undefined ? { name: options.name } : {}),
+      ...(options?.description !== undefined ? { description: options.description } : {}),
+      ...(options?.phases !== undefined ? { phases: options.phases } : {}),
+      ...(options?.budgetUsd !== undefined ? { budgetUsd: options.budgetUsd } : {}),
+      ...(options?.timeoutSeconds !== undefined ? { timeoutSeconds: options.timeoutSeconds } : {}),
+      ...(options?.maxChildren !== undefined ? { maxChildren: options.maxChildren } : {}),
+      ...(options?.pauseOnBudget !== undefined ? { pauseOnBudget: options.pauseOnBudget } : {}),
+    });
   }
 
-  /** A workflow's record: `running` until its script ends, then `completed` or `failed`. */
+  /** A workflow's record: `running` or `idle` until its script ends, then `completed`, `stopped`, or `failed`. */
   getWorkflow<TResult = unknown>(workflowId: string): Promise<WorkflowRunResult<TResult>> {
     return this.transport.requestJson("GET", `${this.basePath}/workflows/${encodeURIComponent(workflowId)}`);
+  }
+
+  /** Lists workflows on this agent (newest first). */
+  async listWorkflows<TResult = unknown>(options?: { limit?: number; status?: string }): Promise<WorkflowRunResult<TResult>[]> {
+    const qs = new URLSearchParams();
+    if (options?.limit !== undefined) qs.set("limit", String(options.limit));
+    if (options?.status) qs.set("status", options.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const res = await this.transport.requestJson<{ workflows: WorkflowRunResult<TResult>[] }>(
+      "GET",
+      `${this.basePath}/workflows${suffix}`,
+    );
+    return res.workflows ?? [];
+  }
+
+  /** Stops a `running` or `idle` workflow (`status: "stopped"`). */
+  cancelWorkflow<TResult = unknown>(workflowId: string): Promise<WorkflowRunResult<TResult>> {
+    return this.transport.requestJson("POST", `${this.basePath}/workflows/${encodeURIComponent(workflowId)}/cancel`, {});
+  }
+
+  /** Resumes an `idle` (budget-paused) workflow, optionally raising or clearing its `budgetUsd`. */
+  resumeWorkflow<TResult = unknown>(workflowId: string, options?: { budgetUsd?: number | null }): Promise<WorkflowRunResult<TResult>> {
+    return this.transport.requestJson(
+      "POST",
+      `${this.basePath}/workflows/${encodeURIComponent(workflowId)}/resume`,
+      options?.budgetUsd !== undefined ? { budgetUsd: options.budgetUsd } : {},
+    );
   }
 
   dream(): Promise<Record<string, unknown>> { return this.transport.requestJson("POST", `${this.basePath}/dream`, {}); }
