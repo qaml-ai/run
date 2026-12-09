@@ -90,7 +90,9 @@ export const SLACK_MANIFEST = {
     streaming: "native",
     proactive: "any",
     idempotentSend: false,
-    typingIntervalMs: 0,
+    // Slack drops a thread status after two minutes without a message: set it again before then.
+    typingIntervalMs: 90_000,
+    stopControl: true,
   },
   // chat.postMessage: about one a second per channel; Tier 3 (50 a minute) for the rest.
   rateLimits: [
@@ -274,6 +276,7 @@ function parseEventCallback(payload: any, account: Record<string, string>): Inbo
     mentionsBot: isDm || isMention,
     text,
     files,
+    messageRef: `${event.channel}:${event.ts}`,
     at: Math.round(Number(event.ts) * 1000) || Date.now(),
   };
 }
@@ -430,7 +433,10 @@ export const slackAdapter: ChannelAdapter = {
 
   async edit(ctx, to, ref, part) {
     const ts = ref.slice(ref.indexOf(":") + 1);
-    await call(ctx, "chat.update", { channel: to.conversation, ts, ...blocksFor(part) });
+    const update = blocksFor(part);
+    // Without blocks, chat.update keeps the old ones (a card's buttons): text replaces them with a section.
+    const blocks = update.blocks ?? (update.text.match(/[\s\S]{1,3000}/g) ?? [" "]).map(text => ({ type: "section", text: { type: "mrkdwn", text } }));
+    await call(ctx, "chat.update", { channel: to.conversation, ts, text: update.text, blocks });
   },
 
   async delete(ctx, to, ref) {
@@ -441,7 +447,20 @@ export const slackAdapter: ChannelAdapter = {
     const { channel, thread_ts } = where(to);
     // A status lives on a thread; a top-level DM has none to show it on.
     if (!thread_ts) return;
+    // An empty status clears it (Slack also clears it when the app replies).
     await call(ctx, "assistant.threads.setStatus", { channel_id: channel, thread_ts, status: status ?? "is thinking…" });
+  },
+
+  async react(ctx, to, messageRef, emoji, on) {
+    const ts = messageRef.slice(messageRef.indexOf(":") + 1);
+    if (!TS.test(ts)) return;
+    try {
+      await call(ctx, on ? "reactions.add" : "reactions.remove", { channel: to.conversation, timestamp: ts, name: emoji });
+    } catch (error) {
+      // Already there, or already gone: the state we wanted.
+      if ((error as SendError).code === "already_reacted" || (error as SendError).code === "no_reaction") return;
+      throw error;
+    }
   },
 
   stream: {

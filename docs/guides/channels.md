@@ -65,8 +65,12 @@ How it behaves:
   acknowledged at once; the turn runs after, so Slack's 3-second limit is never hit.
 - An @mention in a channel opens a thread, and that thread stays with one agent. Later messages in the thread without a
   mention reach the agent as context, not as turns.
-- Progress shows with `assistant.threads.setStatus`; replies stream with `chat.startStream`, `chat.appendStream` and
-  `chat.stopStream`.
+- A message that starts a run gets an :eyes: reaction at once; it comes off when the reply starts.
+- Progress shows with `assistant.threads.setStatus` ("is thinking…", "is using <tool>…", set again before Slack's
+  two-minute timeout); replies stream with `chat.startStream`, `chat.appendStream` and `chat.stopStream`.
+- A run still working after about 5 seconds gets a small "Working on it…" message with a **Stop** button, deleted when the
+  run ends. Stop cancels the run like `POST /v2/agents/:id/runs/:runId/cancel`, and the message then says who stopped
+  it. The person who asked, the owner and the approvers can press it; anyone else is refused.
 - Files people share are downloaded with the bot token, only from `files.slack.com`.
 - Uninstalling the app, or a revoked token, disables the channel (`status: "disabled"`, `statusReason` says why).
 
@@ -79,7 +83,9 @@ The scopes: `app_mentions:read`, `chat:write`, `im:history`, `im:read`, `im:writ
 (Slack's events carry only ids). Apps created from an earlier manifest keep working—new optional features degrade
 gracefully until you reinstall. The console shows a reinstall banner with the updated manifest JSON when any scopes
 are missing, and `PATCH /v2/channels/:id` with `{"check":true}` re-verifies the bot token and granted scopes via
-`auth.test`.
+`auth.test`. Without `reactions:write` an app
+works the same, without the :eyes: reaction: the first refusal turns reactions off for the channel until it is saved
+again (after adding the scope and reinstalling).
 
 ## Email
 

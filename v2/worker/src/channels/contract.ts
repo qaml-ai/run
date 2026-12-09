@@ -50,6 +50,8 @@ export interface InboundEvent {
   at: number;
   /** Adapter-specific data the core stores with the conversation and hands back on send (email threading). */
   meta?: Record<string, string>;
+  /** The inbound message itself, where the platform can react to it (Slack: "C123:1712.0001"). */
+  messageRef?: Ref;
 }
 
 export interface Card {
@@ -128,8 +130,13 @@ export interface AdapterManifest {
      * marked `uncertain` and surfaced.
      */
     idempotentSend: boolean;
-    /** How often typing is refreshed while a turn runs; 0 sets it once (Slack's status stays until the reply). */
+    /** How often typing is refreshed while a turn runs; 0 sets it once. */
     typingIntervalMs: number;
+    /**
+     * A run still working after a few seconds gets a small message with a Stop button (an action valued
+     * `stop:<runId>`), removed when the run ends. Needs `buttons` and `delete`.
+     */
+    stopControl?: boolean;
   };
   /** Outbound token buckets. `scope` picks the key: the conversation (`chat`/`channel`) or the whole bot. */
   rateLimits: { scope: "chat" | "channel" | "bot" | "route"; perSecond: number; burst?: number }[];
@@ -221,8 +228,14 @@ export interface ChannelAdapter {
   send(ctx: Ctx, to: Target, part: OutboundPart): Promise<SendResult>;
   edit?(ctx: Ctx, to: Target, ref: Ref, part: OutboundPart): Promise<void>;
   delete?(ctx: Ctx, to: Target, ref: Ref): Promise<void>;
-  /** Show progress: a typing indicator, or a status line where the platform has one. */
+  /** Show progress: a typing indicator, or a status line where the platform has one. `""` clears a status line. */
   typing?(ctx: Ctx, to: Target, status?: string): Promise<void>;
+  /**
+   * Add (`on`) or remove a reaction on an inbound message (`InboundEvent.messageRef`): the core puts `eyes` on a
+   * message that starts a run and takes it off when the reply starts. Best effort: the core never waits on it, and a
+   * `SendError` with code `missing_scope` turns reactions off for the channel until it is reconfigured.
+   */
+  react?(ctx: Ctx, to: Target, messageRef: Ref, emoji: string, on: boolean): Promise<void>;
   /** Native streaming. Absent (or `start` answering null for this target): post-and-edit when `edit` exists. */
   stream?: NativeStream;
   /** Answer a button press so the platform stops its spinner (Telegram answerCallbackQuery). */

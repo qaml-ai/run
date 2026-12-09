@@ -66,6 +66,10 @@ const STREAM_MIN_INTERVAL_MS = 1_000;
 const STREAM_MAX_BACKOFF_MS = 8_000;
 const TURN_STALE_MS = 30 * 60_000;
 const PAIRING_TTL_MS = 24 * 3600_000;
+/** A run still working this long gets a Stop control (adapters with `stopControl`); quick replies never see one. */
+const STOP_CONTROL_AFTER_MS = 5_000;
+/** The reaction on a message that started a run, until the reply starts. */
+const ACK_EMOJI = "eyes";
 const MAX_FILES_PER_MESSAGE = 10;
 
 type Row = Record<string, SqlStorageValue>;
@@ -105,6 +109,14 @@ interface TurnRow {
   backoff_ms: number;
   typing_at: number;
   started_at: number;
+  /** The inbound message carrying the receipt reaction, until the reply starts. */
+  ack_ref: string | null;
+  /** The Stop control: null before one is due, "" while it is being posted, then its message ref. */
+  stop_ref: string | null;
+  /** The latest status line ("is using search…"), shown again when typing is refreshed. */
+  status_text: string | null;
+  /** Who pressed Stop. */
+  stopped_by: string | null;
 }
 
 interface ThreadRow {
@@ -118,14 +130,16 @@ interface ThreadRow {
 }
 
 interface OutboxPartJson {
-  op: "send" | "edit" | "stream_end";
+  op: "send" | "edit" | "stream_end" | "delete";
   part?: OutboundPart | { type: "file"; r2Key: string; name: string; contentType: string; caption?: string };
   ref?: string;
   /** stream_end: what to finish the stream with. */
   text?: string;
   streamLen?: number;
-  /** Where to record the sent ref (a stream message, a pending input's card). */
-  recordFor?: { inputId?: string };
+  /** Where to record the sent ref (a stream message, a pending input's card, a run's Stop control). */
+  recordFor?: { inputId?: string; stopFor?: string };
+  /** edit/delete: the run whose Stop control to change, its ref read when the op goes out (posted just before it). */
+  stopOf?: string;
 }
 
 export class ChannelDO extends DurableObject<Env> {
@@ -202,7 +216,10 @@ export class ChannelDO extends DurableObject<Env> {
       }
       // Who started a turn, as their messages identify them: decides whether its approval card goes to them.
       const turnColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(turns)").toArray();
-      for (const [column, type] of [["asker_handle", "TEXT"], ["asker_verified", "INTEGER"]] as const) {
+      for (const [column, type] of [
+        ["asker_handle", "TEXT"], ["asker_verified", "INTEGER"], ["ack_ref", "TEXT"], ["stop_ref", "TEXT"],
+        ["status_text", "TEXT"], ["stopped_by", "TEXT"],
+      ] as const) {
         if (!turnColumns.some(({ name }) => name === column)) {
           this.ctx.storage.sql.exec(`ALTER TABLE turns ADD COLUMN ${column} ${type}`);
         }
@@ -258,6 +275,8 @@ export class ChannelDO extends DurableObject<Env> {
     this.cfg = cfg;
     this.secretsCache = null;
     this.kvSet("config", JSON.stringify(cfg));
+    // New credentials or scopes may allow reactions again.
+    this.kvDelete("reactions_off");
     const changes = previous ? configChanges(previous, cfg) : undefined;
     if (previous && previous.access.owner !== cfg.access.owner) this.kvDelete("ownerName");
     if (!options.silent) this.log("config", "updated", { detail: `status=${cfg.status}`, changes });
@@ -510,6 +529,7 @@ export class ChannelDO extends DurableObject<Env> {
     this.draining = (async () => {
       try {
         await this.drainInbox();
+        this.postStopControls();
         await this.drainOutbox();
         await this.refreshTyping();
         this.cleanup();
@@ -550,6 +570,12 @@ export class ChannelDO extends DurableObject<Env> {
           "SELECT min(typing_at) AS t FROM turns WHERE status = 'running' AND stream_ref IS NULL AND started_at > ?1", now - TURN_STALE_MS,
         ).one().t;
         if (typing !== null) candidates.push(typing + interval);
+      }
+      if (cfg.status === "active" && this.stopControlFor(getAdapter(cfg.adapter))) {
+        const due = sql.exec<{ t: number | null }>(
+          "SELECT min(started_at) AS t FROM turns WHERE status = 'running' AND stop_ref IS NULL AND started_at > ?1", now - TURN_STALE_MS,
+        ).one().t;
+        if (due !== null) candidates.push(due + STOP_CONTROL_AFTER_MS);
       }
     }
     if (candidates.length === 0) {
@@ -825,8 +851,13 @@ export class ChannelDO extends DurableObject<Env> {
       return;
     }
 
+    // Seen: a reaction now, before the agent is resolved and the run started. Never awaited.
+    const ackRef = this.startAck(cfg, adapter, event, target);
     const answering = cfg.agent ? await this.boundAgent(cfg, event, target) : await this.conversationAgent(cfg, event, target);
-    if (!answering) return;
+    if (!answering) {
+      if (ackRef) this.reactLater(cfg, adapter, target, ackRef, false);
+      return;
+    }
     const { key: agentKey, id: agentId } = answering;
     this.upsertThread(tkey, target, event.meta, { key: agentKey, id: agentId });
     const agentStub = getAgentStub(this.env, agentId);
@@ -860,9 +891,9 @@ export class ChannelDO extends DurableObject<Env> {
     });
     const now = Date.now();
     this.sql().exec(
-      `INSERT INTO turns (run_id, agent_id, target_key, asker, asker_handle, asker_verified, status, started_at, typing_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, 0) ON CONFLICT(run_id) DO NOTHING`,
-      run.id, agentId, tkey, event.sender.id, event.sender.handle ?? null, event.sender.verified ? 1 : 0, now,
+      `INSERT INTO turns (run_id, agent_id, target_key, asker, asker_handle, asker_verified, status, started_at, typing_at, ack_ref)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, 0, ?8) ON CONFLICT(run_id) DO NOTHING`,
+      run.id, agentId, tkey, event.sender.id, event.sender.handle ?? null, event.sender.verified ? 1 : 0, now, ackRef,
     );
     this.log("turn", "run_started", { eventId: event.id, conversation: target.conversation, detail: `${run.id}:${run.status}`, who });
     // Registered after the turn row, so whichever event arrives first finds it; a run already settled is delivered now.
@@ -962,6 +993,11 @@ export class ChannelDO extends DurableObject<Env> {
 
   private async handleAction(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, who: Who): Promise<void> {
     const ctx = await this.ctxFor(cfg);
+    const stop = /^stop:([A-Za-z0-9_-]{1,100})$/.exec(event.action?.value ?? "");
+    if (stop) {
+      await this.handleStop(cfg, adapter, event, who, stop[1]!, ctx);
+      return;
+    }
     const match = /^inp:([A-Za-z0-9_]+):(y|n|o\d{1,2})$/.exec(event.action?.value ?? "");
     if (!match) {
       this.log("action", "ignored", { eventId: event.id, detail: "unknown_action", who });
@@ -990,6 +1026,34 @@ export class ChannelDO extends DurableObject<Env> {
     await this.ack(cfg, adapter, event, "Got it.", ctx);
     if (await this.answerInput(cfg, inputId!, body, event, row.target_key, who) === "closed") {
       this.enqueue(row.target_key, null, { op: "send", part: { type: "text", markdown: "This request is no longer open." } });
+    }
+  }
+
+  /**
+   * A Stop press: cancels the run the same way as POST /v2/agents/:id/runs/:runId/cancel. Whoever may answer the
+   * run's questions may stop it: the person who asked, the owner, an approver.
+   */
+  private async handleStop(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, who: Who, runId: string, ctx: Ctx): Promise<void> {
+    const turn = this.readTurn(runId);
+    if (!turn || turn.status === "done") {
+      this.log("action", "ignored", { eventId: event.id, detail: "run_not_active", who });
+      await this.ack(cfg, adapter, event, "This has already finished.", ctx);
+      return;
+    }
+    if (!mayAnswer(cfg.access, { asker: turn.asker, kind: "question" }, event.sender)) {
+      this.log("action", "denied", { eventId: event.id, detail: "stop:not_asker_or_approver", who });
+      await this.ack(cfg, adapter, event, "Only the person who asked, the owner or an approver can stop this.", ctx);
+      return;
+    }
+    const label = who.sender?.name ?? event.sender.name ?? event.sender.handle ?? event.sender.id;
+    this.sql().exec("UPDATE turns SET stopped_by = ?2 WHERE run_id = ?1", runId, label.slice(0, 200));
+    await this.ack(cfg, adapter, event, "Stopping…", ctx);
+    try {
+      await getAgentStub(this.env, turn.agent_id).cancelRun(runId);
+      this.log("turn", "stop_requested", { eventId: event.id, detail: runId, who });
+    } catch (error) {
+      // Finished meanwhile (run_changed): its own event ends the turn.
+      this.log("turn", "stop_failed", { eventId: event.id, detail: `${runId}:${extractApiError(error)?.code ?? (error as Error).message}`, who });
     }
   }
 
@@ -1060,6 +1124,8 @@ export class ChannelDO extends DurableObject<Env> {
       return;
     }
     const adapter = getAdapter(cfg.adapter!);
+    // Whatever happened, the agent has answered: the receipt reaction is done.
+    this.clearAck(cfg, adapter, turn);
     if (message.type === "input_required" && message.input) {
       const input = message.input;
       const prompt = input.prompt ?? {};
@@ -1098,6 +1164,8 @@ export class ChannelDO extends DurableObject<Env> {
     this.sql().exec("UPDATE pending_inputs SET state = 'closed' WHERE run_id = ?1 AND state = 'pending'", message.runId);
     if (message.type === "completed") {
       await this.finishTurn(cfg, adapter, turn, message.text ?? "");
+      // Behind the reply, in the same queue: the Stop control goes once the answer is there.
+      if (turn.stop_ref !== null) this.enqueue(turn.target_key, message.runId, { op: "delete", stopOf: message.runId });
       this.log("turn", "completed", { detail: message.runId });
       return;
     }
@@ -1105,8 +1173,22 @@ export class ChannelDO extends DurableObject<Env> {
     if (message.type === "failed") {
       const code = message.error?.code ?? "run_failed";
       this.enqueue(turn.target_key, message.runId, { op: "send", part: { type: "text", markdown: `Sorry, the agent couldn't finish this (${code}).` } });
+      if (turn.stop_ref !== null) this.enqueue(turn.target_key, message.runId, { op: "delete", stopOf: message.runId });
       this.log("turn", "failed", { detail: `${message.runId}:${code}` });
     } else {
+      // Nothing more is coming: close an open stream, drop the status line, and say it stopped.
+      if (turn.stream_ref && turn.stream_mode === "native") {
+        this.enqueue(turn.target_key, message.runId, { op: "stream_end", ref: turn.stream_ref, text: "", streamLen: turn.stream_len });
+      }
+      if (turn.stop_ref !== null) {
+        const stopped = turn.stopped_by ? `Stopped by ${turn.stopped_by}.` : "Stopped.";
+        this.enqueue(turn.target_key, message.runId, { op: "edit", stopOf: message.runId, part: { type: "text", markdown: stopped } });
+      }
+      const thread = this.readThread(turn.target_key);
+      if (thread && adapter.typing && !turn.stream_ref) {
+        const ctx = await this.ctxFor(cfg);
+        await adapter.typing(ctx, this.threadTarget(thread), "").catch(() => {});
+      }
       this.log("turn", "cancelled", { detail: message.runId });
     }
   }
@@ -1162,7 +1244,7 @@ export class ChannelDO extends DurableObject<Env> {
     const ctx = await this.ctxFor(cfg);
     if (message.status && adapter.typing && !message.text) {
       await adapter.typing(ctx, target, message.status).catch(() => {});
-      this.sql().exec("UPDATE turns SET last_edit_at = ?2 WHERE run_id = ?1", turn.run_id, now);
+      this.sql().exec("UPDATE turns SET last_edit_at = ?2, status_text = ?3, typing_at = ?2 WHERE run_id = ?1", turn.run_id, now, message.status.slice(0, 100));
       return;
     }
     const text = message.text;
@@ -1179,6 +1261,8 @@ export class ChannelDO extends DurableObject<Env> {
             turn.run_id, startedMode, startedRef, text.length, now,
           );
           this.log("stream", "started", { detail: startedMode });
+          // The reply has started: the receipt reaction has done its job.
+          this.clearAck(cfg, adapter, turn);
         } else {
           this.sql().exec("UPDATE turns SET stream_len = ?2, last_edit_at = ?3, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, text.length, now);
         }
@@ -1219,6 +1303,75 @@ export class ChannelDO extends DurableObject<Env> {
     return { conversation: thread.conversation, ...(thread.thread ? { thread: thread.thread } : {}), meta: JSON.parse(thread.meta_json) as Record<string, string> };
   }
 
+  // ---- Receipt reaction and Stop control ----
+
+  /** Puts the receipt reaction on the message that starts a run, without waiting for it. Returns the message ref. */
+  private startAck(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, target: Target): string | null {
+    if (!adapter.react || !event.messageRef || this.kvGet("reactions_off")) return null;
+    this.reactLater(cfg, adapter, target, event.messageRef, true);
+    return event.messageRef;
+  }
+
+  /** Takes the receipt reaction off once, when the reply starts or the run ends. */
+  private clearAck(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, turn: TurnRow): void {
+    if (!turn.ack_ref) return;
+    this.sql().exec("UPDATE turns SET ack_ref = NULL WHERE run_id = ?1", turn.run_id);
+    const thread = this.readThread(turn.target_key);
+    if (thread) this.reactLater(cfg, adapter, this.threadTarget(thread), turn.ack_ref, false);
+    turn.ack_ref = null;
+  }
+
+  /** Reactions in flight, by message: a removal waits for its add so the two never cross. */
+  private reactions = new Map<string, Promise<void>>();
+
+  private reactLater(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, target: Target, messageRef: string, on: boolean): void {
+    const before = this.reactions.get(messageRef) ?? Promise.resolve();
+    const next = before.then(async () => {
+      if (this.kvGet("reactions_off")) return;
+      await adapter.react!(await this.ctxFor(cfg), target, messageRef, ACK_EMOJI, on);
+    }).catch(error => {
+      if (isSendError(error) && error.code === "missing_scope") {
+        // The app was set up without the scope: stop asking until the channel is reconfigured.
+        if (!this.kvGet("reactions_off")) {
+          this.kvSet("reactions_off", "missing_scope");
+          this.log("reaction", "disabled", { conversation: target.conversation, detail: "missing_scope" });
+        }
+        return;
+      }
+      this.log("reaction", "failed", { conversation: target.conversation, detail: (error as Error)?.message ?? "error" });
+    }).finally(() => {
+      if (this.reactions.get(messageRef) === next) this.reactions.delete(messageRef);
+    });
+    this.reactions.set(messageRef, next);
+    this.ctx.waitUntil(next);
+  }
+
+  private stopControlFor(adapter: ChannelAdapter): boolean {
+    const capabilities = adapter.manifest.capabilities;
+    return Boolean(capabilities.stopControl && capabilities.buttons && adapter.delete && adapter.edit);
+  }
+
+  /** Runs working past STOP_CONTROL_AFTER_MS get a small message with a Stop button, removed when they end. */
+  private postStopControls(): void {
+    const cfg = this.cfg ?? this.readConfig();
+    if (!cfg?.adapter || cfg.adapter === "http" || cfg.status !== "active") return;
+    if (!this.stopControlFor(getAdapter(cfg.adapter))) return;
+    const now = Date.now();
+    const due = this.sql().exec<{ run_id: string; target_key: string }>(
+      "SELECT run_id, target_key FROM turns WHERE status = 'running' AND stop_ref IS NULL AND started_at <= ?1 AND started_at > ?2 LIMIT 20",
+      now - STOP_CONTROL_AFTER_MS, now - TURN_STALE_MS,
+    ).toArray();
+    for (const { run_id, target_key } of due) {
+      this.sql().exec("UPDATE turns SET stop_ref = '' WHERE run_id = ?1", run_id);
+      this.enqueue(target_key, run_id, {
+        op: "send",
+        part: { type: "card", card: { text: "Working on it…", actions: [{ id: "stop", label: "Stop", value: `stop:${run_id}`, style: "danger" }] } },
+        recordFor: { stopFor: run_id },
+      });
+      this.log("turn", "stop_control", { detail: run_id });
+    }
+  }
+
   // ---- Typing ----
 
   private async typingNow(cfg: ChannelRuntimeConfig, runId: string): Promise<void> {
@@ -1228,7 +1381,7 @@ export class ChannelDO extends DurableObject<Env> {
     const thread = turn ? this.readThread(turn.target_key) : null;
     if (!turn || !thread) return;
     try {
-      await adapter.typing(await this.ctxFor(cfg), this.threadTarget(thread));
+      await adapter.typing(await this.ctxFor(cfg), this.threadTarget(thread), turn.status_text ?? undefined);
     } catch (error) {
       this.log("typing", "failed", { detail: (error as Error).message });
     }
@@ -1410,7 +1563,19 @@ export class ChannelDO extends DurableObject<Env> {
     const ctx = await this.ctxFor(cfg);
     try {
       let result: SendResult | null = null;
-      if (body.op === "send") {
+      if (body.stopOf) {
+        // The Stop control posted just ahead of this op; none (never posted, or its send failed): nothing to change.
+        const ref = this.readTurn(body.stopOf)?.stop_ref;
+        if (!ref) {
+          sql.exec("UPDATE outbox SET state = 'sent', attempts = attempts + 1 WHERE id = ?1", row.id);
+          return;
+        }
+        body.ref = ref;
+      }
+      if (body.op === "delete") {
+        if (!adapter.delete) throw Object.assign(new Error("adapter cannot delete"), { permanent: true });
+        await adapter.delete(ctx, target, body.ref!);
+      } else if (body.op === "send") {
         result = await adapter.send(ctx, target, await this.resolvePart(body.part));
       } else if (body.op === "edit") {
         if (!adapter.edit) throw Object.assign(new Error("adapter cannot edit"), { permanent: true });
@@ -1429,7 +1594,10 @@ export class ChannelDO extends DurableObject<Env> {
       if (body.recordFor?.inputId && result) {
         sql.exec("UPDATE pending_inputs SET message_ref = ?2 WHERE input_id = ?1", body.recordFor.inputId, result.ref);
       }
-      this.log("outbound", "sent", { conversation: target.conversation, detail: `${body.op}:${body.part?.type ?? "stream"}` });
+      if (body.recordFor?.stopFor && result) {
+        sql.exec("UPDATE turns SET stop_ref = ?2 WHERE run_id = ?1", body.recordFor.stopFor, result.ref);
+      }
+      this.log("outbound", "sent", { conversation: target.conversation, detail: `${body.op}:${body.part?.type ?? (body.op === "delete" ? "message" : "stream")}` });
     } catch (error) {
       const attempts = row.attempts + 1;
       const send = isSendError(error) ? error : null;
