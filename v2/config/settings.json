@@ -1499,7 +1499,7 @@
       "note": "Operator tenant whose webhooks get abuse alerts",
       "production": {
         "api": {
-          "pending": "missing: no alert is delivered anywhere; make required once the ops alert tenant exists",
+          "pending": "missing: no alert is delivered anywhere; the tenant exists (aws:camelrun/v2/production/ops-alerts), make required once its receiver webhook is subscribed and the var is set",
           "owner": "Vercantez",
           "since": "2026-12-01",
           "source": "dashboard"
@@ -2601,10 +2601,9 @@
       "note": "Cloudflare API token (Account Analytics: Read) for the analytics alerts; unset, they do not run",
       "production": {
         "api": {
-          "pending": "missing: analytics spike alerts are off until it is set",
-          "owner": "Vercantez",
-          "since": "2026-12-01",
-          "source": "aws:camel-bots/CF_ANALYTICS_API_TOKEN"
+          "required": true,
+          "source": "aws:camelrun/v2/production/worker#CF_ANALYTICS_API_TOKEN",
+          "note": "set on 2026-12-09: account-owned token 'camelrun-v2-prod analytics alerts', Account Analytics Read only"
         }
       }
     },

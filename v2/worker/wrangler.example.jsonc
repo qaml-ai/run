@@ -35,6 +35,9 @@
     "OPS_INTERNAL_DOMAINS": "",
     // Sign-up: invite-only until you open it (open | oauth_only | invite).
     "SIGNUP_MODE": "invite",
+    // Sign-ups per IP (IPv6 /64) and per ASN in a rolling hour (docs/SIGNUP_ABUSE.md). Raise them for launch traffic.
+    "SIGNUP_IP_LIMIT": "3",
+    "SIGNUP_ASN_LIMIT": "200",
     // Console Google/GitHub sign-in must carry the provider's proof. Set the ingress's GOOGLE_CLIENT_ID (Google sign-in)
     // and GITHUB_CLIENT_ID + GITHUB_CLIENT_SECRET (GitHub sign-in) on this Worker too.
     "CONSOLE_OAUTH_PROOF": "required",
