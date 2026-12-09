@@ -743,6 +743,7 @@ export interface WorkflowRunResult<TResult = unknown> {
   workflowId?: string; scope?: string; status?: "running" | "completed" | "failed" | (string & {});
   result?: TResult; output?: TResult; logs?: string[]; stepsExecuted?: number; cachedSteps?: number;
   error?: { code: string; message: string } | null; startedAt?: number; endedAt?: number | null;
+  resumeCount?: number; resumedAt?: number | null;
   /** @deprecated never set by the runtime; read `workflowId`. */
   id?: string;
   [key: string]: unknown;

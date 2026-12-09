@@ -473,6 +473,10 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     if (existing[0]) {
       releaseUnusedPreacquiredHint(t, cfg.tenantId, hints);
       if (wait) {
+        const rec = materializeRunRecord(t, existing[0].id);
+        if (rec.status === "running" && !t.activeRunId) {
+          t.ctx.waitUntil(t.ensurePiEngine().ensureStarted().catch(() => {}));
+        }
         return waitForRunSettlement(t, existing[0].id);
       }
       return materializeRunRecord(t, existing[0].id);

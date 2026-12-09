@@ -90,7 +90,7 @@ import { awaitWithRenderDeadline, normalizeSvgRasterInput, recordSvgRenderUsage,
 import type { TenantDO } from "../tenant-do.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import type { ToolApproval } from "../tool-identity.ts";
-import { ApiError } from "../types.ts";
+import { ApiError, extractApiError } from "../types.ts";
 import { combineWebTools } from "../lib/web-tool-policy.ts";
 import { ChildRunSettled, DelegateSlotAvailable } from "./park-signals.ts";
 import type {
@@ -2369,13 +2369,34 @@ export function createCamelRunDelegateExtension(
   };
 
   /**
+   * Deterministic child handle, key, and run idempotency key for workflow `wf.tool(...)` steps
+   * (`callId` = `wftool_<hash>`). Lets a resumed workflow reattach to a child run started before a restart
+   * instead of creating a second child agent or second run.
+   */
+  const workflowStepDelegateIds = (
+    parentKey: string,
+    explicitKey: string | undefined,
+    callId: string,
+  ): { handleId: string; childKey: string; idempotencyKey: string; autoKey: boolean } | null => {
+    if (!callId.startsWith("wftool_")) return null;
+    const suffix = callId.slice("wftool_".length, "wftool_".length + 12);
+    const explicit = explicitKey?.trim();
+    return {
+      handleId: `sub_${suffix}`,
+      childKey: explicit || `${parentKey}__sub_${suffix}`,
+      idempotencyKey: `wf:${callId}`,
+      autoKey: !explicit,
+    };
+  };
+
+  /**
    * Create (or find) the child agent and start its run. `park` is set for `delegate`: the run starts through
    * `startDelegatedRun`, which makes the child tell the parent task when the run settles.
    */
   const startChild = async (
     args: DelegateArgs,
     park?: { plan: DelegatePlan; taskId: number },
-    ids?: { handleId: string; childKey: string } | null,
+    ids?: { handleId: string; childKey: string; idempotencyKey?: string; autoKey?: boolean } | null,
   ) => {
     const { env } = options;
     const config = requireConfig();
@@ -2391,10 +2412,39 @@ export function createCamelRunDelegateExtension(
     if (existingTarget) {
       const knownChild =
         options.getChildAgent?.(existingTarget.id) ?? options.getChildAgent?.(childKey) ?? null;
-      if (existingTarget.id === config.id || !knownChild || knownChild.childAgentId !== existingTarget.id) {
+      const isOwnedAutoWorkflowChild = ids?.autoKey === true && childKey.startsWith(`${config.key}__sub_`);
+      if (
+        existingTarget.id === config.id ||
+        (!knownChild && !isOwnedAutoWorkflowChild) ||
+        (knownChild && knownChild.childAgentId !== existingTarget.id)
+      ) {
         throw new Error(
           `Cannot delegate to key '${childKey}': an unrelated agent with this key already exists`,
         );
+      }
+      if (!park && ids?.idempotencyKey) {
+        const handleId = ids.handleId;
+        const parentRunId = options.getRunId?.() ?? "";
+        try {
+          const existingRun = await getAgentStub(env, existingTarget.id).getRun(ids.idempotencyKey, true);
+          recordChildResult(
+            { id: handleId, childAgentId: existingTarget.id, childAgentKey: childKey },
+            existingRun,
+            existingRun.status === "completed" ? "completed" : "running",
+          );
+          recordChildSpend(existingRun, isTerminalChildStatus(existingRun.status));
+          return {
+            handleId,
+            childAgentId: existingTarget.id,
+            childKey,
+            runRecord: existingRun,
+            parentRunId,
+            branch: existingTarget.branch || config.branch,
+            repoId: existingTarget.repoId ?? config.repoId,
+          };
+        } catch (err) {
+          if (extractApiError(err)?.code !== "run_not_found") throw err;
+        }
       }
     }
 
@@ -2476,7 +2526,7 @@ export function createCamelRunDelegateExtension(
     });
 
     const parentRunId = options.getRunId?.() ?? "";
-    if (park) {
+    if (park || ids?.idempotencyKey) {
       // Recorded before the run starts: the child's notification is only accepted for an agent in this table,
       // and a rerun after a crash finds the child it already made.
       recordChildResult(
@@ -2487,10 +2537,11 @@ export function createCamelRunDelegateExtension(
     }
 
     const childStub = getAgentStub(env, childAgent.id);
+    const stepIdempotencyKey = park ? park.plan.idempotencyKey : ids?.idempotencyKey;
     const startBody = {
       prompt: args.prompt,
       wait: false,
-      ...(park ? { idempotencyKey: park.plan.idempotencyKey } : {}),
+      ...(stepIdempotencyKey ? { idempotencyKey: stepIdempotencyKey } : {}),
       ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
     };
     const runRecord = park
@@ -2527,7 +2578,8 @@ export function createCamelRunDelegateExtension(
     if (options.onDelegate) {
       return options.onDelegate({ synchronous, ...args });
     }
-    const started = await startChild(args, undefined, rosterIds(args, callId || randomId("call", 6)));
+    const wfIds = workflowStepDelegateIds(requireConfig().key, args.key, callId);
+    const started = await startChild(args, undefined, wfIds ?? rosterIds(args, callId || randomId("call", 6)));
     recordChildResult(
       { id: started.handleId, childAgentId: started.childAgentId, childAgentKey: started.childKey },
       started.runRecord,
@@ -2668,13 +2720,14 @@ export function createCamelRunDelegateExtension(
       const wasAlreadyStarted = Boolean(started);
       let deadline = 0;
       if (!started) {
+        const wfIds = workflowStepDelegateIds(config.key, args.key, api.callId);
         const ids = rosterIds(args, api.callId);
         const plan = await api.memo<DelegatePlan>(
           "delegate.plan",
           {
-            handleId: ids?.handleId ?? randomId("sub", 6),
-            childKey: ids?.childKey ?? resolveChildKey(config.key, args.key),
-            idempotencyKey: `delegate:${randomId("idem", 8)}`,
+            handleId: wfIds?.handleId ?? ids?.handleId ?? randomId("sub", 6),
+            childKey: wfIds?.childKey ?? ids?.childKey ?? resolveChildKey(config.key, args.key),
+            idempotencyKey: wfIds?.idempotencyKey ?? `delegate:${randomId("idem", 8)}`,
             deadline: api.now() + parkTimeouts.delegate,
           },
           context,
@@ -2809,7 +2862,7 @@ export function createCamelRunDelegateExtension(
       },
       { open: true },
     ),
-    async execute(args) {
+    async execute(args, api) {
       const child = requireChild(args.childId, "messaged");
       if (child.status === "archived") {
         throw new Error(`Child agent '${args.childId}' is archived and cannot receive messages`);
@@ -2827,6 +2880,7 @@ export function createCamelRunDelegateExtension(
         prompt: args.prompt,
         whileRunning,
         wait: Boolean(args.wait ?? false),
+        ...(api.callId.startsWith("wftool_") ? { idempotencyKey: `wf:${api.callId}` } : {}),
         ...(childSpendLimit !== undefined && whileRunning !== "steer"
           ? { spendLimitUsd: childSpendLimit }
           : {}),
