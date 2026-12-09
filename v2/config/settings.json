@@ -1526,10 +1526,10 @@
       "note": "GitHub OAuth app for console sign-in",
       "production": {
         "api": {
-          "pending": "missing: needed before CONSOLE_OAUTH_PROOF=required (security review R2): GitHub proofs must be tokens of this app; same value as the ingress",
-          "owner": "Vercantez",
-          "since": "2026-12-08",
-          "source": "same-as:ingress"
+          "required": true,
+          "source": "same-as:ingress",
+          "deployedAs": "secret",
+          "note": "public (OAuth redirects carry it); production holds it as a secret, the same value as the ingress (set 2026-12-09 for the console OAuth proof, security review R2)"
         },
         "ingress": {
           "required": true,
@@ -1579,10 +1579,10 @@
       "note": "Google OAuth client for console sign-in; on the API Worker, the audience a console sign-in's ID token proof must name (same value)",
       "production": {
         "api": {
-          "pending": "missing: needed before CONSOLE_OAUTH_PROOF=required (security review R2); same value as the ingress",
-          "owner": "Vercantez",
-          "since": "2026-12-08",
-          "source": "same-as:ingress"
+          "required": true,
+          "source": "same-as:ingress",
+          "deployedAs": "secret",
+          "note": "public (OAuth redirects carry it); production holds it as a secret, the same value as the ingress (set 2026-12-09: the audience console sign-in ID token proofs must name, security review R2)"
         },
         "ingress": {
           "required": true,
