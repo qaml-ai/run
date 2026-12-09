@@ -349,6 +349,7 @@ export const API_ERROR_CODES = {
   request_too_large: { status: 413 },
   run_changed: { status: 409 },
   run_not_found: { status: 404 },
+  runaway_output: { status: 502 },
   sandbox_policy_unconfirmed: { status: 503, retryable: true },
   sandbox_update_pending: { status: 503, retryable: true },
   services_unsupported: { status: 501 },

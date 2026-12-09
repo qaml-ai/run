@@ -8,6 +8,8 @@ import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
 import { addModelUsage, assertPlatformModelPriced, resolveTenantByokProvider, streamPiModel, wasReasoningRetried, owePendingModelCost, assertModelCostResolved } from "./pi/models.ts";
+import { gradeAnswer } from "./pi/output-grader.ts";
+import { flattenMessagesForStructuredOutput, structuredOutputFinalizationMessage } from "./pi/structured-output.ts";
 import { logSettlementFailure, settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
@@ -276,6 +278,49 @@ export async function executeStatelessRun(
 
       if (stepCalls.length === 0) {
         if (body.outputSchema) {
+          // When tools were in play, `response_format` was withheld to prevent tool suppression; if the model's
+          // yielded answer does not yet satisfy `outputSchema`, run one final tools-free turn with `response_format`.
+          if (toolSchemas.length > 0 && gradeAnswer(finalText, body.outputSchema).status === "invalid") {
+            const finalMessages: PiAiMessage[] = [
+              ...flattenMessagesForStructuredOutput(messages),
+              {
+                role: "user",
+                content: structuredOutputFinalizationMessage(
+                  body.outputSchema,
+                  gradeAnswer(finalText, body.outputSchema).errors,
+                ),
+                timestamp: Date.now(),
+              },
+            ];
+            let finalizedText = "";
+            for await (const chunk of streamPiModel({
+              env,
+              tenantId,
+              model,
+              instructions: effectiveInstructions,
+              messages: finalMessages,
+              outputSchema: body.outputSchema,
+              signal,
+              prefetchedCredentials,
+              runId,
+              billingMode: isByok ? "byok" : "platform",
+            })) {
+              if (chunk.type === "text_delta") {
+                finalizedText += chunk.delta;
+              } else if (chunk.type === "done" || chunk.type === "metered") {
+                responseCount += 1;
+                const cacheRead = chunk.cacheReadTokens ?? 0;
+                addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead, 0, chunk.costUsd);
+                if ((chunk.costPending || chunk.costUnknown) && !isByok) {
+                  pendingCosts.push({ model: `${chunk.message.provider}/${chunk.message.model}`, generationId: chunk.costPending?.generationId ?? null });
+                }
+                if (cacheRead) onCacheRead?.(cacheRead);
+                if (chunk.type === "metered") continue;
+                if (wasReasoningRetried(chunk.message)) usage.reasoningRetries = (usage.reasoningRetries ?? 0) + 1;
+              }
+            }
+            if (finalizedText) finalText = finalizedText;
+          }
           try {
             structuredOutput = JSON.parse(finalText.trim());
             if (confirmUsage && (!structuredOutput || typeof structuredOutput !== "object" || Array.isArray(structuredOutput))) {

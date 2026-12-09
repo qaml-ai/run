@@ -1,9 +1,8 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message, TranscriptContext } from "@earendil-works/pi-ai";
 import { defineExtension, GenerationTask, hook, type EntryRecord, type Extension, type UserInput } from "@earendil-works/pi-durable";
-import { OUTCOME_MARKER } from "./outcome-grader.ts";
 import { CORRECTION_MARKER, countCorrections, type DescendingEntryReader } from "./output-grader.ts";
-import { LENGTH_CONTINUATION_MARKER } from "./run-input-markers.ts";
+import { LENGTH_CONTINUATION_MARKER, OUTCOME_MARKER, STRUCTURED_OUTPUT_MARKER } from "./run-input-markers.ts";
 
 /**
  * Output limit guard: a model response that stopped at its output token limit (`max_tokens`, pi-ai's `length`) with no
@@ -80,7 +79,7 @@ export function maxOutputTokensError(): { code: string; message: string } {
 
 /** Continuations already spent in the current run; grader inputs between them do not end the run's scan. */
 export function countLengthContinuations(read: DescendingEntryReader): Promise<number> {
-  return countCorrections(read, undefined, LENGTH_CONTINUATION_MARKER, [CORRECTION_MARKER, OUTCOME_MARKER]);
+  return countCorrections(read, undefined, LENGTH_CONTINUATION_MARKER, [CORRECTION_MARKER, OUTCOME_MARKER, STRUCTURED_OUTPUT_MARKER]);
 }
 
 const REASONING_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;

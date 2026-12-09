@@ -9,6 +9,7 @@ import { logSettlementFailure } from "../settlement.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type RunErrorShape, type RunUsage, type ToolCallSummary } from "../types.ts";
 import { maxOutputTokensError } from "./length-guard.ts";
+import { isRunawayOutputError, runawayOutputError } from "./runaway-guard.ts";
 import { buildOutputGrade, normalizeOutputSchemaRetries, countCorrections, parseStructuredAnswer, type OutputGrade } from "./output-grader.ts";
 import { readRunOutcome } from "./run-outcome.ts";
 import { ackRunReport, peekRunReport } from "./run-report-outbox.ts";
@@ -859,6 +860,9 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
                 const detail = result.status !== "done" ? result.detail : undefined;
                 // The provider's own message (scrubbed, truncated), not just the reason.
                 if (code === "model_error") {
+                  if (isRunawayOutputError(detail)) {
+                    return runawayOutputError(detail!);
+                  }
                   const modelError = modelErrorFromProvider(detail);
                   // An explicit "off" the provider refuses is the caller's setting, not retried at another level.
                   if (modelError.providerError === "reasoning_required" && cfg.thinkingLevel === "off") {

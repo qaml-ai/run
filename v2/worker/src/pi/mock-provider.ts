@@ -13,7 +13,7 @@ import {
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { randomId } from "../crypto.ts";
 import { estimateTokens } from "../types.ts";
-import { LENGTH_CONTINUATION_MARKER } from "./run-input-markers.ts";
+import { LENGTH_CONTINUATION_MARKER, STRUCTURED_OUTPUT_MARKER } from "./run-input-markers.ts";
 
 interface ParsedMockDirective {
   parallel: boolean;
@@ -439,7 +439,7 @@ function buildMockAssistantMessage(
   // continuations camelRun appends are not the prompt, so the count spans them.
   let promptIdx = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]!.role === "user" && !userTextAt(i).startsWith(LENGTH_CONTINUATION_MARKER)) {
+    if (messages[i]!.role === "user" && !userTextAt(i).startsWith(LENGTH_CONTINUATION_MARKER) && !userTextAt(i).startsWith(STRUCTURED_OUTPUT_MARKER)) {
       promptIdx = i;
       break;
     }

@@ -104,6 +104,8 @@ import { assertMockModelAllowed, isProductionRuntime } from "../lib/runtime-env.
 import { readStoredPiImage } from "./image-storage.ts";
 import { createMockProvider } from "./mock-provider.ts";
 import { continuationReasoning, withoutContinuedLengthStops } from "./length-guard.ts";
+import { isRunawayOutputError, maxTurnOutputTokens, RunawayOutputGuard, runawayOutputError } from "./runaway-guard.ts";
+import { payloadHasTools, stripToolsForStructuredOutput } from "./structured-output.ts";
 
 function tenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
@@ -1292,8 +1294,19 @@ export function wrapStreamsWithOverrides(
           let finalMsg: AssistantMessage | undefined;
           let failedResponseEvent: unknown;
           const callerStreamEvent = attemptOptions?.onProviderStreamEvent;
+          const callerSignal = attemptOptions?.signal;
+          const turnAbort = new AbortController();
+          const onCallerAbort = () => turnAbort.abort(callerSignal?.reason);
+          if (callerSignal) {
+            if (callerSignal.aborted) turnAbort.abort(callerSignal.reason);
+            else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+          }
+          const runawayGuard = new RunawayOutputGuard({
+            maxOutputTokens: maxTurnOutputTokens(attemptModel.maxTokens, attemptOptions?.maxTokens),
+          });
           const observedOptions = {
             ...(attemptOptions ?? {}),
+            signal: turnAbort.signal,
             onProviderStreamEvent: async (data: unknown, eventModel: Model<Api>) => {
               if ((data as { type?: unknown } | null)?.type === "response.failed") failedResponseEvent = data;
               await callerStreamEvent?.(data, eventModel);
@@ -1317,6 +1330,49 @@ export function wrapStreamsWithOverrides(
               if (ev.type === "done") {
                 done = ev;
                 finalMsg = ev.message;
+                break;
+              }
+              const trip = runawayGuard.observe(ev);
+              if (trip) {
+                turnAbort.abort(new Error(trip.message));
+                void inner.result().catch(() => {});
+                const partial = "partial" in ev ? ev.partial : undefined;
+                const baseUsage = partial?.usage ?? {
+                  input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                };
+                const estOut = Math.max(baseUsage.output ?? 0, trip.estimatedOutputTokens);
+                const usage: Usage = {
+                  ...baseUsage,
+                  output: estOut,
+                  totalTokens:
+                    (baseUsage.input ?? 0) + estOut + (baseUsage.cacheRead ?? 0) + (baseUsage.cacheWrite ?? 0),
+                };
+                console.warn(JSON.stringify({
+                  event: "runaway_output_stopped",
+                  tenantId: imageStorage.tenantId,
+                  model: `${model.provider}/${model.id}`,
+                  kind: trip.kind,
+                  channel: trip.channel,
+                  estimatedOutputTokens: estOut,
+                  maxOutputTokens: trip.maxOutputTokens,
+                  ...(trip.repetition ? { repetition: trip.repetition } : {}),
+                }));
+                failure = {
+                  type: "error",
+                  reason: "error",
+                  error: {
+                    role: "assistant",
+                    content: partial?.content ?? [],
+                    api: model.api,
+                    provider: model.provider,
+                    model: model.id,
+                    usage,
+                    stopReason: "error",
+                    errorMessage: trip.message,
+                    timestamp: Date.now(),
+                  },
+                };
                 break;
               }
               if (
@@ -1362,6 +1418,8 @@ export function wrapStreamsWithOverrides(
             }
           } catch (err) {
             failure = errorEvent(err);
+          } finally {
+            callerSignal?.removeEventListener("abort", onCallerAbort);
           }
 
           if (failure && failedResponseEvent !== undefined && failure.error.errorMessage?.includes(NO_ERROR_DETAILS)) {
@@ -1487,15 +1545,18 @@ export function wrapStreamsWithOverrides(
 
   // A response the length guard continued (thinking only, stopped at max_tokens) is never sent upstream again: it holds
   // nothing usable, up to max_tokens of input, and replayed under the continuation it was refused (length-guard.ts).
-  const withoutLengthStops = (context: TranscriptContext): TranscriptContext => {
+  // A structured-output finalization/correction turn drops tools and flattens tool history so providers accept the
+  // tools-free request with `response_format` attached (structured-output.ts).
+  const prepareContext = (context: TranscriptContext): TranscriptContext => {
     const messages = withoutContinuedLengthStops(context.messages);
-    return messages === context.messages ? context : ({ ...context, messages: [...messages] } as TranscriptContext);
+    const cleaned = messages === context.messages ? context : ({ ...context, messages: [...messages] } as TranscriptContext);
+    return stripToolsForStructuredOutput(cleaned);
   };
 
   return {
-    stream: (model, context, options) => runWithPoisonedImageRetry("stream", model, withoutLengthStops(context), options),
+    stream: (model, context, options) => runWithPoisonedImageRetry("stream", model, prepareContext(context), options),
     streamSimple: (model, rawContext, options) => {
-      const context = withoutLengthStops(rawContext);
+      const context = prepareContext(rawContext);
       // A request answering an output limit continuation thinks less, to leave room under max_tokens (length-guard.ts).
       const reasoning = continuationReasoning(context.messages, options?.reasoning);
       return runWithPoisonedImageRetry(
@@ -1936,9 +1997,11 @@ export function createProviderRequestHook(
       }
     };
 
-    // 1. Structured output schema injection
+    // 1. Structured output schema injection (omitted while tools are in play so providers do not suppress tool calls;
+    //    when tools are active and the yielded answer does not yet satisfy the schema, a final tools-free turn runs
+    //    with structured output attached — see structured-output.ts and output-grader.ts).
     const outputSchema = options?.getOutputSchema?.();
-    if (outputSchema && typeof outputSchema === "object") {
+    if (outputSchema && typeof outputSchema === "object" && !payloadHasTools(next)) {
       ensureClone();
       if (
         model.api === "azure-openai-responses" ||
@@ -1968,17 +2031,25 @@ export function createProviderRequestHook(
           },
         };
       } else if (model.api === "google-generative-ai") {
-        const existingConfig =
-          next.generationConfig &&
-          typeof next.generationConfig === "object" &&
-          !Array.isArray(next.generationConfig)
-            ? (next.generationConfig as Record<string, unknown>)
-            : {};
-        next.generationConfig = {
-          ...existingConfig,
-          responseMimeType: "application/json",
-          responseSchema: outputSchema,
-        };
+        if (next.config && typeof next.config === "object" && !Array.isArray(next.config)) {
+          next.config = {
+            ...(next.config as Record<string, unknown>),
+            responseMimeType: "application/json",
+            responseSchema: outputSchema,
+          };
+        } else {
+          const existingConfig =
+            next.generationConfig &&
+            typeof next.generationConfig === "object" &&
+            !Array.isArray(next.generationConfig)
+              ? (next.generationConfig as Record<string, unknown>)
+              : {};
+          next.generationConfig = {
+            ...existingConfig,
+            responseMimeType: "application/json",
+            responseSchema: outputSchema,
+          };
+        }
       }
     }
 
@@ -2099,6 +2170,10 @@ function hasReportedUsage(message: AssistantMessage | undefined): message is Ass
 
 /** A failed model call as the HTTP error `/v2/runs` and `/v2/decisions` return: the provider's scrubbed message. */
 function modelApiError(raw: string | undefined): ApiError {
+  if (isRunawayOutputError(raw)) {
+    const err = runawayOutputError(raw!);
+    return new ApiError(502, err.code, err.message);
+  }
   const shape = modelErrorFromProvider(raw);
   return new ApiError(502, shape.code, shape.message, shape.providerError ? { providerError: shape.providerError } : undefined);
 }
