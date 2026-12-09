@@ -559,4 +559,183 @@ describe("Native /v2/swarms API and builtins: ['swarm'] leader tools", () => {
     const afterDel = await api("GET", `/v2/swarms/${secretSwarm.body.id}`);
     assert.equal(afterDel.status, 404);
   });
+
+  it("resolves swarm leader tools cleanly in codemode at N=100 with all structured outputs inline in 1 turn (no throw, no fallback fetches)", async () => {
+    const workerSchema = {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        buggy: { type: "boolean" },
+        reason: { type: "string" },
+      },
+      required: ["id", "buggy", "reason"],
+      additionalProperties: false,
+    };
+
+    await api("PUT", "/v2/definitions/cm-reviewer", {
+      model: "mock/default",
+      builtins: [],
+      spendLimitUsd: 0.05,
+    });
+    await api("PUT", "/v2/agents/cm-swarm-leader", {
+      model: "mock/default",
+      builtins: ["swarm", "codemode", "files"],
+      spendLimitUsd: 2.0,
+    });
+
+    // 100 structured items matching P2 N=100 (~150-byte JSON each = ~15 KB of outputs).
+    const items = Array.from({ length: 100 }, (_, i) => {
+      const id = `fn_${String(i).padStart(3, "0")}`;
+      const buggy = i % 3 === 0;
+      const ans = JSON.stringify({
+        id,
+        buggy,
+        reason: buggy
+          ? `Off-by-one bug in loop boundary for ${id}: upper bound skips final element in sequence.`
+          : `Implementation of ${id} matches docstring specification with correct bounds and return value.`,
+      });
+      return `[JSON:${ans}] Review ${id}`;
+    });
+
+    // 1. Single codemode call: tools.map_agents resolves directly to an object (never throws) with all 100 .output values inline.
+    const script = [
+      `const items = ${JSON.stringify(items)};`,
+      `const res = await tools.map_agents({`,
+      `  target: { definition: "cm-reviewer" },`,
+      `  items,`,
+      `  concurrency: 50,`,
+      `  outputSchema: ${JSON.stringify(workerSchema)},`,
+      `});`,
+      `if (typeof res !== "object" || res === null) throw new Error("expected object, got " + typeof res);`,
+      `const missing = res.results.filter((r) => !r.output || typeof r.output.buggy !== "boolean").length;`,
+      `const buggyCount = res.results.filter((r) => r.output && r.output.buggy === true).length;`,
+      `const cleanCount = res.results.filter((r) => r.output && r.output.buggy === false).length;`,
+      `return JSON.stringify({`,
+      `  swarmId: res.swarmId,`,
+      `  total: res.results.length,`,
+      `  missing,`,
+      `  buggyCount,`,
+      `  cleanCount,`,
+      `  compacted: Boolean(res.compacted),`,
+      `  omitted: res.omittedResults ?? 0,`,
+      `});`,
+    ].join("\n");
+
+    const escapedCallArgs = JSON.stringify({ code: script }).replaceAll("[JSON:", "\\u005bJSON:");
+    const cmRun = await api<{
+      id: string;
+      status: string;
+      text: string;
+      toolCalls: Array<{ id: string; name: string; ok: boolean }>;
+    }>("POST", "/v2/agents/cm-swarm-leader/runs", {
+      prompt: `Run swarm in codemode [CALL:codemode ${escapedCallArgs}]`,
+      wait: true,
+    });
+    assert.equal(cmRun.status, 200, JSON.stringify(cmRun.body));
+    assert.equal(cmRun.body.status, "completed");
+    assert.equal(cmRun.body.toolCalls.length, 1, `expected 1 codemode turn, got ${JSON.stringify(cmRun.body.toolCalls)}`);
+    assert.equal(cmRun.body.toolCalls[0]!.name, "codemode");
+    assert.equal(
+      cmRun.body.toolCalls[0]!.ok,
+      true,
+      `codemode tools.map_agents must succeed without throwing; text=${cmRun.body.text.slice(0, 600)}`,
+    );
+
+    const hist = await api<{
+      messages: Array<{
+        role: string;
+        content: { text?: string; isError?: boolean; nestedCalls?: Array<{ name: string; isError?: boolean }> };
+      }>;
+    }>("GET", "/v2/agents/cm-swarm-leader/history?limit=20");
+    const toolMsg = hist.body.messages.findLast((m) => m.role === "tool" || m.role === "toolResult");
+    assert.ok(toolMsg, "expected codemode tool result in history");
+    assert.notEqual(toolMsg!.content.isError, true, `codemode result failed: ${toolMsg!.content.text?.slice(0, 600)}`);
+    const nested = toolMsg!.content.nestedCalls ?? [];
+    assert.equal(nested.filter((n) => n.name === "map_agents").length, 1);
+    assert.equal(nested.filter((n) => n.name === "get_swarm_result").length, 0, "no fallback get_swarm_result calls should be needed");
+
+    const outMatch = /\{"swarmId":"swm_[a-f0-9]+".*\}/.exec(toolMsg!.content.text ?? "");
+    assert.ok(outMatch, `expected JSON summary in codemode output: ${(toolMsg!.content.text ?? "").slice(0, 600)}`);
+    const summary = JSON.parse(outMatch![0]) as {
+      swarmId: string;
+      total: number;
+      missing: number;
+      buggyCount: number;
+      cleanCount: number;
+      compacted: boolean;
+      omitted: number;
+    };
+    assert.equal(summary.total, 100);
+    assert.equal(summary.missing, 0, "all 100 items must include structured .output directly in map_agents");
+    assert.equal(summary.buggyCount, 34);
+    assert.equal(summary.cleanCount, 66);
+    assert.equal(summary.compacted, false);
+    assert.equal(summary.omitted, 0);
+
+    // 2. tools.get_swarm_result (single item + paginated with numeric cursor & limit=100) and tools.run_agents resolve cleanly in codemode.
+    const followScript = [
+      `const one = await tools.get_swarm_result({ swarmId: ${JSON.stringify(summary.swarmId)}, index: 7 });`,
+      `const page = await tools.get_swarm_result({ swarmId: ${JSON.stringify(summary.swarmId)}, cursor: 0, limit: 100 });`,
+      `const hetero = await tools.run_agents({ tasks: [{ target: { definition: "cm-reviewer" }, prompt: "hi-a" }, { target: { definition: "cm-reviewer" }, prompt: "hi-b" }], concurrency: 2 });`,
+      `return JSON.stringify({ oneIdx: one.index, oneId: one.output && one.output.id, pageCount: page.items.length, nextCursor: page.nextCursor, heteroCount: hetero.results.length });`,
+    ].join("\n");
+    const followRun = await api<{
+      status: string;
+      text: string;
+      toolCalls: Array<{ name: string; ok: boolean }>;
+    }>("POST", "/v2/agents/cm-swarm-leader/runs", {
+      prompt: `Verify get_swarm_result and run_agents [CALL:codemode ${JSON.stringify({ code: followScript })}]`,
+      wait: true,
+    });
+    assert.equal(followRun.status, 200, JSON.stringify(followRun.body));
+    assert.equal(followRun.body.toolCalls[0]?.ok, true, `follow-up codemode failed: ${followRun.body.text.slice(0, 600)}`);
+    const followHist = await api<{
+      messages: Array<{ role: string; content: { text?: string; isError?: boolean } }>;
+    }>("GET", "/v2/agents/cm-swarm-leader/history?limit=10");
+    const followTool = followHist.body.messages.findLast((m) => m.role === "tool" || m.role === "toolResult");
+    const followJson = JSON.parse(/\{"oneIdx":.*\}/.exec(followTool!.content.text ?? "")?.[0] ?? "{}") as {
+      oneIdx: number;
+      oneId: string;
+      pageCount: number;
+      nextCursor: string | null;
+      heteroCount: number;
+    };
+    assert.equal(followJson.oneIdx, 7);
+    assert.equal(followJson.oneId, "fn_007");
+    assert.equal(followJson.pageCount, 100);
+    assert.equal(followJson.nextCursor, null);
+    assert.equal(followJson.heteroCount, 2);
+
+    // 3. Direct map_agents at N=100 structured outputs stays <= 24,000 chars AND preserves all 100 .output objects.
+    await api("PUT", "/v2/agents/direct-swarm-leader-100", {
+      model: "mock/default",
+      builtins: ["swarm"],
+      spendLimitUsd: 2.0,
+    });
+    const directArgs = JSON.stringify({
+      target: { definition: "cm-reviewer" },
+      items,
+      concurrency: 50,
+      outputSchema: workerSchema,
+    }).replaceAll("[JSON:", "\\u005bJSON:");
+    const directRun = await api<{ status: string }>("POST", "/v2/agents/direct-swarm-leader-100/runs", {
+      prompt: `Direct fan-out [CALL:map_agents ${directArgs}]`,
+      wait: true,
+    });
+    assert.equal(directRun.status, 200);
+    assert.equal(directRun.body.status, "completed");
+    const directHist = await api<{
+      messages: Array<{ role: string; content: { text?: string } }>;
+    }>("GET", "/v2/agents/direct-swarm-leader-100/history?limit=10");
+    const directTool = directHist.body.messages.findLast((m) => m.role === "tool" || m.role === "toolResult");
+    const directText = directTool?.content.text ?? "";
+    assert.ok(directText.length <= 24_000, `direct map_agents text must stay <= 24,000 chars, got ${directText.length}`);
+    const directParsed = JSON.parse(directText) as { results: Array<{ output?: { id?: string } }>; compacted?: boolean };
+    assert.equal(directParsed.results.length, 100);
+    assert.equal(
+      directParsed.results.filter((r) => Boolean(r.output?.id)).length,
+      100,
+      "direct map_agents at N=100 must keep all 100 structured .output objects by stripping ephemeral metadata first",
+    );
+  });
 });

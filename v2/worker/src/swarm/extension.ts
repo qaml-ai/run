@@ -21,7 +21,7 @@ import {
   type ToolExecutionResult,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
-import { arr, bool, num, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import { arr, bool, nullable, num, obj, opt, str, union, unknown } from "@earendil-works/pi-schema";
 import { getAgentStub } from "../agent/shared.ts";
 import { randomId } from "../crypto.ts";
 import { apiError } from "../lib/error-codes.ts";
@@ -34,6 +34,8 @@ import {
   SWARM_LEADER_MAX_ITEMS,
   SWARM_MAX_CONCURRENCY,
   SWARM_TOOL_MAX_RESPONSE_CHARS,
+  SWARM_TOOL_MAX_STRUCTURED_CHARS,
+  SWARM_TOOL_STRUCTURED_SUMMARY_MAX_CHARS,
   SWARM_TOOL_SUMMARY_MAX_CHARS,
   swarmDoName,
   truncateSummary,
@@ -56,96 +58,255 @@ export interface CamelRunSwarmExtensionOptions {
 interface CompactSwarmItem {
   index: number;
   status: string;
-  agentId: string | null;
-  runId: string | null;
+  agentId?: string | null;
+  runId?: string | null;
   output?: unknown;
   summary?: string;
   truncated?: boolean;
-  costUsd: number;
+  costUsd?: number;
   error?: { code: string; message: string };
 }
 
-function buildCompactSwarmPayload(
+const swarmErrorSchema = obj({
+  code: str(),
+  message: str(),
+});
+
+const swarmCountsSchema = obj({
+  total: num(),
+  pending: num(),
+  running: num(),
+  completed: num(),
+  failed: num(),
+  cancelled: num(),
+  skipped: num(),
+});
+
+const compactSwarmItemSchema = obj(
+  {
+    index: num(),
+    status: str(),
+    agentId: opt(nullable(str())),
+    runId: opt(nullable(str())),
+    output: opt(unknown()),
+    summary: opt(str()),
+    truncated: opt(bool()),
+    costUsd: opt(num()),
+    error: opt(swarmErrorSchema),
+  },
+  { open: true },
+);
+
+/** Shared `structuredOutputSchema` for `map_agents` and `run_agents`. */
+export const SWARM_BATCH_OUTPUT_SCHEMA = obj(
+  {
+    swarmId: str(),
+    status: str(),
+    counts: swarmCountsSchema,
+    costUsd: num(),
+    budgetExceeded: bool(),
+    results: arr(compactSwarmItemSchema),
+    compacted: opt(bool()),
+    omittedResults: opt(num()),
+    note: opt(str()),
+  },
+  { open: true },
+);
+
+const swarmItemRecordSchema = obj(
+  {
+    index: num(),
+    status: str(),
+    agentId: nullable(str()),
+    runId: nullable(str()),
+    text: nullable(str()),
+    output: opt(unknown()),
+    summary: nullable(str()),
+    costUsd: num(),
+    error: nullable(swarmErrorSchema),
+  },
+  { open: true },
+);
+
+const swarmPageOutputSchema = obj(
+  {
+    id: str(),
+    status: str(),
+    progress: swarmCountsSchema,
+    costUsd: num(),
+    budgetExceeded: bool(),
+    items: arr(swarmItemRecordSchema),
+    nextCursor: nullable(str()),
+  },
+  { open: true },
+);
+
+/** `structuredOutputSchema` for `get_swarm_result` (single item when `index` is set, or paginated page). */
+export const SWARM_GET_RESULT_OUTPUT_SCHEMA = union([swarmItemRecordSchema, swarmPageOutputSchema]);
+
+export function buildCompactSwarmPayload(
   detail: SwarmDetail,
   allItems: SwarmItemRecord[],
+  maxChars = SWARM_TOOL_MAX_RESPONSE_CHARS,
 ): Record<string, unknown> {
-  const formatItems = (summaryLimit: number, includeSummary: boolean, includeOutput: boolean): CompactSwarmItem[] =>
-    allItems.map((item) => {
+  const summaryDefault =
+    maxChars > SWARM_TOOL_MAX_RESPONSE_CHARS
+      ? SWARM_TOOL_STRUCTURED_SUMMARY_MAX_CHARS
+      : SWARM_TOOL_SUMMARY_MAX_CHARS;
+
+  const formatItems = (opts: {
+    summaryLimit: number;
+    includeSummary: boolean;
+    includeOutput: boolean;
+    includeMetadata: boolean;
+  }): { results: CompactSwarmItem[]; outputCompacted: boolean } => {
+    let outputCompacted = false;
+    const results = allItems.map((item) => {
+      const hasOutput = item.output !== null && item.output !== undefined;
       const entry: CompactSwarmItem = {
         index: item.index,
         status: item.status,
-        agentId: item.agentId,
-        runId: item.runId,
-        costUsd: item.costUsd,
+        ...(opts.includeMetadata
+          ? { agentId: item.agentId, runId: item.runId, costUsd: item.costUsd }
+          : {}),
       };
-      if (includeOutput && item.output !== null && item.output !== undefined) {
-        entry.output = item.output;
+      if (hasOutput) {
+        if (opts.includeOutput) {
+          entry.output = item.output;
+        } else {
+          entry.truncated = true;
+          outputCompacted = true;
+        }
       }
-      if (includeSummary && item.text) {
-        const { summary, truncated } = truncateSummary(item.text, summaryLimit);
-        entry.summary = summary;
-        if (truncated) entry.truncated = true;
-      } else if (!includeSummary && item.text) {
-        entry.truncated = true;
+      // Avoid duplicating `item.text` as `summary` when structured `output` is already included;
+      // for text-only workers (no structured output), include `summary` when allowed.
+      if (!hasOutput || !opts.includeOutput) {
+        if (opts.includeSummary && item.text) {
+          const { summary, truncated } = truncateSummary(item.text, opts.summaryLimit);
+          entry.summary = summary;
+          if (truncated) {
+            entry.truncated = true;
+            outputCompacted = true;
+          }
+        } else if (!opts.includeSummary && item.text && !hasOutput) {
+          entry.truncated = true;
+          outputCompacted = true;
+        }
       }
       if (item.error) {
         entry.error = item.error;
       }
       return entry;
     });
+    return { results, outputCompacted };
+  };
 
-  const wrap = (results: CompactSwarmItem[], compacted: boolean) => ({
+  const wrap = (results: CompactSwarmItem[], compacted: boolean, omittedResults?: number) => ({
     swarmId: detail.id,
     status: detail.status,
     counts: detail.progress,
     costUsd: detail.costUsd,
     budgetExceeded: detail.budgetExceeded,
     results,
-    ...(compacted
+    ...(compacted ? { compacted: true } : {}),
+    ...(omittedResults !== undefined ? { omittedResults } : {}),
+    ...(compacted || omittedResults !== undefined
       ? {
-          compacted: true,
-          note: "Outputs were compacted to fit tool context limits; call get_swarm_result({ swarmId, index }) for any item's full text/output.",
+          note: "Outputs were compacted to fit limits; call get_swarm_result({ swarmId, index }) or get_swarm_result({ swarmId, cursor, limit }) for full item outputs.",
         }
-      : {
-          note: "Call get_swarm_result({ swarmId, index }) to read the full output of any item.",
-        }),
+      : {}),
   });
 
-  // Step 1: full structured outputs + 400-char summaries.
-  let payload = wrap(formatItems(SWARM_TOOL_SUMMARY_MAX_CHARS, true, true), false);
-  if (JSON.stringify(payload).length <= SWARM_TOOL_MAX_RESPONSE_CHARS) return payload;
+  // Step 1: full structured outputs + summaries for text-only items + per-item metadata.
+  let formatted = formatItems({
+    summaryLimit: summaryDefault,
+    includeSummary: true,
+    includeOutput: true,
+    includeMetadata: true,
+  });
+  let payload = wrap(formatted.results, formatted.outputCompacted);
+  if (JSON.stringify(payload).length <= maxChars) return payload;
 
-  // Step 2: shorter 120-char summaries while keeping structured outputs.
-  payload = wrap(formatItems(120, true, true), true);
-  if (JSON.stringify(payload).length <= SWARM_TOOL_MAX_RESPONSE_CHARS) return payload;
+  // Step 2: shorter 120-char summaries for text-only items while keeping structured outputs + metadata.
+  formatted = formatItems({
+    summaryLimit: 120,
+    includeSummary: true,
+    includeOutput: true,
+    includeMetadata: true,
+  });
+  payload = wrap(formatted.results, formatted.outputCompacted);
+  if (JSON.stringify(payload).length <= maxChars) return payload;
 
-  // Step 3: drop text summaries, keep structured outputs + statuses.
-  payload = wrap(formatItems(0, false, true), true);
-  if (JSON.stringify(payload).length <= SWARM_TOOL_MAX_RESPONSE_CHARS) return payload;
+  // Step 3: drop text summaries, keep structured outputs + metadata.
+  formatted = formatItems({
+    summaryLimit: 0,
+    includeSummary: false,
+    includeOutput: true,
+    includeMetadata: true,
+  });
+  payload = wrap(formatted.results, formatted.outputCompacted);
+  if (JSON.stringify(payload).length <= maxChars) return payload;
 
-  // Step 4: drop inline structured outputs too so even 500+ large-output items never exceed 24 KiB.
-  payload = wrap(formatItems(0, false, false), true);
-  if (JSON.stringify(payload).length <= SWARM_TOOL_MAX_RESPONSE_CHARS) return payload;
+  // Step 4: drop ephemeral per-item metadata (agentId/runId/costUsd) before dropping structured outputs.
+  // For N=100 structured items (~150 B each), this saves ~10 KB and fits all 100 `.output` objects under 24 KB.
+  formatted = formatItems({
+    summaryLimit: 0,
+    includeSummary: false,
+    includeOutput: true,
+    includeMetadata: false,
+  });
+  payload = wrap(formatted.results, formatted.outputCompacted);
+  if (JSON.stringify(payload).length <= maxChars) return payload;
 
-  // Step 5: slice results list to fit strictly under the limit.
-  const minimal = formatItems(0, false, false);
+  // Step 5: drop inline structured outputs too so even 250 large-output items stay under maxChars.
+  formatted = formatItems({
+    summaryLimit: 0,
+    includeSummary: false,
+    includeOutput: false,
+    includeMetadata: false,
+  });
+  payload = wrap(formatted.results, true);
+  if (JSON.stringify(payload).length <= maxChars) return payload;
+
+  // Step 6: slice results list to fit strictly under the limit.
+  const minimal = formatted.results;
   const kept: CompactSwarmItem[] = [];
   for (const item of minimal) {
-    const candidate = wrap([...kept, item], true);
-    if (JSON.stringify(candidate).length > SWARM_TOOL_MAX_RESPONSE_CHARS - 256) break;
+    const candidate = wrap([...kept, item], true, minimal.length - (kept.length + 1));
+    if (JSON.stringify(candidate).length > maxChars - 128) break;
     kept.push(item);
   }
-  return {
-    ...wrap(kept, true),
-    omittedResults: minimal.length - kept.length,
-  };
+  return wrap(kept, true, minimal.length - kept.length);
 }
 
-function toToolResult(payload: unknown): ToolExecutionResult {
-  const json = JSON.parse(JSON.stringify(payload ?? null)) as JsonValue;
+/**
+ * Bound a paginated `SwarmDetail` page to `maxChars` by trimming trailing items and advancing `nextCursor`
+ * so the returned JSON is always valid and strictly bounded.
+ */
+function boundSwarmPage(detail: SwarmDetail, maxChars: number): SwarmDetail {
+  if (JSON.stringify(detail).length <= maxChars) return detail;
+  const kept: SwarmItemRecord[] = [];
+  for (let i = 0; i < detail.items.length; i++) {
+    const item = detail.items[i]!;
+    const nextCursor = i + 1 < detail.items.length ? String(detail.items[i + 1]!.index) : detail.nextCursor;
+    const candidate: SwarmDetail = { ...detail, items: [...kept, item], nextCursor };
+    if (kept.length > 0 && JSON.stringify(candidate).length > maxChars) {
+      return { ...detail, items: kept, nextCursor: String(item.index) };
+    }
+    kept.push(item);
+  }
+  return { ...detail, items: kept };
+}
+
+function toToolResult(modelPayload: unknown, structuredPayload: unknown = modelPayload): ToolExecutionResult {
+  const modelJson = JSON.parse(JSON.stringify(modelPayload ?? null)) as JsonValue;
+  const structuredJson =
+    structuredPayload === modelPayload
+      ? modelJson
+      : (JSON.parse(JSON.stringify(structuredPayload ?? null)) as JsonValue);
   return {
-    output: [{ type: "text", text: JSON.stringify(json) }],
-    structuredOutput: json,
+    output: [{ type: "text", text: JSON.stringify(modelJson) }],
+    structuredOutput: structuredJson,
   };
 }
 
@@ -269,8 +430,9 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
     }
 
     const allItems = await fetchAllSwarmItems(swarmStub, cfg.tenantId, detail);
-    const compact = buildCompactSwarmPayload(detail, allItems);
-    return toToolResult(compact);
+    const modelCompact = buildCompactSwarmPayload(detail, allItems, SWARM_TOOL_MAX_RESPONSE_CHARS);
+    const structuredCompact = buildCompactSwarmPayload(detail, allItems, SWARM_TOOL_MAX_STRUCTURED_CHARS);
+    return toToolResult(modelCompact, structuredCompact);
   };
 
   const mapAgentsParams = obj(
@@ -336,8 +498,12 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
     {
       swarmId: str({ description: "Swarm ID returned by map_agents or run_agents" }),
       index: opt(num({ description: "Specific 0-based item index to read in full" })),
-      cursor: opt(str({ description: "Pagination cursor (item index offset) when reading multiple items" })),
-      limit: opt(num({ description: "Page size (1-50, default 10) when index is omitted" })),
+      cursor: opt(
+        union([str(), num()], {
+          description: "Pagination cursor (0-based item index offset as string or number) when reading multiple items",
+        }),
+      ),
+      limit: opt(num({ description: `Page size (1-${SWARM_LEADER_MAX_ITEMS}, default 10) when index is omitted` })),
       status: opt(str({ description: "Optional item status filter: pending, running, completed, failed, cancelled, skipped" })),
     },
     { open: true },
@@ -346,8 +512,9 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
   const mapAgentsTool = defineTool({
     name: "map_agents",
     description:
-      "Fan out a task across many worker agents (existing agent, ephemeral `{ definition }`, or inline `{ config }`) with bounded concurrency and return compact gathered results. Full outputs are stored durably and readable via `get_swarm_result`.",
+      "Fan out a task across many worker agents (existing agent, `{ definition }`, or `{ config }`) with bounded concurrency. Returns gathered items in `results` (structured outputs inline in `results[i].output`; in codemode up to 256 KB inline). Call `get_swarm_result` only if `compacted` or `omittedResults` is set or full raw text is needed.",
     parameters: mapAgentsParams,
+    structuredOutputSchema: SWARM_BATCH_OUTPUT_SCHEMA,
     replay: "safe",
     async execute(args, api, context) {
       const items = args.items as Array<SwarmItemInput | string>;
@@ -375,8 +542,9 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
   const runAgentsTool = defineTool({
     name: "run_agents",
     description:
-      "Run a list of heterogeneous tasks across specialist agents or ephemeral definitions in parallel with bounded concurrency and return compact gathered results.",
+      "Run heterogeneous tasks across specialist agents or ephemeral definitions in parallel with bounded concurrency. Returns gathered items in `results` (structured outputs inline in `results[i].output`). Call `get_swarm_result` only if `compacted` or `omittedResults` is set.",
     parameters: runAgentsParams,
+    structuredOutputSchema: SWARM_BATCH_OUTPUT_SCHEMA,
     replay: "safe",
     async execute(args, api, context) {
       const tasks = args.tasks as SwarmItemInput[];
@@ -397,8 +565,9 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
   const getSwarmResultTool = defineTool({
     name: "get_swarm_result",
     description:
-      "Read the full durable result (text, structured output, usage, filesChanged, error) of a swarm item by `swarmId` and `index`, or paginate through swarm items.",
+      "Read the full durable result of a swarm item by `swarmId` and `index`, or paginate through swarm items (`cursor`, `limit`).",
     parameters: getSwarmResultParams,
+    structuredOutputSchema: SWARM_GET_RESULT_OUTPUT_SCHEMA,
     async execute(args) {
       const cfg = options.getConfig();
       const tenantStub = getTenantStub(options.env, cfg.tenantId);
@@ -411,15 +580,18 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
         const item = await swarmStub.getSwarmItem(cfg.tenantId, Math.floor(args.index));
         return toToolResult(item);
       }
-      const limit = Math.max(1, Math.min(50, Math.floor(args.limit ?? 10)));
+      const limit = Math.max(1, Math.min(SWARM_LEADER_MAX_ITEMS, Math.floor(args.limit ?? 10)));
       const detail = await swarmStub.getSwarm({
         tenantId: cfg.tenantId,
         includeItems: true,
         limit,
-        cursor: args.cursor,
+        cursor: args.cursor !== undefined ? String(args.cursor) : undefined,
         status: args.status,
       });
-      return toToolResult(detail);
+      return toToolResult(
+        boundSwarmPage(detail, SWARM_TOOL_MAX_RESPONSE_CHARS),
+        boundSwarmPage(detail, SWARM_TOOL_MAX_STRUCTURED_CHARS),
+      );
     },
   });
 

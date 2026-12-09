@@ -106,13 +106,17 @@ export const SWARM_PAGE_MAX_LIMIT = 500;
 export const SWARM_RUNAWAY_SPEND_FACTOR = 2;
 
 /**
- * Compact leader-tool output bounds (`map_agents` / `run_agents`):
- * A tool result shown to the model is capped at 32,000 characters; staying under 24,000 characters
- * (with per-item text summaries truncated to 400 characters and full outputs readable via `get_swarm_result`)
- * prevents a 30-100 worker fan-out from overflowing the leader's context window.
+ * Compact leader-tool output bounds (`map_agents` / `run_agents` / `get_swarm_result`):
+ * - Direct model `output` text stays under 24,000 characters (with text-only summaries truncated to
+ *   400 characters) so a 30–250 worker fan-out never overflows the leader's context window.
+ * - Programmatic `structuredOutput` (delivered directly to `codemode` QuickJS scripts and workflows,
+ *   never placed directly in the LLM prompt) uses a 256 KiB budget so N=100–250 structured outputs fit
+ *   in a single `map_agents` call without fallback `get_swarm_result` loops.
  */
 export const SWARM_TOOL_SUMMARY_MAX_CHARS = 400;
 export const SWARM_TOOL_MAX_RESPONSE_CHARS = 24_000;
+export const SWARM_TOOL_STRUCTURED_SUMMARY_MAX_CHARS = 2_000;
+export const SWARM_TOOL_MAX_STRUCTURED_CHARS = 256_000;
 
 // ---- Target & Worker Configuration ----
 
