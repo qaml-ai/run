@@ -136,7 +136,7 @@ test("operator credential management: Access door only, audited, never returns s
   assert.equal(asNewAgain.status, 200);
 
   // Audit: every call above that reached the tenant is in ops_audit with the operator identity and its reason.
-  const detail = await req(`/v2/admin/ops/account?tenantId=${tenant.tenantId}`, { headers: { "X-Ops-Viewer": "reader" } });
+  const detail = await req(`/v2/admin/ops/account?tenant=${tenant.tenantId}`, { headers: { "X-Ops-Viewer": "reader" } });
   assert.equal(detail.status, 200, await detail.clone().text());
   const detailText = await detail.text();
   assert.ok(!detailText.includes(mintedBody.token) && !detailText.includes(STORED_SECRET), "the audit holds no secret");
