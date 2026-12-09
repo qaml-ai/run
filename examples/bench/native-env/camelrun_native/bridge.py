@@ -427,7 +427,20 @@ def system_writes(cmd: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def idempotent_users(cmd: str) -> str:
+def base_home_mode(base: dict) -> str | None:
+    """The mode `useradd -m` gives a home in the base image, where it is not the sandbox's (Debian trixie: HOME_MODE
+    0700). Debian <= 12 set no HOME_MODE (UMASK 022: 0755; coq-block-bound runs /home/coq/.opam/.../coqc as another
+    uid), Ubuntu sets 0750 (each image's /etc/login.defs)."""
+    tag = (base.get("tag") or "").lower()
+    if base.get("family") == "ubuntu":
+        return "0750"
+    old_debian = r"bookworm|bullseye|buster|stretch" + (r"|12|11|10|9" if re.sub(r"^(docker\.io/)?(library/)?", "", base.get("image") or "") == "debian" else "")
+    if base.get("family") == "debian" and re.search(rf"(^|[-.])({old_debian})($|[-.])", tag):
+        return "0755"
+    return None
+
+
+def idempotent_users(cmd: str, home_mode: str | None = None) -> str:
     """`useradd ... NAME` / `groupadd ... NAME` -> skipped when NAME exists: the agent's and the verifier's images both
     add the user (coq-block-bound), and here they share one /etc/passwd."""
     def fix(m: re.Match) -> str:
@@ -436,6 +449,8 @@ def idempotent_users(cmd: str) -> str:
         check = "getent group" if tool == "groupadd" else "id -u"
         # the other image's user may hold the same id (rs-archive-clone: agent and verifier-runner, both uid 10001)
         anyid = re.sub(r"\s(?:--uid|-u|--gid|-g)[ =]\d+", "", " " + args).strip()
+        if tool == "useradd" and home_mode and re.search(r"(^|\s)(-m|--create-home)(\s|$)", args):
+            args, anyid = f"-K HOME_MODE={home_mode} {args}", f"-K HOME_MODE={home_mode} {anyid}"
         fallback = f" || {tool} {anyid}" if anyid != args else ""
         return f"{{ {check} {shlex.quote(name)} >/dev/null 2>&1 || {tool} {args}{fallback}; }}"
     return re.sub(r"\b(useradd|groupadd|adduser)((?:\s+[^\s;&|]+)+?)(?=\s*(?:&&|\|\||;|\||$))", fix, cmd)
@@ -1020,7 +1035,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
                 # need root, write a system tree (/usr/local/bin, /etc, /root), or read what such a step left
                 # there run after the build, as root, in order (`useradd` made idempotent for a second image).
                 deferred[v].update(writes)
-                cmd = idempotent_users(cmd)
+                cmd = idempotent_users(cmd, base_home_mode(first[v]["base"]))
                 if v and not touched and cmd in [b["command"] for b in plan.bootstrap] and not ENV_SENSITIVE.search(body):
                     # the agent's image ran the same step outside the task directories (coq-block-bound: both images
                     # build the same opam switch in /home/coq, 18 min; a second `opam switch create` fails, and a

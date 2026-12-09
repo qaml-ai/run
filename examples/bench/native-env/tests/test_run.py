@@ -268,6 +268,19 @@ class TestBuildVersusRuntime(unittest.TestCase):
         self.assertEqual(out, "{ id -u verifier-runner >/dev/null 2>&1 || useradd --system --uid 10001 --no-create-home verifier-runner"
                               " || useradd --system --no-create-home verifier-runner; }")
 
+    def test_useradd_home_mode_of_the_base_image(self):
+        bookworm = {"image": "debian", "tag": "bookworm-slim", "family": "debian"}
+        self.assertEqual(B.base_home_mode(bookworm), "0755")
+        self.assertEqual(B.base_home_mode({"image": "python", "tag": "3.12-slim-bookworm", "family": "debian"}), "0755")
+        self.assertEqual(B.base_home_mode({"image": "ubuntu", "tag": "24.04", "family": "ubuntu"}), "0750")
+        self.assertIsNone(B.base_home_mode({"image": "debian", "tag": "trixie-slim", "family": "debian"}))
+        self.assertIsNone(B.base_home_mode({"image": "python", "tag": "3.12-slim", "family": "debian"}))
+        self.assertEqual(B.base_home_mode({"image": "debian", "tag": "12-slim", "family": "debian"}), "0755")
+        out = B.idempotent_users("useradd -m -s /bin/bash coq && echo x", "0755")
+        self.assertTrue(out.startswith("{ id -u coq >/dev/null 2>&1 || useradd -K HOME_MODE=0755 -m -s /bin/bash coq; }"), out)
+        self.assertNotIn("HOME_MODE", B.idempotent_users("useradd --system svc", "0755"))
+        self.assertNotIn("HOME_MODE", B.idempotent_users("useradd -m coq"))
+
     def test_venv_on_base_python(self):
         self.assertEqual(B.venv_on("python3 -m venv /opt/biped-env", "3.12"), "uv venv --seed --python 3.12 /opt/biped-env")
         self.assertEqual(B.venv_on("python3 -m venv --without-pip /opt/v && x", "3.11"), "uv venv --python 3.11 /opt/v && x")
@@ -346,7 +359,7 @@ class TestPlanTaskWithFakeTranslator(unittest.TestCase):
                 plan = B.plan_task(t)
         boot = [s["command"] for s in plan.bootstrap]
         self.assertIn("mkdir -p /root/data && cp -a /workspace/.cr-sys/agent/root/data/p.yaml /root/data/p.yaml", boot)
-        self.assertIn("{ id -u coq >/dev/null 2>&1 || useradd -m coq; }", boot)
+        self.assertIn("{ id -u coq >/dev/null 2>&1 || useradd -K HOME_MODE=0750 -m coq; }", boot)   # ubuntu's home mode
         self.assertEqual(plan.sandbox["layout"]["workdir"], "/app")
         self.assertIn("echo x >> /etc/bash.bashrc", boot)
         self.assertIn("cat /root/data/p.yaml", boot)   # reads what a runtime step put there
