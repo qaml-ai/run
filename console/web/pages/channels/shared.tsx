@@ -423,6 +423,7 @@ export function credentialProblem(kind: string, field: CredentialField, input: s
   }
   if (value.startsWith("xapp-")) return "That's an app-level token (xapp-). Paste the bot token: it starts with xoxb-, under OAuth & Permissions.";
   if (value.startsWith("xoxp-")) return "That's a user token (xoxp-). Paste the bot token: it starts with xoxb-.";
+  if (value.startsWith("xoxe-")) return "That's a configuration/refresh token (xoxe-). Paste the bot token: it starts with xoxb-, under OAuth & Permissions.";
   if (!value.startsWith("xoxb-")) return SLACK_TOKEN_SHAPE;
   if (!SLACK_TOKEN.test(value)) return SLACK_TOKEN_CUT;
   return undefined;
@@ -440,6 +441,12 @@ export function credentialRefusal(kind: string, message: string): CredentialRefu
     return { field: "signingSecret", message: "That signing secret wasn't accepted. Copy it again from Basic Information › App Credentials." };
   }
   if (/does not look like/i.test(message)) return { field: "botToken", message: slack ? SLACK_TOKEN_SHAPE : TELEGRAM_TOKEN_SHAPE };
+  if (slack && /\bnot_allowed_token_type\b/i.test(message)) {
+    return { field: "botToken", message: "Slack rejected that token type. Paste the Bot User OAuth Token (starts with xoxb-) from OAuth & Permissions." };
+  }
+  if (slack && /\bmissing_scope\b/i.test(message)) {
+    return { field: "botToken", message: "That Slack token is missing required permissions. Reinstall the app under OAuth & Permissions and try again." };
+  }
   // The API wraps every failed check in "rejected the bot token (…)", a dropped connection or a busy platform too: only
   // an answer about the token itself means the token is wrong.
   const refusedToken = /invalid_auth|not_authed|account_inactive|token_revoked|token_expired|not_allowed_token_type|the bot token was rejected|HTTP 40[134]\b|did not name the bot|did not return a bot/i;

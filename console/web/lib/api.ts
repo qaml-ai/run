@@ -524,6 +524,16 @@ export interface ChannelLimits {
   proactivePerDay: number;
 }
 
+export interface ChannelSetupStatus {
+  manifestVersion?: number;
+  installedManifestVersion?: number;
+  requiredScopes?: string[];
+  grantedScopes?: string[];
+  missingScopes?: string[];
+  permissionsUnknown?: boolean;
+  manifestJson?: string;
+}
+
 export interface Channel {
   id: string;
   /** The stored kind: telegram, slack, email or http (legacy rows: slack, email or http with no `adapter`). */
@@ -546,6 +556,7 @@ export interface Channel {
   credentials?: Record<string, string>;
   webhookUrl: string;
   installUrl?: string;
+  setup?: ChannelSetupStatus;
   pairUrl?: string | null;
   pairingCode?: string;
   pairingExpiresAt?: number;

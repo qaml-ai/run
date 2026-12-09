@@ -31,12 +31,44 @@ const TRANSIENT = new Set(["ratelimited", "internal_error", "fatal_error", "serv
 const REVOKED = new Set(["invalid_auth", "account_inactive", "token_revoked", "token_expired", "not_authed"]);
 const TS = /^\d{1,12}\.\d{1,9}$/;
 
+/**
+ * Bump when `SLACK_BOT_SCOPES` or `SLACK_BOT_EVENTS` changes so existing BYO apps can detect reinstalls.
+ * Note for later PRs: optional scopes added here (such as `reactions:write`, `mpim:history`, `mpim:read`) must
+ * degrade gracefully on existing installations whose apps have not been reinstalled yet (e.g. skip reactions when
+ * `missing_scope` is returned, while showing the console reinstall banner).
+ */
+export const SLACK_MANIFEST_VERSION = 2;
+
 export const SLACK_BOT_SCOPES = [
-  "app_mentions:read", "chat:write", "im:history", "im:read", "im:write",
-  "channels:history", "groups:history", "files:read", "files:write", "assistant:write", "users:read",
-  "channels:read", "groups:read",
-];
-export const SLACK_BOT_EVENTS = ["app_mention", "message.im", "message.channels", "message.groups", "app_uninstalled", "tokens_revoked"];
+  "app_mentions:read",
+  "chat:write",
+  "im:history",
+  "im:read",
+  "im:write",
+  "mpim:history",
+  "mpim:read",
+  "channels:history",
+  "channels:read",
+  "groups:history",
+  "groups:read",
+  "files:read",
+  "files:write",
+  "reactions:write",
+  "assistant:write",
+  "users:read",
+] as const;
+
+export const SLACK_BOT_EVENTS = [
+  "app_mention",
+  "message.im",
+  "message.mpim",
+  "message.channels",
+  "message.groups",
+  "assistant_thread_started",
+  "assistant_thread_context_changed",
+  "app_uninstalled",
+  "tokens_revoked",
+] as const;
 
 export const SLACK_MANIFEST = {
   contract: CHANNEL_CONTRACT,
@@ -73,23 +105,47 @@ export const SLACK_MANIFEST = {
   access: ["owner", "allowlist", "workspace", "anyone"],
 } as const satisfies ChannelAdapter["manifest"];
 
-/** The "Create app from manifest" link, with the channel's inbound URL as both request URLs. */
-export function slackManifestUrl(inboundUrl: string, appName: string): string {
-  const manifest = {
+/** Parse Slack's `x-oauth-scopes` response header into a sorted, deduplicated list (undefined if absent). */
+export function parseSlackScopes(header: string | null | undefined): string[] | undefined {
+  if (header == null) return undefined;
+  return [...new Set(header.split(/[,\s]+/).map(s => s.trim()).filter(Boolean))].sort();
+}
+
+/** Required `SLACK_BOT_SCOPES` missing from `granted` (empty when `granted` is unknown/undefined). */
+export function missingSlackScopes(granted: readonly string[] | undefined): string[] {
+  if (granted === undefined) return [];
+  const have = new Set(granted);
+  return SLACK_BOT_SCOPES.filter(scope => !have.has(scope));
+}
+
+/**
+ * The Slack app manifest object for BYO setups.
+ *
+ * `features.assistant_view` is intentionally omitted: Slack deprecated `assistant_view` (removal Feb 2027) and
+ * restricts new apps to `features.agent_view`, and switching an app between them is irreversible (`invalid_manifest` if
+ * both are set). `assistant:write` and `assistant_thread_*` events remain included for thread status & compatibility.
+ */
+export function slackManifest(inboundUrl: string, appName: string) {
+  return {
     display_information: { name: appName.slice(0, 35) || "camelRun agent", description: "An agent on camelRun" },
     features: {
       bot_user: { display_name: appName.slice(0, 80) || "camelRun agent", always_online: true },
       app_home: { messages_tab_enabled: true, messages_tab_read_only_enabled: false },
     },
-    oauth_config: { scopes: { bot: SLACK_BOT_SCOPES } },
+    oauth_config: { scopes: { bot: [...SLACK_BOT_SCOPES] } },
     settings: {
-      event_subscriptions: { request_url: inboundUrl, bot_events: SLACK_BOT_EVENTS },
+      event_subscriptions: { request_url: inboundUrl, bot_events: [...SLACK_BOT_EVENTS] },
       interactivity: { is_enabled: true, request_url: inboundUrl },
       org_deploy_enabled: false,
       socket_mode_enabled: false,
       token_rotation_enabled: false,
     },
   };
+}
+
+/** The "Create app from manifest" link, with the channel's inbound URL as both request URLs. */
+export function slackManifestUrl(inboundUrl: string, appName: string): string {
+  const manifest = slackManifest(inboundUrl, appName);
   return `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(manifest))}`;
 }
 
@@ -97,7 +153,12 @@ function base(ctx: Ctx): string {
   return (ctx.apiBase ?? API).replace(/\/+$/, "");
 }
 
-async function call(ctx: Ctx, method: string, body: Record<string, unknown> | URLSearchParams = {}, signal?: AbortSignal): Promise<any> {
+async function callWithHeaders(
+  ctx: Ctx,
+  method: string,
+  body: Record<string, unknown> | URLSearchParams = {},
+  signal?: AbortSignal,
+): Promise<{ data: any; headers: Headers }> {
   const form = body instanceof URLSearchParams;
   let response: Response;
   try {
@@ -115,7 +176,7 @@ async function call(ctx: Ctx, method: string, body: Record<string, unknown> | UR
     throw new SendError(`Slack ${method} failed: ${(error as Error)?.name ?? "network error"}`, { permanent: false, uncertain: true });
   }
   const answer = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string; [key: string]: unknown };
-  if (response.ok && answer.ok) return answer;
+  if (response.ok && answer.ok) return { data: answer, headers: response.headers };
   const error = answer.error ?? (response.status === 429 ? "ratelimited" : `HTTP ${response.status}`);
   if (REVOKED.has(error)) throw new CredentialRevokedError(`Slack ${method}: ${error}`);
   const retryAfter = Number(response.headers.get("retry-after"));
@@ -124,6 +185,10 @@ async function call(ctx: Ctx, method: string, body: Record<string, unknown> | UR
     ...(retryAfter > 0 ? { retryAfterMs: retryAfter * 1000 } : {}),
     code: error,
   });
+}
+
+async function call(ctx: Ctx, method: string, body: Record<string, unknown> | URLSearchParams = {}, signal?: AbortSignal): Promise<any> {
+  return (await callWithHeaders(ctx, method, body, signal)).data;
 }
 
 function where(to: Target): { channel: string; thread_ts?: string } {
@@ -239,14 +304,17 @@ export const slackAdapter: ChannelAdapter = {
 
   async connect(ctx) {
     let me: any;
+    let headers: Headers;
     try {
-      me = await call(ctx, "auth.test");
+      ({ data: me, headers } = await callWithHeaders(ctx, "auth.test"));
     } catch (error) {
       throw new SendError(`Slack rejected the bot token (${(error as Error).message})`, { permanent: true, code: "invalid_credentials" });
     }
     if (typeof me.user_id !== "string") {
       throw new SendError("Slack auth.test did not name the bot user; use a bot token (xoxb-…)", { permanent: true, code: "invalid_credentials" });
     }
+    const granted = parseSlackScopes(headers.get("x-oauth-scopes"));
+    const missing = missingSlackScopes(granted);
     // The event URL is the app's own setting (from the manifest link): there is nothing to register.
     return {
       account: {
@@ -255,6 +323,9 @@ export const slackAdapter: ChannelAdapter = {
         ...(typeof me.team_id === "string" ? { teamId: me.team_id, workspace: me.team_id } : {}),
         ...(typeof me.team === "string" ? { team: me.team } : {}),
         ...(typeof me.bot_id === "string" ? { botId: me.bot_id } : {}),
+        manifestVersion: String(SLACK_MANIFEST_VERSION),
+        ...(granted !== undefined ? { grantedScopes: granted.join(",") } : {}),
+        ...(granted !== undefined && missing.length > 0 ? { missingScopes: missing.join(",") } : {}),
       },
     };
   },
@@ -402,6 +473,23 @@ export const slackAdapter: ChannelAdapter = {
 
   installLink(webhookUrl, channelName) {
     return slackManifestUrl(webhookUrl, channelName);
+  },
+
+  setupStatus({ webhookUrl, channelName, account, status }) {
+    const manifestJson = JSON.stringify(slackManifest(webhookUrl, channelName), null, 2);
+    const granted = account.grantedScopes !== undefined ? parseSlackScopes(account.grantedScopes) : undefined;
+    const missingScopes = missingSlackScopes(granted);
+    const parsedVersion = account.manifestVersion !== undefined ? Number(account.manifestVersion) : Number.NaN;
+    const installedManifestVersion = Number.isInteger(parsedVersion) && parsedVersion > 0 ? parsedVersion : undefined;
+    return {
+      manifestVersion: SLACK_MANIFEST_VERSION,
+      ...(installedManifestVersion !== undefined ? { installedManifestVersion } : {}),
+      requiredScopes: [...SLACK_BOT_SCOPES],
+      ...(granted !== undefined ? { grantedScopes: granted } : {}),
+      missingScopes,
+      ...(status === "active" && granted === undefined ? { permissionsUnknown: true } : {}),
+      manifestJson,
+    };
   },
 };
 

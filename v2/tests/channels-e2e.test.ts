@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
+import { SLACK_BOT_SCOPES, SLACK_MANIFEST_VERSION } from "../worker/src/channels/adapters/slack.ts";
 
 /**
  * Channels end to end in workerd: Telegram, Slack and email inbound → ChannelDO → agent → reply, against stub
@@ -27,6 +28,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
   let draftCalls = 0;
   let messageId = 100;
   let slackTs = 1700000100;
+  let slackAuthScopes: string = SLACK_BOT_SCOPES.join(",");
 
   const readBody = async (req: IncomingMessage) => {
     const chunks: Buffer[] = [];
@@ -107,7 +109,13 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       if (req.headers.authorization !== `Bearer ${SLACK_TOKEN}`) return send(res, 200, { ok: false, error: "invalid_auth" });
       calls.push({ path: `slack:${method}`, method: req.method ?? "", body, at: Date.now() });
       switch (method) {
-        case "auth.test": return send(res, 200, { ok: true, user_id: "UBOT", user: "camel", team_id: "T1", team: "Acme", bot_id: "B1" });
+        case "auth.test":
+          return send(
+            res,
+            200,
+            { ok: true, user_id: "UBOT", user: "camel", team_id: "T1", team: "Acme", bot_id: "B1" },
+            { "x-oauth-scopes": slackAuthScopes },
+          );
         case "chat.postMessage": case "chat.startStream": return send(res, 200, { ok: true, ts: `${++slackTs}.000100`, channel: body.channel });
         default: return send(res, 200, { ok: true });
       }
@@ -521,15 +529,29 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
   await t.test("slack: a manifest link first, the handshake before credentials, then paste and pair", async () => {
     sl = await json(await request("/v2/channels", "POST", { kind: "slack", definition: "asker", name: "Support", access: { mode: "owner" } }, auth), 201);
     assert.equal(sl.status, "pending_credentials");
+    assert.equal(sl.setup.manifestVersion, SLACK_MANIFEST_VERSION);
+    assert.equal(JSON.parse(sl.setup.manifestJson).display_information.name, "Support");
     const manifest = JSON.parse(new URL(sl.installUrl).searchParams.get("manifest_json")!);
     assert.equal(manifest.settings.event_subscriptions.request_url, sl.webhookUrl);
+    const pendingCheck = await json(await request(`/v2/channels/${sl.id}`, "PATCH", { check: true }, auth), 409);
+    assert.equal(pendingCheck.error.code, "channel_not_active");
     const challenge = await request(`/v2/channels/${sl.id}/inbound`, "POST", { type: "url_verification", challenge: "abc" });
     assert.deepEqual(await json(challenge), { challenge: "abc" });
     assert.equal((await slackEvent(sl.id, { type: "app_mention", channel: "C1", user: "U1", ts: "1.1", text: "<@UBOT> hi" })).status, 409);
+    slackAuthScopes = SLACK_BOT_SCOPES.filter(s => s !== "reactions:write").join(",");
     const patched = await json(await request(`/v2/channels/${sl.id}`, "PATCH", { credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET } }, auth));
     assert.equal(patched.status, "active");
     assert.equal(patched.account.teamId, "T1");
+    assert.deepEqual(patched.setup.missingScopes, ["reactions:write"]);
     assert.deepEqual(patched.credentials, { botToken: "xoxb-…ijkl", signingSecret: "…cdef" });
+
+    // Reinstall completes on Slack, and check: true refreshes granted scopes silently without logging config/updated.
+    slackAuthScopes = SLACK_BOT_SCOPES.join(",");
+    const configUpdatedBefore = (await events(sl.id)).events.filter((e: any) => e.type === "config" && e.outcome === "updated").length;
+    const checked = await json(await request(`/v2/channels/${sl.id}`, "PATCH", { check: true }, auth));
+    assert.deepEqual(checked.setup.missingScopes, []);
+    const configUpdatedAfter = (await events(sl.id)).events.filter((e: any) => e.type === "config" && e.outcome === "updated").length;
+    assert.equal(configUpdatedAfter, configUpdatedBefore, "check: true does not pollute the activity log");
     const unsigned = await request(`/v2/channels/${sl.id}/inbound`, "POST", { type: "event_callback", event: {} });
     assert.equal(unsigned.status, 401, "signed or nothing");
     await slackEvent(sl.id, { type: "message", channel_type: "im", channel: "D1", user: "U1", ts: "1700000001.000001", text: `pair ${patched.pairingCode}` });

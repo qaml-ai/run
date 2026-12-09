@@ -247,7 +247,7 @@ export class ChannelDO extends DurableObject<Env> {
    * TenantDO pushes the channel's configuration after create and every update. `clearOwner` is an explicit unpair:
    * the paired owner is dropped. The reply names the owner now stored, so the caller can confirm it.
    */
-  async configure(cfg: ChannelRuntimeConfig, options: { clearOwner?: boolean } = {}): Promise<{ ok: true; owner: string | null }> {
+  async configure(cfg: ChannelRuntimeConfig, options: { clearOwner?: boolean; silent?: boolean } = {}): Promise<{ ok: true; owner: string | null }> {
     // Header values in the agent config stay sealed in this object's storage (V2-L16); sealed ones are kept.
     cfg = { ...cfg, agentConfigJson: await sealConfigJson(this.env, cfg.tenantId, cfg.agentConfigJson) };
     const previous = this.cfg ?? this.readConfig();
@@ -260,7 +260,7 @@ export class ChannelDO extends DurableObject<Env> {
     this.kvSet("config", JSON.stringify(cfg));
     const changes = previous ? configChanges(previous, cfg) : undefined;
     if (previous && previous.access.owner !== cfg.access.owner) this.kvDelete("ownerName");
-    this.log("config", "updated", { detail: `status=${cfg.status}`, changes });
+    if (!options.silent) this.log("config", "updated", { detail: `status=${cfg.status}`, changes });
     const outbox = this.nextOutboxAt(cfg);
     if (outbox !== null) {
       const alarm = await this.ctx.storage.getAlarm();
@@ -425,6 +425,7 @@ export class ChannelDO extends DurableObject<Env> {
       throw new ApiError(401, "invalid_signature", "Channel request signature is invalid");
     }
     const { events, respond } = await adapter.parse(ctx, input.request);
+    if (respond && events.length === 0) this.log("handshake", "answered");
     const now = Date.now();
     const sql = this.sql();
     let recorded = 0;

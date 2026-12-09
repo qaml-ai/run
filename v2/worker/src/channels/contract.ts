@@ -192,6 +192,16 @@ export interface NativeStream {
   end(ctx: Ctx, to: Target, ref: Ref, update: { delta: string; full: string }): Promise<{ ref: Ref; sendFinal: boolean }>;
 }
 
+export interface ChannelSetupStatus {
+  manifestVersion?: number;
+  installedManifestVersion?: number;
+  requiredScopes?: string[];
+  grantedScopes?: string[];
+  missingScopes?: string[];
+  permissionsUnknown?: boolean;
+  manifestJson?: string;
+}
+
 export interface ChannelAdapter {
   manifest: AdapterManifest;
   /** Check credentials and register the webhook. Returns what to keep about the account (bot id, username, team). */
@@ -221,6 +231,8 @@ export interface ChannelAdapter {
   pairLink?(account: Record<string, string>, code: string): string | null;
   /** Where the user sets the platform up (Slack's "create app from manifest" link), given the channel's inbound URL. */
   installLink?(webhookUrl: string, channelName: string): string;
+  /** Inspect stored account metadata vs current manifest requirements (reinstall detection, manifest JSON). */
+  setupStatus?(input: { webhookUrl: string; channelName: string; account: Record<string, string>; status: string }): ChannelSetupStatus;
 }
 
 /**

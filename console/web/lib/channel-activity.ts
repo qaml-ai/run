@@ -342,6 +342,14 @@ export function slackChannelMessageSeen(events: ChannelEvent[]): boolean {
   ));
 }
 
+/** Whether Slack logged any inbound delivery (DM or channel) for this channel. */
+export function slackInboundSeen(events: ChannelEvent[]): boolean {
+  const outcomes = ["received", "context_note", "access_denied", "rate_limited", "run_started"];
+  return events.some(e =>
+    (e.type === "inbound" && outcomes.includes(e.outcome ?? "")) || (e.type === "turn" && e.outcome === "run_started"),
+  );
+}
+
 /** Whether Slack checked the app's request URL. */
 export function slackAppMade(events: ChannelEvent[]): boolean {
   return events.some(e => e.type === "handshake" && e.outcome === "answered");

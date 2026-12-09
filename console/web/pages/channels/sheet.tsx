@@ -22,7 +22,7 @@ import {
   CREDENTIAL_LABEL, howItWorks, CopyField, DoneLine, useTabVisible, readFlag, writeFlag, readNumber, writeNumber, copyLinkItem,
 } from "./shared";
 import { type HeldCode, heldCode, ownerWords, whoPairs, PairingPanel } from "./pairing";
-import { SlackChecklist } from "./slack";
+import { SlackChecklist, SlackConnectionActions, SlackReinstallBanner } from "./slack";
 import { ReconnectDialog } from "./dialogs";
 import { HttpSteps, SlackWebhookSteps, CantDoYet } from "./how-to";
 import { TestPanel, type EventsResponse, eventsPath, ActivityList } from "./activity";
@@ -176,6 +176,35 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
   // Slack's checklist ticks from the event log (re-read every 5 seconds while it shows) until people reach the app: a
   // message from a Slack channel, or any conversation besides the owner's pairing DM. Once seen, it's remembered here.
   const slackApp = channel.adapter === "slack" && !legacy && !disconnected(channel) && channel.status !== "disabled";
+  const activeSlack = channel.adapter === "slack" && !legacy && channel.status === "active";
+  const missingSlackScopes = activeSlack ? (channel.setup?.missingScopes ?? []) : [];
+  const autoCheckedId = useRef<string | undefined>(undefined);
+  const [autoCheckError, setAutoCheckError] = useState<string>();
+  const [autoCheckBusy, setAutoCheckBusy] = useState(false);
+  useEffect(() => {
+    if (!activeSlack || !channel.setup?.permissionsUnknown || autoCheckedId.current === channel.id) return;
+    autoCheckedId.current = channel.id;
+    let cancelled = false;
+    setAutoCheckBusy(true);
+    setAutoCheckError(undefined);
+    api<Channel>(channelPath(channel.id), { method: "PATCH", body: { check: true } }).then(
+      updated => {
+        if (cancelled) return;
+        setAutoCheckBusy(false);
+        setLocal(updated);
+        const code = heldCode(updated);
+        if (code) onPairing(code);
+        void res.reload().then(() => setLocal(undefined));
+        onChanged();
+      },
+      caught => {
+        if (cancelled) return;
+        setAutoCheckBusy(false);
+        setAutoCheckError((caught as Error).message);
+      },
+    );
+    return () => { cancelled = true; };
+  }, [activeSlack, channel.id, channel.setup?.permissionsUnknown]);
   const doneKey = `camelrun:slack-setup-done:${listed.id}`;
   const [slackDone, setSlackDone] = useState(() => readFlag(doneKey));
   const reached = !!summary && summary.conversations > (ownerNeeded(channel) && paired ? 1 : 0);
@@ -499,6 +528,12 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
           <dd className="min-w-0 truncate">{channel.account.team}</dd>
         </>
       )}
+      {channel.adapter === "slack" && channel.account?.username && (
+        <>
+          <dt className="text-muted-foreground">Bot user</dt>
+          <dd className="min-w-0 truncate font-mono text-xs/5">@{channel.account.username}</dd>
+        </>
+      )}
       {channel.adapter === "email" && address && (
         <>
           <dt className="text-muted-foreground">Replies come from</dt>
@@ -568,6 +603,51 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         <ErrorAlert error={showSlackChecklist ? slackEvents.error : undefined} title="Slack's progress didn't load" className="mb-0" />
         {alert}
         {just}
+        {autoCheckError && (
+          <Alert variant="destructive">
+            <AlertTriangle />
+            <AlertTitle>Slack connection check failed</AlertTitle>
+            <AlertDescription>{autoCheckError}</AlertDescription>
+            <AlertAction>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={autoCheckBusy}
+                onClick={() => {
+                  autoCheckedId.current = undefined;
+                  setAutoCheckBusy(true);
+                  setAutoCheckError(undefined);
+                  api<Channel>(channelPath(channel.id), { method: "PATCH", body: { check: true } }).then(
+                    updated => {
+                      setAutoCheckBusy(false);
+                      changed(updated);
+                    },
+                    caught => {
+                      setAutoCheckBusy(false);
+                      setAutoCheckError((caught as Error).message);
+                    },
+                  );
+                }}
+              >
+                {autoCheckBusy && <Loader2 data-icon="inline-start" className="animate-spin" />}Check connection
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setFixingKeys(true)}>Paste the keys again</Button>
+            </AlertAction>
+          </Alert>
+        )}
+        {missingSlackScopes.length > 0 && (
+          <SlackReinstallBanner
+            channel={channel}
+            missingScopes={missingSlackScopes}
+            onChecked={updated => {
+              if ((updated.setup?.missingScopes?.length ?? 0) === 0) {
+                setJustDone("Connection verified. All Slack permissions are granted.");
+              }
+              changed(updated);
+            }}
+            onFixKeys={() => setFixingKeys(true)}
+          />
+        )}
         {created?.copied && (
           <p className="text-muted-foreground text-[13px]/5 text-pretty">
             The agent's setup is saved as the definition <RefLink to={`definitions?edit=${encodeURIComponent(created.copied.slug)}`}>{created.copied.slug}</RefLink>; edit it to change how this channel answers.
@@ -607,6 +687,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         </div>
         <Disclosure title="Details" open={detailsChoice ?? detailsOpen.current.open} onOpenChange={setDetailsChoice} reveal>
           {details}
+          {activeSlack && <SlackConnectionActions channel={channel} onChecked={changed} />}
           {pairingInDetails && (
             <div className="grid gap-3 empty:hidden">
               {(live || repairing) && <p className="text-muted-foreground text-[13px]/5 text-pretty">{whoPairs(channel, repairing)}</p>}
