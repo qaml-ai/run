@@ -254,6 +254,11 @@ function resolveDir(base: string, p: string): string {
   return "/" + parts.join("/");
 }
 
+/** True when a COPY/ADD destination syntax names a directory (trailing `/`, `/`, `.`, `..`, `/.`, `/..`). */
+function isDirDest(dest: string): boolean {
+  return dest === "/" || dest.endsWith("/") || dest === "." || dest === ".." || dest.endsWith("/.") || dest.endsWith("/..");
+}
+
 export function translateDockerfile(text: string): DockerfileTranslation {
   const ins = parseDockerfile(text);
   const out: DockerfileTranslation = {
@@ -329,14 +334,17 @@ export function translateDockerfile(text: string): DockerfileTranslation {
           out.unsupported.push({ line, instruction: op, reason: "COPY --from: a file from another stage or image is not available" });
           break;
         }
-        if (rest.length < 2 || rest.some((r) => /^https?:\/\//.test(r)) || rest[0]!.startsWith("[")) {
+        const isJsonForm = rest.length > 0 && (rest[0] === "[" || rest[0]!.startsWith('["'));
+        if (rest.length < 2 || rest.some((r) => /^https?:\/\//.test(r)) || isJsonForm) {
           out.unsupported.push({ line, instruction: op, reason: rest.some((r) => /^https?:\/\//.test(r)) ? "ADD of a URL" : "COPY in JSON form or without a destination" });
           break;
         }
         const dest = expand(rest[rest.length - 1]!, vars);
-        const destAbs = resolveDir(out.workdir, dest) + (dest.endsWith("/") && dest !== "/" ? "/" : "");
+        const resolvedDest = resolveDir(out.workdir, dest);
+        const dirDest = isDirDest(dest);
+        const destAbs = resolvedDest + (dirDest && resolvedDest !== "/" ? "/" : "");
         out.copies.push({ line, op: op as "COPY" | "ADD", srcs: rest.slice(0, -1).map((s) => expand(s, vars)), dest, destAbs, workdir: out.workdir });
-        addDir(dest.endsWith("/") ? destAbs.replace(/\/$/, "") : destAbs.replace(/\/[^/]*$/, "") || "/");
+        addDir(dirDest ? destAbs.replace(/\/$/, "") || "/" : destAbs.replace(/\/[^/]*$/, "") || "/");
         break;
       }
       case "RUN": {
@@ -461,6 +469,253 @@ function underAny(p: string, dirs: readonly string[]): boolean {
   return dirs.some((d) => p === d || p.startsWith(d.endsWith("/") ? d : d + "/"));
 }
 
+type GlobToken =
+  | { kind: "star" }
+  | { kind: "any" }
+  | { kind: "lit"; ch: string }
+  | { kind: "class"; neg: boolean; chars: Set<string>; ranges: [number, number][] };
+
+type CompiledGlobPart = readonly GlobToken[] | "**";
+
+function hasGlobMeta(s: string): boolean {
+  return /[*?[]/.test(s);
+}
+
+/**
+ * Parses one path segment's Docker/fnmatch glob pattern (`*`, `?`, `[...]`, `\x` escapes; no `/` crossing).
+ * Returns `null` on malformed syntax (unclosed `[`, reversed range `[z-a]`, trailing `\`).
+ */
+function parseGlobSegment(pattern: string): GlobToken[] | null {
+  const tokens: GlobToken[] = [];
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i]!;
+    if (c === "*") {
+      if (tokens[tokens.length - 1]?.kind !== "star") tokens.push({ kind: "star" });
+    } else if (c === "?") {
+      tokens.push({ kind: "any" });
+    } else if (c === "\\") {
+      if (i + 1 >= pattern.length) return null;
+      tokens.push({ kind: "lit", ch: pattern[++i]! });
+    } else if (c === "[") {
+      let j = i + 1;
+      let neg = false;
+      if (j < pattern.length && (pattern[j] === "^" || pattern[j] === "!")) {
+        neg = true;
+        j++;
+      }
+      const chars = new Set<string>();
+      const ranges: [number, number][] = [];
+      let count = 0;
+      let closed = false;
+      while (j < pattern.length) {
+        if (pattern[j] === "]" && count > 0) {
+          closed = true;
+          break;
+        }
+        let lo = pattern[j]!;
+        if (lo === "\\") {
+          if (j + 1 >= pattern.length) return null;
+          lo = pattern[++j]!;
+        }
+        j++;
+        if (j + 1 < pattern.length && pattern[j] === "-" && pattern[j + 1] !== "]") {
+          j++;
+          let hi = pattern[j]!;
+          if (hi === "\\") {
+            if (j + 1 >= pattern.length) return null;
+            hi = pattern[++j]!;
+          }
+          j++;
+          const loCode = lo.charCodeAt(0);
+          const hiCode = hi.charCodeAt(0);
+          if (loCode > hiCode) return null;
+          ranges.push([loCode, hiCode]);
+        } else {
+          chars.add(lo);
+        }
+        count++;
+      }
+      if (!closed) return null;
+      tokens.push({ kind: "class", neg, chars, ranges });
+      i = j;
+    } else {
+      tokens.push({ kind: "lit", ch: c });
+    }
+  }
+  return tokens;
+}
+
+function matchGlobToken(tok: GlobToken, ch: string): boolean {
+  if (tok.kind === "any") return true;
+  if (tok.kind === "lit") return ch === tok.ch;
+  if (tok.kind === "class") {
+    const code = ch.charCodeAt(0);
+    const hit = tok.chars.has(ch) || tok.ranges.some(([lo, hi]) => code >= lo && code <= hi);
+    return tok.neg ? !hit : hit;
+  }
+  return false;
+}
+
+/** Polynomial-time segment matcher (two-pointer algorithm; avoids RegExp SyntaxError and ReDoS). */
+function matchGlobTokens(tokens: readonly GlobToken[], segment: string): boolean {
+  let ti = 0;
+  let si = 0;
+  let starTi = -1;
+  let starSi = -1;
+  while (si < segment.length) {
+    const tok = tokens[ti];
+    if (tok && tok.kind === "star") {
+      starTi = ti++;
+      starSi = si;
+    } else if (tok && matchGlobToken(tok, segment[si]!)) {
+      ti++;
+      si++;
+    } else if (starTi !== -1) {
+      ti = starTi + 1;
+      si = ++starSi;
+    } else {
+      return false;
+    }
+  }
+  while (ti < tokens.length && tokens[ti]!.kind === "star") ti++;
+  return ti === tokens.length;
+}
+
+function compileGlobParts(patParts: readonly string[]): CompiledGlobPart[] | null {
+  const compiled: CompiledGlobPart[] = [];
+  for (const p of patParts) {
+    if (p === "**") {
+      if (compiled[compiled.length - 1] !== "**") compiled.push("**");
+    } else {
+      const toks = parseGlobSegment(p);
+      if (!toks) return null;
+      compiled.push(toks);
+    }
+  }
+  return compiled;
+}
+
+function globPartsMatch(pat: readonly CompiledGlobPart[], parts: readonly string[]): boolean {
+  let pi = 0;
+  let si = 0;
+  let starPi = -1;
+  let starSi = -1;
+  while (si < parts.length) {
+    const p = pat[pi];
+    if (p === "**") {
+      starPi = pi++;
+      starSi = si;
+    } else if (p && matchGlobTokens(p, parts[si]!)) {
+      pi++;
+      si++;
+    } else if (starPi !== -1) {
+      pi = starPi + 1;
+      si = ++starSi;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pat.length && pat[pi] === "**") pi++;
+  return pi === pat.length;
+}
+
+function isSafeContextKey(clean: string): boolean {
+  return Boolean(clean) && !clean.startsWith("/") && !clean.includes("\0") && !clean.split("/").some((s) => s === "" || s === "." || s === "..");
+}
+
+function sanitizeBuildContext(rawCtx: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawCtx)) {
+    const clean = k.replace(/^\.\/+/, "");
+    if (!isSafeContextKey(clean)) continue;
+    out[clean] = v;
+  }
+  return out;
+}
+
+type ContextSource = { ok: true; path: string; dirsOnly: boolean } | { ok: false; reason: string };
+
+/**
+ * Normalizes a COPY/ADD source path relative to the build context root (leading `/` is context-relative per Docker).
+ * Rejects NUL bytes and any `..` that escapes the build context root or traverses across a wildcard segment.
+ */
+function normalizeContextSource(raw: string): ContextSource {
+  if (raw.includes("\0")) return { ok: false, reason: "contains a NUL byte" };
+  const stripped = raw.replace(/^\/+/, "");
+  const stack: string[] = [];
+  for (const seg of stripped.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length === 0 || hasGlobMeta(stack[stack.length - 1]!)) {
+        return { ok: false, reason: "escapes the build context" };
+      }
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  return { ok: true, path: stack.join("/"), dirsOnly: raw.endsWith("/") && stack.length > 0 };
+}
+
+interface DockerignoreRule {
+  negated: boolean;
+  pat: CompiledGlobPart[];
+}
+
+function parseDockerignore(text: string): DockerignoreRule[] {
+  const rules: DockerignoreRule[] = [];
+  const cleanText = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  for (const rawLine of cleanText.replace(/\r\n/g, "\n").split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    let negated = false;
+    let body = trimmed;
+    if (body.startsWith("!")) {
+      negated = true;
+      body = body.slice(1).trim();
+      if (!body) continue;
+    }
+    const norm = normalizeContextSource(body);
+    if (!norm.ok || !norm.path) continue;
+    const pat = compileGlobParts(norm.path.split("/"));
+    if (!pat) continue;
+    rules.push({ negated, pat });
+  }
+  return rules;
+}
+
+function isDockerignored(path: string, rules: readonly DockerignoreRule[]): boolean {
+  if (!rules.length) return false;
+  const parts = path.split("/");
+  let ignored = false;
+  for (const rule of rules) {
+    let matched = false;
+    for (let k = 1; k <= parts.length; k++) {
+      if (globPartsMatch(rule.pat, parts.slice(0, k))) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) ignored = !rule.negated;
+  }
+  return ignored;
+}
+
+function expandContextGlob(normPath: string, dirsOnly: boolean, ctxDirs: readonly string[], ctxAll: readonly string[]): string[] | null {
+  const patParts = normPath.split("/").filter(Boolean);
+  if (!patParts.length) return [];
+  const compiled = compileGlobParts(patParts);
+  if (!compiled) return null;
+  const pool = dirsOnly ? ctxDirs : ctxAll;
+  let hits = pool.filter((c) => globPartsMatch(compiled, c.split("/")));
+  if (compiled.includes("**") && hits.length > 1) {
+    const dirSet = new Set(ctxDirs);
+    const matchedDirs = hits.filter((h) => dirSet.has(h));
+    if (matchedDirs.length) hits = hits.filter((h) => !matchedDirs.some((d) => h.startsWith(d + "/")));
+  }
+  return hits;
+}
+
 /**
  * Translates a Dockerfile into a sandbox definition (`AgentConfig.sandbox`): packages, ordered setup steps (RUN and
  * COPY in Dockerfile order), env and the COPY'd build-context files. `layoutPaths` are the sandbox's layout paths:
@@ -470,7 +725,14 @@ function underAny(p: string, dirs: readonly string[]): boolean {
 export function dockerfileToSandbox(text: string, opts: { buildContext?: Record<string, string>; layoutPaths?: readonly string[] } = {}): DockerfileSandbox {
   const t = translateDockerfile(text);
   const layout = opts.layoutPaths ?? [];
-  const ctx = opts.buildContext ?? {};
+  const rawCtx = sanitizeBuildContext(opts.buildContext ?? {});
+  const ignoreRules = Object.hasOwn(rawCtx, ".dockerignore") ? parseDockerignore(rawCtx[".dockerignore"]!) : [];
+  const ctx: Record<string, string> = {};
+  const ignoredCtxPaths = new Set<string>();
+  for (const [k, v] of Object.entries(rawCtx)) {
+    if (isDockerignored(k, ignoreRules)) ignoredCtxPaths.add(k);
+    else ctx[k] = v;
+  }
   const unmapped: DockerfileUnmapped[] = t.unsupported.map((u) => ({ ...u }));
   const add = (line: number, instruction: string, reason: string) => {
     if (!unmapped.some((u) => u.line === line && u.reason === reason)) unmapped.push({ line, instruction, reason });
@@ -509,37 +771,93 @@ export function dockerfileToSandbox(text: string, opts: { buildContext?: Record<
     steps.push({ line: s.line, command: prefix + s.command, ...(cwd && cwd !== "/workspace" ? { cwd } : {}) });
   }
   const files: { path: string; data: string }[] = [];
-  const ctxPaths = Object.keys(ctx);
+  const ctxPaths = Object.keys(ctx).sort();
+  const ctxDirSet = new Set<string>();
+  for (const p of ctxPaths) {
+    const parts = p.split("/");
+    for (let k = 1; k < parts.length; k++) ctxDirSet.add(parts.slice(0, k).join("/"));
+  }
+  const ctxDirs = [...ctxDirSet].sort();
+  const ctxAll = [...new Set([...ctxPaths, ...ctxDirs])].sort();
+  const pushFile = (src: string) => {
+    const p = `${DOCKERFILE_CONTEXT_DIR}/${src}`;
+    if (!files.some((f) => f.path === p)) files.push({ path: p, data: base64Utf8(ctx[src]!) });
+  };
   for (const c of t.copies) {
-    if (c.srcs.some((s) => /[*?[]/.test(s))) {
-      add(c.line, c.op, "a wildcard source: list the files");
+    const dest = c.destAbs;
+    type ExpandedCopySrc = { raw: string; path: string; dirsOnly: boolean };
+    const expandedSrcs: ExpandedCopySrc[] = [];
+    let hasWildcard = false;
+    let srcError = "";
+    for (const raw of c.srcs) {
+      const norm = normalizeContextSource(raw);
+      if (!norm.ok) {
+        srcError = `${c.op} ${raw}: ${norm.reason}`;
+        break;
+      }
+      if (hasGlobMeta(norm.path)) {
+        hasWildcard = true;
+        const expanded = expandContextGlob(norm.path, norm.dirsOnly, ctxDirs, ctxAll);
+        if (!expanded) {
+          srcError = `${c.op} ${raw}: invalid wildcard pattern`;
+          break;
+        }
+        for (const h of expanded) {
+          if (!expandedSrcs.some((e) => e.path === h && e.dirsOnly === norm.dirsOnly)) {
+            expandedSrcs.push({ raw, path: h, dirsOnly: norm.dirsOnly });
+          }
+        }
+      } else {
+        if (!expandedSrcs.some((e) => e.path === norm.path && e.dirsOnly === norm.dirsOnly)) {
+          expandedSrcs.push({ raw, path: norm.path, dirsOnly: norm.dirsOnly });
+        }
+      }
+    }
+    if (srcError) {
+      add(c.line, c.op, srcError);
+      continue;
+    }
+    if ((c.srcs.length > 1 || expandedSrcs.length > 1) && !dest.endsWith("/")) {
+      add(c.line, c.op, `${c.op} with multiple sources requires a directory destination ending with '/' (got ${c.dest})`);
+      continue;
+    }
+    if (hasWildcard && !expandedSrcs.length) {
+      add(c.line, c.op, `${c.op} ${c.srcs.join(" ")}: wildcard source matched no files in \`buildContext\``);
       continue;
     }
     const cmds: string[] = [];
-    let missing = "";
-    const dest = c.destAbs;
-    const many = c.srcs.length > 1 || dest.endsWith("/");
-    for (const raw of c.srcs) {
-      const src = raw.replace(/^\.\/+/, "").replace(/\/+$/, "");
-      const isRoot = src === "" || src === ".";
+    let missing: ExpandedCopySrc | null = null;
+    const many = expandedSrcs.length > 1 || dest.endsWith("/");
+    for (const item of expandedSrcs) {
+      const src = item.path;
+      const isRoot = src === "";
       const dirEntries = ctxPaths.filter((p) => isRoot || p.startsWith(src + "/"));
-      if (!isRoot && Object.hasOwn(ctx, src)) {
-        files.push({ path: `${DOCKERFILE_CONTEXT_DIR}/${src}`, data: base64Utf8(ctx[src]!) });
-        const d = dest.replace(/\/$/, "");
-        cmds.push(many ? `mkdir -p ${shQuote(d)} && cp -a ${shQuote(`${DOCKERFILE_CONTEXT_DIR}/${src}`)} ${shQuote(d + "/")}` : `mkdir -p "$(dirname ${shQuote(d)})" && cp -a ${shQuote(`${DOCKERFILE_CONTEXT_DIR}/${src}`)} ${shQuote(d)}`);
+      if (!isRoot && !item.dirsOnly && Object.hasOwn(ctx, src)) {
+        pushFile(src);
+        const d = dest.replace(/\/$/, "") || "/";
+        cmds.push(
+          many
+            ? `mkdir -p ${shQuote(d)} && cp -a ${shQuote(`${DOCKERFILE_CONTEXT_DIR}/${src}`)} ${shQuote(d === "/" ? "/" : d + "/")}`
+            : `mkdir -p "$(dirname ${shQuote(d)})" && cp -a ${shQuote(`${DOCKERFILE_CONTEXT_DIR}/${src}`)} ${shQuote(d)}`,
+        );
       } else if (dirEntries.length) {
-        for (const p of dirEntries) {
-          if (!files.some((f) => f.path === `${DOCKERFILE_CONTEXT_DIR}/${p}`)) files.push({ path: `${DOCKERFILE_CONTEXT_DIR}/${p}`, data: base64Utf8(ctx[p]!) });
-        }
+        for (const p of dirEntries) pushFile(p);
         const d = dest.replace(/\/$/, "") || "/";
         cmds.push(`mkdir -p ${shQuote(d)} && cp -a ${shQuote(isRoot ? `${DOCKERFILE_CONTEXT_DIR}/.` : `${DOCKERFILE_CONTEXT_DIR}/${src}/.`)} ${shQuote(d === "/" ? "/" : d + "/")}`);
       } else {
-        missing = raw;
+        missing = item;
         break;
       }
     }
     if (missing) {
-      add(c.line, c.op, `${c.op} ${missing}: not in \`buildContext\` (pass the file's text there, or write it to the agent's repository)`);
+      const wasIgnored = ignoredCtxPaths.has(missing.path) || [...ignoredCtxPaths].some((p) => missing.path === "" || p.startsWith(missing.path + "/"));
+      add(
+        c.line,
+        c.op,
+        wasIgnored
+          ? `${c.op} ${missing.raw}: excluded by \`.dockerignore\``
+          : `${c.op} ${missing.raw}: not in \`buildContext\` (pass the file's text there, or write it to the agent's repository)`,
+      );
       continue;
     }
     if (!(dest.startsWith("/workspace/") || dest === "/workspace" || underAny(dest.replace(/\/$/, ""), layout))) {
