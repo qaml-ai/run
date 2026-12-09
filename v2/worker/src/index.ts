@@ -1551,14 +1551,16 @@ export async function upsertKeyedAgent(
     }
     if (!deleteCreated || !prep.created) return;
     try {
-      await startAgentDeletion(env, { tenantId: creds.tenantId, agentId: prep.agentId, ...(opts.createOnly ? { agentKey: key } : {}) })
-        .catch((err) => {
-          if (extractApiError(err)?.status === 404) return;
+      const started = await startAgentDeletion(env, { tenantId: creds.tenantId, agentId: prep.agentId, ...(opts.createOnly ? { agentKey: key } : {}) })
+        .then(() => true, (err) => {
+          if (extractApiError(err)?.status === 404) return true;
           if (opts.createOnly) throw err;
           // Never silent: a half-made agent whose deletion could not start is logged for cleanup.
           console.error({ message: "upsert cleanup: agent deletion did not start", agentId: prep.agentId, error: err instanceof Error ? err.message : String(err) });
+          return false;
         });
-      await tenantStub.deleteAgentIndex(prep.agentId);
+      // Its index row stays while its deletion (and its sealed GitHub tokens' cleanup) has not run, so it can be retried.
+      if (started) await tenantStub.deleteAgentIndex(prep.agentId);
     } catch (error) {
       if (opts.createOnly) {
         console.error({

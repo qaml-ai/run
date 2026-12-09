@@ -253,12 +253,12 @@ export async function prepareGitHubRepos(t: Agent, runId: string): Promise<boole
   let reusedChanged = false;
   for (const res of results) {
     const repo = repos.find((x) => cloneStepId(x.id) === res.id);
-    if (res.ok && !res.done && repo?.checkout && res.stdout.includes(REUSED_CLONE_MARKER) && !reused.has(repo.id)) {
+    if (res.ok && !res.done && repo?.checkout && new RegExp(`(?:^|\\n)${REUSED_CLONE_MARKER} `).test(res.stdout) && !reused.has(repo.id)) {
       reused.add(repo.id);
       reusedChanged = true;
     }
   }
-  if (reusedChanged) {
+  if (reusedChanged && !t.destroying) {
     t.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, ?2)", GITHUB_REUSED_KV, JSON.stringify([...reused]));
   }
   for (const res of results) {

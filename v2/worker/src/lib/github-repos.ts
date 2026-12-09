@@ -80,6 +80,8 @@ export interface GitHubMount {
 
 /** What the clone script prints when it reuses a clone already at the mount path (`cloneScript`). */
 export const REUSED_CLONE_MARKER = "already cloned at";
+/** runtime_kv: set before an agent first seals a GitHub token; its deletion then deletes every token it owns. */
+export const GITHUB_TOKENS_WRITTEN_KV = "github_tokens_written";
 /** runtime_kv: the native repo ids whose clone was reused with a `checkout` the script did not apply. */
 export const GITHUB_REUSED_KV = "github_reused";
 

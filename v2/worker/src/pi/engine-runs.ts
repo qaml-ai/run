@@ -408,6 +408,7 @@ export async function executeRun(t: Engine, params: {
       if (noteChanged) {
         const root = await t.getRootConversation();
         if (root) await syncConversationConfig(t, root, cfg, maxSteps);
+        if (t.activeTracker !== tracker || tracker.aborted) return { record: t.host.materializeRunRecord(runId), parked: false };
       }
     }
     provisionRepoEarly(t, cfg);

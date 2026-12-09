@@ -13,7 +13,7 @@ import { assertRootUsersSupported, hasWorkspacePolicy, normalizeWorkspaceAccess 
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
 import { normalizeDelegateConfig, normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
-import { NS_GITHUB_TOKEN, planAgentGitHubRepos, storeGitHubToken, withGitHubRepoBindings, type AgentGitHubRepoUpsert } from "../lib/github-repos.ts";
+import { GITHUB_TOKENS_WRITTEN_KV, NS_GITHUB_TOKEN, planAgentGitHubRepos, storeGitHubToken, withGitHubRepoBindings, type AgentGitHubRepoUpsert } from "../lib/github-repos.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { DeadlineError, withTimeout } from "../lib/reliable.ts";
 import { restoreVerifySpec } from "../lib/redact.ts";
@@ -75,10 +75,8 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
 
 /** Bounds of the token seal under `blockConcurrencyWhile` (the platform resets an object blocked for 30 s). */
 const SEAL_TIMEOUT_MS = 15_000;
-const SEAL_ROLLBACK_TIMEOUT_MS = 2_000;
+const SEAL_ROLLBACK_TIMEOUT_MS = 3_000;
 
-/** Set before this agent first seals a GitHub token: its deletion then deletes every token it owns (orphans too). */
-export const GITHUB_TOKENS_WRITTEN_KV = "github_tokens_written";
 
 /**
  * The upsert's new or rotated GitHub tokens, sealed into the TenantDO (parent: the agent) once the whole config is
@@ -86,7 +84,7 @@ export const GITHUB_TOKENS_WRITTEN_KV = "github_tokens_written";
  * request to this agent (another upsert's seal or write, a deletion) interleaves with it. Backstops: a config written
  * meanwhile is a retryable `409 agent_busy` (checked before any token is written), a deletion begun meanwhile is
  * refused before and after, and a failure part way deletes the new token rows it wrote. The block holds every other
- * request to the agent, so it is bounded: `SEAL_TIMEOUT_MS` for the seal, `SEAL_ROLLBACK_TIMEOUT_MS` per rollback.
+ * request to the agent, so it is bounded: `SEAL_TIMEOUT_MS` for the seal, `SEAL_ROLLBACK_TIMEOUT_MS` for the rollback.
  */
 async function sealGitHubRepoTokens(t: Agent, merged: AgentConfig, existing: AgentConfig | null, plan: ReturnType<typeof planAgentGitHubRepos>): Promise<void> {
   if (plan.tokens.length === 0) return;
@@ -100,13 +98,17 @@ async function sealGitHubRepoTokens(t: Agent, merged: AgentConfig, existing: Age
       assertNotDeleting(t);
       if (changed()) throw new ApiError(409, "agent_busy", "The agent's config changed while this request was prepared; retry the request");
       t.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, '1')", GITHUB_TOKENS_WRITTEN_KV);
-      await withTimeout(async () => {
+      await withTimeout(async (signal) => {
         for (const { id, token } of plan.tokens) {
-          await storeGitHubToken(t.env, tenant, merged.tenantId, merged.id, id, token);
+          // Past the deadline nothing more is written: no write happens outside the block.
+          if (signal.aborted) return;
+          // Recorded before the write, so the rollback also covers a write in flight at the deadline.
           if (!known.has(id)) written.push(id);
+          await storeGitHubToken(t.env, tenant, merged.tenantId, merged.id, id, token);
         }
       }, SEAL_TIMEOUT_MS, "seal GitHub tokens").catch((err: unknown) => {
-        // A late write is unreferenced (no config binds its id) and goes with the agent (GITHUB_TOKENS_WRITTEN_KV).
+        // At most the one write in flight lands late: a new id is unreferenced (no config binds it) and goes with the
+        // agent (GITHUB_TOKENS_WRITTEN_KV).
         if (err instanceof DeadlineError) throw new ApiError(409, "agent_busy", "Sealing the GitHub tokens took too long; retry the request");
         throw err;
       });
@@ -114,7 +116,10 @@ async function sealGitHubRepoTokens(t: Agent, merged: AgentConfig, existing: Age
       if (changed()) throw new ApiError(409, "agent_busy", "The agent's config changed while its GitHub tokens were sealed; retry the request");
       return null;
     } catch (err) {
-      for (const id of written) await withTimeout(tenant.compatDelete(NS_GITHUB_TOKEN, id), SEAL_ROLLBACK_TIMEOUT_MS, "unseal GitHub token").catch(() => false);
+      // One budget for the whole rollback (in parallel), so the block stays well under the platform's 30 s.
+      if (written.length > 0) {
+        await withTimeout(Promise.allSettled(written.map((id) => tenant.compatDelete(NS_GITHUB_TOKEN, id))), SEAL_ROLLBACK_TIMEOUT_MS, "unseal GitHub tokens").catch(() => undefined);
+      }
       return err ?? new Error("sealing GitHub tokens failed");
     }
   });
@@ -333,7 +338,14 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       "`network` cannot limit the `browser` builtin yet; remove `browser` from `builtins` or clear `network`",
     );
   }
-  if (repoPlan) await sealGitHubRepoTokens(t, merged, existing, repoPlan);
+  if (repoPlan) {
+    await sealGitHubRepoTokens(t, merged, existing, repoPlan);
+    // A deletion of the still unconfigured agent between the seal and this write deleted its tokens (and the flag):
+    // refused, never a config that binds deleted tokens. Nothing awaits from here to the write.
+    if (repoPlan.tokens.length > 0 && t.ctx.storage.sql.exec("SELECT 1 FROM runtime_kv WHERE k = ?1 LIMIT 1", GITHUB_TOKENS_WRITTEN_KV).toArray().length === 0) {
+      throw new ApiError(409, "agent_busy", "The agent was being deleted while its GitHub tokens were sealed; retry the request");
+    }
+  }
   const needsIndexSync = Boolean(existing && (incoming.model !== undefined || incoming.keyScope !== undefined));
   let written: AgentConfig;
   if (needsIndexSync) {

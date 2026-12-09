@@ -4,7 +4,8 @@ import type { Agent } from "./context.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { cleanupAgentMemoryStoresOnDeletion, syncAgentMemoryStoreRefs } from "../memory-stores.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { NS_GITHUB_TOKEN } from "../lib/github-repos.ts";
+import { GITHUB_TOKENS_WRITTEN_KV, NS_GITHUB_TOKEN } from "../lib/github-repos.ts";
+import { withTimeout } from "../lib/reliable.ts";
 import { readReservedLineage } from "./workspace.ts";
 import { emitRunFollowups } from "./followup.ts";
 import { runFollowupEnabled } from "../run-followup.ts";
@@ -117,15 +118,28 @@ export async function beginDeletion(t: Agent, input: { v: 1; tenantId: string; a
  * request's tenant and agent ids are enough to find them.
  */
 async function deleteUnboundGitHubTokens(t: Agent, tenantId: string, agentId: string): Promise<void> {
-  const flagged = t.ctx.storage.sql.exec(`SELECT 1 FROM runtime_kv WHERE k = 'github_tokens_written' LIMIT 1`).toArray().length > 0;
-  if (!flagged) return;
-  try {
-    await getTenantStub(t.env, tenantId).compatDeleteByParent(NS_GITHUB_TOKEN, agentId);
-    t.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = 'github_tokens_written'`);
-  } catch (error) {
-    console.error({ message: "deleting an unconfigured agent's GitHub tokens failed", agentId, error: error instanceof Error ? error.message : String(error) });
+  const flagged = () => t.ctx.storage.sql.exec(`SELECT 1 FROM runtime_kv WHERE k = ?1 LIMIT 1`, GITHUB_TOKENS_WRITTEN_KV).toArray().length > 0;
+  if (!flagged()) return;
+  // Under blockConcurrencyWhile, so an upsert configuring the agent meanwhile cannot have its new tokens deleted: the
+  // checks are made again inside. A callback that throws would reset the object, so the failure comes back as a value.
+  const failure = await t.ctx.blockConcurrencyWhile(async (): Promise<unknown> => {
+    if (t.readConfigOrNull() || !flagged()) return null;
+    try {
+      await withTimeout(getTenantStub(t.env, tenantId).compatDeleteByParent(NS_GITHUB_TOKEN, agentId), UNBOUND_TOKENS_TIMEOUT_MS, "delete unbound GitHub tokens");
+      t.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = ?1`, GITHUB_TOKENS_WRITTEN_KV);
+      return null;
+    } catch (error) {
+      return error ?? new Error("deleting the GitHub tokens failed");
+    }
+  });
+  // Not swallowed: the caller (cleanupClaim) keeps the index row so the deletion can be retried.
+  if (failure) {
+    console.error({ message: "deleting an unconfigured agent's GitHub tokens failed", agentId, error: failure instanceof Error ? failure.message : String(failure) });
+    throw new ApiError(503, "github_tokens_cleanup_failed", "The agent's GitHub tokens could not be deleted yet; retry the deletion");
   }
 }
+
+const UNBOUND_TOKENS_TIMEOUT_MS = 10_000;
 
 /** What a status read needs: the marker, without creating any table on an object that never existed. */
 export async function getDeletion(t: Agent): Promise<AgentDeletionRecord | null> {
@@ -265,7 +279,7 @@ export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }>
     }
   }
   // Native `githubRepos`: every sealed token the agent wrote (lib/github-repos.ts) goes with it, attached or not.
-  const wroteGitHubTokens = t.ctx.storage.sql.exec(`SELECT 1 FROM runtime_kv WHERE k = 'github_tokens_written' LIMIT 1`).toArray().length > 0;
+  const wroteGitHubTokens = t.ctx.storage.sql.exec(`SELECT 1 FROM runtime_kv WHERE k = ?1 LIMIT 1`, GITHUB_TOKENS_WRITTEN_KV).toArray().length > 0;
   // By the deletion record: a create whose config was never written may still have sealed tokens.
   if (wroteGitHubTokens || cfgBeforeWipe?.githubRepos?.length) {
     await getTenantStub(t.env, record.tenantId).compatDeleteByParent(NS_GITHUB_TOKEN, record.agentId);
