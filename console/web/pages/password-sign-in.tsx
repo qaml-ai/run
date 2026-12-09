@@ -255,6 +255,10 @@ export function SignUpForm({
       setError(email.trim() ? `Use a password of at least ${MIN_PASSWORD} characters.` : "Enter your email and a password.");
       return;
     }
+    if (turnstileSiteKey && !turnstileToken) {
+      setError("Still checking verification. Wait a second and try again.");
+      return;
+    }
     setBusy(true);
     setError("");
     try {
@@ -315,7 +319,7 @@ export function SignUpForm({
         type="submit"
         variant={secondary ? "outline" : "default"}
         className="w-full"
-        disabled={busy || Boolean(turnstileSiteKey && !turnstileToken)}
+        disabled={busy}
       >
         {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
         {submitLabel}

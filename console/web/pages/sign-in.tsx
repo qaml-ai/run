@@ -1,7 +1,9 @@
 import { useState, type MouseEvent } from "react";
 import { Github } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { PixelButton } from "@/components/ui/pixel-button";
 import { Separator } from "@/components/ui/separator";
+import { Skeleton } from "@/components/ui/skeleton";
 import { AuthLayout } from "@/components/auth-layout";
 import { GoogleMark } from "@/components/brand";
 import { ErrorAlert } from "@/components/common";
@@ -41,9 +43,8 @@ type Mode = "signin" | "signup";
 const MODE_PATHS: Record<Mode, string> = { signin: "/console/", signup: "/console/signup" };
 
 export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
-  const next =
-    startNext(location.pathname, location.search) ??
-    (new URLSearchParams(location.search).get("next") || undefined);
+  const query = new URLSearchParams(location.search);
+  const next = startNext(location.pathname, location.search) ?? (query.get("next") || undefined);
   const source = signupSource(location.search, document.referrer, location.origin);
   const methods = useApi<{
     github?: boolean;
@@ -56,13 +57,16 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
     /** The server can email reset links: offer "Forgot password?". */
     passwordReset?: boolean;
   }>("/console/auth/methods");
-  const [mode, setMode] = useState<Mode>(() => (location.pathname === MODE_PATHS.signup ? "signup" : "signin"));
+  const [mode, setMode] = useState<Mode>(() => {
+    const fromProductHunt = source.ref?.toLowerCase() === "producthunt" && !query.get("error") && !next?.startsWith("/oauth/authorize");
+    return location.pathname === MODE_PATHS.signup || fromProductHunt ? "signup" : "signin";
+  });
   const choose = (chosen: Mode) => {
     history.replaceState(history.state, "", MODE_PATHS[chosen] + location.search);
     setMode(chosen);
   };
 
-  const [inviteCode, setInviteCode] = useState(() => new URLSearchParams(location.search).get("invite") ?? "");
+  const [inviteCode, setInviteCode] = useState(() => query.get("invite") ?? "");
   const [oauthError, setOauthError] = useState("");
   const [oauthBusy, setOauthBusy] = useState(false);
   const siteKey = methods.data?.turnstile_site_key;
@@ -85,11 +89,11 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
     }
   }
   const providers = !!(methods.data?.github || methods.data?.google);
-  const error = signInError(new URLSearchParams(location.search).get("error") ?? "", { email: !!methods.data?.password, lostApp: !next });
+  const error = signInError(query.get("error") ?? "", { email: !!methods.data?.password, lostApp: !next });
   const shown: Mode = mode;
 
   return (
-    <AuthLayout>
+    <AuthLayout anchor="top">
       <div className="flex flex-col gap-6">
         <div className="flex flex-col items-center gap-2 text-center">
           <h1 className="text-xl/7 font-semibold tracking-tight text-balance">
@@ -104,13 +108,43 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
 
         <ErrorAlert error={oauthError || error || undefined} title="Sign-in didn't finish" className="mb-0" />
 
+        {methods.loading && !methods.data && (
+          <div className="flex flex-col gap-6" aria-busy="true">
+            <div className="flex flex-col gap-3">
+              <Skeleton className="h-10 w-full" />
+              <Skeleton className="h-10 w-full" />
+              <div className="flex flex-col items-center gap-1.5 pt-0.5">
+                <Skeleton className="h-3 w-64 max-w-full" />
+                <Skeleton className="h-3 w-40" />
+              </div>
+            </div>
+            <Separator />
+            <div className="grid gap-4">
+              <div className="grid gap-1.5">
+                <Skeleton className="h-4 w-12" />
+                <Skeleton className="h-8 w-full" />
+              </div>
+              <div className="grid gap-1.5">
+                <Skeleton className="h-4 w-16" />
+                <Skeleton className="h-8 w-full" />
+              </div>
+              <Skeleton className="h-10 w-full" />
+            </div>
+          </div>
+        )}
+        {methods.error && !methods.data && (
+          <div className="flex flex-col gap-3">
+            <ErrorAlert error={methods.error} title="Could not load sign-in options" className="mb-0" />
+            <Button type="button" variant="outline" onClick={() => void methods.reload()}>Try again</Button>
+          </div>
+        )}
         {needsInvite && (
           <div className="grid gap-1.5">
             <Label htmlFor="invite-code">Invite code <span className="text-muted-foreground">(new accounts)</span></Label>
             <Input id="invite-code" value={inviteCode} onChange={event => setInviteCode(event.target.value)} autoComplete="off" />
           </div>
         )}
-        {shown === "signup" && !methods.data?.signup && (
+        {methods.data && shown === "signup" && !methods.data.signup && (
           <p className="text-muted-foreground text-sm/5">Create your account with GitHub or Google.</p>
         )}
         {providers && (
@@ -144,7 +178,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
             <p className="text-muted-foreground text-center text-xs text-balance">
               {needsInvite
                 ? "New accounts require an operator-issued invite code."
-                : <>New accounts include <span className="font-mono">$1</span> of starter credit, no card needed.</>}
+                : <>New accounts include <span className="font-mono">$1</span> starter credit, plus <span className="font-mono">$5</span> for running time (100 hours) with your own model key. No card needed.</>}
             </p>
           </div>
         )}
@@ -165,13 +199,13 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
               <p className="text-muted-foreground text-center text-sm">
                 {shown === "signin" ? (
                   <>
-                    {providers ? "Prefer email?" : "New to camelRun?"}{" "}
+                    New to camelRun?{" "}
                     <button
                       type="button"
-                      className="text-foreground underline underline-offset-4"
+                      className="text-foreground cursor-pointer underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                       onClick={() => choose("signup")}
                     >
-                      {methods.data.signup ? "Sign up with email" : "Sign up"}
+                      Create an account
                     </button>
                   </>
                 ) : (
@@ -179,7 +213,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
                     Have an account?{" "}
                     <button
                       type="button"
-                      className="text-foreground underline underline-offset-4"
+                      className="text-foreground cursor-pointer underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                       onClick={() => choose("signin")}
                     >
                       Sign in

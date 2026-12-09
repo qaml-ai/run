@@ -88,7 +88,7 @@ removed, at most 500 characters) and, when it is recognisable, `providerError`: 
 
 **The default model.** An account can choose its default model (console: Settings › Models; API:
 `PATCH /v2/settings` with `{ "defaultModel": "<id>" }`, `null` to clear). Without one, it is the platform's
-`DEFAULT_MODEL` (`azure/gpt-6.1-terra` on run.camelai.com), or the starter credit's model while the account has only
+`DEFAULT_MODEL` (`azure/gpt-6-luna` on run.camelai.com), or the starter credit's model while the account has only
 starter credit.
 
 - An agent made without a model stores `camelrun/default` and follows the default: it runs on the account default,
