@@ -64,6 +64,11 @@ BASE_PATH = 'export PATH="${CR_BASE_PATH:-$PATH}"; unset VIRTUAL_ENV; '
 VFRESH = ".cr-verifier"            # workspace directory staging the separate verifier's seeds
 VFRESH_DIR = "/tmp/cr-verifier"     # VM-local directory backing the separate verifier's fresh task directories
 BUNDLE = ".cr-verifier-bundle.enc"  # model runs: the verifier's files, encrypted until the verify step
+PLAYWRIGHT_BROWSERS = "/opt/ms-playwright"   # the playwright/python image's /ms-playwright
+# Chromium's libraries (`playwright install-deps chromium`), Debian trixie names
+PLAYWRIGHT_DEPS = ["libnss3", "libnspr4", "libatk1.0-0t64", "libatk-bridge2.0-0t64", "libcups2t64", "libdrm2", "libxkbcommon0",
+                   "libxcomposite1", "libxdamage1", "libxfixes3", "libxrandr2", "libgbm1", "libpango-1.0-0", "libcairo2",
+                   "libasound2t64", "libatspi2.0-0t64", "libxshmfence1", "fonts-liberation"]
 MAMBA_PREFIX = "/opt/conda"           # mambaorg/micromamba's MAMBA_ROOT_PREFIX
 MICROMAMBA_URL = "https://github.com/mamba-org/micromamba-releases/releases/download/1.5.10-0/micromamba-linux-64"
 # Installers into root's home at build (rustup -> /root/.cargo, elan -> /root/.elan; ENV PATH names them): the build
@@ -736,6 +741,11 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
     bunv = {v: bun_version(v) for v in sides}
     # mambaorg/micromamba:<v> (freecad-*): the image's one tool is micromamba, with its root prefix /opt/conda (an env
     # layout path, from the image's ENV PATH). The bridge fetches the same micromamba line into the environment.
+    # mcr.microsoft.com/playwright/python (layout-config-recreation): the image has Chromium in /ms-playwright and its
+    # libraries; the bridge installs those libraries from Debian and the browser of the python's playwright.
+    playwright = [v for v in sides if pyv[v] and re.search(r"(^|/)playwright/python$", first[v]["base"].get("image") or "")]
+    if playwright:
+        add_static(PLAYWRIGHT_BROWSERS, False)
     mamba = [v for v in sides if re.sub(r"^(?:docker\.io/)?", "", first[v]["base"].get("image") or "") == "mambaorg/micromamba"]
     if mamba:
         add_static(MAMBA_PREFIX, False)
@@ -937,6 +947,9 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
                 setup.append({"command": cmd, **({"cwd": cwd} if cwd else {}), "_v": v})
         if pyv[v]:
             setup.append({"command": f"uv pip install --python {venv}/bin/python pip -q", "_v": v})  # `uv sync` removes the seeded pip
+        if v in playwright:
+            # the image's browsers: the Chromium build of the playwright the image's python has
+            setup.append({"command": f"PATH={venv}/bin:$PATH python -m playwright install chromium", "_v": v})
 
     plan.seeds = dedupe_puts(plan.seeds)
     plan.verifier_seeds = dedupe_puts(plan.verifier_seeds)
@@ -1024,6 +1037,10 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
     env.update({"BASH_ENV": ENV_SH, "UV_CACHE_DIR": "/tmp/cr-uv-cache", "PIP_CACHE_DIR": "/tmp/cr-pip-cache",
                 "PIP_BREAK_SYSTEM_PACKAGES": "1", "UV_BREAK_SYSTEM_PACKAGES": "1", "UV_VENV_CLEAR": "1", "TAR_OPTIONS": "--no-same-owner"})
     env.setdefault("UV_PYTHON_INSTALL_DIR", UV_PYTHONS)
+    if playwright:
+        env.setdefault("PLAYWRIGHT_BROWSERS_PATH", PLAYWRIGHT_BROWSERS)
+        system += [p for p in PLAYWRIGHT_DEPS if p not in system]
+        plan.notes.append(f"base image playwright/python: Chromium in {PLAYWRIGHT_BROWSERS} (PLAYWRIGHT_BROWSERS_PATH) and its Debian libraries")
     if mamba:
         env.setdefault("MAMBA_ROOT_PREFIX", MAMBA_PREFIX)
         setup.insert(1, {"command": f"curl -fsSL --retry 3 -o /opt/camelrun/env/bin/micromamba {MICROMAMBA_URL} && chmod +x /opt/camelrun/env/bin/micromamba"})
