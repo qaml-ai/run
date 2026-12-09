@@ -6,10 +6,10 @@ import type { Context, Hono } from "hono";
 import { randomId } from "../../crypto.ts";
 import type { Env, McpServerSpec } from "../../types.ts";
 import {
-  bearerHeaders, bindingFingerprint, bindSessionCredentials, bindSessionEnvCredentials, egressBindingsFor,
-  envBindingFingerprint, MAX_SESSION_VAULTS, resolveSessionVaults, vaultOAuthRefs, type CredentialRecord,
+  bearerHeaders, bindingFingerprint, bindSessionCredentials, bindSessionEnvCredentials, MAX_SESSION_VAULTS, resolveSessionVaults, vaultOAuthRefs, type CredentialRecord,
   type VaultErrors, type VaultRecord, type VaultScope,
 } from "../vaults.ts";
+import { egressBindingsFor, envBindingFingerprint } from "../../credentials/bindings.ts";
 import { checkVaultBindingChanged, checkVaultEnvChanged, createVaultScope, registerSharedVaultRoutes, renderCredentialAuth } from "../vault-routes.ts";
 import type { EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import { invalid, notFound, OpenAICompatError } from "./errors.ts";

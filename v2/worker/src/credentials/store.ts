@@ -6,7 +6,9 @@
  * one the facades have always used (`source` = `cma` or `oai`), so every existing sealed record opens with unchanged
  * inputs; a native record uses `v2` and its immutable internal id (`crd_…`), never its key.
  */
+import { openSecretBound, sealSecretBound, vaultKeys } from "../crypto.ts";
 import { secretNameProblem, type CredentialNetworking, type InjectionLocation } from "../lib/egress-secrets.ts";
+import type { Env } from "../types.ts";
 import type { OAuthState } from "../compat/vault-oauth.ts";
 
 /** Where a sealed credential lives: a facade's vaults (`cma` Claude, `oai` OpenAI) or the native API (`v2`). */
@@ -23,6 +25,16 @@ export const MAX_CREDENTIAL_HOSTS = 16;
 
 /** The AAD a credential's sealed value is bound to (unchanged since the facades' vaults: existing blobs keep opening). */
 export const credentialAad = (tenantId: string, source: CredentialSource, recordId: string) => `vault-credential:${tenantId}:${source}:${recordId}`;
+
+/** Seals a credential's value for one record (VAULT_SECRET, bound to `credentialAad`). Every surface seals through this. */
+export function sealCredentialValue(env: Env, tenantId: string, source: CredentialSource, recordId: string, value: string): Promise<string> {
+  return sealSecretBound(value, vaultKeys(env), credentialAad(tenantId, source, recordId));
+}
+
+/** Opens a value sealed by `sealCredentialValue` (or by the facades before it: same binding). Never log the result. */
+export function openCredentialValue(env: Env, tenantId: string, source: CredentialSource, recordId: string, sealed: string): Promise<string> {
+  return openSecretBound(sealed, vaultKeys(env), credentialAad(tenantId, source, recordId));
+}
 
 /** A facade vault credential (`<prefix>.vault_credential`). */
 export interface CredentialRecord {

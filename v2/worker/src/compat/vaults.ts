@@ -25,10 +25,16 @@
  * that server's URL, never into the sandbox). MCP calls refuse redirects, so the header never follows one elsewhere.
  * An `mcp_oauth` token that expires within `REFRESH_MARGIN_MS` is refreshed before the turn, and the server also gets
  * a `vaultOAuth` reference, with which the agent's MCP client asks for a refresh when the server answers 401.
+ *
+ * The facades are adapters over the shared credentials core (`credentials/`), which native `/v2/credentials` use as
+ * well: sealing and opening values (`credentials/store.ts`, the same AAD as always, so every stored record opens),
+ * placeholder bindings (`credentials/bindings.ts`) and the gateway's resolver (`credentials/resolver.ts`). What stays
+ * here is the vendors' model: vaults, `vault_key` claims, MCP bearer and OAuth bindings, and the session rules
+ * (`first` for Claude, `unique` for OpenAI).
  */
-import { openSecretBound, sealSecretBound, vaultKeys } from "../crypto.ts";
+import { sealSecretBound, vaultKeys } from "../crypto.ts";
 import { MAX_EGRESS_SECRETS, type CredentialNetworking, type InjectionLocation } from "../lib/egress-secrets.ts";
-import { credentialAad, isEnvCredential, parseBearerToken, type CredentialRecord } from "../credentials/store.ts";
+import { credentialAad, isEnvCredential, openCredentialValue, parseBearerToken, sealCredentialValue, type CredentialRecord } from "../credentials/store.ts";
 
 // The shared credentials core (credentials/): re-exported for the facades' existing importers.
 export { MAX_CREDENTIAL_HOSTS, parseBearerToken, parseCredentialNetworking, parseSecretName, type CredentialRecord } from "../credentials/store.ts";
@@ -335,7 +341,7 @@ export async function createCredential(
     created_at: now,
     updated_at: now,
     archived_at: null,
-    sealed: await sealSecretBound("oauth" in input ? input.oauth.accessToken : input.token, secret, bound),
+    sealed: await sealCredentialValue(s.env, s.tenantId, s.prefix, input.id, "oauth" in input ? input.oauth.accessToken : input.token),
   };
   if ("oauth" in input) {
     const r = input.oauth.refresh;
@@ -363,7 +369,7 @@ async function applyOAuthPatch(s: VaultScope, cred: CredentialRecord, patch: OAu
   const secret = vaultKeys(s.env);
   const bound = aad(s, cred.id);
   let sealed = cred.sealed;
-  if (patch.accessToken !== undefined) sealed = await sealSecretBound(patch.accessToken, secret, bound);
+  if (patch.accessToken !== undefined) sealed = await sealCredentialValue(s.env, s.tenantId, s.prefix, cred.id, patch.accessToken);
   if (patch.expiresAt !== undefined) oauth.expires_at = patch.expiresAt;
   if (patch.refreshToken !== undefined || patch.scope !== undefined || patch.clientSecret !== undefined) {
     if (!oauth.refresh) throw s.errors.invalid(`Credential '${cred.id}' has no refresh configuration (create a credential with auth.refresh to refresh)`, "auth.refresh");
@@ -404,7 +410,7 @@ export async function updateCredential(
     if (patch.metadata !== undefined) next.metadata = patch.metadata;
     if (patch.networking !== undefined) next.networking = patch.networking;
     if (patch.injection !== undefined) next.injection_location = patch.injection;
-    if (patch.token !== undefined) next.sealed = await sealSecretBound(patch.token, vaultKeys(s.env), aad(s, cred.id));
+    if (patch.token !== undefined) next.sealed = await sealCredentialValue(s.env, s.tenantId, s.prefix, cred.id, patch.token);
     await putCredential(s, next);
     return next;
   }
@@ -578,7 +584,7 @@ export async function bearerHeaders(s: VaultScope, bound: Map<string, Credential
   const out = new Map<string, string>();
   for (const [name, cred] of bound) {
     if (!cred.sealed) continue;
-    out.set(name, `Bearer ${await openSecretBound(cred.sealed, vaultKeys(s.env), aad(s, cred.id))}`);
+    out.set(name, `Bearer ${await openCredentialValue(s.env, s.tenantId, s.prefix, cred.id, cred.sealed)}`);
   }
   return out;
 }

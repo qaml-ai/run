@@ -18,7 +18,6 @@
  * Writes are compare-and-set on the record's `updated_at` and sealed value (`TenantDO.vaultCredentialCas`), so a
  * policy-only PUT never writes back a value the re-seal sweep replaced meanwhile (`lib/vault-reseal-sites.ts`).
  */
-import { sealSecretBound, vaultKeys } from "../crypto.ts";
 import {
   CREDENTIAL_KEY_RE,
   GIT_USERNAME_RE,
@@ -35,7 +34,7 @@ import { isDenylist, normalizeHostPattern, sandboxAllowedHosts, type NetworkPoli
 import { credentialHostRuleProblem } from "../lib/public-suffix.ts";
 import type { getTenantStub } from "../tenant-do.ts";
 import { ApiError, type AuthContext, type Env } from "../types.ts";
-import { credentialAad } from "./store.ts";
+import { sealCredentialValue } from "./store.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
 
@@ -343,7 +342,7 @@ export async function putCredential(
         created_at: now,
         updated_at: now,
         rotated_at: now,
-        sealed: await sealSecretBound(input.value, vaultKeys(ctx.env), credentialAad(ctx.tenantId, "v2", id)),
+        sealed: await sealCredentialValue(ctx.env, ctx.tenantId, "v2", id, input.value),
       };
       try {
         await ctx.tenant.compatPut(NS_CREDENTIAL, id, { credential: record });
@@ -363,7 +362,7 @@ export async function putCredential(
     if (input.description !== undefined && input.description !== existing.description) (next.description = input.description, fields.push("description"));
     if (input.metadata !== undefined && JSON.stringify(input.metadata) !== JSON.stringify(existing.metadata)) (next.metadata = input.metadata, fields.push("metadata"));
     if (input.value !== undefined) {
-      next.sealed = await sealSecretBound(input.value, vaultKeys(ctx.env), credentialAad(ctx.tenantId, "v2", existing.id));
+      next.sealed = await sealCredentialValue(ctx.env, ctx.tenantId, "v2", existing.id, input.value);
       next.rotated_at = next.updated_at;
       fields.push("value");
     }

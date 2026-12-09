@@ -3,14 +3,13 @@
  * grouped by source and read from the agent's TenantDO in one `compatGetMany` per source. Nothing is cached, so a
  * rotation, archive or delete takes effect on the next request.
  */
-import { openSecretBound, vaultKeys } from "../crypto.ts";
 import { resolveGitHubTokens } from "../compat/anthropic/github.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import type { EgressCredentialState, EgressSecretBinding, EgressUsage } from "../lib/egress-secrets.ts";
 import type { getTenantStub } from "../tenant-do.ts";
 import type { Env } from "../types.ts";
 import { NS_CREDENTIAL, NS_CREDENTIAL_TOMBSTONE, type NativeCredentialRecord } from "./native.ts";
-import { credentialAad, isEnvCredential, type CredentialRecord } from "./store.ts";
+import { isEnvCredential, openCredentialValue, type CredentialRecord } from "./store.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
 
@@ -44,7 +43,7 @@ export async function resolveEgressCredentials(
         ok: true,
         networking: c.networking ?? { type: "limited", allowed_hosts: [] },
         injection: c.injection_location ?? { header: true, body: false },
-        open: () => openSecretBound(sealed, vaultKeys(env), credentialAad(tenantId, prefix, c.id)),
+        open: () => openCredentialValue(env, tenantId, prefix, c.id, sealed),
       });
     });
   }
@@ -73,7 +72,7 @@ async function resolveNative(env: Env, tenant: TenantStub, tenantId: string, min
       ok: true,
       networking: { type: "limited", allowed_hosts: c.allowed_hosts },
       injection: { header: c.inject.header, body: c.inject.body, query: c.inject.query, basic: c.inject.basic },
-      open: () => openSecretBound(sealed, vaultKeys(env), credentialAad(tenantId, "v2", c.id)),
+      open: () => openCredentialValue(env, tenantId, "v2", c.id, sealed),
     });
   });
 }
