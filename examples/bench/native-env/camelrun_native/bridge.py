@@ -75,6 +75,15 @@ PLAYWRIGHT_DEPS = ["libnss3", "libnspr4", "libatk1.0-0t64", "libatk-bridge2.0-0t
 # fedora package -> Debian trixie package ("" = the sandbox image has it)
 FEDORA_DEBIAN = {"gcc-c++": "g++", "procps-ng": "procps", "nextpnr": "nextpnr-ecp5", "python3": "", "python3-devel": "python3-dev",
                  "openssl-devel": "libssl-dev", "zlib-devel": "zlib1g-dev", "which": "debianutils", "xz": "xz-utils"}
+# fedora packages whose Debian build differs in behaviour (retro-console-soc: trixie's verilator 5.032 dies with an
+# internal error in V3Delayed on a design Fedora 42's 5.046 compiles): Fedora's own RPMs, extracted into FEDORA_ROOT
+# at build and linked into /usr/bin at runtime (tasks call /usr/bin/verilator). name -> (RPMs, Debian runtime libraries)
+FEDORA_RPMS = {"verilator": (["verilator", "verilator-devel"], ["libtcmalloc-minimal4t64", "perl", "make", "g++", "zlib1g-dev"])}
+FEDORA_ROOT = "/opt/cr-fedora"
+FEDORA_MIRRORS = ["https://dl.fedoraproject.org/pub/fedora/linux/updates/{r}/Everything/x86_64/Packages",
+                  "https://dl.fedoraproject.org/pub/archive/fedora/linux/updates/{r}/Everything/x86_64/Packages",
+                  "https://dl.fedoraproject.org/pub/fedora/linux/releases/{r}/Everything/x86_64/os/Packages",
+                  "https://dl.fedoraproject.org/pub/archive/fedora/linux/releases/{r}/Everything/x86_64/os/Packages"]
 MAMBA_PREFIX = "/opt/conda"           # mambaorg/micromamba's MAMBA_ROOT_PREFIX
 MICROMAMBA_URL = "https://github.com/mamba-org/micromamba-releases/releases/download/1.5.10-0/micromamba-linux-64"
 # Installers into root's home at build (rustup -> /root/.cargo, elan -> /root/.elan; ENV PATH names them): the build
@@ -502,6 +511,25 @@ def shallow_pinned_clone(cmd: str) -> str:
     return re.sub(r"\bgit clone (?:-q )?(\S+) (\S+) && git -C (\2) checkout (?:--detach )?([0-9a-f]{40})\b", fix, cmd)
 
 
+def fedora_rpm_install(release: str, rpms: list[str]) -> str:
+    """A build step: the newest x86_64/noarch build of each RPM in Fedora <release>'s updates (else its release
+    repository; an end-of-life release is in the archive), as `dnf install` there gets it, unpacked into FEDORA_ROOT."""
+    mirrors = " ".join(shlex.quote(m.format(r=release)) for m in FEDORA_MIRRORS)
+    pat = rf'"href=\"$n-[0-9][^\"]*\.fc{release}\.(x86_64|noarch)\.rpm\""'
+    return (
+        f"set -e; mkdir -p {FEDORA_ROOT}; for n in {' '.join(map(shlex.quote, rpms))}; do got=; for m in {mirrors}; do "
+        f"l=$(curl -fsL --retry 3 \"$m/${{n:0:1}}/\" | grep -oE {pat} | sed 's/^href=\"//; s/\"$//' | sort -V | tail -n1) || true; "
+        f"[ -n \"$l\" ] || continue; curl -fsSL --retry 3 -o \"/tmp/cr-$l\" \"$m/${{n:0:1}}/$l\"; "
+        f"bsdtar -xf \"/tmp/cr-$l\" -C {FEDORA_ROOT}; rm -f \"/tmp/cr-$l\"; echo \"fedora {release}: $l\"; got=1; break; done; "
+        f"[ -n \"$got\" ] || {{ echo \"fedora {release}: RPM $n is in none of its repositories\" >&2; exit 1; }}; done"
+    )
+
+
+def fedora_rpm_links() -> str:
+    """The runtime (root) step putting FEDORA_ROOT's programs at their Fedora paths (/usr/bin/verilator)."""
+    return f'for f in {FEDORA_ROOT}/usr/bin/*; do ln -sfn "$f" /usr/bin/; done'
+
+
 def base_python(base: dict) -> str | None:
     img = re.sub(r"^(?:docker\.io/)?(?:library/)?", "", base.get("image") or "")
     return BASE_PYTHON.get(f"{img}:{base.get('tag')}")
@@ -770,6 +798,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
     playwright = [v for v in sides if pyv[v] and re.search(r"(^|/)playwright/python$", first[v]["base"].get("image") or "")]
     if playwright:
         add_static(PLAYWRIGHT_BROWSERS, False)
+    if any(first[v]["base"].get("family") == "fedora" and re.search(rf"\bdnf\b[^\n]*\binstall\b[^\n]*\b({'|'.join(map(re.escape, FEDORA_RPMS))})\b", text[v]) for v in sides):
+        add_static(FEDORA_ROOT, False)
     mamba = [v for v in sides if re.sub(r"^(?:docker\.io/)?", "", first[v]["base"].get("image") or "") == "mambaorg/micromamba"]
     if mamba:
         add_static(MAMBA_PREFIX, False)
@@ -866,6 +896,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             plan.verifier_fresh.append(d)
 
     uv_dests = {v: uv_copy_dests(text[v]) for v in sides}
+    fedora_rpms: dict[str, str] = {}   # FEDORA_RPMS name -> fedora release, installed from Fedora's RPMs
     build_cmds = {v: [x["command"] for x in (second[v]["sandbox"] or {}).get("setup", []) if parse_copy(x["command"]) is None] for v in sides}
 
     def build_reads(path: str, v: bool) -> bool:
@@ -943,6 +974,15 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             if first[v]["base"].get("family") == "fedora" and re.match(r"^dnf\s+(-\S+\s+)*install\b", body):
                 # fedora:<v> (retro-console-soc): its packages by their Debian names (FEDORA_DEBIAN), from trixie
                 names = [w for w in re.split(r"&&|;", body)[0].split()[2:] if not w.startswith("-")]
+                for n in [n for n in names if n in FEDORA_RPMS]:
+                    rel = first[v]["base"].get("tag") or ""
+                    rpms, libs = FEDORA_RPMS[n]
+                    system += [d for d in ["libarchive-tools", *libs] if d not in system]
+                    if n not in fedora_rpms:
+                        fedora_rpms[n] = rel
+                        setup.append({"command": fedora_rpm_install(rel, rpms), "_v": False})
+                        plan.notes.append(f"{label} fedora `dnf install {n}`: Fedora {rel}'s RPMs {', '.join(rpms)} in {FEDORA_ROOT}, linked into /usr/bin at runtime")
+                names = [n for n in names if n not in FEDORA_RPMS]
                 debs = [FEDORA_DEBIAN.get(n, n) for n in names]
                 system += [d for d in debs if d and d not in system]
                 plan.notes.append(f"{label} fedora `dnf install`: Debian packages {', '.join(d for d in debs if d)}")
@@ -1056,6 +1096,10 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             plan.bootstrap.insert(0, {"command": expose_agent, "cwd": "/"})
     for st in plan.verifier_bootstrap:
         st["command"] = vprefix + unmount_safe(st["command"], non_root=not root_users)
+    if fedora_rpms:
+        plan.bootstrap.insert(0, {"command": fedora_rpm_links(), "cwd": "/"})
+        if True in sides:   # idempotent; the verifier image links its own /usr/bin as well
+            plan.verifier_bootstrap.insert(0, {"command": fedora_rpm_links(), "cwd": "/"})
     for v in root_home:
         (plan.verifier_bootstrap if v else plan.bootstrap).insert(0, {"command": ROOT_HOME_LINKS, "cwd": "/"})
         plan.notes.append(f"{'tests' if v else 'env'}: build steps ran with HOME={ROOT_HOME} (ENV PATH {', '.join(root_home[v])}); linked into /root at runtime")

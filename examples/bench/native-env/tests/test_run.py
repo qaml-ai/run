@@ -177,6 +177,30 @@ class TestBuildVersusRuntime(unittest.TestCase):
         # outputs inside an /opt directory stay layout writes
         self.assertEqual(B.system_writes("gcc -o /opt/tools/bin/x x.c && curl -o /opt/dl/f.tgz u"), [])
 
+    def test_fedora_rpm_install_picks_newest_build_of_each_name(self):
+        import subprocess
+        import tempfile
+        step = B.fedora_rpm_install("42", ["verilator", "verilator-devel"])
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_ = Path(tmp, "bin")
+            bin_.mkdir()
+            listing = ('<a href="verilator-5.032-2.fc42.x86_64.rpm"> <a href="verilator-5.046-3.fc42.x86_64.rpm"> '
+                       '<a href="verilator-devel-5.046-3.fc42.x86_64.rpm"> <a href="verilator-doc-5.046-3.fc42.noarch.rpm">')
+            # updates/42 is gone (end of life): the first mirror 404s, the archive has the packages
+            (bin_ / "curl").write_text(
+                "#!/bin/sh\nfor a; do u=$a; done\ncase \"$u\" in */pub/fedora/linux/updates/*) exit 22;; */) echo '"
+                + listing + "';; *) out=; p=; for a; do [ \"$p\" = -o ] && out=$a; p=$a; done; echo \"$u\" > \"$out\";; esac\n")
+            (bin_ / "bsdtar").write_text(f"#!/bin/sh\ncat \"$2\" >> {tmp}/got\n")
+            for f in bin_.iterdir():
+                f.chmod(0o755)
+            r = subprocess.run(["bash", "-c", step.replace(B.FEDORA_ROOT, f"{tmp}/root")], capture_output=True, text=True,
+                               env={"PATH": f"{bin_}:/usr/bin:/bin"}, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            got = Path(tmp, "got").read_text().split()
+        self.assertEqual([u.rsplit("/", 1)[1] for u in got], ["verilator-5.046-3.fc42.x86_64.rpm", "verilator-devel-5.046-3.fc42.x86_64.rpm"])
+        self.assertTrue(all("/archive/fedora/linux/updates/42/" in u for u in got))
+        self.assertIn("ln -sfn", B.fedora_rpm_links())
+
     def test_pip_target_variable_is_a_system_write(self):
         self.assertEqual(B.system_writes('uv pip install --target "$verifier_site" --no-deps -r r.txt'), ["$verifier_site"])
         self.assertEqual(B.system_writes("uv pip install -r r.txt"), [])
