@@ -13,6 +13,7 @@ export interface ApiErrorCodeInfo {
 export const API_ERROR_CODES = {
   abuse_workflow_not_found: { status: 404 },
   access_key_limit: { status: 409 },
+  access_required: { status: 403 },
   account_changed: { status: 409 },
   account_email_unavailable: { status: 503, retryable: true },
   account_link_required: { status: 409 },
@@ -307,6 +308,7 @@ export const API_ERROR_CODES = {
   no_conversation: { status: 404 },
   not_a_channel_agent: { status: 400 },
   not_found: { status: 404 },
+  not_revocable: { status: 409 },
   oauth_signup_required: { status: 403 },
   object_length_required: { status: 400 },
   ops_db_not_configured: { status: 503 },
