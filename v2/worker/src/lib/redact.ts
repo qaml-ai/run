@@ -4,6 +4,7 @@
 
 import type { TenantDO } from "../tenant-do.ts";
 import { ApiError, type AgentUpsertInput } from "../types.ts";
+import { scrubRunVerification, scrubVerifyOutput, type RunVerification } from "./run-verify.ts";
 
 const SECRET_KEY_RE = /^(token|agentToken|sealedToken|apiKey|secret|password|authorization)$/i;
 export const REDACTED = "***";
@@ -30,20 +31,61 @@ export function redactSecretObject(value: unknown): unknown {
   return out;
 }
 
-export function redactVerifySpec<T>(verify: T): T {
+export interface RedactVerifyOptions {
+  /**
+   * When true (run records), scrub known `verify.env` values from `verify.command` before masking `verify.env`.
+   * Kept false for agent and definition configs so read-modify-write and run-level `command`/`cwd` matching stay lossless.
+   */
+  scrubCommand?: boolean;
+}
+
+function stringEnvRecord(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "string") {
+      out[k] = v;
+      count++;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+export function redactVerifySpec<T>(verify: T, opts: RedactVerifyOptions = {}): T {
   if (!verify || typeof verify !== "object" || Array.isArray(verify)) return verify;
   const spec = verify as Record<string, unknown>;
   if (!spec.env || typeof spec.env !== "object" || Array.isArray(spec.env)) return verify;
+  const env = spec.env as Record<string, unknown>;
+  const nextCommand =
+    opts.scrubCommand && typeof spec.command === "string"
+      ? scrubVerifyOutput(spec.command, stringEnvRecord(env))
+      : spec.command;
   return {
     ...spec,
-    env: redactHeaderRecord(spec.env as Record<string, unknown>),
+    ...(typeof nextCommand === "string" ? { command: nextCommand } : {}),
+    env: redactHeaderRecord(env),
   } as T;
 }
 
-export function redactRunRecord<T extends { verify?: unknown }>(run: T): T {
-  if (!run || typeof run !== "object" || run.verify === undefined) return run;
-  const verify = redactVerifySpec(run.verify);
-  return verify === run.verify ? run : { ...run, verify };
+export function redactRunRecord<T extends { verify?: unknown; verification?: unknown }>(run: T): T {
+  if (!run || typeof run !== "object") return run;
+  if (run.verify === undefined && run.verification === undefined) return run;
+  const rawEnv =
+    run.verify && typeof run.verify === "object" && !Array.isArray(run.verify)
+      ? stringEnvRecord((run.verify as Record<string, unknown>).env)
+      : undefined;
+  const verify = run.verify !== undefined ? redactVerifySpec(run.verify, { scrubCommand: true }) : run.verify;
+  const verification =
+    rawEnv && run.verification && typeof run.verification === "object" && !Array.isArray(run.verification)
+      ? scrubRunVerification(run.verification as RunVerification, rawEnv)
+      : run.verification;
+  if (verify === run.verify && verification === run.verification) return run;
+  return {
+    ...run,
+    ...(run.verify !== undefined ? { verify } : {}),
+    ...(run.verification !== undefined ? { verification } : {}),
+  };
 }
 
 export function redactAgentConfigFields<T extends {
@@ -60,7 +102,7 @@ export function redactAgentConfigFields<T extends {
   if (Array.isArray(copy.mcpServers)) copy.mcpServers = copy.mcpServers.map((s) => redactSecretObject(s));
   if (Array.isArray(copy.tools)) copy.tools = copy.tools.map((t) => redactSecretObject(t));
   if (copy.verify !== undefined) copy.verify = redactVerifySpec(copy.verify);
-  if (copy.lastRun && typeof copy.lastRun === "object") copy.lastRun = redactRunRecord(copy.lastRun as { verify?: unknown });
+  if (copy.lastRun && typeof copy.lastRun === "object") copy.lastRun = redactRunRecord(copy.lastRun as { verify?: unknown; verification?: unknown });
   return copy;
 }
 

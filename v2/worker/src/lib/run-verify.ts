@@ -21,6 +21,12 @@ export const MAX_VERIFY_ENV_VARS = 50;
 /** Kept of each output stream on the run: the head and the tail. */
 export const VERIFY_OUTPUT_HEAD_BYTES = 8 * 1024;
 export const VERIFY_OUTPUT_TAIL_BYTES = 24 * 1024;
+/**
+ * `verify.env` values shorter than this (including empty strings) are not scrubbed from recorded output,
+ * so 1-3 character flags (e.g. `"1"`, `"0"`, `"yes"`, `"dev"`) do not mangle output text.
+ */
+export const VERIFY_SCRUB_MIN_LENGTH = 4;
+const VERIFY_SCRUB_REPLACEMENT = "***";
 
 export interface RunVerifySpec {
   command: string;
@@ -92,8 +98,85 @@ export function normalizeRunVerify(raw: unknown, field = "verify"): RunVerifySpe
   return out;
 }
 
-function shQuote(s: string): string {
+export function shQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function toBase64Utf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+/**
+ * Collects unique scrubbing needles for every `verify.env` value of length >= VERIFY_SCRUB_MIN_LENGTH,
+ * covering exact matches plus shell-escaped (inner `shQuote`), JSON-escaped, URL-encoded, and UTF-8 base64 forms.
+ * Sorted longest-first so longer values and encoded forms are replaced before shorter substrings.
+ */
+export function verifyEnvScrubNeedles(env?: Record<string, string>): string[] {
+  if (!env) return [];
+  const needles = new Set<string>();
+  for (const raw of Object.values(env)) {
+    if (typeof raw !== "string" || raw.length < VERIFY_SCRUB_MIN_LENGTH) continue;
+    needles.add(raw);
+    // Inner form of shQuote(raw): matches both `shQuote(raw)` (`'...'` -> `'***'`) and bash `set -x` (`export 'K=...'`).
+    const shEscaped = raw.replace(/'/g, `'\\''`);
+    if (shEscaped.length >= VERIFY_SCRUB_MIN_LENGTH) needles.add(shEscaped);
+    const jsonEscaped = JSON.stringify(raw).slice(1, -1);
+    if (jsonEscaped.length >= VERIFY_SCRUB_MIN_LENGTH) needles.add(jsonEscaped);
+    try {
+      const urlEncoded = encodeURIComponent(raw);
+      if (urlEncoded.length >= VERIFY_SCRUB_MIN_LENGTH) needles.add(urlEncoded);
+    } catch {
+      // Unpaired UTF-16 surrogates throw URIError; the other forms still apply.
+    }
+    const b64 = toBase64Utf8(raw);
+    if (b64.length >= VERIFY_SCRUB_MIN_LENGTH) needles.add(b64);
+  }
+  return [...needles].sort((a, b) => b.length - a.length);
+}
+
+function scrubWithNeedles(text: string, needles: readonly string[]): string {
+  if (!text || !needles.length) return text;
+  let out = text;
+  for (const needle of needles) {
+    if (out.includes(needle)) out = out.replaceAll(needle, VERIFY_SCRUB_REPLACEMENT);
+  }
+  return out;
+}
+
+/** Replaces every known `verify.env` value (length >= VERIFY_SCRUB_MIN_LENGTH) and common encoded forms with `"***"`. */
+export function scrubVerifyOutput(text: string, env?: Record<string, string>): string {
+  if (!text || !env) return text;
+  return scrubWithNeedles(text, verifyEnvScrubNeedles(env));
+}
+
+/** Scrubs `verify.env` values from a `RunVerification` record without mutating the input. */
+export function scrubRunVerification(verification: RunVerification, env?: Record<string, string>): RunVerification {
+  const needles = verifyEnvScrubNeedles(env);
+  if (!needles.length) return verification;
+  const command = scrubWithNeedles(verification.command, needles);
+  const stdout = verification.stdout !== undefined ? scrubWithNeedles(verification.stdout, needles) : undefined;
+  const stderr = verification.stderr !== undefined ? scrubWithNeedles(verification.stderr, needles) : undefined;
+  const errorMessage = verification.error ? scrubWithNeedles(verification.error.message, needles) : undefined;
+  if (
+    command === verification.command &&
+    stdout === verification.stdout &&
+    stderr === verification.stderr &&
+    (!verification.error || errorMessage === verification.error.message)
+  ) {
+    return verification;
+  }
+  return {
+    ...verification,
+    command,
+    ...(stdout !== undefined ? { stdout } : {}),
+    ...(stderr !== undefined ? { stderr } : {}),
+    ...(verification.error ? { error: { ...verification.error, message: errorMessage! } } : {}),
+  };
 }
 
 /**
@@ -127,28 +210,32 @@ export function boundOutput(text: string): { text: string; bytes: number; trunca
   return { text: `${head}\n[verify: output truncated, ${omitted} bytes omitted]\n${tail}`, bytes: bytes.length, truncated: true };
 }
 
-/** The recorded result of a command that ran (or timed out). */
+/** The recorded result of a command that ran (or timed out), with `verify.env` values scrubbed before bounding. */
 export function verificationResult(
   spec: RunVerifySpec,
   startedAt: number,
   res: { exitCode?: number; stdout: string; stderr: string; timedOut?: boolean; error?: { code: string; message: string } },
 ): RunVerification {
-  const so = boundOutput(res.stdout);
-  const se = boundOutput(res.stderr);
-  const status: RunVerification["status"] = res.error ? "error" : res.timedOut ? "timed_out" : res.exitCode === 0 ? "passed" : "failed";
+  const needles = verifyEnvScrubNeedles(spec.env);
+  const so = boundOutput(scrubWithNeedles(res.stdout, needles));
+  const se = boundOutput(scrubWithNeedles(res.stderr, needles));
+  const error = res.error
+    ? { ...res.error, message: scrubWithNeedles(res.error.message, needles) }
+    : undefined;
+  const status: RunVerification["status"] = error ? "error" : res.timedOut ? "timed_out" : res.exitCode === 0 ? "passed" : "failed";
   return {
     status,
-    command: spec.command,
+    command: scrubWithNeedles(spec.command, needles),
     startedAt,
     durationMs: Date.now() - startedAt,
-    ...(res.exitCode !== undefined && !res.timedOut && !res.error ? { exitCode: res.exitCode } : {}),
+    ...(res.exitCode !== undefined && !res.timedOut && !error ? { exitCode: res.exitCode } : {}),
     stdout: so.text,
     stderr: se.text,
     stdoutBytes: so.bytes,
     stderrBytes: se.bytes,
     ...(so.truncated ? { stdoutTruncated: true } : {}),
     ...(se.truncated ? { stderrTruncated: true } : {}),
-    ...(res.error ? { error: res.error } : {}),
+    ...(error ? { error } : {}),
   };
 }
 

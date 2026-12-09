@@ -1,6 +1,6 @@
 // AgentDO runs: rows and records, the run queue and execution, run starts, pending inputs and aborts.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
-import { normalizeRunVerify, type RunVerification, type RunVerifySpec } from "../lib/run-verify.ts";
+import { normalizeRunVerify, scrubRunVerification, type RunVerification, type RunVerifySpec } from "../lib/run-verify.ts";
 import { redactVerifySpec, restoreVerifySpec } from "../lib/redact.ts";
 import type { Agent } from "./context.ts";
 import { scheduleKeepResident } from "./maintenance.ts";
@@ -197,6 +197,9 @@ export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnTyp
       ? t.piEngine?.getActiveRunOverlay(runId) ?? null
       : null;
 
+  const rawVerify = row.verify_json ? (JSON.parse(row.verify_json) as RunVerifySpec) : undefined;
+  const rawVerification = row.verification_json ? (JSON.parse(row.verification_json) as RunVerification) : undefined;
+
   return {
     id: row.id,
     agentId: cfg.id,
@@ -209,8 +212,8 @@ export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnTyp
     output: row.output_json ? JSON.parse(row.output_json) : null,
     ...(row.output_grade_json ? { outputGrade: JSON.parse(row.output_grade_json) as OutputGrade } : {}),
     ...(row.outcome_json ? { outcome: runOutcomeView(row.outcome_json) } : {}),
-    ...(row.verify_json ? { verify: redactVerifySpec(JSON.parse(row.verify_json) as RunVerifySpec) } : {}),
-    ...(row.verification_json ? { verification: JSON.parse(row.verification_json) as RunVerification } : {}),
+    ...(rawVerify ? { verify: redactVerifySpec(rawVerify, { scrubCommand: true }) } : {}),
+    ...(rawVerification ? { verification: scrubRunVerification(rawVerification, rawVerify?.env) } : {}),
     batchedInto: row.batched_into,
     inputs,
     toolCalls: liveOverlay ? liveOverlay.toolCalls : (JSON.parse(row.tool_calls_json) as ToolCallSummary[]),
