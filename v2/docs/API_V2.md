@@ -331,6 +331,90 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
     fails with `apply_ops_failed: no space left on device`. Seed large data without `holder` (or before the sandbox
     starts): a fresh mount reads committed files lazily from R2 and they take no room in that layer.
 
+### Proxied credentials (`/v2/credentials`)
+
+A credential's value never enters the sandbox. The sandbox sees an environment variable holding a placeholder
+(`camelrun_ph_…`). The egress gateway puts the value in the placeholder's place only on HTTPS requests to the
+credential's `allowedHosts`, and only in the parts of the request its `inject` allows. Guide:
+[`docs/guides/proxied-credentials.md`](../../docs/guides/proxied-credentials.md).
+
+**Auth.** These routes take tenant API keys only: OAuth tokens and agent-scoped tokens get a 403.
+- Writes need `credential:write`; reads need `credential:read` or `credential:write`.
+- A full-access key and a team member's session key hold both, as they do `/v2/providers`.
+- A scoped key holds them only when it was minted with them.
+
+**Routes**
+
+- `PUT /v2/credentials/:key` creates or updates a credential.
+  - The key matches `^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`. `If-None-Match: *` makes the request create-only (`409 credential_exists`).
+  - Body: `{ value?, envName?, allowedHosts?, inject?, description?, metadata? }`. Unknown fields are a 400.
+  - A new key needs `value`, `envName` and `allowedHosts`; without `value` the answer is `400 credential_value_required`.
+  - On an existing key, the PUT changes only the fields it names. A `value` rotates the credential. The answer is 201 on create and 200 otherwise.
+- `GET /v2/credentials?limit=&cursor=` lists credentials (`{ credentials, next }`).
+- `GET /v2/credentials/:key` reads one; `DELETE /v2/credentials/:key` deletes it (`{ key, deleted: true }`).
+- `GET /v2/credentials/:key/audit?limit=&cursor=` returns admin events, newest first: create, update, rotate, delete, attach and detach.
+  - Each event has `{ id, at, actor, action, credential, credentialId, scope?, fields?, env? }` and never a value.
+  - The events outlive a delete.
+- **Reads** return `{ key, id, envName, allowedHosts, inject, description, metadata, createdAt, updatedAt, rotatedAt }`. No read returns the value, a sealed form of it or a placeholder.
+
+**Fields**
+
+- `value`: 8 to 8192 characters, with no line break or NUL.
+- `envName`: the default sandbox variable. Credential variable names follow the vault rules, and also refuse `GIT_CONFIG_*`, `GIT_ASKPASS`, `SSH_AUTH_SOCK`, `CMA_*` and `OAI_*`.
+- `allowedHosts`: 1 to 100 host names. `*.example.com` matches subdomains, not the apex. Refused:
+  - IP addresses, ports, schemes and paths;
+  - internal names (`localhost`, `*.internal`, `*.local`, ...);
+  - an ICANN public suffix as a host;
+  - a wildcard over a public or platform suffix (`*.com`, `*.co.uk`, `*.workers.dev`, `*.github.io`, `*.amazonaws.com`, ...).
+  - Exact platform hosts such as `httpbin.org` or `myapp.workers.dev` are allowed.
+  - There is no unrestricted credential.
+- `inject`: a nonempty subset of `header`, `query`, `body` and `basic`, default `["header"]`.
+  - `query` substitutes in query parameter values only (re-encoded), never in a name or the path.
+  - `basic` substitutes inside `Authorization: Basic`.
+  - The query string reaches the upstream's logs and Cloudflare's subrequest logs, so prefer headers.
+- **Identity:** `id` (`crd_…`) is minted at create and never reused. After a DELETE and a new PUT of the same key, agents bound to the old record get 502s until they are upserted again.
+
+**Attachments**
+
+- `credentials: [{ credential, env?, git? }]` goes on `PUT /v2/definitions/:slug` and `PUT /v2/agents/:key`. A plain string is a key.
+- An agent's list is merged over its definition's by variable name. `{ env, credential: null }` removes an inherited variable. A variable named twice in one list is a 400.
+- They are resolved at the agent's upsert, like `network` and `sandbox`. Errors:
+  - an unknown key: `404 credential_not_found`;
+  - a credential none of whose hosts the agent's allowlist `network` reaches: `400 credential_hosts_unreachable`;
+  - a variable also in `sandbox.env`: `400 credential_env_conflict`;
+  - at most 64 bindings per agent.
+- `git: { username }` adds git configuration in the environment (`GIT_CONFIG_COUNT/KEY_n/VALUE_n`):
+  - a credential helper for each exact allowed host the network reaches (1 to 16, else `400 credential_git_hosts`);
+  - it hands git `username` and the placeholder;
+  - it turns on Basic substitution for that binding.
+- Reads of agents and definitions return `credentials` as written. Placeholders are never returned (`egressSecrets` is stripped from every read).
+- An AgentDO that does not echo the bindings and attachments it was sent fails the upsert with `503 sandbox_policy_unconfirmed` (a rollout in progress).
+- Changing an attachment replaces the agent's VM (bindings are part of its policy key). Rotating a value or changing a credential's hosts or `inject` reaches running VMs on their next request.
+- **Delegation:**
+  - an inline child (`delegate`, `spawn_agent`, swarm `{ config }` workers) inherits its parent's bindings;
+  - a definition child gets its definition's credentials, plus the session's facade vault bindings;
+  - children and forks always get placeholders of their own.
+
+**The gateway**
+
+- **Never substituted:** plain HTTP, an IP address, a port other than 443, a URL with userinfo, the URL path, or an encoding of the placeholder. This holds whatever the VM's network policy says.
+- **Host first:** a host the credential does not allow gets the placeholder as it is, even when the credential is deleted (its hosts are kept as a tombstone).
+- **Failure:** on an allowed host, a deleted or undecryptable credential fails the request with a 502 naming the variable. The request is not sent.
+- **Masking:** the response to a substituted request is masked.
+  - What is replaced with `[camelrun_masked]`: the raw, URL-encoded and JSON-escaped forms of the value and the exact Basic value sent.
+  - Where: every header (`Location` included) and the body. Known binary types and `application/x-git-*` pass through; `application/octet-stream` and untyped bodies are masked.
+  - Masked responses drop `Content-Length`, `ETag` and `Content-Encoding`. Substituted requests ask for `gzip, br` only. A body in another encoding is refused (`502`, `X-Camelrun-Egress: mask_failed`).
+  - `X-Camelrun-Egress-Masked: 1` is set when masking fired in headers or in a body of known length up to 8 MiB. A streamed body (SSE) is masked the same way, holding back only a possible prefix of a value.
+  - Masking is defense in depth: a value stored upstream and read back by a request without substitution is not masked.
+- **Pre-scan:** a request whose headers, query and body (up to 8 MiB) hold no placeholder skips the credential lookup.
+- **Usage:** each use is an Analytics Engine point (`credential_injection`: key, method, location, result, and the host or `<disallowed>`). It never holds a value or a query string.
+
+**Not covered** (no substitution possible):
+- SSH, database wire protocols and raw TCP;
+- client-side signing: AWS SigV4, HMAC request signing, GCP service-account JWTs, OAuth2 client credentials, mTLS.
+
+Run-scope credentials and `attachedTo` are deferred until live bindings exist.
+
 ### Durable Keyed Agents (`/v2/agents`)
 Any `openrouter/<id>` model can be named, including ids not in `GET /v2/models`. Platform-credit runs bill the cost
 OpenRouter reports for the call, else tokens at OpenRouter's published price (cached 6h, stale copy served if the
