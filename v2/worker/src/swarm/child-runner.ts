@@ -7,21 +7,22 @@
  * - Workers sharing a repository get their own branch (`refs/heads/sw-<id>`) by default (or a forked repo when
  *   `fork`/`forkRepo` is true), preventing `409 ref_leased` collisions between parallel siblings. Pure-LLM
  *   workers with no repository provision zero VMs and zero lineages.
- * - Over-limit concurrency backpressure: `startSwarmChildRun` pre-acquires a tenant slot with jittered exponential
- *   backoff on `429 concurrency_limit_exceeded` / `rate_limited`, preventing failed run rows and 429 drops.
- *   Structured as a single isolated helper so switching to `swarm-queue`'s durable admission queue is a small change.
+ * - Over-limit concurrency queuing: `startSwarmChildRun` passes `admission: "queue"` directly to
+ *   `childStub.startRun` (backed by `#1745`'s durable per-tenant FIFO admission queue in `TenantDO`) and
+ *   waits via `{ wait: true, admission: "queue" }, { waitForQueued: true }`. No pre-acquired tenant slots
+ *   are held in the caller, eliminating pre-acquire slot leaks and removing an extra `TenantDO` subrequest
+ *   per child.
  * - Spend limits (AGENTS.md): budget is never reserved up front; real spend is checked as it arrives, new launches
  *   stop once `spentUsd >= totalBudgetUsd`, and in-flight children are aborted at `SWARM_RUNAWAY_SPEND_FACTOR` (2x).
  */
 import { getAgentStub } from "../agent/shared.ts";
 import { startAgentDeletion } from "../agent-deletion.ts";
-import { releasePreacquiredSlot } from "../agent-run-start.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { normalizeApprovalRequired, resolveAgentPolicy, splitSandboxInput } from "../lib/agent-policy.ts";
 import { provisionChildWorkspace } from "../lib/child-branch.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultKeys } from "../crypto.ts";
 import { apiError } from "../lib/error-codes.ts";
-import { DeadlineError, logEvent, sleep, withTimeout } from "../lib/reliable.ts";
+import { DeadlineError, logEvent, withTimeout } from "../lib/reliable.ts";
 import { normalizeSandboxEnvironment, sandboxBuildSpec } from "../lib/sandbox-env.ts";
 import { effectiveVmSize, normalizeInstanceType } from "../lib/vm-size.ts";
 import { normalizeVmIdleTimeout } from "../lib/vm-idle.ts";
@@ -39,15 +40,12 @@ import {
   type BuiltinSuite,
   type Env,
   type RunRecord,
-  type StartRunHints,
   type StartRunInput,
 } from "../types.ts";
 import {
   isTerminalRunStatus,
   normalizeItemTimeoutSeconds,
   normalizeSwarmTarget,
-  SWARM_BACKPRESSURE_BASE_MS,
-  SWARM_BACKPRESSURE_MAX_MS,
   SWARM_RUNAWAY_SPEND_FACTOR,
   type NormalizedSwarmTarget,
   type SwarmBranchMode,
@@ -624,19 +622,12 @@ async function resolveOrCreateWorkerAgent(
   return { agentId, agentKey: workerKey, ephemeral: !isCallerKey, repoId: childRepoId, branch: childBranch };
 }
 
-function isBackpressureError(err: unknown): boolean {
-  const api = extractApiError(err);
-  if (!api) return false;
-  return api.status === 429 && (api.code === "concurrency_limit_exceeded" || api.code === "rate_limited");
-}
-
 /**
- * Starts (or reattaches to) a child run with fan-out-side backpressure on `429 concurrency_limit_exceeded`
- * and `429 rate_limited`.
+ * Starts (or reattaches to) a child run using the durable per-tenant admission queue (`admission: "queue"`).
  *
- * SWARM-QUEUE SWAP POINT:
- * Once `swarm-queue`'s durable per-tenant admission queue (`queue: true` on `startRun`) lands, this function
- * can drop the pre-acquire backoff loop and pass `queue: true` directly to `childStub.startRun`.
+ * When the tenant is at its busy-agents limit, the child run enters `TenantDO`'s FIFO admission queue
+ * durably (`status: "queued"`) and wakes automatically as running children release slots. No slot is
+ * pre-acquired in the caller, so caller-side throws/aborts cannot leak tenant concurrency slots.
  */
 async function startSwarmChildRun(params: {
   env: Env;
@@ -651,9 +642,8 @@ async function startSwarmChildRun(params: {
   signal?: AbortSignal;
   onChildStarted?: ExecuteSwarmChildParams["onChildStarted"];
 }): Promise<RunRecord> {
-  const { env, tenantId, agentId, agentKey, ephemeral, branch, body, deadlineMs, budget, signal, onChildStarted } = params;
+  const { env, agentId, agentKey, ephemeral, branch, body, deadlineMs, budget, signal, onChildStarted } = params;
   const childStub = getAgentStub(env, agentId);
-  const tenantStub = getTenantStub(env, tenantId);
   const idempotencyKey = body.idempotencyKey!;
 
   // 1. Check if this deterministic run already exists (reattach after restart/retry; never start twice).
@@ -670,74 +660,25 @@ async function startSwarmChildRun(params: {
     if (isTerminalRunStatus(existingRun.status)) {
       return existingRun;
     }
-    return await waitForChildRun(childStub, body, deadlineMs, signal);
+    return await waitForChildRun(childStub, { ...body, admission: "queue" }, deadlineMs, signal);
   }
 
-  // 2. Acquire a tenant busy-agent slot with jittered exponential backoff on 429 concurrency_limit_exceeded.
-  let attempt = 0;
-  let slot: Awaited<ReturnType<typeof tenantStub.acquireSlot>> | null = null;
-  let runId = "";
-
-  while (!slot) {
-    if (signal?.aborted) {
-      throw apiError("swarm_cancelled", "Swarm was cancelled while waiting for a concurrency slot");
-    }
-    if (budget?.isExhausted()) {
-      throw apiError(
-        "swarm_budget_exceeded",
-        `Swarm spend budget reached ($${budget.getSpentUsd().toFixed(6)} spent of $${budget.limitUsd.toFixed(6)} limit)`,
-      );
-    }
-    const remainingMs = deadlineMs - Date.now();
-    if (remainingMs <= 0) {
-      throw apiError("swarm_timeout", "Child run timed out waiting for an available tenant concurrency slot");
-    }
-
-    runId = randomId("run", 8);
-    try {
-      slot = await tenantStub.acquireSlot(runId, agentId);
-    } catch (err) {
-      if (!isBackpressureError(err)) throw err;
-      attempt++;
-      const expMs = Math.min(
-        SWARM_BACKPRESSURE_MAX_MS,
-        SWARM_BACKPRESSURE_BASE_MS * Math.pow(2, Math.min(attempt - 1, 6)),
-      );
-      // ±25% jitter spreads retries when many waiting children wake at once.
-      const jitter = 0.75 + Math.random() * 0.5;
-      const delayMs = Math.min(Math.round(expMs * jitter), Math.max(10, remainingMs));
-      try {
-        await sleep(delayMs, signal);
-      } catch {
-        throw apiError("swarm_cancelled", "Swarm was cancelled while backing off on busy-agent limit");
-      }
-    }
+  // 2. Guard against cancel, timeout, or budget exhaustion before queuing a new child run.
+  if (signal?.aborted) {
+    throw apiError("swarm_cancelled", "Swarm was cancelled before child run started");
   }
-
-  let startBody: StartRunInput;
-  let started: RunRecord;
-  try {
-    // Re-evaluate effective spend limit INSIDE the slot-release try/catch so a concurrent budget
-    // exhaustion race never leaks the pre-acquired tenant concurrency slot.
-    const effectiveSpendLimit = resolveChildEffectiveSpendLimit(body.spendLimitUsd, budget);
-    startBody = {
-      ...body,
-      wait: false,
-      ...(effectiveSpendLimit !== undefined ? { spendLimitUsd: effectiveSpendLimit } : {}),
-    };
-    const hints: StartRunHints = {
-      runId,
-      preacquiredSlot: true,
-      defaultModel: slot.defaultModel,
-      prefetchedBalanceUsd: slot.balanceUsd,
-      activeBusyAgents: slot.active,
-    };
-    started = await childStub.startRun(startBody, hints);
-  } catch (err) {
-    await releasePreacquiredSlot(tenantStub, runId, { tenantId, reason: "swarm_child_start_failed" });
-    throw err;
+  if (deadlineMs - Date.now() <= 0) {
+    throw apiError("swarm_timeout", "Child agent run exceeded timeoutSeconds");
   }
+  const effectiveSpendLimit = resolveChildEffectiveSpendLimit(body.spendLimitUsd, budget);
+  const startBody: StartRunInput = {
+    ...body,
+    wait: false,
+    admission: "queue",
+    ...(effectiveSpendLimit !== undefined ? { spendLimitUsd: effectiveSpendLimit } : {}),
+  };
 
+  const started = await childStub.startRun(startBody);
   onChildStarted?.({ agentId, agentKey, runId: started.id, ephemeral, branch });
   if (isTerminalRunStatus(started.status)) {
     return started;
@@ -760,13 +701,13 @@ async function waitForChildRun(
     void childStub.abortRuns().catch(() => {});
   };
   if (signal?.aborted) {
-    onAbort();
+    await childStub.abortRuns().catch(() => {});
     throw apiError("swarm_cancelled", "Swarm was cancelled");
   }
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     return await withTimeout(
-      () => childStub.startRun({ ...body, wait: true }),
+      () => childStub.startRun({ ...body, wait: true, admission: "queue" }, { waitForQueued: true }),
       remainingMs,
       "swarm child run",
       { signal },

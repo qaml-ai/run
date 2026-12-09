@@ -507,7 +507,7 @@ describe("Workflow fan-out engine (wf.run, wf.map, wf.phase, background workflow
     assert.equal(done!.result.length, 2);
   });
 
-  it("queues through busy-agent concurrency limit (limit=5 with 30 items -> zero failures)", async () => {
+  it("queues 40-item wf.map through durable admission queue at busy limit 5 (zero failures, zero slot leaks, cancel works)", async () => {
     const tightTenant = await fetch(`${workerUrl}/v2/tenants`, {
       method: "POST",
       headers: {
@@ -515,7 +515,7 @@ describe("Workflow fan-out engine (wf.run, wf.map, wf.phase, background workflow
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        name: "tight-concurrency-wf",
+        name: "tight-concurrency-wf-queue",
         initialCreditsUsd: 10,
         concurrencyLimit: 5,
       }),
@@ -524,22 +524,51 @@ describe("Workflow fan-out engine (wf.run, wf.map, wf.phase, background workflow
     const { apiKey: tightKey } = (await tightTenant.json()) as { apiKey: string };
 
     await api("PUT", "/v2/agents/tight-leader", { model: "mock/default", builtins: ["workflows"] }, tightKey);
+    // Create 5 probe agents to verify all 5 busy-agent slots are free (0 leaked slots) after completion and cancel.
+    await Promise.all(
+      Array.from({ length: 5 }, (_, i) =>
+        api("PUT", `/v2/agents/slot-probe-${i}`, { model: "mock/echo", builtins: [] }, tightKey),
+      ),
+    );
+
+    const assertAllFiveSlotsFree = async (phase: string) => {
+      const probes = await Promise.all(
+        Array.from({ length: 5 }, (_, i) =>
+          api<{ status: string; text: string }>(
+            "POST",
+            `/v2/agents/slot-probe-${i}/runs`,
+            { prompt: `[DELAY:120] probe-${phase}-${i}`, wait: true, admission: "reject" },
+            tightKey,
+          ),
+        ),
+      );
+      for (let i = 0; i < 5; i++) {
+        assert.equal(
+          probes[i]!.status,
+          200,
+          `expected all 5 busy slots free after ${phase} (probe ${i} got ${probes[i]!.status}: ${JSON.stringify(probes[i]!.body)})`,
+        );
+        assert.equal(probes[i]!.body.status, "completed");
+      }
+    };
+
+    // 1. 40-item map with concurrency 20 over busy limit 5 -> all 40 complete with 0 failures.
     const res = await api<{ status: string; result: string[] }>(
       "POST",
       "/v2/agents/tight-leader/workflows",
       {
         code: `
-          const items = Array.from({ length: 30 }, (_, i) => i);
+          const items = Array.from({ length: 40 }, (_, i) => i);
           return await wf.map(
             items,
             async (n) => {
               const r = await wf.run(
                 { config: { model: "mock/echo", builtins: [] } },
-                "[DELAY:80] tight-" + n
+                "[DELAY:60] tight-" + n
               );
               return r.text;
             },
-            { concurrency: 15 }
+            { concurrency: 20 }
           );
         `,
       },
@@ -548,9 +577,75 @@ describe("Workflow fan-out engine (wf.run, wf.map, wf.phase, background workflow
 
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.status, "completed");
-    assert.equal(res.body.result.length, 30);
+    assert.equal(res.body.result.length, 40);
     assert.equal(res.body.result[0], "tight-0");
-    assert.equal(res.body.result[29], "tight-29");
+    assert.equal(res.body.result[39], "tight-39");
+
+    // Zero leaked slots and zero lingering ephemeral workers after 40-item completion.
+    await assertAllFiveSlotsFree("40-item completion");
+    const afterCompleteAgents = await api<{ agents: Array<{ key: string }> }>(
+      "GET",
+      "/v2/agents?limit=200",
+      undefined,
+      tightKey,
+    );
+    assert.equal(
+      afterCompleteAgents.body.agents.filter((a) => a.key.startsWith("wfw_")).length,
+      0,
+      "expected 0 lingering ephemeral workers after 40-item map",
+    );
+
+    // 2. Cancel a 40-item workflow while children are active + queued in the admission queue -> stops cleanly with 0 leaked slots.
+    const started = await api<{ workflowId: string; status: string }>(
+      "POST",
+      "/v2/agents/tight-leader/workflows",
+      {
+        wait: false,
+        code: `
+          const items = Array.from({ length: 40 }, (_, i) => i);
+          return await wf.map(
+            items,
+            (n) => wf.run({ config: { model: "mock/echo", builtins: [] } }, "[DELAY:4000] cancel-me-" + n),
+            { concurrency: 15 }
+          );
+        `,
+      },
+      tightKey,
+    );
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+
+    // Give children enough time to saturate all 5 busy slots and enqueue overflow items into admission_queue.
+    await new Promise((r) => setTimeout(r, 350));
+
+    const cancelled = await api<{ status: string }>(
+      "POST",
+      `/v2/agents/tight-leader/workflows/${started.body.workflowId}/cancel`,
+      {},
+      tightKey,
+    );
+    assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+    assert.equal(cancelled.body.status, "stopped");
+
+    // Wait briefly for in-flight child aborts + releaseSlot + ephemeral cleanup to finish, then confirm all 5 slots are free.
+    let slotsCleared = false;
+    for (let attempt = 0; attempt < 25; attempt++) {
+      await new Promise((r) => setTimeout(r, 150));
+      const probes = await Promise.all(
+        Array.from({ length: 5 }, (_, i) =>
+          api<{ status: string }>(
+            "POST",
+            `/v2/agents/slot-probe-${i}/runs`,
+            { prompt: `[DELAY:40] cancel-probe-${attempt}-${i}`, wait: true, admission: "reject" },
+            tightKey,
+          ),
+        ),
+      );
+      if (probes.every((p) => p.status === 200 && p.body.status === "completed")) {
+        slotsCleared = true;
+        break;
+      }
+    }
+    assert.ok(slotsCleared, "expected all 5 busy-agent slots to be freed after cancelling queued workflow");
   });
 
   it("refuses options.key hijack/delete, enforces self-target guard and workflowRoster overrides (Blocker #1)", async () => {

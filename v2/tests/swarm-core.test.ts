@@ -315,7 +315,7 @@ describe("Native /v2/swarms API and builtins: ['swarm'] leader tools", () => {
     assert.ok(run3.body.text.includes("task-beta"));
   });
 
-  it("queues through busy-agent concurrency limit (limit=5 with 30 items -> zero failures)", async () => {
+  it("queues 40-item /v2/swarms through durable admission queue at busy limit 5 (zero failures, zero slot leaks, cancel works)", async () => {
     const tightTenant = await fetch(`${workerUrl}/v2/tenants`, {
       method: "POST",
       headers: {
@@ -323,13 +323,19 @@ describe("Native /v2/swarms API and builtins: ['swarm'] leader tools", () => {
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        name: "tight-concurrency-swarm",
+        name: "tight-concurrency-swarm-queue",
         initialCreditsUsd: 10,
         concurrencyLimit: 5,
       }),
     });
     assert.equal(tightTenant.status, 201);
     const { apiKey: tightKey } = (await tightTenant.json()) as { apiKey: string };
+
+    await Promise.all(
+      Array.from({ length: 5 }, (_, i) =>
+        api("PUT", `/v2/agents/swarm-probe-${i}`, { model: "mock/echo", builtins: [] }, tightKey),
+      ),
+    );
 
     const res = await api<{
       status: string;
@@ -339,16 +345,77 @@ describe("Native /v2/swarms API and builtins: ['swarm'] leader tools", () => {
       "/v2/swarms",
       {
         target: { config: { model: "mock/echo", builtins: [] } },
-        items: Array.from({ length: 30 }, (_, i) => `[DELAY:80] batch-tight-${i}`),
-        concurrency: 15,
+        items: Array.from({ length: 40 }, (_, i) => `[DELAY:60] batch-tight-${i}`),
+        concurrency: 20,
         wait: true,
       },
       tightKey,
     );
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.status, "completed");
-    assert.equal(res.body.progress.completed, 30);
+    assert.equal(res.body.progress.completed, 40);
     assert.equal(res.body.progress.failed, 0);
+
+    // Verify all 5 busy-agent slots are free (zero leaked slots).
+    const probesAfterDone = await Promise.all(
+      Array.from({ length: 5 }, (_, i) =>
+        api<{ status: string }>(
+          "POST",
+          `/v2/agents/swarm-probe-${i}/runs`,
+          { prompt: `[DELAY:100] done-probe-${i}`, wait: true, admission: "reject" },
+          tightKey,
+        ),
+      ),
+    );
+    for (let i = 0; i < 5; i++) {
+      assert.equal(probesAfterDone[i]!.status, 200, JSON.stringify(probesAfterDone[i]!.body));
+      assert.equal(probesAfterDone[i]!.body.status, "completed");
+    }
+
+    // Cancel an async 40-item swarm while children are active + queued in the admission queue -> 0 leaked slots.
+    const started = await api<{ id: string; status: string }>(
+      "POST",
+      "/v2/swarms",
+      {
+        target: { config: { model: "mock/echo", builtins: [] } },
+        items: Array.from({ length: 40 }, (_, i) => `[DELAY:4000] swarm-cancel-${i}`),
+        concurrency: 15,
+        wait: false,
+      },
+      tightKey,
+    );
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+
+    await new Promise((r) => setTimeout(r, 350));
+
+    const cancelled = await api<{ status: string }>(
+      "POST",
+      `/v2/swarms/${started.body.id}/cancel`,
+      {},
+      tightKey,
+    );
+    assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+    assert.equal(cancelled.body.status, "cancelled");
+
+    let slotsCleared = false;
+    for (let attempt = 0; attempt < 25; attempt++) {
+      await new Promise((r) => setTimeout(r, 150));
+      const probes = await Promise.all(
+        Array.from({ length: 5 }, (_, i) =>
+          api<{ status: string }>(
+            "POST",
+            `/v2/agents/swarm-probe-${i}/runs`,
+            { prompt: `[DELAY:40] cancel-probe-${attempt}-${i}`, wait: true, admission: "reject" },
+            tightKey,
+          ),
+        ),
+      );
+      if (probes.every((p) => p.status === 200 && p.body.status === "completed")) {
+        slotsCleared = true;
+        break;
+      }
+    }
+    assert.ok(slotsCleared, "expected all 5 busy-agent slots to be freed after cancelling queued swarm");
   });
 
   it("redacts tool/MCP headers on GET /v2/swarms/:id, enforces upfront validation/funding with zero phantom rows, cleans up failed workers, rejects leader self-target, and supports DELETE (review2 #1751)", async () => {

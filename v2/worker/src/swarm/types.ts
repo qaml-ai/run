@@ -114,14 +114,6 @@ export const SWARM_RUNAWAY_SPEND_FACTOR = 2;
 export const SWARM_TOOL_SUMMARY_MAX_CHARS = 400;
 export const SWARM_TOOL_MAX_RESPONSE_CHARS = 24_000;
 
-/**
- * Backpressure retry parameters when `TenantDO.acquireSlot` answers 429 `concurrency_limit_exceeded`
- * or `rate_limited`. Kept short so slots freed by completing children are picked up promptly while
- * avoiding tight spin loops on TenantDO. Replaced by durable admission queue once `swarm-queue` lands.
- */
-export const SWARM_BACKPRESSURE_BASE_MS = 100;
-export const SWARM_BACKPRESSURE_MAX_MS = 2_000;
-
 // ---- Target & Worker Configuration ----
 
 export interface SwarmWorkerConfig {
