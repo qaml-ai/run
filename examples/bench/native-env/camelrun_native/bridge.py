@@ -64,6 +64,8 @@ BASE_PATH = 'export PATH="${CR_BASE_PATH:-$PATH}"; unset VIRTUAL_ENV; '
 VFRESH = ".cr-verifier"            # workspace directory staging the separate verifier's seeds
 VFRESH_DIR = "/tmp/cr-verifier"     # VM-local directory backing the separate verifier's fresh task directories
 BUNDLE = ".cr-verifier-bundle.enc"  # model runs: the verifier's files, encrypted until the verify step
+MAMBA_PREFIX = "/opt/conda"           # mambaorg/micromamba's MAMBA_ROOT_PREFIX
+MICROMAMBA_URL = "https://github.com/mamba-org/micromamba-releases/releases/download/1.5.10-0/micromamba-linux-64"
 SYS_STAGE = ".cr-sys"               # workspace directory staging COPYs into system trees (/root/data), copied as root
 SYS_TREE = r"/(?:usr|etc|root|home|var|bin|sbin|lib|lib32|lib64|libx32|srv|mnt|media|boot)(?:/[^\s;&|'\"`)]*)?"
 SYS_TREE_RE = re.compile(SYS_TREE)
@@ -368,6 +370,8 @@ def system_writes(cmd: str) -> list[str]:
         name, args = os.path.basename(w[0]), [x for x in w[1:] if not x.startswith("-")]
         if name in ("ln", "cp", "mv", "install") and args:
             cands = args[-1:]
+            if name == "ln" and re.fullmatch(r"/opt/[^/]+", args[-1]) and len(args) >= 2:
+                out.append(args[-1])   # a link right under /opt: /opt is the VM root's (env layout paths are its subdirectories)
         elif name in ("mkdir", "touch", "chmod", "chown", "chgrp"):
             cands = args
         elif name == "sed" and any(x.startswith("-i") for x in w[1:]):
@@ -599,9 +603,13 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         rpath, rvals = reserved_env(text[v], r, sb_env)
         all_env = {**sb_env, **rvals}
         cmds = [x["command"] for x in (r["sandbox"] or {}).get("setup", [])]
+        # a file made right under /opt (`ln -s /usr/lib/*/libnss_wrapper.so /opt/libnss_wrapper.so`) is no layout
+        # directory: the VM's root writes /opt itself (system_writes)
+        opt_files = {w for c in cmds for w in system_writes(c) if re.fullmatch(r"/opt/[^/]+", w)}
         for s in [*cmds, *rpath, *all_env.values()]:
             for m in re.finditer(r"(?<![\w/.-])(/opt/[A-Za-z0-9_.-]+)", expand(s, all_env)):
-                claim(m.group(1), v, "")
+                if m.group(1) not in opt_files:
+                    claim(m.group(1), v, "")
         for k, val in all_env.items():
             if k in ENV_DIR_VARS:
                 claim_env_dir(val, v)
@@ -652,6 +660,13 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         return m.group(1) if m else ""
 
     bunv = {v: bun_version(v) for v in sides}
+    # mambaorg/micromamba:<v> (freecad-*): the image's one tool is micromamba, with its root prefix /opt/conda (an env
+    # layout path, from the image's ENV PATH). The bridge fetches the same micromamba line into the environment.
+    mamba = [v for v in sides if re.sub(r"^(?:docker\.io/)?", "", first[v]["base"].get("image") or "") == "mambaorg/micromamba"]
+    if mamba:
+        add_static(MAMBA_PREFIX, False)
+        if True in mamba:
+            add_static(MAMBA_PREFIX, True)
     for v in sides:
         if pyv[v]:
             for d in (VERIFIER_VENV_ROOT if v else AGENT_VENV_ROOT, UV_PYTHONS):
@@ -687,7 +702,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         for u in r["unmapped"]:
             # ENV PATH/VIRTUAL_ENV go to env.sh; COPY to /tmp is a setup step here
             if not (u["instruction"] == "ENV" and re.match(r"ENV \w+: the sandbox sets", u["reason"])) and not re.match(r"(COPY|ADD) to /tmp/", u["reason"]) \
-                    and not HANDLED_UNMAPPED.match(u["reason"]):
+                    and not HANDLED_UNMAPPED.match(u["reason"]) and not (v in mamba and u["reason"].startswith("base image mambaorg/micromamba")):
                 plan.unsupported.append(f"{label} L{u['line']} {u['instruction']}: {u['reason']}")
         pk = (r["sandbox"] or {}).get("packages", {})
         system += [p for p in pk.get("system", []) if p not in system]
@@ -909,6 +924,10 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
     env.update({"BASH_ENV": ENV_SH, "UV_CACHE_DIR": "/tmp/cr-uv-cache", "PIP_CACHE_DIR": "/tmp/cr-pip-cache",
                 "PIP_BREAK_SYSTEM_PACKAGES": "1", "UV_BREAK_SYSTEM_PACKAGES": "1", "UV_VENV_CLEAR": "1", "TAR_OPTIONS": "--no-same-owner"})
     env.setdefault("UV_PYTHON_INSTALL_DIR", UV_PYTHONS)
+    if mamba:
+        env.setdefault("MAMBA_ROOT_PREFIX", MAMBA_PREFIX)
+        setup.insert(1, {"command": f"curl -fsSL --retry 3 -o /opt/camelrun/env/bin/micromamba {MICROMAMBA_URL} && chmod +x /opt/camelrun/env/bin/micromamba"})
+        plan.notes.append(f"base image mambaorg/micromamba: micromamba {MICROMAMBA_URL.split('/')[-2]} in the environment, root prefix {MAMBA_PREFIX}")
     packages = {k: x for k, x in {"system": system, "pip": pip, "npm": npm}.items() if x}
     plan.sandbox = {"packages": packages, "setup": setup, "env": env, "files": files, "layout": layout, "instanceType": plan.instance}
     return plan

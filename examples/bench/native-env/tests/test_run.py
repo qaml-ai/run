@@ -166,6 +166,10 @@ class TestBuildVersusRuntime(unittest.TestCase):
         self.assertEqual(B.system_writes("uv sync --locked && rm -rf /tmp/uv /root/.cache/uv"), [])
         self.assertEqual(B.system_writes("cp /usr/share/dict/words /app/ && python x.py 2>/dev/null"), [])
 
+    def test_link_right_under_opt_is_a_system_write(self):
+        self.assertEqual(B.system_writes("ln -s /usr/lib/*/libnss_wrapper.so /opt/libnss_wrapper.so"), ["/opt/libnss_wrapper.so"])
+        self.assertEqual(B.system_writes("ln -s /opt/venv/bin/python /opt/venv/bin/python3"), [])
+
     def test_idempotent_users(self):
         out = B.idempotent_users("useradd -m -s /bin/bash coq && echo 'coq ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers")
         self.assertTrue(out.startswith("{ id -u coq >/dev/null 2>&1 || useradd "))
