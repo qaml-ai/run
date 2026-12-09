@@ -6,6 +6,7 @@ import { randomId } from "../crypto.ts";
 import { ClientToolResult, WebhookToolCallback } from "../pi/park-signals.ts";
 import { boundedToolAnswer } from "../pi/custom-tool-parks.ts";
 import { ApiError, toApiErrorResponse, type AgentEventRecord } from "../types.ts";
+import { createVerifyScrubber, scrubRunVerificationWith, type VerifyScrubber } from "../lib/verify-scrub.ts";
 import { cmaSessionIdOfKey, cmaSessionRunEvents } from "../compat/anthropic/webhook-events.ts";
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist } from "./delegation.ts";
 import { enqueueAppWebhook, enqueueCmaWebhooksInTx, kickDeliveryAlarmAndDrain, noteChannelProgress, queueChannelRunEvent } from "./delivery.ts";
@@ -111,10 +112,94 @@ export function broadcastEphemeralEvent(t: Agent, runId: string | null, type: st
   return record;
 }
 
+function parseVerifyEnvFromJson(verifyJson: string | null | undefined): Record<string, string> | undefined {
+  if (!verifyJson) return undefined;
+  try {
+    const spec = JSON.parse(verifyJson) as { env?: unknown };
+    if (!spec?.env || typeof spec.env !== "object" || Array.isArray(spec.env)) return undefined;
+    const env: Record<string, string> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(spec.env as Record<string, unknown>)) {
+      if (typeof v === "string") {
+        env[k] = v;
+        count++;
+      }
+    }
+    return count > 0 ? env : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readVerifyScrubberForRun(t: Agent, runId: string): VerifyScrubber | null {
+  try {
+    const row = t.ctx.storage.sql
+      .exec<{ verify_json: string | null }>(`SELECT verify_json FROM runs WHERE id = ?1 LIMIT 1`, runId)
+      .toArray()[0];
+    const env = parseVerifyEnvFromJson(row?.verify_json);
+    if (!env) return null;
+    const scrubber = createVerifyScrubber(env);
+    return scrubber.isEmpty ? null : scrubber;
+  } catch {
+    return null;
+  }
+}
+
+function scrubStoredVerificationEvents(t: Agent, records: AgentEventRecord[]): AgentEventRecord[] {
+  const runIds = new Set<string>();
+  for (const ev of records) {
+    if (ev.type !== "run_verification") continue;
+    const runId = ev.runId ?? (typeof ev.data.runId === "string" ? ev.data.runId : null);
+    if (runId) runIds.add(runId);
+  }
+  if (runIds.size === 0) return records;
+
+  const scrubbers = new Map<string, VerifyScrubber>();
+  try {
+    const rows = t.ctx.storage.sql
+      .exec<{ id: string; verify_json: string | null }>(
+        `SELECT id, verify_json FROM runs WHERE id IN (SELECT value FROM json_each(?1)) AND verify_json IS NOT NULL`,
+        JSON.stringify([...runIds]),
+      )
+      .toArray();
+    for (const row of rows) {
+      const env = parseVerifyEnvFromJson(row.verify_json);
+      if (!env) continue;
+      const scrubber = createVerifyScrubber(env);
+      if (!scrubber.isEmpty) scrubbers.set(row.id, scrubber);
+    }
+  } catch {
+    return records;
+  }
+  if (scrubbers.size === 0) return records;
+
+  let changed = false;
+  const out = records.map((ev) => {
+    if (ev.type !== "run_verification") return ev;
+    const runId = ev.runId ?? (typeof ev.data.runId === "string" ? ev.data.runId : null);
+    if (!runId) return ev;
+    const scrubber = scrubbers.get(runId);
+    if (!scrubber) return ev;
+    const scrubbedData = scrubRunVerificationWith(ev.data, scrubber);
+    if (scrubbedData === ev.data) return ev;
+    changed = true;
+    return { ...ev, data: scrubbedData };
+  });
+  return changed ? out : records;
+}
+
 export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: string, data: Record<string, unknown>): AgentEventRecord {
   const now = Date.now();
   const seq = nextEventSeq(t);
-  const dataJson = JSON.stringify(data);
+  let eventData = data;
+  if (type === "run_verification") {
+    const verifyRunId = runId ?? (typeof data.runId === "string" ? data.runId : null);
+    if (verifyRunId) {
+      const scrubber = readVerifyScrubberForRun(t, verifyRunId);
+      if (scrubber) eventData = scrubRunVerificationWith(data, scrubber);
+    }
+  }
+  const dataJson = JSON.stringify(eventData);
   t.ctx.storage.sql.exec(
     `INSERT INTO events (seq, run_id, type, data_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
     seq,
@@ -123,7 +208,7 @@ export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: st
     dataJson,
     now,
   );
-  if (runId) t.queueRunReport(runId, seq, type, now, data.error);
+  if (runId) t.queueRunReport(runId, seq, type, now, eventData.error);
   // Trim the ring every EVENTS_TRIM_EVERY inserts, not on each: the subquery reads the newest
   // 200 rows, and the retention window only has to hold within a few dozen rows of 200.
   if (seq % EVENTS_TRIM_EVERY === 0) {
@@ -135,7 +220,7 @@ export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: st
     seq,
     runId,
     type,
-    data,
+    data: eventData,
     createdAt: now,
   };
   if (runId) {
@@ -187,7 +272,7 @@ export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: st
       enqueueAppWebhook(t, cfg.tenantId, webhookType, { agentId: cfg.id, agentKey: cfg.key, runId, ...data }, false);
     }
   }
-  if (runId) raiseCmaSessionWebhooks(t, runId, type, data);
+  if (runId) raiseCmaSessionWebhooks(t, runId, type, eventData);
 
   return record;
 }
@@ -466,9 +551,9 @@ export function fetchStoredEvents(t: Agent, afterSeq: number, runIdFilter: strin
   const ephemeral = t.ephemeralEvents.filter(
     (ev) => ev.seq > afterSeq && (!runIdFilter || ev.runId === runIdFilter),
   );
-  if (ephemeral.length === 0) return durable;
+  if (ephemeral.length === 0) return scrubStoredVerificationEvents(t, durable);
   const merged = [...durable, ...ephemeral].sort((a, b) => a.seq - b.seq);
-  return merged.slice(0, 500);
+  return scrubStoredVerificationEvents(t, merged.slice(0, 500));
 }
 
 /**

@@ -641,4 +641,96 @@ describe("run verify step and Dockerfile translation (native API, local camelfsd
     assert.equal(r3.body.verification.exitCode, 0);
     assert.equal(r3.body.verification.stdout, "recovered\n");
   });
+
+  it("scrubs od hex/octal dumps, xxd groups, reversed values, base64url, and wrapped base64 across runs and JSON/SSE events", async () => {
+    const { apiKey, call, camel } = await tenant("verify-encoded-scrub");
+    const repo = await camel.repos.create({ name: "verify-encoded-scrub-repo" });
+    const put = await call("PUT", "/v2/agents/encoded-verifier", { model: "mock/default", repoId: repo.repoId, builtins: ["files", "bash"] });
+    assert.equal(put.status, 201, JSON.stringify(put.body));
+
+    const canary = "cr>cr?e2e-canary-9f2a-bundle-unlock-77b1";
+    const bytes = [...new TextEncoder().encode(canary)];
+    const hexLower = bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+    const hexUpper = hexLower.toUpperCase();
+    const hexFirstLine = bytes.slice(0, 16).map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    const hexSecondLine = bytes.slice(16, 32).map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    const octFirstLine = bytes.slice(0, 16).map((b) => b.toString(8).padStart(3, "0")).join(" ");
+    const reversed = [...canary].reverse().join("");
+    const b64 = Buffer.from(canary, "utf8").toString("base64");
+    const b64UrlNoPad = b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const xxdGroupPrefix = `${hexLower.slice(0, 4)} ${hexLower.slice(4, 8)} ${hexLower.slice(8, 12)}`;
+
+    const digestBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canary));
+    const canaryHash = [...new Uint8Array(digestBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+    const cmd = [
+      `test "$(printf '%s' "$CR_BUNDLE_KEY" | sha256sum | cut -d' ' -f1)" = "${canaryHash}"`,
+      'echo "od_an_tx1:"',
+      'printf %s "$CR_BUNDLE_KEY" | od -An -tx1',
+      'echo "od_tx1:"',
+      'printf %s "$CR_BUNDLE_KEY" | od -tx1',
+      'echo "hex_lower=$(printf %s "$CR_BUNDLE_KEY" | od -An -tx1 | tr -d " \\n")"',
+      'echo "hex_upper=$(printf %s "$CR_BUNDLE_KEY" | od -An -tx1 | tr -d " \\n" | tr a-f A-F)"',
+      'echo "xxd_groups=$(printf %s "$CR_BUNDLE_KEY" | od -An -tx1 | tr -d " \\n" | sed "s/..../& /g")"',
+      'echo "od_b:"',
+      'printf %s "$CR_BUNDLE_KEY" | od -b',
+      'echo "od_an_to1:"',
+      'printf %s "$CR_BUNDLE_KEY" | od -An -to1',
+      'echo "rev=$(printf %s "$CR_BUNDLE_KEY" | rev)"',
+      'echo "b64url=$(printf %s "$CR_BUNDLE_KEY" | base64 | tr -d "\\n" | tr "+/" "-_" | tr -d "=")"',
+      'echo "b64wrap:"',
+      'printf %s "$CR_BUNDLE_KEY" | base64 -w 20',
+      'echo "short=$FLAG ordinary=passed-200"',
+    ].join(" && ");
+
+    const res = await call("POST", "/v2/agents/encoded-verifier/runs", {
+      prompt: "Just finish",
+      verify: { command: cmd, timeoutSeconds: 60, env: { CR_BUNDLE_KEY: canary, FLAG: "yes" } },
+      wait: true,
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body).slice(0, 800));
+    const run = res.body;
+    assert.equal(run.status, "completed");
+    assert.equal(run.verification.status, "passed", JSON.stringify(run.verification));
+    assert.equal(run.verification.exitCode, 0);
+    assert.deepEqual(run.verify.env, { CR_BUNDLE_KEY: "***", FLAG: "***" });
+    assert.match(run.verification.stdout, /short=yes ordinary=passed-200/);
+
+    const gotRun = await call("GET", `/v2/agents/encoded-verifier/runs/${run.id}`);
+    const gotRuns = await call("GET", "/v2/agents/encoded-verifier/runs");
+    const gotAgent = await call("GET", "/v2/agents/encoded-verifier");
+    const gotEvents = await call("GET", `/v2/agents/encoded-verifier/events?runId=${run.id}`);
+    const sseRes = await fetch(`${workerUrl}/v2/agents/encoded-verifier/events?runId=${encodeURIComponent(run.id)}`, {
+      headers: { authorization: `Bearer ${apiKey}`, accept: "text/event-stream" },
+    });
+    assert.equal(sseRes.status, 200);
+    const sseBody = await sseRes.text();
+    assert.match(sseBody, /event: run_verification/);
+
+    const forbidden = [
+      canary,
+      hexLower,
+      hexUpper,
+      hexFirstLine,
+      hexSecondLine,
+      octFirstLine,
+      xxdGroupPrefix,
+      reversed,
+      b64,
+      b64UrlNoPad,
+      b64.slice(0, 20),
+    ];
+    for (const [label, text] of [
+      ["POST run", JSON.stringify(run)],
+      ["GET run", JSON.stringify(gotRun.body)],
+      ["GET runs", JSON.stringify(gotRuns.body)],
+      ["GET agent", JSON.stringify(gotAgent.body)],
+      ["GET events JSON", JSON.stringify(gotEvents.body)],
+      ["GET events SSE", sseBody],
+    ] as const) {
+      for (const secret of forbidden) {
+        assert.equal(text.includes(secret), false, `${label} must not leak encoded canary (${secret.slice(0, 12)}...)`);
+      }
+    }
+  });
 });

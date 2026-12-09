@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { err, ExecutionError } from "@earendil-works/pi-durable/env";
+import type { Agent } from "../worker/src/agent/context.ts";
+import { nodeSqlStorage } from "./helpers/node-sql.ts";
 import {
   boundOutput,
   formatVerifyExecErrorMessage,
@@ -338,6 +341,300 @@ describe("verify.env redaction and restore", () => {
     const clean = { status: "passed" as const, command: "pytest", startedAt: 1, stdout: "ok", stderr: "" };
     assert.equal(scrubRunVerification(clean, spec.env), clean);
   });
+
+  it("scrubs hex dumps (od -tx1, xxd, hexdump, contiguous/separated upper & lower), octal dumps, reversed values, base64url, and line-wrapped base64", () => {
+    const canary = "cr>cr?canary-9f2a-bundle-unlock-77b1-long-value-for-mime-wrap-tes";
+    const env = { CR_BUNDLE_KEY: canary };
+    const bytes = [...new TextEncoder().encode(canary)];
+    const hexLower = bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+    const hexUpper = hexLower.toUpperCase();
+    const hexSpaced = bytes.map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    const hexColon = bytes.map((b) => b.toString(16).padStart(2, "0")).join(":");
+    const hexDashUpper = bytes.map((b) => b.toString(16).padStart(2, "0")).join("-").toUpperCase();
+    const hexRev = [...hexLower].reverse().join("");
+    const b64 = Buffer.from(canary, "utf8").toString("base64");
+    assert.ok(b64.includes("+") && b64.includes("/") && b64.endsWith("=") && b64.length > 76);
+    const b64Url = b64.replace(/\+/g, "-").replace(/\//g, "_");
+    const b64UrlNoPad = b64Url.replace(/=+$/, "");
+    const b64Wrapped76 = `${b64.slice(0, 76)}\n${b64.slice(76)}`;
+    const b64UrlWrapped = `${b64UrlNoPad.slice(0, 24)}\r\n  ${b64UrlNoPad.slice(24, 52)}\n${b64UrlNoPad.slice(52)}`;
+    const b64Rev = [...b64].reverse().join("");
+    const reversed = [...canary].reverse().join("");
+
+    // Multi-line `od -An -tx1` (16 bytes per line, leading space)
+    const odAnTx1 = Array.from({ length: Math.ceil(bytes.length / 16) }, (_, line) =>
+      " " + bytes.slice(line * 16, (line + 1) * 16).map((b) => b.toString(16).padStart(2, "0")).join(" "),
+    ).join("\n");
+
+    // Multi-line `od -tx1` (octal offsets + 16 bytes per line)
+    const odTx1 = [
+      ...Array.from({ length: Math.ceil(bytes.length / 16) }, (_, line) =>
+        `${(line * 16).toString(8).padStart(7, "0")} ${bytes.slice(line * 16, (line + 1) * 16).map((b) => b.toString(16).padStart(2, "0")).join(" ")}`,
+      ),
+      bytes.length.toString(8).padStart(7, "0"),
+    ].join("\n");
+
+    // Multi-line `xxd` (4-hex groups + ASCII column)
+    const xxdLines = Array.from({ length: Math.ceil(bytes.length / 16) }, (_, line) => {
+      const slice = bytes.slice(line * 16, (line + 1) * 16);
+      const groups: string[] = [];
+      for (let i = 0; i < slice.length; i += 2) {
+        groups.push(slice.slice(i, i + 2).map((b) => b.toString(16).padStart(2, "0")).join(""));
+      }
+      const hexCol = groups.join(" ").padEnd(39, " ");
+      const asciiCol = slice.map((b) => (b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : ".")).join("");
+      return `${(line * 16).toString(16).padStart(8, "0")}: ${hexCol}  ${asciiCol}`;
+    }).join("\n");
+
+    // `xxd -p` (wrapped at 60 hex chars)
+    const xxdPlain = `${hexLower.slice(0, 60)}\n${hexLower.slice(60, 120)}\n${hexLower.slice(120)}`;
+
+    // `hexdump -C` (double space at 8 bytes + |ASCII|)
+    const hexdumpC = [
+      ...Array.from({ length: Math.ceil(bytes.length / 16) }, (_, line) => {
+        const slice = bytes.slice(line * 16, (line + 1) * 16);
+        const left = slice.slice(0, 8).map((b) => b.toString(16).padStart(2, "0")).join(" ").padEnd(23, " ");
+        const right = slice.slice(8).map((b) => b.toString(16).padStart(2, "0")).join(" ").padEnd(23, " ");
+        const asciiCol = slice.map((b) => (b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : ".")).join("");
+        return `${(line * 16).toString(16).padStart(8, "0")}  ${left}  ${right}  |${asciiCol}|`;
+      }),
+      bytes.length.toString(16).padStart(8, "0"),
+    ].join("\n");
+
+    // Multi-line `od -b` (octal offsets + 3-digit octal bytes) and `od -An -to1`
+    const odB = [
+      ...Array.from({ length: Math.ceil(bytes.length / 16) }, (_, line) =>
+        `${(line * 16).toString(8).padStart(7, "0")} ${bytes.slice(line * 16, (line + 1) * 16).map((b) => b.toString(8).padStart(3, "0")).join(" ")}`,
+      ),
+      bytes.length.toString(8).padStart(7, "0"),
+    ].join("\n");
+    const odAnTo1 = Array.from({ length: Math.ceil(bytes.length / 16) }, (_, line) =>
+      " " + bytes.slice(line * 16, (line + 1) * 16).map((b) => b.toString(8).padStart(3, "0")).join(" "),
+    ).join("\n");
+
+    // Verify each individual form is scrubbed cleanly.
+    const cases: Array<[string, string, string]> = [
+      ["contiguous hex lower", `hex=${hexLower}`, "hex=***"],
+      ["contiguous hex upper", `HEX=${hexUpper}`, "HEX=***"],
+      ["spaced hex", `sp=${hexSpaced}`, "sp=***"],
+      ["colon hex", `co=${hexColon}`, "co=***"],
+      ["dash hex upper", `da=${hexDashUpper}`, "da=***"],
+      ["reversed hex", `rh=${hexRev}`, "rh=***"],
+      ["od -An -tx1", odAnTx1, " ***"],
+      ["xxd -p wrapped", xxdPlain, "***"],
+      ["od -An -to1", odAnTo1, " ***"],
+      ["reversed value", `rev=${reversed}`, "rev=***"],
+      ["base64url padded", `u1=${b64Url}`, "u1=***"],
+      ["base64url unpadded", `u2=${b64UrlNoPad}`, "u2=***"],
+      ["base64 MIME 76-char wrapped", `w1=${b64Wrapped76}`, "w1=***"],
+      ["base64url whitespace wrapped", `w2=${b64UrlWrapped}`, "w2=***"],
+      ["reversed base64", `rb=${b64Rev}`, "rb=***"],
+    ];
+    for (const [label, input, expected] of cases) {
+      assert.equal(scrubVerifyOutput(input, env), expected, label);
+    }
+
+    // Multi-line offset dumps: verify zero hex/octal/ASCII fragments survive while keeping offsets.
+    const scrubbedOdTx1 = scrubVerifyOutput(odTx1, env);
+    assert.equal(scrubbedOdTx1.includes("63 72 3e"), false, "od -tx1 hex must be scrubbed");
+    assert.equal(scrubbedOdTx1.includes("63 61 6e 61"), false, "od -tx1 middle hex must be scrubbed");
+    assert.match(scrubbedOdTx1, /\*\*\*/);
+
+    const scrubbedXxd = scrubVerifyOutput(xxdLines, env);
+    assert.equal(scrubbedXxd.includes("6372 3e63"), false, "xxd hex groups must be scrubbed");
+    assert.equal(scrubbedXxd.includes("cr>cr?canary"), false, "xxd first ASCII line must be scrubbed");
+    assert.equal(scrubbedXxd.includes("mime-wrap-tes"), false, "xxd trailing ASCII line must be scrubbed");
+    assert.match(scrubbedXxd, /\*\*\*/);
+
+    const scrubbedHexdump = scrubVerifyOutput(hexdumpC, env);
+    assert.equal(scrubbedHexdump.includes("63 72 3e 63"), false, "hexdump -C hex must be scrubbed");
+    assert.equal(scrubbedHexdump.includes("cr>cr?canary"), false, "hexdump -C first ASCII line must be scrubbed");
+    assert.equal(scrubbedHexdump.includes("mime-wrap-tes"), false, "hexdump -C trailing ASCII line must be scrubbed");
+    assert.match(scrubbedHexdump, /\*\*\*/);
+
+    const scrubbedOdB = scrubVerifyOutput(odB, env);
+    assert.equal(scrubbedOdB.includes("143 162 076"), false, "od -b octal must be scrubbed");
+    assert.equal(scrubbedOdB.includes("143 141 156 141"), false, "od -b middle octal must be scrubbed");
+    assert.match(scrubbedOdB, /\*\*\*/);
+
+    // UTF-8 reversed value (code-point reversal like Unix `rev`).
+    const utf8Secret = "café-canary-77";
+    assert.equal(scrubVerifyOutput(`rev=${[...utf8Secret].reverse().join("")}`, { K: utf8Secret }), "rev=***");
+
+    // Overlapping secrets: longest-first still holds for encoded forms.
+    const shortVal = "canary";
+    const longVal = "prefix-canary-suffix";
+    const longHex = [...new TextEncoder().encode(longVal)].map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    const longRev = [...longVal].reverse().join("");
+    assert.equal(scrubVerifyOutput(`h=${longHex} r=${longRev}`, { S: shortVal, L: longVal }), "h=*** r=***");
+  });
+
+  it("keeps short verify.env values (< 4 chars) unscrubbed in all forms and leaves ordinary output untouched", () => {
+    const shortEnv = { EMPTY: "", ONE: "1", TWO: "ok", THREE: "yes" };
+    const yesBytes = [...new TextEncoder().encode("yes")];
+    const yesHex = yesBytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+    const yesSpacedHex = yesBytes.map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    const yesOctal = yesBytes.map((b) => b.toString(8).padStart(3, "0")).join(" ");
+    const yesB64 = Buffer.from("yes", "utf8").toString("base64");
+    const shortSample = `raw=yes rev=sey hex=${yesHex} sp=${yesSpacedHex} oct=${yesOctal} b64=${yesB64} one=1 two=ok`;
+    assert.equal(scrubVerifyOutput(shortSample, shortEnv), shortSample);
+
+    // Ordinary output with prose, numbers, ports, UUIDs, SHA-256 hashes, and unrelated hex/octal is unchanged.
+    const ordinary = [
+      "PASS tests/suite.test.ts (142ms)",
+      "status=200 ports=080 443 8080 count=123456",
+      "uuid=550e8400-e29b-41d4-a716-446655440000",
+      "sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "00000000: 6f6b 2070 6173 7365 640a                 ok passed.",
+      " 157 153 040 160 141 163 163 145 144 012",
+      "normal base64=SGVsbG8gd29ybGQh",
+    ].join("\n");
+    assert.equal(
+      scrubVerifyOutput(ordinary, { CR_BUNDLE_KEY: "cr-secret-canary-9f2a", FLAG: "abcd" }),
+      ordinary,
+    );
+
+    // 32 KiB adversarial hex/octal/base64/whitespace payload stays fast (linear-time, no regex backtracking).
+    const adversarial = "0123456789abcdef :-\n00000000: 6162 6364 141 142 143\n".repeat(600);
+    const bigEnv = Object.fromEntries(
+      Array.from({ length: 20 }, (_, i) => [`KEY_${i}`, `cr-canary-perf-${i}-9f2a-bundle-unlock`]),
+    );
+    const t0 = performance.now();
+    assert.equal(scrubVerifyOutput(adversarial, bigEnv), adversarial);
+    assert.ok(performance.now() - t0 < 500, "scrubbing 32 KiB with 20 keys should stay well under 500ms");
+  });
+});
+
+describe("events read-time scrubbing for stored run_verification events", () => {
+  it("scrubs encoded verify.env forms from already-stored run_verification events on getEvents and live broadcasts", async () => {
+    const hooks = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === "cloudflare:workflows") {
+          return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
+        }
+        if (specifier === "cloudflare:workers") {
+          return {
+            url: `data:text/javascript,${encodeURIComponent(`
+              export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
+              export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
+              export class WorkflowEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
+              export class RpcTarget {}
+            `)}`,
+            shortCircuit: true,
+          };
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+    after(() => hooks.deregister());
+
+    const eventsMod = await import("../worker/src/agent/events.ts");
+    const sql = nodeSqlStorage();
+    sql.exec(`
+      CREATE TABLE runs (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        batched_into TEXT,
+        verify_json TEXT
+      );
+      CREATE TABLE events (
+        seq INTEGER PRIMARY KEY,
+        run_id TEXT,
+        type TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE runtime_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+    `);
+
+    const canary = "cr>cr?stored-event-canary-8b3d";
+    const bytes = [...new TextEncoder().encode(canary)];
+    const spacedHex = bytes.map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    const octal = bytes.map((b) => b.toString(8).padStart(3, "0")).join(" ");
+    const reversed = [...canary].reverse().join("");
+    const b64 = Buffer.from(canary, "utf8").toString("base64");
+    const b64UrlNoPad = b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const b64Wrapped = `${b64.slice(0, 16)}\n${b64.slice(16)}`;
+
+    sql.exec(
+      `INSERT INTO runs (id, status, verify_json) VALUES (?1, 'completed', ?2)`,
+      "run_legacy",
+      JSON.stringify({ command: `echo "${canary}"`, env: { CR_BUNDLE_KEY: canary } }),
+    );
+    // Simulate a pre-fix stored `run_verification` event containing encoded canary forms.
+    const leakyPayload = {
+      runId: "run_legacy",
+      status: "passed",
+      command: `echo "${reversed}"`,
+      startedAt: 1000,
+      exitCode: 0,
+      stdout: `hex=${spacedHex}\noct=${octal}\nrev=${reversed}\nb64u=${b64UrlNoPad}\nwrap=${b64Wrapped}\nok=1`,
+      stderr: `err=${spacedHex}`,
+      error: { code: "verify_exec_failed", message: `bad ${reversed}` },
+    };
+    sql.exec(
+      `INSERT INTO events (seq, run_id, type, data_json, created_at) VALUES (1, 'run_legacy', 'run_verification', ?1, 1000)`,
+      JSON.stringify(leakyPayload),
+    );
+    sql.exec(
+      `INSERT INTO events (seq, run_id, type, data_json, created_at) VALUES (2, 'run_legacy', 'run_completed', ?1, 1001)`,
+      JSON.stringify({ runId: "run_legacy", text: "all done" }),
+    );
+
+    const sentFrames: string[] = [];
+    const fakeAgent = {
+      ctx: {
+        storage: { sql },
+        getWebSockets: () => [{ send: (frame: string) => sentFrames.push(frame) }],
+        waitUntil: () => {},
+      },
+      ensureSql: () => {},
+      readConfigOrNull: () => null,
+      queueRunReport: () => {},
+      ephemeralEvents: [],
+      lastRunActivityAt: new Map(),
+      eventSeqLoaded: false,
+      lastEventSeq: 0,
+      eventSeqReservedUntil: 0,
+      destroying: false,
+      sqlReady: true,
+    } as unknown as Agent;
+
+    // Read path (both filtered by runId and unfiltered): stored run_verification event must be scrubbed.
+    for (const res of [
+      await eventsMod.getEvents(fakeAgent, { after: 0, runId: "run_legacy" }),
+      await eventsMod.getEvents(fakeAgent, { after: 0 }),
+    ]) {
+      const verifyEv = res.events.find((e) => e.type === "run_verification");
+      assert.ok(verifyEv, "expected run_verification event");
+      assert.equal(verifyEv.data.status, "passed");
+      assert.equal(verifyEv.data.exitCode, 0);
+      assert.equal(verifyEv.data.command, 'echo "***"');
+      assert.equal(verifyEv.data.stdout, "hex=***\noct=***\nrev=***\nb64u=***\nwrap=***\nok=1");
+      assert.equal(verifyEv.data.stderr, "err=***");
+      assert.deepEqual(verifyEv.data.error, { code: "verify_exec_failed", message: "bad ***" });
+      const json = JSON.stringify(verifyEv);
+      for (const secret of [canary, spacedHex, octal, reversed, b64UrlNoPad, b64Wrapped]) {
+        assert.equal(json.includes(secret), false, `stored event must not leak ${secret.slice(0, 10)}`);
+      }
+      const completedEv = res.events.find((e) => e.type === "run_completed");
+      assert.deepEqual(completedEv?.data, { runId: "run_legacy", text: "all done" });
+    }
+
+    // Live broadcast path (WebSocket): recordAndBroadcastEvent must also never emit unscrubbed run_verification.
+    eventsMod.recordAndBroadcastEvent(fakeAgent, "run_legacy", "run_verification", {
+      runId: "run_legacy",
+      status: "passed",
+      command: "check",
+      startedAt: 2000,
+      stdout: `live=${spacedHex} rev=${reversed}`,
+      stderr: "",
+    });
+    assert.equal(sentFrames.length, 1);
+    assert.equal(sentFrames[0]!.includes(spacedHex), false, "WS frame must not leak spaced hex");
+    assert.equal(sentFrames[0]!.includes(reversed), false, "WS frame must not leak reversed value");
+    assert.match(sentFrames[0]!, /live=\*\*\* rev=\*\*\*/);
+  });
 });
 
 describe("runVerifyCommand early stream EOF and error reporting", () => {
@@ -393,5 +690,57 @@ describe("runVerifyCommand early stream EOF and error reporting", () => {
     assert.equal(msg.includes(marker.slice(0, 12)), false);
     assert.equal(msg.includes(marker.slice(-12)), false);
     assert.ok(msg.length <= VERIFY_ERROR_MESSAGE_MAX_CHARS);
+  });
+
+  it("scrubs encoded verify.env forms (od-hex, reversed, base64url, wrapped base64url) from error.message and appended output tails before tail slicing", async () => {
+    const canary = "cr>cr?err-tail-canary-9f2a-bundle-unlock";
+    const bytes = [...new TextEncoder().encode(canary)];
+    const odSpacedHex = bytes.map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    const reversed = [...canary].reverse().join("");
+    const b64 = Buffer.from(canary, "utf8").toString("base64");
+    const b64UrlNoPad = b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const b64UrlWrapped = `${b64UrlNoPad.slice(0, 20)}\n${b64UrlNoPad.slice(20)}`;
+
+    // 1. Direct formatVerifyExecErrorMessage: encoded forms in rawMessage, stderr tail, and stdout tail,
+    //    plus an od-hex dump placed directly across the 800-char tail slice boundary.
+    const rawMsg = `exec failed: hex=${odSpacedHex} rev=${reversed} b64u=${b64UrlNoPad}`;
+    const stderrWithBoundaryHex = "a".repeat(1200) + odSpacedHex + "z".repeat(780);
+    const stdoutWithEncoded = `out_hex=${odSpacedHex}\nout_rev=${reversed}\nout_b64u=${b64UrlNoPad}\nout_wrap=${b64UrlWrapped}\n`;
+    const formatted = formatVerifyExecErrorMessage(rawMsg, { CR_BUNDLE_KEY: canary }, stdoutWithEncoded, stderrWithBoundaryHex);
+
+    assert.ok(formatted.length <= VERIFY_ERROR_MESSAGE_MAX_CHARS);
+    assert.match(formatted, /exec failed: hex=\*\*\* rev=\*\*\* b64u=\*\*\*/);
+    assert.match(formatted, /stdout tail:.*out_hex=\*\*\*/s);
+    assert.match(formatted, /out_rev=\*\*\*/);
+    assert.match(formatted, /out_b64u=\*\*\*/);
+    assert.match(formatted, /out_wrap=\*\*\*/);
+    for (const leaked of [
+      canary,
+      odSpacedHex,
+      odSpacedHex.slice(0, 20),
+      odSpacedHex.slice(-20),
+      reversed,
+      b64UrlNoPad,
+      b64UrlWrapped,
+    ]) {
+      assert.equal(formatted.includes(leaked), false, `formatted error.message must not leak (${leaked.slice(0, 12)}...)`);
+    }
+
+    // 2. End-to-end through runVerifyCommand when exec fails without an exit code.
+    const spec = { command: "pytest", env: { CR_BUNDLE_KEY: canary } };
+    const mockExecEnv = {
+      async exec(_cmd: string | readonly string[], options?: { onOutput?: (chunk: string, ctx: unknown, meta?: { stream?: "stdout" | "stderr" }) => void }, ctx?: unknown) {
+        options?.onOutput?.(`hex=${odSpacedHex}\nb64w=${b64UrlWrapped}\n`, ctx, { stream: "stdout" });
+        options?.onOutput?.(`rev=${reversed}\nb64u=${b64UrlNoPad}\n`, ctx, { stream: "stderr" });
+        return err(new ExecutionError("spawn_error", `stream broken: ${odSpacedHex}`));
+      },
+    };
+    const res = await runVerifyCommand(mockExecEnv as never, spec, "/app", Date.now() - 10, BACKGROUND_CONTEXT);
+    assert.equal(res.status, "error");
+    assert.equal(res.error?.code, "verify_exec_failed");
+    const json = JSON.stringify(res);
+    for (const leaked of [canary, odSpacedHex, reversed, b64UrlNoPad, b64UrlWrapped]) {
+      assert.equal(json.includes(leaked), false, `runVerifyCommand error result must not leak (${leaked.slice(0, 12)}...)`);
+    }
   });
 });
