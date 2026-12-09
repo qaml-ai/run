@@ -362,6 +362,10 @@ class Plan:
     # Packages a Dockerfile installs with apt's default (recommends on); camelRun installs `--no-install-recommends`.
     apt_recommends: list = field(default_factory=list)
     verifier_prefix: str = ""   # exports giving a verifier command its image's PATH and ENV
+    agent_venv_bin: str | None = None
+    verifier_venv_bin: str | None = None
+    verifier_usr_python: bool = False
+    has_bun: bool = False
     translate_s: float = 0.0
 
 
@@ -476,6 +480,26 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         return None
 
     pyv = {v: py_version(v) for v in sides}
+    if pyv[False]:
+        plan.agent_venv_bin = f"{AGENT_VENV}/bin"
+    if True in sides and pyv[True]:
+        plan.verifier_venv_bin = f"{VERIFIER_VENV}/bin"
+        v_sb_env = (first[True]["sandbox"] or {}).get("env", {})
+        v_steps = (first[True]["sandbox"] or {}).get("setup", [])
+        if v_sb_env.get("UV_PROJECT_ENVIRONMENT") == "/usr" or any(
+            re.search(r"UV_PROJECT_ENVIRONMENT=/usr(\s|$)", s["command"]) for s in v_steps
+        ):
+            plan.verifier_usr_python = True
+
+    def bun_version(v: bool) -> str | None:
+        b = first[v]["base"]
+        img = re.sub(r"^(?:docker\.io/)?", "", b.get("image") or "")
+        if img != "oven/bun":
+            return None
+        m = re.match(r"(\d+\.\d+\.\d+)", b.get("tag") or "")
+        return m.group(1) if m else ""
+
+    bunv = {v: bun_version(v) for v in sides}
     for v in sides:
         if pyv[v]:
             for d in (VERIFIER_VENV_ROOT if v else AGENT_VENV_ROOT, UV_PYTHONS):
@@ -518,6 +542,14 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         npm += [p for p in pk.get("npm", []) if p not in npm]
         if r["base"].get("family") in ("debian", "ubuntu") and apt_takes_recommends(text[v]):
             plan.apt_recommends += [p for p in pk.get("system", []) if p not in plan.apt_recommends]
+
+    bun_pick = next((ver for ver in bunv.values() if ver is not None), None)
+    if bun_pick is not None:
+        pkg = f"bun@{bun_pick}" if bun_pick else "bun"
+        if not any(p == "bun" or p.startswith("bun@") for p in npm):
+            npm.append(pkg)
+            plan.notes.append(f"base image oven/bun: installed {pkg} via npm")
+        plan.has_bun = True
 
     env = dict((second[False]["sandbox"] or {}).get("env", {}))
     if pyv[False] and re.fullmatch(r"/usr(/local)?", env.get("UV_PROJECT_ENVIRONMENT", "")):
@@ -648,6 +680,15 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             return "; ".join(out) or "true"
         cmd = re.sub(r"rm -rf ((?:[^\s;&|]+ ?)+)", fix, cmd)
 
+        # A layout path is pre-created as an empty directory, so `cp -a SRC /opt/foo` (no trailing `/`) nests SRC
+        # inside /opt/foo/basename(SRC) instead of populating /opt/foo as Docker does when /opt/foo does not exist yet.
+        def fix_cp(m: re.Match) -> str:
+            flags, src, dst = m.group(1), m.group(2), m.group(3)
+            if dst in paths and "T" not in flags:
+                return f"cp {flags} -T {src} {dst}"
+            return m.group(0)
+        cmd = re.sub(r"\bcp\s+(-[a-zA-Z]*[arR][a-zA-Z]*)\s+([^\s;&|]+)\s+(/[^\s;&|/]+(?:/[^\s;&|/]+)*)(?=\s*(?:&&|;|\||$))", fix_cp, cmd)
+
         if not non_root:
             return cmd
 
@@ -678,6 +719,10 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             st["command"] = in_verifier_ns(vprefix + st["command"], plan.shadowed) if plan.shadowed else vprefix + st["command"]
     for st in plan.bootstrap:
         st["command"] = unmount_safe(st["command"], non_root=not root_users)
+    if root_users:
+        expose_agent = _expose_usr_local_bin_cmd(plan.agent_venv_bin, plan.has_bun)
+        if expose_agent:
+            plan.bootstrap.insert(0, {"command": expose_agent, "cwd": "/"})
     for st in plan.verifier_bootstrap:
         st["command"] = vprefix + unmount_safe(st["command"], non_root=not root_users)
 
@@ -695,6 +740,34 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
     packages = {k: x for k, x in {"system": system, "pip": pip, "npm": npm}.items() if x}
     plan.sandbox = {"packages": packages, "setup": setup, "env": env, "files": files, "layout": layout, "instanceType": plan.instance}
     return plan
+
+
+def _expose_usr_local_bin_cmd(venv_bin: str | None, expose_bun: bool, wrap_usr_bin_python: bool = False) -> str:
+    """In root-users mode `/usr/local/bin` is writable (overlayfs). Expose stand-in base-image runtimes
+    (Python venv via PEP 405 exec wrappers so `sys.prefix` stays in the venv; Bun from npm prefix) in
+    `/usr/local/bin` so subprocesses that sanitize `PATH` (e.g. rewardkit's `Worker` running `/bin/sh -c`)
+    find `python`, `python3`, `bun`, etc. just as they do in Docker base images. When a verifier image
+    targets `UV_PROJECT_ENVIRONMENT=/usr` (e.g. ubuntu:24.04 Python 3.12 with cp312 wheels), also wrap
+    `/usr/bin/python3` so hardcoded `/usr/bin/python3` invocations match the base image's Python."""
+    parts: list[str] = []
+    if venv_bin:
+        qv = shlex.quote(venv_bin)
+        parts.append(
+            f'for _b in {qv}/*; do [ -f "$_b" ] && [ -x "$_b" ] || continue; _n=$(basename "$_b"); '
+            'case "$_n" in activate*|Activate*) continue ;; '
+            'python*|pip*) printf \'#!/bin/sh\\nexec %s "$@"\\n\' "$_b" > "/usr/local/bin/$_n" && chmod 755 "/usr/local/bin/$_n" ;; '
+            '*) [ -e "/usr/local/bin/$_n" ] || { printf \'#!/bin/sh\\nexec %s "$@"\\n\' "$_b" > "/usr/local/bin/$_n" && chmod 755 "/usr/local/bin/$_n"; } ;; '
+            'esac; done'
+        )
+        if wrap_usr_bin_python:
+            parts.append(
+                f'if [ -x {qv}/python3 ]; then printf \'#!/bin/sh\\nexec %s "$@"\\n\' {qv}/python3 > /usr/bin/python3 && chmod 755 /usr/bin/python3; fi'
+            )
+    if expose_bun:
+        parts.append(
+            'for _n in bun bunx; do [ -x "/opt/camelrun/env/npm/bin/$_n" ] && ln -sf "/opt/camelrun/env/npm/bin/$_n" "/usr/local/bin/$_n"; done'
+        )
+    return " && ".join(parts)
 
 
 def in_verifier_ns(cmd: str, shadowed: list[str], fresh: list[str] = (), run_tmpfs: bool = False, root_users: bool = False) -> str:
@@ -730,10 +803,21 @@ def verifier_script(plan: Plan, bundle: bool, root_users: bool = False) -> str:
         out += [f"rm -rf {VFRESH_DIR}"] + [f"mkdir -p {VFRESH_DIR}{d}" for d in plan.verifier_fresh]
         out.append(f"if [ -d {VFRESH} ]; then cp -a {VFRESH}/. {VFRESH_DIR}/; fi")
         for a in plan.artifacts:
-            if a and under(a, plan.verifier_fresh):
-                q = shlex.quote(a)
-                out.append(f"if [ -e {q} ]; then mkdir -p {VFRESH_DIR}{shlex.quote(os.path.dirname(a))} && cp -a {q} {VFRESH_DIR}{q}; fi")
+            a_clean = a.rstrip("/") if a else ""
+            if a_clean and under(a_clean, plan.verifier_fresh):
+                q = shlex.quote(a_clean)
+                parent = shlex.quote(os.path.dirname(a_clean))
+                out.append(
+                    f"if [ -d {q} ]; then mkdir -p {VFRESH_DIR}{q} && cp -a {q}/. {VFRESH_DIR}{q}/; "
+                    f"elif [ -e {q} ] || [ -L {q} ]; then mkdir -p {VFRESH_DIR}{parent} && cp -a {q} {VFRESH_DIR}{q}; fi"
+                )
     inner = [f"( cd {shlex.quote(s['cwd'])} && {s['command']} ) || {{ echo \"##CR## verifier step {i + 1} failed: $?\"; exit 98; }}" for i, s in enumerate(plan.verifier_bootstrap)]
+    if root_users:
+        expose_verifier = _expose_usr_local_bin_cmd(
+            plan.verifier_venv_bin or plan.agent_venv_bin, plan.has_bun, wrap_usr_bin_python=plan.verifier_usr_python
+        )
+        if expose_verifier:
+            inner.insert(0, expose_verifier)
     inner.append(f"{plan.verifier_prefix}mkdir -p /logs/verifier && cd {shlex.quote(plan.workdir)} && bash /tests/test.sh > /logs/verifier/test-stdout.txt 2>&1; echo $? > /logs/verifier/exit-code")
     out.append(in_verifier_ns("\n".join(inner), plan.shadowed, plan.verifier_fresh, run_tmpfs=not root_users, root_users=root_users))
     out.append("rc=$?; echo '##REWARD_TXT##'; cat /logs/verifier/reward.txt 2>/dev/null; echo; echo '##REWARD_JSON##'; cat /logs/verifier/reward.json 2>/dev/null; echo; echo '##END##'; "
