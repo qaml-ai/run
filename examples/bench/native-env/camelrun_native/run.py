@@ -46,6 +46,7 @@ def make_agent_key(task: str, mode: str, now: float | None = None) -> str:
 # `workspace.rootUsers` is deprecated and ignored. The bridge always plans for that mode; --root-users and
 # CAMELRUN_ROOT_USERS are accepted (older orchestrators pass them) and change nothing.
 ROOT_USERS = True
+BOOTSTRAP_TIMEOUT = 3600   # s per runtime step (bridge.bash runs it detached and polls)
 
 
 def main() -> int:
@@ -145,7 +146,8 @@ def main() -> int:
         bridge.seed_repo(repo_id, plan.seeds, holder)
         steps = []
         for s in plan.bootstrap:
-            r = bridge.bash(key, f"cd {s['cwd']} && {s['command']}", 1170)
+            # runtime steps include what the build cannot do as uid 1000 (coq-block-bound: an 18-minute opam build)
+            r = bridge.bash(key, f"cd {s['cwd']} && {s['command']}", BOOTSTRAP_TIMEOUT)
             # a long command runs detached and its stderr is folded into stdout: keep the tail of both
             steps.append({"cmd": s["command"][:200], "exit": r["exitCode"], "out": ((r["stdout"] or "") + (r["stderr"] or ""))[-1500:], "error": r.get("error")})
             if r["exitCode"] != 0:

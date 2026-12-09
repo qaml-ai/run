@@ -73,6 +73,7 @@ ROOT_HOME = "/opt/cr-root-home"
 ROOT_HOME_ENTRY = re.compile(r"^/root/\.(?!cache\b)(?!local/bin$)[^/]+")
 ROOT_HOME_LINKS = (f'for _d in {ROOT_HOME}/.[!.]* {ROOT_HOME}/*; do [ -e "$_d" ] || continue; _t=/root/$(basename "$_d"); '
                    '[ -e "$_t" ] || [ -L "$_t" ] || ln -s "$_d" "$_t"; done')
+ENV_SENSITIVE = re.compile(r"(?<![\w-])(python[\d.]*|pip\d?|uv|npm|node)(?![\w-])")   # a step whose result depends on the image's python/node
 SYS_STAGE = ".cr-sys"               # workspace directory staging COPYs into system trees (/root/data), copied as root
 SYS_TREE = r"/(?:usr|etc|root|home|var|bin|sbin|lib|lib32|lib64|libx32|srv|mnt|media|boot)(?:/[^\s;&|'\"`)]*)?"
 SYS_TREE_RE = re.compile(SYS_TREE)
@@ -914,10 +915,17 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
                 # need root, write a system tree (/usr/local/bin, /etc, /root), or read what such a step left
                 # there run after the build, as root, in order (`useradd` made idempotent for a second image).
                 deferred[v].update(writes)
+                cmd = idempotent_users(cmd)
+                if v and not touched and cmd in [b["command"] for b in plan.bootstrap] and not ENV_SENSITIVE.search(body):
+                    # the agent's image ran the same step outside the task directories (coq-block-bound: both images
+                    # build the same opam switch in /home/coq, 18 min; a second `opam switch create` fails, and a
+                    # model run's verify step has 1170 s in all): the verifier uses what that step made
+                    plan.notes.append(f"{label} `{body[:60]}` same as the agent image's runtime step: not run again")
+                    continue
                 if v and separate:
                     for d in touched:
                         fresh(d)
-                (plan.verifier_bootstrap if v else plan.bootstrap).append({"command": idempotent_users(cmd), "cwd": cwd or "/"})
+                (plan.verifier_bootstrap if v else plan.bootstrap).append({"command": cmd, "cwd": cwd or "/"})
                 plan.notes.append(f"{label} `{body[:60]}` runs as root after the build (the build runs as uid 1000)")
                 continue
             if (cwd and under(cwd, [d for d in seeded if d != "/"])) or touched:

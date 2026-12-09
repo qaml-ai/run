@@ -273,6 +273,14 @@ class TestRootHome(unittest.TestCase):
         self.assertEqual(B.root_home_prefix(["/root/.cargo/bin"]), 'export HOME=/opt/cr-root-home PATH=/opt/cr-root-home/.cargo/bin:"$PATH"; ')
 
 
+class TestSharedRootSteps(unittest.TestCase):
+    def test_env_sensitive(self):
+        self.assertTrue(B.ENV_SENSITIVE.search("python3 -c 'import site'"))
+        self.assertTrue(B.ENV_SENSITIVE.search("uv sync"))
+        self.assertFalse(B.ENV_SENSITIVE.search("su - coq -c 'opam init --disable-sandboxing -y'"))
+        self.assertFalse(B.ENV_SENSITIVE.search("ln -sf /home/coq/.opam/x/bin/coqc /usr/local/bin/coqc"))
+
+
 class TestFlattenStages(unittest.TestCase):
     DF = "\n".join([
         "FROM ubuntu:24.04@sha256:aa AS input-builder",
