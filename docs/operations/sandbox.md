@@ -77,7 +77,8 @@ VM: the next command boots a fresh one).
 `workspace.rootUsers` gets a VM whose commands run as root of
 their own user namespace, with uids and gids 0-65535 (root inside is uid 1000 outside; 1-65535 are 100001-165535, ids
 that own nothing). The VM gets a root filesystem of its own: each top-level directory is an overlay over an idmapped,
-read-only clone of an allowlisted image directory (`/run` and `/tmp` are new), so `useradd`, `apt-get install` and `chown` work and the image never changes. The
+read-only clone of an allowlisted image directory (`/run` is new; `/tmp` overlays a non-idmapped read-only clone of
+the image's `/tmp`), so `useradd`, `apt-get install` and `chown` work and the image never changes. The
 daemon's uid 0 is not mapped, so the tenant's root cannot signal, trace or read the daemon, and the daemon's data
 directory is masked. Code: `v2/camelfsd/cmd/camelfs-cf-containerd/rootns.go`; threat model:
 `v2/docs/CAMELFS_SECURITY.md`, "Root users". In such a VM, services start in the same root as root of a user

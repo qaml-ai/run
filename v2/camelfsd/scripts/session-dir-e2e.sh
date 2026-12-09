@@ -30,7 +30,7 @@ for mode in writable readonly plain; do
     --add-host camelfs.internal:127.0.0.1 -e CAMELFS_DAEMON_TOKEN="$TOKEN" -e E2E_TOKEN="$TOKEN" \
     -v "$PWD/scripts/session_dir_e2e.py:/e2e/session_dir_e2e.py:ro" \
     --entrypoint /bin/sh camelfs-cf:session-dir-e2e -c \
-    "python3 -I /e2e/session_dir_e2e.py $mode & exec /usr/local/bin/camelfs-cf-containerd --listen :8080 --data-dir /tmp/camelfs --container-process-scope" >/dev/null
+    "python3 -I /e2e/session_dir_e2e.py $mode & exec /usr/local/bin/camelfs-cf-containerd --listen :8080 --data-dir /camelfs --container-process-scope" >/dev/null
   result=""
   for _ in $(seq 180); do
     result=$(docker logs "$name" 2>&1 | sed -n 's/^E2E_EXIT=//p' | head -1)

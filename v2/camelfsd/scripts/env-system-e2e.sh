@@ -36,7 +36,7 @@ run() { # mode image [docker run flags...]
     ${E2E_PINS:+-e E2E_PINS="$E2E_PINS"} \
     -v "$PWD/scripts/env_system_e2e.py:/e2e/env_system_e2e.py:ro" \
     --entrypoint /bin/sh "$image" -c \
-    "python3 -I /e2e/env_system_e2e.py $mode & exec /usr/local/bin/camelfs-cf-containerd --listen :8080 --data-dir /tmp/camelfs --container-process-scope" >/dev/null
+    "python3 -I /e2e/env_system_e2e.py $mode & exec /usr/local/bin/camelfs-cf-containerd --listen :8080 --data-dir /camelfs --container-process-scope" >/dev/null
   local result=""
   for _ in $(seq 1000); do
     result=$(docker logs "$name" 2>&1 | sed -n 's/^E2E_EXIT=//p' | head -1)

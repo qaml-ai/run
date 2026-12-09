@@ -65,7 +65,7 @@ var layoutComponentRE = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,128}$`)
 // layoutProtected are the system's and the sandbox's own trees: a layout path is none of them, inside none of them,
 // and above none of them (a layout path /mnt would hide /mnt/session).
 var layoutProtected = []string{
-	"/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/root", "/run", "/sbin",
+	"/bin", "/boot", "/camelfs", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/root", "/run", "/sbin",
 	"/sys", "/tmp", "/usr", "/var", "/workspace", "/mnt/session", "/mnt/memory", "/opt/camelrun", "/nix", "/snap",
 	"/lost+found",
 }

@@ -18,7 +18,7 @@ describe("normalizeSandboxLayout", () => {
     assert.equal(normalizeSandboxLayout(null), null);
   });
   it("refuses system and sandbox trees, paths above them, nesting and odd names", () => {
-    for (const p of ["/", "/etc", "/usr/local/app", "/proc/x", "/workspace/app", "/mnt", "/mnt/session", "/opt", "/opt/camelrun/env/x", "/tmp/x", "/var/log/app", "/home/node", "/root"]) {
+    for (const p of ["/", "/camelfs", "/camelfs/vm1", "/etc", "/usr/local/app", "/proc/x", "/workspace/app", "/mnt", "/mnt/session", "/opt", "/opt/camelrun/env/x", "/tmp/x", "/var/log/app", "/home/node", "/root"]) {
       assert.ok(layoutPathProblem(p), p);
     }
     for (const p of ["app", "/app/", "/app/../etc", "/a//b", "/a/b/c/d/e", "/my app", "/$x"]) assert.ok(layoutPathProblem(p), p);
