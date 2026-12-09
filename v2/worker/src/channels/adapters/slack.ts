@@ -64,8 +64,6 @@ export const SLACK_BOT_EVENTS = [
   "message.mpim",
   "message.channels",
   "message.groups",
-  "assistant_thread_started",
-  "assistant_thread_context_changed",
   "app_uninstalled",
   "tokens_revoked",
 ] as const;
@@ -121,15 +119,16 @@ export function missingSlackScopes(granted: readonly string[] | undefined): stri
 /**
  * The Slack app manifest object for BYO setups.
  *
- * `features.assistant_view` is intentionally omitted: Slack deprecated `assistant_view` (removal Feb 2027) and
- * restricts new apps to `features.agent_view`, and switching an app between them is irreversible (`invalid_manifest` if
- * both are set). `assistant:write` and `assistant_thread_*` events remain included for thread status & compatibility.
+ * `features.assistant_view` and its legacy `assistant_thread_*` events are intentionally omitted: Slack deprecated
+ * `assistant_view` (removal Feb 2027) and restricts new apps to `features.agent_view`, and switching an app between
+ * them is irreversible (`invalid_manifest` if both are set). `assistant:write` stays in scopes for `setStatus`.
  */
 export function slackManifest(inboundUrl: string, appName: string) {
+  const trimmed = appName.trim();
   return {
-    display_information: { name: appName.slice(0, 35) || "camelRun agent", description: "An agent on camelRun" },
+    display_information: { name: trimmed.slice(0, 35) || "camelRun agent", description: "An agent on camelRun" },
     features: {
-      bot_user: { display_name: appName.slice(0, 80) || "camelRun agent", always_online: true },
+      bot_user: { display_name: trimmed.slice(0, 80) || "camelRun agent", always_online: true },
       app_home: { messages_tab_enabled: true, messages_tab_read_only_enabled: false },
     },
     oauth_config: { scopes: { bot: [...SLACK_BOT_SCOPES] } },
@@ -323,7 +322,9 @@ export const slackAdapter: ChannelAdapter = {
         ...(typeof me.team_id === "string" ? { teamId: me.team_id, workspace: me.team_id } : {}),
         ...(typeof me.team === "string" ? { team: me.team } : {}),
         ...(typeof me.bot_id === "string" ? { botId: me.bot_id } : {}),
-        manifestVersion: String(SLACK_MANIFEST_VERSION),
+        ...(granted !== undefined && missing.length === 0
+          ? { manifestVersion: String(SLACK_MANIFEST_VERSION) }
+          : ctx.account.manifestVersion ? { manifestVersion: ctx.account.manifestVersion } : {}),
         ...(granted !== undefined ? { grantedScopes: granted.join(",") } : {}),
         ...(granted !== undefined && missing.length > 0 ? { missingScopes: missing.join(",") } : {}),
       },

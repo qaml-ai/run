@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Channel, ChannelEvent, ChannelSummary } from "../web/lib/api";
@@ -47,7 +48,11 @@ const channelEvent = (id: number, type: string, outcome: string, fields: Partial
   id, at: id * 1000, type, outcome, conversation: null, eventId: null, detail: null, ...fields,
 });
 
-function renderChannels(channels: Channel[], routes: Record<string, (init: RequestInit) => unknown> = {}) {
+function renderChannels(
+  channels: Channel[],
+  routes: Record<string, (init: RequestInit) => unknown> = {},
+  { strict = false }: { strict?: boolean } = {},
+) {
   const requests: { method: string; path: string; body: unknown }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit = {}) => {
     const method = init.method ?? "GET";
@@ -66,7 +71,7 @@ function renderChannels(channels: Channel[], routes: Record<string, (init: Reque
     if (method === "GET" && path.endsWith("/events?limit=100")) return json({ events: [], undelivered: [] });
     throw new Error(`Unexpected ${method} ${path}`);
   }));
-  render(<ChannelsPage />);
+  render(strict ? <StrictMode><ChannelsPage /></StrictMode> : <ChannelsPage />);
   return requests;
 }
 
@@ -78,22 +83,8 @@ afterEach(() => {
 
 describe("Slack BYO setup checklist and reinstall banner", () => {
   it("shows app/agent name and manifest JSON in Step 1, validates token formats, and surfaces Slack API errors in Step 2", async () => {
-    const path = `${channelsPath}/${basePending.id}`;
-    let step2Attempts = 0;
-    const requests = renderChannels([basePending], {
-      [`GET ${path}/events?limit=100`]: () => ({ events: [channelEvent(1, "handshake", "answered")], undelivered: [] }),
-      [`PATCH ${path}`]: () => {
-        step2Attempts++;
-        if (step2Attempts === 1) {
-          return apiError(422, "invalid_credentials", "Slack rejected the bot token (Slack auth.test failed: not_allowed_token_type)");
-        }
-        return apiError(422, "invalid_credentials", "Slack rejected the bot token (Slack auth.test failed: invalid_auth)");
-      },
-    });
-
     // Pending channel without handshake shows Step 1 with agent/channel name and View manifest JSON.
     const pendingNoHandshake: Channel = { ...basePending, id: "ch_step1", webhookUrl: "https://run.example.com/v2/channels/ch_step1/inbound" };
-    cleanup();
     renderChannels([pendingNoHandshake]);
     fireEvent.click(await screen.findByRole("button", { name: "Slack: Support Bot" }));
     const step1Sheet = within(await screen.findByRole("dialog", { name: "Support Bot" }));
@@ -106,17 +97,21 @@ describe("Slack BYO setup checklist and reinstall banner", () => {
 
     // Re-render with handshake answered -> Step 2, check xoxe- validation and Slack auth.test error messages.
     cleanup();
-    renderChannels([basePending], {
+    const path = `${channelsPath}/${basePending.id}`;
+    let step2Attempts = 0;
+    const requests = renderChannels([basePending], {
       [`GET ${path}/events?limit=100`]: () => ({ events: [channelEvent(1, "handshake", "answered")], undelivered: [] }),
       [`PATCH ${path}`]: () => {
         step2Attempts++;
         if (step2Attempts === 1) {
           return apiError(422, "invalid_credentials", "Slack rejected the bot token (Slack auth.test failed: not_allowed_token_type)");
         }
+        if (step2Attempts === 2) {
+          return apiError(422, "invalid_credentials", "Slack rejected the bot token (Slack auth.test failed: missing_scope)");
+        }
         return apiError(422, "invalid_credentials", "Slack rejected the bot token (Slack auth.test failed: invalid_auth)");
       },
     });
-    step2Attempts = 0;
     fireEvent.click(await screen.findByRole("button", { name: "Slack: Support Bot" }));
     const sheet = within(await screen.findByRole("dialog", { name: "Support Bot" }));
     await sheet.findByText("Step 2 of 3");
@@ -139,11 +134,17 @@ describe("Slack BYO setup checklist and reinstall banner", () => {
 
     fireEvent.click(connect);
     await waitFor(() => expect(document.getElementById(token.getAttribute("aria-describedby")!)?.textContent).toBe(
+      "That Slack token is missing required permissions. Reinstall the app under OAuth & Permissions and try again.",
+    ));
+
+    fireEvent.click(connect);
+    await waitFor(() => expect(document.getElementById(token.getAttribute("aria-describedby")!)?.textContent).toBe(
       "Slack didn't accept that bot token. Copy it again from OAuth & Permissions, after you install the app.",
     ));
+    expect(requests).toHaveLength(3);
   });
 
-  it("shows verified workspace/bot user, warns when Request URL is unverified, and checks connection in Step 3", async () => {
+  it("shows verified workspace/bot user, warns when Request URL is unverified, checks connection, and clears error on key update", async () => {
     const active: Channel = {
       ...basePending,
       status: "active",
@@ -156,7 +157,12 @@ describe("Slack BYO setup checklist and reinstall banner", () => {
     const requests = renderChannels([active], {
       [`GET ${path}`]: () => ({ ...current, summary: emptySummary }),
       [`GET ${path}/events?limit=100`]: () => ({ events: [], undelivered: [] }),
-      [`PATCH ${path}`]: () => {
+      [`PATCH ${path}`]: ({ body }) => {
+        const parsed = JSON.parse(String(body)) as { check?: boolean; credentials?: unknown };
+        if (parsed.credentials) {
+          current = { ...active, account: { ...active.account, username: "helper_fixed" }, credentials: { botToken: "xoxb-…9999", signingSecret: "…8888" } };
+          return current;
+        }
         checkAttempt++;
         if (checkAttempt === 1) {
           current = { ...active, account: { ...active.account, username: "helper_v2" } };
@@ -181,10 +187,19 @@ describe("Slack BYO setup checklist and reinstall banner", () => {
 
     fireEvent.click(checklist.getByRole("button", { name: "Check connection" }));
     expect(await checklist.findByText("Slack connection check failed")).toBeTruthy();
-    expect(checklist.getByRole("button", { name: "Paste the keys again" })).toBeTruthy();
+    fireEvent.click(checklist.getByRole("button", { name: "Paste the keys again" }));
+
+    const dialog = within(await screen.findByRole("dialog", { name: "Update Support Bot's Slack keys" }));
+    expect(dialog.getByText(/Slack didn't accept this channel's bot token/)).toBeTruthy();
+    fireEvent.change(dialog.getByLabelText("Bot token"), { target: { value: "xoxb-1111-2222-replacement9999" } });
+    fireEvent.change(dialog.getByLabelText("Signing secret"), { target: { value: "0123456789abcdef8888" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Save the keys" }));
+
+    expect(await sheet.findByText("Keys saved. Connection verified.")).toBeTruthy();
+    expect(checklist.queryByText("Slack connection check failed")).toBeNull();
   });
 
-  it("shows the reinstall banner when scopes are missing, reveals Update manifest JSON, and dismisses after Check connection", async () => {
+  it("shows the reinstall banner when scopes are missing, reveals Update manifest JSON, uses reinstall dialog copy, and handles permissionsUnknown", async () => {
     const missing: Channel = {
       ...basePending,
       status: "active",
@@ -201,13 +216,21 @@ describe("Slack BYO setup checklist and reinstall banner", () => {
     let calls = 0;
     const requests = renderChannels([missing], {
       [`GET ${path}`]: () => ({ ...current, summary: { ...emptySummary, conversations: 2 } }),
-      [`PATCH ${path}`]: () => {
+      [`PATCH ${path}`]: ({ body }) => {
+        const parsed = JSON.parse(String(body)) as { check?: boolean; credentials?: unknown };
+        if (parsed.credentials) {
+          current = {
+            ...missing,
+            account: { ...missing.account, manifestVersion: "2" },
+            setup: { ...missing.setup, installedManifestVersion: 2, missingScopes: [] },
+          };
+          return current;
+        }
         calls++;
         if (calls === 1) return current;
         current = {
           ...missing,
-          account: { ...missing.account, manifestVersion: "2" },
-          setup: { ...missing.setup, installedManifestVersion: 2, missingScopes: [] },
+          setup: { ...missing.setup, permissionsUnknown: true, missingScopes: [] },
         };
         return current;
       },
@@ -218,20 +241,35 @@ describe("Slack BYO setup checklist and reinstall banner", () => {
     const banner = within(await sheet.findByRole("alert"));
     expect(banner.getByText("Your Slack app needs a reinstall to grant new permissions")).toBeTruthy();
     expect(banner.getByText("reactions:write, mpim:history")).toBeTruthy();
+    expect(banner.getByText(/pasting replaces the full manifest/)).toBeTruthy();
 
     fireEvent.click(banner.getByRole("button", { name: "Update manifest" }));
     expect(banner.getByText("manifest.json")).toBeTruthy();
 
+    // Check reinstall dialog copy via Paste new token.
+    fireEvent.click(banner.getByRole("button", { name: "Paste new token" }));
+    const reinstallDialog = within(await screen.findByRole("dialog", { name: "Update Support Bot's Slack keys" }));
+    expect(reinstallDialog.getByText(/If reinstalling your Slack app issued a new bot token/)).toBeTruthy();
+    fireEvent.click(reinstallDialog.getByRole("button", { name: "Cancel" }));
+
     fireEvent.click(banner.getByRole("button", { name: "Check connection" }));
     expect(await banner.findByText(/Checked just now — still missing:/)).toBeTruthy();
 
+    // Check connection clears missingScopes but has permissionsUnknown -> does NOT falsely claim all permissions granted.
     fireEvent.click(banner.getByRole("button", { name: "Check connection" }));
     await waitFor(() => expect(sheet.queryByText("Your Slack app needs a reinstall to grant new permissions")).toBeNull());
-    expect(sheet.getByText("Connection verified. All Slack permissions are granted.")).toBeTruthy();
-    expect(requests.map(r => r.body)).toEqual([{ check: true }, { check: true }]);
+    expect(sheet.getByText("Connection verified.")).toBeTruthy();
+    expect(sheet.queryByText(/All Slack permissions are granted/)).toBeNull();
+
+    // Details SlackConnectionActions also avoids claiming "All permissions verified" when permissionsUnknown is true.
+    fireEvent.click(sheet.getByRole("button", { name: "Details" }));
+    fireEvent.click(sheet.getByRole("button", { name: "Check connection" }));
+    expect(await sheet.findByText(/permissions couldn't be read/)).toBeTruthy();
+    expect(sheet.queryByText(/All permissions verified/)).toBeNull();
+    expect(requests.map(r => r.body)).toEqual([{ check: true }, { check: true }, { check: true }]);
   });
 
-  it("auto-checks an active pre-migration Slack channel with permissionsUnknown once on open", async () => {
+  it("auto-checks an active pre-migration Slack channel with permissionsUnknown under StrictMode without dropping the result", async () => {
     const legacyActive: Channel = {
       ...basePending,
       status: "active",
@@ -258,12 +296,59 @@ describe("Slack BYO setup checklist and reinstall banner", () => {
         };
         return current;
       },
-    });
+    }, { strict: true });
 
     fireEvent.click(await screen.findByRole("button", { name: "Slack: Support Bot" }));
     const sheet = within(await screen.findByRole("dialog", { name: "Support Bot" }));
     expect(await sheet.findByText("Your Slack app needs a reinstall to grant new permissions")).toBeTruthy();
     expect(sheet.getByText("reactions:write")).toBeTruthy();
-    expect(requests).toEqual([{ method: "PATCH", path, body: { check: true } }]);
+    expect(requests.every(r => r.method === "PATCH" && r.path === path && (r.body as { check?: boolean }).check === true)).toBe(true);
+  });
+
+  it("formats autoCheckError with slackRefusalText and clears it on retry recovery", async () => {
+    const legacyActive: Channel = {
+      ...basePending,
+      status: "active",
+      account: { id: "UBOT", username: "helper", teamId: "T1", team: "Acme" },
+      credentials: { botToken: "xoxb-…ijkl", signingSecret: "…cdef" },
+      setup: {
+        ...basePending.setup,
+        permissionsUnknown: true,
+        missingScopes: [],
+      },
+    };
+    const path = `${channelsPath}/${legacyActive.id}`;
+    let current = legacyActive;
+    let shouldFail = true;
+    const requests = renderChannels([legacyActive], {
+      [`GET ${path}`]: () => ({ ...current, summary: { ...emptySummary, conversations: 1 } }),
+      [`PATCH ${path}`]: () => {
+        if (shouldFail) {
+          return apiError(422, "invalid_credentials", "Slack rejected the bot token (Slack auth.test failed: ratelimited)");
+        }
+        current = {
+          ...legacyActive,
+          setup: {
+            ...basePending.setup,
+            permissionsUnknown: false,
+            missingScopes: ["reactions:write"],
+          },
+        };
+        return current;
+      },
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Slack: Support Bot" }));
+    const sheet = within(await screen.findByRole("dialog", { name: "Support Bot" }));
+    const alert = within(await sheet.findByRole("alert"));
+    expect(alert.getByText("Slack connection check failed")).toBeTruthy();
+    expect(alert.getByText("Slack couldn't check the bot token just now. Try again in a moment.")).toBeTruthy();
+
+    shouldFail = false;
+    fireEvent.click(alert.getByRole("button", { name: "Check connection" }));
+    expect(await sheet.findByText("Your Slack app needs a reinstall to grant new permissions")).toBeTruthy();
+    expect(sheet.queryByText("Slack connection check failed")).toBeNull();
+    expect(sheet.getByText("reactions:write")).toBeTruthy();
+    expect(requests.map(r => r.body)).toEqual([{ check: true }, { check: true }]);
   });
 });

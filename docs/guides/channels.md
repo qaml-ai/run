@@ -73,8 +73,7 @@ How it behaves:
 The scopes: `app_mentions:read`, `chat:write`, `im:history`, `im:read`, `im:write`, `mpim:history`, `mpim:read`,
 `channels:history`, `channels:read`, `groups:history`, `groups:read`, `files:read`, `files:write`, `reactions:write`,
 `assistant:write`, `users:read`. The events: `app_mention`, `message.im`, `message.mpim`, `message.channels`,
-`message.groups`, `assistant_thread_started`, `assistant_thread_context_changed`, `app_uninstalled`,
-`tokens_revoked`.
+`message.groups`, `app_uninstalled`, `tokens_revoked`.
 
 `users:read`, `channels:read`, `groups:read` and `mpim:read` let the event log name who wrote and in which channel
 (Slack's events carry only ids). Apps created from an earlier manifest keep working—new optional features degrade

@@ -413,7 +413,7 @@ export class ChannelDO extends DurableObject<Env> {
       // Slack checks the request URL when the app is created from the manifest, before we have its signing secret.
       // The challenge only echoes a value Slack chose; nothing else is accepted until the credentials are pasted.
       const parsed = await adapter.parse(ctx, input.request).catch(() => ({ events: [] as InboundEvent[] }));
-      if ("respond" in parsed && parsed.respond && parsed.events.length === 0) {
+      if ("respond" in parsed && parsed.respond && parsed.events.length === 0 && parsed.respond.status >= 200 && parsed.respond.status < 300) {
         this.log("handshake", "answered", { detail: "pending_credentials" });
         return parsed.respond;
       }
@@ -425,7 +425,7 @@ export class ChannelDO extends DurableObject<Env> {
       throw new ApiError(401, "invalid_signature", "Channel request signature is invalid");
     }
     const { events, respond } = await adapter.parse(ctx, input.request);
-    if (respond && events.length === 0) this.log("handshake", "answered");
+    if (respond && events.length === 0 && respond.status >= 200 && respond.status < 300) this.log("handshake", "answered");
     const now = Date.now();
     const sql = this.sql();
     let recorded = 0;

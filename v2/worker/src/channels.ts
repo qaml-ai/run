@@ -322,11 +322,11 @@ function webhookSecret(): string {
 async function connectAdapter(
   env: Env,
   adapter: AdapterId,
-  input: { channelId: string; credentials: Record<string, string>; settings: Record<string, unknown>; webhookUrl: string; secret: string },
+  input: { channelId: string; credentials: Record<string, string>; settings: Record<string, unknown>; account?: Record<string, string>; webhookUrl: string; secret: string },
 ): Promise<Record<string, string>> {
   const impl = getAdapter(adapter);
   const ctx = buildAdapterCtx(env, impl, {
-    channelId: input.channelId, credentials: input.credentials, settings: input.settings, account: {},
+    channelId: input.channelId, credentials: input.credentials, settings: input.settings, account: input.account ?? {},
     log: (event, fields) => console.log(JSON.stringify({ type: "channel_connect", channel: input.channelId, event, ...fields })),
   });
   try {
@@ -682,7 +682,8 @@ export async function updateChannelRecord(
     && input.access === undefined
     && input.limits === undefined
     && input.settings === undefined
-    && input.status === undefined;
+    && input.status === undefined
+    && input.secret === undefined;
   const reconnect = credentials !== null || (input.status === "active" && runtime.status !== "active") || input.check === true;
   if (input.status !== undefined && input.status !== "active" && input.status !== "disabled") {
     throw new ApiError(400, "invalid_request", 'status is "active" or "disabled"');
@@ -700,7 +701,10 @@ export async function updateChannelRecord(
       throw new ApiError(400, "invalid_request", "Send credentials to activate this channel");
     }
     const secret = runtime.sealedWebhookSecret ? await openSecret(runtime.sealedWebhookSecret, vaultKeys(env)) : webhookSecret();
-    account = await connectAdapter(env, adapter, { channelId, credentials: current ?? {}, settings, webhookUrl: channelWebhookUrl(origin, channelId), secret });
+    account = await connectAdapter(env, adapter, {
+      channelId, credentials: current ?? {}, settings, account: credentials ? {} : runtime.account,
+      webhookUrl: channelWebhookUrl(origin, channelId), secret,
+    });
     if (credentials !== null || input.status === "active") {
       status = "active";
       statusReason = undefined;

@@ -12,14 +12,16 @@ import {
 
 // ---- reconnect a channel its platform turned off
 
+export type ReconnectReason = "signature" | "reinstall" | "token";
+
 /**
  * A channel Slack or Telegram turned off (the app was uninstalled, its token revoked) comes back with a new bot token.
  * The API takes a channel's credentials whole, so Slack's signing secret goes with the token.
  */
 export function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
   channel: Channel;
-  /** "signature": the channel is on, but Slack's requests fail the signing-secret check. */
-  reason?: "signature";
+  /** Why keys are being updated: bad signing secret, reinstall issued a new token, or failed token check. */
+  reason?: ReconnectReason;
   onClose: () => void;
   onReconnected: (channel: Channel) => void;
 }) {
@@ -72,13 +74,23 @@ export function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
       <DialogContent mobile="sheet" initialFocus={tokenRef}>
         <form onSubmit={submit} noValidate className="grid gap-5">
           <DialogHeader>
-            <DialogTitle>{reason === "signature" ? `Paste ${channel.name}'s Slack keys again` : `Reconnect ${channel.name} to ${slack ? "Slack" : "Telegram"}`}</DialogTitle>
+            <DialogTitle>
+              {reason === "signature"
+                ? `Paste ${channel.name}'s Slack keys again`
+                : reason === "reinstall" || reason === "token"
+                  ? `Update ${channel.name}'s Slack keys`
+                  : `Reconnect ${channel.name} to ${slack ? "Slack" : "Telegram"}`}
+            </DialogTitle>
             <DialogDescription>
               {reason === "signature"
                 ? "Slack's messages reach this channel, but their signature doesn't match its signing secret. Copy the bot token and the signing secret from your app's pages in Slack, and paste both here."
-                : slack
-                  ? "Slack stopped accepting this channel's bot token. Reinstall your app from its page in Slack, then paste the new bot token and signing secret here."
-                  : "Telegram stopped accepting this channel's bot token. Get a new one from BotFather, then paste it here."}
+                : reason === "reinstall"
+                  ? "If reinstalling your Slack app issued a new bot token, paste the bot token and signing secret from your app's pages in Slack."
+                  : reason === "token"
+                    ? "Slack didn't accept this channel's bot token. Copy the bot token and signing secret from your app's pages in Slack, and paste both here."
+                    : slack
+                      ? "Slack stopped accepting this channel's bot token. Reinstall your app from its page in Slack, then paste the new bot token and signing secret here."
+                      : "Telegram stopped accepting this channel's bot token. Get a new one from BotFather, then paste it here."}
             </DialogDescription>
           </DialogHeader>
           <ErrorAlert error={error} title="Nothing was saved" className="mb-0" />
@@ -89,7 +101,7 @@ export function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
             label="Bot token"
             error={tokenError}
             help={slack
-              ? <>In the app, under <strong className="font-medium">OAuth &amp; Permissions</strong>{reason === "signature" ? "" : ", after you reinstall it"}.</>
+              ? <>In the app, under <strong className="font-medium">OAuth &amp; Permissions</strong>{reason === "signature" || reason === "token" ? "" : ", after you reinstall it"}.</>
               : <>Send <code className="text-foreground font-mono">/token</code> to {botFather} and pick this bot.</>}
           >
             <SecretInput
@@ -121,7 +133,7 @@ export function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
             <Button type="submit" disabled={busy}>
-              {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}{reason === "signature" ? "Save the keys" : "Reconnect"}
+              {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}{reason ? "Save the keys" : "Reconnect"}
             </Button>
           </DialogFooter>
         </form>

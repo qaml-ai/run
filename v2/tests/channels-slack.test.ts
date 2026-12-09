@@ -169,16 +169,22 @@ describe("slack adapter", () => {
     assert.ok(!(SLACK_BOT_SCOPES as readonly string[]).includes("commands"));
     for (const ev of [
       "app_mention", "message.im", "message.mpim", "message.channels", "message.groups",
-      "assistant_thread_started", "assistant_thread_context_changed", "app_uninstalled", "tokens_revoked",
+      "app_uninstalled", "tokens_revoked",
     ] as const) {
       assert.ok((SLACK_BOT_EVENTS as readonly string[]).includes(ev), `expected event ${ev}`);
     }
+    assert.ok(!(SLACK_BOT_EVENTS as readonly string[]).includes("assistant_thread_started"));
+    assert.ok(!(SLACK_BOT_EVENTS as readonly string[]).includes("assistant_thread_context_changed"));
 
     const direct = slackManifest("https://run.example/v2/channels/c/inbound", "Support Agent");
     assert.equal(direct.display_information.name, "Support Agent");
     assert.equal(direct.features.bot_user.display_name, "Support Agent");
     assert.equal("assistant_view" in direct.features, false);
     assert.equal(direct.settings.interactivity.is_enabled, true);
+
+    const blankName = slackManifest("https://run.example/v2/channels/c/inbound", "   ");
+    assert.equal(blankName.display_information.name, "camelRun agent");
+    assert.equal(blankName.features.bot_user.display_name, "camelRun agent");
 
     const url = new URL(slackManifestUrl("https://run.example/v2/channels/c/inbound", "Support"));
     const manifest = JSON.parse(url.searchParams.get("manifest_json")!);
@@ -221,16 +227,26 @@ describe("slack adapter", () => {
     assert.equal(connected.account.grantedScopes, [...SLACK_BOT_SCOPES].sort().join(","));
     assert.equal(connected.account.missingScopes, undefined);
 
-    // Partial scopes do not block connect(); missingScopes is recorded for reinstall detection.
+    // Partial scopes do not block connect(); missingScopes is recorded and manifestVersion is not stamped.
     scopeHeader = partialHeader;
     const partial = await slackAdapter.connect(ctx, { url: "https://run.example/inbound", secret: SLACK_SECRET });
     assert.equal(partial.account.missingScopes, "reactions:write");
+    assert.equal(partial.account.manifestVersion, undefined);
 
-    // Absent header (e.g. stripped proxy or legacy stub) leaves grantedScopes/missingScopes omitted.
+    // Partial scopes on a check with existing account.manifestVersion preserve the installed version.
+    const partialExisting = await slackAdapter.connect(
+      { ...ctx, account: { manifestVersion: "1" } },
+      { url: "https://run.example/inbound", secret: SLACK_SECRET },
+    );
+    assert.equal(partialExisting.account.manifestVersion, "1");
+    assert.equal(partialExisting.account.missingScopes, "reactions:write");
+
+    // Absent header (e.g. stripped proxy or legacy stub) leaves grantedScopes/missingScopes/manifestVersion omitted.
     scopeHeader = undefined;
     const noHeader = await slackAdapter.connect(ctx, { url: "https://run.example/inbound", secret: SLACK_SECRET });
     assert.equal(noHeader.account.grantedScopes, undefined);
     assert.equal(noHeader.account.missingScopes, undefined);
+    assert.equal(noHeader.account.manifestVersion, undefined);
 
     for (const error of ["invalid_auth", "token_revoked", "not_allowed_token_type"]) {
       authReply = { ok: false, error };

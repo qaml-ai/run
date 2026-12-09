@@ -29,7 +29,7 @@ export function slackManifestJsonFor(channel: Channel): string | undefined {
   }
 }
 
-function slackRefusalText(caught: unknown): { message: string; isKeyProblem: boolean } {
+export function slackRefusalText(caught: unknown): { message: string; isKeyProblem: boolean } {
   const raw = (caught as Error).message;
   const refusal = credentialRefusal("slack", raw);
   return { message: refusal?.message ?? raw, isKeyProblem: Boolean(refusal?.field) };
@@ -189,8 +189,9 @@ export function SlackReinstallBanner({ channel, missingScopes, onChecked, onFixK
           </li>
           <li>
             Open <strong className="text-foreground font-medium">OAuth &amp; Permissions</strong> to add the missing Bot
-            Token Scopes — or open <strong className="text-foreground font-medium">App Manifest</strong> and paste the
-            updated manifest below.
+            Token Scopes (recommended if you customized the app's name, icon, or settings) — or open{" "}
+            <strong className="text-foreground font-medium">App Manifest</strong> and paste the updated manifest below
+            (pasting replaces the full manifest).
           </li>
           <li>
             Click <strong className="text-foreground font-medium">Reinstall to Workspace</strong> (the bot token usually
@@ -254,7 +255,9 @@ export function SlackConnectionActions({ channel, onChecked }: {
       setVerifiedNote(
         missing.length > 0
           ? `${slackConnectedLabel(updated)} (missing permissions: ${missing.join(", ")}).`
-          : `${slackConnectedLabel(updated)}. All permissions verified.`,
+          : updated.setup?.permissionsUnknown
+            ? `${slackConnectedLabel(updated)}. Connection verified (permissions couldn't be read).`
+            : `${slackConnectedLabel(updated)}. All permissions verified.`,
       );
     } catch (caught) {
       setCheckError(slackRefusalText(caught).message);
@@ -304,7 +307,7 @@ export function SlackChecklist({ channel, events, onConnected, pair, rejecting, 
   pair?: { paired: boolean; content: ReactNode };
   /** Slack's requests arrive but fail the signing-secret check. */
   rejecting?: boolean;
-  onFixKeys: () => void;
+  onFixKeys: (reason?: "signature" | "token") => void;
 }) {
   const pending = channel.status === "pending_credentials";
   // Made in Slack: Slack checked the app's address. Or the person says so (the check can come late, or not at all).
@@ -313,6 +316,10 @@ export function SlackChecklist({ channel, events, onConnected, pair, rejecting, 
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState<{ message: string; isKeyProblem: boolean }>();
   const [checkedJustNow, setCheckedJustNow] = useState(false);
+  const authKey = `${channel.credentials?.botToken ?? ""}|${channel.credentials?.signingSecret ?? ""}|${channel.account?.id ?? ""}|${channel.account?.username ?? ""}|${channel.account?.grantedScopes ?? ""}`;
+  useEffect(() => {
+    setCheckError(undefined);
+  }, [authKey]);
   const handshakeSeen = !!events && slackAppMade(events);
   const inboundSeen = !!events && slackInboundSeen(events);
   const made = !pending || madeAnyway || handshakeSeen;
@@ -416,7 +423,7 @@ export function SlackChecklist({ channel, events, onConnected, pair, rejecting, 
                   secret pasted here. Copy the secret from the app's Basic Information page and paste the keys again.
                 </span>
               </p>
-              <div><Button size="sm" variant="outline" onClick={onFixKeys}>Paste the keys again</Button></div>
+              <div><Button size="sm" variant="outline" onClick={() => onFixKeys("signature")}>Paste the keys again</Button></div>
             </div>
           ) : events !== undefined && !handshakeSeen && !inboundSeen ? (
             <div className="grid gap-2.5">
@@ -498,7 +505,7 @@ export function SlackChecklist({ channel, events, onConnected, pair, rejecting, 
             <div className="grid gap-2">
               <ErrorAlert error={checkError.message} title="Slack connection check failed" className="mb-0" />
               {checkError.isKeyProblem && !rejecting && (
-                <div><Button type="button" size="sm" variant="outline" onClick={onFixKeys}>Paste the keys again</Button></div>
+                <div><Button type="button" size="sm" variant="outline" onClick={() => onFixKeys("token")}>Paste the keys again</Button></div>
               )}
             </div>
           )}
