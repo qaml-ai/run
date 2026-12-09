@@ -160,6 +160,7 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     getInstanceType: () => t.host.getConfig().instanceType,
     getIdleTimeoutS: () => t.host.getConfig().vmIdleTimeoutS,
     getServices: () => sandboxServices(t.host.getConfig().sandbox),
+    getSandboxMode: () => t.host.getConfig().sandboxMode,
     getResolvedSkills: () => getResolvedSkills(t),
     onFilesChanged: (files) => recordFilesChanged(t, files),
     onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
@@ -276,6 +277,7 @@ function vmWarmUntil(t: Engine): number {
  */
 export function vmPrewarmAllowed(t: Engine, cfg: AgentConfig): boolean {
   if (!(cfg.builtins ?? []).includes("bash")) return false;
+  if (cfg.sandboxMode === "pooled") return false;
   if (!vmPrewarmEnabled(t.host.env)) return false;
   if (t.vmPrewarm || Date.now() < vmWarmUntil(t)) return false;
   return (t.host.ctx.storage.kv.get<number>(PREWARM_UNUSED_KEY) ?? 0) < PREWARM_MAX_UNUSED;

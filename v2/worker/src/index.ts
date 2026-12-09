@@ -1428,8 +1428,9 @@ export async function upsertKeyedAgent(
     const environment = normalizeSandboxEnvironment(split.environment);
     const instanceType = normalizeInstanceType(split.instanceType, env);
     const idleTimeoutSeconds = normalizeVmIdleTimeout(split.idleTimeoutSeconds, effectiveVmSize(instanceType, env));
-    input.sandbox = environment || instanceType || idleTimeoutSeconds
-      ? { ...environment, ...(instanceType ? { instanceType } : {}), ...(idleTimeoutSeconds ? { idleTimeoutSeconds } : {}) }
+    const mode = split.mode;
+    input.sandbox = environment || instanceType || idleTimeoutSeconds || mode
+      ? { ...environment, ...(instanceType ? { instanceType } : {}), ...(idleTimeoutSeconds ? { idleTimeoutSeconds } : {}), ...(mode ? { mode } : {}) }
       : null;
     if (sandboxBuildSpec(environment) && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
@@ -1752,6 +1753,7 @@ export async function upsertKeyedAgent(
         instanceType: effectiveVmSize(initResult.config.instanceType, env),
         // Only when the agent set it: the default depends on the account (lib/vm-idle.ts).
         ...(initResult.config.vmIdleTimeoutS ? { idleTimeoutSeconds: initResult.config.vmIdleTimeoutS } : {}),
+        ...(initResult.config.sandboxMode ? { mode: initResult.config.sandboxMode } : {}),
       },
       ...(sandboxStatus ? { sandboxStatus } : {}),
       ...(initResult.run ? { run: initResult.run } : {}),
@@ -1794,7 +1796,7 @@ app.get("/v2/agents/:idOrKey", agentRoute("read", async (c, { stub, defaultModel
   const sandboxStatus = buildSpec
     ? (await sandboxEnvironmentStatus(c.env, state.tenantId, buildSpec, state.network).catch(() => null)) ?? { state: "pending" }
     : undefined;
-  const { instanceType, vmIdleTimeoutS, ...rest } = state;
+  const { instanceType, vmIdleTimeoutS, sandboxMode, ...rest } = state;
   return c.json(redactAgentConfigFields({
     ...rest,
     model: followsDefault ? "camelrun/default" : state.model,
@@ -1804,6 +1806,7 @@ app.get("/v2/agents/:idOrKey", agentRoute("read", async (c, { stub, defaultModel
       ...(state.sandbox ?? {}),
       instanceType: effectiveVmSize(instanceType, c.env),
       ...(vmIdleTimeoutS ? { idleTimeoutSeconds: vmIdleTimeoutS } : {}),
+      ...(sandboxMode ? { mode: sandboxMode } : {}),
     },
     ...(sandboxStatus ? { sandboxStatus } : {}),
   }));

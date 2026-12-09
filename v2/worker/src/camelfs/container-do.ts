@@ -1442,7 +1442,7 @@ export function daemonCallTimeoutMs(path: string, payload: unknown): number | un
     const bytes = ops.reduce((n, op) => n + (typeof op.size === "number" && op.size > 0 ? op.size : 0), 0);
     return 30_000 + Math.ceil(bytes / (1 << 20)) * 1_000 + 10_000;
   }
-  if (!path.startsWith("/exec")) return undefined;
+  if (!path.startsWith("/exec") && path !== "/pool/exec") return undefined;
   const timeoutS = (payload as { timeoutS?: number } | undefined)?.timeoutS;
   if (typeof timeoutS !== "number" || !(timeoutS > 0)) return undefined;
   return timeoutS * 1000 + EXEC_CALL_GRACE_MS;

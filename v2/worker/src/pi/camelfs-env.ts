@@ -26,6 +26,8 @@ import {
   useCloudflareCamelfsBackend,
   type CamelFsClientEnv,
   type CamelFsLsResponse,
+  type CamelFsPooledExecRequest,
+  type CamelFsPooledExecResult,
   type CamelFsReadResponse,
   type CamelFsVmExecRequest,
   type CamelFsVmExecResult,
@@ -40,6 +42,7 @@ import { vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts"
 import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
 import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { sandboxServicesKey, type SandboxService } from "../lib/sandbox-env.ts";
+import type { SandboxMode } from "../lib/sandbox-mode.ts";
 
 /**
  * The instance type a command's VM time is billed at: the one the lineage reports its VM ran at. An external camelfsd
@@ -185,6 +188,7 @@ export interface CamelFsClientLike {
     servicesKey?: string;
   }): Promise<CamelFsVmInfo>;
   execVm(vmId: string, lineage: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult>;
+  execPooledVm?(req: CamelFsPooledExecRequest): Promise<CamelFsPooledExecResult>;
   /** Throws when the backend cannot limit a VM's network (see `CamelFsClient.assertCanLimitNetwork`). */
   assertCanLimitNetwork?(): void;
 }
@@ -235,6 +239,8 @@ export interface CamelFsExecutionEnvOptions {
   getIdleTimeoutS?: () => number | undefined;
   /** The agent's background services (`sandbox.services`), started with every VM it boots. */
   getServices?: () => SandboxService[] | undefined;
+  /** The agent's sandbox execution mode (`sandbox.mode`, lib/sandbox-mode.ts); absent: dedicated. */
+  getSandboxMode?: () => SandboxMode | undefined;
   getResolvedSkills?: () => Promise<SkillRecord[]>;
   /** Optional pre-built or mocked CamelFS client (defaults to `new CamelFsClient(env, tenantId)`). */
   client?: CamelFsClientLike;
@@ -1065,6 +1071,81 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         // Refused before any repository or VM work: a limited agent never runs a command with open egress, and an
         // agent with vault environment variables only runs behind the gateway that substitutes them.
         if (network || egressSecrets.length) cfs.assertCanLimitNetwork?.();
+
+        if (opts.getSandboxMode?.() === "pooled") {
+          const envWaitStartedAt = Date.now();
+          const environment = (await opts.resolveEnvironment?.()) ?? null;
+          const environmentWaitMs = environment ? Date.now() - envWaitStartedAt : 0;
+          const vmReq = vmRequestFor(opts, environment);
+          if (vmReq.servicesKey) {
+            return err(new ExecutionError("unknown", "Pooled sandbox mode does not support sandbox.services yet"));
+          }
+          if (vmReq.access?.sessionDir || vmReq.access?.memoryDir) {
+            return err(new ExecutionError("unknown", "Pooled sandbox mode does not support workspace.sessionDir or workspace.memoryDir"));
+          }
+          if (!cfs.execPooledVm) {
+            return err(new ExecutionError("unknown", "Pooled sandbox mode requires the Cloudflare Containers backend"));
+          }
+          const timeoutS = options?.timeout ? Math.min(Math.ceil(options.timeout), MAX_VM_EXEC_TIMEOUT_S) : 60;
+          opts.onVmExecStart?.(timeoutS);
+          let execRes: CamelFsPooledExecResult;
+          try {
+            execRes = await cfs.execPooledVm({
+              execId: randomId("exec", 8),
+              agentId: opts.agentId,
+              command: commandStr,
+              ...(options?.cwd && options.cwd !== WORKSPACE_ROOT ? { cwd: options.cwd } : {}),
+              ...(options?.env && Object.keys(options.env).length > 0 ? { env: options.env } : {}),
+              timeoutS,
+              ...(vmReq.network ? { network: vmReq.network } : {}),
+              ...(hasWorkspacePolicy(vmReq.access) ? { access: vmReq.access } : {}),
+              ...(environment ? { environment } : {}),
+              ...(vmReq.size ? { size: vmReq.size } : {}),
+              ...(vmReq.egressSecrets.length ? { egressSecrets: vmReq.egressSecrets } : {}),
+              ...(vmReq.vmAccess.requestedIdleTimeoutS ? { requestedIdleTimeoutS: vmReq.vmAccess.requestedIdleTimeoutS } : {}),
+            });
+          } catch (poolErr) {
+            const apiErr = extractApiError(poolErr);
+            return err(
+              new ExecutionError(
+                !apiErr || apiErr.status >= 500 ? "spawn_error" : "unknown",
+                apiErr ? apiErr.message : poolErr instanceof Error ? poolErr.message : String(poolErr),
+                poolErr instanceof Error ? poolErr : undefined,
+              ),
+            );
+          }
+          if (environmentWaitMs > 0 || execRes.bootMs > 0) {
+            opts.onVmWait?.({ environmentWaitMs, bootMs: execRes.bootMs });
+          }
+          const bootSource = vmBootSourceOf({ reused: execRes.reusedVm }, environment);
+          opts.onVmReady?.(bootSource);
+          opts.onVmBillableMs?.(execRes.billableMs || execRes.durationMs || 0, billedInstanceType(execRes, vmReq.size, opts.env));
+          if (execRes.stdout) options?.onOutput?.(execRes.stdout, context, { stream: "stdout" });
+          if (execRes.stderr) options?.onOutput?.(execRes.stderr, context, { stream: "stderr" });
+          let spillPath: string | undefined;
+          if (options?.spill) {
+            const combined = `${execRes.stdout ?? ""}${execRes.stderr ?? ""}`;
+            const combinedBytes = encoder.encode(combined).byteLength;
+            const lineCount = combined ? combined.split("\n").length : 0;
+            if (combinedBytes > options.spill.afterBytes || lineCount > options.spill.afterLines) {
+              const tmpFile = await envObj.createTempFile({ prefix: "pi-bash-", suffix: ".log" }, context);
+              if (tmpFile.ok) {
+                await envObj.writeFile(tmpFile.value, combined, context);
+                spillPath = tmpFile.value;
+              }
+            }
+          }
+          if (execRes.timedOut) {
+            const timeoutErr = new ExecutionError("timeout", `Command timed out after ${timeoutS} seconds`);
+            if (spillPath) timeoutErr.spillPath = spillPath;
+            return err(timeoutErr);
+          }
+          return ok({
+            exitCode: execRes.exitCode,
+            ...(spillPath ? { spillPath } : {}),
+          });
+        }
+
         const waitStartedAt = Date.now();
         // The VM needs only the lineage; the repository record is created meanwhile (a new agent's first command)
         // and waited for just before the exec, whose commit it records.

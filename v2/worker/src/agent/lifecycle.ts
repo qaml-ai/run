@@ -21,7 +21,7 @@ import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 import { readDefaultMemoryStoreId } from "./workspace.ts";
 
-export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "vmIdleTimeoutS" | "egressSecrets" | "history" | "memoryStores" | "historyStores" | "verify">> & {
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "vmIdleTimeoutS" | "sandboxMode" | "egressSecrets" | "history" | "memoryStores" | "historyStores" | "verify">> & {
   /** The runs' default verify step (normalized by the Worker, lib/run-verify.ts); `null` clears it. */
   verify?: AgentConfig["verify"] | null;
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
@@ -38,6 +38,8 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
   instanceType?: AgentConfig["instanceType"] | null;
   /** `null` returns to the deployment's default idle window. */
   vmIdleTimeoutS?: AgentConfig["vmIdleTimeoutS"] | null;
+  /** `null` returns to the default dedicated sandbox mode. */
+  sandboxMode?: AgentConfig["sandboxMode"] | null;
   /** `null` clears the roster. */
   delegateRoster?: AgentConfig["delegateRoster"] | null;
   builtinTools?: string[] | null;
@@ -215,6 +217,11 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       // applies to the agent's next VM boot or reuse; a running VM's window only grows.
       const vmIdleTimeoutS = incoming.vmIdleTimeoutS !== undefined ? incoming.vmIdleTimeoutS : existing?.vmIdleTimeoutS;
       return vmIdleTimeoutS ? { vmIdleTimeoutS } : {};
+    })(),
+    ...(() => {
+      // Normalized by the Worker (lib/sandbox-mode.ts normalizeSandboxMode: dedicated is null); stored only when pooled.
+      const sandboxMode = incoming.sandboxMode !== undefined ? incoming.sandboxMode : existing?.sandboxMode;
+      return sandboxMode ? { sandboxMode } : {};
     })(),
     ...(() => {
       const secrets = incoming.egressSecrets !== undefined ? normalizeEgressSecrets(incoming.egressSecrets) : existing?.egressSecrets;
@@ -536,6 +543,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     // Absent: the deployment's default (the Worker reports the effective one as `sandbox.instanceType`).
     ...(cfg.instanceType ? { instanceType: cfg.instanceType } : {}),
     ...(cfg.vmIdleTimeoutS ? { vmIdleTimeoutS: cfg.vmIdleTimeoutS } : {}),
+    ...(cfg.sandboxMode ? { sandboxMode: cfg.sandboxMode } : {}),
     ...(cfg.delegateRoster ? { delegateRoster: cfg.delegateRoster } : {}),
     // The channel it answers on (a channel's own agent, or an existing agent a channel answers as, #1388).
     ...(cfg.channel ? { channel: cfg.channel } : {}),

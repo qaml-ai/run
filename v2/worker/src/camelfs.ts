@@ -8,6 +8,7 @@ import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import type { SandboxService } from "./lib/sandbox-env.ts";
 import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./lib/workspace-access.ts";
 import { vmSizesSupported, type VmSize } from "./lib/vm-size.ts";
+import { poolLineageId } from "./lib/sandbox-mode.ts";
 import { FetchError, fetchChecked } from "./lib/reliable.ts";
 import { retryWhileBindingPending } from "./camelfs/transfer-window.ts";
 
@@ -212,6 +213,32 @@ export interface CamelFsVmExecResult {
     /** Files an earlier VM of this agent stopped with that were over the per-file limit, so never saved (told once). */
     lostOnStop?: Array<{ path: string; size: number; limit?: number }>;
   };
+}
+
+export interface CamelFsPooledExecRequest {
+  tenantId?: string;
+  execId: string;
+  agentId: string;
+  command: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  timeoutS?: number;
+  network?: NetworkPolicy;
+  access?: WorkspaceAccess;
+  environment?: { envKey: string; snapshotId: string };
+  size?: VmSize;
+  egressSecrets?: EgressSecretBinding[];
+  requestedIdleTimeoutS?: number;
+}
+
+export interface CamelFsPooledExecResult extends CamelFsVmExecResult {
+  vmId: string;
+  slotIndex: number;
+  slotId: string;
+  reusedVm: boolean;
+  reusedSlot: boolean;
+  bootMs: number;
+  concurrentSlots: number;
 }
 
 /** Idle seconds before the lineage reaper stops a VM nobody has run a command on. */
@@ -819,6 +846,31 @@ export class CamelFsClient {
       scopes: ["repo:read", "repo:write", "vm:exec"],
       body: req,
     });
+  }
+
+  async execPooledVm(req: CamelFsPooledExecRequest): Promise<CamelFsPooledExecResult> {
+    if (!this.nativeCloudflare) {
+      throw new ApiError(
+        501,
+        "pooled_sandbox_unsupported",
+        "Pooled sandbox mode (sandbox.mode: \"pooled\") requires the Cloudflare Containers backend",
+      );
+    }
+    if (req.network || req.egressSecrets?.length) this.assertCanLimitNetwork();
+    if (req.size && !vmSizesSupported(this.env)) {
+      throw new ApiError(
+        501,
+        "instance_type_unsupported",
+        "This camelfs backend cannot start a VM at a chosen instance type (it needs Cloudflare Containers with CAMELFS_VM_SIZES=on)",
+      );
+    }
+    if (req.environment && this.env.CAMELFS_CONTAINER_URL) {
+      throw new ApiError(501, "environment_unsupported", "This camelfs backend cannot boot a VM from an environment's snapshot");
+    }
+    return retryWhileBindingPending(
+      () => this.lineageStub(poolLineageId(this.tenantId)).execPooledVm({ ...req, tenantId: this.tenantId }),
+      { label: "execPooledVm" },
+    );
   }
 
   async leaseVm(

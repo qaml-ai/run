@@ -533,6 +533,7 @@ type daemonServer struct {
 	mu                    sync.RWMutex
 	sessions              map[string]*vmSession
 	mounting              map[string]struct{}
+	pool                  *poolSession
 	httpCli               *http.Client
 	env                   envBuilder
 	// sessionLinkPath is where a sessionDir mount links the workspace's mnt/session, memoryLinkPath where a memoryDir
@@ -723,6 +724,11 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		// Layout paths are container-global, as /mnt/memory is: refuse rather than mount without them.
 		d.mu.Unlock()
 		writeErr(w, http.StatusConflict, "layout_unsupported", "the environment's layout needs a dedicated container (--container-process-scope)")
+		return
+	}
+	if d.pool != nil {
+		d.mu.Unlock()
+		writeErr(w, http.StatusConflict, "container_occupied", "container is initialized as a VM pool")
 		return
 	}
 	if d.containerProcessScope && occupied {
@@ -1528,9 +1534,14 @@ func main() {
 			all = append(all, s)
 			delete(srv.sessions, id)
 		}
+		pool := srv.pool
+		srv.pool = nil
 		srv.mu.Unlock()
 		for _, s := range all {
 			s.close()
+		}
+		if pool != nil {
+			pool.close()
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
