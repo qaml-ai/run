@@ -201,7 +201,7 @@ export async function vaultCredentialCas(t: Tenant, namespace: string, id: strin
 }
 
 export function vaultCredentialCasSync(t: Tenant, namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string | null, expectedSealed?: Array<string | null>): boolean {
-  if (!/^(cma|oai)\.vault_credential$/.test(namespace)) throw new ApiError(400, "invalid_request", "vaultCredentialCas: not a vault credential namespace");
+  if (!/^((cma|oai)\.vault_credential|v2\.credential)$/.test(namespace)) throw new ApiError(400, "invalid_request", "vaultCredentialCas: not a vault credential namespace");
   const row = t.ctx.storage.sql
     .exec<{ doc_json: string; parent: string | null }>(`SELECT doc_json, parent FROM compat_docs WHERE namespace = ?1 AND id = ?2`, namespace, id)
     .toArray()[0];

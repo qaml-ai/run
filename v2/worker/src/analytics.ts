@@ -73,6 +73,13 @@ export type CamelRunAnalyticsEventName =
   | "team_invite_created"
   | "team_member_removed"
   | "team_member_joined"
+  /**
+   * A proxied credential's placeholder on an HTTPS request through the egress gateway (credentials/resolver.ts):
+   * agentId the credential key (or record id), runId the record id, status injected / host_not_allowed /
+   * location_not_allowed, model the host (`<disallowed>` when the credential does not allow it), errorCode the
+   * location (header, basic, query, body), definitionSlug the HTTP method. Never a value or a URL query.
+   */
+  | "credential_injection"
   | "account_signed_up"
   | "signup_refused"
   /** Tokens issued at /oauth/token: agentId `mcp_client:<kind>`, runId the grant ID, errorCode the grant_type. */
@@ -93,7 +100,9 @@ export type CamelRunAnalyticsStatus =
   /** compat_import_gap: the not-ready items' status. */
   | "needs_action" | "skipped" | "dropped"
   /** run_followup: the run's class. */
-  | "accepted" | "regretted" | "abandoned";
+  | "accepted" | "regretted" | "abandoned"
+  /** credential_injection: what the gateway did with the placeholder. */
+  | "injected" | "host_not_allowed" | "location_not_allowed";
 
 export interface CamelRunAnalyticsEvent {
   event: CamelRunAnalyticsEventName;
@@ -198,6 +207,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   team_invite_created: "created",
   team_member_removed: "completed",
   team_member_joined: "accepted",
+  credential_injection: "injected",
   account_signed_up: "created",
   signup_refused: "blocked",
   oauth_token_issued: "created",
