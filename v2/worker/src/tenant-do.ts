@@ -34,6 +34,7 @@ import * as ledger from "./tenant/ledger.ts";
 import * as ops from "./tenant/ops.ts";
 import * as repos from "./tenant/repos.ts";
 import * as runtime from "./tenant/runtime.ts";
+import * as swarms from "./tenant/swarms.ts";
 import * as voice from "./tenant/voice.ts";
 
 export { getTenantStub } from "./tenant-rpc.ts";
@@ -277,6 +278,10 @@ export class TenantDO extends DurableObject<Env> {
   upsertAgentIndex(entry: Parameters<typeof agents.upsertAgentIndex>[1]): Promise<void> { return agents.upsertAgentIndex(tenant(this), entry); }
   updateAgentModel(agentId: string, model: string, revision: number, keyScope?: string | null): Promise<void> { return agents.updateAgentModel(tenant(this), agentId, model, revision, keyScope); }
   updateAgentRepo(agentId: string, repoId: string | null, branch: string): Promise<void> { return agents.updateAgentRepo(tenant(this), agentId, repoId, branch); }
+  registerSwarm(input: Parameters<typeof swarms.registerSwarm>[1]): ReturnType<typeof swarms.registerSwarm> { return swarms.registerSwarm(tenant(this), input); }
+  getSwarmIndex(swarmId: string): ReturnType<typeof swarms.getSwarmIndex> { return swarms.getSwarmIndex(tenant(this), swarmId); }
+  updateSwarmIndex(patch: Parameters<typeof swarms.updateSwarmIndex>[1]): Promise<void> { return swarms.updateSwarmIndex(tenant(this), patch); }
+  listSwarms(opts?: Parameters<typeof swarms.listSwarms>[1]): ReturnType<typeof swarms.listSwarms> { return swarms.listSwarms(tenant(this), opts); }
   reportRunStates(agentId: string, reports: RunReport[]): Promise<void> { return agents.reportRunStates(tenant(this), agentId, reports); }
 
   async listAgents(): Promise<AgentListEntry[]>;

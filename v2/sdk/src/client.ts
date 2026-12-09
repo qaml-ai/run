@@ -10,7 +10,7 @@ import {
   type RepoDiffOptions, type RepoDiffResult, type RepoEntry, type RepoGrepMatch, type RepoInfo, type RepoLeaseRefInput,
   type RepoLeaseRefResult, type RepoReadResult, type RepoUpdateRefInput, type RepoUpdateRefResult,
   type RepoWriteInput, type RepoWriteResult, type ResponseLike, type RunRecord, type SkillRecord, type SkillSummary, type SkillUpsertInput, type SpeechInput,
-  type SpeechResult, type StatelessRunOptions, type TenantInfo, type TranscribeInput,
+  type SpeechResult, type StatelessRunOptions, type SwarmCreateInput, type SwarmDetail, type SwarmGetOptions, type SwarmIndexEntry, type SwarmItemRecord, type SwarmListOptions, type SwarmSummary, type SwarmWaitOptions, type TenantInfo, type TranscribeInput,
   type TranscriptionResult, type UpsertOptions, type WebhookEndpoint, type WebhookTestResult, type WebhookUpdateInput, type WebSocketConstructorLike,
 } from "./types.ts";
 
@@ -254,6 +254,52 @@ export class CamelRun {
 
   readonly runs = {
     create: <TOutput = unknown>(options: StatelessRunOptions): Promise<RunRecord<TOutput>> => this.requestJson("POST", "/v2/runs", options),
+  };
+
+  readonly swarms = {
+    create: <TOutput = unknown>(input: SwarmCreateInput): Promise<SwarmSummary | SwarmDetail<TOutput>> =>
+      this.requestJson("POST", "/v2/swarms", input),
+    get: <TOutput = unknown>(swarmId: string, options?: SwarmGetOptions): Promise<SwarmDetail<TOutput>> =>
+      this.requestJson(
+        "GET",
+        `/v2/swarms/${encodeURIComponent(swarmId)}${buildQuery({
+          includeItems: options?.includeItems,
+          limit: options?.limit,
+          cursor: options?.cursor,
+          status: options?.status,
+        })}`,
+      ),
+    getItem: <TOutput = unknown>(swarmId: string, index: number): Promise<SwarmItemRecord<TOutput>> =>
+      this.requestJson("GET", `/v2/swarms/${encodeURIComponent(swarmId)}/items/${encodeURIComponent(String(index))}`),
+    list: async (options?: SwarmListOptions): Promise<SwarmIndexEntry[]> =>
+      unwrapList<SwarmIndexEntry>(
+        await this.requestJson("GET", `/v2/swarms${buildQuery({ limit: options?.limit, status: options?.status })}`),
+        "swarms",
+      ),
+    cancel: (swarmId: string): Promise<SwarmSummary> =>
+      this.requestJson("POST", `/v2/swarms/${encodeURIComponent(swarmId)}/cancel`, {}),
+    wait: async <TOutput = unknown>(swarmId: string, options?: SwarmWaitOptions): Promise<SwarmDetail<TOutput>> => {
+      const pollMs = Math.max(50, options?.pollIntervalMs ?? 500);
+      const deadline = options?.timeoutMs !== undefined ? Date.now() + options.timeoutMs : Number.POSITIVE_INFINITY;
+      while (true) {
+        if (options?.signal?.aborted) {
+          throw new CamelRunError("Swarm wait aborted", { code: "aborted" });
+        }
+        const state = await this.swarms.get<TOutput>(swarmId, { includeItems: false });
+        if (state.status !== "running") {
+          if (options?.includeItems === false) return state;
+          return this.swarms.get<TOutput>(swarmId, { includeItems: true, limit: options?.limit });
+        }
+        if (Date.now() >= deadline) {
+          throw new CamelRunError(`Timed out waiting for swarm '${swarmId}'`, { code: "timeout" });
+        }
+        await new Promise<void>((resolve) => {
+          const onAbort = () => { clearTimeout(timer); resolve(); };
+          const timer = setTimeout(() => { options?.signal?.removeEventListener("abort", onAbort); resolve(); }, pollMs);
+          options?.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+    },
   };
 
   readonly decisions = {

@@ -11,6 +11,7 @@ import { delegateSlotsDueAt, VM_ACTIVE_IDLE_KEY } from "../pi/engine-extensions.
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "../pi/harness-host.ts";
 import { deliverDueSettlements, closeRunAgentSegmentSql, reconcileUnsettledRuns, settlementDueAt } from "../pi/settlement-outbox.ts";
 import { DREAM_SETTLEMENT_JOB, DREAM_SETTLEMENT_JOB_FN, DREAM_STEP_JOB_FN, drainDreamRunnerSettlements, hasActiveDreamJob, readDreamIdleCooldownUntil, runDreamStepJob, startIdleAgentDream } from "./dreams.ts";
+import { runSwarmTickAlarm, SWARM_TICK_JOB_FN } from "../swarm/batch-engine.ts";
 import { computeNextScheduleDue } from "../schedules.ts";
 import { readAlarmSources } from "./alarm-sources.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
@@ -456,6 +457,8 @@ export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): 
       return await runDreamStepJob(t, job.payload);
     case DREAM_SETTLEMENT_JOB_FN:
       return await drainDreamRunnerSettlements(t);
+    case SWARM_TICK_JOB_FN:
+      return await runSwarmTickAlarm(t);
     case "camelrun_idle_compact":
       await t.runIdleCompactionJob(job.payload);
       return;

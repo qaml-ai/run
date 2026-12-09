@@ -24,12 +24,19 @@ from ._types import (
     HistoryPage,
     Model,
     RunRecord,
+    SwarmDetail,
+    SwarmIndexEntry,
+    SwarmItemRecord,
+    SwarmItemStatus,
+    SwarmStatus,
+    SwarmSummary,
     TenantInfo,
     ToolDefinition,
     WebhookEndpoint,
     WebhookEvent,
     WebhookTestResult,
     WhileRunning,
+    WorkflowRunResult,
 )
 from ._webhooks import DEFAULT_TOLERANCE_SECONDS, verify_webhook
 
@@ -60,6 +67,7 @@ class AsyncCamelRun:
         self.models = AsyncModels(self)
         self.tokens = AsyncTokens(self)
         self.runs = AsyncRuns(self)
+        self.swarms = AsyncSwarms(self)
         self.decisions = AsyncDecisions(self)
         self.webhooks = AsyncWebhooks(self)
 
@@ -236,6 +244,111 @@ class AsyncRuns:
             }
         )
         return cast(RunRecord, await self._client._request("POST", "/v2/runs", json=body))
+
+
+class AsyncSwarms:
+    def __init__(self, client: AsyncCamelRun) -> None:
+        self._client = client
+
+    async def create(
+        self,
+        items: Sequence[Union[str, Mapping[str, Any]]],
+        *,
+        target: Optional[Union[str, Mapping[str, Any]]] = None,
+        concurrency: Optional[int] = None,
+        output_schema: Optional[Mapping[str, Any]] = None,
+        spend_limit_usd: Optional[float] = None,
+        item_spend_limit_usd: Optional[float] = None,
+        timeout_seconds: Optional[int] = None,
+        branch: Optional[str] = None,
+        fork: Optional[bool] = None,
+        keep_agents: Optional[bool] = None,
+        idempotency_key: Optional[str] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
+        wait: Optional[bool] = None,
+    ) -> Union[SwarmSummary, SwarmDetail]:
+        """``POST /v2/swarms``: start a durable fan-out across worker agents."""
+        body = b.compact(
+            {
+                "target": target,
+                "items": list(items),
+                "concurrency": concurrency,
+                "outputSchema": output_schema,
+                "spendLimitUsd": spend_limit_usd,
+                "itemSpendLimitUsd": item_spend_limit_usd,
+                "timeoutSeconds": timeout_seconds,
+                "branch": branch,
+                "fork": fork,
+                "keepAgents": keep_agents,
+                "idempotencyKey": idempotency_key,
+                "metadata": metadata,
+                "wait": wait,
+            }
+        )
+        return cast(Union[SwarmSummary, SwarmDetail], await self._client._request("POST", "/v2/swarms", json=body))
+
+    async def get(
+        self,
+        swarm_id: str,
+        *,
+        include_items: Optional[bool] = None,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+        status: Optional[SwarmItemStatus] = None,
+    ) -> SwarmDetail:
+        """``GET /v2/swarms/:swarmId``: read progress, cost so far, and paginated per-item results."""
+        params = b.compact(
+            {
+                "includeItems": None if include_items is None else ("true" if include_items else "false"),
+                "limit": limit,
+                "cursor": cursor,
+                "status": status,
+            }
+        )
+        return cast(SwarmDetail, await self._client._request("GET", f"/v2/swarms/{b.seg(swarm_id)}", params=params))
+
+    async def get_item(self, swarm_id: str, index: int) -> SwarmItemRecord:
+        """``GET /v2/swarms/:swarmId/items/:index``: read one item's full result."""
+        return cast(
+            SwarmItemRecord,
+            await self._client._request("GET", f"/v2/swarms/{b.seg(swarm_id)}/items/{index}"),
+        )
+
+    async def list(
+        self,
+        *,
+        limit: Optional[int] = None,
+        status: Optional[SwarmStatus] = None,
+    ) -> List[SwarmIndexEntry]:
+        """``GET /v2/swarms``: list recent swarms for this tenant."""
+        params = b.compact({"limit": limit, "status": status})
+        return cast(
+            List[SwarmIndexEntry],
+            b.unwrap_list(await self._client._request("GET", "/v2/swarms", params=params), "swarms"),
+        )
+
+    async def cancel(self, swarm_id: str) -> SwarmSummary:
+        """``POST /v2/swarms/:swarmId/cancel``: cancel pending and in-flight work."""
+        return cast(SwarmSummary, await self._client._request("POST", f"/v2/swarms/{b.seg(swarm_id)}/cancel", json={}))
+
+    async def wait(
+        self,
+        swarm_id: str,
+        *,
+        poll_interval: float = 0.5,
+        timeout: Optional[float] = None,
+        include_items: bool = True,
+        limit: Optional[int] = None,
+    ) -> SwarmDetail:
+        """Poll ``GET /v2/swarms/:swarmId`` until the swarm settles."""
+        deadline = None if timeout is None else (time.monotonic() + timeout)
+        while True:
+            state = await self.get(swarm_id, include_items=False)
+            if state.get("status") != "running":
+                return (await self.get(swarm_id, include_items=True, limit=limit)) if include_items else state
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"swarm {swarm_id} is still running after {timeout} s")
+            await asyncio.sleep(max(0.05, poll_interval))
 
 
 class AsyncDecisions:
@@ -484,6 +597,21 @@ class AsyncAgentHandle:
         """``POST /v2/agents/:idOrKey/fork``: a new agent with this one's history (up to ``at_seq``) and files."""
         summary = await self._client._request("POST", f"{self._path}/fork", json=b.compact({"key": key, "atSeq": at_seq}))
         return AsyncAgentHandle(self._client, cast(AgentSummary, summary))
+
+    async def run_workflow(
+        self,
+        code: str,
+        *,
+        idempotency_key: Optional[str] = None,
+        wait: bool = True,
+    ) -> WorkflowRunResult:
+        """``POST /v2/agents/:idOrKey/workflows``: execute a deterministic replay-cached workflow script."""
+        body = b.compact({"code": code, "idempotencyKey": idempotency_key, "wait": wait})
+        return cast(WorkflowRunResult, await self._client._request("POST", f"{self._path}/workflows", json=body))
+
+    async def get_workflow(self, workflow_id: str) -> WorkflowRunResult:
+        """``GET /v2/agents/:idOrKey/workflows/:workflowId``: read a workflow's status and result."""
+        return cast(WorkflowRunResult, await self._client._request("GET", f"{self._path}/workflows/{b.seg(workflow_id)}"))
 
     async def delete(self, wait: bool = False, timeout: float = 120.0) -> Dict[str, Any]:
         """Starts this agent's deletion (see ``Agents.delete``)."""

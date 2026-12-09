@@ -21,6 +21,9 @@ export const DIRECT_MODEL_TOOL_NAMES: ReadonlySet<string> = new Set([
   "ask_human",
   "delegate",
   "wait_agent",
+  "map_agents",
+  "run_agents",
+  "get_swarm_result",
   "run_workflow",
   "get_workflow",
   "stop_workflow",
@@ -145,6 +148,7 @@ function enabledBySuite(
     (name === "ask_human" && builtins.has("human")) ||
     (extensionName === "camelrun-browser" && builtins.has("browser")) ||
     (extensionName === "camelrun-delegate" && builtins.has("delegate")) ||
+    (extensionName === "camelrun-swarm" && builtins.has("swarm")) ||
     (name === "web_fetch" && builtins.has("web_fetch")) ||
     (name === "web_search" && builtins.has("web_search")) ||
     ((name === "run_workflow" || name === "get_workflow" || name === "stop_workflow") && builtins.has("workflows"))
