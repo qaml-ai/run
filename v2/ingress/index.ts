@@ -5,15 +5,40 @@ import {
 import { authorizeConsoleSessionOperator, handleOpsRequest, type OpsEnv } from "./ops.ts";
 import { handleScanLoginMcpRequest, SCAN_LOGIN_MCP_PATH, type ScanLoginMcpEnv } from "./scan-login-mcp.ts";
 import { SCAN_LOGIN_PATH, scanLoginNotFound } from "../shared/scan-login.ts";
-import { publicHostnames, type PublicHostsEnv } from "../shared/public-hosts.ts";
+import { isWorkersDevHostname, publicHostnames, type PublicHostsEnv } from "../shared/public-hosts.ts";
 import { sha256Hex } from "../shared/sha256.ts";
 
 export interface Env extends ConsoleEnv, OpsEnv, ScanLoginMcpEnv, PublicHostsEnv {
   V2: { fetch(request: Request): Promise<Response> };
   AGENT_OPENAI_APPS_CHALLENGE?: string;
+  /** Optional redirect target for `GET /` (default: `/console/` when `ASSETS` is bound, else `https://camelai.com/run`). */
+  INGRESS_ROOT_REDIRECT_URL?: string;
+  /** Optional redirect target for `GET /docs` and `/docs/*` (default: `https://camelai.com/docs/camelrun/overview`). */
+  INGRESS_DOCS_REDIRECT_URL?: string;
 }
 
+const DEFAULT_ROOT_REDIRECT = "https://camelai.com/run";
+const DEFAULT_DOCS_REDIRECT = "https://camelai.com/docs/camelrun/overview";
 const migrationGuide = "https://camelai.com/docs/camelrun/v1-to-v2";
+
+function resolveRedirectTarget(configured: string | undefined, requestUrl: string, fallback: string): string {
+  const trimmed = configured?.trim();
+  if (!trimmed) return fallback;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    try {
+      return new URL(trimmed, requestUrl).toString();
+    } catch {
+      return fallback;
+    }
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.toString();
+  } catch {
+    // Fall back when the configured redirect URL is malformed.
+  }
+  return fallback;
+}
 const v2PathPrefixes = ["/v2", "/anthropic/v1", "/openai/v1", "/agentcore"];
 
 function isV2Path(pathname: string): boolean {
@@ -206,15 +231,19 @@ export default {
     }
 
     if (isApiHost(hostname)) {
+      if ((request.method === "GET" || request.method === "HEAD") && pathname === "/" && env.INGRESS_ROOT_REDIRECT_URL?.trim()) {
+        return Response.redirect(resolveRedirectTarget(env.INGRESS_ROOT_REDIRECT_URL, request.url, DEFAULT_ROOT_REDIRECT), 302);
+      }
       const opsRes = await handleOpsRequest(request, env);
       if (opsRes) return opsRes;
       const consoleRes = await handleConsoleRequest(request, env);
       if (consoleRes) return consoleRes;
 
       if (isRetiredApiPath(pathname)) return legacyRetired();
+      const docsUrl = resolveRedirectTarget(env.INGRESS_DOCS_REDIRECT_URL, request.url, DEFAULT_DOCS_REDIRECT);
       if (request.method === "GET" || request.method === "HEAD") {
-        if (pathname === "/") return Response.redirect("https://camelai.com/run", 302);
-        if (pathname === "/docs" || pathname.startsWith("/docs/")) return Response.redirect("https://camelai.com/docs/camelrun/overview", 302);
+        if (pathname === "/") return Response.redirect(DEFAULT_ROOT_REDIRECT, 302);
+        if (pathname === "/docs" || pathname.startsWith("/docs/")) return Response.redirect(docsUrl, 302);
         if (pathname === "/llms.txt") return Response.redirect("https://camelai.com/docs/llms.txt", 302);
         if (pathname === "/SKILL.md" || pathname === "/llms-full.txt") return onboardingDocument(request, env, pathname);
         if (pathname === "/robots.txt") return new Response("User-agent: *\nAllow: /\n", { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
@@ -223,8 +252,16 @@ export default {
         }
       }
       return Response.json(
-        { error: "Not found", api: "/v2", docs: "https://camelai.com/docs/camelrun/overview" },
+        { error: "Not found", api: "/v2", docs: docsUrl },
         { status: 404, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+
+    // A `*.workers.dev` host has no origin behind a Workers Route; refuse unlisted ones explicitly.
+    if (isWorkersDevHostname(hostname)) {
+      return Response.json(
+        { error: { code: "host_not_allowed", message: "Host is not in PUBLIC_HOSTNAMES" } },
+        { status: 403, headers: { "Cache-Control": "no-store" } },
       );
     }
 

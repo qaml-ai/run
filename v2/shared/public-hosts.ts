@@ -19,6 +19,12 @@ export function primaryHostname(env: PublicHostsEnv): string | undefined {
   return publicHostnames(env)[0];
 }
 
+/** True for Cloudflare's `*.workers.dev` hostnames (which have no origin behind a Workers Route). */
+export function isWorkersDevHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase();
+  return lower === "workers.dev" || lower.endsWith(".workers.dev");
+}
+
 /** An origin, with any public hostname other than the primary (`PUBLIC_HOSTNAMES`) mapped to the primary. */
 export function normalizeHostedOrigin(originOrUrl: string, env: PublicHostsEnv): string {
   try {
