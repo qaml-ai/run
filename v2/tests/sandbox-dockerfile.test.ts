@@ -189,6 +189,231 @@ describe("dockerfileToSandbox", () => {
     assert.deepEqual(dirGlob.unmapped, []);
     assert.equal(dirGlob.sandbox.files.length, 2);
   });
+
+  it("enforces trailing-slash directory destinations for multiple COPY/ADD sources and treats '.' as a directory", () => {
+    const ctx = { "a.json": "1", "b.json": "2", "only.txt": "3" };
+
+    // Multiple literal sources without trailing slash -> unmapped
+    const multiLit = dockerfileToSandbox("FROM debian:12\nCOPY a.json b.json /app/out", {
+      buildContext: ctx,
+      layoutPaths: ["/app"],
+    });
+    assert.equal(multiLit.unmapped.length, 1);
+    assert.match(multiLit.unmapped[0]!.reason, /directory destination ending with '\/'/);
+    assert.equal(multiLit.sandbox.setup.length, 0);
+
+    // Single wildcard expanding to >1 matches without trailing slash -> unmapped
+    const multiGlob = dockerfileToSandbox("FROM debian:12\nCOPY *.json /app/out", {
+      buildContext: ctx,
+      layoutPaths: ["/app"],
+    });
+    assert.equal(multiGlob.unmapped.length, 1);
+    assert.match(multiGlob.unmapped[0]!.reason, /directory destination ending with '\/'/);
+    assert.equal(multiGlob.sandbox.setup.length, 0);
+
+    // Multiple source tokens (literal + unmatched wildcard) without trailing slash -> unmapped (Docker parse rule)
+    const mixedNoSlash = dockerfileToSandbox("FROM debian:12\nCOPY a.json nope*.json /app/out", {
+      buildContext: ctx,
+      layoutPaths: ["/app"],
+    });
+    assert.equal(mixedNoSlash.unmapped.length, 1);
+    assert.match(mixedNoSlash.unmapped[0]!.reason, /directory destination ending with '\/'/);
+
+    // Single wildcard expanding to exactly 1 file without trailing slash -> renames file to dest
+    const singleGlob = dockerfileToSandbox("FROM debian:12\nCOPY *.txt /app/renamed.txt", {
+      buildContext: ctx,
+      layoutPaths: ["/app"],
+    });
+    assert.deepEqual(singleGlob.unmapped, []);
+    assert.equal(
+      singleGlob.sandbox.setup[0]!.command,
+      `mkdir -p "$(dirname '/app/renamed.txt')" && cp -a '.dockerfile-context/only.txt' '/app/renamed.txt'`,
+    );
+
+    // Implicit directory destinations '.' and '..' accept single and multiple sources as directory copies
+    const dotDest = dockerfileToSandbox("FROM debian:12\nWORKDIR /app\nCOPY *.json .\nCOPY only.txt .", {
+      buildContext: ctx,
+      layoutPaths: ["/app"],
+    });
+    assert.deepEqual(dotDest.unmapped, []);
+    assert.equal(
+      dotDest.sandbox.setup[0]!.command,
+      "mkdir -p '/app' && cp -a '.dockerfile-context/a.json' '/app/' && mkdir -p '/app' && cp -a '.dockerfile-context/b.json' '/app/'",
+    );
+    assert.equal(
+      dotDest.sandbox.setup[1]!.command,
+      "mkdir -p '/app' && cp -a '.dockerfile-context/only.txt' '/app/'",
+    );
+  });
+
+  it("rejects build-context path traversal, unsafe buildContext keys, malformed globs, and ReDoS patterns", () => {
+    const ctx = { "app/a.txt": "1", "root.txt": "2" };
+
+    // Literal and wildcard traversal escaping build context
+    for (const src of ["../etc/passwd", "app/../../etc/passwd", "/../etc/passwd", "../*.txt", "app/../../etc/*", "*/../root.txt"]) {
+      const r = dockerfileToSandbox(`FROM debian:12\nCOPY ${src} /app/`, { buildContext: ctx, layoutPaths: ["/app"] });
+      assert.equal(r.unmapped.length, 1, `expected unmapped for ${src}`);
+      assert.match(r.unmapped[0]!.reason, /escapes the build context/, `expected escape reason for ${src}, got: ${r.unmapped[0]!.reason}`);
+      assert.equal(r.sandbox.setup.length, 0);
+    }
+
+    // Defense-in-depth: direct call with malicious buildContext keys cannot leak them via * or . or literal
+    const evilCtx = { "../escape.txt": "pwn", "/etc/passwd": "pwn", "app/ok.txt": "ok" };
+    const star = dockerfileToSandbox("FROM debian:12\nCOPY . /app/", { buildContext: evilCtx, layoutPaths: ["/app"] });
+    assert.deepEqual(star.unmapped, []);
+    assert.deepEqual(star.sandbox.files.map((f) => f.path), [".dockerfile-context/app/ok.txt"]);
+    const directEscape = dockerfileToSandbox("FROM debian:12\nCOPY ../escape.txt /app/", { buildContext: evilCtx, layoutPaths: ["/app"] });
+    assert.equal(directEscape.unmapped.length, 1);
+    assert.match(directEscape.unmapped[0]!.reason, /escapes the build context/);
+
+    // Normalized in-context paths work consistently for literals and globs
+    const norm = dockerfileToSandbox("FROM debian:12\nCOPY /app/a.txt ./app/../root*.txt /app/", { buildContext: ctx, layoutPaths: ["/app"] });
+    assert.deepEqual(norm.unmapped, []);
+    assert.deepEqual(norm.sandbox.files.map((f) => f.path).sort(), [".dockerfile-context/app/a.txt", ".dockerfile-context/root.txt"]);
+
+    // Trailing slash on a literal source only matches directories, not regular files
+    const fileAsDir = dockerfileToSandbox("FROM debian:12\nCOPY root.txt/ /app/", { buildContext: ctx, layoutPaths: ["/app"] });
+    assert.equal(fileAsDir.unmapped.length, 1);
+    assert.match(fileAsDir.unmapped[0]!.reason, /not in `buildContext`/);
+
+    // Destination traversal resolves outside layout paths and is reported unmapped
+    const destEscape = dockerfileToSandbox("FROM debian:12\nWORKDIR /app\nCOPY root.txt ../../etc/passwd", { buildContext: ctx, layoutPaths: ["/app"] });
+    assert.equal(destEscape.unmapped.length, 1);
+    assert.match(destEscape.unmapped[0]!.reason, /COPY to \/etc\/passwd: not a sandbox layout path/);
+
+    // Malformed bracket globs (reversed range, unclosed '[') report unmapped cleanly without throwing SyntaxError,
+    // while valid leading-'[' globs work and JSON-form COPY stays rejected.
+    const leadingBracket = dockerfileToSandbox("FROM debian:12\nCOPY [a-z]*.txt /app/", {
+      buildContext: { "alpha.txt": "1", "9.txt": "2" },
+      layoutPaths: ["/app"],
+    });
+    assert.deepEqual(leadingBracket.unmapped, []);
+    assert.deepEqual(leadingBracket.sandbox.files.map((f) => f.path), [".dockerfile-context/alpha.txt"]);
+    const jsonForm = dockerfileToSandbox('FROM debian:12\nCOPY ["alpha.txt", "/app/"]', {
+      buildContext: { "alpha.txt": "1" },
+      layoutPaths: ["/app"],
+    });
+    assert.equal(jsonForm.unmapped.length, 1);
+    assert.match(jsonForm.unmapped[0]!.reason, /JSON form/);
+    const badRange = dockerfileToSandbox("FROM debian:12\nCOPY [z-a]*.txt /app/", { buildContext: ctx, layoutPaths: ["/app"] });
+    assert.equal(badRange.unmapped.length, 1);
+    assert.match(badRange.unmapped[0]!.reason, /invalid wildcard pattern/);
+    const unclosed = dockerfileToSandbox("FROM debian:12\nCOPY [abc /app/", { buildContext: ctx, layoutPaths: ["/app"] });
+    assert.equal(unclosed.unmapped.length, 1);
+    assert.match(unclosed.unmapped[0]!.reason, /invalid wildcard pattern/);
+
+    // Escaped glob metacharacters match literal characters (e.g. Next.js [id].tsx)
+    const escaped = dockerfileToSandbox("FROM debian:12\nCOPY pages/\\[id\\].tsx /app/", {
+      buildContext: { "pages/[id].tsx": "export default 1;", "pages/i.tsx": "nope" },
+      layoutPaths: ["/app"],
+    });
+    assert.deepEqual(escaped.unmapped, []);
+    assert.deepEqual(escaped.sandbox.files.map((f) => f.path), [".dockerfile-context/pages/[id].tsx"]);
+
+    // Shell-special filenames are single-quoted and copied with cp -a (no symlink dereferencing)
+    const special = dockerfileToSandbox("FROM debian:12\nCOPY 'a$(id) b.txt' /app/", {
+      buildContext: { "a$(id) b.txt": "safe" },
+      layoutPaths: ["/app"],
+    });
+    assert.deepEqual(special.unmapped, []);
+    assert.equal(special.sandbox.setup[0]!.command, "mkdir -p '/app' && cp -a '.dockerfile-context/a$(id) b.txt' '/app/'");
+
+    // ReDoS / exponential-backtracking patterns finish in linear/polynomial time
+    const t0 = performance.now();
+    const redos = dockerfileToSandbox(
+      "FROM debian:12\nCOPY *a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b /app/\nCOPY **/**/**/**/**/**/**/**/**/**/**/**/**/**/nope /app/",
+      {
+        buildContext: {
+          ["a".repeat(40) + "c"]: "x",
+          "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t": "y",
+        },
+        layoutPaths: ["/app"],
+      },
+    );
+    assert.ok(performance.now() - t0 < 500, "glob matching must not suffer exponential backtracking");
+    assert.equal(redos.unmapped.length, 2);
+  });
+
+  it("honors .dockerignore in buildContext for COPY/ADD globs, directories, and literals", () => {
+    const ctx = {
+      ".dockerignore": [
+        "# Ignore logs at root, keep important.log",
+        "*.log",
+        "!important.log",
+        "",
+        "secrets/",
+        "!secrets/public.txt",
+        ".dockerignore",
+      ].join("\n"),
+      "app.py": "print(1)\n",
+      "debug.log": "secret\n",
+      "important.log": "keep\n",
+      "sub/nested.log": "nested stays (root-anchored *.log)\n",
+      "secrets/private.key": "PRIVATE\n",
+      "secrets/public.txt": "PUBLIC\n",
+    };
+
+    // COPY . excludes ignored files and .dockerignore itself, keeps negated files and non-root matches
+    const copyAll = dockerfileToSandbox("FROM python:3.12-slim\nWORKDIR /app\nCOPY . /app/", {
+      buildContext: ctx,
+      layoutPaths: ["/app"],
+    });
+    assert.deepEqual(copyAll.unmapped, []);
+    assert.deepEqual(copyAll.sandbox.files.map((f) => f.path).sort(), [
+      ".dockerfile-context/app.py",
+      ".dockerfile-context/important.log",
+      ".dockerfile-context/secrets/public.txt",
+      ".dockerfile-context/sub/nested.log",
+    ]);
+
+    // Wildcard COPY only sees non-ignored matches
+    const copyLogs = dockerfileToSandbox("FROM python:3.12-slim\nCOPY *.log /app/", {
+      buildContext: ctx,
+      layoutPaths: ["/app"],
+    });
+    assert.deepEqual(copyLogs.unmapped, []);
+    assert.deepEqual(copyLogs.sandbox.files.map((f) => f.path), [".dockerfile-context/important.log"]);
+
+    // Explicit COPY of an ignored file reports unmapped (excluded by .dockerignore)
+    const copyIgnored = dockerfileToSandbox("FROM python:3.12-slim\nCOPY secrets/private.key /app/", {
+      buildContext: ctx,
+      layoutPaths: ["/app"],
+    });
+    assert.equal(copyIgnored.unmapped.length, 1);
+    assert.match(copyIgnored.unmapped[0]!.reason, /\.dockerignore/);
+
+    // Wildcard matching only ignored files reports unmapped
+    const copyOnlyIgnored = dockerfileToSandbox("FROM python:3.12-slim\nCOPY secrets/*.key /app/", {
+      buildContext: ctx,
+      layoutPaths: ["/app"],
+    });
+    assert.equal(copyOnlyIgnored.unmapped.length, 1);
+    assert.match(copyOnlyIgnored.unmapped[0]!.reason, /wildcard source matched no files/);
+
+    // Exclude-all + allowlist pattern (** + !app/**)
+    const allowlist = dockerfileToSandbox("FROM debian:12\nCOPY . /app/", {
+      buildContext: {
+        ".dockerignore": "**\n!package.json\n!src/**\n",
+        "package.json": "{}",
+        "src/index.ts": "export {};",
+        "README.md": "ignore",
+      },
+      layoutPaths: ["/app"],
+    });
+    assert.deepEqual(allowlist.unmapped, []);
+    assert.deepEqual(allowlist.sandbox.files.map((f) => f.path).sort(), [
+      ".dockerfile-context/package.json",
+      ".dockerfile-context/src/index.ts",
+    ]);
+
+    // Round-trip through normalizeSandboxEnvironment stays identical
+    const stored = normalizeSandboxEnvironment({
+      dockerfile: "FROM python:3.12-slim\nWORKDIR /app\nCOPY . /app/",
+      buildContext: ctx,
+      layout: LAYOUT,
+    })!;
+    assert.deepEqual(normalizeSandboxEnvironment(JSON.parse(JSON.stringify(stored))), stored);
+  });
 });
 
 describe("sandbox.dockerfile", () => {
