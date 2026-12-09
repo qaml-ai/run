@@ -27,16 +27,13 @@
  * a `vaultOAuth` reference, with which the agent's MCP client asks for a refresh when the server answers 401.
  */
 import { openSecretBound, sealSecretBound, vaultKeys } from "../crypto.ts";
-import { resolveGitHubTokens } from "./anthropic/github.ts";
-import {
-  MAX_EGRESS_SECRETS,
-  newEgressPlaceholder,
-  secretNameProblem,
-  type CredentialNetworking,
-  type EgressCredentialState,
-  type EgressSecretBinding,
-  type InjectionLocation,
-} from "../lib/egress-secrets.ts";
+import { MAX_EGRESS_SECRETS, type CredentialNetworking, type InjectionLocation } from "../lib/egress-secrets.ts";
+import { credentialAad, isEnvCredential, parseBearerToken, type CredentialRecord } from "../credentials/store.ts";
+
+// The shared credentials core (credentials/): re-exported for the facades' existing importers.
+export { MAX_CREDENTIAL_HOSTS, parseBearerToken, parseCredentialNetworking, parseSecretName, type CredentialRecord } from "../credentials/store.ts";
+export { egressBindingsFor, envBindingFingerprint } from "../credentials/bindings.ts";
+export { resolveEgressCredentials } from "../credentials/resolver.ts";
 import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
 import type { getTenantStub } from "../tenant-do.ts";
 import type { Env, McpServerSpec } from "../types.ts";
@@ -56,9 +53,6 @@ import {
 export const MAX_CREDENTIALS_PER_VAULT = 20;
 /** camelRun's limit of vaults one session names (neither vendor documents one). */
 export const MAX_SESSION_VAULTS = 20;
-const MAX_TOKEN_CHARS = 8192;
-/** Both vendors: at most 16 hosts on a credential's `networking.allowed_hosts`. */
-export const MAX_CREDENTIAL_HOSTS = 16;
 
 export type TenantStub = ReturnType<typeof getTenantStub>;
 
@@ -90,37 +84,12 @@ export interface VaultRecord {
   archived_at: number | null;
 }
 
-export interface CredentialRecord {
-  id: string;
-  vault_id: string;
-  name: string | null;
-  metadata: Record<string, string>;
-  auth_type: "static_bearer" | "mcp_oauth" | "environment_variable";
-  /** As the caller wrote it (after the SSRF check); "" for an `environment_variable` credential. */
-  mcp_server_url: string;
-  /** The URL as matched (`mcpUrlKey`), or `env:<secret_name>`: the key claimed in `<prefix>.vault_key`. */
-  url_key: string;
-  /** `environment_variable` only: the sandbox variable, where the secret may go, and where in a request. */
-  secret_name?: string;
-  networking?: CredentialNetworking;
-  injection_location?: InjectionLocation;
-  created_at: number;
-  updated_at: number;
-  archived_at: number | null;
-  /** The sealed token (an `mcp_oauth` credential's access token); null once archived. Never rendered. */
-  sealed: string | null;
-  /** `mcp_oauth` only: expiry, refresh configuration and its sealed secrets (`compat/vault-oauth.ts`). */
-  oauth?: OAuthState;
-}
-
 const nsVault = (s: VaultScope) => `${s.prefix}.vault`;
 const nsCredential = (s: VaultScope) => `${s.prefix}.vault_credential`;
 const nsKey = (s: VaultScope) => `${s.prefix}.vault_key`;
 const keyId = (vaultId: string, urlKey: string) => `${vaultId} ${urlKey}`;
-const credentialAad = (tenantId: string, prefix: string, credentialId: string) => `vault-credential:${tenantId}:${prefix}:${credentialId}`;
 const aad = (s: VaultScope, credentialId: string) => credentialAad(s.tenantId, s.prefix, credentialId);
 export const envKeyOf = (secretName: string) => `env:${secretName}`;
-const isEnvCredential = (c: CredentialRecord) => c.auth_type === "environment_variable";
 const CAS_ATTEMPTS = 5;
 
 /**
@@ -149,60 +118,6 @@ export function parseMcpServerUrl(s: VaultScope, raw: unknown, param: string): {
   const key = mcpUrlKey(url.toString());
   if (!key) throw s.errors.invalid(`${param}: invalid URL`, param);
   return { url: String(raw).trim(), key };
-}
-
-/** A bearer token as stored: 1 to 8192 characters, no line breaks or NUL (it becomes a header value). */
-export function parseBearerToken(s: VaultScope, raw: unknown, param: string): string {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_TOKEN_CHARS || /[\r\n\0]/.test(raw)) {
-    throw s.errors.invalid(`${param} must be a string of 1 to ${MAX_TOKEN_CHARS} characters without line breaks`, param);
-  }
-  return raw;
-}
-
-/** An `environment_variable` credential's `secret_name` (`lib/egress-secrets.ts` `secretNameProblem`). */
-export function parseSecretName(s: VaultScope, raw: unknown, param: string): string {
-  const problem = secretNameProblem(raw);
-  if (problem) throw s.errors.invalid(`${param} ${problem}`, param);
-  return raw as string;
-}
-
-const HOST_LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
-const CRED_HOST_RE = new RegExp(`^${HOST_LABEL}(?:\\.${HOST_LABEL})+$`);
-const CRED_IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
-
-/**
- * A credential's `networking`: `{type: "unrestricted"}`, or `{type: "limited", allowed_hosts}` with 1 to 16 distinct
- * entries, each a bare host name or an IPv4 address (lowercased), and with `wildcards` (Claude) `*.example.com` for
- * its subdomains. No scheme, port, path or IPv6.
- */
-export function parseCredentialNetworking(s: VaultScope, raw: unknown, param: string, opts: { wildcards: boolean }): CredentialNetworking {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw s.errors.invalid(`${param} is required`, param);
-  const r = raw as Record<string, unknown>;
-  if (r.type === "unrestricted") return { type: "unrestricted" };
-  if (r.type !== "limited") throw s.errors.invalid(`${param}.type must be 'unrestricted' or 'limited'`, `${param}.type`);
-  const list = r.allowed_hosts;
-  if (!Array.isArray(list) || list.length === 0 || list.length > MAX_CREDENTIAL_HOSTS) {
-    throw s.errors.invalid(`${param}.allowed_hosts must hold 1 to ${MAX_CREDENTIAL_HOSTS} hosts`, `${param}.allowed_hosts`);
-  }
-  const hosts: string[] = [];
-  for (const h of list) {
-    const host = typeof h === "string" ? h.trim().toLowerCase() : "";
-    const wildcard = host.startsWith("*.");
-    const bare = wildcard ? host.slice(2) : host;
-    const ok = host.length <= 253 && (
-      (!wildcard && CRED_IPV4_RE.test(host)) ||
-      ((!wildcard || opts.wildcards) && CRED_HOST_RE.test(bare) && !/^[\d.]+$/.test(bare))
-    );
-    if (!ok) {
-      throw s.errors.invalid(
-        `${param}.allowed_hosts: '${String(h).slice(0, 100)}' is not a host (use a bare host name${opts.wildcards ? ", '*.example.com'" : ""} or an IPv4 address; no scheme, port, path or IPv6)`,
-        `${param}.allowed_hosts`,
-      );
-    }
-    if (hosts.includes(host)) throw s.errors.invalid(`${param}.allowed_hosts repeats '${host}'`, `${param}.allowed_hosts`);
-    hosts.push(host);
-  }
-  return { type: "limited", allowed_hosts: hosts };
 }
 
 // ---- Vaults ----
@@ -740,53 +655,3 @@ export async function bindSessionEnvCredentials(
   return bound;
 }
 
-/**
- * The agent's `egressSecrets` for `bound`: a credential bound before (in `previous`, same name and credential) keeps
- * its placeholder, so a process that read it keeps working; a new one gets a new placeholder.
- */
-export function egressBindingsFor(s: VaultScope, bound: Map<string, CredentialRecord>, previous: readonly EgressSecretBinding[] = []): EgressSecretBinding[] {
-  const prev = new Map(previous.filter((b) => b.facade === s.prefix).map((b) => [`${b.name}\n${b.credentialId}`, b.placeholder]));
-  return [...bound]
-    .map(([name, c]) => ({ name, placeholder: prev.get(`${name}\n${c.id}`) ?? newEgressPlaceholder(), facade: s.prefix, credentialId: c.id }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-}
-
-/** What a session records of its environment variable binding (no secret, no placeholder): name → credential id. */
-export function envBindingFingerprint(bound: Map<string, CredentialRecord>): Record<string, string> {
-  return Object.fromEntries([...bound].map(([name, c]) => [name, c.id]).sort(([a], [b]) => a.localeCompare(b)));
-}
-
-/**
- * The gateway's view of bound credentials (`lib/egress-secrets.ts` `EgressResolver`), read from the tenant's vaults now:
- * a credential that is gone, archived, not an environment variable or renamed is not usable; `open()` decrypts its
- * secret, bound to the tenant, facade and credential id. Throws when the tenant cannot be read.
- */
-export async function resolveEgressCredentials(
-  env: Env,
-  tenant: TenantStub,
-  tenantId: string,
-  bindings: readonly EgressSecretBinding[],
-): Promise<Map<string, EgressCredentialState>> {
-  const out = new Map<string, EgressCredentialState>();
-  // `github_repository` session resources' tokens (compat/anthropic/github.ts), not vault credentials.
-  await resolveGitHubTokens(env, tenant, tenantId, bindings.filter((b) => b.kind === "github"), out);
-  for (const prefix of ["cma", "oai"] as const) {
-    const mine = bindings.filter((b) => b.facade === prefix && b.kind !== "github");
-    if (mine.length === 0) continue;
-    const docs = await tenant.compatGetMany(`${prefix}.vault_credential`, mine.map((b) => b.credentialId));
-    mine.forEach((b, i) => {
-      const c = (docs[i]?.credential ?? null) as CredentialRecord | null;
-      if (!c) return out.set(b.placeholder, { ok: false, reason: "the credential was deleted" });
-      if (!isEnvCredential(c) || c.secret_name !== b.name) return out.set(b.placeholder, { ok: false, reason: "the credential is not this environment variable" });
-      if (c.archived_at || !c.sealed) return out.set(b.placeholder, { ok: false, reason: "the credential was archived" });
-      const sealed = c.sealed;
-      out.set(b.placeholder, {
-        ok: true,
-        networking: c.networking ?? { type: "limited", allowed_hosts: [] },
-        injection: c.injection_location ?? { header: true, body: false },
-        open: () => openSecretBound(sealed, vaultKeys(env), credentialAad(tenantId, prefix, c.id)),
-      });
-    });
-  }
-  return out;
-}
