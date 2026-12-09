@@ -7,6 +7,7 @@ import { parseWebhookEvents, storedWebhookEvents } from "../webhooks.ts";
 import { mintChannelId, parseChannelTenantId, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import { configJsonNeedsSealing, configJsonSealState, sealConfigJson } from "../lib/tool-header-seal.ts";
 import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings } from "../types.ts";
+import { refuseGitHubRepos } from "../lib/github-repos.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, type ChannelAdapterRecord, type ChannelCreateInput, type ChannelInternalRecord, type ChannelRow, type ChannelView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type WebhookTargetRow, type WebhookView, type WebhookViewRow, adapterJsonOf } from "./shared.ts";
 import { ensureConsoleAccountTables, readProfileOrNull, requireProfile } from "./accounts.ts";
 import { neverInitialized } from "./runtime.ts";
@@ -250,6 +251,7 @@ export function serializeChannelMutation<T>(t: Tenant, operation: () => Promise<
 }
 
 export async function createRoutedChannel(t: Tenant, input: ChannelCreateInput): Promise<ChannelView> {
+  refuseGitHubRepos(input.agentConfig, "a channel's agentConfig");
   return serializeChannelMutation(t, async () => {
     const profile = requireProfile(t);
     if (input.id !== undefined) {
@@ -281,6 +283,7 @@ export async function deleteRoutedChannel(t: Tenant, channelId: string): Promise
 }
 
 export async function createChannel(t: Tenant, input: ChannelCreateInput): Promise<ChannelView> {
+  refuseGitHubRepos(input.agentConfig, "a channel's agentConfig");
   const profile = requireProfile(t);
   if (input.id !== undefined && (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id))) {
     throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
@@ -425,6 +428,7 @@ export async function updateChannel(t: Tenant, channelId: string, patch: {
     agentConfig?: AgentUpsertInput;
     adapterRecord?: ChannelAdapterRecord;
   }): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> {
+  refuseGitHubRepos(patch.agentConfig, "a channel's agentConfig");
   const profile = requireProfile(t);
   const row = await readSealedChannelRow(t, channelId, profile.id);
   if (!row) return null;

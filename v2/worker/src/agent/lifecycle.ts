@@ -14,6 +14,7 @@ import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
 import { normalizeDelegateConfig, normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { rebindPlaceholders } from "../credentials/bindings.ts";
+import { NS_GITHUB_TOKEN, planAgentGitHubRepos, storeGitHubToken, withGitHubRepoBindings, type AgentGitHubRepoUpsert } from "../lib/github-repos.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { restoreVerifySpec } from "../lib/redact.ts";
 import { syncAgentMemoryStoreRefs } from "../memory-stores.ts";
@@ -24,7 +25,7 @@ import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 import { readDefaultMemoryStoreId } from "./workspace.ts";
 
-export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "workflowRoster" | "instanceType" | "vmIdleTimeoutS" | "vmPrewarm" | "parentAgentId" | "egressSecrets" | "credentials" | "history" | "memoryStores" | "historyStores" | "verify">> & {
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "workflowRoster" | "instanceType" | "vmIdleTimeoutS" | "vmPrewarm" | "parentAgentId" | "egressSecrets" | "credentials" | "githubRepos" | "history" | "memoryStores" | "historyStores" | "verify">> & {
   /** The runs' default verify step (normalized by the Worker, lib/run-verify.ts); `null` clears it. */
   verify?: AgentConfig["verify"] | null;
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
@@ -42,6 +43,8 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
   egressSecretsRebind?: boolean;
   /** The agent's own native credential attachments as written (`credentials/native.ts`); `null` clears them. */
   credentials?: AgentConfig["credentials"] | null;
+  /** GitHub repositories, validated by the Worker (lib/github-repos.ts), tokens included; `null` detaches them all. */
+  githubRepos?: AgentGitHubRepoUpsert[] | null;
   /** `null` returns to the bare image. */
   sandbox?: AgentConfig["sandbox"] | null;
   /** `null` returns to the deployment's default instance type. */
@@ -77,6 +80,42 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
   toolIdentity?: AgentConfig["toolIdentity"] | null;
 };
 
+/** Set before this agent first seals a GitHub token: its deletion then deletes every token it owns (orphans too). */
+export const GITHUB_TOKENS_WRITTEN_KV = "github_tokens_written";
+
+/**
+ * The upsert's new or rotated GitHub tokens, sealed into the TenantDO (parent: the agent) once the whole config is
+ * valid and before the config that binds them is written. The seal runs under `blockConcurrencyWhile`, so no other
+ * request to this agent (another upsert's seal or write, a deletion) interleaves with it. Backstops: a config written
+ * meanwhile is a retryable `409 agent_busy` (checked before any token is written), a deletion begun meanwhile is
+ * refused after, and a failure part way deletes the new token rows it wrote.
+ */
+async function sealGitHubRepoTokens(t: Agent, merged: AgentConfig, existing: AgentConfig | null, plan: ReturnType<typeof planAgentGitHubRepos>): Promise<void> {
+  if (plan.tokens.length === 0) return;
+  const changed = () => (t.readConfigOrNull()?.updatedAt ?? null) !== (existing?.updatedAt ?? null);
+  // A callback that throws would reset the object: failures come back as a value and are thrown outside.
+  const failure = await t.ctx.blockConcurrencyWhile(async (): Promise<unknown> => {
+    if (changed()) return new ApiError(409, "agent_busy", "The agent's config changed while this request was prepared; retry the request");
+    t.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, '1')", GITHUB_TOKENS_WRITTEN_KV);
+    const tenant = getTenantStub(t.env, merged.tenantId);
+    const known = new Set((existing?.githubRepos ?? []).map((r) => r.id));
+    const written: string[] = [];
+    try {
+      for (const { id, token } of plan.tokens) {
+        await storeGitHubToken(t.env, tenant, merged.tenantId, merged.id, id, token);
+        if (!known.has(id)) written.push(id);
+      }
+      assertNotDeleting(t);
+      if (changed()) throw new ApiError(409, "agent_busy", "The agent's config changed while its GitHub tokens were sealed; retry the request");
+      return null;
+    } catch (err) {
+      for (const id of written) await tenant.compatDelete(NS_GITHUB_TOKEN, id).catch(() => false);
+      return err ?? new Error("sealing GitHub tokens failed");
+    }
+  });
+  if (failure) throw failure;
+}
+
 // ---- Native Durable Object RPC Methods ----
 
 export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRun?: { input: StartRunInput; hints?: StartRunHints }): Promise<{ config: AgentConfig; created: boolean; previousHistoryStores?: AgentConfig["historyStores"]; run?: RunRecord }> {
@@ -86,6 +125,8 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
   await sealStoredHeaders(t);
   incoming = await sealConfigHeaders(t.env, incoming.tenantId, incoming);
   const existing = t.readConfigOrNull();
+  // GitHub repos are planned now (no await); their tokens are sealed once the whole config is valid, below.
+  const repoPlan = incoming.githubRepos !== undefined ? planAgentGitHubRepos(incoming.githubRepos, existing?.githubRepos, existing?.egressSecrets) : null;
   const requestedModel = incoming.model ?? (existing ? undefined : incoming.initialModel);
   // Every create and model change lands here (the API, Hosted MCP, channels, delegated children, the facades): a
   // model its provider retired is refused before anything is written, never replaced.
@@ -260,11 +301,22 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     ...(() => {
       let secrets = incoming.egressSecrets !== undefined ? normalizeEgressSecrets(incoming.egressSecrets) : existing?.egressSecrets;
       if (secrets && incoming.egressSecrets !== undefined && incoming.egressSecretsRebind) secrets = rebindPlaceholders(secrets, existing?.egressSecrets);
+      // The repos' bindings follow `githubRepos`, whatever the facades or native credentials set.
+      const repoIds = (existing?.githubRepos ?? []).map((r) => r.id);
+      if (repoPlan || repoIds.length) {
+        const kept = repoPlan ? repoPlan.bindings : (existing?.egressSecrets ?? []).filter((b) => b.kind === "github" && repoIds.includes(b.credentialId));
+        // Validated as merged: at most MAX_EGRESS_SECRETS, unique names and placeholders.
+        secrets = normalizeEgressSecrets(withGitHubRepoBindings(secrets, repoIds, kept)) ?? undefined;
+      }
       return secrets?.length ? { egressSecrets: secrets } : {};
     })(),
     ...(() => {
       const credentials = incoming.credentials !== undefined ? incoming.credentials : existing?.credentials;
       return credentials?.length ? { credentials } : {};
+    })(),
+    ...(() => {
+      const repos = repoPlan ? repoPlan.repos : existing?.githubRepos;
+      return repos?.length ? { githubRepos: repos } : {};
     })(),
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
@@ -281,6 +333,7 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       "`network` cannot limit the `browser` builtin yet; remove `browser` from `builtins` or clear `network`",
     );
   }
+  if (repoPlan) await sealGitHubRepoTokens(t, merged, existing, repoPlan);
   const needsIndexSync = Boolean(existing && (incoming.model !== undefined || incoming.keyScope !== undefined));
   let written: AgentConfig;
   if (needsIndexSync) {
@@ -313,7 +366,9 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       (written.lineage ?? null) !== (existing.lineage ?? null) ||
       (written.repoId ?? null) !== (existing.repoId ?? null)
     ) {
-      // The agent points at a different repository or lineage: drop cached VM sessions from the old lineage.
+      // The agent points at a different repository or lineage: drop cached VM sessions from the old lineage, and
+      // the setup steps done there (its `githubRepos` are cloned into the new workspace at the next run).
+      t.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = 'workspace_setup_done'`);
       if (written.lineage) {
         t.ctx.storage.sql.exec(`DELETE FROM vm_session WHERE lineage != ?1`, written.lineage);
       } else {
@@ -323,6 +378,15 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     noteConfigEdit(t, existing, written);
   }
   if (needsIndexSync) await t.alarmJobs.rearm();
+  // Detached repos' tokens go once the config no longer binds them (one that fails here goes with the agent).
+  if (repoPlan?.removed.length) {
+    const tenant = getTenantStub(t.env, written.tenantId);
+    for (const id of repoPlan.removed) {
+      await tenant.compatDelete(NS_GITHUB_TOKEN, id).catch((err: unknown) => {
+        console.warn("github token delete failed", written.id, err instanceof Error ? err.message : String(err));
+      });
+    }
+  }
   // Keep tenant-side attachment refs in sync so agent deletion never deletes a default memory store shared by another agent.
   const prevStoreIds = (existing?.memoryStores ?? []).map((b) => b.storeId);
   const nextStoreIds = (written.memoryStores ?? []).map((b) => b.storeId);
@@ -578,6 +642,8 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     // API read strips them (lib/redact.ts).
     ...(cfg.egressSecrets?.length ? { egressSecrets: cfg.egressSecrets } : {}),
     ...(cfg.credentials?.length ? { credentials: cfg.credentials } : {}),
+    // GitHub repositories: never a token.
+    ...(cfg.githubRepos?.length ? { githubRepos: cfg.githubRepos } : {}),
     skills: cfg.skills ?? [],
     queue: cfg.queue,
     repoId: cfg.repoId,

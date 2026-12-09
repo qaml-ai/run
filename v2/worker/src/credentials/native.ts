@@ -604,9 +604,14 @@ export function credentialsUnconfirmed(what = "The agent's object"): ApiError {
   return new ApiError(503, "sandbox_policy_unconfirmed", `${what} runs code from before native credentials; refused rather than run without them. Retry: a rollout may be in progress`);
 }
 
-/** Throws 503 unless the AgentDO stored exactly the bindings and attachments it was sent. */
+/**
+ * Throws 503 unless the AgentDO stored exactly the bindings and attachments it was sent. GitHub repositories' bindings
+ * (`kind: "github"`) are left out of the comparison: the object owns them, following `githubRepos` (lib/github-repos.ts),
+ * whatever it was sent.
+ */
 export function assertCredentialsConfirmed(config: { egressSecrets?: EgressSecretBinding[]; credentials?: unknown }, bindings: readonly EgressSecretBinding[] | undefined, attachments: unknown): void {
-  const bindingsOk = bindings === undefined || egressSecretsKey(config.egressSecrets) === egressSecretsKey(bindings);
+  const own = (list: readonly EgressSecretBinding[] | undefined) => (list ?? []).filter((b) => b.kind !== "github");
+  const bindingsOk = bindings === undefined || egressSecretsKey(own(config.egressSecrets)) === egressSecretsKey(own(bindings));
   const want = Array.isArray(attachments) && attachments.length ? attachments : null;
   const attachmentsOk = attachments === undefined || JSON.stringify(config.credentials ?? null) === JSON.stringify(want);
   if (!bindingsOk || !attachmentsOk) {

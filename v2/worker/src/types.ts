@@ -10,6 +10,7 @@ import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { WorkspaceAccess } from "./lib/workspace-access.ts";
 import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import type { CredentialAttachment } from "./credentials/native.ts";
+import type { AgentGitHubRepo, AgentGitHubRepoInput } from "./lib/github-repos.ts";
 import type { SandboxEnvironment } from "./lib/sandbox-env.ts";
 import type { RunVerification, RunVerifySpec } from "./lib/run-verify.ts";
 import type { DelegateRoster } from "./lib/delegate-roster.ts";
@@ -594,6 +595,11 @@ export interface AgentConfig {
    * usernames only. The Worker resolves them with the definition's into `egressSecrets` at each upsert.
    */
   credentials?: CredentialAttachment[];
+  /**
+   * GitHub repositories cloned into the workspace before each run (`githubRepos`, lib/github-repos.ts). No token: it
+   * is sealed in the TenantDO, and each repo's `kind: "github"` binding is in `egressSecrets`.
+   */
+  githubRepos?: AgentGitHubRepo[];
   createdAt: number;
   updatedAt: number;
 }
@@ -627,6 +633,8 @@ export interface AgentUpsertInput {
   memoryStores?: AgentMemoryStoreInput[] | null;
   /** Core history stores attached to this agent (store id string or `{ storeId, access? }`); `null` clears. */
   historyStores?: AgentHistoryStoreInput[] | null;
+  /** GitHub repositories to clone into the workspace (lib/github-repos.ts); `null` or `[]` detaches them all. */
+  githubRepos?: AgentGitHubRepoInput[] | null;
   queue?: Partial<QueueModeConfig>;
   repoId?: string | null;
   branch?: string;

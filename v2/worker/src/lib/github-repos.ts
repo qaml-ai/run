@@ -1,0 +1,491 @@
+/**
+ * GitHub repositories attached to an agent: the core under both native `/v2` agents (`githubRepos`, agent/lifecycle.ts)
+ * and Claude Managed Agents `github_repository` session resources (compat/anthropic/github.ts, a thin mapping).
+ *
+ * - The clone is a git clone in the agent's own sandbox (`AgentDO.runWorkspaceSetup`: the same VM, network policy and
+ *   workspace commit as the agent's bash), so `.git` is a real clone the agent commits in and pushes from, and it
+ *   persists in the camelFS workspace like any file. A clone that failed is tried again before the next turn.
+ * - The token is a secret. It is sealed (AES-GCM under VAULT_SECRET, bound to the tenant and the repo id) in the
+ *   TenantDO compat namespace `NS_GITHUB_TOKEN`, never in the agent's config, the sandbox, events or logs. The sandbox
+ *   has an opaque placeholder in `CMA_GITHUB_TOKEN_<id>` (lib/egress-secrets.ts, `kind: "github"`); the clone's
+ *   credential helper (in its `.git/config`, which names the variable, not the value) gives git that placeholder, and
+ *   the egress gateway puts the current token in its place only on HTTPS requests to github.com and api.github.com,
+ *   in the `Authorization` header (also inside Basic; GitHub reflects other headers in responses). Anywhere else the
+ *   placeholder goes out as it is.
+ * - One repository with a token (`ghEnv`: the first one, chosen when it is attached and never moved) also has its
+ *   placeholder in `GH_TOKEN` and `GITHUB_TOKEN`, so `gh pr create`, curl and SDKs reach api.github.com with it (a
+ *   vault credential named either keeps its own value). Each clone gets a default commit identity
+ *   (`DEFAULT_COMMIT_NAME`/`_EMAIL`, local config) when none is set.
+ * - Re-sealing a token (rotation) takes effect at the next git request in the same VM: the gateway reads it each time.
+ *
+ * Stable storage format (shared by both surfaces, so nothing is migrated and DOs on older code accept the bindings):
+ * namespace `cma.github_token`, ids `sesrsc_…`, variables `CMA_GITHUB_TOKEN_…`, bindings `{ facade: "cma", kind:
+ * "github" }`. For github bindings `facade` names this token store, not the Managed Agents facade.
+ */
+import { openSecretBound, sealSecretBound, vaultKeys } from "../crypto.ts";
+import { ApiError, type Env } from "../types.ts";
+import {
+  GITHUB_TOKEN_ENV_PREFIX,
+  GITHUB_TOKEN_HOSTS,
+  newEgressPlaceholder,
+  type EgressCredentialState,
+  type EgressSecretBinding,
+} from "./egress-secrets.ts";
+import { hostAllowed, hostMatches, isDenylist, sandboxAllowedHosts, type NetworkPolicy } from "./network-policy.ts";
+import type { getTenantStub } from "../tenant-do.ts";
+
+type Json = Record<string, unknown>;
+type TenantStub = ReturnType<typeof getTenantStub>;
+
+/** Sealed tokens, one document per repo (parent: the CMA session, or the native agent). */
+export const NS_GITHUB_TOKEN = "cma.github_token";
+/** Repositories per session or agent: each is a sandbox variable, and an agent's bound variables are at most 64. */
+export const MAX_GITHUB_REPOSITORIES = 16;
+/** A clone's time limit (the sandbox's longest command is 1170 s). */
+const CLONE_TIMEOUT_S = 900;
+const WORKSPACE = "/workspace";
+/** The id prefix of a repo (its token document and binding): `GITHUB_BINDING_ID_RE` in egress-secrets.ts. */
+export const GITHUB_REPO_ID_PREFIX = "sesrsc_";
+
+const URL_RE = /^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100})$/;
+
+export type Checkout = { type: "branch"; name: string } | { type: "commit"; sha: string };
+
+export interface GitHubRepoInput {
+  url: string;
+  repo: string;
+  token: string | null;
+  mountPath: string;
+  checkout: Checkout | null;
+}
+
+/** What an agent keeps of a repository (no token, no placeholder). */
+export interface GitHubMount {
+  url: string;
+  mountPath: string;
+  checkout: Checkout | null;
+  /** The sandbox variable that holds the token's placeholder. */
+  envName: string;
+  /** A token is stored: the clone uses the credential helper (without one, a private repository is refused at once). */
+  hasToken: boolean;
+  /** Set when the agent's network cannot reach github.com: the clone is not tried, and this is its error. */
+  unreachable?: string;
+  /** The `unreachable` error was logged (once per session). */
+  unreachableLogged?: boolean;
+  /** Its binding is the agent's `ghEnv` one (GH_TOKEN/GITHUB_TOKEN), chosen when attached and never moved. */
+  ghEnv?: boolean;
+}
+
+/** Field names in the caller's API, for error messages. */
+export interface GitHubRepoFields {
+  url: string;
+  token: string;
+  mountPath: string;
+  checkout: string;
+}
+
+export const V2_FIELDS: GitHubRepoFields = { url: "url", token: "token", mountPath: "mountPath", checkout: "checkout" };
+
+export type InvalidFn = (message: string) => Error;
+export const v2Invalid: InvalidFn = (message) => new ApiError(400, "invalid_request", message);
+
+/**
+ * Validates a repository: `url` is `https://github.com/<owner>/<repo>` without `.git` (other forms, SSH included, are
+ * refused); a token of 1-4096 visible ASCII characters; a mount path under `/workspace` (default `/workspace/<repo>`);
+ * `checkout` a branch or a commit.
+ */
+export function parseGitHubRepo(
+  raw: { url: unknown; token: unknown; mountPath: unknown; checkout: unknown },
+  f: GitHubRepoFields = V2_FIELDS,
+  invalid: InvalidFn = v2Invalid,
+): GitHubRepoInput {
+  if (typeof raw.url !== "string" || raw.url.length < 1 || raw.url.length > 2048) throw invalid(`${f.url}: must be a string of 1-2048 characters`);
+  const m = URL_RE.exec(raw.url);
+  if (!m || m[2]!.endsWith(".git") || m[2] === "." || m[2] === "..") {
+    throw invalid(`${f.url}: must be a GitHub repository URL of the form https://github.com/<owner>/<repo>, without a .git suffix (got '${raw.url.includes("@") ? "[a URL with credentials, not shown]" : raw.url.slice(0, 200)}')`);
+  }
+  const repo = m[2]!;
+  let token: string | null = null;
+  if (raw.token !== undefined && raw.token !== null) token = parseGitHubToken(raw.token, f.token, invalid);
+  let mountPath = `${WORKSPACE}/${repo}`;
+  if (raw.mountPath !== undefined && raw.mountPath !== null) mountPath = parseMountPath(raw.mountPath, f.mountPath, invalid);
+  let checkout: Checkout | null = null;
+  if (raw.checkout !== undefined && raw.checkout !== null) {
+    const c = raw.checkout as Json;
+    const k = f.checkout;
+    if (!c || typeof c !== "object" || Array.isArray(c)) throw invalid(`${k}: must be an object`);
+    if (c.type === "branch") {
+      if (typeof c.name !== "string" || c.name.length < 1 || c.name.length > 255) throw invalid(`${k}.name: must be a string of 1-255 characters`);
+      // A git branch name (git check-ref-format), so it is safe as a clone argument.
+      if (c.name.startsWith("-") || c.name.startsWith("/") || c.name.endsWith("/") || c.name.endsWith(".lock") || c.name.endsWith(".") ||
+          /[\x00-\x20~^:?*[\\\x7f]|\.\.|@\{|\/\//.test(c.name)) {
+        throw invalid(`${k}.name: is not a valid branch name`);
+      }
+      checkout = { type: "branch", name: c.name };
+    } else if (c.type === "commit") {
+      if (typeof c.sha !== "string" || !/^[0-9a-fA-F]{7,64}$/.test(c.sha)) throw invalid(`${k}.sha: must be a commit SHA of 7-64 hexadecimal characters`);
+      checkout = { type: "commit", sha: c.sha.toLowerCase() };
+    } else {
+      throw invalid(`${k}.type: must be 'branch' or 'commit'`);
+    }
+  }
+  return { url: raw.url, repo, token, mountPath, checkout };
+}
+
+/** A token: 1-4096 visible ASCII characters (it is sent in an HTTP header). */
+export function parseGitHubToken(raw: unknown, field = V2_FIELDS.token, invalid: InvalidFn = v2Invalid): string {
+  if (typeof raw !== "string" || raw.length < 1 || raw.length > 4096) throw invalid(`${field}: must be a string of 1-4096 characters`);
+  if (!/^[\x21-\x7e]+$/.test(raw)) throw invalid(`${field}: must be visible ASCII characters without spaces`);
+  return raw;
+}
+
+function parseMountPath(raw: unknown, field: string, invalid: InvalidFn): string {
+  if (typeof raw !== "string" || raw.length < 1 || raw.length > 4096) throw invalid(`${field}: must be a string of 1-4096 characters`);
+  const parts = raw.split("/").filter(Boolean);
+  if (parts.some((p) => p === "." || p === ".." || /[\\\u0000-\u001f\u007f]/.test(p))) {
+    throw invalid(`${field}: must be a directory path without '.', '..', backslashes or control characters`);
+  }
+  if (!raw.startsWith("/") || parts[0] !== "workspace" || parts.length < 2) {
+    throw invalid(`${field}: must be a directory under ${WORKSPACE} (got '${raw.slice(0, 200)}')`);
+  }
+  if (parts[1] === ".git") throw invalid(`${field}: cannot be the workspace's own .git directory`);
+  return `/${parts.join("/")}`;
+}
+
+/** The mount's path in the agent's workspace repo (`/workspace` is its root). */
+export function githubRepoPath(mountPath: string): string {
+  return mountPath.slice(WORKSPACE.length + 1);
+}
+
+/** Two repositories may not be cloned into the same directory, or one inside another. */
+export function assertDistinctMounts(paths: string[], field = V2_FIELDS.mountPath, invalid: InvalidFn = v2Invalid): void {
+  const sorted = [...paths].sort();
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] === sorted[i - 1] || sorted[i]!.startsWith(`${sorted[i - 1]}/`)) {
+      throw invalid(`${field}: '${sorted[i]}' overlaps another repository's ${field} '${sorted[i - 1]}'`);
+    }
+  }
+}
+
+/** Why the sandbox under `network` cannot reach github.com, or undefined when it can. */
+export function githubUnreachable(network: NetworkPolicy | null | undefined, native = false): string | undefined {
+  if (!network) return undefined;
+  const deny = isDenylist(network);
+  const ok = deny ? hostAllowed("github.com", network) : hostMatches("github.com", sandboxAllowedHosts(network));
+  if (ok) return undefined;
+  return native
+    ? `The agent's network policy does not let the sandbox reach github.com (${deny ? "remove it from network.blockedHosts" : "add it to network.allowedHosts"}), so the repository was not cloned`
+    : "The session's environment networking does not let the sandbox reach github.com (add it to allowed_hosts), so the repository was not cloned";
+}
+
+/** A new repo id (`sesrsc_` and 24 random characters). */
+export function newGitHubRepoId(): string {
+  const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  let out = "";
+  // 248 = 4 * 62: rejection sampling keeps every character uniform.
+  while (out.length < 24) for (const b of crypto.getRandomValues(new Uint8Array(32))) if (b < 248 && out.length < 24) out += alphabet[b % 62];
+  return GITHUB_REPO_ID_PREFIX + out;
+}
+
+/** The sandbox variable of a repo's placeholder. */
+export function githubEnvName(repoId: string): string {
+  return `${GITHUB_TOKEN_ENV_PREFIX}${repoId.replace(/^sesrsc_/, "")}`;
+}
+
+/** A new repo's binding: a fresh placeholder for its variable (`ghEnv`: also in GH_TOKEN and GITHUB_TOKEN). */
+export function githubBinding(repoId: string, ghEnv = false): EgressSecretBinding {
+  return { name: githubEnvName(repoId), placeholder: newEgressPlaceholder(), facade: "cma", credentialId: repoId, kind: "github", ...(ghEnv ? { ghEnv: true as const } : {}) };
+}
+
+/** The commit identity a clone gets when none is configured (the agent or user can set their own). */
+export const DEFAULT_COMMIT_NAME = "camelRun Agent";
+export const DEFAULT_COMMIT_EMAIL = "agent@users.noreply.run.camelai.com";
+
+const tokenAad = (tenantId: string, resourceId: string) => `github-token:${tenantId}:${resourceId}`;
+
+/**
+ * Seals and stores a repo's token (null: none, so a push fails until one is set). `parent` is the CMA session or the
+ * native agent; the document keeps its historical `session_id` field name for either.
+ */
+export async function storeGitHubToken(env: Env, tenant: TenantStub, tenantId: string, parent: string, resourceId: string, token: string | null): Promise<void> {
+  const sealed = token === null ? null : await sealSecretBound(token, vaultKeys(env), tokenAad(tenantId, resourceId));
+  await tenant.compatPut(NS_GITHUB_TOKEN, resourceId, { token: { resource_id: resourceId, session_id: parent, sealed, updated_at: new Date().toISOString() } }, parent);
+}
+
+/**
+ * The gateway's view of `github` bindings (`EgressResolver`): the resource's token now, for github.com and
+ * api.github.com in the Authorization header only. A deleted resource, or one without a token, is not usable (the request is not sent).
+ */
+export async function resolveGitHubTokens(
+  env: Env,
+  tenant: TenantStub,
+  tenantId: string,
+  bindings: readonly EgressSecretBinding[],
+  out: Map<string, EgressCredentialState>,
+): Promise<void> {
+  if (bindings.length === 0) return;
+  const docs = await tenant.compatGetMany(NS_GITHUB_TOKEN, bindings.map((b) => b.credentialId));
+  bindings.forEach((b, i) => {
+    const t = (docs[i]?.token ?? null) as { sealed?: string | null } | null;
+    if (!t) return out.set(b.placeholder, { ok: false, reason: "the GitHub repository was detached (its github_repository resource was deleted, or its githubRepos entry removed)" });
+    if (!t.sealed) return out.set(b.placeholder, { ok: false, reason: "the GitHub repository has no token (no authorization_token on the resource, or no token in githubRepos)" });
+    const sealed = t.sealed;
+    out.set(b.placeholder, {
+      ok: true,
+      networking: { type: "limited", allowed_hosts: [...GITHUB_TOKEN_HOSTS] },
+      injection: { header: true, body: false },
+      open: () => openSecretBound(sealed, vaultKeys(env), tokenAad(tenantId, b.credentialId)),
+    });
+  });
+}
+
+const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/** Exit codes of the clone script, besides git's own. */
+export const EXIT_NOT_EMPTY = 10;
+export const EXIT_CLONE = 11;
+export const EXIT_CHECKOUT = 12;
+
+/**
+ * The shell script that clones `m` into its mount path, as the sandbox user. Idempotent: a mount path that already
+ * holds a clone is left as it is (the workspace keeps it across VMs). The credential helper it configures prints the
+ * placeholder variable at the time git asks (`$CMA_GITHUB_TOKEN_…`, expanded by git's shell, never written down);
+ * without a token the clone itself asks for no credentials, so a private repository fails as unauthenticated.
+ */
+export function cloneScript(m: GitHubMount): string {
+  const helper = `!f() { test "$1" = get || return 0; echo username=x-access-token; echo "password=$${m.envName}"; }; f`;
+  const branch = m.checkout?.type === "branch" ? ` --branch ${shq(m.checkout.name)}` : "";
+  const clone = m.hasToken
+    ? `git -c credential.helper= -c credential.https://github.com.helper="$helper" clone --quiet${branch} -- ${shq(`${m.url}.git`)} "$dest"`
+    : `git -c credential.helper= clone --quiet${branch} -- ${shq(`${m.url}.git`)} "$dest"`;
+  const lines = [
+    "export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never",
+    `dest=${shq(m.mountPath)}`,
+    `helper=${shq(helper)}`,
+    // A clone already there (the workspace keeps it; a repo attached again, or a fork's) is reused only if it is this
+    // repository, and its credential helper is pointed at this attachment's variable.
+    `if [ -d "$dest/.git" ]; then`,
+    `  have="$(git -C "$dest" config --get remote.origin.url 2>/dev/null)"`,
+    `  if [ "$have" != ${shq(`${m.url}.git`)} ] && [ "$have" != ${shq(m.url)} ]; then echo "$dest already holds another repository" >&2; exit ${EXIT_NOT_EMPTY}; fi`,
+    // --replace-all: a config that has several values for either key (git config --add) is rewritten, not refused.
+    // The requested `checkout` is not applied to a reused clone (its branch is the agent's to change with git).
+    `  git -C "$dest" config --local --replace-all credential.helper '' && git -C "$dest" config --local --replace-all credential.https://github.com.helper "$helper" || exit ${EXIT_CLONE}`,
+    `  [ -n "$(git -C "$dest" config user.name | tr -d '[:space:]')" ] || git -C "$dest" config --local user.name ${shq(DEFAULT_COMMIT_NAME)} || exit ${EXIT_CLONE}`,
+    `  [ -n "$(git -C "$dest" config user.email | tr -d '[:space:]')" ] || git -C "$dest" config --local user.email ${shq(DEFAULT_COMMIT_EMAIL)} || exit ${EXIT_CLONE}`,
+    `  echo "already cloned at $dest"; exit 0`,
+    "fi",
+    `if [ -e "$dest" ] && [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then echo "$dest already exists and is not empty" >&2; exit ${EXIT_NOT_EMPTY}; fi`,
+    `mkdir -p "$(dirname "$dest")" || exit ${EXIT_CLONE}`,
+    `${clone} || { rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
+    `cd "$dest" || exit ${EXIT_CLONE}`,
+    // Later fetches and pushes: only this helper, for github.com.
+    `git config --local --replace-all credential.helper '' && git config --local --replace-all credential.https://github.com.helper "$helper" || { cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
+    // A plain `git commit` works: a default identity in the clone only, when none is configured anywhere.
+    // (Local config beats --global: to change it later, set it in the clone, with -c, or GIT_AUTHOR_*/GIT_COMMITTER_*.)
+    // A fresh clone that cannot be configured is removed, so the retry clones again instead of reusing it half-made.
+    `[ -n "$(git config user.name | tr -d '[:space:]')" ] || git config --local user.name ${shq(DEFAULT_COMMIT_NAME)} || { cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
+    `[ -n "$(git config user.email | tr -d '[:space:]')" ] || git config --local user.email ${shq(DEFAULT_COMMIT_EMAIL)} || { cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
+  ];
+  if (m.checkout?.type === "commit") {
+    const sha = shq(m.checkout.sha);
+    lines.push(
+      `if ! git -c advice.detachedHead=false checkout --quiet ${sha} 2>/dev/null; then`,
+      `  git fetch --quiet origin ${sha} && git -c advice.detachedHead=false checkout --quiet FETCH_HEAD || { cd /; rm -rf "$dest"; exit ${EXIT_CHECKOUT}; }`,
+      "fi",
+    );
+  }
+  lines.push(`echo "cloned ${m.url} into $dest"`);
+  return lines.join("\n");
+}
+
+/** The setup step id of a resource's clone (`AgentDO.runWorkspaceSetup`). */
+export function cloneStepId(resourceId: string): string {
+  return `github:${resourceId}`;
+}
+
+export function cloneStep(resourceId: string, m: GitHubMount): { id: string; command: string; timeoutS: number } {
+  return { id: cloneStepId(resourceId), command: cloneScript(m), timeoutS: CLONE_TIMEOUT_S };
+}
+
+export type RepositoryErrorType =
+  | "repository_clone_error"
+  | "repository_authentication_error"
+  | "repository_forbidden_error"
+  | "repository_not_found_error"
+  | "repository_checkout_error";
+
+/** Placeholders are not secret, but they are not shown either. */
+export function scrub(text: string): string {
+  return text.replace(/camelrun_ph_[A-Za-z0-9_-]+/g, "[placeholder]");
+}
+
+/** What a failed clone's git output means, in Managed Agents' repository error types. */
+export function classifyCloneFailure(exitCode: number | null, stderr: string): RepositoryErrorType {
+  if (exitCode === EXIT_CHECKOUT) return "repository_checkout_error";
+  if (exitCode === EXIT_NOT_EMPTY || exitCode === null) return "repository_clone_error";
+  if (/Remote branch .* not found|couldn't find remote ref|not our ref|reference is not a tree/i.test(stderr)) return "repository_checkout_error";
+  if (/Repository not found|returned error: 404/i.test(stderr)) return "repository_not_found_error";
+  if (/returned error: 403|Permission to .* denied|Write access to repository not granted/i.test(stderr)) return "repository_forbidden_error";
+  if (/Authentication failed|could not read (Username|Password)|terminal prompts disabled|returned error: 401|Invalid username or password/i.test(stderr)) {
+    return "repository_authentication_error";
+  }
+  return "repository_clone_error";
+}
+
+/** The agent's instructions about its repositories. */
+export function githubNote(mounts: GitHubMount[], where = "this session"): string {
+  const lines = mounts.map((m) => {
+    const at = m.checkout?.type === "branch" ? ` (branch ${m.checkout.name})` : m.checkout?.type === "commit" ? ` (commit ${m.checkout.sha})` : "";
+    return `- ${m.url} at ${m.mountPath}${at}`;
+  });
+  return [
+    `GitHub repositories cloned into ${where} (git clones: commit, fetch and push with git; github.com credentials are configured in each clone${
+      mounts.some((m) => m.ghEnv) ? "; gh and the GitHub API are authenticated through GH_TOKEN, so `gh pr create` works" : ""
+    }):`,
+    ...lines,
+    "Each clone has a default commit identity in its local config when none was configured; to commit as someone else, run `git config user.name …` and `git config user.email …` inside the clone (not --global, which the local value overrides).",
+  ].join("\n");
+}
+
+// ---- Native /v2 agents (`githubRepos` on `PUT /v2/agents/:key`) ----
+
+/** One entry of `githubRepos` as the API takes it. */
+export interface AgentGitHubRepoInput {
+  url: string;
+  token?: string | null;
+  mountPath?: string | null;
+  checkout?: Checkout | null;
+}
+
+/** A validated `githubRepos` entry: `keepToken` when the request left `token` out. */
+export type AgentGitHubRepoUpsert = GitHubRepoInput & { keepToken?: boolean };
+
+/** One repo as an agent's config keeps it (no token, no placeholder: its binding is in `egressSecrets`). */
+export interface AgentGitHubRepo {
+  /** `sesrsc_…`: the token document's id and the binding's `credentialId`. */
+  id: string;
+  url: string;
+  mountPath: string;
+  checkout: Checkout | null;
+  hasToken: boolean;
+  /** Its placeholder is also in GH_TOKEN and GITHUB_TOKEN (the binding's `ghEnv`). */
+  ghEnv?: true;
+}
+
+/**
+ * Definitions and channels store their config as given (only headers are sealed), so they cannot hold a token:
+ * `githubRepos` belongs on the agent (`PUT /v2/agents/:key`), which seals it.
+ */
+export function refuseGitHubRepos(config: { githubRepos?: unknown } | null | undefined, where: string): void {
+  if (config?.githubRepos !== undefined && config.githubRepos !== null) {
+    throw v2Invalid(`githubRepos: not supported on ${where}; set it on the agent (PUT /v2/agents/:key), which seals the token`);
+  }
+}
+
+/** Validates `githubRepos` (null or empty: none). Mount paths may not overlap. */
+export function normalizeGitHubReposInput(raw: unknown): AgentGitHubRepoUpsert[] | null {
+  if (raw === null) return null;
+  if (!Array.isArray(raw) || raw.length > MAX_GITHUB_REPOSITORIES) {
+    throw v2Invalid(`githubRepos: must be an array of at most ${MAX_GITHUB_REPOSITORIES} repositories (or null)`);
+  }
+  const out = raw.map((r, i) => {
+    if (!r || typeof r !== "object" || Array.isArray(r)) throw v2Invalid(`githubRepos[${i}]: must be an object`);
+    const o = r as Json;
+    const fields = { url: `githubRepos[${i}].url`, token: `githubRepos[${i}].token`, mountPath: `githubRepos[${i}].mountPath`, checkout: `githubRepos[${i}].checkout` };
+    const parsed = parseGitHubRepo({ url: o.url, token: o.token, mountPath: o.mountPath, checkout: o.checkout }, fields);
+    // `token` omitted keeps the stored one; `null` clears it.
+    return { ...parsed, keepToken: o.token === undefined };
+  });
+  assertDistinctMounts(out.map((r) => r.mountPath), "githubRepos.mountPath");
+  return out.length ? out : null;
+}
+
+/**
+ * The agent's repos after an upsert: an entry with the same `url` and `mountPath` as a current one keeps its id and
+ * placeholder (no new VM, no new clone); its `token`, when given, is re-sealed, else the stored one stays. `tokens`
+ * are the documents to (re)seal; `removed` the ids whose documents go once the config is written.
+ */
+export function planAgentGitHubRepos(
+  incoming: AgentGitHubRepoUpsert[] | null,
+  existing: readonly AgentGitHubRepo[] | undefined,
+  existingSecrets: readonly EgressSecretBinding[] | undefined,
+): { repos: AgentGitHubRepo[]; bindings: EgressSecretBinding[]; tokens: Array<{ id: string; token: string | null }>; removed: string[] } {
+  const repos: AgentGitHubRepo[] = [];
+  const bindings: EgressSecretBinding[] = [];
+  const tokens: Array<{ id: string; token: string | null }> = [];
+  const kept = new Set<string>();
+  for (const r of incoming ?? []) {
+    const prev = existing?.find((e) => e.url === r.url && e.mountPath === r.mountPath && !kept.has(e.id));
+    const prevBinding = prev && existingSecrets?.find((b) => b.kind === "github" && b.credentialId === prev.id);
+    if (prev && prevBinding) {
+      // The clone is made once: a new checkout would be claimed but never checked out.
+      if (JSON.stringify(prev.checkout) !== JSON.stringify(r.checkout)) {
+        throw v2Invalid(`githubRepos: the checkout of ${r.url} at ${r.mountPath} cannot change once attached; switch branches with git in the workspace, or attach it at another mountPath`);
+      }
+      kept.add(prev.id);
+      const keep = r.token === null && r.keepToken === true;
+      const hasToken = keep ? prev.hasToken : r.token !== null;
+      // A repo without a token cannot authenticate gh: it loses `ghEnv` (another one with a token takes it, below).
+      const ghEnv = prevBinding.ghEnv === true && hasToken;
+      const { ghEnv: _gh, ...plain } = prevBinding;
+      repos.push({ id: prev.id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken, ...(ghEnv ? { ghEnv: true as const } : {}) });
+      bindings.push(ghEnv ? prevBinding : plain);
+      if (!keep) tokens.push({ id: prev.id, token: r.token });
+      continue;
+    }
+    const id = newGitHubRepoId();
+    repos.push({ id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken: r.token !== null });
+    bindings.push(githubBinding(id));
+    tokens.push({ id, token: r.token });
+  }
+  // `ghEnv` (GH_TOKEN/GITHUB_TOKEN) stays on the kept binding that has it while it has a token, never moved (that
+  // would replace the VM); when none has it (cleared, detached, or no token until now) the first repo with a token,
+  // kept or new, gets it.
+  if (!bindings.some((b) => b.ghEnv)) {
+    const i = repos.findIndex((r) => r.hasToken);
+    if (i >= 0) {
+      bindings[i] = { ...bindings[i]!, ghEnv: true };
+      repos[i] = { ...repos[i]!, ghEnv: true };
+    }
+  }
+  const removed = (existing ?? []).map((e) => e.id).filter((id) => !kept.has(id));
+  return { repos, bindings, tokens, removed };
+}
+
+/** `egressSecrets` with the agent's repo bindings in place of the ones it had (other bindings kept). */
+export function withGitHubRepoBindings(
+  secrets: readonly EgressSecretBinding[] | null | undefined,
+  previousRepoIds: readonly string[],
+  bindings: readonly EgressSecretBinding[],
+): EgressSecretBinding[] {
+  const drop = new Set(previousRepoIds);
+  return [...(secrets ?? []).filter((b) => !(b.kind === "github" && drop.has(b.credentialId))), ...bindings].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** What the clone and the note need of an agent's repo. */
+export function agentRepoMount(r: AgentGitHubRepo): GitHubMount {
+  return { url: r.url, mountPath: r.mountPath, checkout: r.checkout, envName: githubEnvName(r.id), hasToken: r.hasToken, ...(r.ghEnv ? { ghEnv: true } : {}) };
+}
+
+/** The repository note appended to a native agent's instructions (the same as a Managed Agents session's). */
+export function agentInstructionsWithRepos(instructions: string, repos: readonly AgentGitHubRepo[] | undefined): string {
+  if (!repos?.length) return instructions;
+  return [instructions, githubNote(repos.map(agentRepoMount), "this workspace")].filter(Boolean).join("\n\n");
+}
+
+/**
+ * `AgentDO.githubReposVersion` answers 1 from the code that takes `githubRepos`; an object still on older code
+ * (deferred updates during a rollout) has no such method: `503 github_repos_unavailable`, before anything changes.
+ */
+export async function assertAgentSupportsGitHubRepos(stub: { githubReposVersion(): Promise<number> | number }): Promise<void> {
+  let v: number | null = null;
+  try {
+    v = await stub.githubReposVersion();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/githubReposVersion|not a function|does not exist|no such method/i.test(msg)) throw err;
+  }
+  if (v !== 1) {
+    throw new ApiError(503, "github_repos_unavailable", "This agent runs code from before githubRepos (a rollout is in progress); nothing was changed. Retry shortly.");
+  }
+}

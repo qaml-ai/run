@@ -3,7 +3,7 @@
  * grouped by source and read from the agent's TenantDO in one `compatGetMany` per source. Nothing is cached, so a
  * rotation, archive or delete takes effect on the next request.
  */
-import { resolveGitHubTokens } from "../compat/anthropic/github.ts";
+import { resolveGitHubTokens } from "../lib/github-repos.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import type { EgressCredentialState, EgressSecretBinding, EgressUsage } from "../lib/egress-secrets.ts";
 import type { getTenantStub } from "../tenant-do.ts";
@@ -27,7 +27,7 @@ export async function resolveEgressCredentials(
   bindings: readonly EgressSecretBinding[],
 ): Promise<Map<string, EgressCredentialState>> {
   const out = new Map<string, EgressCredentialState>();
-  // `github_repository` session resources' tokens (compat/anthropic/github.ts), not vault credentials.
+  // GitHub repositories' tokens (`githubRepos` and `github_repository` session resources, lib/github-repos.ts), not vault credentials.
   await resolveGitHubTokens(env, tenant, tenantId, bindings.filter((b) => b.kind === "github"), out);
   for (const prefix of ["cma", "oai"] as const) {
     const mine = bindings.filter((b) => b.facade === prefix && b.kind !== "github");

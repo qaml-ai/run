@@ -3,6 +3,7 @@
 import type { Engine } from "./engine-context.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { requireProductionBinding } from "../lib/runtime-env.ts";
+import { agentInstructionsWithRepos } from "../lib/github-repos.ts";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { ROOT_CONVERSATION_ID, type AgentChange, type UserInput } from "@earendil-works/pi-durable";
 import { imageLimits } from "@earendil-works/pi-durable/tools";
@@ -60,7 +61,7 @@ export function buildAgentChange(t: Engine, cfg: AgentConfig, maxTurns?: number)
   return buildAgentChangePayload({
     model: modelRef,
     thinkingLevel,
-    instructions: cfg.instructions,
+    instructions: agentInstructionsWithRepos(cfg.instructions, cfg.githubRepos),
     language: cfg.language,
     tools: enabledTools,
     maxTurns,

@@ -96,8 +96,13 @@ export function redactAgentConfigFields<T extends {
   verify?: unknown;
   lastRun?: unknown;
   egressSecrets?: unknown;
+  githubRepos?: unknown;
 }>(obj: T): T {
   const copy = { ...obj };
+  // A token is never read back (stored configs do not hold one; this is the backstop).
+  if (Array.isArray(copy.githubRepos)) {
+    copy.githubRepos = copy.githubRepos.map((r) => (r && typeof r === "object" ? (({ token: _t, ...rest }) => rest)(r as Record<string, unknown>) : r));
+  }
   delete copy.agentToken;
   delete copy.sealedToken;
   // Bound credentials' placeholders are the sandbox's alone: never in an API read (the attachments, keys and
