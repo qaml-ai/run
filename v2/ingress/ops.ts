@@ -366,19 +366,35 @@ const OPS_ADMIN_PASSTHROUGH = /^\/v2\/(?:admin\/.+|tenants|billing\/credits|heal
 
 /**
  * Operator scripts' door to the admin API now that the API Worker has no public route (security review R1):
- * `/ops/v2/<path>` -> `/v2/<path>` for the paths above, with the ingress's `X-Admin-Key` and the Access identity as
- * `X-Ops-Viewer`. The ONLY credential it accepts is a Cloudflare Access JWT for the ops Access application
- * (`AGENT_ADMIN_ACCESS_TEAM` + `AGENT_ADMIN_ACCESS_AUD`: signature against the team's JWKS, issuer, audience, expiry),
- * e.g. an Access service token's (`CF-Access-Client-Id`/`CF-Access-Client-Secret`). No admin key, no console cookie.
- * Browser-shaped cross-site requests are refused, and writes must be JSON, so a browser's Access cookie cannot be
- * ridden cross-site.
+ * `/ops/v2/<path>` -> `/v2/<path>` for the paths above, with the ingress's `X-Admin-Key` and the operator identity as
+ * `X-Ops-Viewer`. When Cloudflare Access is configured (`AGENT_ADMIN_ACCESS_TEAM` or `AGENT_ADMIN_ACCESS_AUD`), the
+ * ONLY credential it accepts is a Cloudflare Access JWT for the ops Access application (signature against the team's
+ * JWKS, issuer, audience, expiry), e.g. an Access service token (`CF-Access-Client-Id`/`CF-Access-Client-Secret`), and
+ * it marks the request with `X-Internal-Ops-Door: access`. On a self-hosted deployment with no Cloudflare Access
+ * configured (such as `workers.dev` mode, where the API Worker has no public route), direct `X-Admin-Key` matching
+ * `env.ADMIN_SECRET` is accepted without setting `X-Internal-Ops-Door`. Browser-shaped cross-site requests are refused,
+ * and writes must be JSON, so a browser's cookie cannot be ridden cross-site.
  */
 async function handleOpsAdminPassthrough(request: Request, env: OpsEnv, url: URL, rawPathname: string): Promise<Response> {
   const headers = { "Cache-Control": "no-store" };
-  const auth = await verifyCloudflareAccess(request, env).catch(() => null);
-  if (!auth) return Response.json({ error: "cloudflare_access_required" }, { status: 401, headers });
-  if (!auth.ok) return Response.json({ error: "admin_required" }, { status: 403, headers });
-  if (!env.ADMIN_SECRET) return Response.json({ error: "ops_unconfigured" }, { status: 503, headers });
+  const accessConfigured = Boolean(env.AGENT_ADMIN_ACCESS_TEAM?.trim() || env.AGENT_ADMIN_ACCESS_AUD?.trim());
+  let viewer: string;
+  let viaAccess = false;
+  if (accessConfigured) {
+    const auth = await verifyCloudflareAccess(request, env).catch(() => null);
+    if (!auth) return Response.json({ error: "cloudflare_access_required" }, { status: 401, headers });
+    if (!auth.ok) return Response.json({ error: "admin_required" }, { status: 403, headers });
+    if (!env.ADMIN_SECRET) return Response.json({ error: "ops_unconfigured" }, { status: 503, headers });
+    viewer = auth.viewer;
+    viaAccess = true;
+  } else {
+    if (!env.ADMIN_SECRET) return Response.json({ error: "ops_unconfigured" }, { status: 503, headers });
+    const providedAdminKey = request.headers.get("x-admin-key");
+    if (!providedAdminKey || !constantTimeEqual(providedAdminKey, env.ADMIN_SECRET)) {
+      return Response.json({ error: "admin_key_required" }, { status: 401, headers });
+    }
+    viewer = "admin";
+  }
   const origin = request.headers.get("origin");
   const site = request.headers.get("sec-fetch-site");
   const isRead = request.method === "GET" || request.method === "HEAD";
@@ -392,8 +408,12 @@ async function handleOpsAdminPassthrough(request: Request, env: OpsEnv, url: URL
     return Response.json({ error: "invalid_path" }, { status: 400, headers });
   }
   // `X-Internal-Ops-Door` marks the Access door: credential management (`ops-tenant-credentials.ts`) requires it, and
-  // neither the console-cookie `/ops/api/*` proxy nor the ops MCP sets it.
-  const forwardHeaders = new Headers({ "X-Admin-Key": env.ADMIN_SECRET, "X-Ops-Viewer": auth.viewer, "X-Internal-Ops-Door": "access" });
+  // neither the console-cookie `/ops/api/*` proxy, the ops MCP, nor non-Access admin-key calls set it.
+  const forwardHeaders = new Headers({
+    "X-Admin-Key": env.ADMIN_SECRET,
+    "X-Ops-Viewer": viewer,
+    ...(viaAccess ? { "X-Internal-Ops-Door": "access" } : {}),
+  });
   for (const name of ["accept", "content-type", "idempotency-key"]) {
     const value = request.headers.get(name);
     if (value) forwardHeaders.set(name, value);

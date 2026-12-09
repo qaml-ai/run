@@ -10,6 +10,69 @@ Every setting, secret and binding is listed in `v2/config/settings.json`, with w
 and its default. `v2/tests/config-docs.test.ts` fails when the code reads a setting that the list or this guide is
 missing, so the [settings reference](#settings-reference) below is complete for this commit.
 
+## Quick install
+
+The self-host installer (`v2/scripts/byo-deploy.ts`) automates the guide below end to end in your Cloudflare account.
+It runs preflight permission checks first, creates only missing resources prefixed with `--instance` (never deletes
+anything, ignores unrelated Workers/buckets/zones), generates secrets once, deploys all five Workers in order, and
+bootstraps the operator tenant.
+
+**Prerequisites:**
+
+- Cloudflare **Workers Paid** account with **R2** enabled once in the dashboard.
+- **Docker** running locally (`docker version` works) to build and push the camelFS workspace container image.
+- **Node 22+**, with `cd v2 && npm ci` run once.
+- A Cloudflare API token stored in a private file (`--token-file`; never read from ambient environment variables) with:
+  - **Workers Scripts: Edit**, **Workers R2 Storage: Edit**, **Queues: Edit**, **Containers: Edit**, **Account Settings: Read**
+  - **D1: Edit** (optional: omit or pass `--no-d1` to run ops reports live with `OPS_REPORT_SOURCE=live`)
+  - **Workers Routes: Edit** (only for `--domain` mode)
+
+**Option 1 — `workers.dev` mode (no custom domain needed):**
+
+```sh
+cd v2
+npm run byo:deploy -- \
+  --account-id <your-32-hex-account-id> \
+  --token-file ~/.secrets/cf.token \
+  --workers-dev \
+  --default-model openrouter/openai/gpt-5 \
+  --model-key-file ~/.secrets/openrouter.key \
+  --smoke
+```
+
+Only the ingress Worker is public (`<instance>-ingress.<subdomain>.workers.dev`, `workers_dev: true`); the API Worker
+and helper Workers stay private (`workers_dev: false`, no routes) and receive traffic through the ingress `V2` service
+binding. Any unlisted `*.workers.dev` hostname is refused with `403 host_not_allowed`. Because the ingress strips
+`X-Admin-Key` on `/v2/*`, admin calls in `workers.dev` mode (without Cloudflare Access configured) go to `/ops/v2/*`
+(for example `POST /ops/v2/tenants` and `POST /ops/v2/billing/credits`).
+
+**Option 2 — custom domain on a Cloudflare zone:**
+
+```sh
+cd v2
+npm run byo:deploy -- \
+  --account-id <your-32-hex-account-id> \
+  --token-file ~/.secrets/cf.token \
+  --domain run.example.com --zone example.com \
+  --default-model openrouter/openai/gpt-5 \
+  --model-key-file ~/.secrets/openrouter.key
+```
+
+**Useful flags:**
+
+- `--dry-run`: prints the full plan and validates the generated API Worker config without calling Cloudflare or writing files.
+- `--instance <name>`: prefix for all Workers, R2 buckets, Queues, D1, and Workflows (default: `camelrun`).
+- `--model-key-file <path>`: optional; omit it if tenants will bring their own keys (`PUT /v2/providers/:provider`) or when using a keyless model such as `mock/default`.
+- `--no-d1`: skip D1 provisioning and run ops reports live (`OPS_REPORT_SOURCE=live`, no `OPS_DB` binding). Also enabled automatically if the token lacks D1 access.
+- `--smoke`: after deploy, runs a `mock/default` agent with `bash` that writes `/workspace/smoke.txt` and reads it back in a second run to verify camelFS persistence.
+
+**State and upgrades:**
+
+- State lives in `~/.camelrun-deploy/<instance>/` (override with `--state-dir`), mode `0700`: `secrets.json` (mode `0600`), `operator.json` (mode `0600`), rendered Wrangler `configs/`, and `last-run.json` (step timings, health, and smoke status; never secret values).
+- **Re-running the same command upgrades in place**: it reuses existing secrets (never regenerates `VAULT_SECRET`), re-renders configs from the current `wrangler.example.jsonc` templates so new bindings and migrations flow through, skips creating existing resources, redeploys every Worker, and keeps `operator.json`.
+
+The rest of this page is the manual step-by-step guide and complete settings reference.
+
 ## What you deploy
 
 | Worker | Config to start from | What it does |
@@ -538,12 +601,16 @@ Ingress settings. Password sign-in needs only `ADMIN_SECRET` and `CONSOLE_SESSIO
 | `OPS_ALLOWED_GITHUB` | var | GitHub logins allowed into `/ops` |
 | `AGENT_ADMIN_ACCESS_TEAM`, `AGENT_ADMIN_ACCESS_AUD` | var | Cloudflare Access in front of `/ops`: `https://<team>.cloudflareaccess.com` and the Access application's AUD tag |
 | `AGENT_OPENAI_APPS_CHALLENGE` | var | camelAI's OpenAI Apps domain verification. Leave it unset |
+| `INGRESS_ROOT_REDIRECT_URL` | var | Optional redirect target for `GET /` on the ingress (absolute `http(s)` URL or root-relative path; defaults to `/console/` when `ASSETS` is bound, else `https://camelai.com/run`) |
+| `INGRESS_DOCS_REDIRECT_URL` | var | Optional redirect target for `GET /docs` and `/docs/*` (and the `docs` field in 404 JSON; defaults to `https://camelai.com/docs/camelrun/overview`) |
 
 `/ops` also accepts `X-Admin-Key`. `/ops/v2/<path>` forwards to the API Worker's `/v2/admin/*`, `/v2/tenants`,
-`/v2/billing/credits` and `/v2/health/deep` with the ingress's admin key, and accepts only a Cloudflare Access JWT for
-the ops application (`AGENT_ADMIN_ACCESS_TEAM` + `AGENT_ADMIN_ACCESS_AUD`), for example a service token's
-(`CF-Access-Client-Id`/`CF-Access-Client-Secret`): the way operator scripts reach admin routes when the API Worker
-has no public route. The Access application must cover `/ops/v2/*`.
+`/v2/billing/credits` and `/v2/health/deep` with the ingress's admin key. When Cloudflare Access is configured
+(`AGENT_ADMIN_ACCESS_TEAM` or `AGENT_ADMIN_ACCESS_AUD`), `/ops/v2/*` accepts only a Cloudflare Access JWT for
+the ops application, for example a service token's (`CF-Access-Client-Id`/`CF-Access-Client-Secret`), and sets
+`X-Internal-Ops-Door: access`. On a self-hosted deployment with no Cloudflare Access configured (such as `workers.dev`
+mode, where the API Worker has no public route), `/ops/v2/*` accepts `X-Admin-Key` matching `ADMIN_SECRET` without
+setting `X-Internal-Ops-Door`. The Access application must cover `/ops/v2/*`.
 
 API Worker settings for console sign-in. The console's Google and GitHub sign-in hands back the account's console API
 key, so the API Worker reads the identity from the provider's proof rather than from what the ingress says:

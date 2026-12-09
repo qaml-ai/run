@@ -2667,6 +2667,30 @@
       "default": "15",
       "doc": "v2/docs/MONITORING.md#speed",
       "note": "How often the canary creates a fresh agent and times create to first command: 15, 30, 60 or off"
+    },
+    {
+      "name": "INGRESS_ROOT_REDIRECT_URL",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": "/console/ when ASSETS is bound, else https://camelai.com/run",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Override where GET / on the ingress redirects (absolute http(s) URL or root-relative path)"
+    },
+    {
+      "name": "INGRESS_DOCS_REDIRECT_URL",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": "https://camelai.com/docs/camelrun/overview",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Override where GET /docs (and /docs/*) on the ingress redirects, and the docs link in 404 responses"
     }
   ]
 }

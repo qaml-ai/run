@@ -1,0 +1,7 @@
+### Self-host Cloudflare installer and `workers.dev` mode
+
+Operators deploying camelRun into their own Cloudflare account can now run `npm run byo:deploy` in `v2/` (`v2/scripts/byo-deploy.ts`) instead of following the manual guide step by step. It runs preflight token permission checks, provisions only missing `<instance>-*` R2 buckets, Queues, and optional D1 database (with `--no-d1` or automatic fallback to `OPS_REPORT_SOURCE=live`), renders per-instance Wrangler configs from `v2/*/wrangler.example.jsonc`, stores generated secrets once in `~/.camelrun-deploy/<instance>/secrets.json` (mode `0600`), deploys all five Workers in order, bootstraps the operator tenant, and optionally runs a `mock/default` bash + camelFS persistence smoke test (`--smoke`). Re-running upgrades in place without regenerating `VAULT_SECRET`.
+
+The ingress Worker now supports `workers.dev` mode (`<ingress>.<subdomain>.workers.dev` listed in `PUBLIC_HOSTNAMES`, with only the ingress public and `/v2/*` forwarded over the `V2` binding). Unlisted `*.workers.dev` hostnames are refused with `403 host_not_allowed`, and `/ops/v2/*` accepts `X-Admin-Key` when Cloudflare Access is not configured (without setting `X-Internal-Ops-Door`).
+
+Config changes: added optional ingress vars `INGRESS_ROOT_REDIRECT_URL` and `INGRESS_DOCS_REDIRECT_URL` (documented in `v2/config/settings.json` and `docs/operations/deploy-your-own-cloudflare.md`).
