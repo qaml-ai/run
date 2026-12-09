@@ -234,9 +234,9 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     writeFileSync(marker, "");
     chmodSync(marker, 0o666);
     await testPost(`/_test/checkpoint-hook/${encodeURIComponent(repo.lineage)}`, { at: "after_first_chunk", ms: 6000 });
-    // 450 files: more than one chunk (400 puts), so the Worker comes back for a second one.
+    // 1,100 files: more than one chunk (1,000 puts), so the Worker comes back for a second one.
     const run = agent.run(`Many [CALL:bash ${JSON.stringify({
-      command: `echo run >> ${marker}; mkdir -p many && for i in $(seq 1 450); do echo $i > many/f$i.txt; done; echo made`,
+      command: `echo run >> ${marker}; mkdir -p many && for i in $(seq 1 1100); do echo $i > many/f$i.txt; done; echo made`,
     })}]`);
     // During the hold: the session goes away, as when the container restarts.
     let vmId = "";
