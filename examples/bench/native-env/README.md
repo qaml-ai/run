@@ -41,7 +41,10 @@ container. Here the task's environment is rebuilt as a camelRun **sandbox enviro
   separate-mode task add their users to one `/etc/passwd`), and a verifier-image step identical to an agent-image one
   outside the task directories (coq's 18-minute opam switch in `/home/coq`) is not run twice. Runtime steps may take
   3600 s each. Installers into root's home (rustup, elan: `ENV PATH=/root/.cargo/bin`) build with
-  `HOME=/opt/cr-root-home`, linked into `/root` at runtime.
+  `HOME=/opt/cr-root-home`, linked into `/root` at runtime. A file written right under `/opt` (`gcc -o /opt/x`,
+  `> /opt/x`) is such a write too, not a layout directory. `useradd -m` gets the base image's home mode
+  (`-K HOME_MODE`: Debian <= 12 0755, Ubuntu 0750; the sandbox's trixie makes 0700). The bridge's uv/pip caches in
+  `/tmp` are removed after the build, the runtime steps and the verifier image's steps, as an image has none.
 - **Dockerfile shapes the translator does not model:** multi-stage builds on one base image are merged into one stage
   (`COPY --from=<stage>` becomes a copy in place); `buildContext` over 100 names is cut to what the COPYs name;
   `sandbox.files` over 768 KiB goes as one gzip tar, and 128 KiB+ COPY sources no build step reads go through the
@@ -49,7 +52,10 @@ container. Here the task's environment is rebuilt as a camelRun **sandbox enviro
   `--depth 1` fetch of it (the workspace's writable layer is 512 MiB).
 - **Base-image stand-ins** besides python:<v>: `mambaorg/micromamba` (micromamba 1.5.10, root prefix `/opt/conda`),
   `mcr.microsoft.com/playwright/python` (Chromium in `/opt/ms-playwright` with its Debian libraries and fonts),
-  `fedora` (`dnf install` names mapped to Debian packages). `python3 -m venv` uses the base image's python3 version;
+  `fedora` (`dnf install` names mapped to Debian packages; `verilator` is Fedora's own RPMs of that release, unpacked
+  into `/opt/cr-fedora` and linked into `/usr/bin`, because Debian's version behaves differently). Ubuntu-based images
+  get Ubuntu's fontconfig default, subpixel rgb (Debian's is none; Chromium text rendering follows it). The
+  playwright/python image's python is its Ubuntu release's (noble: 3.12). `python3 -m venv` uses the base image's python3 version;
   `python3 -I -S` sees the stand-in venv's packages; site-packages `artifacts` go from the agent's venv to the
   verifier's.
 - **`ENV PATH`, `VIRTUAL_ENV` and the other reserved names:** the API reports them as unmapped and drops them. The
@@ -60,10 +66,12 @@ container. Here the task's environment is rebuilt as a camelRun **sandbox enviro
   `/opt/cr-usr-local` (an env path). The agent image and the verifier image each get their own.
 - **Separate-mode verifier** (`environment_mode = "separate"`). In Harbor this verifier is its own container, so
   `verifier_script` does the following in the sandbox:
-  - its task directories start fresh in `/tmp/cr-verifier`, with the task's `artifacts` copied in;
+  - its task directories start fresh in `/tmp/cr-verifier`; the task's `artifacts` go in after the verifier image's
+    runtime steps (Harbor uploads them into the built image: sglang's `git clone` first, then the agent's files);
   - `/opt` directories that both images write (`/opt/venv`) get the verifier's own copy;
-  - `/run` is a root-owned tmpfs, which rewardkit needs.
-  - All three are bind mounts in an `unshare -Urm` namespace that only the verifier enters.
+  - `/run` is a disk-backed copy (the VM's `/run` is a 64 MiB tmpfs; rewardkit stages each Worker call in
+    `/run/rewardkit/<uid>`, and a container's `/run` is on its image).
+  - All three are bind mounts in an `unshare -m` namespace that only the verifier enters.
   - The verifier image's ENV applies only to its own commands.
 - **apt Recommends:** `assets/recommends.pl` lists the unmet Recommends of what the build installed. Docker's
   `apt-get install` takes them, but camelRun builds with `--no-install-recommends`. The bridge then rebuilds with
