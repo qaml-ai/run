@@ -48,7 +48,7 @@ export function createChannelToolExtension(options: ChannelToolOptions): Extensi
       {
         text: opt(str({ description: "Markdown text to send." })),
         to: opt(str({ description: '"this" (default) or "new" (a new thread in this agent\'s conversation).' })),
-        conversation: opt(str({ description: "A conversation id the channel already knows (from a message's origin)." })),
+        conversation: opt(str({ description: "A conversation you have been spoken to in (from a message's origin)." })),
         thread: opt(str({ description: 'A thread in that conversation; without `conversation`, a thread of yours you have seen (from a message header), or "new" for a top-level message.' })),
         files: opt(arr(str(), { description: `Workspace file paths to attach (at most ${MAX_FILES}).` })),
       },

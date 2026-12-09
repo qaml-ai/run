@@ -434,8 +434,9 @@ export const slackAdapter: ChannelAdapter = {
       });
       return { ref: `${channel}:file:${file_id}` };
     }
-    const sent = await call(ctx, "chat.postMessage", { ...where(to), ...blocksFor(part), unfurl_links: false, unfurl_media: false });
-    return { ref: `${sent.channel ?? to.conversation}:${sent.ts}` };
+    const place = where(to);
+    const sent = await call(ctx, "chat.postMessage", { ...place, ...blocksFor(part), unfurl_links: false, unfurl_media: false });
+    return { ref: `${sent.channel ?? to.conversation}:${sent.ts}`, ...(!place.thread_ts && typeof sent.ts === "string" ? { thread: sent.ts } : {}) };
   },
 
   async edit(ctx, to, ref, part) {

@@ -224,6 +224,8 @@ export interface SendResult {
   ref: Ref;
   /** Adapter data to store on the conversation after the send (email: the Message-ID it got). */
   meta?: Record<string, string>;
+  /** A top-level message on a platform where it starts a thread (Slack): that thread's id, replies to it land there. */
+  thread?: Ref;
 }
 
 /**

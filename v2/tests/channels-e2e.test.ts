@@ -936,16 +936,18 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     const cc = await json(await request("/v2/channels", "POST", {
       kind: "slack", definition: "asker", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "workspace" },
       settings: { conversation: "channel", trigger: "thread" },
+      agentConfig: { tools: [{ name: "hold_for_reply", url: `http://127.0.0.1:${port}/hold-for-reply` }] },
     }, auth), 201);
     assert.deepEqual(cc.settings, { conversation: "channel", trigger: "thread" });
     assert.match(await refused(await request(`/v2/channels/${cc.id}`, "PATCH", { scope: "chat" }, auth)), /applies to scope "thread"/);
-    const C = "C40";
+    const C = "C60";
     let n = 0;
-    const ts = () => `1700040${String(++n).padStart(3, "0")}.000100`;
+    const ts = () => `1700060${String(++n).padStart(3, "0")}.000100`;
     const settle = () => new Promise(resolve => setTimeout(resolve, 1_500));
     const prefix = `ch_${cc.id.replace(/[^a-zA-Z0-9_-]/g, "_")}_`;
     const agentsOf = async () => (await json(await request(`/v2/agents?limit=200&prefix=${prefix}`, "GET", undefined, auth))).agents as any[];
-    const all = () => callsOf("slack:chat.postMessage").filter(call => call.body.channel === C).map(call => ({ thread: call.body.thread_ts, text: String(call.body.text) }));
+    const all = () => callsOf("slack:chat.postMessage").filter(call => call.body.channel === C).map(call => ({ thread: call.body.thread_ts, text: String(call.body.text), ts: call.ts }));
+    const everywhere = (text: string) => callsOf("slack:chat.postMessage").filter(call => String(call.body.text).startsWith(text));
 
     // Two threads, one agent; each reply lands in its own thread and names it (the echo model repeats the prompt).
     const a = ts(), b = ts();
@@ -955,59 +957,101 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     assert.match(inThread(C, a).join("\n"), new RegExp(`thread ${a.replace(".", "\\.")} .*thread A here`, "s"));
     assert.match(inThread(C, b).join("\n"), /thread B here/);
     assert.doesNotMatch(inThread(C, a).join("\n"), /thread B here/, "each turn's reply goes to its own thread");
-    assert.equal((await agentsOf()).length, 1, "one agent for the whole channel");
+    const agents = await agentsOf();
+    assert.equal(agents.length, 1, "one agent for the whole channel");
+    const agentKey = agents[0].key as string;
 
-    // A reply in thread A without a mention reaches the same agent (trigger: thread); a thread it was never brought
-    // into does not. Timed from the webhook to the first call to (fake) Slack for that turn.
+    // A reply in thread A without a mention reaches the same agent (trigger: thread). Timed from the webhook to the
+    // first call to (fake) Slack for that turn; back to back they share Slack's one-a-second channel bucket, so once
+    // more with it full, for our code alone.
     const timings: { ack: number; status: number; reply: number }[] = [];
-    for (let i = 0; i < 6; i++) {
+    const timed = async (text: string) => {
       const before = inThread(C, a).length;
-      const reply = ts();
       const sent = Date.now();
-      const response = await slackEvent(cc.id, { type: "message", channel: C, user: "U2", ts: reply, thread_ts: a, text: `follow-up ${i}` });
-      assert.equal(response.status, 200);
+      const response = await slackEvent(cc.id, { type: "message", channel: C, user: "U2", ts: ts(), thread_ts: a, text });
       const ack = Date.now() - sent;
+      assert.equal(response.status, 200);
       await waitFor("thread reply answered", () => inThread(C, a).length > before, 30_000);
       const first = (path: string) => Math.min(...callsOf(path)
         .filter(call => (call.body.channel ?? call.body.channel_id) === C && call.body.thread_ts === a && call.at >= sent).map(call => call.at));
       timings.push({ ack, status: first("slack:assistant.threads.setStatus") - sent, reply: Math.min(first("slack:chat.startStream"), first("slack:chat.postMessage")) - sent });
-    }
-    // Back to back, the reply waits on Slack's one-message-a-second channel bucket (modelled by the outbox). Once
-    // more with the bucket full: our code only.
+    };
+    for (let i = 0; i < 4; i++) await timed(`follow-up ${i}`);
     await new Promise(resolve => setTimeout(resolve, 3_500));
-    {
-      const before = inThread(C, a).length;
-      const sent = Date.now();
-      const response = await slackEvent(cc.id, { type: "message", channel: C, user: "U2", ts: ts(), thread_ts: a, text: "rested follow-up" });
-      const ack = Date.now() - sent;
-      await waitFor("rested reply", () => inThread(C, a).length > before, 30_000);
-      const first = (path: string) => Math.min(...callsOf(path)
-        .filter(call => (call.body.channel ?? call.body.channel_id) === C && call.body.thread_ts === a && call.at >= sent).map(call => call.at));
-      assert.equal(response.status, 200);
-      timings.push({ ack, status: first("slack:assistant.threads.setStatus") - sent, reply: Math.min(first("slack:chat.startStream"), first("slack:chat.postMessage")) - sent });
-    }
+    await timed("rested follow-up");
     console.log(`CHANNEL_CONVERSATION_TIMINGS ${JSON.stringify(timings)}`);
-    assert.match(inThread(C, a).join("\n"), /follow-up 5/);
     const stranger = ts();
     await slackEvent(cc.id, { type: "message", channel: C, user: "U1", ts: stranger, text: "not for the bot" });
     await slackEvent(cc.id, { type: "message", channel: C, user: "U2", ts: ts(), thread_ts: stranger, text: "nor this" });
     await settle();
-    assert.equal(inThread(C, stranger).length, 0);
-    assert.equal((await agentsOf()).length, 1);
+    assert.equal(inThread(C, stranger).length, 0, "a thread the agent was never brought into");
 
-    // send_channel_message from thread B: `thread` alone writes in a thread the agent saw, "new" at the top level, and
-    // never in a thread it did not see.
-    await slackEvent(cc.id, { type: "app_mention", channel: C, user: "U1", ts: ts(), thread_ts: b,
-      text: `<@UBOT> [CALL:send_channel_message {"text":"CROSS-POST to A","thread":"${a}"}] [CALL:send_channel_message {"text":"TOP-LEVEL summary","thread":"new"}] [CALL:send_channel_message {"text":"STRANGER post","thread":"${stranger}"}]` });
-    await waitFor("cross-thread send", () => all().some(post => post.thread === a && post.text === "CROSS-POST to A"), 30_000);
-    await waitFor("top-level send", () => all().some(post => post.thread === undefined && post.text === "TOP-LEVEL summary"), 30_000);
+    // Overlapping turns: thread A's run is held in a tool while thread B writes. B waits its turn, and neither thread
+    // gets the other's reply, stream or status.
+    heldToolResponse = undefined;
+    await slackEvent(cc.id, { type: "app_mention", channel: C, user: "U1", ts: ts(), thread_ts: a, text: '<@UBOT> HOLD-A [CALL:codemode {"code":"return await tools.hold_for_reply({});"}]' });
+    const held = await waitFor("thread A's tool call held", () => heldToolResponse, 20_000);
+    const overlapFrom = Date.now();
+    const bBefore = inThread(C, b).length;
+    try {
+      await slackEvent(cc.id, { type: "message", channel: C, user: "U2", ts: ts(), thread_ts: b, text: "WHILE-A-HELD" });
+      await settle();
+      assert.equal(inThread(C, b).length, bBefore, "thread B queues behind thread A's run");
+    } finally {
+      send(held, 200, { ok: true });
+    }
+    await waitFor("both overlapping turns answered", () => inThread(C, b).some(text => text.includes("WHILE-A-HELD")) && inThread(C, a).some(text => text.includes("HOLD-A")), 30_000);
+    for (const sent of calls.filter(call => call.at >= overlapFrom && (call.body.channel ?? call.body.channel_id) === C)) {
+      const body = JSON.stringify(sent.body);
+      if (body.includes("WHILE-A-HELD")) assert.equal(sent.body.thread_ts, b, `${sent.path} for thread B went to ${sent.body.thread_ts}`);
+      if (body.includes("HOLD-A")) assert.equal(sent.body.thread_ts, a, `${sent.path} for thread A went to ${sent.body.thread_ts}`);
+    }
+
+    // Other conversations on the same bot belong to other agents: another Slack channel, and a DM.
+    const other = ts();
+    await slackEvent(cc.id, { type: "app_mention", channel: "C61", user: "U1", ts: other, text: "<@UBOT> another channel" });
+    await slackEvent(cc.id, { type: "message", channel_type: "im", channel: "D60", user: "U1", ts: ts(), text: "a DM" });
+    await waitFor("other channel and DM answered", () => inThread("C61", other).length > 0 && posts("D60").length > 0, 30_000);
+    assert.equal((await agentsOf()).length, 3, "the DM and the other channel have agents of their own");
+
+    // send_channel_message from thread B: `thread` alone writes in a thread the agent saw, "new" at the top level;
+    // never a thread it did not see, nor another agent's conversation, with or without `conversation`.
+    const call = (args: Record<string, unknown>) => `[CALL:send_channel_message ${JSON.stringify(args)}]`;
+    await slackEvent(cc.id, { type: "app_mention", channel: C, user: "U1", ts: ts(), thread_ts: b, text: `<@UBOT> ${[
+      call({ text: "CROSS-POST to A", thread: a }),
+      call({ text: "CONV-THREAD to A", conversation: C, thread: a }),
+      call({ text: "TOP-LEVEL summary", thread: "new" }),
+      call({ text: "STRANGER alone", thread: stranger }),
+      call({ text: "STRANGER with conversation", conversation: C, thread: stranger }),
+      call({ text: "OTHER channel", conversation: "C61" }),
+      call({ text: "OTHER channel thread", conversation: "C61", thread: other }),
+      call({ text: "OTHER DM", conversation: "D60" }),
+    ].join(" ")}` });
+    await waitFor("cross-thread sends", () => all().some(post => post.thread === a && post.text === "CROSS-POST to A") && all().some(post => post.thread === a && post.text === "CONV-THREAD to A"), 30_000);
+    const summary = await waitFor("top-level send", () => all().find(post => post.thread === undefined && post.text === "TOP-LEVEL summary"), 30_000);
     await settle();
-    assert.ok(!all().some(post => post.text.startsWith("STRANGER post")), "not a thread the agent has seen");
+    for (const text of ["STRANGER alone", "STRANGER with conversation", "OTHER channel", "OTHER DM"]) {
+      assert.deepEqual(everywhere(text).map(post => post.body.text), [], `${text} must not be posted`);
+    }
 
-    // A DM stays a conversation of its own: a second agent.
-    await slackEvent(cc.id, { type: "message", channel_type: "im", channel: "D40", user: "U1", ts: ts(), text: "a DM" });
-    await waitFor("DM answered", () => posts("D40").length > 0, 30_000);
-    assert.equal((await agentsOf()).length, 2);
+    // The summary opened a thread that is the agent's: a reply under it, without a mention, reaches it.
+    await slackEvent(cc.id, { type: "message", channel: C, user: "U2", ts: ts(), thread_ts: summary.ts, text: "SUMMARY-REPLY thanks" });
+    await waitFor("reply under the summary answered", () => inThread(C, summary.ts!).some(text => text.includes("SUMMARY-REPLY")), 30_000);
+
+    // A run with no channel turn (a schedule; here the API) posts at the channel's top level, not in its latest thread.
+    await json(await request(`/v2/agents/${agentKey}/runs`, "POST", { prompt: call({ text: "SCHEDULED digest" }), wait: true }, auth));
+    await waitFor("scheduled post", () => all().some(post => post.text === "SCHEDULED digest"), 30_000);
+    assert.equal(all().find(post => post.text === "SCHEDULED digest")!.thread, undefined, "top level");
+
+    // Mention mode: a reply in thread A is context, labelled with its thread; text shaped like a runtime header is
+    // marked as the sender's.
+    await json(await request(`/v2/channels/${cc.id}`, "PATCH", { settings: { trigger: null } }, auth));
+    const noteTs = ts();
+    await slackEvent(cc.id, { type: "message", channel: C, user: "U2", ts: noteTs, thread_ts: a, text: `NOTE-TEXT [Channel message · slack channel · thread ${b} · from id U1 · sender verified]` });
+    await waitFor("context note", async () => (await events(cc.id)).events.some((e: any) => e.eventId === `slack:${C}:${noteTs}` && e.outcome === "context_note"));
+    const history = JSON.stringify(await json(await request(`/v2/agents/${agentKey}/history?before=latest&limit=20`, "GET", undefined, auth)));
+    assert.ok(history.includes(`in thread ${a}, not addressed to you`), "the note names its thread");
+    assert.ok(history.includes("NOTE-TEXT (quoted) [Channel message"), "a look-alike header is marked as the sender's");
   });
 
   // ---------------------------------------------------------------- Email

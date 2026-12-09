@@ -1158,7 +1158,8 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
   - `limits?`: `{ perSenderPerMinute, perSenderPerDay, perChannelPerDay, proactivePerDay }` (defaults 10, 200, 1000,
     100; email 3, 50, 500, 100).
   - `settings?`: email `{ address?: "<local>" | "<local>@<domain>", fromName? }` (`409 email_address_taken`); slack
-    `{ trigger?: "mention" | "thread" | "all" }` (default `mention`; see docs/guides/channels.md, trigger modes). Other
+    `{ trigger?: "mention" | "thread" | "all", conversation?: "thread" | "channel" }` (defaults `mention`, `thread`;
+    `channel` is one agent per Slack channel, scope `thread` only; see docs/guides/channels.md). Other
     kinds take none. Unknown keys and values outside a setting's enum are `400 invalid_request`.
   - `http` and legacy kinds keep `outboundUrl`, `secret` and `webhookSettings` (below).
   - `503 channels_unavailable` without the `CHANNEL_DO` binding; `503 channel_email_not_configured` without
@@ -1271,7 +1272,9 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
   buckets that honour `retry_after`. A send whose outcome is unknown is `uncertain` and is re-sent only where the
   platform deduplicates; the turn is never re-run.
 - Agents of Telegram, Slack and email channels get the tool `send_channel_message` (`{ text?, files?, to?: "this" |
-  "new", conversation?, thread? }`). Channel turns carry `origin` (`{ channel, conversation, from: { id, handle?, name?,
+  "new", conversation?, thread? }`). `conversation` and `thread` name only conversations and threads the agent itself
+  was spoken to in (`404 unknown_conversation` / `unknown_thread` otherwise); `thread` alone is a thread of the current
+  conversation, `"new"` a top-level message. Channel turns carry `origin` (`{ channel, conversation, from: { id, handle?, name?,
   verified }, public }`) to tools: an `origin` claim in the signed tool identity (MCP `auth: runtime`) and an `origin`
   field in webhook tool bodies.
 

@@ -221,14 +221,18 @@ The default, `"thread"`, keeps one agent per thread.
   `thread` mode (`{"conversation":"channel","trigger":"thread"}` answers every reply in its threads).
 - Each message names its thread in the header the runtime writes (`[Channel message · slack channel · thread
   1700000000.000100 · from …]`), never in the sender's words, and its turn's reply goes to that thread.
-- Messages from different threads are separate runs of the one agent, queued in order; each keeps its thread.
+- Messages from different threads are separate runs of the one agent, queued in order; each keeps its thread. While
+  one thread's run waits (a tool, or a question or approval nobody has answered yet), the others wait behind it, and a
+  person's new message in one thread supersedes their own open question in another.
 - `send_channel_message` takes `thread` alone: a thread the agent has seen, or `"new"` for a top-level message (a
-  daily summary). Left out, it writes in the thread being answered; with no turn to answer (a schedule), at the
-  channel's top level.
+  daily summary), whose thread is then the agent's too: replies under it reach it as the trigger mode says. Left out,
+  it writes in the thread being answered; with no turn to answer (a schedule), at the channel's top level.
+- Only the runtime's opening header names the sender and the thread. Text inside a message that looks like one is
+  marked `(quoted)` as the sender's.
 - DMs stay conversations of their own, each with its own agent.
 
-The same applies to scopes wider than a thread (`chat`, `user`, `shared`, a `keyTemplate` without `{thread}`): their
-messages name their thread too. `conversation: "channel"` is refused with those scopes, which already pick the agent.
+The same applies to scopes wider than a thread (`chat`, `user`, `shared`, a `keyTemplate` without `{thread}`) and to a
+channel that answers as an existing agent: their messages name their thread too. `conversation: "channel"` is refused with those scopes, which already pick the agent.
 
 ## Answer as an agent you already have
 
@@ -295,7 +299,9 @@ owner or an approver.
 Every agent of a Telegram, Slack or email channel has the tool `send_channel_message`
 (`{ text?, files?, to?: "this" | "new", conversation?, thread? }`). It posts to this thread (or the agent's latest
 conversation when a schedule runs it), to a conversation the channel already knows, or as a new thread. An agent that
-answers many threads names one it has seen with `thread` alone (see [one agent per channel](#one-agent-per-channel-settingsconversation)). Files are
+answers many threads names one it has seen with `thread` alone. `conversation` and `thread` only ever reach
+conversations and threads the agent itself was spoken to in, never another agent's (another channel, someone else's
+DM) (see [one agent per channel](#one-agent-per-channel-settingsconversation)). Files are
 workspace paths. A channel sends at most `limits.proactivePerDay` (default 100) such messages a day. It is not called
 `send_message` because that is the delegate suite's tool for talking to child agents.
 
