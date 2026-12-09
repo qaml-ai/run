@@ -254,7 +254,7 @@ describe("github_repository resources: the clone", () => {
     assert.match(s, /\$CMA_GITHUB_TOKEN_01Repo/);
     assert.ok(!s.includes("camelrun_ph_"), "no placeholder in the script");
     assert.match(s, /clone --quiet -- 'https:\/\/github\.com\/org\/repo\.git' "\$dest"/);
-    assert.match(s, /git config --local credential\.https:\/\/github\.com\.helper "\$helper"/);
+    assert.match(s, /git config --local --replace-all credential\.https:\/\/github\.com\.helper "\$helper"/);
     assert.match(s, /GIT_TERMINAL_PROMPT=0/);
     // Without a token the clone asks for no credentials (a private repository fails as unauthenticated).
     const anon = cloneScript({ ...mount, hasToken: false });

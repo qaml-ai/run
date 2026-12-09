@@ -1,4 +1,5 @@
 import { defineExtension, section, type AgentChange, type Extension } from "@earendil-works/pi-durable";
+import { agentInstructionsWithRepos, type AgentGitHubRepo } from "../lib/github-repos.ts";
 import { composeInstructionsWithLanguage } from "../lib/language.ts";
 
 export function buildAgentChangePayload(params: {
@@ -55,7 +56,7 @@ export const SYSTEM_PROMPT_SECTION_KEY = "system_prompt";
  * `instructions` section. `readConfig` reads the agent's current config at render time.
  */
 export function systemPromptExtension(
-  readConfig: () => { key: string; instructions: string | null | undefined; language?: string | null } | null,
+  readConfig: () => { key: string; instructions: string | null | undefined; language?: string | null; githubRepos?: AgentGitHubRepo[] } | null,
 ): Extension {
   return defineExtension({
     name: "camelrun-system-prompt",
@@ -65,7 +66,9 @@ export function systemPromptExtension(
         () => {
           const cfg = readConfig();
           if (!cfg || !sendsInstructionsVerbatim(cfg)) return undefined;
-          return composeInstructionsWithLanguage(cfg.instructions, cfg.language ?? null) ?? undefined;
+          // `githubRepos` gets its note here too (a native agent keyed like a facade one).
+          const instructions = cfg.githubRepos?.length ? agentInstructionsWithRepos(cfg.instructions ?? "", cfg.githubRepos) : cfg.instructions;
+          return composeInstructionsWithLanguage(instructions, cfg.language ?? null) ?? undefined;
         },
         { tag: false },
       ),

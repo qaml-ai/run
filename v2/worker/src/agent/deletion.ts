@@ -4,6 +4,7 @@ import type { Agent } from "./context.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { cleanupAgentMemoryStoresOnDeletion, syncAgentMemoryStoreRefs } from "../memory-stores.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
+import { NS_GITHUB_TOKEN } from "../lib/github-repos.ts";
 import { readReservedLineage } from "./workspace.ts";
 import { emitRunFollowups } from "./followup.ts";
 import { runFollowupEnabled } from "../run-followup.ts";
@@ -244,6 +245,12 @@ export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }>
         attachedIds,
       );
     }
+  }
+  // Native `githubRepos`: every sealed token the agent wrote (lib/github-repos.ts) goes with it, attached or not.
+  const wroteGitHubTokens = t.ctx.storage.sql.exec(`SELECT 1 FROM runtime_kv WHERE k = 'github_tokens_written' LIMIT 1`).toArray().length > 0;
+  // By the deletion record: a create whose config was never written may still have sealed tokens.
+  if (wroteGitHubTokens || cfgBeforeWipe?.githubRepos?.length) {
+    await getTenantStub(t.env, record.tenantId).compatDeleteByParent(NS_GITHUB_TOKEN, record.agentId);
   }
   await deleteUnrecordedLineage(t);
   await t.alarmJobs.clearAlarm();

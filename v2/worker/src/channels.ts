@@ -13,6 +13,7 @@ import { getAdapter, isAdapterId, type AdapterId } from "./channels/registry.ts"
 import { processHttpInbound } from "./channels/http-inbound.ts";
 import { sharedBeyondOwner } from "./channels/channel-do-pure.ts";
 import { extractApiError } from "./types.ts";
+import { refuseGitHubRepos } from "./lib/github-repos.ts";
 import { DEFAULT_LIMITS, EMAIL_DEFAULT_LIMITS, type ChannelAccess, type ChannelLimits, type ChannelRuntimeConfig } from "./channels/types.ts";
 
 export type { ChannelView };
@@ -130,6 +131,7 @@ function stringList(value: unknown, field: string): string[] {
 }
 
 function withNormalizedLanguage(agentConfig: AgentUpsertInput | undefined): AgentUpsertInput | undefined {
+  refuseGitHubRepos(agentConfig, "a channel's agentConfig");
   return agentConfig?.language !== undefined
     ? { ...agentConfig, language: languageInput(agentConfig.language) }
     : agentConfig;
@@ -500,6 +502,8 @@ export async function createChannelRecord(
   if (input.id !== undefined && (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id))) {
     throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
   }
+  // Before any route or webhook is registered: a refused config leaves nothing behind.
+  refuseGitHubRepos(input.agentConfig, "a channel's agentConfig");
   const resolved = resolveKind(input);
   const origin = channelPublicOrigin(env, request);
   const tenantStub = getTenantStub(env, tenantId);
@@ -603,6 +607,7 @@ export async function updateChannelRecord(
       if (input[field] != null && typeof input[field] !== "string") throw new ApiError(400, "invalid_request", `${field} must be a string`);
     }
   }
+  refuseGitHubRepos(input.agentConfig, "a channel's agentConfig");
   const save = async (adapterRecord?: ChannelAdapterRecord) => {
     const channel = adapterRecord || env.CHANNEL_DO ? getChannelStub(env, channelId) : undefined;
     if (secret !== undefined) {

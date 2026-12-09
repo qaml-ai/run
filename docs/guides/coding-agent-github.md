@@ -68,6 +68,31 @@ The repository is cloned into `/workspace/app` before the first turn runs. Insid
 
 A `limited` environment must allow `github.com` and `api.github.com` in `allowed_hosts`.
 
+## Native /v2 agents
+
+The same repositories, on a durable `/v2` agent: `githubRepos` on `PUT /v2/agents/:key` (one implementation with the
+sessions above, so the token handling, default identity and `GH_TOKEN` are the same).
+
+```bash
+curl -X PUT "$CAMELRUN_URL/v2/agents/fix-bot" \
+  -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "model": "camelrun/default",
+    "builtins": ["files", "bash"],
+    "instructions": "You fix bugs. Work on a new branch, commit, push it, and open a pull request.",
+    "githubRepos": [{ "url": "https://github.com/acme/app", "token": "'"$GITHUB_TOKEN"'" }]
+  }'
+
+curl -X POST "$CAMELRUN_URL/v2/agents/fix-bot/runs" \
+  -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
+  -d '{ "prompt": "The README has a broken install link; fix it and open a PR.", "wait": true }'
+```
+
+Each run clones what is not cloned yet, after `run_started`; a failed clone is a `run_warning` (`github_clone_failed`)
+and the run goes on. Saving again with the same `url` and `mountPath` keeps the repository; a new `token` rotates it,
+`token: null` clears it, `"githubRepos": null` detaches it. Definitions and channels can't hold `githubRepos`, and a
+fork doesn't copy it. Reference: `githubRepos` in [the v2 API](../../v2/docs/API_V2.md).
+
 ## How the token stays out of the VM
 
 The token is sealed (encrypted) when the session is created and is never returned by the API or written to the

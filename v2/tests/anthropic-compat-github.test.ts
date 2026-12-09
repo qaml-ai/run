@@ -286,6 +286,69 @@ describe("Managed Agents github_repository resources with the official Anthropic
     assert.deepEqual(await client.beta.sessions.delete(session.id), { id: session.id, type: "session_deleted" });
   });
 
+  it("native /v2 agents attach repositories with githubRepos, through the same core (lib/github-repos.ts)", async () => {
+    const h = { authorization: `Bearer ${tenantKey}`, "content-type": "application/json" };
+    const put = (key: string, body: unknown) => fetch(`${workerUrl}/v2/agents/${key}`, { method: "PUT", headers: h, body: JSON.stringify(body) });
+    const get = async (key: string) => {
+      const text = await (await fetch(`${workerUrl}/v2/agents/${key}`, { headers: h })).text();
+      return { text, body: JSON.parse(text) as { instructions?: string; githubRepos?: Array<Record<string, unknown>>; egressSecrets?: Array<{ placeholder: string; credentialId: string; kind?: string }> } };
+    };
+    const bad = await put("native-bad", { model: "mock/echo", githubRepos: [{ url: "git@github.com:org/app.git" }] });
+    assert.equal(bad.status, 400);
+    assert.match(await bad.text(), /githubRepos\[0\]\.url/);
+
+    // Definitions cannot seal a token: refused.
+    const def = await fetch(`${workerUrl}/v2/definitions/with-repo`, { method: "PUT", headers: h, body: JSON.stringify({ model: "mock/echo", githubRepos: [{ url: "https://github.com/org/app", token: GH_TOKEN }] }) });
+    assert.equal(def.status, 400);
+    noSecret("definition refusal", await def.text());
+
+    const created = await put("native-coder", { model: "mock/echo", builtins: ["bash"], instructions: "Fix bugs.", githubRepos: [{ url: "https://github.com/org/app", token: GH_TOKEN }] });
+    assert.ok(created.ok, await created.clone().text());
+    noSecret("native upsert", await created.text());
+    const a = await get("native-coder");
+    noSecret("native agent", a.text);
+    assert.equal(a.body.githubRepos?.length, 1);
+    const repo = a.body.githubRepos![0]!;
+    assert.deepEqual({ url: repo.url, mountPath: repo.mountPath, checkout: repo.checkout, hasToken: repo.hasToken }, { url: "https://github.com/org/app", mountPath: "/workspace/app", checkout: null, hasToken: true });
+    const binding = a.body.egressSecrets!.find((b) => b.kind === "github")!;
+    assert.equal(binding.credentialId, repo.id);
+    assert.equal((binding as { ghEnv?: boolean }).ghEnv, true, "native agents get GH_TOKEN/GITHUB_TOKEN too");
+    assert.match(a.body.instructions ?? "", /Fix bugs\./);
+
+    // Saved again (a rotated token): the same repo and placeholder.
+    assert.ok((await put("native-coder", { githubRepos: [{ url: "https://github.com/org/app", token: GH_TOKEN_2 }] })).ok);
+    const b = await get("native-coder");
+    noSecret("native agent after rotation", b.text);
+    assert.equal(b.body.githubRepos![0]!.id, repo.id);
+    assert.equal(b.body.egressSecrets!.find((x) => x.kind === "github")!.placeholder, binding.placeholder);
+
+    // A run clones first; no sandbox here, so the clone fails as a run warning and the run goes on.
+    const run = await (await fetch(`${workerUrl}/v2/agents/native-coder/runs`, { method: "POST", headers: h, body: JSON.stringify({ prompt: "hi", wait: true }) })).json() as { id: string; status: string };
+    const warning = await waitFor("github_clone_failed", async () => {
+      const text = await (await fetch(`${workerUrl}/v2/agents/native-coder/events?after=0&runId=${run.id}`, { headers: h })).text();
+      return text.includes("github_clone_failed") ? text : undefined;
+    });
+    noSecret("run events", warning);
+    assert.match(warning, /repository_clone_error/);
+
+    // A fork does not share the source's sealed tokens.
+    const fork = await fetch(`${workerUrl}/v2/agents/native-coder/fork`, { method: "POST", headers: h, body: JSON.stringify({ key: "native-coder-fork" }) });
+    if (fork.ok) {
+      const f = await get("native-coder-fork");
+      noSecret("fork", f.text);
+      assert.equal(f.body.githubRepos, undefined);
+      assert.equal((f.body.egressSecrets ?? []).filter((x) => x.kind === "github").length, 0);
+    } else {
+      assert.fail(`fork failed: ${fork.status} ${await fork.text()}`);
+    }
+
+    // Detached: the binding leaves the sandbox.
+    assert.ok((await put("native-coder", { githubRepos: null })).ok);
+    const c = await get("native-coder");
+    assert.equal(c.body.githubRepos, undefined);
+    assert.equal((c.body.egressSecrets ?? []).filter((x) => x.kind === "github").length, 0);
+  });
+
   it("never logs a GitHub token", () => {
     noSecret("logs", logs.join(""));
   });

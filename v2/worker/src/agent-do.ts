@@ -105,6 +105,8 @@ export class AgentDO extends DurableObject<Env> {
   ensureDefaultMemoryStore(opts?: { mountWorkspace?: boolean }): ReturnType<typeof workspace.ensureDefaultMemoryStore> { return workspace.ensureDefaultMemoryStore(agent(this), opts); }
 
   private memorySync: Promise<unknown> = Promise.resolve();
+  /** 1: this code takes `githubRepos` in `initAgent` (the Worker checks before sending it). */
+  githubReposVersion(): 1 { return 1; }
   runWorkspaceSetup(steps: WorkspaceSetupStep[]): Promise<{ version: 1; results: WorkspaceSetupResult[] }> { return workspace.runWorkspaceSetup(agent(this), steps); }
 
   private setupChain: Promise<unknown> = Promise.resolve();

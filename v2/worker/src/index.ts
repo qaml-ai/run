@@ -52,6 +52,7 @@ import { normalizeVmIdleTimeout } from "./lib/vm-idle.ts";
 import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import { egressSecretsKey, type EgressSecretBinding } from "./lib/egress-secrets.ts";
+import { assertAgentSupportsGitHubRepos, normalizeGitHubReposInput, refuseGitHubRepos } from "./lib/github-repos.ts";
 import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
 import { normalizeRunVerify, type RunVerifySpec } from "./lib/run-verify.ts";
 import { normalizeSandboxEnvironment, sandboxBuildSpec } from "./lib/sandbox-env.ts";
@@ -846,6 +847,7 @@ app.put("/v2/definitions/:slug", tenantRoute("*", { allowAdmin: true }, async (c
   const createOnly = createOnlyRequested(c.req.raw);
   const slug = c.req.param("slug")!;
   const config = (await c.req.json()) as AgentUpsertInput;
+  refuseGitHubRepos(config, "definitions");
   const normalizeField = <K extends keyof AgentUpsertInput>(key: K, fn: (val: never) => AgentUpsertInput[K] | null | undefined) => {
     if (config[key] === undefined) return;
     const normalized = fn(config[key] as never);
@@ -1369,6 +1371,12 @@ function assertValidToolIdentity(identity: AgentUpsertInput["toolIdentity"]) {
   }
 }
 
+function withoutGitHubRepos(input: AgentUpsertInput): AgentUpsertInput {
+  if (input.githubRepos === undefined) return input;
+  const { githubRepos: _repos, ...rest } = input;
+  return rest;
+}
+
 /** Options for `upsertKeyedAgent`: the route's create-only flag, and what the Managed Agents facade passes (see `compat/anthropic/routes.ts`). */
 export interface UpsertKeyedAgentOptions {
   /** `If-None-Match: *`: claim a new key, or fail with `412 agent_exists` and write nothing (V2-L22). */
@@ -1411,6 +1419,8 @@ export async function upsertKeyedAgent(
   if (input.skills !== undefined) {
     input.skills = normalizeSkillSelectors(input.skills);
   }
+  // GitHub repositories (lib/github-repos.ts): validated before anything is claimed; tokens are sealed by the agent.
+  const normalizedGitHubRepos = input.githubRepos !== undefined ? normalizeGitHubReposInput(input.githubRepos) : undefined;
   const normalizedMemoryStores =
     input.memoryStores !== undefined ? normalizeMemoryStoreBindings(input.memoryStores) : undefined;
   if (normalizedMemoryStores !== undefined) {
@@ -1512,7 +1522,8 @@ export async function upsertKeyedAgent(
     tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
     agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
     key,
-    input,
+    // GitHub tokens never cross into the TenantDO's preparation (it does not use them).
+    input: withoutGitHubRepos(input),
     defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
     candidateAgentId,
     candidateTokenHash: minted.tokenHash,
@@ -1542,7 +1553,10 @@ export async function upsertKeyedAgent(
     try {
       await startAgentDeletion(env, { tenantId: creds.tenantId, agentId: prep.agentId, ...(opts.createOnly ? { agentKey: key } : {}) })
         .catch((err) => {
-          if (opts.createOnly && extractApiError(err)?.status !== 404) throw err;
+          if (extractApiError(err)?.status === 404) return;
+          if (opts.createOnly) throw err;
+          // Never silent: a half-made agent whose deletion could not start is logged for cleanup.
+          console.error({ message: "upsert cleanup: agent deletion did not start", agentId: prep.agentId, error: err instanceof Error ? err.message : String(err) });
         });
       await tenantStub.deleteAgentIndex(prep.agentId);
     } catch (error) {
@@ -1568,6 +1582,9 @@ export async function upsertKeyedAgent(
   let initResult: Awaited<ReturnType<ReturnType<typeof getAgentStub>["initAgent"]>>;
   const { model, followsDefault } = prep;
   try {
+    // An agent object on code from before `githubRepos` (deferred updates during a rollout) would drop the field:
+    // refused first, before any side effect (a default memory store), config write or run.
+    if (normalizedGitHubRepos !== undefined) await assertAgentSupportsGitHubRepos(agentStub);
     const resolvedLanguage = resolveUpsertLanguage({
       inputLanguage: normalizedInputLanguage,
       definitionLanguage: defCfg?.language,
@@ -1722,6 +1739,7 @@ export async function upsertKeyedAgent(
         ...(input.workflowRoster !== undefined ? { workflowRoster: input.workflowRoster } : {}),
         ...(resolvedVerify !== undefined ? { verify: resolvedVerify } : {}),
         ...(opts.egressSecrets !== undefined ? { egressSecrets: opts.egressSecrets } : {}),
+        ...(normalizedGitHubRepos !== undefined ? { githubRepos: normalizedGitHubRepos } : {}),
       },
       hasInitialPrompt
         ? {
@@ -1749,7 +1767,8 @@ export async function upsertKeyedAgent(
         : undefined,
     );
   } catch (err) {
-    await cleanupClaim(Boolean(opts.createOnly) || extractApiError(err)?.code === "redacted_value_unmatched");
+    const code = extractApiError(err)?.code;
+    await cleanupClaim(Boolean(opts.createOnly) || code === "redacted_value_unmatched" || code === "github_repos_unavailable");
     throw err;
   }
   opts.mark?.("init");
