@@ -61,6 +61,9 @@ EXPORTS = re.compile(r"^(?:export \w+='(?:[^']|'\\'')*'; )*")
 # python3 of the Debian/Ubuntu base images the tasks use (the sandbox's is Debian 13's 3.13)
 BASE_PYTHON = {"ubuntu:24.04": "3.12", "ubuntu:22.04": "3.10", "debian:bookworm": "3.11", "debian:bookworm-slim": "3.11", "debian:bullseye": "3.9"}
 BASE_PATH = 'export PATH="${CR_BASE_PATH:-$PATH}"; unset VIRTUAL_ENV; '
+UV_CACHE = "/tmp/cr-uv-cache"        # the bridge's UV_CACHE_DIR and PIP_CACHE_DIR (not the image's)
+PIP_CACHE = "/tmp/cr-pip-cache"
+DROP_CACHES = f"rm -rf {UV_CACHE} {PIP_CACHE}"
 VFRESH = ".cr-verifier"            # workspace directory staging the separate verifier's seeds
 VARTIFACTS = "/tmp/cr-verifier-artifacts"   # the separate verifier's artifacts, staged until its runtime steps ran
 VFRESH_DIR = "/tmp/cr-verifier"     # VM-local directory backing the separate verifier's fresh task directories
@@ -1113,7 +1116,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
     env_sh += "".join(f"export {k}={shlex.quote(x)}\n" for k, x in agent_exports.items())
     files.append({"path": "cr/env.sh", "data": b64(env_sh.encode())})
     setup.insert(0, {"command": f"install -D -m644 cr/env.sh {ENV_SH} && mkdir -p /opt/camelrun/env/bin && printf '#!/bin/sh\\nexec uv tool uvx \"$@\"\\n' > /opt/camelrun/env/bin/uvx && chmod +x /opt/camelrun/env/bin/uvx"})  # `COPY --from=uv /uv /uvx`: the image has uv only
-    env.update({"BASH_ENV": ENV_SH, "UV_CACHE_DIR": "/tmp/cr-uv-cache", "PIP_CACHE_DIR": "/tmp/cr-pip-cache",
+    env.update({"BASH_ENV": ENV_SH, "UV_CACHE_DIR": UV_CACHE, "PIP_CACHE_DIR": PIP_CACHE,
                 "PIP_BREAK_SYSTEM_PACKAGES": "1", "UV_BREAK_SYSTEM_PACKAGES": "1", "UV_VENV_CLEAR": "1", "TAR_OPTIONS": "--no-same-owner"})
     env.setdefault("UV_PYTHON_INSTALL_DIR", UV_PYTHONS)
     if playwright:
@@ -1124,6 +1127,11 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         env.setdefault("MAMBA_ROOT_PREFIX", MAMBA_PREFIX)
         setup.insert(1, {"command": f"curl -fsSL --retry 3 -o /opt/camelrun/env/bin/micromamba {MICROMAMBA_URL} && chmod +x /opt/camelrun/env/bin/micromamba"})
         plan.notes.append(f"base image mambaorg/micromamba: micromamba {MICROMAMBA_URL.split('/')[-2]} in the environment, root prefix {MAMBA_PREFIX}")
+    # The bridge's download caches go once the image's steps ran, as a Docker image has none of them (risk-scorer-replay:
+    # the verifier fails on any ELF file in /tmp, and uv's cache holds unpacked wheels' .so files).
+    setup.append({"command": DROP_CACHES})
+    if plan.bootstrap:
+        plan.bootstrap.append({"command": DROP_CACHES, "cwd": "/"})
     files, unpack = bundle_files(files)
     if unpack:
         setup.insert(0, {"command": unpack})
@@ -1248,6 +1256,8 @@ def verifier_script(plan: Plan, bundle: bool, root_users: bool = True) -> str:
             placed.append(f"if [ -d {st} ]; then mkdir -p {q} && cp -a {st}/. {q}/; "
                           f"elif [ -e {st} ] || [ -L {st} ]; then mkdir -p {parent} && cp -a {st} {q}; fi")
     inner = [f"( cd {shlex.quote(s['cwd'])} && {s['command']} ) || {{ echo \"##CR## verifier step {i + 1} failed: $?\"; exit 98; }}" for i, s in enumerate(plan.verifier_bootstrap)]
+    if plan.verifier_bootstrap:
+        inner.append(DROP_CACHES)
     inner += placed
     inner += site_artifact_copies(plan)
     if root_users:

@@ -140,6 +140,17 @@ class TestVerifierScriptFixes(unittest.TestCase):
         self.assertIn("/opt/camelrun/env/npm/bin/$_n", script)
 
 
+class TestBuildCaches(unittest.TestCase):
+    def test_verifier_drops_bridge_caches_after_its_image_steps(self):
+        plan = B.Plan(task="t", sandbox={}, seeds=[], bootstrap=[], workdir="/app",
+                      verifier_bootstrap=[{"command": "uv sync", "cwd": "/"}])
+        script = B.verifier_script(plan, bundle=False, root_users=True)
+        self.assertLess(script.index("uv sync"), script.index(B.DROP_CACHES))
+        self.assertLess(script.index(B.DROP_CACHES), script.index("bash /tests/test.sh"))
+        self.assertIn("/tmp/cr-uv-cache", B.DROP_CACHES)
+        self.assertNotIn(B.DROP_CACHES, B.verifier_script(B.Plan(task="t", sandbox={}, seeds=[], bootstrap=[], workdir="/app"), bundle=False))
+
+
 class TestFailedChecks(unittest.TestCase):
     def test_failed_checks_from_ctrf(self):
         doc = {"results": {"tests": [{"name": "a", "status": "passed"}, {"name": "b", "status": "failed", "message": "AssertionError: x"}]}}
