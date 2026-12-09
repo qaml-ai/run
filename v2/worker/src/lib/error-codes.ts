@@ -201,6 +201,8 @@ export const API_ERROR_CODES = {
   fork_source_deleted: { status: 409 },
   /** `githubRepos` sent to an agent object still on code from before it (deferred updates during a rollout). */
   github_repos_unavailable: { status: 503, retryable: true },
+  /** An unconfigured agent's sealed GitHub tokens could not be deleted at its deletion (agent/deletion.ts). */
+  github_tokens_cleanup_failed: { status: 503, retryable: true },
   identity_changed: { status: 409 },
   identity_conflict: { status: 409 },
   image_conversion_unavailable: { status: 503, retryable: true },

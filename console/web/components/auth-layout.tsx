@@ -17,9 +17,14 @@ export function AuthLayout({ children, anchor = "center" }: { children: ReactNod
     <div className="grid min-h-dvh lg:grid-cols-2">
       <div className="flex flex-col gap-4 p-6 md:p-10">
         <div className="flex justify-center md:justify-start">
-          <RunLogo className="text-lg" />
+          <a
+            href="https://camelai.com/run"
+            className="inline-flex items-center hover:opacity-80 transition-opacity outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+          >
+            <RunLogo className="text-lg" />
+          </a>
         </div>
-        <div className={cn("flex flex-1 justify-center", anchor === "top" ? "items-start pt-[min(14dvh,8rem)] md:pt-[min(20dvh,11rem)]" : "items-center")}>
+        <div className={cn("flex flex-1 justify-center", anchor === "top" ? "items-start pt-[min(6dvh,2.5rem)] md:pt-[min(10dvh,5rem)]" : "items-center")}>
           <div className="w-full max-w-xs">{children}</div>
         </div>
       </div>

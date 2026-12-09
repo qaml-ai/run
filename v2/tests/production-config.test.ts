@@ -89,7 +89,7 @@ test("checkWorkerConfig: a missing required name is an error, a pending one a wa
   assert.ok(required.includes("OPENROUTER_API_KEY") && required.includes("ADMIN_SECRET") && required.includes("VAULT_SECRET"));
   // Only what production already has is required, so the gate cannot block a deploy on a name nobody has set yet.
   const pending = api.filter((s) => s.production?.api?.pending).map((s) => s.name);
-  for (const name of ["CANARY_TENANT_KEY", "CF_ANALYTICS_API_TOKEN", "OPS_ABUSE_ALERT_TENANT_ID"]) assert.ok(pending.includes(name), `${name} is pending`);
+  for (const name of ["CANARY_TENANT_KEY", "OPS_ABUSE_ALERT_TENANT_ID"]) assert.ok(pending.includes(name), `${name} is pending`);
   // cloudflare-ceramic is the default search provider: Brave's key is optional.
   assert.ok(!required.includes("BRAVE_SEARCH_API_KEY") && !pending.includes("BRAVE_SEARCH_API_KEY"));
 

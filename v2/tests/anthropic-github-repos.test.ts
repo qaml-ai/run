@@ -27,6 +27,7 @@ import {
 } from "../worker/src/compat/anthropic/github.ts";
 import { resolveEgressCredentials } from "../worker/src/compat/vaults.ts";
 import {
+  egressSecretsUnconfirmed,
   egressSecretsKey,
   egressSecretsShellEnv,
   githubTokenAliasEnv,
@@ -273,24 +274,31 @@ describe("github_repository resources: the clone", () => {
     for (const k of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"]) delete gitEnv[k];
     const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, env: gitEnv, encoding: "utf8" }).trim();
     try {
-      // [case, local user.name before, global user.name before, the author name after]
-      const cases = [
-        ["fresh", null, null, DEFAULT_COMMIT_NAME],
-        ["preset", "Jane Dev", null, "Jane Dev"],
-        ["blank", "   ", null, DEFAULT_COMMIT_NAME], // whitespace only: git would refuse it, so the default replaces it
-        ["global", null, "Global Dev", "Global Dev"], // an identity configured before the clone is kept, not shadowed
-      ] as const;
-      for (const [name, local, global, want] of cases) {
-        const repo = join(dir, name);
-        execFileSync("git", ["init", "-q", repo], { env: gitEnv });
-        rmSync(join(dir, "none"), { force: true });
-        if (global) git(repo, "config", "--global", "user.name", global);
-        if (local) git(repo, "config", "--local", "user.name", local);
-        execFileSync("bash", ["-ec", identity], { cwd: repo, env: gitEnv });
-        assert.equal(git(repo, "config", "user.name"), want, name);
-        assert.equal(git(repo, "config", "user.email"), DEFAULT_COMMIT_EMAIL);
-        git(repo, "commit", "-q", "--allow-empty", "-m", "plain commit");
-        assert.equal(git(repo, "log", "-1", "--format=%an <%ae>"), `${want} <${DEFAULT_COMMIT_EMAIL}>`, name);
+      // For user.name and user.email alike: [case, local value before, global value before, the value after].
+      const defaults = { name: DEFAULT_COMMIT_NAME, email: DEFAULT_COMMIT_EMAIL } as const;
+      const set = { name: "Jane Dev", email: "jane@example.test" } as const;
+      const global = { name: "Global Dev", email: "global@example.test" } as const;
+      for (const key of ["name", "email"] as const) {
+        const other = key === "name" ? "email" : "name";
+        const cases = [
+          ["fresh", null, null, defaults[key]],
+          ["preset", set[key], null, set[key]],
+          ["blank", "   ", null, defaults[key]], // whitespace only: git would refuse it, so the default replaces it
+          ["global", null, global[key], global[key]], // an identity configured before the clone is kept, not shadowed
+        ] as const;
+        for (const [name, local, glob, want] of cases) {
+          const repo = join(dir, `${key}-${name}`);
+          execFileSync("git", ["init", "-q", repo], { env: gitEnv });
+          rmSync(join(dir, "none"), { force: true });
+          if (glob) git(repo, "config", "--global", `user.${key}`, glob);
+          if (local) git(repo, "config", "--local", `user.${key}`, local);
+          execFileSync("bash", ["-ec", identity], { cwd: repo, env: gitEnv });
+          assert.equal(git(repo, "config", `user.${key}`), want, `${key} ${name}`);
+          assert.equal(git(repo, "config", `user.${other}`), defaults[other], `${key} ${name}: the other one is the default`);
+          git(repo, "commit", "-q", "--allow-empty", "-m", "plain commit");
+          const author = key === "name" ? `${want} <${DEFAULT_COMMIT_EMAIL}>` : `${DEFAULT_COMMIT_NAME} <${want}>`;
+          assert.equal(git(repo, "log", "-1", "--format=%an <%ae>"), author, `${key} ${name}`);
+        }
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -319,5 +327,23 @@ describe("github_repository resources: the clone", () => {
     assert.equal(e.repository_url, "https://github.com/org/repo");
     assert.deepEqual(e.retry_status, { type: "retrying" });
     assert.ok(!String(e.message).includes("camelrun_ph_"), "a placeholder is not shown");
+  });
+});
+
+describe("github_repository resources: the session-create rollout check", () => {
+  it("is 503 sandbox_policy_unconfirmed when the agent's object stored other bindings (e.g. dropped ghEnv), else nothing", () => {
+    const gh = githubBinding("sesrsc_01First", true);
+    const other = githubBinding("sesrsc_01Second");
+    assert.equal(egressSecretsUnconfirmed(undefined, []), null, "nothing sent: nothing to confirm");
+    assert.equal(egressSecretsUnconfirmed([gh, other], [other, gh]), null, "the same bindings in another order");
+    assert.equal(egressSecretsUnconfirmed(null, undefined), null);
+    const { ghEnv: _g, ...dropped } = gh;
+    for (const stored of [[dropped, other], [other], undefined]) {
+      const err = egressSecretsUnconfirmed([gh, other], stored as EgressSecretBinding[] | undefined);
+      assert.ok(err);
+      assert.equal(err.status, 503);
+      assert.equal(err.code, "sandbox_policy_unconfirmed");
+      assert.ok(!err.message.includes("camelrun_ph_"), "no placeholder in the message");
+    }
   });
 });

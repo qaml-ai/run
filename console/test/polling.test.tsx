@@ -94,7 +94,7 @@ const usage = "/console/v2/usage?days=90";
 const all = [tokens, agents, usage];
 const turn = { kind: "turn", responses: 1 };
 
-it.each(["key", "code"])("stops polling completed sources when %s finishes first", async first => {
+it("stops polling completed sources when key finishes first", async () => {
   const now = Date.now();
   const agent = { key: "helper", createdAt: now, updatedAt: now + 1 };
   const responses: Record<string, unknown> = {
@@ -107,22 +107,43 @@ it.each(["key", "code"])("stops polling completed sources when %s finishes first
   expect(requests()).toEqual(all);
   fetch.mockClear();
 
-  if (first === "key") {
-    responses[tokens] = { tokens: [{ id: "key" }] };
-    responses[agents] = { agents: [{ ...agent, key: "playground" }] };
-  } else {
-    responses[agents] = { agents: [agent] };
-  }
+  responses[tokens] = { tokens: [{ id: "key" }] };
+  responses[agents] = { agents: [{ ...agent, key: "playground" }] };
   responses[usage] = { days: [turn] };
   await tick();
   expect(requests()).toEqual(all);
-  expect(result.current.code.map(step => step.done)).toEqual([true, first === "key", first === "code"]);
+  expect(result.current.code.map(step => step.done)).toEqual([true, true, false]);
   fetch.mockClear();
 
-  responses[tokens] = { tokens: [{ id: "key" }] };
   responses[agents] = { agents: [agent] };
   await tick();
-  expect(requests()).toEqual(first === "key" ? [agents, usage] : [tokens]);
+  expect(requests()).toEqual([agents, usage]);
+  expect(result.current.complete).toBe(true);
+  fetch.mockClear();
+  await tick(2);
+  expect(requests()).toEqual([]);
+  await act(() => result.current.reload());
+  expect(requests()).toEqual(all);
+});
+
+it("completes setup and stops polling all sources when code runs without an API key (MCP)", async () => {
+  const now = Date.now();
+  const agent = { key: "helper", createdAt: now, updatedAt: now + 1 };
+  const responses: Record<string, unknown> = {
+    [tokens]: { tokens: [] }, [agents]: { agents: [] }, [usage]: { days: [] },
+  };
+  const fetch = vi.fn(async (path: string) => Response.json(responses[path]));
+  vi.stubGlobal("fetch", fetch);
+  const { result } = renderHook(() => useOnboarding(interval));
+  const requests = () => fetch.mock.calls.map(([path]) => path);
+  expect(requests()).toEqual(all);
+  fetch.mockClear();
+
+  responses[agents] = { agents: [agent] };
+  responses[usage] = { days: [turn] };
+  await tick();
+  expect(requests()).toEqual(all);
+  expect(result.current.code.map(step => step.done)).toEqual([true, true, true]);
   expect(result.current.complete).toBe(true);
   fetch.mockClear();
   await tick(2);

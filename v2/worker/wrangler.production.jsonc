@@ -28,6 +28,10 @@
     // Staff email domains: exempt from new-tenant quotas, staff in ops.
     "OPS_INTERNAL_DOMAINS": "camelai.com,qaml.ai",
     "SIGNUP_MODE": "open",
+    // Sign-up rate limits per rolling hour (defaults 3 per IP and 200 per ASN): raised for launch traffic, where many
+    // people sign up from one office, campus or mobile carrier NAT (docs/SIGNUP_ABUSE.md).
+    "SIGNUP_IP_LIMIT": "25",
+    "SIGNUP_ASN_LIMIT": "2000",
     // Console Google/GitHub sign-in must carry the provider's proof, checked here against GOOGLE_CLIENT_ID and the
     // GitHub OAuth app (GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET). Use the same values as on the ingress.
     "CONSOLE_OAUTH_PROOF": "required",
@@ -203,6 +207,7 @@
       "AZURE_OPENAI_SOL_API_KEY",
       "AZURE_OPENAI_SOL_ENDPOINT",
       "CAMELFS_SIGNING_KEY",
+      "CF_ANALYTICS_API_TOKEN",
       "ELEVENLABS_API_KEY",
       "GEMINI_API_KEY",
       "GITHUB_CLIENT_ID",

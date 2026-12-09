@@ -12,7 +12,7 @@ import { type DocsPage } from "@/lib/docs";
 import { codeAgent, FIRST_AGENT_KEY, skipSetup, startFrom, usePoll, userTokens, type useOnboarding } from "@/lib/onboarding";
 import { Link, navigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
-import { CallFromCode, CreateKey, Playground, RunResult, usePlayground } from "./start-code";
+import { CallFromCode, CreateKey, Playground, RunResult, usePlayground, type CodeTab } from "./start-code";
 
 type StepId = "try" | "key" | "code";
 const ORDER: StepId[] = ["try", "key", "code"];
@@ -44,6 +44,7 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
   }, []);
 
   const [apiKey, setApiKey] = useState<string>();
+  const [codeTab, setCodeTab] = useState<CodeTab>("curl");
   const steps = onboarding.code;
   const done: Record<StepId, boolean> = {
     try: steps[0].done,
@@ -93,7 +94,9 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
   const loadError = onboarding.tokens.error ?? onboarding.agents.error ?? onboarding.usage.error;
   const keyLine = apiKey
     ? "You created a key named Quickstart."
-    : `You have ${tokenCount} API key${tokenCount === 1 ? "" : "s"}.`;
+    : tokenCount === 0 && done.code
+      ? "Not needed — connected over MCP."
+      : `You have ${tokenCount} API key${tokenCount === 1 ? "" : "s"}.`;
 
   const items: { id: StepId; title: string; todo: ReactNode; summary: ReactNode; body: ReactNode }[] = [
     {
@@ -119,19 +122,25 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
             void onboarding.tokens.reload();
           }}
           onContinue={() => goTo("code")}
+          onUseMcp={() => { setCodeTab("mcp"); goTo("code"); }}
         />
       ),
     },
     {
       id: "code",
-      title: "Call your agent from code",
-      todo: "A few lines of curl, TypeScript or Python, run from your terminal.",
+      title: "Call an agent from code or MCP",
+      todo: "Run a few lines from your terminal, or connect Claude Code or Codex over MCP.",
       summary: !agent
         ? "Your code ran an agent."
         : fromCode
           ? <>Your code ran <span className="font-mono">{agent.key}</span>.</>
           : <>Your agents have run, most recently <span className="font-mono">{agent.key}</span>.</>,
-      body: <CallFromCode apiKey={apiKey} hasKeys={tokenCount > 0} done={done.code} agent={agent} fromCode={fromCode} billing={billing} />,
+      body: (
+        <CallFromCode
+          apiKey={apiKey} hasKeys={tokenCount > 0} done={done.code} agent={agent} fromCode={fromCode} billing={billing}
+          tab={codeTab} onTabChange={setCodeTab}
+        />
+      ),
     },
   ];
 
@@ -207,7 +216,7 @@ function StepHeading({ n, title, line, state }: { n: number; title: string; line
           "flex size-6 shrink-0 items-center justify-center border font-mono text-xs",
           state === "done" && "border-foreground bg-foreground text-background",
           state === "current" && "border-foreground",
-          state === "later" && "text-muted-foreground",
+          state === "later" && "text-muted-foreground group-data-panel-open/accordion-trigger:border-foreground group-data-panel-open/accordion-trigger:text-foreground",
         )}
       >
         {state === "done" ? <Check className="size-3.5" /> : n}

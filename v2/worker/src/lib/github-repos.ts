@@ -74,6 +74,21 @@ export interface GitHubMount {
   unreachableLogged?: boolean;
   /** Its binding is the agent's `ghEnv` one (GH_TOKEN/GITHUB_TOKEN), chosen when attached and never moved. */
   ghEnv?: boolean;
+  /** A clone already at `mountPath` was reused (its `checkout` was not applied): the note does not claim it. */
+  reused?: boolean;
+}
+
+/** What the clone script prints when it reuses a clone already at the mount path (`cloneScript`). */
+export const REUSED_CLONE_MARKER = "already cloned at";
+/** runtime_kv: set before an agent first seals a GitHub token; its deletion then deletes every token it owns. */
+export const GITHUB_TOKENS_WRITTEN_KV = "github_tokens_written";
+/** runtime_kv: the native repo ids whose clone was reused with a `checkout` the script did not apply. */
+export const GITHUB_REUSED_KV = "github_reused";
+
+/** The repo ids in `GITHUB_REUSED_KV` (the agent object's runtime_kv). */
+export function readReusedGitHubRepos(sql: SqlStorage): Set<string> {
+  const row = sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = ?1 LIMIT 1`, GITHUB_REUSED_KV).toArray()[0];
+  return new Set(row ? (JSON.parse(row.v) as string[]) : []);
 }
 
 /** Field names in the caller's API, for error messages. */
@@ -272,7 +287,7 @@ export function cloneScript(m: GitHubMount): string {
     `  git -C "$dest" config --local --replace-all credential.helper '' && git -C "$dest" config --local --replace-all credential.https://github.com.helper "$helper" || exit ${EXIT_CLONE}`,
     `  [ -n "$(git -C "$dest" config user.name | tr -d '[:space:]')" ] || git -C "$dest" config --local user.name ${shq(DEFAULT_COMMIT_NAME)} || exit ${EXIT_CLONE}`,
     `  [ -n "$(git -C "$dest" config user.email | tr -d '[:space:]')" ] || git -C "$dest" config --local user.email ${shq(DEFAULT_COMMIT_EMAIL)} || exit ${EXIT_CLONE}`,
-    `  echo "already cloned at $dest"; exit 0`,
+    `  echo "${REUSED_CLONE_MARKER} $dest"; exit 0`,
     "fi",
     `if [ -e "$dest" ] && [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then echo "$dest already exists and is not empty" >&2; exit ${EXIT_NOT_EMPTY}; fi`,
     `mkdir -p "$(dirname "$dest")" || exit ${EXIT_CLONE}`,
@@ -335,7 +350,8 @@ export function classifyCloneFailure(exitCode: number | null, stderr: string): R
 /** The agent's instructions about its repositories. */
 export function githubNote(mounts: GitHubMount[], where = "this session"): string {
   const lines = mounts.map((m) => {
-    const at = m.checkout?.type === "branch" ? ` (branch ${m.checkout.name})` : m.checkout?.type === "commit" ? ` (commit ${m.checkout.sha})` : "";
+    const want = m.checkout?.type === "branch" ? `branch ${m.checkout.name}` : m.checkout?.type === "commit" ? `commit ${m.checkout.sha}` : "";
+    const at = !want ? "" : m.reused ? ` (an existing clone, reused as it was: it may not be on the requested ${want}; check with git)` : ` (${want})`;
     return `- ${m.url} at ${m.mountPath}${at}`;
   });
   return [
@@ -468,9 +484,10 @@ export function agentRepoMount(r: AgentGitHubRepo): GitHubMount {
 }
 
 /** The repository note appended to a native agent's instructions (the same as a Managed Agents session's). */
-export function agentInstructionsWithRepos(instructions: string, repos: readonly AgentGitHubRepo[] | undefined): string {
+export function agentInstructionsWithRepos(instructions: string, repos: readonly AgentGitHubRepo[] | undefined, reused: ReadonlySet<string> = new Set()): string {
   if (!repos?.length) return instructions;
-  return [instructions, githubNote(repos.map(agentRepoMount), "this workspace")].filter(Boolean).join("\n\n");
+  const mounts = repos.map((r) => ({ ...agentRepoMount(r), ...(reused.has(r.id) ? { reused: true } : {}) }));
+  return [instructions, githubNote(mounts, "this workspace")].filter(Boolean).join("\n\n");
 }
 
 /**

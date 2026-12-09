@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 
@@ -70,7 +70,7 @@ describe("v2 console sign-in (GitHub, Google, Email/Password)", () => {
     const onSignedIn = vi.fn();
 
     render(<SignIn onSignedIn={onSignedIn} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Sign up with email" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Create an account" }));
     expect(location.pathname).toBe("/console/signup");
     expect(screen.getByText("Create your camelRun account")).toBeTruthy();
 
@@ -126,7 +126,7 @@ describe("v2 console sign-in (GitHub, Google, Email/Password)", () => {
       expect(gh.getAttribute("href")).toBe("/console/auth/github?ref=run-slack&from=www.example.org");
       expect(google.getAttribute("href")).toBe("/console/auth/google?ref=run-slack&from=www.example.org");
 
-      fireEvent.click(screen.getByRole("button", { name: "Sign up with email" }));
+      fireEvent.click(screen.getByRole("button", { name: "Create an account" }));
       fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ref@example.com" } });
       fireEvent.change(screen.getByLabelText("Password"), { target: { value: "supersecret123" } });
       fireEvent.click(screen.getByRole("button", { name: "Create account" }));
@@ -151,11 +151,12 @@ it("oauth_only signup displays provider signup and preserves the existing passwo
   vi.stubGlobal("fetch", vi.fn(async () => json({ github: true, google: true, password: true, signup: false, signup_mode: "oauth_only" })));
   render(<SignIn onSignedIn={() => {}} />);
   expect(await screen.findByRole("button", { name: "Sign in with email" })).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Sign up with email" })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Sign up" }));
+  fireEvent.click(screen.getByRole("button", { name: "Create an account" }));
   expect(screen.getByText(/Create your account with GitHub or Google/)).toBeTruthy();
   expect(screen.queryByLabelText("Password")).toBeNull();
   expect(screen.getByRole("link", { name: /Continue with GitHub/ })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  expect(screen.getByRole("button", { name: "Sign in with email" })).toBeTruthy();
 });
 
 it("invite mode shows one invite input for new accounts", async () => {
@@ -218,20 +219,67 @@ describe("sign-in and sign-up copy and validation", () => {
     return fetchMock;
   }
 
+  it.each([
+    ["producthunt", "", "Create your camelRun account"],
+    ["ProductHunt", "", "Create your camelRun account"],
+    ["producthunt", "&error=access_denied", "Sign in to camelRun"],
+    ["producthunt", "&next=%2Foauth%2Fauthorize%3Fclient_id%3Dcodex", "Sign in to camelRun"],
+  ])("chooses the initial mode for ?ref=%s%s", async (ref, query, heading) => {
+    history.replaceState(null, "", `/console/?ref=${ref}${query}`);
+    stubSignInMethods();
+    render(<SignIn onSignedIn={() => {}} />);
+
+    await screen.findByLabelText("Password");
+    expect(screen.getByRole("heading", { level: 1, name: heading })).toBeTruthy();
+  });
+
+  it("shows the loading skeleton while sign-up options are pending", async () => {
+    history.replaceState(null, "", "/console/signup");
+    let resolveMethods!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { resolveMethods = resolve; });
+    vi.stubGlobal("fetch", vi.fn(() => pending));
+    const { container } = render(<SignIn onSignedIn={() => {}} />);
+
+    const loading = container.querySelector('[aria-busy="true"]');
+    expect(loading?.querySelectorAll('[data-slot="skeleton"]')).toHaveLength(9);
+    expect(screen.queryByText("Create your account with GitHub or Google.")).toBeNull();
+    await act(async () => { resolveMethods(json({ github: true, signup: false, signup_mode: "oauth_only" })); });
+    expect(screen.getByText("Create your account with GitHub or Google.")).toBeTruthy();
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+  });
+
+  it("retries a failed sign-in options request and shows the form", async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(json({ error: "Temporarily unavailable." }, 503))
+      .mockResolvedValueOnce(json({ password: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<SignIn onSignedIn={() => {}} />);
+
+    expect(await screen.findByText("Could not load sign-in options")).toBeTruthy();
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByLabelText("Password")).toBeTruthy();
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(["/console/auth/methods", "/console/auth/methods"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
   it("shows a heading and a subtitle for each mode", async () => {
     stubSignInMethods();
     render(<SignIn onSignedIn={() => {}} />);
-    const signupButton = await screen.findByRole("button", { name: "Sign up with email" });
+    const signupButton = await screen.findByRole("button", { name: "Create an account" });
 
     expect(screen.getByRole("heading", { level: 1, name: "Sign in to camelRun" })).toBeTruthy();
     expect(screen.getByText("Sign in or create an account to host AI agents that remember.")).toBeTruthy();
-    expect(screen.getByText(/^Prefer email\?/)).toBeTruthy();
+    expect(screen.getByText(/^New to camelRun\?/)).toBeTruthy();
     expect(screen.queryByRole("heading", { level: 1, name: "camelRun" })).toBeNull();
 
     fireEvent.click(signupButton);
 
     expect(screen.getByRole("heading", { level: 1, name: "Create your camelRun account" })).toBeTruthy();
     expect(screen.getByText("Host AI agents that remember, and run them from your code.")).toBeTruthy();
+    expect(screen.getByText(/^Have an account\?/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
     expect(screen.queryByRole("heading", { level: 1, name: "camelRun" })).toBeNull();
   });
 
@@ -244,11 +292,13 @@ describe("sign-in and sign-up copy and validation", () => {
     expect(document.body.textContent).not.toContain("access_denied");
   });
 
-  it("says new accounts start with starter credit", async () => {
+  it("states the starter and runtime credits included with a new account", async () => {
     stubSignInMethods();
     render(<SignIn onSignedIn={() => {}} />);
 
-    expect(await screen.findByText((_, node) => node?.tagName === "P" && node.textContent === "New accounts include $1 of starter credit, no card needed.")).toBeTruthy();
+    const credit = "New accounts include $1 starter credit, plus $5 for running time (100 hours) with your own model key. No card needed.";
+    const line = await screen.findByText((_, node) => node?.tagName === "P" && node.textContent === credit);
+    expect(Array.from(line.querySelectorAll(".font-mono"), span => span.textContent)).toEqual(["$1", "$5"]);
   });
 
   it("allows an empty sign-in form to show validation without sending a password request", async () => {
@@ -267,7 +317,7 @@ describe("sign-in and sign-up copy and validation", () => {
   it("enables account creation before typing and validates short passwords locally", async () => {
     const fetchMock = stubSignInMethods();
     render(<SignIn onSignedIn={() => {}} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Sign up with email" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Create an account" }));
 
     const button = screen.getByRole<HTMLButtonElement>("button", { name: "Create account" });
     expect(button.disabled).toBe(false);
@@ -277,6 +327,36 @@ describe("sign-in and sign-up copy and validation", () => {
 
     expect(screen.getByText("Use a password of at least 8 characters.")).toBeTruthy();
     expect(fetchMock.mock.calls.map(([path]) => path)).not.toContain("/console/auth/signup");
+  });
+
+  it("keeps Create account enabled and posts only after Turnstile supplies a token", async () => {
+    history.replaceState(null, "", "/console/signup");
+    let options: Record<string, unknown> = {};
+    vi.stubGlobal("turnstile", {
+      render: (_element: HTMLElement, value: Record<string, unknown>) => { options = value; return "signup-widget"; },
+      remove: vi.fn(),
+    });
+    const fetchMock = vi.fn(async (path: string, _init?: RequestInit) => path === "/console/auth/methods"
+      ? json({ password: true, signup: true, turnstile_site_key: "test-site-key" })
+      : json({ ok: true }, 201));
+    vi.stubGlobal("fetch", fetchMock);
+    const onSignedIn = vi.fn();
+    render(<SignIn onSignedIn={onSignedIn} />);
+
+    fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "ada@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
+    const button = screen.getByRole<HTMLButtonElement>("button", { name: "Create account" });
+    expect(button.disabled).toBe(false);
+    fireEvent.click(button);
+    expect(screen.getByText("Still checking verification. Wait a second and try again.")).toBeTruthy();
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(["/console/auth/methods"]);
+
+    await waitFor(() => expect(options.action).toBe("signup"));
+    act(() => (options.callback as (token: string) => void)("test-token"));
+    fireEvent.click(button);
+    await waitFor(() => expect(onSignedIn).toHaveBeenCalledTimes(1));
+    const signup = fetchMock.mock.calls.find(([path]) => path === "/console/auth/signup");
+    expect(JSON.parse(String(signup?.[1]?.body)).turnstileToken).toBe("test-token");
   });
 });
 
