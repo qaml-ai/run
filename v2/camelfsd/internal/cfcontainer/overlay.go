@@ -266,12 +266,8 @@ func (s *MountSession) ovScanLocked() (items []ovItem, scanStart time.Time, err 
 			if rel == "." {
 				return nil
 			}
-			if rel == ".git" || strings.HasPrefix(rel, ".git/") {
-				if d.IsDir() {
-					return fs.SkipDir
-				}
-				return nil
-			}
+			// The workspace's own .git is collected like any directory: v2 has no disk image to keep it on, so a
+			// path left out here is gone at the next boot (git init at /workspace came back as "not a git repository").
 			info, err := d.Info()
 			if err != nil {
 				if isTransientUpperErr(err) {

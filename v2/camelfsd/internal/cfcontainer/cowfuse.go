@@ -459,7 +459,28 @@ func NewCowFuseServerWithConfig(manifest []TreeEntry, fetcher BlobFetcher, upper
 			}
 		}
 	}
+	s.addGitRepoDirsLocked(sorted)
 	return s, nil
+}
+
+// addGitRepoDirsLocked gives every git repository in the tree (a .git directory with a HEAD file) its refs and
+// objects directories. A checkpoint stores files, not empty directories, and git refuses a .git without both
+// ("not a git repository"): a fresh `git init`, or a repository whose refs `git gc` packed, would otherwise come
+// back unusable. The directories are only in the lower view, so they are never collected unless something is written
+// in them; a path the tree already has (even as a file) is left as it is.
+func (s *CowFuseServer) addGitRepoDirsLocked(entries []TreeEntry) {
+	for _, e := range entries {
+		clean := strings.Trim(path.Clean(e.Path), "/")
+		if path.Base(clean) != "HEAD" || path.Base(path.Dir(clean)) != ".git" || normalizeEntryMode(e)&S_IFMT != S_IFREG {
+			continue
+		}
+		gitDir := path.Dir(clean)
+		for _, sub := range []string{"refs", "objects"} {
+			if s.lookupPathLocked(gitDir+"/"+sub) == nil {
+				s.ensureDirPathLocked(gitDir + "/" + sub)
+			}
+		}
+	}
 }
 
 // MountSession manages an active FUSE (or RO FUSE + kernel overlayfs) mount.
@@ -877,7 +898,7 @@ func (s *CowFuseServer) CollectDeltaChunk(opts CollectOptions) (*CollectResult, 
 	for _, c := range cands {
 		p := c.path
 		clean := strings.Trim(path.Clean(p), "/")
-		if clean == "" || clean == "." || clean == ".git" || strings.HasPrefix(clean, ".git/") {
+		if clean == "" || clean == "." {
 			continue
 		}
 		if budget.skip(p) {

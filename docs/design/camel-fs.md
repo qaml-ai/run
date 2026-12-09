@@ -121,6 +121,7 @@ that mounts it applies the delta from the nearest ancestor that has a root, insi
 **What the tree contains: the ignore policy.** The tree holds the workspace's tracked files: regular files, their
 exec bit, and symlinks, as git's trees do. It excludes a lineage-level ignore list, by default `.git/` and the
 lineage's `.camelfsignore` (the same syntax as `.gitignore`; typical: `node_modules/`, `target/`, build outputs).
+(v2, which has no disk image, keeps `.git/` in the tree: `v2/docs/CAMELFS_CONTRACT.md`, workspace deltas.)
 Ignored paths exist on the image (the root) and survive across sleeps, wakes and forks on hosts; they are not
 versions, not searched, not exported, and are lost when a version has to be rebuilt from its tree alone. uid/gid,
 mtimes, xattrs, device nodes and empty directories are likewise image-only. The image is the whole disk; the tree is

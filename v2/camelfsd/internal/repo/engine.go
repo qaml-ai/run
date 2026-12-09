@@ -1448,12 +1448,6 @@ func ScanDirFiles(workspaceDir string) (map[string]MaterializedFile, error) {
 		if rel == "." {
 			return nil
 		}
-		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
 		if !d.Type().IsRegular() {
 			return nil
 		}
