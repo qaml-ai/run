@@ -618,7 +618,7 @@ export function opsListApiKeys(t: Tenant, actor: string, reason: string) {
       last_used_at: number | null; account_id: string | null; created_by_account_id: string | null }>(
       `SELECT id, name, prefix, scopes_json, created_at, last_used_at, account_id, created_by_account_id FROM api_keys ORDER BY created_at DESC`,
     ).toArray().map((r) => ({
-      id: r.id, name: r.name, prefix: r.prefix, scopes: JSON.parse(r.scopes_json) as string[], createdAt: r.created_at,
+      id: r.id, name: r.name, prefix: r.prefix, scopes: parseScopes(r.scopes_json), createdAt: r.created_at,
       lastUsedAt: r.last_used_at, accountId: r.account_id, createdByAccountId: r.created_by_account_id,
       // Console sign-in and team-member keys belong to their sessions; operators revoke only plain API keys.
       revocable: isOpsRevocable(r),
@@ -626,6 +626,15 @@ export function opsListApiKeys(t: Tenant, actor: string, reason: string) {
     recordOpsAuditSync(t, [{ action: "api_keys_listed", field: "api_keys", oldValue: null, newValue: rows.length }], actor, reason);
     return rows;
   });
+}
+
+function parseScopes(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 function isOpsRevocable(r: { name: string; account_id: string | null }): boolean {

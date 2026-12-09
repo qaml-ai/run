@@ -120,7 +120,8 @@ test("operator credential management: Access door only, audited, never returns s
   assert.equal((await ops(`${base}/api-keys`, { method: "POST", body: { name: "console-session", reason: "r" } })).status, 400);
   const minted = await ops(`${base}/api-keys`, { method: "POST", body: { name: "camelai-production", reason: "scheduled rotation" } });
   assert.equal(minted.status, 201, await minted.clone().text());
-  const mintedBody = await minted.json() as { token: string; apiKey: { id: string; scopes: string[] } };
+  const mintedBody = await minted.json() as { token: string; apiKey: { id: string; name: string; scopes: string[] } };
+  assert.equal(mintedBody.apiKey.name, "ops:camelai-production", "the tenant sees an operator issued it");
   assert.ok(mintedBody.token.startsWith(`cr_live_${tenant.tenantId}.`));
   assert.deepEqual(mintedBody.apiKey.scopes, ["*"]);
   const asNew = await worker.fetch("https://ops-credentials.test/v2/me", { headers: { Authorization: `Bearer ${mintedBody.token}` } });

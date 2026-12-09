@@ -107,8 +107,9 @@ export function registerOpsTenantCredentialRoutes(app: Hono<{ Bindings: Env }>):
   });
 
   /**
-   * Mints a full-access API key for the tenant. Body: `{ "name": "...", "reason": "..." }`. The key is in this
-   * response only; it is not stored anywhere it can be read back.
+   * Mints a full-access API key for the tenant (for a first-party operator tenant's rotation). Body:
+   * `{ "name": "...", "reason": "..." }`; it is stored as `ops:<name>` so the tenant sees an operator issued it. The key
+   * is in this response only; it is not stored anywhere it can be read back.
    */
   app.post(`${base}/api-keys`, async (c) => {
     const viewer = requireAccessDoor(c);
@@ -119,7 +120,8 @@ export function registerOpsTenantCredentialRoutes(app: Hono<{ Bindings: Env }>):
     if (isConsoleSignInKeyName(name)) throw new ApiError(400, "invalid_request", "That name is reserved for console sign-in keys");
     const { tenantId, tenant } = await requireTenant(c);
     const minted = await mintTenantApiKey(tenantId);
-    const created = await tenant.opsCreateApiKey({ id: minted.id, name, prefix: minted.prefix, keyHash: minted.keyHash }, viewer, reason);
+    // The stored name says an operator issued the key, so the tenant's own token list shows it as one.
+    const created = await tenant.opsCreateApiKey({ id: minted.id, name: `ops:${name}`, prefix: minted.prefix, keyHash: minted.keyHash }, viewer, reason);
     logWrite("ops_api_key_minted", { tenantId, keyId: created.id, operator: viewer });
     return c.json({
       ok: true, tenantId,
