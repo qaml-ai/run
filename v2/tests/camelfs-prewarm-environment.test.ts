@@ -110,8 +110,12 @@ describe("prewarm with an environment still building", () => {
         throw Object.assign(new Error("failed"), { code: "environment_failed" });
       },
     };
-    prewarmVm(t as never, { id: "agt_x", builtins: ["bash"] } as never, "upsert");
+    prewarmVm(t as never, { id: "agt_x", builtins: ["bash"] } as never, "run");
     await pending;
     assert.deepEqual(waits, [ENVIRONMENT_COMMAND_WAIT_MS]);
+    pending = null;
+    prewarmVm(t as never, { id: "agt_x", builtins: ["bash"], vmPrewarm: "always" } as never, "upsert");
+    await pending;
+    assert.deepEqual(waits, [ENVIRONMENT_COMMAND_WAIT_MS, ENVIRONMENT_COMMAND_WAIT_MS]);
   });
 });

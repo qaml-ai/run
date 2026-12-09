@@ -13,6 +13,7 @@ import type { SandboxEnvironment } from "./lib/sandbox-env.ts";
 import type { RunVerification, RunVerifySpec } from "./lib/run-verify.ts";
 import type { DelegateRoster } from "./lib/delegate-roster.ts";
 import type { VmSize } from "./lib/vm-size.ts";
+import type { VmPrewarmMode } from "./lib/vm-prewarm.ts";
 import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import type { CamelfsObjectIndexDO } from "./camelfs/object-index.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
@@ -569,6 +570,17 @@ export interface AgentConfig {
    */
   vmIdleTimeoutS?: number;
   /**
+   * Workspace VM prewarm policy (`sandbox.prewarm` on the API, lib/vm-prewarm.ts): `"auto"` (default when absent),
+   * `"always"`, or `"never"`.
+   */
+  vmPrewarm?: VmPrewarmMode;
+  /**
+   * Set on delegated/swarm child agents created by `delegate` / `spawn_agent` (`pi/extensions.ts`) and
+   * `wf.run` / `wf.map` / `/v2/swarms` (`swarm/child-runner.ts`): marks the agent as a swarm child so `"auto"`
+   * prewarm skips speculative VM boots. Internal (never set from public PUT).
+   */
+  parentAgentId?: string;
+  /**
    * `environment_variable` vault credentials of the facades (`lib/egress-secrets.ts`): each is a placeholder in the
    * sandbox's environment, replaced by the egress gateway on requests to the credential's allowed hosts. Set only by
    * the facades (never the public `/v2` input); no secret.
@@ -619,11 +631,15 @@ export interface AgentUpsertInput {
   /** `{ readOnly?: boolean, readOnlyPaths?: string[], sessionDir?: boolean, memoryDir?: boolean }`; `null` makes the workspace writable again. */
   workspace?: WorkspaceAccess | null;
   /**
-   * `{ packages?, setup?, env?, files?, instanceType?, idleTimeoutSeconds? }`: the environment, the VM's instance type
-   * (lib/vm-size.ts) and its idle window (lib/vm-idle.ts), replaced together; `null` returns to the bare image at the
-   * default instance type and idle window.
+   * `{ packages?, setup?, env?, files?, instanceType?, idleTimeoutSeconds?, prewarm? }`: the environment, the VM's
+   * instance type (lib/vm-size.ts), idle window (lib/vm-idle.ts), and prewarm policy (lib/vm-prewarm.ts), replaced
+   * together; `null` returns to the bare image at the default instance type, idle window, and prewarm mode (`"auto"`).
    */
-  sandbox?: (SandboxEnvironment & { instanceType?: VmSize | null; idleTimeoutSeconds?: number | null }) | null;
+  sandbox?: (SandboxEnvironment & {
+    instanceType?: VmSize | null;
+    idleTimeoutSeconds?: number | null;
+    prewarm?: VmPrewarmMode | null;
+  }) | null;
   /** See `AgentConfig.delegateRoster`; `null` clears it. */
   delegateRoster?: DelegateRoster | null;
   /** Concurrency and delegation settings (`{ maxParallel?: number }`); `null` returns to defaults. */
@@ -875,6 +891,8 @@ export interface StartRunHints {
   prefetchedBilling?: import("./starter-credit.ts").PlatformBilling;
   /** `runId` was admitted by `TenantDO.authorizeAndPrepareRun` (abuse controls); the agent does not admit it again. */
   runAdmitted?: boolean;
+  /** Busy agent count reported by `TenantDO.acquireSlot` at run admission (used by `"auto"` VM prewarm burst gating). */
+  activeBusyAgents?: number;
 }
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";

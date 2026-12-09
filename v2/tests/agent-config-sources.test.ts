@@ -39,6 +39,7 @@ describe("resolveAgentPolicy", () => {
       sandbox: { packages: { pip: ["requests"] } },
       instanceType: null,
       vmIdleTimeoutS: null,
+      vmPrewarm: null,
     });
     assert.deepEqual(resolveAgentPolicy(NO_SIZES, LIMITED, { network: null }, { workspace: null, builtinTools: null }), {
       builtinTools: null,
@@ -49,32 +50,42 @@ describe("resolveAgentPolicy", () => {
     assert.deepEqual(resolveAgentPolicy(NO_SIZES, null, {}, {}), {});
     assert.throws(() => resolveAgentPolicy(NO_SIZES, { network: "everything" as never }), /network/);
   });
-  it("splits sandbox.instanceType from the environment; the default is stored as none", () => {
-    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-3" } }), { sandbox: null, instanceType: "standard-3", vmIdleTimeoutS: null });
+  it("splits sandbox.instanceType, idleTimeoutSeconds, and prewarm from the environment; defaults are stored as none", () => {
+    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-3" } }), { sandbox: null, instanceType: "standard-3", vmIdleTimeoutS: null, vmPrewarm: null });
     assert.deepEqual(
       resolveAgentPolicy(SIZES, { sandbox: { packages: { pip: ["requests"] }, instanceType: "standard-1" } }),
-      { sandbox: { packages: { pip: ["requests"] } }, instanceType: "standard-1", vmIdleTimeoutS: null },
+      { sandbox: { packages: { pip: ["requests"] } }, instanceType: "standard-1", vmIdleTimeoutS: null, vmPrewarm: null },
     );
-    // A later layer's sandbox replaces both: naming no instance type is the default.
-    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-4" } }, { sandbox: { packages: { npm: ["tsx"] } } }), {
+    // A later layer's sandbox replaces all sandbox fields: omitting one returns it to the default.
+    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-4", prewarm: "never" } }, { sandbox: { packages: { npm: ["tsx"] } } }), {
       sandbox: { packages: { npm: ["tsx"] } },
       instanceType: null,
       vmIdleTimeoutS: null,
+      vmPrewarm: null,
     });
     // standard-2 is the default (stored as none); standard-1, the cheaper option, is a size of its own.
-    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-2" } }), { sandbox: null, instanceType: null, vmIdleTimeoutS: null });
-    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-1" } }), { sandbox: null, instanceType: "standard-1", vmIdleTimeoutS: null });
+    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-2" } }), { sandbox: null, instanceType: null, vmIdleTimeoutS: null, vmPrewarm: null });
+    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-1" } }), { sandbox: null, instanceType: "standard-1", vmIdleTimeoutS: null, vmPrewarm: null });
     assert.throws(() => resolveAgentPolicy(SIZES, { sandbox: { instanceType: "large" as never } }), /instanceType/);
     // sandbox.idleTimeoutSeconds is split out too, and checked against the bound for the agent's size (lib/vm-idle.ts).
     assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-4", idleTimeoutSeconds: 300 } }), {
       sandbox: null,
       instanceType: "standard-4",
       vmIdleTimeoutS: 300,
+      vmPrewarm: null,
     });
-    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { idleTimeoutSeconds: 540 } }), { sandbox: null, instanceType: null, vmIdleTimeoutS: 540 });
+    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { idleTimeoutSeconds: 540 } }), { sandbox: null, instanceType: null, vmIdleTimeoutS: 540, vmPrewarm: null });
     assert.throws(() => resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-4", idleTimeoutSeconds: 400 } }), /60 to 318 at standard-4/);
+    // sandbox.prewarm is split out and validated ("auto" | "always" | "never" | null).
+    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { prewarm: "never" } }), { sandbox: null, instanceType: null, vmIdleTimeoutS: null, vmPrewarm: "never" });
+    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { prewarm: "always" } }), { sandbox: null, instanceType: null, vmIdleTimeoutS: null, vmPrewarm: "always" });
+    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { prewarm: "auto" } }), { sandbox: null, instanceType: null, vmIdleTimeoutS: null, vmPrewarm: "auto" });
+    assert.throws(
+      () => resolveAgentPolicy(SIZES, { sandbox: { prewarm: "eager" as never } }),
+      (err: unknown) => (err as { status?: number; code?: string }).status === 400 && (err as { code?: string }).code === "invalid_prewarm_mode",
+    );
     // Without sizes the default is still accepted; another size is a named 501, never the default instead.
-    assert.deepEqual(resolveAgentPolicy(NO_SIZES, { sandbox: { instanceType: "standard-2" } }), { sandbox: null, instanceType: null, vmIdleTimeoutS: null });
+    assert.deepEqual(resolveAgentPolicy(NO_SIZES, { sandbox: { instanceType: "standard-2" } }), { sandbox: null, instanceType: null, vmIdleTimeoutS: null, vmPrewarm: null });
     assert.throws(
       () => resolveAgentPolicy(NO_SIZES, { sandbox: { instanceType: "standard-1" } }),
       (err: unknown) => (err as { status?: number; code?: string }).status === 501 && (err as { code?: string }).code === "instance_type_unsupported",

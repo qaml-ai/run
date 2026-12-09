@@ -601,11 +601,13 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     }
 
     let slotAcquired = false;
+    let activeBusyAgents: number | undefined;
     let sealedProviderRow: SealedProviderRow | null = null;
 
     if (params.preacquireRunId) {
-      acquireSlotSync(t, profile, params.preacquireRunId, agentId);
+      const slot = acquireSlotSync(t, profile, params.preacquireRunId, agentId);
       slotAcquired = true;
+      activeBusyAgents = slot.active;
       const lookup = getProviderLookupCandidates(t.env, concrete, keyScope);
       if (!lookup.isMock) {
         sealedProviderRow = findSealedProviderRow(t, lookup.candidates, keyScope);
@@ -625,6 +627,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       definitionSlug,
       defCfg,
       slotAcquired,
+      activeBusyAgents,
       sealedProviderRow,
       concrete,
     };
@@ -665,6 +668,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     // Opened for the AgentDO it is copied into, which seals it again.
     definitionConfig: txResult.defCfg && await openConfigHeaders(t.env, profile.id, txResult.defCfg),
     slotAcquired: txResult.slotAcquired,
+    ...(txResult.activeBusyAgents !== undefined ? { activeBusyAgents: txResult.activeBusyAgents } : {}),
     prefetchedProvider,
   };
 }
@@ -776,11 +780,13 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
     runAdmitted = true;
   }
   let slotAcquired = false;
+  let activeBusyAgents: number | undefined;
   if (params.preacquireRunId) {
-    acquireSlotSync(t, profile, params.preacquireRunId, agentId);
+    const slot = acquireSlotSync(t, profile, params.preacquireRunId, agentId);
     if (runAdmitted && auth.kind === "agent") recordFirstApiKeyRun(t, "agent_token");
     else if (runAdmitted && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
     slotAcquired = true;
+    activeBusyAgents = slot.active;
   }
 
   const wantProvider = params.includeProviderCredentials ?? Boolean(params.preacquireRunId);
@@ -798,6 +804,7 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
       starterCreditUsd: settings.starterCreditUsd, monthSpendUsd: t.getMonthSpendUsd(),
     } } : {}),
     slotAcquired,
+    ...(activeBusyAgents !== undefined ? { activeBusyAgents } : {}),
     prefetchedProvider,
     ...(runAdmitted ? { runAdmitted: true as const } : {}),
   };

@@ -70,6 +70,7 @@ import { fetchMcpWithRedirects, type McpCredentialsDropped } from "../lib/mcp-re
 import { computeRepoDiff } from "../lib/repo-diff.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
 import { openToolHeaders } from "../lib/tool-header-seal.ts";
+import { normalizeVmPrewarm } from "../lib/vm-prewarm.ts";
 import { splitAuthorization, vaultOAuthRefOf, VaultOAuthProvider } from "../compat/vault-oauth.ts";
 import { mcpUrlKey } from "../compat/vaults.ts";
 import {
@@ -2499,6 +2500,14 @@ export function createCamelRunDelegateExtension(
     const browser = (defCfg?.browser ?? undefined) || config.browser;
     const search = (defCfg?.search ?? undefined) || config.search;
 
+    const defPrewarm =
+      defCfg?.sandbox && typeof defCfg.sandbox === "object" && !Array.isArray(defCfg.sandbox) && "prewarm" in defCfg.sandbox
+        ? normalizeVmPrewarm((defCfg.sandbox as Record<string, unknown>).prewarm)
+        : undefined;
+    // Delegated children skip speculative prewarm in "auto" mode via `parentAgentId` unless their own definition
+    // explicitly sets `sandbox.prewarm`; a parent's explicit `"never"` is inherited when the definition sets none.
+    const childVmPrewarm = defPrewarm !== undefined ? defPrewarm : config.vmPrewarm === "never" ? "never" : null;
+
     const childAgent = await upsertChildAgent(env, tenantStub, existingTarget?.id ?? null, {
       tenantId: config.tenantId,
       key: childKey,
@@ -2518,6 +2527,8 @@ export function createCamelRunDelegateExtension(
       instanceType: config.instanceType ?? null,
       // A child's VM idles as long as its parent's does.
       vmIdleTimeoutS: config.vmIdleTimeoutS ?? null,
+      vmPrewarm: childVmPrewarm,
+      parentAgentId: config.id,
       egressSecrets: config.egressSecrets?.length ? config.egressSecrets : null,
       skills: defCfg?.skills ?? config.skills,
       compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,

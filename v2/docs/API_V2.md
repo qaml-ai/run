@@ -514,6 +514,19 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     without it returns to the default), is reported on the upsert response and `GET /v2/agents/:idOrKey` only when set,
     and is not part of the VM's policy: a longer window applies to a running VM at the agent's next command, a shorter
     one at its next VM. Delegated children idle as long as their parent.
+  - `sandbox.prewarm` controls when a `bash`-enabled agent boots its workspace VM ahead of its first command:
+    `"auto"` (the default when absent), `"always"`, or `"never"` (`400 invalid_prewarm_mode` for any other value).
+    - `"auto"` skips speculative `upsert` prewarms, skips speculative run-start prewarms for delegated and workflow/swarm
+      child workers (`delegate`, `spawn_agent`, `wf.run`, `wf.map`, `/v2/swarms`) and during concurrent tenant fan-outs
+      (> 3 active busy agents on the tenant) or after 2 consecutive unused prewarms, keeps run-start prewarm for
+      single/low-concurrency interactive agents (overlapping boot with the first model call), and starts booting
+      immediately when a model stream emits a `bash` tool call (`toolcall_start`).
+    - `"always"` prewarms eagerly on `upsert`, `run`, and streamed `bash` tool calls (still gated by
+      `CAMELFS_PREWARM !== "off"` and whether the `bash` tool is enabled in `builtins` and `builtinTools`).
+    - `"never"` disables all prewarm (`upsert`, `run`, and streamed `toolcall`); the VM boots only when a command runs.
+    It is replaced with the rest of `sandbox`, is reported on the upsert response and `GET /v2/agents/:idOrKey` only
+    when explicitly set, and is not part of the VM's policy. Delegated children use `"auto"` (which skips speculative
+    prewarm for children) unless their definition explicitly sets `sandbox.prewarm` or the parent sets `"never"`.
   - `sandbox.layout: { paths: { "<abs path>": { source: "workspace" | "env" | "tmp", path? } }, workdir? }` gives every
     command of the sandbox absolute directories, as a Docker image has them (`/app`, `/logs`, `/opt/venv`): the agent's
     `bash`, workflow `wf.bash` steps, setup commands, `sandbox.services` (started after the layout is made, so a service may use `/app` as its `cwd`) and a run's `verify` all see them, as uid 1000 (owned by it, so

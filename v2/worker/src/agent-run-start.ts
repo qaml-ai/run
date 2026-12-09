@@ -45,6 +45,7 @@ export interface PreparedRun {
   billing?: StartRunHints["prefetchedBilling"];
   defaultModel?: string;
   slotAcquired?: boolean;
+  activeBusyAgents?: number;
   prefetchedProvider?: StartRunHints["prefetchedProvider"];
   runAdmitted?: boolean;
 }
@@ -90,6 +91,7 @@ async function prepareCredsRun(
   return {
     agentId: entry.id,
     slotAcquired: true,
+    activeBusyAgents: lease.active,
     balanceUsd: lease.balanceUsd,
     defaultModel: lease.defaultModel,
   };
@@ -134,6 +136,7 @@ export async function startPreparedRun(
       prefetchedProvider: prep.prefetchedProvider,
       prefetchedBilling: prep.billing,
       prefetchedBalanceUsd: prep.balanceUsd,
+      ...(prep.activeBusyAgents !== undefined ? { activeBusyAgents: prep.activeBusyAgents } : {}),
       ...(prep.runAdmitted && preacquireRunId ? { runAdmitted: true } : {}),
     });
   } catch (err) {

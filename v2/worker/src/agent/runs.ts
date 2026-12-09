@@ -834,6 +834,7 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
           defaultModel: slot.defaultModel,
           prefetchedBalanceUsd: slot.balanceUsd,
           prefetchedProvider: slot.prefetchedProvider ?? hints?.prefetchedProvider,
+          activeBusyAgents: slot.active,
         };
         slotAcquired = true;
       } catch (error) {

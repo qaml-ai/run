@@ -257,6 +257,9 @@ export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
     getOutputSchema: () => getOrRehydrateActiveTracker(t)?.outputSchema ?? null,
     blockedImages: getBlockedImagesStore(t),
     onImagesOmitted: (reasons) => warnImagesOmitted(t, reasons),
+    onToolCallStart: (toolName) => {
+      if (toolName === "bash") t.prewarmVm(t.host.getConfig(), "toolcall");
+    },
   });
   t.currentModelId = cfg.model;
   t.modelsNeedRefresh = false;

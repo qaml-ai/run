@@ -49,6 +49,7 @@ import { registerHistoryStoreRoutes } from "./history-store-routes.ts";
 import { registerMemoryStoreRoutes } from "./memory-store-routes.ts";
 import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
 import { normalizeVmIdleTimeout } from "./lib/vm-idle.ts";
+import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
@@ -859,6 +860,10 @@ app.put("/v2/definitions/:slug", tenantRoute("*", { allowAdmin: true }, async (c
   normalizeField("compactOnIdle", normalizeCompactOnIdleConfig);
   normalizeField("verify", normalizeRunVerify);
   normalizeField("delegate", normalizeDelegateConfig);
+  if (config.sandbox !== undefined && config.sandbox !== null && typeof config.sandbox === "object" && !Array.isArray(config.sandbox)) {
+    const rawPrewarm = (config.sandbox as Record<string, unknown>).prewarm;
+    if (rawPrewarm !== undefined) normalizeVmPrewarm(rawPrewarm);
+  }
   const tenant = getTenantStub(c.env, auth.tenantId);
   const restored = await restoreDefinitionForWrite(tenant, slug, config, c.req.query("secretsFrom"));
   const saved = createOnly
@@ -1427,14 +1432,20 @@ export async function upsertKeyedAgent(
     input.workspace = normalizeWorkspaceAccess(input.workspace);
   }
   if (input.sandbox !== undefined) {
-    // `sandbox` is the environment, the VM's instance type and its idle window, set together (lib/agent-policy.ts
-    // splits them).
+    // `sandbox` is the environment, the VM's instance type, its idle window, and its prewarm mode, set together
+    // (lib/agent-policy.ts splits them).
     const split = splitSandboxInput(input.sandbox);
     const environment = normalizeSandboxEnvironment(split.environment);
     const instanceType = normalizeInstanceType(split.instanceType, env);
     const idleTimeoutSeconds = normalizeVmIdleTimeout(split.idleTimeoutSeconds, effectiveVmSize(instanceType, env));
-    input.sandbox = environment || instanceType || idleTimeoutSeconds
-      ? { ...environment, ...(instanceType ? { instanceType } : {}), ...(idleTimeoutSeconds ? { idleTimeoutSeconds } : {}) }
+    const prewarm = split.prewarm;
+    input.sandbox = environment || instanceType || idleTimeoutSeconds || prewarm
+      ? {
+          ...environment,
+          ...(instanceType ? { instanceType } : {}),
+          ...(idleTimeoutSeconds ? { idleTimeoutSeconds } : {}),
+          ...(prewarm ? { prewarm } : {}),
+        }
       : null;
     if (sandboxBuildSpec(environment) && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
@@ -1720,6 +1731,7 @@ export async function upsertKeyedAgent(
               prefetchedProvider: prep.prefetchedProvider,
               prefetchedBilling: prep.billing,
               prefetchedBalanceUsd: prep.balanceUsd,
+              ...(prep.activeBusyAgents !== undefined ? { activeBusyAgents: prep.activeBusyAgents } : {}),
             },
           }
         : undefined,
@@ -1780,6 +1792,8 @@ export async function upsertKeyedAgent(
         instanceType: effectiveVmSize(initResult.config.instanceType, env),
         // Only when the agent set it: the default depends on the account (lib/vm-idle.ts).
         ...(initResult.config.vmIdleTimeoutS ? { idleTimeoutSeconds: initResult.config.vmIdleTimeoutS } : {}),
+        // Only when explicitly set: absent defaults to `"auto"` (lib/vm-prewarm.ts).
+        ...(initResult.config.vmPrewarm ? { prewarm: initResult.config.vmPrewarm } : {}),
       },
       ...(sandboxStatus ? { sandboxStatus } : {}),
       ...(initResult.run ? { run: redactRunRecord(initResult.run) } : {}),
@@ -1822,16 +1836,17 @@ app.get("/v2/agents/:idOrKey", agentRoute("read", async (c, { stub, defaultModel
   const sandboxStatus = buildSpec
     ? (await sandboxEnvironmentStatus(c.env, state.tenantId, buildSpec, state.network).catch(() => null)) ?? { state: "pending" }
     : undefined;
-  const { instanceType, vmIdleTimeoutS, ...rest } = state;
+  const { instanceType, vmIdleTimeoutS, vmPrewarm, ...rest } = state;
   return c.json(redactAgentConfigFields({
     ...rest,
     model: followsDefault ? "camelrun/default" : state.model,
-    // The environment and the instance type the agent's VMs start at (the default when it names none), and the idle
-    // window it set (absent: the deployment's default for the account, lib/vm-idle.ts).
+    // The environment and the instance type the agent's VMs start at (the default when it names none), plus the idle
+    // window and prewarm mode when explicitly set (lib/vm-idle.ts, lib/vm-prewarm.ts).
     sandbox: {
       ...(state.sandbox ?? {}),
       instanceType: effectiveVmSize(instanceType, c.env),
       ...(vmIdleTimeoutS ? { idleTimeoutSeconds: vmIdleTimeoutS } : {}),
+      ...(vmPrewarm ? { prewarm: vmPrewarm } : {}),
     },
     ...(sandboxStatus ? { sandboxStatus } : {}),
   }));

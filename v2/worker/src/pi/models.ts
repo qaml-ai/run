@@ -911,6 +911,8 @@ export interface BlockedImagesStore {
 interface RequestImageStorage {
   /** Called with the reasons when a request leaves images out (the model sees "[image omitted: ...]"). */
   onImagesOmitted?: (reasons: string[]) => void;
+  /** Called once per tool name as soon as a model stream begins emitting a tool call (for lazy VM boot overlap). */
+  onToolCallStart?: (toolName: string) => void;
   tenantId: string;
   mediaBucket: Env["MEDIA_BUCKET"];
   blockedImages?: BlockedImagesStore;
@@ -1298,6 +1300,7 @@ export function wrapStreamsWithOverrides(
             },
           } as typeof attemptOptions;
           try {
+            const seenToolCalls = new Set<string>();
             const adapted = await adapt(
               attemptModel, context, observedOptions,
               attempt === 0 ? undefined : new Set(included),
@@ -1315,6 +1318,27 @@ export function wrapStreamsWithOverrides(
                 done = ev;
                 finalMsg = ev.message;
                 break;
+              }
+              if (
+                ev.type === "toolcall_start" || ev.type === "toolcall_delta" || ev.type === "toolcall_end"
+              ) {
+                if (imageStorage.onToolCallStart) {
+                  const toolName =
+                    ev.type === "toolcall_end"
+                      ? ev.toolCall?.name
+                      : (() => {
+                          const block = ev.partial?.content?.[ev.contentIndex];
+                          return block && block.type === "toolCall" ? block.name : undefined;
+                        })();
+                  if (toolName && !seenToolCalls.has(toolName)) {
+                    seenToolCalls.add(toolName);
+                    try {
+                      imageStorage.onToolCallStart(toolName);
+                    } catch {
+                      // An observer must never interrupt model streaming.
+                    }
+                  }
+                }
               }
               if (
                 ev.type === "text_delta" || ev.type === "thinking_delta" ||
@@ -1502,6 +1526,8 @@ export function compactReserveTokens(contextWindow: number): number {
 export interface BuildPiModelsOptions {
   /** A request left images out: agent runs record a visible run_warning. */
   onImagesOmitted?: (reasons: string[]) => void;
+  /** Called once per tool name as soon as a model stream starts emitting a tool call. */
+  onToolCallStart?: (toolName: string) => void;
   env: Env;
   tenantId: string;
   keyScope?: string | null;
@@ -1539,6 +1565,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     getBillingMode: options.getBillingMode,
     ...(options.blockedImages ? { blockedImages: options.blockedImages } : {}),
     ...(options.onImagesOmitted ? { onImagesOmitted: options.onImagesOmitted } : {}),
+    ...(options.onToolCallStart ? { onToolCallStart: options.onToolCallStart } : {}),
   };
   const normScope = options.keyScope?.trim() || null;
   const prefetched = options.prefetchedCredentials ?? {};
@@ -1606,6 +1633,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
         extraModelIds: requestedRef?.provider === "mock" ? [requestedRef.modelId] : [],
         getOutputSchema: options.getOutputSchema,
         mockCostPerCallUsd: options.mockCostPerCallUsd,
+        onToolCallStart: options.onToolCallStart,
       }),
     );
   }

@@ -30,6 +30,7 @@ import { readRunOutcome, recordOutcomeEvaluation } from "./run-outcome.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { allowsNoHost, urlHostAllowed } from "../lib/network-policy.ts";
 import { sandboxBuildSpec, sandboxServices } from "../lib/sandbox-env.ts";
+import type { VmPrewarmMode } from "../lib/vm-prewarm.ts";
 import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
 import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordFilesChanged, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolTracker } from "./engine-billing.ts";
 import { prepareHistoryIndex } from "./engine-history.ts";
@@ -252,10 +253,30 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
 const PREWARM_UNUSED_KEY = "camelfs:prewarm_unused";
 /** An agent whose last this-many prewarms went unused gets none until it runs a command again. */
 export const PREWARM_MAX_UNUSED = 2;
+/**
+ * Maximum concurrent busy agents on a tenant for which `"auto"` still speculatively prewarms on run start.
+ * Up to 3 simultaneous interactive agents keep fast first-bash prewarm; larger concurrent fan-outs (swarms)
+ * suppress speculative `"run"` prewarm and rely on streamed `"toolcall"` / lazy exec boot instead.
+ */
+export const PREWARM_MAX_CONCURRENT_AGENTS = 3;
+
+export type PrewarmTrigger = "run" | "upsert" | "toolcall";
+
+export interface PrewarmVmOptions {
+  /** Busy agent count reported by `TenantDO.acquireSlot` when this run was admitted. */
+  activeBusyAgents?: number;
+}
 
 /** `CAMELFS_PREWARM=off` turns workspace prewarms off; unset or `on` leaves them on. */
 export function vmPrewarmEnabled(env: { CAMELFS_PREWARM?: string }): boolean {
   return (env.CAMELFS_PREWARM ?? "on").trim().toLowerCase() !== "off";
+}
+
+/** Whether the agent actually exposes the `bash` tool (not filtered out by `builtinTools`). */
+export function bashToolEnabled(cfg: Pick<AgentConfig, "builtins" | "builtinTools">): boolean {
+  if (!(cfg.builtins ?? []).includes("bash")) return false;
+  if (cfg.builtinTools && !cfg.builtinTools.includes("bash")) return false;
+  return true;
 }
 
 /** How long the agent's VM stays up after a command, as its lineage last answered (AgentDO KV). */
@@ -280,29 +301,56 @@ function vmWarmUntil(t: Engine): number {
 }
 
 /**
- * Whether a prewarm may start now: a bash agent, prewarms on, none in flight, no VM known to be up, and its recent
- * prewarms were used.
+ * Whether a prewarm may start now for `trigger`:
+ * - Requires the `bash` tool enabled (`builtins` and `builtinTools`), `CAMELFS_PREWARM !== "off"`, none in flight,
+ *   and no VM already known to be up.
+ * - `sandbox.prewarm === "never"`: never prewarms (`upsert`, `run`, or `toolcall`).
+ * - `sandbox.prewarm === "always"`: prewarms on every trigger, bypassing child/burst/unused gating.
+ * - `sandbox.prewarm === "auto"` (default):
+ *   - `"toolcall"`: always allowed (the model is actively streaming a `bash` tool call — zero wasted VMs).
+ *   - `"upsert"`: skipped (avoids booting VMs during bulk agent creation / before any run arrives).
+ *   - `"run"`: skipped for delegated children (`parentAgentId`), skipped during concurrent tenant fan-outs
+ *     (`activeBusyAgents > PREWARM_MAX_CONCURRENT_AGENTS`), and skipped once `PREWARM_MAX_UNUSED` speculative
+ *     prewarms in a row went unused.
  */
-export function vmPrewarmAllowed(t: Engine, cfg: AgentConfig): boolean {
-  if (!(cfg.builtins ?? []).includes("bash")) return false;
+export function vmPrewarmAllowed(
+  t: Engine,
+  cfg: AgentConfig,
+  trigger: PrewarmTrigger = "run",
+  opts?: PrewarmVmOptions,
+): boolean {
+  if (!bashToolEnabled(cfg)) return false;
   if (!vmPrewarmEnabled(t.host.env)) return false;
+  const mode: VmPrewarmMode = cfg.vmPrewarm ?? "auto";
+  if (mode === "never") return false;
   if (t.vmPrewarm || Date.now() < vmWarmUntil(t)) return false;
+  if (mode === "always") return true;
+  if (trigger === "toolcall") return true;
+  if (trigger === "upsert") return false;
+  if (cfg.parentAgentId) return false;
+  if (typeof opts?.activeBusyAgents === "number" && opts.activeBusyAgents > PREWARM_MAX_CONCURRENT_AGENTS) {
+    return false;
+  }
   return (t.host.ctx.storage.kv.get<number>(PREWARM_UNUSED_KEY) ?? 0) < PREWARM_MAX_UNUSED;
 }
 
 /**
- * Boots the agent's workspace VM while something else runs (a run's first model call, or the gap after an upsert), so
- * its first bash command finds it running instead of booting it (1-2 s, and 7-8 s on a host without the image). Only for
- * bash agents whose recent prewarms were used (vmPrewarmAllowed): an agent whose last PREWARM_MAX_UNUSED prewarms saw no
- * command gets none until it runs one. A prewarm waits for a pending environment build (as a command would), never
- * boots without VM credits, and its VM stops PREWARM_IDLE_TIMEOUT_S after the boot unless a command runs on it. Fire-and-forget: a failure is
- * logged and the command boots as before.
+ * Boots the agent's workspace VM while something else runs (a run's first model call, a streamed `bash` tool call,
+ * or an `"always"` agent's upsert), so its first bash command finds it running instead of waiting for a cold boot
+ * (1-2 s, and 7-8 s on a host without the image). Gated by `vmPrewarmAllowed`. A prewarm waits for a pending
+ * environment build (as a command would), never boots without VM credits, and its VM stops `PREWARM_IDLE_TIMEOUT_S`
+ * after the boot unless a command runs on it. Fire-and-forget: a failure is logged and the command boots as before.
  *
  * MONEY: booting is not billed VM time (VM time is billed per command); an unused prewarm is the platform's cost, about
  * $0.0005 (standard-2: 30 s of memory and disk, plus the boot's CPU).
  */
-export function prewarmVm(t: Engine, cfg: AgentConfig, trigger: "run" | "upsert"): void {
-  if (!vmPrewarmAllowed(t, cfg)) return;
+export function prewarmVm(
+  t: Engine,
+  cfg: AgentConfig,
+  trigger: PrewarmTrigger,
+  opts?: PrewarmVmOptions,
+): void {
+  if (!vmPrewarmAllowed(t, cfg, trigger, opts)) return;
   const kv = t.host.ctx.storage.kv;
   const startedAt = Date.now();
   const work = (async () => {
@@ -324,12 +372,15 @@ export function prewarmVm(t: Engine, cfg: AgentConfig, trigger: "run" | "upsert"
     // A new agent's repository is recorded while its VM boots on its lineage's empty workspace: the boot waits only
     // for the lineage, the first command's commit for the repository.
     provisionRepoEarly(t, cfg);
-    const opts = executionEnvOptions(t);
-    const done = await prewarmCamelFsVm(opts, environment);
+    const execOpts = executionEnvOptions(t);
+    const done = await prewarmCamelFsVm(execOpts, environment);
     markVmWarm(t, prewarmIdleTimeoutS(t.host.env));
     if (!done.reused) t.prewarmBootSource = vmBootSourceOf({ reused: false }, environment);
-    // A VM booted for nothing yet; a command resets the count (onVmExecStart), which then runs after this.
-    if (!done.reused) kv.put(PREWARM_UNUSED_KEY, (kv.get<number>(PREWARM_UNUSED_KEY) ?? 0) + 1);
+    // Speculative prewarms count as unused until a command resets the counter (onVmExecStart); `"toolcall"` prewarms
+    // only fire when a `bash` tool call is actively streaming.
+    if (!done.reused && trigger !== "toolcall") {
+      kv.put(PREWARM_UNUSED_KEY, (kv.get<number>(PREWARM_UNUSED_KEY) ?? 0) + 1);
+    }
     console.log(JSON.stringify({ event: "camelfs_vm_prewarm", agentId: cfg.id, trigger, ...done, ...(envWaitMs >= 50 ? { envWaitMs } : {}), totalMs: Date.now() - startedAt }));
   })()
     .catch((err: unknown) => {

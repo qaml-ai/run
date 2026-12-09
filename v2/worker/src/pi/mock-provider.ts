@@ -493,6 +493,7 @@ function streamMockAssistantMessage(
   signal?: AbortSignal,
   delayMs = 0,
   thinkMs = 0,
+  onToolCallStart?: (toolName: string) => void,
 ) {
   const stream = createAssistantMessageEventStream();
   const begin = (fn: () => void | Promise<void>) => (delayMs > 0 ? setTimeout(fn, delayMs) : queueMicrotask(() => void fn()));
@@ -531,6 +532,11 @@ function streamMockAssistantMessage(
       } else if (block.type === "toolCall") {
         const callBlock: ToolCall = { type: "toolCall", id: block.id, name: block.name, arguments: {} };
         partial.content = [...partial.content, callBlock];
+        try {
+          onToolCallStart?.(block.name);
+        } catch {
+          // Observer must never break streaming.
+        }
         stream.push({ type: "toolcall_start", contentIndex: i, partial: { ...partial } });
         const json = JSON.stringify(block.arguments);
         callBlock.arguments = block.arguments;
@@ -551,6 +557,7 @@ export function createMockProvider(options?: {
   extraModelIds?: string[];
   getOutputSchema?: () => Record<string, unknown> | null | undefined;
   mockCostPerCallUsd?: number;
+  onToolCallStart?: (toolName: string) => void;
 }) {
   const modelIds = new Set(["default", "echo", "fast", "strong", ...(options?.extraModelIds ?? [])]);
   const models: Model<Api>[] = [...modelIds].map((id) => ({
@@ -597,6 +604,7 @@ export function createMockProvider(options?: {
       streamOpts?.signal,
       mockTagMs(context, /\[DELAY:(\d+)\]/, 10_000),
       mockTagMs(context, /\[THINK:(\d+)\]/, 5_000),
+      options?.onToolCallStart,
     );
   };
 
