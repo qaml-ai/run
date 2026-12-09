@@ -667,7 +667,7 @@ export function createWorkflowExecutionController(
   };
 
   // Mutable budget controller adapter passed into `executeSwarmChild` so children get a 2x cap,
-  // slot backoff stops when budget is hit, and 2x runaway immediately aborts all parallel siblings.
+  // new launches stop when budget is hit, and 2x runaway immediately aborts all parallel siblings.
   let innerBudget: SwarmBudgetController | undefined =
     budgetUsd !== undefined && budgetUsd > 0
       ? createSwarmBudgetController(budgetUsd, {

@@ -68,8 +68,9 @@ child runs instead of starting duplicate runs or re-forking repositories.
   so parallel children using `bash` or file writes never hit `409 ref_leased`. Pass `branch: "inherit"` (or
   `"shared"`) to share the parent branch or `fork: true` / `forkRepo: true` for a full forked repository. Pure-LLM
   workers without a repo create zero lineages and boot zero VMs.
-- **Busy-agent backpressure:** If the tenant hits its busy-agents concurrency limit, `wf.run` waits and retries slot
-  acquisition with jittered backoff instead of failing the workflow with `429`.
+- **Durable admission queueing:** If the tenant hits its busy-agents concurrency limit, `wf.run` starts child runs with
+  `admission: "queue"` so over-limit children wait durably in the tenant's FIFO admission queue instead of failing with
+  `429`, and are cancelled cleanly with zero leaked slots if the workflow is stopped.
 
 ## Results, lifecycle, and budget pause
 

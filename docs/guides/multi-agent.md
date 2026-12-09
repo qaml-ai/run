@@ -73,7 +73,7 @@ not a child.
 
 For large fan-outs without writing a workflow script, use the native `/v2/swarms` batch API or equip a leader agent
 with `builtins: ["swarm"]`. Both sit directly on the same core fan-out engine (`executeSwarmChild`) as `wf.run`/`wf.map`
-(per-child branches, minimal default `builtins: []` for ephemeral workers, busy-agent concurrency backoff, real-spend
+(per-child branches, minimal default `builtins: []` for ephemeral workers, durable `admission: "queue"` queueing, real-spend
 budget accounting, and durable SQLite/Alarm orchestration).
 
 ### Batch API (`/v2/swarms`)
