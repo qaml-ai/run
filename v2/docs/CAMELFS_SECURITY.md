@@ -187,7 +187,13 @@ invalid `X-GitHub-Api-Version` in its 400 body), so substituting there would han
 2026-12-09; before, every header was substituted).
 Vault credentials are never substituted inside an encoding. A deleted resource, or one without a token, fails a
 request that carries its placeholder (502, not sent). The `github:` mark in the VM's egress key keeps code from before
-it from booting or confirming such a VM. Residual: whoever controls the sandbox can use the token against GitHub (its
+it from booting or confirming such a VM.
+The session's first repository with a token (`ghEnv` on its binding, chosen at session create) also has its
+placeholder in `GH_TOKEN` and `GITHUB_TOKEN`, for `gh` and curl. It is the same placeholder, substituted under the
+same rules (Authorization only, the two hosts only). A vault binding with either name keeps it: the alias is applied
+below the VM request's `env` and the bindings. `ghEnv` is marked in the egress key (`github+gh:`), and session create
+checks that the agent object stored exactly the bindings it was given (503 `sandbox_policy_unconfirmed` otherwise),
+so code that drops the flag cannot run such a session. Residual: whoever controls the sandbox can use the token against GitHub (its
 purpose; scope it, e.g. a fine-grained token on one repository).
 
 ## Root users (always-on for Cloudflare sandboxes)

@@ -17,7 +17,11 @@
  *   an opaque placeholder in `CMA_GITHUB_TOKEN_<resource>` (lib/egress-secrets.ts, `kind: "github"`); the clone's
  *   credential helper (in its `.git/config`, which names the variable, not the value) gives git that placeholder, and
  *   the egress gateway puts the current token in its place only on HTTPS requests to github.com and api.github.com,
- *   in the `Authorization` header (also inside Basic; GitHub reflects other headers in responses). Anywhere else the placeholder goes out as it is.
+ *   in the `Authorization` header (also inside Basic; GitHub reflects other headers in responses). Anywhere else
+ *   the placeholder goes out as it is.
+ * - The first repository with a token (in `resources` order) also has its placeholder in `GH_TOKEN` and `GITHUB_TOKEN`, so
+ *   `gh pr create`, curl and SDKs reach api.github.com with it (a vault credential named either keeps its own value).
+ *   Each clone gets a default commit identity (`DEFAULT_COMMIT_NAME`/`_EMAIL`, local config) when none is set.
  * - Rotation (`POST /v1/sessions/{id}/resources/{resource_id}` with `authorization_token`) re-seals the token; the
  *   gateway reads it on each request, so the next git request uses the new token, in the same VM.
  */
@@ -70,6 +74,8 @@ export interface GitHubMount {
   unreachable?: string;
   /** The `unreachable` error was logged (once per session). */
   unreachableLogged?: boolean;
+  /** Its binding is the session's `ghEnv` one (GH_TOKEN/GITHUB_TOKEN), chosen at session create and never moved. */
+  ghEnv?: boolean;
 }
 
 /**
@@ -159,10 +165,14 @@ export function githubEnvName(resourceId: string): string {
   return `${GITHUB_TOKEN_ENV_PREFIX}${resourceId.replace(/^sesrsc_/, "")}`;
 }
 
-/** A new resource's binding: a fresh placeholder for its variable. */
-export function githubBinding(resourceId: string): EgressSecretBinding {
-  return { name: githubEnvName(resourceId), placeholder: newEgressPlaceholder(), facade: "cma", credentialId: resourceId, kind: "github" };
+/** A new resource's binding: a fresh placeholder for its variable (`ghEnv`: also in GH_TOKEN and GITHUB_TOKEN). */
+export function githubBinding(resourceId: string, ghEnv = false): EgressSecretBinding {
+  return { name: githubEnvName(resourceId), placeholder: newEgressPlaceholder(), facade: "cma", credentialId: resourceId, kind: "github", ...(ghEnv ? { ghEnv: true as const } : {}) };
 }
+
+/** The commit identity a clone gets when none is configured (the agent or user can set their own). */
+export const DEFAULT_COMMIT_NAME = "camelRun Agent";
+export const DEFAULT_COMMIT_EMAIL = "agent@users.noreply.run.camelai.com";
 
 /** The resource as Managed Agents shows it (never the token). */
 export function githubResourceObject(id: string, input: GitHubResourceInput, now: string): Json {
@@ -234,6 +244,10 @@ export function cloneScript(m: GitHubMount): string {
     `cd "$dest" || exit ${EXIT_CLONE}`,
     // Later fetches and pushes: only this helper, for github.com.
     `git config --local credential.helper '' && git config --local credential.https://github.com.helper "$helper" || exit ${EXIT_CLONE}`,
+    // A plain `git commit` works: a default identity in the clone only, when none is configured anywhere.
+    // (Local config beats --global: to change it later, set it in the clone, with -c, or GIT_AUTHOR_*/GIT_COMMITTER_*.)
+    `[ -n "$(git config user.name | tr -d '[:space:]')" ] || git config --local user.name ${shq(DEFAULT_COMMIT_NAME)} || exit ${EXIT_CLONE}`,
+    `[ -n "$(git config user.email | tr -d '[:space:]')" ] || git config --local user.email ${shq(DEFAULT_COMMIT_EMAIL)} || exit ${EXIT_CLONE}`,
   ];
   if (m.checkout?.type === "commit") {
     const sha = shq(m.checkout.sha);
@@ -305,7 +319,10 @@ export function githubNote(mounts: GitHubMount[]): string {
     return `- ${m.url} at ${m.mountPath}${at}`;
   });
   return [
-    "GitHub repositories cloned into this session (git clones: commit, fetch and push with git; github.com credentials are configured in each clone):",
+    `GitHub repositories cloned into this session (git clones: commit, fetch and push with git; github.com credentials are configured in each clone${
+      mounts.some((m) => m.ghEnv) ? "; gh and the GitHub API are authenticated through GH_TOKEN, so `gh pr create` works" : ""
+    }):`,
     ...lines,
+    "Each clone has a default commit identity in its local config when none was configured; to commit as someone else, run `git config user.name …` and `git config user.email …` inside the clone (not --global, which the local value overrides).",
   ].join("\n");
 }

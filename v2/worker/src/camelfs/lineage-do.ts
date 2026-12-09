@@ -34,7 +34,7 @@ import { reportEnvironmentRestoreFailed } from "./environments.ts";
 import { parseDeltaChunk, type ContainerDeltaResponse, type SkippedFile } from "./delta-wire.ts";
 import { startHedged } from "./boot-retry.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "../lib/network-policy.ts";
-import { egressSecretsShellEnv, normalizeEgressSecrets, vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
+import { egressSecretsShellEnv, githubTokenAliasEnv, normalizeEgressSecrets, vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { sandboxServicesKey, type SandboxService } from "../lib/sandbox-env.ts";
 import { effectiveVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
@@ -3124,7 +3124,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         // Under limited egress (and behind the gateway of vault variables) every HTTPS connection is re-signed by the
         // platform CA; point the CA bundles at it. Vault variables hold their placeholders, never a secret.
         env: network || egressSecrets
-          ? { ...(req.env ?? {}), ...egressSecretsShellEnv(egressSecrets), ...LIMITED_EGRESS_SHELL_ENV }
+          ? { ...githubTokenAliasEnv(egressSecrets), ...(req.env ?? {}), ...egressSecretsShellEnv(egressSecrets), ...LIMITED_EGRESS_SHELL_ENV }
           : (req.env ?? {}),
         ...(access.readOnly ? { readOnly: true } : {}),
         ...(access.readOnlyPaths?.length ? { readOnlyPaths: access.readOnlyPaths } : {}),
