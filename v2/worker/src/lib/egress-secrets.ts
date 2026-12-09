@@ -271,6 +271,15 @@ function normalizeGitHelper(raw: unknown, field: string): { username: string; ho
  * The bindings' part of a VM's policy key: "" for none. Names and placeholders only (neither is secret); a `github`
  * binding is marked, so code that does not know the kind (and would drop it) never matches.
  */
+/**
+ * True for the error code from before native credentials gives a `v2` binding (an AgentDO or CamelfsLineageDO not yet
+ * on this code): the caller answers a retryable 503, never runs without the binding.
+ */
+export function isPreNativeBindingRejection(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return /facade must be cma or oai\b/.test(message) && !/cma, oai or v2/.test(message);
+}
+
 export function egressSecretsKey(bindings: readonly EgressSecretBinding[] | null | undefined): string {
   if (!bindings?.length) return "";
   return `secrets:${[...bindings].map(bindingKeyPart).sort().join(",")}`;
@@ -599,6 +608,15 @@ function placeholdersIn(bytes: Uint8Array): Set<string> {
   return found;
 }
 
+/** The query string's raw parameter values (after the first `=` of each `&` part), joined by `&`. */
+function queryParamValues(search: string): string {
+  if (!search.startsWith("?")) return "";
+  return search.slice(1).split("&").map((part) => {
+    const eq = part.indexOf("=");
+    return eq === -1 ? "" : part.slice(eq + 1);
+  }).join("&");
+}
+
 /** Substitutes into the query string's parameter values only (never a name, never the path), re-encoding the secret. */
 function substituteQuery(search: string, placeholder: string, secret: string): string {
   if (!search.startsWith("?")) return search;
@@ -638,7 +656,9 @@ export async function substituteEgressRequest(
     for (const [k, v] of request.headers) if (headerHolds(k, v, b)) return true;
     return false;
   });
-  const inQuery = url.search.includes(EGRESS_PLACEHOLDER_PREFIX) ? bindings.filter((b) => url.search.includes(b.placeholder)) : [];
+  // Parameter values only, as `substituteQuery` substitutes: a placeholder in a name or the path is never resolved.
+  const queryValues = url.search.includes(EGRESS_PLACEHOLDER_PREFIX) ? queryParamValues(url.search) : "";
+  const inQuery = queryValues ? bindings.filter((b) => queryValues.includes(b.placeholder)) : [];
   const hasBody = request.body !== null;
   // A body up to the buffer limit is read here (with or without a Content-Length); a larger one streams.
   const read = hasBody ? await readUpTo(request.body!, EGRESS_BODY_BUFFER_MAX) : null;
@@ -730,8 +750,8 @@ export async function substituteEgressRequest(
         const secret = latin1(await secretFor(b, s));
         if (secret === null) throw new EgressSubstitutionError(b, "its value has characters Basic credentials cannot carry");
         const encoded = btoa(basic.decoded.replaceAll(b.placeholder, secret));
-        // An echo of the Authorization header returns exactly this.
-        masks.add(encoded);
+        // An echo of the Authorization header returns exactly this (or URL-encoded, in a redirect or a form).
+        for (const form of secretMaskForms(encoded)) masks.add(form);
         value = `${basic.scheme}${basic.space}${encoded}`;
         used(b, "basic", "injected");
       }

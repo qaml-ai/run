@@ -14,8 +14,9 @@
  *   refused with a 502 rather than passed on unmasked.
  * - Streaming: only the tail of a chunk that is the start of a masked form is held back (usually nothing), so a
  *   server-sent event stream keeps flowing. `X-Camelrun-Egress-Masked: 1` is set when masking fired in the headers or
- *   in a body small enough to be scanned before the headers go (known length up to 8 MiB); a streamed body masks the
- *   same way but cannot change headers already sent.
+ *   in a body small enough to be scanned before the headers go (a known length up to 8 MiB; an unknown one, as chunked
+ *   and compressed responses have, up to 256 KiB that arrives within 2 s); an event or NDJSON stream, or a longer
+ *   body, masks the same way but cannot change headers already sent.
  *
  * Masking is defence in depth. The boundary is the credential's allowed hosts: a secret stored upstream and read back
  * later by a request with no substitution (a write, then a GET) is not masked.
@@ -27,19 +28,35 @@ export const EGRESS_MASKED_HEADER = "X-Camelrun-Egress-Masked";
 export const MIN_MASK_CHARS = 8;
 /** A body with a known length up to this is masked before its headers go (so the masked header is exact). */
 export const MASK_BUFFER_MAX = 8 * 1024 * 1024;
+/** A body of unknown length (chunked, HTTP/2, compressed) is buffered up to this, for up to this long, then streams. */
+export const UNKNOWN_LENGTH_BUFFER_MAX = 256 * 1024;
+export const UNKNOWN_LENGTH_BUFFER_MS = 2000;
+/** Bodies that are streams by nature: never buffered, so each event goes on as it comes. */
+const STREAMING_TYPES = /^\s*(text\/event-stream|application\/(x-)?ndjson|application\/jsonl|application\/x-jsonlines)\b/i;
 
 const encoder = new TextEncoder();
 const MARKER_BYTES = encoder.encode(EGRESS_MASK_MARKER);
 
-/** The forms of `secret` a response may echo: as it is, URL-encoded and JSON-escaped (deduplicated). */
+/**
+ * The forms of `secret` a response may echo (deduplicated): as it is; URL-encoded (upper- and lowercase hex, and the
+ * form encoding with `+` for a space); JSON-escaped (as JavaScript does it, and as Go does it, with `<`, `>`, `&`
+ * as `\u003c`, `\u003e`, `\u0026`).
+ */
 export function secretMaskForms(secret: string): string[] {
   const forms = new Set<string>([secret]);
   try {
-    forms.add(encodeURIComponent(secret));
+    const encoded = encodeURIComponent(secret);
+    forms.add(encoded);
+    forms.add(encoded.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()));
+    const form = new URLSearchParams({ v: secret }).toString().slice(2);
+    forms.add(form);
+    forms.add(form.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()));
   } catch {
     // A lone surrogate cannot be URL-encoded; the raw form is still masked.
   }
-  forms.add(JSON.stringify(secret).slice(1, -1));
+  const json = JSON.stringify(secret).slice(1, -1);
+  forms.add(json);
+  forms.add(json.replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026"));
   return [...forms];
 }
 
@@ -107,6 +124,17 @@ export class ByteMasker {
     const buf = this.held.length ? concat([this.held, chunk]) : chunk;
     const out: Uint8Array[] = [];
     let cursor = 0;
+    // Before the last chunk, a match is final only when no pattern could still start at or before it and run past
+    // the end of what has arrived (that one may be longer, or leftmost, once the next chunk comes): the output is the
+    // same as for the whole body at once, wherever the chunks split.
+    const pendingFrom = (from: number): number => {
+      if (last) return buf.length;
+      for (let j = Math.max(from, buf.length - (this.maxLen - 1)); j < buf.length; j++) {
+        const n = buf.length - j;
+        if (this.patterns.some((p) => p.length > n && startsWith(buf, j, p, n))) return j;
+      }
+      return buf.length;
+    };
     for (;;) {
       let best = -1;
       let bestLen = 0;
@@ -118,22 +146,13 @@ export class ByteMasker {
           bestLen = p.length;
         }
       }
-      if (best === -1) break;
+      if (best === -1 || pendingFrom(cursor) <= best) break;
       out.push(buf.subarray(cursor, best), MARKER_BYTES);
       cursor = best + bestLen;
       this.fired = true;
     }
-    let keepFrom = buf.length;
-    if (!last) {
-      // The longest tail that could still become a match.
-      for (let j = Math.max(cursor, buf.length - (this.maxLen - 1)); j < buf.length; j++) {
-        const n = buf.length - j;
-        if (this.patterns.some((p) => p.length > n && startsWith(buf, j, p, n))) {
-          keepFrom = j;
-          break;
-        }
-      }
-    }
+    // The longest tail that could still become a match is held for the next chunk.
+    const keepFrom = pendingFrom(cursor);
     out.push(buf.subarray(cursor, keepFrom));
     this.held = buf.slice(keepFrom);
     return concat(out);
@@ -207,15 +226,36 @@ export async function maskEgressResponse(res: Response, masks: Iterable<string>)
   headers.delete("content-encoding");
   const masker = new ByteMasker(patterns);
   const length = Number(res.headers.get("content-length") ?? NaN);
-  const streaming = /^text\/event-stream/i.test(res.headers.get("content-type") ?? "");
+  const streaming = STREAMING_TYPES.test(res.headers.get("content-type") ?? "");
   const reader = res.body.getReader();
   const firstParts: Uint8Array[] = [];
-  let done = false;
-  if (!streaming && Number.isFinite(length) && length <= MASK_BUFFER_MAX) {
-    // Read up to the cap (a decoded body can be larger than its Content-Length): masked whole when it fits.
+  /** A read still in flight when buffering stopped: the stream below takes it first. */
+  let inFlight: Promise<ReadableStreamReadResult<Uint8Array>> | null = null;
+  if (!streaming && (!Number.isFinite(length) || length <= MASK_BUFFER_MAX)) {
+    // Masked whole when it fits, so the masked header is exact. A known length reads up to the cap (a decoded body can
+    // be larger than its Content-Length); an unknown one (chunked, HTTP/2, compressed) up to UNKNOWN_LENGTH_BUFFER_MAX
+    // and for at most UNKNOWN_LENGTH_BUFFER_MS, so a slow stream of another type still flows.
+    const known = Number.isFinite(length);
+    const cap = known ? MASK_BUFFER_MAX : UNKNOWN_LENGTH_BUFFER_MAX;
+    const deadline = known ? null : Date.now() + UNKNOWN_LENGTH_BUFFER_MS;
     let size = 0;
-    while (size <= MASK_BUFFER_MAX) {
-      const r = await reader.read();
+    let done = false;
+    while (size <= cap) {
+      const read = reader.read();
+      let r: ReadableStreamReadResult<Uint8Array> | "timeout";
+      if (deadline === null) {
+        r = await read;
+      } else {
+        const left = deadline - Date.now();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        r = left <= 0 ? "timeout" : await Promise.race([read, new Promise<"timeout">((res) => { timer = setTimeout(() => res("timeout"), left); })]);
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      if (r === "timeout") {
+        inFlight = read;
+        read.catch(() => {}); // Its error reaches the stream's pull, not an unhandled rejection.
+        break;
+      }
       if (r.done) {
         done = true;
         break;
@@ -239,7 +279,8 @@ export async function maskEgressResponse(res: Response, masks: Iterable<string>)
     },
     async pull(controller) {
       try {
-        const r = await reader.read();
+        const r = await (inFlight ?? reader.read());
+        inFlight = null;
         if (r.done) {
           const out = masker.push(new Uint8Array(0), true);
           if (out.length) controller.enqueue(out);

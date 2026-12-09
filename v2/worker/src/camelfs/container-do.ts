@@ -307,9 +307,22 @@ export class CamelfsEgressGateway extends WorkerEntrypoint<Env, EgressProps> {
     } catch (err) {
       // A streamed body stops at a placeholder whose credential is gone (EgressSubstitutionError): not sent whole.
       if (err instanceof Error && err.name === "EgressSubstitutionError") return egressSubstitutionFailed(err.message);
-      throw err;
+      // Anything else (DNS, TLS, a reset, a timeout) can carry the substituted URL, its query holding a secret: never
+      // rethrown, logged or returned. The host and the error's class only.
+      const host = new URL(request.url).hostname;
+      const kind = err instanceof Error ? err.name.replace(/[^A-Za-z0-9_]/g, "").slice(0, 40) || "Error" : "unknown";
+      console.error({ message: "egress fetch failed", host, error: kind });
+      return egressFetchFailed(host);
     }
   }
+}
+
+/** The sandbox's answer when an upstream of a substituted request could not be reached: the host only. */
+export function egressFetchFailed(host: string): Response {
+  return new Response(`camelRun could not reach ${host} for this request (the connection failed). Nothing else is known.\n`, {
+    status: 502,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Camelrun-Egress": "upstream_failed" },
+  });
 }
 
 /** Where a limited-network container's interception CA is installed, world-readable, for the tenant's runtimes. */
