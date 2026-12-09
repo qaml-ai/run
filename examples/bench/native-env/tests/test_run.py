@@ -170,6 +170,13 @@ class TestBuildVersusRuntime(unittest.TestCase):
         self.assertEqual(B.system_writes("ln -s /usr/lib/*/libnss_wrapper.so /opt/libnss_wrapper.so"), ["/opt/libnss_wrapper.so"])
         self.assertEqual(B.system_writes("ln -s /opt/venv/bin/python /opt/venv/bin/python3"), [])
 
+    def test_file_output_right_under_opt_is_a_system_write(self):
+        self.assertEqual(B.system_writes("gcc -O2 -o /opt/verifier-legacy-score /tests/p.c -lm && chmod 0700 /opt/verifier-legacy-score"),
+                         ["/opt/verifier-legacy-score"])
+        self.assertEqual(B.system_writes("echo x > /opt/marker"), ["/opt/marker"])
+        # outputs inside an /opt directory stay layout writes
+        self.assertEqual(B.system_writes("gcc -o /opt/tools/bin/x x.c && curl -o /opt/dl/f.tgz u"), [])
+
     def test_pip_target_variable_is_a_system_write(self):
         self.assertEqual(B.system_writes('uv pip install --target "$verifier_site" --no-deps -r r.txt'), ["$verifier_site"])
         self.assertEqual(B.system_writes("uv pip install -r r.txt"), [])

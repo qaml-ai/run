@@ -381,6 +381,9 @@ def system_writes(cmd: str) -> list[str]:
     `chown`/`sed -i` name. Cleanups (`rm -rf /root/.cache/uv`) do not count: they have nothing to do at build."""
     out = [m.group(1) for m in re.finditer(rf"""(?:\d?>>?|\btee(?:\s+-a)?|\s-o|\s-C|--prefix[= ])\s*['"]?({SYS_TREE})""", cmd)]
     # `uv pip install --target "$site"` (retro-console-soc: the system python's site directory)
+    # a file made right under /opt (`gcc ... -o /opt/verifier-legacy-score`, `> /opt/x`): /opt is the VM root's, and a
+    # layout path there would be a directory (risk-scorer-replay: "ld: cannot open output file ...: Is a directory")
+    out += [m.group(1) for m in re.finditer(r"""(?:\d?>>?|\btee(?:\s+-a)?|\s-o)\s*['"]?(/opt/[A-Za-z0-9_.+-]+)(?=$|[\s;&|'"`)])""", cmd)]
     out += ["$" + m.group(1) for m in re.finditer(r"""\bpip\s+install\b[^;&|]*--target[= ]\s*['"]?\$\{?(\w+)""", cmd)]
     out += [m.group(1) for m in re.finditer(rf"""\bopen\(\s*\\?['"]({SYS_TREE})\\?['"]\s*,\s*\\?['"][wax]""", cmd)]   # python -c "open('/etc/x', 'w')"
     for seg in re.split(r"&&|\|\||;|\||\n|\$\(|`", cmd):
