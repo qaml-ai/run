@@ -372,25 +372,32 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
     );
   });
 
-  it("refuses workspace.rootUsers on agent and definition upserts when CAMELFS_ROOT_USERS is off", async () => {
-    const { apiKey, repo } = await setup("ro-root-users-gated");
+  it("accepts deprecated workspace.rootUsers on agent and definition upserts without any gate", async () => {
+    const { apiKey, camel, repo } = await setup("ro-root-users-compat");
     const headers = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
-    const agentRes = await fetch(`${workerUrl}/v2/agents/ru-gated`, {
+    const agentRes = await fetch(`${workerUrl}/v2/agents/ru-compat`, {
       method: "PUT",
       headers,
       body: JSON.stringify({ model: "mock/default", repoId: repo.repoId, workspace: { rootUsers: true } }),
     });
     const agentBody = (await agentRes.json()) as { error?: { code?: string } };
-    assert.equal(agentRes.status, 403, JSON.stringify(agentBody));
-    assert.equal(agentBody.error?.code, "workspace_root_users_not_enabled");
+    assert.equal(agentRes.status, 201, JSON.stringify(agentBody));
+    const agent = await camel.agents.get("ru-compat");
+    assert.equal(agent.summary.workspace, undefined, "deprecated rootUsers is accepted and ignored");
 
-    const defRes = await fetch(`${workerUrl}/v2/definitions/ru-def-gated`, {
+    const defRes = await fetch(`${workerUrl}/v2/definitions/ru-def-compat`, {
       method: "PUT",
       headers,
       body: JSON.stringify({ model: "mock/default", workspace: { rootUsers: true } }),
     });
     const defBody = (await defRes.json()) as { error?: { code?: string } };
-    assert.equal(defRes.status, 403, JSON.stringify(defBody));
-    assert.equal(defBody.error?.code, "workspace_root_users_not_enabled");
+    assert.equal(defRes.status, 200, JSON.stringify(defBody));
+
+    const badRes = await fetch(`${workerUrl}/v2/agents/ru-bad-type`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ model: "mock/default", repoId: repo.repoId, workspace: { rootUsers: "yes" } }),
+    });
+    assert.equal(badRes.status, 400);
   });
 });

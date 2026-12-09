@@ -39,8 +39,6 @@
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-2",
     "CAMELFS_VM_SIZES": "on",
-    "CAMELFS_ROOT_USERS": "on",
-    "CAMELFS_ROOT_USERS_TENANTS": "tnt_85454e09bf96e81e",
     "DEFAULT_MODEL": "azure/gpt-6-luna",
     "VOICE_PUBLIC_URL": "https://run.camelai.com",
     "BROWSER_DEFAULT_ENGINE": "kitesurf"

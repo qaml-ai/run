@@ -1,8 +1,8 @@
 package main
 
-// Root users (workspace.rootUsers): tenant commands run as root of their own user namespace, with uids and gids
-// 0-65535, in a root filesystem of their own. Opt-in per VM. The threat model is in v2/docs/CAMELFS_SECURITY.md
-// ("Root users").
+// Root users (root-in-userns): tenant commands in every dedicated Cloudflare container run as root of their own user
+// namespace, with uids and gids 0-65535, in a root filesystem of their own. The threat model is in
+// v2/docs/CAMELFS_SECURITY.md ("Root users").
 //
 // The mapping (inside -> kernel id):
 //

@@ -49,7 +49,8 @@ func dedicatedDaemon(dataDir string) *daemonServer {
 
 func mountRootUsers(t *testing.T, d *daemonServer, vm string, tree []any) *vmSession {
 	t.Helper()
-	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": vm, "tree": tree, "rootUsers": true})
+	// Dedicated containers always run in root-in-userns mode even when /mount omits rootUsers.
+	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": vm, "tree": tree})
 	requireRootUsers(t, code, out)
 	if acc, _ := out["access"].(map[string]any); acc["rootUsers"] != true {
 		t.Fatalf("mount response does not confirm rootUsers: %v", out)
@@ -372,37 +373,35 @@ su postgres -c "psql -h /run/postgresql -tAc 'select 6*7'"`)
 	}
 }
 
-// Cold start (mount) and per-command overhead, plain VM against root users. Not a pass/fail check: it logs.
+// Cold start (mount) and per-command overhead for root-in-userns mode. Not a pass/fail check: it logs.
 func TestRootUsersOverhead(t *testing.T) {
 	if os.Getenv("CAMELFS_ROOT_USERS_BENCH") != "1" {
 		t.Skip("set CAMELFS_ROOT_USERS_BENCH=1")
 	}
 	requireRootFuse(t)
 	const rounds, cmds = 5, 50
-	for _, root := range []bool{false, true} {
-		var mountMs, firstMs, cmdMs []float64
-		for i := 0; i < rounds; i++ {
-			d := dedicatedDaemon(tenantReachableRoot(t))
-			vm := fmt.Sprintf("vm_bench_%v_%d", root, i)
-			start := time.Now()
-			code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": vm, "tree": []any{}, "rootUsers": root})
-			if code != http.StatusOK {
-				t.Fatalf("mount: %d %v", code, out)
-			}
-			mountMs = append(mountMs, float64(time.Since(start).Microseconds())/1000)
-			sess, _ := d.getSession(vm)
-			start = time.Now()
-			mustRun(t, sess, "true")
-			firstMs = append(firstMs, float64(time.Since(start).Microseconds())/1000)
-			start = time.Now()
-			for j := 0; j < cmds; j++ {
-				mustRun(t, sess, "ls / >/dev/null; id -u >/dev/null")
-			}
-			cmdMs = append(cmdMs, float64(time.Since(start).Microseconds())/1000/cmds)
-			daemonCall(t, d.handleUnmount, "/unmount", map[string]any{"vmId": vm})
+	var mountMs, firstMs, cmdMs []float64
+	for i := 0; i < rounds; i++ {
+		d := dedicatedDaemon(tenantReachableRoot(t))
+		vm := fmt.Sprintf("vm_bench_%d", i)
+		start := time.Now()
+		code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": vm, "tree": []any{}})
+		if code != http.StatusOK {
+			t.Fatalf("mount: %d %v", code, out)
 		}
-		t.Logf("rootUsers=%v mount ms %v | first command (shell start) ms %v | per command ms %v", root, median(mountMs), median(firstMs), median(cmdMs))
+		mountMs = append(mountMs, float64(time.Since(start).Microseconds())/1000)
+		sess, _ := d.getSession(vm)
+		start = time.Now()
+		mustRun(t, sess, "true")
+		firstMs = append(firstMs, float64(time.Since(start).Microseconds())/1000)
+		start = time.Now()
+		for j := 0; j < cmds; j++ {
+			mustRun(t, sess, "ls / >/dev/null; id -u >/dev/null")
+		}
+		cmdMs = append(cmdMs, float64(time.Since(start).Microseconds())/1000/cmds)
+		daemonCall(t, d.handleUnmount, "/unmount", map[string]any{"vmId": vm})
 	}
+	t.Logf("rootUsers=true mount ms %v | first command (shell start) ms %v | per command ms %v", median(mountMs), median(firstMs), median(cmdMs))
 }
 
 func median(v []float64) string {
@@ -410,12 +409,34 @@ func median(v []float64) string {
 	return fmt.Sprintf("p50 %.1f (min %.1f max %.1f)", v[len(v)/2], v[0], v[len(v)-1])
 }
 
+// A dedicated container ignores rootUsers:false (and absent rootUsers) and always mounts in root-in-userns mode,
+// echoing access.rootUsers:true.
+func TestRootUsersAlwaysOnInDedicatedContainer(t *testing.T) {
+	requireRootFuse(t)
+	d := dedicatedDaemon(tenantReachableRoot(t))
+	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": "vm_root_default", "tree": []any{}, "rootUsers": false})
+	requireRootUsers(t, code, out)
+	defer daemonCall(t, d.handleUnmount, "/unmount", map[string]any{"vmId": "vm_root_default"})
+	if acc, _ := out["access"].(map[string]any); acc["rootUsers"] != true {
+		t.Fatalf("dedicated container must echo access.rootUsers:true even when rootUsers:false is sent: %v", out)
+	}
+	// A retry with rootUsers:true returns the same live session.
+	code, out = daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": "vm_root_default", "tree": []any{}, "rootUsers": true})
+	if code != http.StatusOK {
+		t.Fatalf("retry with rootUsers:true: %d %v", code, out)
+	}
+	sess, _ := d.getSession("vm_root_default")
+	if got := mustRun(t, sess, "id -u"); got != "0" {
+		t.Errorf("dedicated container shell uid: %q, want 0", got)
+	}
+}
+
 // A read-only workspace stays read-only for the namespace's root: the daemon's read-only mount is locked in the
 // tenant's mount namespace, so it can be neither remounted writable nor unmounted to uncover the layers.
 func TestRootUsersReadOnlyWorkspace(t *testing.T) {
 	requireRootFuse(t)
 	d := dedicatedDaemon(tenantReachableRoot(t))
-	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": "vm_root_users_ro", "tree": []any{}, "rootUsers": true, "readOnly": true})
+	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": "vm_root_users_ro", "tree": []any{}, "readOnly": true})
 	requireRootUsers(t, code, out)
 	defer daemonCall(t, d.handleUnmount, "/unmount", map[string]any{"vmId": "vm_root_users_ro"})
 	sess, _ := d.getSession("vm_root_users_ro")
@@ -517,7 +538,7 @@ func TestRootUsersServices(t *testing.T) {
 	requireRootFuse(t)
 	d := dedicatedDaemon(tenantReachableRoot(t))
 	const vm = "vm_root_users_svc"
-	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": vm, "tree": []any{}, "rootUsers": true, "servicesKey": "s1",
+	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": vm, "tree": []any{}, "servicesKey": "s1",
 		"services": []any{map[string]any{"name": "db",
 			"command": "useradd -u 10005 svcuser; id -u > /tmp/svc-ready; exec su svcuser -c 'echo started; exec sleep 1000'",
 			"ready":   map[string]any{"command": "test -s /tmp/svc-ready", "timeoutS": 20}}}})

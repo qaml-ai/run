@@ -33,6 +33,11 @@ export interface SandboxPolicyKeys {
    * echoes none, so it can never boot a VM without the services it was asked for.
    */
   servicesKey?: string;
+  /**
+   * When true, the hop must confirm root-in-userns mode (`access.rootUsers: true`, required on every Cloudflare
+   * container mount). Older container images that omit it fail closed with `503 sandbox_policy_unconfirmed`.
+   */
+  rootUsers?: boolean;
 }
 
 export function sandboxPolicyKeys(
@@ -79,17 +84,18 @@ export function assertSandboxPolicyConfirmed(
   const sizeGot = applied?.sizeKey ?? "";
   const servicesWant = expected.servicesKey ?? "";
   const servicesGot = applied?.servicesKey ?? "";
+  const rootUsersUnconfirmed = expected.rootUsers === true && applied?.rootUsers !== true;
   const missing = (want: string, got: string | undefined) => want !== "" && got === undefined;
   if (missing(expected.networkKey, applied?.networkKey) || missing(expected.accessKey, applied?.accessKey) ||
     missing(envWant, applied?.envKey) || missing(sizeWant, applied?.sizeKey) || net !== expected.networkKey ||
     acc !== expected.accessKey || envGot !== envWant || sizeGot !== sizeWant || missing(servicesWant, applied?.servicesKey) ||
-    servicesGot !== servicesWant) {
+    servicesGot !== servicesWant || rootUsersUnconfirmed) {
     throw new ApiError(
       503,
       "sandbox_policy_unconfirmed",
       `${where} did not confirm the sandbox policy (network '${expected.networkKey || "unrestricted"}', workspace ` +
         `'${expected.accessKey || "writable"}', environment '${envWant || "bare image"}', instance type '${sizeWant || "default"}'` +
-        `${servicesWant ? `, services '${servicesWant}'` : ""}); refused rather than run ` +
+        `${servicesWant ? `, services '${servicesWant}'` : ""}${expected.rootUsers ? ", rootUsers 'true'" : ""}); refused rather than run ` +
         "without it. Retry: a rollout may be in progress",
     );
   }

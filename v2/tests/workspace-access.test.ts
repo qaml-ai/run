@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   accessFromKey,
-  assertRootUsersAllowed,
+  assertRootUsersSupported,
   assertWorkspaceWritable,
   deniedWritePath,
   deniesRemove,
@@ -10,9 +10,9 @@ import {
   hasWorkspacePolicy,
   isRestricted,
   normalizeWorkspaceAccess,
-  rootUsersEnabled,
   workspaceAccessKey,
 } from "../worker/src/lib/workspace-access.ts";
+import { CamelFsClient } from "../worker/src/camelfs.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../worker/src/lib/sandbox-policy.ts";
 import { environmentWorkspace, sessionWorkspace } from "../worker/src/compat/anthropic/workspace.ts";
 import { exactWorkspacePath } from "../worker/src/camelfs/objects.ts";
@@ -81,56 +81,85 @@ describe("read-only workspace policy (unit)", () => {
     assert.notEqual(workspaceAccessKey({ readOnly: true, sessionDir: true }), workspaceAccessKey({ readOnly: true }));
   });
 
-  it("carries rootUsers (opt-in uid range) in the policy and its key, apart from every other flag", () => {
-    assert.deepEqual(normalizeWorkspaceAccess({ rootUsers: true }), { rootUsers: true });
+  it("accepts deprecated workspace.rootUsers for compatibility and ignores it (always-on on Cloudflare)", () => {
+    assert.deepEqual(normalizeWorkspaceAccess({ rootUsers: true }), {});
     assert.deepEqual(normalizeWorkspaceAccess({ rootUsers: false }), {});
+    assert.deepEqual(normalizeWorkspaceAccess({ readOnly: true, rootUsers: true }), { readOnly: true });
+    assert.deepEqual(normalizeWorkspaceAccess({ readOnlyPaths: ["/workspace/ref"], sessionDir: true, memoryDir: true, rootUsers: true }), {
+      readOnlyPaths: ["ref"],
+      sessionDir: true,
+      memoryDir: true,
+    });
     assert.throws(() => normalizeWorkspaceAccess({ rootUsers: "yes" }), (e: { status?: number }) => e.status === 400);
     assert.equal(isRestricted({ rootUsers: true }), false);
-    assert.equal(hasWorkspacePolicy({ rootUsers: true }), true);
-    assert.equal(workspaceAccessKey({ rootUsers: true }), "ru;");
-    for (const a of [{ rootUsers: true }, { readOnly: true, rootUsers: true }, { readOnlyPaths: ["a"], sessionDir: true, memoryDir: true, rootUsers: true }]) {
-      assert.deepEqual(accessFromKey(workspaceAccessKey(a)), a);
-      assert.notEqual(workspaceAccessKey(a), workspaceAccessKey({ ...a, rootUsers: undefined }));
-    }
+    assert.equal(hasWorkspacePolicy({ rootUsers: true }), false);
+    // Everything is root-mode on Cloudflare, so no `ru;` prefix is emitted.
+    assert.equal(workspaceAccessKey({ rootUsers: true }), "");
+    assert.equal(workspaceAccessKey({ readOnly: true, rootUsers: true }), "ro");
+    assert.equal(workspaceAccessKey({ sessionDir: true, memoryDir: true, rootUsers: true }), "sd;md;");
   });
 
-  it("reads a key with an unknown flag prefix as read-only (fail closed across a rollback)", () => {
+  it("reads legacy ru; keys and non-prefixed keys identically, and still fails closed on unknown prefixes", () => {
+    assert.deepEqual(accessFromKey("ru;"), {});
+    assert.deepEqual(accessFromKey("ru;ro"), { readOnly: true });
+    assert.deepEqual(accessFromKey("ru;sd;md;rop:a"), { readOnlyPaths: ["a"], sessionDir: true, memoryDir: true });
+    assert.deepEqual(accessFromKey(""), {});
+    assert.deepEqual(accessFromKey("ro"), { readOnly: true });
+    assert.deepEqual(accessFromKey("sd;ro"), { readOnly: true, sessionDir: true });
+    // Unknown flag prefixes fail closed to read-only (including after a legacy ru; prefix).
     assert.deepEqual(accessFromKey("zz;"), { readOnly: true });
+    assert.deepEqual(accessFromKey("ru;zz;"), { readOnly: true });
     assert.deepEqual(accessFromKey("sd;zz;rop:a"), { readOnly: true });
-    assert.deepEqual(accessFromKey("ru;ro"), { readOnly: true, rootUsers: true });
-    assert.deepEqual(accessFromKey("ru;"), { rootUsers: true });
   });
 
-  it("gates rootUsers behind CAMELFS_ROOT_USERS=on and a tenant allowlist (403 workspace_root_users_not_enabled)", () => {
-    const denied = (e: { status?: number; code?: string }) => e.status === 403 && e.code === "workspace_root_users_not_enabled";
-    const ru = { rootUsers: true };
-    assert.throws(() => assertRootUsersAllowed({}, "tnt_a", ru), denied);
-    assert.throws(() => assertRootUsersAllowed({ CAMELFS_ROOT_USERS: "on" }, "tnt_a", ru), denied);
-    assert.throws(() => assertRootUsersAllowed({ CAMELFS_ROOT_USERS: "off", CAMELFS_ROOT_USERS_TENANTS: "tnt_a" }, "tnt_a", ru), denied);
-    assert.throws(() => assertRootUsersAllowed({ CAMELFS_ROOT_USERS: "on", CAMELFS_ROOT_USERS_TENANTS: "tnt_b, tnt_c" }, "tnt_a", ru), denied);
-    assert.throws(() => assertRootUsersAllowed({ CAMELFS_ROOT_USERS: "on", CAMELFS_ROOT_USERS_TENANTS: "*" }, "tnt_a", ru), denied);
-    assert.throws(() => assertRootUsersAllowed({ CAMELFS_ROOT_USERS: "on", CAMELFS_ROOT_USERS_TENANTS: "tnt_a" }, "", ru), denied);
-    assertRootUsersAllowed({ CAMELFS_ROOT_USERS: "on", CAMELFS_ROOT_USERS_TENANTS: "tnt_b, tnt_a" }, "tnt_a", ru);
-    // Everything else is untouched by the gate.
-    assertRootUsersAllowed({}, "tnt_a", { readOnly: true, sessionDir: true });
-    assertRootUsersAllowed({}, "tnt_a", null);
-    assert.equal(rootUsersEnabled({ CAMELFS_ROOT_USERS: "on", CAMELFS_ROOT_USERS_TENANTS: "tnt_a" }, "tnt_a"), true);
+  it("returns 501 workspace_root_users_unsupported only when rootUsers:true is explicitly requested on a non-Cloudflare backend", async () => {
+    const unsupported = (e: { status?: number; code?: string }) => e.status === 501 && e.code === "workspace_root_users_unsupported";
+    assert.throws(() => assertRootUsersSupported({ rootUsers: true }, false), unsupported);
+    // Default agents (no rootUsers or rootUsers:false) keep working on non-Cloudflare backends.
+    assert.doesNotThrow(() => assertRootUsersSupported(undefined, false));
+    assert.doesNotThrow(() => assertRootUsersSupported(null, false));
+    assert.doesNotThrow(() => assertRootUsersSupported({}, false));
+    assert.doesNotThrow(() => assertRootUsersSupported({ rootUsers: false }, false));
+    assert.doesNotThrow(() => assertRootUsersSupported({ readOnly: true }, false));
+    // Cloudflare backends accept and ignore rootUsers:true without any gate.
+    assert.doesNotThrow(() => assertRootUsersSupported({ rootUsers: true }, true));
+    // CamelFsClient also keeps 501 workspace_root_users_unsupported on non-Cloudflare backends.
+    const httpClient = new CamelFsClient({ CAMELFS_BACKEND: "http", CAMELFS_URL: "http://127.0.0.1:1", CAMELFS_SIGNING_KEY: "k", CAMELFS_DEV_TOKEN: "" }, "tnt_a");
+    await assert.rejects(
+      httpClient.ensureVm({ lineage: "lin_a", ref: "refs/heads/main", holder: "agt_a", access: { rootUsers: true } }),
+      unsupported,
+    );
+    await assert.rejects(
+      httpClient.setHolderAccess("lin_a", "agt_a", { rootUsers: true }),
+      unsupported,
+    );
+    await assert.doesNotReject(httpClient.setHolderAccess("lin_a", "agt_a", undefined));
+    await assert.doesNotReject(httpClient.setHolderAccess("lin_a", "agt_a", {}));
   });
 
-  it("a daemon that does not echo rootUsers is refused with sandbox_policy_unconfirmed", () => {
-    const want = { readOnly: true, rootUsers: true };
-    const expected = sandboxPolicyKeys(null, want);
-    // An older container image ignores rootUsers and echoes only readOnly.
-    const old = { readOnly: true };
+  it("a Cloudflare container daemon that does not echo access.rootUsers:true fails closed with 503 sandbox_policy_unconfirmed", () => {
+    const unconfirmed = (e: { status?: number; code?: string }) => e.status === 503 && e.code === "sandbox_policy_unconfirmed";
+    // Writable mount: an older image echoing {} or omitting access fails closed when rootUsers is required.
+    const expectedWritable = { ...sandboxPolicyKeys(null, {}), rootUsers: true };
     assert.throws(
-      () => assertSandboxPolicyConfirmed("the workspace container", expected, { networkKey: "", accessKey: workspaceAccessKey(normalizeWorkspaceAccess(old)) }),
-      (e: { status?: number; code?: string }) => e.status === 503 && e.code === "sandbox_policy_unconfirmed",
+      () => assertSandboxPolicyConfirmed("the workspace container", expectedWritable, { networkKey: "", accessKey: "" }),
+      unconfirmed,
+    );
+    assert.throws(
+      () => assertSandboxPolicyConfirmed("the workspace container", expectedWritable, { networkKey: "", accessKey: "", rootUsers: false }),
+      unconfirmed,
     );
     assert.doesNotThrow(() =>
-      assertSandboxPolicyConfirmed("the workspace container", expected, {
-        networkKey: "",
-        accessKey: workspaceAccessKey(normalizeWorkspaceAccess({ ...old, rootUsers: true })),
-      }));
+      assertSandboxPolicyConfirmed("the workspace container", expectedWritable, { networkKey: "", accessKey: "", rootUsers: true }));
+
+    // Read-only mount: an older image echoing only readOnly without rootUsers:true fails closed too.
+    const expectedRo = { ...sandboxPolicyKeys(null, { readOnly: true }), rootUsers: true };
+    assert.throws(
+      () => assertSandboxPolicyConfirmed("the workspace container", expectedRo, { networkKey: "", accessKey: "ro" }),
+      unconfirmed,
+    );
+    assert.doesNotThrow(() =>
+      assertSandboxPolicyConfirmed("the workspace container", expectedRo, { networkKey: "", accessKey: "ro", rootUsers: true }));
   });
 
   it("carries memoryDir in the policy and its key, apart from sessionDir and any restriction", () => {

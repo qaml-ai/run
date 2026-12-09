@@ -29,7 +29,7 @@ import { normalizeVmIdleTimeout } from "../lib/vm-idle.ts";
 import { normalizeVmPrewarm } from "../lib/vm-prewarm.ts";
 import { combineWebTools } from "../lib/web-tool-policy.ts";
 import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
-import { assertRootUsersAllowed, hasWorkspacePolicy, isRestricted } from "../lib/workspace-access.ts";
+import { hasWorkspacePolicy, isRestricted } from "../lib/workspace-access.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
@@ -428,9 +428,6 @@ async function resolveOrCreateWorkerAgent(
       : hasWorkspacePolicy(resolvedOverridePolicy.workspace ?? undefined)
         ? resolvedOverridePolicy.workspace!
         : null;
-  if (mergedWorkspace?.rootUsers) {
-    assertRootUsersAllowed(env, tenantId, mergedWorkspace);
-  }
   const mergedWebTools =
     combineWebTools(parentCfg?.webTools, resolvedOverridePolicy.webTools ?? resolvedDefPolicy.webTools ?? undefined) ?? null;
 

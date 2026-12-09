@@ -45,7 +45,6 @@ import {
   accessFromKey,
   deniedWritePath,
   isRestricted,
-  assertRootUsersAllowed,
   normalizeWorkspaceAccess,
   workspaceAccessKey,
   workspaceReadOnlyError,
@@ -2028,9 +2027,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     this.requireLineage();
     const holder = (req.holder ?? "").trim();
     if (!holder) throw new ApiError(400, "invalid_request", "holder is required");
-    const accessKey = req.accessKey ?? "";
-    const access = normalizeWorkspaceAccess(accessFromKey(accessKey));
-    if (workspaceAccessKey(access) !== accessKey) {
+    const rawKey = req.accessKey ?? "";
+    const stripped = rawKey.startsWith("ru;") ? rawKey.slice(3) : rawKey;
+    const access = normalizeWorkspaceAccess(accessFromKey(rawKey));
+    const accessKey = workspaceAccessKey(access);
+    if (accessKey !== stripped) {
       throw new ApiError(400, "invalid_request", "accessKey: not a workspace access key");
     }
     if (accessKey) {
@@ -2915,8 +2916,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const egressSecrets = normalizeEgressSecrets(req.egressSecrets);
     const networkKey = vmEgressKey(network, egressSecrets);
     const access = normalizeWorkspaceAccess(req.access);
-    // The root users gate holds for every path to a VM, whatever stored config asked for it.
-    if (access.rootUsers) assertRootUsersAllowed(this.env, meta.tenant_id, access);
     const accessKey = workspaceAccessKey(access);
     const environment = req.environment ?? null;
     const envKey = environment?.envKey ?? "";
@@ -3097,6 +3096,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       for (const r of [admitted, started]) if (r.status === "rejected") throw r.reason;
     }
 
+    // Every Cloudflare Container VM runs in root-in-userns mode ("root users") and must confirm access.rootUsers: true.
+    // A local dev/test daemon reached via CAMELFS_CONTAINER_URL runs outside a dedicated container without rootns.
+    const requireRootUsers = !this.env.CAMELFS_CONTAINER_URL;
     try {
       const mounted = await callContainerDaemon<{ access?: WorkspaceAccess; envKey?: string; servicesKey?: string }>(this.env, vmId, "/mount", "POST", {
         vmId,
@@ -3113,21 +3115,28 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         ...(access.readOnlyPaths?.length ? { readOnlyPaths: access.readOnlyPaths } : {}),
         ...(access.sessionDir ? { sessionDir: true } : {}),
         ...(access.memoryDir ? { memoryDir: true } : {}),
-        ...(access.rootUsers ? { rootUsers: true } : {}),
+        ...(requireRootUsers ? { rootUsers: true } : {}),
         ...(this.env.CAMELFS_PREFETCH === "off" ? { prefetch: false } : {}),
         ...(services.length ? { services, servicesKey } : {}),
       }, { network });
       // The daemon echoes the access it mounted. An image from before read-only workspaces ignores the fields and
       // mounts writable: refuse it (the catch below destroys the container) rather than run writable.
+      // Every Cloudflare container runs in root-in-userns mode and echoes access.rootUsers: true; an older image that
+      // omits it fails closed with 503 sandbox_policy_unconfirmed.
       // The daemon also echoes the environment its container was restored with (its manifest): a VM that did not boot
       // from the environment's snapshot is refused.
-      assertSandboxPolicyConfirmed("the workspace container", { networkKey, accessKey, ...(envKey ? { envKey } : {}), ...(servicesKey ? { servicesKey } : {}) }, {
-        networkKey,
-        // A daemon from before services echoes none, so it never runs this VM without them.
-        ...(mounted && typeof mounted === "object" && typeof mounted.servicesKey === "string" && mounted.servicesKey !== "" ? { servicesKey: mounted.servicesKey } : {}),
-        accessKey: mounted && typeof mounted === "object" && mounted.access ? workspaceAccessKey(normalizeWorkspaceAccess(mounted.access)) : accessKey === "" ? "" : undefined,
-        envKey: mounted && typeof mounted === "object" && typeof mounted.envKey === "string" ? mounted.envKey : envKey === "" ? "" : undefined,
-      });
+      assertSandboxPolicyConfirmed(
+        "the workspace container",
+        { networkKey, accessKey, ...(envKey ? { envKey } : {}), ...(servicesKey ? { servicesKey } : {}), ...(requireRootUsers ? { rootUsers: true } : {}) },
+        {
+          networkKey,
+          // A daemon from before services echoes none, so it never runs this VM without them.
+          ...(mounted && typeof mounted === "object" && typeof mounted.servicesKey === "string" && mounted.servicesKey !== "" ? { servicesKey: mounted.servicesKey } : {}),
+          accessKey: mounted && typeof mounted === "object" && mounted.access ? workspaceAccessKey(normalizeWorkspaceAccess(mounted.access)) : accessKey === "" ? "" : undefined,
+          envKey: mounted && typeof mounted === "object" && typeof mounted.envKey === "string" ? mounted.envKey : envKey === "" ? "" : undefined,
+          ...(mounted && typeof mounted === "object" && mounted.access?.rootUsers === true ? { rootUsers: true } : {}),
+        },
+      );
       // The container is already running (containerStartMs), so this is the daemon's mount.
       lap("mountMs");
       // Admission may have been revoked by the tenant alarm during a slow cold boot.
@@ -3519,7 +3528,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         // servicesKey: it runs without them): it boots one with its own services (ensureVm).
         throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs other sandbox services`);
       }
-      if (req.accessKey !== undefined && (vm.access_key ?? "") !== req.accessKey) {
+      const stripRu = (k: string) => (k.startsWith("ru;") ? k.slice(3) : k);
+      if (req.accessKey !== undefined && stripRu(vm.access_key ?? "") !== stripRu(req.accessKey)) {
         // The caller's read-only policy changed since this VM booted: it boots one under the new policy (ensureVm).
         throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs under another workspace policy`);
       }

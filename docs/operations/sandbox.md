@@ -56,34 +56,37 @@ fresh from the committed head. Details are in `v2/README.md` and
 - The daemon runs as root, because FUSE and overlayfs need it. It sets
   `PR_SET_DUMPABLE=0`, so tenant code can't read its memory or `/proc` entries.
 - Its control API on `:8080` requires a daemon token.
-- Tenant commands run as uid/gid 1000 with no supplementary groups and
-  `no_new_privs`, which the daemon sets itself before the command's first exec,
-  so setuid binaries and file capabilities can't restore privileges.
+- Tenant commands run as root of their own user namespace with uids and gids
+  0-65535 (root inside maps to kernel uid/gid 1000 outside; 1-65535 map to
+  100001-165535, ids that own nothing outside), with no supplementary groups
+  and `no_new_privs` set before the command's first exec, so setuid binaries
+  and file capabilities can't raise real privileges. The daemon's real uid 0 is
+  not mapped.
 - Tenant commands get a clean environment; the daemon token is never passed to
   them.
 - The daemon never runs a program from the image as root: it mounts FUSE
   itself rather than through `fusermount3`, and it refuses to start if the image
   has an `/etc/ld.so.preload`.
 
-**Services.** An agent's `sandbox.services` are started by the daemon with every VM, after the mount, as uid 1000 in
-process groups of their own, and supervised until the VM stops (`v2/camelfsd/cmd/camelfs-cf-containerd/services.go`):
-restarts with 1-30 s backoff, logs rotated at 1 MiB under `/run/camelrun/services` (root-owned), a VM's first commands
+**Services.** An agent's `sandbox.services` are started by the daemon with every VM, after the mount, inside the VM's
+root-in-userns sandbox in process groups of their own, and supervised until the VM stops
+(`v2/camelfsd/cmd/camelfs-cf-containerd/services.go`): restarts with 1-30 s backoff, logs rotated at 1 MiB under
+`/run/camelrun/services` (root-owned on the container, bound read-only into the sandbox's `/run`), a VM's first commands
 wait for their readiness within the command's timeout. They don't count as activity for the idle reaper, so they never
 keep a VM up; a new VM starts them again. A service shares the container's CPU and memory with the agent's commands:
 nothing bounds its memory but the instance type (a runaway service can get the container OOM-killed, which is a lost
 VM: the next command boots a fresh one).
 
-**Root users (prototype, opt-in, gated by `CAMELFS_ROOT_USERS` and a tenant allowlist).** An agent with
-`workspace.rootUsers` gets a VM whose commands run as root of
-their own user namespace, with uids and gids 0-65535 (root inside is uid 1000 outside; 1-65535 are 100001-165535, ids
-that own nothing). The VM gets a root filesystem of its own: each top-level directory is an overlay over an idmapped,
-read-only clone of an allowlisted image directory (`/run` is new; `/tmp` overlays a non-idmapped read-only clone of
-the image's `/tmp`), so `useradd`, `apt-get install` and `chown` work and the image never changes. The
-daemon's uid 0 is not mapped, so the tenant's root cannot signal, trace or read the daemon, and the daemon's data
-directory is masked. Code: `v2/camelfsd/cmd/camelfs-cf-containerd/rootns.go`; threat model:
-`v2/docs/CAMELFS_SECURITY.md`, "Root users". In such a VM, services start in the same root as root of a user
-namespace, and their logs directory is visible read-only. Measured on Cloudflare (`standard-2`, after the security
-review's fixes): +13 ms at mount, +6 ms at shell start, nothing per command.
+**Root users (root-in-userns, always-on for Cloudflare sandboxes).** Every Cloudflare sandbox VM runs its commands as
+root of its own user namespace, with uids and gids 0-65535 (root inside is uid 1000 outside, matching workspace file
+ownership; 1-65535 are 100001-165535, ids that own nothing). The VM gets a root filesystem of its own: each top-level
+directory is an overlay over an idmapped, read-only clone of an allowlisted image directory (`/run` is new; `/tmp`
+overlays a non-idmapped read-only clone of the image's `/tmp`), so `useradd`, `apt-get install` and `chown` work and
+the image never changes. The daemon's uid 0 is not mapped, so the tenant's root cannot signal, trace or read the daemon,
+and the daemon's data directory is masked. Code: `v2/camelfsd/cmd/camelfs-cf-containerd/rootns.go`; threat model:
+`v2/docs/CAMELFS_SECURITY.md`, "Root users". `workspace.rootUsers` is deprecated (accepted for compatibility and
+ignored on Cloudflare sandboxes). Measured on Cloudflare (`standard-2`, after the security review's fixes): +13 ms at
+mount, +6 ms at shell start, nothing per command.
 
 **Limits.**
 
