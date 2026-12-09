@@ -762,7 +762,8 @@ type mountRequest struct {
 	// MemoryDir: /mnt/memory is the workspace's mnt/memory/ (Claude Managed Agents' memory store mounts). Only a
 	// dedicated container can make the link; anywhere else the mount is refused, never mounted without it.
 	MemoryDir bool `json:"memoryDir"`
-	// RootUsers: commands run as root of their own user namespace with uids and gids 0-65535 (rootns.go).
+	// RootUsers is accepted for compatibility; a dedicated container (--container-process-scope) always runs in
+	// root-in-userns mode (rootns.go) and echoes access.rootUsers:true. A shared/local daemon refuses rootUsers:true.
 	RootUsers bool `json:"rootUsers"`
 	// Prefetch false: no background prefetch of the workspace's blobs after the mount (the Worker's switch,
 	// CAMELFS_PREFETCH=off). Absent: on.
@@ -815,7 +816,7 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	if existing != nil {
 		d.mu.Unlock()
 		if !existing.fuse.Access().Equal(access) || existing.sessionDir != req.SessionDir || existing.memoryDir != req.MemoryDir ||
-			existing.servicesKey != req.ServicesKey || existing.rootUsers != req.RootUsers {
+			existing.servicesKey != req.ServicesKey || (req.RootUsers && !existing.rootUsers) {
 			// A retry must not change what the session may write; the Worker boots a new VM instead.
 			writeErr(w, http.StatusConflict, "access_mismatch", "vm session is mounted with another read-only policy")
 			return
@@ -830,9 +831,10 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "memory_dir_unsupported", "memoryDir needs a dedicated container (--container-process-scope) to link "+memoryLinkPath)
 		return
 	}
-	if req.RootUsers && (os.Geteuid() != 0 || !d.containerProcessScope) {
-		// Every root users VM uses the same kernel ids: two in one daemon could reach each other's processes and
-		// files. Only a dedicated container (one VM) runs it (security review L1).
+	if (d.containerProcessScope || req.RootUsers) && (os.Geteuid() != 0 || !d.containerProcessScope) {
+		// Every dedicated container runs in root-in-userns mode, which requires root and a dedicated container (one VM):
+		// every root-users VM uses the same kernel ids, so two in one daemon could reach each other's processes and
+		// files (security review L1).
 		d.mu.Unlock()
 		writeErr(w, http.StatusConflict, "root_users_unsupported", "rootUsers needs a dedicated container (--container-process-scope) and a daemon running as root")
 		return
@@ -969,7 +971,8 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf(`{"event":"camelfs_layout_applied","vmId":%q,"paths":%d,"binds":%d,"ms":%d}`, req.VMID, len(m.Layout.Paths), len(mounts), took.Milliseconds())
 	}
-	if req.RootUsers {
+	if d.containerProcessScope {
+		// Every dedicated container VM runs in root-in-userns mode (rootns.go).
 		// Last: the root binds the workspace and the links made above.
 		start := time.Now()
 		// Setuid files and device nodes in the workspace never take effect, in any namespace (security review L5).

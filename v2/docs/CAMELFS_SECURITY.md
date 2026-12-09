@@ -187,15 +187,17 @@ request that carries its placeholder (502, not sent). The `github:` mark in the 
 it from booting or confirming such a VM. Residual: whoever controls the sandbox can use the token against GitHub (its
 purpose; scope it, e.g. a fine-grained token on one repository).
 
-## Root users (2026-12-08, prototype, opt-in)
+## Root users (always-on for Cloudflare sandboxes)
 
-`workspace.rootUsers` gives a VM's commands a full uid range and root: Terminal-Bench verifiers (rewardkit's `Worker`
-picks a random uid from 10000 up), `useradd`/`su`, Postgres and nginx dropping privileges. Code:
-`camelfsd/cmd/camelfs-cf-containerd/rootns.go`. Off unless the agent sets it, and refused (`403
-workspace_root_users_not_enabled`) unless the deployment sets `CAMELFS_ROOT_USERS=on` and lists the tenant in
-`CAMELFS_ROOT_USERS_TENANTS`. That is checked at definition upsert, agent upsert/`initAgent`, swarm child launch, and
-again by the lineage DO before every boot. The daemon refuses it outside a dedicated container (`--container-process-scope`, one VM): every root-users VM
-has the same kernel ids.
+Every Cloudflare sandbox VM runs its commands as root of its own user namespace with uids and gids 0-65535:
+Terminal-Bench verifiers (rewardkit's `Worker` picks a random uid from 10000 up), `useradd`/`su`, `apt-get install`,
+Postgres and nginx dropping privileges all work out of the box. Code: `camelfsd/cmd/camelfs-cf-containerd/rootns.go`.
+Root-in-userns is the only sandbox mode in dedicated Cloudflare containers (`--container-process-scope`): there is no
+feature flag or tenant allowlist. The API field `workspace.rootUsers` is deprecated (accepted for compatibility and
+ignored on Cloudflare backends; still `501 workspace_root_users_unsupported` if explicitly set on a non-Cloudflare
+backend). Every Cloudflare container mount echoes `access.rootUsers: true`, and the lineage DO fails closed with
+`503 sandbox_policy_unconfirmed` if an older image omits it. A shared/local daemon outside `--container-process-scope`
+still refuses explicit `rootUsers: true`: every root-users VM has the same kernel ids.
 
 **What the platform gives us.** Measured in a Cloudflare container (`standard-2`, kernel 6.18.66 microVM): the daemon
 is uid 0 in the initial user namespace with every capability and no seccomp filter; `/` is ext4 (idmapped mounts
@@ -312,9 +314,10 @@ allowlisted, the start token is rotated, the gate, the dedicated-container rule,
 pre-pivot freeze (L3), fail-closed remounts (L4), nosuid/nodev binds (L5) and the absolute shell path (I4). The review
 and its live re-test are in PR #1729.
 
-**Rollback (review L2).** The `ru;` access-key prefix is new. Code from before #1729 reads `ru;ro` as writable, so a
-rollback past #1729 must first clear the root-users holder rows (`holder_access` values starting `ru;`) in the lineage
-DOs, or never have enabled `CAMELFS_ROOT_USERS`. From #1729 on, an unknown `xx;` prefix reads as read-only.
+**Rollback (review L2).** **Rollback must not go past #1729.** Stored `holder_access` or VM rows from #1729 may carry
+the `ru;` access-key prefix, and code from before #1729 reads `ru;ro` as writable and does not understand root
+workspaces. From #1729 on, an unknown `xx;` prefix reads as read-only; Phase 2 strips any legacy `ru;` prefix when
+reading stored keys and emits no `ru;` prefix on new keys.
 
 **Checkpoints.** camelFS keeps content and the executable bit, never owners or other mode bits: a file chowned to
 10001 commits like any other and comes back owned by root inside (`TestRootUsersCheckpointRoundTrip`). Changes outside

@@ -504,6 +504,13 @@ export class CamelFsClient {
   async setHolderAccess(lineage: string, holder: string, access: WorkspaceAccess | undefined): Promise<void> {
     const accessKey = workspaceAccessKey(access);
     if (!this.nativeCloudflare) {
+      if (access?.rootUsers) {
+        throw new ApiError(
+          501,
+          "workspace_root_users_unsupported",
+          "This camelfs backend cannot run root users (workspace.rootUsers); it needs the Cloudflare Containers backend",
+        );
+      }
       if (accessKey) {
         throw new ApiError(
           501,

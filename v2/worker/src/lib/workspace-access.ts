@@ -32,10 +32,11 @@ export interface WorkspaceAccess {
    */
   memoryDir?: boolean;
   /**
-   * Root users (opt-in, prototype): commands run as root of the VM's own user namespace, with uids and gids 0-65535
-   * (`useradd`, `su`, `chown` to any of them, services that drop privileges), in a root filesystem of their own whose
-   * changes outside `/workspace` last as long as the VM. Not a restriction; part of the VM's policy so a VM booted
-   * without it is never reused for an agent that needs it, and the reverse. Needs the Cloudflare Containers backend.
+   * @deprecated Root-in-userns ("root users") is always on for Cloudflare sandboxes: commands run as root of the VM's
+   * own user namespace, with uids and gids 0-65535 (`useradd`, `su`, `chown` to any of them, services that drop
+   * privileges), in a root filesystem of their own whose changes outside `/workspace` last as long as the VM. Accepted
+   * in the API schema for compatibility and ignored on Cloudflare backends (still refused with `501
+   * workspace_root_users_unsupported` if explicitly set on a non-Cloudflare backend).
    * Threat model: v2/docs/CAMELFS_SECURITY.md, "Root users".
    */
   rootUsers?: boolean;
@@ -58,13 +59,12 @@ export function normalizeWorkspaceAccess(raw: unknown): WorkspaceAccess {
   return withLinks(normalizeRestriction(input), input as WorkspaceAccess);
 }
 
-/** `restriction` plus the session and memory directory and root users flags of `from` (only when true). */
+/** `restriction` plus the session and memory directory flags of `from` (only when true). */
 function withLinks(restriction: WorkspaceAccess, from: WorkspaceAccess | undefined): WorkspaceAccess {
   return {
     ...restriction,
     ...(from?.sessionDir === true ? { sessionDir: true } : {}),
     ...(from?.memoryDir === true ? { memoryDir: true } : {}),
-    ...(from?.rootUsers === true ? { rootUsers: true } : {}),
   };
 }
 
@@ -110,22 +110,24 @@ export function isRestricted(access: WorkspaceAccess | undefined): boolean {
  * and kept.
  */
 export function hasWorkspacePolicy(access: WorkspaceAccess | undefined): boolean {
-  return isRestricted(access) || access?.sessionDir === true || access?.memoryDir === true || access?.rootUsers === true;
+  return isRestricted(access) || access?.sessionDir === true || access?.memoryDir === true;
 }
 
 /**
  * Stable identity of a policy: a VM booted under one key is never reused under another. "" = writable, plain.
- * `ru;` (root users), then `sd;` (session directory), then `md;` (memory directory) prefix the restriction.
+ * `sd;` (session directory), then `md;` (memory directory) prefix the restriction. Root users is always on for
+ * Cloudflare sandboxes so no `ru;` prefix is emitted; `accessFromKey` still strips a legacy `ru;` prefix when reading
+ * stored keys from #1729.
  */
 export function workspaceAccessKey(access: WorkspaceAccess | undefined): string {
   const base = access?.readOnly ? "ro" : access?.readOnlyPaths?.length ? `rop:${access.readOnlyPaths.join("\n")}` : "";
-  return `${access?.rootUsers ? "ru;" : ""}${access?.sessionDir ? "sd;" : ""}${access?.memoryDir ? "md;" : ""}${base}`;
+  return `${access?.sessionDir ? "sd;" : ""}${access?.memoryDir ? "md;" : ""}${base}`;
 }
 
 export function accessFromKey(key: string | null | undefined): WorkspaceAccess {
   let base = key ?? "";
-  const rootUsers = base.startsWith("ru;");
-  if (rootUsers) base = base.slice(3);
+  // Legacy #1729 prefix: root users is now always on for Cloudflare sandboxes, so strip it and keep the rest.
+  if (base.startsWith("ru;")) base = base.slice(3);
   const sessionDir = base.startsWith("sd;");
   if (sessionDir) base = base.slice(3);
   const memoryDir = base.startsWith("md;");
@@ -135,7 +137,7 @@ export function accessFromKey(key: string | null | undefined): WorkspaceAccess {
   if (/^[a-z]{2};/.test(base)) return { readOnly: true };
   const out: WorkspaceAccess =
     base === "ro" ? { readOnly: true } : base.startsWith("rop:") ? { readOnlyPaths: base.slice(4).split("\n").filter(Boolean) } : {};
-  return withLinks(out, { sessionDir, memoryDir, rootUsers });
+  return withLinks(out, { sessionDir, memoryDir });
 }
 
 /** Same canonical form as normalizeRelPath (camelfs/objects.ts), so a check cannot be dodged by spelling. */
@@ -214,29 +216,18 @@ export function deniedWritePath(
   return null;
 }
 
-/** What the root users gate reads (`CAMELFS_ROOT_USERS`, `CAMELFS_ROOT_USERS_TENANTS`). */
-export interface RootUsersGateEnv {
-  CAMELFS_ROOT_USERS?: string;
-  CAMELFS_ROOT_USERS_TENANTS?: string;
-}
-
 /**
- * Root users is a prototype behind a gate: the deployment must set `CAMELFS_ROOT_USERS=on` and list the tenant in
- * `CAMELFS_ROOT_USERS_TENANTS` (comma-separated tenant ids; no wildcard). Anything else is
- * `403 workspace_root_users_not_enabled`. Checked when an agent is configured (when the tenant is known) and again by
- * the lineage DO before every VM boot, which every path goes through.
+ * Refuses an explicit `workspace.rootUsers: true` request on a non-Cloudflare backend (`501
+ * workspace_root_users_unsupported`). Default agents without `rootUsers: true` continue working on non-Cloudflare
+ * backends; on Cloudflare sandboxes root users is always on so the field is accepted and ignored.
  */
-export function rootUsersEnabled(env: RootUsersGateEnv, tenantId: string): boolean {
-  if ((env.CAMELFS_ROOT_USERS ?? "off").trim() !== "on") return false;
-  const allowed = (env.CAMELFS_ROOT_USERS_TENANTS ?? "").split(",").map((t) => t.trim()).filter(Boolean);
-  return tenantId !== "" && allowed.includes(tenantId);
-}
-
-export function assertRootUsersAllowed(env: RootUsersGateEnv, tenantId: string, access: WorkspaceAccess | null | undefined): void {
-  if (access?.rootUsers !== true || rootUsersEnabled(env, tenantId)) return;
-  throw new ApiError(
-    403,
-    "workspace_root_users_not_enabled",
-    "workspace.rootUsers is a prototype that is not enabled for this account (CAMELFS_ROOT_USERS, CAMELFS_ROOT_USERS_TENANTS)",
-  );
+export function assertRootUsersSupported(raw: unknown, nativeCloudflare: boolean): void {
+  if (nativeCloudflare) return;
+  if (raw && typeof raw === "object" && !Array.isArray(raw) && (raw as { rootUsers?: unknown }).rootUsers === true) {
+    throw new ApiError(
+      501,
+      "workspace_root_users_unsupported",
+      "This camelfs backend cannot run root users (workspace.rootUsers); it needs the Cloudflare Containers backend",
+    );
+  }
 }

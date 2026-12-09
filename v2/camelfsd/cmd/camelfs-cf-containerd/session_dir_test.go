@@ -77,17 +77,22 @@ func TestSessionDirDaemon(t *testing.T) {
 	requireRootFuse(t)
 	d := newDaemonServer(tenantReachableRoot(t))
 	d.containerProcessScope = true
-	linkRoot := tenantReachableRoot(t)
+	linkRoot, err := os.MkdirTemp("/mnt", "camelfs-session-links-")
+	if err != nil {
+		t.Skipf("cannot create link root under /mnt: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(linkRoot) })
+	if err := os.Chmod(linkRoot, 0o711); err != nil {
+		t.Fatal(err)
+	}
 	d.sessionLinkPath = filepath.Join(linkRoot, "session")
 	d.workspaceLinkPath = filepath.Join(linkRoot, "workspace")
 	const vm = "vm_sd_1"
 	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": vm, "tree": []any{}, "sessionDir": true})
-	if code != http.StatusOK {
-		t.Fatalf("mount: %d %v", code, out)
-	}
+	requireRootUsers(t, code, out)
 	defer daemonCall(t, d.handleUnmount, "/unmount", map[string]any{"vmId": vm})
 	access, _ := out["access"].(map[string]any)
-	if access["sessionDir"] != true || access["sessionLink"] != true {
+	if access["sessionDir"] != true || access["sessionLink"] != true || access["rootUsers"] != true {
 		t.Fatalf("access echo: %v", out["access"])
 	}
 	if code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": vm, "tree": []any{}}); code != http.StatusConflict || errCode(out) != "access_mismatch" {
@@ -102,7 +107,7 @@ func TestSessionDirDaemon(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "r.txt") || !strings.Contains(res.Stdout, "1000") {
+	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "r.txt") || !strings.Contains(res.Stdout, "0") {
 		t.Fatalf("tenant write through the link: exit %d stdout %q stderr %q", res.ExitCode, res.Stdout, res.Stderr)
 	}
 	if target, err := os.Readlink(d.workspaceLinkPath); err != nil || target != sess.mountDir {

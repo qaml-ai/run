@@ -43,9 +43,6 @@
     // "on": an agent's sandbox.instanceType (standard-1 to standard-4) starts its workspace at that size. VM time is
     // billed at Cloudflare's cost for the size (worker/src/lib/vm-size.ts).
     "CAMELFS_VM_SIZES": "on",
-    // Prototype root-in-userns sandbox mode (v2/docs/CAMELFS_SECURITY.md), enabled for the eval tenant only.
-    "CAMELFS_ROOT_USERS": "on",
-    "CAMELFS_ROOT_USERS_TENANTS": "tnt_85454e09bf96e81e",
     "DEFAULT_MODEL": "azure/gpt-6-luna",
     "TOOL_IDENTITY_ISSUER": "https://run.camelai.com/v2",
     "VOICE_PUBLIC_URL": "https://run.camelai.com",

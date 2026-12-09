@@ -28,7 +28,7 @@ import {
   parseRequestCredentials,
   verifyAdminHeader,
 } from "./auth.ts";
-import { CamelFsClient } from "./camelfs.ts";
+import { CamelFsClient, useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { registerVaultResealRoute } from "./vault-reseal-routes.ts";
@@ -114,7 +114,7 @@ import { deepHealth } from "./health-deep.ts";
 import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
 import { listV2Models } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
-import { assertRootUsersAllowed, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
+import { assertRootUsersSupported, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
 import { normalizeSearchConfig } from "./pi/web-search.ts";
 import { SCAN_LOGIN_PATH } from "../../shared/scan-login.ts";
 import { registerOAuthRoutes } from "./oauth.ts";
@@ -861,8 +861,9 @@ app.put("/v2/definitions/:slug", tenantRoute("*", { allowAdmin: true }, async (c
   normalizeField("verify", normalizeRunVerify);
   normalizeField("delegate", normalizeDelegateConfig);
   if (config.workspace !== undefined && config.workspace !== null) {
-    config.workspace = normalizeWorkspaceAccess(config.workspace);
-    assertRootUsersAllowed(c.env, auth.tenantId, config.workspace);
+    const rawWorkspace = config.workspace;
+    config.workspace = normalizeWorkspaceAccess(rawWorkspace);
+    assertRootUsersSupported(rawWorkspace, useCloudflareCamelfsBackend(c.env));
   }
   if (config.sandbox !== undefined && config.sandbox !== null && typeof config.sandbox === "object" && !Array.isArray(config.sandbox)) {
     const rawPrewarm = (config.sandbox as Record<string, unknown>).prewarm;
@@ -1433,8 +1434,9 @@ export async function upsertKeyedAgent(
     input.webTools = normalizeWebTools(input.webTools);
   }
   if (input.workspace !== undefined && input.workspace !== null) {
-    input.workspace = normalizeWorkspaceAccess(input.workspace);
-    assertRootUsersAllowed(env, creds.tenantId, input.workspace);
+    const rawWorkspace = input.workspace;
+    input.workspace = normalizeWorkspaceAccess(rawWorkspace);
+    assertRootUsersSupported(rawWorkspace, useCloudflareCamelfsBackend(env));
   }
   if (input.sandbox !== undefined) {
     // `sandbox` is the environment, the VM's instance type, its idle window, and its prewarm mode, set together
@@ -1625,14 +1627,6 @@ export async function upsertKeyedAgent(
     // The policy fields as the definition and the request resolve them (lib/agent-policy.ts): the policy check, the
     // stored config and the environment build all use these.
     const policy = resolveAgentPolicy(env, defCfg, input);
-    if (policy.workspace?.rootUsers) {
-      try {
-        assertRootUsersAllowed(env, creds.tenantId, policy.workspace);
-      } catch (err) {
-        await cleanupClaim(true);
-        throw err;
-      }
-    }
     if (sandboxBuildSpec(policy.sandbox) && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
       await cleanupClaim(true);
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");

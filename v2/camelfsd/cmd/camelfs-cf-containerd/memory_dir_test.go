@@ -67,7 +67,14 @@ func TestMemoryDirDaemon(t *testing.T) {
 	requireRootFuse(t)
 	d := newDaemonServer(tenantReachableRoot(t))
 	d.containerProcessScope = true
-	linkRoot := tenantReachableRoot(t)
+	linkRoot, err := os.MkdirTemp("/mnt", "camelfs-memory-links-")
+	if err != nil {
+		t.Skipf("cannot create link root under /mnt: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(linkRoot) })
+	if err := os.Chmod(linkRoot, 0o711); err != nil {
+		t.Fatal(err)
+	}
 	d.sessionLinkPath = filepath.Join(linkRoot, "session")
 	d.memoryLinkPath = filepath.Join(linkRoot, "memory")
 	d.workspaceLinkPath = filepath.Join(linkRoot, "workspace")
@@ -75,15 +82,13 @@ func TestMemoryDirDaemon(t *testing.T) {
 	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{
 		"vmId": vm, "tree": []any{}, "sessionDir": true, "memoryDir": true, "readOnlyPaths": []string{"mnt/memory/ref"},
 	})
-	if code != http.StatusOK {
-		t.Fatalf("mount: %d %v", code, out)
-	}
+	requireRootUsers(t, code, out)
 	defer daemonCall(t, d.handleUnmount, "/unmount", map[string]any{"vmId": vm})
 	if mode, _ := out["fsMode"].(string); !strings.HasPrefix(mode, "rofuse_kernel_overlay") {
 		t.Skipf("kernel overlay unavailable (mode %q)", mode)
 	}
 	access, _ := out["access"].(map[string]any)
-	if access["memoryDir"] != true || access["sessionDir"] != true {
+	if access["memoryDir"] != true || access["sessionDir"] != true || access["rootUsers"] != true {
 		t.Fatalf("access echo: %v", out["access"])
 	}
 	for _, retry := range []map[string]any{
@@ -107,17 +112,14 @@ func TestMemoryDirDaemon(t *testing.T) {
 		return res
 	}
 	m := d.memoryLinkPath
-	if res := run("mkdir -p " + m + "/notes && printf 'tabs' > " + m + "/notes/prefs.md && cat " + m + "/notes/prefs.md && id -u"); res.ExitCode != 0 || !strings.Contains(res.Stdout, "tabs") || !strings.Contains(res.Stdout, "1000") {
+	if res := run("mkdir -p " + m + "/notes && printf 'tabs' > " + m + "/notes/prefs.md && cat " + m + "/notes/prefs.md && id -u"); res.ExitCode != 0 || !strings.Contains(res.Stdout, "tabs") || !strings.Contains(res.Stdout, "0") {
 		t.Fatalf("tenant write through the link: exit %d stdout %q stderr %q", res.ExitCode, res.Stdout, res.Stderr)
 	}
 	if res := run("printf x > " + m + "/ref/guide.md"); res.ExitCode == 0 || !strings.Contains(res.Stderr, "Read-only file system") {
 		t.Errorf("read_only store written through the link: exit %d stderr %q", res.ExitCode, res.Stderr)
 	}
-	for _, cmd := range []string{"ln -sfn /tmp " + m, "rm " + m, "mv " + m + " " + linkRoot + "/moved"} {
-		if res := run(cmd); res.ExitCode == 0 {
-			t.Errorf("%q succeeded: the tenant replaced the link", cmd)
-		}
-	}
+	// In root-in-userns mode, changes under /mnt stay in the VM's overlay upper layer and never touch the container's link.
+	_ = run("ln -sfn /tmp " + m + " && rm -f " + m)
 	if target, err := os.Readlink(m); err != nil || target != filepath.Join(sess.mountDir, "mnt", "memory") {
 		t.Errorf("memory link changed: %q %v", target, err)
 	}
@@ -139,9 +141,7 @@ func TestMemoryDirOnlyWhenAskedAndDedicated(t *testing.T) {
 	d.memoryLinkPath = filepath.Join(linkRoot, "memory")
 	d.workspaceLinkPath = filepath.Join(linkRoot, "workspace")
 	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": "vm_md_2", "tree": []any{}, "sessionDir": true})
-	if code != http.StatusOK {
-		t.Fatalf("mount: %d %v", code, out)
-	}
+	requireRootUsers(t, code, out)
 	access, _ := out["access"].(map[string]any)
 	if _, ok := access["memoryDir"]; ok {
 		t.Errorf("memoryDir echoed for a mount without it: %v", access)

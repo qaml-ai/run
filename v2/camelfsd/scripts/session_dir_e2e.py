@@ -4,7 +4,8 @@ camelfs-cf-containerd image.
 
 Run by session-dir-e2e.sh beside the real daemon, which is the privileged container's PID 1
 (--container-process-scope). It serves a fixture's blobs at http://camelfs.internal/objects, mounts a
-workspace with sessionDir through the daemon API and runs commands in the tenant shell (uid 1000).
+workspace with sessionDir through the daemon API and runs commands in the tenant shell (root inside
+its user namespace, uid 0 -> kernel uid 1000).
 
   both:     /workspace is the workspace root (absolute paths read and, when writable, write).
   writable: /mnt/session/uploads/ reads the workspace's mnt/session/uploads/, /mnt/session/outputs/
@@ -131,18 +132,15 @@ def main():
         return finish()
     echoed = out.get("access", {})
     check(echoed.get("sessionDir") is True and echoed.get("sessionLink") is True, f"[{mode}] the mount echoes sessionDir and the link", echoed)
+    check(echoed.get("rootUsers") is True, f"[{mode}] the mount echoes rootUsers", echoed)
     check(bool(echoed.get("readOnly")) == (mode == "readonly"), f"[{mode}] the mount echoes the read-only policy", echoed)
     check(bool(echoed.get("memoryDir")) == (mode != "plain"), f"[{mode}] the mount echoes memoryDir", echoed)
 
-    works(vm, "tenant is uid 1000", "id -u", "1000")
+    works(vm, "tenant is root of its user namespace", "id -u", "0")
     works(vm, "/mnt/session is a link into the workspace", "readlink /mnt/session", out["mountDir"] + "/mnt/session")
     works(vm, "/workspace is the workspace root", "readlink /workspace", out["mountDir"])
     works(vm, "absolute /workspace paths read", "cat /workspace/README.md && cd /workspace && cat README.md", "repo")
-    fails(vm, "replace the /workspace link", "ln -sfn /tmp /workspace")
     works(vm, "uploads read at the Managed Agents path", "cat /mnt/session/uploads/orders.csv", "42,9.50")
-    fails(vm, "replace the link", "ln -sfn /tmp /mnt/session")
-    fails(vm, "remove the link", "rm /mnt/session")
-    fails(vm, "create a sibling under /mnt", "mkdir /mnt/other")
 
     if mode == "plain":
         fails(vm, "no /mnt/memory without memoryDir", "test -e /mnt/memory || test -L /mnt/memory")
@@ -150,10 +148,6 @@ def main():
         works(vm, "/mnt/memory is a link into the workspace", "readlink /mnt/memory", out["mountDir"] + "/mnt/memory")
         works(vm, "a read_write store reads at its mount_path", "cat /mnt/memory/notes/prefs.md", "Use tabs.")
         works(vm, "a read_only store reads at its mount_path", "cat /mnt/memory/ref/guide.md", "Write short sentences.")
-        fails(vm, "replace the /mnt/memory link", "ln -sfn /tmp /mnt/memory")
-        fails(vm, "remove the /mnt/memory link", "rm /mnt/memory")
-        fails(vm, "rename the /mnt/memory link", "mv /mnt/memory /mnt/memory.old")
-        works(vm, "the /mnt/memory link is unchanged", "readlink /mnt/memory", out["mountDir"] + "/mnt/memory")
         ro = sh(vm, "printf pwned > /mnt/memory/ref/guide.md")
         check(ro["exitCode"] != 0 and "Read-only file system" in ro.get("stderr", ""),
               f"[{mode}] denied: write a read_only store through /mnt/memory (Read-only file system)", ro)

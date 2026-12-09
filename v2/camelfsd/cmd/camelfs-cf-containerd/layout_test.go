@@ -325,9 +325,7 @@ func TestLayoutDaemonMount(t *testing.T) {
 	const vm = "vm_layout_1"
 	t0 := time.Now()
 	code, out := daemonCall(t, d.handleMount, "/mount", map[string]any{"vmId": vm, "tree": []any{}})
-	if code != http.StatusOK {
-		t.Fatalf("mount: %d %v", code, out)
-	}
+	requireRootUsers(t, code, out)
 	t.Logf("mount with layout: %s", time.Since(t0))
 	unmounted := false
 	defer func() {
@@ -341,7 +339,7 @@ func TestLayoutDaemonMount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.ExitCode != 0 || !strings.HasPrefix(res.Stdout, app+"\n") || !strings.Contains(res.Stdout, "print('hi')") || !strings.Contains(res.Stdout, "1000") {
+	if res.ExitCode != 0 || !strings.HasPrefix(res.Stdout, app+"\n") || !strings.Contains(res.Stdout, "print('hi')") || !strings.Contains(res.Stdout, "\n0\n") {
 		t.Fatalf("shell in the layout workdir: exit %d stdout %q stderr %q", res.ExitCode, res.Stdout, res.Stderr)
 	}
 	if raw, err := os.ReadFile(filepath.Join(sess.mountDir, "app", "result.txt")); err != nil || string(raw) != "out\n" {
@@ -377,7 +375,7 @@ func TestLayoutDaemonMount(t *testing.T) {
 	d2 := newDaemonServer(tenantReachableRoot(t))
 	d2.containerProcessScope = true
 	if code, out := daemonCall(t, d2.handleMount, "/mount", map[string]any{"vmId": "vm_layout_2", "tree": []any{}}); code != http.StatusOK {
-		t.Fatalf("mount: %d %v", code, out)
+		requireRootUsers(t, code, out)
 	}
 	defer daemonCall(t, d2.handleUnmount, "/unmount", map[string]any{"vmId": "vm_layout_2"})
 	sess2, _ := d2.getSession("vm_layout_2")
@@ -431,8 +429,9 @@ func TestLayoutBeforeServices(t *testing.T) {
 		"services": []any{map[string]any{"name": "app", "cwd": app,
 			"command": "pwd -P > service-cwd.txt; cat main.py > service-saw.txt; exec sleep 1000",
 			"ready":   map[string]any{"command": "test -s " + filepath.Join(app, "service-saw.txt"), "timeoutS": 20}}}})
-	if code != http.StatusOK || out["servicesKey"] != "svc-layout" {
-		t.Fatalf("mount: %d %v", code, out)
+	requireRootUsers(t, code, out)
+	if out["servicesKey"] != "svc-layout" {
+		t.Fatalf("mount servicesKey: %v", out)
 	}
 	defer daemonCall(t, d.handleUnmount, "/unmount", map[string]any{"vmId": vm})
 	// The first command waits for the service's readiness.

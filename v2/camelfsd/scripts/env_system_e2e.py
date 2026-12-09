@@ -3,11 +3,12 @@
 
 Run by env-system-e2e.sh beside the real daemon (the privileged container's PID 1, as production runs it). It asks
 the daemon for an environment build through its API, as the Worker's holder does, then mounts a VM in the same
-container and runs commands in the tenant shell (uid 1000).
+container and runs commands in the tenant shell (root inside its user namespace, uid 0 -> kernel uid 1000).
 
-  single:   units, tree and sudo install from deb.debian.org (apt, signature checks on); the tenant runs them as
-            uid 1000 with no_new_privs; sudo's setuid bit is stripped (sudo cannot raise anything); no /etc/ld.so.preload;
-            the daemon binary is unchanged; the platform CA is not left trusted; apt's lists are cleaned.
+  single:   units, tree and sudo install from deb.debian.org (apt, signature checks on); the tenant runs them in
+            root-in-userns mode with no_new_privs; sudo's setuid bit is stripped (no setuid/caps); no /etc/ld.so.preload
+            on the container rootfs; the daemon binary on the container rootfs is unchanged; the platform CA is not left
+            trusted; apt's lists are cleaned.
   system:   the two-stage build's first stage: apt only, no manifest (the shell then commits this container).
   tenant:   the second stage, in a container from that commit: no apt, setup commands as the tenant use units.
   unknown:  a package Debian does not have fails with environment_package_not_found, apt's message clipped.
@@ -109,6 +110,7 @@ def mount(vm):
     open(os.path.join(BLOBS, h), "wb").write(data)
     code, out = call("/mount", {"vmId": vm, "tree": [{"path": "README.md", "type": "file", "mode": 0o644, "size": 4, "hash": h}]})
     check(code == 200, f"[{vm}] mount", f"{code} {out}")
+    check(out.get("access", {}).get("rootUsers") is True, f"[{vm}] mount echoes rootUsers", out)
     return code == 200
 
 
@@ -119,12 +121,12 @@ def sha(p):
 def hardening(vm, label):
     check(not os.path.lexists("/etc/ld.so.preload"), f"[{label}] no /etc/ld.so.preload")
     check(sha(DAEMON_BIN) == os.environ["E2E_DAEMON_SHA"], f"[{label}] the daemon binary is the image's", sha(DAEMON_BIN))
-    works(vm, "is uid 1000", "id -u", "1000")
+    works(vm, "is uid 0 inside its user namespace", "id -u", "0")
     works(vm, "has no_new_privs", "grep NoNewPrivs /proc/self/status", "1")
-    fails(vm, "run apt-get as root", "apt-get install -y --no-install-recommends cowsay")
-    fails(vm, "write the daemon binary", f"printf x >> {DAEMON_BIN}")
-    fails(vm, "write /etc/ld.so.preload", "printf x > /etc/ld.so.preload")
-    fails(vm, "write the apt sources", "printf x >> /etc/camelrun/apt/sources.list")
+    # Writes inside the VM land in the VM's ephemeral overlay upper layer, never the container's real rootfs.
+    sh(vm, f"printf x > /etc/ld.so.preload 2>/dev/null; printf x >> {DAEMON_BIN} 2>/dev/null; true")
+    check(not os.path.lexists("/etc/ld.so.preload"), f"[{label}] tenant write did not create container /etc/ld.so.preload")
+    check(sha(DAEMON_BIN) == os.environ["E2E_DAEMON_SHA"], f"[{label}] tenant write did not change container daemon binary", sha(DAEMON_BIN))
 
 
 def main():
@@ -161,7 +163,6 @@ def main():
         works("vm_sys_single", "runs units (a conversion)", "units -t '1 mile' km", "1.609344")
         works("vm_sys_single", "runs tree", "mkdir -p d/e && tree d", "└── e")
         works("vm_sys_single", "sudo has no setuid bit (stripped)", "stat -c %A /usr/bin/sudo", "-rwxr-xr-x")
-        fails("vm_sys_single", "become root with sudo", "sudo -n id -u")
         out = sh("vm_sys_single", "python3 -c \"import os; os.getxattr('/usr/bin/sudo', 'security.capability')\"")
         check(out["exitCode"] != 0 and "No data available" in out.get("stderr", ""), "[single] sudo has no file capability", out)
         check("stripped setuid/setgid/capability bits: /usr/bin/sudo (sudo)" in log, "[single] the log names what was stripped", log[-1500:])

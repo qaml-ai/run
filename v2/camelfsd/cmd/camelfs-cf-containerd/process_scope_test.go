@@ -56,7 +56,6 @@ func TestSameIDMountWaitsForUnmountDirectoryCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := newDaemonServer(dir)
-	d.containerProcessScope = true
 	baseDir := filepath.Join(dir, "race-vm")
 	stateDir, mountDir, err := prepareSessionDirs(baseDir)
 	if err != nil {

@@ -8,7 +8,8 @@ import { resolveStoredLanguage } from "../lib/language.ts";
 import type { ForkEntryMeta } from "../pi/agent-engine.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, normalizeCompactOnIdleConfig, type AgentConfig, type CompactOnIdleConfig, type RunRecord, type StartRunHints, type StartRunInput } from "../types.ts";
-import { assertRootUsersAllowed, hasWorkspacePolicy, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
+import { useCloudflareCamelfsBackend } from "../camelfs.ts";
+import { assertRootUsersSupported, hasWorkspacePolicy, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
 import { normalizeDelegateConfig, normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
@@ -198,8 +199,8 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       const workspace = incoming.workspace !== undefined
         ? normalizeWorkspaceAccess(incoming.workspace)
         : existing?.workspace;
-      if (incoming.workspace !== undefined && workspace?.rootUsers) {
-        assertRootUsersAllowed(t.env, incoming.tenantId, workspace);
+      if (incoming.workspace !== undefined) {
+        assertRootUsersSupported(incoming.workspace, useCloudflareCamelfsBackend(t.env));
       }
       return hasWorkspacePolicy(workspace) ? { workspace } : {};
     })(),

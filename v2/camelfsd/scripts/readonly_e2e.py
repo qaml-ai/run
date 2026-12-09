@@ -3,8 +3,10 @@
 
 Run by readonly-e2e.sh as root in a privileged container built from Dockerfile.cf-container. It
 serves a fixture tree's blobs at http://camelfs.internal/objects (the daemon's lazy FUSE fetcher),
-starts the real daemon, mounts workspaces through its HTTP API and runs commands in the tenant
-shell (uid 1000, no capabilities, no_new_privs), exactly as the Worker does.
+starts the real daemon in non-dedicated mode (so it runs on Docker overlayfs where idmapped mounts
+are unavailable; root-in-userns read-only confinement is covered by TestRootUsersReadOnlyWorkspace
+in rootns_test.go), mounts workspaces through its HTTP API and runs commands in the tenant shell
+(uid 1000, no capabilities, no_new_privs).
 
 Exit status 0 only when every attack fails, every allowed operation works, the read-only content
 is byte-for-byte unchanged, and no checkpoint delta contains read-only content.
