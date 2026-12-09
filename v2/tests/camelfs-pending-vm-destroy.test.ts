@@ -170,7 +170,9 @@ function makeFakeEnv(opts: {
         prestart: () => opts.prestart(vmId),
         destroyContainer: () => opts.destroy(vmId),
         proxy: (path: string) =>
-          opts.proxy ? opts.proxy(vmId, path) : Promise.resolve({ status: 200, text: "{}" }),
+          opts.proxy
+            ? opts.proxy(vmId, path)
+            : Promise.resolve({ status: 200, text: path === "/mount" ? JSON.stringify({ access: { rootUsers: true } }) : "{}" }),
       }),
     },
   } as unknown as Env;

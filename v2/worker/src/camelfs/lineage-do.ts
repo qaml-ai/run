@@ -126,7 +126,13 @@ interface VmRow {
   services_key?: string;
   /** `workspaceAccessKey` of the read-only policy the VM was mounted under ("" writable). */
   access_key: string;
+  /** 1 when the VM was mounted and confirmed in root-in-userns mode (0 for pre-Phase-2 non-root VMs or local dev daemons). */
+  root_users?: number;
 }
+
+const stripLegacyRootUsersPrefix = (key: string): string => (key.startsWith("ru;") ? key.slice(3) : key);
+const isVmRootUsers = (vm: Pick<VmRow, "root_users" | "access_key">): boolean =>
+  vm.root_users === 1 || (vm.access_key ?? "").startsWith("ru;");
 
 
 /** Tree edits staged from collected delta chunks; blobs are already durable when these exist. */
@@ -874,6 +880,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (!vmColumns.has("active_idle_timeout_s")) {
       this.sql.exec(`ALTER TABLE vms ADD COLUMN active_idle_timeout_s INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!vmColumns.has("root_users")) {
+      this.sql.exec(`ALTER TABLE vms ADD COLUMN root_users INTEGER NOT NULL DEFAULT 0`);
     }
   }
 
@@ -2931,16 +2940,25 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const sizeKey = vmSizeKey(size);
     const effective = effectiveVmSize(size, this.env);
 
+    // Every Cloudflare Container VM runs in root-in-userns mode ("root users") and must confirm access.rootUsers: true.
+    // A local dev/test daemon reached via CAMELFS_CONTAINER_URL runs outside a dedicated container without rootns.
+    const requireRootUsers = !this.env.CAMELFS_CONTAINER_URL;
+
     await getTenantStub(this.env,meta.tenant_id).assertAbuseAdmission();
     lap("admissionMs");
     let existing = this.getRunningVmByRef(refName);
     if (
       existing && existing.holder === holder &&
-      ((existing.network_key ?? "") !== networkKey || (existing.access_key ?? "") !== accessKey || (existing.env_key ?? "") !== envKey ||
-        (existing.size_key ?? "") !== effective || (existing.services_key ?? "") !== servicesKey)
+      ((existing.network_key ?? "") !== networkKey ||
+        stripLegacyRootUsersPrefix(existing.access_key ?? "") !== accessKey ||
+        (requireRootUsers && !isVmRootUsers(existing)) ||
+        (existing.env_key ?? "") !== envKey ||
+        (existing.size_key ?? "") !== effective ||
+        (existing.services_key ?? "") !== servicesKey)
     ) {
-      // Booted under another network, workspace or environment policy: sync its workspace (a read-only one has
-      // nothing to sync) and replace it. A VM's policy never changes in place.
+      // Booted under another network, workspace, root-mode or environment policy (including warm pre-Phase-2 non-root
+      // VMs with root_users=0 and no ru; prefix): sync its workspace (a read-only one has nothing to sync) and replace
+      // it. A VM's policy never changes in place.
       await this.stopVmInternal(existing.vm_id, true, { force: true });
       existing = this.getRunningVmByRef(refName);
     }
@@ -2981,7 +2999,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             reused: true,
             leaseExpiresAt: lease.expiresAt,
             networkKey: existing.network_key ?? "",
-            accessKey: existing.access_key ?? "",
+            accessKey: stripLegacyRootUsersPrefix(existing.access_key ?? ""),
             envKey: existing.env_key ?? "",
             sizeKey,
             ...(servicesKey ? { servicesKey } : {}),
@@ -3096,9 +3114,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       for (const r of [admitted, started]) if (r.status === "rejected") throw r.reason;
     }
 
-    // Every Cloudflare Container VM runs in root-in-userns mode ("root users") and must confirm access.rootUsers: true.
-    // A local dev/test daemon reached via CAMELFS_CONTAINER_URL runs outside a dedicated container without rootns.
-    const requireRootUsers = !this.env.CAMELFS_CONTAINER_URL;
     try {
       const mounted = await callContainerDaemon<{ access?: WorkspaceAccess; envKey?: string; servicesKey?: string }>(this.env, vmId, "/mount", "POST", {
         vmId,
@@ -3162,8 +3177,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       `INSERT INTO vms (
          vm_id, ref, holder, lease_epoch, state, head_commit, vcpus, memory_mib,
          idle_timeout_s, created_at, last_active_at, lease_expires_at, total_duration_ms, billed_ms, network_key, access_key, env_key,
-         size_key, active_idle_timeout_s, services_key
-       ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)`,
+         size_key, active_idle_timeout_s, services_key, root_users
+       ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?)`,
       vmId,
       refName,
       holder,
@@ -3181,6 +3196,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       effective,
       bootActiveIdleS,
       servicesKey,
+      requireRootUsers ? 1 : 0,
     );
     await this.scheduleReapAlarm();
     logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder, activation }, marks, Date.now() - requestedAt, kind, bootFrom);
@@ -3528,8 +3544,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         // servicesKey: it runs without them): it boots one with its own services (ensureVm).
         throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs other sandbox services`);
       }
-      const stripRu = (k: string) => (k.startsWith("ru;") ? k.slice(3) : k);
-      if (req.accessKey !== undefined && stripRu(vm.access_key ?? "") !== stripRu(req.accessKey)) {
+      const requireRootUsers = !this.env.CAMELFS_CONTAINER_URL;
+      if (requireRootUsers && !isVmRootUsers(vm)) {
+        // Warm pre-Phase-2 non-root VMs (root_users=0 and no ru; prefix) are never reused as-is: fail with 410
+        // vm_stopped so the caller clears its cached session and boots a fresh root-mode VM via bootOrReuseVm.
+        throw new ApiError(410, "vm_stopped", `vm "${vmId}" was not booted in root users mode`);
+      }
+      if (req.accessKey !== undefined && stripLegacyRootUsersPrefix(vm.access_key ?? "") !== stripLegacyRootUsersPrefix(req.accessKey)) {
         // The caller's read-only policy changed since this VM booted: it boots one under the new policy (ensureVm).
         throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs under another workspace policy`);
       }
