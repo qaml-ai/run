@@ -294,9 +294,14 @@ describe("Managed Agents github_repository resources with the official Anthropic
   it("native /v2 agents attach repositories with githubRepos, through the same core (lib/github-repos.ts)", async () => {
     const h = { authorization: `Bearer ${tenantKey}`, "content-type": "application/json" };
     const put = (key: string, body: unknown) => fetch(`${workerUrl}/v2/agents/${key}`, { method: "PUT", headers: h, body: JSON.stringify(body) });
+    // The tenant's read never holds a binding (placeholders are the sandbox's alone, lib/redact.ts); the bindings are
+    // read as an operator.
     const get = async (key: string) => {
       const text = await (await fetch(`${workerUrl}/v2/agents/${key}`, { headers: h })).text();
-      return { text, body: JSON.parse(text) as { instructions?: string; githubRepos?: Array<Record<string, unknown>>; egressSecrets?: Array<{ placeholder: string; credentialId: string; kind?: string }> } };
+      const body = JSON.parse(text) as { instructions?: string; githubRepos?: Array<Record<string, unknown>>; egressSecrets?: unknown };
+      assert.equal(body.egressSecrets, undefined, "no bindings in a tenant read");
+      const op = await (await fetch(`${workerUrl}/v2/agents/${key}`, { headers: { "x-admin-key": ADMIN_SECRET, "x-tenant-id": tenantId } })).json() as { egressSecrets?: Array<{ placeholder: string; credentialId: string; kind?: string }> };
+      return { text, body: { ...body, egressSecrets: op.egressSecrets } };
     };
     const bad = await put("native-bad", { model: "mock/echo", githubRepos: [{ url: "git@github.com:org/app.git" }] });
     assert.equal(bad.status, 400);

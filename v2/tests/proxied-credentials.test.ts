@@ -25,6 +25,7 @@ const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
 const CANARY = `canary-${crypto.randomUUID()}`;
 const CANARY2 = `canary2-${crypto.randomUUID()}`;
 const CANARY3 = `canary3-${crypto.randomUUID()}`;
+const GH_CANARY = `ghp_${crypto.randomUUID().replaceAll("-", "")}`;
 const ALLOWED = "echo.proxied-example.com";
 const OTHER = "other.proxied-example.net";
 const MARKER = "[camelrun_masked]";
@@ -422,10 +423,43 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
     assert.ok(agentEvents.some((e) => e.actor === createdBy), `${createdBy} in ${agentEvents.map((e) => e.actor)}`);
   });
 
+  it("coexists with githubRepos: each upsert keeps the other's bindings, and the object's github bindings confirm", async () => {
+    assert.equal((await api("PUT", "/v2/credentials/gh-mix", { value: CANARY, envName: "MIX_KEY", allowedHosts: [ALLOWED] })).status, 201);
+    const network = { allowedHosts: [ALLOWED, "github.com", "api.github.com"] };
+    // Both in one upsert: the Worker sends the native bindings, the object adds the repo's (not a 503).
+    const both = await api("PUT", "/v2/agents/coder-mix", { credentials: [{ credential: "gh-mix" }], githubRepos: [{ url: "https://github.com/org/app", token: GH_CANARY }], network });
+    assert.ok(both.status === 201 || both.status === 200, both.text);
+    const read = await api("GET", "/v2/agents/coder-mix");
+    assert.deepEqual(read.json.credentials, [{ credential: "gh-mix" }]);
+    assert.equal((read.json.githubRepos as unknown[]).length, 1);
+    assert.equal(read.json.egressSecrets, undefined);
+    const first = await operatorBindings("coder-mix");
+    const native = first.find((b) => b.facade === "v2")!;
+    const github = first.find((b) => (b as { kind?: string }).kind === "github")!;
+    assert.equal(native.name, "MIX_KEY");
+    assert.ok(github, JSON.stringify(first));
+    // A credentials-only change keeps the repo's binding (and its placeholder).
+    assert.equal((await api("PUT", "/v2/agents/coder-mix", { credentials: [{ credential: "gh-mix", env: "MIX_KEY_2" }] })).status, 200);
+    const second = await operatorBindings("coder-mix");
+    assert.deepEqual(second.map((b) => b.name).sort(), [github.name, "MIX_KEY_2"].sort());
+    assert.equal(second.find((b) => b.name === github.name)!.placeholder, github.placeholder);
+    // A githubRepos-only change keeps the native binding.
+    assert.equal((await api("PUT", "/v2/agents/coder-mix", { githubRepos: null })).status, 200);
+    const third = await operatorBindings("coder-mix");
+    assert.deepEqual(third.map((b) => b.name), ["MIX_KEY_2"]);
+    assert.equal(third[0]!.placeholder, second.find((b) => b.name === "MIX_KEY_2")!.placeholder);
+    // Detaching the credentials with a repo attached again leaves only the repo's.
+    assert.equal((await api("PUT", "/v2/agents/coder-mix", { githubRepos: [{ url: "https://github.com/org/app", token: GH_CANARY }] })).status, 200);
+    assert.equal((await api("PUT", "/v2/agents/coder-mix", { credentials: [] })).status, 200);
+    const fourth = await operatorBindings("coder-mix");
+    assert.equal(fourth.length, 1);
+    assert.equal((fourth[0] as { kind?: string }).kind, "github");
+  });
+
   it("no API response of this test held a value", () => {
     assert.ok(apiTexts.length > 20);
     for (const text of apiTexts) {
-      for (const v of [CANARY, CANARY2, CANARY3]) assert.ok(!text.includes(v) && !text.includes(encodeURIComponent(v)), `an API response held a value: ${text.slice(0, 200)}`);
+      for (const v of [CANARY, CANARY2, CANARY3, GH_CANARY]) assert.ok(!text.includes(v) && !text.includes(encodeURIComponent(v)), `an API response held a value: ${text.slice(0, 200)}`);
       assert.ok(!text.includes("camelrun_ph_"), `an API response held a placeholder: ${text.slice(0, 200)}`);
     }
   });
