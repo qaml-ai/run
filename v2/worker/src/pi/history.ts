@@ -164,6 +164,56 @@ export function readPiHistoryPage(
         }
       }
     }
+
+    if (!opts?.usage) {
+      const lastAssistantByRun = new Map<string, (typeof messages)[number]>();
+      for (const m of messages) {
+        if (m.role === "assistant" && m.runId) lastAssistantByRun.set(m.runId, m);
+      }
+      if (lastAssistantByRun.size > 0) {
+        try {
+          const terminalRuns = sql.exec<{ id: string; status: string; error_json: string | null }>(
+            `SELECT id, status, error_json FROM runs
+             WHERE id IN (SELECT value FROM json_each(?)) AND status IN ('cancelled', 'failed')`,
+            JSON.stringify([...lastAssistantByRun.keys()]),
+          ).toArray();
+          for (const row of terminalRuns) {
+            let err: { code?: unknown; message?: unknown } | null = null;
+            if (row.error_json) {
+              try {
+                err = JSON.parse(row.error_json) as { code?: unknown; message?: unknown };
+              } catch {
+                err = null;
+              }
+            }
+            if (row.status === "failed" && err?.code === "turn_limit") continue;
+            const msg = lastAssistantByRun.get(row.id);
+            if (!msg || msg.content.stopReason) continue;
+            const hasLaterAssistant = sql.exec<{ ok: number }>(
+              `SELECT 1 AS ok FROM pi_entries INDEXED BY camelrun_history_messages
+               WHERE conversation_id = ? AND ${isHistoryMessage} AND ${entries.kind} = '${AssistantEntry.kind}'
+                 AND id > ? AND id < COALESCE(
+                   (SELECT MIN(id) FROM pi_entries INDEXED BY camelrun_history_run_boundaries
+                    WHERE conversation_id = ? AND ${isRunBoundary} AND id > ?),
+                   9223372036854775807
+                 )
+               LIMIT 1`,
+              ROOT_CONVERSATION_ID,
+              msg.seq,
+              ROOT_CONVERSATION_ID,
+              msg.seq,
+            ).toArray().length > 0;
+            if (hasLaterAssistant) continue;
+            msg.content.stopReason = row.status === "cancelled" ? "aborted" : "error";
+            if (row.status === "failed" && typeof err?.message === "string" && err.message) {
+              msg.content.errorMessage = err.message;
+            }
+          }
+        } catch {
+          // Minimal test fixtures may omit the `runs` table; ignore cleanly.
+        }
+      }
+    }
   }
 
   // The response describes the latest compaction/reset of the whole

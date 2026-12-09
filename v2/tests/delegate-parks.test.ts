@@ -26,6 +26,8 @@ after(() => hooks.deregister());
 
 const { createCamelRunDelegateExtension } = await import("../worker/src/pi/extensions.ts");
 const { ChildRunSettled } = await import("../worker/src/pi/park-signals.ts");
+const { deliverStandaloneSignal } = await import("../worker/src/pi/engine-steps.ts");
+const { promoteWaitingDelegateSlots } = await import("../worker/src/pi/engine-extensions.ts");
 
 const VAULT_SECRET = "test-vault-secret-delegate-parks-32bytes!";
 
@@ -38,11 +40,13 @@ function parentConfig(): AgentConfig {
   } as AgentConfig;
 }
 
-function harness(opts: { startStatus?: string } = {}) {
+function harness(opts: { startStatus?: string; failGetRun?: boolean; maxParallel?: number } = {}) {
   const calls: string[] = [];
   const startBodies: Array<{ body: Record<string, unknown>; parent: Record<string, unknown> }> = [];
   const parks: Array<{ taskId: number; kind: string; until: number }> = [];
   const unparks: number[] = [];
+  const acquiredSlots: string[] = [];
+  const releasedSlots: string[] = [];
   const children = new Map<string, { id: string; childAgentId: string; childAgentKey: string; status: string; result: unknown }>();
   const recordOrder: string[] = [];
   let runRecord: Record<string, unknown> = { id: "run_child_1", status: "running", text: "", usage: { costUsd: 0 } };
@@ -55,7 +59,11 @@ function harness(opts: { startStatus?: string } = {}) {
       return { ...runRecord, status: opts.startStatus ?? "running" };
     },
     async startRun() { calls.push("startRun"); return runRecord; },
-    async getRun(id: string) { calls.push(`getRun:${id}`); return runRecord; },
+    async getRun(id: string) {
+      calls.push(`getRun:${id}`);
+      if (opts.failGetRun) throw new Error("child DO unavailable");
+      return runRecord;
+    },
     async getState() { return { lastRun: runRecord }; },
     async watchChildRun(id: string, parent: Record<string, unknown>) {
       calls.push(`watchChildRun:${id}:${parent.taskId}`);
@@ -86,11 +94,18 @@ function harness(opts: { startStatus?: string } = {}) {
     getChildAgent: (id) => children.get(id) ?? null,
     onPark: (info) => parks.push(info),
     onUnpark: (taskId) => unparks.push(taskId),
+    acquireDelegateSlot: ({ slotId }) => {
+      acquiredSlots.push(slotId);
+      return true;
+    },
+    releaseDelegateSlot: (slotId) => {
+      releasedSlots.push(slotId);
+    },
     waitAgentTimeoutMs: 30_000,
     delegateTimeoutMs: 3_600_000,
   });
   const tool = (name: string) => ext.tools!.find((t) => t.name === name)! as unknown as Parameters<typeof runParked>[0];
-  return { calls, startBodies, parks, unparks, children, recordOrder, tool, setRun: (r: Record<string, unknown>) => { runRecord = r; } };
+  return { calls, startBodies, parks, unparks, acquiredSlots, releasedSlots, children, recordOrder, tool, setRun: (r: Record<string, unknown>) => { runRecord = r; } };
 }
 
 const text = (res: Record<string, unknown>) =>
@@ -179,6 +194,21 @@ describe("delegate parks instead of holding the parent's invocation", () => {
     assert.match(text(res), /Timed out waiting for child agent 'slowpoke'/);
     assert.ok(h.calls.includes("abortRuns"));
     assert.deepEqual(h.unparks, [7]);
+    assert.equal(h.releasedSlots.length, 1);
+  });
+
+  it("releases the delegate slot if fetchChildRun throws on wake (no 6h slot leak)", async () => {
+    const h = harness({ failGetRun: true });
+    const rt = new FakeToolRuntime(9);
+    await assert.rejects(
+      runParked(h.tool("delegate"), { prompt: "go", key: "broken-child" }, rt, (_park, runtime) => {
+        runtime.deliver(ChildRunSettled, "run_child_1", { runId: "run_child_1", childAgentId: "x", status: "completed", at: 1 });
+      }),
+      /child DO unavailable/,
+    );
+    assert.equal(h.acquiredSlots.length, 1);
+    assert.deepEqual(h.releasedSlots, h.acquiredSlots);
+    assert.deepEqual(h.unparks, [9]);
   });
 });
 
@@ -226,5 +256,83 @@ describe("wait_agent parks instead of polling", () => {
       new RegExp(`Timed out waiting for child agent '${child.id}'`),
     );
     assert.deepEqual(h.unparks, [7]);
+  });
+});
+
+describe("delegate_slots durability & standaloneSignals consumption", () => {
+  it("deliverStandaloneSignal deletes map entries once delivered to active waiters (Finding 5)", () => {
+    const map = new Map<string, { value?: unknown; waiters: Set<(v: unknown) => void> }>();
+    const fakeEngine = { standaloneSignals: map } as unknown as Parameters<typeof deliverStandaloneSignal>[0];
+    const received: unknown[] = [];
+    const key = `${ChildRunSettled.name}\0run_reuse`;
+    map.set(key, { waiters: new Set([(v) => received.push(v)]) });
+
+    assert.equal(deliverStandaloneSignal(fakeEngine, ChildRunSettled.name, "run_reuse", { status: "completed" }), "delivered");
+    assert.equal(received.length, 1);
+    assert.equal(map.has(key), false, "signal entry must be removed after waking active waiters");
+
+    assert.equal(deliverStandaloneSignal(fakeEngine, ChildRunSettled.name, "run_reuse", { status: "completed" }), "delivered");
+    assert.equal(map.has(key), true);
+  });
+
+  it("promoteWaitingDelegateSlots reverts to waiting and arms alarm if deliverSignal throws (Finding 3)", async () => {
+    const rows = [
+      { slot_id: "sub_wait_1", task_id: 42, state: "waiting", created_at: 1, expires_at: Date.now() + 60_000 },
+    ];
+    let alarmScheduled = 0;
+    const fakeSql = {
+      exec(query: string, ...args: unknown[]) {
+        if (query.startsWith("DELETE FROM delegate_slots WHERE expires_at")) {
+          return { toArray: () => [], one: () => ({}) };
+        }
+        if (query.includes("COUNT(*) AS n FROM delegate_slots")) {
+          const n = rows.filter((r) => r.state === "running" || r.state === "promoting").length;
+          return { toArray: () => [{ n }], one: () => ({ n }) };
+        }
+        if (query.includes("SELECT slot_id, task_id FROM delegate_slots WHERE state = 'waiting'")) {
+          const waiting = rows.filter((r) => r.state === "waiting");
+          return { toArray: () => waiting, one: () => waiting[0] };
+        }
+        if (query.startsWith("UPDATE delegate_slots SET state = 'promoting'")) {
+          const r = rows.find((x) => x.slot_id === args[0]);
+          if (r) r.state = "promoting";
+          return { toArray: () => [], one: () => ({}) };
+        }
+        if (query.startsWith("UPDATE delegate_slots SET state = 'waiting'")) {
+          const r = rows.find((x) => x.slot_id === args[0] && x.state === "promoting");
+          if (r) r.state = "waiting";
+          return { toArray: () => [], one: () => ({}) };
+        }
+        if (query.startsWith("UPDATE delegate_slots SET state = 'running'")) {
+          const r = rows.find((x) => x.slot_id === args[0] && x.state === "promoting");
+          if (r) r.state = "running";
+          return { toArray: () => [], one: () => ({}) };
+        }
+        return { toArray: () => [], one: () => ({}) };
+      },
+    };
+    let shouldFail = true;
+    const fakeEngine = {
+      host: {
+        ctx: { storage: { sql: fakeSql, transactionSync: <T>(fn: () => T) => fn() } },
+        readConfigOrNull: () => ({ delegate: { maxParallel: 2 } }),
+        scheduleNextAlarm: async () => {
+          alarmScheduled++;
+        },
+      },
+      deliverSignal: async () => {
+        if (shouldFail) throw new Error("transient harness open failure");
+        return "delivered" as const;
+      },
+      deliverStandaloneSignal: () => "delivered" as const,
+    } as unknown as Parameters<typeof promoteWaitingDelegateSlots>[0];
+
+    await promoteWaitingDelegateSlots(fakeEngine);
+    assert.equal(rows[0]!.state, "waiting", "failed delivery must revert promoting -> waiting instead of wedging running");
+    assert.equal(alarmScheduled, 1, "failed delivery must schedule an alarm retry");
+
+    shouldFail = false;
+    await promoteWaitingDelegateSlots(fakeEngine);
+    assert.equal(rows[0]!.state, "running", "subsequent alarm retry promotes slot cleanly to running");
   });
 });

@@ -22,7 +22,7 @@ The body of `code` is an async function with `wf` in scope; what it returns is t
 | `wf.agent(prompt, { outputSchema? })` | A run of this same agent with that prompt; returns `{ id, status, text, output }`. Runs of one agent queue, so parallel `wf.agent` calls run one after another. |
 | `wf.bash(command, { timeoutSeconds?, cwd? })` | A command in the agent's workspace (needs the `bash` builtin); returns `{ exitCode, stdout, stderr, commit? }`. Default timeout 60 seconds, at most 1,170, as for the `bash` tool. |
 | `wf.commit(message)` | Points a checkpoint ref named from the message (`refs/checkpoints/record-workflow-output`) at the branch head; returns `{ ref, commit, tree }`. |
-| `wf.tool(name, args)` | One of the agent's enabled tools, called directly. A tool that needs approval or is run by the client is refused (`409 tool_requires_input`). |
+| `wf.tool(name, args)` | One of the agent's enabled tools, called directly. Delegation tools (`delegate`, `spawn_agent`, `wait_agent`, `send_message`) wait for the child result and cache it for replay like other steps. A tool that needs human input, approval, or client execution is refused (`409 tool_requires_input`). |
 | `wf.sleep(ms)` | Waits `ms` milliseconds, at most 10,000 per call; returns `{ sleptMs }`, the time it waited, plus `requestedMs` when `ms` was over the maximum. A replay returns the cached result without waiting. |
 | `wf.step(name, fn)` | Caches what `fn(wf)` returns under `name`; steps inside it are scoped to it. |
 | `wf.parallel(tasks)` | Runs the tasks together: a function `(index, wf) => ...`, a prompt string, or `{ prompt, ...options }` for `wf.agent`. |

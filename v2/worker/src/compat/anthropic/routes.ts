@@ -339,6 +339,8 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
     // The coordinator keeps its delegate tools (`camelConfigFor` maps only the toolsets).
     cfg.builtins = [...new Set([...(cfg.builtins ?? []), "delegate" as const])];
     cfg.builtinTools = [...new Set([...(cfg.builtinTools ?? []), ...DELEGATE_BUILTIN_TOOLS])];
+    // CMA session threads share the session branch so `/mnt/session/outputs/` publishing sees child writes.
+    cfg.delegate = { ...(cfg.delegate ?? {}), defaultBranch: "shared" };
   }
   // A server kept with the same name and URL keeps what was added to it through /v2 (headers, runtime auth) and its
   // vault header. The values come from the agent's object (`getState` opens sealed headers for the caller), never from
@@ -363,6 +365,7 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
     webTools: cfg.webTools ?? null,
     ...(before.network ? { network: before.network } : {}),
     ...(before.workspace ? { workspace: before.workspace } : {}),
+    ...(cfg.delegate ? { delegate: cfg.delegate } : {}),
   });
   for (const e of copies) {
     const { queue: _queue, ...def } = camelConfigFor({ ...next, multiagent: null }, { model: { anthropicDirect: true } });
@@ -3032,6 +3035,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       config.builtins = [...new Set([...(config.builtins ?? []), "delegate" as const])];
       config.builtinTools = [...new Set([...(config.builtinTools ?? []), ...DELEGATE_BUILTIN_TOOLS])];
       config.delegateRoster = planned.roster;
+      // CMA session threads share the session branch so `/mnt/session/outputs/` publishing sees child writes.
+      config.delegate = { ...(config.delegate ?? {}), defaultBranch: "shared" };
       config.instructions = [config.instructions, rosterNote(planned.entries)].filter(Boolean).join("\n\n");
       snapshot.multiagent = sessionMultiagent(snapshot.multiagent as Json, planned.entries);
     }

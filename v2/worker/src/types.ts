@@ -451,6 +451,21 @@ export function normalizeCompactOnIdleConfig(
   };
 }
 
+export interface DelegateConfig {
+  /**
+   * Maximum concurrent in-flight `delegate` child runs started by this agent (1–100, default 16).
+   * Excess `delegate` calls wait in FIFO order until a running child settles.
+   */
+  maxParallel?: number;
+  /**
+   * Default branch policy for delegated/spawned children on the parent's repository:
+   * - `"new"` (default for native `/v2` agents): each child gets `refs/heads/sub/<slug>`.
+   * - `"shared"`: children share the parent's branch (used by CMA and OpenAI facade sessions so child writes land on
+   *   the session branch for output/artifact publishing).
+   */
+  defaultBranch?: "new" | "shared";
+}
+
 export type AgentEngine = "pi";
 
 export interface AgentConfig {
@@ -518,6 +533,8 @@ export interface AgentConfig {
    * facade from an agent's `multiagent` roster. Absent: any definition or none.
    */
   delegateRoster?: DelegateRoster;
+  /** Concurrency and delegation settings (`delegate.maxParallel`: 1–100, default 16). */
+  delegate?: DelegateConfig;
   /**
    * The workspace VM's instance type (`sandbox.instanceType` on the API, lib/vm-size.ts). Absent: the deployment's
    * default (`CAMELFS_CONTAINER_INSTANCE`, `standard-1`), which is never stored.
@@ -586,6 +603,8 @@ export interface AgentUpsertInput {
   sandbox?: (SandboxEnvironment & { instanceType?: VmSize | null; idleTimeoutSeconds?: number | null }) | null;
   /** See `AgentConfig.delegateRoster`; `null` clears it. */
   delegateRoster?: DelegateRoster | null;
+  /** Concurrency and delegation settings (`{ maxParallel?: number }`); `null` returns to defaults. */
+  delegate?: DelegateConfig | null;
   /** The default `verify` of the agent's runs (see `StartRunInput.verify`); `null` clears it. */
   verify?: RunVerifySpec | string | null;
   /** Optional first run prompt to create + start an agent in a single HTTP request. */
@@ -866,6 +885,8 @@ export interface StoredMessageContent {
   toolName?: string;
   nestedCalls?: NestedToolCallRecord[];
   isError?: boolean;
+  stopReason?: string;
+  errorMessage?: string;
   meta?: Record<string, unknown>;
 }
 
