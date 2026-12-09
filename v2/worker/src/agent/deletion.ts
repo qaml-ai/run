@@ -181,8 +181,11 @@ export async function deletionStopVm(t: Agent, vmId: string): Promise<{ v: 1; vm
   if (record.state !== "deleting") return { v: 1, vmId, state: "gone" };
   t.ensureSql();
   const cfg = t.readConfigOrNull();
-  // A VM prewarmed on the agent's own lineage before its repository was recorded (workspace.ensureAgentLineage).
-  const lineage = cfg?.lineage || readReservedLineage(t);
+  const row = t.ctx.storage.sql
+    .exec<{ lineage: string }>("SELECT lineage FROM vm_session WHERE vm_id = ?1 LIMIT 1", vmId)
+    .toArray()[0];
+  // Prefer the session's own lineage; fall back to the agent's current or reserved lineage for pre-migration rows.
+  const lineage = row?.lineage || cfg?.lineage || readReservedLineage(t);
   let state = "gone";
   if (cfg && lineage) {
     try {

@@ -24,6 +24,19 @@ export const ChildRunSettled = defineSignal({
   }),
 });
 
+/**
+ * A `delegate.maxParallel` concurrency slot opened for a waiting `delegate` call. Keyed by the call's memoized
+ * `slotId` (`handleId`), so parked `delegate` tasks wake in FIFO order without polling or holding the DO open.
+ */
+export const DelegateSlotAvailable = defineSignal({
+  name: "camelrun.delegate_slot_available",
+  version: 1,
+  schema: obj({
+    slotId: str(),
+    at: num(),
+  }),
+});
+
 /** A WebSocket client answered a tool call. Keyed by the call id. */
 export const ClientToolResult = defineSignal({
   name: "camelrun.client_tool_result",

@@ -540,4 +540,48 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
 
     await camel.close();
   });
+
+  it("re-boots on the new lineage instead of failing with 404 when an agent switches repoId/lineage", async () => {
+    const { apiKey } = await CamelRun.createTenant({
+      baseUrl: workerUrl,
+      adminKey: ADMIN_SECRET,
+      name: "cf-vm-lineage-switch-tenant",
+      initialCreditsUsd: 50,
+    });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    const repo1 = await camel.repos.create({ name: "lineage-one" });
+    const repo2 = await camel.repos.create({ name: "lineage-two" });
+
+    const agent = await camel.agents.upsert("cf-lineage-switch", {
+      model: "mock/default",
+      repoId: repo1.repoId,
+      builtins: ["files", "bash"],
+    });
+
+    const r1 = await agent.run(`One [CALL:bash {"command":"echo repo1 > marker.txt && cat marker.txt"}]`);
+    assert.equal(r1.status, "completed");
+    assert.match(r1.text, /repo1/);
+    const vms1 = await adminVms(repo1.lineage);
+    assert.equal(vms1.filter((v) => v.state === "running").length, 1);
+
+    // Point the same agent at repo2 (new lineage) while its vm_session previously cached repo1's VM.
+    await camel.agents.upsert("cf-lineage-switch", {
+      model: "mock/default",
+      repoId: repo2.repoId,
+      builtins: ["files", "bash"],
+    });
+
+    const r2 = await agent.run(
+      `Two [CALL:bash {"command":"test ! -f marker.txt && echo repo2 > marker2.txt && cat marker2.txt"}]`,
+    );
+    assert.equal(r2.status, "completed");
+    assert.doesNotMatch(r2.text, /not found|spawn_error/i);
+    assert.match(r2.text, /repo2/);
+
+    const vms2 = await adminVms(repo2.lineage);
+    assert.equal(vms2.filter((v) => v.state === "running").length, 1);
+    assert.equal((await camel.repos.read(repo2.repoId, { path: "marker2.txt" })).content, "repo2\n");
+
+    await camel.close();
+  });
 });
