@@ -558,6 +558,11 @@ export function attachmentChanges(before: readonly EgressSecretBinding[], after:
  * a definition child gets its definition's native credentials and its parent's session (facade) bindings, which
  * belong to the whole session. A child named for a definition that is gone gets no native credentials (never its
  * parent's as if it were inline). The child's AgentDO gives each its own placeholder (`egressSecretsRebind`).
+ *
+ * The parent's own GitHub repositories (`parentRepoIds`, its `githubRepos` ids: `kind: "github"` bindings that look
+ * like session bindings) are the parent's credentials, never a definition child's. An inline child, which works in
+ * the parent's clones, keeps them without `ghEnv` (GH_TOKEN/GITHUB_TOKEN stays with the token's owner, and the child
+ * can attach repos of its own, whose first token takes `ghEnv`: lib/github-repos.ts).
  */
 export async function childEgressSecrets(
   ctx: NativeCtx,
@@ -565,9 +570,16 @@ export async function childEgressSecrets(
   definition: { credentials?: unknown } | null | undefined,
   network: NetworkPolicy | null | undefined,
   sandboxEnv?: Record<string, string> | null,
+  parentRepoIds: readonly string[] = [],
 ): Promise<EgressSecretBinding[] | null> {
-  const inherited = [...(parent ?? [])];
+  const owned = new Set(parentRepoIds);
+  const isParentRepo = (b: EgressSecretBinding) => b.kind === "github" && owned.has(b.credentialId);
   if (!definition) {
+    const inherited = (parent ?? []).map((b) => {
+      if (!isParentRepo(b) || !b.ghEnv) return b;
+      const { ghEnv: _gh, ...plain } = b;
+      return plain;
+    });
     if (sandboxEnv) {
       const clash = inherited.find((b) => Object.hasOwn(sandboxEnv, b.name));
       if (clash) throw new ApiError(400, "credential_env_conflict", `Variable '${clash.name}' is both a credential and in \`sandbox.env\``);
@@ -576,7 +588,7 @@ export async function childEgressSecrets(
   }
   const own = normalizeCredentialAttachments(definition.credentials, "definition.credentials");
   const native = own ? await resolveNativeBindings(ctx, { definition: own }, { network, sandboxEnv: sandboxEnv ?? null }) : [];
-  const facade = inherited.filter((b) => b.facade !== "v2" && !native.some((n) => n.name === b.name));
+  const facade = (parent ?? []).filter((b) => b.facade !== "v2" && !isParentRepo(b) && !native.some((n) => n.name === b.name));
   const all = combineBindings(facade, native);
   return all.length ? all : null;
 }
@@ -627,7 +639,7 @@ export function assertCredentialsConfirmed(config: { egressSecrets?: EgressSecre
 export async function definitionAgentBindings(
   ctx: NativeCtx,
   definitionCredentials: unknown,
-  state: { egressSecrets?: EgressSecretBinding[]; credentials?: unknown; network?: NetworkPolicy | null; sandbox?: { env?: Record<string, string> } | null } | null,
+  state: { egressSecrets?: EgressSecretBinding[]; credentials?: unknown; network?: NetworkPolicy | null; sandbox?: { env?: Record<string, string> } | null; githubRepos?: ReadonlyArray<{ id: string }> } | null,
   policy: { network?: NetworkPolicy | null; sandbox?: { env?: Record<string, string> } | null },
 ): Promise<EgressSecretBinding[] | undefined> {
   const definition = normalizeCredentialAttachments(definitionCredentials, "definition.credentials") ?? [];
@@ -639,5 +651,7 @@ export async function definitionAgentBindings(
     sandboxEnv: (policy.sandbox !== undefined ? policy.sandbox : state?.sandbox)?.env ?? null,
     previous: state?.egressSecrets,
   });
-  return combineBindings((state?.egressSecrets ?? []).filter((b) => b.facade !== "v2"), native);
+  // The agent's own repos' bindings are its AgentDO's to keep (agent/lifecycle.ts), and counted there.
+  const ownRepos = new Set((state?.githubRepos ?? []).map((r) => r.id));
+  return combineBindings((state?.egressSecrets ?? []).filter((b) => b.facade !== "v2" && !(b.kind === "github" && ownRepos.has(b.credentialId))), native);
 }

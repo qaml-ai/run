@@ -323,8 +323,12 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       const repoIds = (existing?.githubRepos ?? []).map((r) => r.id);
       if (repoPlan || repoIds.length) {
         const kept = repoPlan ? repoPlan.bindings : (existing?.egressSecrets ?? []).filter((b) => b.kind === "github" && repoIds.includes(b.credentialId));
+        // A github binding the agent does not own (inherited from a delegating parent) gives up `ghEnv` to the agent's
+        // own repos: one ghEnv binding per agent, and an inherited one must not refuse every later upsert.
+        const ownGh = kept.some((b) => b.ghEnv);
+        const others = ownGh ? secrets?.map((b) => (b.kind === "github" && b.ghEnv && !repoIds.includes(b.credentialId) ? (({ ghEnv: _gh, ...plain }) => plain)(b) : b)) : secrets;
         // Validated as merged: at most MAX_EGRESS_SECRETS, unique names and placeholders.
-        secrets = normalizeEgressSecrets(withGitHubRepoBindings(secrets, repoIds, kept)) ?? undefined;
+        secrets = normalizeEgressSecrets(withGitHubRepoBindings(others, repoIds, kept)) ?? undefined;
       }
       return secrets?.length ? { egressSecrets: secrets } : {};
     })(),
@@ -350,6 +354,13 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       "invalid_request",
       "`network` cannot limit the `browser` builtin yet; remove `browser` from `builtins` or clear `network`",
     );
+  }
+  // A credential's git helper is set for the whole shell (GIT_CONFIG_*, lib/egress-secrets.ts gitHelperShellEnv), which
+  // git ranks above a clone's own `.git/config`: on github.com it would answer every fetch and push in place of the
+  // repos' tokens. Refused rather than one silently winning (the clone itself resets it: lib/github-repos.ts).
+  const gitOnGitHub = merged.githubRepos?.length ? merged.egressSecrets?.find((b) => b.git?.hosts.includes("github.com")) : undefined;
+  if (gitOnGitHub) {
+    throw new ApiError(400, "credential_git_hosts", `Credential variable '${gitOnGitHub.name}' has a git helper for github.com, which would override the githubRepos tokens: attach the repos with their own tokens, or drop github.com from the credential's git hosts (or detach githubRepos)`);
   }
   if (repoPlan) {
     await sealGitHubRepoTokens(t, merged, existing, repoPlan);

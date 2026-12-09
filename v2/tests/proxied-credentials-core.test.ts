@@ -379,14 +379,15 @@ describe("response masking", () => {
     assert.equal(await out.text(), JSON.stringify({ headers: { "X-Key": EGRESS_MASK_MARKER } }));
   });
 
-  it("masks octet-stream and untyped bodies, passes git and known binary types, refuses undecodable encodings", async () => {
+  it("masks every body type, binary ones (git's included) as a stream, and refuses undecodable encodings", async () => {
     for (const type of ["application/octet-stream", ""]) {
       const out = await maskEgressResponse(new Response(`x${SECRET}x`, { headers: type ? { "content-type": type, "content-length": "10" } : {} }), forms);
       assert.equal(await out.text(), `x${EGRESS_MASK_MARKER}x`, type || "untyped");
     }
-    for (const type of ["application/x-git-upload-pack-result", "image/png", "application/zip"]) {
-      const out = await maskEgressResponse(new Response(`x${SECRET}x`, { headers: { "content-type": type } }), forms);
-      assert.equal(await out.text(), `x${SECRET}x`, type);
+    for (const type of ["application/x-git-upload-pack-result", "image/png", "application/zip", "application/pdf", "font/woff2"]) {
+      const out = await maskEgressResponse(new Response(`x${SECRET}x`, { headers: { "content-type": type, "content-length": "10" } }), forms);
+      assert.equal(await out.text(), `x${EGRESS_MASK_MARKER}x`, type);
+      assert.equal(out.headers.get("content-length"), null);
     }
     const zstd = await maskEgressResponse(new Response(gzipSync(Buffer.from(SECRET)), { headers: { "content-type": "text/plain", "content-encoding": "zstd" } }), forms);
     assert.equal(zstd.status, 502);
@@ -444,6 +445,48 @@ describe("response masking", () => {
     const out = await maskEgressResponse(new Response(stream, { headers: { "content-type": "text/event-stream" } }), forms);
     assert.equal(out.headers.get("x-camelrun-egress-masked"), null);
     assert.equal(await out.text(), `data: ${EGRESS_MASK_MARKER}\n\n`);
+  });
+
+  it("masks base64 (standard, URL-safe, at any alignment) and hex forms", () => {
+    const bytes = enc.encode(SECRET);
+    for (let pre = 0; pre < 4; pre++) {
+      for (const tail of ["", "!", "!?"]) {
+        const whole = Buffer.concat([Buffer.alloc(pre, 0x41), Buffer.from(bytes), Buffer.from(tail)]);
+        for (const text of [whole.toString("base64"), whole.toString("base64url")]) {
+          const { bytes: out, fired } = maskChunks([enc.encode(`{"b":"${text}"}`)], forms);
+          assert.ok(fired, `base64 at offset ${pre} with tail ${tail.length}`);
+          const masked = dec.decode(out);
+          // What is left decodes to at most a couple of the secret's edge bytes: never the secret.
+          assert.ok(!Buffer.from(masked.slice(6, -2).replaceAll(EGRESS_MASK_MARKER, ""), "base64").toString("latin1").includes(SECRET.slice(2, -2)));
+        }
+      }
+    }
+    for (const hex of [Buffer.from(bytes).toString("hex"), Buffer.from(bytes).toString("hex").toUpperCase()]) {
+      assert.equal(dec.decode(maskChunks([enc.encode(`h=${hex};`)], forms).bytes), `h=${EGRESS_MASK_MARKER};`);
+    }
+  });
+
+  it("passes a large random binary body byte for byte through the streaming masker", async () => {
+    const pack = new Uint8Array(3 * 1024 * 1024);
+    for (let o = 0; o < pack.length; o += 65536) crypto.getRandomValues(pack.subarray(o, o + 65536));
+    const chunks: Uint8Array[] = [];
+    for (let o = 0; o < pack.length; o += 16384 + (o % 7)) chunks.push(pack.subarray(o, Math.min(pack.length, o + 16384 + (o % 7))));
+    const stream = new ReadableStream<Uint8Array>({ start(c) { for (const ch of chunks) c.enqueue(ch); c.close(); } });
+    const out = await maskEgressResponse(new Response(stream, { headers: { "content-type": "application/x-git-upload-pack-result" } }), forms);
+    assert.deepEqual(new Uint8Array(await out.arrayBuffer()), pack);
+    assert.equal(out.headers.get("x-camelrun-egress-masked"), null);
+  });
+
+  it("refuses a WebSocket upgrade to a substituted request (502) and closes its socket; passes one otherwise", async () => {
+    const calls: string[] = [];
+    const socket = { accept: () => calls.push("accept"), close: (code?: number) => calls.push(`close ${code}`) };
+    const upgrade = () => Object.assign(new Response(null, { status: 200 }), { webSocket: socket });
+    const refused = await maskEgressResponse(upgrade(), forms);
+    assert.equal(refused.status, 502);
+    assert.equal(refused.headers.get("x-camelrun-egress"), "mask_failed");
+    assert.deepEqual(calls, ["accept", "close 1011"]);
+    const untouched = upgrade();
+    assert.equal(await maskEgressResponse(untouched, []), untouched);
   });
 
   it("returns the response as it is when nothing was substituted", async () => {
@@ -529,6 +572,17 @@ describe("attachments, merge and children", () => {
     // A child named for a definition that is gone (passed as {}): none of the parent's native credentials.
     const missing = await childEgressSecrets(ctx, parent, {}, null);
     assert.deepEqual(missing?.map((b) => b.name), ["VAULT_X"]);
+    // The parent's own GitHub repos (githubRepos): an inline child keeps them without GH_TOKEN; a definition child, or
+    // one whose definition is gone, never gets them. A session's repo binding (not the parent's githubRepos) stays.
+    const own = { name: "CMA_GITHUB_TOKEN_OWN", placeholder: newEgressPlaceholder(), facade: "cma" as const, credentialId: "sesrsc_OWNOWNOWNOWNOWNOWNOWNOWNO", kind: "github" as const, ghEnv: true as const };
+    const session = { name: "CMA_GITHUB_TOKEN_SES", placeholder: newEgressPlaceholder(), facade: "cma" as const, credentialId: "sesrsc_SESSIONSESSIONSESSIONS", kind: "github" as const };
+    const withRepos = [...parent, own, session];
+    const inlineRepos = await childEgressSecrets(ctx, withRepos, null, null, null, [own.credentialId]);
+    assert.deepEqual(inlineRepos?.map((b) => [b.name, Boolean(b.ghEnv)]), [["STRIPE", false], ["VAULT_X", false], ["CMA_GITHUB_TOKEN_OWN", false], ["CMA_GITHUB_TOKEN_SES", false]]);
+    const defRepos = await childEgressSecrets(ctx, withRepos, { credentials: [{ credential: "gitlab" }] }, { allowedHosts: ["gitlab.example.com"] }, null, [own.credentialId]);
+    assert.deepEqual(defRepos?.map((b) => b.name), ["CMA_GITHUB_TOKEN_SES", "GITLAB_TOKEN", "VAULT_X"]);
+    const goneRepos = await childEgressSecrets(ctx, withRepos, {}, null, null, [own.credentialId]);
+    assert.deepEqual(goneRepos?.map((b) => b.name), ["CMA_GITHUB_TOKEN_SES", "VAULT_X"]);
     // The child's sandbox.env may not set a bound variable.
     await assert.rejects(childEgressSecrets(ctx, parent, null, null, { STRIPE: "x" }), (e: Error & { code?: string }) => e.code === "credential_env_conflict");
     await assert.rejects(childEgressSecrets(ctx, parent, { credentials: [{ credential: "gitlab" }] }, { allowedHosts: ["gitlab.example.com"] }, { GITLAB_TOKEN: "x" }), (e: Error & { code?: string }) => e.code === "credential_env_conflict");

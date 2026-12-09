@@ -260,6 +260,9 @@ describe("github_repository resources: the clone", () => {
     // Without a token the clone asks for no credentials (a private repository fails as unauthenticated).
     const anon = cloneScript({ ...mount, hasToken: false });
     assert.ok(!/clone[^\n]*credential\.https/.test(anon));
+    // Both reset github.com helpers set elsewhere (a native credential's GIT_CONFIG_* helper): `-c` outranks them.
+    assert.match(s, /git -c credential\.helper= -c credential\.https:\/\/github\.com\.helper= -c credential\.https:\/\/github\.com\.helper="\$helper" clone/);
+    assert.match(anon, /git -c credential\.helper= -c credential\.https:\/\/github\.com\.helper= clone/);
     assert.match(cloneScript({ ...mount, checkout: { type: "branch", name: "dev" } }), /--branch 'dev'/);
     assert.match(cloneScript({ ...mount, checkout: { type: "commit", sha: "abc1234" } }), /checkout --quiet 'abc1234'/);
     assert.match(cloneScript({ ...mount, mountPath: "/workspace/it's" }), /dest='\/workspace\/it'\\''s'/);

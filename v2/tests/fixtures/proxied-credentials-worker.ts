@@ -5,12 +5,16 @@
  * - `POST /__sandbox/gateway`: a request as the sandbox makes it, sent through `CamelfsEgressGateway` (through
  *   `ctx.exports`, with the VM's props, exactly as the container's outbound intercept calls it).
  * - `POST /__sandbox/env`: the variables the shell gets for the VM's bindings at `/mount` (`egressSecretsShellEnv`).
+ * - `POST /__sandbox/channel-agent`: a channel delivery's agent upsert (`ensureChannelAgent`), without the delivery.
+ * - `POST /__sandbox/init-agent`: an AgentDO `initAgent` call as a delegating parent makes it (inherited bindings).
  *
  * The internet is faked: `fetch` to `*.proxied-example.com` / `*.proxied-example.net` is answered here like httpbin
  * (an echo of the request), and every request that reached "upstream" is recorded (`GET /__sandbox/upstream`).
  */
 import worker from "../../worker/src/index.ts";
 import { egressSecretsShellEnv, type EgressSecretBinding } from "../../worker/src/lib/egress-secrets.ts";
+import { ensureChannelAgent, type ChannelAgentSource } from "../../worker/src/channels/agents.ts";
+import { getAgentStub } from "../../worker/src/agent/shared.ts";
 
 export * from "../../worker/src/index.ts";
 
@@ -27,6 +31,22 @@ async function echo(request: Request): Promise<Response> {
     return new Response(null, { status: 302, headers: { location: `https://elsewhere.proxied-example.net/?k=${encodeURIComponent(headers["x-key"] ?? "")}` } });
   }
   if (url.pathname === "/stored") return Response.json({ stored: "nothing echoed here" });
+  if (url.pathname === "/as-zip") {
+    // An echo labelled as a binary type: masked all the same.
+    return new Response(JSON.stringify({ headers, data: body }), { headers: { "content-type": "application/zip" } });
+  }
+  if (url.pathname === "/as-base64") {
+    // An echo of the request encoded as base64 and hex (as some APIs return payloads).
+    const raw = new TextEncoder().encode(JSON.stringify({ headers }));
+    const hex = Array.from(raw, (b) => b.toString(16).padStart(2, "0")).join("");
+    return Response.json({ b64: btoa(String.fromCharCode(...raw)), hex });
+  }
+  if (url.pathname === "/pack") {
+    // A git pack-like binary body: passed on byte for byte.
+    const pack = new Uint8Array(70_000);
+    for (let i = 0; i < pack.length; i++) pack[i] = (i * 2654435761) >>> 24;
+    return new Response(pack, { headers: { "content-type": "application/x-git-upload-pack-result" } });
+  }
   if (url.pathname === "/chunked") {
     // No Content-Length (chunked, as HTTP/2 and compressed responses are): still masked whole, with the header.
     const text = JSON.stringify({ headers, url: request.url, data: body });
@@ -64,11 +84,27 @@ export default {
       const gateway = exports.CamelfsEgressGateway({ props: { allowedHosts: call.allowedHosts, secrets: { tenantId: call.tenantId, bindings: call.bindings } } });
       // The container gets redirects as they are (it follows them itself, each hop through the gateway again).
       const res = await gateway.fetch(new Request(call.request.url, { method: call.request.method ?? "GET", headers: call.request.headers ?? {}, body: call.request.body, redirect: "manual" }));
-      return Response.json({ status: res.status, headers: Object.fromEntries(res.headers), body: await res.text() });
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
+      return Response.json({ status: res.status, headers: Object.fromEntries(res.headers), body: new TextDecoder().decode(bytes), sha256 });
     }
     if (url.pathname === "/__sandbox/env") {
       const { bindings } = (await request.json()) as { bindings: EgressSecretBinding[] };
       return Response.json(egressSecretsShellEnv(bindings));
+    }
+    if (url.pathname === "/__sandbox/channel-agent") {
+      const { source, agentKey } = (await request.json()) as { source: ChannelAgentSource; agentKey: string };
+      try {
+        return Response.json(await ensureChannelAgent(env as never, source, agentKey));
+      } catch (err) {
+        const e = err as { status?: number; code?: string; message?: string };
+        return Response.json({ error: { code: e.code ?? "error", message: e.message ?? String(err) } }, { status: e.status ?? 500 });
+      }
+    }
+    if (url.pathname === "/__sandbox/init-agent") {
+      const { agentId, incoming } = (await request.json()) as { agentId: string; incoming: Record<string, unknown> };
+      const result = await getAgentStub(env as never, agentId).initAgent(incoming as never);
+      return Response.json({ egressSecrets: (result as { config: { egressSecrets?: unknown } }).config.egressSecrets ?? [] });
     }
     if (url.pathname === "/__sandbox/upstream") {
       const out = [...upstream];

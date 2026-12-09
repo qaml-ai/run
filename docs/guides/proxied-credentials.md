@@ -84,18 +84,25 @@ $ curl -s https://api.stripe.com/v1/balance -H "Authorization: Bearer $STRIPE_AP
 - **Wildcards.** Do not put `*.githubusercontent.com` in `allowedHosts`: it serves user content.
 - **No `inject: ["body"]`.** Do not combine it with git: a pack that happens to contain the placeholder would be
   rewritten.
+- **Not with `githubRepos` on github.com.** A git helper for `github.com` would answer every fetch and push in place
+  of the repositories' own tokens (git ranks the environment's configuration above a clone's `.git/config`), so an
+  agent with `githubRepos` refuses it (`400 credential_git_hosts`). Give the repos their own tokens instead.
 
 ## What you get back
 
 The gateway masks the response to every substituted request:
-- **What is masked.** The value, its URL-encoded (either hex case, or form-encoded) and JSON-escaped forms, and the
-  exact Basic credentials sent (also URL-encoded) all become `[camelrun_masked]`. This covers headers (`Location`
-  too) and bodies.
+- **What is masked.** The value, its URL-encoded (either hex case, or form-encoded), JSON-escaped, base64 (standard
+  or URL-safe, also inside a longer base64 text) and hex (either case) forms, and the exact Basic credentials sent
+  (also URL-encoded) all become `[camelrun_masked]`. This covers headers (`Location` too) and every body, whatever
+  its content type.
 - **Header.** `X-Camelrun-Egress-Masked: 1` says it fired in the headers or in a body scanned before the headers
   went: one with a known length up to 8 MiB, or one without (chunked or compressed) up to 256 KiB that arrives within
   2 seconds. A longer body, an event stream or NDJSON is masked as it streams, without the header.
-- **What passes through.** Binary downloads and git packs. `application/octet-stream` and untyped bodies are masked.
-  Server-sent events keep streaming.
+- **Binary bodies.** Downloads and git packs are masked as they stream, with no buffering. They arrive byte for byte
+  unless they contain a masked form. A git pack that does (say, a repository that stores the value) then fails git's
+  checksum instead of handing the value over. Server-sent events keep streaming.
+- **WebSockets.** An upgrade on a substituted request is refused with `502` (`X-Camelrun-Egress: mask_failed`): its
+  frames cannot be scanned. Upgrades without a placeholder are not affected.
 
 Masking is defense in depth. The boundary is `allowedHosts`: a value you store upstream (in an issue body, say) and
 read back later with a request that carries no placeholder is not masked.

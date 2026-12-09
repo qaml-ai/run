@@ -19,6 +19,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
+import { githubBinding, newGitHubRepoId } from "../worker/src/lib/github-repos.ts";
 
 const ADMIN_SECRET = "test-admin-secret-proxied-credentials";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -31,7 +32,7 @@ const OTHER = "other.proxied-example.net";
 const MARKER = "[camelrun_masked]";
 
 type Binding = { name: string; placeholder: string; facade: string; credentialId: string; key?: string; git?: { username: string; hosts: string[] } };
-type GatewayOut = { status: number; headers: Record<string, string>; body: string };
+type GatewayOut = { status: number; headers: Record<string, string>; body: string; sha256: string };
 
 async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -94,17 +95,20 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
       main: fileURLToPath(new URL("./fixtures/proxied-credentials-worker.ts", import.meta.url)),
       compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-      vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default" },
+      // A durable-task engine: a failed new-agent upsert deletes the half-made agent through it (#1783).
+      vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default", DURABLE_TASK_ENGINE: "durable_object" },
       durable_objects: {
         bindings: [
           { name: "TENANT_DO", class_name: "TenantDO" },
           { name: "AGENT_DO", class_name: "AgentDO" },
           { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+          { name: "DURABLE_TASK_DO", class_name: "DurableTaskDO" },
         ],
       },
       migrations: [
         { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
         { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
+        { tag: "v3", new_sqlite_classes: ["DurableTaskDO"] },
       ],
     }));
     const port = await getFreePort();
@@ -282,6 +286,29 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
     await upstream();
   });
 
+  it("masks echoes labelled binary and base64/hex forms; a git pack passes byte for byte", async () => {
+    const ph = bindings[0]!.placeholder;
+    await upstream();
+    // An allowed host can label its echo with a binary type: masked all the same.
+    const zip = await gateway(bindings, { url: `https://${ALLOWED}/as-zip`, headers: { "x-key": ph } });
+    assert.equal(zip.status, 200);
+    assert.ok(zip.body.includes(MARKER) && !zip.body.includes(CANARY), zip.body);
+    // The echo encoded as base64 (the value at whatever alignment) and hex.
+    const b64 = await gateway(bindings, { url: `https://${ALLOWED}/as-base64`, headers: { "x-key": ph } });
+    const parsed = JSON.parse(b64.body) as { b64: string; hex: string };
+    const raw = atob(parsed.b64.replaceAll(MARKER, ""));
+    assert.ok(!raw.includes(CANARY), "the base64 no longer decodes to the value");
+    assert.ok(parsed.b64.includes(MARKER) && parsed.hex.includes(MARKER), b64.body);
+    assert.ok(!parsed.hex.includes(Buffer.from(CANARY).toString("hex")));
+    // A pack-like binary answer to a substituted request: unchanged (the masker streams it, nothing matches).
+    const pack = await gateway(bindings, { url: `https://${ALLOWED}/pack`, headers: { "x-key": ph } });
+    const want = new Uint8Array(70_000);
+    for (let i = 0; i < want.length; i++) want[i] = (i * 2654435761) >>> 24;
+    assert.equal(pack.sha256, createHash("sha256").update(want).digest("hex"));
+    assert.equal(pack.headers["x-camelrun-egress-masked"], undefined);
+    await upstream();
+  });
+
   it("a renamed attachment resolves; a rotation reaches the same VM's next request", async () => {
     const renamed = await operatorBindings("payer-renamed");
     await gateway(renamed, { url: `https://${ALLOWED}/headers`, headers: { "x-key": renamed[0]!.placeholder } });
@@ -454,6 +481,118 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
     const fourth = await operatorBindings("coder-mix");
     assert.equal(fourth.length, 1);
     assert.equal((fourth[0] as { kind?: string }).kind, "github");
+  });
+
+  it("definition: null detaches the definition's credentials (and keeps the agent's own)", async () => {
+    assert.equal((await api("PUT", "/v2/credentials/detach-cred", { value: CANARY3, envName: "DETACH_KEY", allowedHosts: [ALLOWED] })).status, 201);
+    assert.equal((await api("PUT", "/v2/definitions/detach-def", { credentials: [{ credential: "detach-cred" }], network: { allowedHosts: [ALLOWED] } })).status, 200);
+    assert.ok([200, 201].includes((await api("PUT", "/v2/agents/detach-me", { definition: "detach-def" })).status));
+    assert.equal((await api("PUT", "/v2/agents/detach-me", { credentials: [{ credential: "detach-cred", env: "MINE" }] })).status, 200);
+    assert.deepEqual((await operatorBindings("detach-me")).map((b) => b.name), ["DETACH_KEY", "MINE"]);
+    const detached = await api("PUT", "/v2/agents/detach-me", { definition: null });
+    assert.equal(detached.status, 200, detached.text);
+    assert.deepEqual((await operatorBindings("detach-me")).map((b) => b.name), ["MINE"]);
+  });
+
+  it("channel agents follow the channel's definition: its credentials go when it is detached or deleted", async () => {
+    assert.equal((await api("PUT", "/v2/definitions/chan-def", { credentials: [{ credential: "detach-cred" }], network: { allowedHosts: [ALLOWED] } })).status, 200);
+    const source = (definition: string | null) => ({ id: "chn_pctest", tenantId, name: "pc", kind: "webhook", definition, agentConfigJson: "{}", bindChannel: false });
+    const deliver = async (definition: string | null) => {
+      const res = await fetch(`${base}/__sandbox/channel-agent`, { method: "POST", body: JSON.stringify({ source: source(definition), agentKey: "ch-pc-1" }) });
+      const text = await res.text();
+      assert.equal(res.status, 200, text);
+      return JSON.parse(text) as { agentId: string; created: boolean };
+    };
+    assert.equal((await deliver("chan-def")).created, true);
+    assert.deepEqual((await operatorBindings("ch-pc-1")).map((b) => b.name), ["DETACH_KEY"]);
+    // The channel no longer names a definition.
+    await deliver(null);
+    assert.deepEqual(await operatorBindings("ch-pc-1"), []);
+    // Named again, then the definition is deleted while the channel still names it.
+    await deliver("chan-def");
+    assert.deepEqual((await operatorBindings("ch-pc-1")).map((b) => b.name), ["DETACH_KEY"]);
+    const del = await api("DELETE", "/v2/definitions/chan-def");
+    assert.ok([200, 204].includes(del.status), del.text);
+    await deliver("chan-def");
+    assert.deepEqual(await operatorBindings("ch-pc-1"), []);
+    // A channel that never had a definition: a new agent, no credentials, no state read needed.
+    await fetch(`${base}/__sandbox/channel-agent`, { method: "POST", body: JSON.stringify({ source: source(null), agentKey: "ch-pc-2" }) });
+    assert.deepEqual(await operatorBindings("ch-pc-2"), []);
+  });
+
+  it("Hosted MCP upsert_agent applies a definition's credentials, keeps them without it, and drops them with it", async () => {
+    assert.equal((await api("PUT", "/v2/definitions/mcp-def", { credentials: [{ credential: "detach-cred" }], network: { allowedHosts: [ALLOWED] } })).status, 200);
+    let rpcId = 1;
+    const call = async (args: Record<string, unknown>) => {
+      const res = await fetch(`${base}/v2/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: rpcId++, method: "tools/call", params: { name: "upsert_agent", arguments: args } }),
+      });
+      const raw = await res.text();
+      apiTexts.push(raw);
+      const line = raw.includes("data:") ? raw.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).find((l) => l.includes("\"result\"") || l.includes("\"error\"")) ?? "{}" : raw;
+      const msg = JSON.parse(line) as { result?: { isError?: boolean; content?: Array<{ text: string }> } };
+      return { isError: Boolean(msg.result?.isError), text: msg.result?.content?.[0]?.text ?? line };
+    };
+    const created = await call({ key: "mcp-pc", definition: "mcp-def" });
+    assert.ok(!created.isError, created.text);
+    assert.deepEqual((await operatorBindings("mcp-pc")).map((b) => b.name), ["DETACH_KEY"]);
+    // Without `definition` (upsert_agent sets neither network nor sandbox): the bindings stay as they are.
+    const plain = await call({ key: "mcp-pc", instructions: "hello" });
+    assert.ok(!plain.isError, plain.text);
+    assert.deepEqual((await operatorBindings("mcp-pc")).map((b) => b.name), ["DETACH_KEY"]);
+    // The definition drops its credentials: the next upsert from it drops them too.
+    assert.equal((await api("PUT", "/v2/definitions/mcp-def", { credentials: [], network: { allowedHosts: [ALLOWED] } })).status, 200);
+    const again = await call({ key: "mcp-pc", definition: "mcp-def" });
+    assert.ok(!again.isError, again.text);
+    assert.deepEqual(await operatorBindings("mcp-pc"), []);
+  });
+
+  it("githubRepos with a native git helper for github.com is refused; tokenless clones reset other helpers", async () => {
+    assert.equal((await api("PUT", "/v2/credentials/gh-git", { value: CANARY3, envName: "GH_GIT", allowedHosts: ["github.com"], inject: ["header", "basic"] })).status, 201);
+    const network = { allowedHosts: [ALLOWED, "github.com", "api.github.com"] };
+    const both = await api("PUT", "/v2/agents/gh-git-agent", { credentials: [{ credential: "gh-git", git: { username: "x-access-token" } }], githubRepos: [{ url: "https://github.com/org/app", token: GH_CANARY }], network });
+    assert.equal(both.status, 400, both.text);
+    assert.match(both.text, /credential_git_hosts/);
+    // Each alone is fine; adding the other later is refused the same way.
+    assert.ok([200, 201].includes((await api("PUT", "/v2/agents/gh-git-agent", { credentials: [{ credential: "gh-git", git: { username: "x-access-token" } }], network })).status));
+    const later = await api("PUT", "/v2/agents/gh-git-agent", { githubRepos: [{ url: "https://github.com/org/app" }] });
+    assert.equal(later.status, 400, later.text);
+    // Without the git helper the same credential sits beside the repos.
+    const plain = await api("PUT", "/v2/agents/gh-git-agent", { credentials: [{ credential: "gh-git" }], githubRepos: [{ url: "https://github.com/org/app", token: GH_CANARY }] });
+    assert.equal(plain.status, 200, plain.text);
+  });
+
+  it("detaching githubRepos while attaching credentials counts only the bindings the agent ends with", async () => {
+    assert.equal((await api("PUT", "/v2/credentials/many", { value: CANARY3, envName: "MANY", allowedHosts: [ALLOWED] })).status, 201);
+    const network = { allowedHosts: [ALLOWED, "github.com", "api.github.com"] };
+    const attach = (n: number) => Array.from({ length: n }, (_, i) => ({ credential: "many", env: `MANY_${i}` }));
+    const repos = Array.from({ length: 16 }, (_, i) => ({ url: `https://github.com/org/r${i}`, token: GH_CANARY }));
+    const full = await api("PUT", "/v2/agents/many-agent", { credentials: attach(48), githubRepos: repos, network });
+    assert.ok([200, 201].includes(full.status), full.text);
+    assert.equal((await operatorBindings("many-agent")).length, 64);
+    const swap = await api("PUT", "/v2/agents/many-agent", { githubRepos: null, credentials: attach(56) });
+    assert.equal(swap.status, 200, swap.text);
+    const after = await operatorBindings("many-agent");
+    assert.equal(after.length, 56);
+    assert.ok(after.every((b) => b.facade === "v2"));
+  });
+
+  it("a child that inherited a parent's repo binding with ghEnv can still attach repos of its own", async () => {
+    const network = { allowedHosts: [ALLOWED, "github.com", "api.github.com"] };
+    const made = await api("PUT", "/v2/agents/old-child", { network });
+    assert.ok([200, 201].includes(made.status), made.text);
+    const agentId = made.json.id as string;
+    // As a delegating parent's object wrote it before this fix: the parent's repo binding, ghEnv included.
+    const inherited = githubBinding(newGitHubRepoId(), true);
+    const init = await fetch(`${base}/__sandbox/init-agent`, { method: "POST", body: JSON.stringify({ agentId, incoming: { egressSecrets: [inherited], egressSecretsRebind: true } }) });
+    assert.equal(init.status, 200, await init.clone().text());
+    const own = await api("PUT", "/v2/agents/old-child", { githubRepos: [{ url: "https://github.com/org/child", token: GH_CANARY }] });
+    assert.equal(own.status, 200, own.text);
+    const bindings = (await operatorBindings("old-child")) as Array<Binding & { kind?: string; ghEnv?: boolean }>;
+    assert.equal(bindings.filter((b) => b.ghEnv).length, 1, JSON.stringify(bindings.map((b) => [b.name, b.ghEnv])));
+    assert.notEqual(bindings.find((b) => b.ghEnv)!.credentialId, inherited.credentialId, "the agent's own repo has GH_TOKEN");
   });
 
   it("no API response of this test held a value", () => {

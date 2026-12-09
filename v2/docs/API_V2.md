@@ -403,10 +403,11 @@ credential's `allowedHosts`, and only in the parts of the request its `inject` a
 - **Host first:** a host the credential does not allow gets the placeholder as it is, even when the credential is deleted (its hosts are kept as a tombstone).
 - **Failure:** on an allowed host, a deleted or undecryptable credential fails the request with a 502 naming the variable. The request is not sent.
 - **Masking:** the response to a substituted request is masked.
-  - What is replaced with `[camelrun_masked]`: the raw, URL-encoded and JSON-escaped forms of the value and the exact Basic value sent.
-  - Where: every header (`Location` included) and the body. Known binary types and `application/x-git-*` pass through; `application/octet-stream` and untyped bodies are masked.
+  - What is replaced with `[camelrun_masked]`: the raw, URL-encoded, JSON-escaped, base64 (standard and URL-safe, at any alignment inside longer base64) and hex (either case) forms of the value, and the exact Basic value sent.
+  - Where: every header (`Location` included) and every body, whatever its type. Known binary types (`application/x-git-*` included) are masked as they stream, never buffered, and stay byte-identical unless they hold a masked form.
+  - A WebSocket upgrade on a substituted request is refused (`502`, `X-Camelrun-Egress: mask_failed`): its frames cannot be scanned.
   - Masked responses drop `Content-Length`, `ETag` and `Content-Encoding`. Substituted requests ask for `gzip, br` only. A body in another encoding is refused (`502`, `X-Camelrun-Egress: mask_failed`).
-  - `X-Camelrun-Egress-Masked: 1` is set when masking fired in headers or in a body of known length up to 8 MiB. A streamed body (SSE) is masked the same way, holding back only a possible prefix of a value.
+  - `X-Camelrun-Egress-Masked: 1` is set when masking fired in headers or in a non-binary body scanned before the headers went (known length up to 8 MiB; unknown length up to 256 KiB arriving within 2 s). A streamed body (SSE) is masked the same way, holding back only a possible prefix of a value.
   - Masking is defense in depth: a value stored upstream and read back by a request without substitution is not masked.
 - **Pre-scan:** a request whose headers, query and body (up to 8 MiB) hold no placeholder skips the credential lookup.
 - **Usage:** each use is an Analytics Engine point (`credential_injection`: key, method, location, result, and the host or `<disallowed>`). It never holds a value or a query string.

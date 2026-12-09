@@ -3,12 +3,16 @@
  * credential substituted, the response is scanned for that secret before the sandbox gets it, and every echo becomes
  * the fixed marker `[camelrun_masked]` (never the placeholder, so a working gateway is told apart from a no-op one).
  *
- * - What is masked: the secret as it is, URL-encoded and JSON-escaped, and the exact Basic credentials value the
- *   gateway put on the request (an echo of `Authorization` returns that base64). Forms shorter than
- *   `MIN_MASK_CHARS` are not masked (they would corrupt ordinary text); native credentials need 8 characters.
- * - Where: every response header (a redirect's `Location` included) and the body, unless the body is a known binary
- *   type (images, audio, video, fonts, archives, PDF, wasm, git's `application/x-git-*`). `application/octet-stream`
- *   and an absent type are masked.
+ * - What is masked: the secret as it is, URL-encoded, JSON-escaped, base64 (standard and URL-safe, padded or not, and
+ *   the part that depends on the secret alone at each of the three alignments it can have inside a longer base64
+ *   text) and hex (lower- and uppercase), and the exact Basic credentials value the gateway put on the request (an
+ *   echo of `Authorization` returns that base64). Forms shorter than `MIN_MASK_CHARS` are not masked (they would
+ *   corrupt ordinary text); native credentials need 8 characters.
+ * - Where: every response header (a redirect's `Location` included) and every body, whatever its type: a binary one
+ *   (images, audio, video, fonts, archives, PDF, wasm, git's `application/x-git-*`) too, as an upstream can label an
+ *   echo with any type. Binary bodies stream (never buffered, so no added latency) and are byte-identical unless they
+ *   hold a masked form: a git pack that did (a repository storing the secret) then fails git's checksum rather than
+ *   hand the secret over.
  * - A masked body changes length, so `Content-Length`, `ETag` and `Content-Encoding` are dropped (the fetch already
  *   decoded gzip and br, the encodings the gateway asks for); a body in another encoding cannot be scanned and is
  *   refused with a 502 rather than passed on unmasked.
@@ -17,6 +21,8 @@
  *   in a body small enough to be scanned before the headers go (a known length up to 8 MiB; an unknown one, as chunked
  *   and compressed responses have, up to 256 KiB that arrives within 2 s); an event or NDJSON stream, or a longer
  *   body, masks the same way but cannot change headers already sent.
+ *
+ * - A WebSocket upgrade's frames cannot be scanned: an upgrade answering a substituted request is refused (502).
  *
  * Masking is defence in depth. The boundary is the credential's allowed hosts: a secret stored upstream and read back
  * later by a request with no substitution (a write, then a GET) is not masked.
@@ -39,10 +45,33 @@ const STREAMING_TYPES = /^\s*(text\/event-stream|application\/(x-)?ndjson|applic
 const encoder = new TextEncoder();
 const MARKER_BYTES = encoder.encode(EGRESS_MASK_MARKER);
 
+function base64(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+/**
+ * The base64 forms of `bytes`: the whole encoding (padded and not), and for each alignment the bytes can have inside a
+ * longer encoded text (preceded by 0, 1 or 2 bytes mod 3), the characters whose bits all come from `bytes` (the ones
+ * at each end also carry a neighbour's bits). Each in the standard and the URL-safe alphabet.
+ */
+function base64Forms(bytes: Uint8Array): string[] {
+  const out: string[] = [];
+  const whole = base64(bytes);
+  out.push(whole, whole.replace(/=+$/, ""));
+  for (let shift = 0; shift < 3; shift++) {
+    const shifted = new Uint8Array(shift + bytes.length);
+    shifted.set(bytes, shift);
+    out.push(base64(shifted).slice(Math.ceil((8 * shift) / 6), Math.floor((8 * (shift + bytes.length)) / 6)));
+  }
+  return [...out, ...out.map((f) => f.replace(/\+/g, "-").replace(/\//g, "_"))];
+}
+
 /**
  * The forms of `secret` a response may echo (deduplicated): as it is; URL-encoded (upper- and lowercase hex, and the
  * form encoding with `+` for a space); JSON-escaped (as JavaScript does it, and as Go does it, with `<`, `>`, `&`
- * as `\u003c`, `\u003e`, `\u0026`).
+ * as `\u003c`, `\u003e`, `\u0026`); base64 of its UTF-8 bytes (`base64Forms`); hex of them, lower- and uppercase.
  */
 export function secretMaskForms(secret: string): string[] {
   const forms = new Set<string>([secret]);
@@ -59,6 +88,11 @@ export function secretMaskForms(secret: string): string[] {
   const json = JSON.stringify(secret).slice(1, -1);
   forms.add(json);
   forms.add(json.replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026"));
+  const bytes = encoder.encode(secret);
+  for (const f of base64Forms(bytes)) forms.add(f);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  forms.add(hex);
+  forms.add(hex.toUpperCase());
   return [...forms];
 }
 
@@ -180,7 +214,7 @@ const BINARY_TYPES = [
   /^application\/(zip|gzip|x-gzip|x-tar|x-bzip2|x-xz|zstd|x-7z-compressed|x-rar-compressed|pdf|wasm|vnd\.oci\.image\.layer[^;]*|vnd\.docker\.image\.rootfs[^;]*)\s*(;|$)/,
 ];
 
-/** True when a body of this content type is passed through unmasked (a known binary type). */
+/** True for a known binary type: its body is masked as it streams, never buffered first. */
 export function isBinaryContentType(contentType: string | null): boolean {
   const ct = (contentType ?? "").trim().toLowerCase();
   if (!ct) return false;
@@ -200,12 +234,21 @@ function maskFailed(why: string): Response {
 
 /**
  * `res` with every echo of `masks` replaced by the marker (see the module comment). `masks` empty: `res` as it is.
- * A WebSocket upgrade is returned as it is (its frames are not HTTP bodies).
+ * A WebSocket upgrade is refused (502; its frames are not HTTP bodies and cannot be scanned) and its socket closed.
  */
 export async function maskEgressResponse(res: Response, masks: Iterable<string>): Promise<Response> {
   const patterns = maskPatterns(masks);
   if (patterns.length === 0) return res;
-  if ((res as Response & { webSocket?: unknown }).webSocket) return res;
+  const ws = (res as Response & { webSocket?: { accept?: () => void; close?: (code?: number, reason?: string) => void } | null }).webSocket;
+  if (ws) {
+    try {
+      ws.accept?.();
+      ws.close?.(1011, "camelRun cannot scan WebSocket frames for a substituted credential");
+    } catch {
+      // Already closed: nothing to release.
+    }
+    return maskFailed("a WebSocket upgrade's frames");
+  }
   let fired = false;
   const headers = new Headers();
   for (const [k, v] of res.headers) {
@@ -214,7 +257,7 @@ export async function maskEgressResponse(res: Response, masks: Iterable<string>)
     headers.append(k, masked);
   }
   const init = (h: Headers) => ({ status: res.status, statusText: res.statusText, headers: h });
-  if (res.body === null || isBinaryContentType(res.headers.get("content-type"))) {
+  if (res.body === null) {
     if (fired) headers.set(EGRESS_MASKED_HEADER, "1");
     return new Response(res.body, init(headers));
   }
@@ -228,7 +271,8 @@ export async function maskEgressResponse(res: Response, masks: Iterable<string>)
   headers.delete("content-encoding");
   const masker = new ByteMasker(patterns);
   const length = Number(res.headers.get("content-length") ?? NaN);
-  const streaming = STREAMING_TYPES.test(res.headers.get("content-type") ?? "");
+  const contentType = res.headers.get("content-type");
+  const streaming = STREAMING_TYPES.test(contentType ?? "") || isBinaryContentType(contentType);
   const reader = res.body.getReader();
   const firstParts: Uint8Array[] = [];
   /** A read still in flight when buffering stopped: the stream below takes it first. */

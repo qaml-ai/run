@@ -2538,6 +2538,8 @@ export function createCamelRunDelegateExtension(
         // A child named for a definition that is gone is not an inline child: none of the parent's native credentials.
         defSlug ? (defCfg ?? {}) : null,
         config.network ?? defCfg?.network ?? null,
+        null,
+        (config.githubRepos ?? []).map((r) => r.id),
       ),
       egressSecretsRebind: true,
       skills: defCfg?.skills ?? config.skills,

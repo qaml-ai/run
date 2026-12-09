@@ -81,6 +81,7 @@ export type SwarmProjectedParentConfig = Pick<
   | "branch"
   | "approvalRequired"
   | "egressSecrets"
+  | "githubRepos"
 >;
 
 export function projectParentConfig(cfg: AgentConfig | SwarmProjectedParentConfig): SwarmProjectedParentConfig {
@@ -105,6 +106,8 @@ export function projectParentConfig(cfg: AgentConfig | SwarmProjectedParentConfi
     ...(cfg.approvalRequired?.length ? { approvalRequired: [...cfg.approvalRequired] } : {}),
     // Names, placeholders and record ids only (no secret): an inline worker inherits them (credentials/native.ts).
     ...(cfg.egressSecrets?.length ? { egressSecrets: cfg.egressSecrets.map((b) => ({ ...b })) } : {}),
+    // Which of those bindings are the parent's own repos (never a definition worker's: credentials/native.ts).
+    ...(cfg.githubRepos?.length ? { githubRepos: cfg.githubRepos.map((r) => ({ ...r })) } : {}),
   };
 }
 
@@ -614,7 +617,7 @@ async function resolveOrCreateWorkerAgent(
     ...(mergedVmIdleTimeoutS !== undefined ? { vmIdleTimeoutS: mergedVmIdleTimeoutS } : {}),
     vmPrewarm: mergedVmPrewarm,
     // Inline workers inherit the parent's credentials, definition workers use their definition's; own placeholders.
-    egressSecrets: await childEgressSecrets({ env, tenantId, tenant: tenantStub }, parentCfg?.egressSecrets, definitionSlug ? ((defCfg as { credentials?: unknown } | null) ?? {}) : null, mergedNetwork, mergedSandbox?.env ?? null),
+    egressSecrets: await childEgressSecrets({ env, tenantId, tenant: tenantStub }, parentCfg?.egressSecrets, definitionSlug ? ((defCfg as { credentials?: unknown } | null) ?? {}) : null, mergedNetwork, mergedSandbox?.env ?? null, (parentCfg?.githubRepos ?? []).map((r) => r.id)),
     egressSecretsRebind: true,
     parentAgentId: parentContext?.parentAgentId ?? `swarm:${tenantId}`,
     ...((overrides.history ?? defCfg?.history ?? parentCfg?.history)?.enabled === false

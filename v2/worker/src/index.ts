@@ -1736,8 +1736,9 @@ export async function upsertKeyedAgent(
     const hadNative = Boolean(state?.credentials?.length) || Boolean(state?.egressSecrets?.some((b) => b.facade === "v2"));
     if (input.credentials !== undefined || attachesCredential(definitionCredentials) || (touchesBindings && hadNative)) {
       credentialStep = true;
-      let definitionList = definitionCredentials;
-      if (definitionList === undefined && state?.definition) {
+      // `definition: null` detaches the definition, its credentials with it.
+      let definitionList = input.definition === null ? [] : definitionCredentials;
+      if (definitionList === undefined && input.definition === undefined && state?.definition) {
         const current = await tenantStub.getDefinition(state.definition);
         definitionList = normalizeCredentialAttachments(current?.config.credentials, "definition.credentials") ?? [];
       }
@@ -1750,7 +1751,13 @@ export async function upsertKeyedAgent(
           previous: state?.egressSecrets,
         },
       );
-      const base = opts.egressSecrets !== undefined ? (opts.egressSecrets ?? []) : (state?.egressSecrets ?? []).filter((b) => b.facade !== "v2");
+      // The agent's own repos' bindings are left to its AgentDO, which keeps or replaces them following `githubRepos`
+      // (agent/lifecycle.ts) and counts them there: counted here too, detaching repos while attaching credentials
+      // would be refused for bindings the agent is about to lose.
+      const ownRepos = new Set((state?.githubRepos ?? []).map((r) => r.id));
+      const base = opts.egressSecrets !== undefined
+        ? (opts.egressSecrets ?? [])
+        : (state?.egressSecrets ?? []).filter((b) => b.facade !== "v2" && !(b.kind === "github" && ownRepos.has(b.credentialId)));
       nativeCredentials = { previous: state?.egressSecrets ?? [], next: combineBindings(base, native) };
     }
 

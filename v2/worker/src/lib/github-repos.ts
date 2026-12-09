@@ -265,14 +265,15 @@ export const EXIT_CHECKOUT = 12;
  * The shell script that clones `m` into its mount path, as the sandbox user. Idempotent: a mount path that already
  * holds a clone is left as it is (the workspace keeps it across VMs). The credential helper it configures prints the
  * placeholder variable at the time git asks (`$CMA_GITHUB_TOKEN_…`, expanded by git's shell, never written down);
- * without a token the clone itself asks for no credentials, so a private repository fails as unauthenticated.
+ * without a token the clone itself asks for no credentials, so a private repository fails as unauthenticated. Both
+ * reset the github.com helpers git may have from elsewhere (`-c` outranks the environment's GIT_CONFIG_*).
  */
 export function cloneScript(m: GitHubMount): string {
   const helper = `!f() { test "$1" = get || return 0; echo username=x-access-token; echo "password=$${m.envName}"; }; f`;
   const branch = m.checkout?.type === "branch" ? ` --branch ${shq(m.checkout.name)}` : "";
   const clone = m.hasToken
-    ? `git -c credential.helper= -c credential.https://github.com.helper="$helper" clone --quiet${branch} -- ${shq(`${m.url}.git`)} "$dest"`
-    : `git -c credential.helper= clone --quiet${branch} -- ${shq(`${m.url}.git`)} "$dest"`;
+    ? `git -c credential.helper= -c credential.https://github.com.helper= -c credential.https://github.com.helper="$helper" clone --quiet${branch} -- ${shq(`${m.url}.git`)} "$dest"`
+    : `git -c credential.helper= -c credential.https://github.com.helper= clone --quiet${branch} -- ${shq(`${m.url}.git`)} "$dest"`;
   const lines = [
     "export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never",
     `dest=${shq(m.mountPath)}`,
