@@ -12,6 +12,7 @@ import { nodeSqlStorage } from "./helpers/node-sql.ts";
 import {
   boundOutput,
   formatVerifyExecErrorMessage,
+  MAX_VERIFY_ATTEMPTS,
   normalizeRunVerify,
   runVerifyCommand,
   scrubRunVerification,
@@ -27,6 +28,7 @@ import {
   verifyCwd,
   verifyDeadlineMs,
   verifyScript,
+  verifyStepId,
   withDeadline,
 } from "../worker/src/lib/run-verify.ts";
 import { REDACTED, redactAgentConfigFields, redactRunRecord, redactVerifySpec, restoreVerifySpec, verifyHasRedactedValue } from "../worker/src/lib/redact.ts";
@@ -111,6 +113,11 @@ describe("verificationResult", () => {
     assert.equal(r.stdoutTruncated, true);
     assert.equal(r.stdoutBytes, big.length);
     assert.equal(r.stderrTruncated, undefined);
+    assert.equal(r.attempts, undefined);
+    const retried = verificationResult(spec, t0, { exitCode: 0, stdout: "ok", stderr: "", attempts: 2 });
+    assert.equal(retried.attempts, 2);
+    assert.equal(MAX_VERIFY_ATTEMPTS, 3);
+    assert.equal(verifyStepId("run_abc123"), "verify:run_abc123");
   });
 });
 

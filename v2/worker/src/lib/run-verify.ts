@@ -29,6 +29,8 @@ export const MAX_VERIFY_TIMEOUT_S = 1170;
 export const DEFAULT_VERIFY_TIMEOUT_S = 600;
 export const MAX_VERIFY_COMMAND_BYTES = 64 * 1024;
 export const MAX_VERIFY_ENV_VARS = 50;
+/** Maximum total attempts for a run's verify step across DO restarts (1 initial + up to 2 automatic retries). */
+export const MAX_VERIFY_ATTEMPTS = 3;
 /** Kept of each output stream on the run: the head and the tail. */
 export const VERIFY_OUTPUT_HEAD_BYTES = 8 * 1024;
 export const VERIFY_OUTPUT_TAIL_BYTES = 24 * 1024;
@@ -60,7 +62,14 @@ export interface RunVerification {
   stderrBytes?: number;
   stdoutTruncated?: boolean;
   stderrTruncated?: boolean;
+  /** Number of execution attempts (1 normally; >1 when resumed/retried after an agent restart). */
+  attempts?: number;
   error?: { code: string; message: string };
+}
+
+/** Deterministic idempotent exec id for a run's verify step (`CamelfsLineageDO` receipt + in-flight dedupe key). */
+export function verifyStepId(runId: string): string {
+  return `verify:${runId}`;
 }
 
 function invalid(message: string): ApiError {
@@ -214,9 +223,11 @@ export async function runVerifyCommand(
   defaultCwd: string,
   startedAt: number,
   context: Context,
+  attempts?: number,
 ): Promise<RunVerification> {
   let stdout = "";
   let stderr = "";
+  const attemptField = attempts !== undefined ? { attempts } : {};
   try {
     const res = await execEnv.exec(
       verifyScript(spec),
@@ -231,31 +242,33 @@ export async function runVerifyCommand(
       context,
     );
     if (!res.ok) {
-      if (res.error.code === "timeout") return verificationResult(spec, startedAt, { stdout, stderr, timedOut: true });
+      if (res.error.code === "timeout") return verificationResult(spec, startedAt, { stdout, stderr, timedOut: true, ...attemptField });
       const exitCode = extractExitCode(res.error);
       if (exitCode !== undefined) {
-        return verificationResult(spec, startedAt, { exitCode, stdout, stderr });
+        return verificationResult(spec, startedAt, { exitCode, stdout, stderr, ...attemptField });
       }
       return verificationResult(spec, startedAt, {
         stdout,
         stderr,
+        ...attemptField,
         error: {
           code: "verify_exec_failed",
           message: formatVerifyExecErrorMessage(res.error.message, spec.env, stdout, stderr),
         },
       });
     }
-    return verificationResult(spec, startedAt, { exitCode: res.value.exitCode, stdout, stderr });
+    return verificationResult(spec, startedAt, { exitCode: res.value.exitCode, stdout, stderr, ...attemptField });
   } catch (err) {
     const exitCode = extractExitCode(err);
     if (exitCode !== undefined) {
-      return verificationResult(spec, startedAt, { exitCode, stdout, stderr });
+      return verificationResult(spec, startedAt, { exitCode, stdout, stderr, ...attemptField });
     }
     const apiErr = extractApiError(err);
     const rawMessage = apiErr?.message ?? (err instanceof Error ? err.message : String(err));
     return verificationResult(spec, startedAt, {
       stdout,
       stderr,
+      ...attemptField,
       error: {
         code: apiErr?.code ?? "verify_exec_failed",
         message: formatVerifyExecErrorMessage(rawMessage, spec.env, stdout, stderr),
@@ -268,7 +281,7 @@ export async function runVerifyCommand(
 export function verificationResult(
   spec: RunVerifySpec,
   startedAt: number,
-  res: { exitCode?: number; stdout: string; stderr: string; timedOut?: boolean; error?: { code: string; message: string } },
+  res: { exitCode?: number; stdout: string; stderr: string; timedOut?: boolean; attempts?: number; error?: { code: string; message: string } },
 ): RunVerification {
   const scrubber = createVerifyScrubber(spec.env);
   const so = boundOutput(scrubber.scrub(res.stdout));
@@ -289,6 +302,7 @@ export function verificationResult(
     stderrBytes: se.bytes,
     ...(so.truncated ? { stdoutTruncated: true } : {}),
     ...(se.truncated ? { stderrTruncated: true } : {}),
+    ...(res.attempts !== undefined ? { attempts: res.attempts } : {}),
     ...(error ? { error } : {}),
   };
 }

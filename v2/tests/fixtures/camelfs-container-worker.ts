@@ -1,4 +1,8 @@
-import app, { AgentDO as RuntimeAgentDO, type CamelfsLineageDO, type CamelfsContainerDO } from "../../worker/src/index.ts";
+import app, {
+  AgentDO as RuntimeAgentDO,
+  CamelfsLineageDO as RuntimeCamelfsLineageDO,
+  type CamelfsContainerDO,
+} from "../../worker/src/index.ts";
 import type { AgentConfig, Env } from "../../worker/src/types.ts";
 import { ApiError, extractApiError } from "../../worker/src/types.ts";
 import type { NetworkPolicy } from "../../worker/src/lib/network-policy.ts";
@@ -8,7 +12,7 @@ import { createCodemodeFsGlobals } from "../../worker/src/pi/tool-guards.ts";
 export * from "../../worker/src/index.ts";
 export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 
-/** The runtime AgentDO plus a test-only look at its alarm jobs (agent/maintenance.ts keep-resident). */
+/** The runtime AgentDO plus test-only hooks for alarm jobs, isolate reset (`ctx.abort`), and alarm wake. */
 export class AgentDO extends RuntimeAgentDO {
   async testAlarmJobs(): Promise<Array<{ id: string; fn: string; time: number; payload: string | null }>> {
     try {
@@ -18,6 +22,29 @@ export class AgentDO extends RuntimeAgentDO {
     } catch {
       return [];
     }
+  }
+
+  testReset(): void {
+    this.ctx.abort("test agent isolate reset");
+  }
+
+  testWake(): void {
+    this.ctx.waitUntil(this.alarm());
+  }
+
+  testSetRunVerification(runId: string, verification: unknown): void {
+    this.ctx.storage.sql.exec(
+      "UPDATE runs SET verification_json = ?1 WHERE id = ?2",
+      verification === null ? null : JSON.stringify(verification),
+      runId,
+    );
+  }
+}
+
+/** The runtime CamelfsLineageDO plus a test-only isolate reset (`ctx.abort`) to simulate full Worker deploys. */
+export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
+  testReset(): void {
+    this.ctx.abort("test lineage isolate reset");
   }
 }
 
@@ -37,6 +64,44 @@ export default {
     if (jobs) {
       const stub = getAgentStub(env, decodeURIComponent(jobs[1]!)) as unknown as AgentDO;
       return Response.json(await stub.testAlarmJobs());
+    }
+    // Resets an AgentDO isolate (`ctx.abort`) to simulate a deploy/eviction mid-run.
+    const agentReset = /^\/_test\/agent-reset\/([^/]+)$/.exec(url.pathname);
+    if (agentReset && request.method === "POST") {
+      const stub = getAgentStub(env, decodeURIComponent(agentReset[1]!)) as unknown as AgentDO;
+      try {
+        await stub.testReset();
+      } catch {
+        // ctx.abort() terminates the DO isolate and rejects the RPC; expected.
+      }
+      return Response.json({ ok: true });
+    }
+    // Triggers an AgentDO alarm immediately (for tests simulating alarm wakeup after a restart).
+    const agentWake = /^\/_test\/agent-wake\/([^/]+)$/.exec(url.pathname);
+    if (agentWake && request.method === "POST") {
+      const stub = getAgentStub(env, decodeURIComponent(agentWake[1]!)) as unknown as AgentDO;
+      await stub.testWake();
+      return Response.json({ ok: true });
+    }
+    // Overwrites verification_json on a run row (for tests exercising recovery with a pre-recorded result).
+    const agentSetVerify = /^\/_test\/agent-set-verification\/([^/]+)$/.exec(url.pathname);
+    if (agentSetVerify && request.method === "POST") {
+      const stub = getAgentStub(env, decodeURIComponent(agentSetVerify[1]!)) as unknown as AgentDO;
+      const body = (await request.json()) as { runId: string; verification: unknown };
+      await stub.testSetRunVerification(body.runId, body.verification);
+      return Response.json({ ok: true });
+    }
+    // Resets a CamelfsLineageDO isolate (`ctx.abort`) alongside AgentDO to simulate a full Worker deploy.
+    const lineageReset = /^\/_test\/lineage-reset\/([^/]+)$/.exec(url.pathname);
+    if (lineageReset && request.method === "POST") {
+      const namespace = env.CAMELFS_LINEAGE_DO!;
+      const stub = namespace.get(namespace.idFromName(decodeURIComponent(lineageReset[1]!))) as unknown as CamelfsLineageDO;
+      try {
+        await stub.testReset();
+      } catch {
+        // ctx.abort() terminates the DO isolate and rejects the RPC; expected.
+      }
+      return Response.json({ ok: true });
     }
     // Binds a container (by its key) to a VM id, as a boot's /mount does: proves a container serves one VM only.
     const init = /^\/_test\/container-init\/([^/]+)$/.exec(url.pathname);

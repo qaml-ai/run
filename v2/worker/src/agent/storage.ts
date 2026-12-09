@@ -14,6 +14,7 @@ import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
 import { PARENT_NOTIFY_SCHEMA } from "../pi/parent-notify-outbox.ts";
 import { PiAgentEngine } from "../pi/agent-engine.ts";
+import { hasRunningVerification } from "../pi/engine-verify.ts";
 import { ensureRunSettlementColumn, SETTLEMENT_OUTBOX_SCHEMA } from "../pi/settlement-outbox.ts";
 import { RUN_REPORT_SCHEMA } from "../pi/run-report-outbox.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
@@ -88,6 +89,9 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
         t.activeRunId = runId;
       },
       getActiveRunId: () => t.activeRunId,
+      noteRunActivity: (runId) => {
+        t.lastRunActivityAt.set(runId, Date.now());
+      },
       onRunTerminalInTx: (runId, replyText) => {
         flushPendingChannelReplyInTx(t, runId, replyText);
       },
@@ -454,6 +458,13 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
       // Defer to a microtask so callers like beginDeletion that set `destroying = true` right after ensureSql win.
       t.ctx.waitUntil(Promise.resolve().then(() => {
         resumeInterruptedWorkflows(t);
+      }));
+    }
+    if (hasRunningVerification(t.ctx.storage.sql)) {
+      // A deploy/eviction interrupted an in-flight verify step: reattach the settlement tracker promptly on the
+      // first request/poll to this fresh isolate instead of waiting for the next recovery alarm tick.
+      t.ctx.waitUntil(Promise.resolve().then(() => {
+        if (!t.destroying) return t.ensurePiEngine().ensureStarted().catch(() => {});
       }));
     }
   }

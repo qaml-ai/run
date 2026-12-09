@@ -733,4 +733,285 @@ describe("run verify step and Dockerfile translation (native API, local camelfsd
       }
     }
   });
+
+  async function eventually<T>(fn: () => Promise<T | false | null | undefined>, label: string, timeoutMs = 30_000): Promise<T> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const val = await fn();
+      if (val) return val;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.fail(`Timed out waiting for: ${label}`);
+  }
+
+  it("survives an AgentDO restart mid-verify, recording the verify result exactly once without verify_interrupted", async () => {
+    const { call, camel } = await tenant("verify-restart-agent");
+    const repo = await camel.repos.create({ name: "verify-restart-agent-repo" });
+    const put = await call("PUT", "/v2/agents/restart-verifier", {
+      model: "mock/default",
+      repoId: repo.repoId,
+      builtins: ["files", "bash"],
+    });
+    assert.equal(put.status, 201, JSON.stringify(put.body));
+    const agentId = put.body.id as string;
+
+    const counterFile = `/tmp/verify-restart-agent-${Date.now()}.count`;
+    const verifyCmd = `sleep 2 && n=$(cat ${counterFile} 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > ${counterFile}; test "$(cat answer.txt)" = 42 && echo "verified-42 count=$n"`;
+    const submitted = await call("POST", "/v2/agents/restart-verifier/runs", {
+      prompt: `Write answer ${bashCall("echo 42 > answer.txt")}`,
+      verify: { command: verifyCmd, timeoutSeconds: 60 },
+      wait: false,
+    });
+    assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+    const runId = submitted.body.id as string;
+
+    // Wait until the agent turns finished and the verify step is actively running.
+    await eventually(async () => {
+      const r = await call("GET", `/v2/agents/restart-verifier/runs/${runId}`);
+      return r.body.status === "running" && r.body.verification?.status === "running" ? r.body : false;
+    }, "verify step to enter running state");
+
+    // Verify recovery alarm must be armed while the verify step is in flight.
+    const jobsMid = (await (await fetch(`${workerUrl}/_test/agent-alarm-jobs/${encodeURIComponent(agentId)}`)).json()) as Array<{ id: string }>;
+    assert.ok(jobsMid.some((j) => j.id === "camelrun:verify_active"), `expected camelrun:verify_active alarm job, got: ${JSON.stringify(jobsMid)}`);
+
+    // Simulate a DO restart mid-verify, then wake the fresh isolate via alarm.
+    const resetRes = await fetch(`${workerUrl}/_test/agent-reset/${encodeURIComponent(agentId)}`, { method: "POST" });
+    assert.equal(resetRes.status, 200);
+    const wakeRes = await fetch(`${workerUrl}/_test/agent-wake/${encodeURIComponent(agentId)}`, { method: "POST" });
+    assert.equal(wakeRes.status, 200);
+
+    // Wait for the run to complete after recovery.
+    const done = await eventually(async () => {
+      const r = await call("GET", `/v2/agents/restart-verifier/runs/${runId}`);
+      return ["completed", "failed", "cancelled"].includes(r.body.status) ? r.body : false;
+    }, "run to complete after AgentDO restart mid-verify");
+
+    assert.equal(done.status, "completed", JSON.stringify(done));
+    assert.equal(done.verification?.status, "passed", `expected passed verification, got: ${JSON.stringify(done.verification)}`);
+    assert.equal(done.verification?.exitCode, 0);
+    assert.equal(done.verification?.stdout, "verified-42 count=1\n");
+    assert.equal(done.verification?.attempts, 2);
+
+    // Events: exactly one running event and one terminal event, before run_completed.
+    const events = (await call("GET", `/v2/agents/restart-verifier/events?runId=${runId}`)).body.events as Array<{
+      type: string;
+      data?: Record<string, any>;
+    }>;
+    const verifyEvents = events.filter((e) => e.type === "run_verification");
+    assert.equal(verifyEvents.filter((e) => e.data?.status === "running").length, 1, JSON.stringify(verifyEvents));
+    assert.equal(verifyEvents.filter((e) => e.data?.status !== "running").length, 1, JSON.stringify(verifyEvents));
+    assert.equal(verifyEvents.find((e) => e.data?.status !== "running")?.data?.status, "passed");
+    assert.equal(events.filter((e) => e.type === "run_completed").length, 1);
+
+    // Recovery alarm is cancelled once verification finishes; billing records the run exactly once (no double-bill).
+    const jobsAfter = (await (await fetch(`${workerUrl}/_test/agent-alarm-jobs/${encodeURIComponent(agentId)}`)).json()) as Array<{ id: string }>;
+    assert.equal(jobsAfter.some((j) => j.id === "camelrun:verify_active"), false, JSON.stringify(jobsAfter));
+    const billing = await call("GET", "/v2/billing");
+    assert.equal(billing.status, 200);
+    const recent = (billing.body.recent ?? []) as Array<{ refId: string; amountUsd: number }>;
+    assert.equal(recent.filter((tx) => tx.refId === `run:${runId}`).length, 1, JSON.stringify(recent));
+    assert.equal(recent.filter((tx) => tx.refId.startsWith("vm:")).length, 0, JSON.stringify(recent));
+  });
+
+  it("survives a full deploy (both AgentDO and CamelfsLineageDO restart mid-verify) by safely retrying once", async () => {
+    const { call, camel } = await tenant("verify-restart-full-deploy");
+    const repo = await camel.repos.create({ name: "verify-restart-full-repo" });
+    const put = await call("PUT", "/v2/agents/full-deploy-verifier", {
+      model: "mock/default",
+      repoId: repo.repoId,
+      builtins: ["files", "bash"],
+    });
+    assert.equal(put.status, 201, JSON.stringify(put.body));
+    const agentId = put.body.id as string;
+
+    const verifyCmd = 'sleep 2 && test "$(cat answer.txt)" = 99 && echo "full-deploy-ok"';
+    const submitted = await call("POST", "/v2/agents/full-deploy-verifier/runs", {
+      prompt: `Write answer ${bashCall("echo 99 > answer.txt")}`,
+      verify: { command: verifyCmd, timeoutSeconds: 60 },
+      wait: false,
+    });
+    assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+    const runId = submitted.body.id as string;
+
+    await eventually(async () => {
+      const r = await call("GET", `/v2/agents/full-deploy-verifier/runs/${runId}`);
+      return r.body.status === "running" && r.body.verification?.status === "running" ? r.body : false;
+    }, "verify step to enter running state before full deploy restart");
+
+    // Reset BOTH AgentDO and CamelfsLineageDO simultaneously (simulates a full Worker deploy).
+    const [agentReset, lineageReset] = await Promise.all([
+      fetch(`${workerUrl}/_test/agent-reset/${encodeURIComponent(agentId)}`, { method: "POST" }),
+      fetch(`${workerUrl}/_test/lineage-reset/${encodeURIComponent(repo.lineage)}`, { method: "POST" }),
+    ]);
+    assert.equal(agentReset.status, 200);
+    assert.equal(lineageReset.status, 200);
+    assert.equal((await fetch(`${workerUrl}/_test/agent-wake/${encodeURIComponent(agentId)}`, { method: "POST" })).status, 200);
+
+    const done = await eventually(async () => {
+      const r = await call("GET", `/v2/agents/full-deploy-verifier/runs/${runId}`);
+      return ["completed", "failed", "cancelled"].includes(r.body.status) ? r.body : false;
+    }, "run to complete after full deploy restart mid-verify");
+
+    assert.equal(done.status, "completed", JSON.stringify(done));
+    assert.equal(done.verification?.status, "passed", JSON.stringify(done.verification));
+    assert.equal(done.verification?.exitCode, 0);
+    assert.equal(done.verification?.stdout, "full-deploy-ok\n");
+    assert.equal(done.verification?.attempts, 2);
+
+    const events = (await call("GET", `/v2/agents/full-deploy-verifier/events?runId=${runId}`)).body.events as Array<{
+      type: string;
+      data?: Record<string, any>;
+    }>;
+    const verifyEvents = events.filter((e) => e.type === "run_verification");
+    assert.equal(verifyEvents.filter((e) => e.data?.status === "running").length, 1, JSON.stringify(verifyEvents));
+    assert.equal(verifyEvents.filter((e) => e.data?.status !== "running").length, 1, JSON.stringify(verifyEvents));
+    assert.equal(events.filter((e) => e.type === "run_completed").length, 1);
+
+    const billing = await call("GET", "/v2/billing");
+    const recent = (billing.body.recent ?? []) as Array<{ refId: string }>;
+    assert.equal(recent.filter((tx) => tx.refId === `run:${runId}`).length, 1, JSON.stringify(recent));
+    assert.equal(recent.filter((tx) => tx.refId.startsWith("vm:")).length, 0, JSON.stringify(recent));
+  });
+
+  it("caps automatic verify retries at 3 attempts across repeated restarts and ends with verify_interrupted", async () => {
+    const { call, camel } = await tenant("verify-restart-cap");
+    const repo = await camel.repos.create({ name: "verify-restart-cap-repo" });
+    const put = await call("PUT", "/v2/agents/cap-verifier", {
+      model: "mock/default",
+      repoId: repo.repoId,
+      builtins: ["files", "bash"],
+    });
+    assert.equal(put.status, 201, JSON.stringify(put.body));
+    const agentId = put.body.id as string;
+
+    const submitted = await call("POST", "/v2/agents/cap-verifier/runs", {
+      prompt: `Prep ${bashCall("echo ready > flag.txt")}`,
+      verify: { command: "sleep 10 && echo done", timeoutSeconds: 60 },
+      wait: false,
+    });
+    assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+    const runId = submitted.body.id as string;
+
+    // Interrupt attempts 1, 2, and 3 mid-verify by resetting both AgentDO and CamelfsLineageDO.
+    for (const expectedAttempt of [1, 2, 3]) {
+      await eventually(async () => {
+        const r = await call("GET", `/v2/agents/cap-verifier/runs/${runId}`);
+        return r.body.status === "running" &&
+          r.body.verification?.status === "running" &&
+          r.body.verification?.attempts === expectedAttempt
+          ? r.body
+          : false;
+      }, `verify step to reach running attempt ${expectedAttempt}`);
+
+      await Promise.all([
+        fetch(`${workerUrl}/_test/agent-reset/${encodeURIComponent(agentId)}`, { method: "POST" }),
+        fetch(`${workerUrl}/_test/lineage-reset/${encodeURIComponent(repo.lineage)}`, { method: "POST" }),
+      ]);
+      await fetch(`${workerUrl}/_test/agent-wake/${encodeURIComponent(agentId)}`, { method: "POST" });
+    }
+
+    // After 3 interrupted attempts, the 4th wake must stop retrying and record verify_interrupted.
+    const done = await eventually(async () => {
+      const r = await call("GET", `/v2/agents/cap-verifier/runs/${runId}`);
+      return ["completed", "failed", "cancelled"].includes(r.body.status) ? r.body : false;
+    }, "run to complete with verify_interrupted after 3 interrupted attempts");
+
+    assert.equal(done.status, "completed", JSON.stringify(done));
+    assert.equal(done.verification?.status, "error", JSON.stringify(done.verification));
+    assert.equal(done.verification?.error?.code, "verify_interrupted");
+    assert.equal(done.verification?.attempts, 3);
+
+    const events = (await call("GET", `/v2/agents/cap-verifier/events?runId=${runId}`)).body.events as Array<{
+      type: string;
+      data?: Record<string, any>;
+    }>;
+    const verifyEvents = events.filter((e) => e.type === "run_verification");
+    assert.equal(verifyEvents.filter((e) => e.data?.status === "running").length, 1, JSON.stringify(verifyEvents));
+    assert.equal(verifyEvents.filter((e) => e.data?.status !== "running").length, 1, JSON.stringify(verifyEvents));
+    assert.equal(events.filter((e) => e.type === "run_completed").length, 1);
+
+    const jobsAfter = (await (await fetch(`${workerUrl}/_test/agent-alarm-jobs/${encodeURIComponent(agentId)}`)).json()) as Array<{ id: string }>;
+    assert.equal(jobsAfter.some((j) => j.id === "camelrun:verify_active"), false, JSON.stringify(jobsAfter));
+  });
+
+  it("does not re-run, double-report, or double-bill verify on restart when a terminal result was already recorded", async () => {
+    const { call, camel } = await tenant("verify-restart-already-recorded");
+    const repo = await camel.repos.create({ name: "verify-restart-recorded-repo" });
+    const put = await call("PUT", "/v2/agents/recorded-verifier", {
+      model: "mock/default",
+      repoId: repo.repoId,
+      builtins: ["files", "bash"],
+    });
+    assert.equal(put.status, 201, JSON.stringify(put.body));
+    const agentId = put.body.id as string;
+
+    const markerFile = `/tmp/verify-should-not-rerun-${Date.now()}.txt`;
+    const submitted = await call("POST", "/v2/agents/recorded-verifier/runs", {
+      prompt: `Prep ${bashCall("echo 1 > x.txt")}`,
+      verify: { command: `sleep 5 && echo RERAN >> ${markerFile} && echo from-exec`, timeoutSeconds: 60 },
+      wait: false,
+    });
+    assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+    const runId = submitted.body.id as string;
+
+    await eventually(async () => {
+      const r = await call("GET", `/v2/agents/recorded-verifier/runs/${runId}`);
+      return r.body.status === "running" && r.body.verification?.status === "running" ? r.body : false;
+    }, "verify step to enter running state");
+
+    // Reset both DOs to abort the in-flight exec, then persist a terminal verification result on the still-running
+    // run row (simulating a crash right after verify committed and before finishTrackedRun ran).
+    await Promise.all([
+      fetch(`${workerUrl}/_test/agent-reset/${encodeURIComponent(agentId)}`, { method: "POST" }),
+      fetch(`${workerUrl}/_test/lineage-reset/${encodeURIComponent(repo.lineage)}`, { method: "POST" }),
+    ]);
+    const preRecorded = {
+      status: "passed",
+      command: `sleep 5 && echo RERAN >> ${markerFile} && echo from-exec`,
+      startedAt: Date.now() - 100,
+      durationMs: 100,
+      exitCode: 0,
+      stdout: "already-recorded\n",
+      stderr: "",
+      stdoutBytes: 17,
+      stderrBytes: 0,
+      attempts: 1,
+    };
+    const setRes = await fetch(`${workerUrl}/_test/agent-set-verification/${encodeURIComponent(agentId)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ runId, verification: preRecorded }),
+    });
+    assert.equal(setRes.status, 200);
+    await fetch(`${workerUrl}/_test/agent-wake/${encodeURIComponent(agentId)}`, { method: "POST" });
+
+    const done = await eventually(async () => {
+      const r = await call("GET", `/v2/agents/recorded-verifier/runs/${runId}`);
+      return ["completed", "failed", "cancelled"].includes(r.body.status) ? r.body : false;
+    }, "run to settle with pre-recorded verification");
+
+    assert.equal(done.status, "completed", JSON.stringify(done));
+    assert.equal(done.verification?.status, "passed");
+    assert.equal(done.verification?.stdout, "already-recorded\n");
+    assert.equal(done.verification?.attempts, 1);
+
+    // Must not have emitted any extra terminal run_verification event.
+    const events = (await call("GET", `/v2/agents/recorded-verifier/events?runId=${runId}`)).body.events as Array<{
+      type: string;
+      data?: Record<string, any>;
+    }>;
+    const verifyEvents = events.filter((e) => e.type === "run_verification");
+    assert.equal(verifyEvents.filter((e) => e.data?.status !== "running").length, 0, JSON.stringify(verifyEvents));
+    assert.equal(events.filter((e) => e.type === "run_completed").length, 1);
+
+    // Confirm the verifier command did not execute on recovery.
+    const probe = await call("POST", "/v2/agents/recorded-verifier/runs", {
+      prompt: "Check marker",
+      verify: { command: `test ! -e ${markerFile} && echo clean`, timeoutSeconds: 30 },
+      wait: true,
+    });
+    assert.equal(probe.body.verification?.status, "passed", JSON.stringify(probe.body.verification));
+    assert.equal(probe.body.verification?.stdout, "clean\n");
+  });
 });

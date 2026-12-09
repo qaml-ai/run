@@ -322,8 +322,9 @@ export interface RunVerification {
   stderrBytes?: number;
   stdoutTruncated?: boolean;
   stderrTruncated?: boolean;
+  /** Number of execution attempts (1 normally; >1 when resumed/retried after an agent restart). */
+  attempts?: number;
   error?: { code: string; message: string };
-
 }
 /** A long-running process the sandbox starts with every VM (a database, a cache, an app server). */
 export interface SandboxService {
