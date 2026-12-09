@@ -24,12 +24,12 @@ import (
 )
 
 const (
-	// MaxDeltaFileBytes caps one file a checkpoint collects, in both cowfuse and overlay modes: the size of the
-	// overlay's writable layer (a 512 MiB tmpfs), so any file the workspace can hold is committed. Files of at least
-	// CollectOptions.BlobMinBytes never travel in a chunk (the daemon keeps them and the Worker copies or uploads them
-	// in parts), so the size bounds the daemon's memory for one file, not a response. A larger file (possible only
-	// where the tmpfs could not be mounted) is reported in CollectResult.Skipped and the rest of the delta is
-	// committed: one file never fails a checkpoint.
+	// MaxDeltaFileBytes caps one file a checkpoint collects, in both cowfuse and overlay modes (and the 500 MiB the
+	// API takes for one file stays under it). Files of at least CollectOptions.BlobMinBytes never travel in a chunk
+	// (the daemon keeps them and the Worker copies or uploads them in parts), so the size bounds the daemon's memory
+	// for one file, not a response. The overlay's writable layer is on the container's disk and holds larger files: one
+	// is reported in CollectResult.Skipped, stays in the sandbox, and the rest of the delta is committed: one file
+	// never fails a checkpoint.
 	MaxDeltaFileBytes int64 = 512 << 20
 	// MaxCowFuseFileSize caps regular file sizes created via truncate/write in cowfuse mode,
 	// matching MaxDeltaFileBytes so cowfuse writes never create files larger than checkpointing can collect.

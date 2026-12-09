@@ -1425,8 +1425,8 @@ func (d *daemonServer) applyOps(w http.ResponseWriter, r *http.Request, byHash b
 			blobBytes += op.Size
 		}
 	}
-	// Each blob is held in memory before it is written into the writable layer (a MaxDeltaFileBytes tmpfs): more than
-	// that in one call could never fit, and could exhaust the sandbox's memory on the way. The Worker refuses it first.
+	// Each blob is held in memory before it is written into the writable layer: more than MaxDeltaFileBytes in one call
+	// could exhaust the sandbox's memory on the way. The Worker refuses it first.
 	if blobBytes > cfcontainer.MaxDeltaFileBytes {
 		writeErr(w, http.StatusRequestEntityTooLarge, "payload_too_large", fmt.Sprintf("%d bytes of blobs in one call (at most %d)", blobBytes, cfcontainer.MaxDeltaFileBytes))
 		return

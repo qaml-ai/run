@@ -35,7 +35,7 @@ import (
 // changes some other way. The stat is also read twice (walk and open) and must match both times, so a file changed
 // during its own read is never cached.
 
-// statRacyWindow is how much older than the scan a file's ctime must be for its stat to be kept. tmpfs stamps
+// statRacyWindow is how much older than the scan a file's ctime must be for its stat to be kept. tmpfs and ext4 stamp
 // times from the coarse clock (one tick, at most 10 ms); the window also absorbs small clock steps.
 const statRacyWindow = 2 * time.Second
 

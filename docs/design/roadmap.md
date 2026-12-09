@@ -14,7 +14,7 @@ generation that this plan replaced; most of its open rows describe code that no 
 - The agent loop is **pi-durable** (`@earendil-works/pi-*` from npm). Codemode runs in a dedicated Worker on
   `@earendil-works/pi-codemode/cloudflare`.
 - **camelFS** is native Cloudflare: refs in `CamelfsLineageDO` SQLite with an async R2 outbox for objects; shells
-  in Cloudflare Containers running `v2/camelfsd`'s container daemon (read-only lazy FUSE lower layer, tmpfs upper
+  in Cloudflare Containers running `v2/camelfsd`'s container daemon (read-only lazy FUSE lower layer, disk-backed upper
   layer, kernel overlayfs; a checkpoint walks only the upper layer).
 - **camel-bots** keeps Discord audio and its own UI; the platform keeps the agent side of voice.
 - No AWS: the Node/Postgres/ECS backend was deleted on 2026-11-21 and the camel-fs AWS tier (DynamoDB, S3, ECS,

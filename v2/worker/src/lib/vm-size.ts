@@ -14,8 +14,10 @@
  * | `standard-3`  | 2    | 8 GiB  | 16 GB |
  * | `standard-4`  | 4    | 12 GiB | 20 GB |
  *
- * `lite` (1/16 vCPU, 256 MiB) and `basic` (1/4 vCPU, 1 GiB) are not offered: the workspace's writable upper layer is a
- * 512 MiB tmpfs, which they cannot hold beside the daemon and a command.
+ * The workspace's writable layer is on the container's disk, so its room is what the image, `/tmp`, caches and the
+ * environment leave free of that disk; a 512 MiB tmpfs only where the disk cannot
+ * be an overlay upper layer (camelfsd overlay.go). `lite` (1/16 vCPU, 256 MiB) and `basic` (1/4 vCPU, 1 GiB) are not
+ * offered: their memory cannot hold the daemon and a command, nor their disk the image with room to work.
  *
  * The default is the deployment's `CAMELFS_CONTAINER_INSTANCE` (`standard-2` in production, and when unset). An agent
  * that names no size, or names the default, stores none and follows the deployment's default. The lineage DO resolves

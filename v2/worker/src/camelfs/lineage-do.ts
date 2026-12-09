@@ -327,8 +327,8 @@ const HOT_BLOB_MAX_BYTES = 256 * 1024;
 // the ranged-read index), answered as base64: 10.7 MiB, well under the cap.
 const READ_WHOLE_MAX_BYTES = 32 * 1024 * 1024;
 const READ_RANGE_MAX_BYTES = 8 * 1024 * 1024;
-// Uploaded-file bytes one write may send into a running sandbox: its writable layer (512 MiB tmpfs, camelfsd
-// MaxDeltaFileBytes). See writeOnRef.
+// Uploaded-file bytes one write may send into a running sandbox: camelfsd holds each one in memory on the way into its
+// writable layer (camelfsd MaxDeltaFileBytes). See writeOnRef.
 const LIVE_BLOB_WRITE_MAX_BYTES = 512 * 1024 * 1024;
 
 // One collected delta chunk: bounds the JSON the daemon returns (its wire size: base64, paths, framing; /exec counts

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -52,8 +53,9 @@ func isTransientUpperErr(err error) bool {
 
 // MountBest mounts the optimal lazy FUSE workspace for the current environment:
 //   - On root + CAP_SYS_ADMIN microVMs (e.g. Cloudflare Containers Linux 6.18 or EC2 Firecracker):
-//     mounts Read-Only Lazy FUSE as lowerdir + tmpfs upperdir + native kernel overlayfs at mountDir!
-//     This matches production EC2 camelfs and gives 100% native RAM write speed (~45ms vs ~415ms for writable FUSE).
+//     mounts Read-Only Lazy FUSE as lowerdir + an upperdir on the container's disk (a 512 MiB tmpfs where the disk
+//     cannot hold it) + native kernel overlayfs at mountDir: native write speed, with no FUSE write syscalls
+//     (~45ms vs ~415ms for writable FUSE).
 //   - On unprivileged hosts (e.g. local Linux dev UID 1000 without CAP_SYS_ADMIN):
 //     falls back to single-layer unprivileged CowFuse via fusermount3.
 func MountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string) (*MountSession, error) {
@@ -102,10 +104,72 @@ func mountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, s
 	})
 }
 
-// MountOverlay mounts Read-Only Lazy FUSE at stateDir/lower, a RAM tmpfs at stateDir/ovstate
-// (holding upper/ and work/), and native kernel overlayfs at mountDir.
+// MountOverlay mounts Read-Only Lazy FUSE at stateDir/lower, the writable layer at stateDir/ovstate (holding upper/
+// and work/; see upperOnDisk), and native kernel overlayfs at mountDir.
 func MountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string) (*MountSession, error) {
 	return mountOverlay(ctx, manifest, fetcher, stateDir, mountDir, nil, WorkspaceAccess{})
+}
+
+// upperTmpfsSize is the writable layer's size when it cannot be on disk: a RAM tmpfs, counted in the container's memory.
+const upperTmpfsSize = "512m"
+
+// upperDiskMinFreeBytes is the free space the state directory's filesystem needs for the writable layer to go there.
+// Less than this (or a filesystem overlayfs cannot use as an upper layer) and it is the upperTmpfsSize tmpfs.
+var upperDiskMinFreeBytes uint64 = 1 << 30
+
+// upperOnDisk reports whether the writable layer goes directly on the filesystem of dir. On Cloudflare Containers the
+// daemon's data directory is on the container's own ext4 disk (8-20 GB by instance type), where the root users
+// sandbox's image layers (rootns.go) already keep their upper layers. overlayfs needs an upper layer with d_type,
+// trusted.* xattrs and whiteout device nodes: ext4, xfs and btrfs have them; tmpfs is mounted for the rest (overlayfs,
+// FUSE, 9p, virtiofs). The disk is shared with /tmp, caches and environment builds, so the workspace may use what is
+// free on it, not a quota of its own: filling it fails this VM only (CAMELFS_SECURITY.md, Resources).
+func upperOnDisk(dir string) (bool, string) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		return false, "statfs: " + err.Error()
+	}
+	return upperDiskUsable(int64(st.Type), st.Bavail*uint64(st.Bsize))
+}
+
+func upperDiskUsable(fsType int64, availBytes uint64) (bool, string) {
+	switch fsType {
+	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC:
+	default:
+		return false, fmt.Sprintf("filesystem 0x%x cannot hold an overlay upper layer", fsType)
+	}
+	if availBytes < upperDiskMinFreeBytes {
+		return false, fmt.Sprintf("%d bytes free, under %d", availBytes, upperDiskMinFreeBytes)
+	}
+	return true, ""
+}
+
+// prepareUpper makes ovState/upper and ovState/work, empty, the upper owned by owner.
+func prepareUpper(ovState string, owner *FileOwner) (upperDir, workDir string, err error) {
+	upperDir, workDir = filepath.Join(ovState, "upper"), filepath.Join(ovState, "work")
+	for _, d := range []string{upperDir, workDir} {
+		// On disk nothing empties the layer between mounts: never let an earlier one's files show as changes.
+		if err := os.RemoveAll(d); err != nil {
+			return "", "", err
+		}
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return "", "", err
+		}
+	}
+	if owner != nil {
+		if err := os.Chown(upperDir, int(owner.UID), int(owner.GID)); err != nil {
+			return "", "", fmt.Errorf("set workspace owner: %w", err)
+		}
+	}
+	return upperDir, workDir, nil
+}
+
+// logUpperTmpfs reports a writable layer that is not on disk, and why (its mode is rofuse_kernel_overlay_tmpfs then).
+func logUpperTmpfs(why string, mounted bool) {
+	log.Printf(`{"event":"camelfs_upper_tmpfs","reason":%q,"tmpfsMounted":%t}`, why, mounted)
+}
+
+func mountUpperTmpfs(ovState string) bool {
+	return unix.Mount("tmpfs", ovState, "tmpfs", 0, "size="+upperTmpfsSize) == nil
 }
 
 func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner *FileOwner, access WorkspaceAccess) (*MountSession, error) {
@@ -116,29 +180,20 @@ func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 			return nil, fmt.Errorf("mkdir %s: %w", p, err)
 		}
 	}
-	onTmpfs := unix.Mount("tmpfs", ovState, "tmpfs", 0, "size=512m") == nil
-	upperDir := filepath.Join(ovState, "upper")
-	workDir := filepath.Join(ovState, "work")
-	if err := os.MkdirAll(upperDir, 0o755); err != nil {
+	onTmpfs := false
+	if ok, why := upperOnDisk(ovState); !ok {
+		onTmpfs = mountUpperTmpfs(ovState)
+		logUpperTmpfs(why, onTmpfs)
+	}
+	dropTmpfs := func() {
 		if onTmpfs {
 			_ = unix.Unmount(ovState, unix.MNT_DETACH)
 		}
-		return nil, err
 	}
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
-		if onTmpfs {
-			_ = unix.Unmount(ovState, unix.MNT_DETACH)
-		}
+	upperDir, workDir, err := prepareUpper(ovState, owner)
+	if err != nil {
+		dropTmpfs()
 		return nil, err
-	}
-
-	if owner != nil {
-		if err := os.Chown(upperDir, int(owner.UID), int(owner.GID)); err != nil {
-			if onTmpfs {
-				_ = unix.Unmount(ovState, unix.MNT_DETACH)
-			}
-			return nil, fmt.Errorf("set workspace owner: %w", err)
-		}
 	}
 
 	// Mount Read-Only Lazy FUSE as lowerdir with long dentry/attr TTL.
@@ -148,27 +203,34 @@ func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 		Owner:       owner,
 	})
 	if err != nil {
-		if onTmpfs {
-			_ = unix.Unmount(ovState, unix.MNT_DETACH)
-		}
+		dropTmpfs()
 		return nil, fmt.Errorf("mount ro fuse lowerdir: %w", err)
 	}
 
 	// Disable redirect_dir and metacopy so directory renames copy up files into upperdir instead of
 	// creating metadata-only redirects, and metadata-only chmod/chown copies up full file contents.
-	baseOvOpts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lowerDir, upperDir, workDir)
 	// A read-only workspace is a read-only overlay (superblock and mount): writes fail with EROFS
-	// in the VFS and the tmpfs upper stays empty, so there is never anything to checkpoint.
+	// in the VFS and the upper stays empty, so there is never anything to checkpoint.
 	var ovFlags uintptr
 	if access.ReadOnly {
 		ovFlags = unix.MS_RDONLY
 	}
-	err = unix.Mount("overlay", mountDir, "overlay", ovFlags, baseOvOpts+",redirect_dir=off,metacopy=off")
+	mountOv := func() error {
+		opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,redirect_dir=off,metacopy=off", lowerDir, upperDir, workDir)
+		return unix.Mount("overlay", mountDir, "overlay", ovFlags, opts)
+	}
+	err = mountOv()
+	if err != nil && !onTmpfs && mountUpperTmpfs(ovState) {
+		// The disk refused to be an upper layer: the tmpfs is what every mount used before.
+		onTmpfs = true
+		logUpperTmpfs("overlay on disk: "+err.Error(), true)
+		if upperDir, workDir, err = prepareUpper(ovState, owner); err == nil {
+			err = mountOv()
+		}
+	}
 	if err != nil {
 		_ = roSess.Close()
-		if onTmpfs {
-			_ = unix.Unmount(ovState, unix.MNT_DETACH)
-		}
+		dropTmpfs()
 		return nil, fmt.Errorf("mount kernel overlayfs: %w", err)
 	}
 
@@ -453,6 +515,11 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 			walkStat, statOK := statKeyOf(it.info)
 			if statOK && s.ovStatHitLocked(rel, walkStat) {
 				continue // unchanged since its bytes were known to match the baseline
+			}
+			if budget.blobsOverflow(it.info.Size()) {
+				// A large file starts the next chunk rather than joining the blobs read into memory for this one.
+				res.HasMore = true
+				break
 			}
 			data, readInfo, err := root.ReadFileLimit(rel, MaxDeltaFileBytes)
 			if err != nil {

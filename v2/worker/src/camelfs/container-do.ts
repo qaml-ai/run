@@ -413,9 +413,9 @@ export const LIMITED_EGRESS_SHELL_ENV: Readonly<Record<string, string>> = {
  * running `camelfs-cf-containerd` on port 8080 under `scheduling_policy: "durable_object"`.
  *
  * Inside Cloudflare Containers (Linux 6.18+, uid=0, CAP_SYS_ADMIN, /dev/fuse, tmpfs, overlayfs),
- * `camelfs-cf-containerd` mounts a Read-Only Lazy FUSE lowerdir over HTTP blobs + RAM tmpfs
- * upperdir + native kernel overlayfs (`rofuse_kernel_overlay_tmpfs`), matching EC2 Firecracker
- * write performance with zero FUSE write syscalls.
+ * `camelfs-cf-containerd` mounts a Read-Only Lazy FUSE lowerdir over HTTP blobs + an upperdir on
+ * the container's ext4 disk + native kernel overlayfs (`rofuse_kernel_overlay_disk`; a 512 MiB tmpfs
+ * upper, `rofuse_kernel_overlay_tmpfs`, where the disk cannot hold it), with zero FUSE write syscalls.
  *
  * The lineage DO owns the VM lifecycle and stops the container explicitly. This DO only guards
  * against the container outliving that: every proxied call re-arms an idle alarm, and a container

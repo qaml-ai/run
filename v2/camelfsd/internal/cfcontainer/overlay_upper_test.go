@@ -1,0 +1,147 @@
+package cfcontainer
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestUpperDiskUsable(t *testing.T) {
+	const gib = 1 << 30
+	for _, c := range []struct {
+		name  string
+		fs    int64
+		avail uint64
+		want  bool
+	}{
+		{"ext4", unix.EXT4_SUPER_MAGIC, 10 * gib, true},
+		{"xfs", unix.XFS_SUPER_MAGIC, 10 * gib, true},
+		{"btrfs", unix.BTRFS_SUPER_MAGIC, 10 * gib, true},
+		{"ext4 nearly full", unix.EXT4_SUPER_MAGIC, gib - 1, false},
+		{"tmpfs", unix.TMPFS_MAGIC, 10 * gib, false},
+		{"overlayfs", unix.OVERLAYFS_SUPER_MAGIC, 10 * gib, false},
+		{"fuse", unix.FUSE_SUPER_MAGIC, 10 * gib, false},
+		{"9p (virtiofs-style share)", unix.V9FS_MAGIC, 10 * gib, false},
+	} {
+		if got, why := upperDiskUsable(c.fs, c.avail); got != c.want || (!got && why == "") {
+			t.Errorf("%s: upperDiskUsable = %v (%q), want %v", c.name, got, why, c.want)
+		}
+	}
+}
+
+func mountOverlayAt(t *testing.T, base string) *MountSession {
+	t.Helper()
+	store := newFakeBlobStore()
+	sess, err := MountBestOwnedAccess(context.Background(), refManifest(store), store, filepath.Join(base, "state"), filepath.Join(base, "ws"), FileOwner{UID: 1000, GID: 1000}, WorkspaceAccess{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sess.overlayMode {
+		_ = sess.Close()
+		t.Skipf("kernel overlay unavailable here (mode %s)", sess.ModeName())
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	return sess
+}
+
+func requireDiskTempDir(t *testing.T) string {
+	t.Helper()
+	base := t.TempDir()
+	if ok, why := upperOnDisk(base); !ok {
+		t.Skipf("temp dir cannot hold the upper layer: %s", why)
+	}
+	return base
+}
+
+// The writable layer is on disk: past the 512 MiB the tmpfs held, a write succeeds, and a checkpoint reports the
+// file over MaxDeltaFileBytes as skipped and commits the rest.
+func TestOverlayUpperOnDiskHoldsLargeFiles(t *testing.T) {
+	requireOverlayRoot(t)
+	sess := mountOverlayAt(t, requireDiskTempDir(t))
+	if got := sess.ModeName(); got != "rofuse_kernel_overlay_disk" {
+		t.Fatalf("mode = %s, want rofuse_kernel_overlay_disk", got)
+	}
+	f, err := os.Create(filepath.Join(sess.MountDir, "big.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := bytes.Repeat([]byte{0xab}, 1<<20)
+	for i := 0; i < 600; i++ {
+		if _, err := f.Write(block); err != nil {
+			t.Fatalf("write MiB %d: %v", i, err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sess.MountDir, "small.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, err := sess.CollectDeltaChunk(CollectOptions{BlobMinBytes: 1 << 20, MaxBlobBytes: 64 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equalStrings(putPaths(r.Delta), []string{"small.txt"}) {
+		t.Fatalf("puts = %v, want [small.txt]", putPaths(r.Delta))
+	}
+	if len(r.Delta.Skipped) != 1 || r.Delta.Skipped[0].Path != "big.db" || r.Delta.Skipped[0].Size != 600<<20 {
+		t.Fatalf("skipped = %+v, want big.db (600 MiB)", r.Delta.Skipped)
+	}
+}
+
+// Nothing empties a disk upper between mounts: a new mount starts with an empty layer whatever the last one left.
+func TestOverlayUpperOnDiskStartsEmpty(t *testing.T) {
+	requireOverlayRoot(t)
+	base := requireDiskTempDir(t)
+	stale := filepath.Join(base, "state", "ovstate", "upper")
+	if err := os.MkdirAll(stale, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stale, "leftover.txt"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sess := mountOverlayAt(t, base)
+	if _, err := os.Stat(filepath.Join(sess.MountDir, "leftover.txt")); !os.IsNotExist(err) {
+		t.Fatalf("leftover.txt from an earlier upper is visible: %v", err)
+	}
+	r, err := sess.CollectDeltaChunk(CollectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Delta.Puts) != 0 || len(r.Delta.Deletes) != 0 {
+		t.Fatalf("fresh mount has a delta: puts=%v deletes=%v", putPaths(r.Delta), r.Delta.Deletes)
+	}
+	if st, err := os.Stat(sess.UpperDir); err != nil || st.Sys().(*unix.Stat_t).Uid != 1000 {
+		t.Fatalf("upper owner: %v %v", st, err)
+	}
+}
+
+// Without room on disk the writable layer is the 512 MiB tmpfs, as before, and Close unmounts it.
+func TestOverlayUpperFallsBackToTmpfs(t *testing.T) {
+	requireOverlayRoot(t)
+	prev := upperDiskMinFreeBytes
+	upperDiskMinFreeBytes = ^uint64(0)
+	t.Cleanup(func() { upperDiskMinFreeBytes = prev })
+	base := t.TempDir()
+	sess := mountOverlayAt(t, base)
+	if got := sess.ModeName(); got != "rofuse_kernel_overlay_tmpfs" {
+		t.Fatalf("mode = %s, want rofuse_kernel_overlay_tmpfs", got)
+	}
+	var st unix.Statfs_t
+	if err := unix.Statfs(sess.UpperDir, &st); err != nil || st.Type != unix.TMPFS_MAGIC {
+		t.Fatalf("upper fs = 0x%x (%v), want tmpfs", st.Type, err)
+	}
+	if err := os.WriteFile(filepath.Join(sess.MountDir, "x.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if left := mountsUnder(t, base); len(left) != 0 {
+		t.Fatalf("mounts left after Close: %v", left)
+	}
+}

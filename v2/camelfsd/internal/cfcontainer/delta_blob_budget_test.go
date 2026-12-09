@@ -25,8 +25,9 @@ func TestCollectBudgetsEncodedBytesAndBlobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Two 3 MiB blobs pass MaxBlobBytes (5 MiB) only after the second: the chunk stops there.
-	if !equalStrings(putPaths(r.Delta), []string{"a-big.bin", "b-big.bin"}) || !r.HasMore {
+	// Two 3 MiB blobs would pass MaxBlobBytes (5 MiB): the second starts the next chunk rather than join the first
+	// in memory.
+	if !equalStrings(putPaths(r.Delta), []string{"a-big.bin"}) || !r.HasMore {
 		t.Fatalf("first chunk = %v hasMore=%v", putPaths(r.Delta), r.HasMore)
 	}
 	opts.AfterPath = r.NextAfterPath
@@ -34,7 +35,7 @@ func TestCollectBudgetsEncodedBytesAndBlobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !equalStrings(putPaths(r2.Delta), []string{"c-small.txt", "d-small.txt"}) || r2.HasMore {
+	if !equalStrings(putPaths(r2.Delta), []string{"b-big.bin", "c-small.txt", "d-small.txt"}) || r2.HasMore {
 		t.Fatalf("second chunk = %v hasMore=%v", putPaths(r2.Delta), r2.HasMore)
 	}
 
@@ -85,5 +86,37 @@ func TestInvalidTreeIsRefused(t *testing.T) {
 	}
 	if _, err := NewCowFuseServer([]TreeEntry{{Path: "d", Type: "dir"}, {Path: "d/x", Type: "file", Mode: 0o644}}, newFakeBlobStore(), t.TempDir()); err != nil {
 		t.Fatalf("a valid tree: %v", err)
+	}
+}
+
+// A file larger than MaxBlobBytes travels alone: the blobs a chunk reads into memory are MaxBlobBytes or one file.
+func TestCollectLargeBlobGetsItsOwnChunk(t *testing.T) {
+	sess, dir := overlayDirSession(t)
+	for name, n := range map[string]int{"a.bin": 2 << 20, "b-huge.bin": 9 << 20, "c.bin": 2 << 20, "d.txt": 10} {
+		if err := os.WriteFile(filepath.Join(dir, name), make([]byte, n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := CollectOptions{MaxBytes: 1 << 20, BlobMinBytes: 1 << 20, MaxBlobBytes: 4 << 20}
+	var chunks [][]string
+	for {
+		r, err := sess.CollectDeltaChunk(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks = append(chunks, putPaths(r.Delta))
+		if !r.HasMore {
+			break
+		}
+		opts.AfterPath = r.NextAfterPath
+	}
+	want := [][]string{{"a.bin"}, {"b-huge.bin"}, {"c.bin", "d.txt"}}
+	if len(chunks) != len(want) {
+		t.Fatalf("chunks = %v, want %v", chunks, want)
+	}
+	for i := range want {
+		if !equalStrings(chunks[i], want[i]) {
+			t.Fatalf("chunks = %v, want %v", chunks, want)
+		}
 	}
 }

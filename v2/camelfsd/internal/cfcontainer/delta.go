@@ -157,6 +157,13 @@ func (b *chunkBudget) full() bool {
 	return false
 }
 
+// blobsOverflow reports whether a file of size bytes, travelling as a blob, would take the chunk's blobs past
+// MaxBlobBytes when it already holds some. The collect holds a chunk's files in memory until the daemon kept them, so
+// a large file goes in a chunk of its own: at most MaxBlobBytes of blobs, or one file, is read at once.
+func (b *chunkBudget) blobsOverflow(size int64) bool {
+	return b.opts.MaxBlobBytes > 0 && b.blobBytes > 0 && b.opts.IsBlob(size) && b.blobBytes+size > b.opts.MaxBlobBytes
+}
+
 func (b *chunkBudget) addDelete(p string) {
 	b.count++
 	b.bytes += wirePathBytes(p) + wireFraming
