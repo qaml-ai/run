@@ -66,6 +66,57 @@ keeps running, and the model can wait again.
 history (up to `atSeq`) into a new agent, with a fork of its repository unless `forkRepo: false`. It is a new agent,
 not a child.
 
+## Swarms: batch API and `builtins: ["swarm"]` leader tools
+
+For large fan-outs without writing a workflow script, use the native `/v2/swarms` batch API or equip a leader agent
+with `builtins: ["swarm"]`. Both sit directly on the same core fan-out engine (`executeSwarmChild`) as `wf.run`/`wf.map`
+(per-child branches, minimal default `builtins: []` for ephemeral workers, busy-agent concurrency backoff, real-spend
+budget accounting, and durable SQLite/Alarm orchestration).
+
+### Batch API (`/v2/swarms`)
+
+```sh
+curl -X POST "$CAMELRUN_URL/v2/swarms" \
+  -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "target": { "definition": "classifier" },
+    "items": ["Ticket 1", "Ticket 2", "Ticket 3"],
+    "concurrency": 25,
+    "spendLimitUsd": 2.00,
+    "idempotencyKey": "tickets-2026-12-09",
+    "wait": false
+  }'
+```
+
+- `POST /v2/swarms` accepts `target` (existing agent key/id, `{ definition }`, or inline `{ config }`), `items`
+  (or `inputs`: strings or `{ prompt?, input?, target?, metadata?, outputSchema?, spendLimitUsd?, timeoutSeconds?, branch?, fork?, keepAgent? }`),
+  `concurrency` (`1–100`, default `25`), `spendLimitUsd` (total swarm cap), `itemSpendLimitUsd`, `idempotencyKey`, and `wait` (`true` or `false`).
+- `GET /v2/swarms/:swarmId?limit=100&cursor=...&status=...` returns live `progress` counts (`total`, `pending`, `running`,
+  `completed`, `failed`, `cancelled`, `skipped`), cumulative `costUsd` and `usage`, and paginated per-item results.
+- `GET /v2/swarms/:swarmId/items/:index` reads one item's full text, structured output, branch, files changed, and usage.
+- `GET /v2/swarms` lists recent swarms for the tenant; `POST /v2/swarms/:swarmId/cancel` cancels an in-flight swarm.
+- SDKs: `client.swarms.create/get/getItem/list/cancel/wait` in `@camelai/run` (TS) and `camelai-run` (Python).
+
+### Leader tools (`builtins: ["swarm"]`)
+
+Agents with `builtins: ["swarm"]` get three tools (directly callable by the model and from `codemode` under `swarm.*`):
+
+| Tool | What it does |
+| --- | --- |
+| `map_agents` | `{ target, items, concurrency?, outputSchema?, spendLimitUsd?, itemSpendLimitUsd?, branch?, fork?, keepAgents? }`: fans out over up to 2,000 items with bounded concurrency and returns a compact summary (`<= 24,000` chars) plus `swarmId`. |
+| `run_agents` | `{ tasks: [{ target, prompt \| input, ... }], concurrency?, spendLimitUsd? }`: runs heterogeneous tasks across specialist definitions or agents in parallel. |
+| `get_swarm_result` | `{ swarmId, index?, cursor?, limit?, status? }`: reads full item outputs on demand without bloating the leader's context window. |
+
+## Thin adapters: Claude Managed Agents and OpenAI Agents
+
+Both compatibility facades map onto camelRun's native core primitives rather than duplicating orchestration engines:
+
+| Compatibility concept | Native camelRun v2 primitive |
+| --- | --- |
+| CMA `multiagent.subagents` + `session.thread_*` | `builtins: ["delegate"]` + `delegateRoster` + `children` table (`sthr_*`) |
+| CMA `multiagent.workflows` + `workflow_run.*` | `builtins: ["workflows"]` + `workflowRoster` + `wf.run`/`wf.map`/`wf.phase` (`wrun_*`, `wrph_*`) |
+| OpenAI Agents handoffs / agents-as-tools | `delegate` / `spawn_agent` (single handoff or tool call) or `map_agents` / `run_agents` (parallel fan-out) |
+
 ## Workflows
 
-For a fixed sequence of runs and commands with cached, replayable steps, see [workflows](workflows.md).
+For programmable multi-phase fan-out with cached, replayable steps (`wf.run`, `wf.map`, `wf.phase`), see [workflows](workflows.md).

@@ -843,6 +843,13 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   JSON is stored without `result`, `output`, and `logs`, `failed` with `workflow_result_too_large`.
 - `POST /v2/agents/:idOrKey/workflows/:workflowId/cancel` -> stops a `running` or `idle` workflow (`status: "stopped"`).
 - `POST /v2/agents/:idOrKey/workflows/:workflowId/resume` -> `{ budgetUsd?: number | null }` resumes an `idle` workflow.
+- **Swarms (Batch / Fan-out API)**: durable parallel fan-out hosted on an unconfigured `AgentDO` (`swarm:<tenantId>:<swarmId>`) sharing the core `executeSwarmChild` engine:
+  - `POST /v2/swarms`: `{ target?, items (or inputs), concurrency?, outputSchema?, spendLimitUsd?, itemSpendLimitUsd?, timeoutSeconds?, branch?, fork?, keepAgents?, idempotencyKey?, metadata?, wait? }` -> `202` (`wait: false`) or `200` (`wait: true`) with `SwarmSummary` / `SwarmDetail`. Up to 2,000 items, concurrency `1–100` (default `25`), total request body <= 16 MiB.
+  - `GET /v2/swarms`: list recent swarms (`?limit=50&status=...`).
+  - `GET /v2/swarms/:swarmId`: progress counts, aggregate `usage` / `costUsd`, and paginated `items` (`?limit=100&cursor=...&status=...&includeItems=true`).
+  - `GET /v2/swarms/:swarmId/items/:index`: read a single item's full output, structured data, branch, and usage.
+  - `POST /v2/swarms/:swarmId/cancel`: cancel a running swarm and mark remaining items `cancelled`.
+  - Agents with `builtins: ["swarm"]` get `map_agents`, `run_agents`, and `get_swarm_result` (capped at 24,000 chars per tool response).
 - `POST /v2/agents/:idOrKey/dream`: triggers an immediate or scheduled memory-consolidation pass writing `/workspace/MEMORY.md`.
   A pass folds the history it has not seen yet into the file (compacted turns included), oldest first, in chunks
   sized to the agent's model window: each chunk is one model request with the current file and that part of the

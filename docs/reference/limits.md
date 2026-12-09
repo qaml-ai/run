@@ -337,6 +337,10 @@ Every limit is chosen for Cloudflare Workers / Durable Objects memory, SQLite ro
 | Retained roster child threads (`WF_ROSTER_KEEP_CHILDREN_CAP`) | 25 per workflow | Allows post-hoc thread inspection (`GET /v1/sessions/:id/threads`) without leaking unbounded child DOs on large fan-outs. Non-roster ephemeral workers are deleted automatically unless `keepAgent: true` (caller-supplied `options.key` is never ephemeral and refuses existing keys with `409 agent_exists`). |
 | Workflow budget pause & runaway stop | Pause (`status: "idle"`) at `1× budgetUsd` on background runs; hard stop at `2× budgetUsd` | Matches camelRun's spend-limit rule: never reserve up front or fail normal work early; pause launching new children at `1×`, hard-abort siblings and fail uncatchably (`workflow_budget_exceeded`) at `2×`. |
 | Per-child branch isolation | Default `branch: "new"` (`refs/heads/sub/<slug>`) when sharing a repo | Prevents `409 ref_leased` and workspace races across parallel children via shared `provisionChildWorkspace` (intentional difference from CMA, where all threads share one sandbox filesystem). |
+| Batch `/v2/swarms` items per request (`SWARM_MAX_ITEMS`) | 1 to 2,000 items (body <= 16 MiB) | Keeps SQLite batch initialization and alarm-driven orchestration bounded within a single DO RPC and 128 MiB isolate memory. |
+| Batch `/v2/swarms` pagination (`GET /v2/swarms/:id`) | `limit` 1 to 500 (default 100) | Keeps HTTP and DO RPC responses safely below the 32 MiB RPC cap even with large text outputs. |
+| Batch `/v2/swarms` per-item timeout (`timeoutSeconds`) | 5 s to 21,600 s (default 3,600 s) | Matches `delegate` maximum wait window (6 h) while preventing stuck runs from holding batch slots indefinitely. |
+| Leader tool response size (`map_agents`, `run_agents`) | <= 24,000 chars (summary <= 400 chars/item) | Prevents 30–100 worker fan-outs from overflowing the leader model's context window; full per-item results stay durable via `get_swarm_result`. |
 
 ### Decision inbox
 
