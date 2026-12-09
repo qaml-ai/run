@@ -50,6 +50,8 @@ import { createProviderRequestExtension, type BlockedImagesStore } from "./model
 import { concreteModelId } from "../model-ids.ts";
 import { scrubProviderError } from "./provider-errors.ts";
 import { approvalListMatches } from "../lib/approval.ts";
+import { resolveDelegateMaxParallel } from "../lib/agent-policy.ts";
+import { DelegateSlotAvailable } from "./park-signals.ts";
 import { BG } from "./engine-shared.ts";
 import { vmBootSourceOf } from "./run-speed.ts";
 
@@ -910,6 +912,43 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
 
   if (!snap.extension("camelrun-delegate")) {
     const sql = t.host.ctx.storage.sql;
+    const releaseDelegateSlot = (slotId: string): void => {
+      const toWake: Array<{ slotId: string; taskId: number }> = [];
+      t.host.ctx.storage.transactionSync(() => {
+        const now = Date.now();
+        sql.exec(`DELETE FROM delegate_slots WHERE slot_id = ?1 OR expires_at <= ?2`, slotId, now);
+        const maxParallel = resolveDelegateMaxParallel(t.host.readConfigOrNull() ?? undefined);
+        let running =
+          sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM delegate_slots WHERE state = 'running'`).one()?.n ?? 0;
+        while (running < maxParallel) {
+          const next = sql
+            .exec<{ slot_id: string; task_id: number }>(
+              `SELECT slot_id, task_id FROM delegate_slots WHERE state = 'waiting' ORDER BY created_at ASC, rowid ASC LIMIT 1`,
+            )
+            .toArray()[0];
+          if (!next) break;
+          sql.exec(`UPDATE delegate_slots SET state = 'running' WHERE slot_id = ?1`, next.slot_id);
+          toWake.push({ slotId: next.slot_id, taskId: next.task_id });
+          running++;
+        }
+      });
+      for (const wake of toWake) {
+        const payload = { slotId: wake.slotId, at: Date.now() };
+        if (wake.taskId === 0) {
+          t.deliverStandaloneSignal(DelegateSlotAvailable.name, wake.slotId, payload);
+        } else {
+          t.host.ctx.waitUntil(
+            t
+              .deliverSignal(wake.taskId, DelegateSlotAvailable, wake.slotId, payload)
+              .then((res) => {
+                // If the parked pi task already closed/cancelled, free the promoted slot for the next waiter.
+                if (res === "closed" || res === "invalid") releaseDelegateSlot(wake.slotId);
+              })
+              .catch(() => undefined),
+          );
+        }
+      }
+    };
     t.registry.install(
       applyCodemodeCallers(
         createCamelRunDelegateExtension({
@@ -917,10 +956,57 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         getConfig: () => t.host.getConfig(),
         getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
         onPark: ({ taskId, kind, until }) => {
+          // Standalone workflow tool calls (`taskId === 0`) are not pi tasks and must not write `parked_waits`.
+          if (taskId <= 0) return;
           const runId = getOrRehydrateActiveTracker(t)?.runId;
           if (runId) t.host.markParked?.(taskId, runId, kind, until);
         },
-        onUnpark: (taskId) => t.host.clearParked?.(taskId),
+        onUnpark: (taskId) => {
+          if (taskId <= 0) return;
+          t.host.clearParked?.(taskId);
+        },
+        acquireDelegateSlot: ({ slotId, taskId, maxParallel, expiresAt }) =>
+          t.host.ctx.storage.transactionSync(() => {
+            const now = Date.now();
+            sql.exec(`DELETE FROM delegate_slots WHERE expires_at <= ?1`, now);
+            const existing = sql
+              .exec<{ state: string }>(`SELECT state FROM delegate_slots WHERE slot_id = ?1 LIMIT 1`, slotId)
+              .toArray()[0];
+            if (existing?.state === "running") {
+              sql.exec(
+                `UPDATE delegate_slots SET task_id = ?2, expires_at = ?3 WHERE slot_id = ?1`,
+                slotId,
+                taskId,
+                expiresAt,
+              );
+              return true;
+            }
+            const running =
+              sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM delegate_slots WHERE state = 'running'`).one()?.n ?? 0;
+            if (running < maxParallel) {
+              sql.exec(
+                `INSERT INTO delegate_slots (slot_id, task_id, state, created_at, expires_at)
+                   VALUES (?1, ?2, 'running', ?3, ?4)
+                   ON CONFLICT(slot_id) DO UPDATE SET task_id = excluded.task_id, state = 'running', expires_at = excluded.expires_at`,
+                slotId,
+                taskId,
+                now,
+                expiresAt,
+              );
+              return true;
+            }
+            sql.exec(
+              `INSERT INTO delegate_slots (slot_id, task_id, state, created_at, expires_at)
+                 VALUES (?1, ?2, 'waiting', ?3, ?4)
+                 ON CONFLICT(slot_id) DO UPDATE SET task_id = excluded.task_id, expires_at = excluded.expires_at`,
+              slotId,
+              taskId,
+              now,
+              expiresAt,
+            );
+            return false;
+          }),
+        releaseDelegateSlot,
         // Real spend only (#1511): reservations an older version persisted in the tracker still load, but no longer
         // count against the budget a child is handed.
         getRunBudgetUsd: () => {

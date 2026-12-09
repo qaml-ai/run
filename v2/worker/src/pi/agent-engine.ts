@@ -44,6 +44,7 @@ export class PiAgentEngine {
   private currentModels: Awaited<ReturnType<typeof buildPiModels>> | null = null;
   // Workflow tool steps may run while this agent also has a parked or running model turn.
   private readonly standaloneTool = new AsyncLocalStorage<boolean>();
+  private readonly standaloneSignals = new Map<string, import("./engine-context.ts").StandaloneSignalSlot>();
   private activeTracker: ActiveRunTracker | null = null;
   /** Compaction tasks whose bounded summary failed and declined (`onCompactionFailed`), read by idle and manual compaction. */
   private readonly failedCompactions = new Map<number, { reason: string; message: string }>();
@@ -198,6 +199,7 @@ export class PiAgentEngine {
   private finishTrackedRun(tracker: ActiveRunTracker, terminal: { status: "completed"; text: string; output: unknown; outputGrade?: OutputGrade } | { status: "failed" | "cancelled"; error: RunErrorShape }): void { return runTracker.finishTrackedRun(engine(this), tracker, terminal); }
   executeRun(params: Parameters<typeof runs.executeRun>[1]): Promise<{ record: RunRecord; parked: boolean }> { return runs.executeRun(engine(this), params); }
   deliverSignal<T>(taskId: number, token: import("@earendil-works/pi-durable").SignalToken<T>, key: string, value: T): Promise<import("@earendil-works/pi-durable").SignalResult> { return runs.deliverSignal<T>(engine(this), taskId, token, key, value); }
+  deliverStandaloneSignal(signalName: string, key: string, value: unknown): "delivered" | "duplicate" { return steps.deliverStandaloneSignal(engine(this), signalName, key, value); }
   supersedePendingInputRuns(actor?: string): Promise<string[]> { return runs.supersedePendingInputRuns(engine(this), actor); }
   respondToInput(inputRow: Parameters<typeof runs.respondToInput>[1], body?: Parameters<typeof runs.respondToInput>[2], trustedResponder = false): Promise<RunRecord> { return runs.respondToInput(engine(this), inputRow, body, trustedResponder); }
   abortRuns(body?: Parameters<typeof runs.abortRuns>[1]): ReturnType<typeof runs.abortRuns> { return runs.abortRuns(engine(this), body); }

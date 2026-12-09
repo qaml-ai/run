@@ -10,7 +10,7 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, normalizeCompactOnIdleConfig, type AgentConfig, type CompactOnIdleConfig, type RunRecord, type StartRunHints, type StartRunInput } from "../types.ts";
 import { hasWorkspacePolicy, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
-import { normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
+import { normalizeDelegateConfig, normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { restoreVerifySpec } from "../lib/redact.ts";
@@ -22,7 +22,7 @@ import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 import { readDefaultMemoryStoreId } from "./workspace.ts";
 
-export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "vmIdleTimeoutS" | "egressSecrets" | "history" | "memoryStores" | "historyStores" | "verify">> & {
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "instanceType" | "vmIdleTimeoutS" | "egressSecrets" | "history" | "memoryStores" | "historyStores" | "verify">> & {
   /** The runs' default verify step (normalized by the Worker, lib/run-verify.ts); `null` clears it. */
   verify?: AgentConfig["verify"] | null;
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
@@ -41,6 +41,8 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
   vmIdleTimeoutS?: AgentConfig["vmIdleTimeoutS"] | null;
   /** `null` clears the roster. */
   delegateRoster?: AgentConfig["delegateRoster"] | null;
+  /** `null` clears delegate settings back to defaults. */
+  delegate?: AgentConfig["delegate"] | null;
   builtinTools?: string[] | null;
   network?: AgentConfig["network"] | null;
   /** `null` clears the per-tool web options. */
@@ -206,6 +208,11 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     ...(() => {
       const roster = incoming.delegateRoster !== undefined ? incoming.delegateRoster : existing?.delegateRoster;
       return roster ? { delegateRoster: roster } : {};
+    })(),
+    ...(() => {
+      const delegate =
+        incoming.delegate !== undefined ? normalizeDelegateConfig(incoming.delegate) : existing?.delegate;
+      return delegate ? { delegate } : {};
     })(),
     ...(() => {
       // Normalized by the Worker (lib/vm-size.ts normalizeInstanceType: the default is null); stored as given. A
@@ -553,6 +560,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     ...(cfg.instanceType ? { instanceType: cfg.instanceType } : {}),
     ...(cfg.vmIdleTimeoutS ? { vmIdleTimeoutS: cfg.vmIdleTimeoutS } : {}),
     ...(cfg.delegateRoster ? { delegateRoster: cfg.delegateRoster } : {}),
+    ...(cfg.delegate ? { delegate: cfg.delegate } : {}),
     // The channel it answers on (a channel's own agent, or an existing agent a channel answers as, #1388).
     ...(cfg.channel ? { channel: cfg.channel } : {}),
     status: activeRunId ? "running" : "idle",

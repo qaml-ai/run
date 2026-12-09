@@ -8,7 +8,7 @@
  * the result for the policy check, the stored config and provisioning alike. A layer that sets a field wins, an
  * explicit empty list and `null` included; a field no layer sets is absent (the agent keeps what it has).
  */
-import { ApiError, type AgentHistoryStoreBinding, type AgentMemoryStoreBinding, type AgentUpsertInput, type Env } from "../types.ts";
+import { ApiError, type AgentConfig, type AgentHistoryStoreBinding, type AgentMemoryStoreBinding, type AgentUpsertInput, type DelegateConfig, type Env } from "../types.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "./network-policy.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "./sandbox-env.ts";
 import { normalizeVmIdleTimeout } from "./vm-idle.ts";
@@ -118,6 +118,72 @@ export function resolveAgentPolicy(env: InstanceTypeEnv, ...layers: Array<Partia
   // Validated against the size the agent's VMs will run at: a bigger size costs more per idle second, so idles less.
   if (out.vmIdleTimeoutS !== undefined) out.vmIdleTimeoutS = normalizeVmIdleTimeout(out.vmIdleTimeoutS, effectiveVmSize(out.instanceType, env));
   return out;
+}
+
+/**
+ * `delegate.maxParallel` bounds for concurrent in-flight `delegate` child runs per parent agent:
+ *
+ * - Default 16:
+ *   1. Busy-agent headroom: Free tier allows 50 busy agents and Tier 1 allows 250 (`tenant/runtime.ts`).
+ *      1 parent + 16 children = 17 slots, leaving room for 2-3 concurrent parents on Free and >14 on Tier 1
+ *      without immediately hitting `429 concurrency_limit_exceeded`.
+ *   2. Shared-lineage commit latency: measured on prod (`swarm-feasibility.md` M2), 10 concurrent writers on one
+ *      `CamelfsLineageDO` committed at p50 168 ms / p95 222 ms and 25 at p50 252 ms / p95 339 ms; 16 stays in the
+ *      flat latency knee when parallel children use bash/files on branches of the parent's lineage.
+ *   3. Fan-out latency vs. spend overshoot: 4x faster than the retired v1 default of 4 (20 items in 2 waves instead
+ *      of 5) while bounding worst-case parallel spend overshoot before the first child settles and trips the 2x
+ *      runaway backstop (`RUNAWAY_SPEND_FACTOR = 2`, #1511).
+ *   4. DO/Worker subrequests: ~130 subrequests per wave (~1.3% of Cloudflare's 10,000 paid subrequest limit).
+ *
+ * - Max 100 (range 1–100):
+ *   1. Measured on prod (`~/camelrun-reports/swarms/progress.md`): 100 parallel `tools.delegate` calls completed
+ *      100/100 in 7.53 s on one `TenantDO` (~800-1,000 Worker subrequests, <10% of the 10,000 subrequest cap).
+ *   2. Stays at 40% of Tier 1's 250 busy-agent cap and well under `TenantDO`'s 1,000 req/s soft limit.
+ *   3. Above 100 simultaneous children from a single parent DO, one wave's subrequests and single-lineage commit
+ *      contention become disproportionate; larger swarms should use dedicated batch fan-out or multiple coordinators.
+ */
+export const DELEGATE_MAX_PARALLEL_DEFAULT = 16;
+export const DELEGATE_MAX_PARALLEL_MIN = 1;
+export const DELEGATE_MAX_PARALLEL_MAX = 100;
+
+/** Validates `delegate` config (`{ maxParallel?: number }`) or `null` (clears back to defaults). */
+export function normalizeDelegateConfig(raw: unknown): DelegateConfig | null {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ApiError(400, "invalid_request", "`delegate` must be an object like { \"maxParallel\": 16 }, or null");
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (key !== "maxParallel") {
+      throw new ApiError(400, "invalid_request", `Unknown field \`delegate.${key}\``);
+    }
+  }
+  const maxParallel = obj.maxParallel;
+  if (maxParallel === undefined || maxParallel === null) {
+    return null;
+  }
+  if (
+    typeof maxParallel !== "number" ||
+    !Number.isInteger(maxParallel) ||
+    maxParallel < DELEGATE_MAX_PARALLEL_MIN ||
+    maxParallel > DELEGATE_MAX_PARALLEL_MAX
+  ) {
+    throw new ApiError(
+      400,
+      "invalid_request",
+      `\`delegate.maxParallel\` must be an integer between ${DELEGATE_MAX_PARALLEL_MIN} and ${DELEGATE_MAX_PARALLEL_MAX}`,
+    );
+  }
+  return { maxParallel };
+}
+
+/** Effective `delegate.maxParallel` for an agent config (default 16, clamped to 1–100). */
+export function resolveDelegateMaxParallel(cfg: Pick<AgentConfig, "delegate"> | undefined): number {
+  const configured = cfg?.delegate?.maxParallel;
+  if (typeof configured !== "number" || !Number.isFinite(configured)) {
+    return DELEGATE_MAX_PARALLEL_DEFAULT;
+  }
+  return Math.max(DELEGATE_MAX_PARALLEL_MIN, Math.min(DELEGATE_MAX_PARALLEL_MAX, Math.floor(configured)));
 }
 
 /** `history`: `{ enabled?: boolean }` or `null` (the default: on). Anything else is a 400. */

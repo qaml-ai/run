@@ -306,6 +306,14 @@ export function ensureSql(t: Agent): void {
         status TEXT NOT NULL,
         result_json TEXT
       );
+      CREATE TABLE IF NOT EXISTS delegate_slots (
+        slot_id TEXT PRIMARY KEY,
+        task_id INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_delegate_slots_state ON delegate_slots(state, created_at ASC);
       CREATE TABLE IF NOT EXISTS workflow_runs (
         id TEXT PRIMARY KEY,
         scope TEXT NOT NULL,
@@ -336,6 +344,8 @@ export function ensureSql(t: Agent): void {
   t.ctx.storage.sql.exec(RUN_REPORT_SCHEMA);
   t.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
   t.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
+  // Standalone workflow tool calls (`task_id = 0`) live in isolate memory; clear any rows left by a prior isolate.
+  t.ctx.storage.sql.exec(`DELETE FROM delegate_slots WHERE task_id = 0`);
 function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<readonly [name: string, definition: string]>): Set<string> {
   const existing = new Set(sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((c) => c.name));
   const added = new Set<string>();
