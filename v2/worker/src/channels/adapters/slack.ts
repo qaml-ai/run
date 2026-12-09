@@ -3,6 +3,7 @@ import {
   CHANNEL_CONTRACT,
   CredentialRevokedError,
   SendError,
+  TRIGGER_SETTING,
   type ChannelAdapter,
   type Ctx,
   type InboundEvent,
@@ -18,7 +19,7 @@ import { FetchError, throwIfNotOk } from "../../lib/reliable.ts";
  * Setup is a manifest link (`slackManifestUrl`) with the scopes, events and both request URLs filled in. The user
  * creates and installs the app, then pastes its bot token and signing secret. Requests are verified with the v0
  * signature over the raw body. A mention opens a thread that stays with one agent; later messages in that thread
- * without a mention reach the agent as context. Progress shows with `assistant.threads.setStatus`, replies stream
+ * without a mention reach the agent as context, or start turns, as the channel's `trigger` setting says. Progress shows with `assistant.threads.setStatus`, replies stream
  * with `chat.startStream`/`appendStream`/`stopStream`, and approvals are Block Kit buttons.
  */
 
@@ -79,6 +80,7 @@ export const SLACK_MANIFEST = {
     // Never sent anywhere: it verifies Slack's signatures.
     { name: "signingSecret", label: "Signing Secret (Basic Information)", pattern: "^[a-f0-9]{16,128}$", hosts: [] },
   ],
+  settings: { type: "object", properties: { trigger: TRIGGER_SETTING }, additionalProperties: false },
   capabilities: {
     threads: true,
     edit: true,
@@ -253,8 +255,9 @@ function parseEventCallback(payload: any, account: Record<string, string>): Inbo
   const isMention = event.type === "app_mention" || (account.id ? String(event.text ?? "").includes(`<@${account.id}>`) : false);
   if (event.type !== "app_mention" && event.type !== "message") return null;
   const inThread = typeof event.thread_ts === "string" && event.thread_ts !== event.ts;
-  // In a channel, only a mention or a reply in a thread matters; a plain channel message is not for the bot.
-  if (!isDm && !isMention && !inThread) return null;
+  // Every channel message the bot sees comes through, mentionsBot false unless it is a mention: the channel's trigger
+  // mode (core) decides whether it starts a turn, is context, or is dropped. Slack only delivers message.channels
+  // and message.groups for conversations the bot is a member of.
   const text = String(event.text ?? "").replace(/<@[A-Z0-9]+>/g, "").replace(/\s+/g, " ").trim();
   const files = (Array.isArray(event.files) ? event.files : [])
     .filter((file: any) => file && typeof (file.url_private_download ?? file.url_private) === "string")

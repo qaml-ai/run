@@ -64,7 +64,12 @@ describe("slack adapter", () => {
     const reply = slackInternals.parseEventCallback({ type: "event_callback", event: { type: "message", channel: "C1", user: "U2", ts: "1700.0005", thread_ts: "1700.0001", text: "fyi" } }, account)!;
     assert.equal(reply.mentionsBot, false);
     assert.deepEqual(reply.thread, { id: "1700.0001", isNew: false });
-    assert.equal(slackInternals.parseEventCallback({ type: "event_callback", event: { type: "message", channel: "C1", user: "U2", ts: "1.2", text: "chatter" } }, account), null);
+    // Channel chatter comes through unaddressed: the core's trigger mode decides what it is.
+    const chatter = slackInternals.parseEventCallback({ type: "event_callback", event: { type: "message", channel: "C1", user: "U2", ts: "1.2", text: "chatter" } }, account)!;
+    assert.equal(chatter.mentionsBot, false);
+    assert.equal(chatter.conversation.type, "channel");
+    assert.deepEqual(chatter.thread, { id: "1.2", isNew: true });
+    assert.equal(chatter.id, "slack:C1:1.2");
     assert.equal(slackInternals.parseEventCallback({ type: "event_callback", event: { type: "message", channel: "C1", user: "UBOT", bot_id: "B1", ts: "1.3", text: "me" } }, account), null);
     const form = `payload=${encodeURIComponent(JSON.stringify({ type: "block_actions", trigger_id: "tr1", user: { id: "U1", team_id: "T1" }, channel: { id: "C1" }, message: { ts: "1700.0009", thread_ts: "1700.0001" }, actions: [{ action_id: "camelrun_0", value: "inp:inp_h_1:y" }] }))}`;
     const parsed = await slackAdapter.parse({ account } as unknown as Ctx, { ...sign(form), headers: { "content-type": "application/x-www-form-urlencoded" } });
@@ -72,6 +77,23 @@ describe("slack adapter", () => {
     assert.equal(parsed.events[0]!.action!.value, "inp:inp_h_1:y");
     const handshake = await slackAdapter.parse({ account } as unknown as Ctx, sign(JSON.stringify({ type: "url_verification", challenge: "c1" })));
     assert.deepEqual(JSON.parse(handshake.respond!.body!), { challenge: "c1" });
+  });
+
+  it("never passes on bots (its own messages included), edits, deletions or joins: no reply loops in any trigger mode", () => {
+    const account = { id: "UBOT", botId: "BBOT" };
+    const parse = (event: Record<string, unknown>) => slackInternals.parseEventCallback({ type: "event_callback", event: { type: "message", channel: "C1", ts: "1.5", text: "hi", ...event } }, account);
+    assert.equal(parse({ user: "UBOT" }), null, "its own message");
+    assert.equal(parse({ user: "UBOT", thread_ts: "1.1" }), null, "its own thread reply");
+    assert.equal(parse({ user: "UOTHERBOT", bot_id: "B2" }), null, "another bot");
+    assert.equal(parse({ subtype: "bot_message", bot_id: "B2", username: "x" }), null, "a bot_message without a user");
+    for (const subtype of ["message_changed", "message_deleted", "channel_join"]) assert.equal(parse({ user: "U1", subtype }), null, subtype);
+    assert.equal(parse({ user: "U1", subtype: "thread_broadcast", thread_ts: "1.1" })!.mentionsBot, false);
+  });
+
+  it("declares the trigger setting, mention by default", () => {
+    const trigger = slackAdapter.manifest.settings!.properties.trigger as { enum: string[]; default: string };
+    assert.deepEqual([...trigger.enum], ["mention", "thread", "all"]);
+    assert.equal(trigger.default, "mention");
   });
 
   it("posts in the thread with Block Kit buttons, streams natively, sets status, and downloads only from files.slack.com", async () => {

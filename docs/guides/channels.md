@@ -156,6 +156,30 @@ for await (const event of camel.channels.http(channel.id).stream({ endUser: "use
   started before the change are still signed with the old secret. A secret can't be removed: make a new channel
   without one.
 
+## Trigger modes: which messages the agent answers
+
+`settings.trigger` sets which group or channel messages start a turn (Slack today; `PATCH /v2/channels/:id` with
+`{"settings":{"trigger":"thread"}}`, `null` goes back to the default):
+
+| `trigger` | Starts a turn | Other messages |
+| --- | --- | --- |
+| `mention` (default) | an @mention, a DM, a button | in a thread the agent is in: context, not turns |
+| `thread` | also every message in a thread the agent is already in | elsewhere: ignored |
+| `all` | every message in every channel the bot is a member of (and DMs) | none |
+
+Messages from bots, the agent's own included, and edits, deletions and joins never start a turn. Access still
+applies: in `thread` mode a message from someone access doesn't let in stays context for the thread. Slack only sends
+channel messages for channels the bot has been added to (`/invite @yourbot`). A turn that a message without a mention
+started carries no "slow down" notice when the sender is over a limit: it is dropped quietly.
+
+In `thread` and `all` mode the agent is told, for a message that did not mention it, that it may reply with exactly
+`[quiet]`. A reply that is exactly `[quiet]` (trimmed) posts nothing: no message, no stream, and the status line is
+cleared. Streaming waits until the text can no longer be `[quiet]`, so the token never shows. In `mention` mode
+`[quiet]` is an ordinary reply.
+
+A message that arrives while the thread's agent is still answering an earlier one does not join that run: it starts
+its own run, which the agent queues behind the first, and gets its own reply.
+
 ## Access
 
 | `access.mode` | Who may start turns | Notes |

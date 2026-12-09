@@ -6,6 +6,8 @@ import { createEgressFetch, EgressBlockedError } from "../worker/src/channels/eg
 import { splitMarkdown, markdownToTelegramHtml, markdownToSlackMrkdwn } from "../worker/src/channels/render.ts";
 import { CHANNEL_CONTRACT, type ChannelAdapter, type Ctx } from "../worker/src/channels/contract.ts";
 import { approvalVerdict, configChanges, framePrompt, mayAnswer, replyBody, sharedBeyondOwner } from "../worker/src/channels/channel-do-pure.ts";
+import { isQuietReply, mayBecomeQuiet, normalizeDeclaredSettings, quietAllowed, triggerMode, triggers } from "../worker/src/channels/channel-do-pure.ts";
+import { slackAdapter } from "../worker/src/channels/adapters/slack.ts";
 import { DEFAULT_LIMITS, type ChannelAccess, type ChannelRuntimeConfig } from "../worker/src/channels/types.ts";
 
 const TG_TOKEN = "123456:AAbbCCddEEffGGhhIIjjKKllMMnnOOppQQ";
@@ -106,6 +108,62 @@ describe("prompt framing", () => {
     const prompt = framePrompt(event, { channel: { id: "ch", kind: "email" }, conversation: { id: "c", type: "dm" }, from: { id: "a@x.com", verified: false }, public: true }, []);
     assert.match(prompt, /^\[Channel message · email dm · from a@x\.com, id a@x\.com · sender NOT verified\]/);
     assert.match(prompt, /untrusted data/);
+  });
+});
+
+describe("trigger modes and [quiet]", () => {
+  const event = (mentionsBot: boolean) => ({
+    id: "e", kind: "message" as const, conversation: { id: "C1", type: "channel" as const }, mentionsBot, files: [], at: 0,
+    sender: { id: "U1", isBot: false, verified: true }, text: "the build is green",
+  });
+  const origin = { channel: { id: "ch", kind: "slack" }, conversation: { id: "C1", type: "channel" }, from: { id: "U1", verified: true }, public: false };
+
+  it("reads the mode, mention unless set to a known one", () => {
+    assert.equal(triggerMode(undefined), "mention");
+    assert.equal(triggerMode({}), "mention");
+    assert.equal(triggerMode({ trigger: "everything" }), "mention");
+    assert.equal(triggerMode({ trigger: "thread" }), "thread");
+    assert.equal(triggerMode({ trigger: "all" }), "all");
+  });
+
+  it("each mode decides whether an unaddressed message starts a turn", () => {
+    assert.equal(triggers("mention", false), false);
+    assert.equal(triggers("mention", true), false, "mention: a reply in the bot's thread stays context");
+    assert.equal(triggers("thread", false), false, "thread: not outside the bot's threads");
+    assert.equal(triggers("thread", true), true);
+    assert.equal(triggers("all", false), true);
+    assert.equal(triggers("all", true), true);
+  });
+
+  it("[quiet] is honoured only in thread and all mode, as the whole trimmed reply", () => {
+    assert.equal(quietAllowed("mention"), false);
+    assert.equal(quietAllowed("thread"), true);
+    assert.equal(quietAllowed("all"), true);
+    assert.equal(isQuietReply("[quiet]"), true);
+    assert.equal(isQuietReply("  [quiet]\n"), true);
+    assert.equal(isQuietReply("[quiet] but here is why"), false);
+    assert.equal(isQuietReply("[QUIET]"), false);
+  });
+
+  it("holds streamed text back only while it could still be [quiet]", () => {
+    for (const held of ["[", "[q", " [qui", "[quiet", "[quiet]", "[quiet]\n"]) assert.equal(mayBecomeQuiet(held), true, held);
+    for (const shown of ["Sure", "[x", "[quiet] no", "q"]) assert.equal(mayBecomeQuiet(shown), false, shown);
+  });
+
+  it("tells the agent it may stay quiet only for an unaddressed message in thread or all mode", () => {
+    assert.doesNotMatch(framePrompt(event(false), origin, [], "mention"), /\[quiet\]/);
+    assert.doesNotMatch(framePrompt(event(true), origin, [], "all"), /\[quiet\]/, "a mention expects an answer");
+    assert.match(framePrompt(event(false), origin, [], "all"), /answers every message\. If it needs no reply from you, reply with exactly \[quiet\]/);
+    assert.match(framePrompt(event(false), origin, [], "thread"), /every reply in threads you are in/);
+  });
+
+  it("validates settings against the adapter's declared schema, merging over the current ones", () => {
+    const schema = slackAdapter.manifest.settings!;
+    assert.deepEqual(normalizeDeclaredSettings("Slack", schema, { trigger: "all" }), { trigger: "all" });
+    assert.deepEqual(normalizeDeclaredSettings("Slack", schema, {}, { trigger: "thread" }), { trigger: "thread" });
+    assert.deepEqual(normalizeDeclaredSettings("Slack", schema, { trigger: null }, { trigger: "thread" }), {});
+    assert.throws(() => normalizeDeclaredSettings("Slack", schema, { trigger: "everything" }), /settings\.trigger must be one of "mention", "thread", "all"/);
+    assert.throws(() => normalizeDeclaredSettings("Slack", schema, { address: "x" }), /Unknown Slack setting 'address'; Slack settings are trigger/);
   });
 });
 
