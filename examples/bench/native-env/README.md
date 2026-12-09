@@ -35,6 +35,23 @@ container. Here the task's environment is rebuilt as a camelRun **sandbox enviro
   steps as uid 1000. So RUN steps that work on the copied task files, and steps that need root (`useradd`, `chown`,
   `update-ca-certificates`, ...), run after seeding, as root, through `wf.bash`; uv installers are skipped. Each is
   listed in the plan's `notes`. Unit tests: `python3 -m unittest discover -s tests`.
+- **What the uid-1000 build cannot do runs as root after it:** steps that write a system tree (`/usr/local/bin`,
+  `/etc`, `/root`, a link right under `/opt`; `system_writes`) or read what such a step left; `COPY` into a system
+  tree (`/root/data`) is staged in `/workspace/.cr-sys/` and copied there. `useradd` is idempotent (both images of a
+  separate-mode task add their users to one `/etc/passwd`), and a verifier-image step identical to an agent-image one
+  outside the task directories (coq's 18-minute opam switch in `/home/coq`) is not run twice. Runtime steps may take
+  3600 s each. Installers into root's home (rustup, elan: `ENV PATH=/root/.cargo/bin`) build with
+  `HOME=/opt/cr-root-home`, linked into `/root` at runtime.
+- **Dockerfile shapes the translator does not model:** multi-stage builds on one base image are merged into one stage
+  (`COPY --from=<stage>` becomes a copy in place); `buildContext` over 100 names is cut to what the COPYs name;
+  `sandbox.files` over 768 KiB goes as one gzip tar, and 128 KiB+ COPY sources no build step reads go through the
+  workspace; `COPY --from=<uv image> /uv /tmp/<name>` is the sandbox's `uv`; a clone pinned to one commit is a
+  `--depth 1` fetch of it (the workspace's writable layer is 512 MiB).
+- **Base-image stand-ins** besides python:<v>: `mambaorg/micromamba` (micromamba 1.5.10, root prefix `/opt/conda`),
+  `mcr.microsoft.com/playwright/python` (Chromium in `/opt/ms-playwright` with its Debian libraries and fonts),
+  `fedora` (`dnf install` names mapped to Debian packages). `python3 -m venv` uses the base image's python3 version;
+  `python3 -I -S` sees the stand-in venv's packages; site-packages `artifacts` go from the agent's venv to the
+  verifier's.
 - **`ENV PATH`, `VIRTUAL_ENV` and the other reserved names:** the API reports them as unmapped and drops them. The
   bridge reads their values at the reported lines and writes `/opt/camelrun/env/cr/env.sh`, which `BASH_ENV` sources
   once per process tree. That file is all that remains of the old layout namespace; its `cr-enter.sh`/`hook.sh` are
