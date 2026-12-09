@@ -234,9 +234,9 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     writeFileSync(marker, "");
     chmodSync(marker, 0o666);
     await testPost(`/_test/checkpoint-hook/${encodeURIComponent(repo.lineage)}`, { at: "after_first_chunk", ms: 6000 });
-    // 450 files: more than one chunk (400 puts), so the Worker comes back for a second one.
+    // 1,100 files: more than one chunk (1,000 puts), so the Worker comes back for a second one.
     const run = agent.run(`Many [CALL:bash ${JSON.stringify({
-      command: `echo run >> ${marker}; mkdir -p many && for i in $(seq 1 450); do echo $i > many/f$i.txt; done; echo made`,
+      command: `echo run >> ${marker}; mkdir -p many && for i in $(seq 1 1100); do echo $i > many/f$i.txt; done; echo made`,
     })}]`);
     // During the hold: the session goes away, as when the container restarts.
     let vmId = "";
@@ -277,19 +277,19 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
   it("a delta of many chunks with daemon-held blobs in several of them commits every file intact", async () => {
     const t = await setup("cf-pipelined-chunks");
     const { vmId } = await t.boot();
-    // 900 small files (three chunks of at most 400 puts) and five 1.5 MB files (daemon-held blobs, >= 1 MiB) whose
+    // 2,400 small files (three chunks of at most 1,000 puts) and five 1.5 MB files (daemon-held blobs, >= 1 MiB) whose
     // paths sort into different chunks: the Worker collects the next chunk while it stages one, and copies blobs two
     // at a time.
     const made = await t.exec(vmId, [
-      "for d in a m z; do mkdir -p $d; for i in $(seq 1 300); do echo $d$i > $d/f$i.txt; done; done",
+      "for d in a m z; do mkdir -p $d; for i in $(seq 1 800); do echo $d$i > $d/f$i.txt; done; done",
       "for p in a/big0 a/big1 m/big2 z/big3 z/big4; do head -c 1572864 /dev/urandom > $p.bin; done",
-      "sha256sum a/big0.bin a/big1.bin m/big2.bin z/big3.bin z/big4.bin a/f7.txt m/f300.txt z/f150.txt",
+      "sha256sum a/big0.bin a/big1.bin m/big2.bin z/big3.bin z/big4.bin a/f7.txt m/f800.txt z/f150.txt",
     ].join(" && "));
     assert.equal(made.exitCode, 0, made.stderr);
     assert.equal(made.commit.error, undefined, JSON.stringify(made.commit));
-    assert.equal(made.commit.filesChanged.length, 905);
+    assert.equal(made.commit.filesChanged.length, 2405);
     const timing = (made.commit as { timing?: Record<string, number> }).timing;
-    assert.ok(timing && timing.chunks! >= 3 && timing.files === 905 && timing.blobs === 5, JSON.stringify(timing));
+    assert.ok(timing && timing.chunks! >= 3 && timing.files === 2405 && timing.blobs === 5, JSON.stringify(timing));
     assert.ok(timing.daemonCollectMs! >= 0 && timing.totalMs! >= timing.stageMs!, JSON.stringify(timing));
     await t.stop(vmId);
     const next = await t.boot();

@@ -8,6 +8,7 @@ import { bindingPendingError, containerBindingPending, lineageBindingPending, re
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
 import {
   CHUNK_INDEX_MIN_BYTES, chunkIndexingStream, chunkIndexKey, decodeVmLineage, getObject, objectKey, putChunkIndex, storeVerifiedBlob,
+  PART_UPLOAD_IN_FLIGHT, VERIFIED_BLOB_PART_BYTES, VerifiedPartUpload,
 } from "./objects.ts";
 import { hostMatches, sandboxEgress, sandboxEgressKey, sandboxNetworkKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
@@ -130,6 +131,13 @@ const BLOB_HEADERS = { "Cache-Control": "private, no-store" };
 /** How long an upload ticket stays valid: the daemon starts its upload right after the lineage DO took it. */
 const UPLOAD_TICKET_TTL_MS = 5 * 60_000;
 /**
+ * How long an upload ticket lives past its start: its daemon's own bound (30 s plus 1 s per MiB) and a whole retry after
+ * a failed part upload, never less than UPLOAD_TICKET_TTL_MS.
+ */
+const uploadTicketTtlMs = (size: number) => Math.max(UPLOAD_TICKET_TTL_MS, 2 * (30_000 + Math.ceil(size / (1 << 20)) * 1000) + 60_000);
+const uploadAnswer = (status: number, text = "") =>
+  new Response(text, { status, headers: { ...BLOB_HEADERS, "Content-Type": "text/plain" } });
+/**
  * 4: read-only workspaces; 5: environments (/env/install, `envKey` in the mount); 6: Claude Managed Agents' session
  * directory (sessionDir: /mnt/session) and `/workspace` as the workspace root; 7: Claude Managed Agents' memory store
  * mounts (memoryDir: /mnt/memory); 8: system packages (`system`, `stage`, `systemInstalled` in /env/install, `code` in
@@ -206,7 +214,61 @@ export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: str
       const ticket = request.headers.get("X-Camelfs-Upload-Ticket") ?? "";
       return stub.receiveBlobUpload(upload[1]!, ticket, size, request.body);
     }
+    // The same upload as concurrent parts (VerifiedPartUpload): POST .../parts begins it, PUT .../parts/<n> sends
+    // part n, POST .../complete ends it, DELETE .../parts abandons it. A gateway or container DO without these answers
+    // 404 (or fails), and the daemon sends the file whole.
+    const parts = /^\/uploads\/([a-f0-9]{64})\/(parts|complete)(?:\/(\d{1,5}))?$/.exec(url.pathname);
+    if (parts) {
+      const ticket = request.headers.get("X-Camelfs-Upload-Ticket") ?? "";
+      const [, hash, what, n] = parts;
+      if (what === "parts" && n === undefined && request.method === "POST") {
+        await request.body?.cancel().catch(() => {});
+        try {
+          return await stub.beginBlobPartUpload(hash!, ticket, Number(request.headers.get("X-Camelfs-Upload-Size") ?? ""));
+        } catch (err) {
+          // A container DO still on code from before part uploads (deferred code updates) has no such method; any
+          // failure to begin is the same to the daemon: it sends the file whole.
+          console.warn(JSON.stringify({ event: "camelfs_part_upload_begin_failed", error: String((err as Error)?.message ?? err).slice(0, 300) }));
+          return notFound();
+        }
+      }
+      if (what === "parts" && n !== undefined && request.method === "PUT" && request.body) {
+        const body = request.body;
+        return partRoute("part", () => stub.receiveBlobPart(hash!, ticket, Number(n), Number(request.headers.get("Content-Length") ?? ""), body), body);
+      }
+      if (what === "parts" && n === undefined && request.method === "DELETE") {
+        return partRoute("abort", () => stub.abortBlobPartUpload(hash!, ticket), request.body);
+      }
+      if (what === "complete" && n === undefined && request.method === "POST") {
+        await request.body?.cancel().catch(() => {});
+        return partRoute("complete", () => stub.completeBlobPartUpload(hash!, ticket));
+      }
+    }
     return notFound();
+  }
+}
+
+/** Whether `err` is a call to an RPC method the (deferred, older) container DO does not have. */
+function isMissingRpcMethod(err: unknown): boolean {
+  const msg = String((err as Error)?.message ?? err);
+  return /does not implement|is not a function|no such method|has no method/i.test(msg);
+}
+
+/**
+ * Runs one part-upload route of the gateway. A container DO still on code from before part uploads (deferred code
+ * updates) has no such method: 404, as a missing route. Any other failure is 502 with its message: the daemon gives
+ * the part upload up and sends the file whole either way, and the gateway never throws (a Worker 500).
+ */
+async function partRoute(route: string, call: () => Promise<Response>, body?: ReadableStream<Uint8Array> | null): Promise<Response> {
+  try {
+    return await call();
+  } catch (err) {
+    await body?.cancel().catch(() => {});
+    const missing = isMissingRpcMethod(err);
+    console.warn(JSON.stringify({ event: "camelfs_part_upload_route_failed", route, missing, error: String((err as Error)?.message ?? err).slice(0, 300) }));
+    return missing
+      ? new Response(null, { status: 404, headers: BLOB_HEADERS })
+      : new Response("part upload failed\n", { status: 502, headers: { ...BLOB_HEADERS, "Content-Type": "text/plain" } });
   }
 }
 
@@ -563,7 +625,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    * memory: a ticket outlives neither this instance nor UPLOAD_TICKET_TTL_MS, and a lost one only fails that upload
    * (the lineage DO then reads the blob through /delta_blob).
    */
-  private uploadTickets = new Map<string, { hash: string; size: number; expiresAt: number }>();
+  private uploadTickets = new Map<string, { hash: string; size: number; expiresAt: number; partBegun?: boolean }>();
 
   /**
    * Called by the trusted lineage DO, never from inside the container: lets this container's daemon upload one
@@ -576,10 +638,14 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       throw new ApiError(400, "invalid_request", "an upload names a 64-hex object hash and its size");
     }
     const now = Date.now();
-    for (const [t, v] of this.uploadTickets) if (v.expiresAt <= now) this.uploadTickets.delete(t);
+    for (const [t, v] of this.uploadTickets) {
+      if (v.expiresAt > now) continue;
+      this.uploadTickets.delete(t);
+      this.ctx.waitUntil(this.dropPartUpload(t, "the upload ticket expired"));
+    }
     const bytes = crypto.getRandomValues(new Uint8Array(24));
     const ticket = `upl_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
-    this.uploadTickets.set(ticket, { hash, size, expiresAt: now + UPLOAD_TICKET_TTL_MS });
+    this.uploadTickets.set(ticket, { hash, size, expiresAt: now + uploadTicketTtlMs(size) });
     return { ticket };
   }
 
@@ -595,6 +661,8 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       await body.cancel().catch(() => {});
       return answer(503, "CAMELFS_BUCKET is not configured");
     }
+    // A whole upload under a ticket replaces its part upload, if one is open (the daemon's fallback).
+    await this.dropPartUpload(ticket, "replaced by a whole upload");
     try {
       const stored = await storeVerifiedBlob(this.env.CAMELFS_BUCKET, hash, size, body);
       this.uploadTickets.delete(ticket); // used: a ticket stores one object once (a refused upload may retry)
@@ -603,6 +671,135 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       if (err instanceof ApiError && err.status === 422) return answer(422, err.message);
       throw err;
     }
+  }
+
+  /**
+   * The open part upload (at most one per container DO: the lineage DO sends its large blobs one at a time, and a
+   * second begin is refused as busy, so that file goes whole). It holds at most PART_UPLOAD_IN_FLIGHT parts.
+   */
+  private partUpload: { ticket: string; upload: VerifiedPartUpload | null } | null = null;
+
+  /**
+   * Aborts the open part upload of `ticket`, if any, and waits for its R2 upload to be aborted. The slot stays taken
+   * until then (its part puts in flight still hold their bytes), so no other part upload begins meanwhile; the abort
+   * is registered with waitUntil, so a caller that goes away does not cut it off.
+   */
+  private async dropPartUpload(ticket: string, why: string): Promise<void> {
+    const open = this.partUpload;
+    if (!open || open.ticket !== ticket) return;
+    if (!open.upload) {
+      // Still beginning: beginBlobPartUpload sees the slot gone and aborts what it began.
+      this.partUpload = null;
+      return;
+    }
+    await this.settlePartUpload(open.upload.abort(why), open.upload);
+  }
+
+  /** Waits (under waitUntil) for a part upload's abort or end, then frees the slot if it still holds that upload. */
+  private async settlePartUpload(done: Promise<void>, u: VerifiedPartUpload): Promise<void> {
+    this.ctx.waitUntil(done);
+    try {
+      await done;
+    } finally {
+      if (this.partUpload?.upload === u) this.partUpload = null;
+    }
+  }
+
+  /** The open part upload of `ticket` for `hash`, or the answer that refuses it. An expired ticket aborts it. */
+  private partUploadFor(hash: string, ticket: string): VerifiedPartUpload | Response {
+    const open = this.partUpload;
+    const u = open?.ticket === ticket ? open.upload : null;
+    if (!u || u.hash !== hash) return uploadAnswer(403, "no part upload under this ticket");
+    const t = this.uploadTickets.get(ticket);
+    if (!t || t.expiresAt <= Date.now()) {
+      this.ctx.waitUntil(this.dropPartUpload(ticket, "the upload ticket expired"));
+      return uploadAnswer(403, "the upload ticket expired");
+    }
+    return u;
+  }
+
+  /** POST /uploads/<hash>/parts: begins the part upload of a ticket for exactly (hash, size), once. */
+  async beginBlobPartUpload(hash: string, ticket: string, size: number): Promise<Response> {
+    const t = this.uploadTickets.get(ticket);
+    if (!t || t.expiresAt <= Date.now() || t.hash !== hash || t.size !== size) return uploadAnswer(403, "no upload ticket for this object");
+    if (t.partBegun) return uploadAnswer(409, "this ticket began a part upload already; send the file whole");
+    if (!this.env.CAMELFS_BUCKET) return uploadAnswer(503, "CAMELFS_BUCKET is not configured");
+    if (size <= VERIFIED_BLOB_PART_BYTES) return uploadAnswer(400, `a part upload is for files over ${VERIFIED_BLOB_PART_BYTES} bytes`);
+    if (this.partUpload) return uploadAnswer(503, "another part upload is open; send the file whole");
+    t.partBegun = true; // one begin per ticket (its fallback is a whole upload); goes with the ticket
+    const slot = { ticket, upload: null as VerifiedPartUpload | null };
+    this.partUpload = slot; // taken before the awaits below: a concurrent begin is busy
+    let u: VerifiedPartUpload | "exists";
+    try {
+      u = await VerifiedPartUpload.begin(this.env.CAMELFS_BUCKET, hash, size);
+    } catch (err) {
+      if (this.partUpload === slot) this.partUpload = null;
+      throw err;
+    }
+    if (u === "exists") {
+      if (this.partUpload === slot) this.partUpload = null;
+      this.uploadTickets.delete(ticket);
+      return uploadAnswer(200, "exists");
+    }
+    if (this.partUpload !== slot || !this.uploadTickets.has(ticket)) {
+      // Dropped meanwhile (a whole upload under this ticket, or the ticket went): nothing may stay open.
+      if (this.partUpload === slot) this.partUpload = null;
+      await u.abort("dropped while it began");
+      return uploadAnswer(409, "the part upload was dropped");
+    }
+    slot.upload = u;
+    return new Response(JSON.stringify({ partBytes: u.partBytes, parts: u.parts, inFlight: PART_UPLOAD_IN_FLIGHT }), {
+      status: 201,
+      headers: { ...BLOB_HEADERS, "Content-Type": "application/json" },
+    });
+  }
+
+  /** PUT /uploads/<hash>/parts/<n>: one part, answered once it is put and hashed. Any refusal fails the upload. */
+  async receiveBlobPart(hash: string, ticket: string, n: number, length: number, body: ReadableStream<Uint8Array>): Promise<Response> {
+    const u = this.partUploadFor(hash, ticket);
+    if (u instanceof Response) {
+      await body.cancel().catch(() => {});
+      return u;
+    }
+    if (!Number.isSafeInteger(n) || n < 1 || n > u.parts || length !== u.partLength(n)) {
+      await body.cancel().catch(() => {});
+      await this.dropPartUpload(ticket, `part ${n} has a wrong number or length`);
+      return uploadAnswer(422, `part ${n} of ${u.parts} must be ${n >= 1 && n <= u.parts ? u.partLength(n) : 0} bytes`);
+    }
+    try {
+      await u.part(n, body);
+      return uploadAnswer(200, "ok");
+    } catch (err) {
+      // Its abort (memoized; after a running complete() settles, it waits for that instead).
+      await this.settlePartUpload(u.abort("a part or complete was refused"), u);
+      if (err instanceof ApiError && err.status < 500) return uploadAnswer(err.status, err.message);
+      throw err;
+    }
+  }
+
+  /** POST /uploads/<hash>/complete: makes the object visible once every part arrived and the bytes verified. */
+  async completeBlobPartUpload(hash: string, ticket: string): Promise<Response> {
+    const u = this.partUploadFor(hash, ticket);
+    if (u instanceof Response) return u;
+    try {
+      await u.complete();
+      this.uploadTickets.delete(ticket); // used; a refused upload keeps its ticket for a whole retry
+      if (this.partUpload?.upload === u) this.partUpload = null;
+      return uploadAnswer(201, "stored");
+    } catch (err) {
+      // Its abort (memoized; after a running complete() settles, it waits for that instead).
+      await this.settlePartUpload(u.abort("a part or complete was refused"), u);
+      if (err instanceof ApiError && err.status < 500) return uploadAnswer(err.status, err.message);
+      throw err;
+    }
+  }
+
+  /** DELETE /uploads/<hash>/parts: the daemon gave up (it keeps the ticket for a whole upload). Also past expiry. */
+  async abortBlobPartUpload(hash: string, ticket: string): Promise<Response> {
+    const open = this.partUpload;
+    if (!open || open.ticket !== ticket || (open.upload && open.upload.hash !== hash)) return uploadAnswer(200, "nothing open");
+    await this.dropPartUpload(ticket, "abandoned by the daemon");
+    return uploadAnswer(200, "aborted");
   }
 
   async readBlob(hash: string): Promise<Response> {
@@ -1071,6 +1268,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (role === "environment" && (await this.environmentAlarm())) return;
     const container = this.ctx.container;
     if (!container?.running) return;
+    if (this.partUpload) await this.dropPartUpload(this.partUpload.ticket, "the orphaned container is destroyed");
     console.warn(
       JSON.stringify({
         event: "camelfs_container_orphan_destroy",
@@ -1470,6 +1668,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   }
 
   async destroyContainer(): Promise<void> {
+    if (this.partUpload) await this.dropPartUpload(this.partUpload.ticket, "the container is destroyed");
     if (this.ctx.container?.running) {
       try {
         await this.boundedDestroy(this.ctx.container);
@@ -1490,9 +1689,10 @@ export class CamelfsContainerDO extends DurableObject<Env> {
 /** Time bound for one daemon call: an exec runs for its own timeout plus marshalling grace. */
 export function daemonCallTimeoutMs(path: string, payload: unknown): number | undefined {
   if (path === "/delta_blob_upload") {
-    // The daemon's own bound on the upload (30 s plus 1 s per MiB, delta_blobs.go uploadBlob).
+    // The daemon's own bound on one upload (30 s plus 1 s per MiB, delta_blobs.go), twice: a part upload that fails
+    // late is followed by a whole one in the same call (as uploadTicketTtlMs allows).
     const size = (payload as { size?: number } | undefined)?.size;
-    return typeof size === "number" && size > 0 ? 30_000 + Math.ceil(size / (1 << 20)) * 1_000 + 10_000 : undefined;
+    return typeof size === "number" && size > 0 ? 2 * (30_000 + Math.ceil(size / (1 << 20)) * 1_000) + 10_000 : undefined;
   }
   if (path === "/apply_blob_ops") {
     // The daemon fetches the named blobs within 30 s plus 1 s per MiB of them (main.go applyOps).
