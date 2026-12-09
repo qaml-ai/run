@@ -297,6 +297,15 @@ export async function startOnboardingStack(t: TestContext, options: { vars?: Rec
       ghTokens.set(token, entry.identity);
       return json(200, { access_token: token, token_type: "bearer" });
     }
+    // GitHub's token check for an OAuth app (POST /applications/{client_id}/token, basic auth with the app's secret).
+    if (url.pathname === `/api/applications/${GITHUB_CLIENT_ID}/token` && req.method === "POST") {
+      if (req.headers.authorization !== `Basic ${Buffer.from(`${GITHUB_CLIENT_ID}:github-secret-test-only`).toString("base64")}`) {
+        return json(401, { message: "Requires authentication" });
+      }
+      const identity = ghTokens.get((JSON.parse(body || "{}") as { access_token?: string }).access_token ?? "");
+      if (!identity) return json(404, { message: "Not Found" });
+      return json(200, { app: { client_id: GITHUB_CLIENT_ID }, user: { id: Number(identity.id), login: identity.email.split("@")[0] } });
+    }
     if (url.pathname === "/api/user" || url.pathname === "/api/user/emails") {
       const identity = ghTokens.get((req.headers.authorization ?? "").replace(/^Bearer /, ""));
       if (!identity) return json(401, { message: "Bad credentials" });
@@ -417,6 +426,13 @@ export default {
       VAULT_SECRET,
       OPS_REPORT_SOURCE: "live",
       ALLOW_MOCK_MODELS: "1",
+      // Console sign-in proof (security review R2): the Worker checks the provider's proof against the same fakes.
+      CONSOLE_OAUTH_PROOF: "required",
+      GOOGLE_CLIENT_ID,
+      GOOGLE_ISSUER: base,
+      GITHUB_API_URL: `${base}/api`,
+      GITHUB_CLIENT_ID,
+      GITHUB_CLIENT_SECRET: "github-secret-test-only",
       ...options.vars,
     },
     send_email: options.emailBinding ? [{ name: "EMAIL", allowed_sender_addresses: ["no-reply@mail.camelai.com"] }] : [],

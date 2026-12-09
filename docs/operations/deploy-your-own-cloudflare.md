@@ -543,6 +543,15 @@ the ops application (`AGENT_ADMIN_ACCESS_TEAM` + `AGENT_ADMIN_ACCESS_AUD`), for 
 (`CF-Access-Client-Id`/`CF-Access-Client-Secret`): the way operator scripts reach admin routes when the API Worker
 has no public route. The Access application must cover `/ops/v2/*`.
 
+API Worker settings for console sign-in. The console's Google and GitHub sign-in hands back the account's console API
+key, so the API Worker reads the identity from the provider's proof rather than from what the ingress says:
+
+| Name | Kind | What it does |
+| --- | --- | --- |
+| `GOOGLE_CLIENT_ID` | var | The same Google client id as on the ingress: the audience a Google ID token proof must name |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | var, secret | The same GitHub OAuth app as on the ingress: a GitHub proof must be a token GitHub issued to this app (`POST /applications/{client_id}/token`), not any token for the same person. GitHub allows two client secrets, so the Worker can get its own |
+| `CONSOLE_OAUTH_PROOF` | var | `required`: a Google or GitHub console sign-in without the provider's proof (Google's ID token, or the GitHub access token) is refused with `401 provider_proof_required`. Unset: proof is checked when the ingress sends it, and a sign-in without it is logged (`console_oauth_login_unproven`). Set `GOOGLE_CLIENT_ID`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` first, then deploy an ingress that sends proof, then set this |
+
 ### Long-term analytics
 
 Analytics Engine keeps `ANALYTICS` points for 3 months. To keep them longer, the API Worker also sends each point to a
@@ -629,7 +638,7 @@ Ignored in production (`CAMELFS_BACKEND=cloudflare` or `STRIPE_MODE=live`) or me
 `VOICE_OPENAI_BASE_URL`, `VOICE_ELEVENLABS_BASE_URL`, `MEDIA_OPENAI_BASE_URL`,
 `CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES`, `CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES`,
 `CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES`, `CAMELFS_CHECKPOINT_BATCHES_PER_CALL`, `AGENTCORE_QUERY_STATS`, `CAMELFS_DEV_TOKEN`, `CAMELFS_CONTAINER_URL`,
-`CAMELFS_CONTAINER_TOKEN`, `CHANNEL_TELEGRAM_API_URL`, `CHANNEL_SLACK_API_URL`, and on the ingress `GITHUB_WEB_URL`, `GITHUB_API_URL` and `GOOGLE_ISSUER`.
+`CAMELFS_CONTAINER_TOKEN`, `CHANNEL_TELEGRAM_API_URL`, `CHANNEL_SLACK_API_URL`, and on the ingress `GITHUB_WEB_URL`, `GITHUB_API_URL` and `GOOGLE_ISSUER` (the last two also on the API Worker, for console sign-in proof).
 
 ## Costs and limits
 
