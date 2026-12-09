@@ -204,7 +204,17 @@ class TestAlwaysRoot(unittest.TestCase):
         self.assertNotIn("unshare -Ur", script)
         self.assertNotIn("mount -t tmpfs", script)
         self.assertIn("unshare -m --kill-child", script)
-        self.assertNotIn("unshare", B.verifier_script(self._plan(), bundle=False))
+        # with nothing to bind, the private mount namespace only gives /run a disk-backed copy
+        plain = B.verifier_script(self._plan(), bundle=False)
+        self.assertNotIn("unshare -Ur", plain)
+        self.assertIn("unshare -m --kill-child", plain)
+        self.assertIn(B.RUN_ON_DISK, plain)
+
+    def test_run_on_disk_copies_run_and_binds_it(self):
+        self.assertIn("findmnt -n -o FSTYPE /run", B.RUN_ON_DISK)
+        self.assertIn(f"cp -a /run/. {B.VRUN}/", B.RUN_ON_DISK)
+        self.assertTrue(B.RUN_ON_DISK.rstrip().endswith(f"mount --bind {B.VRUN} /run; fi"))
+        self.assertNotIn(B.RUN_ON_DISK, B.in_verifier_ns("x", ["/opt/a"], root_users=True))   # setup steps: no
 
     def test_root_users_flag_is_a_no_op(self):
         self.assertTrue(R.ROOT_USERS)

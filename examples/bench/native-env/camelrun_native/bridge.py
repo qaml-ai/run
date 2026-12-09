@@ -1224,7 +1224,16 @@ def _expose_usr_local_bin_cmd(venv_bin: str | None, expose_bun: bool, wrap_usr_b
     return " && ".join(parts)
 
 
-def in_verifier_ns(cmd: str, shadowed: list[str], fresh: list[str] = (), run_tmpfs: bool = False, root_users: bool = False) -> str:
+# A container's /run is a directory of its image (on disk); the VM's is a small tmpfs. rewardkit's Worker stages each
+# call in /run/rewardkit/<uid> (retro-console-soc: g++ "cannot write PCH file: No space left on device" there), so the
+# verifier gets a disk-backed copy of /run in its mount namespace.
+VRUN = "/tmp/cr-verifier-run"
+RUN_ON_DISK = (f"if [ \"$(findmnt -n -o FSTYPE /run 2>/dev/null)\" = tmpfs ]; then rm -rf {VRUN} && mkdir -p {VRUN} && "
+               f"chmod 755 {VRUN} && cp -a /run/. {VRUN}/ 2>/dev/null; mount --bind {VRUN} /run; fi")
+
+
+def in_verifier_ns(cmd: str, shadowed: list[str], fresh: list[str] = (), run_tmpfs: bool = False, root_users: bool = False,
+                   run_on_disk: bool = False) -> str:
     """Runs `cmd` as the verifier's own container would see the filesystem: a user+mount namespace (uid 0 inside is the
     sandbox user) where the verifier image's copies of shared /opt directories and fresh task directories are bound
     over the agent's. Under `root_users`, the VM already runs as real root in a multi-UID user namespace with a fresh
@@ -1232,6 +1241,8 @@ def in_verifier_ns(cmd: str, shadowed: list[str], fresh: list[str] = (), run_tmp
     remounting; only enter a private mount namespace (`unshare -m`) if `shadowed` or `fresh` binds are needed."""
     binds = [f"mkdir -p {SHADOW}{d} && mount --bind {SHADOW}{d} {d}" for d in shadowed]
     binds += [f"mount --bind {VFRESH_DIR}{d} {d}" for d in fresh]
+    if root_users and run_on_disk:
+        binds.append(RUN_ON_DISK)
     if root_users:
         if not binds:
             return cmd
@@ -1305,7 +1316,8 @@ def verifier_script(plan: Plan, bundle: bool, root_users: bool = True) -> str:
         if expose_verifier:
             inner.insert(0, expose_verifier)
     inner.append(f"{plan.verifier_prefix}mkdir -p /logs/verifier && cd {shlex.quote(plan.workdir)} && bash /tests/test.sh > /logs/verifier/test-stdout.txt 2>&1; echo $? > /logs/verifier/exit-code")
-    out.append(in_verifier_ns("\n".join(inner), plan.shadowed, plan.verifier_fresh, run_tmpfs=not root_users, root_users=root_users))
+    out.append(in_verifier_ns("\n".join(inner), plan.shadowed, plan.verifier_fresh, run_tmpfs=not root_users, root_users=root_users,
+                              run_on_disk=True))
     out.append("rc=$?; echo '##REWARD_TXT##'; cat /logs/verifier/reward.txt 2>/dev/null; echo; echo '##REWARD_JSON##'; cat /logs/verifier/reward.json 2>/dev/null; echo; echo '##END##'; "
                "echo \"verifier exit: $(cat /logs/verifier/exit-code 2>/dev/null)\"; tail -n 30 /logs/verifier/test-stdout.txt 2>/dev/null; exit $rc")
     return "\n".join(out) + "\n"
