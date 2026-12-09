@@ -6,31 +6,48 @@ daemon checked and the workspace mounted. On the pilot a cold boot took 0.79 s a
 of boots land on a host that has not pulled the image yet and wait 7-8 s for it. A fresh agent's first command ran
 2.4-3.6 s after its run was requested, 10.3 s on such a host.
 
-## Prewarm (2026-12-04)
+## Prewarm (2026-12-04; lazy swarm gating 2026-12-09)
 
-A bash agent's VM boots while the model makes its first call, so the first command finds it running:
+A bash agent's VM boots while the model runs, so the first command usually finds it running, without booting VMs for
+swarm workers that never execute a shell command:
 
-- **When.** When a run starts (`PiAgentEngine.prewarmVm`, next to the repository's early provisioning), and when the
-  agent is upserted without a run (an upsert usually comes just before the run; a Managed Agents session's creation is
-  one). `CAMELFS_PREWARM=off` turns both off.
-- **Gate.** Only agents with the `bash` builtin, with VM credits, and not while an environment build is pending (the
-  command waits for that). An agent whose last `PREWARM_MAX_UNUSED` (2) prewarms booted a VM no command used gets none
-  until it runs a command (`camelfs:prewarm_unused` in the AgentDO's KV, reset by every command). None while one is in
-  flight or the VM is known to be up.
+- **Policy (`sandbox.prewarm`).** `"auto"` (default when absent), `"always"`, or `"never"`:
+  - `"auto"`: does **not** boot on `upsert`; boots on `run` start only for single/low-concurrency interactive agents
+    (`activeBusyAgents <= 3`, not a delegated child, fewer than `PREWARM_MAX_UNUSED` (2) consecutive unused prewarms);
+    and **always** starts booting the moment a model stream begins emitting a `bash` tool call (`toolcall_start`, zero
+    wasted VMs).
+  - `"always"`: boots eagerly on `upsert`, `run`, and streamed `bash` tool calls, bypassing child/burst/unused gating.
+  - `"never"`: never prewarms (`upsert`, `run`, or `toolcall`); the VM boots strictly when a command executes.
+- **Gate.** Requires the `bash` tool enabled (`builtins` includes `"bash"` and `builtinTools`, if set, includes `"bash"`),
+  `CAMELFS_PREWARM !== "off"`, VM credits, none already in flight, and no VM already known up. An agent whose last
+  `PREWARM_MAX_UNUSED` (2) speculative prewarms booted a VM no command used gets no more speculative run-start prewarms
+  until it runs a command (`camelfs:prewarm_unused` in the AgentDO's KV, reset by every command); streamed `bash`
+  tool-call prewarms still fire.
 - **One VM.** The prewarm boots exactly the VM the command would (`vmRequestFor` in `pi/camelfs-env.ts`: the same
-  network, workspace, environment, size and vault policy) and saves its session; a command that starts while the
-  prewarm runs waits for it (`awaitVmPrewarm`) instead of booting a second.
+  network, workspace, environment, size, services and vault policy) and saves its session; a command that starts while
+  the prewarm runs waits for it (`awaitVmPrewarm`) instead of booting a second.
 - **Cost.** A prewarmed VM idles out after `PREWARM_IDLE_TIMEOUT_S` (30 s, or `CAMELFS_VM_IDLE_TIMEOUT_S` when that is
   shorter) unless a command runs; the first command raises it to the usual idle timeout (the lineage's
   `active_idle_timeout_s`). An unused prewarm costs the platform about $0.0005 at `standard-2`. Tenants are billed VM
   time per command as before, never for a prewarm.
-- **Logs.** `camelfs_vm_prewarm` (`trigger` run or upsert, `reused`, `repoMs`, `bootMs`, `totalMs`),
+- **Logs.** `camelfs_vm_prewarm` (`trigger` `run`, `upsert`, or `toolcall`, `reused`, `repoMs`, `bootMs`, `totalMs`),
   `camelfs_vm_prewarm_skipped` and `camelfs_vm_prewarm_failed`. A command that waited for a prewarm still in flight
   counts that wait in its run's `vmBootMs` (and `prewarmWaitMs` in `camelfs_bash_timing`); one that found its VM up
   counts none.
+- **Which features need a VM.** Pure model turns (`builtins: []`), file tools (`builtins: ["files"]`: `read`, `write`,
+  `edit`, `delete_file`, `list_files`, `grep_files`, `view_image`, `render_image`, `repo_checkpoint`, `repo_restore`,
+  `repo_history`, `repo_diff`), `codemode` (including `fs.readFile` / `fs.writeFile` / `fs.readdir`), workspace memory
+  mounts (`/workspace/MEMORY.md`), skills (`/.skills`), `workspace.readOnly`/`readOnlyPaths`, `run_files` attachments,
+  `wf.commit`, `delegate` child branches/`forkRepo`, and `sandbox.services` alone (until a command runs) boot **0 VMs**.
+  A VM is booted only for `bash`, `wf.bash`, a run's `verify` command, `AgentDO.runWorkspaceSetup` (Managed Agents
+  `github_repository` git clones), or a one-time environment snapshot build when `sandbox.packages` / `setup` / `env` /
+  `files` / `layout` / `dockerfile` is configured.
 - **Measured** on the pilot (2026-12-04, fresh agents, upsert then run, a mock model answering with bash after 900 ms):
-  first command p50 2.48-2.56 s before, 2.07-2.10 s after; p90 5.6 s before, 2.6 s after (warm hosts). For a new
-  agent the prewarm first creates its repository (0.6-0.9 s) and then boots, so the command still waits part of it.
+  first command p50 2.48-2.56 s before, 2.07-2.10 s after; p90 5.6 s before, 2.6 s after (warm hosts). Local Miniflare +
+  `camelfs-cf-containerd` before/after (2026-12-09, `mock/default`): 50 delegated bash workers at 0% exec dropped from
+  50 -> 0 VMs (-100%), 50 at 20% exec from 50 -> 10 VMs (-80%, 0 wasted); 50 external fan-out workers at 0% exec from
+  50 -> 9 VMs (`auto`, -82%) and 50 -> 0 VMs (`never`, -100%); single interactive agent (`[DELAY:900]`) stayed at
+  `vmBootMs p50 = 0 ms` (`runMs p50 = 993 ms` vs `991 ms` before).
 
 ## What was removed (2026-12)
 

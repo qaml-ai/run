@@ -114,6 +114,7 @@ export interface PreparedAgent {
   definitionSlug: string | null;
   definitionConfig: AgentUpsertInput | null;
   slotAcquired: boolean;
+  activeBusyAgents?: number;
   prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
 }
 

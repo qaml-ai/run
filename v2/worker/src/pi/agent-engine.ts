@@ -178,7 +178,9 @@ export class PiAgentEngine {
   dispose(): Promise<void> { return models.dispose(engine(this)); }
   private resolveSandboxEnvironment(waitMs: number): Promise<VmEnvironment | null> { return extensions.resolveSandboxEnvironment(engine(this), waitMs); }
   /** Boots the workspace VM ahead of the first bash command (`extensions.prewarmVm`); gated, fire-and-forget. */
-  prewarmVm(cfg: AgentConfig, trigger: "run" | "upsert"): void { return extensions.prewarmVm(engine(this), cfg, trigger); }
+  prewarmVm(cfg: AgentConfig, trigger: extensions.PrewarmTrigger, opts?: extensions.PrewarmVmOptions): void {
+    return extensions.prewarmVm(engine(this), cfg, trigger, opts);
+  }
   private recordVmBillableMs(billableMs: number, size: VmSize, standaloneByok?: boolean, standaloneModel?: string): Promise<void> { return billing.recordVmBillableMs(engine(this), billableMs, size, standaloneByok, standaloneModel); }
 
   private browserSessionManager: BrowserSessionManager | null = null;

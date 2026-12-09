@@ -80,6 +80,7 @@ export async function ensureChannelAgent(
     sandbox: resolved.sandbox ?? null,
     instanceType: resolved.instanceType ?? null,
     vmIdleTimeoutS: resolved.vmIdleTimeoutS ?? null,
+    vmPrewarm: resolved.vmPrewarm ?? null,
   };
   const followsDefault = requestsDefaultModel(config.model);
   const mergedInstructions = config.instructions ?? `Channel agent for ${channel.name}.`;

@@ -237,6 +237,7 @@ export const API_ERROR_CODES = {
   invalid_verify: { status: 400 },
   invalid_output_schema_retries: { status: 400 },
   invalid_password: { status: 400 },
+  invalid_prewarm_mode: { status: 400 },
   invalid_public_url: { status: 500 },
   invalid_quota: { status: 400 },
   invalid_request: { status: 400 },

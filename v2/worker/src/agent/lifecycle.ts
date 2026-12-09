@@ -22,7 +22,7 @@ import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 import { readDefaultMemoryStoreId } from "./workspace.ts";
 
-export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "workflowRoster" | "instanceType" | "vmIdleTimeoutS" | "egressSecrets" | "history" | "memoryStores" | "historyStores" | "verify">> & {
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "workflowRoster" | "instanceType" | "vmIdleTimeoutS" | "vmPrewarm" | "parentAgentId" | "egressSecrets" | "history" | "memoryStores" | "historyStores" | "verify">> & {
   /** The runs' default verify step (normalized by the Worker, lib/run-verify.ts); `null` clears it. */
   verify?: AgentConfig["verify"] | null;
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
@@ -39,6 +39,10 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
   instanceType?: AgentConfig["instanceType"] | null;
   /** `null` returns to the deployment's default idle window. */
   vmIdleTimeoutS?: AgentConfig["vmIdleTimeoutS"] | null;
+  /** `null` returns to the default prewarm mode (`"auto"`). */
+  vmPrewarm?: AgentConfig["vmPrewarm"] | null;
+  /** Set by `delegate` / `spawn_agent` for child agents (`null` clears). */
+  parentAgentId?: string | null;
   /** `null` clears the roster. */
   delegateRoster?: AgentConfig["delegateRoster"] | null;
   /** `null` clears delegate settings back to defaults. */
@@ -231,6 +235,15 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       // applies to the agent's next VM boot or reuse; a running VM's window only grows.
       const vmIdleTimeoutS = incoming.vmIdleTimeoutS !== undefined ? incoming.vmIdleTimeoutS : existing?.vmIdleTimeoutS;
       return vmIdleTimeoutS ? { vmIdleTimeoutS } : {};
+    })(),
+    ...(() => {
+      // Normalized by the Worker (lib/vm-prewarm.ts normalizeVmPrewarm: the default is null -> "auto"); stored as given.
+      const vmPrewarm = incoming.vmPrewarm !== undefined ? incoming.vmPrewarm : existing?.vmPrewarm;
+      return vmPrewarm ? { vmPrewarm } : {};
+    })(),
+    ...(() => {
+      const parentAgentId = incoming.parentAgentId !== undefined ? incoming.parentAgentId : existing?.parentAgentId;
+      return parentAgentId ? { parentAgentId } : {};
     })(),
     ...(() => {
       const secrets = incoming.egressSecrets !== undefined ? normalizeEgressSecrets(incoming.egressSecrets) : existing?.egressSecrets;
@@ -566,6 +579,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     // Absent: the deployment's default (the Worker reports the effective one as `sandbox.instanceType`).
     ...(cfg.instanceType ? { instanceType: cfg.instanceType } : {}),
     ...(cfg.vmIdleTimeoutS ? { vmIdleTimeoutS: cfg.vmIdleTimeoutS } : {}),
+    ...(cfg.vmPrewarm ? { vmPrewarm: cfg.vmPrewarm } : {}),
     ...(cfg.delegateRoster ? { delegateRoster: cfg.delegateRoster } : {}),
     ...(cfg.delegate ? { delegate: cfg.delegate } : {}),
     // The channel it answers on (a channel's own agent, or an existing agent a channel answers as, #1388).
