@@ -4,7 +4,7 @@
 
 import type { TenantDO } from "../tenant-do.ts";
 import { ApiError, type AgentUpsertInput } from "../types.ts";
-import { scrubRunVerification, scrubVerifyOutput, type RunVerification } from "./run-verify.ts";
+import { scrubRunVerification, scrubVerifyOutput, type ScrubbableVerification } from "./verify-scrub.ts";
 
 const SECRET_KEY_RE = /^(token|agentToken|sealedToken|apiKey|secret|password|authorization)$/i;
 export const REDACTED = "***";
@@ -78,7 +78,7 @@ export function redactRunRecord<T extends { verify?: unknown; verification?: unk
   const verify = run.verify !== undefined ? redactVerifySpec(run.verify, { scrubCommand: true }) : run.verify;
   const verification =
     rawEnv && run.verification && typeof run.verification === "object" && !Array.isArray(run.verification)
-      ? scrubRunVerification(run.verification as RunVerification, rawEnv)
+      ? scrubRunVerification(run.verification as ScrubbableVerification, rawEnv)
       : run.verification;
   if (verify === run.verify && verification === run.verification) return run;
   return {

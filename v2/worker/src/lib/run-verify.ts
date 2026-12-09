@@ -12,6 +12,15 @@
 import { ApiError } from "../types.ts";
 import { DeadlineError, withTimeout } from "./reliable.ts";
 import { validEnvName } from "./sandbox-env.ts";
+import {
+  scrubRunVerification,
+  scrubVerifyOutput,
+  scrubWithNeedles,
+  VERIFY_SCRUB_MIN_LENGTH,
+  verifyEnvScrubNeedles,
+} from "./verify-scrub.ts";
+
+export { scrubRunVerification, scrubVerifyOutput, VERIFY_SCRUB_MIN_LENGTH, verifyEnvScrubNeedles };
 
 /** The per-command limit of the sandbox's exec path (camelfs-env.ts MAX_VM_EXEC_TIMEOUT_S). */
 export const MAX_VERIFY_TIMEOUT_S = 1170;
@@ -21,12 +30,6 @@ export const MAX_VERIFY_ENV_VARS = 50;
 /** Kept of each output stream on the run: the head and the tail. */
 export const VERIFY_OUTPUT_HEAD_BYTES = 8 * 1024;
 export const VERIFY_OUTPUT_TAIL_BYTES = 24 * 1024;
-/**
- * `verify.env` values shorter than this (including empty strings) are not scrubbed from recorded output,
- * so 1-3 character flags (e.g. `"1"`, `"0"`, `"yes"`, `"dev"`) do not mangle output text.
- */
-export const VERIFY_SCRUB_MIN_LENGTH = 4;
-const VERIFY_SCRUB_REPLACEMENT = "***";
 
 export interface RunVerifySpec {
   command: string;
@@ -100,83 +103,6 @@ export function normalizeRunVerify(raw: unknown, field = "verify"): RunVerifySpe
 
 export function shQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
-}
-
-function toBase64Utf8(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  }
-  return btoa(bin);
-}
-
-/**
- * Collects unique scrubbing needles for every `verify.env` value of length >= VERIFY_SCRUB_MIN_LENGTH,
- * covering exact matches plus shell-escaped (inner `shQuote`), JSON-escaped, URL-encoded, and UTF-8 base64 forms.
- * Sorted longest-first so longer values and encoded forms are replaced before shorter substrings.
- */
-export function verifyEnvScrubNeedles(env?: Record<string, string>): string[] {
-  if (!env) return [];
-  const needles = new Set<string>();
-  for (const raw of Object.values(env)) {
-    if (typeof raw !== "string" || raw.length < VERIFY_SCRUB_MIN_LENGTH) continue;
-    needles.add(raw);
-    // Inner form of shQuote(raw): matches both `shQuote(raw)` (`'...'` -> `'***'`) and bash `set -x` (`export 'K=...'`).
-    const shEscaped = raw.replace(/'/g, `'\\''`);
-    if (shEscaped.length >= VERIFY_SCRUB_MIN_LENGTH) needles.add(shEscaped);
-    const jsonEscaped = JSON.stringify(raw).slice(1, -1);
-    if (jsonEscaped.length >= VERIFY_SCRUB_MIN_LENGTH) needles.add(jsonEscaped);
-    try {
-      const urlEncoded = encodeURIComponent(raw);
-      if (urlEncoded.length >= VERIFY_SCRUB_MIN_LENGTH) needles.add(urlEncoded);
-    } catch {
-      // Unpaired UTF-16 surrogates throw URIError; the other forms still apply.
-    }
-    const b64 = toBase64Utf8(raw);
-    if (b64.length >= VERIFY_SCRUB_MIN_LENGTH) needles.add(b64);
-  }
-  return [...needles].sort((a, b) => b.length - a.length);
-}
-
-function scrubWithNeedles(text: string, needles: readonly string[]): string {
-  if (!text || !needles.length) return text;
-  let out = text;
-  for (const needle of needles) {
-    if (out.includes(needle)) out = out.replaceAll(needle, VERIFY_SCRUB_REPLACEMENT);
-  }
-  return out;
-}
-
-/** Replaces every known `verify.env` value (length >= VERIFY_SCRUB_MIN_LENGTH) and common encoded forms with `"***"`. */
-export function scrubVerifyOutput(text: string, env?: Record<string, string>): string {
-  if (!text || !env) return text;
-  return scrubWithNeedles(text, verifyEnvScrubNeedles(env));
-}
-
-/** Scrubs `verify.env` values from a `RunVerification` record without mutating the input. */
-export function scrubRunVerification(verification: RunVerification, env?: Record<string, string>): RunVerification {
-  const needles = verifyEnvScrubNeedles(env);
-  if (!needles.length) return verification;
-  const command = scrubWithNeedles(verification.command, needles);
-  const stdout = verification.stdout !== undefined ? scrubWithNeedles(verification.stdout, needles) : undefined;
-  const stderr = verification.stderr !== undefined ? scrubWithNeedles(verification.stderr, needles) : undefined;
-  const errorMessage = verification.error ? scrubWithNeedles(verification.error.message, needles) : undefined;
-  if (
-    command === verification.command &&
-    stdout === verification.stdout &&
-    stderr === verification.stderr &&
-    (!verification.error || errorMessage === verification.error.message)
-  ) {
-    return verification;
-  }
-  return {
-    ...verification,
-    command,
-    ...(stdout !== undefined ? { stdout } : {}),
-    ...(stderr !== undefined ? { stderr } : {}),
-    ...(verification.error ? { error: { ...verification.error, message: errorMessage! } } : {}),
-  };
 }
 
 /**
