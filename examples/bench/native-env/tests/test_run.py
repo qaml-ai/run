@@ -201,6 +201,69 @@ class TestSiteArtifacts(unittest.TestCase):
         self.assertEqual(B.system_writes("python3 -c \"open('/etc/os-release').read()\""), [])
 
 
+class TestUvCopiesAndFiles(unittest.TestCase):
+    def test_copied_uv_binaries_are_the_sandbox_uv(self):
+        dests = B.uv_copy_dests("FROM x\nCOPY --from=ghcr.io/astral-sh/uv@sha256:9 /uv /tmp/controller-uv\nCOPY --from=ghcr.io/astral-sh/uv /uv /uvx /bin/\n")
+        self.assertEqual(dests, {"/tmp/controller-uv": "uv", "/bin/uv": "uv", "/bin/uvx": "uvx"})
+        self.assertEqual(B.uv_copies_to_uv("/tmp/controller-uv venv /opt/r && rm -rf /tmp/controller-uv /tmp/w", dests), "uv venv /opt/r && rm -rf /tmp/w")
+        # `rm -r` (no -f) of a binary that is not there would fail the build (freecad-platform-drawing)
+        self.assertEqual(B.uv_copies_to_uv("UV_X=1 /tmp/uv sync && rm -r /tmp/uv /tmp/deps", {}), "UV_X=1 uv sync && rm -r /tmp/deps")
+        self.assertEqual(B.uv_copies_to_uv("x && rm /tmp/uv", {}), "x && true ")
+
+    def test_oversized_files_go_as_one_tarball(self):
+        import base64, gzip, io, tarfile
+        small = [{"path": "cr/env.sh", "data": B.b64(b"x")}, {"path": "cr/ctx/0", "data": B.b64(b"a" * 10)}]
+        self.assertEqual(B.bundle_files(small), (small, None))
+        big = [{"path": "cr/env.sh", "data": B.b64(b"x")}] + [{"path": f"cr/ctx/{i}", "data": B.b64((b"lock line\n" * 50000))} for i in range(2)]
+        files, unpack = B.bundle_files(big)
+        self.assertEqual(unpack, "tar -xzf cr/ctx.tgz")
+        self.assertEqual([f["path"] for f in files], ["cr/env.sh", "cr/ctx.tgz"])
+        with tarfile.open(fileobj=io.BytesIO(gzip.decompress(base64.b64decode(files[1]["data"])))) as tf:
+            self.assertEqual(sorted(tf.getnames()), ["cr/ctx/0", "cr/ctx/1"])
+
+
+class TestPlanTaskWithFakeTranslator(unittest.TestCase):
+    """plan_task end to end with a fake POST /v2/sandbox/dockerfile (no network)."""
+
+    def _task(self, td: Path, dockerfile: str, files: dict[str, bytes]) -> Path:
+        t = td / "task"
+        (t / "environment").mkdir(parents=True)
+        (t / "tests").mkdir()
+        (t / "solution").mkdir()
+        (t / "task.toml").write_text("[verifier]\ntimeout_sec = 60\n")
+        (t / "instruction.md").write_text("do it in /app\n")
+        (t / "tests/test.sh").write_text("true\n")
+        (t / "environment/Dockerfile").write_text(dockerfile)
+        for k, v in files.items():
+            (t / "environment" / k).parent.mkdir(parents=True, exist_ok=True)
+            (t / "environment" / k).write_bytes(v)
+        return t
+
+    def _fake(self, steps):
+        def translate(dockerfile, context, layout=None):
+            return {"sandbox": {"packages": {}, "setup": [{"command": c} for c in steps], "env": {}}, "unmapped": [],
+                    "base": {"image": "ubuntu", "tag": "24.04", "family": "ubuntu"}, "suggestedLayout": {"paths": {"/app": {"source": "workspace"}}, "workdir": "/app"}}
+        return translate
+
+    def test_root_steps_and_system_copies_run_after_the_build(self):
+        steps = ["mkdir -p '/root/data' && cp -a '.dockerfile-context/data/p.yaml' '/root/data/p.yaml'",
+                 "useradd -m coq", "echo x >> /etc/bash.bashrc", "make -j2", "cat /root/data/p.yaml"]
+        with tempfile.TemporaryDirectory() as td:
+            t = self._task(Path(td), "FROM ubuntu:24.04\n", {"data/p.yaml": b"a: 1\n"})
+            with mock.patch.object(B, "translate", side_effect=self._fake(steps)):
+                plan = B.plan_task(t)
+        boot = [s["command"] for s in plan.bootstrap]
+        self.assertIn("mkdir -p /root/data && cp -a /workspace/.cr-sys/agent/root/data/p.yaml /root/data/p.yaml", boot)
+        self.assertIn("{ id -u coq >/dev/null 2>&1 || useradd -m coq; }", boot)
+        self.assertIn("echo x >> /etc/bash.bashrc", boot)
+        self.assertIn("cat /root/data/p.yaml", boot)   # reads what a runtime step put there
+        self.assertIn(".cr-sys/agent/root/data/p.yaml", [p["path"] for p in plan.seeds])
+        setup = [s["command"] for s in plan.sandbox["setup"]]
+        self.assertIn("make -j2", setup)
+        self.assertFalse(any("useradd" in c or "/root/data" in c for c in setup))
+        self.assertEqual(plan.unsupported, [])
+
+
 class TestFlattenStages(unittest.TestCase):
     DF = "\n".join([
         "FROM ubuntu:24.04@sha256:aa AS input-builder",

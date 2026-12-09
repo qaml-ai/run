@@ -387,7 +387,7 @@ def idempotent_users(cmd: str) -> str:
     """`useradd ... NAME` / `groupadd ... NAME` -> skipped when NAME exists: the agent's and the verifier's images both
     add the user (coq-block-bound), and here they share one /etc/passwd."""
     def fix(m: re.Match) -> str:
-        tool, args = m.group(1), m.group(2).rstrip()
+        tool, args = m.group(1), m.group(2).strip()
         name = _shell_words(args)[-1] if args else ""
         check = "getent group" if tool == "groupadd" else "id -u"
         return f"{{ {check} {shlex.quote(name)} >/dev/null 2>&1 || {tool} {args}; }}"
@@ -404,6 +404,59 @@ def venv_on(cmd: str, version: str) -> str:
         seed = [] if "--without-pip" in flags else ["--seed"]
         return " ".join(["uv venv", *seed, "--python", version, *keep, m.group(2)])
     return re.sub(r"(?<![\w/.-])(?:/usr/bin/)?python3?(?:\.\d+)? -m venv((?:\s+--[\w-]+)*)\s+([^\s;&|]+)", fix, cmd)
+
+
+def uv_copy_dests(dockerfile: str) -> dict[str, str]:
+    """`COPY --from=ghcr.io/astral-sh/uv... /uv [/uvx] DEST` -> {path in the image: "uv" | "uvx"}."""
+    out: dict[str, str] = {}
+    for _, _, op, args in _instructions(dockerfile):
+        m = re.match(r"--from=\S*astral-sh/uv\S*\s+(.+)$", args) if op == "COPY" else None
+        if not m:
+            continue
+        w = m.group(1).split()
+        srcs, dest = w[:-1], w[-1]
+        for src in srcs:
+            name = os.path.basename(src)
+            if name in ("uv", "uvx"):
+                out[dest + name if dest.endswith("/") else dest] = name
+    return out
+
+
+def uv_copies_to_uv(cmd: str, dests: dict[str, str]) -> str:
+    """The image's copied uv binaries (/tmp/uv, /tmp/controller-uv, /opt/worker-uv) are the sandbox's `uv`/`uvx`: as
+    a command they become `uv`, and an `rm` of them (`rm -r /tmp/uv /tmp/deps`) leaves them out."""
+    dests = {**{"/tmp/uv": "uv"}, **dests}
+    for path, name in dests.items():
+        q = re.escape(path)
+        cmd = re.sub(rf"(\brm\s+(?:-\w+\s+)*)((?:[^;&|\s]+\s+)*?){q}(?=\s|$|;|&|\|)\s*", r"\1\2", cmd)
+        cmd = re.sub(rf"(?<![\w/.-]){q}(?=\s|$)", name, cmd)
+    return re.sub(r"\brm(?:\s+-\w+)*\s*(?=$|&&|;|\|)", "true ", cmd)   # nothing left to remove
+
+
+FILES_B64_MAX = 786432   # `sandbox.files`: at most 768 KiB of base64
+BIG_COPY = 128 * 1024    # COPY sources this large go through the workspace when no build step reads them
+
+
+def bundle_files(files: list[dict]) -> tuple[list[dict], str | None]:
+    """`sandbox.files` over its limit (freecad-*: two conda lock files per image): the COPY sources (cr/ctx/N) go as
+    one gzip tar, unpacked by a first setup step in the build's scratch directory. None: nothing to unpack."""
+    if sum(len(f["data"]) for f in files) <= FILES_B64_MAX:
+        return files, None
+    import gzip
+    import io
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for f in files:
+            if f["path"].startswith("cr/ctx/"):
+                data = base64.b64decode(f["data"])
+                ti = tarfile.TarInfo(f["path"])
+                ti.size, ti.mode = len(data), 0o644
+                tf.addfile(ti, io.BytesIO(data))
+    packed = [f for f in files if not f["path"].startswith("cr/ctx/")]
+    packed.append({"path": "cr/ctx.tgz", "data": b64(gzip.compress(buf.getvalue(), mtime=0))})
+    if sum(len(f["data"]) for f in packed) > FILES_B64_MAX:
+        raise RuntimeError("sandbox.files: the COPY sources exceed 768 KiB of base64 even compressed")
+    return packed, "tar -xzf cr/ctx.tgz"
 
 
 def base_python(base: dict) -> str | None:
@@ -758,6 +811,14 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         if d not in ("/tests", "/logs") and d not in plan.verifier_fresh:
             plan.verifier_fresh.append(d)
 
+    uv_dests = {v: uv_copy_dests(text[v]) for v in sides}
+    build_cmds = {v: [x["command"] for x in (second[v]["sandbox"] or {}).get("setup", []) if parse_copy(x["command"]) is None] for v in sides}
+
+    def build_reads(path: str, v: bool) -> bool:
+        """A build step names `path` or its /opt/<dir> (then it may read it at build)."""
+        top = "/".join(path.split("/")[:3])
+        return any(path in c or re.search(rf"{re.escape(top)}(?=[/\s'\";&|]|$)", c) for c in build_cmds[v])
+
     def redirect(cmd: str, venv: str, v: bool) -> str:
         # `uv venv X --python python3`: the base image's python3, not the sandbox's 3.13 (glycan: ubuntu:24.04's 3.12; a
         # venv on the wrong version is recreated by `uv sync`, and a layout path cannot be removed)
@@ -765,7 +826,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         if bp:
             cmd = re.sub(r"--python[ =]python3(?=\s|$)", f"--python {bp}", cmd)
             cmd = venv_on(cmd, bp)
-        cmd = re.sub(r"(?<![\w/.-])/tmp/uv(?=\s|$)", "uv", cmd)  # `COPY --from=uv /uv /tmp/uv`: the image has uv
+        cmd = uv_copies_to_uv(cmd, uv_dests[v])  # `COPY --from=<uv image> /uv /tmp/uv`: the sandbox image has uv
         return re.sub(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(?=\s|$)", f"UV_PROJECT_ENVIRONMENT={venv}", cmd)
 
     for v in sides:
@@ -800,6 +861,12 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
                                 fresh(owner(d))
                             seeded.add(os.path.dirname(d.rstrip("/")) or "/")
                             (plan.verifier_seeds if v else plan.seeds).append(file_put(d, f))
+                        elif under(d, static) and f.stat().st_size >= BIG_COPY and not build_reads(d, v):
+                            # a large file no build step reads (freecad-*: the verifier's /opt/grader/*.FCStd, 600 KiB
+                            # of zip, over `sandbox.files`' 768 KiB): through the workspace, copied as root at runtime
+                            staged = f"{SYS_STAGE}/{'verifier' if v else 'agent'}{d}"
+                            (plan.verifier_seeds if v else plan.seeds).append(file_put(staged, f))
+                            sys_copies.append(f"mkdir -p {shlex.quote(os.path.dirname(d))} && cp -a /workspace/{shlex.quote(staged)} {shlex.quote(d)}")
                         elif under(d, static) or d.startswith("/tmp/"):
                             tmp = f"cr/ctx/{len(files)}"
                             files.append({"path": tmp, "data": b64(f.read_bytes())})
@@ -931,6 +998,10 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         env.setdefault("MAMBA_ROOT_PREFIX", MAMBA_PREFIX)
         setup.insert(1, {"command": f"curl -fsSL --retry 3 -o /opt/camelrun/env/bin/micromamba {MICROMAMBA_URL} && chmod +x /opt/camelrun/env/bin/micromamba"})
         plan.notes.append(f"base image mambaorg/micromamba: micromamba {MICROMAMBA_URL.split('/')[-2]} in the environment, root prefix {MAMBA_PREFIX}")
+    files, unpack = bundle_files(files)
+    if unpack:
+        setup.insert(0, {"command": unpack})
+        plan.notes.append("sandbox.files over 768 KiB of base64: the COPY sources go as one gzip tar")
     packages = {k: x for k, x in {"system": system, "pip": pip, "npm": npm}.items() if x}
     plan.sandbox = {"packages": packages, "setup": setup, "env": env, "files": files, "layout": layout, "instanceType": plan.instance}
     return plan
