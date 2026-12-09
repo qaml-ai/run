@@ -34,4 +34,6 @@ export interface TenantInternals {
   channelMutation: Promise<unknown>;
   /** Vault OAuth refreshes running in this object, one per credential (`compat/vault-oauth.ts`). */
   readonly vaultOAuthInFlight: Map<string, Promise<VaultOAuthTokenResult>>;
+  /** Fast-path flag: false once a probe found `admission_queue` empty; set true on every enqueue. */
+  mayHaveAdmissionQueue: boolean;
 }

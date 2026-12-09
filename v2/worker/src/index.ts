@@ -1394,7 +1394,7 @@ export async function upsertKeyedAgent(
   key: string,
   input: AgentUpsertInput,
   opts: UpsertKeyedAgentOptions = {},
-): Promise<{ body: Record<string, unknown> & { id: string }; status: 200 | 201 }> {
+): Promise<{ body: Record<string, unknown> & { id: string }; status: 200 | 201 | 202 }> {
   if (input.engine !== undefined && input.engine !== "pi") {
     throw new ApiError(400, "invalid_request", "`engine` must be 'pi'");
   }
@@ -1493,6 +1493,9 @@ export async function upsertKeyedAgent(
   const candidateSealedToken = await sealSecret(minted.token, vaultKeys(env));
 
   const hasInitialPrompt = typeof input.prompt === "string";
+  if (input.admission !== undefined && input.admission !== "reject" && input.admission !== "queue") {
+    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
+  }
   const preacquireRunId =
     hasInitialPrompt && input.whileRunning !== "steer" ? randomId("run", 8) : undefined;
 
@@ -1508,6 +1511,7 @@ export async function upsertKeyedAgent(
     candidateTokenHash: minted.tokenHash,
     candidateSealedToken,
     preacquireRunId,
+    ...(input.admission === "queue" ? { allowQueue: true } : {}),
     ...(opts.compatPut ? { compatPut: opts.compatPut } : {}),
   };
   const prep = opts.createOnly
@@ -1718,6 +1722,7 @@ export async function upsertKeyedAgent(
               prompt: input.prompt!,
               idempotencyKey: input.idempotencyKey,
               whileRunning: input.whileRunning,
+              ...(input.admission !== undefined ? { admission: input.admission } : {}),
               wait: input.wait,
               outputSchema: input.outputSchema,
               maxSteps: input.maxSteps,
@@ -1798,7 +1803,9 @@ export async function upsertKeyedAgent(
       ...(sandboxStatus ? { sandboxStatus } : {}),
       ...(initResult.run ? { run: redactRunRecord(initResult.run) } : {}),
     },
-    status: prep.created ? 201 : 200,
+    status: initResult.run?.status === "queued" && initResult.run.queuedAt !== undefined
+      ? 202
+      : prep.created ? 201 : 200,
   };
 }
 
@@ -1949,6 +1956,9 @@ async function startAgentRun(request: Request, env: Env, ctx: Pick<ExecutionCont
     throw new ApiError(401, "unauthorized", "Missing Bearer token");
   }
   const body = (await request.json()) as StartRunInput;
+  if (body.admission !== undefined && body.admission !== "reject" && body.admission !== "queue") {
+    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
+  }
   if (body.actor !== undefined && creds.kind !== "tenant") {
     throw new ApiError(403, "forbidden", "A tenant credential is required to set the run actor");
   }
@@ -1967,21 +1977,22 @@ async function startAgentRun(request: Request, env: Env, ctx: Pick<ExecutionCont
     operation: "run",
     includeProviderCredentials: true,
     preacquireRunId,
+    ...(body.admission === "queue" ? { allowQueue: true } : {}),
   });
-  return Response.json(
-    redactRunRecord(
-      await startPreparedRun(env, ctx, creds.tenantId, prep, preacquireRunId, async (stub, hints) => {
-        if (body.verify !== undefined) {
-          const normalized = normalizeRunVerify(body.verify);
-          if (normalized && body.whileRunning !== "steer" && verifyHasRedactedValue(normalized)) {
-            const current = await stub.getState();
-            body.verify = restoreVerifySpec(normalized, [current.verify], { requireSameCommandAndCwd: true });
-          }
+  const rec = redactRunRecord(
+    await startPreparedRun(env, ctx, creds.tenantId, prep, preacquireRunId, async (stub, hints) => {
+      if (body.verify !== undefined) {
+        const normalized = normalizeRunVerify(body.verify);
+        if (normalized && body.whileRunning !== "steer" && verifyHasRedactedValue(normalized)) {
+          const current = await stub.getState();
+          body.verify = restoreVerifySpec(normalized, [current.verify], { requireSameCommandAndCwd: true });
         }
-        return stub.startRun(body, hints);
-      }),
-    ),
+      }
+      return stub.startRun(body, hints);
+    }),
   );
+  const status = rec.status === "queued" && rec.queuedAt !== undefined ? 202 : 200;
+  return Response.json(rec, { status });
 }
 
 app.post("/v2/agents/:idOrKey/runs", (c) => startAgentRun(c.req.raw, c.env, c.executionCtx, c.req.param("idOrKey")));
@@ -1994,6 +2005,17 @@ app.get("/v2/agents/:idOrKey/runs", agentRoute("read", async (c, { stub }) => {
 app.get("/v2/agents/:idOrKey/runs/:runId", agentRoute("read", async (c, { stub }) =>
   c.json(redactRunRecord(await stub.getRun(param(c, "runId"), c.req.query("by") === "idempotency-key"))),
 ));
+
+app.post("/v2/agents/:idOrKey/runs/:runId/cancel", agentRoute("run", async (c, { stub }) => {
+  try {
+    return c.json(redactRunRecord(await stub.cancelRun(param(c, "runId"))));
+  } catch (err) {
+    if (isMissingRpcMethod(err, "cancelRun")) {
+      throw apiError("do_update_pending", "Agent is updating. Retry shortly.");
+    }
+    throw err;
+  }
+}));
 
 app.post("/v2/agents/:idOrKey/abort", agentRoute("run", async (c, { stub }) =>
   c.json(await stub.abortRuns(await readOptionalJson<{ keepQueued?: boolean; supersedeInputs?: boolean }>(c))),
@@ -2194,6 +2216,17 @@ app.post("/v2/agents/:idOrKey/dream", agentRoute("run", async (c, { stub }) => c
 
 app.post("/v2/runs", tenantRoute("agent:run", async (c, auth) => {
   const body = (await c.req.json()) as StatelessRunInput;
+  const rawAdmission = (body as { admission?: unknown }).admission;
+  if (rawAdmission === "queue") {
+    throw new ApiError(
+      400,
+      "invalid_request",
+      'Stateless runs (POST /v2/runs) do not support admission: "queue"; use an agent run (POST /v2/agents/:idOrKey/runs) or omit admission',
+    );
+  }
+  if (rawAdmission !== undefined && rawAdmission !== "reject") {
+    throw new ApiError(400, "invalid_request", '`admission` on stateless runs must be "reject"');
+  }
   if ((body as { browserCredentials?: unknown }).browserCredentials !== undefined) {
     throw new ApiError(400, "invalid_request", "`browserCredentials` apply to an agent's browser sessions (POST /v2/agents/:id/runs); a stateless run has none");
   }
@@ -2201,7 +2234,7 @@ app.post("/v2/runs", tenantRoute("agent:run", async (c, auth) => {
     body.language = languageInput(body.language);
   }
   // Same gate as an agent run: tenant rate limit and a busy slot for the run's duration. Balance and BYOK
-  // resolution happen inside executeStatelessRun, before the first model call.
+  // resolution happen inside executeStatelessRun.
   const tenant = getTenantStub(c.env, auth.tenantId);
   const leaseId = randomId("srun", 8);
   await tenant.checkRateLimit("runs");

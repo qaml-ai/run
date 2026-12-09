@@ -88,6 +88,8 @@ export interface PrepareAgentParams {
   candidateTokenHash: string;
   candidateSealedToken: string;
   preacquireRunId?: string;
+  /** When true, over-limit runs queue in TenantDO instead of failing with 429 concurrency_limit_exceeded. */
+  allowQueue?: boolean;
   /**
    * A compat document written in the same transaction as the index row (a Managed Agents session), with the
    * resolved agent id at `agentIdField`. Refused (409) unless the agent is new.
@@ -560,7 +562,9 @@ export const TENANT_COMPAT_TIMERS_JOB = "tenant:compat-timers";
 
 export const TENANT_WEBHOOK_OUTBOX_JOB = "tenant:webhook-outbox";
 
-export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB] as const;
+export const TENANT_ADMISSION_QUEUE_JOB = "tenant:admission-queue";
+
+export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, TENANT_ADMISSION_QUEUE_JOB] as const;
 
 export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number] | typeof AUTO_TOP_UP_JOB;
 

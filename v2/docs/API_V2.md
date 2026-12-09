@@ -86,7 +86,7 @@ older grants and unused codes that predate the change and have no account ID.
 
 ### Tenants, Keys, Providers, Billing & Definitions
 - `POST /v2/tenants` (admin): `{ name, initialCreditsUsd?: number }` -> `{ tenantId, name, apiKey, balanceUsd }`
-- `GET /v2/me`: `{ tenantId, name, balanceUsd, tier, busyAgents: { active, limit }, starterCreditUsd, starterCreditModel, defaultModel, accountDefaultModel, platformDefaultModel, anthropicOrganizationId, anthropicWorkspaceId }`. The last two are the account's ids on the Claude Managed Agents facade (`/anthropic`): a UUID and `wrkspc_…`, derived from the tenant id and stable; Anthropic's Terraform provider takes them as `organization_id` and `workspace_id`.
+- `GET /v2/me`: `{ tenantId, name, balanceUsd, tier, busyAgents: { active, limit, queued }, starterCreditUsd, starterCreditModel, defaultModel, accountDefaultModel, platformDefaultModel, anthropicOrganizationId, anthropicWorkspaceId }`. The last two are the account's ids on the Claude Managed Agents facade (`/anthropic`): a UUID and `wrkspc_…`, derived from the tenant id and stable; Anthropic's Terraform provider takes them as `organization_id` and `workspace_id`.
   `defaultModel` is what an agent that follows the default runs on now (V2-L15): the account default, else the
   starter credit's model while the account has only starter credit, else the platform default. `accountDefaultModel`
   is the account default as set (`null` when none), `platformDefaultModel` the platform's.
@@ -149,7 +149,7 @@ older grants and unused codes that predate the change and have no account ID.
     (`https://app.example.com`, no path); `headers` are added to requests to that origin only (and removed from any
     other request, so a redirect off the origin loses them); `apiKey` holds cookies as a `Cookie` header value
     (`a=1; b=2`), set as host-only httpOnly cookies. Sealed like every record; the model never sees the values.
-- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, infraCreditUsd?, autoTopUp?, usage: [...], recent: [...], nextCursor?, monthlyCapControl? }`
+- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, busyAgents: { busy, limit, queued }, infraCreditUsd?, autoTopUp?, usage: [...], recent: [...], nextCursor?, monthlyCapControl? }`
   - `recent` is one page of the credit ledger, newest first in the order entries were recorded (V2-L18): `{ id,
     refId, amountUsd, kind, note, createdAt, agentId?, agentKey? }`, `kind` one of `usage`, `topup`, `purchase`,
     `grant`, `refund`. `?limit=` sets the page size (1–200, default 50). `nextCursor` is opaque: pass it back as
@@ -734,6 +734,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     "actor": "optional-app-user-id",
     "idempotencyKey": "optional",
     "whileRunning": "queue | steer",
+    "admission": "reject | queue",
     "wait": true,
     "outputSchema": { ... },
     "outputSchemaRetries": 0,
@@ -779,12 +780,16 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
 
   A tenant credential can set `actor` to an application user it has authenticated. Signed tool calls (calls to MCP servers with `auth: { type: "runtime" }`, the only tool calls that carry the tool identity token) include that actor in `act` and keep the configured agent subject in `sub`. Webhook tool calls are not signed: they carry `X-CamelRun-Agent` and `X-CamelRun-Run` and the tool's own `headers`, so authenticate them with a secret in `headers`. Runs with a limit or an actor execute individually in batch mode. A steer from a different actor queues as its own run.
 
+  **Admission queue (`admission: "queue"`).** By default (`admission: "reject"`), a run that would push the account past its busy-agents concurrency limit fails with `429 concurrency_limit_exceeded`. With `"admission": "queue"` on `POST /v2/agents/:idOrKey/runs` or `PUT /v2/agents/:key` with a `prompt` (and enabled by default for delegated sub-agents via `delegate`, `spawn_agent`, and async `send_message`), an over-limit run is accepted with HTTP **`202`** and `status: "queued"`, carrying `queuedAt` (epoch ms) and `queuePosition` (1-based FIFO position). The queue is durable in the tenant's Durable Object SQLite storage (`admission_queue`), survives deploys/restarts, and drains FIFO as busy slots free (with an alarm safety net). Funding and `spendLimitUsd` checks apply at enqueue time (unfunded accounts get `402` and cannot queue) and again when dequeued (if balance or monthly cap runs out while queued, the run fails with `insufficient_credits` or `monthly_cap_exceeded`). Bounds: at most **2,000** queued runs per tenant (`429 admission_queue_full`) and a **1-hour** maximum wait (`failed` with `admission_queue_timeout`). Stateless runs (`POST /v2/runs`) remain on the reject (`429`) path for now and return `400 invalid_request` if passed `admission: "queue"`.
+
   Returns `RunRecord`:
   ```json
   {
     "id": "run_...",
     "agentId": "agt_...",
     "status": "queued | running | input_required | completed | failed | cancelled",
+    "queuedAt": 1765190000000,
+    "queuePosition": 1,
     "text": "...",
     "output": null,
     "batchedInto": null,
@@ -810,8 +815,9 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   on the start and end times Browser Run records for it (idle included), Kitesurf on its connected spans only. An
   agent's `browser_close` joins that run's usage; a close outside a run (idle timeout, maximum lifetime, agent delete)
   is the agent's own settlement. Sessions persist across runs unless opened with `ephemeral: true`.
-- `GET /v2/agents/:idOrKey/runs/:runId`
-- `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }`
+- `GET /v2/agents/:idOrKey/runs/:runId` (while `status` is `"queued"` in the tenant admission queue, includes `queuedAt` and live 1-based `queuePosition`)
+- `POST /v2/agents/:idOrKey/runs/:runId/cancel`: cancels a queued (including admission-queued) or active run and returns its updated `RunRecord` (`409 run_changed` if already `completed` or `failed`)
+- `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }` (also removes cancelled queued runs from the tenant admission queue)
 - `GET /v2/agents/:idOrKey/events?after=0&runId=` (SSE when `Accept: text/event-stream`, JSON page otherwise)
 - `GET /v2/agents/:idOrKey/ws` (**Hibernatable WebSocket**; accepts `Authorization: Bearer ...` header OR `?token=<bearer>` query parameter for browser/standard `WebSocket` clients):
   - Streams live agent events (`{"type":"event","seq":...,"runId":...,"event":...}`).
@@ -874,7 +880,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   newest 100 messages and the last compaction summary.
 
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
-- `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent.
+- `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent. Stateless runs remain on the reject (`429 concurrency_limit_exceeded`) path when over the busy-agents limit (`admission: "queue"` returns `400 invalid_request`; use agent runs for queued fan-out).
 - `POST /v2/decisions`: `{ input, choices: ["billing", "technical", "spam"], instructions?, model? }` -> `{ choice, confidence, scores, costUsd }`.
   Also `{ state, questions }` and `{ items }` (structured; a batch settles as one charge whose `/v2/usage` `responses` is the number of items the model answered, an answer that then fails validation included). `model` is used exactly; without one it is
   `typesafe/jev-1.14` (canonical `openrouter/typesafe/jev-1.14`), on OpenRouter's System One API, billed OpenRouter's

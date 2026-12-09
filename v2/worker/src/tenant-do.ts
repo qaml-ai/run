@@ -21,6 +21,7 @@ import * as abuse from "./tenant/abuse.ts";
 import * as accountEmail from "./tenant/account-email.ts";
 import * as accountSessions from "./tenant/account-sessions.ts";
 import * as accounts from "./tenant/accounts.ts";
+import * as admissionQueue from "./tenant/admission-queue.ts";
 import * as agents from "./tenant/agents.ts";
 import * as channels from "./tenant/channels.ts";
 import * as cmaEndpoints from "./tenant/cma-webhooks.ts";
@@ -38,7 +39,7 @@ import * as swarms from "./tenant/swarms.ts";
 import * as voice from "./tenant/voice.ts";
 
 export { getTenantStub } from "./tenant-rpc.ts";
-export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type WebhookView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
+export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type WebhookView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
 export type { ReleaseSlotReportOpts, ReleaseSlotResult } from "./tenant/agents.ts";
 export { PENDING_COST_UNRESOLVED_ATTEMPTS } from "./tenant/ledger.ts";
 export { legacyGithubMissingEmail } from "./tenant/accounts.ts";
@@ -102,6 +103,7 @@ export class TenantDO extends DurableObject<Env> {
   private channelMutation: Promise<unknown> = Promise.resolve();
   /** Vault OAuth refreshes running in this object, one per credential (`compat/vault-oauth.ts`). */
   private readonly vaultOAuthInFlight = new Map<string, Promise<VaultOAuthTokenResult>>();
+  private mayHaveAdmissionQueue = true;
   private ensureSql(): void { return runtime.ensureSql(tenant(this)); }
   private recordFirstApiKeyRun(credential: "agent_token" | VerifiedApiKey): void { return accounts.recordFirstApiKeyRun(tenant(this), credential); }
   initTenant(input: Parameters<typeof accounts.initTenant>[1]): Promise<TenantProfile> { return accounts.initTenant(tenant(this), input); }
@@ -244,6 +246,18 @@ export class TenantDO extends DurableObject<Env> {
   renewSlot(runId: string, agentId: string, ttlMs = 600_000): Promise<{ expiresAt: number }> { return agents.renewSlot(tenant(this), runId, agentId, ttlMs); }
   releaseSlot(runId: string, reportOpts?: agents.ReleaseSlotReportOpts): Promise<agents.ReleaseSlotResult> {
     return agents.releaseSlot(tenant(this), runId, reportOpts);
+  }
+  acquireOrEnqueueRun(input: Parameters<typeof admissionQueue.acquireOrEnqueueRun>[1]): ReturnType<typeof admissionQueue.acquireOrEnqueueRun> {
+    return admissionQueue.acquireOrEnqueueRun(tenant(this), input);
+  }
+  getAdmissionQueuePosition(runId: string): ReturnType<typeof admissionQueue.getAdmissionQueuePosition> {
+    return admissionQueue.getAdmissionQueuePosition(tenant(this), runId);
+  }
+  setAdmissionQueueLimits(input: Parameters<typeof admissionQueue.setAdmissionQueueLimits>[1]): ReturnType<typeof admissionQueue.setAdmissionQueueLimits> {
+    return admissionQueue.setAdmissionQueueLimits(tenant(this), input);
+  }
+  drainAdmissionQueue(): Promise<void> {
+    return admissionQueue.drainAdmissionQueue(tenant(this));
   }
   acquireBrowserSessionLease(agentId: string, sessionId: string, ttlMs: number): Promise<{ ok: boolean; open: number; limit: number }> { return agents.acquireBrowserSessionLease(tenant(this), agentId, sessionId, ttlMs); }
   releaseBrowserSessionLease(agentId: string, sessionId: string): Promise<void> { return agents.releaseBrowserSessionLease(tenant(this), agentId, sessionId); }

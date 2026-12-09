@@ -4,6 +4,7 @@ import type { Tenant } from "./context.ts";
 import { ApiError } from "../types.ts";
 import { type BillingMode, type FirstApiRun, type OpsAuditEntry, type OpsRegisteredTenant, type OpsRollupCapture, type OpsRollupWindow, type OpsWindowStats, type TenantOpsSnapshot, type TenantProfile, extractAgentFeatureKeys, isScanLoginTenantId } from "./shared.ts";
 import { ensureConsoleAccountTables, firstApiRunSync, readProfileOrNull, requireProfile } from "./accounts.ts";
+import { claimAndScheduleAdmissionDrainSync, executeDrainPlan, hasPendingAdmissionQueueSync, type DrainPlan } from "./admission-queue.ts";
 import { pruneExpiredLeases } from "./agents.ts";
 import { pruneUsageLedger, readStarterCredit } from "./ledger.ts";
 import { ensureSql, neverInitialized } from "./runtime.ts";
@@ -820,6 +821,13 @@ export async function updateTenantLimits(t: Tenant, input: {
     event: "tenant_limits_updated", tenantId: profile.id, operator: input.audit?.actor ?? "system",
     changes: changes.map(([field, oldValue, newValue]) => ({ field, oldValue, newValue })),
   }));
+  if (nextConcurrency > profile.concurrencyLimit && hasPendingAdmissionQueueSync(t)) {
+    let drainPlan: DrainPlan | null = null;
+    t.ctx.storage.transactionSync(() => {
+      drainPlan = claimAndScheduleAdmissionDrainSync(t, Date.now());
+    });
+    if (drainPlan) t.ctx.waitUntil(executeDrainPlan(t, drainPlan));
+  }
   return requireProfile(t);
 }
 

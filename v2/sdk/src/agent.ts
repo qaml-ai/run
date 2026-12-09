@@ -118,7 +118,7 @@ export class AgentHandle {
     const wait = options?.wait ?? true;
     let rec = await this.transport.requestJson<RunRecord<TOutput>>(
       "POST", `${this.basePath}/runs`,
-      { prompt, files: options?.files, idempotencyKey: options?.idempotencyKey, whileRunning: options?.whileRunning, wait, outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, spendLimitUsd: options?.spendLimitUsd, actor: options?.actor, supersedeInputs: options?.supersedeInputs, ...(options?.browserCredentials ? { browserCredentials: options.browserCredentials } : {}), ...(options?.verify !== undefined ? { verify: options.verify } : {}) },
+      { prompt, files: options?.files, idempotencyKey: options?.idempotencyKey, whileRunning: options?.whileRunning, ...(options?.admission !== undefined ? { admission: options.admission } : {}), wait, outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, spendLimitUsd: options?.spendLimitUsd, actor: options?.actor, supersedeInputs: options?.supersedeInputs, ...(options?.browserCredentials ? { browserCredentials: options.browserCredentials } : {}), ...(options?.verify !== undefined ? { verify: options.verify } : {}) },
       { signal: options?.signal },
     );
     if (wait) {
@@ -140,7 +140,7 @@ export class AgentHandle {
   async submit<TOutput = unknown>(prompt: string, options?: Omit<RunOptions, "wait">): Promise<RunRecord<TOutput>> {
     await this.ensureToolSession();
     return this.transport.requestJson("POST", `${this.basePath}/runs`,
-      { prompt, files: options?.files, idempotencyKey: options?.idempotencyKey, whileRunning: options?.whileRunning, wait: false, outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, spendLimitUsd: options?.spendLimitUsd, actor: options?.actor, supersedeInputs: options?.supersedeInputs, ...(options?.browserCredentials ? { browserCredentials: options.browserCredentials } : {}), ...(options?.verify !== undefined ? { verify: options.verify } : {}) },
+      { prompt, files: options?.files, idempotencyKey: options?.idempotencyKey, whileRunning: options?.whileRunning, ...(options?.admission !== undefined ? { admission: options.admission } : {}), wait: false, outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, spendLimitUsd: options?.spendLimitUsd, actor: options?.actor, supersedeInputs: options?.supersedeInputs, ...(options?.browserCredentials ? { browserCredentials: options.browserCredentials } : {}), ...(options?.verify !== undefined ? { verify: options.verify } : {}) },
       { signal: options?.signal });
   }
 
@@ -245,6 +245,10 @@ export class AgentHandle {
 
   getRunByKey<TOutput = unknown>(idempotencyKey: string): Promise<RunRecord<TOutput>> {
     return this.transport.requestJson("GET", `${this.basePath}/runs/${encodeURIComponent(idempotencyKey)}?by=idempotency-key`);
+  }
+
+  cancelRun<TOutput = unknown>(runId: string): Promise<RunRecord<TOutput>> {
+    return this.transport.requestJson("POST", `${this.basePath}/runs/${encodeURIComponent(runId)}/cancel`);
   }
 
   abort(options?: { keepQueued?: boolean; supersedeInputs?: boolean }): Promise<{ aborted: boolean; [key: string]: unknown }> {

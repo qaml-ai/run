@@ -814,15 +814,19 @@ function launchWorkflowAttempt(
               "wf.agent() cannot be called from inside an active run on the same agent (would deadlock waiting for the current run). Run the workflow via POST /v2/agents/:id/workflows or delegate to a child agent instead.",
             );
           }
-          const run = await t.enqueueOrRunPi({
-            prompt,
-            wait: true,
-            ...(meta ? { idempotencyKey: `wfstep:${meta.idempotencyKey.slice(0, 32)}` } : {}),
-            outputSchema:
-              opts?.outputSchema && typeof opts.outputSchema === "object"
-                ? (opts.outputSchema as Record<string, unknown>)
-                : null,
-          });
+          const run = await t.enqueueOrRunPi(
+            {
+              prompt,
+              wait: true,
+              admission: "queue",
+              ...(meta ? { idempotencyKey: `wfstep:${meta.idempotencyKey.slice(0, 32)}` } : {}),
+              outputSchema:
+                opts?.outputSchema && typeof opts.outputSchema === "object"
+                  ? (opts.outputSchema as Record<string, unknown>)
+                  : null,
+            },
+            { waitForQueued: true },
+          );
           return {
             id: run.id,
             status: run.status,

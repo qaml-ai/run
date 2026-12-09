@@ -12,6 +12,7 @@ import { ApiError, CONSOLE_SESSION_KEY_NAME, SCAN_LOGIN_SESSION_KEY_NAME, accoun
 import { applyInfraCreditGrantSync, starterModelSettings, starterOnly } from "./ledger.ts";
 import { abuseControls } from "./abuse.ts";
 import { countBusyAgents } from "./agents.ts";
+import { countQueuedRuns } from "./admission-queue.ts";
 import { findSealedProviderRow, insertApiKey } from "./keys.ts";
 import { ensureColumns, ensureMemberMirror, ensureSql, neverInitialized } from "./runtime.ts";
 import { refuseTenantBindingPending, tenantBindingPending } from "./transfer-window.ts";
@@ -263,7 +264,7 @@ export async function getMe(t: Tenant): Promise<{
     name: string;
     balanceUsd: number;
     tier: string;
-    busyAgents: { active: number; limit: number };
+    busyAgents: { active: number; limit: number; queued: number };
   }> {
   const p = requireProfile(t);
   return {
@@ -276,6 +277,7 @@ export async function getMe(t: Tenant): Promise<{
     busyAgents: {
       active: countBusyAgents(t),
       limit: p.concurrencyLimit,
+      queued: countQueuedRuns(t),
     },
   };
 }

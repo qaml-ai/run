@@ -27,6 +27,10 @@ export interface AgentInternals {
   sqlReady: boolean;
   cachedConfig: AgentConfig | null;
   preRunHints: Map<string, StartRunHints & { refreshSlot?: boolean }>;
+  /** Runs currently awaiting `TenantDO.acquireOrEnqueueRun` in this isolate (skip in `recoverEnqueuingRuns`). */
+  readonly enqueuingRuns: Set<string>;
+  /** Exponential backoff state for `recoverEnqueuingRuns` on transient TenantDO errors (by runId). */
+  readonly enqueuingRetryState: Map<string, { attempts: number; nextRetryAt: number }>;
   activeRunId: string | null;
   firstRunReportSeq: number | null;
   runReportDrain: Promise<void> | null;
