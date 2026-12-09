@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -57,12 +57,13 @@ test("legacy webhook callers and email-only admin provisioning work through ingr
     dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false },
   });
   t.after(() => worker.dispose());
+  const workerUrl = await worker.url;
   const env = { ...CAMELAI_INGRESS, V2: { fetch: async (request: Request): Promise<Response> => {
     const response = await worker.fetch(request.url, {
       method: request.method,
       headers: Array.from(request.headers.entries()),
-      ...(request.body ? { body: await request.text() } : {}),
-    });
+      ...(request.body ? { body: request.body, duplex: "half" } : {}),
+    } as Parameters<typeof worker.fetch>[1]);
     return new Response(await response.arrayBuffer(), {
       status: response.status, headers: Array.from(response.headers.entries()),
     });
@@ -288,12 +289,64 @@ test("legacy webhook callers and email-only admin provisioning work through ingr
   });
 
   await t.test("oversized public channel webhook payloads are rejected with 413 before lookup or HMAC", async () => {
-    const huge = JSON.stringify({ text: "x".repeat(1024 * 1024 + 64) });
+    const hugeBytes = Buffer.from(JSON.stringify({ text: "x".repeat(1024 * 1024 + 64) }), "utf8");
+    // 1. Streaming (chunked, no Content-Length) body over 1 MiB through ingress + worker:
+    //    `env.V2.fetch` forwards the ReadableStream directly so workerd drains up to the 1 MiB cap
+    //    rather than cancelling a buffered 1 MiB Content-Length upload mid-write (which causes
+    //    intermittent Linux loopback TCP RST / UND_ERR_SOCKET in undici against local workerd).
     for (const path of [`/channels/webhook/${LEGACY_ID}`, `/v2/channels/${LEGACY_ID}/inbound`]) {
-      const res = await request(path, "POST", huge);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const chunk = 64 * 1024;
+          for (let off = 0; off < hugeBytes.length; off += chunk) {
+            controller.enqueue(hugeBytes.subarray(off, off + chunk));
+          }
+          controller.close();
+        },
+      });
+      const req = new Request(`https://run.camelai.com${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: stream,
+        duplex: "half",
+        signal: AbortSignal.timeout(20_000),
+      } as RequestInit);
+      const res = await ingress.fetch(req, env);
       assert.equal(res.status, 413, path);
       const body = (await res.json()) as { error: { code: string } };
       assert.equal(body.error.code, "payload_too_large");
+    }
+    // 2. Declared Content-Length > 1 MiB fast-reject: flush only the headers so workerd answers 413
+    //    immediately before reading any body bytes (and with 0 unread bytes in SO_RCVBUF, avoiding RST).
+    for (const path of [`/channels/webhook/${LEGACY_ID}`, `/v2/channels/${LEGACY_ID}/inbound`]) {
+      const { status, body } = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = httpRequest({
+          hostname: workerUrl.hostname,
+          port: workerUrl.port,
+          path,
+          method: "POST",
+          headers: {
+            Host: "run.camelai.com",
+            "Content-Type": "application/json",
+            "Content-Length": String(hugeBytes.length),
+            Connection: "close",
+          },
+        }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c) => chunks.push(Buffer.from(c)));
+          res.on("end", () => {
+            req.destroy();
+            resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") });
+          });
+        });
+        req.setTimeout(10_000, () => req.destroy(new Error(`timeout waiting for 413 on ${path}`)));
+        req.on("error", (err) => {
+          if ((err as NodeJS.ErrnoException).code !== "ECONNRESET") reject(err);
+        });
+        req.flushHeaders();
+      });
+      assert.equal(status, 413, `${path}: ${body}`);
+      assert.equal((JSON.parse(body) as { error: { code: string } }).error.code, "payload_too_large");
     }
   });
 
