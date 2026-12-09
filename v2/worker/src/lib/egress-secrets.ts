@@ -25,7 +25,8 @@
  * GitHub repository tokens (`kind: "github"`, the Claude Managed Agents facade's `github_repository` session resources,
  * compat/anthropic/github.ts) are bindings too: the placeholder is in `CMA_GITHUB_TOKEN_<resource>`, the clone's git
  * credential helper hands it to git, and the gateway puts the resource's current token in its place only on HTTPS
- * requests to github.com and api.github.com, in headers. git sends credentials as `Authorization: Basic
+ * requests to github.com and api.github.com, in the `Authorization` header only (GitHub reflects other headers, such
+ * as `X-GitHub-Api-Version`, in responses). git sends credentials as `Authorization: Basic
  * base64(user:password)`, so for these bindings (only) the gateway also substitutes inside a Basic value: it decodes
  * it, replaces the placeholder and encodes it again. Their key part is marked (`github:`), so code from before them,
  * which would drop the kind, never boots or confirms a VM with them.
@@ -231,10 +232,18 @@ function basicCredentials(value: string): { scheme: string; space: string; decod
   }
 }
 
-/** True when `value` holds `b`'s placeholder as it is, or (a `github` binding, an Authorization header) inside Basic. */
+/**
+ * True when `value` holds `b`'s placeholder as it is, or (a `github` binding) inside Basic. A `github` binding counts
+ * only in the `Authorization` header: git, gh, curl and GitHub SDKs authenticate with it, and GitHub reflects other
+ * headers back in the response (api.github.com echoes `X-GitHub-Api-Version` in its 400 body), which would hand the
+ * token to the sandbox. Elsewhere its placeholder goes out as it is.
+ */
 function headerHolds(name: string, value: string, b: EgressSecretBinding): boolean {
-  if (value.includes(b.placeholder)) return true;
-  return b.kind === "github" && name.toLowerCase() === "authorization" && (basicCredentials(value)?.decoded.includes(b.placeholder) ?? false);
+  if (b.kind === "github") {
+    if (name.toLowerCase() !== "authorization") return false;
+    return value.includes(b.placeholder) || (basicCredentials(value)?.decoded.includes(b.placeholder) ?? false);
+  }
+  return value.includes(b.placeholder);
 }
 
 /** `secret` as Basic credentials may carry it: latin1 only (a token outside it is refused, never mangled). */

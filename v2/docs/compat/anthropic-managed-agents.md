@@ -537,8 +537,9 @@ clones the repository into the session's workspace, as Managed Agents does. Impl
   in the session, the agent's config, the sandbox, events, the workspace or logs. The sandbox has a placeholder in
   `CMA_GITHUB_TOKEN_<resource id suffix>`; the clone's `.git/config` sets a credential helper for `github.com` that
   prints that variable (the variable's name, not its value, is in the file). The egress gateway puts the resource's
-  current token in place of the placeholder only on HTTPS requests to `github.com` and `api.github.com`, in headers,
-  including inside git's `Authorization: Basic` (decoded, replaced, encoded again; only for these bindings). Other
+  current token in place of the placeholder only on HTTPS requests to `github.com` and `api.github.com`, in the
+  `Authorization` header only, including inside git's `Authorization: Basic` (decoded, replaced, encoded again; only
+  for these bindings). Other headers (GitHub reflects some, such as `X-GitHub-Api-Version`, in responses), other
   hosts, plain HTTP and bodies get the placeholder as it is. `gh` and `curl` with `$CMA_GITHUB_TOKEN_…` work against
   `api.github.com` the same way. Without a token the clone asks for no credentials: a public repository clones, a
   private one is a `repository_authentication_error`, and `git push` fails (the gateway refuses it, 502, not sent).

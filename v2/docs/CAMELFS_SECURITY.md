@@ -180,8 +180,11 @@ The Claude facade's `github_repository` session resources (`worker/src/compat/an
 mechanism with one more kind of binding (`kind: "github"`). The token is sealed per resource (additional data tenant
 and resource id) in `cma.github_token`; the sandbox holds `CMA_GITHUB_TOKEN_<suffix>=camelrun_ph_…`, and the clone's
 `.git/config` holds a credential helper that prints that variable at the time git asks. The gateway substitutes the
-token only on HTTPS requests to exactly `github.com` and `api.github.com`, in headers only, and for these bindings
-also inside `Authorization: Basic` (git's form): it decodes the value, replaces the placeholder and encodes it again.
+token only on HTTPS requests to exactly `github.com` and `api.github.com`, in the `Authorization` header only (as it
+is, e.g. `token …`/`Bearer …`, and inside `Authorization: Basic`, git's form: decoded, replaced, encoded again). Any
+other header keeps the placeholder: GitHub reflects some request headers in its responses (api.github.com echoes an
+invalid `X-GitHub-Api-Version` in its 400 body), so substituting there would hand the token to the sandbox (fixed
+2026-12-09; before, every header was substituted).
 Vault credentials are never substituted inside an encoding. A deleted resource, or one without a token, fails a
 request that carries its placeholder (502, not sent). The `github:` mark in the VM's egress key keeps code from before
 it from booting or confirming such a VM. Residual: whoever controls the sandbox can use the token against GitHub (its
@@ -354,7 +357,7 @@ credential; `tests/camelfs-outbound-container.test.ts` runs the real image (Dock
 the placeholder, that an allowed host receives the secret and another host the placeholder (unrestricted and limited
 VMs), rotation, the archived 502, and that no secret is in the sandbox's environment or files.
 GitHub repository tokens: `tests/anthropic-github-repos.test.ts` covers the Basic substitution for `github.com` and
-`api.github.com` only, vault bindings never decoded, rotation and the 502 on a deleted or tokenless resource, and the
+`api.github.com` only, the `Authorization` header only (`X-GitHub-Api-Version` and other headers keep the placeholder), vault bindings never decoded, rotation and the 502 on a deleted or tokenless resource, and the
 seal's binding to tenant and resource; `tests/camelfs-outbound-container.test.ts` clones and pushes with git in the
 real image against a git-over-HTTPS server standing in for github.com (the server receives the token, the sandbox
 and the clone's files hold neither it nor the placeholder, rotation in the same VM, the deleted resource's push not
