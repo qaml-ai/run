@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -85,6 +86,23 @@ test("resolveOAuthAuthorizeIssuer preserves legacy v1 issuer (https://agents.cam
 });
 
 test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-end (R2-backed, zero DO changes)", async (t) => {
+  // The API Worker checks console GitHub sign-ins against GitHub itself (console OAuth proof, review R2). It runs in
+  // its own workerd process, out of reach of the in-process fetch mock below, so it gets a local fake GitHub API that
+  // answers for the same user as the mock.
+  const fakeGithub = createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.headers.authorization !== "Bearer ops-reauth-test-only") { res.statusCode = 401; res.end("{}"); return; }
+    if (req.url === "/user") { res.end(JSON.stringify({ id: 82374, login: "ops-reauth-operator", name: "Ops Operator" })); return; }
+    if (req.url?.startsWith("/user/emails")) {
+      res.end(JSON.stringify([{ email: "ops-reauth@camelai.com", primary: true, verified: true }]));
+      return;
+    }
+    res.statusCode = 404;
+    res.end("{}");
+  });
+  await new Promise<void>(resolve => fakeGithub.listen(0, "127.0.0.1", resolve));
+  t.after(() => { fakeGithub.closeAllConnections(); fakeGithub.close(); });
+  const fakeGithubUrl = `http://127.0.0.1:${(fakeGithub.address() as { port: number }).port}`;
   const dir = mkdtempSync(join(tmpdir(), "camelrun-oauth-mcp-"));
   const config = join(dir, "wrangler.json");
   writeFileSync(
@@ -102,6 +120,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
         CAMELFS_BACKEND: "cloudflare",
         ALLOW_MOCK_MODELS: "1",
         VOICE_PUBLIC_URL: ORIGIN,
+        GITHUB_API_URL: fakeGithubUrl,
       },
       r2_buckets: [
         { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },

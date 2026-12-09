@@ -119,6 +119,8 @@ export const API_ERROR_CODES = {
   concurrency_limit_exceeded: { status: 429, retryable: true },
   confirmation_required: { status: 400 },
   conflict: { status: 409 },
+  /** The API Worker lacks a client id/secret it needs to check console OAuth proof in required mode (console-oauth-proof.ts). */
+  console_oauth_unconfigured: { status: 503 },
   container_already_used: { status: 409 },
   container_auth_missing: { status: 503 },
   container_destroy_timeout: { status: 504, retryable: true },
@@ -314,6 +316,10 @@ export const API_ERROR_CODES = {
   proactive_limit: { status: 429 },
   proactive_unsupported: { status: 400 },
   provider_key_lookup_failed: { status: 503, retryable: true },
+  /** A console sign-in proof that does not verify, or names another identity (console-oauth-proof.ts, review R2). */
+  provider_proof_invalid: { status: 403 },
+  /** A console sign-in without provider proof while CONSOLE_OAUTH_PROOF=required. */
+  provider_proof_required: { status: 401 },
   provider_verification_unavailable: { status: 503, retryable: true },
   range_too_long: { status: 422 },
   rate_limited: { status: 429, retryable: true },
