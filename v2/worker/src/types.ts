@@ -866,6 +866,8 @@ export interface StoredMessageContent {
   toolName?: string;
   nestedCalls?: NestedToolCallRecord[];
   isError?: boolean;
+  stopReason?: string;
+  errorMessage?: string;
   meta?: Record<string, unknown>;
 }
 
