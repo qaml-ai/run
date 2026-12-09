@@ -17,7 +17,7 @@
  *   an opaque placeholder in `CMA_GITHUB_TOKEN_<resource>` (lib/egress-secrets.ts, `kind: "github"`); the clone's
  *   credential helper (in its `.git/config`, which names the variable, not the value) gives git that placeholder, and
  *   the egress gateway puts the current token in its place only on HTTPS requests to github.com and api.github.com,
- *   also inside `Authorization: Basic`. Anywhere else the placeholder goes out as it is.
+ *   in the `Authorization` header (also inside Basic; GitHub reflects other headers in responses). Anywhere else the placeholder goes out as it is.
  * - Rotation (`POST /v1/sessions/{id}/resources/{resource_id}` with `authorization_token`) re-seals the token; the
  *   gateway reads it on each request, so the next git request uses the new token, in the same VM.
  */
@@ -179,7 +179,7 @@ export async function storeGitHubToken(env: Env, tenant: TenantStub, tenantId: s
 
 /**
  * The gateway's view of `github` bindings (`EgressResolver`): the resource's token now, for github.com and
- * api.github.com in headers. A deleted resource, or one without a token, is not usable (the request is not sent).
+ * api.github.com in the Authorization header only. A deleted resource, or one without a token, is not usable (the request is not sent).
  */
 export async function resolveGitHubTokens(
   env: Env,

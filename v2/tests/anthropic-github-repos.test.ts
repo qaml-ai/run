@@ -1,7 +1,7 @@
 /**
  * Claude Managed Agents `github_repository` resources, without a Worker (compat/anthropic/github.ts and the egress
  * gateway's `github` bindings in lib/egress-secrets.ts): the token reaches only github.com and api.github.com, in
- * headers, also inside git's `Authorization: Basic`; it is read on every request (rotation), and a deleted resource or
+ * the Authorization header only, also inside git's `Authorization: Basic`; it is read on every request (rotation), and a deleted resource or
  * a missing token fails the request instead of sending it. The clone script never holds the token or the placeholder.
  */
 import assert from "node:assert/strict";
@@ -126,6 +126,27 @@ describe("github_repository resources: the egress gateway", () => {
     // `gh` and curl send it as a token or bearer header: replaced as it is.
     const gh = await gateway(tenant, new Request("https://api.github.com/user", { headers: { authorization: `token ${b.placeholder}` } }));
     assert.equal((gh as Request).headers.get("authorization"), `token ${TOKEN}`);
+    // Only the Authorization header: GitHub reflects others in responses (api.github.com echoes an invalid
+    // X-GitHub-Api-Version in its 400 body), which would put the token in the sandbox.
+    const reflected = await gateway(tenant, new Request("https://api.github.com/repos/octocat/Hello-World", {
+      headers: {
+        authorization: `token ${b.placeholder}`,
+        "x-github-api-version": b.placeholder,
+        "user-agent": `gh ${b.placeholder}`,
+        "x-custom": basic("x-access-token", b.placeholder),
+        cookie: `t=${b.placeholder}`,
+      },
+    }));
+    const rh = (reflected as Request).headers;
+    assert.equal(rh.get("authorization"), `token ${TOKEN}`);
+    assert.equal(rh.get("x-github-api-version"), b.placeholder);
+    assert.equal(rh.get("user-agent"), `gh ${b.placeholder}`);
+    assert.equal(decodeBasic(rh.get("x-custom")), `x-access-token:${b.placeholder}`, "not decoded outside Authorization either");
+    assert.equal(rh.get("cookie"), `t=${b.placeholder}`);
+    for (const [, v] of rh) assert.ok(!v.includes(TOKEN) || v === `token ${TOKEN}`, "the token is only in Authorization");
+    // Without Authorization, a request carrying the placeholder elsewhere is sent untouched (and its token never read).
+    const noAuth = await gateway(tenant, new Request("https://api.github.com/x", { headers: { "x-github-api-version": b.placeholder } }));
+    assert.equal((noAuth as Request).headers.get("x-github-api-version"), b.placeholder);
     // Any other host gets the placeholder, encoded as git sent it.
     for (const host of ["gitlab.com", "github.com.evil.test", "raw.githubusercontent.com", "evil.github.com"]) {
       const out = await gateway(tenant, new Request(`https://${host}/x`, { headers: { authorization: basic("x-access-token", b.placeholder) } }));
