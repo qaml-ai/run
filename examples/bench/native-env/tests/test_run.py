@@ -179,6 +179,9 @@ class TestBuildVersusRuntime(unittest.TestCase):
         self.assertTrue(out.startswith("{ id -u coq >/dev/null 2>&1 || useradd "))
         self.assertIn("&& echo 'coq ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers", out)
         self.assertIn("getent group dev", B.idempotent_users("groupadd dev"))
+        out = B.idempotent_users("useradd --system --uid 10001 --no-create-home verifier-runner")
+        self.assertEqual(out, "{ id -u verifier-runner >/dev/null 2>&1 || useradd --system --uid 10001 --no-create-home verifier-runner"
+                              " || useradd --system --no-create-home verifier-runner; }")
 
     def test_venv_on_base_python(self):
         self.assertEqual(B.venv_on("python3 -m venv /opt/biped-env", "3.12"), "uv venv --seed --python 3.12 /opt/biped-env")
@@ -259,6 +262,7 @@ class TestPlanTaskWithFakeTranslator(unittest.TestCase):
         boot = [s["command"] for s in plan.bootstrap]
         self.assertIn("mkdir -p /root/data && cp -a /workspace/.cr-sys/agent/root/data/p.yaml /root/data/p.yaml", boot)
         self.assertIn("{ id -u coq >/dev/null 2>&1 || useradd -m coq; }", boot)
+        self.assertEqual(plan.sandbox["layout"]["workdir"], "/app")
         self.assertIn("echo x >> /etc/bash.bashrc", boot)
         self.assertIn("cat /root/data/p.yaml", boot)   # reads what a runtime step put there
         self.assertIn(".cr-sys/agent/root/data/p.yaml", [p["path"] for p in plan.seeds])

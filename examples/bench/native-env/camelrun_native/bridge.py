@@ -408,7 +408,10 @@ def idempotent_users(cmd: str) -> str:
         tool, args = m.group(1), m.group(2).strip()
         name = _shell_words(args)[-1] if args else ""
         check = "getent group" if tool == "groupadd" else "id -u"
-        return f"{{ {check} {shlex.quote(name)} >/dev/null 2>&1 || {tool} {args}; }}"
+        # the other image's user may hold the same id (rs-archive-clone: agent and verifier-runner, both uid 10001)
+        anyid = re.sub(r"\s(?:--uid|-u|--gid|-g)[ =]\d+", "", " " + args).strip()
+        fallback = f" || {tool} {anyid}" if anyid != args else ""
+        return f"{{ {check} {shlex.quote(name)} >/dev/null 2>&1 || {tool} {args}{fallback}; }}"
     return re.sub(r"\b(useradd|groupadd|adduser)((?:\s+[^\s;&|]+)+?)(?=\s*(?:&&|\|\||;|\||$))", fix, cmd)
 
 
@@ -1064,6 +1067,13 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         setup.insert(0, {"command": unpack})
         plan.notes.append("sandbox.files over 768 KiB of base64: the COPY sources go as one gzip tar")
     packages = {k: x for k, x in {"system": system, "pip": pip, "npm": npm}.items() if x}
+    # Every command starts in the layout's workdir; a WORKDIR the build does not make (sglang-qwen-burst: /app/sglang,
+    # a `git clone` run after the build) does not exist yet when the first runtime step runs, so the shell starts in
+    # its task directory and the bridge's own commands `cd` to plan.workdir.
+    top = next((d for d in task_dirs if under(plan.workdir, [d])), None)
+    if top and plan.workdir != top and not any(under("/" + p["path"], [plan.workdir]) for p in plan.seeds):
+        layout = {**layout, "workdir": top}
+        plan.notes.append(f"WORKDIR {plan.workdir} is made at runtime: the shell starts in {top}")
     plan.sandbox = {"packages": packages, "setup": setup, "env": env, "files": files, "layout": layout, "instanceType": plan.instance}
     return plan
 
