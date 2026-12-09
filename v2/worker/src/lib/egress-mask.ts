@@ -22,6 +22,8 @@
  * later by a request with no substitution (a write, then a GET) is not masked.
  */
 
+import { DeadlineError, withTimeout } from "./reliable.ts";
+
 export const EGRESS_MASK_MARKER = "[camelrun_masked]";
 export const EGRESS_MASKED_HEADER = "X-Camelrun-Egress-Masked";
 /** Shorter forms are not masked. */
@@ -247,9 +249,10 @@ export async function maskEgressResponse(res: Response, masks: Iterable<string>)
         r = await read;
       } else {
         const left = deadline - Date.now();
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        r = left <= 0 ? "timeout" : await Promise.race([read, new Promise<"timeout">((res) => { timer = setTimeout(() => res("timeout"), left); })]);
-        if (timer !== undefined) clearTimeout(timer);
+        r = left <= 0 ? "timeout" : await withTimeout(read, left, "egress mask: first body bytes").catch((err: unknown) => {
+          if (err instanceof DeadlineError) return "timeout" as const;
+          throw err;
+        });
       }
       if (r === "timeout") {
         inFlight = read;

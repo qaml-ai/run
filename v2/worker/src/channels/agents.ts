@@ -113,11 +113,16 @@ export async function ensureChannelAgent(
 
   // The definition's native credentials, resolved as `PUT /v2/agents/:key` does (credentials/native.ts): re-applied
   // on every delivery like the rest of the definition, so a credential the definition drops leaves its agents too.
-  const state = existing ? await agentStub.getState().catch((err: unknown) => {
-    if (extractApiError(err)?.code === "agent_not_initialized") return null;
-    throw err;
-  }) : null;
-  const bindings = await definitionAgentBindings({ env, tenantId: channel.tenantId, tenant: tenantStub }, defCfg?.credentials, state, { network: policy.network, sandbox: policy.sandbox });
+  // A channel without a definition has none to apply, so it skips the agent's state read (and the default-model
+  // lookup that read makes) and leaves the agent's bindings as they are, as hosted MCP's `upsert_agent` does.
+  let bindings: Awaited<ReturnType<typeof definitionAgentBindings>>;
+  if (defEntry) {
+    const state = existing ? await agentStub.getState().catch((err: unknown) => {
+      if (extractApiError(err)?.code === "agent_not_initialized") return null;
+      throw err;
+    }) : null;
+    bindings = await definitionAgentBindings({ env, tenantId: channel.tenantId, tenant: tenantStub }, defCfg?.credentials, state, { network: policy.network, sandbox: policy.sandbox });
+  }
   let result: Awaited<ReturnType<typeof agentStub.initAgent>>;
   try {
     result = await agentStub.initAgent({
