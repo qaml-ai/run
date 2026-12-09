@@ -411,8 +411,9 @@ async function handleOpsAdminPassthrough(request: Request, env: OpsEnv, url: URL
   if (!target || !decoded || !OPS_ADMIN_PASSTHROUGH.test(target.pathname) || !OPS_ADMIN_PASSTHROUGH.test(decoded.pathname)) {
     return Response.json({ error: "invalid_path" }, { status: 400, headers });
   }
-  // `X-Internal-Ops-Door` marks the Access door: credential management (`ops-tenant-credentials.ts`) requires it, and
-  // neither the console-cookie `/ops/api/*` proxy, the ops MCP, nor non-Access admin-key calls set it.
+  // `X-Internal-Ops-Door: access` marks the Access door: credential management (`ops-tenant-credentials.ts`) requires a
+  // door mark. The console-cookie `/ops/api/*` proxy and non-Access admin-key calls never set one; the ops MCP sets its
+  // own (`mcp`) only on its credential tools, for a signed-in operator allowed to mutate (never a bare admin-key caller).
   const forwardHeaders = new Headers({
     "X-Admin-Key": env.ADMIN_SECRET,
     "X-Ops-Viewer": viewer,
@@ -549,6 +550,7 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
         return await env.OPS_MCP.opsMcp(request, {
           viewer: auth.viewer,
           canMutate: auth.method === "admin_key" || auth.method === "oauth" || isSameOriginMutation(request, url),
+          verifiedOperator: auth.method !== "admin_key",
           adminKey: env.ADMIN_SECRET,
         });
       } catch {

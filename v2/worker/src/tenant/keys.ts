@@ -641,19 +641,6 @@ function isOpsRevocable(r: { name: string; account_id: string | null }): boolean
   return r.account_id === null && !isConsoleSignInKeyName(r.name);
 }
 
-/** Stores a key the API Worker minted for an operator (`mintTenantApiKey`); the token itself never reaches the DO. */
-export function opsCreateApiKey(t: Tenant, input: { id: string; name: string; prefix: string; keyHash: string }, actor: string, reason: string): ApiKeyView {
-  requireProfile(t);
-  const key = t.ctx.storage.transactionSync(() => {
-    const created = insertApiKey(t, { ...input, scopes: ["*"] });
-    recordOpsAuditSync(t, [{ action: "key_minted", field: input.id, oldValue: null, newValue: { name: input.name, scopes: ["*"] } }],
-      actor, reason, created.createdAt);
-    return created;
-  });
-  t.lastKeyTouchAt.set(input.id, key.createdAt);
-  return key;
-}
-
 /** Revokes one plain API key. `not_found` when it doesn't exist, `not_revocable` for a console or team-member key. */
 export function opsRevokeApiKey(t: Tenant, id: string, actor: string, reason: string): "revoked" | "not_found" | "not_revocable" {
   requireProfile(t);

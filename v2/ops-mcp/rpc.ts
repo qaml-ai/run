@@ -14,6 +14,11 @@ export interface OpsMcpContext {
   viewer: string;
   /** Whether mutation tools may run (admin key, OAuth, or a same-origin browser request with the console header). */
   canMutate: boolean;
+  /**
+   * Whether the operator identity was verified by a sign-in (OAuth, Cloudflare Access or a console session) rather than
+   * named by an `X-Admin-Key` caller. Credit and credential tools need it, so their audit rows name a real operator.
+   */
+  verifiedOperator: boolean;
   /** The ingress's `ADMIN_SECRET`, forwarded to the API Worker as `X-Admin-Key`. */
   adminKey: string;
 }

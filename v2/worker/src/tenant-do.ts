@@ -229,7 +229,6 @@ export class TenantDO extends DurableObject<Env> {
   opsListProviderKeys(actor: string, reason: string) { return keys.opsListProviderKeys(tenant(this), actor, reason); }
   opsDeleteProviderKey(provider: string, scope: string | null, actor: string, reason: string) { return keys.opsDeleteProviderKey(tenant(this), provider, scope, actor, reason); }
   opsListApiKeys(actor: string, reason: string) { return keys.opsListApiKeys(tenant(this), actor, reason); }
-  opsCreateApiKey(input: { id: string; name: string; prefix: string; keyHash: string }, actor: string, reason: string) { return keys.opsCreateApiKey(tenant(this), input, actor, reason); }
   opsRevokeApiKey(id: string, actor: string, reason: string) { return keys.opsRevokeApiKey(tenant(this), id, actor, reason); }
   getBillingPage(input: { limit: number; cursor?: string }) { return ledger.getBillingPage(tenant(this), input); }
   getBillingControls() { return ledger.getBillingControls(tenant(this)); }
