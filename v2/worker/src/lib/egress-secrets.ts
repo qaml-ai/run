@@ -29,7 +29,9 @@
  * as `X-GitHub-Api-Version`, in responses). git sends credentials as `Authorization: Basic
  * base64(user:password)`, so for these bindings (only) the gateway also substitutes inside a Basic value: it decodes
  * it, replaces the placeholder and encodes it again. Their key part is marked (`github:`), so code from before them,
- * which would drop the kind, never boots or confirms a VM with them.
+ * which would drop the kind, never boots or confirms a VM with them. One of them (`ghEnv`: the session's first
+ * repository with a token) also has its placeholder in `GH_TOKEN` and `GITHUB_TOKEN`, so `gh` (which sends
+ * `Authorization: token …`) and curl work against api.github.com; a vault credential named either keeps its name.
  */
 import { ApiError } from "../types.ts";
 import { hostMatches, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
@@ -59,7 +61,16 @@ export interface EgressSecretBinding {
    * github.com and api.github.com, also inside `Authorization: Basic`. Absent: a vault `environment_variable` credential.
    */
   kind?: "github";
+  /**
+   * A `github` binding only, at most one per agent: its placeholder is also in `GH_TOKEN` and `GITHUB_TOKEN` (so `gh`,
+   * curl and SDKs authenticate to api.github.com), unless another binding has one of those names (a vault credential
+   * wins) or the sandbox env sets it.
+   */
+  ghEnv?: true;
 }
+
+/** The variables a `ghEnv` binding's placeholder also goes in. */
+export const GITHUB_TOKEN_ALIAS_NAMES: readonly string[] = ["GH_TOKEN", "GITHUB_TOKEN"];
 
 /** The variable of a `github` binding: `CMA_GITHUB_TOKEN_` and the resource id's suffix. */
 export const GITHUB_TOKEN_ENV_PREFIX = "CMA_GITHUB_TOKEN_";
@@ -133,6 +144,7 @@ export function normalizeEgressSecrets(raw: unknown, field = "egressSecrets"): E
   const names = new Set<string>();
   const placeholders = new Set<string>();
   const out: EgressSecretBinding[] = [];
+  let ghEnv = false;
   for (const b of raw as Array<Record<string, unknown>>) {
     if (!b || typeof b !== "object") throw new ApiError(400, "invalid_request", `\`${field}\` entries must be objects`);
     if (b.kind !== undefined && b.kind !== "github") throw new ApiError(400, "invalid_request", `\`${field}\` kind must be github or absent`);
@@ -142,7 +154,13 @@ export function normalizeEgressSecrets(raw: unknown, field = "egressSecrets"): E
       if (b.facade !== "cma" || typeof b.credentialId !== "string" || !GITHUB_BINDING_ID_RE.test(b.credentialId)) {
         throw new ApiError(400, "invalid_request", `\`${field}\` github bindings are the cma facade's session resources`);
       }
+      if (b.ghEnv !== undefined && b.ghEnv !== true) throw new ApiError(400, "invalid_request", `\`${field}\` ghEnv must be true or absent`);
+      if (b.ghEnv === true) {
+        if (ghEnv) throw new ApiError(400, "invalid_request", `\`${field}\` has more than one ghEnv binding`);
+        ghEnv = true;
+      }
     } else {
+      if (b.ghEnv !== undefined) throw new ApiError(400, "invalid_request", `\`${field}\` ghEnv is for github bindings only`);
       const problem = secretNameProblem(b.name);
       if (problem) throw new ApiError(400, "invalid_request", `\`${field}\` name ${problem}`);
     }
@@ -156,7 +174,7 @@ export function normalizeEgressSecrets(raw: unknown, field = "egressSecrets"): E
     if (placeholders.has(b.placeholder)) throw new ApiError(400, "invalid_request", `\`${field}\` repeats a placeholder`);
     names.add(name);
     placeholders.add(b.placeholder);
-    out.push({ name, placeholder: b.placeholder, facade: b.facade, credentialId: b.credentialId, ...(github ? { kind: "github" as const } : {}) });
+    out.push({ name, placeholder: b.placeholder, facade: b.facade, credentialId: b.credentialId, ...(github ? { kind: "github" as const } : {}), ...(github && b.ghEnv === true ? { ghEnv: true as const } : {}) });
   }
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -167,7 +185,7 @@ export function normalizeEgressSecrets(raw: unknown, field = "egressSecrets"): E
  */
 export function egressSecretsKey(bindings: readonly EgressSecretBinding[] | null | undefined): string {
   if (!bindings?.length) return "";
-  return `secrets:${[...bindings].map((b) => `${b.kind === "github" ? "github:" : ""}${b.name}=${b.placeholder}`).sort().join(",")}`;
+  return `secrets:${[...bindings].map((b) => `${b.kind === "github" ? (b.ghEnv ? "github+gh:" : "github:") : ""}${b.name}=${b.placeholder}`).sort().join(",")}`;
 }
 
 /**
@@ -187,6 +205,17 @@ export function egressKeyWithSecrets(egressKey: string, bindings: readonly Egres
 /** The sandbox environment of the bindings: each variable holds its placeholder. */
 export function egressSecretsShellEnv(bindings: readonly EgressSecretBinding[] | null | undefined): Record<string, string> {
   return Object.fromEntries((bindings ?? []).map((b) => [b.name, b.placeholder]));
+}
+
+/**
+ * `GH_TOKEN` and `GITHUB_TOKEN` holding the `ghEnv` binding's placeholder, without a name another binding has (a vault
+ * credential of that name wins). Below the sandbox env in precedence (`{...this, ...env, ...egressSecretsShellEnv}`).
+ */
+export function githubTokenAliasEnv(bindings: readonly EgressSecretBinding[] | null | undefined): Record<string, string> {
+  const gh = (bindings ?? []).find((b) => b.kind === "github" && b.ghEnv);
+  if (!gh) return {};
+  const bound = new Set((bindings ?? []).map((b) => b.name));
+  return Object.fromEntries(GITHUB_TOKEN_ALIAS_NAMES.filter((n) => !bound.has(n)).map((n) => [n, gh.placeholder]));
 }
 
 /** True when the credential lets its secret go to `host` (exact names, IPv4 addresses, `*.` for subdomains). */

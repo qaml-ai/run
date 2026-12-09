@@ -5,12 +5,19 @@
  * a missing token fails the request instead of sending it. The clone script never holds the token or the placeholder.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   classifyCloneFailure,
   cloneErrorObject,
   cloneScript,
+  DEFAULT_COMMIT_EMAIL,
+  DEFAULT_COMMIT_NAME,
   githubBinding,
+  githubNote,
   githubEnvName,
   githubUnreachable,
   parseGitHubResource,
@@ -21,6 +28,8 @@ import {
 import { resolveEgressCredentials } from "../worker/src/compat/vaults.ts";
 import {
   egressSecretsKey,
+  egressSecretsShellEnv,
+  githubTokenAliasEnv,
   normalizeEgressSecrets,
   secretNameProblem,
   substituteEgressSecrets,
@@ -103,6 +112,27 @@ describe("github_repository resources: bindings", () => {
     assert.throws(() => normalizeEgressSecrets([{ ...b, name: "GITHUB_TOKEN" }]), /github name/);
     assert.throws(() => normalizeEgressSecrets([{ ...b, kind: "gitlab" }]), /kind/);
   });
+
+  it("put the ghEnv repository's placeholder in GH_TOKEN and GITHUB_TOKEN; a vault credential of either name wins", () => {
+    const gh = githubBinding("sesrsc_01First", true);
+    const other = githubBinding("sesrsc_01Second");
+    assert.equal(gh.ghEnv, true);
+    assert.equal(other.ghEnv, undefined);
+    assert.deepEqual(normalizeEgressSecrets([other, gh]), [gh, other]);
+    // Marked in the VM key, so code that drops the flag never confirms a VM without GH_TOKEN.
+    const { ghEnv: _g, ...dropped } = gh;
+    assert.notEqual(egressSecretsKey([dropped]), egressSecretsKey([gh]));
+    assert.throws(() => normalizeEgressSecrets([gh, { ...other, ghEnv: true }]), /more than one ghEnv/);
+    const vault: EgressSecretBinding = { name: "GH_TOKEN", placeholder: githubBinding("sesrsc_01v").placeholder, facade: "cma", credentialId: "vcrd_gh" };
+    assert.throws(() => normalizeEgressSecrets([{ ...vault, ghEnv: true }]), /github bindings only/);
+
+    assert.deepEqual(githubTokenAliasEnv([gh, other]), { GH_TOKEN: gh.placeholder, GITHUB_TOKEN: gh.placeholder });
+    assert.deepEqual(githubTokenAliasEnv([dropped, other]), {}, "no ghEnv binding (no repository has a token): no alias");
+    // A vault credential named GH_TOKEN keeps its own placeholder; GITHUB_TOKEN still gets the repository's.
+    const shell = { ...githubTokenAliasEnv([gh, vault]), ...egressSecretsShellEnv([gh, vault]) };
+    assert.equal(shell.GH_TOKEN, vault.placeholder);
+    assert.equal(shell.GITHUB_TOKEN, gh.placeholder);
+  });
 });
 
 describe("github_repository resources: the egress gateway", () => {
@@ -147,6 +177,17 @@ describe("github_repository resources: the egress gateway", () => {
     // Without Authorization, a request carrying the placeholder elsewhere is sent untouched (and its token never read).
     const noAuth = await gateway(tenant, new Request("https://api.github.com/x", { headers: { "x-github-api-version": b.placeholder } }));
     assert.equal((noAuth as Request).headers.get("x-github-api-version"), b.placeholder);
+    // `gh pr create` with GH_TOKEN: POST /repos/{owner}/{repo}/pulls with `Authorization: token …` (Bearer for curl).
+    for (const authorization of [`token ${b.placeholder}`, `Bearer ${b.placeholder}`]) {
+      const pr = await gateway(tenant, new Request("https://api.github.com/repos/org/repo/pulls", {
+        method: "POST",
+        headers: { authorization, "content-type": "application/json" },
+        body: JSON.stringify({ title: "fix", head: "fix", base: "main" }),
+      }));
+      assert.equal((pr as Request).headers.get("authorization"), authorization.replace(b.placeholder, TOKEN));
+      const elsewhere = await gateway(tenant, new Request("https://uploads.github.com/x", { method: "POST", headers: { authorization } }));
+      assert.equal((elsewhere as Request).headers.get("authorization"), authorization, "only github.com and api.github.com");
+    }
     // Any other host gets the placeholder, encoded as git sent it.
     for (const host of ["gitlab.com", "github.com.evil.test", "raw.githubusercontent.com", "evil.github.com"]) {
       const out = await gateway(tenant, new Request(`https://${host}/x`, { headers: { authorization: basic("x-access-token", b.placeholder) } }));
@@ -221,6 +262,35 @@ describe("github_repository resources: the clone", () => {
     assert.match(cloneScript({ ...mount, checkout: { type: "branch", name: "dev" } }), /--branch 'dev'/);
     assert.match(cloneScript({ ...mount, checkout: { type: "commit", sha: "abc1234" } }), /checkout --quiet 'abc1234'/);
     assert.match(cloneScript({ ...mount, mountPath: "/workspace/it's" }), /dest='\/workspace\/it'\\''s'/);
+  });
+
+  it("gives the clone a default commit identity only when none is set, so a plain git commit works", () => {
+    const identity = cloneScript(mount).split("\n").filter((l) => /^git config user\./.test(l)).join("\n");
+    assert.match(identity, /user\.name/);
+    assert.match(identity, /user\.email/);
+    const dir = mkdtempSync(join(tmpdir(), "gh-identity-"));
+    const gitEnv: NodeJS.ProcessEnv = { ...process.env, HOME: dir, GIT_CONFIG_GLOBAL: join(dir, "none"), GIT_CONFIG_NOSYSTEM: "1" };
+    for (const k of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"]) delete gitEnv[k];
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, env: gitEnv, encoding: "utf8" }).trim();
+    try {
+      for (const [name, preset] of [["fresh", null], ["preset", "Jane Dev"]] as const) {
+        const repo = join(dir, name);
+        execFileSync("git", ["init", "-q", repo], { env: gitEnv });
+        if (preset) git(repo, "config", "--local", "user.name", preset);
+        execFileSync("bash", ["-ec", identity], { cwd: repo, env: gitEnv });
+        assert.equal(git(repo, "config", "user.name"), preset ?? DEFAULT_COMMIT_NAME);
+        assert.equal(git(repo, "config", "user.email"), DEFAULT_COMMIT_EMAIL);
+        git(repo, "commit", "-q", "--allow-empty", "-m", "plain commit");
+        assert.equal(git(repo, "log", "-1", "--format=%an <%ae>"), `${preset ?? DEFAULT_COMMIT_NAME} <${DEFAULT_COMMIT_EMAIL}>`);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("tells the agent gh works only when a repository has a token", () => {
+    assert.match(githubNote([mount]), /gh pr create/);
+    assert.doesNotMatch(githubNote([{ ...mount, hasToken: false }]), /gh pr create/);
   });
 
   it("names a failed clone with Managed Agents' repository error types", () => {

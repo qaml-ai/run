@@ -62,7 +62,7 @@ describe("Managed Agents github_repository resources with the official Anthropic
 
   const native = async (sessionId: string) => {
     const text = await (await fetch(`${workerUrl}/v2/agents/cma_${sessionId}`, { headers: { authorization: `Bearer ${tenantKey}` } })).text();
-    return { text, body: JSON.parse(text) as { instructions?: string; egressSecrets?: Array<{ name: string; placeholder: string; facade: string; credentialId: string; kind?: string }> } };
+    return { text, body: JSON.parse(text) as { instructions?: string; egressSecrets?: Array<{ name: string; placeholder: string; facade: string; credentialId: string; kind?: string; ghEnv?: boolean }> } };
   };
 
   before(async () => {
@@ -196,6 +196,9 @@ describe("Managed Agents github_repository resources with the official Anthropic
       assert.equal(b.name, `CMA_GITHUB_TOKEN_${b.credentialId.slice("sesrsc_".length)}`);
       assert.match(b.placeholder, /^camelrun_ph_[A-Za-z0-9_-]{43}$/);
     }
+    // The first repository with a token (app; lib has none) also fills GH_TOKEN/GITHUB_TOKEN, so gh works.
+    assert.deepEqual(bindings.filter((b) => b.ghEnv).map((b) => b.credentialId), [app!.id]);
+    assert.match(n.body.instructions ?? "", /gh pr create/);
     assert.match(n.body.instructions ?? "", /https:\/\/github\.com\/org\/app at \/workspace\/app \(branch main\)/);
 
     // A turn: the clone cannot run here (no sandbox), which is a session.error with the vendor's repository error

@@ -510,7 +510,8 @@ can be mounted into another session or used as an image `file` source. Deleting 
 
 `{ type: "github_repository", url, authorization_token?, mount_path?, checkout? }` in `POST /v1/sessions` `resources`
 clones the repository into the session's workspace, as Managed Agents does. Implementation:
-`worker/src/compat/anthropic/github.ts`.
+`worker/src/compat/anthropic/github.ts`. Quickstart: [a coding agent with a GitHub
+repository](../../../docs/guides/coding-agent-github.md).
 
 - **Input.** As the vendor documents it: `url` is `https://github.com/<owner>/<repo>` without `.git` (SSH and other
   forms are a 400 `invalid_request_error`); `authorization_token` 1-4096 characters (visible ASCII); `mount_path` a
@@ -540,9 +541,19 @@ clones the repository into the session's workspace, as Managed Agents does. Impl
   current token in place of the placeholder only on HTTPS requests to `github.com` and `api.github.com`, in the
   `Authorization` header only, including inside git's `Authorization: Basic` (decoded, replaced, encoded again; only
   for these bindings). Other headers (GitHub reflects some, such as `X-GitHub-Api-Version`, in responses), other
-  hosts, plain HTTP and bodies get the placeholder as it is. `gh` and `curl` with `$CMA_GITHUB_TOKEN_…` work against
-  `api.github.com` the same way. Without a token the clone asks for no credentials: a public repository clones, a
-  private one is a `repository_authentication_error`, and `git push` fails (the gateway refuses it, 502, not sent).
+  hosts, plain HTTP and bodies get the placeholder as it is. Without a token the clone asks for no credentials: a
+  public repository clones, a private one is a `repository_authentication_error`, and `git push` fails (the gateway
+  refuses it, 502, not sent).
+- **`gh` and the GitHub API.** The first repository in `resources` with an `authorization_token` also has its
+  placeholder in `GH_TOKEN` and `GITHUB_TOKEN`, so `gh pr create` (which sends `Authorization: token …`), curl
+  (`Authorization: Bearer $GITHUB_TOKEN`) and GitHub SDKs reach `api.github.com` with the token, as `gh` just works at
+  Anthropic. For another repository use `$CMA_GITHUB_TOKEN_<resource id suffix>`. A vault `environment_variable`
+  credential named `GH_TOKEN` or `GITHUB_TOKEN` keeps that name (it wins; the other name still gets the repository's
+  placeholder). The choice is made at session create: a token given later by rotation does not move it, and deleting
+  that resource makes `gh` requests fail (502) instead of falling back to another repository's token.
+- **Commit identity.** Each clone gets `user.name "camelRun Agent"` and
+  `user.email agent@users.noreply.run.camelai.com` in its own `.git/config`, only when no identity is configured, so a
+  plain `git commit` works. `git config user.name/user.email` (or `-c`) overrides it.
 - **Rotation.** `POST /v1/sessions/:id/resources/:resource_id` with `{ authorization_token }` (the only field; another
   is `Failed to parse request body: unknown field`) re-seals the token and answers the resource with a new
   `updated_at`. The gateway reads the token on every request, so the next git request uses the new one, in the same
@@ -553,7 +564,8 @@ clones the repository into the session's workspace, as Managed Agents does. Impl
   its tokens; deleting it deletes them too.
 - **Not done.** Skills in the repository's `.claude/skills` are not loaded (camelRun skills are attached to the agent),
   and clones are not cached across sessions.
-- **Rollout.** The bindings are a marked part of the VM's egress key (`github:`), so an agent, lineage or container
+- **Rollout.** The bindings are a marked part of the VM's egress key (`github:`, `github+gh:` for the one in
+  `GH_TOKEN`), so an agent, lineage or container
   object on code from before them is `503 sandbox_policy_unconfirmed` at session create or refuses the VM; a session
   agent from before `runWorkspaceSetup` makes the turn a 503 (`overloaded_error`, nothing sent), never a turn without
   its repositories.

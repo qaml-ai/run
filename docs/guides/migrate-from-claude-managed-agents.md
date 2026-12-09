@@ -52,6 +52,8 @@ key.
 - Sessions: create (from an agent id, a pinned version, or `agent_with_overrides`), `initial_events`, `budget`,
   `metadata`, `title`; retrieve, list, update, archive, delete.
 - Sessions with file `resources` (mounted at `/workspace/mnt/session/uploads/…`), added and removed later too.
+- Sessions with `github_repository` resources: cloned into the workspace, with `git push` and `gh pr create` working
+  while the token stays out of the sandbox. See the [coding agent quickstart](coding-agent-github.md).
 - The Files API: upload, list (`scope_id`, `ids[]`), retrieve, delete. Uploaded files are not downloadable, as at
   Anthropic.
 - Events: `user.message` (text and images: base64, URL or a file id), `user.interrupt`, `user.custom_tool_result` (text and base64 images),

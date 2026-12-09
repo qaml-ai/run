@@ -3172,9 +3172,11 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     if (githubInputs.length > 0) {
       const bindings: EgressSecretBinding[] = [];
       const unreachable = github.githubUnreachable(network);
-      for (const g of githubInputs) {
+      // The first repository with a token also fills GH_TOKEN and GITHUB_TOKEN (gh, curl), unless a vault credential has the name.
+      const ghEnvIndex = githubInputs.findIndex((g) => g.token !== null);
+      for (const [i, g] of githubInputs.entries()) {
         const rid = newId("sesrsc");
-        const binding = github.githubBinding(rid);
+        const binding = github.githubBinding(rid, i === ghEnvIndex);
         bindings.push(binding);
         repoResources.push({
           resource: github.githubResourceObject(rid, g, now),
