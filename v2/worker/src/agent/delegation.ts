@@ -149,12 +149,17 @@ export async function deliverChildRunSettled(t: Agent, msg: {
     .toArray();
   if (owned.length === 0) return "rejected";
   if (!Number.isInteger(msg.parentTaskId) || msg.parentTaskId < 0) return "rejected";
-  const result = await t.ensurePiEngine().deliverSignal(msg.parentTaskId, ChildRunSettled, msg.runId, {
+  const payload = {
     runId: msg.runId,
     childAgentId: msg.childAgentId,
     status: msg.status,
     at: Date.now(),
-  });
+  };
+  const result =
+    msg.parentTaskId === 0
+      // Standalone workflow tool call (`executeRegisteredTool`, taskId = 0): no pi task exists, so wake the in-DO waiter.
+      ? t.ensurePiEngine().deliverStandaloneSignal(ChildRunSettled.name, msg.runId, payload)
+      : await t.ensurePiEngine().deliverSignal(msg.parentTaskId, ChildRunSettled, msg.runId, payload);
   const sessionId = cmaSessionIdOfKey(cfg.key);
   if (sessionId && result === "delivered" && isParentWaitSettled(msg.status)) {
     // A coordinator told its child's run settled: the child thread is idle (Managed Agents `session.thread_idled`).

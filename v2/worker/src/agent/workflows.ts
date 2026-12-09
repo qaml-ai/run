@@ -224,7 +224,7 @@ export async function executeWorkflowInternal(t: Agent, body: RunWorkflowBody, i
       },
       runBashStep: (cmd, opts) => engine.executeBashStep(cmd, opts),
       runCommitStep: (msg) => engine.executeCommitStep(msg),
-      runToolStep: (name, args) => engine.executeRegisteredTool(name, args, randomId("wftool", 6), insideActiveRun),
+      runToolStep: (name, args, signal) => engine.executeRegisteredTool(name, args, randomId("wftool", 6), insideActiveRun, signal),
     },
     {
       env: t.env,

@@ -21,6 +21,11 @@ export type Engine = Omit<PiAgentEngine, never> & EngineInternals;
 /** A module function `(t, ...args) => R` as the method `(...args) => R` the class delegates to it. */
 type Method<F> = F extends (t: Engine, ...args: infer A) => infer R ? (...args: A) => R : never;
 
+export interface StandaloneSignalSlot {
+  value?: unknown;
+  waiters: Set<(value: unknown) => void>;
+}
+
 export interface EngineInternals {
   readonly harness: PiHarnessHost;
   readonly host: PiAgentHost;
@@ -29,6 +34,8 @@ export interface EngineInternals {
   currentModelId: string;
   currentModels: Awaited<ReturnType<typeof buildPiModels>> | null;
   readonly standaloneTool: AsyncLocalStorage<boolean>;
+  /** Standalone workflow tool signal waiters/buffer (`executeRegisteredTool`, taskId = 0), keyed by `signal\0key`. */
+  readonly standaloneSignals: Map<string, StandaloneSignalSlot>;
   activeTracker: ActiveRunTracker | null;
   /** Compaction tasks whose bounded summary failed and declined (`onCompactionFailed`), read by idle and manual compaction. */
   readonly failedCompactions: Map<number, { reason: string; message: string }>;

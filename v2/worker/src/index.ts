@@ -40,7 +40,7 @@ import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeE
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
+import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { AGENT_DEFAULT_STORE_PREFIX } from "./memory-stores.ts";
 import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHistoryStoreIfPresent, historyErrorToApiError } from "./history-stores.ts";
@@ -856,6 +856,7 @@ app.put("/v2/definitions/:slug", tenantRoute("*", { allowAdmin: true }, async (c
   normalizeField("webTools", normalizeWebTools);
   normalizeField("compactOnIdle", normalizeCompactOnIdleConfig);
   normalizeField("verify", normalizeRunVerify);
+  normalizeField("delegate", normalizeDelegateConfig);
   const tenant = getTenantStub(c.env, auth.tenantId);
   const restored = await restoreDefinitionForWrite(tenant, slug, config, c.req.query("secretsFrom"));
   const saved = createOnly
@@ -1439,6 +1440,9 @@ export async function upsertKeyedAgent(
   if (input.delegateRoster !== undefined) {
     input.delegateRoster = normalizeDelegateRoster(input.delegateRoster);
   }
+  if (input.delegate !== undefined) {
+    input.delegate = normalizeDelegateConfig(input.delegate);
+  }
   if (input.verify !== undefined) {
     input.verify = normalizeRunVerify(input.verify);
   }
@@ -1679,6 +1683,14 @@ export async function upsertKeyedAgent(
               ? normalizeSearchConfig(defCfg.search)
               : undefined,
         ...(input.delegateRoster !== undefined ? { delegateRoster: input.delegateRoster } : {}),
+        ...((input.delegate !== undefined ? input.delegate : defCfg?.delegate) !== undefined
+          ? {
+              delegate:
+                input.delegate !== undefined
+                  ? input.delegate
+                  : normalizeDelegateConfig(defCfg?.delegate),
+            }
+          : {}),
         ...(resolvedVerify !== undefined ? { verify: resolvedVerify } : {}),
         ...(opts.egressSecrets !== undefined ? { egressSecrets: opts.egressSecrets } : {}),
       },
