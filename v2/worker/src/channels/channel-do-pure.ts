@@ -105,6 +105,16 @@ export function mayBecomeQuiet(text: string): boolean {
   return QUIET_REPLY.startsWith(start) || start.trimEnd() === QUIET_REPLY;
 }
 
+function matchesType(value: unknown, type: string): boolean {
+  switch (type) {
+    case "integer": return Number.isInteger(value);
+    case "number": return typeof value === "number" && Number.isFinite(value);
+    case "array": return Array.isArray(value);
+    case "object": return typeof value === "object" && value !== null && !Array.isArray(value);
+    default: return typeof value === type;
+  }
+}
+
 /**
  * Validate `settings` against an adapter's declared schema: known keys only, enum values from the enum, `null` resets
  * a key to its default. Merged over `current` (a PATCH changes only the keys it names).
@@ -115,9 +125,11 @@ export function normalizeDeclaredSettings(
   input: Record<string, unknown> | undefined,
   current: Record<string, unknown> = {},
 ): Record<string, unknown> {
-  const merged: Record<string, unknown> = { ...current };
+  const merged: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(current)) if (Object.hasOwn(schema.properties, key)) merged[key] = value;
   for (const [key, value] of Object.entries(input ?? {})) {
-    const property = schema.properties[key] as { type?: string; enum?: readonly unknown[] } | undefined;
+    // Own keys only: "toString", "constructor" or "__proto__" are not settings.
+    const property = Object.hasOwn(schema.properties, key) ? schema.properties[key] as { type?: string; enum?: readonly unknown[] } : undefined;
     if (!property) {
       const known = Object.keys(schema.properties);
       throw new Error(`Unknown ${label} setting '${key}'; ${label} settings are ${known.join(", ") || "none"}`);
@@ -129,7 +141,7 @@ export function normalizeDeclaredSettings(
     if (property.enum && !property.enum.includes(value)) {
       throw new Error(`settings.${key} must be one of ${property.enum.map(v => JSON.stringify(v)).join(", ")}`);
     }
-    if (property.type && typeof value !== property.type) throw new Error(`settings.${key} must be a ${property.type}`);
+    if (property.type && !matchesType(value, property.type)) throw new Error(`settings.${key} must be ${/^[aeiou]/.test(property.type) ? "an" : "a"} ${property.type}`);
     merged[key] = value;
   }
   return merged;

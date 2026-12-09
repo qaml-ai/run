@@ -249,7 +249,8 @@ function parseEventCallback(payload: any, account: Record<string, string>): Inbo
   }
   if (typeof event.channel !== "string" || typeof event.user !== "string" || typeof event.ts !== "string") return null;
   // Bots (this one included) and edits, deletions and joins are not messages to answer.
-  if (event.bot_id || (account.id && event.user === account.id)) return null;
+  // Slackbot (reminders) and app or workflow posts that carry a bot_profile count as bots too.
+  if (event.bot_id || event.bot_profile || event.user === "USLACKBOT" || (account.id && event.user === account.id)) return null;
   if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast") return null;
   const isDm = event.channel_type === "im";
   const isMention = event.type === "app_mention" || (account.id ? String(event.text ?? "").includes(`<@${account.id}>`) : false);
@@ -258,7 +259,9 @@ function parseEventCallback(payload: any, account: Record<string, string>): Inbo
   // Every channel message the bot sees comes through, mentionsBot false unless it is a mention: the channel's trigger
   // mode (core) decides whether it starts a turn, is context, or is dropped. Slack only delivers message.channels
   // and message.groups for conversations the bot is a member of.
-  const text = String(event.text ?? "").replace(/<@[A-Z0-9]+>/g, "").replace(/\s+/g, " ").trim();
+  // Only the bot's own mention goes: "<@UALICE> can you deploy?" must still say it was meant for Alice.
+  const ownMention = account.id ? new RegExp(`<@${account.id.replace(/[^A-Z0-9]/gi, "")}(?:\\|[^>]*)?>`, "g") : null;
+  const text = (ownMention ? String(event.text ?? "").replace(ownMention, "") : String(event.text ?? "")).replace(/\s+/g, " ").trim();
   const files = (Array.isArray(event.files) ? event.files : [])
     .filter((file: any) => file && typeof (file.url_private_download ?? file.url_private) === "string")
     .map((file: any) => ({

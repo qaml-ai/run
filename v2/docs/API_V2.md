@@ -1070,7 +1070,9 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
     Telegram in the thread. An unverified email sender is never the owner or an approver.
   - `limits?`: `{ perSenderPerMinute, perSenderPerDay, perChannelPerDay, proactivePerDay }` (defaults 10, 200, 1000,
     100; email 3, 50, 500, 100).
-  - `settings?` (email only): `{ address?: "<local>" | "<local>@<domain>", fromName? }`. `409 email_address_taken`.
+  - `settings?`: email `{ address?: "<local>" | "<local>@<domain>", fromName? }` (`409 email_address_taken`); slack
+    `{ trigger?: "mention" | "thread" | "all" }` (default `mention`; see docs/guides/channels.md, trigger modes). Other
+    kinds take none. Unknown keys and values outside a setting's enum are `400 invalid_request`.
   - `http` and legacy kinds keep `outboundUrl`, `secret` and `webhookSettings` (below).
   - `503 channels_unavailable` without the `CHANNEL_DO` binding; `503 channel_email_not_configured` without
     `CHANNEL_EMAIL_DOMAIN` or the `CHANNEL_EMAIL` binding.
@@ -1094,8 +1096,8 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
   display name, else real name; email the From name). Absent when unknown: an owner set with `PATCH`, a pairing from
   before this field, a platform that gave no name, or an older ChannelDO. It is dropped when the owner changes.
 - `PATCH /v2/channels/:id`: `name`, `definition`, `agentConfig`, `credentials` (re-checked; Telegram's webhook is
-  registered again), `scope`, `keyTemplate`, `access`, `limits`, `settings.fromName`, `status: "active" | "disabled"`,
-  and `secret` on http channels. `kind`, `outboundUrl`, `webhookSettings`, an email `address`, and `secret` on other
+  registered again), `scope`, `keyTemplate`, `access`, `limits`, `settings.fromName` (email), `settings.trigger`
+  (slack; `null` resets it), `status: "active" | "disabled"`, and `secret` on http channels. `kind`, `outboundUrl`, `webhookSettings`, an email `address`, and `secret` on other
   kinds can't change.
   - An `http` channel can't be turned off yet: `status: "disabled"` is `400 invalid_request` (V2-L20); delete the
     channel, or stop sending to its URL. Before this release it was stored but never checked, so an `http` channel that

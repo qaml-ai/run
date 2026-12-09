@@ -88,6 +88,31 @@ describe("slack adapter", () => {
     assert.equal(parse({ subtype: "bot_message", bot_id: "B2", username: "x" }), null, "a bot_message without a user");
     for (const subtype of ["message_changed", "message_deleted", "channel_join"]) assert.equal(parse({ user: "U1", subtype }), null, subtype);
     assert.equal(parse({ user: "U1", subtype: "thread_broadcast", thread_ts: "1.1" })!.mentionsBot, false);
+    assert.equal(parse({ user: "USLACKBOT", text: "Reminder: standup" }), null, "Slackbot reminders");
+    assert.equal(parse({ user: "UWF", bot_profile: { id: "B3", name: "Workflow" } }), null, "a post with a bot_profile and no bot_id");
+  });
+
+  it("strips only its own mention: other people's stay, so the agent can tell who a message is for", () => {
+    const account = { id: "UBOT" };
+    const parse = (text: string) => slackInternals.parseEventCallback({ type: "event_callback", event: { type: "message", channel: "C1", user: "U1", ts: "1.6", text } }, account)!;
+    assert.equal(parse("<@UALICE> can you deploy the hotfix?").text, "<@UALICE> can you deploy the hotfix?");
+    assert.equal(parse("<@UALICE> can you deploy the hotfix?").mentionsBot, false);
+    const both = parse("<@UBOT> ask <@UALICE|alice> about it");
+    assert.equal(both.text, "ask <@UALICE|alice> about it");
+    assert.equal(both.mentionsBot, true);
+    assert.equal(parse("<@UBOT|camel> hi").text, "hi");
+  });
+
+  it("a DM always addresses the bot; a group DM follows the trigger mode like a channel", () => {
+    const account = { id: "UBOT" };
+    const parse = (event: Record<string, unknown>) => slackInternals.parseEventCallback({ type: "event_callback", event: { type: "message", user: "U1", ts: "1.7", text: "hi", ...event } }, account)!;
+    const dm = parse({ channel: "D1", channel_type: "im" });
+    assert.equal(dm.mentionsBot, true);
+    assert.equal(dm.conversation.type, "dm");
+    assert.equal(dm.thread, undefined);
+    const mpim = parse({ channel: "G1", channel_type: "mpim" });
+    assert.equal(mpim.mentionsBot, false);
+    assert.deepEqual(mpim.thread, { id: "1.7", isNew: true });
   });
 
   it("declares the trigger setting, mention by default", () => {

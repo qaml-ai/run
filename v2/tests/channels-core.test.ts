@@ -164,6 +164,16 @@ describe("trigger modes and [quiet]", () => {
     assert.deepEqual(normalizeDeclaredSettings("Slack", schema, { trigger: null }, { trigger: "thread" }), {});
     assert.throws(() => normalizeDeclaredSettings("Slack", schema, { trigger: "everything" }), /settings\.trigger must be one of "mention", "thread", "all"/);
     assert.throws(() => normalizeDeclaredSettings("Slack", schema, { address: "x" }), /Unknown Slack setting 'address'; Slack settings are trigger/);
+    for (const key of ["toString", "constructor", "valueOf", "hasOwnProperty", "__proto__"]) {
+      const input = JSON.parse(`{${JSON.stringify(key)}:{"trigger":"all"}}`);
+      assert.throws(() => normalizeDeclaredSettings("Slack", schema, input), /Unknown Slack setting/, key);
+    }
+    assert.deepEqual(normalizeDeclaredSettings("Slack", schema, { trigger: "thread" }, { stale: 1 } as Record<string, unknown>), { trigger: "thread" }, "undeclared stored keys are dropped");
+    const typed = { type: "object" as const, properties: { n: { type: "integer" }, list: { type: "array" }, obj: { type: "object" } } };
+    assert.deepEqual(normalizeDeclaredSettings("X", typed, { n: 3, list: [], obj: {} }), { n: 3, list: [], obj: {} });
+    assert.throws(() => normalizeDeclaredSettings("X", typed, { n: 1.5 }), /settings\.n must be an integer/);
+    assert.throws(() => normalizeDeclaredSettings("X", typed, { list: {} }), /settings\.list must be an array/);
+    assert.throws(() => normalizeDeclaredSettings("X", typed, { obj: [] }), /settings\.obj must be an object/);
   });
 });
 
