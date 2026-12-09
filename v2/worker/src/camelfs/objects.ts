@@ -316,6 +316,9 @@ export class VerifiedPartUpload {
   private active = 0;
   private failed: Error | null = null;
   private aborting: Promise<void> | null = null;
+  private completing = false;
+  /** The running complete(): an abort meanwhile waits for it (it either stores the object or aborts it itself). */
+  private completion: Promise<"stored"> | null = null;
   private done = false;
 
   private constructor(bucket: R2Bucket, hash: string, size: number, partBytes: number, upload: R2MultipartUpload) {
@@ -325,6 +328,8 @@ export class VerifiedPartUpload {
     this.partBytes = partBytes;
     this.upload = upload;
     this.parts = Math.ceil(size / partBytes);
+    // A failed upload aborts the hasher, which rejects the digest nobody awaits then (workerd DigestStream): handled.
+    this.digest.digest.catch(() => {});
   }
 
   /** "exists": the object is stored already (nothing to send). Sizes of one part or less are a whole put's. */
@@ -355,7 +360,7 @@ export class VerifiedPartUpload {
    * than that), sent twice, of the wrong length, or arriving after a failure fails the upload (ApiError 409 / 422).
    */
   async part(n: number, body: ReadableStream<Uint8Array>): Promise<void> {
-    if (this.failed || this.done) {
+    if (this.failed || this.done || this.completing) {
       await body.cancel().catch(() => {});
       throw new ApiError(409, "upload_failed", this.failed ? `the upload failed: ${this.failed.message}` : "the upload is complete");
     }
@@ -397,15 +402,32 @@ export class VerifiedPartUpload {
     }
   }
 
-  /** Completes the upload when every part arrived and the bytes hash to `hash`; aborts it otherwise (422). */
+  /**
+   * Completes the upload when every part arrived and the bytes hash to `hash`; aborts it otherwise (422). Once only:
+   * a second call while it runs or after it is refused (409).
+   */
   async complete(): Promise<"stored"> {
     if (this.failed) throw this.failed;
+    if (this.completing || this.done) throw new ApiError(409, "upload_failed", "the upload is completing or complete");
     if (this.uploaded.size !== this.parts || this.hashedThrough !== this.parts || this.active > 0) {
       throw this.fail(new ApiError(422, "blob_mismatch", `the upload has ${this.uploaded.size} of ${this.parts} parts`));
     }
-    await this.hasher.close();
-    const got = toHex(await this.digest.digest);
+    this.completing = true;
+    const completion = this.finish();
+    this.completion = completion;
+    return completion;
+  }
+
+  private async finish(): Promise<"stored"> {
+    let got: string;
+    try {
+      await this.hasher.close();
+      got = toHex(await this.digest.digest);
+    } catch (err) {
+      throw this.fail(err instanceof Error ? err : new Error(String(err)));
+    }
     if (got !== this.hash) throw this.fail(new ApiError(422, "blob_mismatch", `the upload hashes to ${got}, not ${this.hash}`));
+    if (this.failed) throw this.failed; // aborted while it hashed
     try {
       await this.upload.complete([...this.uploaded.keys()].sort((a, b) => a - b).map((n) => this.uploaded.get(n)!));
     } catch (err) {
@@ -421,6 +443,7 @@ export class VerifiedPartUpload {
 
   /** Fails the upload (when not complete) and resolves once its R2 multipart upload is aborted. Idempotent. */
   abort(why = "aborted"): Promise<void> {
+    if (this.completion) return this.completion.then(() => {}, () => this.closed());
     if (!this.done) this.fail(new ApiError(409, "upload_failed", why));
     return this.closed();
   }
@@ -442,7 +465,8 @@ export class VerifiedPartUpload {
         console.warn(JSON.stringify({ event: "camelfs_part_upload_abort_failed", hash: this.hash, error: String((e as Error)?.message ?? e).slice(0, 300) }));
       });
     }
-    return err;
+    // The first failure is the upload's answer (a later part's read error after its reader was cancelled is not).
+    return this.failed ?? err;
   }
 }
 

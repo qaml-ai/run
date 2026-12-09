@@ -325,7 +325,7 @@ the other side (no protocol change).
   with `X-Camelfs-Upload-Ticket: <ticket>`. The container DO's gateway stores them under `objects/<objectHash>` only
   when the ticket (taken by the lineage DO with `takeBlobUpload`, valid 5 min, for that hash and size, used once)
   matches and the bytes hash to the object; a multipart upload is completed only after the whole body verified. It
-  answers `422` for bytes that do not verify (the daemon sends them again, up to three times) and `403` for a missing
+  answers `422` for bytes that do not verify (not retried: the lineage DO falls back) and `403` for a missing
   or wrong ticket. The daemon answers `502 blob_upload_unsupported` when the gateway has no upload endpoint (`404`),
   `502 blob_upload_failed` otherwise. The lineage DO then checks the object with an R2 `head`. On a daemon without the
   endpoint (`404`), a container DO without `takeBlobUpload`, or any failed upload, the lineage DO reads the blob

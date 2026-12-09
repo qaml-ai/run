@@ -31,6 +31,9 @@ type partGateway struct {
 	beginSt        int
 	noParts        bool
 	refuseComplete bool
+	completeErr    bool  // complete fails in transport (no answer)
+	partBytes      int64 // the plan's part size (0: blobPartBytes)
+	planInFlight   int
 }
 
 func (g *partGateway) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -62,8 +65,16 @@ func (g *partGateway) RoundTrip(r *http.Request) (*http.Response, error) {
 		if g.beginSt != 0 {
 			return answer(g.beginSt, "busy")
 		}
-		n := (g.size + blobPartBytes - 1) / blobPartBytes
-		return answer(201, `{"partBytes":`+strconv.Itoa(blobPartBytes)+`,"parts":`+strconv.FormatInt(n, 10)+`,"inFlight":4}`)
+		pb := g.partBytes
+		if pb == 0 {
+			pb = blobPartBytes
+		}
+		inFlight := g.planInFlight
+		if inFlight == 0 {
+			inFlight = 4
+		}
+		n := (g.size + pb - 1) / pb
+		return answer(201, `{"partBytes":`+strconv.FormatInt(pb, 10)+`,"parts":`+strconv.FormatInt(n, 10)+`,"inFlight":`+strconv.Itoa(inFlight)+`}`)
 	case r.Method == http.MethodPut && strings.HasPrefix(p, base+"/parts/"):
 		cur := atomic.AddInt32(&g.inFlight, 1)
 		defer atomic.AddInt32(&g.inFlight, -1)
@@ -92,6 +103,9 @@ func (g *partGateway) RoundTrip(r *http.Request) (*http.Response, error) {
 		defer g.mu.Unlock()
 		if g.refuseComplete {
 			return answer(422, "mismatch")
+		}
+		if g.completeErr {
+			return nil, io.ErrUnexpectedEOF
 		}
 		var all []byte
 		for i := 1; i <= len(g.parts); i++ {
@@ -192,6 +206,55 @@ func TestDeltaBlobUploadSendsWholeWhenAnotherPartUploadIsOpen(t *testing.T) {
 func TestDeltaBlobUploadAbandonsWhenCompleteIsRefused(t *testing.T) {
 	data := bigBlob(2*blobPartBytes + 1)
 	g := &partGateway{t: t, size: int64(len(data)), refuseComplete: true}
+	d, sess := uploadDaemon(t, g)
+	hash, _ := sess.deltaBlobs().put("dlt_1", data)
+	g.hash = hash
+	code, body := rawCall(t, d.handleDeltaBlobUpload, "/delta_blob_upload", map[string]any{"vmId": "vm_up", "deltaId": "dlt_1", "objectHash": hash, "ticket": "tkt"})
+	if code != http.StatusOK || g.aborted != 1 || !bytes.Equal(g.whole, data) {
+		t.Fatalf("upload: %d %s aborted=%d whole=%d", code, body, g.aborted, len(g.whole))
+	}
+}
+
+func TestDeltaBlobUploadFollowsThePlansPartSizeAndWindow(t *testing.T) {
+	for _, tc := range []struct {
+		partBytes int64
+		inFlight  int
+		wantMax   int32
+	}{
+		{5 << 20, 2, 2},
+		{16 << 20, 4, 4},
+		{8 << 20, 1, 1},
+	} {
+		data := bigBlob(int(3*tc.partBytes + 77))
+		g := &partGateway{t: t, size: int64(len(data)), partBytes: tc.partBytes, planInFlight: tc.inFlight}
+		d, sess := uploadDaemon(t, g)
+		hash, _ := sess.deltaBlobs().put("dlt_1", data)
+		g.hash = hash
+		code, body := rawCall(t, d.handleDeltaBlobUpload, "/delta_blob_upload", map[string]any{"vmId": "vm_up", "deltaId": "dlt_1", "objectHash": hash, "ticket": "tkt"})
+		if code != http.StatusOK || !strings.Contains(string(body), `"parts":4`) || !bytes.Equal(g.stored, data) || g.whole != nil {
+			t.Fatalf("partBytes %d: %d %s stored=%v whole=%v", tc.partBytes, code, body, bytes.Equal(g.stored, data), g.whole != nil)
+		}
+		if g.maxSeen > tc.wantMax {
+			t.Fatalf("partBytes %d inFlight %d: %d parts in flight", tc.partBytes, tc.inFlight, g.maxSeen)
+		}
+	}
+}
+
+func TestDeltaBlobUploadRefusesAPlanOutsideItsBounds(t *testing.T) {
+	data := bigBlob(3 * blobPartBytes)
+	g := &partGateway{t: t, size: int64(len(data)), partBytes: 1 << 20}
+	d, sess := uploadDaemon(t, g)
+	hash, _ := sess.deltaBlobs().put("dlt_1", data)
+	g.hash = hash
+	code, body := rawCall(t, d.handleDeltaBlobUpload, "/delta_blob_upload", map[string]any{"vmId": "vm_up", "deltaId": "dlt_1", "objectHash": hash, "ticket": "tkt"})
+	if code != http.StatusOK || g.aborted != 1 || !bytes.Equal(g.whole, data) || len(g.parts) != 0 {
+		t.Fatalf("upload: %d %s aborted=%d whole=%d parts=%d", code, body, g.aborted, len(g.whole), len(g.parts))
+	}
+}
+
+func TestDeltaBlobUploadAbandonsWhenCompleteFailsInTransport(t *testing.T) {
+	data := bigBlob(2*blobPartBytes + 1)
+	g := &partGateway{t: t, size: int64(len(data)), completeErr: true}
 	d, sess := uploadDaemon(t, g)
 	hash, _ := sess.deltaBlobs().put("dlt_1", data)
 	g.hash = hash
