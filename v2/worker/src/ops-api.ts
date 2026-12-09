@@ -99,6 +99,7 @@ import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signu
 import { registerOpsTranscriptRoutes } from "./ops-transcripts.ts";
 import { registerCustomerHealthRoutes } from "./customer-health.ts";
 import { registerRunFollowupRoutes } from "./run-followup-ops.ts";
+import { registerOpsTenantCredentialRoutes } from "./ops-tenant-credentials.ts";
 import { OPS_ALERT_NOT_CONFIGURED, opsAlertDestination } from "./canary.ts";
 import { OPS_ALERT_EVENT_TYPES } from "./ops-alert-events.ts";
 import { webhookSubscribes } from "./webhooks.ts";
@@ -2256,6 +2257,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   registerOpsTranscriptRoutes(app);
   registerCustomerHealthRoutes(app);
   registerRunFollowupRoutes(app);
+  registerOpsTenantCredentialRoutes(app);
 
   // V2-L3: ingress owns the operator allowlist; this admin-only bridge uses the
   // same token resolver as hosted MCP and returns only its verified identity.

@@ -210,6 +210,7 @@ test("non-operator signed-in users and unverified password signups get 403 Forbi
 
 test("allows @camelai.com / @qaml.ai OAuth, OPS_ALLOWED_EMAILS, OPS_ALLOWED_GITHUB, and enforces CSRF on mutations", async () => {
   const captured: Array<{ path: string; method: string; adminKey: string | null; viewer: string | null; cookie: string | null }> = [];
+  const doorMarked: string[] = [];
   const env = {
     ASSETS: createAssetsStub(),
     CONSOLE_SESSION_SECRET: SESSION_SECRET,
@@ -223,6 +224,7 @@ test("allows @camelai.com / @qaml.ai OAuth, OPS_ALLOWED_EMAILS, OPS_ALLOWED_GITH
         "cr_live_tnt_gh.abc_secret": { githubLogin: "mikeys" },
       }, async (request: Request): Promise<Response> => {
         const u = new URL(request.url);
+        if (request.headers.has("x-internal-ops-door")) doorMarked.push(u.pathname);
         captured.push({
           path: u.pathname + u.search,
           method: request.method,
@@ -267,9 +269,10 @@ test("allows @camelai.com / @qaml.ai OAuth, OPS_ALLOWED_EMAILS, OPS_ALLOWED_GITH
   assert.equal(spa.headers.get("cache-control"), "no-store");
   assert.equal(spa.headers.get("x-frame-options"), "DENY");
 
-  // /ops/api/growth proxies to /v2/admin/ops/growth with X-Admin-Key + X-Ops-Viewer, stripping Cookie
+  // /ops/api/growth proxies to /v2/admin/ops/growth with X-Admin-Key + X-Ops-Viewer, stripping Cookie (and never
+  // forwarding the Access door mark, even when the browser sends one)
   const apiGet = await worker.fetch(
-    new Request("https://run.camelai.com/ops/api/growth?days=7", { headers: { Cookie: `cr_console=${teamToken}` } }),
+    new Request("https://run.camelai.com/ops/api/growth?days=7", { headers: { Cookie: `cr_console=${teamToken}`, "X-Internal-Ops-Door": "access" } }),
     env,
   );
   assert.equal(apiGet.status, 200);
@@ -280,6 +283,7 @@ test("allows @camelai.com / @qaml.ai OAuth, OPS_ALLOWED_EMAILS, OPS_ALLOWED_GITH
     viewer: "alex@camelai.com",
     cookie: null,
   });
+  assert.deepEqual(doorMarked, [], "the cookie proxy never carries the Access door mark");
 
   // POST mutation without CSRF header is blocked (403)
   const blockedPost = await worker.fetch(
@@ -677,14 +681,15 @@ test("/ops/v2/* reaches allowlisted admin routes with a Cloudflare Access JWT on
   const jwt = (claims: Record<string, unknown>, audience = aud) => new SignJWT(claims)
     .setProtectedHeader({ alg: "RS256", kid: "cf-kid-pt" }).setIssuer(team).setAudience(audience)
     .setIssuedAt().setExpirationTime("5m").sign(privateKey);
-  const forwarded: Array<{ path: string; method: string; admin: string | null; viewer: string | null; tenant: string | null; body: string }> = [];
+  const forwarded: Array<{ path: string; method: string; admin: string | null; viewer: string | null; tenant: string | null; door: string | null; body: string }> = [];
   const env = {
     ASSETS: createAssetsStub(), CONSOLE_SESSION_SECRET: SESSION_SECRET, ADMIN_SECRET, LEGACY_ECS_FALLBACK: "0",
     AGENT_ADMIN_ACCESS_TEAM: team, AGENT_ADMIN_ACCESS_AUD: aud,
     ...CAMELAI_INGRESS, V2: { async fetch(request: Request) {
       const u = new URL(request.url);
       forwarded.push({ path: u.pathname + u.search, method: request.method, admin: request.headers.get("x-admin-key"),
-        viewer: request.headers.get("x-ops-viewer"), tenant: request.headers.get("x-tenant-id"), body: await request.text() });
+        viewer: request.headers.get("x-ops-viewer"), tenant: request.headers.get("x-tenant-id"), door: request.headers.get("x-internal-ops-door"),
+        body: await request.text() });
       return Response.json({ ok: true });
     } },
   };
@@ -715,6 +720,8 @@ test("/ops/v2/* reaches allowlisted admin routes with a Cloudflare Access JWT on
     ["/v2/billing/credits", "POST", ADMIN_SECRET, "access-service-token:vault-reseal.access", null],
   ]);
   assert.equal(forwarded[1]!.body, JSON.stringify({ name: "t" }));
+  // The Access door marks its requests; credential management (ops-tenant-credentials.ts) requires the mark.
+  assert.deepEqual(forwarded.map(f => f.door), ["access", "access", "access"]);
 
   // Only the allowlisted paths, no traversal, and no browser-shaped cross-site or non-JSON writes.
   for (const path of ["/ops/v2/tokens", "/ops/v2/agents/agt_x/history", "/ops/v2/admin/%2e%2e/tokens", "/ops/v2/admin/..%2ftokens", "/ops/v2/admin"]) {

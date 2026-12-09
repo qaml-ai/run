@@ -391,7 +391,9 @@ async function handleOpsAdminPassthrough(request: Request, env: OpsEnv, url: URL
   if (!target || !decoded || !OPS_ADMIN_PASSTHROUGH.test(target.pathname) || !OPS_ADMIN_PASSTHROUGH.test(decoded.pathname)) {
     return Response.json({ error: "invalid_path" }, { status: 400, headers });
   }
-  const forwardHeaders = new Headers({ "X-Admin-Key": env.ADMIN_SECRET, "X-Ops-Viewer": auth.viewer });
+  // `X-Internal-Ops-Door` marks the Access door: credential management (`ops-tenant-credentials.ts`) requires it, and
+  // neither the console-cookie `/ops/api/*` proxy nor the ops MCP sets it.
+  const forwardHeaders = new Headers({ "X-Admin-Key": env.ADMIN_SECRET, "X-Ops-Viewer": auth.viewer, "X-Internal-Ops-Door": "access" });
   for (const name of ["accept", "content-type", "idempotency-key"]) {
     const value = request.headers.get(name);
     if (value) forwardHeaders.set(name, value);
