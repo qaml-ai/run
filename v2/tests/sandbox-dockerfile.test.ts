@@ -148,6 +148,47 @@ describe("dockerfileToSandbox", () => {
     assert.match(root.unmapped[1]!.reason, /apk, which needs root/);
     assert.deepEqual(dockerfileToSandbox("RUN echo hi").unmapped.map((u) => u.reason), ["no FROM line: not a Dockerfile"]);
   });
+  it("expands wildcard COPY/ADD sources against buildContext (Docker segment semantics)", () => {
+    const df = ["FROM node:20-slim", "WORKDIR /app", "COPY app/package*.json ./", "RUN npm ci", "COPY app/ ."].join("\n");
+    const ctx = {
+      "app/package.json": "{\"name\":\"x\"}\n",
+      "app/package-lock.json": "{\"lockfileVersion\":3}\n",
+      "app/sub/package.json": "{\"nested\":true}\n",
+      "app/index.html": "<html/>\n",
+    };
+    const t = dockerfileToSandbox(df, { buildContext: ctx, layoutPaths: ["/app"] });
+    assert.deepEqual(t.unmapped, []);
+    assert.equal(
+      t.sandbox.setup[0]!.command,
+      "mkdir -p '/app' && cp -a '.dockerfile-context/app/package-lock.json' '/app/' && mkdir -p '/app' && cp -a '.dockerfile-context/app/package.json' '/app/'",
+    );
+    assert.equal(t.sandbox.setup[1]!.command, "npm ci");
+    assert.equal(t.sandbox.files.length, 4, "duplicate COPYs of the same file are deduplicated in files");
+
+    // Mixed literal + unmatched wildcard succeeds (Docker idiom: optional lockfile)
+    const mixed = dockerfileToSandbox("FROM node:20-slim\nWORKDIR /app\nCOPY package.json package-lock*.json ./", {
+      buildContext: { "package.json": "{}" },
+      layoutPaths: ["/app"],
+    });
+    assert.deepEqual(mixed.unmapped, []);
+    assert.equal(mixed.sandbox.setup[0]!.command, "mkdir -p '/app' && cp -a '.dockerfile-context/package.json' '/app/'");
+
+    // Wildcard matching nothing reports unmapped
+    const none = dockerfileToSandbox("FROM node:20-slim\nWORKDIR /app\nCOPY nope*.json ./", {
+      buildContext: { "package.json": "{}" },
+      layoutPaths: ["/app"],
+    });
+    assert.equal(none.unmapped.length, 1);
+    assert.match(none.unmapped[0]!.reason, /wildcard source matched no files/);
+
+    // Directory glob copies each matched directory's contents
+    const dirGlob = dockerfileToSandbox("FROM debian:12\nCOPY dir* /app/", {
+      buildContext: { "dir1/a.txt": "1", "dir2/b.txt": "2", "other/c.txt": "3" },
+      layoutPaths: ["/app"],
+    });
+    assert.deepEqual(dirGlob.unmapped, []);
+    assert.equal(dirGlob.sandbox.files.length, 2);
+  });
 });
 
 describe("sandbox.dockerfile", () => {
