@@ -27,6 +27,14 @@ async function echo(request: Request): Promise<Response> {
     return new Response(null, { status: 302, headers: { location: `https://elsewhere.proxied-example.net/?k=${encodeURIComponent(headers["x-key"] ?? "")}` } });
   }
   if (url.pathname === "/stored") return Response.json({ stored: "nothing echoed here" });
+  if (url.pathname === "/chunked") {
+    // No Content-Length (chunked, as HTTP/2 and compressed responses are): still masked whole, with the header.
+    const text = JSON.stringify({ headers, url: request.url, data: body });
+    const bytes = new TextEncoder().encode(text);
+    const cut = Math.floor(bytes.length / 2);
+    const stream = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(bytes.subarray(0, cut)); c.enqueue(bytes.subarray(cut)); c.close(); } });
+    return new Response(stream, { headers: { "content-type": "application/json" } });
+  }
   const json = JSON.stringify({ headers, url: request.url, args: Object.fromEntries(url.searchParams), data: body });
   return new Response(json, { headers: { "content-type": "application/json", "content-length": String(new TextEncoder().encode(json).length), etag: '"upstream"' } });
 }
@@ -34,6 +42,8 @@ async function echo(request: Request): Promise<Response> {
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const request = new Request(input as RequestInfo, init);
   const host = new URL(request.url).hostname;
+  // A connection failure whose message holds the URL (as runtime fetch errors can): the gateway must not pass it on.
+  if (host === "down.proxied-example.com") throw new TypeError(`fetch failed: ${request.url}`);
   if (host.endsWith(".proxied-example.com") || host.endsWith(".proxied-example.net")) return echo(request);
   return realFetch(request);
 }) as typeof fetch;

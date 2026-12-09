@@ -10,6 +10,7 @@
  * a delete followed by a create of the same key never revives the old binding.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -267,7 +268,17 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
     // Never to an IP address or another port, whatever the VM allows (an unrestricted VM here).
     await gateway(bindings, { url: `https://${ALLOWED}:8443/headers`, headers: { "x-key": ph } }, null);
     const port = await upstream();
-    assert.ok(port.every((s) => s.headers["x-key"] === ph));
+    assert.equal(port.length, 1, "the request went on, unsubstituted");
+    assert.equal(port[0]!.headers["x-key"], ph);
+    const ip = await gateway(bindings, { url: "https://127.0.0.1/headers", headers: { "x-key": ph } }, null);
+    assert.ok(!ip.body.includes(CANARY), "an IP address never gets the value");
+    assert.equal((await upstream()).length, 0);
+    // A body of unknown length (chunked) is masked whole: the masked header is exact.
+    const chunked = await gateway(bindings, { url: `https://${ALLOWED}/chunked`, headers: { "x-key": ph } });
+    assert.equal(chunked.status, 200);
+    assert.ok(chunked.body.includes(MARKER) && !chunked.body.includes(CANARY), chunked.body);
+    assert.equal(chunked.headers["x-camelrun-egress-masked"], "1");
+    await upstream();
   });
 
   it("a renamed attachment resolves; a rotation reaches the same VM's next request", async () => {
@@ -308,10 +319,113 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
     for (const a of ["create", "update", "rotate", "delete", "attach"]) assert.ok(actions.includes(a), `${a} in ${actions}`);
   });
 
+  it("query, body and Basic substitution when enabled; a failed upstream never shows the substituted URL", async () => {
+    const created = await api("PUT", "/v2/credentials/multi", { value: CANARY2, envName: "MULTI_KEY", allowedHosts: [ALLOWED, "down.proxied-example.com"], inject: ["header", "query", "body", "basic"] });
+    assert.equal(created.status, 201, created.text);
+    const put = await api("PUT", "/v2/agents/multi-user", { credentials: [{ credential: "multi" }], network: { allowedHosts: [ALLOWED, OTHER, "down.proxied-example.com"] } });
+    assert.ok(put.status === 201 || put.status === 200, put.text);
+    const multi = await operatorBindings("multi-user");
+    const ph = multi[0]!.placeholder;
+    await upstream();
+    // Query: parameter values only; a placeholder as a parameter name is not even resolved.
+    const q = await gateway(multi, { url: `https://${ALLOWED}/anything?k=${ph}&${ph}=1` });
+    const seenQ = (await upstream())[0]!;
+    assert.equal(new URL(seenQ.url).searchParams.get("k"), CANARY2);
+    assert.ok(seenQ.url.includes(`${ph}=1`), "a name is never substituted");
+    assert.ok(!q.body.includes(CANARY2) && q.body.includes(MARKER));
+    // Body.
+    await gateway(multi, { url: `https://${ALLOWED}/anything`, method: "POST", body: `token=${ph}` });
+    assert.equal((await upstream())[0]!.body, `token=${CANARY2}`);
+    // Basic: the echo of the Authorization header (base64, also URL-encoded in a redirect) is masked.
+    const basic = await gateway(multi, { url: `https://${ALLOWED}/headers`, headers: { authorization: `Basic ${btoa(`u:${ph}`)}` } });
+    assert.equal((await upstream())[0]!.headers.authorization, `Basic ${btoa(`u:${CANARY2}`)}`);
+    assert.ok(!basic.body.includes(btoa(`u:${CANARY2}`)), basic.body);
+    // An upstream that cannot be reached, with the secret in the query: a 502 naming the host only.
+    const down = await gateway(multi, { url: `https://down.proxied-example.com/x?k=${ph}` }, [ALLOWED, OTHER, "down.proxied-example.com"]);
+    assert.equal(down.status, 502);
+    assert.equal(down.headers["x-camelrun-egress"], "upstream_failed");
+    assert.ok(!down.body.includes(CANARY2) && !down.body.includes(encodeURIComponent(CANARY2)) && !down.body.includes("?k="), down.body);
+    assert.match(down.body, /down\.proxied-example\.com/);
+    // A git helper: Basic for that binding, its exact hosts, part of the binding.
+    const git = await api("PUT", "/v2/agents/git-user", { credentials: [{ credential: "multi", env: "GL_TOKEN", git: { username: "oauth2" } }], network: { allowedHosts: [ALLOWED] } });
+    assert.ok(git.status === 201 || git.status === 200, git.text);
+    assert.deepEqual((await operatorBindings("git-user"))[0]!.git, { username: "oauth2", hosts: [ALLOWED] });
+  });
+
+  it("attaching needs a credential scope: agent:admin alone is refused before anything is written or probed", async () => {
+    const adminOnly = await api("POST", "/v2/tokens", { name: "agent-admin", scopes: ["agent:admin", "agent:read"] });
+    assert.equal(adminOnly.status, 201, adminOnly.text);
+    const adminKey = String(adminOnly.json.token ?? adminOnly.json.apiKey ?? adminOnly.json.key ?? "");
+    for (const credential of ["multi", "does-not-exist"]) {
+      const r = await api("PUT", "/v2/agents/scope-probe", { credentials: [{ credential }] }, adminKey);
+      assert.equal(r.status, 403, `${credential}: ${r.text}`);
+    }
+    assert.equal((await api("GET", "/v2/agents/scope-probe")).status, 404, "a refused attach writes no agent");
+    // Without credentials the key still manages agents; a definition attach needs the scope too.
+    const plain = await api("PUT", "/v2/agents/scope-probe", { instructions: "x" }, adminKey);
+    assert.ok(plain.status === 201 || plain.status === 200, plain.text);
+    const withScope = await api("POST", "/v2/tokens", { name: "agent-admin-cred", scopes: ["agent:admin", "agent:read", "credential:read"] });
+    const credKey = String(withScope.json.token ?? withScope.json.apiKey ?? withScope.json.key ?? "");
+    const attached = await api("PUT", "/v2/agents/scope-probe", { credentials: [{ credential: "multi" }], network: { allowedHosts: [ALLOWED] } }, credKey);
+    assert.equal(attached.status, 200, attached.text);
+  });
+
+  it("a failed attach on a new agent leaves nothing behind: the retry succeeds", async () => {
+    const failed = await api("PUT", "/v2/agents/retry-me", { credentials: [{ credential: "nope" }] });
+    assert.equal(failed.status, 404, failed.text);
+    const unreachable = await api("PUT", "/v2/agents/retry-me", { credentials: [{ credential: "multi" }], network: { allowedHosts: [OTHER] } });
+    assert.equal(unreachable.status, 400, unreachable.text);
+    const ok = await api("PUT", "/v2/agents/retry-me", { credentials: [{ credential: "multi" }], network: { allowedHosts: [ALLOWED] } });
+    assert.equal(ok.status, 201, ok.text);
+    assert.deepEqual((await operatorBindings("retry-me")).map((b) => b.name), ["MULTI_KEY"]);
+  });
+
+  it("an update re-validates the bindings when network or the definition change", async () => {
+    // network: the credential's hosts become unreachable.
+    const cut = await api("PUT", "/v2/agents/retry-me", { network: { allowedHosts: [OTHER] } });
+    assert.equal(cut.status, 400, cut.text);
+    assert.match(cut.text, /credential_hosts_unreachable/);
+    // (A `sandbox.env` that sets the variable is the same check, in proxied-credentials-core: this Worker has no
+    // Containers backend for sandbox environments.)
+    // A denylist that blocks the credential's only reachable host.
+    const blocked = await api("PUT", "/v2/agents/retry-me", { network: { blockedHosts: [ALLOWED, "down.proxied-example.com"] } });
+    assert.equal(blocked.status, 400, blocked.text);
+    // A definition's credentials survive an update of the agent's own list without `definition`, and go when the
+    // definition drops them.
+    assert.equal((await api("PUT", "/v2/definitions/multi-def", { credentials: [{ credential: "multi" }], network: { allowedHosts: [ALLOWED] } })).status, 200);
+    assert.ok([200, 201].includes((await api("PUT", "/v2/agents/from-multi-def", { definition: "multi-def" })).status));
+    const own = await api("PUT", "/v2/agents/from-multi-def", { credentials: [{ credential: "multi", env: "OWN_KEY" }] });
+    assert.equal(own.status, 200, own.text);
+    assert.deepEqual((await operatorBindings("from-multi-def")).map((b) => b.name), ["MULTI_KEY", "OWN_KEY"]);
+    const def = await api("PUT", "/v2/definitions/multi-def", { network: { allowedHosts: [ALLOWED] } });
+    assert.equal(def.status, 200, def.text);
+    assert.equal((await api("PUT", "/v2/agents/from-multi-def", { definition: "multi-def" })).status, 200);
+    assert.deepEqual((await operatorBindings("from-multi-def")).map((b) => b.name), ["OWN_KEY"]);
+  });
+
+  it("audits detaches, with record ids on definition events", async () => {
+    const before = await operatorBindings("retry-me");
+    assert.equal((await api("PUT", "/v2/agents/retry-me", { credentials: [] })).status, 200);
+    assert.deepEqual(await operatorBindings("retry-me"), []);
+    const audit = await api("GET", "/v2/credentials/multi/audit?limit=100");
+    const events = audit.json.events as Array<{ action: string; scope?: string; credentialId: string; actor: string }>;
+    assert.ok(events.some((e) => e.action === "detach" && e.scope === "agent:retry-me" && e.credentialId === before[0]!.credentialId));
+    const defEvents = events.filter((e) => e.scope === "definition:multi-def");
+    assert.deepEqual(defEvents.map((e) => e.action).sort(), ["attach", "detach"]);
+    for (const e of defEvents) assert.match(e.credentialId, /^crd_/);
+    // The actor is the API key's id, as on the credential routes: never a prefix of the key's hash.
+    const hashPrefix = createHash("sha256").update(key).digest("hex").slice(0, 12);
+    const agentEvents = events.filter((e) => e.scope?.startsWith("agent:"));
+    assert.ok(agentEvents.length > 0);
+    for (const e of events) assert.notEqual(e.actor, `key:${hashPrefix}`);
+    const createdBy = events.find((e) => e.action === "create")!.actor;
+    assert.ok(agentEvents.some((e) => e.actor === createdBy), `${createdBy} in ${agentEvents.map((e) => e.actor)}`);
+  });
+
   it("no API response of this test held a value", () => {
     assert.ok(apiTexts.length > 20);
     for (const text of apiTexts) {
-      for (const v of [CANARY, CANARY2, CANARY3]) assert.ok(!text.includes(v), `an API response held a value: ${text.slice(0, 200)}`);
+      for (const v of [CANARY, CANARY2, CANARY3]) assert.ok(!text.includes(v) && !text.includes(encodeURIComponent(v)), `an API response held a value: ${text.slice(0, 200)}`);
       assert.ok(!text.includes("camelrun_ph_"), `an API response held a placeholder: ${text.slice(0, 200)}`);
     }
   });
