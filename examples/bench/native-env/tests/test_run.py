@@ -140,6 +140,13 @@ class TestVerifierScriptFixes(unittest.TestCase):
         self.assertIn("/opt/camelrun/env/npm/bin/$_n", script)
 
 
+class TestBaseImagePython(unittest.TestCase):
+    def test_playwright_python_is_the_ubuntu_releases(self):
+        self.assertEqual(B.playwright_python({"image": "mcr.microsoft.com/playwright/python", "tag": "v1.52.0-noble"}), "3.12")
+        self.assertEqual(B.playwright_python({"image": "mcr.microsoft.com/playwright/python", "tag": "v1.40.0-jammy"}), "3.10")
+        self.assertIsNone(B.playwright_python({"image": "python", "tag": "3.12-slim"}))
+
+
 class TestBuildCaches(unittest.TestCase):
     def test_verifier_drops_bridge_caches_after_its_image_steps(self):
         plan = B.Plan(task="t", sandbox={}, seeds=[], bootstrap=[], workdir="/app",

@@ -60,6 +60,7 @@ UV_INSTALL = re.compile(r"astral\.sh/uv/|^(cp|ln -s|install|mv) \S*/uvx?\b.*(/us
 EXPORTS = re.compile(r"^(?:export \w+='(?:[^']|'\\'')*'; )*")
 # python3 of the Debian/Ubuntu base images the tasks use (the sandbox's is Debian 13's 3.13)
 BASE_PYTHON = {"ubuntu:24.04": "3.12", "ubuntu:22.04": "3.10", "debian:bookworm": "3.11", "debian:bookworm-slim": "3.11", "debian:bullseye": "3.9"}
+UBUNTU_PYTHON = {"noble": "3.12", "jammy": "3.10", "focal": "3.8"}   # by release codename (playwright/python tags)
 BASE_PATH = 'export PATH="${CR_BASE_PATH:-$PATH}"; unset VIRTUAL_ENV; '
 UV_CACHE = "/tmp/cr-uv-cache"        # the bridge's UV_CACHE_DIR and PIP_CACHE_DIR (not the image's)
 PIP_CACHE = "/tmp/cr-pip-cache"
@@ -534,6 +535,14 @@ def fedora_rpm_links() -> str:
     return f'for f in {FEDORA_ROOT}/usr/bin/*; do ln -sfn "$f" /usr/bin/; done'
 
 
+def playwright_python(base: dict) -> str | None:
+    """mcr.microsoft.com/playwright/python:v1.52.0-noble: its python3 is the Ubuntu release's (noble: 3.12)."""
+    if not re.search(r"(^|/)playwright/python$", base.get("image") or ""):
+        return None
+    m = re.search(r"-(\w+)$", base.get("tag") or "")
+    return UBUNTU_PYTHON.get(m.group(1)) if m else None
+
+
 def base_python(base: dict) -> str | None:
     img = re.sub(r"^(?:docker\.io/)?(?:library/)?", "", base.get("image") or "")
     return BASE_PYTHON.get(f"{img}:{base.get('tag')}")
@@ -764,6 +773,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
     def py_version(v: bool) -> str | None:
         b = first[v]["base"]
         m = re.match(r"(\d+\.\d+)", b.get("tag") or "")
+        if playwright_python(b):
+            return playwright_python(b)
         if b.get("image", "").endswith("python") and m:
             return m.group(1)
         sb_env = (first[v]["sandbox"] or {}).get("env", {})
