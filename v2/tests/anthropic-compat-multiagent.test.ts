@@ -462,8 +462,10 @@ describe("Claude Managed Agents compatibility: multiagent", () => {
     assert.equal(createdEv.name, "Analyze batch");
     const phaseStarted = events.find((e) => e.type === "workflow_run.phase_started")!;
     const phaseEnded = events.find((e) => e.type === "workflow_run.phase_ended")!;
-    assert.equal(phaseStarted.phase_id, "wrph_analyze");
-    assert.equal(phaseEnded.phase_id, "wrph_analyze");
+    assert.equal(phaseStarted.workflow_run_phase_id, "wrph_analyze");
+    assert.equal(phaseStarted.phase_id, undefined, "CMA schema uses workflow_run_phase_id, not phase_id");
+    assert.equal(phaseEnded.workflow_run_phase_id, "wrph_analyze");
+    assert.equal(phaseEnded.phase_id, undefined);
     assert.equal(phaseEnded.phase_started_id, phaseStarted.id);
     const endedEv = events.find((e) => e.type === "workflow_run.status_ended")!;
     assert.deepEqual(endedEv.result, { type: "completed" });
@@ -477,6 +479,100 @@ describe("Claude Managed Agents compatibility: multiagent", () => {
     // Deleting the session cleans up its workflow roster definition.
     await client.beta.sessions.delete(session.id);
     assert.equal((await v2("GET", `/v2/definitions/${encodeURIComponent(wfSlug)}`)).status, 404);
+  });
+
+  it("CMA dynamic workflows: non-null default name, session budget pause/resume (status_idle without stop_reason), and workflow_run_open guard", async () => {
+    const worker = await client.beta.agents.create({
+      name: "BudgetWorker",
+      description: "Runs a single step.",
+      model: "mock/echo",
+    });
+    const lead = await client.beta.agents.create({
+      name: "BudgetWorkflowLead",
+      model: "mock/default",
+      multiagent: {
+        type: "multiagent_20261001",
+        subagents: DISABLED,
+        workflows: { type: "enabled", inline_agents: DISABLED, predefined_agents: [worker.id] },
+      },
+    } as never);
+    const env = await client.beta.environments.create({ name: "wf-budget-env", config: { type: "cloud" } });
+    // Create session with tight budget ($0.01 = "1" cent)
+    const session = await client.beta.sessions.create({
+      agent: lead.id,
+      environment_id: env.id,
+      budget: { max_list_cost: { amount: "1", currency: "USD" } },
+    } as never);
+    const wfSlug = `cma_${session.id}_w0`;
+
+    // Start background workflow WITHOUT explicit name (must emit non-null name) that exceeds $0.01 after step 1
+    const script = [
+      `const a = await wf.run({ definition: "${wfSlug}" }, "[COST:0.012] step-1");`,
+      `const b = await wf.run({ definition: "${wfSlug}" }, "[COST:0.001] step-2");`,
+      `return [a.text, b.text];`,
+    ].join("\n");
+    const callArgs = JSON.stringify({ wait: false, code: script });
+    await client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.message", content: [{ type: "text", text: `Launch [CALL:run_workflow ${callArgs}]` }] }],
+    });
+
+    // Wait for workflow_run.status_idle event
+    let idleEv: Ev | undefined;
+    let createdEv: Ev | undefined;
+    for (let i = 0; i < 100; i++) {
+      const evs: Ev[] = [];
+      for await (const ev of client.beta.sessions.events.list(session.id) as AsyncIterable<Ev>) evs.push(ev);
+      createdEv = evs.find((e) => e.type === "workflow_run.created");
+      idleEv = evs.find((e) => e.type === "workflow_run.status_idle");
+      if (idleEv) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(createdEv, "expected workflow_run.created");
+    assert.equal(typeof createdEv!.name, "string", "workflow_run.created.name must be a non-null string");
+    assert.ok(String(createdEv!.name).length > 0);
+    assert.ok(idleEv, "expected workflow_run.status_idle when session budget reached");
+    assert.equal(idleEv!.stop_reason, undefined, "CMA workflow_run.status_idle must not include stop_reason");
+
+    // While workflow is open (idle), updating session agent must be refused with workflow_run_open
+    const updateRes = await fetch(`${workerUrl}/anthropic/v1/sessions/${session.id}`, {
+      method: "POST",
+      headers: {
+        "x-api-key": tenantKey,
+        "anthropic-version": "2023-06-01",
+        "anthropic-beta": "managed-agents-2026-04-01",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ agent: { tools: [] } }),
+    });
+    assert.equal(updateRes.status, 400);
+    const updateBody = (await updateRes.json()) as { error?: { error_code?: string } };
+    assert.equal(updateBody.error?.error_code, "workflow_run_open");
+
+    // Raising session budget resumes the idle workflow to completion
+    const raiseRes = await fetch(`${workerUrl}/anthropic/v1/sessions/${session.id}`, {
+      method: "POST",
+      headers: {
+        "x-api-key": tenantKey,
+        "anthropic-version": "2023-06-01",
+        "anthropic-beta": "managed-agents-2026-04-01",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ budget: { max_list_cost: { amount: "10", currency: "USD" } } }),
+    });
+    assert.equal(raiseRes.status, 200);
+
+    let endedEv: Ev | undefined;
+    for (let i = 0; i < 100; i++) {
+      const evs: Ev[] = [];
+      for await (const ev of client.beta.sessions.events.list(session.id) as AsyncIterable<Ev>) evs.push(ev);
+      endedEv = evs.find((e) => e.type === "workflow_run.status_ended");
+      if (endedEv) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(endedEv, "expected paused CMA workflow to complete after session budget raise");
+    assert.deepEqual(endedEv!.result, { type: "completed" });
+
+    await client.beta.sessions.delete(session.id);
   });
 
   it("a session in an environment with packages is refused rather than run without them in its threads", async () => {

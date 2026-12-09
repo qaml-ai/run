@@ -766,16 +766,19 @@ native `workflow_*` events to CMA `workflow_run.*` events (`wrun_*`, `wrph_*`) o
 
 | Native camelRun event / state | Managed Agents event / field |
 |---|---|
-| `workflow_created` | `workflow_run.created` (`workflow_run_id: wrun_...`, `name`, `description`, `phases`) |
+| `workflow_created` | `workflow_run.created` (`workflow_run_id: wrun_...`, non-null `name`, `description`, `phases`) |
 | `workflow_status_running` | `workflow_run.status_running` |
-| `workflow_status_idle` | `workflow_run.status_idle` (`stop_reason: { type: "budget_reached" }`) |
-| `workflow_phase_started` / `workflow_phase_ended` | `workflow_run.phase_started` / `workflow_run.phase_ended` (`phase_id: wrph_...`, `phase_started_id`) |
-| `workflow_child_started` + `children.workflow_run_id` | `session.thread_created` (`workflow_run_id: wrun_...`) and `workflow_run_id` on `GET /v1/sessions/:id/threads` |
-| `workflow_error` | `workflow_run.error` (`timeout_error`, `thread_limit_error`, `program_error`, `unknown_error`) |
+| `workflow_status_idle` | `workflow_run.status_idle` (no `stop_reason`, matching the CMA schema) |
+| `workflow_phase_started` / `workflow_phase_ended` | `workflow_run.phase_started` / `workflow_run.phase_ended` (`workflow_run_phase_id: wrph_...`, `phase_started_id`) |
+| `workflow_child_started` (`retained: true`) + `children.workflow_run_id` | `session.thread_created` (`workflow_run_id: wrun_...`), `session.thread_status_running`, `session.thread_status_idle`, and `workflow_run_id` on `GET /v1/sessions/:id/threads` |
+| `workflow_error` | `workflow_run.error` (`timeout_error`, `thread_limit_error`, `max_workflow_runs_error`, `program_error`, `unknown_error`) |
 | `workflow_status_ended` | `workflow_run.status_ended` (`result: { type: "completed" \| "stopped" \| "error" }`) |
 
-Raising a session's `budget` (`POST /v1/sessions/:id`) resumes any idle workflow runs; archiving the session stops all
-open workflow runs; deleting the session deletes its workflow roster definitions.
+A session's `budget` automatically caps workflow runs started during its turns (pausing them to `workflow_run.status_idle`
+at the budget); raising `budget` (`POST /v1/sessions/:id`) resumes idle workflow runs. Updating a session's agent or
+archiving a child thread while a workflow run is open is refused with `400 invalid_request_error`
+(`error_code: "workflow_run_open"`). Archiving the session stops all open workflow runs; deleting the session deletes
+its workflow roster definitions.
 
 **Intentional differences from Anthropic Managed Agents dynamic workflows:**
 
@@ -783,10 +786,10 @@ open workflow runs; deleting the session deletes its workflow roster definitions
   camelRun defaults each child sharing a repo to its own branch (`refs/heads/sub/<slug>`) to prevent `409 ref_leased` and
   file write races across parallel workers. Children return `{ branch, filesChanged }` so the workflow can inspect or
   merge outputs.
-- **Higher native limits chosen for Cloudflare Workers/DO capacity:** up to **16** open workflow runs per agent (vs
-  CMA's 10), up to **100** concurrent workers per workflow (vs CMA's 64), **2,000** default / **10,000** max children
-  per run (vs CMA's 1,000), and **6 h** default / **24 h** max wall time (vs CMA's 24 h default). See
-  `docs/reference/limits.md`.
+- **Native limits chosen for Cloudflare Workers/DO capacity:** up to **16** open workflow runs per agent (vs
+  CMA's 10), up to **100** concurrent workers per workflow (vs CMA's 64), **1,000** children per workflow invocation
+  (matching CMA's 1,000 agents per run while staying inside Cloudflare Paid plan's 10,000 subrequest budget), and **6 h**
+  default / **24 h** max wall time (vs CMA's 24 h default). See `docs/reference/limits.md`.
 
 **Explicit 400s:**
 

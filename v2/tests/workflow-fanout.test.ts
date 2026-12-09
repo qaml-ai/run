@@ -552,4 +552,274 @@ describe("Workflow fan-out engine (wf.run, wf.map, wf.phase, background workflow
     assert.equal(res.body.result[0], "tight-0");
     assert.equal(res.body.result[29], "tight-29");
   });
+
+  it("refuses options.key hijack/delete, enforces self-target guard and workflowRoster overrides (Blocker #1)", async () => {
+    // 1. Existing victim agent must never be hijacked or deleted via options.key
+    const victim = await api<{ id: string }>("PUT", "/v2/agents/victim-agent", {
+      model: "mock/echo",
+      instructions: "I am the real victim agent.",
+      builtins: [],
+    });
+    assert.ok(victim.status === 200 || victim.status === 201, `expected 200/201, got ${victim.status}`);
+
+    await api("PUT", "/v2/agents/sec-leader", { model: "mock/default", builtins: ["workflows"] });
+    const hijack = await api<{ status: string; error?: { code: string; message: string } }>(
+      "POST",
+      "/v2/agents/sec-leader/workflows",
+      {
+        code: `
+          return await wf.run(
+            { config: { model: "mock/echo", builtins: [] } },
+            "should fail",
+            { key: "victim-agent", retries: 0 }
+          );
+        `,
+      },
+    );
+    assert.equal(hijack.status, 422);
+    assert.equal(hijack.body.status, "failed");
+    assert.match(hijack.body.error?.message ?? "", /already exists|agent_exists/i);
+    // Victim agent is still intact and untouched
+    const victimAfter = await api<{ id: string; instructions: string }>("GET", "/v2/agents/victim-agent");
+    assert.equal(victimAfter.status, 200);
+    assert.equal(victimAfter.body.id, victim.body.id);
+    assert.equal(victimAfter.body.instructions, "I am the real victim agent.");
+
+    // 2. Caller-supplied new options.key is NOT ephemeral (persists after workflow finishes)
+    const namedKey = `named-worker-${Date.now()}`;
+    const namedRes = await api<{ status: string; result: { agentKey: string; text: string } }>(
+      "POST",
+      "/v2/agents/sec-leader/workflows",
+      {
+        code: `
+          return await wf.run(
+            { config: { model: "mock/echo", builtins: [] } },
+            "persist-me",
+            { key: ${JSON.stringify(namedKey)}, retries: 0 }
+          );
+        `,
+      },
+    );
+    assert.equal(namedRes.status, 200, JSON.stringify(namedRes.body));
+    assert.equal(namedRes.body.result.agentKey, namedKey);
+    const persistedNamed = await api<{ key: string }>("GET", `/v2/agents/${encodeURIComponent(namedKey)}`);
+    assert.equal(persistedNamed.status, 200, "caller-supplied options.key must never be auto-deleted");
+
+    // 3. Self-target inside an active run is rejected (forbidSelfTarget)
+    await api("PUT", "/v2/agents/self-target-leader", { model: "mock/default", builtins: ["workflows"] });
+    const selfCallArgs = JSON.stringify({
+      code: `
+        try {
+          await wf.run("self-target-leader", "deadlock", { retries: 0 });
+          return { blocked: false };
+        } catch (err) {
+          return { blocked: true, msg: String(err && err.message || err) };
+        }
+      `,
+    });
+    const selfRun = await api<{ status: string; text: string }>(
+      "POST",
+      "/v2/agents/self-target-leader/runs",
+      { prompt: `Check self target [CALL:run_workflow ${selfCallArgs}]`, wait: true },
+    );
+    assert.equal(selfRun.status, 200);
+    assert.equal(selfRun.body.status, "completed");
+    const selfWfs = await api<{ workflows: Array<{ status: string; result: { blocked?: boolean; msg?: string } }> }>(
+      "GET",
+      "/v2/agents/self-target-leader/workflows",
+    );
+    assert.equal(selfWfs.body.workflows[0]?.result?.blocked, true);
+    assert.match(selfWfs.body.workflows[0]?.result?.msg ?? "", /cannot target the same agent/i);
+
+    // 4. Under workflowRoster, key/model/non-inline instructions overrides are refused
+    await api("PUT", "/v2/definitions/roster-worker", {
+      model: "mock/echo",
+      builtins: [],
+      instructions: "Fixed roster prompt.",
+    });
+    await api("PUT", "/v2/agents/roster-leader", {
+      model: "mock/default",
+      builtins: ["workflows"],
+      workflowRoster: { definitions: ["roster-worker"] },
+    });
+    const rosterChecks = await api<{ status: string; result: Record<string, string> }>(
+      "POST",
+      "/v2/agents/roster-leader/workflows",
+      {
+        code: `
+          const out = {};
+          for (const [label, fn] of [
+            ["key", () => wf.run({ definition: "roster-worker" }, "hi", { key: "bad-key", retries: 0 })],
+            ["model", () => wf.run({ definition: "roster-worker" }, "hi", { model: "mock/other", retries: 0 })],
+            ["instructions", () => wf.run({ definition: "roster-worker" }, "hi", { instructions: "override", retries: 0 })],
+          ]) {
+            try {
+              await fn();
+              out[label] = "allowed";
+            } catch (err) {
+              out[label] = String(err && err.message || err);
+            }
+          }
+          return out;
+        `,
+      },
+    );
+    assert.equal(rosterChecks.status, 200, JSON.stringify(rosterChecks.body));
+    assert.match(rosterChecks.body.result.key ?? "", /key/i);
+    assert.match(rosterChecks.body.result.model ?? "", /model/i);
+    assert.match(rosterChecks.body.result.instructions ?? "", /instructions/i);
+  });
+
+  it("aborts siblings, prevents catch bypass, and cleans up workers on 2x runaway spend (Blocker #2)", async () => {
+    const beforeList = await api<{ agents: Array<{ key: string }> }>("GET", "/v2/agents?limit=200");
+    const beforeWfw = new Set(beforeList.body.agents.map((a) => a.key).filter((k) => k.startsWith("wfw_")));
+    await api("PUT", "/v2/agents/runaway-leader", { model: "mock/default", builtins: ["workflows"] });
+    const res = await api<{
+      status: string;
+      costUsd: number;
+      error: { code: string; message: string } | null;
+    }>("POST", "/v2/agents/runaway-leader/workflows", {
+      budgetUsd: 0.004,
+      code: `
+        // Child spends $0.01 (>= 2x $0.004 budget); try/catch MUST NOT suppress the runaway abort or launch more children
+        try {
+          await wf.run(
+            { config: { model: "mock/echo", builtins: [] } },
+            "[COST:0.01] expensive-child",
+            { retries: 0 }
+          );
+        } catch (err) {
+          // Attempt to keep running after runaway must also be rejected
+          await wf.run(
+            { config: { model: "mock/echo", builtins: [] } },
+            "should-never-start",
+            { retries: 0 }
+          );
+        }
+        return "should-not-complete";
+      `,
+    });
+    assert.equal(res.status, 422, JSON.stringify(res.body));
+    assert.equal(res.body.status, "failed");
+    assert.equal(res.body.error?.code, "workflow_budget_exceeded");
+
+    // Verify zero lingering ephemeral workers from this runaway workflow
+    const listed = await api<{ agents: Array<{ key: string }> }>("GET", "/v2/agents?limit=200");
+    const lingering = listed.body.agents.filter((a) => a.key.startsWith("wfw_") && !beforeWfw.has(a.key));
+    assert.equal(lingering.length, 0, `expected 0 lingering ephemeral workers, found ${lingering.map((a) => a.key).join(", ")}`);
+  });
+
+  it("validates ephemeral config (SSRF webhook, invalid instanceType, definition policy widening) (Blocker #3)", async () => {
+    const defRes = await api("PUT", "/v2/definitions/restricted-def", {
+      model: "mock/echo",
+      builtins: [],
+      network: { allowedHosts: ["example.com"] },
+      approvalRequired: ["bash"],
+    });
+    assert.ok(defRes.status === 200 || defRes.status === 201, JSON.stringify(defRes.body));
+    await api("PUT", "/v2/agents/validate-leader", { model: "mock/default", builtins: ["workflows"] });
+    const res = await api<{ status: string; result: Record<string, string> }>(
+      "POST",
+      "/v2/agents/validate-leader/workflows",
+      {
+        code: `
+          const out = {};
+          const cases = [
+            ["ssrf", () => wf.run({
+              config: {
+                model: "mock/echo",
+                builtins: [],
+                tools: [{ name: "bad_hook", description: "bad", url: "http://169.254.169.254/latest/meta-data/", parameters: { type: "object", properties: {} } }]
+              }
+            }, "hi", { retries: 0 })],
+            ["instanceType", () => wf.run({
+              config: { model: "mock/echo", builtins: [], instanceType: "gigantic-999" }
+            }, "hi", { retries: 0 })],
+            ["widenNetwork", () => wf.run({
+              definition: "restricted-def",
+              network: { allowedHosts: ["evil.example.com"] }
+            }, "hi", { retries: 0 })],
+          ];
+          for (const [name, fn] of cases) {
+            try {
+              await fn();
+              out[name] = "allowed";
+            } catch (err) {
+              out[name] = String(err && err.message || err);
+            }
+          }
+          return out;
+        `,
+      },
+    );
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.notEqual(res.body.result.ssrf, "allowed", "SSRF webhook URL must be rejected");
+    assert.notEqual(res.body.result.instanceType, "allowed", "invalid instanceType must be rejected");
+    assert.notEqual(res.body.result.widenNetwork, "allowed", "widening restricted definition network must be rejected");
+
+    // Verify approvalRequired from definition is preserved on a kept ephemeral worker
+    const kept = await api<{ status: string; result: { agentKey: string } }>(
+      "POST",
+      "/v2/agents/validate-leader/workflows",
+      {
+        code: `return await wf.run({ definition: "restricted-def" }, "ok", { keepAgent: true, retries: 0 });`,
+      },
+    );
+    assert.equal(kept.status, 200, JSON.stringify(kept.body));
+    const workerCfg = await api<{ approvalRequired?: string[] }>(
+      "GET",
+      `/v2/agents/${encodeURIComponent(kept.body.result.agentKey)}`,
+    );
+    assert.equal(workerCfg.status, 200);
+    assert.deepEqual(workerCfg.body.approvalRequired, ["bash"]);
+  });
+
+  it("keeps cancelled workflows permanently stopped (never overwritten to failed) and persists live costUsd (Major #5)", async () => {
+    await api("PUT", "/v2/agents/cancel-leader", { model: "mock/default", builtins: ["workflows"] });
+    const started = await api<{ workflowId: string; status: string }>(
+      "POST",
+      "/v2/agents/cancel-leader/workflows",
+      {
+        wait: false,
+        code: `
+          const a = await wf.run({ config: { model: "mock/echo", builtins: [] } }, "[COST:0.003] first");
+          const b = await wf.run({ config: { model: "mock/echo", builtins: [] } }, "[DELAY:4000] slow-second");
+          return [a.text, b.text];
+        `,
+      },
+    );
+    assert.equal(started.status, 202);
+
+    // Wait until first child finishes so live costUsd is persisted while workflow is still running
+    let observedCost = 0;
+    for (let i = 0; i < 60; i++) {
+      const cur = await api<{ status: string; costUsd: number }>(
+        "GET",
+        `/v2/agents/cancel-leader/workflows/${started.body.workflowId}`,
+      );
+      if ((cur.body.costUsd ?? 0) > 0) {
+        observedCost = cur.body.costUsd;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(observedCost >= 0.003, `expected live costUsd >= 0.003 while running, got ${observedCost}`);
+
+    const cancelled = await api<{ status: string }>(
+      "POST",
+      `/v2/agents/cancel-leader/workflows/${started.body.workflowId}/cancel`,
+    );
+    assert.equal(cancelled.status, 200);
+    assert.equal(cancelled.body.status, "stopped");
+
+    // Wait briefly for in-flight child abort to settle and verify status remains "stopped" (never "failed")
+    await new Promise((r) => setTimeout(r, 300));
+    const after = await api<{ status: string; error: unknown }>(
+      "GET",
+      `/v2/agents/cancel-leader/workflows/${started.body.workflowId}`,
+    );
+    assert.equal(after.status, 200);
+    assert.equal(after.body.status, "stopped");
+    assert.equal(after.body.error, null);
+  });
 });

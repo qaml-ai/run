@@ -106,7 +106,21 @@ describe("codemode-first unit invariants", () => {
   it("exports exact DIRECT_MODEL_TOOL_NAMES set", () => {
     assert.deepEqual(
       [...DIRECT_MODEL_TOOL_NAMES].sort(),
-      ["ask_human", "bash", "codemode", "delegate", "edit", "memory_read", "read", "wait_agent", "web_search", "write"],
+      [
+        "ask_human",
+        "bash",
+        "codemode",
+        "delegate",
+        "edit",
+        "get_workflow",
+        "memory_read",
+        "read",
+        "run_workflow",
+        "stop_workflow",
+        "wait_agent",
+        "web_search",
+        "write",
+      ],
     );
   });
 

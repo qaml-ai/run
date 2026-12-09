@@ -16,6 +16,7 @@
  * - Cancellation (`cancelWorkflow`, `stopAllWorkflows`) and listing (`listWorkflows`)
  */
 import type { Agent } from "../agent/context.ts";
+import { broadcastEphemeralEvent } from "../agent/events.ts";
 import { randomId, sha256Hex } from "../crypto.ts";
 import { rosterChildKey } from "../lib/delegate-roster.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
@@ -112,9 +113,38 @@ export interface WorkflowStartOptions {
   notifyOnComplete?: boolean;
 }
 
+export interface WorkflowPersistedState {
+  budgetUsd?: number | null;
+  totalCostUsd?: number;
+  childrenStarted?: number;
+  keptChildrenCount?: number;
+  pauseOnBudget?: boolean;
+  notifyOnComplete?: boolean;
+  maxChildren?: number;
+  maxWallMs?: number;
+  insideActiveRun?: boolean;
+  name?: string | null;
+  description?: string | null;
+  phases?: WorkflowPhase[];
+  completedPhaseScopes?: string[];
+}
+
+export function parseWorkflowPersistedState(raw: string | null | undefined): WorkflowPersistedState | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as WorkflowPersistedState)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface WorkflowRunStepRequest {
   scope: string;
   stepKey: string;
+  idempotencyKey?: string;
   target: unknown;
   prompt: unknown;
   opts?: Record<string, unknown>;
@@ -465,6 +495,7 @@ export interface WorkflowExecutionController {
   emitStarted(): void;
   getTotalCostUsd(): number;
   enrichSummary(summary: WorkflowExecutionSummary): WorkflowExecutionSummary;
+  flushPendingCleanups(): Promise<void>;
   onSettled(record: WorkflowRecord): void;
   onFailed(err: unknown, record: WorkflowRecord): void;
 }
@@ -478,8 +509,10 @@ export function createWorkflowExecutionController(
   insideActiveRun: boolean,
   writeRecord: (record: WorkflowRecord) => void,
   getBaseRecord: () => WorkflowRecord,
+  restore?: { restoredState?: WorkflowPersistedState | null; resumeCount?: number },
 ): WorkflowExecutionController {
   const controllers = getControllerMap(t);
+  const restored = restore?.restoredState ?? null;
   const parentRunId = insideActiveRun ? t.activeRunId : null;
 
   if (controllers.size >= WF_MAX_OPEN_PER_AGENT) {
@@ -491,12 +524,44 @@ export function createWorkflowExecutionController(
     throw new ApiError(429, "workflow_limit_exceeded", message);
   }
 
-  const name = normalizeWorkflowName(body.name);
-  const description = normalizeWorkflowDescription(body.description);
-  const phases = normalizeWorkflowPhases(body.phases);
-  const maxWallMs = normalizeTimeoutMs(body.timeoutSeconds);
-  const maxChildren = normalizeMaxChildren(body.maxChildren);
-  const explicitRawBudget = body.budgetUsd !== undefined ? body.budgetUsd : body.spendLimitUsd;
+  const name =
+    body.name !== undefined
+      ? normalizeWorkflowName(body.name)
+      : typeof restored?.name === "string"
+        ? normalizeWorkflowName(restored.name)
+        : undefined;
+  const description =
+    body.description !== undefined
+      ? normalizeWorkflowDescription(body.description)
+      : restored?.description !== undefined
+        ? normalizeWorkflowDescription(restored.description)
+        : undefined;
+  const phases =
+    body.phases !== undefined
+      ? normalizeWorkflowPhases(body.phases)
+      : Array.isArray(restored?.phases)
+        ? normalizeWorkflowPhases(restored.phases)
+        : [];
+  const maxWallMs =
+    body.timeoutSeconds !== undefined
+      ? normalizeTimeoutMs(body.timeoutSeconds)
+      : typeof restored?.maxWallMs === "number" && Number.isFinite(restored.maxWallMs) && restored.maxWallMs > 0
+        ? Math.min(WF_MAX_WALL_MS_CAP, Math.round(restored.maxWallMs))
+        : WF_MAX_WALL_MS;
+  const maxChildren =
+    body.maxChildren !== undefined
+      ? normalizeMaxChildren(body.maxChildren)
+      : typeof restored?.maxChildren === "number" && Number.isInteger(restored.maxChildren) && restored.maxChildren >= 1
+        ? Math.min(WF_MAX_CHILDREN_HARD, restored.maxChildren)
+        : WF_DEFAULT_MAX_CHILDREN;
+  const explicitRawBudget =
+    body.budgetUsd !== undefined
+      ? body.budgetUsd
+      : body.spendLimitUsd !== undefined
+        ? body.spendLimitUsd
+        : restored && "budgetUsd" in restored
+          ? restored.budgetUsd
+          : undefined;
   const inheritedSessionBudget =
     explicitRawBudget === undefined ? readRemainingSessionBudgetUsd(t, parentRunId) : undefined;
   let budgetUsd =
@@ -504,17 +569,37 @@ export function createWorkflowExecutionController(
       ? normalizeOptionalSpendLimit(explicitRawBudget, "budgetUsd")
       : inheritedSessionBudget;
   // Session-budgeted CMA runs pause (idle) on budget even when started synchronously via run_workflow.
-  const pauseOnBudget = body.pauseOnBudget ?? (body.wait === false || inheritedSessionBudget !== undefined);
-  const notifyOnComplete = body.notifyOnComplete ?? (insideActiveRun && body.wait === false);
+  const pauseOnBudget =
+    body.pauseOnBudget ??
+    restored?.pauseOnBudget ??
+    (body.wait === false || inheritedSessionBudget !== undefined);
+  const notifyOnComplete =
+    body.notifyOnComplete ??
+    restored?.notifyOnComplete ??
+    (insideActiveRun && body.wait === false);
 
   const abortController = new AbortController();
-  let totalCostUsd = 0;
-  let childrenStarted = 0;
-  let keptChildrenCount = 0;
+  let totalCostUsd =
+    typeof restored?.totalCostUsd === "number" && Number.isFinite(restored.totalCostUsd) && restored.totalCostUsd >= 0
+      ? restored.totalCostUsd
+      : 0;
+  let childrenStarted =
+    typeof restored?.childrenStarted === "number" && Number.isInteger(restored.childrenStarted) && restored.childrenStarted >= 0
+      ? restored.childrenStarted
+      : 0;
+  let keptChildrenCount =
+    typeof restored?.keptChildrenCount === "number" && Number.isInteger(restored.keptChildrenCount) && restored.keptChildrenCount >= 0
+      ? restored.keptChildrenCount
+      : 0;
   let idle = false;
   let runawayExceeded = false;
   let idleWaiters: Array<() => void> = [];
-  const openPhases: Array<{ phaseId: string; name: string; startedEventId: string }> = [];
+  const openPhases: Array<{ phaseId: string; name: string; startedEventId: string; phaseScope?: string }> = [];
+  const completedPhaseScopes = new Set<string>(
+    Array.isArray(restored?.completedPhaseScopes)
+      ? restored.completedPhaseScopes.filter((s): s is string => typeof s === "string")
+      : [],
+  );
   const definitionCache = new Map<string, { slug: string; config: Partial<SwarmWorkerConfig> } | null>();
   const projectedParent = projectParentConfig(cfg);
 
@@ -547,7 +632,8 @@ export function createWorkflowExecutionController(
           name: name ?? null,
           description: description ?? null,
           phases,
-        }),
+          completedPhaseScopes: [...completedPhaseScopes],
+        } satisfies WorkflowPersistedState),
         workflowId,
       );
     } catch {
@@ -564,7 +650,7 @@ export function createWorkflowExecutionController(
 
   const emitEphemeral = (type: string, data: Record<string, unknown>) => {
     if (t.destroying) return;
-    t.broadcastEphemeralEvent(parentRunId, type, { workflowId, ...data });
+    broadcastEphemeralEvent(t, parentRunId, type, { workflowId, ...data });
   };
 
   const wakeWaiters = () => {
@@ -750,20 +836,23 @@ export function createWorkflowExecutionController(
     );
   };
 
+  const flushPendingCleanups = async (): Promise<void> => {
+    if (pendingCleanups.size === 0) return;
+    const leftovers = [...pendingCleanups.values()];
+    pendingCleanups.clear();
+    await Promise.allSettled(
+      leftovers.map((c) => cleanupEphemeralAgent(t.env, cfg.tenantId, c.agentId, c.agentKey)),
+    );
+  };
+
   const finalize = (record: WorkflowRecord, failedErr?: unknown) => {
     controllers.delete(workflowId);
     idle = false;
     wakeWaiters();
     closeOpenPhases();
-    // Flush any remaining pending cleanups best-effort in background.
+    // Flush any remaining pending cleanups best-effort in background if caller didn't await flushPendingCleanups().
     if (pendingCleanups.size > 0) {
-      const leftovers = [...pendingCleanups.values()];
-      pendingCleanups.clear();
-      t.ctx.waitUntil(
-        Promise.allSettled(
-          leftovers.map((c) => cleanupEphemeralAgent(t.env, cfg.tenantId, c.agentId, c.agentKey)),
-        ).then(() => {}),
-      );
+      t.ctx.waitUntil(flushPendingCleanups());
     }
     if (record.status === "failed" && record.error) {
       emitDurable("workflow_error", {
@@ -816,6 +905,7 @@ export function createWorkflowExecutionController(
         costUsd: totalCostUsd,
       };
     },
+    flushPendingCleanups,
     onSettled(record: WorkflowRecord) {
       finalize(record);
     },
@@ -823,7 +913,7 @@ export function createWorkflowExecutionController(
       finalize(record, err);
     },
     callbacks: {
-      beginPhase(nameOrId: string) {
+      beginPhase(nameOrId: string, phaseScope?: string) {
         const trimmed = nameOrId.trim() || "phase";
         let phase = phases.find((p) => p.id === trimmed || p.name === trimmed);
         if (!phase) {
@@ -831,8 +921,12 @@ export function createWorkflowExecutionController(
           phases.push(phase);
           persistDurableState();
         }
+        // On a #1744 resume replay, phases that already completed before the restart do not re-emit duplicate events.
+        if (phaseScope && completedPhaseScopes.has(phaseScope)) {
+          return { phaseId: phase.id, startedEventId: "", name: phase.name };
+        }
         const startedEventId = randomId("wfph", 8);
-        openPhases.push({ phaseId: phase.id, name: phase.name, startedEventId });
+        openPhases.push({ phaseId: phase.id, name: phase.name, startedEventId, phaseScope });
         emitDurable("workflow_phase_started", {
           phaseId: phase.id,
           name: phase.name,
@@ -842,6 +936,7 @@ export function createWorkflowExecutionController(
       },
 
       endPhase(phaseId: string, startedEventId: string) {
+        if (!startedEventId) return;
         const idx = openPhases.findIndex((p) => p.startedEventId === startedEventId || p.phaseId === phaseId);
         if (idx === -1) return;
         const [closed] = openPhases.splice(idx, 1);
@@ -850,6 +945,10 @@ export function createWorkflowExecutionController(
           name: closed!.name,
           startedEventId: closed!.startedEventId,
         });
+        if (closed!.phaseScope) {
+          completedPhaseScopes.add(closed!.phaseScope);
+          persistDurableState();
+        }
       },
 
       async runOtherAgentStep(req: WorkflowRunStepRequest): Promise<unknown> {
@@ -876,7 +975,7 @@ export function createWorkflowExecutionController(
 
         await waitWhilePausedForBudget();
 
-        const stepHash = (await sha256Hex(`${cfg.tenantId}:${req.scope}:${req.stepKey}`)).slice(0, 20);
+        const baseKey = req.idempotencyKey || (await sha256Hex(`${req.scope}:${req.stepKey}`));
         const cachedDefaultModel = await getCachedDefaultModel();
 
         let lastResult: Awaited<ReturnType<typeof executeSwarmChild>> | null = null;
@@ -903,12 +1002,12 @@ export function createWorkflowExecutionController(
           }
 
           const attemptSuffix = attempt === 0 ? "" : `_r${attempt}`;
-          const idempotencyKey = `wf_run_${stepHash}${attemptSuffix}`;
-          const handleHash = (await sha256Hex(`${stepHash}:${attempt}`)).slice(0, 16);
+          const idempotencyKey = `wfstep:${baseKey.slice(0, 32)}${attemptSuffix}`;
+          const handleHash = (await sha256Hex(`${baseKey}:${attempt}`)).slice(0, 16);
           const childHandleId = `sub_${handleHash}`;
           const ephemeralKey = resolved.definitionSlug && cfg.workflowRoster
             ? rosterChildKey(resolved.definitionSlug, childHandleId)
-            : `wfw_${stepHash}${attemptSuffix}`;
+            : `wfw_${baseKey.slice(0, 20)}${attemptSuffix}`;
 
           const emitChild = keepAgent ? emitDurable : emitEphemeral;
           emitChild("workflow_child_started", {
@@ -948,6 +1047,7 @@ export function createWorkflowExecutionController(
               onWorkerProvisioned: (info) => {
                 if (info.ephemeral && !keepAgent) {
                   provisionedEphemeral = { agentId: info.agentId, agentKey: info.agentKey };
+                  pendingCleanups.set(req.stepKey, provisionedEphemeral);
                 }
               },
             });
@@ -985,6 +1085,7 @@ export function createWorkflowExecutionController(
             if (budgetUsd !== undefined && budgetUsd > 0 && totalCostUsd >= budgetUsd * SWARM_RUNAWAY_SPEND_FACTOR) {
               triggerRunawayAbort(totalCostUsd, budgetUsd);
               if (res.ephemeral && !keepAgent) {
+                pendingCleanups.delete(req.stepKey);
                 await cleanupEphemeralAgent(t.env, cfg.tenantId, res.agentId, res.agentKey);
               }
               throw new ApiError(
@@ -1016,6 +1117,7 @@ export function createWorkflowExecutionController(
 
             // Failed child run: clean up failed ephemeral immediately and retry if attempts remain.
             if (res.ephemeral && !keepAgent) {
+              pendingCleanups.delete(req.stepKey);
               await cleanupEphemeralAgent(t.env, cfg.tenantId, res.agentId, res.agentKey);
             }
             if (attempt < retries && !isNonRetryableRunErrorCode(res.error?.code)) {
@@ -1044,6 +1146,7 @@ export function createWorkflowExecutionController(
           } catch (err) {
             if (provisionedEphemeral) {
               const ep = provisionedEphemeral as { agentId: string; agentKey: string };
+              pendingCleanups.delete(req.stepKey);
               await cleanupEphemeralAgent(t.env, cfg.tenantId, ep.agentId, ep.agentKey);
             }
             lastError = err;

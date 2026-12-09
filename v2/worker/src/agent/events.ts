@@ -71,7 +71,8 @@ export function dispatchLiveEvent(t: Agent, record: AgentEventRecord): void {
     },
   });
 
-  for (const ws of t.ctx.getWebSockets()) {
+  const sockets = typeof t.ctx?.getWebSockets === "function" ? t.ctx.getWebSockets() : [];
+  for (const ws of sockets) {
     try {
       ws.send(wsPayload);
     } catch {
@@ -232,7 +233,8 @@ export function raiseCmaSessionWebhooks(t: Agent, runId: string, type: string, d
 }
 
 export function findSocketForTool(t: Agent, toolName: string): WebSocket | null {
-  for (const ws of t.ctx.getWebSockets()) {
+  const sockets = typeof t.ctx?.getWebSockets === "function" ? t.ctx.getWebSockets() : [];
+  for (const ws of sockets) {
     try {
       const attachment = ws.deserializeAttachment() as WsAttachment | null;
       if (attachment?.tools?.includes(toolName)) {

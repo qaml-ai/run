@@ -16,11 +16,14 @@ import {
   cancelWorkflow as cancelWorkflowCtrl,
   createWorkflowExecutionController,
   listWorkflows as listWorkflowsCtrl,
+  parseWorkflowPersistedState,
   resumeIdleWorkflows as resumeIdleWorkflowsCtrl,
   resumeWorkflow as resumeWorkflowCtrl,
   stopAllWorkflows as stopAllWorkflowsCtrl,
+  type WorkflowPersistedState,
   type WorkflowStartOptions,
 } from "../swarm/workflow-step.ts";
+import { normalizeOptionalSpendLimit } from "../swarm/types.ts";
 import { trackAuxiliaryWork } from "./maintenance.ts";
 
 export type RunWorkflowBody = WorkflowStartOptions;
@@ -52,6 +55,7 @@ type WorkflowRow = {
   code: string | null;
   resume_count: number;
   resumed_at: number | null;
+  state_json?: string | null;
 };
 
 function normalizeWorkflowRecord(
@@ -200,11 +204,64 @@ export async function cancelWorkflow(t: Agent, workflowId: string): Promise<Work
 }
 
 export function resumeWorkflow(t: Agent, workflowId: string, opts?: { budgetUsd?: number | null }): WorkflowRecord {
+  t.ensureSql();
+  const inMemory = t.activeWorkflows.has(workflowId);
+  if (inMemory) {
+    return resumeWorkflowCtrl(t, workflowId, readWorkflowRecord, opts);
+  }
+  const row = t.ctx.storage.sql
+    .exec<WorkflowRow>(`SELECT * FROM workflow_runs WHERE id = ?1`, workflowId)
+    .toArray()[0];
+  if (!row) {
+    throw new ApiError(404, "workflow_not_found", "No workflow with that id on this agent");
+  }
+  const rec = normalizeWorkflowRecord(JSON.parse(row.record_json) as WorkflowRecord, row);
+  if (row.status === "idle" && row.code !== null) {
+    const persisted = parseWorkflowPersistedState(row.state_json);
+    const nextBudget =
+      opts && opts.budgetUsd !== undefined
+        ? opts.budgetUsd === null
+          ? undefined
+          : normalizeOptionalSpendLimit(opts.budgetUsd, "budgetUsd")
+        : persisted?.budgetUsd ?? undefined;
+    const spent = persisted?.totalCostUsd ?? rec.costUsd ?? 0;
+    if (nextBudget === undefined || spent < nextBudget) {
+      return resumeWorkflowRow(t, row, rec, { set: true, value: nextBudget });
+    }
+  }
   return resumeWorkflowCtrl(t, workflowId, readWorkflowRecord, opts);
 }
 
 export function resumeIdleWorkflows(t: Agent, newBudgetUsd?: number | null): { resumed: number } {
-  return resumeIdleWorkflowsCtrl(t, newBudgetUsd);
+  const { resumed: liveResumed } = resumeIdleWorkflowsCtrl(t, newBudgetUsd);
+  let persistedResumed = 0;
+  if (!t.destroying && t.sqlReady && t.readConfigOrNull()) {
+    const idleRows = t.ctx.storage.sql
+      .exec<WorkflowRow>(
+        `SELECT * FROM workflow_runs WHERE status = 'idle' AND code IS NOT NULL ORDER BY started_at ASC`,
+      )
+      .toArray();
+    for (const row of idleRows) {
+      if (t.activeWorkflows.has(row.id)) continue;
+      const rec = normalizeWorkflowRecord(JSON.parse(row.record_json) as WorkflowRecord, row);
+      const persisted = parseWorkflowPersistedState(row.state_json);
+      const spent = persisted?.totalCostUsd ?? rec.costUsd ?? 0;
+      const currentBudget = persisted?.budgetUsd ?? undefined;
+      let nextBudget = currentBudget;
+      if (newBudgetUsd === null) {
+        nextBudget = undefined;
+      } else if (typeof newBudgetUsd === "number" && Number.isFinite(newBudgetUsd)) {
+        if (currentBudget === undefined || newBudgetUsd > currentBudget) {
+          nextBudget = newBudgetUsd;
+        }
+      }
+      if (nextBudget === undefined || spent < nextBudget) {
+        const next = resumeWorkflowRow(t, row, rec, { set: true, value: nextBudget });
+        if (next.status === "running") persistedResumed++;
+      }
+    }
+  }
+  return { resumed: liveResumed + persistedResumed };
 }
 
 export function stopAllWorkflows(t: Agent): number {
@@ -232,11 +289,7 @@ export async function getWorkflow(t: Agent, workflowId: string): Promise<Workflo
 
 export function readWorkflowRecord(t: Agent, workflowId: string): WorkflowRecord | null {
   const row = t.ctx.storage.sql
-    .exec<WorkflowRow>(
-      `SELECT id, scope, status, record_json, started_at, code, resume_count, resumed_at
-         FROM workflow_runs WHERE id = ?1`,
-      workflowId,
-    )
+    .exec<WorkflowRow>(`SELECT * FROM workflow_runs WHERE id = ?1`, workflowId)
     .toArray()[0];
   if (!row) return null;
   const record = normalizeWorkflowRecord(JSON.parse(row.record_json) as WorkflowRecord, row);
@@ -257,10 +310,7 @@ export function resumeInterruptedWorkflows(t: Agent): number {
   if (t.destroying || !t.sqlReady || !t.readConfigOrNull()) return 0;
   const rows = t.ctx.storage.sql
     .exec<WorkflowRow>(
-      `SELECT id, scope, status, record_json, started_at, code, resume_count, resumed_at
-         FROM workflow_runs
-        WHERE status = 'running' AND code IS NOT NULL
-        ORDER BY started_at ASC`,
+      `SELECT * FROM workflow_runs WHERE status = 'running' AND code IS NOT NULL ORDER BY started_at ASC`,
     )
     .toArray();
   let resumed = 0;
@@ -274,7 +324,12 @@ export function resumeInterruptedWorkflows(t: Agent): number {
   return resumed;
 }
 
-function resumeWorkflowRow(t: Agent, row: WorkflowRow, record: WorkflowRecord): WorkflowRecord {
+function resumeWorkflowRow(
+  t: Agent,
+  row: WorkflowRow,
+  record: WorkflowRecord,
+  budgetOverride?: { set: true; value: number | undefined },
+): WorkflowRecord {
   if (t.activeWorkflows.has(row.id)) return record;
 
   // Legacy pre-deploy rows and synchronous in-run `run_workflow` tool calls have no persisted script to resume independently.
@@ -297,8 +352,17 @@ function resumeWorkflowRow(t: Agent, row: WorkflowRow, record: WorkflowRecord): 
     return interrupted;
   }
 
+  const persisted = parseWorkflowPersistedState(row.state_json);
+  const restoredState: WorkflowPersistedState | null =
+    budgetOverride !== undefined
+      ? { ...(persisted ?? {}), budgetUsd: budgetOverride.value ?? null }
+      : persisted;
+  const totalWallMs =
+    typeof restoredState?.maxWallMs === "number" && Number.isFinite(restoredState.maxWallMs) && restoredState.maxWallMs > 0
+      ? restoredState.maxWallMs
+      : WF_MAX_WALL_MS;
   const now = Date.now();
-  const remainingWallMs = WF_MAX_WALL_MS - (now - row.started_at);
+  const remainingWallMs = totalWallMs - (now - row.started_at);
   if (remainingWallMs <= 0) {
     const timedOut: WorkflowRecord = {
       ...record,
@@ -306,7 +370,7 @@ function resumeWorkflowRow(t: Agent, row: WorkflowRow, record: WorkflowRecord): 
       endedAt: now,
       error: {
         code: "workflow_failed",
-        message: `Workflow time limit: the workflow ran ${WF_MAX_WALL_MS / 1000} s, steps included`,
+        message: `Workflow time limit: the workflow ran ${totalWallMs / 1000} s, steps included`,
       },
     };
     writeWorkflowRecord(t, timedOut, { code: null });
@@ -350,6 +414,13 @@ function resumeWorkflowRow(t: Agent, row: WorkflowRow, record: WorkflowRecord): 
   try {
     t.ctx.storage.transactionSync(() => {
       writeWorkflowRecord(t, resumedRecord, { code: row.code });
+      if (restoredState && budgetOverride !== undefined) {
+        t.ctx.storage.sql.exec(
+          `UPDATE workflow_runs SET state_json = ?1 WHERE id = ?2`,
+          JSON.stringify(restoredState),
+          row.id,
+        );
+      }
       ensureWorkflowActiveJobSync(t, now);
     });
   } catch (err) {
@@ -367,12 +438,15 @@ function resumeWorkflowRow(t: Agent, row: WorkflowRow, record: WorkflowRecord): 
       workflowId: row.id,
       scope: row.scope,
       code: row.code,
-      insideActiveRun: false,
+      insideActiveRun: restoredState?.insideActiveRun === true,
+      persistResumable: true,
       startedAt: row.started_at,
       resumeCount: nextResumeCount,
       resumedAt: now,
       runningRecord: resumedRecord,
       maxWallMs: remainingWallMs,
+      reportedMaxWallMs: totalWallMs,
+      restoredState,
       alarmArmed,
       cfg,
       engine,
@@ -570,13 +644,29 @@ function launchWorkflowAttempt(
     resumedAt: number | null;
     runningRecord: WorkflowRecord;
     maxWallMs: number;
+    reportedMaxWallMs?: number;
+    restoredState?: WorkflowPersistedState | null;
     alarmArmed?: Promise<void>;
     cfg: ReturnType<Agent["requireConfig"]>;
     engine: ReturnType<Agent["ensurePiEngine"]>;
     ctrl?: ReturnType<typeof createWorkflowExecutionController>;
   },
 ): Promise<WorkflowRecord> {
-  const { workflowId, scope, code, insideActiveRun, startedAt, resumeCount, resumedAt, maxWallMs, alarmArmed, cfg, engine } = params;
+  const {
+    workflowId,
+    scope,
+    code,
+    insideActiveRun,
+    startedAt,
+    resumeCount,
+    resumedAt,
+    maxWallMs,
+    reportedMaxWallMs,
+    restoredState,
+    alarmArmed,
+    cfg,
+    engine,
+  } = params;
   const persistResumable = params.persistResumable ?? !insideActiveRun;
   let runningRecord = params.runningRecord;
   const ctrl =
@@ -595,9 +685,10 @@ function launchWorkflowAttempt(
       insideActiveRun,
       (rec) => writeWorkflowRecord(t, rec),
       () => runningRecord,
+      { restoredState, resumeCount },
     );
 
-  const settle = (summary: WorkflowExecutionSummary): WorkflowRecord => {
+  const settle = async (summary: WorkflowExecutionSummary): Promise<WorkflowRecord> => {
     const prevStopped = !t.destroying
       ? t.ctx.storage.sql
           .exec<{ status: string; ended_at: number | null }>(`SELECT status, ended_at FROM workflow_runs WHERE id = ?1`, workflowId)
@@ -622,6 +713,7 @@ function launchWorkflowAttempt(
             resumeCount,
             resumedAt,
           };
+    await ctrl.flushPendingCleanups();
     if (!t.destroying) {
       writeWorkflowRecord(t, record, { code: null });
       if (persistResumable) cancelWorkflowActiveJobIfIdle(t);
@@ -633,7 +725,7 @@ function launchWorkflowAttempt(
     }
     return record;
   };
-  const fail = (err: unknown): never => {
+  const fail = async (err: unknown): Promise<never> => {
     t.activeWorkflows.delete(workflowId);
     const prevRow = !t.destroying
       ? t.ctx.storage.sql
@@ -665,6 +757,7 @@ function launchWorkflowAttempt(
             message: err instanceof Error ? err.message : String(err),
           },
         };
+    await ctrl.flushPendingCleanups();
     if (!t.destroying) {
       writeWorkflowRecord(t, record, { code: null });
       if (persistResumable) cancelWorkflowActiveJobIfIdle(t);
@@ -753,7 +846,7 @@ function launchWorkflowAttempt(
         env: t.env,
         instanceName: resumeCount > 0 ? `${cfg.id}:wf:${workflowId}:r${resumeCount}` : `${cfg.id}:wf:${workflowId}`,
         maxWallMs,
-        reportedMaxWallMs: ctrl.maxWallMs,
+        reportedMaxWallMs: reportedMaxWallMs ?? ctrl.maxWallMs,
         signal: ctrl.signal,
       },
     ).then(settle, fail);
