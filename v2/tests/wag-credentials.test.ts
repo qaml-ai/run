@@ -48,35 +48,44 @@ function memoryStore(): WagIssuerStore & { docs: Map<string, Record<string, unkn
 }
 
 const env = (vars: Partial<Env>) => vars as Env;
+/** Production-like: https only, no loopback. */
+const P = { env: { CAMELFS_BACKEND: "cloudflare" }, prefix: "auth" };
 
 describe("wag credentials: inputs (Managed Agents API parity)", () => {
   it("accepts the documented shape and keeps scope and aud_tenant as given", () => {
-    const out = parseWagAuth(s, { type: "wag", mcp_server_url: "https://mcp.example.com/mcp", scope: "tickets:read tickets:write", aud_tenant: "acme-prod" });
-    assert.deepEqual(out, { rawUrl: "https://mcp.example.com/mcp", scope: "tickets:read tickets:write", audTenant: "acme-prod" });
-    assert.deepEqual(parseWagAuth(s, { mcp_server_url: "https://mcp.example.com/mcp", scope: null }), { rawUrl: "https://mcp.example.com/mcp", scope: null, audTenant: null });
+    const out = parseWagAuth(s, { type: "wag", mcp_server_url: "https://mcp.example.com/mcp", scope: "tickets:read tickets:write", aud_tenant: "acme-prod" }, P);
+    assert.deepEqual(out, { url: "https://mcp.example.com/mcp", scope: "tickets:read tickets:write", audTenant: "acme-prod" });
+    assert.deepEqual(parseWagAuth(s, { mcp_server_url: "https://mcp.example.com/mcp", scope: null }, P), { url: "https://mcp.example.com/mcp", scope: null, audTenant: null });
   });
 
   it("refuses a missing, too long or userinfo-bearing mcp_server_url", () => {
-    refuses(() => parseWagAuth(s, {}), "auth.mcp_server_url");
+    refuses(() => parseWagAuth(s, {}, P), "auth.mcp_server_url");
     const long = `https://mcp.example.com/${"a".repeat(WAG_MAX_URL_CHARS)}`;
-    refuses(() => parseWagAuth(s, { mcp_server_url: long }), "auth.mcp_server_url");
-    assert.doesNotThrow(() => parseWagAuth(s, { mcp_server_url: `https://mcp.example.com/${"a".repeat(WAG_MAX_URL_CHARS - 24)}` }));
-    refuses(() => parseWagAuth(s, { mcp_server_url: "https://user:pw@mcp.example.com/mcp" }), "auth.mcp_server_url");
+    refuses(() => parseWagAuth(s, { mcp_server_url: long }, P), "auth.mcp_server_url");
+    assert.doesNotThrow(() => parseWagAuth(s, { mcp_server_url: `https://mcp.example.com/${"a".repeat(WAG_MAX_URL_CHARS - 24)}` }, P));
+    refuses(() => parseWagAuth(s, { mcp_server_url: "https://user:pw@mcp.example.com/mcp" }, P), "auth.mcp_server_url");
+    // Empty userinfo, a fragment (RFC 8707 resource), a trailing dot, http, a private host: refused by the core itself.
+    for (const bad of ["https://@mcp.example.com/mcp", "https://:@mcp.example.com/mcp", "https://mcp.example.com/mcp#frag", "https://mcp.example.com./mcp", "http://mcp.example.com/mcp", "https://10.0.0.1/mcp", "https://metadata.google.internal/x", "nope"]) {
+      refuses(() => parseWagAuth(s, { mcp_server_url: bad }, P), "auth.mcp_server_url");
+    }
+    // Another prefix names its own fields (a native surface).
+    refuses(() => parseWagAuth(s, { mcp_server_url: "https://mcp.example.com/mcp", scope: "" }, { ...P, prefix: "wag" }), "wag.scope");
+    assert.equal(parseWagAuth(s, { mcp_server_url: "  https://mcp.example.com:8443/mcp " }, P).url, "https://mcp.example.com:8443/mcp", "a non-default port is allowed; the URL is trimmed");
   });
 
   it("limits scope to 512 characters and 16 values of RFC 6749 scope-token syntax", () => {
     const url = "https://mcp.example.com/mcp";
-    assert.equal(parseWagAuth(s, { mcp_server_url: url, scope: Array.from({ length: 16 }, (_, i) => `s${i}`).join(" ") }).scope?.split(" ").length, 16);
-    refuses(() => parseWagAuth(s, { mcp_server_url: url, scope: Array.from({ length: 17 }, (_, i) => `s${i}`).join(" ") }), "auth.scope");
-    refuses(() => parseWagAuth(s, { mcp_server_url: url, scope: "a".repeat(WAG_MAX_SCOPE_CHARS + 1) }), "auth.scope");
-    assert.doesNotThrow(() => parseWagAuth(s, { mcp_server_url: url, scope: "a".repeat(WAG_MAX_SCOPE_CHARS) }));
-    for (const bad of ["", "a  b", " a", "a\"b", "a\\b", "a\nb", 5]) refuses(() => parseWagAuth(s, { mcp_server_url: url, scope: bad }), "auth.scope");
+    assert.equal(parseWagAuth(s, { mcp_server_url: url, scope: Array.from({ length: 16 }, (_, i) => `s${i}`).join(" ") }, P).scope?.split(" ").length, 16);
+    refuses(() => parseWagAuth(s, { mcp_server_url: url, scope: Array.from({ length: 17 }, (_, i) => `s${i}`).join(" ") }, P), "auth.scope");
+    refuses(() => parseWagAuth(s, { mcp_server_url: url, scope: "a".repeat(WAG_MAX_SCOPE_CHARS + 1) }, P), "auth.scope");
+    assert.doesNotThrow(() => parseWagAuth(s, { mcp_server_url: url, scope: "a".repeat(WAG_MAX_SCOPE_CHARS) }, P));
+    for (const bad of ["", "a  b", " a", "a\"b", "a\\b", "a\nb", 5]) refuses(() => parseWagAuth(s, { mcp_server_url: url, scope: bad }, P), "auth.scope");
   });
 
   it("limits aud_tenant to 256 printable ASCII characters without spaces", () => {
     const url = "https://mcp.example.com/mcp";
-    assert.doesNotThrow(() => parseWagAuth(s, { mcp_server_url: url, aud_tenant: "~".repeat(WAG_MAX_AUD_TENANT_CHARS) }));
-    for (const bad of ["", "a b", "x".repeat(WAG_MAX_AUD_TENANT_CHARS + 1), "é", "a\tb", 1]) refuses(() => parseWagAuth(s, { mcp_server_url: url, aud_tenant: bad }), "auth.aud_tenant");
+    assert.doesNotThrow(() => parseWagAuth(s, { mcp_server_url: url, aud_tenant: "~".repeat(WAG_MAX_AUD_TENANT_CHARS) }, P));
+    for (const bad of ["", "a b", "x".repeat(WAG_MAX_AUD_TENANT_CHARS + 1), "é", "a\tb", 1]) refuses(() => parseWagAuth(s, { mcp_server_url: url, aud_tenant: bad }, P), "auth.aud_tenant");
   });
 });
 
@@ -86,7 +95,10 @@ describe("wag credentials: issuers", () => {
     for (const bad of ["http://run.example.com/v2", "https://run.example.com/v2?x=1", "https://run.example.com/v2#f", "https://localhost/v2", "nope"]) {
       assert.throws(() => wagIssuerConfig(env({ WAG_ISSUER_BASE_URL: bad, CAMELFS_BACKEND: "cloudflare" })), WagNotConfiguredError, bad);
     }
-    assert.throws(() => wagIssuerConfig(env({ WAG_ISSUER_BASE_URL: "https://run.example.com/v2", WAG_ISSUER_MODE: "shared" })), WagNotConfiguredError);
+    const secretish = "shared-SECRET-VALUE-123";
+    assert.throws(() => wagIssuerConfig(env({ WAG_ISSUER_BASE_URL: "https://run.example.com/v2", WAG_ISSUER_MODE: secretish })),
+      (err: unknown) => err instanceof WagNotConfiguredError && err.reason === "invalid" && !err.message.includes(secretish), "a setting's value is never echoed");
+    assert.throws(() => wagIssuerConfig(env({})), (err: unknown) => err instanceof WagNotConfiguredError && err.reason === "unset");
     assert.deepEqual(wagIssuerConfig(env({ WAG_ISSUER_BASE_URL: "https://run.example.com/v2/" })), { base: "https://run.example.com/v2", mode: "tenant" });
   });
 

@@ -17,7 +17,7 @@
  * naming it.
  */
 import type { Env } from "../types.ts";
-import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
+import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
 import type { CredentialParseErrors } from "./store.ts";
 
 /** A `wag` credential's stored settings. All three are null once archived (Anthropic's archived shape drops them). */
@@ -31,8 +31,12 @@ export interface WagState {
 }
 
 /**
- * Limits below are those Anthropic's Managed Agents API documents for `wag` credentials, kept only for CMA API parity:
- * a credential created here must be one Anthropic's API would also accept, and vice versa. No other limit is added.
+ * Input limits, kept only for Claude Managed Agents API parity (Anthropic documents them for `wag` credentials), so a
+ * credential Anthropic's API would refuse for its URL, scope or aud_tenant is refused here too. Enforced: the URL is
+ * https, at most 2047 characters, with no userinfo (not even an empty `@`), no fragment and no trailing dot on the
+ * host; `scope` at most 512 characters and 16 values; `aud_tenant` at most 256 printable ASCII characters without
+ * spaces. Not enforced: Anthropic's default-port and hostname-only rules (a self-hosted or test MCP server may use
+ * another port or a public IP; the runtime's SSRF guard still refuses private and internal hosts). No other limit.
  */
 export const WAG_MAX_URL_CHARS = 2047;
 export const WAG_MAX_SCOPE_CHARS = 512;
@@ -44,37 +48,45 @@ const SCOPE_TOKEN_RE = /^[\x21\x23-\x5b\x5d-\x7e]+$/;
 /** Printable ASCII without space (CMA parity). */
 const AUD_TENANT_RE = /^[\x21-\x7e]+$/;
 
+/** A `wag` credential's inputs, parsed. */
 export interface WagInput {
+  /** The MCP server URL as given (trimmed), checked by the SSRF guard. */
   url: string;
   scope: string | null;
   audTenant: string | null;
 }
 
 /**
- * The `wag` part of a create's `auth`: `mcp_server_url` (https, at most 2047 characters, no userinfo; then the
- * runtime's SSRF guard as for every MCP URL), optional `scope` (at most 512 characters and 16 space-separated values)
- * and optional `aud_tenant` (1 to 256 printable ASCII characters, no spaces). The URL's own guard and key are the
- * caller's (`parseMcpServerUrl`): this checks the parity limits first, so a too-long URL is named as such.
+ * The `wag` fields of a create, under `prefix` (e.g. `auth` for the facades' `auth.mcp_server_url`): `mcp_server_url`,
+ * optional `scope` and optional `aud_tenant`, with the parity limits above and the runtime's SSRF guard on the URL
+ * (https, public host; `http://127.0.0.1` only where the runtime allows local test servers).
  */
-export function parseWagAuth(s: CredentialParseErrors, auth: Record<string, unknown>): Omit<WagInput, "url"> & { rawUrl: string } {
-  const rawUrl = auth.mcp_server_url;
-  if (typeof rawUrl !== "string" || !rawUrl.trim()) throw s.errors.invalid("auth.mcp_server_url is required", "auth.mcp_server_url");
-  if (rawUrl.trim().length > WAG_MAX_URL_CHARS) {
-    throw s.errors.invalid(`auth.mcp_server_url must be at most ${WAG_MAX_URL_CHARS} characters`, "auth.mcp_server_url");
-  }
-  let parsed: URL | null = null;
+export function parseWagAuth(s: CredentialParseErrors, fields: Record<string, unknown>, opts: { env: WebhookUrlEnv; prefix: string }): WagInput {
+  const urlParam = `${opts.prefix}.mcp_server_url`;
+  const raw = fields.mcp_server_url;
+  if (typeof raw !== "string" || !raw.trim()) throw s.errors.invalid(`${urlParam} is required`, urlParam);
+  const url = raw.trim();
+  if (url.length > WAG_MAX_URL_CHARS) throw s.errors.invalid(`${urlParam} must be at most ${WAG_MAX_URL_CHARS} characters`, urlParam);
+  // Any `@` in the authority, even an empty userinfo that URL parsing drops (`https://@host/`).
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(url)) throw s.errors.invalid(`${urlParam} may not contain userinfo`, urlParam);
+  // RFC 8707: the resource sent in the token request is an absolute URI without a fragment.
+  if (url.includes("#")) throw s.errors.invalid(`${urlParam} may not have a fragment`, urlParam);
+  let parsed: URL;
   try {
-    parsed = new URL(rawUrl.trim());
-  } catch {}
-  if (parsed && (parsed.username || parsed.password)) throw s.errors.invalid("auth.mcp_server_url may not contain userinfo", "auth.mcp_server_url");
-  return { rawUrl, scope: parseWagScope(s, auth.scope), audTenant: parseAudTenant(s, auth.aud_tenant) };
+    parsed = assertSafeWebhookUrl(url, opts.env);
+  } catch (err) {
+    throw s.errors.invalid(`${urlParam}: ${err instanceof Error ? err.message.replace(/^Webhook URLs?/, "The URL") : "invalid URL"}`, urlParam);
+  }
+  // `mcp.example.com.` and `mcp.example.com` would otherwise be two servers to URL matching.
+  if (parsed.hostname.endsWith(".")) throw s.errors.invalid(`${urlParam} may not end its host with a dot`, urlParam);
+  return { url, scope: parseWagScope(s, fields.scope, `${opts.prefix}.scope`), audTenant: parseAudTenant(s, fields.aud_tenant, `${opts.prefix}.aud_tenant`) };
 }
 
-function parseWagScope(s: CredentialParseErrors, raw: unknown): string | null {
+function parseWagScope(s: CredentialParseErrors, raw: unknown, param: string): string | null {
   if (raw === undefined || raw === null) return null;
   const bad = () => s.errors.invalid(
-    `auth.scope must be 1 to ${WAG_MAX_SCOPE_CHARS} characters: up to ${WAG_MAX_SCOPE_VALUES} scope values separated by single spaces`,
-    "auth.scope",
+    `${param} must be 1 to ${WAG_MAX_SCOPE_CHARS} characters: up to ${WAG_MAX_SCOPE_VALUES} scope values separated by single spaces`,
+    param,
   );
   if (typeof raw !== "string" || raw.length === 0 || raw.length > WAG_MAX_SCOPE_CHARS) throw bad();
   const values = raw.split(" ");
@@ -82,10 +94,10 @@ function parseWagScope(s: CredentialParseErrors, raw: unknown): string | null {
   return raw;
 }
 
-function parseAudTenant(s: CredentialParseErrors, raw: unknown): string | null {
+function parseAudTenant(s: CredentialParseErrors, raw: unknown, param: string): string | null {
   if (raw === undefined || raw === null) return null;
   if (typeof raw !== "string" || raw.length === 0 || raw.length > WAG_MAX_AUD_TENANT_CHARS || !AUD_TENANT_RE.test(raw)) {
-    throw s.errors.invalid(`auth.aud_tenant must be 1 to ${WAG_MAX_AUD_TENANT_CHARS} printable ASCII characters without spaces`, "auth.aud_tenant");
+    throw s.errors.invalid(`${param} must be 1 to ${WAG_MAX_AUD_TENANT_CHARS} printable ASCII characters without spaces`, param);
   }
   return raw;
 }
@@ -97,29 +109,34 @@ export const WAG_AUTH_FIELDS = ["type", "mcp_server_url", "scope", "aud_tenant"]
 
 export type WagIssuerMode = "tenant" | "deployment";
 
-/** Thrown when this deployment cannot name a `wag` issuer (unset or invalid configuration). */
+/**
+ * Thrown when this deployment cannot name a `wag` issuer: `unset` (wag is off here: the caller's 400) or `invalid`
+ * (an operator's mistake: never shown to API callers). Messages name settings, never their values.
+ */
 export class WagNotConfiguredError extends Error {
-  constructor(message: string) {
+  readonly reason: "unset" | "invalid";
+  constructor(reason: "unset" | "invalid", message: string) {
     super(message);
     this.name = "WagNotConfiguredError";
+    this.reason = reason;
   }
 }
 
 /** The deployment's issuer settings: `WAG_ISSUER_BASE_URL` (https, no query or fragment) and `WAG_ISSUER_MODE`. */
 export function wagIssuerConfig(env: Pick<Env, "WAG_ISSUER_BASE_URL" | "WAG_ISSUER_MODE" | "CAMELFS_BACKEND" | "STRIPE_MODE">): { base: string; mode: WagIssuerMode } {
   const raw = env.WAG_ISSUER_BASE_URL?.trim();
-  if (!raw) throw new WagNotConfiguredError("wag credentials are not available on this deployment (WAG_ISSUER_BASE_URL is not set)");
+  if (!raw) throw new WagNotConfiguredError("unset", "wag credentials are not available on this deployment (WAG_ISSUER_BASE_URL is not set)");
   let url: URL;
   try {
     // https and a public host; `http://127.0.0.1` only where the runtime allows local test servers.
     url = assertSafeWebhookUrl(raw, env);
   } catch {
-    throw new WagNotConfiguredError("WAG_ISSUER_BASE_URL must be an https URL of this deployment");
+    throw new WagNotConfiguredError("invalid", "WAG_ISSUER_BASE_URL must be an https URL of this deployment");
   }
   // draft-02 §5.1: the issuer is a URL without query or fragment.
-  if (url.search || url.hash || raw.includes("?") || raw.includes("#")) throw new WagNotConfiguredError("WAG_ISSUER_BASE_URL may not have a query or fragment");
+  if (url.search || url.hash || raw.includes("?") || raw.includes("#")) throw new WagNotConfiguredError("invalid", "WAG_ISSUER_BASE_URL may not have a query or fragment");
   const mode = env.WAG_ISSUER_MODE?.trim() || "tenant";
-  if (mode !== "tenant" && mode !== "deployment") throw new WagNotConfiguredError(`WAG_ISSUER_MODE must be 'tenant' or 'deployment' (got '${mode.slice(0, 40)}')`);
+  if (mode !== "tenant" && mode !== "deployment") throw new WagNotConfiguredError("invalid", "WAG_ISSUER_MODE must be 'tenant' or 'deployment'");
   return { base: `${url.origin}${url.pathname.replace(/\/+$/, "")}`, mode };
 }
 

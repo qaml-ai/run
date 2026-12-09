@@ -302,6 +302,18 @@ describe("Managed Agents mcp_oauth vault credentials (/anthropic/v1/vaults) with
     assert.equal(redirected.ok, false);
   });
 
+  it("refuses a wag credential with a 400 naming WAG_ISSUER_BASE_URL when the deployment has none, leaving the URL free", async () => {
+    // This Worker sets no WAG_ISSUER_BASE_URL (credentials/wag.ts).
+    const v = (await client.beta.vaults.create({ display_name: "no wag" })).id;
+    await assert.rejects(
+      client.beta.vaults.credentials.create(v, { auth: { type: "wag", mcp_server_url: `${fakeBase}/mcp/wagless` } } as never),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /WAG_ISSUER_BASE_URL/.test(err.message),
+    );
+    // Nothing was claimed: another credential for the same URL is accepted.
+    const ok = await client.beta.vaults.credentials.create(v, { auth: { type: "static_bearer", mcp_server_url: `${fakeBase}/mcp/wagless`, token: "t-wagless" } });
+    assert.equal(ok.auth.type, "static_bearer");
+  });
+
   it("stores an mcp_oauth credential in the SDK's exact shape, with no secret on any read", async () => {
     vaultId = (await client.beta.vaults.create({ display_name: "OAuth" })).id;
     const expires = future(24 * 3600_000);

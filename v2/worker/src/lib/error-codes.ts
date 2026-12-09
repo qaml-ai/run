@@ -459,6 +459,7 @@ export const API_ERROR_CODES = {
   voice_session_limit: { status: 429 },
   voice_transcript_sideband: { status: 409 },
   voice_unavailable: { status: 503, retryable: true },
+  wag_unavailable: { status: 503 },
   workflow_budget_exceeded: { status: 402 },
   workflow_child_limit_exceeded: { status: 429 },
   workflow_limit_exceeded: { status: 429, retryable: true },

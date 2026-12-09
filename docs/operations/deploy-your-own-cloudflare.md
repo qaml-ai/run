@@ -451,6 +451,8 @@ All in the example configs; you only change resource names.
 | --- | --- | --- |
 | `PUBLIC_HOSTNAMES` | none | Your public hostnames, comma separated, the first primary. Required on the ingress (which answers only on them, and 503 `public_hostnames_not_configured` without them); on the API Worker, OAuth accepts them as resource aliases and scan login answers on the primary |
 | `TOOL_IDENTITY_ISSUER` | none | `https://<host>/v2`, the `iss` of tool identity tokens. With `TOOL_IDENTITY_PRIVATE_JWK`, needed for webhook tools and MCP runtime auth |
+| `WAG_ISSUER_BASE_URL` | none | `https://<host>/v2`: the base of [workload authorization grant](../guides/workload-authorization-grants.md) issuers, `<base>/issuers/<id>`. Unset: `wag` vault credentials are refused with a 400 naming it. Malformed (not https, a query or fragment): `503 wag_unavailable` |
+| `WAG_ISSUER_MODE` | `tenant` | `tenant`: one grant issuer per account (hosted). `deployment`: one issuer for the whole deployment, `<base>/issuers/deployment` (self-host; the installer sets it). Anything else: `503 wag_unavailable` |
 | `VOICE_PUBLIC_URL` | the request's origin | The public origin: OAuth issuer and resource, Stripe return URLs, voice callbacks |
 | `DEFAULT_MODEL` | `azure/gpt-6-luna` | The model of agents that name none. Set one your keys serve |
 | `DURABLE_TASK_ENGINE` | none (required) | The engine of durable tasks (agent deletion, the ops rollup, OpenAI automations, the abuse stop and recovery): `cloudflare_workflows`, the Workflow bindings above (the example config), or `durable_object`, camelRun's own engine on a `DURABLE_TASK_DO` Durable Object (the self-host configs; [Durable tasks](self-host.md#durable-tasks)). Unset or unknown: those tasks answer `503 durable_task_engine_not_selected` / `durable_task_engine_unknown` |
@@ -792,6 +794,7 @@ Errors name what is missing. In a run they are in `error.code`; from the API, in
 | `browser_not_configured` | No `BROWSER` binding | Add `"browser": {"binding": "BROWSER"}` |
 | `browser_provider_not_configured` | `browser: {provider: "cdp"}` without a `cdp` provider record | `PUT /v2/providers/cdp` |
 | `tool_identity_unavailable` | `TOOL_IDENTITY_ISSUER` or `TOOL_IDENTITY_PRIVATE_JWK` missing or not an Ed25519 JWK with `kid` | Generate it as in [Secrets](#secrets) |
+| `wag_unavailable` | `WAG_ISSUER_BASE_URL` or `WAG_ISSUER_MODE` is malformed (the value is logged as `wag_issuer_misconfigured`, never returned) | Set them as in [Core settings](#core-settings) |
 | `camelfs_not_configured`, `compute_not_configured` | The camelFS Durable Objects or container are not bound | Copy `durable_objects`, `containers` and `migrations` from the example |
 | `media_bucket_unconfigured` | No `MEDIA_BUCKET` | Bind the R2 bucket |
 | `image_conversion_unavailable` | No `IMAGES` binding | Add `"images": {"binding": "IMAGES"}` |

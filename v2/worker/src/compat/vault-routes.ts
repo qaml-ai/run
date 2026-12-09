@@ -12,7 +12,7 @@ import {
   renderRefresh, updateCredential, type CredentialRecord, type OAuthPatch, type SessionMcpServer, type TenantStub,
   type VaultErrors, type VaultRecord, type VaultScope,
 } from "./vaults.ts";
-import { WAG_AUTH_FIELDS, WagNotConfiguredError, issuerFor, parseWagAuth } from "../credentials/wag.ts";
+import { WAG_AUTH_FIELDS, parseWagAuth } from "../credentials/wag.ts";
 
 type C = Context<{ Bindings: Env }>;
 type Json = Record<string, unknown>;
@@ -178,18 +178,11 @@ async function parseCreateCredentialInput<T>(s: VaultScope, body: Json, opts: Sh
   if (auth.type === "wag" && a.wag) {
     // The core's `wag` kind (credentials/wag.ts): no secret, so nothing but these fields is accepted.
     for (const k of Object.keys(auth)) if (!(WAG_AUTH_FIELDS as readonly string[]).includes(k)) throw s.errors.invalid(`Unknown parameter: 'auth.${k}'.`, `auth.${k}`);
-    const wag = parseWagAuth(s, auth);
-    const url = parseMcpServerUrl(s, wag.rawUrl, "auth.mcp_server_url");
-    let issuer: string;
-    try {
-      issuer = await issuerFor(s.env, s.tenant);
-    } catch (err) {
-      if (err instanceof WagNotConfiguredError) throw s.errors.invalid(err.message, "auth.type");
-      throw err;
-    }
+    const wag = parseWagAuth(s, auth, { env: s.env, prefix: "auth" });
+    // The issuer is the tenant's: named by createCredential once the request is otherwise valid.
     return {
-      id, name: (credName(a.credentialNameRequired) ?? null) as string | null, metadata: opts.normalizeMetadata(body.metadata), url,
-      wag: { scope: wag.scope, aud_tenant: wag.audTenant, issuer },
+      id, name: (credName(a.credentialNameRequired) ?? null) as string | null, metadata: opts.normalizeMetadata(body.metadata),
+      url: parseMcpServerUrl(s, wag.url, "auth.mcp_server_url"), wag: { scope: wag.scope, aud_tenant: wag.audTenant },
     };
   }
   if (auth.type !== "static_bearer" && auth.type !== "mcp_oauth") {
@@ -217,7 +210,11 @@ function parseUpdateCredentialPatch<T>(s: VaultScope, cred: CredentialRecord, bo
     }
     if (cred.auth_type === "wag") {
       // Every `wag` auth field is immutable (Anthropic): archive the credential and create a new one.
-      for (const k of Object.keys(auth)) if (k !== "type") locked(`auth.${k}`);
+      for (const k of Object.keys(auth)) {
+        if (k === "type") continue;
+        if ((WAG_AUTH_FIELDS as readonly string[]).includes(k) || k === "issuer") locked(`auth.${k}`);
+        throw s.errors.invalid(`Unknown parameter: 'auth.${k}'.`, `auth.${k}`);
+      }
     } else if (cred.auth_type === "environment_variable") {
       if (a.strictEnvAuth) {
         for (const k of Object.keys(auth)) {
