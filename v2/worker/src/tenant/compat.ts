@@ -4,6 +4,8 @@ import type { Tenant } from "./context.ts";
 import { COMPAT_TIMER_RETRY_MS, COMPAT_TIMERS_PER_ALARM, compatTimerHandler } from "../lib/compat-timers.ts";
 import { tenantKeyAuth, hasScope } from "../lib/scopes.ts";
 import { credentialSealedFields, refreshVaultCredential, type VaultOAuthTokenRequest, type VaultOAuthTokenResult } from "../compat/vault-oauth.ts";
+import type { VaultWagTokenRequest, VaultWagTokenResult } from "../credentials/wag-exchange.ts";
+import { workspaceIdFor } from "../compat/anthropic/identity.ts";
 import { ApiError, type AuthContext } from "../types.ts";
 import { TENANT_COMPAT_TIMERS_JOB } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
@@ -290,6 +292,16 @@ export async function vaultOAuthToken(t: Tenant, req: VaultOAuthTokenRequest): P
   ).finally(() => t.vaultOAuthInFlight.delete(key));
   t.vaultOAuthInFlight.set(key, task);
   return task;
+}
+
+/**
+ * An access token for a vault `wag` credential and the connecting agent (credentials/wag-exchange.ts): cached, or a
+ * new grant signed and exchanged at the MCP server's authorization server. Only this account's credentials.
+ */
+export async function vaultWagToken(t: Tenant, req: VaultWagTokenRequest): Promise<VaultWagTokenResult> {
+  const profile = requireProfile(t);
+  if (req.tenantId !== profile.id) throw new ApiError(403, "forbidden", "vaultWagToken: another account's credential");
+  return t.wagBroker.token({ env: t.env, get: (ns, id) => compatGetSync(t, ns, id), workspace: workspaceIdFor(profile.id) }, req);
 }
 
 export async function compatGet(t: Tenant, namespace: string, id: string): Promise<Record<string, unknown> | null> {

@@ -1,6 +1,7 @@
 import type { AutoTopUp } from "../auto-top-up.ts";
 import type { AbuseStatus, TenantAbuseControls } from "../abuse-controls.ts";
 import type { VaultOAuthTokenResult } from "../compat/vault-oauth.ts";
+import type { WagTokenBroker } from "../credentials/wag-exchange.ts";
 import type { AlarmJobs } from "../lib/alarm-jobs.ts";
 import type { TenantDO } from "../tenant-do.ts";
 import type { Env } from "../types.ts";
@@ -34,6 +35,8 @@ export interface TenantInternals {
   channelMutation: Promise<unknown>;
   /** Vault OAuth refreshes running in this object, one per credential (`compat/vault-oauth.ts`). */
   readonly vaultOAuthInFlight: Map<string, Promise<VaultOAuthTokenResult>>;
+  /** Vault `wag` credentials' tokens (credentials/wag-exchange.ts). */
+  readonly wagBroker: WagTokenBroker;
   /** Fast-path flag: false once a probe found `admission_queue` empty; set true on every enqueue. */
   mayHaveAdmissionQueue: boolean;
 }

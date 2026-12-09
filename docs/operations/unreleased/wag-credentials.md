@@ -20,3 +20,9 @@ signed by a new key separate from the tool identity key, living 30 seconds. Each
 `/.well-known/openid-configuration/v2/issuers/<id>` and `/.well-known/oauth-authorization-server/v2/issuers/<id>`,
 which the ingress forwards) and its JWKS at `<issuer>/jwks.json`. The BYO installer generates the key into
 `secrets.json` and sets `WAG_ISSUER_BASE_URL=https://<host>/v2` and `WAG_ISSUER_MODE=deployment`.
+
+At MCP connect time, a session's server bound to a `wag` credential gets an access token: camelRun discovers the
+server's authorization server (RFC 9728, then RFC 8414 or OIDC discovery), signs a grant and exchanges it
+(`urn:ietf:params:oauth:grant-type:jwt-bearer`, `resource`, `scope`, no client authentication). Tokens are cached in
+the account's object per (credential, agent), renewed before expiry or after a 401; a refusal backs off (30 s doubling
+to 15 min). Failures are `run_warning`s named `mcp_authentication_failed_error` or `mcp_connection_failed_error`.

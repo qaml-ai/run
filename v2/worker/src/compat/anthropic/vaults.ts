@@ -7,7 +7,7 @@ import type { AuthContext, Env, McpServerSpec } from "../../types.ts";
 import {
   applyVaultHeaders, archiveCredential, archiveVault, bearerHeaders, bindingFingerprint, bindSessionCredentials,
   bindSessionEnvCredentials, getCredential, getVault, listCredentials,
-  resolveSessionVaults, vaultOAuthRefs, type CredentialRecord, type TenantStub, type VaultErrors, type VaultRecord, type VaultScope,
+  resolveSessionVaults, vaultOAuthRefs, vaultWagRefs, type CredentialRecord, type TenantStub, type VaultErrors, type VaultRecord, type VaultScope,
 } from "../vaults.ts";
 import { checkVaultBindingChanged, checkVaultEnvChanged, createVaultScope, registerSharedVaultRoutes, renderCredentialAuth, vaultParamId } from "../vault-routes.ts";
 import type { EgressSecretBinding, InjectionLocation } from "../../lib/egress-secrets.ts";
@@ -200,7 +200,7 @@ export async function withVaultCredentials(
 ): Promise<{ servers: McpServerSpec[]; bound: Record<string, string> }> {
   const s = vaultScope(cma);
   const bound = await bindSessionCredentials(s, vaultIds, servers.map((m) => ({ name: m.name, url: m.url })), { rule: "first", strict: false });
-  return { servers: applyVaultHeaders(servers, await bearerHeaders(s, bound), Object.keys(previous), vaultOAuthRefs(s, bound)), bound: bindingFingerprint(bound) };
+  return { servers: applyVaultHeaders(servers, await bearerHeaders(s, bound), Object.keys(previous), vaultOAuthRefs(s, bound), vaultWagRefs(s, bound)), bound: bindingFingerprint(bound) };
 }
 
 /** A multiagent session records roster definitions' bindings under `<definition slug>/<server>`. */

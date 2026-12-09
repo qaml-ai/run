@@ -280,6 +280,8 @@ export const API_ERROR_CODES = {
   invalid_window: { status: 400 },
   invite_required: { status: 403 },
   invite_unavailable: { status: 503, retryable: true },
+  mcp_authentication_failed_error: { status: 401 },
+  mcp_connection_failed_error: { status: 502 },
   mcp_redirect_credentials_dropped: { status: 502 },
   mcp_server_unavailable: { status: 502 },
   media_bucket_unconfigured: { status: 501 },

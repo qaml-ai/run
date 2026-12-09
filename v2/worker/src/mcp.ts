@@ -5,6 +5,7 @@ import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { openToolHeaders } from "./lib/tool-header-seal.ts";
 import { authorizationAfter401, vaultOAuthRefOf } from "./compat/vault-oauth.ts";
 import { mcpUrlKey } from "./compat/vaults.ts";
+import { vaultWagRefOf, wagAuthorization } from "./credentials/wag-exchange.ts";
 import { toolImageContent } from "./tool-images.ts";
 import { z } from "zod";
 import { lazy } from "./lib/lazy.ts";
@@ -84,6 +85,10 @@ async function mcpRpcCall(
     ...(await openToolHeaders(identity.env, identity.agent.tenantId, { kind: "mcp", name: server.name }, server.headers) ?? {}),
   });
   const safeUrl = assertSafeWebhookUrl(server.url, identity.env);
+  // A vault `wag` server: the account's object returns an access token for this agent (credentials/wag-exchange.ts).
+  const wagRef = !server.auth ? vaultWagRefOf(server.vaultWag) : null;
+  const wagUrlKey = wagRef ? mcpUrlKey(server.url) : null;
+  if (wagRef && wagUrlKey) headers.set("Authorization", await wagAuthorization(identity.env, identity.agent, wagRef, wagUrlKey));
   if (server.auth) {
     if (server.auth.type !== "runtime") throw new ApiError(400, "invalid_tool_auth", "Unsupported MCP authentication");
     const audience = mcpSignedAudience(identity.env, server, safeUrl, identity.agent.tenantId);
@@ -115,6 +120,11 @@ async function mcpRpcCall(
   // A vault `mcp_oauth` server that rejects the token: ask for a refreshed one and retry once (compat/vault-oauth.ts).
   const oauthRef = !server.auth ? vaultOAuthRefOf(server.vaultOAuth) : null;
   const urlKey = oauthRef ? mcpUrlKey(server.url) : null;
+  if (res.status === 401 && wagRef && wagUrlKey) {
+    await res.body?.cancel().catch(() => {});
+    headers.set("Authorization", await wagAuthorization(identity.env, identity.agent, wagRef, wagUrlKey, { stale: headers.get("Authorization") ?? undefined }));
+    res = await send();
+  }
   if (res.status === 401 && oauthRef && urlKey) {
     await res.body?.cancel().catch(() => {});
     headers.set("Authorization", await authorizationAfter401(identity.env, identity.agent.tenantId, oauthRef, urlKey, headers.get("Authorization") ?? undefined));

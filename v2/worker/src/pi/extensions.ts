@@ -72,6 +72,7 @@ import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts"
 import { openToolHeaders } from "../lib/tool-header-seal.ts";
 import { normalizeVmPrewarm } from "../lib/vm-prewarm.ts";
 import { splitAuthorization, vaultOAuthRefOf, VaultOAuthProvider } from "../compat/vault-oauth.ts";
+import { VaultWagProvider, vaultWagRefOf } from "../credentials/wag-exchange.ts";
 import { mcpUrlKey } from "../compat/vaults.ts";
 import { childEgressSecrets } from "../credentials/native.ts";
 import {
@@ -1648,9 +1649,14 @@ async function discoverStandardMcpTools(
   // shared by discovery and every call of this toolset, so a refreshed token is used by the requests after it.
   const oauthRef = vaultOAuthRefOf(server.vaultOAuth);
   const oauthUrlKey = oauthRef ? mcpUrlKey(server.url) : null;
+  // A vault `wag` server: a provider that asks the account's object for this agent's token (credentials/wag-exchange.ts).
+  const wagRef = oauthRef ? null : vaultWagRefOf(server.vaultWag);
+  const wagUrlKey = wagRef ? mcpUrlKey(server.url) : null;
   const authProvider = oauthRef && oauthUrlKey
     ? new VaultOAuthProvider(options.env, options.agent.tenantId, oauthRef, oauthUrlKey, splitAuthorization(opened).authorization)
-    : undefined;
+    : wagRef && wagUrlKey
+      ? new VaultWagProvider(options.env, options.agent, wagRef, wagUrlKey)
+      : undefined;
   const transportHeaders = (h: Record<string, string> | undefined) => (authProvider ? splitAuthorization(h).rest : h);
   const headers = transportHeaders(opened);
   // connect() takes no signal; the deadline, SSRF check, redirect checks and size cap ride on the transport's fetch.
@@ -1751,10 +1757,14 @@ async function discoverStandardMcpTools(
   }
 }
 
-/** An error named by a vault OAuth refresh (`mcp_oauth_reauth_required`, `mcp_oauth_refresh_failed`), or one caused by it. */
+/**
+ * An error named by a vault OAuth refresh (`mcp_oauth_reauth_required`, `mcp_oauth_refresh_failed`) or a vault `wag`
+ * token (`mcp_authentication_failed_error`, `mcp_connection_failed_error`), or one caused by it.
+ */
 function isVaultOAuthError(err: unknown): boolean {
   for (let e = err, i = 0; e && i < 5; e = (e as { cause?: unknown }).cause, i++) {
-    if (e instanceof ApiError && e.code.startsWith("mcp_oauth_")) return true;
+    if (e instanceof ApiError && (e.code.startsWith("mcp_oauth_") || e.code === "mcp_authentication_failed_error" || e.code === "mcp_connection_failed_error")) return true;
+    if (e instanceof Error && /^mcp_(?:authentication|connection)_failed_error: vault credential/.test(e.message)) return true;
     if (e instanceof Error && /^mcp_oauth_(?:reauth_required|refresh_failed):/.test(e.message)) return true;
   }
   return false;
