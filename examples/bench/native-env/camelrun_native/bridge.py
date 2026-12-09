@@ -71,6 +71,9 @@ BASE_PATH = 'export PATH="${CR_BASE_PATH:-$PATH}"; unset VIRTUAL_ENV; '
 UV_CACHE = "/tmp/cr-uv-cache"        # the bridge's UV_CACHE_DIR and PIP_CACHE_DIR (not the image's)
 PIP_CACHE = "/tmp/cr-pip-cache"
 DROP_CACHES = f"rm -rf {UV_CACHE} {PIP_CACHE}"
+# test.sh's own uv/pip use the default cache (~/.cache), as in the verifier's container, unless its image sets one
+UNSET_CACHES = (f'if [ "${{UV_CACHE_DIR:-}}" = {UV_CACHE} ]; then unset UV_CACHE_DIR; fi; '
+                f'if [ "${{PIP_CACHE_DIR:-}}" = {PIP_CACHE} ]; then unset PIP_CACHE_DIR; fi; ')
 VFRESH = ".cr-verifier"            # workspace directory staging the separate verifier's seeds
 VARTIFACTS = "/tmp/cr-verifier-artifacts"   # the separate verifier's artifacts, staged until its runtime steps ran
 VFRESH_DIR = "/tmp/cr-verifier"     # VM-local directory backing the separate verifier's fresh task directories
@@ -430,10 +433,12 @@ def system_writes(cmd: str) -> list[str]:
 def base_home_mode(base: dict) -> str | None:
     """The mode `useradd -m` gives a home in the base image, where it is not the sandbox's (Debian trixie: HOME_MODE
     0700). Debian <= 12 set no HOME_MODE (UMASK 022: 0755; coq-block-bound runs /home/coq/.opam/.../coqc as another
-    uid), Ubuntu sets 0750 (each image's /etc/login.defs)."""
+    uid), Ubuntu sets 0750 since 21.04 (each image's /etc/login.defs); 20.04 and older have UMASK 022 (0755)."""
     tag = (base.get("tag") or "").lower()
     if base.get("family") == "ubuntu":
-        return "0750"
+        ver = re.match(r"(\d+)\.(\d+)", tag)
+        old = re.search(r"(^|[-.])(focal|bionic|xenial|trusty)($|[-.])", tag) or (ver and (int(ver[1]), int(ver[2])) < (21, 4))
+        return "0755" if old else "0750"
     old_debian = r"bookworm|bullseye|buster|stretch" + (r"|12|11|10|9" if re.sub(r"^(docker\.io/)?(library/)?", "", base.get("image") or "") == "debian" else "")
     if base.get("family") == "debian" and re.search(rf"(^|[-.])({old_debian})($|[-.])", tag):
         return "0755"
@@ -449,7 +454,7 @@ def idempotent_users(cmd: str, home_mode: str | None = None) -> str:
         check = "getent group" if tool == "groupadd" else "id -u"
         # the other image's user may hold the same id (rs-archive-clone: agent and verifier-runner, both uid 10001)
         anyid = re.sub(r"\s(?:--uid|-u|--gid|-g)[ =]\d+", "", " " + args).strip()
-        if tool == "useradd" and home_mode and re.search(r"(^|\s)(-m|--create-home)(\s|$)", args):
+        if tool == "useradd" and home_mode and re.search(r"(^|\s)(-[A-Za-ln-z]*m[A-Za-ln-z]*|--create-home)(\s|$)", args):
             args, anyid = f"-K HOME_MODE={home_mode} {args}", f"-K HOME_MODE={home_mode} {anyid}"
         fallback = f" || {tool} {anyid}" if anyid != args else ""
         return f"{{ {check} {shlex.quote(name)} >/dev/null 2>&1 || {tool} {args}{fallback}; }}"
@@ -537,23 +542,43 @@ def shallow_pinned_clone(cmd: str) -> str:
     return re.sub(r"\bgit clone (?:-q )?(\S+) (\S+) && git -C (\2) checkout (?:--detach )?([0-9a-f]{40})\b", fix, cmd)
 
 
+def fedora_release(base: dict) -> str | None:
+    """The release of a fedora:<n> base image, the one FEDORA_RPMS come from; None for fedora:latest/rawhide or the
+    RHEL family the translator also calls "fedora" (centos, rockylinux, almalinux, amazonlinux): their RPMs are not in
+    Fedora's repositories, so those keep the Debian packages."""
+    img = re.sub(r"^(?:[^/]+\.[^/]+/)?(?:library/)?", "", base.get("image") or "")
+    tag = base.get("tag") or ""
+    return tag if base.get("family") == "fedora" and img == "fedora" and re.fullmatch(r"\d{2,3}", tag) else None
+
+
 def fedora_rpm_install(release: str, rpms: list[str]) -> str:
     """A build step: the newest x86_64/noarch build of each RPM in Fedora <release>'s updates (else its release
     repository; an end-of-life release is in the archive), as `dnf install` there gets it, unpacked into FEDORA_ROOT."""
+    if not re.fullmatch(r"\d+", release):
+        raise ValueError(f"fedora release {release!r} is not a number")
     mirrors = " ".join(shlex.quote(m.format(r=release)) for m in FEDORA_MIRRORS)
-    pat = rf'"href=\"$n-[0-9][^\"]*\.fc{release}\.(x86_64|noarch)\.rpm\""'
-    return (
-        f"set -e; mkdir -p {FEDORA_ROOT}; for n in {' '.join(map(shlex.quote, rpms))}; do got=; for m in {mirrors}; do "
-        f"l=$(curl -fsL --retry 3 \"$m/${{n:0:1}}/\" | grep -oE {pat} | sed 's/^href=\"//; s/\"$//' | sort -V | tail -n1) || true; "
-        f"[ -n \"$l\" ] || continue; curl -fsSL --retry 3 -o \"/tmp/cr-$l\" \"$m/${{n:0:1}}/$l\"; "
-        f"bsdtar -xf \"/tmp/cr-$l\" -C {FEDORA_ROOT}; rm -f \"/tmp/cr-$l\"; echo \"fedora {release}: $l\"; got=1; break; done; "
-        f"[ -n \"$got\" ] || {{ echo \"fedora {release}: RPM $n is in none of its repositories\" >&2; exit 1; }}; done"
-    )
+    curl = "curl --proto =https --proto-redir =https -fsSL --retry 3"
+    out = [f"set -e; mkdir -p {FEDORA_ROOT}"]
+    for n in rpms:
+        pat = shlex.quote(rf'href="{re.escape(n)}-[0-9][^"]*\.fc{release}\.(x86_64|noarch)\.rpm"')
+        out.append(
+            f"got=; for m in {mirrors}; do "
+            f"l=$({curl} \"$m/{n[0]}/\" | grep -oE {pat} | sed 's/^href=\"//; s/\"$//' | sort -V | tail -n1) || true; "
+            f"[ -n \"$l\" ] || continue; {curl} -o \"/tmp/cr-$l\" \"$m/{n[0]}/$l\"; "
+            f"bsdtar -xf \"/tmp/cr-$l\" -C {FEDORA_ROOT}; rm -f \"/tmp/cr-$l\"; echo \"fedora {release}: $l\"; got=1; break; done; "
+            f"[ -n \"$got\" ] || {{ echo \"fedora {release}: RPM {n} is in none of its repositories\" >&2; exit 1; }}")
+    return "; ".join(out)
 
 
 def fedora_rpm_links() -> str:
-    """The runtime (root) step putting FEDORA_ROOT's programs at their Fedora paths (/usr/bin/verilator)."""
-    return f'for f in {FEDORA_ROOT}/usr/bin/*; do ln -sfn "$f" /usr/bin/; done'
+    """The runtime (root) step putting FEDORA_ROOT's files at their Fedora paths: its programs in /usr/bin (the tests
+    call /usr/bin/verilator), its /usr/share directories (/usr/share/verilator/include) where Debian has none, and its
+    pkg-config files. Idempotent; nothing to do for an empty FEDORA_ROOT."""
+    r = FEDORA_ROOT
+    return (f'for f in {r}/usr/bin/*; do [ -e "$f" ] || continue; ln -sfn "$f" /usr/bin/; done; '
+            f'for d in {r}/usr/share/*; do [ -e "$d" ] || continue; n=${{d##*/}}; case "$n" in doc|man|licenses|pkgconfig) continue;; esac; '
+            f'[ -e "/usr/share/$n" ] || [ -L "/usr/share/$n" ] || ln -sn "$d" "/usr/share/$n"; done; '
+            f'for f in {r}/usr/share/pkgconfig/*.pc; do [ -e "$f" ] || continue; mkdir -p /usr/share/pkgconfig && ln -sfn "$f" /usr/share/pkgconfig/; done')
 
 
 def playwright_python(base: dict) -> str | None:
@@ -770,9 +795,12 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         cmds = [x["command"] for x in (r["sandbox"] or {}).get("setup", [])]
         # a file made right under /opt (`ln -s /usr/lib/*/libnss_wrapper.so /opt/libnss_wrapper.so`) is no layout
         # directory: the VM's root writes /opt itself (system_writes)
-        opt_files = {w for c in cmds for w in system_writes(c) if re.fullmatch(r"/opt/[^/]+", w)}
+        opt_files = {w for c in cmds for w in system_writes(expand(c, all_env)) if re.fullmatch(r"/opt/[^/]+", w)}
+        # ... unless the image uses it as a directory as well (`7z x a.7z -o/opt/tool`, then /opt/tool/bin in ENV PATH)
+        opt_files = {w for w in opt_files if not any(re.search(rf"{re.escape(w)}/[\w.-]|\bmkdir\b[^;&|\n]*\s{re.escape(w)}/?(?=$|[\s;&|])", expand(x, all_env))
+                                                     for x in [*cmds, *rpath, *all_env.values()])}
         for s in [*cmds, *rpath, *all_env.values()]:
-            for m in re.finditer(r"(?<![\w/.-])(/opt/[A-Za-z0-9_.-]+)", expand(s, all_env)):
+            for m in re.finditer(r"(?<![\w/.-])(/opt/[A-Za-z0-9_.+-]+)", expand(s, all_env)):
                 if m.group(1) not in opt_files:
                     claim(m.group(1), v, "")
         for k, val in all_env.items():
@@ -834,7 +862,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
     playwright = [v for v in sides if pyv[v] and re.search(r"(^|/)playwright/python$", first[v]["base"].get("image") or "")]
     if playwright:
         add_static(PLAYWRIGHT_BROWSERS, False)
-    if any(first[v]["base"].get("family") == "fedora" and re.search(rf"\bdnf\b[^\n]*\binstall\b[^\n]*\b({'|'.join(map(re.escape, FEDORA_RPMS))})\b", text[v]) for v in sides):
+    if any(fedora_release(first[v]["base"]) and re.search(rf"\bdnf\b[^\n]*\binstall\b[^\n]*\b({'|'.join(map(re.escape, FEDORA_RPMS))})\b",
+                                                         re.sub(r"\\\n", " ", text[v])) for v in sides):
         add_static(FEDORA_ROOT, False)
     mamba = [v for v in sides if re.sub(r"^(?:docker\.io/)?", "", first[v]["base"].get("image") or "") == "mambaorg/micromamba"]
     if mamba:
@@ -871,6 +900,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
     system: list[str] = []
     pip: list[str] = []
     npm: list[str] = []
+    side_pip: dict[bool, list[str]] = {}   # each image's hoisted `pip install` requirements
     for v, r in second.items():
         label = "tests" if v else "env"
         for u in r["unmapped"]:
@@ -883,6 +913,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         pk = (r["sandbox"] or {}).get("packages", {})
         system += [p for p in pk.get("system", []) if p not in system]
         pip += [p for p in pk.get("pip", []) if p not in pip]
+        side_pip[v] = list(pk.get("pip", []))
         npm += [p for p in pk.get("npm", []) if p not in npm]
         if r["base"].get("family") in ("debian", "ubuntu") and apt_takes_recommends(text[v]):
             plan.apt_recommends += [p for p in pk.get("system", []) if p not in plan.apt_recommends]
@@ -933,6 +964,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
 
     uv_dests = {v: uv_copy_dests(text[v]) for v in sides}
     fedora_rpms: dict[str, str] = {}   # FEDORA_RPMS name -> fedora release, installed from Fedora's RPMs
+    fedora_sides: set[bool] = set()     # the images whose `dnf install` named one (they get the runtime links)
+    fedora_at: int | None = None        # setup index of the first RPM install: that image's later build steps see it
     build_cmds = {v: [x["command"] for x in (second[v]["sandbox"] or {}).get("setup", []) if parse_copy(x["command"]) is None] for v in sides}
 
     def build_reads(path: str, v: bool) -> bool:
@@ -962,6 +995,14 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
                 # imports it). 79.0.1 is what python:3.11-slim@sha256:da047cb8... has (`pip list` in the image).
                 cmd += f" && uv pip install -q --python {venv}/bin/python setuptools==79.0.1 wheel"
             setup.append({"command": cmd, "_v": v})
+            # the image's python has what its `pip install`s installed (packages.pip, the sandbox's own venv, is not
+            # this python), and playwright/python:v<ver>-<ubuntu> has playwright==<ver> (pip list in the image)
+            reqs = list(side_pip.get(v, []))
+            pw = re.match(r"v(\d+\.\d+\.\d+)\b", first[v]["base"].get("tag") or "") if v in playwright else None
+            if pw and not any(re.match(r"playwright\b", x) for x in reqs):
+                reqs.insert(0, f"playwright=={pw.group(1)}")
+            if reqs:
+                setup.append({"command": f"uv pip install -q --python {venv}/bin/python {' '.join(map(shlex.quote, reqs))}", "_v": v})
         for s in (second[v]["sandbox"] or {}).get("setup", []):
             cmd, cwd = s["command"], s.get("cwd")
             copies = parse_copy(cmd)
@@ -1010,15 +1051,22 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             if first[v]["base"].get("family") == "fedora" and re.match(r"^dnf\s+(-\S+\s+)*install\b", body):
                 # fedora:<v> (retro-console-soc): its packages by their Debian names (FEDORA_DEBIAN), from trixie
                 names = [w for w in re.split(r"&&|;", body)[0].split()[2:] if not w.startswith("-")]
+                rel = fedora_release(first[v]["base"])
                 for n in [n for n in names if n in FEDORA_RPMS]:
-                    rel = first[v]["base"].get("tag") or ""
+                    if not rel:
+                        b = first[v]["base"]
+                        plan.notes.append(f"{label} {b.get('image')}:{b.get('tag')} `dnf install {n}`: Debian's {n} (Fedora's RPMs are by numeric fedora release)")
+                        continue
                     rpms, libs = FEDORA_RPMS[n]
                     system += [d for d in ["libarchive-tools", *libs] if d not in system]
+                    fedora_sides.add(v)
                     if n not in fedora_rpms:
                         fedora_rpms[n] = rel
+                        if fedora_at is None:
+                            fedora_at = len(setup)
                         setup.append({"command": fedora_rpm_install(rel, rpms), "_v": False})
-                        plan.notes.append(f"{label} fedora `dnf install {n}`: Fedora {rel}'s RPMs {', '.join(rpms)} in {FEDORA_ROOT}, linked into /usr/bin at runtime")
-                names = [n for n in names if n not in FEDORA_RPMS]
+                        plan.notes.append(f"{label} fedora `dnf install {n}`: Fedora {rel}'s RPMs {', '.join(rpms)} in {FEDORA_ROOT}, linked into /usr at runtime")
+                names = [n for n in names if not (rel and n in FEDORA_RPMS)]
                 debs = [FEDORA_DEBIAN.get(n, n) for n in names]
                 system += [d for d in debs if d and d not in system]
                 plan.notes.append(f"{label} fedora `dnf install`: Debian packages {', '.join(d for d in debs if d)}")
@@ -1118,6 +1166,10 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             sd["path"] = VFRESH + "/" + sd["path"]
     if plan.verifier_fresh:
         plan.notes.append(f"separate verifier: fresh {', '.join(plan.verifier_fresh)} (artifacts: {', '.join(plan.artifacts) or 'none'})")
+    if fedora_at is not None:   # build steps after the RPMs' install find their programs (no /usr/bin links yet)
+        for st in setup[fedora_at + 1:]:
+            if st.get("_v", False) in fedora_sides:
+                st["command"] = f'export PATH="$PATH:{FEDORA_ROOT}/usr/bin"; ' + st["command"]
     for st in setup:
         st["command"] = unmount_safe(st["command"], non_root=True)
         if st.get("_v", False) in root_home:
@@ -1138,7 +1190,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             plan.notes.append(f"{'tests' if v else 'env'}: Ubuntu base: fontconfig subpixel rendering rgb, as Ubuntu's default")
     if fedora_rpms:
         plan.bootstrap.insert(0, {"command": fedora_rpm_links(), "cwd": "/"})
-        if True in sides:   # idempotent; the verifier image links its own /usr/bin as well
+        if True in fedora_sides:   # idempotent; a fedora verifier image links them as well
             plan.verifier_bootstrap.insert(0, {"command": fedora_rpm_links(), "cwd": "/"})
     for v in root_home:
         (plan.verifier_bootstrap if v else plan.bootstrap).insert(0, {"command": ROOT_HOME_LINKS, "cwd": "/"})
@@ -1224,12 +1276,17 @@ def _expose_usr_local_bin_cmd(venv_bin: str | None, expose_bun: bool, wrap_usr_b
     return " && ".join(parts)
 
 
-# A container's /run is a directory of its image (on disk); the VM's is a small tmpfs. rewardkit's Worker stages each
-# call in /run/rewardkit/<uid> (retro-console-soc: g++ "cannot write PCH file: No space left on device" there), so the
-# verifier gets a disk-backed copy of /run in its mount namespace.
-VRUN = "/tmp/cr-verifier-run"
-RUN_ON_DISK = (f"if [ \"$(findmnt -n -o FSTYPE /run 2>/dev/null)\" = tmpfs ]; then rm -rf {VRUN} && mkdir -p {VRUN} && "
-               f"chmod 755 {VRUN} && cp -a /run/. {VRUN}/ 2>/dev/null; mount --bind {VRUN} /run; fi")
+# A container's /run is a directory of its image (on disk); the VM's is a 64 MiB tmpfs. rewardkit's Worker stages each
+# call in /run/rewardkit/<uid> (retro-console-soc: g++ "cannot write PCH file: No space left on device" there), so in the
+# verifier's mount namespace /run/rewardkit is a disk-backed directory. Only that directory: the rest of /run stays the
+# VM's live one, with the sockets and pid files of daemons the agent or solve.sh started (/run/postgresql, ...).
+RUNTIME_DIR = "/run/rewardkit"
+VRUN = "/var/lib/camelrun/verifier-run"   # on the VM's disk, outside /tmp (verifiers scan /tmp); removed afterwards
+RUN_ON_DISK = (f"if [ \"$(findmnt -n -o FSTYPE /run 2>/dev/null)\" = tmpfs ]; then rm -rf {VRUN} && mkdir -p {VRUN} {RUNTIME_DIR} && "
+               f"{{ cp -a {RUNTIME_DIR}/. {VRUN}/ 2>/dev/null || true; }} && chmod 711 {VRUN} && mount --bind {VRUN} {RUNTIME_DIR}; fi")
+# before the namespace: whether /run/rewardkit was there (its mount point is made in the VM's /run); after: cleanup
+RUN_ON_DISK_PRE = f"[ -e {RUNTIME_DIR} ] && cr_rundir=1 || cr_rundir="
+RUN_ON_DISK_POST = f"rm -rf {VRUN}; [ -n \"$cr_rundir\" ] || rmdir {RUNTIME_DIR} 2>/dev/null; true"
 
 
 def in_verifier_ns(cmd: str, shadowed: list[str], fresh: list[str] = (), run_tmpfs: bool = False, root_users: bool = False,
@@ -1238,7 +1295,8 @@ def in_verifier_ns(cmd: str, shadowed: list[str], fresh: list[str] = (), run_tmp
     sandbox user) where the verifier image's copies of shared /opt directories and fresh task directories are bound
     over the agent's. Under `root_users`, the VM already runs as real root in a multi-UID user namespace with a fresh
     root-owned `/run` tmpfs, so omit `unshare -Ur` (which would collapse the UID map and mask root mode) and `/run`
-    remounting; only enter a private mount namespace (`unshare -m`) if `shadowed` or `fresh` binds are needed."""
+    remounting; enter a private mount namespace (`unshare -m`) for the `shadowed` and `fresh` binds, and with
+    `run_on_disk` for a disk-backed /run/rewardkit (RUN_ON_DISK; the caller runs RUN_ON_DISK_PRE/POST around it)."""
     binds = [f"mkdir -p {SHADOW}{d} && mount --bind {SHADOW}{d} {d}" for d in shadowed]
     binds += [f"mount --bind {VFRESH_DIR}{d} {d}" for d in fresh]
     if root_users and run_on_disk:
@@ -1286,7 +1344,7 @@ def verifier_script(plan: Plan, bundle: bool, root_users: bool = True) -> str:
     if plan.verifier_fresh:
         # Fresh task directories live in /tmp, on the VM's disk: a second copy of a large task tree does not fit the
         # workspace's 512 MiB writable layer (atrx-vep-crispr: two extracted VEP trees), and Harbor throws the
-        # verifier's container away too. Artifacts are copied from the agent's view first.
+        # verifier's container away too. Artifacts are staged from the agent's view first (below).
         out += [f"rm -rf {VFRESH_DIR} {VARTIFACTS}"] + [f"mkdir -p {VFRESH_DIR}{d}" for d in plan.verifier_fresh]
         out.append(f"if [ -d {VFRESH} ]; then cp -a {VFRESH}/. {VFRESH_DIR}/; fi")
     # Harbor uploads the artifacts into the verifier's container, after its image is built: staged from the agent's
@@ -1303,9 +1361,11 @@ def verifier_script(plan: Plan, bundle: bool, root_users: bool = True) -> str:
             placed.append(f"if [ -d {st} ]; then mkdir -p {q} && cp -a {st}/. {q}/; "
                           f"elif [ -e {st} ] || [ -L {st} ]; then mkdir -p {parent} && cp -a {st} {q}; fi")
     inner = [f"( cd {shlex.quote(s['cwd'])} && {s['command']} ) || {{ echo \"##CR## verifier step {i + 1} failed: $?\"; exit 98; }}" for i, s in enumerate(plan.verifier_bootstrap)]
-    if plan.verifier_bootstrap:
-        inner.append(DROP_CACHES)
+    # the bridge's caches go before test.sh even with no verifier steps: the agent or solve.sh may have run uv/pip
+    inner.append(DROP_CACHES)
     inner += placed
+    if placed:
+        inner.append(f"rm -rf {VARTIFACTS}")   # not left in /tmp for test.sh (verifiers scan /tmp)
     inner += site_artifact_copies(plan)
     if root_users:
         expose_verifier = _expose_usr_local_bin_cmd(
@@ -1315,10 +1375,12 @@ def verifier_script(plan: Plan, bundle: bool, root_users: bool = True) -> str:
         )
         if expose_verifier:
             inner.insert(0, expose_verifier)
-    inner.append(f"{plan.verifier_prefix}mkdir -p /logs/verifier && cd {shlex.quote(plan.workdir)} && bash /tests/test.sh > /logs/verifier/test-stdout.txt 2>&1; echo $? > /logs/verifier/exit-code")
+    inner.append(f"{plan.verifier_prefix}{UNSET_CACHES if root_users else ''}mkdir -p /logs/verifier && cd {shlex.quote(plan.workdir)} && bash /tests/test.sh > /logs/verifier/test-stdout.txt 2>&1; echo $? > /logs/verifier/exit-code")
+    if root_users:
+        out.append(RUN_ON_DISK_PRE)
     out.append(in_verifier_ns("\n".join(inner), plan.shadowed, plan.verifier_fresh, run_tmpfs=not root_users, root_users=root_users,
                               run_on_disk=True))
-    out.append("rc=$?; echo '##REWARD_TXT##'; cat /logs/verifier/reward.txt 2>/dev/null; echo; echo '##REWARD_JSON##'; cat /logs/verifier/reward.json 2>/dev/null; echo; echo '##END##'; "
+    out.append("rc=$?; " + (RUN_ON_DISK_POST + "; " if root_users else "") + "echo '##REWARD_TXT##'; cat /logs/verifier/reward.txt 2>/dev/null; echo; echo '##REWARD_JSON##'; cat /logs/verifier/reward.json 2>/dev/null; echo; echo '##END##'; "
                "echo \"verifier exit: $(cat /logs/verifier/exit-code 2>/dev/null)\"; tail -n 30 /logs/verifier/test-stdout.txt 2>/dev/null; exit $rc")
     return "\n".join(out) + "\n"
 
@@ -1521,12 +1583,13 @@ def read_reward(repo_id: str) -> dict:
 
 def read_failed_checks(repo_id: str, limit: int = 20) -> list[dict]:
     """Diagnostics only (not the reward): the failed tests a verifier reported in /logs/verifier/ctrf.json."""
-    try:
+    try:   # never fails the result it decorates: any unreadable or malformed report is no diagnostics
         txt = call("GET", f"/v2/repos/{repo_id}/files?path=logs/verifier/ctrf.json").get("content") or ""
         tests = json.loads(txt)["results"]["tests"]
-    except (ApiError, ValueError, KeyError, TypeError):
+        return [{"name": str(t.get("name")), "message": str(t.get("message") or "")[:600]}
+                for t in tests if isinstance(t, dict) and t.get("status") != "passed"][:limit]
+    except Exception:  # noqa: BLE001
         return []
-    return [{"name": t.get("name"), "message": str(t.get("message") or "")[:600]} for t in tests if t.get("status") != "passed"][:limit]
 
 
 # --- apt Recommends -----------------------------------------------------------------------------------------------

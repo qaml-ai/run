@@ -175,7 +175,18 @@ class TestBuildCaches(unittest.TestCase):
         self.assertLess(script.index("uv sync"), script.index(B.DROP_CACHES))
         self.assertLess(script.index(B.DROP_CACHES), script.index("bash /tests/test.sh"))
         self.assertIn("/tmp/cr-uv-cache", B.DROP_CACHES)
-        self.assertNotIn(B.DROP_CACHES, B.verifier_script(B.Plan(task="t", sandbox={}, seeds=[], bootstrap=[], workdir="/app"), bundle=False))
+        # no verifier steps: still dropped (the agent or solve.sh may have run uv/pip), and before test.sh
+        bare = B.verifier_script(B.Plan(task="t", sandbox={}, seeds=[], bootstrap=[], workdir="/app"), bundle=False)
+        self.assertLess(bare.index(B.DROP_CACHES), bare.index("bash /tests/test.sh"))
+
+    def test_test_sh_uses_the_default_cache_unless_its_image_sets_one(self):
+        import subprocess
+        bare = B.verifier_script(B.Plan(task="t", sandbox={}, seeds=[], bootstrap=[], workdir="/app"), bundle=False)
+        self.assertLess(bare.index(B.UNSET_CACHES), bare.index("bash /tests/test.sh"))
+        probe = B.UNSET_CACHES + 'echo "uv=${UV_CACHE_DIR-unset} pip=${PIP_CACHE_DIR-unset}"'
+        r = subprocess.run(["bash", "-c", probe], capture_output=True, text=True, timeout=10,
+                           env={"PATH": "/usr/bin:/bin", "UV_CACHE_DIR": B.UV_CACHE, "PIP_CACHE_DIR": "/opt/image-pip-cache"})
+        self.assertEqual(r.stdout.strip(), "uv=unset pip=/opt/image-pip-cache")
 
 
 class TestFailedChecks(unittest.TestCase):
@@ -184,6 +195,14 @@ class TestFailedChecks(unittest.TestCase):
         with mock.patch.object(B, "call", return_value={"content": json.dumps(doc)}):
             self.assertEqual(B.read_failed_checks("r"), [{"name": "b", "message": "AssertionError: x"}])
         with mock.patch.object(B, "call", side_effect=B.ApiError(404, "nf")):
+            self.assertEqual(B.read_failed_checks("r"), [])
+
+    def test_malformed_ctrf_is_no_diagnostics(self):
+        for doc in ({"results": {"tests": None}}, {"results": {"tests": ["x", None, {"name": "b", "status": "failed"}]}}, [1]):
+            with mock.patch.object(B, "call", return_value={"content": json.dumps(doc)}):
+                got = B.read_failed_checks("r")
+            self.assertIn(got, ([], [{"name": "b", "message": ""}]))
+        with mock.patch.object(B, "call", side_effect=OSError("reset")):
             self.assertEqual(B.read_failed_checks("r"), [])
 
 
@@ -199,22 +218,56 @@ class TestAlwaysRoot(unittest.TestCase):
         body = B.agent_payload(self._plan(), "m", None, "i", "repo", ["bash"], root_users=True)
         self.assertNotIn("workspace", body)
 
+    def test_staged_artifacts_are_gone_before_test_sh(self):
+        plan = self._plan(verifier_fresh=["/app"], artifacts=["/app/out.bin"])
+        script = B.verifier_script(plan, bundle=False)
+        place = f"elif [ -e {B.VARTIFACTS}/app/out.bin ] || [ -L {B.VARTIFACTS}/app/out.bin ]; then mkdir -p /app && cp -a {B.VARTIFACTS}/app/out.bin /app/out.bin; fi"
+        drop = f"\nrm -rf {B.VARTIFACTS}\n"
+        self.assertLess(script.index(place), script.index(drop))
+        self.assertLess(script.index(drop), script.index("bash /tests/test.sh"))
+        self.assertNotIn(drop, B.verifier_script(self._plan(), bundle=False))   # nothing staged
+
     def test_default_verifier_keeps_the_vm_uid_map(self):
         script = B.verifier_script(self._plan(verifier_fresh=["/app"]), bundle=False)
         self.assertNotIn("unshare -Ur", script)
         self.assertNotIn("mount -t tmpfs", script)
         self.assertIn("unshare -m --kill-child", script)
-        # with nothing to bind, the private mount namespace only gives /run a disk-backed copy
+        # with nothing to bind, the private mount namespace only gives /run/rewardkit a disk-backed directory
         plain = B.verifier_script(self._plan(), bundle=False)
         self.assertNotIn("unshare -Ur", plain)
         self.assertIn("unshare -m --kill-child", plain)
         self.assertIn(B.RUN_ON_DISK, plain)
 
-    def test_run_on_disk_copies_run_and_binds_it(self):
+    def test_run_on_disk_binds_only_rewardkits_directory(self):
         self.assertIn("findmnt -n -o FSTYPE /run", B.RUN_ON_DISK)
-        self.assertIn(f"cp -a /run/. {B.VRUN}/", B.RUN_ON_DISK)
-        self.assertTrue(B.RUN_ON_DISK.rstrip().endswith(f"mount --bind {B.VRUN} /run; fi"))
+        # the rest of /run (daemons' sockets: /run/postgresql/.s.PGSQL.5432) stays the VM's live tmpfs
+        self.assertNotIn("cp -a /run/.", B.RUN_ON_DISK)
+        self.assertNotIn("/run; fi", B.RUN_ON_DISK)
+        self.assertTrue(B.RUN_ON_DISK.rstrip().endswith(f"&& mount --bind {B.VRUN} /run/rewardkit; fi"))
+        self.assertFalse(B.VRUN.startswith("/tmp/"))   # verifiers scan /tmp
+        self.assertIn(f"cp -a /run/rewardkit/. {B.VRUN}/ 2>/dev/null || true; }} && chmod 711 {B.VRUN}", B.RUN_ON_DISK)
         self.assertNotIn(B.RUN_ON_DISK, B.in_verifier_ns("x", ["/opt/a"], root_users=True))   # setup steps: no
+
+    def test_run_on_disk_backing_dir_is_removed_and_exit_code_kept(self):
+        import subprocess
+        script = B.verifier_script(self._plan(), bundle=False)
+        self.assertLess(script.index(B.RUN_ON_DISK_PRE), script.index("unshare -m"))
+        self.assertIn("rc=$?; " + B.RUN_ON_DISK_POST + "; ", script)
+        self.assertTrue(script.rstrip().endswith("exit $rc"))
+        with tempfile.TemporaryDirectory() as tmp:
+            for pre_existing in (False, True):
+                rk, vrun = Path(tmp, "run/rewardkit"), Path(tmp, "var/run-backing")
+                rk.parent.mkdir(exist_ok=True)
+                if pre_existing:
+                    rk.mkdir()
+                pre = B.RUN_ON_DISK_PRE.replace(B.RUNTIME_DIR, str(rk))
+                post = B.RUN_ON_DISK_POST.replace(B.RUNTIME_DIR, str(rk)).replace(B.VRUN, str(vrun))
+                # the namespace step made the mount point and the backing directory, and failed with 7
+                body = f"{pre}\nmkdir -p {rk} {vrun}/x; (exit 7)\nrc=$?; {post}; exit $rc"
+                r = subprocess.run(["bash", "-c", body], timeout=10)
+                self.assertEqual(r.returncode, 7)
+                self.assertFalse(vrun.exists())
+                self.assertEqual(rk.exists(), pre_existing)   # only the mount point the verifier made goes
 
     def test_root_users_flag_is_a_no_op(self):
         self.assertTrue(R.ROOT_USERS)
@@ -264,6 +317,39 @@ class TestBuildVersusRuntime(unittest.TestCase):
         self.assertEqual([u.rsplit("/", 1)[1] for u in got], ["verilator-5.046-3.fc42.x86_64.rpm", "verilator-devel-5.046-3.fc42.x86_64.rpm"])
         self.assertTrue(all("/archive/fedora/linux/updates/42/" in u for u in got))
         self.assertIn("ln -sfn", B.fedora_rpm_links())
+        self.assertIn("--proto =https --proto-redir =https", step)
+
+    def test_fedora_release_and_names_are_safe_in_the_shell(self):
+        self.assertEqual(B.fedora_release({"image": "fedora", "tag": "42", "family": "fedora"}), "42")
+        self.assertEqual(B.fedora_release({"image": "registry.fedoraproject.org/fedora", "tag": "41", "family": "fedora"}), "41")
+        for img, tag in (("fedora", "latest"), ("fedora", "rawhide"), ("rockylinux", "9"), ("centos", "7"), ("amazonlinux", "2023"), ("almalinux", "9")):
+            self.assertIsNone(B.fedora_release({"image": img, "tag": tag, "family": "fedora"}), (img, tag))
+        with self.assertRaises(ValueError):
+            B.fedora_rpm_install("42; rm -rf /", ["verilator"])
+        step = B.fedora_rpm_install("42", ["g++"])
+        self.assertIn("'href=\"g\\+\\+-[0-9]", step)   # a regex metacharacter in a name is escaped, single-quoted
+
+    def test_fedora_rpm_links_put_files_at_fedora_paths(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root, usr = Path(tmp, "root"), Path(tmp, "sys/usr")
+            for d in ("bin", "share/pkgconfig", "share/zoneinfo"):
+                (usr / d).mkdir(parents=True)
+            cmd = B.fedora_rpm_links().replace(B.FEDORA_ROOT + "/usr/", "@R@").replace("/usr/", f"{usr}/").replace("@R@", f"{root}/usr/")
+            subprocess.run(["bash", "-c", cmd], check=True, timeout=10)   # nothing unpacked: nothing linked
+            self.assertEqual(sorted(p.name for p in (usr / "bin").iterdir()), [])
+            for f in ("usr/bin/verilator", "usr/bin/verilator_bin", "usr/share/verilator/include/verilated.h",
+                      "usr/share/pkgconfig/verilator.pc", "usr/share/doc/verilator/README", "usr/share/zoneinfo/x"):
+                Path(root, f).parent.mkdir(parents=True, exist_ok=True)
+                Path(root, f).write_text(f)
+            for _ in range(2):   # idempotent
+                subprocess.run(["bash", "-c", cmd], check=True, timeout=10)
+            self.assertEqual(sorted(p.name for p in (usr / "bin").iterdir()), ["verilator", "verilator_bin"])
+            self.assertEqual((usr / "share/verilator/include/verilated.h").read_text(), "usr/share/verilator/include/verilated.h")
+            self.assertEqual((usr / "share/pkgconfig/verilator.pc").read_text(), "usr/share/pkgconfig/verilator.pc")
+            self.assertFalse((usr / "share/doc").exists())
+            self.assertFalse((usr / "share/zoneinfo").is_symlink())   # Debian's own directory stays
+            self.assertFalse((usr / "share/verilator/verilator").exists())   # no link inside the link on a rerun
 
     def test_pip_target_variable_is_a_system_write(self):
         self.assertEqual(B.system_writes('uv pip install --target "$verifier_site" --no-deps -r r.txt'), ["$verifier_site"])
@@ -290,6 +376,16 @@ class TestBuildVersusRuntime(unittest.TestCase):
         self.assertTrue(out.startswith("{ id -u coq >/dev/null 2>&1 || useradd -K HOME_MODE=0755 -m -s /bin/bash coq; }"), out)
         self.assertNotIn("HOME_MODE", B.idempotent_users("useradd --system svc", "0755"))
         self.assertNotIn("HOME_MODE", B.idempotent_users("useradd -m coq"))
+        # combined short flags create the home too; -M does not
+        self.assertIn("useradd -K HOME_MODE=0755 -ms /bin/bash app;", B.idempotent_users("useradd -ms /bin/bash app", "0755"))
+        self.assertIn("-K HOME_MODE=0755 -rm app", B.idempotent_users("useradd -rm app", "0755"))
+        self.assertNotIn("HOME_MODE", B.idempotent_users("useradd -rM app", "0755"))
+        # Ubuntu added HOME_MODE 0750 in 21.04; 20.04 makes 0755 homes
+        self.assertEqual(B.base_home_mode({"image": "ubuntu", "tag": "20.04", "family": "ubuntu"}), "0755")
+        self.assertEqual(B.base_home_mode({"image": "ubuntu", "tag": "focal-20240101", "family": "ubuntu"}), "0755")
+        self.assertEqual(B.base_home_mode({"image": "mcr.microsoft.com/playwright/python", "tag": "v1.40.0-focal", "family": "ubuntu"}), "0755")
+        self.assertEqual(B.base_home_mode({"image": "ubuntu", "tag": "22.04", "family": "ubuntu"}), "0750")
+        self.assertEqual(B.base_home_mode({"image": "ubuntu", "tag": "latest", "family": "ubuntu"}), "0750")
 
     def test_venv_on_base_python(self):
         self.assertEqual(B.venv_on("python3 -m venv /opt/biped-env", "3.12"), "uv venv --seed --python 3.12 /opt/biped-env")
@@ -378,6 +474,65 @@ class TestPlanTaskWithFakeTranslator(unittest.TestCase):
         self.assertIn("make -j2", setup)
         self.assertFalse(any("useradd" in c or "/root/data" in c for c in setup))
         self.assertEqual(plan.unsupported, [])
+
+
+class TestPlanStandIns(TestPlanTaskWithFakeTranslator):
+    """Base-image stand-ins in plan_task, with a fake translator for a given base image."""
+
+    def _plan(self, dockerfile, base, steps, pip=(), system=()):
+        def translate(df, context, layout=None):
+            return {"sandbox": {"packages": {"pip": list(pip), "system": list(system)}, "setup": [{"command": c} for c in steps], "env": {}},
+                    "unmapped": [], "base": base, "suggestedLayout": {"paths": {"/app": {"source": "workspace"}}, "workdir": "/app"}}
+        with tempfile.TemporaryDirectory() as td:
+            t = self._task(Path(td), dockerfile, {})
+            with mock.patch.object(B, "translate", side_effect=translate):
+                return B.plan_task(t)
+
+    def test_playwright_venv_has_the_images_playwright_and_pip_installs(self):
+        base = {"image": "mcr.microsoft.com/playwright/python", "tag": "v1.52.0-noble", "family": "ubuntu"}
+        plan = self._plan("FROM mcr.microsoft.com/playwright/python:v1.52.0-noble\nRUN pip install pillow==11.0.0\n", base,
+                          ["mkdir -p /app"], pip=["pillow==11.0.0"])
+        setup = [s["command"] for s in plan.sandbox["setup"]]
+        venv = B.AGENT_VENV
+        inst = next(i for i, c in enumerate(setup) if f"uv pip install -q --python {venv}/bin/python playwright==1.52.0 pillow==11.0.0" in c)
+        self.assertLess(next(i for i, c in enumerate(setup) if f"uv venv --seed --python 3.12 {venv}" in c), inst)
+        self.assertLess(inst, next(i for i, c in enumerate(setup) if "python -m playwright install chromium" in c))
+        # a Dockerfile pinning its own playwright keeps that pin
+        plan = self._plan("FROM x\n", base, ["mkdir -p /app"], pip=["playwright==1.50.0"])
+        setup = " ".join(s["command"] for s in plan.sandbox["setup"])
+        self.assertIn(f"--python {venv}/bin/python playwright==1.50.0", setup)
+        self.assertNotIn("playwright==1.52.0", setup)
+
+    def test_fedora_rpms_for_a_multiline_dnf_install(self):
+        base = {"image": "fedora", "tag": "42", "family": "fedora"}
+        df = "FROM fedora:42\nRUN dnf install -y \\\n    make \\\n    verilator && dnf clean all\nRUN verilator --version > /app/v.txt\n"
+        plan = self._plan(df, base, ["dnf install -y make verilator && dnf clean all", "cd /tmp && verilator --version"])
+        self.assertIn(B.FEDORA_ROOT, plan.sandbox["layout"]["paths"])
+        setup = [s["command"] for s in plan.sandbox["setup"]]
+        i = next(i for i, c in enumerate(setup) if c.startswith(f"set -e; mkdir -p {B.FEDORA_ROOT}"))
+        later = next(c for c in setup if c.endswith("verilator --version"))
+        self.assertLess(i, setup.index(later))
+        self.assertIn(f'export PATH="$PATH:{B.FEDORA_ROOT}/usr/bin"; ', later)   # the build step finds Fedora's verilator
+        self.assertIn(B.fedora_rpm_links(), [s["command"] for s in plan.bootstrap])
+        self.assertEqual([s for s in plan.verifier_bootstrap if s["command"] == B.fedora_rpm_links()], [])
+        self.assertNotIn("verilator", plan.sandbox["packages"]["system"])
+        self.assertIn("make", plan.sandbox["packages"]["system"])
+
+    def test_fedora_latest_and_rhel_family_keep_debians_package(self):
+        for image, tag in (("fedora", "latest"), ("rockylinux", "9")):
+            base = {"image": image, "tag": tag, "family": "fedora"}
+            plan = self._plan(f"FROM {image}:{tag}\nRUN dnf install -y verilator\n", base, ["dnf install -y verilator"])
+            self.assertNotIn(B.FEDORA_ROOT, plan.sandbox["layout"]["paths"])
+            self.assertFalse(any(B.FEDORA_ROOT in s["command"] for s in plan.sandbox["setup"] + plan.bootstrap))
+            self.assertIn("verilator", plan.sandbox["packages"]["system"])
+            self.assertTrue(any("Debian's verilator" in n for n in plan.notes), plan.notes)
+
+    def test_opt_output_used_as_a_directory_stays_a_layout_path(self):
+        base = {"image": "ubuntu", "tag": "24.04", "family": "ubuntu"}
+        plan = self._plan("FROM ubuntu:24.04\n", base, ["cd /tmp && 7z x a.7z -o/opt/tool && /opt/tool/bin/t --version"])
+        self.assertIn("/opt/tool", plan.sandbox["layout"]["paths"])
+        plan = self._plan("FROM ubuntu:24.04\n", base, ["gcc -O2 -o /opt/legacy-score /tmp/l.c"])
+        self.assertNotIn("/opt/legacy-score", plan.sandbox["layout"]["paths"])
 
 
 class TestRootHome(unittest.TestCase):
