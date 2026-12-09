@@ -38,6 +38,23 @@ afterEach(() => {
 describe("console sign-in routing", () => {
   const next = "/oauth/authorize?client_id=claude&resource=https%3A%2F%2Frun.camelai.com%2Fops%2Fmcp";
 
+  it("opens sign-up for a signed-out Product Hunt visitor and keeps the referral on provider links", async () => {
+    history.replaceState(null, "", "/console/?ref=producthunt");
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+      if (path === "/console/v2/me") return json({}, 401);
+      if (path === "/console/auth/methods") return json({ github: true, password: true, signup: true });
+      throw new Error(`Unexpected request: ${path}`);
+    }));
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Create your camelRun account" })).toBeTruthy();
+    expect((await screen.findByRole("link", { name: "Continue with GitHub" })).getAttribute("href"))
+      .toBe("/console/auth/github?ref=producthunt");
+    await userEvent.setup().click(screen.getByRole("button", { name: "Sign in" }));
+    expect(screen.getByRole("heading", { name: "Sign in to camelRun" })).toBeTruthy();
+    expect(location.search).toBe("?ref=producthunt");
+  });
+
   it.each([
     { name: "legacy", identity: {} },
     { name: "password", identity: { signIn: "password" } },

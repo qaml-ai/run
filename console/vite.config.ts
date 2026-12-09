@@ -17,6 +17,9 @@ function onboardingDocuments(): Plugin {
         this.addWatchFile(path);
         this.emitFile({ type: "asset", fileName, source: readFileSync(path, "utf8") });
       }
+      const path = fileURLToPath(new URL("../docs/assets/social-preview.png", import.meta.url));
+      this.addWatchFile(path);
+      this.emitFile({ type: "asset", fileName: "social-preview.png", source: readFileSync(path) });
     },
   };
 }

@@ -63,11 +63,12 @@ export function codeSteps({
   usage?: UsageResponse;
 }): Step[] {
   const ran = (usage?.days ?? []).some(row => (!row.kind || row.kind === "turn") && row.responses > 0);
+  const codeDone = ran && !!agents?.some(agent => agent.key !== PLAYGROUND_KEY && agentHasRun(agent));
   // Labels are the sidebar card's "Next: …", short enough not to truncate there.
   return [
     { id: "try", label: "Talk to an agent", done: !!agents?.length && ran },
-    { id: "key", label: "Create an API key", done: userTokens(tokens).length > 0 },
-    { id: "code", label: "Call it from code", done: ran && !!agents?.some(agent => agent.key !== PLAYGROUND_KEY && agentHasRun(agent)) },
+    { id: "key", label: "Create an API key", done: userTokens(tokens).length > 0 || codeDone },
+    { id: "code", label: "Call it from code", done: codeDone },
   ];
 }
 
@@ -85,14 +86,15 @@ export function useOnboarding(poll?: number, enabled = true) {
   const agentList = agents.data?.agents;
   const code = codeSteps({ tokens: tokenList, agents: agentList, usage: usage.data });
   const [tryStep, keyStep, codeStep] = code;
-  const needsRun = !tryStep.done || !codeStep.done;
+  const needsTokens = !tokenList || !keyStep.done;
+  const needsRun = !agentList || !usage.data || !tryStep.done || !codeStep.done;
   usePoll(() => {
-    if (!keyStep.done) void tokens.reload();
+    if (needsTokens) void tokens.reload();
     if (needsRun) {
       void agents.reload();
       void usage.reload();
     }
-  }, poll ?? 0, enabled && !!poll && (!keyStep.done || needsRun));
+  }, poll ?? 0, enabled && !!poll && (needsTokens || needsRun));
   const loaded = !!tokenList && !!agentList && !!usage.data;
   const failed = !loaded && !!(tokens.error || agents.error || usage.error);
   const old = loaded && established(agentList);

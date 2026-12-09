@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useArtTheme } from "@/hooks/use-art-theme";
 
 type TurnstileApi = {
   render(container: HTMLElement, options: Record<string, unknown>): string;
@@ -26,8 +27,8 @@ function loadTurnstile(): Promise<TurnstileApi> {
 }
 
 /**
- * Cloudflare's check that a person is asking. `quiet` (a send-again under a message, not a form) shows the widget only
- * when Cloudflare needs a click, at the column's full width; otherwise it passes unseen.
+ * Cloudflare's check that a person is asking. The widget takes its place in the column when a click is needed.
+ * `quiet` styles the error for the send-again action under a message.
  */
 export function Turnstile({ siteKey, action, onToken, resetKey = 0, quiet = false, onAsking }: {
   siteKey?: string | null;
@@ -38,11 +39,11 @@ export function Turnstile({ siteKey, action, onToken, resetKey = 0, quiet = fals
   /** Quiet: told when Cloudflare starts (or stops) asking for a click, so the page can point at the box. */
   onAsking?: (asking: boolean) => void;
 }) {
+  const theme = useArtTheme();
   const container = useRef<HTMLDivElement>(null);
   const callback = useRef(onToken);
   callback.current = onToken;
   const [error, setError] = useState("");
-  // Quiet: whether Cloudflare asked for a click, so the widget takes its place in the column.
   const [asking, setAskingState] = useState(false);
   const asked = useRef(onAsking);
   asked.current = onAsking;
@@ -62,9 +63,11 @@ export function Turnstile({ siteKey, action, onToken, resetKey = 0, quiet = fals
       if (stopped || !container.current) return;
       api = loaded;
       widget = loaded.render(container.current, {
-        sitekey: siteKey, action, theme: "auto",
+        sitekey: siteKey, action, theme,
+        size: "flexible",
+        appearance: "interaction-only",
         // Once it asks, it stays in view (it says "Success!" after the click) until the next check.
-        ...(quiet ? { appearance: "interaction-only", size: "flexible", "before-interactive-callback": () => setAsking(true) } : {}),
+        "before-interactive-callback": () => setAsking(true),
         callback: (token: string) => { setError(""); callback.current(token); },
         "expired-callback": () => callback.current(""),
         "error-callback": () => { callback.current(""); setError("Verification failed. Refresh and try again."); },
@@ -73,14 +76,12 @@ export function Turnstile({ siteKey, action, onToken, resetKey = 0, quiet = fals
       if (!stopped) setError(caught instanceof Error ? caught.message : "Verification failed. Refresh and try again.");
     });
     return () => { stopped = true; if (widget && api) api.remove(widget); };
-  }, [siteKey, action, resetKey, quiet]);
+  }, [siteKey, action, resetKey, theme]);
   if (!siteKey) return null;
-  if (!quiet) return <div><div ref={container} />{error && <p role="alert" className="text-sm text-destructive">{error}</p>}</div>;
-  // Quiet and passing unseen, the widget is out of the flow, so the column keeps no gap for it.
   return (
     <div className={asking || error ? undefined : "pointer-events-none absolute"}>
       <div ref={container} />
-      {error && <p role="alert" className="text-destructive text-center text-[13px]/5">{error}</p>}
+      {error && <p role="alert" className={quiet ? "text-destructive text-center text-[13px]/5" : "text-sm text-destructive"}>{error}</p>}
     </div>
   );
 }

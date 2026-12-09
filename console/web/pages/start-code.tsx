@@ -355,13 +355,14 @@ export function Playground({ chat, billing, onContinue }: {
 // ---- Step 2: create an API key
 
 /** One button: a key named "Quickstart". The key is shown once, here, and filled into step 3's code. */
-export function CreateKey({ count, created, onCreated, onContinue }: {
+export function CreateKey({ count, created, onCreated, onContinue, onUseMcp }: {
   /** Keys the account already has. */
   count: number;
   created?: string;
   onCreated: (token: string) => void;
   /** Moves on to step 3: after creating a key, or to use a key the account already has. */
   onContinue: () => void;
+  onUseMcp?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -417,21 +418,36 @@ export function CreateKey({ count, created, onCreated, onContinue }: {
           <Button type="button" size="lg" variant="outline" onClick={onContinue}>Use a key I already have</Button>
         )}
       </div>
-      <p className="text-muted-foreground text-xs/4">
+      <p className="text-muted-foreground text-[13px]/5">
         It&apos;s named Quickstart. Rotate or revoke it any time in{" "}
         <Link className={LINK} to="settings/api-keys">API keys</Link>.
       </p>
+      {onUseMcp && (
+        <p className="text-muted-foreground text-[13px]/5">
+          Using Claude Code or Codex over MCP? No API key needed —{" "}
+          <button
+            type="button"
+            onClick={onUseMcp}
+            className="text-foreground cursor-pointer underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+          >
+            Connect MCP instead
+          </button>
+          .
+        </p>
+      )}
     </div>
   );
 }
 
 // ---- Step 3: call your agent from code
 
+export type CodeTab = "curl" | "typescript" | "python" | "mcp";
+
 /**
  * The quickstart in three languages, each at most 12 lines, matching docs/quickstart.md: `CAMELRUN_API_KEY`, a PUT
  * that creates the agent, then a run that waits for the reply. Lines stay under about 88 characters so step 3's code
  * shows whole on desktop (a real key makes the curl's first line about 90). No comment lines: pasted into zsh, `# …`
- * prints "command not found". Failures print the API's error instead of `null`. TypeScript and Python read the key
+ * prints "command not found". curl prints the run's JSON and a trailing newline. TypeScript and Python read the key
  * from the environment; `commands` holds the line that sets it and runs the file.
  */
 export function snippets(origin: string, key?: string) {
@@ -449,7 +465,7 @@ export function snippets(origin: string, key?: string) {
       `curl -sS --fail-with-body -X PUT $AGENT -H "$AUTH" -H "$JSON" \\`,
       `  -d '{"instructions": "${instructions}"}' > /dev/null &&`,
       `curl -sS $AGENT/runs -H "$AUTH" -H "$JSON" \\`,
-      `  -d '{"prompt": "${prompt}", "wait": true}' | jq -r '.text // .error.message'`,
+      `  -d '{"prompt": "${prompt}", "wait": true}' -w '\\n'`,
     ].join("\n"),
     // .mts runs as an ES module, so top-level await works under tsx (or Node 22.18+ on its own).
     typescript: [
@@ -489,18 +505,20 @@ export function snippets(origin: string, key?: string) {
 }
 
 /**
- * How to run a saved file: one terminal line with the key in it, and its own copy button. With a real key the line is
- * about 100 characters, so it wraps rather than hiding its end.
+ * One copyable terminal line to run a saved file or connect an MCP client. Long commands wrap to fit the column.
  */
-function RunCommand({ file, command }: { file: string; command: string }) {
+function RunCommand({ file, client, command, copyLabel }: { command: string; copyLabel?: string } & (
+  | { file: string; client?: never }
+  | { client: string; file?: never }
+)) {
   return (
     <div className="flex flex-col gap-1.5">
       <p className="text-muted-foreground text-[13px]/5">
-        Save it as <code className="text-foreground font-mono text-xs">{file}</code>, then run:
+        {client ?? <>Save it as <code className="text-foreground font-mono text-xs">{file}</code>, then run:</>}
       </p>
       <div className="bg-muted flex min-h-9 w-full max-w-full min-w-0 items-start gap-2 border py-0.5 pr-0.5 pl-3.5 [contain:inline-size]">
-        <code className="min-w-0 flex-1 py-1.5 font-mono text-xs/5 break-all">{command}</code>
-        <CopyButton value={command} label="Copy command" className="hover:bg-accent" />
+        <code className="min-w-0 flex-1 py-1.5 font-mono text-xs/5 [overflow-wrap:anywhere]">{command}</code>
+        <CopyButton value={command} label={copyLabel ?? (client ? `Copy ${client} command` : "Copy command")} className="hover:bg-accent" />
       </div>
     </div>
   );
@@ -520,26 +538,8 @@ function SdkLine({ install }: { install: string }) {
   );
 }
 
-/**
- * The asynchronous path beside `"wait": true`, closed by default: the API waits by default; with `"wait": false` it
- * answers at once, and a webhook's "Run finished" event or the run itself carries the reply.
- */
-function NotWaiting() {
-  return (
-    <Advanced contents="not waiting for the reply">
-      <p className="text-muted-foreground text-[13px]/5 text-pretty">
-        With <code className={cn(MONO, "whitespace-nowrap")}>&quot;wait&quot;: false</code> the call returns at once, and the
-        reply comes by <Link className={LINK} to="integrations/webhooks">webhook</Link> or when you read the run.
-      </p>
-    </Advanced>
-  );
-}
-
-/**
- * Pill tabs over one snippet, two notes (not waiting, and the SDKs), then a live line that turns into the result once
- * the code runs the agent.
- */
-export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, billing }: {
+/** Step 3's connection options and the live result once the agent runs. */
+export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, billing, tab, onTabChange }: {
   /** The key created in step 2 on this page, if any. */
   apiKey?: string;
   hasKeys: boolean;
@@ -550,34 +550,53 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, bi
   fromCode?: boolean;
   /** Out of credit, the code's run can't go through: the step says so above its waiting line. */
   billing?: Billing;
+  tab?: CodeTab;
+  onTabChange?: (tab: CodeTab) => void;
 }) {
-  const code = snippets(canonicalApiOrigin(), apiKey);
+  const [internalTab, setInternalTab] = useState<CodeTab>("curl");
+  const activeTab = tab ?? internalTab;
+  const setActiveTab = (value: CodeTab) => {
+    if (tab === undefined) setInternalTab(value);
+    onTabChange?.(value);
+  };
+  const origin = canonicalApiOrigin();
+  const mcpUrl = `${origin}/mcp`;
+  const code = snippets(origin, apiKey);
   const { outOfCredit, blocked } = creditCheck(billing);
   return (
     <div className="flex flex-col gap-3">
       <div className="text-[13px]/5">
-        <p>
-          It creates an agent named <code className="font-mono text-xs">{FIRST_AGENT_KEY}</code> and sends it a message. Run it
-          again and the agent still remembers the first time.
-        </p>
-        {!apiKey && (
-          <p className="text-muted-foreground mt-1">
-            {hasKeys
-              ? <>Put one of your keys where it says <code className="font-mono text-xs">cr_live_...</code></>
-              : "Create a key in step 2 and it's filled in here."}
+        {activeTab === "mcp" ? (
+          <p>
+            Connect Claude Code or Codex to your camelRun account over OAuth — no API key needed. Then ask it to create an agent and say hello.
           </p>
+        ) : (
+          <>
+            <p>
+              It creates an agent named <code className="font-mono text-xs">{FIRST_AGENT_KEY}</code> and sends it a message. Run it
+              again and the agent still remembers the first time.
+            </p>
+            {!apiKey && (
+              <p className="text-muted-foreground mt-1">
+                {hasKeys
+                  ? <>Put one of your keys where it says <code className="font-mono text-xs">cr_live_...</code></>
+                  : "Create a key in step 2 and it's filled in here."}
+              </p>
+            )}
+          </>
         )}
       </div>
-      <Tabs defaultValue="curl" className="min-w-0 gap-3">
-        <TabsList aria-label="Language">
+      <Tabs value={activeTab} onValueChange={value => setActiveTab(value as CodeTab)} className="min-w-0 gap-3">
+        <TabsList aria-label="How to connect">
           <TabsTrigger value="curl">curl</TabsTrigger>
           <TabsTrigger value="typescript">TypeScript</TabsTrigger>
           <TabsTrigger value="python">Python</TabsTrigger>
+          <TabsTrigger value="mcp">MCP</TabsTrigger>
         </TabsList>
         <TabsContent value="curl" className="flex min-w-0 flex-col gap-3">
           <CodeBlock code={code.curl} language="terminal" className={SNIPPET} />
           <p className="text-muted-foreground text-[13px]/5">
-            Paste it into a terminal. It prints the reply with <code className="text-foreground font-mono text-xs">jq</code>.
+            Paste it into a terminal — nothing to install.
           </p>
         </TabsContent>
         <TabsContent value="typescript" className="flex min-w-0 flex-col gap-3">
@@ -590,10 +609,43 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, bi
           <RunCommand file="agent.py" command={code.commands.python} />
           <SdkLine install="pip install camelai-run" />
         </TabsContent>
+        <TabsContent value="mcp" className="flex min-w-0 flex-col gap-3">
+          <div className="flex flex-col gap-1.5">
+            <RunCommand client="Claude Code" command={`claude mcp add --transport http camelrun ${mcpUrl}`} />
+            <p className="text-muted-foreground text-[13px]/5">Then open Claude Code and run <code className={MONO}>/mcp</code> to sign in.</p>
+          </div>
+          <RunCommand client="Codex" command={`codex mcp add camelrun --url ${mcpUrl} && codex mcp login camelrun`} />
+          <RunCommand client="ChatGPT & Cursor" command={mcpUrl} copyLabel="Copy MCP URL" />
+        </TabsContent>
       </Tabs>
-      <NotWaiting />
+      {activeTab !== "mcp" && (
+        <Advanced contents="Anthropic or OpenAI SDK, async runs and webhooks">
+          <div className="border-l pl-3.5 ml-1.5 grid gap-4 pt-1">
+            <div className="grid gap-2">
+              <p className="text-muted-foreground text-[13px]/5 text-pretty">
+                Already using <code className={MONO}>@anthropic-ai/sdk</code> or <code className={MONO}>openai</code>? Point <code className={MONO}>baseURL</code> at camelRun with your API key:
+              </p>
+              <div className="grid gap-1.5">
+                <div className="flex items-center gap-2">
+                  <span className="w-20 shrink-0 text-muted-foreground text-[13px]/5">Anthropic</span>
+                  <code className={cn(MONO, "min-w-0 flex-1 [overflow-wrap:anywhere]")}>{`${origin}/anthropic`}</code>
+                  <CopyButton value={`${origin}/anthropic`} label="Copy Anthropic baseURL" className="hover:bg-accent shrink-0" />
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="w-20 shrink-0 text-muted-foreground text-[13px]/5">OpenAI</span>
+                  <code className={cn(MONO, "min-w-0 flex-1 [overflow-wrap:anywhere]")}>{`${origin}/openai/v1`}</code>
+                  <CopyButton value={`${origin}/openai/v1`} label="Copy OpenAI baseURL" className="hover:bg-accent shrink-0" />
+                </div>
+              </div>
+            </div>
+            <p className="text-muted-foreground text-[13px]/5 text-pretty">
+              With <code className={cn(MONO, "whitespace-nowrap")}>&quot;wait&quot;: false</code> the call returns at once, and the reply comes by <Link className={LINK} to="integrations/webhooks">webhook</Link> or when you read the run.
+            </p>
+          </div>
+        </Advanced>
+      )}
       {outOfCredit && <OutOfCredit blocked={blocked} />}
-      <RunListener done={done} agent={agent} fromCode={fromCode} />
+      <RunListener done={done} agent={agent} fromCode={fromCode} mcp={activeTab === "mcp"} />
     </div>
   );
 }
@@ -601,7 +653,7 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, bi
 /** Past this long with no run, the waiting line says what to check. */
 const STUCK_MS = 45_000;
 
-function RunListener({ done, agent, fromCode }: { done: boolean; agent?: AgentSummary; fromCode: boolean }) {
+function RunListener({ done, agent, fromCode, mcp }: { done: boolean; agent?: AgentSummary; fromCode: boolean; mcp: boolean }) {
   const [stuck, setStuck] = useState(false);
   useEffect(() => {
     if (done) return;
@@ -609,18 +661,20 @@ function RunListener({ done, agent, fromCode }: { done: boolean; agent?: AgentSu
     return () => clearTimeout(timer);
   }, [done]);
   return (
-    <div role="status" aria-live="polite">
+    <div role="status" aria-live="polite" className="pt-1">
       {done && agent ? (
         <RunResult agent={agent} fromCode={fromCode} />
       ) : (
         <>
           <p className="text-muted-foreground flex min-h-8 items-center gap-2.5 text-[13px]/5">
             <span aria-hidden="true" className="bg-chart-1 size-1.5 shrink-0 motion-safe:animate-pulse" />
-            Waiting for a run from your code…
+            {mcp ? "Waiting for a run over MCP…" : "Waiting for a run from your code…"}
           </p>
           {stuck && (
             <p className="text-muted-foreground pl-4 text-[13px]/5">
-              Nothing yet? Check your terminal for an error. If it says the key is invalid, create a new one in step 2.
+              {mcp
+                ? "Nothing yet? Finish the OAuth sign-in in your browser, then ask Claude Code or Codex to create an agent and say hello."
+                : "Nothing yet? Check your terminal for an error. If it says the key is invalid, create a new one in step 2."}
             </p>
           )}
         </>

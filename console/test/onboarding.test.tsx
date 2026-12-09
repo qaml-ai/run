@@ -1,9 +1,11 @@
-import { cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSummary, ApiToken, Billing, RunRecord, UsageResponse } from "../web/lib/api";
 import {
   codeAgent,
   codeSteps,
+  complete,
   established,
   finishSetup,
   homePage,
@@ -18,7 +20,7 @@ import {
 } from "../web/lib/onboarding";
 import { utcDay } from "../web/lib/usage";
 import { GetStartedPage } from "../web/pages/start";
-import { lastExchange, PLAYGROUND_INSTRUCTIONS, resolvePlayground, snippets } from "../web/pages/start-code";
+import { CallFromCode, lastExchange, PLAYGROUND_INSTRUCTIONS, resolvePlayground, snippets } from "../web/pages/start-code";
 
 const NOW = Date.parse("2026-11-21T12:00:00Z");
 const HOUR = 60 * 60 * 1000;
@@ -123,6 +125,17 @@ describe("onboarding and the home rule", () => {
     expect(codeDone({ ...unused, running: true })).toBe(true);
   });
 
+  it("completes the key and code steps after an MCP agent runs with zero user API keys", () => {
+    const mcpAgent = agent("mcp-agent", NOW - 10_000, NOW);
+    const usage: UsageResponse = {
+      days: [{ day: utcDay(NOW, 0), model: mcpAgent.model, kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 10, output: 5 }],
+    };
+    const steps = codeSteps({ agents: [mcpAgent], tokens: [], usage });
+    expect(steps.find(step => step.id === "key")?.done).toBe(true);
+    expect(steps.find(step => step.id === "code")?.done).toBe(true);
+    expect(complete(steps)).toBe(true);
+  });
+
   it("credits the snippet's agent after it has run and otherwise credits the latest used agent", () => {
     const playground = agent("playground", NOW - 10_000, NOW);
     const unused = agent("my-first-agent", NOW - 100);
@@ -217,9 +230,9 @@ describe("useOnboarding: the code step finishing in this session", () => {
   const ranAgent = agent("my-first-agent", NOW - 10_000, NOW);
   const turn = { day: utcDay(NOW, 0), model: ranAgent.model, kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 1, output: 1 };
 
-  function stubSetup(state: { agents: AgentSummary[]; usage: UsageResponse }) {
+  function stubSetup(state: { agents: AgentSummary[]; usage: UsageResponse }, tokens = [{ id: "tok_1", name: "Quickstart" }]) {
     vi.stubGlobal("fetch", vi.fn(async (path: string) => {
-      const body = path === "/console/v2/tokens" ? { tokens: [{ id: "tok_1", name: "Quickstart" }] }
+      const body = path === "/console/v2/tokens" ? { tokens }
         : path === "/console/v2/agents" ? { agents: state.agents }
         : path === "/console/v2/usage?days=90" ? state.usage
         : undefined;
@@ -228,17 +241,19 @@ describe("useOnboarding: the code step finishing in this session", () => {
     }));
   }
 
-  it("is live once the code step goes from waiting to done, and remembers it for the browser session", async () => {
+  it("goes live when an MCP run finishes setup without a key, and remembers it for the browser session", async () => {
     setSetupAccount("tnt_live");
     const state = { agents: [agent("playground", NOW - 10_000, NOW)], usage: { days: [turn] } as UsageResponse };
-    stubSetup(state);
+    stubSetup(state, []);
     const { result } = renderHook(() => useOnboarding());
     await waitFor(() => expect(result.current.loaded).toBe(true));
     expect(result.current.live).toBe(false);
+    expect(result.current.complete).toBe(false);
 
-    state.agents = [...state.agents, ranAgent];
+    state.agents = [...state.agents, agent("mcp-agent", NOW - 10_000, NOW)];
     await result.current.reload();
     await waitFor(() => expect(result.current.live).toBe(true));
+    expect(result.current.complete).toBe(true);
     expect(sessionStorage.getItem("camelrun:setup-live:tnt_live")).toBe("1");
     expect(setupLiveHere()).toBe(true);
   });
@@ -368,7 +383,7 @@ describe("Get started page", () => {
     )).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Talk to an agent/, expanded: true })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Create an API key/ })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /^Call your agent from code/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Call an agent from code or MCP/ })).toBeTruthy();
     // The composer starts empty; the starters are suggestions beside it, not something already typed.
     const box = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
     expect(box.value).toBe("");
@@ -603,6 +618,7 @@ describe("Get started page", () => {
     fireEvent.click(create);
 
     expect(await screen.findByText("SHOWN ONCE")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Connect MCP instead" })).toBeNull();
     expect(screen.getByText(quickstartKey)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
     expect(screen.getByText("Keep it on your server, never in a browser or app.", { exact: false })).toBeTruthy();
@@ -631,18 +647,80 @@ describe("Get started page", () => {
     expect(create.className).toContain("h-10");
     expect(existing.getAttribute("data-size")).toBe("lg");
     fireEvent.click(existing);
-    expect(screen.getByRole("button", { name: /^Call your agent from code/, expanded: true })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Call an agent from code or MCP/, expanded: true })).toBeTruthy();
   });
 
-  it("keeps not waiting under a closed Advanced, and names each language's SDK under its code", async () => {
+  it("opens the MCP tab from the key step and copies each client's command or URL", async () => {
+    const user = userEvent.setup();
+    renderGetStarted("/console/start", { doneSteps: ["try"] });
+    expect(screen.getByRole("button", { name: /^Create an API key/, expanded: true })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Connect MCP instead" }));
+
+    expect(screen.getByRole("button", { name: /^Call an agent from code or MCP/, expanded: true })).toBeTruthy();
+    const tabs = within(screen.getByRole("tablist", { name: "How to connect" }));
+    expect(tabs.getByRole("tab", { name: "MCP", selected: true })).toBeTruthy();
+    expect(screen.getByText("Connect Claude Code or Codex to your camelRun account over OAuth — no API key needed. Then ask it to create an agent and say hello.")).toBeTruthy();
+    expect(screen.queryByText("my-first-agent")).toBeNull();
+    expect(screen.queryByText(/Create a key in step 2/)).toBeNull();
+
+    const panel = within(screen.getByRole("tabpanel", { name: "MCP" }));
+    const mcpUrl = `${location.origin}/mcp`;
+    for (const [client, command, label] of [
+      ["Claude Code", `claude mcp add --transport http camelrun ${mcpUrl}`, "Copy Claude Code command"],
+      ["Codex", `codex mcp add camelrun --url ${mcpUrl} && codex mcp login camelrun`, "Copy Codex command"],
+      ["ChatGPT & Cursor", mcpUrl, "Copy MCP URL"],
+    ]) {
+      const row = within(panel.getByText(client).parentElement!);
+      expect(row.getByText(command, { selector: "code" }).textContent).toBe(command);
+      await user.click(row.getByRole("button", { name: label }));
+      expect(await navigator.clipboard.readText()).toBe(command);
+    }
+    expect(panel.getByText("Claude Code").parentElement?.nextElementSibling?.textContent)
+      .toBe("Then open Claude Code and run /mcp to sign in.");
+    expect(screen.queryByRole("button", { name: /^Advanced/, hidden: true })).toBeNull();
+    expect(within(screen.getByRole("status")).getByText("Waiting for a run over MCP…")).toBeTruthy();
+  });
+
+  it("shows the active tab's troubleshooting hint after 45 seconds without a run", () => {
+    vi.useRealTimers();
+    vi.useFakeTimers();
+    render(<CallFromCode hasKeys done={false} />);
+    expect(screen.getByRole("tab", { name: "curl", selected: true })).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "MCP" }));
+    expect(screen.getByRole("tabpanel", { name: "MCP" })).toBeTruthy();
+    expect(screen.queryByText(/Put one of your keys/)).toBeNull();
+    const status = within(screen.getByRole("status"));
+    act(() => { vi.advanceTimersByTime(44_999); });
+    expect(status.queryByText(/^Nothing yet/)).toBeNull();
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(status.getByText("Nothing yet? Finish the OAuth sign-in in your browser, then ask Claude Code or Codex to create an agent and say hello.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "Python" }));
+    expect(screen.getByText(/Put one of your keys/)).toBeTruthy();
+    expect(status.getByText("Nothing yet? Check your terminal for an error. If it says the key is invalid, create a new one in step 2.")).toBeTruthy();
+  });
+
+  it("groups drop-in SDK URLs and webhook replies under Advanced, and names each language's SDK under its code", async () => {
+    const user = userEvent.setup();
     renderGetStarted("/console/start?start=code");
 
     const line = "With \"wait\": false the call returns at once, and the reply comes by webhook or when you read the run.";
     const isLine = (_: string, element: Element | null) => element?.tagName === "P" && element.textContent === line;
     expect(screen.queryByText(isLine)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Advanced · not waiting for the reply" }));
+    expect(screen.queryByText("baseURL")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Advanced · Anthropic or OpenAI SDK, async runs and webhooks", expanded: false }));
     const asyncLine = await screen.findByText(isLine);
     expect(within(asyncLine).getByRole("link", { name: "webhook" }).getAttribute("href")).toBe("/console/integrations/webhooks");
+    expect(screen.getByText(/Already using/).textContent)
+      .toBe("Already using @anthropic-ai/sdk or openai? Point baseURL at camelRun with your API key:");
+    for (const [name, path] of [["Anthropic", "/anthropic"], ["OpenAI", "/openai/v1"]]) {
+      const row = within(screen.getByText(name).parentElement!);
+      const url = `${location.origin}${path}`;
+      expect(row.getByText(url, { selector: "code" })).toBeTruthy();
+      await user.click(row.getByRole("button", { name: `Copy ${name} baseURL` }));
+      expect(await navigator.clipboard.readText()).toBe(url);
+    }
+    const quickstart = screen.getByRole("link", { name: /^Quickstart docs\b/ });
+    expect(quickstart.closest('[data-slot="accordion"]')).toBeNull();
 
     const sdkLine = () => screen.getByText((_, element) => element?.tagName === "P" && !!element.textContent?.startsWith("There's an SDK too"));
     expect(screen.queryByText(/There's an SDK too/)).toBeNull();
@@ -661,12 +739,15 @@ describe("Get started page", () => {
     renderGetStarted("/console/start?start=code");
 
     expect(screen.getByRole("button", { name: /^Talk to an agent/, expanded: false })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /^Call your agent from code/, expanded: true })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Call an agent from code or MCP/, expanded: true })).toBeTruthy();
     expect(screen.getByRole("tab", { name: "curl", selected: true })).toBeTruthy();
     expect(screen.getByRole("tab", { name: "TypeScript" })).toBeTruthy();
     expect(screen.getByRole("tab", { name: "Python" })).toBeTruthy();
     const code = screen.getByRole("tabpanel", { name: "curl" }).querySelector("pre code")?.textContent;
     expect(code).toContain("cr_live_...");
+    expect(code).not.toContain("jq");
+    expect(code?.endsWith("-w '\\n'")).toBe(true);
+    expect(screen.getByText("Paste it into a terminal — nothing to install.")).toBeTruthy();
     expect(screen.getByText("Create a key in step 2 and it's filled in here.")).toBeTruthy();
   });
 
@@ -768,9 +849,11 @@ describe("Get started page", () => {
     expect(screen.queryByText(/^GET STARTED/)).toBeNull();
     expect(screen.queryByRole("status")).toBeNull();
     expect(screen.queryByText("Your agent is live")).toBeNull();
-    for (const step of ["Talk to an agent", "Create an API key", "Call your agent from code"]) {
+    for (const step of ["Talk to an agent", "Create an API key", "Call an agent from code or MCP"]) {
       expect(screen.getByRole("button", { name: new RegExp(`^${step} \\(done\\)`), expanded: false })).toBeTruthy();
     }
+    const keyStep = screen.getByRole("button", { name: /^Create an API key/ });
+    expect(within(keyStep).getByText("Not needed — connected over MCP.")).toBeTruthy();
     expect(screen.getByText("support-bot").parentElement?.textContent).toBe("Your agents have run, most recently support-bot.");
     expect(screen.queryByRole("button", { name: "Skip setup" })).toBeNull();
     expect(screen.getByRole("link", { name: /^Quickstart docs\b/ })).toBeTruthy();
