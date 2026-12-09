@@ -312,6 +312,7 @@ describe("Managed Agents github_repository resources with the official Anthropic
     assert.deepEqual({ url: repo.url, mountPath: repo.mountPath, checkout: repo.checkout, hasToken: repo.hasToken }, { url: "https://github.com/org/app", mountPath: "/workspace/app", checkout: null, hasToken: true });
     const binding = a.body.egressSecrets!.find((b) => b.kind === "github")!;
     assert.equal(binding.credentialId, repo.id);
+    assert.equal((binding as { ghEnv?: boolean }).ghEnv, true, "native agents get GH_TOKEN/GITHUB_TOKEN too");
     assert.match(a.body.instructions ?? "", /Fix bugs\./);
 
     // Saved again (a rotated token): the same repo and placeholder.

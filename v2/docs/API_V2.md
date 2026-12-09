@@ -430,7 +430,9 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     attaches its own). Read back as `githubRepos: [{ id, url, mountPath, checkout, hasToken }]`, never the token. Deleting the
     agent deletes its tokens; detaching a repository deletes its token and leaves its files in the workspace. For up
     to a day after a deploy, an agent whose object still runs older code answers `503 github_repos_unavailable` and
-    changes nothing (no config written, no run started). See "Quickstart: a coding agent with a GitHub repo" below.
+    changes nothing (no config written, no run started). Each clone gets the default commit identity and the first
+    repository with a token is in `GH_TOKEN`/`GITHUB_TOKEN`, as for Managed Agents sessions. Quickstart:
+    `docs/guides/coding-agent-github.md` ("Native /v2 agents").
   - `workspace: { readOnly?: boolean, readOnlyPaths?: string[] }` (or `null` to make it writable again) makes the
     agent's `/workspace` read-only, enforced by the sandbox's mounts rather than by tool selection, so it holds for
     `bash` and everything a command runs (`git`, compilers, `python`, a remount attempt). `readOnly: true`: nothing
@@ -916,32 +918,6 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   consolidatedThrough, remaining }`. Each request is billed as it returns. Once a dream wrote the file, agents with
   `files`, `bash` or `codemode` get one constant system prompt line naming it. Before 2026-12, a pass read only the
   newest 100 messages and the last compaction summary.
-
-### Quickstart: a coding agent with a GitHub repo
-
-A fine-grained personal access token (or a GitHub App installation token) with Contents read/write, and Pull
-requests read/write if the agent opens PRs. The token is sealed on save and never enters the VM (see `githubRepos`).
-
-```bash
-curl -X PUT "$CAMELRUN_URL/v2/agents/fix-bot" \
-  -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
-  -d '{
-    "model": "camelrun/default",
-    "builtins": ["files", "bash"],
-    "instructions": "You fix bugs. Work on a new branch, commit, push it, and open a pull request.",
-    "githubRepos": [{ "url": "https://github.com/acme/app", "token": "'"$GITHUB_TOKEN"'" }]
-  }'
-
-curl -X POST "$CAMELRUN_URL/v2/agents/fix-bot/runs" \
-  -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
-  -d '{ "prompt": "The README has a broken install link; fix it and open a PR.", "wait": true }'
-```
-
-The repository is at `/workspace/app` before the run's first turn; the agent's system prompt names it. `git push` and
-`git fetch` use the clone's credential helper. Until the sandbox sets them itself, the agent's note tells it to set a
-commit identity (`git config user.name`/`user.email`) and, for `gh`, to export `GH_TOKEN` from `git credential fill` in the clone
-(its value is the placeholder, which the gateway swaps on `api.github.com`). Clone failures are `run_warning` events on the run (`github_clone_failed`).
-To rotate the token, `PUT` the agent again with the same `url` and a new `token`; `"githubRepos": null` detaches it.
 
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
 - `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent. Stateless runs remain on the reject (`429 concurrency_limit_exceeded`) path when over the busy-agents limit (`admission: "queue"` returns `400 invalid_request`; use agent runs for queued fan-out).

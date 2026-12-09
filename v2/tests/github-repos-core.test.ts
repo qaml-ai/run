@@ -75,6 +75,9 @@ describe("githubRepos upsert merge", () => {
       assert.equal(plan.bindings[i]!.name, agentRepoMount(r).envName);
     }
     assert.deepEqual(plan.repos.map((r) => r.hasToken), [true, false]);
+    // The first repo with a token is the ghEnv one (GH_TOKEN/GITHUB_TOKEN), on the repo and its binding.
+    assert.deepEqual(plan.bindings.map((b) => b.ghEnv), [true, undefined]);
+    assert.equal(plan.repos[0]!.ghEnv, true);
     // What LineageDO and an AgentDO on older code validate: unchanged by native agents.
     assert.equal(normalizeEgressSecrets(plan.bindings)!.length, 2);
   });
@@ -95,6 +98,13 @@ describe("githubRepos upsert merge", () => {
     assert.deepEqual(nulled.tokens, [{ id: one.repos[0]!.id, token: null }]);
     assert.equal(nulled.repos[0]!.hasToken, false);
     assert.throws(() => planAgentGitHubRepos(normalizeGitHubReposInput([{ url: "https://github.com/acme/app", checkout: { type: "branch", name: "dev" } }]), one.repos, secrets), /checkout .* cannot change/);
+    // ghEnv stays on the kept binding (no new VM) even when a repo with a token is added before it; once it is
+    // detached, the next new repo with a token gets it.
+    const added = planAgentGitHubRepos(normalizeGitHubReposInput([{ url: "https://github.com/acme/first", token: TOKEN2 }, { url: "https://github.com/acme/app" }]), one.repos, secrets);
+    assert.deepEqual(added.bindings.map((b) => b.ghEnv ?? false), [false, true]);
+    assert.equal(normalizeEgressSecrets(added.bindings)!.filter((b) => b.ghEnv).length, 1);
+    const moved = planAgentGitHubRepos(normalizeGitHubReposInput([{ url: "https://github.com/acme/new", token: TOKEN2 }]), one.repos, secrets);
+    assert.equal(moved.bindings[0]!.ghEnv, true);
     const cleared = planAgentGitHubRepos(null, one.repos, secrets);
     assert.deepEqual(cleared.repos, []);
     assert.deepEqual(cleared.removed.sort(), one.repos.map((r) => r.id).sort());
@@ -110,7 +120,7 @@ describe("githubRepos upsert merge", () => {
 
   it("keeps no token in the config, and notes the repos in the instructions", () => {
     const { repos } = planAgentGitHubRepos(first, undefined, undefined);
-    assert.deepEqual(Object.keys(repos[0]!).sort(), ["checkout", "hasToken", "id", "mountPath", "url"]);
+    assert.deepEqual(Object.keys(repos[0]!).sort(), ["checkout", "ghEnv", "hasToken", "id", "mountPath", "url"]);
     assert.ok(!JSON.stringify(repos).includes(TOKEN));
     const text = agentInstructionsWithRepos("Be concise.", repos);
     assert.match(text, /^Be concise\.\n\nGitHub repositories cloned into this workspace/);

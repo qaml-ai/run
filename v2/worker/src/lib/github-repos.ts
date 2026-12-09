@@ -268,6 +268,8 @@ export function cloneScript(m: GitHubMount): string {
     `  have="$(git -C "$dest" config --get remote.origin.url 2>/dev/null)"`,
     `  if [ "$have" != ${shq(`${m.url}.git`)} ] && [ "$have" != ${shq(m.url)} ]; then echo "$dest already holds another repository" >&2; exit ${EXIT_NOT_EMPTY}; fi`,
     `  git -C "$dest" config --local credential.helper '' && git -C "$dest" config --local credential.https://github.com.helper "$helper" || exit ${EXIT_CLONE}`,
+    `  [ -n "$(git -C "$dest" config user.name | tr -d '[:space:]')" ] || git -C "$dest" config --local user.name ${shq(DEFAULT_COMMIT_NAME)} || exit ${EXIT_CLONE}`,
+    `  [ -n "$(git -C "$dest" config user.email | tr -d '[:space:]')" ] || git -C "$dest" config --local user.email ${shq(DEFAULT_COMMIT_EMAIL)} || exit ${EXIT_CLONE}`,
     `  echo "already cloned at $dest"; exit 0`,
     "fi",
     `if [ -e "$dest" ] && [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then echo "$dest already exists and is not empty" >&2; exit ${EXIT_NOT_EMPTY}; fi`,
@@ -363,6 +365,8 @@ export interface AgentGitHubRepo {
   mountPath: string;
   checkout: Checkout | null;
   hasToken: boolean;
+  /** Its placeholder is also in GH_TOKEN and GITHUB_TOKEN (the binding's `ghEnv`). */
+  ghEnv?: true;
 }
 
 /**
@@ -417,7 +421,7 @@ export function planAgentGitHubRepos(
       }
       kept.add(prev.id);
       const keep = r.token === null && r.keepToken === true;
-      repos.push({ id: prev.id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken: keep ? prev.hasToken : r.token !== null });
+      repos.push({ id: prev.id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken: keep ? prev.hasToken : r.token !== null, ...(prevBinding.ghEnv ? { ghEnv: true as const } : {}) });
       bindings.push(prevBinding);
       if (!keep) tokens.push({ id: prev.id, token: r.token });
       continue;
@@ -426,6 +430,15 @@ export function planAgentGitHubRepos(
     repos.push({ id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken: r.token !== null });
     bindings.push(githubBinding(id));
     tokens.push({ id, token: r.token });
+  }
+  // `ghEnv` (GH_TOKEN/GITHUB_TOKEN) stays on the kept binding that has it, never moved (that would replace the VM);
+  // only when none has it does the first new repo with a token get it.
+  if (!bindings.some((b) => b.ghEnv)) {
+    const i = repos.findIndex((r) => !kept.has(r.id) && r.hasToken);
+    if (i >= 0) {
+      bindings[i] = { ...bindings[i]!, ghEnv: true };
+      repos[i] = { ...repos[i]!, ghEnv: true };
+    }
   }
   const removed = (existing ?? []).map((e) => e.id).filter((id) => !kept.has(id));
   return { repos, bindings, tokens, removed };
@@ -443,15 +456,11 @@ export function withGitHubRepoBindings(
 
 /** What the clone and the note need of an agent's repo. */
 export function agentRepoMount(r: AgentGitHubRepo): GitHubMount {
-  return { url: r.url, mountPath: r.mountPath, checkout: r.checkout, envName: githubEnvName(r.id), hasToken: r.hasToken };
+  return { url: r.url, mountPath: r.mountPath, checkout: r.checkout, envName: githubEnvName(r.id), hasToken: r.hasToken, ...(r.ghEnv ? { ghEnv: true } : {}) };
 }
 
-/** The repository note appended to a native agent's instructions. */
+/** The repository note appended to a native agent's instructions (the same as a Managed Agents session's). */
 export function agentInstructionsWithRepos(instructions: string, repos: readonly AgentGitHubRepo[] | undefined): string {
   if (!repos?.length) return instructions;
-  const hints = [
-    "Before your first commit, set an identity if git has none (git config user.name / user.email).",
-    ...(repos.some((r) => r.hasToken) ? ["For gh, run in a repository's directory: export GH_TOKEN=\"$(printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill | sed -n 's/^password=//p')\""] : []),
-  ].join("\n");
-  return [instructions, `${githubNote(repos.map(agentRepoMount), "this workspace")}\n${hints}`].filter(Boolean).join("\n\n");
+  return [instructions, githubNote(repos.map(agentRepoMount), "this workspace")].filter(Boolean).join("\n\n");
 }

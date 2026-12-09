@@ -9,7 +9,7 @@ same `url` and `mountPath` keeps the repository; a new `token` rotates it, `toke
 detaches everything. A failed clone is a `run_warning` (`github_clone_failed`, `github_unreachable`). Definitions,
 channels' `agentConfig` and forks do not carry `githubRepos` (`400` on definitions and channels; a fork attaches its
 own). For up to a day after the deploy an agent whose object still runs older code answers `503
-github_repos_unavailable` and changes nothing. See `v2/docs/API_V2.md` ("Quickstart: a coding agent with a GitHub repo").
+github_repos_unavailable` and changes nothing. Each clone gets the default commit identity, and the first repository with a token is in `GH_TOKEN`/`GITHUB_TOKEN`. Quickstart: `docs/guides/coding-agent-github.md` ("Native /v2 agents").
 
 #### Config changes
 
