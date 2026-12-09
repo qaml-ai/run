@@ -15,6 +15,8 @@ import {
   renderWranglerConfigs,
   runDeploy,
   runPreflight,
+  runSmokeTest,
+  waitForEndpointReady,
   type DeployOptions,
   type Runner,
 } from "../scripts/byo-deploy.ts";
@@ -261,6 +263,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     d1AuthError?: boolean;
     missingR2Perm?: boolean;
     subdomain?: string;
+    initialHealth404s?: number;
   } = {}) {
     const r2 = new Set(opts.r2 ?? []);
     const queues = new Set(opts.queues ?? []);
@@ -268,6 +271,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     const execCalls: Array<{ cmd: string; args: string[]; env: NodeJS.ProcessEnv }> = [];
     const fetchCalls: Array<{ method: string; url: string; body?: string }> = [];
     let smokeWrittenMarker = "";
+    let remainingHealth404s = opts.initialHealth404s ?? 0;
 
     const runner: Runner = {
       exec(cmd, args, execOpts) {
@@ -328,7 +332,20 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
           return Response.json({ success: true, result: { name, uuid } });
         }
         if (url.endsWith("/ops/v2/tenants") || url.endsWith("/v2/tenants")) {
+          if (remainingHealth404s > 0) {
+            return new Response("<html><title>404 Not Found</title></html>", {
+              status: 404,
+              headers: { "Content-Type": "text/html" },
+            });
+          }
           return Response.json({ id: "tnt_operator", apiKey: "cr_live_tnt_operator.secretkey" }, { status: 201 });
+        }
+        if (url.endsWith("/healthz") && remainingHealth404s > 0) {
+          remainingHealth404s--;
+          return new Response("<html><title>404 Not Found</title></html>", {
+            status: 404,
+            headers: { "Content-Type": "text/html" },
+          });
         }
         if (url.endsWith("/v2/health") || url.endsWith("/healthz")) {
           return Response.json({ ok: true, service: "camelrun-worker-v2" });
@@ -338,13 +355,23 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
         }
         if (url.endsWith("/v2/agents/byo-smoke/runs") && method === "POST") {
           const { prompt } = JSON.parse(body!) as { prompt: string };
-          const writeMatch = /echo (byo-smoke-[a-f0-9]+) > \/workspace\/smoke\.txt/.exec(prompt);
+          const writeMatch = /echo \$\(\(6\*7\)\)-([a-f0-9]+) > \/workspace\/smoke\.txt/.exec(prompt);
           if (writeMatch) {
-            smokeWrittenMarker = writeMatch[1]!;
-            return Response.json({ status: "completed", text: smokeWrittenMarker });
+            smokeWrittenMarker = `42-${writeMatch[1]!}`;
+            return Response.json({
+              status: "completed",
+              text: `[mock/default] Write — Tools: bash=${smokeWrittenMarker}\n`,
+              toolCalls: [{ id: "tc_1", name: "bash", ok: true }],
+              usage: { vmBootMs: 4200, vmBootSource: "cold_image" },
+            });
           }
           if (prompt.includes("cat /workspace/smoke.txt")) {
-            return Response.json({ status: "completed", text: smokeWrittenMarker });
+            return Response.json({
+              status: "completed",
+              text: `[mock/default] Read — Tools: bash=${smokeWrittenMarker}\n`,
+              toolCalls: [{ id: "tc_2", name: "bash", ok: true }],
+              usage: { vmBootMs: 0, vmBootSource: "warm" },
+            });
           }
           return Response.json({ status: "failed", text: "unexpected prompt" }, { status: 400 });
         }
@@ -385,6 +412,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
       queues: ["unrelated-queue"],
       d1: [{ name: "unrelated-d1", uuid: "0000-0000" }],
       subdomain: "myteam",
+      initialHealth404s: 2,
     });
 
     const logs: string[] = [];
@@ -403,17 +431,24 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     };
 
     try {
-      // 1. Fresh install
+      // 1. Fresh install (with 2 initial Cloudflare HTML 404s before workers.dev goes live)
       const first = await runDeploy(opts, {
         runner: mock.runner,
         repoRoot: fakeRepo,
         baseEnv: { PATH: process.env.PATH, CLOUDFLARE_ACCOUNT_ID: PROD_ACCOUNT, CLOUDFLARE_API_TOKEN: "ambient-prod" },
         log: (line) => logs.push(line),
+        readyPoll: { intervalMs: 1, timeoutMs: 5_000, sleep: async () => {} },
       });
       assert.equal(first.ok, true);
       assert.equal(first.d1Enabled, true);
       assert.equal(first.publicUrl, "https://acme-ingress.myteam.workers.dev");
       assert.equal(first.smoke?.ok, true);
+      assert.equal(first.smoke?.write.vmBootMs, 4200);
+      assert.equal(first.smoke?.write.vmBootSource, "cold_image");
+      assert.equal(first.smoke?.read.vmBootMs, 0);
+      assert.equal(first.smoke?.read.vmBootSource, "warm");
+      assert.ok(logs.some((l) => l.includes("wait-for-ingress") && l.includes("3 attempts")));
+      assert.ok(logs.some((l) => l.includes("vmBootMs=4200, vmBootSource=cold_image")));
 
       // Verify unrelated resources untouched and instance resources created
       assert.ok(mock.r2.has("unrelated-prod-bucket"));
@@ -584,5 +619,122 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("byo-deploy readiness polling and strict smoke verification", () => {
+  it("waitForEndpointReady retries through HTML 404s and non-JSON 200s until 200 JSON { ok: true }", async () => {
+    const responses: Array<() => Response> = [
+      () => new Response("<html>404</html>", { status: 404, headers: { "Content-Type": "text/html" } }),
+      () => new Response("<html>edge warming</html>", { status: 200, headers: { "Content-Type": "text/html" } }),
+      () => Response.json({ ok: false }, { status: 200 }),
+      () => Response.json({ ok: true, service: "camelrun-worker-v2" }, { status: 200 }),
+    ];
+    let idx = 0;
+    const sleeps: number[] = [];
+    const runner: Runner = {
+      exec() {
+        throw new Error("unused");
+      },
+      async fetch(url) {
+        assert.equal(url, "https://camelrun-ingress.sub.workers.dev/healthz");
+        return responses[idx++]!();
+      },
+    };
+    const res = await waitForEndpointReady(runner, "https://camelrun-ingress.sub.workers.dev", {
+      intervalMs: 3_000,
+      timeoutMs: 120_000,
+      sleep: async (ms) => { sleeps.push(ms); },
+    });
+    assert.equal(res.attempts, 4);
+    assert.equal(sleeps.length, 3);
+  });
+
+  it("waitForEndpointReady fails clearly on timeout", async () => {
+    const runner: Runner = {
+      exec() {
+        throw new Error("unused");
+      },
+      async fetch() {
+        return new Response("<html>404</html>", { status: 404, headers: { "Content-Type": "text/html" } });
+      },
+    };
+    await assert.rejects(
+      waitForEndpointReady(runner, "https://camelrun-ingress.sub.workers.dev", {
+        intervalMs: 10,
+        timeoutMs: 0,
+        sleep: async () => {},
+      }),
+      /Timed out waiting for https:\/\/camelrun-ingress\.sub\.workers\.dev\/healthz.*HTTP 404/,
+    );
+  });
+
+  it("runSmokeTest rejects prompt-echoing without a real bash tool execution", async () => {
+    const echoOnlyRunner: Runner = {
+      exec() {
+        throw new Error("unused");
+      },
+      async fetch(url, init) {
+        if (url.endsWith("/v2/agents/byo-smoke")) return Response.json({ id: "agt_1" });
+        const { prompt } = JSON.parse(String(init?.body ?? "{}")) as { prompt: string };
+        // Echoes prompt with no bash tool execution — must FAIL!
+        return Response.json({ status: "completed", text: `[mock/default] ${prompt}`, toolCalls: [] });
+      },
+    };
+    const res = await runSmokeTest(echoOnlyRunner, "https://smoke.test", "cr_live_t.k");
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /no successful bash tool call/);
+  });
+
+  it("runSmokeTest rejects failed bash tool calls and missing computed marker in Tools: output", async () => {
+    const failedToolRunner: Runner = {
+      exec() {
+        throw new Error("unused");
+      },
+      async fetch(url) {
+        if (url.endsWith("/v2/agents/byo-smoke")) return Response.json({ id: "agt_1" });
+        return Response.json({
+          status: "completed",
+          text: "[mock/default] Write — Tools: bash=error",
+          toolCalls: [{ name: "bash", ok: false }],
+        });
+      },
+    };
+    const failedTool = await runSmokeTest(failedToolRunner, "https://smoke.test", "cr_live_t.k");
+    assert.equal(failedTool.ok, false);
+    assert.match(failedTool.error ?? "", /no successful bash tool call/);
+
+    // Write succeeds, read does not return computed marker -> persistence failure caught!
+    let runCount = 0;
+    const lostFileRunner: Runner = {
+      exec() {
+        throw new Error("unused");
+      },
+      async fetch(url, init) {
+        if (url.endsWith("/v2/agents/byo-smoke")) return Response.json({ id: "agt_1" });
+        runCount++;
+        const { prompt } = JSON.parse(String(init?.body ?? "{}")) as { prompt: string };
+        if (runCount === 1) {
+          const nonce = /echo \$\(\(6\*7\)\)-([a-f0-9]+)/.exec(prompt)![1]!;
+          return Response.json({
+            status: "completed",
+            text: `[mock/default] Write — Tools: bash=42-${nonce}\n`,
+            toolCalls: [{ name: "bash", ok: true }],
+            usage: { vmBootMs: 3100, vmBootSource: "cold_image" },
+          });
+        }
+        return Response.json({
+          status: "completed",
+          text: "[mock/default] Read — Tools: bash=cat: /workspace/smoke.txt: No such file or directory",
+          toolCalls: [{ name: "bash", ok: true }],
+          usage: { vmBootMs: 0, vmBootSource: "warm" },
+        });
+      },
+    };
+    const lost = await runSmokeTest(lostFileRunner, "https://smoke.test", "cr_live_t.k");
+    assert.equal(lost.ok, false);
+    assert.equal(lost.write.vmBootMs, 3100);
+    assert.equal(lost.write.vmBootSource, "cold_image");
+    assert.match(lost.error ?? "", /Smoke read run bash tool output did not contain expected marker "42-/);
   });
 });

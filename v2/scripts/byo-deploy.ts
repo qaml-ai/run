@@ -101,6 +101,12 @@ export interface PreflightResult {
   existing: ExistingResources;
 }
 
+export interface SmokeRunMetrics {
+  durationMs: number;
+  vmBootMs: number | null;
+  vmBootSource: string | null;
+}
+
 export interface SmokeResult {
   ok: boolean;
   agentKey: string;
@@ -109,6 +115,8 @@ export interface SmokeResult {
   writeRunMs: number;
   readRunMs: number;
   totalMs: number;
+  write: SmokeRunMetrics;
+  read: SmokeRunMetrics;
   error: string | null;
 }
 
@@ -841,11 +849,92 @@ export async function resolveWorkersDevSubdomain(
   throw new Error(`Failed to look up workers.dev subdomain: ${cfErrorText(got.errors, got.status)}`);
 }
 
+const DEFAULT_READY_INTERVAL_MS = 3_000;
+const DEFAULT_READY_TIMEOUT_MS = 120_000;
+
+/**
+ * Polls `GET <publicUrl>/healthz` until it returns HTTP 200 with JSON `{ ok: true }`.
+ * Newly deployed `*.workers.dev` scripts can return Cloudflare's HTML 404 briefly before routing goes live.
+ */
+export async function waitForEndpointReady(
+  runner: Runner,
+  publicUrl: string,
+  opts: { intervalMs?: number; timeoutMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<{ attempts: number; waitedMs: number }> {
+  const intervalMs = opts.intervalMs ?? DEFAULT_READY_INTERVAL_MS;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const start = Date.now();
+  let attempts = 0;
+  let lastReason = "no response";
+
+  while (true) {
+    attempts++;
+    try {
+      const res = await runner.fetch(`${publicUrl}/healthz`, { headers: { Accept: "application/json" } });
+      if (res.ok) {
+        const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+        const json = (await res.json().catch(() => null)) as { ok?: unknown } | null;
+        if (json && json.ok === true) {
+          return { attempts, waitedMs: Date.now() - start };
+        }
+        lastReason = `HTTP ${res.status} (${ct || "non-json"}, ok!=true)`;
+      } else {
+        lastReason = `HTTP ${res.status}`;
+      }
+    } catch (err) {
+      lastReason = err instanceof Error ? err.message : String(err);
+    }
+
+    const elapsed = Date.now() - start;
+    if (elapsed >= timeoutMs) {
+      throw new Error(
+        `Timed out waiting for ${publicUrl}/healthz after ${attempts} attempts (${(elapsed / 1000).toFixed(1)}s; last: ${lastReason})`,
+      );
+    }
+    await sleep(Math.min(intervalMs, Math.max(1, timeoutMs - elapsed)));
+  }
+}
+
+interface SmokeRunPayload {
+  status?: string;
+  text?: string;
+  toolCalls?: Array<{ name?: string; ok?: boolean }>;
+  usage?: { vmBootMs?: number; vmBootSource?: string };
+}
+
+function assertBashSmokeRun(label: string, run: SmokeRunPayload, expectedOutput: string): { vmBootMs: number | null; vmBootSource: string | null } {
+  if (run.status !== "completed") {
+    throw new Error(`Smoke ${label} run did not complete (status=${String(run.status)})`);
+  }
+  const calls = Array.isArray(run.toolCalls) ? run.toolCalls : [];
+  if (!calls.some((c) => c.name === "bash" && c.ok === true)) {
+    throw new Error(`Smoke ${label} run had no successful bash tool call (toolCalls=${JSON.stringify(calls)})`);
+  }
+  const text = typeof run.text === "string" ? run.text : "";
+  const toolsIdx = text.indexOf("Tools:");
+  const toolsSection = toolsIdx >= 0 ? text.slice(toolsIdx) : "";
+  if (!toolsSection.includes("bash=") || !toolsSection.includes(expectedOutput)) {
+    throw new Error(`Smoke ${label} run bash tool output did not contain expected marker "${expectedOutput}"`);
+  }
+  const vmBootMs = typeof run.usage?.vmBootMs === "number" && Number.isFinite(run.usage.vmBootMs) ? run.usage.vmBootMs : null;
+  const vmBootSource = typeof run.usage?.vmBootSource === "string" && run.usage.vmBootSource ? run.usage.vmBootSource : null;
+  return { vmBootMs, vmBootSource };
+}
+
+function formatBootTag(m: SmokeRunMetrics): string {
+  const parts: string[] = [];
+  if (m.vmBootMs !== null) parts.push(`vmBootMs=${m.vmBootMs}`);
+  if (m.vmBootSource !== null) parts.push(`vmBootSource=${m.vmBootSource}`);
+  return parts.length ? ` [${parts.join(", ")}]` : "";
+}
+
 /**
  * End-to-end smoke test against the deployed instance using `mock/default` (no LLM key needed):
  * 1. Creates/updates an agent on `mock/default` with `builtins: ["bash"]`.
- * 2. Run 1 executes a bash command writing a unique marker to `/workspace/smoke.txt`.
+ * 2. Run 1 executes a bash command computing `42-<nonce>` (via `$((6*7))-<nonce>`) and writing it to `/workspace/smoke.txt`.
  * 3. Run 2 on the same agent reads `/workspace/smoke.txt` back to prove camelFS persistence.
+ * Both runs require `toolCalls` to include `{ name: "bash", ok: true }` and the computed marker in the `Tools: bash=` output.
  */
 export async function runSmokeTest(
   runner: Runner,
@@ -853,11 +942,14 @@ export async function runSmokeTest(
   operatorApiKey: string,
 ): Promise<SmokeResult> {
   const agentKey = "byo-smoke";
-  const marker = `byo-smoke-${randomBytes(6).toString("hex")}`;
+  const nonce = randomBytes(6).toString("hex");
+  const expectedMarker = `42-${nonce}`;
   const totalStart = Date.now();
   let upsertMs = 0;
   let writeRunMs = 0;
   let readRunMs = 0;
+  let writeMetrics: SmokeRunMetrics = { durationMs: 0, vmBootMs: null, vmBootSource: null };
+  let readMetrics: SmokeRunMetrics = { durationMs: 0, vmBootMs: null, vmBootSource: null };
   const authHeaders = {
     Authorization: `Bearer ${operatorApiKey}`,
     "Content-Type": "application/json",
@@ -882,7 +974,8 @@ export async function runSmokeTest(
     }
 
     const t1 = Date.now();
-    const writeCmd = `echo ${marker} > /workspace/smoke.txt && cat /workspace/smoke.txt`;
+    // Compute 42-<nonce> inside bash so echoing the prompt alone can never satisfy the check.
+    const writeCmd = `echo $((6*7))-${nonce} > /workspace/smoke.txt && cat /workspace/smoke.txt`;
     const writeRes = await runner.fetch(`${publicUrl}/v2/agents/${agentKey}/runs`, {
       method: "POST",
       headers: authHeaders,
@@ -896,10 +989,9 @@ export async function runSmokeTest(
       const detail = (await writeRes.text().catch(() => "")).slice(0, 200);
       throw new Error(`Smoke write run returned HTTP ${writeRes.status}${detail ? `: ${detail}` : ""}`);
     }
-    const writeRun = (await writeRes.json()) as { status?: string; text?: string; error?: unknown };
-    if (writeRun.status !== "completed" || !(writeRun.text ?? "").includes(marker)) {
-      throw new Error(`Smoke write run did not complete with marker (status=${String(writeRun.status)})`);
-    }
+    const writeRun = (await writeRes.json()) as SmokeRunPayload;
+    const writeBoot = assertBashSmokeRun("write", writeRun, expectedMarker);
+    writeMetrics = { durationMs: writeRunMs, ...writeBoot };
 
     const t2 = Date.now();
     const readRes = await runner.fetch(`${publicUrl}/v2/agents/${agentKey}/runs`, {
@@ -915,30 +1007,33 @@ export async function runSmokeTest(
       const detail = (await readRes.text().catch(() => "")).slice(0, 200);
       throw new Error(`Smoke read run returned HTTP ${readRes.status}${detail ? `: ${detail}` : ""}`);
     }
-    const readRun = (await readRes.json()) as { status?: string; text?: string; error?: unknown };
-    if (readRun.status !== "completed" || !(readRun.text ?? "").includes(marker)) {
-      throw new Error(`Smoke read run did not read back marker from /workspace/smoke.txt (status=${String(readRun.status)})`);
-    }
+    const readRun = (await readRes.json()) as SmokeRunPayload;
+    const readBoot = assertBashSmokeRun("read", readRun, expectedMarker);
+    readMetrics = { durationMs: readRunMs, ...readBoot };
 
     return {
       ok: true,
       agentKey,
-      marker,
+      marker: expectedMarker,
       upsertMs,
       writeRunMs,
       readRunMs,
       totalMs: Date.now() - totalStart,
+      write: writeMetrics,
+      read: readMetrics,
       error: null,
     };
   } catch (err) {
     return {
       ok: false,
       agentKey,
-      marker,
+      marker: expectedMarker,
       upsertMs,
       writeRunMs,
       readRunMs,
       totalMs: Date.now() - totalStart,
+      write: writeMetrics,
+      read: readMetrics,
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -1046,9 +1141,10 @@ export function formatDryRunPlan(opts: DeployOptions, names: ResourceNames, v2Di
     `  7. Deploy ${names.workers["ops-mcp"]}`,
     `  8. Build console/dist (only if missing or stale)`,
     `  9. Deploy ${names.workers.ingress}`,
-    ` 10. ${hasOperator ? "Skip operator tenant creation (operator.json already exists)" : `Create operator tenant via POST ${origin}${adminTenantPath} -> ${join(stateDir, "operator.json")} (mode 0600)`}`,
-    ` 11. Health checks: GET ${origin}/v2/health and GET ${origin}/healthz`,
-    ...(opts.smoke ? [` 12. Smoke test (--smoke): mock/default agent bash write + read-back persistence check`] : []),
+    ` 10. Poll GET ${origin}/healthz until 200 JSON (up to 120s for new workers.dev routing)`,
+    ` 11. ${hasOperator ? "Skip operator tenant creation (operator.json already exists)" : `Create operator tenant via POST ${origin}${adminTenantPath} -> ${join(stateDir, "operator.json")} (mode 0600)`}`,
+    ` 12. Health checks: GET ${origin}/v2/health and GET ${origin}/healthz`,
+    ...(opts.smoke ? [` 13. Smoke test (--smoke): mock/default agent bash write + read-back persistence check`] : []),
   ];
   return lines.join("\n");
 }
@@ -1061,6 +1157,7 @@ export async function runDeploy(
     repoRoot?: string;
     baseEnv?: NodeJS.ProcessEnv;
     log?: (line: string) => void;
+    readyPoll?: { intervalMs?: number; timeoutMs?: number; sleep?: (ms: number) => Promise<void> };
   } = {},
 ): Promise<RunSummary> {
   const runner = deps.runner ?? defaultRunner;
@@ -1348,14 +1445,23 @@ export async function runDeploy(
       return { value: undefined, detail: `${names.workers.ingress} (${isUpgrade ? "secret bulk" : "secrets-file"})` };
     });
 
-    // 8. Create operator tenant once (skip if operator.json already exists).
+    // 8. Wait for newly deployed ingress route / workers.dev host to serve 200 JSON before bootstrapping tenant.
+    await step("wait-for-ingress", async () => {
+      const ready = await waitForEndpointReady(runner, publicUrl, deps.readyPoll);
+      return {
+        value: ready,
+        detail: `${publicUrl}/healthz live after ${ready.attempts} ${ready.attempts === 1 ? "attempt" : "attempts"} (${(ready.waitedMs / 1000).toFixed(1)}s)`,
+      };
+    });
+
+    // 9. Create operator tenant once (skip if operator.json already exists).
     const operatorPath = join(stateDir, "operator.json");
     await step("create-operator-tenant", async () => {
       if (existsSync(operatorPath)) {
         return { value: undefined, detail: `${operatorPath} already exists`, skipped: true };
       }
       // In workers.dev mode, /v2/* passes through the ingress which strips X-Admin-Key (R1);
-      // /ops/v2/tenants accepts X-Admin-Key when Cloudflare Access is not configured.
+      // /ops/v2/tenants accepts X-Admin-Key when OPS_ADMIN_KEY_DOOR=on and Cloudflare Access is not configured.
       const endpoint = opts.mode.kind === "workers-dev" ? `${publicUrl}/ops/v2/tenants` : `${publicUrl}/v2/tenants`;
       const res = await runner.fetch(endpoint, {
         method: "POST",
@@ -1375,7 +1481,7 @@ export async function runDeploy(
       return { value: undefined, detail: `saved to ${operatorPath} (mode 0600)` };
     });
 
-    // 9. Verify health endpoints.
+    // 10. Verify health endpoints.
     await step("verify-health", async () => {
       for (const path of ["/v2/health", "/healthz"]) {
         const res = await runner.fetch(`${publicUrl}${path}`);
@@ -1386,7 +1492,7 @@ export async function runDeploy(
       return { value: undefined, detail: `GET ${publicUrl}/v2/health and /healthz returned 200 ok` };
     });
 
-    // 10. Optional --smoke test (bash + camelFS persistence via mock/default).
+    // 11. Optional --smoke test (bash + camelFS persistence via mock/default).
     if (opts.smoke) {
       await step("smoke-test", async () => {
         const operator = JSON.parse(readFileSync(operatorPath, "utf8")) as { apiKey?: string };
@@ -1394,12 +1500,12 @@ export async function runDeploy(
         smokeResult = await runSmokeTest(runner, publicUrl, operator.apiKey);
         if (!smokeResult.ok) {
           throw new Error(
-            `FAIL (upsert=${(smokeResult.upsertMs / 1000).toFixed(2)}s, write=${(smokeResult.writeRunMs / 1000).toFixed(2)}s, read=${(smokeResult.readRunMs / 1000).toFixed(2)}s): ${smokeResult.error}`,
+            `FAIL (upsert=${(smokeResult.upsertMs / 1000).toFixed(2)}s, write=${(smokeResult.writeRunMs / 1000).toFixed(2)}s${formatBootTag(smokeResult.write)}, read=${(smokeResult.readRunMs / 1000).toFixed(2)}s${formatBootTag(smokeResult.read)}): ${smokeResult.error}`,
           );
         }
         return {
           value: smokeResult,
-          detail: `PASS (upsert=${(smokeResult.upsertMs / 1000).toFixed(2)}s, write=${(smokeResult.writeRunMs / 1000).toFixed(2)}s, read=${(smokeResult.readRunMs / 1000).toFixed(2)}s, total=${(smokeResult.totalMs / 1000).toFixed(2)}s)`,
+          detail: `PASS (upsert=${(smokeResult.upsertMs / 1000).toFixed(2)}s, write=${(smokeResult.writeRunMs / 1000).toFixed(2)}s${formatBootTag(smokeResult.write)}, read=${(smokeResult.readRunMs / 1000).toFixed(2)}s${formatBootTag(smokeResult.read)}, total=${(smokeResult.totalMs / 1000).toFixed(2)}s)`,
         };
       });
     }
