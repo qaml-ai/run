@@ -831,7 +831,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   - Cron schedules accept `timeZone?: string` (IANA, for example `America/Chicago`). Omit it for UTC. Local times skipped by DST do not fire; repeated local times are distinct instants. MCP `add_schedule` accepts `timeZone` and the compatibility alias `timezone`.
 - `POST /v2/agents/:idOrKey/workflows`: `{ code: "const a = await wf.agent(...); return a;", idempotencyKey?: string, wait?: boolean }` -> deterministic replay workflow execution!
   Answers `{ workflowId, scope, status, result, output, logs, stepsExecuted, cachedSteps, error, startedAt, endedAt, resumeCount, resumedAt }`:
-  `200` completed, `422` failed. `wait` (default `true`; a non-boolean is `400`) `false` answers `202` at once with
+  `200` completed, `422` failed (`413 payload_too_large` if `code` exceeds 512 KiB UTF-8). `wait` (default `true`; a non-boolean is `400`) `false` answers `202` at once with
   `status: "running"` and runs the script in the background; a waited (`wait: true`) call also keeps running in the
   agent if the caller's HTTP connection drops. With the `idempotencyKey` of a workflow still running it returns that
   workflow (`wait: false`) or awaits it (`wait: true`). Every workflow is stored in the agent (`workflow_runs`) under a

@@ -2375,12 +2375,21 @@ export function createCamelRunDelegateExtension(
    */
   const workflowStepDelegateIds = (
     parentKey: string,
-    explicitKey: string | undefined,
-    callId: string,
+    args: DelegateArgs,
+    callId: string | undefined,
   ): { handleId: string; childKey: string; idempotencyKey: string; autoKey: boolean } | null => {
-    if (!callId.startsWith("wftool_")) return null;
-    const suffix = callId.slice("wftool_".length, "wftool_".length + 12);
-    const explicit = explicitKey?.trim();
+    if (typeof callId !== "string" || !callId.startsWith("wftool_")) return null;
+    const roster = rosterIds(args, callId);
+    if (roster) {
+      return {
+        handleId: roster.handleId,
+        childKey: roster.childKey,
+        idempotencyKey: `wf:${callId}`,
+        autoKey: false,
+      };
+    }
+    const suffix = callId.slice("wftool_".length, "wftool_".length + 16);
+    const explicit = args.key?.trim();
     return {
       handleId: `sub_${suffix}`,
       childKey: explicit || `${parentKey}__sub_${suffix}`,
@@ -2430,7 +2439,6 @@ export function createCamelRunDelegateExtension(
           recordChildResult(
             { id: handleId, childAgentId: existingTarget.id, childAgentKey: childKey },
             existingRun,
-            existingRun.status === "completed" ? "completed" : "running",
           );
           recordChildSpend(existingRun, isTerminalChildStatus(existingRun.status));
           return {
@@ -2578,12 +2586,11 @@ export function createCamelRunDelegateExtension(
     if (options.onDelegate) {
       return options.onDelegate({ synchronous, ...args });
     }
-    const wfIds = workflowStepDelegateIds(requireConfig().key, args.key, callId);
+    const wfIds = workflowStepDelegateIds(requireConfig().key, args, callId);
     const started = await startChild(args, undefined, wfIds ?? rosterIds(args, callId || randomId("call", 6)));
     recordChildResult(
       { id: started.handleId, childAgentId: started.childAgentId, childAgentKey: started.childKey },
       started.runRecord,
-      started.runRecord.status === "completed" ? "completed" : "running",
     );
     const branchNote = buildChildBranchNote(started.branch, started.repoId);
     return {
@@ -2720,8 +2727,8 @@ export function createCamelRunDelegateExtension(
       const wasAlreadyStarted = Boolean(started);
       let deadline = 0;
       if (!started) {
-        const wfIds = workflowStepDelegateIds(config.key, args.key, api.callId);
-        const ids = rosterIds(args, api.callId);
+        const wfIds = workflowStepDelegateIds(config.key, args, api?.callId);
+        const ids = rosterIds(args, api?.callId ?? "");
         const plan = await api.memo<DelegatePlan>(
           "delegate.plan",
           {
@@ -2846,7 +2853,7 @@ export function createCamelRunDelegateExtension(
       "Start an asynchronous child agent run and return its handle (including its branch). By default on a shared repo, the child works on its own branch (refs/heads/sub/<key>); inspect child files with read/list_files/grep_files({ at: branch }) or repo_diff({ from, to: branch }).",
     parameters: delegateParams,
     async execute(args, api) {
-      return formatToolOutput(await runDelegation(false, args, api.callId));
+      return formatToolOutput(await runDelegation(false, args, api?.callId));
     },
   });
 
@@ -2880,7 +2887,9 @@ export function createCamelRunDelegateExtension(
         prompt: args.prompt,
         whileRunning,
         wait: Boolean(args.wait ?? false),
-        ...(api.callId.startsWith("wftool_") ? { idempotencyKey: `wf:${api.callId}` } : {}),
+        ...(typeof api?.callId === "string" && api.callId.startsWith("wftool_")
+          ? { idempotencyKey: `wf:${api.callId}` }
+          : {}),
         ...(childSpendLimit !== undefined && whileRunning !== "steer"
           ? { spendLimitUsd: childSpendLimit }
           : {}),

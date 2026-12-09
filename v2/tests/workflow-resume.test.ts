@@ -14,19 +14,49 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { CodemodeRemote } from "@earendil-works/pi-codemode/portable";
 import { CamelRun } from "../sdk/src/index.ts";
+import { nodeSqlStorage } from "./helpers/node-sql.ts";
+import { AlarmJobs } from "../worker/src/lib/alarm-jobs.ts";
+import { definitionOfChildKey } from "../worker/src/lib/delegate-roster.ts";
+import type { Agent } from "../worker/src/agent/context.ts";
+import type { AgentConfig, Env } from "../worker/src/types.ts";
 import {
   executeAgentWorkflow,
   WF_MAX_RESUME_ATTEMPTS,
   WF_MAX_WALL_MS,
   type WorkflowHostCallbacks,
+  type WorkflowRecord,
 } from "../worker/src/workflows.ts";
+
+const cfHooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workflows") {
+      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
+    }
+    if (specifier === "cloudflare:workers") {
+      return {
+        shortCircuit: true,
+        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
+      };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const { createCamelRunDelegateExtension } = await import("../worker/src/pi/extensions.ts");
+const {
+  resumeInterruptedWorkflows,
+  WORKFLOW_CODE_MAX_BYTES,
+  writeWorkflowRecord,
+} = await import("../worker/src/agent/workflows.ts");
+cfHooks.deregister();
 
 const ADMIN_SECRET = "test-admin-secret-wf-resume";
 
@@ -215,6 +245,198 @@ describe("wf.bash mid-flight restart semantics", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 1b. Unit tests: PR #1744 review findings (1, 4, 5) + send_message without api
+// ---------------------------------------------------------------------------
+
+describe("workflow resume review-fix invariants (unit)", () => {
+  it("Finding 1: synchronous throw in ensurePiEngine during resume does not wedge activeWorkflows", async (t) => {
+    const sql = nodeSqlStorage();
+    t.after(() => sql.db.close());
+    sql.exec(`
+      CREATE TABLE workflow_runs (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        status TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        code TEXT,
+        resume_count INTEGER NOT NULL DEFAULT 0,
+        resumed_at INTEGER
+      );
+      CREATE TABLE step_cache (
+        scope TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        result_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (scope, step_key)
+      );
+    `);
+    const storage = {
+      sql,
+      getAlarm: async () => null,
+      setAlarm: async () => {},
+      deleteAlarm: async () => {},
+      transactionSync<T>(fn: () => T): T { return fn(); },
+    } as unknown as DurableObjectStorage;
+    const waited: Promise<unknown>[] = [];
+    const activeWorkflows = new Set<string>();
+    let failEngine = true;
+    const agent = {
+      ctx: {
+        storage,
+        waitUntil(p: Promise<unknown>) { waited.push(p); },
+      } as unknown as DurableObjectState,
+      env: { CODEMODE_SANDBOX: { getByName: () => makeInProcessCodemodeRemote() } } as unknown as Env,
+      sqlReady: true,
+      destroying: false,
+      activeWorkflows,
+      workflowWaiters: new Map(),
+      auxiliaryWork: new Set(),
+      alarmJobs: new AlarmJobs(storage),
+      readConfigOrNull: () => ({ id: "agt_sync_throw", key: "k" } as AgentConfig),
+      requireConfig: () => ({ id: "agt_sync_throw", key: "k" } as AgentConfig),
+      ensurePiEngine: () => {
+        if (failEngine) throw new Error("transient engine init failure");
+        return {
+          executeBashStep: async () => ({}),
+          executeCommitStep: async () => ({}),
+          executeRegisteredTool: async () => ({}),
+        };
+      },
+    } as unknown as Agent;
+
+    const now = Date.now();
+    const record: WorkflowRecord = {
+      workflowId: "wf_throw_1",
+      scope: "wf:wf_throw_1",
+      status: "running",
+      result: null,
+      output: null,
+      logs: [],
+      stepsExecuted: 0,
+      cachedSteps: 0,
+      error: null,
+      startedAt: now,
+      endedAt: null,
+      resumeCount: 0,
+      resumedAt: null,
+    };
+    writeWorkflowRecord(agent, record, { code: `return "recovered";` });
+
+    assert.throws(() => resumeInterruptedWorkflows(agent), /transient engine init failure/);
+    assert.equal(activeWorkflows.has("wf_throw_1"), false, "activeWorkflows must not stay wedged after sync throw");
+
+    // Once the transient error clears, the next resume succeeds and completes the workflow.
+    failEngine = false;
+    assert.equal(resumeInterruptedWorkflows(agent), 1);
+    await Promise.allSettled(waited);
+    const settled = sql
+      .exec<{ status: string; record_json: string }>(`SELECT status, record_json FROM workflow_runs WHERE id = 'wf_throw_1'`)
+      .one();
+    assert.equal(settled.status, "completed");
+    assert.equal((JSON.parse(settled.record_json) as WorkflowRecord).result, "recovered");
+  });
+
+  it("Findings 4 & 5 + CI fix: reattached failed/cancelled spawn_agent records 'failed', roster uses rosterChildKey, and send_message tolerates missing api.callId", async () => {
+    const recorded: Array<{ id: string; childAgentId: string; childAgentKey: string; status: string }> = [];
+    const childRuns = new Map<string, { id: string; status: string; text: string; output: null; usage: { costUsd: number } }>();
+    const existingAgents = new Map<string, { id: string; key: string }>();
+    const startCalls: Array<{ idempotencyKey?: string; prompt: string }> = [];
+
+    const env = {
+      VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!",
+      TENANT_DO: {
+        idFromName: (id: string) => id,
+        get: () => ({
+          getDefinition: async (slug: string) => ({ slug, config: { model: "mock/default", instructions: "helper", builtins: [] } }),
+          resolveAgent: async (key: string) => existingAgents.get(key) ?? null,
+          getMe: async () => ({ defaultModel: "mock/default" }),
+          upsertAgentIndex: async () => {},
+        }),
+      },
+      AGENT_DO: {
+        idFromName: (id: string) => id,
+        get: (id: string) => ({
+          initAgent: async () => {},
+          getRun: async (idemKey: string, byIdem?: boolean) => {
+            const found = byIdem ? childRuns.get(`${id}:${idemKey}`) : undefined;
+            if (!found) {
+              const err = new Error("No run for that idempotency key") as Error & { code: string; status: number };
+              err.code = "run_not_found";
+              err.status = 404;
+              throw err;
+            }
+            return found;
+          },
+          startRun: async (body: { prompt: string; idempotencyKey?: string }) => {
+            startCalls.push({ prompt: body.prompt, idempotencyKey: body.idempotencyKey });
+            return { id: "run_new", status: "queued", text: "", output: null, usage: { costUsd: 0 } };
+          },
+        }),
+      },
+    } as unknown as Env;
+
+    // 1. Finding 4: reattaching a failed/cancelled existing child run records status: "failed" (not "running").
+    const callId = "wftool_abcdef0123456789abcdef01";
+    const expectedChildKey = "parent-key__sub_abcdef0123456789";
+    existingAgents.set(expectedChildKey, { id: "agt_child_fail", key: expectedChildKey });
+    childRuns.set(`agt_child_fail:wf:${callId}`, {
+      id: "run_failed_1",
+      status: "failed",
+      text: "",
+      output: null,
+      usage: { costUsd: 0 },
+    });
+
+    const extNoRoster = createCamelRunDelegateExtension({
+      env,
+      getConfig: () => ({ id: "agt_parent", tenantId: "tnt_1", key: "parent-key", model: "mock/default", builtins: ["delegate"] } as unknown as AgentConfig),
+      recordChildAgent: (rec) => { recorded.push(rec); },
+      getChildAgent: (k) => (k === "sub_abcdef0123456789" || k === "agt_child_fail" || k === expectedChildKey
+        ? { id: "sub_abcdef0123456789", childAgentId: "agt_child_fail", childAgentKey: expectedChildKey, status: "running", result: null }
+        : null),
+    });
+    const spawnTool = extNoRoster.tools!.find((t) => t.name === "spawn_agent")!;
+    const sendTool = extNoRoster.tools!.find((t) => t.name === "send_message")!;
+
+    await spawnTool.execute({ prompt: "work" } as never, { callId } as never, BACKGROUND_CONTEXT);
+    assert.ok(recorded.length >= 1);
+    assert.equal(recorded.at(-1)!.status, "failed", "reattached failed child run must record status 'failed'");
+
+    // CI regression test: send_message invoked with `{}` (no callId) or undefined api does not throw TypeError.
+    await sendTool.execute({ childId: "sub_abcdef0123456789", prompt: "hi" } as never, {} as never, BACKGROUND_CONTEXT);
+    await sendTool.execute({ childId: "sub_abcdef0123456789", prompt: "hi2" } as never, undefined as never, BACKGROUND_CONTEXT);
+    assert.equal(startCalls.at(-1)?.idempotencyKey, undefined);
+
+    // 2. Finding 5: with delegateRoster active, workflow spawn_agent composes rosterChildKey(def, handleId).
+    recorded.length = 0;
+    const extRoster = createCamelRunDelegateExtension({
+      env,
+      getConfig: () => ({
+        id: "agt_parent_r",
+        tenantId: "tnt_1",
+        key: "parent-roster",
+        model: "mock/default",
+        builtins: ["delegate"],
+        delegateRoster: { definitions: ["analyst"], inline: null },
+      } as unknown as AgentConfig),
+      recordChildAgent: (rec) => { recorded.push(rec); },
+      getChildAgent: () => null,
+    });
+    const rosterSpawn = extRoster.tools!.find((t) => t.name === "spawn_agent")!;
+    const res = (await rosterSpawn.execute(
+      { definition: "analyst", prompt: "analyze" } as never,
+      { callId } as never,
+      BACKGROUND_CONTEXT,
+    )) as { output: Array<{ text: string }> };
+    const parsed = JSON.parse(res.output[0]!.text) as { id: string; childKey: string };
+    assert.equal(definitionOfChildKey(parsed.childKey), "analyst", `expected rosterChildKey format, got ${parsed.childKey}`);
+    assert.equal(startCalls.at(-1)?.idempotencyKey, `wf:${callId}`, "roster workflow spawn_agent still passes deterministic idempotencyKey");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 2. E2E tests in workerd (Miniflare) with genuine DO eviction (`ctx.abort`)
 // ---------------------------------------------------------------------------
 
@@ -337,7 +559,7 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
   t.after(() => worker.dispose());
   const baseUrl = (await worker.url).origin;
 
-  const { apiKey } = await CamelRun.createTenant({
+  const { tenantId, apiKey } = await CamelRun.createTenant({
     baseUrl,
     adminKey: ADMIN_SECRET,
     name: "Workflow Resume Test",
@@ -663,5 +885,54 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
     assert.equal(completed.status, "completed", JSON.stringify(completed.error));
     assert.deepEqual(completed.result, { held: true, count: 1 });
     assert.equal(toolCounts.get("drop-after"), 1);
+  });
+
+  await t.test("Finding 2: attached wait:true callers reject immediately with 409 agent_deleting when agent deletion begins", async () => {
+    const agent = await makeAgent("wf-delete-waiter");
+    holdEnteredCount = 0;
+    const gate = armHold();
+
+    const started = await agent.runWorkflow(`return await wf.tool("hold_step", { tag: "del" });`, {
+      idempotencyKey: "wf-del-1",
+      wait: false,
+    });
+    assert.equal(started.status, "running");
+    await gate.waitEntered(1);
+
+    // Attach a second caller with wait:true on the same idempotencyKey.
+    const waiterResPromise = fetch(`${baseUrl}/v2/agents/${agent.key}/workflows`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ code: "ignored", idempotencyKey: "wf-del-1", wait: true }),
+    });
+
+    // Give the waiter a moment to register in AgentDO.workflowWaiters, then begin deletion.
+    await new Promise((r) => setTimeout(r, 150));
+    const delRes = await fetch(`${baseUrl}/test-wf/${agent.id}/begin-delete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tenantId, agentId: agent.id }),
+    });
+    assert.equal(delRes.status, 200);
+
+    const waiterRes = await waiterResPromise;
+    gate.release();
+    assert.equal(waiterRes.status, 409);
+    const body = (await waiterRes.json()) as { error?: { code?: string }; code?: string };
+    assert.equal(body.error?.code ?? body.code, "agent_deleting");
+  });
+
+  await t.test("Finding 3: workflow scripts exceeding WORKFLOW_CODE_MAX_BYTES (512 KiB) fail with 413 payload_too_large before writing SQLite", async () => {
+    const agent = await makeAgent("wf-code-cap");
+    const oversized = `return "${"x".repeat(WORKFLOW_CODE_MAX_BYTES)}";`;
+    const res = await fetch(`${baseUrl}/v2/agents/${agent.key}/workflows`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ code: oversized, wait: false }),
+    });
+    assert.equal(res.status, 413);
+    const body = (await res.json()) as { error?: { code?: string }; code?: string };
+    assert.equal(body.error?.code ?? body.code, "payload_too_large");
+    assert.equal((await peek(agent.id)).workflows.length, 0, "rejected oversized script must not write a workflow_runs row");
   });
 });

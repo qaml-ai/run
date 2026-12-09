@@ -53,7 +53,10 @@ export class AgentDO extends DurableObject<Env> {
   /** Workflows executing in this isolate. A `running` row not in here was cut off by a restart. */
   private readonly activeWorkflows = new Set<string>();
   /** Callers awaiting settlement of an active workflow. */
-  private readonly workflowWaiters = new Map<string, Array<(rec: WorkflowRecord) => void>>();
+  private readonly workflowWaiters = new Map<
+    string,
+    Array<{ resolve: (rec: WorkflowRecord) => void; reject: (err: unknown) => void }>
+  >();
   /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */
   private destroying = AgentDO.deletionMarked(this.ctx.storage.sql);
   private storageGeneration = 0;

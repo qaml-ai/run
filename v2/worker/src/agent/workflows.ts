@@ -23,6 +23,12 @@ export interface RunWorkflowBody {
 export const WORKFLOW_RECORD_MAX_CHARS = 1_000_000;
 
 /**
+ * Maximum UTF-8 byte length of a workflow script (`workflow_runs.code`). Kept at 512 KiB so `code` plus
+ * `record_json` (capped at `WORKFLOW_RECORD_MAX_CHARS` chars) stays well under the 2 MB DO SQLite row limit.
+ */
+export const WORKFLOW_CODE_MAX_BYTES = 512 * 1024;
+
+/**
  * Durable recovery alarm job for active workflows. Matches `PI_ACTIVE_INTERVAL_MS` (30 s) so one aligned
  * interval alarm covers both active runs and active workflows, writes its row once on start (zero writes per
  * tick while running), and wakes a fresh isolate automatically after a deploy, eviction, or crash.
@@ -57,18 +63,38 @@ function notifyWorkflowWaiters(t: Agent, workflowId: string, record: WorkflowRec
   const waiters = t.workflowWaiters.get(workflowId);
   if (!waiters || waiters.length === 0) return;
   t.workflowWaiters.delete(workflowId);
-  for (const resolve of waiters) resolve(record);
+  for (const w of waiters) w.resolve(record);
+}
+
+function rejectWorkflowWaiters(t: Agent, workflowId: string, err: unknown): void {
+  const waiters = t.workflowWaiters.get(workflowId);
+  if (!waiters || waiters.length === 0) return;
+  t.workflowWaiters.delete(workflowId);
+  for (const w of waiters) w.reject(err);
+}
+
+/** Reject every `wait: true` caller attached to an active workflow (used when agent deletion starts). */
+export function rejectAllWorkflowWaiters(t: Agent, err: unknown): void {
+  if (t.workflowWaiters.size === 0) return;
+  const all = [...t.workflowWaiters.values()];
+  t.workflowWaiters.clear();
+  for (const list of all) {
+    for (const w of list) w.reject(err);
+  }
 }
 
 function waitForWorkflowSettlement(t: Agent, workflowId: string): Promise<WorkflowRecord> {
+  if (t.destroying) {
+    return Promise.reject(new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
+  }
   const current = readWorkflowRecord(t, workflowId);
   if (!current) {
     return Promise.reject(new ApiError(404, "workflow_not_found", "No workflow with that id on this agent"));
   }
   if (current.status !== "running") return Promise.resolve(current);
-  return new Promise<WorkflowRecord>((resolve) => {
+  return new Promise<WorkflowRecord>((resolve, reject) => {
     const list = t.workflowWaiters.get(workflowId) ?? [];
-    list.push(resolve);
+    list.push({ resolve, reject });
     t.workflowWaiters.set(workflowId, list);
   });
 }
@@ -274,6 +300,10 @@ function resumeWorkflowRow(t: Agent, row: WorkflowRow, record: WorkflowRecord): 
     resumedAt: now,
   };
 
+  // Validate config and engine before persisting/adding to activeWorkflows so a synchronous throw cannot wedge activeWorkflows.
+  const cfg = t.requireConfig();
+  const engine = t.ensurePiEngine();
+
   try {
     t.ctx.storage.transactionSync(() => {
       writeWorkflowRecord(t, resumedRecord, { code: row.code });
@@ -284,22 +314,30 @@ function resumeWorkflowRow(t: Agent, row: WorkflowRow, record: WorkflowRecord): 
     throw err;
   }
 
-  t.activeWorkflows.add(row.id);
   const alarmArmed = t.alarmJobs.rearm().catch((err: unknown) => {
     console.error("workflow recovery alarm rearm failed", row.id, err instanceof Error ? err.message : String(err));
   });
-  const done = launchWorkflowAttempt(t, {
-    workflowId: row.id,
-    scope: row.scope,
-    code: row.code,
-    insideActiveRun: false,
-    startedAt: row.started_at,
-    resumeCount: nextResumeCount,
-    resumedAt: now,
-    runningRecord: resumedRecord,
-    maxWallMs: remainingWallMs,
-    alarmArmed,
-  });
+  let done: Promise<WorkflowRecord>;
+  t.activeWorkflows.add(row.id);
+  try {
+    done = launchWorkflowAttempt(t, {
+      workflowId: row.id,
+      scope: row.scope,
+      code: row.code,
+      insideActiveRun: false,
+      startedAt: row.started_at,
+      resumeCount: nextResumeCount,
+      resumedAt: now,
+      runningRecord: resumedRecord,
+      maxWallMs: remainingWallMs,
+      alarmArmed,
+      cfg,
+      engine,
+    });
+  } catch (err) {
+    t.activeWorkflows.delete(row.id);
+    throw err;
+  }
   t.ctx.waitUntil(done.catch(() => {}));
   return resumedRecord;
 }
@@ -362,7 +400,16 @@ export async function executeWorkflowInternal(
   if (typeof body.code !== "string" || !body.code.trim()) {
     throw new ApiError(400, "invalid_request", "`code` is required");
   }
-  t.requireConfig();
+  const codeBytes = new TextEncoder().encode(body.code).byteLength;
+  if (codeBytes > WORKFLOW_CODE_MAX_BYTES) {
+    throw new ApiError(
+      413,
+      "payload_too_large",
+      `Workflow script is ${codeBytes} bytes; the maximum is ${WORKFLOW_CODE_MAX_BYTES} bytes`,
+    );
+  }
+  const cfg = t.requireConfig();
+  const engine = t.ensurePiEngine();
   const workflowId = randomId("wf", 8);
   const scope = body.idempotencyKey?.trim()
     ? `wf:${body.idempotencyKey.trim()}`
@@ -387,7 +434,6 @@ export async function executeWorkflowInternal(
   let alarmArmed: Promise<void> | undefined;
   if (insideActiveRun) {
     // Invoked from inside a Pi turn (`run_workflow` tool): Pi owns turn recovery, so leave `code` null.
-    t.activeWorkflows.add(workflowId);
     writeWorkflowRecord(t, runningRecord, { code: null });
   } else {
     try {
@@ -399,23 +445,29 @@ export async function executeWorkflowInternal(
       t.alarmJobs.forget();
       throw err;
     }
-    t.activeWorkflows.add(workflowId);
     alarmArmed = t.alarmJobs.rearm();
   }
-  onStarted?.(runningRecord, alarmArmed);
-
-  return launchWorkflowAttempt(t, {
-    workflowId,
-    scope,
-    code: body.code,
-    insideActiveRun,
-    startedAt,
-    resumeCount: 0,
-    resumedAt: null,
-    runningRecord,
-    maxWallMs: WF_MAX_WALL_MS,
-    alarmArmed,
-  });
+  t.activeWorkflows.add(workflowId);
+  try {
+    onStarted?.(runningRecord, alarmArmed);
+    return launchWorkflowAttempt(t, {
+      workflowId,
+      scope,
+      code: body.code,
+      insideActiveRun,
+      startedAt,
+      resumeCount: 0,
+      resumedAt: null,
+      runningRecord,
+      maxWallMs: WF_MAX_WALL_MS,
+      alarmArmed,
+      cfg,
+      engine,
+    });
+  } catch (err) {
+    t.activeWorkflows.delete(workflowId);
+    throw err;
+  }
 }
 
 function launchWorkflowAttempt(
@@ -431,11 +483,11 @@ function launchWorkflowAttempt(
     runningRecord: WorkflowRecord;
     maxWallMs: number;
     alarmArmed?: Promise<void>;
+    cfg: ReturnType<Agent["requireConfig"]>;
+    engine: ReturnType<Agent["ensurePiEngine"]>;
   },
 ): Promise<WorkflowRecord> {
-  const { workflowId, scope, code, insideActiveRun, startedAt, resumeCount, resumedAt, runningRecord, maxWallMs, alarmArmed } = params;
-  const cfg = t.requireConfig();
-  const engine = t.ensurePiEngine();
+  const { workflowId, scope, code, insideActiveRun, startedAt, resumeCount, resumedAt, runningRecord, maxWallMs, alarmArmed, cfg, engine } = params;
 
   const settle = (summary: WorkflowExecutionSummary): WorkflowRecord => {
     const record: WorkflowRecord = {
@@ -449,8 +501,10 @@ function launchWorkflowAttempt(
     if (!t.destroying) {
       writeWorkflowRecord(t, record, { code: null });
       if (!insideActiveRun) cancelWorkflowActiveJobIfIdle(t);
+      notifyWorkflowWaiters(t, workflowId, record);
+    } else {
+      rejectWorkflowWaiters(t, workflowId, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
     }
-    notifyWorkflowWaiters(t, workflowId, record);
     return record;
   };
   const fail = (err: unknown): never => {
@@ -467,8 +521,10 @@ function launchWorkflowAttempt(
     if (!t.destroying) {
       writeWorkflowRecord(t, failedRecord, { code: null });
       if (!insideActiveRun) cancelWorkflowActiveJobIfIdle(t);
+      notifyWorkflowWaiters(t, workflowId, failedRecord);
+    } else {
+      rejectWorkflowWaiters(t, workflowId, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
     }
-    notifyWorkflowWaiters(t, workflowId, failedRecord);
     throw err;
   };
 

@@ -41,7 +41,10 @@ export interface AgentInternals {
   /** Workflows executing in this isolate. A `running` row not in here was cut off by a restart. */
   readonly activeWorkflows: Set<string>;
   /** Callers awaiting settlement of an active workflow (e.g. `wait: true` attaching to an idempotent run). */
-  readonly workflowWaiters: Map<string, Array<(rec: WorkflowRecord) => void>>;
+  readonly workflowWaiters: Map<
+    string,
+    Array<{ resolve: (rec: WorkflowRecord) => void; reject: (err: unknown) => void }>
+  >;
   /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */
   destroying: boolean;
   storageGeneration: number;

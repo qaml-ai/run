@@ -54,8 +54,9 @@ The script itself gets 120 seconds per attempt: the time it spends computing, in
 steps. Time inside `wf.bash`, `wf.agent`, `wf.tool` and `wf.commit` does not count, since each step has its own limit
 (a `wf.bash` call up to 1,170 seconds). A whole workflow, steps and resumes included, ends after 6 hours from its
 original `startedAt`. A workflow resumes automatically at most 5 times after agent restarts before failing with
-`workflow_resume_limit`. The script has 32 MiB of memory. Until 2026-12-08 the 120 seconds counted the steps too, so a
-`wf.bash` call longer than that failed with "Execution timed out after 120000 ms" whatever its `timeoutSeconds`.
+`workflow_resume_limit`. The script body (`code`) is at most 512 KiB UTF-8 (`413 payload_too_large`), and the script
+has 32 MiB of memory. Until 2026-12-08 the 120 seconds counted the steps too, so a `wf.bash` call longer than that
+failed with "Execution timed out after 120000 ms" whatever its `timeoutSeconds`.
 
 ### Without waiting and durability across restarts
 

@@ -119,6 +119,17 @@ export default {
         await stub.seedLegacyRunningWorkflow(body.workflowId, body.scope);
         return new Response(null, { status: 204 });
       }
+      case "begin-delete": {
+        const body = (await request.json()) as { tenantId: string; agentId: string };
+        const rec = await stub.beginDeletion({
+          v: 1,
+          tenantId: body.tenantId,
+          agentId: body.agentId,
+          instanceId: `del_${body.agentId}`,
+          requestedAt: Date.now(),
+        });
+        return Response.json(rec);
+      }
       default:
         return new Response(null, { status: 404 });
     }
