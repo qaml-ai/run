@@ -168,7 +168,7 @@ export function missingWorkerConfig(env: object): { required: string[]; optional
   const required: string[] = [];
   const optional: string[] = [];
   const values = env as Record<string, unknown>;
-  const selfHost = typeof values.DEPLOYMENT_KIND === "string" && values.DEPLOYMENT_KIND.trim() === "self_host";
+  const selfHost = isSelfHost(values);
   for (const s of workerSettings("api")) {
     const need = s.production?.api;
     if (!need?.required && !need?.pending) continue;
@@ -177,6 +177,10 @@ export function missingWorkerConfig(env: object): { required: string[]; optional
     (need.required ? required : optional).push(s.name);
   }
   return { required, optional };
+}
+
+function isSelfHost(values: Record<string, unknown>): boolean {
+  return typeof values.DEPLOYMENT_KIND === "string" && values.DEPLOYMENT_KIND.trim() === "self_host";
 }
 
 function isSet(value: unknown): boolean {
@@ -203,6 +207,8 @@ export interface PendingConfigItem {
  */
 export function pendingWorkerConfig(env: object, now = Date.now()): PendingConfigItem[] {
   const values = env as Record<string, unknown>;
+  // camelAI production's pending names mean nothing on a self-host (`DEPLOYMENT_KIND=self_host`).
+  if (isSelfHost(values)) return [];
   const items: PendingConfigItem[] = [];
   for (const s of SETTINGS) {
     for (const [worker, need] of Object.entries(s.production ?? {})) {

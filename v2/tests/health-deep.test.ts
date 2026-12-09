@@ -133,10 +133,12 @@ test("deep health on a self-host (DEPLOYMENT_KIND=self_host) counts only setting
   const report = await buildDeepHealth(selfHost, fetchImpl);
   assert.deepEqual(report.config.missingRequired, [], "no camelAI production keys (Azure, ElevenLabs, Turnstile...) required");
   assert.deepEqual(report.config.missingPending, []);
+  assert.deepEqual(report.config.pending, [], "camelAI production's pending names are not a self-host's");
   const { VAULT_SECRET: _gone, ...noVault } = selfHost as unknown as Record<string, unknown>;
   assert.deepEqual((await buildDeepHealth(noVault as unknown as Env, fetchImpl)).config.missingRequired, ["VAULT_SECRET"]);
   // Without the marker the production list applies unchanged.
   const { DEPLOYMENT_KIND: _kind, ...prod } = selfHost as unknown as Record<string, unknown>;
   const prodReport = await buildDeepHealth(prod as unknown as Env, fetchImpl);
   for (const name of ["AZURE_OPENAI_SOL_API_KEY", "ELEVENLABS_API_KEY", "TURNSTILE_SECRET"]) assert.ok(prodReport.config.missingRequired.includes(name), name);
+  assert.ok(prodReport.config.pending.length > 0, "production keeps its pending list");
 });

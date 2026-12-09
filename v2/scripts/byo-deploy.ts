@@ -29,12 +29,15 @@ export const FORBIDDEN_ACCOUNT_IDS = new Set([
  */
 export const CAMELAI_WORKER_SCRIPTS = [
   "camelrun-v2-prod",
-  "camelrun-v2-ingress",
   "camelrun-v2-prod-tenant",
   "camelrun-v2-prod-camelfs",
+  "camelrun-v2-pilot",
+  "camelrun-v2-chiridion-staging",
+  "camelrun-v2-scan-login-edge",
   "chiridion-app",
   "chiridion-app-staging",
 ] as const;
+// Not "camelrun-v2-ingress": the example config and `--instance camelrun-v2` give self-hosters that name too.
 export const CAMELAI_ZONES = ["camelai.com", "camelai.dev", "qaml.ai"] as const;
 
 export const SUPPORTED_MODEL_KEY_ENV: Record<string, string> = {
@@ -725,7 +728,7 @@ interface CfApiResponse<T> {
   ok: boolean;
   result: T;
   errors: Array<{ code?: number; message?: string }>;
-  resultInfo?: { page?: number; per_page?: number; total_pages?: number; count?: number; cursor?: string };
+  resultInfo?: { page?: number; per_page?: number; total_pages?: number; count?: number; total_count?: number; cursor?: string };
 }
 
 async function cfApi<T>(
@@ -774,6 +777,7 @@ async function cfListAll<R, I>(
 ): Promise<CfApiResponse<I[]>> {
   const items: I[] = [];
   let cursor: string | undefined;
+  const seenCursors = new Set<string>();
   for (let page = 1; page <= MAX_LIST_PAGES; page++) {
     const sep = path.includes("?") ? "&" : "?";
     const query = opts.cursor
@@ -785,11 +789,26 @@ async function cfListAll<R, I>(
     items.push(...got);
     const info = res.resultInfo;
     if (opts.cursor) {
-      cursor = info?.cursor || undefined;
-      if (!cursor || got.length === 0) break;
+      // A filtered page may be empty yet carry a cursor: follow it. Stop on no cursor or a repeated one.
+      const next = info?.cursor || undefined;
+      if (!next || seenCursors.has(next)) break;
+      seenCursors.add(next);
+      cursor = next;
     } else {
       if (got.length === 0) break;
-      if (typeof info?.total_pages === "number" ? page >= info.total_pages : got.length < opts.perPage) break;
+      if (typeof info?.total_pages === "number" && page >= info.total_pages) break;
+      if (typeof info?.total_count === "number" && items.length >= info.total_count) break;
+      // The server may clamp per_page below what was asked: a short page means the last only against its real size.
+      const pageSize = typeof info?.per_page === "number" && info.per_page > 0 ? Math.min(info.per_page, opts.perPage) : opts.perPage;
+      if (typeof info?.total_pages !== "number" && typeof info?.total_count !== "number" && got.length < pageSize) break;
+    }
+    if (page === MAX_LIST_PAGES) {
+      return {
+        status: 0,
+        ok: false,
+        result: items,
+        errors: [{ message: `listing ${path} did not finish within ${MAX_LIST_PAGES} pages` }],
+      };
     }
   }
   return { status: 200, ok: true, result: items, errors: [] };
@@ -922,7 +941,9 @@ export async function runPreflight(
     );
   }
   if (!zonesChecked) {
-    warnings.push("Could not list zones with this token (no Zone: Read); skipped the camelAI-zone check. The Worker-script check still ran.");
+    warnings.push(
+      `Could not list zones with this token (no Zone: Read); skipped the camelAI-zone check.${scriptsRes.ok ? " The Worker-script check still ran." : ""}`,
+    );
   }
 
   if (!scriptsRes.ok) {
@@ -1451,7 +1472,8 @@ export async function runDeploy(
   try {
     // 1. Check Docker daemon before mutating anything so failures happen fast.
     await step("check-docker", async () => {
-      const res = await runner.exec("docker", ["version", "--format", "{{.Server.Version}}"], { cwd: v2Dir, env: wranglerEnv });
+      // Docker needs no Cloudflare credentials.
+      const res = await runner.exec("docker", ["version", "--format", "{{.Server.Version}}"], { cwd: v2Dir, env: scrubCloudflareEnv(baseEnv) });
       if (res.status !== 0) {
         throw new Error(
           "Docker is required to build and push the camelFS container image (`docker version` failed). Start Docker and re-run.",
@@ -1529,8 +1551,11 @@ export async function runDeploy(
         }
         if (!isAlreadyExistsError(res)) throw new Error(`Failed to create Queue ${queue}: ${cfErrorText(res.errors, res.status)}`);
         const all = await listAllQueues(runner, apiToken, accountId);
-        if (!all.ok || !all.result.includes(queue)) {
-          throw new Error(`Queue ${queue} already exists but was not found by name: ${cfErrorText(all.errors, all.status)}`);
+        if (!all.ok) {
+          throw new Error(`Queue ${queue} already exists but the Queues listing failed: ${cfErrorText(all.errors, all.status)}`);
+        }
+        if (!all.result.includes(queue)) {
+          throw new Error(`Queue ${queue} is not present in the Queues listing (create error: ${cfErrorText(res.errors, res.status)})`);
         }
         reused.push(`queue:${queue}`);
       }
@@ -1546,9 +1571,12 @@ export async function runDeploy(
             created.push(`d1:${names.d1.ops}`);
           } else if (!res.ok && isAlreadyExistsError(res)) {
             const found = await listD1ByName(runner, apiToken, accountId, names.d1.ops);
-            const hit = found.ok ? found.result.find((db) => db.name === names.d1.ops) : undefined;
+            if (!found.ok) {
+              throw new Error(`D1 database ${names.d1.ops} already exists but the D1 lookup failed: ${cfErrorText(found.errors, found.status)}`);
+            }
+            const hit = found.result.find((db) => db.name === names.d1.ops);
             if (!hit) {
-              throw new Error(`D1 database ${names.d1.ops} already exists but was not found by name: ${cfErrorText(found.errors, found.status)}`);
+              throw new Error(`D1 database ${names.d1.ops} is not present in the D1 listing (create error: ${cfErrorText(res.errors, res.status)})`);
             }
             dbId = hit.uuid;
             reused.push(`d1:${names.d1.ops}`);
@@ -1690,6 +1718,20 @@ export async function runDeploy(
     const operatorPath = join(stateDir, "operator.json");
     await step("create-operator-tenant", async () => {
       if (existsSync(operatorPath)) {
+        // A saved-but-broken response (an earlier run failed parsing it) is not a usable operator key.
+        let saved: { apiKey?: unknown } | null = null;
+        try {
+          saved = JSON.parse(readFileSync(operatorPath, "utf8")) as { apiKey?: unknown };
+        } catch {
+          saved = null;
+        }
+        if (typeof saved?.apiKey !== "string" || !saved.apiKey) {
+          throw new Error(
+            `${operatorPath} exists but is not JSON with an apiKey (an earlier tenant creation response was saved as-is). ` +
+              "Inspect it: if it holds the key, fix the file to {\"apiKey\": \"...\"}; otherwise move it aside and re-run " +
+              "(the installer then stops if an \"operator\" tenant exists, see --new-operator).",
+          );
+        }
         return { value: undefined, detail: `${operatorPath} already exists`, skipped: true };
       }
       // The API Worker has no public route (R1) and the ingress strips X-Admin-Key from /v2/*, so both modes use the

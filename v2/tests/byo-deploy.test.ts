@@ -19,6 +19,9 @@ import {
   waitForEndpointReady,
   resolveWorkersDevSubdomain,
   accountWideChangeText,
+  listInstanceR2Buckets,
+  listD1ByName,
+  listAllQueues,
   type DeployOptions,
   type Runner,
 } from "../scripts/byo-deploy.ts";
@@ -645,7 +648,15 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
   }
 
   it("refuses camelAI accounts by Worker script or zone name before creating anything (no override)", async () => {
-    for (const signal of [{ scripts: ["camelrun-v2-prod"] }, { scripts: ["chiridion-app-staging"] }, { zones: ["qaml.ai"] }, { zones: ["camelai.dev"] }]) {
+    for (const signal of [
+      { scripts: ["camelrun-v2-prod"] },
+      { scripts: ["chiridion-app-staging"] },
+      { scripts: ["camelrun-v2-pilot"] },
+      { scripts: ["camelrun-v2-chiridion-staging"] },
+      { scripts: ["camelrun-v2-scan-login-edge"] },
+      { zones: ["qaml.ai"] },
+      { zones: ["camelai.dev"] },
+    ]) {
       const mock = makeMockRunner(signal);
       await assert.rejects(
         runPreflight(mock.runner, FAKE_ACCOUNT, "t", { noD1: false, mode: { kind: "workers-dev" }, instance: "acme" }),
@@ -657,16 +668,21 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     // Same refusal through runDeploy, even with every override flag.
     const env = freshEnv("byo-camel-");
     try {
-      const mock = makeMockRunner({ scripts: ["camelrun-v2-ingress"] });
+      const mock = makeMockRunner({ scripts: ["camelrun-v2-pilot"] });
       await assert.rejects(
         runDeploy({ ...env.opts, resetSecrets: true, newOperator: true }, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
-        /looks like a camelAI account \(Worker script camelrun-v2-ingress\)/,
+        /looks like a camelAI account \(Worker script camelrun-v2-pilot\)/,
       );
       assert.equal(mock.fetchCalls.some((c) => c.method !== "GET"), false);
       assert.equal(mock.execCalls.filter((c) => c.cmd !== "docker").length, 0);
     } finally {
       env.cleanup();
     }
+    // A self-hoster's own camelrun-v2-ingress (the example config's name, or --instance camelrun-v2) is not camelAI.
+    const selfIngress = makeMockRunner({ scripts: ["camelrun-v2-ingress", "camelrun-v2-api"] });
+    const own = await runPreflight(selfIngress.runner, FAKE_ACCOUNT, "t", { noD1: false, mode: { kind: "workers-dev" }, instance: "camelrun-v2" });
+    assert.deepEqual(own.missingPermissions, []);
+    assert.ok(own.workerScripts.includes("camelrun-v2-ingress"));
     // A token that cannot list zones skips the zone part with a note; the script check still ran.
     const noZones = makeMockRunner({ zonesForbidden: true });
     const pf = await runPreflight(noZones.runner, FAKE_ACCOUNT, "t", { noD1: false, mode: { kind: "workers-dev" }, instance: "acme" });
@@ -785,8 +801,94 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
       const operatorPath = join(bad.opts.stateDir, "operator.json");
       assert.equal(readFileSync(operatorPath, "utf8"), "{\"apiKey\":\"cr_live_x.truncated");
       assert.equal(statSync(operatorPath).mode & 0o777, 0o600);
+      // The re-run does not treat the broken file as a saved operator key.
+      await assert.rejects(
+        runDeploy(bad.opts, { runner: mock.runner, repoRoot: bad.fakeRepo, baseEnv: {}, log: () => {} }),
+        /operator\.json exists but is not JSON with an apiKey/,
+      );
+      writeFileSync(operatorPath, JSON.stringify({ tenantId: "tnt_x" }));
+      await assert.rejects(
+        runDeploy(bad.opts, { runner: mock.runner, repoRoot: bad.fakeRepo, baseEnv: {}, log: () => {} }),
+        /not JSON with an apiKey/,
+      );
     } finally {
       bad.cleanup();
+    }
+  });
+
+  it("list pagination: follows empty filtered cursor pages, stops on a repeated cursor, honours clamped per_page and total_count, fails when pages run out", async () => {
+    const pagedRunner = (pages: (url: URL) => Record<string, unknown>) => {
+      const urls: URL[] = [];
+      const runner: Runner = {
+        exec() {
+          throw new Error("unused");
+        },
+        async fetch(raw) {
+          const url = new URL(raw);
+          urls.push(url);
+          return Response.json({ success: true, ...pages(url) });
+        },
+      };
+      return { runner, urls };
+    };
+    // R2 cursor: an empty filtered page with a cursor is followed; a repeated cursor ends the loop.
+    const r2 = pagedRunner((url) => {
+      const c = url.searchParams.get("cursor");
+      if (!c) return { result: { buckets: [] }, result_info: { cursor: "c1" } };
+      if (c === "c1") return { result: { buckets: [{ name: "acme-media" }] }, result_info: { cursor: "c2" } };
+      return { result: { buckets: [{ name: "acme-camelfs" }] }, result_info: { cursor: "c2" } };
+    });
+    const buckets = await listInstanceR2Buckets(r2.runner, "t", FAKE_ACCOUNT, "acme");
+    assert.equal(buckets.ok, true);
+    assert.deepEqual(buckets.result, ["acme-media", "acme-camelfs"]);
+    assert.equal(r2.urls.length, 3, "stops on the repeated cursor c2");
+
+    // D1 page mode without total_pages: per_page clamped to 2 by the server, total_count 5.
+    const all = ["a", "b", "c", "acme-x", "acme-ops"].map((name, i) => ({ name, uuid: `u${i}` }));
+    const d1 = pagedRunner((url) => {
+      const page = Number(url.searchParams.get("page"));
+      return { result: all.slice((page - 1) * 2, page * 2), result_info: { page, per_page: 2, count: 2, total_count: 5 } };
+    });
+    const dbs = await listD1ByName(d1.runner, "t", FAKE_ACCOUNT, "acme-ops");
+    assert.equal(dbs.ok, true);
+    assert.ok(dbs.result.some((db) => db.name === "acme-ops" && db.uuid === "u4"), "found on page 3 despite the clamped page size");
+    assert.equal(d1.urls.length, 3);
+
+    // Clamped per_page without total_count: a full clamped page is not the last one.
+    const clamped = pagedRunner((url) => {
+      const page = Number(url.searchParams.get("page"));
+      return { result: page <= 2 ? [{ queue_name: `q${page}a` }, { queue_name: `q${page}b` }] : [{ queue_name: "acme-events" }], result_info: { page, per_page: 2 } };
+    });
+    const qs = await listAllQueues(clamped.runner, "t", FAKE_ACCOUNT);
+    assert.ok(qs.ok && qs.result.includes("acme-events"));
+
+    // A listing that never ends fails instead of answering a partial list as complete.
+    const endless = pagedRunner((url) => ({ result: [{ queue_name: `q${url.searchParams.get("page")}` }], result_info: { per_page: 1, total_pages: 100_000 } }));
+    const res = await listAllQueues(endless.runner, "t", FAKE_ACCOUNT);
+    assert.equal(res.ok, false);
+    assert.match(res.errors[0]?.message ?? "", /did not finish within 100 pages/);
+  });
+
+  it("an 'already exists' create whose follow-up listing misses the resource reports the create error", async () => {
+    const env = freshEnv("byo-miss-");
+    try {
+      const base = makeMockRunner();
+      const runner: Runner = {
+        exec: base.runner.exec,
+        async fetch(raw, init) {
+          const url = new URL(raw);
+          if (url.pathname.endsWith("/queues") && init?.method === "POST") {
+            return Response.json({ success: false, errors: [{ code: 11009, message: "Queue name is already taken" }] }, { status: 409 });
+          }
+          return base.runner.fetch(raw, init);
+        },
+      };
+      await assert.rejects(
+        runDeploy(env.opts, { runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
+        /Queue acme-events is not present in the Queues listing \(create error: 11009: Queue name is already taken\)/,
+      );
+    } finally {
+      env.cleanup();
     }
   });
 
@@ -802,6 +904,9 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
         baseEnv: { PATH: "/usr/bin", CLOUDFLARE_API_TOKEN: "ambient", CLOUDFLARE_ACCOUNT_ID: PROD_ACCOUNT, CF_API_KEY: "k" },
         log: () => {},
       });
+      const docker = mock.execCalls.find((c) => c.cmd === "docker");
+      assert.ok(docker, "docker check ran");
+      assert.deepEqual(Object.keys(docker.env).filter((k) => k.startsWith("CLOUDFLARE_") || k.startsWith("CF_")), [], "docker gets no token");
       const build = mock.execCalls.find((c) => c.cmd === "npm" && c.args.join(" ") === "run build:console");
       assert.ok(build, "console build ran");
       assert.deepEqual(Object.keys(build.env).filter((k) => k.startsWith("CLOUDFLARE_") || k.startsWith("CF_")), []);
