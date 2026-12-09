@@ -27,7 +27,7 @@
  * a `vaultOAuth` reference, with which the agent's MCP client asks for a refresh when the server answers 401.
  */
 import { openSecretBound, sealSecretBound, vaultKeys } from "../crypto.ts";
-import { resolveGitHubTokens } from "./anthropic/github.ts";
+import { resolveGitHubTokens } from "../lib/github-repos.ts";
 import {
   MAX_EGRESS_SECRETS,
   newEgressPlaceholder,

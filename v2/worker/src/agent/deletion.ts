@@ -4,6 +4,7 @@ import type { Agent } from "./context.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { cleanupAgentMemoryStoresOnDeletion, syncAgentMemoryStoreRefs } from "../memory-stores.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
+import { NS_GITHUB_TOKEN } from "../lib/github-repos.ts";
 import { readReservedLineage } from "./workspace.ts";
 import { emitRunFollowups } from "./followup.ts";
 import { runFollowupEnabled } from "../run-followup.ts";
@@ -244,6 +245,10 @@ export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }>
         attachedIds,
       );
     }
+  }
+  // Native `githubRepos`: their sealed tokens (lib/github-repos.ts) go with the agent.
+  if (cfgBeforeWipe?.githubRepos?.length) {
+    await getTenantStub(t.env, cfgBeforeWipe.tenantId).compatDeleteByParent(NS_GITHUB_TOKEN, cfgBeforeWipe.id);
   }
   await deleteUnrecordedLineage(t);
   await t.alarmJobs.clearAlarm();

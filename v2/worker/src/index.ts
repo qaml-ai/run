@@ -52,6 +52,7 @@ import { normalizeVmIdleTimeout } from "./lib/vm-idle.ts";
 import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import { egressSecretsKey, type EgressSecretBinding } from "./lib/egress-secrets.ts";
+import { normalizeGitHubReposInput } from "./lib/github-repos.ts";
 import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
 import { normalizeRunVerify, type RunVerifySpec } from "./lib/run-verify.ts";
 import { normalizeSandboxEnvironment, sandboxBuildSpec } from "./lib/sandbox-env.ts";
@@ -1411,6 +1412,8 @@ export async function upsertKeyedAgent(
   if (input.skills !== undefined) {
     input.skills = normalizeSkillSelectors(input.skills);
   }
+  // GitHub repositories (lib/github-repos.ts): validated before anything is claimed; tokens are sealed by the agent.
+  const normalizedGitHubRepos = input.githubRepos !== undefined ? normalizeGitHubReposInput(input.githubRepos) : undefined;
   const normalizedMemoryStores =
     input.memoryStores !== undefined ? normalizeMemoryStoreBindings(input.memoryStores) : undefined;
   if (normalizedMemoryStores !== undefined) {
@@ -1722,6 +1725,7 @@ export async function upsertKeyedAgent(
         ...(input.workflowRoster !== undefined ? { workflowRoster: input.workflowRoster } : {}),
         ...(resolvedVerify !== undefined ? { verify: resolvedVerify } : {}),
         ...(opts.egressSecrets !== undefined ? { egressSecrets: opts.egressSecrets } : {}),
+        ...(normalizedGitHubRepos !== undefined ? { githubRepos: normalizedGitHubRepos } : {}),
       },
       hasInitialPrompt
         ? {
@@ -1759,6 +1763,11 @@ export async function upsertKeyedAgent(
   if (opts.egressSecrets !== undefined && egressSecretsKey(opts.egressSecrets) !== egressSecretsKey(initResult.config.egressSecrets)) {
     await cleanupClaim(true);
     throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the session's sandbox credentials (a rollout is in progress); retry shortly");
+  }
+  // An agent object on code from before `githubRepos` (deferred updates during a rollout) drops the field: refused,
+  // never answered as attached.
+  if (normalizedGitHubRepos?.length && !initResult.config.githubRepos?.length) {
+    throw new ApiError(503, "github_repos_unavailable", "This agent runs code from before githubRepos (a rollout is in progress); the repositories were not attached. Retry shortly.");
   }
   if (!opts.compatPut && (normalizedHistoryStores !== undefined || (prep.created && defCfg?.historyStores !== undefined))) {
     const hCtx = { env, tenantId: initResult.config.tenantId, tenant: tenantStub };

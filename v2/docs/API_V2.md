@@ -355,6 +355,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     "queue": { "mode": "each | batch", "windowMs": 0 },
     "repoId": "optional-repo-id",
     "branch": "refs/heads/main",
+    "githubRepos": [{ "url": "https://github.com/acme/app", "token": "github_pat_...", "mountPath": "/workspace/app", "checkout": { "type": "branch", "name": "main" } }],
     "spendLimitUsd": 10,
     "idleTtlSeconds": 86400,
     "delegate": { "maxParallel": 16 },
@@ -403,6 +404,27 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     browser_session_limit`, naming the limit. A session's engine is fixed when it
     opens; what Kitesurf cannot do is `browser_engine_unsupported`, never a switch to Chromium. Kitesurf sessions need
     the deployment's `BROWSER_RUN_ACCOUNT_ID` and secret `BROWSER_RUN_API_TOKEN`.
+  - `githubRepos: [{ url, token?, mountPath?, checkout? }]` (at most 16; `null` or `[]` detaches them all; omitted:
+    unchanged) clones GitHub repositories into the agent's workspace, as Claude Managed Agents' `github_repository`
+    session resources do (one implementation, `lib/github-repos.ts`). `url` is `https://github.com/<owner>/<repo>`
+    without `.git`; `mountPath` is a directory under `/workspace` (default `/workspace/<repo>`), and mount paths may not
+    overlap; `checkout` is `{ "type": "branch", "name" }` or `{ "type": "commit", "sha" }`. Before each run the agent
+    clones what is not cloned yet, in its own sandbox, and the run waits for it; the clone is a real git clone in the
+    workspace (it persists like any file) with a github.com credential helper, so `git fetch`/`push` just work. A
+    failed clone is a `run_warning` event (`code: "github_clone_failed"`, `errorType`: `repository_clone_error`,
+    `repository_authentication_error`, `repository_forbidden_error`, `repository_not_found_error` or
+    `repository_checkout_error`, `url`, `mountPath`, `message`), tried again at the next run; the run goes on without
+    it. A `network` that cannot reach github.com is a `run_warning` `github_unreachable` and nothing is cloned.
+    **The token never enters the VM**: it is sealed (AES-GCM under the deployment's vault key, bound to the account
+    and the repository) in the account's storage, and the sandbox holds an opaque placeholder
+    (`CMA_GITHUB_TOKEN_<id>=camelrun_ph_…`) that the egress gateway replaces with the token only on HTTPS requests to
+    `github.com` and `api.github.com`, in headers (also inside git's `Authorization: Basic`). Anywhere else the
+    placeholder goes out as it is. Saving again with the same `url` and `mountPath` keeps the repository (no new
+    clone, no new VM); a `token` given then replaces the stored one from the next git request on, and no `token`
+    keeps it. Read back as `githubRepos: [{ id, url, mountPath, checkout, hasToken }]`, never the token. Deleting the
+    agent deletes its tokens; detaching a repository deletes its token and leaves its files in the workspace. For up
+    to a day after a deploy, an agent whose object still runs older code answers `503 github_repos_unavailable` and
+    attaches nothing. See "Quickstart: a coding agent with a GitHub repo" below.
   - `workspace: { readOnly?: boolean, readOnlyPaths?: string[] }` (or `null` to make it writable again) makes the
     agent's `/workspace` read-only, enforced by the sandbox's mounts rather than by tool selection, so it holds for
     `bash` and everything a command runs (`git`, compilers, `python`, a remount attempt). `readOnly: true`: nothing
@@ -888,6 +910,32 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   consolidatedThrough, remaining }`. Each request is billed as it returns. Once a dream wrote the file, agents with
   `files`, `bash` or `codemode` get one constant system prompt line naming it. Before 2026-12, a pass read only the
   newest 100 messages and the last compaction summary.
+
+### Quickstart: a coding agent with a GitHub repo
+
+A fine-grained personal access token (or a GitHub App installation token) with Contents read/write, and Pull
+requests read/write if the agent opens PRs. The token is sealed on save and never enters the VM (see `githubRepos`).
+
+```bash
+curl -X PUT "$CAMELRUN_URL/v2/agents/fix-bot" \
+  -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "model": "camelrun/default",
+    "builtins": ["files", "bash"],
+    "instructions": "You fix bugs. Work on a new branch, commit, push it, and open a pull request.",
+    "githubRepos": [{ "url": "https://github.com/acme/app", "token": "'"$GITHUB_TOKEN"'" }]
+  }'
+
+curl -X POST "$CAMELRUN_URL/v2/agents/fix-bot/runs" \
+  -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
+  -d '{ "prompt": "The README has a broken install link; fix it and open a PR.", "wait": true }'
+```
+
+The repository is at `/workspace/app` before the run's first turn; the agent's system prompt names it. `git push` and
+`git fetch` use the clone's credential helper. Until the sandbox sets them itself, the agent's note tells it to set a
+commit identity (`git config user.name`/`user.email`) and, for `gh`, to export `GH_TOKEN` from `git credential fill` in the clone
+(its value is the placeholder, which the gateway swaps on `api.github.com`). Clone failures are `run_warning` events on the run (`github_clone_failed`).
+To rotate the token, `PUT` the agent again with the same `url` and a new `token`; `"githubRepos": null` detaches it.
 
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
 - `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent. Stateless runs remain on the reject (`429 concurrency_limit_exceeded`) path when over the busy-agents limit (`admission: "queue"` returns `400 invalid_request`; use agent runs for queued fan-out).

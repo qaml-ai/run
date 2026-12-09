@@ -21,6 +21,8 @@ import type { WorkspaceSetupResult, WorkspaceSetupStep } from "./shared.ts";
 import { randomId } from "../crypto.ts";
 import { logEvent } from "../lib/reliable.ts";
 import { trackAuxiliaryWork } from "./maintenance.ts";
+import { recordAndBroadcastEvent } from "./events.ts";
+import { agentRepoMount, classifyCloneFailure, cloneStep, cloneStepId, githubUnreachable, scrub } from "../lib/github-repos.ts";
 
 /**
  * Memory stores mounted into this agent's workspace (a Managed Agents session's `memory_store` resources): set once
@@ -221,6 +223,36 @@ export async function runWorkspaceSetup(t: Agent, steps: WorkspaceSetupStep[]): 
   const next = t.setupChain.then(run, run);
   t.setupChain = next.catch(() => undefined);
   return next;
+}
+
+/**
+ * Before a native agent's turn: its `githubRepos` not cloned yet are cloned now (a failed one is tried again), and the
+ * turn waits. A failure is a `run_warning` (`github_clone_failed`, with Managed Agents' repository error type) and the
+ * turn goes on without that repository; a network policy that cannot reach github.com is `github_unreachable`.
+ */
+export async function prepareGitHubRepos(t: Agent, runId: string): Promise<void> {
+  const cfg = t.requireConfig();
+  const repos = cfg.githubRepos ?? [];
+  if (repos.length === 0) return;
+  const unreachable = githubUnreachable(cfg.network, "The agent's network policy");
+  if (unreachable) {
+    recordAndBroadcastEvent(t, runId, "run_warning", { runId, code: "github_unreachable", message: unreachable });
+    return;
+  }
+  const out = await runWorkspaceSetup(t, repos.map((r) => cloneStep(r.id, agentRepoMount(r))));
+  for (const res of out.results) {
+    if (res.ok) continue;
+    const r = repos.find((x) => cloneStepId(x.id) === res.id)!;
+    const detail = scrub((res.error ?? res.stderr).trim()).split("\n").filter(Boolean).slice(-6).join("\n").slice(-1000);
+    recordAndBroadcastEvent(t, runId, "run_warning", {
+      runId,
+      code: "github_clone_failed",
+      errorType: classifyCloneFailure(res.exitCode, res.stderr),
+      url: r.url,
+      mountPath: r.mountPath,
+      message: `Cloning ${r.url} into ${r.mountPath} failed${detail ? `: ${detail}` : ""}`,
+    });
+  }
 }
 
 export function readSetupDone(t: Agent): Set<string> {
