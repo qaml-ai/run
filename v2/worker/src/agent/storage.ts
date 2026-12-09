@@ -398,6 +398,10 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["agent_seg_started_at", "INTEGER"],
     // 1: the submit supersedes open questions (`supersedeInputs` not false). NULL on rows from before the column.
     ["supersedes_inputs", "INTEGER"],
+    // Per-tenant admission queue state: 'enqueuing' | 'waiting_slot' | 'admitted' | NULL.
+    ["admission_state", "TEXT"],
+    // Epoch ms when the run entered the per-tenant admission queue.
+    ["queued_at", "INTEGER"],
   ]);
   if (addedRunsCols.has("billing_key_scope")) {
     t.ctx.storage.sql.exec(`UPDATE runs SET billing_key_scope = (SELECT json_extract(config_json, '$.keyScope') FROM config WHERE id = 1)
@@ -432,7 +436,9 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     t.reconcilePendingChannelReplies();
     if (!t.activeRunId) {
       const hasQueued = t.ctx.storage.sql
-        .exec<{ id: string }>(`SELECT id FROM runs WHERE status = 'queued' LIMIT 1`)
+        .exec<{ id: string }>(
+          `SELECT id FROM runs WHERE status = 'queued' AND (admission_state IS NULL OR admission_state = 'admitted') LIMIT 1`,
+        )
         .toArray();
       if (hasQueued.length > 0) {
         t.ctx.waitUntil(t.drainRunQueue());

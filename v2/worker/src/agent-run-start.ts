@@ -75,11 +75,12 @@ async function prepareCredsRun(
       operation: "run",
       includeProviderCredentials: true,
       preacquireRunId,
+      ...(body.admission === "queue" ? { allowQueue: true } : {}),
     });
   }
   const entry = await tenantStub.resolveAgent(idOrKey);
   if (!entry) throw new ApiError(404, "agent_not_found", `Agent '${idOrKey}' not found`);
-  if (!preacquireRunId) {
+  if (!preacquireRunId || body.admission === "queue") {
     const profile = await tenantStub.getProfile();
     return {
       agentId: entry.id,

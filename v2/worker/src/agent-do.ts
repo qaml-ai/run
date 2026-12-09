@@ -41,6 +41,8 @@ export class AgentDO extends DurableObject<Env> {
   private sqlReady = false;
   private cachedConfig: AgentConfig | null = null;
   private preRunHints = new Map<string, StartRunHints & { refreshSlot?: boolean }>();
+  private readonly enqueuingRuns = new Set<string>();
+  private readonly enqueuingRetryState = new Map<string, { attempts: number; nextRetryAt: number }>();
   private activeRunId: string | null = null;
   private firstRunReportSeq: number | null = null;
   private runReportDrain: Promise<void> | null = null;
@@ -164,6 +166,9 @@ export class AgentDO extends DurableObject<Env> {
   getRunRepoCommits(runIds: string[]): Promise<Record<string, string>> { return runs.getRunRepoCommits(agent(this), runIds); }
   getRunsWithPendingInputs(): Promise<RunRecord[]> { return runs.getRunsWithPendingInputs(agent(this)); }
   abortRuns(body?: { keepQueued?: boolean; supersedeInputs?: boolean }): ReturnType<typeof runs.abortRuns> { return runs.abortRuns(agent(this), body ? { keepQueued: body.keepQueued, supersedeInputs: body.supersedeInputs } : undefined); }
+  admitQueuedRun(runId: string, hints?: Parameters<typeof runs.admitQueuedRun>[2]): ReturnType<typeof runs.admitQueuedRun> { return runs.admitQueuedRun(agent(this), runId, hints); }
+  failQueuedRun(runId: string, code: string, message: string): ReturnType<typeof runs.failQueuedRun> { return runs.failQueuedRun(agent(this), runId, code, message); }
+  cancelRun(runId: string): Promise<RunRecord> { return runs.cancelRun(agent(this), runId); }
   getEvents(opts?: Parameters<typeof events.getEvents>[1]): ReturnType<typeof events.getEvents> { return events.getEvents(agent(this), opts); }
   getWorkflowEvents(opts?: Parameters<typeof events.getWorkflowEvents>[1]): ReturnType<typeof events.getWorkflowEvents> { return events.getWorkflowEvents(agent(this), opts); }
   getHistory(opts?: { after?: number; before?: number; limit?: number; usage?: boolean }): ReturnType<typeof history.getHistory> { return history.getHistory(agent(this), opts); }

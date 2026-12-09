@@ -112,3 +112,12 @@ test("readWatchableRuns answers what watchableRuns' statements did, parked waits
     }
   }
 });
+
+test("readWatchableRuns excludes admission-queued waiting_slot runs when excludeWaitingSlot is true", () => {
+  const sql = nodeSqlStorage();
+  sql.exec(`CREATE TABLE runs (id TEXT PRIMARY KEY, status TEXT NOT NULL, batched_into TEXT, started_at INTEGER NOT NULL DEFAULT 0, admission_state TEXT)`);
+  sql.exec("INSERT INTO runs (id, status, started_at, admission_state) VALUES ('r_wait', 'queued', 100, 'waiting_slot')");
+  sql.exec("INSERT INTO runs (id, status, started_at, admission_state) VALUES ('r_admit', 'queued', 200, 'admitted')");
+  const filtered = readWatchableRuns(sql, false, 0, true);
+  assert.deepEqual(filtered.map((r) => r.id), ["r_admit"]);
+});

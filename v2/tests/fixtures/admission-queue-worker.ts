@@ -1,0 +1,218 @@
+import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
+export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
+import { nextEnqueuingRecoveryAt } from "../../worker/src/agent/runs.ts";
+import { apiError } from "../../worker/src/lib/reliable.ts";
+import { toApiErrorResponse, type AgentConfig, type Env } from "../../worker/src/types.ts";
+
+/** Exposes TenantDO concurrency & admission-queue controls so E2E tests can test tight limits, bounds, races and restarts. */
+export class TenantDO extends RuntimeTenantDO {
+  private failAcquireMode: null | "missing_rpc" | "server_error" | "queue_full" = null;
+  private delayAcquireMs = 0;
+
+  override async acquireOrEnqueueRun(
+    input: Parameters<RuntimeTenantDO["acquireOrEnqueueRun"]>[0],
+  ): ReturnType<RuntimeTenantDO["acquireOrEnqueueRun"]> {
+    if (this.delayAcquireMs > 0) {
+      await new Promise((r) => setTimeout(r, this.delayAcquireMs));
+    }
+    if (this.failAcquireMode === "missing_rpc") {
+      throw new Error('RPC receiver does not implement the method "acquireOrEnqueueRun"');
+    }
+    if (this.failAcquireMode === "server_error") {
+      throw new Error("Simulated transient 500 from TenantDO.acquireOrEnqueueRun");
+    }
+    if (this.failAcquireMode === "queue_full") {
+      throw apiError("admission_queue_full", "Simulated race admission queue full");
+    }
+    return super.acquireOrEnqueueRun(input);
+  }
+
+  async queueFixture(
+    action: string,
+    body: {
+      runId?: string;
+      agentId?: string;
+      ttlMs?: number;
+      limit?: number;
+      maxDepth?: number | null;
+      maxAgeMs?: number | null;
+      costUsd?: number;
+      refId?: string;
+      mode?: null | "missing_rpc" | "server_error" | "queue_full";
+      delayMs?: number;
+      model?: string;
+    },
+  ) {
+    switch (action) {
+      case "limit":
+        return this.updateTenantLimits({ concurrencyLimit: body.limit });
+      case "queueLimits":
+        return this.setAdmissionQueueLimits({ maxDepth: body.maxDepth, maxAgeMs: body.maxAgeMs });
+      case "acquire":
+        return this.acquireSlot(body.runId!, body.agentId!, body.ttlMs);
+      case "acquireOrEnqueue":
+        return this.acquireOrEnqueueRun({
+          runId: body.runId!,
+          agentId: body.agentId!,
+          model: body.model ?? "mock/default",
+          skipAbuseAdmit: true,
+        });
+      case "release":
+        await this.releaseSlot(body.runId!);
+        return { released: true };
+      case "drain":
+        await this.drainAdmissionQueue();
+        return { drained: true };
+      case "alarm":
+        await this.makeAlarmJobsDue();
+        await this.alarm();
+        return { fired: true };
+      case "failAcquire":
+        this.failAcquireMode = body.mode ?? null;
+        return { mode: this.failAcquireMode };
+      case "delayAcquire":
+        this.delayAcquireMs = body.delayMs ?? 0;
+        return { delayMs: this.delayAcquireMs };
+      case "markDispatching": {
+        this.ctx.storage.sql.exec(
+          `UPDATE admission_queue SET state = 'dispatching', last_dispatch_at = ?1 WHERE run_id = ?2`,
+          Date.now(),
+          body.runId!,
+        );
+        return { ok: true };
+      }
+      case "inspectQueue": {
+        const activeLeases = this.ctx.storage.sql
+          .exec<{ run_id: string; agent_id: string }>(`SELECT run_id, agent_id FROM active_leases`)
+          .toArray();
+        const queueRows = this.ctx.storage.sql
+          .exec<{ run_id: string; agent_id: string; state: string }>(`SELECT run_id, agent_id, state FROM admission_queue`)
+          .toArray();
+        return { activeLeases, queueRows };
+      }
+      case "settle":
+        return this.settleUsage({
+          refId: body.refId ?? `fixture:${Date.now()}`,
+          responseCount: 1,
+          model: "azure/gpt-6.1-terra",
+          inputTokens: 100,
+          outputTokens: 50,
+          vmMs: 0,
+          costUsd: body.costUsd ?? 1,
+          note: "fixture balance drain",
+        });
+      default:
+        throw new Error(`unknown queue fixture action ${action}`);
+    }
+  }
+}
+
+/** Exposes AgentDO test controls for eviction/restart races, recovery backoff, and missing-RPC simulation. */
+export class AgentDO extends RuntimeAgentDO {
+  private simulateMissingCancel = false;
+
+  override async cancelRun(runId: string): ReturnType<RuntimeAgentDO["cancelRun"]> {
+    if (this.simulateMissingCancel) {
+      throw new Error('RPC receiver does not implement the method "cancelRun"');
+    }
+    return super.cancelRun(runId);
+  }
+
+  async agentFixture(
+    action: string,
+    body: {
+      runId?: string;
+      startedAt?: number;
+      missingCancel?: boolean;
+      lineage?: string;
+      input?: Parameters<RuntimeAgentDO["startRun"]>[0];
+    },
+  ) {
+    // Access internal state safely for test inspection/injection.
+    const self = this as unknown as {
+      ensureSql: () => void;
+      requireConfig: () => AgentConfig;
+      writeConfig: (cfg: AgentConfig) => void;
+      preRunHints: Map<string, unknown>;
+      enqueuingRetryState: Map<string, { attempts: number; nextRetryAt: number }>;
+      runPeriodicTasks: () => Promise<void>;
+    };
+    self.ensureSql();
+    switch (action) {
+      case "setLineage": {
+        const cfg = self.requireConfig();
+        self.writeConfig({ ...cfg, lineage: body.lineage ?? "lin-fixture-1" });
+        return { lineage: body.lineage ?? "lin-fixture-1" };
+      }
+      case "evict":
+        this.ctx.abort("test agent isolate eviction");
+        return { evicted: true };
+      case "startRun":
+        return this.startRun(body.input!);
+      case "setMissingCancel":
+        this.simulateMissingCancel = Boolean(body.missingCancel);
+        return { missingCancel: this.simulateMissingCancel };
+      case "clearPreRunHints":
+        self.preRunHints.clear();
+        return { cleared: true };
+      case "insertEnqueuingRun": {
+        const runId = body.runId!;
+        const startedAt = body.startedAt ?? Date.now();
+        this.ctx.storage.sql.exec(
+          `INSERT INTO runs (id, status, while_running, prompt, text, usage_json, max_steps, started_at, admission_state, queued_at)
+             VALUES (?1, 'queued', 'queue', 'injected-enqueuing', '', '{}', 0, ?2, 'enqueuing', ?2)`,
+          runId,
+          startedAt,
+        );
+        return { runId, startedAt };
+      }
+      case "runPeriodic":
+        await self.runPeriodicTasks();
+        return { ran: true };
+      case "enqueuingState": {
+        const nextDueAt = nextEnqueuingRecoveryAt(this as unknown as Parameters<typeof nextEnqueuingRecoveryAt>[0]);
+        const retry = body.runId ? (self.enqueuingRetryState.get(body.runId) ?? null) : null;
+        return { nextDueAt, retry };
+      }
+      case "countRunFiles": {
+        const total = Number(
+          this.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM run_files`).one().cnt ?? 0,
+        );
+        const runs = Number(
+          this.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM runs`).one().cnt ?? 0,
+        );
+        return { runFiles: total, runs };
+      }
+      default:
+        throw new Error(`unknown agent fixture action ${action}`);
+    }
+  }
+}
+
+export default {
+  ...app,
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const pathname = new URL(request.url).pathname;
+    const tenantMatch = /^\/_queue_fixture\/([^/]+)\/([^/]+)$/.exec(pathname);
+    if (tenantMatch) {
+      const tenant = env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantMatch[1]!)) as unknown as TenantDO;
+      try {
+        const body = request.method === "POST" ? ((await request.json().catch(() => ({}))) as Record<string, unknown>) : {};
+        return Response.json(await tenant.queueFixture(tenantMatch[2]!, body));
+      } catch (error) {
+        return toApiErrorResponse(error);
+      }
+    }
+    const agentMatch = /^\/_agent_fixture\/([^/]+)\/([^/]+)$/.exec(pathname);
+    if (agentMatch) {
+      const agent = env.AGENT_DO.get(env.AGENT_DO.idFromName(agentMatch[1]!)) as unknown as AgentDO;
+      try {
+        const body = request.method === "POST" ? ((await request.json().catch(() => ({}))) as Record<string, unknown>) : {};
+        return Response.json(await agent.agentFixture(agentMatch[2]!, body));
+      } catch (error) {
+        return toApiErrorResponse(error);
+      }
+    }
+    return app.fetch(request, env, ctx);
+  },
+};

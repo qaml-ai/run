@@ -54,10 +54,14 @@ export function readAlarmSources(sql: SqlStorage): AlarmSources {
  * each unbatched and (when parked waits exist) not parked. One statement; scheduleNextAlarm reads it several times
  * per run (docs/perf/worker-profile-2026-12-05.md). Compared with the statements it replaced in tests/alarm-sources.test.ts.
  */
-export function readWatchableRuns(sql: SqlStorage, parked: boolean, parkedUntil: number): Array<{ id: string; status: string; started_at: number }> {
+export function readWatchableRuns(sql: SqlStorage, parked: boolean, parkedUntil: number, excludeWaitingSlot = false): Array<{ id: string; status: string; started_at: number }> {
   const notParked = parked ? "AND NOT EXISTS (SELECT 1 FROM parked_waits p WHERE p.run_id = runs.id AND p.until_at > ?1)" : "";
-  const oldest = (status: string) =>
-    `(SELECT json_array(id, status, started_at) FROM runs WHERE status = '${status}' AND batched_into IS NULL ${notParked} ORDER BY started_at LIMIT 1)`;
+  const oldest = (status: string) => {
+    const admissionFilter = excludeWaitingSlot && status === "queued"
+      ? "AND (admission_state IS NULL OR admission_state <> 'waiting_slot')"
+      : "";
+    return `(SELECT json_array(id, status, started_at) FROM runs WHERE status = '${status}' AND batched_into IS NULL ${admissionFilter} ${notParked} ORDER BY started_at LIMIT 1)`;
+  };
   const row = sql.exec<{ running: string | null; waiting: string | null; queued: string | null }>(
     `SELECT ${oldest("running")} AS running, ${oldest("input_required")} AS waiting, ${oldest("queued")} AS queued`,
     ...(parked ? [parkedUntil] : []),

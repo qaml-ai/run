@@ -20,6 +20,7 @@ import { ApiError } from "../types.ts";
 import { TENANT_PENDING_COSTS_JOB, type TenantProfile, platformCreditReserve, roundUsd } from "./shared.ts";
 import { abuseControls } from "./abuse.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
+import { countQueuedRuns } from "./admission-queue.ts";
 import { resolveAgentSync } from "./agents.ts";
 import { activeApiKeySync } from "./keys.ts";
 import { recordOpsAuditSync } from "./ops.ts";
@@ -311,7 +312,7 @@ export function billingSummarySync(t: Tenant): {
     monthlyCapUsd: number;
     tier: string;
     rateLimitRpm: number;
-    busyAgents: { busy: number; limit: number | null };
+    busyAgents: { busy: number; limit: number | null; queued: number };
     usage: Array<{
       day: string;
       model: string;
@@ -355,6 +356,7 @@ export function billingSummarySync(t: Tenant): {
     busyAgents: {
       busy: Number(busyRow?.busy ?? 0),
       limit: p.concurrencyLimit > 0 ? p.concurrencyLimit : null,
+      queued: countQueuedRuns(t, now),
     },
     usage: rows.map((u) => ({
       day: u.day,

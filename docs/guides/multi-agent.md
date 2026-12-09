@@ -57,8 +57,11 @@ branch, so they run at the same time without `ref_leased` conflicts.
 
 Concurrent in-flight `delegate` calls per parent agent default to **16** (`delegate: { maxParallel: 16 }`, configurable
 from **1 to 100** on the agent or its definition). Excess `delegate` calls wait in FIFO order until a running child
-settles. A `wait_agent` that gives up after its 30 seconds fails with `Timed out waiting for child agent`; the child
-keeps running, and the model can wait again.
+settles. Child runs started by `delegate`, `spawn_agent`, and async `send_message` (`wait: false`) also opt into the
+per-tenant admission queue (`admission: "queue"`) by default: fanning out past your account's busy-agents limit queues
+excess children FIFO (up to 2,000 queued runs per account, 1-hour max wait) instead of failing with
+`429 concurrency_limit_exceeded`. A `wait_agent` that gives up after its 30 seconds fails with
+`Timed out waiting for child agent`; the child keeps running, and the model can wait again.
 
 ## Forking an agent
 

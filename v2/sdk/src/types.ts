@@ -67,7 +67,7 @@ export interface TenantInfo {
   defaultModel?: string;
   starterCreditUsd?: number;
   starterCreditModel?: string;
-  busyAgents: { active: number; limit: number };
+  busyAgents: { active: number; limit: number; queued?: number };
   /** The account's Claude Managed Agents organization id (a UUID): Anthropic's Terraform provider's `organization_id`. */
   anthropicOrganizationId?: string;
   /** The account's Claude Managed Agents workspace id (`wrkspc_…`): the provider's optional `workspace_id`. */
@@ -132,6 +132,7 @@ export interface BillingInfo {
   infraCreditUsd?: number;
   monthSpendUsd?: number;
   defaultModel?: string;
+  busyAgents?: { busy: number; limit: number | null; queued?: number };
 }
 export interface AddCreditsInput { amountUsd: number; refId?: string; note?: string; adminKey: string; }
 
@@ -504,6 +505,7 @@ export interface AgentSummary {
   updatedAt?: number;
 }
 
+export type RunAdmissionMode = "reject" | "queue";
 export type RunStatus = "queued" | "running" | "input_required" | "completed" | "failed" | "cancelled";
 
 /** A file already written to the agent's repository. */
@@ -518,6 +520,8 @@ export interface RunOptions {
   files?: RunFile[];
   idempotencyKey?: string;
   whileRunning?: "queue" | "steer";
+  /** Over the tenant's busy-agents limit: `"reject"` (default, 429) or `"queue"` (202, FIFO per tenant). */
+  admission?: RunAdmissionMode;
   wait?: boolean;
   outputSchema?: Record<string, unknown>;
   /** Corrective retries when the answer does not match `outputSchema`: default 0 (opt-in), max 5. */
@@ -540,6 +544,7 @@ export interface StatelessRunOptions {
   outputSchema?: Record<string, unknown>;
   tools?: ToolDefinition[];
   maxSteps?: number;
+  spendLimitUsd?: number;
 }
 
 export interface HumanInput {
@@ -613,6 +618,11 @@ export interface RunRecord<TOutput = unknown> {
   agentId: string;
   idempotencyKey: string | null;
   startedAt: number;
+  endedAt?: number;
+  /** Epoch ms when the run entered the per-tenant admission queue. */
+  queuedAt?: number;
+  /** 1-based FIFO position in the per-tenant admission queue while `status === "queued"`. */
+  queuePosition?: number;
   status: RunStatus;
   text: string;
   output: TOutput | null;
