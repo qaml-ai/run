@@ -54,6 +54,9 @@ test("every forwarded path drops internal headers and keeps the caller's own", a
     ["POST", "https://run.camelai.com/mcp"],
     ["GET", "https://run.camelai.com/.well-known/oauth-authorization-server"],
     ["GET", "https://run.camelai.com/.well-known/oauth-protected-resource/mcp"],
+    // Workload authorization grant issuers' metadata at its RFC 8414 §3 location (both suffixes).
+    ["GET", "https://run.camelai.com/.well-known/openid-configuration/v2/issuers/iss_0123456789abcdefghijklmnop"],
+    ["GET", "https://run.camelai.com/.well-known/oauth-authorization-server/v2/issuers/iss_0123456789abcdefghijklmnop"],
     ["POST", "https://run.camelai.com/oauth/token"],
     ["GET", "https://run.camelai.com/health"],
   ];

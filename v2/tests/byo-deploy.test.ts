@@ -161,6 +161,8 @@ describe("byo-deploy config rendering", () => {
       const apiVars = rendered.worker.vars as Record<string, string>;
       assert.equal(apiVars.PUBLIC_HOSTNAMES, host);
       assert.equal(apiVars.TOOL_IDENTITY_ISSUER, `https://${host}/v2`);
+      assert.equal(apiVars.WAG_ISSUER_BASE_URL, `https://${host}/v2`);
+      assert.equal(apiVars.WAG_ISSUER_MODE, "deployment");
       assert.equal(apiVars.VOICE_PUBLIC_URL, `https://${host}`);
       assert.equal(apiVars.DEFAULT_MODEL, "openrouter/openai/gpt-5");
       assert.equal(apiVars.OPS_REPORT_SOURCE, "d1");
@@ -252,6 +254,14 @@ describe("byo-deploy secrets reuse", () => {
       assert.equal(second.secrets.ADMIN_SECRET, first.secrets.ADMIN_SECRET);
       assert.equal(second.secrets.CONSOLE_SESSION_SECRET, first.secrets.CONSOLE_SESSION_SECRET);
       assert.equal(second.secrets.TOOL_IDENTITY_PRIVATE_JWK, first.secrets.TOOL_IDENTITY_PRIVATE_JWK);
+      // The WAG signing key: a separate EC P-256 private JWK with a kid, made once and reused.
+      const wag = JSON.parse(first.secrets.WAG_SIGNING_PRIVATE_JWK) as Record<string, unknown>;
+      assert.equal(wag.kty, "EC");
+      assert.equal(wag.crv, "P-256");
+      assert.equal(typeof wag.d, "string");
+      assert.equal(typeof wag.kid, "string");
+      assert.notEqual(wag.kid, jwk.kid);
+      assert.equal(second.secrets.WAG_SIGNING_PRIVATE_JWK, first.secrets.WAG_SIGNING_PRIVATE_JWK);
       assert.equal(second.secrets.OPENROUTER_API_KEY, "sk-or-test-1");
       assert.deepEqual(second.createdKeys, []);
 

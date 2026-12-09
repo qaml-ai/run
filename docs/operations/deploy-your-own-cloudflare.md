@@ -262,6 +262,10 @@ node -e 'const {generateKeyPairSync, randomUUID} = require("node:crypto");
   const jwk = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
   console.log(JSON.stringify({ ...jwk, kid: randomUUID() }))' > ~/camelrun-secrets/tool-identity.jwk
 npx wrangler secret put TOOL_IDENTITY_PRIVATE_JWK -c worker/wrangler.mine.jsonc < ~/camelrun-secrets/tool-identity.jwk
+node -e 'const {generateKeyPairSync, randomUUID} = require("node:crypto");
+  const jwk = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" });
+  console.log(JSON.stringify({ ...jwk, kid: randomUUID() }))' > ~/camelrun-secrets/wag-signing.jwk
+npx wrangler secret put WAG_SIGNING_PRIVATE_JWK -c worker/wrangler.mine.jsonc < ~/camelrun-secrets/wag-signing.jwk
 ```
 
 `Worker` below is the API Worker (`-c worker/wrangler.mine.jsonc`), `ingress` is `-c ingress/wrangler.mine.jsonc`.
@@ -279,6 +283,8 @@ Put each secret on every Worker the table names, with the same value.
 | `TOOL_IDENTITY_NEXT_PUBLIC_JWK` | Worker | Only while rotating the tool identity key | The public half (no `d`) of the key that will sign next, with its own `kid`: published in `/v2/.well-known/jwks.json` beside the signing key before the switch. See [Rotating the tool identity key](#rotating-the-tool-identity-key) | The public half of a new key |
 | `MCP_AUDIENCE_POLICY` | Worker | Only while checking the MCP audience rule | A plain var. `observe`: MCP runtime tokens keep the entry's `audience` as given, and each call the tenant-bound rule would change or refuse logs `mcp_runtime_audience_change` (tenant, server name, origin, old and new `aud`). Unset: the rule is enforced | `observe` for a short scan before enforcing |
 | `TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK` | Worker | Only right after a planned rotation | The public half of the key that signed until the switch: still published, and its callback tokens still accepted, while they live. Never set it to a leaked key | The old key's public half |
+| `WAG_SIGNING_PRIVATE_JWK` | Worker | `wag` vault credentials | EC P-256 private JWK with a `kid`, separate from the tool identity key; signs workload authorization grants (ES256, `typ: oauth-wag+jwt`). Its public key is served at `<issuer>/jwks.json`. Needs the plain vars `WAG_ISSUER_BASE_URL` (`https://<host>/v2`) and `WAG_ISSUER_MODE` (`deployment` on self-host). Missing or malformed: `wag_unavailable`. See [Workload authorization grants](../guides/workload-authorization-grants.md) | The second `node` command above |
+| `WAG_SIGNING_NEXT_PUBLIC_JWK`, `WAG_SIGNING_PREVIOUS_PUBLIC_JWK` | Worker | Only while rotating the WAG key | Public halves (no `d`) of the next and previous grant signing keys, published beside the signing key. See [Rotating the WAG signing key](#rotating-the-wag-signing-key) | The public half of a key |
 | `CAMELFS_SIGNING_KEY` | Worker | Only with `CAMELFS_BACKEND=http` | Signs tokens to an external camelfsd. Not used on Cloudflare (`CAMELFS_BACKEND=cloudflare`) | `openssl rand -hex 32` (an Ed25519 seed) |
 | `TURNSTILE_SECRET` | Worker, ingress | Public sign-up | Turnstile Siteverify. See [Sign-up](#sign-up-and-abuse-controls) | The Turnstile widget |
 | `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` | Worker | At least one, or tenants' own keys | Platform model keys. See [Model provider keys](#model-provider-keys) | The provider's console |
@@ -306,6 +312,14 @@ it in two deploys of the secrets, never by replacing it in place:
    half in `TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK` until the longest callback wait has passed (24 hours plus a minute), then
    delete it. **If the old key leaked, leave `TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK` unset**: the old key leaves JWKS at
    once, and callback tokens it signed are refused even before they expire.
+
+### Rotating the WAG signing key
+
+`WAG_SIGNING_PRIVATE_JWK` signs workload authorization grants; authorization servers that trust your issuer fetch its
+keys from `<issuer>/jwks.json` (`max-age=60`; they also refetch when a grant names a `kid` they don't hold). Rotate it
+the same two-step way, with `WAG_SIGNING_NEXT_PUBLIC_JWK` and `WAG_SIGNING_PREVIOUS_PUBLIC_JWK`. A grant lives 30
+seconds, so the previous slot can go a minute after the switch, and a leaked key leaves at once. Never reuse the tool
+identity key here: the two are separate on purpose.
 
 How long "refreshed" takes: the JWKS response has `max-age=60`, but verifiers cache on their own terms. The camelRun
 SDK verifiers (`verifyRuntimeToken`, `serveTools`) keep a key set for up to 300 seconds, and integrators may cache

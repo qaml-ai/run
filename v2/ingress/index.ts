@@ -56,7 +56,10 @@ function isOAuthDiscoveryPath(pathname: string): boolean {
   return (
     pathname === "/.well-known/oauth-authorization-server" ||
     pathname === "/.well-known/oauth-protected-resource" ||
-    pathname.startsWith("/.well-known/oauth-protected-resource/")
+    pathname.startsWith("/.well-known/oauth-protected-resource/") ||
+    // Workload authorization grant issuers' metadata at its RFC 8414 §3 location (worker/src/wag-issuer.ts).
+    pathname.startsWith("/.well-known/openid-configuration/v2/issuers/") ||
+    pathname.startsWith("/.well-known/oauth-authorization-server/v2/issuers/")
   );
 }
 
