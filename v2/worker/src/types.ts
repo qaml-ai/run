@@ -10,6 +10,7 @@ import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { WorkspaceAccess } from "./lib/workspace-access.ts";
 import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import type { SandboxEnvironment } from "./lib/sandbox-env.ts";
+import type { SandboxMode } from "./lib/sandbox-mode.ts";
 import type { RunVerification, RunVerifySpec } from "./lib/run-verify.ts";
 import type { DelegateRoster } from "./lib/delegate-roster.ts";
 import type { VmSize } from "./lib/vm-size.ts";
@@ -529,6 +530,11 @@ export interface AgentConfig {
    */
   vmIdleTimeoutS?: number;
   /**
+   * Sandbox execution mode (`sandbox.mode` on the API, lib/sandbox-mode.ts). Absent: `"dedicated"` (1 VM per agent).
+   * `"pooled"` shares a tenant-scoped pool of VMs across agents in isolated slots.
+   */
+  sandboxMode?: SandboxMode;
+  /**
    * `environment_variable` vault credentials of the facades (`lib/egress-secrets.ts`): each is a placeholder in the
    * sandbox's environment, replaced by the egress gateway on requests to the credential's allowed hosts. Set only by
    * the facades (never the public `/v2` input); no secret.
@@ -579,11 +585,11 @@ export interface AgentUpsertInput {
   /** `{ readOnly?: boolean, readOnlyPaths?: string[], sessionDir?: boolean, memoryDir?: boolean }`; `null` makes the workspace writable again. */
   workspace?: WorkspaceAccess | null;
   /**
-   * `{ packages?, setup?, env?, files?, instanceType?, idleTimeoutSeconds? }`: the environment, the VM's instance type
-   * (lib/vm-size.ts) and its idle window (lib/vm-idle.ts), replaced together; `null` returns to the bare image at the
-   * default instance type and idle window.
+   * `{ packages?, setup?, env?, files?, instanceType?, idleTimeoutSeconds?, mode? }`: the environment, the VM's
+   * instance type (lib/vm-size.ts), idle window (lib/vm-idle.ts) and execution mode (lib/sandbox-mode.ts), replaced
+   * together; `null` returns to the bare image at the default instance type, idle window and dedicated mode.
    */
-  sandbox?: (SandboxEnvironment & { instanceType?: VmSize | null; idleTimeoutSeconds?: number | null }) | null;
+  sandbox?: (SandboxEnvironment & { instanceType?: VmSize | null; idleTimeoutSeconds?: number | null; mode?: SandboxMode | null }) | null;
   /** See `AgentConfig.delegateRoster`; `null` clears it. */
   delegateRoster?: DelegateRoster | null;
   /** The default `verify` of the agent's runs (see `StartRunInput.verify`); `null` clears it. */

@@ -11,6 +11,7 @@
 import { ApiError, type AgentHistoryStoreBinding, type AgentMemoryStoreBinding, type AgentUpsertInput, type Env } from "../types.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "./network-policy.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "./sandbox-env.ts";
+import { normalizeSandboxMode, type SandboxMode } from "./sandbox-mode.ts";
 import { normalizeVmIdleTimeout } from "./vm-idle.ts";
 import { effectiveVmSize, isVmSize, normalizeInstanceType, VM_SIZES, type VmSize } from "./vm-size.ts";
 import { normalizeWebTools, type WebToolsPolicy } from "./web-tool-policy.ts";
@@ -27,6 +28,8 @@ export interface AgentPolicy {
   instanceType?: VmSize | null;
   /** `sandbox.idleTimeoutSeconds` (lib/vm-idle.ts): null is the deployment's default (stored as none). Set whenever `sandbox` is. */
   vmIdleTimeoutS?: number | null;
+  /** `sandbox.mode` (lib/sandbox-mode.ts): null is `"dedicated"` (stored as none). Set whenever `sandbox` is. */
+  sandboxMode?: SandboxMode | null;
 }
 
 /**
@@ -39,18 +42,20 @@ export interface AgentPolicy {
 export function splitSandboxInput(
   raw: unknown,
   field = "sandbox",
-): { environment: unknown; instanceType: VmSize | null; idleTimeoutSeconds: unknown } {
+): { environment: unknown; instanceType: VmSize | null; idleTimeoutSeconds: unknown; mode: SandboxMode | null } {
   if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) {
-    return { environment: raw ?? null, instanceType: null, idleTimeoutSeconds: null };
+    return { environment: raw ?? null, instanceType: null, idleTimeoutSeconds: null, mode: null };
   }
-  const { instanceType, idleTimeoutSeconds, ...environment } = raw as Record<string, unknown>;
+  const { instanceType, idleTimeoutSeconds, mode, ...environment } = raw as Record<string, unknown>;
   if (instanceType !== undefined && instanceType !== null && !isVmSize(instanceType)) {
     throw new ApiError(400, "invalid_instance_type", `\`${field}.instanceType\` must be one of ${VM_SIZES.join(", ")}, or null for the default`);
   }
+  const normalizedMode = normalizeSandboxMode(mode, `${field}.mode`);
   return {
     environment: Object.keys(environment).length ? environment : null,
     instanceType: (instanceType as VmSize | null | undefined) ?? null,
     idleTimeoutSeconds: idleTimeoutSeconds ?? null,
+    mode: normalizedMode,
   };
 }
 
@@ -108,10 +113,11 @@ export function resolveAgentPolicy(env: InstanceTypeEnv, ...layers: Array<Partia
     if (layer.webTools !== undefined) out.webTools = normalizeWebTools(layer.webTools);
     if (layer.workspace !== undefined) out.workspace = layer.workspace === null ? null : normalizeWorkspaceAccess(layer.workspace);
     if (layer.sandbox !== undefined) {
-      const { environment, instanceType, idleTimeoutSeconds } = splitSandboxInput(layer.sandbox);
+      const { environment, instanceType, idleTimeoutSeconds, mode } = splitSandboxInput(layer.sandbox);
       out.sandbox = normalizeSandboxEnvironment(environment);
       out.instanceType = instanceType;
       out.vmIdleTimeoutS = idleTimeoutSeconds as number | null;
+      out.sandboxMode = mode;
     }
   }
   if (out.instanceType) out.instanceType = normalizeInstanceType(out.instanceType, env);

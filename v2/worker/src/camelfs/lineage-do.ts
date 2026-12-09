@@ -12,6 +12,8 @@ import type {
   CamelFsGrepResponse,
   CamelFsLsResponse,
   CamelFsReadResponse,
+  CamelFsPooledExecRequest,
+  CamelFsPooledExecResult,
   CamelFsRefInfo,
   CamelFsVmExecRequest,
   CamelFsVmExecResult,
@@ -35,7 +37,9 @@ import { parseDeltaChunk, type ContainerDeltaResponse, type SkippedFile } from "
 import { startHedged } from "./boot-retry.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "../lib/network-policy.ts";
 import { egressSecretsShellEnv, normalizeEgressSecrets, vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
-import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
+import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
+import { POOL_DEFAULT_IDLE_TIMEOUT_S, poolLineageId } from "../lib/sandbox-mode.ts";
+import { POOL_SQL_SCHEMA, SqlVmPoolStore, VmPoolAllocator } from "./vm-pool.ts";
 import { sandboxServicesKey, type SandboxService } from "../lib/sandbox-env.ts";
 import { effectiveVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { clampVmIdleTimeoutS, VM_IDLE_TIMEOUT_HARD_MAX_S } from "../lib/vm-idle.ts";
@@ -659,6 +663,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly refWrites = new Map<string, Set<Promise<unknown>>>();
   private readonly treeCache = new Map<string, CachedTree>();
   private treeCacheBytes = 0;
+  /** Tenant-scoped VM pool allocator (docs/design/vm-pool.md), active only on `pool:<tenantId>` DOs. */
+  private readonly vmPool: VmPoolAllocator;
+  /** Single-flight boot promises per pooled VM id so burst callers coalesce onto one cold boot. */
+  private readonly poolBootPromises = new Map<string, Promise<void>>();
 
   /** This object's construction (lib/isolate-first.ts): whether a boot was its first call, and its isolate's. */
   private readonly activation: Activation;
@@ -671,6 +679,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     recordCamelRunAnalytics(env, { event: "camelfs_do_activation", tenantId: "", agentId: "lineage", isolateFirst: this.activation.isolateFirst, objectFirst: true });
     this.sql = ctx.storage.sql;
     this.initSchema();
+    this.vmPool = new VmPoolAllocator(new SqlVmPoolStore(this.sql));
     const nextPendingDestroy = this.nextPendingVmDestroyAt();
     if (this.countOutbox() > 0 || nextPendingDestroy !== null) {
       this.ctx.waitUntil(
@@ -812,6 +821,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         attempts INTEGER NOT NULL DEFAULT 0,
         next_attempt_at INTEGER NOT NULL
       );
+      ${POOL_SQL_SCHEMA}
     `);
     const metaColumns = new Set(
       (this.sql.exec(`PRAGMA table_info(meta_objects)`).toArray() as unknown as Array<{ name: string }>).map(
@@ -4771,6 +4781,249 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
   }
 
+  // ---- Tenant-scoped VM pool (sandbox.mode: "pooled", docs/design/vm-pool.md) ----
+
+  async execPooledVm(req: CamelFsPooledExecRequest): Promise<CamelFsPooledExecResult> {
+    if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "execPooledVm");
+    const serverStartedAt = Date.now();
+    const tenantId = (req.tenantId ?? "").trim();
+    const agentId = (req.agentId ?? "").trim();
+    if (!tenantId) throw new ApiError(400, "invalid_request", "tenantId is required for pooled exec");
+    if (!agentId) throw new ApiError(400, "invalid_request", "agentId is required for pooled exec");
+    const network = req.network ? normalizeNetworkPolicy(req.network) : null;
+    const egressSecrets = normalizeEgressSecrets(req.egressSecrets) ?? null;
+    const access = normalizeWorkspaceAccess(req.access);
+    if (access.sessionDir || access.memoryDir) {
+      throw new ApiError(400, "invalid_request", "Pooled sandbox mode does not support workspace.sessionDir or workspace.memoryDir");
+    }
+    const environment: VmEnvironment | null = req.environment ? { envKey: req.environment.envKey, snapshotId: req.environment.snapshotId } : null;
+    const size = effectiveVmSize(req.size ?? null, this.env);
+    const timeoutS = Math.min(req.timeoutS && req.timeoutS > 0 ? Math.ceil(req.timeoutS) : 60, MAX_EXEC_TIMEOUT_S);
+    const idleTimeoutS = clampVmIdleTimeoutS(req.requestedIdleTimeoutS ?? POOL_DEFAULT_IDLE_TIMEOUT_S, size);
+    const policy = sandboxPolicyKeys(network, access, environment?.envKey, vmSizeKey(req.size ?? null), egressSecrets);
+    const policyKey = sandboxPolicyKey(policy);
+    const leaseMs = timeoutS * 1000 + EXEC_CALL_GRACE_MS;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const slot = this.vmPool.acquireSlot({
+        tenantId,
+        agentId,
+        policyKey,
+        instanceType: size,
+        leaseMs,
+        idleTimeoutS,
+      });
+
+      let bootMs = 0;
+      if (slot.needsBoot) {
+        const bootStartedAt = Date.now();
+        const bootPromise = this.bootPooledVm(slot.vmId, tenantId, slot.maxSlots, network, egressSecrets, access, environment, size);
+        this.poolBootPromises.set(slot.vmId, bootPromise);
+        try {
+          await bootPromise;
+          bootMs = Date.now() - bootStartedAt;
+        } finally {
+          if (this.poolBootPromises.get(slot.vmId) === bootPromise) {
+            this.poolBootPromises.delete(slot.vmId);
+          }
+        }
+      } else if (slot.awaitingBoot) {
+        const pendingBoot = this.poolBootPromises.get(slot.vmId);
+        if (pendingBoot) {
+          const waitStartedAt = Date.now();
+          try {
+            await pendingBoot;
+            bootMs = Date.now() - waitStartedAt;
+          } catch (err) {
+            if (attempt === 0) continue;
+            throw err;
+          }
+        }
+      }
+
+      const execStartedAt = Date.now();
+      try {
+        const daemonRes = await callContainerDaemon<{
+          exitCode: number;
+          stdout: string;
+          stderr: string;
+          cwd: string;
+          timedOut: boolean;
+          stdoutTruncated?: boolean;
+          stderrTruncated?: boolean;
+          stdoutBytes?: number;
+          stderrBytes?: number;
+        }>(this.env, slot.vmId, "/pool/exec", "POST", {
+          vmId: slot.vmId,
+          slotIndex: slot.slotIndex,
+          slotId: slot.slotId,
+          command: req.command,
+          ...(req.cwd ? { cwd: req.cwd } : {}),
+          ...(req.env ? { env: req.env } : {}),
+          timeoutS,
+        });
+        const durationMs = Math.max(0, Date.now() - execStartedAt);
+        const rel = this.vmPool.releaseSlot(slot.vmId, slot.slotIndex, slot.slotId, durationMs, {
+          peakConcurrent: slot.concurrentBusy,
+        });
+        await this.schedulePoolReapAlarm();
+        const truncated = daemonRes.stdoutTruncated || daemonRes.stderrTruncated
+          ? {
+              stdout: Boolean(daemonRes.stdoutTruncated),
+              stderr: Boolean(daemonRes.stderrTruncated),
+              stdoutBytes: daemonRes.stdoutBytes ?? 0,
+              stderrBytes: daemonRes.stderrBytes ?? 0,
+            }
+          : undefined;
+        return {
+          execId: req.execId,
+          exitCode: daemonRes.exitCode,
+          stdout: daemonRes.stdout ?? "",
+          stderr: daemonRes.stderr ?? "",
+          cwd: daemonRes.cwd || "/workspace",
+          timedOut: Boolean(daemonRes.timedOut),
+          ...(truncated ? { truncated } : {}),
+          durationMs,
+          billableMs: rel.billableMs,
+          instanceType: size,
+          serverMs: Date.now() - serverStartedAt,
+          commit: {
+            changed: false,
+            commit: "",
+            tree: "",
+            filesChanged: [],
+          },
+          vmId: slot.vmId,
+          slotIndex: slot.slotIndex,
+          slotId: slot.slotId,
+          reusedVm: slot.reusedVm,
+          reusedSlot: slot.reusedSlot,
+          bootMs,
+          concurrentSlots: rel.concurrentSlots,
+        };
+      } catch (err) {
+        const durationMs = Math.max(0, Date.now() - execStartedAt);
+        if (isVmLostError(err)) {
+          this.vmPool.markVmDead(slot.vmId);
+          this.ctx.waitUntil(this.cleanupDeadPoolVm(slot.vmId, tenantId));
+          if (attempt === 0) continue;
+        } else {
+          this.vmPool.releaseSlot(slot.vmId, slot.slotIndex, slot.slotId, durationMs, {
+            peakConcurrent: slot.concurrentBusy,
+          });
+          await this.schedulePoolReapAlarm().catch(() => {});
+        }
+        throw err;
+      }
+    }
+    throw new ApiError(503, "sandbox_policy_unconfirmed", "Pooled VM failed to execute after retry");
+  }
+
+  private async bootPooledVm(
+    vmId: string,
+    tenantId: string,
+    maxSlots: number,
+    network: NetworkPolicy | null,
+    egressSecrets: EgressSecretBinding[] | null,
+    access: WorkspaceAccess,
+    environment: VmEnvironment | null,
+    size: VmSize,
+  ): Promise<void> {
+    const tenantStub = getTenantStub(this.env, tenantId);
+    const lineage = poolLineageId(tenantId);
+    const [admitted, started] = await Promise.allSettled([
+      tenantStub.admitAbuseVm(vmId, lineage),
+      prestartContainer(
+        this.env,
+        vmId,
+        network,
+        environment,
+        size,
+        egressSecrets ? { tenantId, bindings: egressSecrets } : null,
+      ),
+    ]);
+    if (admitted.status === "rejected" || started.status === "rejected") {
+      this.vmPool.markVmDead(vmId);
+      await this.cleanupDeadPoolVm(vmId, tenantId, admitted.status === "fulfilled");
+      for (const r of [admitted, started]) if (r.status === "rejected") throw r.reason;
+    }
+    try {
+      const initRes = await callContainerDaemon<{ envKey?: string; readOnly?: boolean }>(
+        this.env,
+        vmId,
+        "/pool/init",
+        "POST",
+        {
+          vmId,
+          maxSlots,
+          ...(access.readOnly ? { readOnly: true } : {}),
+          ...(network || egressSecrets
+            ? { env: { ...egressSecretsShellEnv(egressSecrets), ...LIMITED_EGRESS_SHELL_ENV } }
+            : {}),
+        },
+        { network },
+      );
+      const networkKey = vmEgressKey(network, egressSecrets);
+      const accessKey = workspaceAccessKey(access);
+      const envKey = environment?.envKey ?? "";
+      assertSandboxPolicyConfirmed(
+        "the pooled workspace container",
+        { networkKey, accessKey, ...(envKey ? { envKey } : {}) },
+        {
+          networkKey,
+          accessKey: access.readOnly ? (initRes?.readOnly ? accessKey : undefined) : "",
+          envKey: typeof initRes?.envKey === "string" ? initRes.envKey : envKey === "" ? "" : undefined,
+        },
+      );
+      this.vmPool.markVmRunning(vmId);
+    } catch (err) {
+      this.vmPool.markVmDead(vmId);
+      await this.cleanupDeadPoolVm(vmId, tenantId, true);
+      throw err;
+    }
+  }
+
+  private async cleanupDeadPoolVm(vmId: string, tenantId: string, releaseAbuse = true): Promise<void> {
+    const queuedAt = Date.now();
+    const fallbackAt = queuedAt + PENDING_DESTROY_RETRY_BASE_MS;
+    this.enqueuePendingVmDestroy(vmId, queuedAt, fallbackAt);
+    await this.armAlarmNoLaterThan(fallbackAt).catch(() => {});
+    await this.tryDestroyPendingVm(vmId, "pooled vm container destruction pending");
+    if (releaseAbuse) {
+      await getTenantStub(this.env, tenantId).finishAbuseVm(vmId, true).catch(() => {});
+    }
+  }
+
+  private async reapIdlePoolVms(now: number): Promise<void> {
+    const reapable = this.vmPool.listReapableVms(now);
+    for (const vm of reapable) {
+      this.vmPool.markVmStopped(vm.vmId, now);
+      await callContainerDaemon(this.env, vm.vmId, "/pool/unmount", "POST", { vmId: vm.vmId }).catch(() => {});
+      await this.cleanupDeadPoolVm(vm.vmId, vm.tenantId, true);
+    }
+  }
+
+  private async schedulePoolReapAlarm(): Promise<void> {
+    const nextAt = this.vmPool.nextAlarmAt(Date.now());
+    if (nextAt !== null) {
+      await this.armAlarmNoLaterThan(Math.max(nextAt, Date.now() + 1_000));
+    }
+  }
+
+  async listPoolVms(tenantId: string) {
+    return this.vmPool.listVms(tenantId);
+  }
+
+  async stopPoolVm(tenantId: string, vmId: string): Promise<{ stopped: boolean }> {
+    const vms = this.vmPool.listVms(tenantId);
+    const target = vms.find((v) => v.vmId === vmId);
+    if (!target) return { stopped: false };
+    this.vmPool.markVmStopped(vmId);
+    await callContainerDaemon(this.env, vmId, "/pool/unmount", "POST", { vmId }).catch(() => {});
+    await this.cleanupDeadPoolVm(vmId, tenantId, true);
+    return { stopped: true };
+  }
+
   async alarm(): Promise<void> {
     if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "alarm");
     let outboxFailed = false;
@@ -4816,8 +5069,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         });
       }
     }
+    await this.reapIdlePoolVms(now);
     await this.drainPendingVmDestroys(now);
     await this.scheduleReapAlarm();
+    await this.schedulePoolReapAlarm();
     const nextPendingDestroy = this.nextPendingVmDestroyAt();
     if (nextPendingDestroy !== null) {
       const floor = this.pendingDestroysInFlight.size > 0

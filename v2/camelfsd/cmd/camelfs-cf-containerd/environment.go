@@ -681,7 +681,7 @@ func (d *daemonServer) handleEnvInstall(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	d.mu.RLock()
-	busy := len(d.sessions) > 0 || len(d.mounting) > 0
+	busy := len(d.sessions) > 0 || len(d.mounting) > 0 || d.pool != nil
 	d.mu.RUnlock()
 	if busy {
 		// The snapshot must hold the environment only, never a tenant's workspace.

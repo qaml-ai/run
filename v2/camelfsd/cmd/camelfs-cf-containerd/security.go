@@ -139,6 +139,11 @@ func (d *daemonServer) handler(token string) http.Handler {
 	mux.HandleFunc("POST /env/install", d.handleEnvInstall)
 	mux.HandleFunc("GET /env/status", d.handleEnvStatus)
 	mux.HandleFunc("POST /services", d.handleServices)
+	mux.HandleFunc("POST /pool/init", d.handlePoolInit)
+	mux.HandleFunc("POST /pool/exec", d.handlePoolExec)
+	mux.HandleFunc("POST /pool/release_slot", d.handlePoolReleaseSlot)
+	mux.HandleFunc("POST /pool/unmount", d.handlePoolUnmount)
+	mux.HandleFunc("GET /pool/stats", d.handlePoolStats)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Camelfs-Daemon-Token")), []byte(token)) != 1 {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "daemon authentication required")
