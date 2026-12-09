@@ -24,10 +24,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { CamelRun } from "../sdk/src/index.ts";
 import { createProviderRequestHook } from "../worker/src/pi/models.ts";
 import {
-  DEFAULT_MAX_TURN_OUTPUT_TOKENS,
   detectRepetitionLoop,
-  HIGH_THINKING_MAX_TURN_OUTPUT_TOKENS,
-  LONG_THINKING_MAX_TURN_OUTPUT_TOKENS,
   maxTurnOutputTokens,
   RunawayOutputGuard,
 } from "../worker/src/pi/runaway-guard.ts";
@@ -161,7 +158,7 @@ describe("unit: provider-agnostic outputSchema withholding & runaway-output guar
     assert.equal(payloadHasTools({ tools: [] }), false);
   });
 
-  it("detectRepetitionLoop catches degenerate cycles and ignores normal varied prose/code", () => {
+  it("detectRepetitionLoop catches degenerate cycles, ignores normal varied prose/code, and skips toolcall_delta", () => {
     const normal = Array.from({ length: 200 }, (_, i) => `Step ${i}: check file_${i}.ts -> result=${i * 37}\n`).join("");
     assert.equal(detectRepetitionLoop(normal), null);
     assert.equal(detectRepetitionLoop("=".repeat(200)), null, "short divider must not false-positive");
@@ -172,13 +169,29 @@ describe("unit: provider-agnostic outputSchema withholding & runaway-output guar
     assert.equal(match.period, "Wait, let me verify the schema again. ".length);
     assert.ok(match.cycles >= 6 && match.spanChars >= 3_072);
 
-    const guard = new RunawayOutputGuard({ maxOutputTokens: 2000 });
-    assert.equal(maxTurnOutputTokens(131_072, "low"), DEFAULT_MAX_TURN_OUTPUT_TOKENS);
-    assert.equal(maxTurnOutputTokens(131_072, "high"), HIGH_THINKING_MAX_TURN_OUTPUT_TOKENS);
-    assert.equal(maxTurnOutputTokens(131_072, "max"), LONG_THINKING_MAX_TURN_OUTPUT_TOKENS);
-    assert.equal(maxTurnOutputTokens(943_718, "max"), LONG_THINKING_MAX_TURN_OUTPUT_TOKENS);
-    assert.equal(maxTurnOutputTokens(131_072, "low", 4096), 4096);
-    assert.equal(guard.estimatedOutputTokens, 0);
+    // No effort-based default cap: only explicit caller cap or model catalog maxTokens.
+    assert.equal(maxTurnOutputTokens(131_072), 131_072);
+    assert.equal(maxTurnOutputTokens(943_718), 943_718);
+    assert.equal(maxTurnOutputTokens(131_072, 4096), 4096);
+    assert.equal(maxTurnOutputTokens(undefined), undefined);
+
+    // Repetition guard does NOT flag repeated toolcall_delta payloads (e.g. writing ~10 KB of repeated CSV rows).
+    const guard = new RunawayOutputGuard({ maxOutputTokens: maxTurnOutputTokens(131_072) });
+    const row = "0,0,0,0,0,0,0,0,0,0\n";
+    for (let i = 0; i < 600; i++) {
+      const trip = guard.observe({ type: "toolcall_delta", contentIndex: 0, delta: row, partial: {} as never });
+      assert.equal(trip, null, `toolcall_delta should not trigger repetition guard at chunk ${i}`);
+    }
+    assert.ok(guard.estimatedOutputTokens > 2_500);
+
+    // Non-repeating output > 32,768 tokens (e.g. ~38k tokens = 153 KB) is NOT aborted when under model maxTokens (131,072).
+    const largeGuard = new RunawayOutputGuard({ maxOutputTokens: maxTurnOutputTokens(131_072) });
+    for (let i = 0; i < 4500; i++) {
+      const line = `unique-item-${String(i).padStart(6, "0")}-val-${(i * 2654435761) >>> 0}\n`;
+      const trip = largeGuard.observe({ type: "text_delta", contentIndex: 0, delta: line, partial: {} as never });
+      assert.equal(trip, null, `legitimate ~38k-token turn within 131k catalog maxTokens must not trip at line ${i}`);
+    }
+    assert.ok(largeGuard.estimatedOutputTokens > 35_000);
   });
 });
 
@@ -610,19 +623,110 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
     }
   });
 
-  it("runaway-output guard aborts non-repeating output past the per-turn token cap", async () => {
+  it("write tool call with ~10 KB of repeated lines is NOT aborted by the repetition guard", async () => {
+    capturedRequests.length = 0;
+    const camel = await newClient("write-repeated-lines");
+    try {
+      const repeatedContent = "0,0,0,0,0,0,0,0,0,0\n".repeat(520); // 10,400 bytes of exact periodic repetition
+      const toolArgsJson = JSON.stringify({ path: "zeros.csv", content: repeatedContent });
+
+      activeHandler = async (body, res) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        if (!hasToolResultMessage(body.messages)) {
+          // Stream the ~10 KB write tool call arguments in 256-byte chunks so toolcall_delta fires repeatedly.
+          const chunkSize = 256;
+          for (let off = 0; off < toolArgsJson.length; off += chunkSize) {
+            const slice = toolArgsJson.slice(off, off + chunkSize);
+            res.write(
+              sseChunk({
+                id: "chatcmpl-write-csv",
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      ...(off === 0 ? { role: "assistant" } : {}),
+                      tool_calls: [
+                        {
+                          index: 0,
+                          ...(off === 0 ? { id: "call_write_csv", type: "function" } : {}),
+                          function: {
+                            ...(off === 0 ? { name: "write" } : {}),
+                            arguments: slice,
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: null,
+                  },
+                ],
+              }),
+            );
+          }
+          res.end(
+            sseChunk({
+              id: "chatcmpl-write-csv",
+              choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+              usage: { prompt_tokens: 100, completion_tokens: 2700 },
+            }) + "data: [DONE]\n\n",
+          );
+          return;
+        }
+
+        res.end(
+          sseChunk({
+            id: "chatcmpl-write-done",
+            choices: [
+              {
+                index: 0,
+                delta: { role: "assistant", content: "Wrote zeros.csv with 520 repeated rows." },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 200, completion_tokens: 12 },
+          }) + "data: [DONE]\n\n",
+        );
+      };
+
+      const agent = await camel.agents.upsert("write-repeated-agent", {
+        model: "openrouter/deepseek/deepseek-v4.1-flash",
+        builtins: ["files"],
+      });
+      const run = await agent.run("Write zeros.csv with 520 rows of zeros.", { throwOnError: false });
+
+      assert.equal(run.status, "completed", `expected completed run, got: ${JSON.stringify(run)}`);
+      assert.ok(run.toolCalls.some((tc) => tc.name === "write"), `expected write tool call: ${JSON.stringify(run.toolCalls)}`);
+      assert.equal(capturedRequests.length, 2);
+      const refreshed = await camel.agents.get(agent.id);
+      const written = await camel.repos.read(refreshed.repoId!, { path: "zeros.csv" });
+      assert.equal(written.content, repeatedContent, "full ~10 KB repeated file content must be written intact");
+    } finally {
+      await camel.close();
+    }
+  });
+
+  it("runaway-output guard allows large non-repeating output within model maxTokens and enforces explicit/catalog maxTokens cap", async () => {
     capturedRequests.length = 0;
     let streamedChars = 0;
     const camel = await newClient("runaway-cap");
     try {
+      // Configure a BYOK model with an explicit small maxTokens (2048) to verify the guard enforces catalog/explicit
+      // maxTokens if a provider ignores max_tokens, without inventing an arbitrary lower cap on larger models.
+      await camel.providers.set("openrouter", {
+        apiKey: "fake-openrouter-key",
+        baseUrl: `${providerUrl}/v1`,
+        models: {
+          "test/small-cap": { contextWindow: 32_768, maxTokens: 2048 },
+        },
+      } as Parameters<typeof camel.providers.set>[1]);
+
       activeHandler = async (_body, res) => {
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         let closed = false;
         res.on("close", () => {
           closed = true;
         });
-        // Stream ~200k chars (~50k+ tokens) of distinct non-repeating lines.
-        for (let i = 0; i < 4000; i++) {
+        // Stream ~40k chars (~10k tokens) of distinct non-repeating lines — well past the model's 2048 maxTokens.
+        for (let i = 0; i < 1000; i++) {
           if (closed || res.writableEnded || res.destroyed) break;
           const line = `unique-item-${String(i).padStart(6, "0")}-val-${(i * 2654435761) >>> 0}\n`;
           streamedChars += line.length;
@@ -632,31 +736,31 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
               choices: [{ index: 0, delta: { role: i === 0 ? "assistant" : undefined, content: line }, finish_reason: null }],
             }),
           );
-          if (i % 25 === 24) await sleep(1);
+          if (i % 10 === 9) await sleep(2);
         }
         if (!closed && !res.writableEnded && !res.destroyed) {
           res.end(
             sseChunk({
               id: "chatcmpl-huge",
               choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-              usage: { prompt_tokens: 100, completion_tokens: 99_000 },
+              usage: { prompt_tokens: 100, completion_tokens: 10_000 },
             }) + "data: [DONE]\n\n",
           );
         }
       };
 
       const agent = await camel.agents.upsert("runaway-cap-agent", {
-        model: "openrouter/deepseek/deepseek-v4.1-flash",
+        model: "openrouter/test/small-cap",
         builtins: [],
       });
-      const run = await agent.run("Trigger huge non-repeating output", { throwOnError: false });
+      const run = await agent.run("Trigger output past model maxTokens", { throwOnError: false });
 
       assert.equal(run.status, "failed", `expected failed runaway run, got: ${JSON.stringify(run)}`);
       assert.equal(errorCodeOf(run.error), "runaway_output", JSON.stringify(run.error));
       assert.equal(capturedRequests.length, 1, "runaway_output must not trigger transient provider retries");
       assert.ok(
-        streamedChars < 190_000,
-        `expected upstream stream abort at per-turn cap (streamedChars=${streamedChars})`,
+        streamedChars < 25_000,
+        `expected upstream stream abort near model maxTokens=2048 (streamedChars=${streamedChars})`,
       );
     } finally {
       await camel.close();

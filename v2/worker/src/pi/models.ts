@@ -1302,11 +1302,7 @@ export function wrapStreamsWithOverrides(
             else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
           }
           const runawayGuard = new RunawayOutputGuard({
-            maxOutputTokens: maxTurnOutputTokens(
-              attemptModel.maxTokens,
-              (attemptOptions as SimpleStreamOptions | undefined)?.reasoning,
-              attemptOptions?.maxTokens,
-            ),
+            maxOutputTokens: maxTurnOutputTokens(attemptModel.maxTokens, attemptOptions?.maxTokens),
           });
           const observedOptions = {
             ...(attemptOptions ?? {}),

@@ -3,12 +3,15 @@ import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
 /**
  * Provider-agnostic mid-stream runaway output guard.
  *
- * Prevents a single model turn from burning tens of thousands of tokens (e.g. a ~99k-token loop when a reasoning model
- * stalls or repeats itself) by monitoring streamed deltas across text, thinking, and tool call channels:
- * 1. Repeated-output loop detection: aborts immediately when a channel emits a contiguous exact periodic repetition
- *    (period 1..1024 chars, >= 6 consecutive repeats, >= 3,072 chars total).
- * 2. Per-turn output token ceiling: aborts if estimated or reported output tokens exceed the turn's cap (32,768 tokens
- *    by default for off/minimal/low/medium thinking; 65,536 for high; 131,072 for xhigh/max, or an explicit caller cap).
+ * Prevents degenerate generation loops from burning tens of thousands of tokens in a single turn by monitoring
+ * streamed deltas:
+ * 1. Repeated-output loop detection on `text_delta` and `thinking_delta`: aborts immediately when a text or thinking
+ *    channel emits a contiguous exact periodic repetition (period 1..1024 chars, >= 6 consecutive repeats,
+ *    >= 3,072 chars total). Intentionally skipped for `toolcall_delta` so legitimate tool calls writing repeated lines,
+ *    CSV tables, fixtures, or padding are never falsely aborted.
+ * 2. Model/caller output token ceiling enforcement: enforces an explicit caller `maxTokens` cap (or the model's own
+ *    catalog `maxTokens`) if a provider ignores `max_tokens` and streams past it. Does not introduce any lower default
+ *    cap below the model's catalog `maxTokens`.
  *
  * Runs purely on the streaming layer so normal golden request bodies remain unchanged while misbehaving upstream
  * streams are closed immediately to stop token generation and billing.
@@ -16,10 +19,6 @@ import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
 
 export const RUNAWAY_OUTPUT_ERROR_CODE = "runaway_output";
 export const RUNAWAY_OUTPUT_ERROR_PREFIX = "runaway_output:";
-
-export const DEFAULT_MAX_TURN_OUTPUT_TOKENS = 32_768;
-export const HIGH_THINKING_MAX_TURN_OUTPUT_TOKENS = 65_536;
-export const LONG_THINKING_MAX_TURN_OUTPUT_TOKENS = 131_072;
 
 export const REPEAT_WINDOW_CHARS = 8_192;
 export const REPEAT_MIN_SPAN_CHARS = 3_072;
@@ -30,6 +29,7 @@ export const REPEAT_CHECK_INTERVAL_CHARS = 512;
 const CHARS_PER_TOKEN_ESTIMATE = 4;
 
 export type RunawayChannel = "text" | "thinking" | "toolcall";
+type RepetitionChannel = "text" | "thinking";
 
 export interface RepetitionMatch {
   period: number;
@@ -42,7 +42,7 @@ export interface RunawayTrip {
   channel: RunawayChannel;
   message: string;
   estimatedOutputTokens: number;
-  maxOutputTokens: number;
+  maxOutputTokens?: number;
   repetition?: RepetitionMatch;
 }
 
@@ -61,25 +61,21 @@ export function runawayOutputError(raw: string): { code: typeof RUNAWAY_OUTPUT_E
   };
 }
 
-/** Per-turn output token ceiling for the stream guard, respecting explicit caller caps and high-effort thinking. */
+/**
+ * Output token ceiling for the stream guard: explicit caller `maxTokens` when set, otherwise the model's own catalog
+ * `maxTokens`, or `undefined` when neither is known. Never invents a lower cap below the model's catalog limit.
+ */
 export function maxTurnOutputTokens(
   modelMaxTokens: number | undefined,
-  reasoning: string | undefined,
   explicitMaxTokens?: number,
-): number {
+): number | undefined {
   if (typeof explicitMaxTokens === "number" && Number.isFinite(explicitMaxTokens) && explicitMaxTokens > 0) {
     return Math.ceil(explicitMaxTokens);
   }
-  const thinkingCap =
-    reasoning === "xhigh" || reasoning === "max"
-      ? LONG_THINKING_MAX_TURN_OUTPUT_TOKENS
-      : reasoning === "high"
-        ? HIGH_THINKING_MAX_TURN_OUTPUT_TOKENS
-        : DEFAULT_MAX_TURN_OUTPUT_TOKENS;
   if (typeof modelMaxTokens === "number" && Number.isFinite(modelMaxTokens) && modelMaxTokens > 0) {
-    return Math.min(Math.ceil(modelMaxTokens), thinkingCap);
+    return Math.ceil(modelMaxTokens);
   }
-  return thinkingCap;
+  return undefined;
 }
 
 /**
@@ -134,16 +130,17 @@ interface ChannelState {
 }
 
 export class RunawayOutputGuard {
-  readonly maxOutputTokens: number;
-  private readonly channels: Record<RunawayChannel, ChannelState> = {
+  readonly maxOutputTokens: number | undefined;
+  private readonly channels: Record<RepetitionChannel, ChannelState> = {
     text: { tail: "", charsSinceCheck: 0 },
     thinking: { tail: "", charsSinceCheck: 0 },
-    toolcall: { tail: "", charsSinceCheck: 0 },
   };
   private totalChars = 0;
 
-  constructor(options: { maxOutputTokens: number }) {
-    this.maxOutputTokens = Math.max(1, Math.ceil(options.maxOutputTokens));
+  constructor(options?: { maxOutputTokens?: number }) {
+    const cap = options?.maxOutputTokens;
+    this.maxOutputTokens =
+      typeof cap === "number" && Number.isFinite(cap) && cap > 0 ? Math.ceil(cap) : undefined;
   }
 
   get estimatedOutputTokens(): number {
@@ -167,39 +164,46 @@ export class RunawayOutputGuard {
     if (!channel || delta.length === 0) return null;
 
     this.totalChars += delta.length;
-    const state = this.channels[channel];
-    const combined = state.tail.length + delta.length;
-    state.tail =
-      combined > REPEAT_WINDOW_CHARS
-        ? (state.tail + delta).slice(combined - REPEAT_WINDOW_CHARS)
-        : state.tail + delta;
-    state.charsSinceCheck += delta.length;
 
-    if (state.charsSinceCheck >= REPEAT_CHECK_INTERVAL_CHARS && state.tail.length >= REPEAT_MIN_SPAN_CHARS) {
-      state.charsSinceCheck = 0;
-      const match = detectRepetitionLoop(state.tail);
-      if (match) {
-        return {
-          kind: "repetition_loop",
-          channel,
-          estimatedOutputTokens: this.estimatedOutputTokens,
-          maxOutputTokens: this.maxOutputTokens,
-          repetition: match,
-          // Avoid retryable-error substrings such as "terminated" or "timeout" so pi-durable fails cleanly once.
-          message: `${RUNAWAY_OUTPUT_ERROR_PREFIX} stopped model stream after detecting a repeated output loop (${match.cycles} consecutive repeats of a ${match.period}-char pattern across ${match.spanChars} chars in ${channel})`,
-        };
+    // Only check for repetition loops on text and thinking deltas; tool-call arguments legitimately carry
+    // large repeated fixtures (CSVs, repeated lines, test padding).
+    if (channel === "text" || channel === "thinking") {
+      const state = this.channels[channel];
+      const combined = state.tail.length + delta.length;
+      state.tail =
+        combined > REPEAT_WINDOW_CHARS
+          ? (state.tail + delta).slice(combined - REPEAT_WINDOW_CHARS)
+          : state.tail + delta;
+      state.charsSinceCheck += delta.length;
+
+      if (state.charsSinceCheck >= REPEAT_CHECK_INTERVAL_CHARS && state.tail.length >= REPEAT_MIN_SPAN_CHARS) {
+        state.charsSinceCheck = 0;
+        const match = detectRepetitionLoop(state.tail);
+        if (match) {
+          return {
+            kind: "repetition_loop",
+            channel,
+            estimatedOutputTokens: this.estimatedOutputTokens,
+            ...(this.maxOutputTokens !== undefined ? { maxOutputTokens: this.maxOutputTokens } : {}),
+            repetition: match,
+            // Avoid retryable-error substrings such as "terminated" or "timeout" so pi-durable fails cleanly once.
+            message: `${RUNAWAY_OUTPUT_ERROR_PREFIX} stopped model stream after detecting a repeated output loop (${match.cycles} consecutive repeats of a ${match.period}-char pattern across ${match.spanChars} chars in ${channel})`,
+          };
+        }
       }
     }
 
-    const estTokens = this.estimatedOutputTokens;
-    if (estTokens > this.maxOutputTokens) {
-      return {
-        kind: "max_turn_output_tokens",
-        channel,
-        estimatedOutputTokens: estTokens,
-        maxOutputTokens: this.maxOutputTokens,
-        message: `${RUNAWAY_OUTPUT_ERROR_PREFIX} stopped model stream at per-turn output limit (${estTokens} tokens > ${this.maxOutputTokens} token cap)`,
-      };
+    if (this.maxOutputTokens !== undefined) {
+      const estTokens = this.estimatedOutputTokens;
+      if (estTokens > this.maxOutputTokens) {
+        return {
+          kind: "max_turn_output_tokens",
+          channel,
+          estimatedOutputTokens: estTokens,
+          maxOutputTokens: this.maxOutputTokens,
+          message: `${RUNAWAY_OUTPUT_ERROR_PREFIX} stopped model stream at per-turn output limit (${estTokens} tokens > ${this.maxOutputTokens} token cap)`,
+        };
+      }
     }
 
     return null;
