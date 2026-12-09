@@ -601,6 +601,7 @@ export function renderWranglerConfigs(input: RenderConfigsInput): RenderedConfig
   const ingressVars: Record<string, unknown> = { ...((ingress.cfg.vars ?? {}) as Record<string, unknown>) };
   ingressVars.PUBLIC_HOSTNAMES = host;
   ingressVars.INGRESS_DOCS_REDIRECT_URL = "/SKILL.md";
+  ingressVars.OPS_ADMIN_KEY_DOOR = "on";
   ingress.cfg.vars = ingressVars;
   if (Array.isArray(ingress.cfg.services)) {
     ingress.cfg.services = (ingress.cfg.services as Array<Record<string, unknown>>).map((s) => {

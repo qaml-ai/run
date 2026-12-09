@@ -153,6 +153,7 @@ describe("byo-deploy config rendering", () => {
 
       const ingVars = rendered.ingress.vars as Record<string, string>;
       assert.equal(ingVars.PUBLIC_HOSTNAMES, host);
+      assert.equal(ingVars.OPS_ADMIN_KEY_DOOR, "on");
 
       // Service & DO script_name bindings match renamed Workers
       assert.deepEqual(rendered.ingress.services, [

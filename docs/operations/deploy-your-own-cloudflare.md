@@ -43,8 +43,9 @@ npm run byo:deploy -- \
 Only the ingress Worker is public (`<instance>-ingress.<subdomain>.workers.dev`, `workers_dev: true`); the API Worker
 and helper Workers stay private (`workers_dev: false`, no routes) and receive traffic through the ingress `V2` service
 binding. Any unlisted `*.workers.dev` hostname is refused with `403 host_not_allowed`. Because the ingress strips
-`X-Admin-Key` on `/v2/*`, admin calls in `workers.dev` mode (without Cloudflare Access configured) go to `/ops/v2/*`
-(for example `POST /ops/v2/tenants` and `POST /ops/v2/billing/credits`).
+`X-Admin-Key` on `/v2/*`, the installer enables `OPS_ADMIN_KEY_DOOR=on` on the rendered ingress config so admin calls
+without Cloudflare Access go to `/ops/v2/*` (for example `POST /ops/v2/tenants` and `POST /ops/v2/billing/credits`).
+Once Cloudflare Access (`AGENT_ADMIN_ACCESS_TEAM` / `AGENT_ADMIN_ACCESS_AUD`) is configured, Access always wins.
 
 **Option 2 — custom domain on a Cloudflare zone:**
 
@@ -603,14 +604,15 @@ Ingress settings. Password sign-in needs only `ADMIN_SECRET` and `CONSOLE_SESSIO
 | `AGENT_OPENAI_APPS_CHALLENGE` | var | camelAI's OpenAI Apps domain verification. Leave it unset |
 | `INGRESS_ROOT_REDIRECT_URL` | var | Optional redirect target for `GET /` on the ingress (absolute `http(s)` URL or root-relative path; defaults to `/console/` when `ASSETS` is bound, else `https://camelai.com/run`) |
 | `INGRESS_DOCS_REDIRECT_URL` | var | Optional redirect target for `GET /docs` and `/docs/*` (and the `docs` field in 404 JSON; defaults to `https://camelai.com/docs/camelrun/overview`) |
+| `OPS_ADMIN_KEY_DOOR` | var | Explicit self-host opt-in (`on`, default `off`): allows `X-Admin-Key` on `/ops/v2/*` (without `X-Internal-Ops-Door`) only when Cloudflare Access is unset. Ignored whenever `AGENT_ADMIN_ACCESS_TEAM` or `AGENT_ADMIN_ACCESS_AUD` is configured. Never set in production |
 
 `/ops` also accepts `X-Admin-Key`. `/ops/v2/<path>` forwards to the API Worker's `/v2/admin/*`, `/v2/tenants`,
-`/v2/billing/credits` and `/v2/health/deep` with the ingress's admin key. When Cloudflare Access is configured
-(`AGENT_ADMIN_ACCESS_TEAM` or `AGENT_ADMIN_ACCESS_AUD`), `/ops/v2/*` accepts only a Cloudflare Access JWT for
-the ops application, for example a service token's (`CF-Access-Client-Id`/`CF-Access-Client-Secret`), and sets
-`X-Internal-Ops-Door: access`. On a self-hosted deployment with no Cloudflare Access configured (such as `workers.dev`
-mode, where the API Worker has no public route), `/ops/v2/*` accepts `X-Admin-Key` matching `ADMIN_SECRET` without
-setting `X-Internal-Ops-Door`. The Access application must cover `/ops/v2/*`.
+`/v2/billing/credits` and `/v2/health/deep` with the ingress's admin key. By default—and always when Cloudflare Access
+is configured (`AGENT_ADMIN_ACCESS_TEAM` or `AGENT_ADMIN_ACCESS_AUD`)—`/ops/v2/*` accepts only a Cloudflare Access JWT
+for the ops application, for example a service token's (`CF-Access-Client-Id`/`CF-Access-Client-Secret`), and sets
+`X-Internal-Ops-Door: access`. On a self-hosted deployment with no Cloudflare Access configured and explicit opt-in
+`OPS_ADMIN_KEY_DOOR=on` (set by the `byo:deploy` installer), `/ops/v2/*` accepts `X-Admin-Key` matching `ADMIN_SECRET`
+without setting `X-Internal-Ops-Door`. The Access application must cover `/ops/v2/*`.
 
 API Worker settings for console sign-in. The console's Google and GitHub sign-in hands back the account's console API
 key, so the API Worker reads the identity from the provider's proof rather than from what the ingress says:

@@ -2691,6 +2691,18 @@
       "default": "https://camelai.com/docs/camelrun/overview",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
       "note": "Override where GET /docs (and /docs/*) on the ingress redirects, and the docs link in 404 responses"
+    },
+    {
+      "name": "OPS_ADMIN_KEY_DOOR",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "ops",
+      "default": "off",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Self-host opt-in (on): allow X-Admin-Key on /ops/v2/* (without X-Internal-Ops-Door) only when Cloudflare Access is unconfigured; ignored if Access is set; never set in production"
     }
   ]
 }

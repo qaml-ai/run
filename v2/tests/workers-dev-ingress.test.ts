@@ -197,7 +197,7 @@ describe("workers.dev ingress mode", () => {
     assert.equal(badDocs.headers.get("location"), "https://camelai.com/docs/camelrun/overview");
   });
 
-  it("allows X-Admin-Key on /ops/v2/* only when Cloudflare Access is unconfigured (without access door header)", async () => {
+  it("gates X-Admin-Key on /ops/v2/* behind explicit OPS_ADMIN_KEY_DOOR=on (fail-closed, Access always wins)", async () => {
     const seen: Array<{ path: string; admin: string | null; viewer: string | null; door: string | null }> = [];
     const baseEnv = {
       PUBLIC_HOSTNAMES: WORKERS_DEV_HOST,
@@ -214,46 +214,47 @@ describe("workers.dev ingress mode", () => {
         },
       },
     };
+    const postTenants = (env: Record<string, unknown>, adminKey?: string) =>
+      worker.fetch(
+        new Request(`https://${WORKERS_DEV_HOST}/ops/v2/tenants`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(adminKey !== undefined ? { "X-Admin-Key": adminKey } : {}),
+          },
+          body: JSON.stringify({ name: "operator", kind: "operator", initialCreditsUsd: 25 }),
+        }),
+        env as never,
+      );
 
-    // Missing or wrong key -> 401
-    assert.equal(
-      (await worker.fetch(new Request(`https://${WORKERS_DEV_HOST}/ops/v2/tenants`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: "operator" }),
-      }), baseEnv)).status,
-      401,
-    );
-    assert.equal(
-      (await worker.fetch(new Request(`https://${WORKERS_DEV_HOST}/ops/v2/tenants`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Admin-Key": "wrong" },
-        body: JSON.stringify({ name: "operator" }),
-      }), baseEnv)).status,
-      401,
-    );
+    // No Access + no opt-in (fail-closed even with valid X-Admin-Key) -> 401 cloudflare_access_required
+    for (const noOptIn of [baseEnv, { ...baseEnv, OPS_ADMIN_KEY_DOOR: "off" }, { ...baseEnv, OPS_ADMIN_KEY_DOOR: "" }]) {
+      const res = await postTenants(noOptIn, ADMIN_SECRET);
+      assert.equal(res.status, 401);
+      assert.deepEqual(await res.json(), { error: "cloudflare_access_required" });
+    }
+    assert.equal(seen.length, 0);
 
-    // Valid X-Admin-Key without Access configured -> forwarded without X-Internal-Ops-Door
-    const ok = await worker.fetch(new Request(`https://${WORKERS_DEV_HOST}/ops/v2/tenants`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Admin-Key": ADMIN_SECRET },
-      body: JSON.stringify({ name: "operator", kind: "operator", initialCreditsUsd: 25 }),
-    }), baseEnv);
+    // Explicit opt-in (OPS_ADMIN_KEY_DOOR=on) + missing or wrong key -> 401
+    const optInEnv = { ...baseEnv, OPS_ADMIN_KEY_DOOR: "on" };
+    assert.equal((await postTenants(optInEnv)).status, 401);
+    assert.equal((await postTenants(optInEnv, "wrong")).status, 401);
+    assert.equal(seen.length, 0);
+
+    // Explicit opt-in + right key (no Access configured) -> forwarded without X-Internal-Ops-Door
+    const ok = await postTenants(optInEnv, ADMIN_SECRET);
     assert.equal(ok.status, 201);
     assert.deepEqual(seen, [{ path: "/v2/tenants", admin: ADMIN_SECRET, viewer: "admin", door: null }]);
 
-    // Once Cloudflare Access is configured, X-Admin-Key is refused on /ops/v2/*
+    // With Cloudflare Access configured, Access always wins even if OPS_ADMIN_KEY_DOOR=on
     const accessEnv = {
-      ...baseEnv,
+      ...optInEnv,
       AGENT_ADMIN_ACCESS_TEAM: "https://team.cloudflareaccess.com",
       AGENT_ADMIN_ACCESS_AUD: "aud-tag",
     };
-    const refused = await worker.fetch(new Request(`https://${WORKERS_DEV_HOST}/ops/v2/tenants`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Admin-Key": ADMIN_SECRET },
-      body: JSON.stringify({ name: "operator" }),
-    }), accessEnv);
+    const refused = await postTenants(accessEnv, ADMIN_SECRET);
     assert.equal(refused.status, 401);
+    assert.deepEqual(await refused.json(), { error: "cloudflare_access_required" });
     assert.equal(seen.length, 1);
   });
 });
