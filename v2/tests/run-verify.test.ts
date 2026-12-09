@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { boundOutput, normalizeRunVerify, verifyDeadlineMs, VERIFY_BOOT_GRACE_MS, VERIFY_DEADLINE_CAP_MS, withDeadline, verificationResult, verifyCwd, verifyScript, VERIFY_OUTPUT_HEAD_BYTES, VERIFY_OUTPUT_TAIL_BYTES } from "../worker/src/lib/run-verify.ts";
+import { REDACTED, redactAgentConfigFields, redactRunRecord, redactVerifySpec, restoreVerifySpec, verifyHasRedactedValue } from "../worker/src/lib/redact.ts";
+import { ApiError } from "../worker/src/types.ts";
 
 /** A run's `verify` option: validation, the script the sandbox runs, and the recorded result. */
 
@@ -88,5 +90,70 @@ describe("verify deadline", () => {
     const late = new Promise<string>((_, reject) => setTimeout(() => reject(new Error("late")), 30));
     assert.equal(await withDeadline(late, 5, () => "deadline"), "deadline");
     await new Promise((r) => setTimeout(r, 40)); // the late rejection is not unhandled
+  });
+});
+
+describe("verify.env redaction and restore", () => {
+  it("redacts verify.env values on specs, run records, and agent configs without mutating inputs", () => {
+    const spec = { command: "pytest", timeoutSeconds: 60, cwd: "/app", env: { CR_BUNDLE_KEY: "marker-bundle-1", OTHER: "marker-2" } };
+    const before = structuredClone(spec);
+    assert.deepEqual(redactVerifySpec(spec), {
+      command: "pytest",
+      timeoutSeconds: 60,
+      cwd: "/app",
+      env: { CR_BUNDLE_KEY: REDACTED, OTHER: REDACTED },
+    });
+    assert.deepEqual(spec, before);
+    assert.deepEqual(redactVerifySpec({ command: "pytest" }), { command: "pytest" });
+    assert.equal(redactVerifySpec("pytest"), "pytest");
+
+    const run = { id: "run_1", verify: spec };
+    assert.deepEqual(redactRunRecord(run).verify, {
+      command: "pytest",
+      timeoutSeconds: 60,
+      cwd: "/app",
+      env: { CR_BUNDLE_KEY: REDACTED, OTHER: REDACTED },
+    });
+
+    const agent = redactAgentConfigFields({ id: "agt_1", verify: spec, lastRun: run });
+    assert.deepEqual((agent.verify as typeof spec).env, { CR_BUNDLE_KEY: REDACTED, OTHER: REDACTED });
+    assert.deepEqual(((agent.lastRun as typeof run).verify as typeof spec).env, { CR_BUNDLE_KEY: REDACTED, OTHER: REDACTED });
+    assert.equal(verifyHasRedactedValue(agent.verify), true);
+    assert.equal(verifyHasRedactedValue(spec), false);
+  });
+
+  it("restores placeholders from sources in order, rejects unmatched ones, and guards run-level command/cwd", () => {
+    const primary = { command: "pytest", cwd: "/app", env: { A: "marker-a1", B: "marker-b1" } };
+    const fallback = { command: "pytest", cwd: "/app", env: { B: "marker-b2", C: "marker-c2" } };
+    const incoming = { command: "pytest -v", cwd: "/app", env: { A: REDACTED, B: "marker-b-new", C: REDACTED } };
+
+    assert.deepEqual(restoreVerifySpec(incoming, [primary, fallback]), {
+      command: "pytest -v",
+      cwd: "/app",
+      env: { A: "marker-a1", B: "marker-b-new", C: "marker-c2" },
+    });
+    // Legacy "***" stored in a source never supplies a credential.
+    assert.deepEqual(
+      restoreVerifySpec({ command: "pytest", env: { A: REDACTED } }, [{ command: "pytest", env: { A: REDACTED } }, primary]),
+      { command: "pytest", env: { A: "marker-a1" } },
+    );
+    assert.throws(
+      () => restoreVerifySpec({ command: "pytest", env: { MISSING: REDACTED, ALSO: REDACTED } }, [primary]),
+      (err: unknown) => err instanceof ApiError && err.status === 400 && err.code === "redacted_value_unmatched" && err.message.includes("(1 more like it)"),
+    );
+
+    // Run-level restore requires matching command and cwd.
+    assert.deepEqual(
+      restoreVerifySpec({ command: "pytest", cwd: "/app", timeoutSeconds: 30, env: { A: REDACTED } }, [primary], { requireSameCommandAndCwd: true }),
+      { command: "pytest", cwd: "/app", timeoutSeconds: 30, env: { A: "marker-a1" } },
+    );
+    assert.throws(
+      () => restoreVerifySpec({ command: "echo $A", cwd: "/app", env: { A: REDACTED } }, [primary], { requireSameCommandAndCwd: true }),
+      (err: unknown) => err instanceof ApiError && err.status === 400 && err.code === "redacted_value_unmatched" && /command or cwd/.test(err.message),
+    );
+    assert.throws(
+      () => restoreVerifySpec({ command: "pytest", cwd: "/tmp", env: { A: REDACTED } }, [primary], { requireSameCommandAndCwd: true }),
+      (err: unknown) => err instanceof ApiError && err.status === 400 && err.code === "redacted_value_unmatched" && /command or cwd/.test(err.message),
+    );
   });
 });

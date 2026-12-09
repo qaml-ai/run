@@ -142,7 +142,7 @@ describe("run verify step and Dockerfile translation (native API, local camelfsd
     assert.equal(res.status, 200, JSON.stringify(res.body).slice(0, 800));
     const run = res.body;
     assert.equal(run.status, "completed");
-    assert.deepEqual(run.verify, { command: 'test "$(cat answer.txt)" = 42 && echo "ok $MODE $(pwd)" && echo note >&2', timeoutSeconds: 60, env: { MODE: "strict" } });
+    assert.deepEqual(run.verify, { command: 'test "$(cat answer.txt)" = 42 && echo "ok $MODE $(pwd)" && echo note >&2', timeoutSeconds: 60, env: { MODE: "***" } });
     const v = run.verification;
     assert.equal(v.status, "passed", JSON.stringify(v));
     assert.equal(v.exitCode, 0);
@@ -232,5 +232,229 @@ describe("run verify step and Dockerfile translation (native API, local camelfsd
     assert.match(strict.body.error.message, /line 5 COPY/);
     assert.match(strict.body.error.message, /line 6 RUN/);
     assert.equal((await call("GET", "/v2/agents/docker")).status, 404);
+  });
+
+  it("redacts verify.env on every run, agent and event read while passing the real value to the verify step", async () => {
+    const { call, camel } = await tenant("verify-redact-run");
+    const repo = await camel.repos.create({ name: "verify-redact-repo" });
+    const put = await call("PUT", "/v2/agents/secret-verifier", { model: "mock/default", repoId: repo.repoId, builtins: ["files", "bash"] });
+    assert.equal(put.status, 201, JSON.stringify(put.body));
+
+    const marker = "cr-test-marker-bundle-unlock-9f2a";
+    const extraMarker = "cr-test-marker-extra-4c1b";
+    const cmd = `test "$CR_BUNDLE_KEY" = "${marker}" && test "$EXTRA_FLAG" = "${extraMarker}" && echo verified`;
+    const res = await call("POST", "/v2/agents/secret-verifier/runs", {
+      prompt: "Just finish",
+      verify: { command: cmd, timeoutSeconds: 60, env: { CR_BUNDLE_KEY: marker, EXTRA_FLAG: extraMarker } },
+      wait: true,
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body).slice(0, 800));
+    const run = res.body;
+    assert.equal(run.status, "completed");
+    assert.equal(run.verification.status, "passed", JSON.stringify(run.verification));
+    assert.equal(run.verification.stdout, "verified\n");
+
+    const expectedEnv = { CR_BUNDLE_KEY: "***", EXTRA_FLAG: "***" };
+    assert.deepEqual(run.verify.env, expectedEnv);
+
+    // GET run by id, GET runs list, GET agent (lastRun), and GET events must all redact verify.env.
+    const gotRun = await call("GET", `/v2/agents/secret-verifier/runs/${run.id}`);
+    assert.equal(gotRun.status, 200);
+    assert.deepEqual(gotRun.body.verify.env, expectedEnv);
+
+    const gotRuns = await call("GET", "/v2/agents/secret-verifier/runs");
+    assert.equal(gotRuns.status, 200);
+    const listed = (gotRuns.body.runs as Array<Record<string, any>>).find((r) => r.id === run.id);
+    assert.ok(listed, "run must appear in GET /runs");
+    assert.deepEqual(listed.verify.env, expectedEnv);
+
+    const gotAgent = await call("GET", "/v2/agents/secret-verifier");
+    assert.equal(gotAgent.status, 200);
+    assert.deepEqual(gotAgent.body.lastRun.verify.env, expectedEnv);
+
+    const gotEvents = await call("GET", `/v2/agents/secret-verifier/events?runId=${run.id}`);
+    assert.equal(gotEvents.status, 200);
+    // Events carry verification (including command), never verify.env.
+    for (const ev of gotEvents.body.events as Array<Record<string, any>>) {
+      assert.equal(ev.data?.env, undefined);
+      assert.equal(ev.data?.verify, undefined);
+    }
+
+    // Use a marker checked via sha256 so the marker does not appear in verify.command either, proving zero leak
+    // across the entire JSON body of POST run, GET run, GET runs, GET agent, and GET events.
+    const hiddenMarker = "cr-test-marker-zero-echo-7e8d";
+    const digestBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(hiddenMarker));
+    const expectedHash = [...new Uint8Array(digestBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const cleanCmd = `test "$(printf '%s' "$CR_BUNDLE_KEY" | sha256sum | cut -d' ' -f1)" = "${expectedHash}" && echo ok`;
+    assert.ok(!cleanCmd.includes(hiddenMarker));
+
+    const cleanPost = await call("POST", "/v2/agents/secret-verifier/runs", {
+      prompt: "Check hidden",
+      verify: { command: cleanCmd, timeoutSeconds: 60, env: { CR_BUNDLE_KEY: hiddenMarker } },
+      wait: true,
+    });
+    assert.equal(cleanPost.status, 200, JSON.stringify(cleanPost.body).slice(0, 800));
+    assert.equal(cleanPost.body.verification.status, "passed", JSON.stringify(cleanPost.body.verification));
+    assert.deepEqual(cleanPost.body.verify.env, { CR_BUNDLE_KEY: "***" });
+
+    const cleanGet = await call("GET", `/v2/agents/secret-verifier/runs/${cleanPost.body.id}`);
+    const cleanList = await call("GET", "/v2/agents/secret-verifier/runs");
+    const cleanAgent = await call("GET", "/v2/agents/secret-verifier");
+    const cleanEvents = await call("GET", `/v2/agents/secret-verifier/events?runId=${cleanPost.body.id}`);
+    for (const [label, payload] of [
+      ["POST run", cleanPost.body],
+      ["GET run", cleanGet.body],
+      ["GET runs", cleanList.body],
+      ["GET agent", cleanAgent.body],
+      ["GET events", cleanEvents.body],
+    ] as const) {
+      assert.equal(JSON.stringify(payload).includes(hiddenMarker), false, `${label} must not contain verify.env value`);
+    }
+    assert.deepEqual(cleanGet.body.verify.env, { CR_BUNDLE_KEY: "***" });
+    assert.deepEqual(cleanAgent.body.lastRun.verify.env, { CR_BUNDLE_KEY: "***" });
+  });
+
+  it("redacts agent default and definition verify.env and supports round-trip restore", async () => {
+    const { call, camel } = await tenant("verify-redact-roundtrip");
+    const repoDef = await camel.repos.create({ name: "verify-rt-def-repo" });
+    const repoAgent = await camel.repos.create({ name: "verify-rt-agent-repo" });
+    const sha256 = async (s: string) => {
+      const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+      return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    };
+
+    const defMarker = "cr-test-marker-def-11a2";
+    const defHash = await sha256(defMarker);
+    const defCmd = `test "$(printf '%s' "$DEF_KEY" | sha256sum | cut -d' ' -f1)" = "${defHash}" && echo def-ok`;
+
+    // 1. Definition PUT/GET redaction + round-trip restore + unmatched rejection.
+    const putDef = await call("PUT", "/v2/definitions/vdef", {
+      model: "mock/default",
+      builtins: ["files", "bash"],
+      verify: { command: defCmd, timeoutSeconds: 60, env: { DEF_KEY: defMarker } },
+    });
+    assert.equal(putDef.status, 200, JSON.stringify(putDef.body));
+    assert.deepEqual(putDef.body.config.verify.env, { DEF_KEY: "***" });
+    assert.equal(JSON.stringify(putDef.body).includes(defMarker), false);
+
+    const getDef = await call("GET", "/v2/definitions/vdef");
+    assert.equal(getDef.status, 200);
+    assert.deepEqual(getDef.body.config.verify.env, { DEF_KEY: "***" });
+    assert.equal(JSON.stringify(getDef.body).includes(defMarker), false);
+
+    const listDefs = await call("GET", "/v2/definitions");
+    assert.equal(listDefs.status, 200);
+    assert.equal(JSON.stringify(listDefs.body).includes(defMarker), false);
+
+    // Round-trip definition update keeping "***" preserves the saved secret.
+    const rtDef = await call("PUT", "/v2/definitions/vdef", {
+      ...getDef.body.config,
+      verify: { ...getDef.body.config.verify, timeoutSeconds: 90 },
+    });
+    assert.equal(rtDef.status, 200, JSON.stringify(rtDef.body));
+    assert.equal(rtDef.body.config.verify.timeoutSeconds, 90);
+    assert.deepEqual(rtDef.body.config.verify.env, { DEF_KEY: "***" });
+
+    // Unmatched "***" on definition is 400 and does not overwrite the saved definition.
+    const badDef = await call("PUT", "/v2/definitions/vdef", {
+      ...getDef.body.config,
+      verify: { command: defCmd, env: { DEF_KEY: "***", NO_SUCH: "***" } },
+    });
+    assert.equal(badDef.status, 400, JSON.stringify(badDef.body));
+    assert.equal(badDef.body.error.code, "redacted_value_unmatched");
+
+    // Agent inheriting definition gets the real secret when running, while GET shows "***".
+    const fromDef = await call("PUT", "/v2/agents/from-vdef", { definition: "vdef", repoId: repoDef.repoId });
+    assert.equal(fromDef.status, 201, JSON.stringify(fromDef.body));
+    const fromDefState = await call("GET", "/v2/agents/from-vdef");
+    assert.deepEqual(fromDefState.body.verify.env, { DEF_KEY: "***" });
+    assert.equal(JSON.stringify(fromDefState.body).includes(defMarker), false);
+
+    const defRun = await call("POST", "/v2/agents/from-vdef/runs", { prompt: "Check def", wait: true });
+    assert.equal(defRun.status, 200, JSON.stringify(defRun.body));
+    assert.equal(defRun.body.verification.status, "passed", JSON.stringify(defRun.body.verification));
+    assert.deepEqual(defRun.body.verify.env, { DEF_KEY: "***" });
+    assert.equal(JSON.stringify(defRun.body).includes(defMarker), false);
+
+    // 2. Agent default PUT/GET redaction + read-modify-write restore + unmatched rejection.
+    const markerA = "cr-test-marker-agent-a-33c4";
+    const markerB1 = "cr-test-marker-agent-b1-55e6";
+    const markerB2 = "cr-test-marker-agent-b2-77f8";
+    const [hashA, hashB2] = await Promise.all([sha256(markerA), sha256(markerB2)]);
+    const agentCmd1 = `test "$(printf '%s' "$KEY_A" | sha256sum | cut -d' ' -f1)" = "${hashA}" && echo a-ok`;
+    const agentCmd2 = `test "$(printf '%s' "$KEY_A" | sha256sum | cut -d' ' -f1)" = "${hashA}" && test "$(printf '%s' "$KEY_B" | sha256sum | cut -d' ' -f1)" = "${hashB2}" && echo ab-ok`;
+
+    const putAgent = await call("PUT", "/v2/agents/rt-agent", {
+      model: "mock/default",
+      repoId: repoAgent.repoId,
+      builtins: ["files", "bash"],
+      verify: { command: agentCmd1, timeoutSeconds: 60, env: { KEY_A: markerA, KEY_B: markerB1 } },
+    });
+    assert.equal(putAgent.status, 201, JSON.stringify(putAgent.body));
+    const gotAgent1 = await call("GET", "/v2/agents/rt-agent");
+    assert.deepEqual(gotAgent1.body.verify.env, { KEY_A: "***", KEY_B: "***" });
+    assert.equal(JSON.stringify(gotAgent1.body).includes(markerA), false);
+    assert.equal(JSON.stringify(gotAgent1.body).includes(markerB1), false);
+
+    // Read-modify-write: keep KEY_A as "***", update command, timeoutSeconds, and KEY_B.
+    const updateAgent = await call("PUT", "/v2/agents/rt-agent", {
+      verify: { command: agentCmd2, timeoutSeconds: 120, env: { KEY_A: "***", KEY_B: markerB2 } },
+    });
+    assert.equal(updateAgent.status, 200, JSON.stringify(updateAgent.body));
+    const gotAgent2 = await call("GET", "/v2/agents/rt-agent");
+    assert.equal(gotAgent2.body.verify.timeoutSeconds, 120);
+    assert.deepEqual(gotAgent2.body.verify.env, { KEY_A: "***", KEY_B: "***" });
+
+    // Unmatched "***" on existing agent returns 400 and keeps previous saved verify intact.
+    const badUpdate = await call("PUT", "/v2/agents/rt-agent", {
+      verify: { command: agentCmd2, env: { KEY_A: "***", UNKNOWN_KEY: "***" } },
+    });
+    assert.equal(badUpdate.status, 400, JSON.stringify(badUpdate.body));
+    assert.equal(badUpdate.body.error.code, "redacted_value_unmatched");
+
+    // Brand-new agent with unmatched "***" returns 400 and saves nothing.
+    const badNew = await call("PUT", "/v2/agents/rt-never-created", {
+      model: "mock/default",
+      verify: { command: "true", env: { NO_SAVED: "***" } },
+    });
+    assert.equal(badNew.status, 400, JSON.stringify(badNew.body));
+    assert.equal(badNew.body.error.code, "redacted_value_unmatched");
+    assert.equal((await call("GET", "/v2/agents/rt-never-created")).status, 404);
+
+    // Run using agent default proves KEY_A (restored) and KEY_B (updated) both have their real values.
+    const rtRun = await call("POST", "/v2/agents/rt-agent/runs", { prompt: "Run default", wait: true });
+    assert.equal(rtRun.status, 200, JSON.stringify(rtRun.body));
+    assert.equal(rtRun.body.verification.status, "passed", JSON.stringify(rtRun.body.verification));
+    assert.equal(rtRun.body.verification.stdout, "ab-ok\n");
+    assert.deepEqual(rtRun.body.verify.env, { KEY_A: "***", KEY_B: "***" });
+    assert.equal(JSON.stringify(rtRun.body).includes(markerA), false);
+    assert.equal(JSON.stringify(rtRun.body).includes(markerB2), false);
+
+    // 3. Run-level verify with "***" restores from agent default only when command and cwd match.
+    const sameCmdRun = await call("POST", "/v2/agents/rt-agent/runs", {
+      prompt: "Same cmd shorter timeout",
+      verify: { ...gotAgent2.body.verify, timeoutSeconds: 45 },
+      wait: true,
+    });
+    assert.equal(sameCmdRun.status, 200, JSON.stringify(sameCmdRun.body));
+    assert.equal(sameCmdRun.body.verification.status, "passed", JSON.stringify(sameCmdRun.body.verification));
+    assert.equal(sameCmdRun.body.verify.timeoutSeconds, 45);
+    assert.deepEqual(sameCmdRun.body.verify.env, { KEY_A: "***", KEY_B: "***" });
+
+    const diffCmdRun = await call("POST", "/v2/agents/rt-agent/runs", {
+      prompt: "Changed cmd",
+      verify: { command: "echo $KEY_A", env: { KEY_A: "***" } },
+      wait: false,
+    });
+    assert.equal(diffCmdRun.status, 400, JSON.stringify(diffCmdRun.body));
+    assert.equal(diffCmdRun.body.error.code, "redacted_value_unmatched");
+
+    const diffCwdRun = await call("POST", "/v2/agents/rt-agent/runs", {
+      prompt: "Changed cwd",
+      verify: { command: agentCmd2, cwd: "/tmp", env: { KEY_A: "***", KEY_B: "***" } },
+      wait: false,
+    });
+    assert.equal(diffCwdRun.status, 400, JSON.stringify(diffCwdRun.body));
+    assert.equal(diffCwdRun.body.error.code, "redacted_value_unmatched");
   });
 });

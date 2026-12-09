@@ -287,6 +287,10 @@ export interface RunVerifySpec {
   command: string;
   /** 1 to 1170 (default 600). */
   timeoutSeconds?: number;
+  /**
+   * Environment variables for the command. API reads return each key with `"***"`; sending `"***"` back on agent or
+   * definition updates (or a run with the same `command` and `cwd` as the agent default) keeps the saved value.
+   */
   env?: Record<string, string>;
   cwd?: string;
 }
