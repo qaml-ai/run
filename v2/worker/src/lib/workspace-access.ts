@@ -31,6 +31,14 @@ export interface WorkspaceAccess {
    * dedicated container can link it: anywhere else the mount is refused (`memory_dir_unsupported`).
    */
   memoryDir?: boolean;
+  /**
+   * Root users (opt-in, prototype): commands run as root of the VM's own user namespace, with uids and gids 0-65535
+   * (`useradd`, `su`, `chown` to any of them, services that drop privileges), in a root filesystem of their own whose
+   * changes outside `/workspace` last as long as the VM. Not a restriction; part of the VM's policy so a VM booted
+   * without it is never reused for an agent that needs it, and the reverse. Needs the Cloudflare Containers backend.
+   * Threat model: v2/docs/CAMELFS_SECURITY.md, "Root users".
+   */
+  rootUsers?: boolean;
 }
 
 export const MAX_READ_ONLY_PATHS = 16;
@@ -39,10 +47,10 @@ export const MAX_READ_ONLY_PATHS = 16;
 export function normalizeWorkspaceAccess(raw: unknown): WorkspaceAccess {
   if (raw === undefined || raw === null) return {};
   if (typeof raw !== "object" || Array.isArray(raw)) {
-    throw new ApiError(400, "invalid_request", "workspace: expected an object { readOnly?, readOnlyPaths?, sessionDir?, memoryDir? }");
+    throw new ApiError(400, "invalid_request", "workspace: expected an object { readOnly?, readOnlyPaths?, sessionDir?, memoryDir?, rootUsers? }");
   }
-  const input = raw as { readOnly?: unknown; readOnlyPaths?: unknown; sessionDir?: unknown; memoryDir?: unknown };
-  for (const k of ["sessionDir", "memoryDir"] as const) {
+  const input = raw as { readOnly?: unknown; readOnlyPaths?: unknown; sessionDir?: unknown; memoryDir?: unknown; rootUsers?: unknown };
+  for (const k of ["sessionDir", "memoryDir", "rootUsers"] as const) {
     if (input[k] !== undefined && input[k] !== null && typeof input[k] !== "boolean") {
       throw new ApiError(400, "invalid_request", `workspace.${k}: expected a boolean`);
     }
@@ -50,12 +58,13 @@ export function normalizeWorkspaceAccess(raw: unknown): WorkspaceAccess {
   return withLinks(normalizeRestriction(input), input as WorkspaceAccess);
 }
 
-/** `restriction` plus the session and memory directory flags of `from` (only when true). */
+/** `restriction` plus the session and memory directory and root users flags of `from` (only when true). */
 function withLinks(restriction: WorkspaceAccess, from: WorkspaceAccess | undefined): WorkspaceAccess {
   return {
     ...restriction,
     ...(from?.sessionDir === true ? { sessionDir: true } : {}),
     ...(from?.memoryDir === true ? { memoryDir: true } : {}),
+    ...(from?.rootUsers === true ? { rootUsers: true } : {}),
   };
 }
 
@@ -101,27 +110,32 @@ export function isRestricted(access: WorkspaceAccess | undefined): boolean {
  * and kept.
  */
 export function hasWorkspacePolicy(access: WorkspaceAccess | undefined): boolean {
-  return isRestricted(access) || access?.sessionDir === true || access?.memoryDir === true;
+  return isRestricted(access) || access?.sessionDir === true || access?.memoryDir === true || access?.rootUsers === true;
 }
 
 /**
  * Stable identity of a policy: a VM booted under one key is never reused under another. "" = writable, plain.
- * `sd;` (session directory) then `md;` (memory directory) prefix the restriction.
+ * `ru;` (root users), then `sd;` (session directory), then `md;` (memory directory) prefix the restriction.
  */
 export function workspaceAccessKey(access: WorkspaceAccess | undefined): string {
   const base = access?.readOnly ? "ro" : access?.readOnlyPaths?.length ? `rop:${access.readOnlyPaths.join("\n")}` : "";
-  return `${access?.sessionDir ? "sd;" : ""}${access?.memoryDir ? "md;" : ""}${base}`;
+  return `${access?.rootUsers ? "ru;" : ""}${access?.sessionDir ? "sd;" : ""}${access?.memoryDir ? "md;" : ""}${base}`;
 }
 
 export function accessFromKey(key: string | null | undefined): WorkspaceAccess {
   let base = key ?? "";
+  const rootUsers = base.startsWith("ru;");
+  if (rootUsers) base = base.slice(3);
   const sessionDir = base.startsWith("sd;");
   if (sessionDir) base = base.slice(3);
   const memoryDir = base.startsWith("md;");
   if (memoryDir) base = base.slice(3);
+  // Fail closed: a key from newer code (a flag prefix this code does not know, e.g. after a rollback) is read-only,
+  // never writable. The lineage DO's write check reads stored keys with this.
+  if (/^[a-z]{2};/.test(base)) return { readOnly: true };
   const out: WorkspaceAccess =
     base === "ro" ? { readOnly: true } : base.startsWith("rop:") ? { readOnlyPaths: base.slice(4).split("\n").filter(Boolean) } : {};
-  return withLinks(out, { sessionDir, memoryDir });
+  return withLinks(out, { sessionDir, memoryDir, rootUsers });
 }
 
 /** Same canonical form as normalizeRelPath (camelfs/objects.ts), so a check cannot be dodged by spelling. */
@@ -198,4 +212,31 @@ export function deniedWritePath(
     if (deniesWrite(access, m.to)) return m.to;
   }
   return null;
+}
+
+/** What the root users gate reads (`CAMELFS_ROOT_USERS`, `CAMELFS_ROOT_USERS_TENANTS`). */
+export interface RootUsersGateEnv {
+  CAMELFS_ROOT_USERS?: string;
+  CAMELFS_ROOT_USERS_TENANTS?: string;
+}
+
+/**
+ * Root users is a prototype behind a gate: the deployment must set `CAMELFS_ROOT_USERS=on` and list the tenant in
+ * `CAMELFS_ROOT_USERS_TENANTS` (comma-separated tenant ids; no wildcard). Anything else is
+ * `403 workspace_root_users_not_enabled`. Checked when an agent is configured (when the tenant is known) and again by
+ * the lineage DO before every VM boot, which every path goes through.
+ */
+export function rootUsersEnabled(env: RootUsersGateEnv, tenantId: string): boolean {
+  if ((env.CAMELFS_ROOT_USERS ?? "off").trim() !== "on") return false;
+  const allowed = (env.CAMELFS_ROOT_USERS_TENANTS ?? "").split(",").map((t) => t.trim()).filter(Boolean);
+  return tenantId !== "" && allowed.includes(tenantId);
+}
+
+export function assertRootUsersAllowed(env: RootUsersGateEnv, tenantId: string, access: WorkspaceAccess | null | undefined): void {
+  if (access?.rootUsers !== true || rootUsersEnabled(env, tenantId)) return;
+  throw new ApiError(
+    403,
+    "workspace_root_users_not_enabled",
+    "workspace.rootUsers is a prototype that is not enabled for this account (CAMELFS_ROOT_USERS, CAMELFS_ROOT_USERS_TENANTS)",
+  );
 }

@@ -728,6 +728,30 @@
       "note": "on: a workspace VM fetches its committed files in the background after it boots (batched, up to 2 GiB and 10 minutes), so files from an earlier VM read fast. off: each file is fetched when it is first read"
     },
     {
+      "name": "CAMELFS_ROOT_USERS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "off",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "on: agents of the tenants in CAMELFS_ROOT_USERS_TENANTS may set workspace.rootUsers (prototype: root of a user namespace with uids 0-65535). Unset or off: workspace.rootUsers is 403 workspace_root_users_not_enabled"
+    },
+    {
+      "name": "CAMELFS_ROOT_USERS_TENANTS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Comma-separated tenant ids allowed workspace.rootUsers when CAMELFS_ROOT_USERS is on. No wildcard"
+    },
+    {
       "name": "CAMELFS_URL",
       "kind": "var",
       "workers": [

@@ -32,7 +32,9 @@
     "STRIPE_MODE": "live",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-2",
-    "CAMELFS_VM_SIZES": "on"
+    "CAMELFS_VM_SIZES": "on",
+    "CAMELFS_ROOT_USERS": "on",
+    "CAMELFS_ROOT_USERS_TENANTS": "tnt_85454e09bf96e81e"
   },
   "analytics_engine_datasets": [{ "binding": "ANALYTICS", "dataset": "camelrun_runs_prod" }],
   "r2_buckets": [{ "binding": "CAMELFS_BUCKET", "bucket_name": "camelrun-v2-prod-camelfs" }],

@@ -204,6 +204,10 @@ export interface Env {
    * its files then come back only as they are read. Unset or `on`: it prefetches.
    */
   CAMELFS_PREFETCH?: string;
+  /** `on` enables workspace.rootUsers (prototype) for the tenants in CAMELFS_ROOT_USERS_TENANTS. Unset or `off`: refused. */
+  CAMELFS_ROOT_USERS?: string;
+  /** Comma-separated tenant ids allowed workspace.rootUsers when CAMELFS_ROOT_USERS is `on`. */
+  CAMELFS_ROOT_USERS_TENANTS?: string;
   /** Test-only overrides of the lineage DO storage maintenance budgets (bytes). */
   CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES?: string;
   /** Tests only: checkpoint batches one invocation commits (CHECKPOINT_MAX_BATCHES_PER_CALL). */
@@ -628,7 +632,7 @@ export interface AgentUpsertInput {
   browser?: BrowserConfig | null;
   /** `{ provider?, fallback? }` for web_search; `null` clears it. */
   search?: SearchConfig | null;
-  /** `{ readOnly?: boolean, readOnlyPaths?: string[], sessionDir?: boolean, memoryDir?: boolean }`; `null` makes the workspace writable again. */
+  /** `{ readOnly?: boolean, readOnlyPaths?: string[], sessionDir?: boolean, memoryDir?: boolean, rootUsers?: boolean }`; `null` makes the workspace writable again. */
   workspace?: WorkspaceAccess | null;
   /**
    * `{ packages?, setup?, env?, files?, instanceType?, idleTimeoutSeconds?, prewarm? }`: the environment, the VM's

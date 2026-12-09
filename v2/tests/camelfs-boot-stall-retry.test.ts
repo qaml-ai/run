@@ -42,7 +42,7 @@ const never = () => new Promise<never>(() => {});
 /** A configurable container DO mock for readiness probe, protocol, port, and CA install tests. */
 function makeReadinessContainerDo(opts?: {
   exec?: (() => Promise<{ exitCode: Promise<number> }>) | null;
-  fetch?: () => Promise<Response>;
+  fetch?: (url: string, init?: RequestInit) => Promise<Response>;
 }) {
   const vmId = encodeVmId("lin_stalled_exec");
   const id = { name: vmId, toString: () => "container-id", equals: (other: unknown) => other === id };
@@ -90,11 +90,53 @@ function makeReadinessContainerDo(opts?: {
   const env = { CAMELFS_CONTAINER_DO: { idFromName: (name: string) => (name === vmId ? id : {}) } };
   const dobj = new CamelfsContainerDO(ctx as never, env as never);
   Object.assign(dobj as unknown as Record<string, number>, { readyTimeoutMs: 200, readyWaitSlackMs: 100 });
-  return { dobj, vmId, destroyed: () => destroyed, execCalls: () => execCalls };
+  return { dobj, vmId, destroyed: () => destroyed, execCalls: () => execCalls, data };
 }
 
 const ok = <T>(value: T): PromiseSettledResult<T> => ({ status: "fulfilled", value });
 const no = (reason: unknown): PromiseSettledResult<never> => ({ status: "rejected", reason });
+
+describe("camelFS boot: the daemon's start token is rotated", () => {
+  // The start token is in the container's start environment, readable inside the container where the platform keeps it
+  // (OCI config under /run, /proc/<pid>/environ): the Worker replaces it before any other request (security review C1).
+  const proto = { "X-Camelfs-Daemon-Protocol": String(DAEMON_PROTOCOL) };
+  it("stores the rotated token and uses it; the start token is sent only to /healthz and /rotate_token", async () => {
+    const seen: Array<{ path: string; token: string | null; body?: string }> = [];
+    const m = makeReadinessContainerDo({
+      fetch: async (url, init) => {
+        const path = new URL(url).pathname;
+        seen.push({ path, token: new Headers(init?.headers).get("X-Camelfs-Daemon-Token"), body: init?.body as string | undefined });
+        return new Response(path === "/rotate_token" ? '{"ok":true}' : "ok", { headers: proto });
+      },
+    });
+    await m.dobj.prestart(m.vmId, null, null);
+    const rotate = seen.find((r) => r.path === "/rotate_token");
+    assert.ok(rotate, "rotation called");
+    const start = seen.find((r) => r.path === "/healthz")!.token;
+    assert.equal(rotate.token, start, "rotation authenticated with the start token");
+    const next = JSON.parse(rotate.body!).token as string;
+    assert.ok(next.length >= 32 && next !== start);
+    assert.equal(m.data.get("daemon-control-token-v1"), next);
+  });
+  it("an image without the endpoint (404) keeps its start token; another refusal fails the start", async () => {
+    let startToken: string | null = null;
+    const old = makeReadinessContainerDo({
+      fetch: async (url, init) => {
+        const rotate = new URL(url).pathname === "/rotate_token";
+        if (!rotate) startToken = new Headers(init?.headers).get("X-Camelfs-Daemon-Token");
+        return new Response("x", { status: rotate ? 404 : 200, headers: proto });
+      },
+    });
+    await old.dobj.prestart(old.vmId, null, null);
+    assert.ok(startToken);
+    assert.equal(old.data.get("daemon-control-token-v1"), startToken);
+    const refused = makeReadinessContainerDo({
+      fetch: async (url) => new Response("x", { status: new URL(url).pathname === "/rotate_token" ? 401 : 200, headers: proto }),
+    });
+    await assert.rejects(refused.dobj.prestart(refused.vmId, null, null), (e: { code?: string }) => e.code === "container_start_failed");
+    assert.equal(refused.destroyed(), 1);
+  });
+});
 
 describe("camelFS boot: a stalled container start", () => {
   it("ordinary boot (probe === null) succeeds immediately on authenticated /healthz without calling container.exec", async () => {

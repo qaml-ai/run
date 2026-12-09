@@ -2,14 +2,17 @@ package main
 
 import (
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/cfcontainer"
@@ -114,8 +117,28 @@ func startNoNewPrivs(cmd *exec.Cmd) error {
 // daemonProtocol 9: the environment's path layout (`layout` in /env/install; applied by every mount, layout.go).
 const daemonProtocol = "9"
 
+// minControlTokenBytes is the shortest control token the daemon accepts, at start and on rotation.
+const minControlTokenBytes = 32
+
 func (d *daemonServer) handler(token string) http.Handler {
+	// The start token reaches the daemon through the container's start environment, which stays readable where the
+	// platform keeps it (the runtime's OCI config under /run, the daemon's /proc/<pid>/environ). The Worker replaces it
+	// right after the first authenticated health check (POST /rotate_token), so those copies are useless from then on.
+	var current atomic.Pointer[string]
+	current.Store(&token)
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /rotate_token", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Token string `json:"token"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || len(req.Token) < minControlTokenBytes {
+			writeErr(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("token must contain at least %d bytes", minControlTokenBytes))
+			return
+		}
+		next := req.Token
+		current.Store(&next)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
@@ -140,6 +163,7 @@ func (d *daemonServer) handler(token string) http.Handler {
 	mux.HandleFunc("GET /env/status", d.handleEnvStatus)
 	mux.HandleFunc("POST /services", d.handleServices)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := *current.Load()
 		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Camelfs-Daemon-Token")), []byte(token)) != 1 {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "daemon authentication required")
 			return
