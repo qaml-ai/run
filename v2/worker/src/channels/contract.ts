@@ -134,7 +134,8 @@ export interface AdapterManifest {
     typingIntervalMs: number;
     /**
      * A run still working after a few seconds gets a small message with a Stop button (an action valued
-     * `stop:<runId>`), removed when the run ends. Needs `buttons` and `delete`.
+     * `stop:<runId>`), deleted when the run ends and edited to "Stopped" on cancel. Needs `buttons`, `edit` and
+     * `delete`. An adapter whose stream ends with `sendFinal` would see that reply queued behind the deletion.
      */
     stopControl?: boolean;
   };

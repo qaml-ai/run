@@ -121,7 +121,18 @@ describe("slack adapter", () => {
     // An edit replaces a card's buttons, and an empty status clears it.
     answer = { ok: true };
     await slackAdapter.edit!(ctx, to, "C1:1700.0009", { type: "text", markdown: "Stopped." });
-    assert.deepEqual(JSON.parse(calls.at(-1)!.body).blocks, [{ type: "section", text: { type: "mrkdwn", text: "Stopped." } }]);
+    assert.deepEqual(JSON.parse(calls.at(-1)!.body), { channel: "C1", ts: "1700.0009", text: "Stopped.", blocks: [] });
+    const long = `${"a".repeat(2990)} \`\`\`\ncode block\n\`\`\` [link](https://x.example)`;
+    await slackAdapter.edit!(ctx, to, "C1:1700.0009", { type: "text", markdown: long });
+    const edited = JSON.parse(calls.at(-1)!.body);
+    assert.deepEqual(edited.blocks, [], "long text stays one text message, never sliced into sections");
+    assert.ok(edited.text.length > 3000 && edited.text.includes("code block"), "the whole text, unsliced");
+    // A delete of a message that is already gone is done; other errors still surface.
+    answer = { ok: false, error: "message_not_found" };
+    await slackAdapter.delete!(ctx, to, "C1:1700.0009");
+    answer = { ok: false, error: "cant_delete_message" };
+    await assert.rejects(slackAdapter.delete!(ctx, to, "C1:1700.0009"), (err: Error & { code?: string }) => err.code === "cant_delete_message");
+    answer = { ok: true };
     await slackAdapter.typing!(ctx, to, "");
     assert.equal(JSON.parse(calls.at(-1)!.body).status, "");
   });

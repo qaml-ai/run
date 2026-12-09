@@ -564,7 +564,7 @@ export class ChannelDO extends DurableObject<Env> {
     if (outbox !== null) candidates.push(outbox);
     if (cfg?.adapter && cfg.adapter !== "http") {
       const interval = getAdapter(cfg.adapter).manifest.capabilities.typingIntervalMs;
-      if (interval > 0) {
+      if (interval > 0 && cfg.status === "active") {
         // The same rows refreshTyping refreshes: running, not streaming (a stream shows progress itself), not stale.
         const typing = sql.exec<{ t: number | null }>(
           "SELECT min(typing_at) AS t FROM turns WHERE status = 'running' AND stream_ref IS NULL AND started_at > ?1", now - TURN_STALE_MS,
@@ -853,52 +853,60 @@ export class ChannelDO extends DurableObject<Env> {
 
     // Seen: a reaction now, before the agent is resolved and the run started. Never awaited.
     const ackRef = this.startAck(cfg, adapter, event, target);
-    const answering = cfg.agent ? await this.boundAgent(cfg, event, target) : await this.conversationAgent(cfg, event, target);
-    if (!answering) {
-      if (ackRef) this.reactLater(cfg, adapter, target, ackRef, false);
-      return;
-    }
-    const { key: agentKey, id: agentId } = answering;
-    this.upsertThread(tkey, target, event.meta, { key: agentKey, id: agentId });
-    const agentStub = getAgentStub(this.env, agentId);
+    try {
+      const answering = cfg.agent ? await this.boundAgent(cfg, event, target) : await this.conversationAgent(cfg, event, target);
+      if (!answering) {
+        if (ackRef) this.reactLater(cfg, adapter, target, ackRef, false);
+        return;
+      }
+      const { key: agentKey, id: agentId } = answering;
+      this.upsertThread(tkey, target, event.meta, { key: agentKey, id: agentId });
+      const agentStub = getAgentStub(this.env, agentId);
 
-    const { files, notes } = await this.storeInboundFiles(cfg, adapter, event, agentId, who);
-    // A new message supersedes its sender's open questions and approvals, except an approval that waits on the owner
-    // or an approver: it stays open for them, and this message waits behind it.
-    const waitsOnOthers = this.sql().exec<{ asker: string; kind: string }>(
-      `SELECT p.asker, p.kind FROM pending_inputs p JOIN turns t ON t.run_id = p.run_id
-       WHERE p.agent_id = ?1 AND p.asker = ?2 AND p.kind = 'approval' AND p.state = 'pending' AND t.status = 'input'`,
-      agentId, event.sender.id,
-    ).toArray().some(input => !mayAnswer(cfg.access, input, event.sender));
-    const origin: ChannelOrigin = {
-      channel: { id: cfg.id, kind: cfg.adapter! },
-      conversation: { id: target.conversation, type: event.conversation.type, ...(typeof target.thread === "string" ? { thread: target.thread } : {}) },
-      from: {
-        id: event.sender.id, ...(event.sender.handle ? { handle: event.sender.handle } : {}),
-        ...(event.sender.name ? { name: event.sender.name } : {}), verified: event.sender.verified,
-      },
-      public: cfg.adapter === "email",
-    };
-    const run: RunRecord = await agentStub.startRun({
-      prompt: framePrompt(event, origin, notes),
-      actor: `channel:${cfg.adapter}:${event.sender.id}`,
-      idempotencyKey: `channel:${cfg.id}:${event.id}`,
-      wait: false,
-      origin,
-      channelWatch: { channelId: cfg.id, tenantId: cfg.tenantId, stream: adapter.manifest.capabilities.streaming !== "none" },
-      ...(files.length ? { files } : {}),
-      ...(waitsOnOthers ? { supersedeInputs: false } : {}),
-    });
-    const now = Date.now();
-    this.sql().exec(
-      `INSERT INTO turns (run_id, agent_id, target_key, asker, asker_handle, asker_verified, status, started_at, typing_at, ack_ref)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, 0, ?8) ON CONFLICT(run_id) DO NOTHING`,
-      run.id, agentId, tkey, event.sender.id, event.sender.handle ?? null, event.sender.verified ? 1 : 0, now, ackRef,
-    );
-    this.log("turn", "run_started", { eventId: event.id, conversation: target.conversation, detail: `${run.id}:${run.status}`, who });
-    // Registered after the turn row, so whichever event arrives first finds it; a run already settled is delivered now.
-    await agentStub.watchRunForChannel(run.id, { channelId: cfg.id, tenantId: cfg.tenantId });
-    await this.typingNow(cfg, run.id);
+      const { files, notes } = await this.storeInboundFiles(cfg, adapter, event, agentId, who);
+      // A new message supersedes its sender's open questions and approvals, except an approval that waits on the owner
+      // or an approver: it stays open for them, and this message waits behind it.
+      const waitsOnOthers = this.sql().exec<{ asker: string; kind: string }>(
+        `SELECT p.asker, p.kind FROM pending_inputs p JOIN turns t ON t.run_id = p.run_id
+         WHERE p.agent_id = ?1 AND p.asker = ?2 AND p.kind = 'approval' AND p.state = 'pending' AND t.status = 'input'`,
+        agentId, event.sender.id,
+      ).toArray().some(input => !mayAnswer(cfg.access, input, event.sender));
+      const origin: ChannelOrigin = {
+        channel: { id: cfg.id, kind: cfg.adapter! },
+        conversation: { id: target.conversation, type: event.conversation.type, ...(typeof target.thread === "string" ? { thread: target.thread } : {}) },
+        from: {
+          id: event.sender.id, ...(event.sender.handle ? { handle: event.sender.handle } : {}),
+          ...(event.sender.name ? { name: event.sender.name } : {}), verified: event.sender.verified,
+        },
+        public: cfg.adapter === "email",
+      };
+      const run: RunRecord = await agentStub.startRun({
+        prompt: framePrompt(event, origin, notes),
+        actor: `channel:${cfg.adapter}:${event.sender.id}`,
+        idempotencyKey: `channel:${cfg.id}:${event.id}`,
+        wait: false,
+        origin,
+        channelWatch: { channelId: cfg.id, tenantId: cfg.tenantId, stream: adapter.manifest.capabilities.streaming !== "none" },
+        ...(files.length ? { files } : {}),
+        ...(waitsOnOthers ? { supersedeInputs: false } : {}),
+      });
+      const now = Date.now();
+      const inserted = this.sql().exec(
+        `INSERT INTO turns (run_id, agent_id, target_key, asker, asker_handle, asker_verified, status, started_at, typing_at, ack_ref)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, 0, ?8) ON CONFLICT(run_id) DO NOTHING`,
+        run.id, agentId, tkey, event.sender.id, event.sender.handle ?? null, event.sender.verified ? 1 : 0, now, ackRef,
+      ).rowsWritten > 0;
+      // A retried inbox row whose turn exists already: the reaction stays only while that turn still owns it.
+      if (!inserted && ackRef && this.readTurn(run.id)?.ack_ref !== ackRef) this.reactLater(cfg, adapter, target, ackRef, false);
+      this.log("turn", "run_started", { eventId: event.id, conversation: target.conversation, detail: `${run.id}:${run.status}`, who });
+      // Registered after the turn row, so whichever event arrives first finds it; a run already settled is delivered now.
+      await agentStub.watchRunForChannel(run.id, { channelId: cfg.id, tenantId: cfg.tenantId });
+      await this.typingNow(cfg, run.id);
+    } catch (error) {
+      // No turn to clear it later (or a retry re-adds it): the reaction comes off with the failure notice.
+      if (ackRef) this.reactLater(cfg, adapter, target, ackRef, false);
+      throw error;
+    }
   }
 
   /** Inbound files: downloaded only from the platform's host, within limits, and written to the agent's workspace. */
@@ -1088,7 +1096,11 @@ export class ChannelDO extends DurableObject<Env> {
       return "failed";
     }
     this.sql().exec("UPDATE pending_inputs SET state = 'answered' WHERE input_id = ?1", inputId);
-    this.sql().exec("UPDATE turns SET status = 'running', typing_at = 0 WHERE run_id = ?1", row.run_id);
+    // A resumed turn starts its Stop clock again unless it already has a control: no card right behind the answer.
+    this.sql().exec(
+      "UPDATE turns SET status = 'running', typing_at = 0, started_at = CASE WHEN stop_ref IS NULL THEN ?2 ELSE started_at END WHERE run_id = ?1",
+      row.run_id, Date.now(),
+    );
     this.log("input", "answered", { eventId: event.id, detail: body.approved === undefined ? "answer" : body.approved ? "approved" : "denied", who });
     const senderLabel = event.sender.name ?? event.sender.handle ?? event.sender.id;
     const verdict = body.approved === true ? "Approved" : body.approved === false ? "Denied" : `Answered: ${body.answer}`;
@@ -1159,6 +1171,15 @@ export class ChannelDO extends DurableObject<Env> {
       this.enqueue(turn.target_key, message.runId, { op: "send", part, recordFor: { inputId: input.id } });
       this.log("turn", "input_required", { detail: `${message.runId}:${input.kind}` });
       return;
+    }
+    if (message.type === "cancelled" && adapter.manifest.capabilities.edit) {
+      // A run stopped while it waited on a question or approval: its card loses its buttons.
+      const open = this.sql().exec<{ message_ref: string }>(
+        "SELECT message_ref FROM pending_inputs WHERE run_id = ?1 AND state = 'pending' AND message_ref IS NOT NULL", message.runId,
+      ).toArray();
+      for (const { message_ref } of open) {
+        this.enqueue(turn.target_key, message.runId, { op: "edit", ref: message_ref, part: { type: "text", markdown: "Closed: the run was stopped." } });
+      }
     }
     // Close any inputs answered elsewhere, expired or superseded that a channel reply hasn't already closed.
     this.sql().exec("UPDATE pending_inputs SET state = 'closed' WHERE run_id = ?1 AND state = 'pending'", message.runId);
@@ -1390,7 +1411,7 @@ export class ChannelDO extends DurableObject<Env> {
 
   private async refreshTyping(): Promise<void> {
     const cfg = this.cfg ?? this.readConfig();
-    if (!cfg?.adapter || cfg.adapter === "http") return;
+    if (!cfg?.adapter || cfg.adapter === "http" || cfg.status !== "active") return;
     const interval = getAdapter(cfg.adapter).manifest.capabilities.typingIntervalMs;
     if (interval <= 0) return;
     const now = Date.now();
@@ -1572,6 +1593,14 @@ export class ChannelDO extends DurableObject<Env> {
         }
         body.ref = ref;
       }
+      const stopTurn = body.recordFor?.stopFor ? this.readTurn(body.recordFor.stopFor) : null;
+      if (stopTurn && stopTurn.status !== "running") {
+        // The run ended (or paused for input) while its Stop control waited in the queue: never post it late. A
+        // paused run may get one again once it resumes.
+        if (stopTurn.status === "input") sql.exec("UPDATE turns SET stop_ref = NULL WHERE run_id = ?1", stopTurn.run_id);
+        sql.exec("UPDATE outbox SET state = 'sent', attempts = attempts + 1 WHERE id = ?1", row.id);
+        return;
+      }
       if (body.op === "delete") {
         if (!adapter.delete) throw Object.assign(new Error("adapter cannot delete"), { permanent: true });
         await adapter.delete(ctx, target, body.ref!);
@@ -1596,6 +1625,9 @@ export class ChannelDO extends DurableObject<Env> {
       }
       if (body.recordFor?.stopFor && result) {
         sql.exec("UPDATE turns SET stop_ref = ?2 WHERE run_id = ?1", body.recordFor.stopFor, result.ref);
+        // Posting into the thread clears its status line (Slack does so on any message): put it back now.
+        const turn = this.readTurn(body.recordFor.stopFor);
+        if (turn?.status === "running" && !turn.stream_ref) this.ctx.waitUntil(this.typingNow(cfg, turn.run_id));
       }
       this.log("outbound", "sent", { conversation: target.conversation, detail: `${body.op}:${body.part?.type ?? (body.op === "delete" ? "message" : "stream")}` });
     } catch (error) {

@@ -434,13 +434,18 @@ export const slackAdapter: ChannelAdapter = {
   async edit(ctx, to, ref, part) {
     const ts = ref.slice(ref.indexOf(":") + 1);
     const update = blocksFor(part);
-    // Without blocks, chat.update keeps the old ones (a card's buttons): text replaces them with a section.
-    const blocks = update.blocks ?? (update.text.match(/[\s\S]{1,3000}/g) ?? [" "]).map(text => ({ type: "section", text: { type: "mrkdwn", text } }));
-    await call(ctx, "chat.update", { channel: to.conversation, ts, text: update.text, blocks });
+    // Without blocks, chat.update keeps the old ones (a card's buttons); an empty array removes them.
+    await call(ctx, "chat.update", { channel: to.conversation, ts, text: update.text, blocks: update.blocks ?? [] });
   },
 
   async delete(ctx, to, ref) {
-    await call(ctx, "chat.delete", { channel: to.conversation, ts: ref.slice(ref.indexOf(":") + 1) });
+    try {
+      await call(ctx, "chat.delete", { channel: to.conversation, ts: ref.slice(ref.indexOf(":") + 1) });
+    } catch (error) {
+      // Already gone (a retried delete, or someone removed it): the state we wanted.
+      if ((error as SendError).code === "message_not_found") return;
+      throw error;
+    }
   },
 
   async typing(ctx, to, status) {

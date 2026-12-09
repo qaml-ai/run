@@ -23,7 +23,7 @@ interface PlatformCall { path: string; method: string; body: any; at: number; ts
 
 test("channels: Telegram, Slack, email and http on the channel core", { timeout: 240_000 }, async t => {
   const calls: PlatformCall[] = [];
-  const toggles = { tgRateLimitNext: 0, tgDropText: "" as string, slackNoReactionScope: false };
+  const toggles = { tgRateLimitNext: 0, tgDropText: "" as string, slackNoReactionScope: false, slackDeleteGone: false };
   let heldToolResponse: ServerResponse | undefined;
   let draftCalls = 0;
   let messageId = 100;
@@ -118,6 +118,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
             { "x-oauth-scopes": slackAuthScopes },
           );
         case "chat.postMessage": case "chat.startStream": call.ts = `${++slackTs}.000100`; return send(res, 200, { ok: true, ts: call.ts, channel: body.channel });
+        case "chat.delete": return send(res, 200, toggles.slackDeleteGone ? { ok: false, error: "message_not_found" } : { ok: true });
         case "reactions.add": case "reactions.remove":
           return send(res, 200, toggles.slackNoReactionScope ? { ok: false, error: "missing_scope", needed: "reactions:write" } : { ok: true });
         default: return send(res, 200, { ok: true });
@@ -675,12 +676,16 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     } finally {
       toggles.slackNoReactionScope = false;
     }
+    // The scope added and the channel saved: reactions come back.
+    await json(await request(`/v2/channels/${noScope.id}`, "PATCH", { access: { mode: "workspace" } }, auth));
+    await slackEvent(noScope.id, { type: "app_mention", channel: "C12", user: "U1", ts: "1700000052.000100", text: "<@UBOT> third" });
+    await waitFor("reaction after the save", () => callsOf("slack:reactions.add").some(call => call.body.channel === "C12" && call.body.timestamp === "1700000052.000100"));
   });
 
   await t.test("slack: a long run gets a Stop button; only the asker, owner or an approver can stop it, and it says Stopped", async () => {
     heldToolResponse = undefined;
     const stopper = await json(await request("/v2/channels", "POST", {
-      kind: "slack", definition: "asker", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "workspace" },
+      kind: "slack", definition: "asker", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "workspace", approvers: ["U9"] },
       agentConfig: { tools: [{ name: "hold_for_reply", url: `http://127.0.0.1:${port}/hold-for-reply` }] },
     }, auth), 201);
     const thread = "1700000060.000100";
@@ -691,6 +696,8 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       const button = card.body.blocks.find((block: any) => block.type === "actions").elements[0];
       assert.equal(button.text.text, "Stop");
       const runId = String(button.value).slice("stop:".length);
+      // Posting the card clears Slack's thread status: it is set again right after.
+      await waitFor("status restored after the card", () => callsOf("slack:assistant.threads.setStatus").find(call => call.body.thread_ts === thread && call.at >= card.at && String(call.body.status).startsWith("is ")));
       const press = async (user: string) => {
         const payload = JSON.stringify({
           type: "block_actions", trigger_id: `tr${++updateId}`, user: { id: user, team_id: "T1" }, channel: { id: "C13" },
@@ -705,15 +712,64 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       const { agents } = await json(await request(`/v2/agents?limit=200&prefix=ch_${stopper.id.replace(/[^a-zA-Z0-9_-]/g, "_")}_`, "GET", undefined, auth));
       const runPath = `/v2/agents/${agents[0].key}/runs/${runId}`;
       assert.equal((await json(await request(runPath, "GET", undefined, auth))).status, "running");
-      await press("U1");
+      // An approver may stop someone else's run.
+      await press("U9");
       await waitFor("run cancelled", async () => (await json(await request(runPath, "GET", undefined, auth))).status === "cancelled");
-      const stopped = await waitFor("Stopped", () => callsOf("slack:chat.update").find(call => call.body.ts === card.ts && /^Stopped/.test(String(call.body.text))));
-      assert.ok(!JSON.stringify(stopped.body.blocks).includes('"actions"'), "the button is gone");
+      const stopped = await waitFor("Stopped", () => callsOf("slack:chat.update").find(call => call.body.ts === card.ts && /^Stopped by U9/.test(String(call.body.text))));
+      assert.deepEqual(stopped.body.blocks, [], "the button is gone");
+      // The asker pressing the old button later: nothing to stop.
+      await press("U1");
+      await waitFor("finished run ignored", async () => (await events(stopper.id)).events.some((e: any) => e.type === "action" && e.outcome === "ignored" && e.detail === "run_not_active"));
       assert.ok(callsOf("slack:reactions.remove").some(call => call.body.channel === "C13" && call.body.timestamp === thread), "the receipt reaction comes off");
       assert.ok(callsOf("slack:assistant.threads.setStatus").some(call => call.body.thread_ts === thread && call.body.status === ""), "the status line is cleared");
     } finally {
       send(held, 200, { ok: true });
     }
+  });
+
+  await t.test("slack: the Stop control is deleted once the reply is there, and a card already gone is fine", async () => {
+    heldToolResponse = undefined;
+    const quick = await json(await request("/v2/channels", "POST", {
+      kind: "slack", definition: "asker", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "workspace" },
+      agentConfig: { tools: [{ name: "hold_for_reply", url: `http://127.0.0.1:${port}/hold-for-reply` }] },
+    }, auth), 201);
+    const thread = "1700000070.000100";
+    await slackEvent(quick.id, { type: "app_mention", channel: "C14", user: "U1", ts: thread, text: '<@UBOT> [CALL:codemode {"code":"return await tools.hold_for_reply({});"}]' });
+    const held = await waitFor("tool call held", () => heldToolResponse, 20_000);
+    let card!: PlatformCall;
+    try {
+      card = await waitFor("stop control", () => posts("C14").find(call => call.body.thread_ts === thread && JSON.stringify(call.body.blocks ?? []).includes('"stop:')), 20_000);
+      toggles.slackDeleteGone = true;
+    } finally {
+      send(held, 200, { ok: true });
+    }
+    try {
+      const deleted = await waitFor("stop control deleted", () => callsOf("slack:chat.delete").find(call => call.body.ts === card.ts), 20_000);
+      const reply = posts("C14").find(call => call.body.thread_ts === thread && call.ts !== card.ts && !call.body.blocks);
+      const streamed = callsOf("slack:chat.stopStream").find(call => call.body.channel === "C14");
+      assert.ok((reply && reply.at <= deleted.at) || (streamed && streamed.at <= deleted.at), "the reply goes out before the control is removed");
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const log = await events(quick.id);
+      assert.equal(log.undelivered.length, 0, "message_not_found on delete is not a failure");
+      assert.ok(log.events.some((e: any) => e.type === "outbound" && e.outcome === "sent" && e.detail === "delete:message"));
+    } finally {
+      toggles.slackDeleteGone = false;
+    }
+  });
+
+  await t.test("slack: cancelling a run mid-stream closes the stream", async () => {
+    const streaming = await json(await request("/v2/channels", "POST", {
+      kind: "slack", definition: "streamer", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "workspace" },
+    }, auth), 201);
+    const thread = "1700000080.000100";
+    await slackEvent(streaming.id, { type: "app_mention", channel: "C15", user: "U1", ts: thread, text: "<@UBOT> SLOW_STREAM cancel me" });
+    const started = await waitFor("stream started", () => callsOf("slack:chat.startStream").find(call => call.body.channel === "C15" && call.body.thread_ts === thread), 20_000);
+    const runStarted = await waitFor("run", async () => (await events(streaming.id)).events.find((e: any) => e.outcome === "run_started"));
+    const { agents } = await json(await request(`/v2/agents?limit=200&prefix=ch_${streaming.id.replace(/[^a-zA-Z0-9_-]/g, "_")}_`, "GET", undefined, auth));
+    const runPath = `/v2/agents/${agents[0].key}/runs/${String(runStarted.detail).split(":")[0]}`;
+    await json(await request(`${runPath}/cancel`, "POST", {}, auth));
+    await waitFor("stream closed", () => callsOf("slack:chat.stopStream").find(call => call.body.channel === "C15" && call.body.ts === started.ts), 20_000);
+    assert.equal((await json(await request(runPath, "GET", undefined, auth))).status, "cancelled");
   });
 
   // ---------------------------------------------------------------- Email
