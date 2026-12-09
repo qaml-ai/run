@@ -131,7 +131,7 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
     }),
   });
   assert.equal(staffRes.status, 200);
-  const staff = await staffRes.json() as { tenantId: string };
+  const staff = await staffRes.json() as { tenantId: string; apiKey: string };
 
   //    c) Operator-created tenant (e.g. camel-bots style) via POST /v2/tenants + explicit register-tenant
   const botRes = await adminReq("/v2/tenants", {
@@ -140,6 +140,24 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   });
   assert.equal(botRes.status, 201);
   const bot = (await botRes.json()) as { tenantId: string; apiKey: string };
+
+  // Security review R6: /ops authorizes a console cookie from the account behind its key, looked up here.
+  const consoleIdentity = (apiKey: string, headers: Record<string, string> = {}) => adminReq("/v2/admin/ops/console-identity", {
+    method: "POST", body: JSON.stringify({ apiKey, issuedAt: Date.now() }), headers });
+  const annIdentity = await consoleIdentity(ann.apiKey);
+  assert.equal(annIdentity.status, 200, await annIdentity.clone().text());
+  const { accountId: annAccount, ...annRest } = await annIdentity.json() as Record<string, unknown>;
+  assert.equal(typeof annAccount, "string");
+  assert.deepEqual(annRest, { tenantId: ann.tenantId, providers: ["github"], verifiedEmails: ["ann@example.com"], githubLogin: "ann-dev" });
+  const staffIdentity = await (await consoleIdentity(staff.apiKey)).json() as Record<string, unknown>;
+  assert.deepEqual([staffIdentity.tenantId, staffIdentity.providers, staffIdentity.verifiedEmails, staffIdentity.githubLogin],
+    [staff.tenantId, ["google"], ["alex@camelai.com"], null]);
+  // Not a console account's key (an operator tenant's API key), a made-up key, or no admin key: refused.
+  assert.equal((await consoleIdentity(bot.apiKey)).status, 401);
+  assert.equal((await consoleIdentity(`cr_live_${staff.tenantId}.made_up`)).status, 401);
+  assert.equal((await consoleIdentity("not-a-key")).status, 401);
+  assert.equal((await worker.fetch("https://ops-api.test/v2/admin/ops/console-identity", { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ apiKey: staff.apiKey }) })).status, 401);
 
   // Explicitly re-registering existing tenant works idempotently
   const regRes = await adminReq("/v2/admin/ops/register-tenant", {

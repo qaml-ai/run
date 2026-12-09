@@ -6,13 +6,23 @@ import {
 import { sha256Hex } from "./crypto.ts";
 import type { Env } from "./types.ts";
 
+export interface WorkflowStepMeta {
+  /** Durable replay scope for this workflow (`wf:<idempotencyKey>` or `wf:<workflowId>`). */
+  scope: string;
+  /** Deterministic per-scope step cache key (`s0:agent:...`, `p0.b1/s0:tool:...`). */
+  stepKey: string;
+  /** Deterministic hex digest of `(scope, stepKey)` for downstream idempotency/reattachment. */
+  idempotencyKey: string;
+}
+
 export interface WorkflowHostCallbacks {
   getCachedStep(scope: string, stepKey: string): unknown | undefined;
   putCachedStep(scope: string, stepKey: string, value: unknown): void;
-  runAgentStep(prompt: string, opts?: Record<string, unknown>): Promise<unknown>;
-  runBashStep(command: string, opts?: Record<string, unknown>): Promise<unknown>;
-  runCommitStep(message: string): Promise<unknown>;
-  runToolStep(toolName: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
+  deleteCachedStep?(scope: string, stepKey: string): void;
+  runAgentStep(prompt: string, opts?: Record<string, unknown>, meta?: WorkflowStepMeta): Promise<unknown>;
+  runBashStep(command: string, opts?: Record<string, unknown>, meta?: WorkflowStepMeta): Promise<unknown>;
+  runCommitStep(message: string, meta?: WorkflowStepMeta): Promise<unknown>;
+  runToolStep(toolName: string, args: Record<string, unknown>, signal?: AbortSignal, meta?: WorkflowStepMeta): Promise<unknown>;
 }
 
 export interface WorkflowExecutionSummary {
@@ -32,6 +42,10 @@ export interface WorkflowRecord extends Omit<WorkflowExecutionSummary, "status">
   status: "running" | "completed" | "failed";
   startedAt: number;
   endedAt: number | null;
+  /** How many times the agent automatically resumed this workflow after a restart (0 if it never restarted). */
+  resumeCount: number;
+  /** Epoch milliseconds of the most recent automatic resume, or null if never resumed. */
+  resumedAt: number | null;
 }
 
 export interface WorkflowSandboxConfig {
@@ -40,8 +54,10 @@ export interface WorkflowSandboxConfig {
   remote?: () => CodemodeRemote;
   /** The script's own time (WF_SCRIPT_MAX_MS by default); tests set less. */
   timeoutMs?: number;
-  /** A whole workflow's time (WF_MAX_WALL_MS by default); tests set less. */
+  /** A whole workflow's remaining time (WF_MAX_WALL_MS by default); tests set less. */
   maxWallMs?: number;
+  /** Total wall-clock limit reported in timeout errors when `maxWallMs` is the remaining slice after a resume. */
+  reportedMaxWallMs?: number;
   interruptBudget?: number;
   memoryLimitBytes?: number;
   /** Tests only: a lower per-call `wf.sleep` maximum than WF_SLEEP_MAX_MS, so the clamp is tested without a 10 s wait. */
@@ -68,6 +84,14 @@ export const WF_SCRIPT_MAX_MS = 120_000;
  * pi/extensions.ts DELEGATE_WAIT_TIMEOUT_MS), and fits 18 bash calls at their 1,170 s maximum.
  */
 export const WF_MAX_WALL_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * Maximum automatic resumes after AgentDO restarts (deploys, evictions, crashes) for one workflow run.
+ * Five resumes covers multiple deploys or migrations across a 6-hour workflow, while capping a crash-looping
+ * script (e.g. an isolate OOM) to at most 5 retries (~2.5 min at the 30 s recovery alarm interval, bounded
+ * DO duration and sandbox cold starts) before settling failed with `workflow_resume_limit`.
+ */
+export const WF_MAX_RESUME_ATTEMPTS = 5;
 
 /**
  * Counts the script's own time and aborts it past `limitMs`. The count stops while at least one step is in flight
@@ -116,6 +140,7 @@ class ScriptClock {
 }
 
 const WF_STEP_ENVELOPE_KEY = "__camelrun_wf_step_v1__";
+const WF_INFLIGHT_ENVELOPE_KEY = "__camelrun_wf_inflight_v1__";
 
 interface WorkflowStepEnvelope {
   [WF_STEP_ENVELOPE_KEY]: true;
@@ -124,11 +149,26 @@ interface WorkflowStepEnvelope {
   endSeq?: number;
 }
 
+interface WorkflowInflightEnvelope {
+  [WF_INFLIGHT_ENVELOPE_KEY]: true;
+  kind: "bash";
+  startedAt: number;
+  workflowId: string;
+}
+
 function isWorkflowStepEnvelope(value: unknown): value is WorkflowStepEnvelope {
   return (
     typeof value === "object" &&
     value !== null &&
     (value as Record<string, unknown>)[WF_STEP_ENVELOPE_KEY] === true
+  );
+}
+
+function isWorkflowInflightEnvelope(value: unknown): value is WorkflowInflightEnvelope {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<string, unknown>)[WF_INFLIGHT_ENVELOPE_KEY] === true
   );
 }
 
@@ -142,6 +182,7 @@ export async function executeAgentWorkflow(
   const scopeSeqs = new Map<string, number>();
   let stepsExecuted = 0;
   let cachedSteps = 0;
+  let structuredHostError: { code: string; message: string } | null = null;
 
   const normalizeScopePrefix = (raw: unknown): string => (typeof raw === "string" ? raw : "");
 
@@ -155,13 +196,16 @@ export async function executeAgentWorkflow(
     scopePrefix: string,
     kind: string,
     payload: unknown,
-  ): Promise<{ stepKey: string; stepScope: string }> => {
+  ): Promise<{ stepKey: string; stepScope: string; idempotencyKey: string }> => {
     const idx = nextScopeSeq(scopePrefix);
     const digest = (await sha256Hex(JSON.stringify(payload ?? null))).slice(0, 16);
     const localKey = `s${idx}:${kind}:${digest}`;
+    const stepKey = scopePrefix ? `${scopePrefix}/${localKey}` : localKey;
+    const idempotencyKey = await sha256Hex(`${scope}:${stepKey}`);
     return {
-      stepKey: scopePrefix ? `${scopePrefix}/${localKey}` : localKey,
+      stepKey,
       stepScope: scopePrefix ? `${scopePrefix}/s${idx}` : `s${idx}`,
+      idempotencyKey,
     };
   };
 
@@ -169,15 +213,15 @@ export async function executeAgentWorkflow(
     scopePrefix: string,
     kind: string,
     keyPayload: unknown,
-    compute: () => Promise<T>,
+    compute: (meta: WorkflowStepMeta) => Promise<T>,
   ): Promise<T> => {
-    const { stepKey } = await computeStepKey(scopePrefix, kind, keyPayload);
+    const { stepKey, idempotencyKey } = await computeStepKey(scopePrefix, kind, keyPayload);
     const cached = callbacks.getCachedStep(scope, stepKey);
-    if (cached !== undefined) {
+    if (cached !== undefined && !isWorkflowInflightEnvelope(cached)) {
       cachedSteps++;
       return cached as T;
     }
-    const fresh = await compute();
+    const fresh = await compute({ scope, stepKey, idempotencyKey });
     callbacks.putCachedStep(scope, stepKey, fresh);
     stepsExecuted++;
     return fresh;
@@ -216,8 +260,8 @@ export async function executeAgentWorkflow(
           payload.opts && typeof payload.opts === "object"
             ? (payload.opts as Record<string, unknown>)
             : {};
-        return runCached(scopePrefix, "agent", { prompt, opts }, () =>
-          clock.step(() => callbacks.runAgentStep(prompt, opts)),
+        return runCached(scopePrefix, "agent", { prompt, opts }, (meta) =>
+          clock.step(() => callbacks.runAgentStep(prompt, opts, meta)),
         );
       }
 
@@ -227,15 +271,51 @@ export async function executeAgentWorkflow(
           payload.opts && typeof payload.opts === "object"
             ? (payload.opts as Record<string, unknown>)
             : {};
-        return runCached(scopePrefix, "bash", { command, opts }, () =>
-          clock.step(() => callbacks.runBashStep(command, opts)),
-        );
+        const retryOnResume = opts.retryOnResume === true;
+        const { retryOnResume: _ignored, ...keyOpts } = opts;
+        const { stepKey, idempotencyKey } = await computeStepKey(scopePrefix, "bash", { command, opts: keyOpts });
+        const cached = callbacks.getCachedStep(scope, stepKey);
+        if (cached !== undefined) {
+          if (isWorkflowInflightEnvelope(cached)) {
+            if (!retryOnResume) {
+              const message =
+                "wf.bash step was in flight when the agent restarted and may have partially executed; pass { retryOnResume: true } if the command is idempotent and safe to re-run";
+              structuredHostError = { code: "workflow_step_interrupted", message };
+              throw new Error(message);
+            }
+          } else {
+            cachedSteps++;
+            return cached;
+          }
+        }
+        // Mark in-flight in `step_cache` before running the command so a mid-flight DO restart
+        // detects that this bash step already started (at-most-once by default).
+        const inflight: WorkflowInflightEnvelope = {
+          [WF_INFLIGHT_ENVELOPE_KEY]: true,
+          kind: "bash",
+          startedAt: Date.now(),
+          workflowId,
+        };
+        callbacks.putCachedStep(scope, stepKey, inflight);
+        try {
+          const fresh = await clock.step(() =>
+            callbacks.runBashStep(command, opts, { scope, stepKey, idempotencyKey }),
+          );
+          callbacks.putCachedStep(scope, stepKey, fresh);
+          stepsExecuted++;
+          return fresh;
+        } catch (err) {
+          // Only leave the in-flight sentinel behind if the DO died mid-command; an in-process
+          // error clears it so a later manual retry or caught handler does not misreport a crash.
+          callbacks.deleteCachedStep?.(scope, stepKey);
+          throw err;
+        }
       }
 
       if (op === "wf:commit") {
         const message = String(payload.message ?? "workflow checkpoint");
-        return runCached(scopePrefix, "commit", { message }, () =>
-          clock.step(() => callbacks.runCommitStep(message)),
+        return runCached(scopePrefix, "commit", { message }, (meta) =>
+          clock.step(() => callbacks.runCommitStep(message, meta)),
         );
       }
 
@@ -260,8 +340,8 @@ export async function executeAgentWorkflow(
           payload.args && typeof payload.args === "object"
             ? (payload.args as Record<string, unknown>)
             : {};
-        return runCached(scopePrefix, `tool:${name}`, { name, args }, () =>
-          clock.step(() => callbacks.runToolStep(name, args, deadline.signal)),
+        return runCached(scopePrefix, `tool:${name}`, { name, args }, (meta) =>
+          clock.step(() => callbacks.runToolStep(name, args, deadline.signal, meta)),
         );
       }
 
@@ -412,6 +492,7 @@ ${code}
 
   const scriptMaxMs = sandboxConfig.timeoutMs ?? WF_SCRIPT_MAX_MS;
   const maxWallMs = sandboxConfig.maxWallMs ?? WF_MAX_WALL_MS;
+  const reportedMaxWallMs = sandboxConfig.reportedMaxWallMs ?? maxWallMs;
   const deadline = new AbortController();
   const clock = new ScriptClock(scriptMaxMs, () =>
     deadline.abort(
@@ -421,7 +502,7 @@ ${code}
     ),
   );
   const wallTimer = setTimeout(
-    () => deadline.abort(new Error(`Workflow time limit: the workflow ran ${maxWallMs / 1000} s, steps included`)),
+    () => deadline.abort(new Error(`Workflow time limit: the workflow ran ${reportedMaxWallMs / 1000} s, steps included`)),
     maxWallMs,
   );
   try {
@@ -440,6 +521,11 @@ ${code}
       .map((item) => item.text);
 
     if (!outcome.ok) {
+      const hostError = structuredHostError as { code: string; message: string } | null;
+      const error =
+        hostError && outcome.error.message.includes(hostError.message)
+          ? hostError
+          : { code: "workflow_failed", message: outcome.error.message };
       return {
         workflowId,
         scope,
@@ -449,7 +535,7 @@ ${code}
         logs,
         stepsExecuted,
         cachedSteps,
-        error: { code: "workflow_failed", message: outcome.error.message },
+        error,
       };
     }
 

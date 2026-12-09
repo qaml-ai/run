@@ -2,7 +2,7 @@ import {
   clearPendingAuthorizeCookie, clearSessionCookies, handleConsoleRequest, pendingAuthorizeCookie, loadConsoleSession, noteConsoleTeams,
   type ConsoleEnv,
 } from "./console.ts";
-import { authorizeOperatorIdentity, handleOpsRequest, type OpsEnv } from "./ops.ts";
+import { authorizeConsoleSessionOperator, handleOpsRequest, type OpsEnv } from "./ops.ts";
 import { handleScanLoginMcpRequest, SCAN_LOGIN_MCP_PATH, type ScanLoginMcpEnv } from "./scan-login-mcp.ts";
 import { SCAN_LOGIN_PATH, scanLoginNotFound } from "../shared/scan-login.ts";
 import { publicHostnames, type PublicHostsEnv } from "../shared/public-hosts.ts";
@@ -84,11 +84,29 @@ async function onboardingDocument(request: Request, env: Env, pathname: string):
   });
 }
 
-async function forwardOAuthToV2(request: Request, env: Env, pathname: string): Promise<Response> {
+/**
+ * Headers only the ingress itself sets toward the API Worker: the admin key and what rides on it (the impersonated
+ * tenant, the console's OAuth session, the ops viewer), plus any future `x-internal-*`. A public request's copies are
+ * dropped on every path the ingress forwards (security review R1), so admin access reaches the API Worker only where
+ * the ingress injects it after its own checks (console, /ops, OAuth consent).
+ */
+const INTERNAL_HEADERS = new Set(["x-admin-key", "x-tenant-id", "x-oauth-session", "x-ops-viewer"]);
+
+const isInternalHeader = (name: string) => INTERNAL_HEADERS.has(name) || name.startsWith("x-internal-");
+
+export function withoutInternalHeaders(request: Request): Request {
+  // Ordinary traffic (no internal header) is forwarded as the very same request: streams and upgrades untouched.
+  if (![...request.headers.keys()].some(isInternalHeader)) return request;
   const forwarded = new Request(request.url, request);
-  // Never trust client-supplied internal auth/session headers
-  forwarded.headers.delete("x-admin-key");
-  forwarded.headers.delete("x-oauth-session");
+  for (const name of [...forwarded.headers.keys()]) {
+    if (isInternalHeader(name)) forwarded.headers.delete(name);
+  }
+  return forwarded;
+}
+
+async function forwardOAuthToV2(request: Request, env: Env, pathname: string): Promise<Response> {
+  // A fresh copy: the consent path below sets the ingress's own headers on it.
+  const forwarded = withoutInternalHeaders(new Request(request.url, request));
 
   let sessionCookie: string | undefined;
   if (pathname === "/oauth/authorize" && env.ADMIN_SECRET) {
@@ -99,7 +117,15 @@ async function forwardOAuthToV2(request: Request, env: Env, pathname: string): P
     sessionCookie = cookie;
     const tenantId = session?.tenantId || parseTenantIdFromApiKey(session?.apiKey);
     if (session && tenantId) {
-      const operator = session.identityVerified === true ? authorizeOperatorIdentity(session, env, "console_session") : null;
+      let operator: Awaited<ReturnType<typeof authorizeConsoleSessionOperator>> | null = null;
+      if (session.identityVerified === true && (session.provider === "google" || session.provider === "github")) {
+        try {
+          operator = await authorizeConsoleSessionOperator(request, env, session);
+        } catch {
+          // The account lookup is unavailable: no ops grant this time (the consent page says so); other grants proceed.
+          console.warn({ code: "oauth_operator_lookup_unavailable" });
+        }
+      }
       forwarded.headers.set("X-Admin-Key", env.ADMIN_SECRET);
       forwarded.headers.set("X-OAuth-Session", JSON.stringify({
         apiKeyHash: await sha256Hex(session.apiKey),
@@ -152,16 +178,17 @@ export default {
       return handleScanLoginMcpRequest(request, env);
     }
     // The v2 API and its compatibility APIs (Claude Managed Agents, OpenAI Agents, AWS Bedrock AgentCore) on every
-    // public hostname. Forward unchanged, including the host and path of SigV4-signed AgentCore requests.
+    // public hostname. Forward with the host, path and body unchanged (SigV4-signed AgentCore requests keep verifying),
+    // minus the internal headers only the ingress may set.
     if (isApiHost(hostname) && isV2Path(pathname)) {
-      return env.V2.fetch(request);
+      return env.V2.fetch(withoutInternalHeaders(request));
     }
     // V2-L1: keep existing external webhook URLs usable after migration.
     if (isApiHost(hostname) && request.method === "POST" && /^\/channels\/webhook\/[^/]+$/.test(pathname)) {
-      return env.V2.fetch(request);
+      return env.V2.fetch(withoutInternalHeaders(request));
     }
     if (isApiHost(hostname) && pathname === "/mcp" && !request.headers.has("upgrade")) {
-      return env.V2.fetch(request);
+      return env.V2.fetch(withoutInternalHeaders(request));
     }
     if (isApiHost(hostname) && pathname === "/.well-known/openai-apps-challenge" && (request.method === "GET" || request.method === "HEAD")) {
       const challenge = env.AGENT_OPENAI_APPS_CHALLENGE?.trim();
@@ -172,7 +199,7 @@ export default {
       });
     }
     if (isApiHost(hostname) && isOAuthDiscoveryPath(pathname)) {
-      return env.V2.fetch(request);
+      return env.V2.fetch(withoutInternalHeaders(request));
     }
     if (isApiHost(hostname) && isOAuthPath(pathname)) {
       return forwardOAuthToV2(request, env, pathname);
@@ -192,7 +219,7 @@ export default {
         if (pathname === "/SKILL.md" || pathname === "/llms-full.txt") return onboardingDocument(request, env, pathname);
         if (pathname === "/robots.txt") return new Response("User-agent: *\nAllow: /\n", { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
         if (pathname === "/health" || pathname === "/healthz") {
-          return env.V2.fetch(new Request(new URL("/v2/health", request.url), request));
+          return env.V2.fetch(withoutInternalHeaders(new Request(new URL("/v2/health", request.url), request)));
         }
       }
       return Response.json(

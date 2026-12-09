@@ -3,6 +3,7 @@ import type { AlarmJobs } from "../lib/alarm-jobs.ts";
 import type { SingleFlight } from "../lib/reliable.ts";
 import type { PiAgentEngine } from "../pi/agent-engine.ts";
 import type { AgentConfig, AgentEventRecord, Env, RunRecord, StartRunHints } from "../types.ts";
+import type { WorkflowRecord } from "../workflows.ts";
 import type * as delivery from "./delivery.ts";
 import type * as events from "./events.ts";
 import type * as maintenance from "./maintenance.ts";
@@ -39,6 +40,11 @@ export interface AgentInternals {
   readonly outlivingWebhookWork: Set<Promise<void>>;
   /** Workflows executing in this isolate. A `running` row not in here was cut off by a restart. */
   readonly activeWorkflows: Set<string>;
+  /** Callers awaiting settlement of an active workflow (e.g. `wait: true` attaching to an idempotent run). */
+  readonly workflowWaiters: Map<
+    string,
+    Array<{ resolve: (rec: WorkflowRecord) => void; reject: (err: unknown) => void }>
+  >;
   /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */
   destroying: boolean;
   storageGeneration: number;

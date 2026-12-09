@@ -29,7 +29,7 @@ client (curl, v2 SDK, console, MCP client)
 | Worker | Source | Config | Role |
 | --- | --- | --- | --- |
 | ingress | `v2/ingress` | `v2/ingress/wrangler.jsonc` | Routes `run.camelai.com/*` and `agents.camelai.dev/*`; serves the console and `/ops`; forwards `/v2` and `/mcp` through the `V2` service binding; retires `/v1` |
-| `camelrun-v2-prod` | `v2/worker` | `v2/worker/wrangler.production.jsonc` | The `/v2` API (one Hono app, `v2/worker/src/index.ts`) and every Durable Object except codemode. Also bound directly on `run.camelai.com/v2*` |
+| `camelrun-v2-prod` | `v2/worker` | `v2/worker/wrangler.production.jsonc` | The `/v2` API (one Hono app, `v2/worker/src/index.ts`) and every Durable Object except codemode. No public routes: reached only through the ingress's `V2` service binding, which strips the internal headers (`X-Admin-Key`, `X-Tenant-Id`, `X-OAuth-Session`, `X-Ops-Viewer`, `X-Internal-*`) from every forwarded request |
 | `camelrun-v2-codemode-sandbox` | `v2/codemode-sandbox` | `v2/codemode-sandbox/wrangler.jsonc` | `CodemodeSandbox`, a subclass of `pi-codemode`'s Cloudflare sandbox DO |
 | `camelrun-v2-svg-renderer` | `v2/svg-renderer` | `v2/svg-renderer/wrangler.jsonc` | SVG to PNG rendering for `/v2/images/render` and the `render_image` tool |
 | scan-login edge | `v2/scan-login-edge` | `v2/scan-login-edge/wrangler.jsonc` | Disabled-by-default login door for authorized scanners (`docs/operations/scan-login.md`) |

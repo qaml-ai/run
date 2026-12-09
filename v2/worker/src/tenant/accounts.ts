@@ -725,6 +725,39 @@ export function accountEmailProofs(t: Tenant, accountId: string) {
   return { email: account.email, name: account.name, password: !!account.password, emailNorm, verified };
 }
 
+/**
+ * The operator-relevant identity of one console account, read from this directory only: the emails its bound Google and
+ * GitHub identities proved at sign-in, and its GitHub login when a GitHub identity is bound. /ops authorizes from this,
+ * never from the identity a console cookie carries (security review R6). A password-verified address is not included.
+ */
+export function consoleOperatorIdentity(t: Tenant, accountId: string): {
+  accountId: string; tenantId: string; providers: string[]; verifiedEmails: string[]; githubLogin: string | null;
+} | null {
+  ensureConsoleAccountTables(t);
+  const sql = t.ctx.storage.sql;
+  const account = sql.exec<{ tenant_id: string; login: string | null }>(
+    "SELECT tenant_id, login FROM console_accounts WHERE id=?", accountId).toArray()[0];
+  if (!account) return null;
+  const providers = [...new Set(sql.exec<{ key: string }>(`SELECT identity_key AS key FROM console_identities
+    WHERE account_id=? AND (identity_key LIKE 'google:%' OR identity_key LIKE 'github:%')`, accountId).toArray()
+    .map(row => row.key.slice(0, row.key.indexOf(":"))))];
+  const verifiedEmails = [...new Set(sql.exec<{ email: string }>(`SELECT e.value AS email FROM console_identity_proofs p
+    JOIN console_identities i USING(identity_key, account_id), json_each(p.verified_emails) e
+    WHERE p.account_id=? AND (p.identity_key LIKE 'google:%' OR p.identity_key LIKE 'github:%') AND e.type='text'`,
+    accountId).toArray().map(row => row.email.trim().toLowerCase()))];
+  return { accountId, tenantId: account.tenant_id, providers, verifiedEmails,
+    githubLogin: providers.includes("github") ? account.login : null };
+}
+
+/** Without teams, a console key is per tenant: the one console account of that tenant and its sealed key, if any. */
+export function legacyConsoleAccount(t: Tenant, tenantId: string): { id: string; sealedConsoleKey: string } | null {
+  ensureConsoleAccountTables(t);
+  const rows = t.ctx.storage.sql.exec<{ id: string; sealed_console_key: string | null }>(
+    "SELECT id, sealed_console_key FROM console_accounts WHERE tenant_id=? LIMIT 2", tenantId).toArray();
+  const row = rows.length === 1 ? rows[0]! : null;
+  return row?.sealed_console_key ? { id: row.id, sealedConsoleKey: row.sealed_console_key } : null;
+}
+
 export function accountAddressVerified(t: Tenant, accountId: string): boolean {
   const proofs = accountEmailProofs(t, accountId);
   return !!proofs?.emailNorm && proofs.verified.has(proofs.emailNorm);

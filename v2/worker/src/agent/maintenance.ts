@@ -22,6 +22,7 @@ import { deliverDueAppWebhooks } from "./delivery.ts";
 import { syncIndexedModel } from "./lifecycle.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, notifyRunWaiters, queuedRunSupersedingInput, reportStalledRuns, unstickRunQueue, watchableRuns } from "./runs.ts";
 import { reportAlarmJobFailure } from "./storage.ts";
+import { resumeInterruptedWorkflows, WORKFLOW_ACTIVE_FN } from "./workflows.ts";
 
 /**
  * A local tool over the hibernatable WebSocket may run as long as an MCP call. The pending call is
@@ -339,6 +340,10 @@ export async function alarm(t: Agent): Promise<void> {
     if (t.destroying || t.storageGeneration !== generation) return;
   }
 
+  // Resume any background workflow cut off by an isolate restart without waiting for the next 30 s tick.
+  resumeInterruptedWorkflows(t);
+  if (t.destroying || t.storageGeneration !== generation) return;
+
   const ran = await t.alarmJobs.runDue((job) => runAlarmJob(t, job, generation));
   if (t.destroying || t.storageGeneration !== generation) return;
 
@@ -486,6 +491,9 @@ export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): 
       const next = await t.ensurePiEngine().browserSessions().reap();
       return next !== null ? { rescheduleAt: Math.max(next, Date.now() + 1_000) } : undefined;
     }
+    case WORKFLOW_ACTIVE_FN:
+      resumeInterruptedWorkflows(t);
+      return;
     case INDEX_MODEL_SYNC_FN: {
       const cfg = t.readConfigOrNull();
       if (!cfg) return;

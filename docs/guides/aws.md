@@ -24,7 +24,8 @@ apart.
 
 The audience is the URL the runtime called. If you put the function behind a custom domain, set
 `audience` in the Terraform and the same value as `audience` on the definition, or use a name in
-your tenant's namespace (`urn:camelrun:<tenant>:aws`).
+your tenant's namespace (`urn:camelrun:<tenant>:aws`). An http(s) `audience` must be on the server URL's
+origin, and any other name outside your tenant's namespace is sent as `<tenant>:<name>`.
 
 Each call logs one line to CloudWatch Logs — `{tool, via, tenant, agent, subject, actor}` — so you
 can see which agent, for whom, read what. No token material is logged.

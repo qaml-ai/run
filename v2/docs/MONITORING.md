@@ -168,12 +168,14 @@ cap on it with confirmation if a tenant-wide bound is wanted.
 
 ### Set up the canary tenant (a human, once)
 
-From `v2/`, with `ADMIN_SECRET` loaded from `camelrun/v2/production/worker` (never echo it):
+From `v2/`, with an ops Access service token in `CF_ACCESS_CLIENT_ID`/`CF_ACCESS_CLIENT_SECRET` (never echo it). The
+production API Worker has no public route: admin calls go through the ingress at `/ops/v2/*`, which accepts only a
+Cloudflare Access JWT for the ops app:
 
 ```sh
 # 1. Create the tenant: operator kind, $30 credit (about 7 weeks), room for the parallel checks.
-curl -fsS -X POST https://run.camelai.com/v2/admin/tenants \
-  -H "X-Admin-Key: $ADMIN_SECRET" -H 'content-type: application/json' \
+curl -fsS -X POST https://run.camelai.com/ops/v2/admin/tenants \
+  -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" -H 'content-type: application/json' \
   -d '{"name":"camelrun-canary","kind":"operator","initialCreditsUsd":30,"concurrencyLimit":16}' \
   > "$TMPDIR/canary.json"                      # holds apiKey: do not cat it
 
@@ -196,7 +198,7 @@ WHERE timestamp >= NOW() - INTERVAL '1' HOUR AND blob1 = 'canary_check'
 GROUP BY name, status, code ORDER BY name LIMIT 50
 ```
 
-Top up: `curl -fsS -X POST https://run.camelai.com/v2/billing/credits -H "X-Admin-Key: $ADMIN_SECRET" -H
+Top up: `curl -fsS -X POST https://run.camelai.com/ops/v2/billing/credits -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" -H
 'content-type: application/json' -d '{"tenantId":"<canary tenant>","amountUsd":30,"refId":"canary-topup-<date>"}'`.
 Stop it: `npx wrangler secret delete CANARY_TENANT_KEY -c worker/wrangler.production.jsonc`. Exclude the canary
 tenant (`index1`) from product queries; its runs are real runs.
@@ -244,7 +246,7 @@ GROUP BY tenant, what ORDER BY n DESC LIMIT 50
 
 ```sh
 # 1. A tenant whose only job is to own the alert webhooks.
-curl -fsS -X POST https://run.camelai.com/v2/admin/tenants -H "X-Admin-Key: $ADMIN_SECRET" \
+curl -fsS -X POST https://run.camelai.com/ops/v2/admin/tenants -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
   -H 'content-type: application/json' -d '{"name":"camelrun-ops-alerts","kind":"operator","initialCreditsUsd":0}' \
   > "$TMPDIR/ops.json"
 # 2. Subscribe the receiver (a PagerDuty/Opsgenie/Slack-workflow webhook URL) to every event: leave `events` out.

@@ -130,8 +130,8 @@ Without `OPS_ABUSE_ALERT_TENANT_ID` no alert is dropped quietly:
 ## Reading it
 
 ```sh
-curl -fsS "https://run.camelai.com/v2/admin/ops/customer-health?days=14" -H "X-Admin-Key: $ADMIN_SECRET"
-curl -fsS "https://run.camelai.com/v2/admin/ops/customer-health?tenantId=tnt_...&days=30" -H "X-Admin-Key: $ADMIN_SECRET"
+curl -fsS "https://run.camelai.com/ops/v2/admin/ops/customer-health?days=14" -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET"
+curl -fsS "https://run.camelai.com/ops/v2/admin/ops/customer-health?tenantId=tnt_...&days=30" -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET"
 ```
 
 From the ops MCP server: `customer_health` with no arguments for the list, or with `tenantId`. Then

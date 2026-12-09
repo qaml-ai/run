@@ -17,7 +17,7 @@ const unauthorized = () => apiError("unauthorized", "Sign in to a team to contin
  * Whether a console session, by when it signed in (`issuedAt`, ms; 0 for cookies from before that was recorded), still
  * stands for the account: a password reset since then ended it, even where it acts on the account ID alone.
  */
-async function sessionCurrent(env: Env, accountId: string, issuedAt: unknown) {
+export async function sessionCurrent(env: Env, accountId: string, issuedAt: unknown) {
   const notBefore = await teamRpc(() => directory(env).accountSessionsNotBefore(accountId));
   return !notBefore || (typeof issuedAt === "number" && Number.isFinite(issuedAt) && issuedAt >= notBefore);
 }
