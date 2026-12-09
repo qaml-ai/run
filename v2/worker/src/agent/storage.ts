@@ -8,6 +8,7 @@ import { runAgentDreamNow } from "./dreams.ts";
 import { failRunsForCrashLoop, scheduleKeepResident, startAlarmJobs } from "./maintenance.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, materializeRunRecordOrNull, notifyRunWaiters, waitForRunSettlement } from "./runs.ts";
 import { applyMemoryMountMutation, readMemoryMounts } from "./workspace.ts";
+import { resumeInterruptedWorkflows } from "./workflows.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
@@ -392,6 +393,11 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
   }
   ensureRunSettlementColumn(t.ctx.storage.sql);
   ensureColumns(t.ctx.storage.sql, "pi_entry_meta", [["repo_commit", "TEXT"]]);
+  ensureColumns(t.ctx.storage.sql, "workflow_runs", [
+    ["code", "TEXT"],
+    ["resume_count", "INTEGER NOT NULL DEFAULT 0"],
+    ["resumed_at", "INTEGER"],
+  ]);
   t.sqlReady = true;
   startAlarmJobs(t);
 
@@ -422,6 +428,15 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     }
     if (t.ctx.storage.sql.exec(`SELECT 1 FROM delegate_slots WHERE state = 'waiting' LIMIT 1`).toArray().length > 0) {
       t.ctx.waitUntil(t.ensurePiEngine().promoteWaitingDelegateSlots().catch(() => {}));
+    }
+    const hasRunningWorkflow = t.ctx.storage.sql
+      .exec<{ id: string }>(`SELECT id FROM workflow_runs WHERE status = 'running' AND code IS NOT NULL LIMIT 1`)
+      .toArray();
+    if (hasRunningWorkflow.length > 0) {
+      // Defer to a microtask so callers like beginDeletion that set `destroying = true` right after ensureSql win.
+      t.ctx.waitUntil(Promise.resolve().then(() => {
+        resumeInterruptedWorkflows(t);
+      }));
     }
   }
 }

@@ -13,6 +13,7 @@ import type { AgentDeletionRecord } from "../agent-deletion-record.ts";
 import { waitForAllBillableWork } from "./maintenance.ts";
 import { flushOutlivingWebhooks } from "./delivery.ts";
 import { releaseUnusedPreacquiredHint } from "./runs.ts";
+import { rejectAllWorkflowWaiters } from "./workflows.ts";
 
 export function assertNotDeleting(t: Agent): void {
   if (t.destroying) throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
@@ -98,6 +99,7 @@ export async function beginDeletion(t: Agent, input: { v: 1; tenantId: string; a
   if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live", deletedAt: input.requestedAt });
   writeDeletion(t, record);
   t.destroying = true;
+  rejectAllWorkflowWaiters(t, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
   // Active runs stop now; the first step cancels again and waits for them.
   t.ctx.waitUntil(t.abortRuns().catch((error) => {
     console.error({ message: "cancelling runs at deletion start failed", agentId: cfg.id, error: error instanceof Error ? error.message : String(error) });
@@ -115,6 +117,7 @@ export async function deletionCloseSessions(t: Agent): Promise<{ v: 1; cancelled
   const record = requireDeletion(t);
   if (record.state !== "deleting") return { v: 1, cancelledRunIds: [] };
   t.destroying = true;
+  rejectAllWorkflowWaiters(t, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
   t.ensureSql();
   const { cancelledRunIds } = await t.abortRuns();
   await t.ensurePiEngine().browserSessions().closeAll("agent_deleted");
@@ -210,6 +213,7 @@ export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }>
   const record = requireDeletion(t);
   if (record.wipedAt !== null) return { v: 1, wipedAt: record.wipedAt };
   t.destroying = true;
+  rejectAllWorkflowWaiters(t, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
   t.ensureSql();
   if (t.piEngine) {
     await t.piEngine.dispose().catch((error) => {

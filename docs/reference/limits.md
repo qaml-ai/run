@@ -243,11 +243,15 @@ See [Workflows](../guides/workflows.md).
 
 | Limit | Value |
 | --- | --- |
-| The script's own time | 120 s: computing, `wf.sleep` and waiting outside its steps. Time inside `wf.bash`, `wf.agent`, `wf.tool` and `wf.commit` does not count; each step has its own limit |
+| The script's own time | 120 s per attempt: computing, `wf.sleep` and waiting outside its steps. Time inside `wf.bash`, `wf.agent`, `wf.tool` and `wf.commit` does not count; each step has its own limit |
 | One `wf.bash` call | `timeoutSeconds`, 60 s by default, at most 1,170 s, as a `bash` tool call |
 | One `wf.sleep` call | 10,000 ms |
-| A whole workflow | 6 hours, steps included |
+| A whole workflow | 6 hours from `startedAt`, steps and automatic resumes included |
+| Automatic resumes after agent restarts | 5 per workflow (`WF_MAX_RESUME_ATTEMPTS`); past it, the workflow fails with `workflow_resume_limit`. Five resumes survives multiple deploys or DO migrations across a 6-hour workflow while capping a crash-looping script to at most ~2.5 minutes at the 30 s recovery alarm cadence |
+| Recovery alarm cadence | 30 s (`WORKFLOW_ACTIVE_INTERVAL_MS`), aligned with active Pi run recovery (`PI_ACTIVE_INTERVAL_MS`) |
 | Script memory | 32 MiB |
+| Script body (`code`) | 512 KiB UTF-8 (`413 payload_too_large`); keeps `code` + `record_json` comfortably under the 2 MB DO SQLite row limit |
+| Stored workflow record (`workflow_runs.record_json`) | 1,000,000 characters as JSON (`workflow_result_too_large`) |
 
 ## People
 
