@@ -141,14 +141,13 @@ export class RunawayOutputGuard {
     toolcall: { tail: "", charsSinceCheck: 0 },
   };
   private totalChars = 0;
-  private reportedOutputTokens = 0;
 
   constructor(options: { maxOutputTokens: number }) {
     this.maxOutputTokens = Math.max(1, Math.ceil(options.maxOutputTokens));
   }
 
   get estimatedOutputTokens(): number {
-    return Math.max(this.reportedOutputTokens, Math.ceil(this.totalChars / CHARS_PER_TOKEN_ESTIMATE));
+    return Math.ceil(this.totalChars / CHARS_PER_TOKEN_ESTIMATE);
   }
 
   observe(ev: AssistantMessageEvent): RunawayTrip | null {
@@ -165,34 +164,30 @@ export class RunawayOutputGuard {
       delta = ev.delta;
     }
 
-    if ("partial" in ev && ev.partial?.usage?.output && ev.partial.usage.output > this.reportedOutputTokens) {
-      this.reportedOutputTokens = ev.partial.usage.output;
-    }
+    if (!channel || delta.length === 0) return null;
 
-    if (channel && delta.length > 0) {
-      this.totalChars += delta.length;
-      const state = this.channels[channel];
-      const combined = state.tail.length + delta.length;
-      state.tail =
-        combined > REPEAT_WINDOW_CHARS
-          ? (state.tail + delta).slice(combined - REPEAT_WINDOW_CHARS)
-          : state.tail + delta;
-      state.charsSinceCheck += delta.length;
+    this.totalChars += delta.length;
+    const state = this.channels[channel];
+    const combined = state.tail.length + delta.length;
+    state.tail =
+      combined > REPEAT_WINDOW_CHARS
+        ? (state.tail + delta).slice(combined - REPEAT_WINDOW_CHARS)
+        : state.tail + delta;
+    state.charsSinceCheck += delta.length;
 
-      if (state.charsSinceCheck >= REPEAT_CHECK_INTERVAL_CHARS && state.tail.length >= REPEAT_MIN_SPAN_CHARS) {
-        state.charsSinceCheck = 0;
-        const match = detectRepetitionLoop(state.tail);
-        if (match) {
-          return {
-            kind: "repetition_loop",
-            channel,
-            estimatedOutputTokens: this.estimatedOutputTokens,
-            maxOutputTokens: this.maxOutputTokens,
-            repetition: match,
-            // Avoid retryable-error substrings such as "terminated" or "timeout" so pi-durable fails cleanly once.
-            message: `${RUNAWAY_OUTPUT_ERROR_PREFIX} stopped model stream after detecting a repeated output loop (${match.cycles} consecutive repeats of a ${match.period}-char pattern across ${match.spanChars} chars in ${channel})`,
-          };
-        }
+    if (state.charsSinceCheck >= REPEAT_CHECK_INTERVAL_CHARS && state.tail.length >= REPEAT_MIN_SPAN_CHARS) {
+      state.charsSinceCheck = 0;
+      const match = detectRepetitionLoop(state.tail);
+      if (match) {
+        return {
+          kind: "repetition_loop",
+          channel,
+          estimatedOutputTokens: this.estimatedOutputTokens,
+          maxOutputTokens: this.maxOutputTokens,
+          repetition: match,
+          // Avoid retryable-error substrings such as "terminated" or "timeout" so pi-durable fails cleanly once.
+          message: `${RUNAWAY_OUTPUT_ERROR_PREFIX} stopped model stream after detecting a repeated output loop (${match.cycles} consecutive repeats of a ${match.period}-char pattern across ${match.spanChars} chars in ${channel})`,
+        };
       }
     }
 
@@ -200,7 +195,7 @@ export class RunawayOutputGuard {
     if (estTokens > this.maxOutputTokens) {
       return {
         kind: "max_turn_output_tokens",
-        channel: channel ?? "text",
+        channel,
         estimatedOutputTokens: estTokens,
         maxOutputTokens: this.maxOutputTokens,
         message: `${RUNAWAY_OUTPUT_ERROR_PREFIX} stopped model stream at per-turn output limit (${estTokens} tokens > ${this.maxOutputTokens} token cap)`,
