@@ -293,6 +293,26 @@ func (p *persistentShell) detachProcLocked(only *exec.Cmd) (cmd *exec.Cmd, stdin
 	return cmd, stdin, stdoutPipe, stderrPipe
 }
 
+func exitStatusFromWait(err error) (int, syscall.Signal) {
+	if err == nil {
+		return 0, 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok {
+			if ws.Signaled() {
+				sig := ws.Signal()
+				return 128 + int(sig), sig
+			}
+			return ws.ExitStatus(), 0
+		}
+		if code := exitErr.ExitCode(); code >= 0 {
+			return code, 0
+		}
+	}
+	return 1, 0
+}
+
 func killDetachedProc(cmd *exec.Cmd, stdin io.WriteCloser, stdoutPipe, stderrPipe *os.File) {
 	if stdin != nil {
 		_ = stdin.Close()
@@ -311,6 +331,38 @@ func killDetachedProc(cmd *exec.Cmd, stdin io.WriteCloser, stdoutPipe, stderrPip
 	}
 }
 
+// reapDetachedProc awaits an already-exiting shell process before sending SIGKILL so its real
+// exit code or terminating signal (128 + sig) is preserved instead of overwritten with SIGKILL.
+// If the process closed stdout/stderr without exiting, SIGKILL fires after grace.
+func reapDetachedProc(cmd *exec.Cmd, stdin io.WriteCloser, stdoutPipe, stderrPipe *os.File, grace time.Duration) (int, syscall.Signal) {
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if stdoutPipe != nil {
+		_ = stdoutPipe.Close()
+	}
+	if stderrPipe != nil {
+		_ = stderrPipe.Close()
+	}
+	if cmd == nil || cmd.Process == nil {
+		return 1, 0
+	}
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+	var waitErr error
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case waitErr = <-waitCh:
+	case <-timer.C:
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		waitErr = <-waitCh
+	}
+	return exitStatusFromWait(waitErr)
+}
+
 func (p *persistentShell) killProc(only *exec.Cmd) {
 	p.procMu.Lock()
 	cmd, stdin, stdoutPipe, stderrPipe := p.detachProcLocked(only)
@@ -319,6 +371,18 @@ func (p *persistentShell) killProc(only *exec.Cmd) {
 		p.killPausedProcesses()
 	}
 	killDetachedProc(cmd, stdin, stdoutPipe, stderrPipe)
+}
+
+func (p *persistentShell) reapProc(only *exec.Cmd, grace time.Duration) (int, syscall.Signal, bool) {
+	p.procMu.Lock()
+	cmd, stdin, stdoutPipe, stderrPipe := p.detachProcLocked(only)
+	p.procMu.Unlock()
+	if cmd == nil {
+		return 0, 0, false
+	}
+	p.killPausedProcesses()
+	code, sig := reapDetachedProc(cmd, stdin, stdoutPipe, stderrPipe, grace)
+	return code, sig, true
 }
 
 func (p *persistentShell) isClosed() bool {
@@ -455,6 +519,31 @@ func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEn
 		}
 	}
 	if so.err != nil {
+		if errors.Is(so.err, io.EOF) && !p.isClosed() {
+			// The persistent shell exited (e.g. `exit N`, `set -e`, `exec`, or signal) before
+			// emitting the sentinel. Reap it to recover the real exit status and keep the
+			// bounded output already captured; the next Exec starts a fresh bash process.
+			code, sig, reaped := p.reapProc(cmd, 2*time.Second)
+			if p.isClosed() {
+				return nil, errShellClosed
+			}
+			if reaped {
+				if sig != 0 {
+					log.Printf(`{"event":"camelfs_shell_exited_on_signal","signal":%q,"exitCode":%d}`, sig.String(), code)
+				}
+				return &execResp{
+					ExitCode:        code,
+					Stdout:          so.text,
+					Stderr:          se.text,
+					Cwd:             "/workspace",
+					TimedOut:        false,
+					StdoutTruncated: so.truncated,
+					StderrTruncated: se.truncated,
+					StdoutBytes:     so.bytes,
+					StderrBytes:     se.bytes,
+				}, nil
+			}
+		}
 		p.killProc(cmd)
 		if p.isClosed() {
 			return nil, errShellClosed
@@ -469,14 +558,16 @@ func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEn
 	}
 
 	reportedCwd := "/workspace"
-	if rel, err := filepath.Rel(baseDir, so.cwd); err == nil && !strings.HasPrefix(rel, "..") {
-		if rel == "." || rel == "" {
-			reportedCwd = "/workspace"
+	if so.cwd != "" {
+		if rel, err := filepath.Rel(baseDir, so.cwd); err == nil && !strings.HasPrefix(rel, "..") {
+			if rel == "." || rel == "" {
+				reportedCwd = "/workspace"
+			} else {
+				reportedCwd = "/workspace/" + filepath.ToSlash(rel)
+			}
 		} else {
-			reportedCwd = "/workspace/" + filepath.ToSlash(rel)
+			reportedCwd = so.cwd
 		}
-	} else {
-		reportedCwd = so.cwd
 	}
 	return &execResp{
 		ExitCode:        so.exitCode,

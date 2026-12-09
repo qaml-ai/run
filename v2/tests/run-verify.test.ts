@@ -4,14 +4,19 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { err, ExecutionError } from "@earendil-works/pi-durable/env";
 import {
   boundOutput,
+  formatVerifyExecErrorMessage,
   normalizeRunVerify,
+  runVerifyCommand,
   scrubRunVerification,
   scrubVerifyOutput,
   shQuote,
   VERIFY_BOOT_GRACE_MS,
   VERIFY_DEADLINE_CAP_MS,
+  VERIFY_ERROR_MESSAGE_MAX_CHARS,
   VERIFY_OUTPUT_HEAD_BYTES,
   VERIFY_OUTPUT_TAIL_BYTES,
   VERIFY_SCRUB_MIN_LENGTH,
@@ -62,6 +67,18 @@ describe("verifyScript", () => {
     assert.equal(verifyCwd({ command: "x" }, "/workspace"), "/workspace/.");
     assert.equal(verifyCwd({ command: "x" }, "/app"), "/app");
     assert.equal(verifyCwd({ command: "x", cwd: "/workspace/sub" }, "/app"), "/workspace/sub");
+  });
+  it("survives persistent shell options (set -euo pipefail) and unset OLDPWD without aborting early", () => {
+    const dir = mkdtempSync(join(tmpdir(), "verify-strict-"));
+    const spec = normalizeRunVerify({
+      // Simulates a grader checking a missing reward file before printing diagnostics and exiting non-zero.
+      command: 'cat /nonexistent-verify-file 2>/dev/null; echo "after-missing mode=$MODE"; exit 7',
+      env: { MODE: "strict" },
+    })!;
+    // Simulates an earlier agent command leaving `set -euo pipefail` enabled and OLDPWD unset.
+    const shell = `set -euo pipefail\nunset OLDPWD\ncd ${JSON.stringify(dir)}\n${verifyScript(spec)}\necho "SENTINEL rc=$?"`;
+    const out = execFileSync("bash", ["--noprofile", "--norc", "-c", shell], { encoding: "utf8" });
+    assert.equal(out, "after-missing mode=strict\nSENTINEL rc=7\n");
   });
 });
 
@@ -320,5 +337,61 @@ describe("verify.env redaction and restore", () => {
     // Already-clean verification returns the same reference.
     const clean = { status: "passed" as const, command: "pytest", startedAt: 1, stdout: "ok", stderr: "" };
     assert.equal(scrubRunVerification(clean, spec.env), clean);
+  });
+});
+
+describe("runVerifyCommand early stream EOF and error reporting", () => {
+  it("replaces opaque EOF with a descriptive error and bounded scrubbed output tail when no exit code is reported", async () => {
+    const marker = "cr-stream-eof-marker-7721";
+    const spec = { command: "pytest", env: { CR_BUNDLE_KEY: marker } };
+    const noisyPrefix = "x".repeat(2000);
+    const mockExecEnv = {
+      async exec(_cmd: string | readonly string[], options?: { onOutput?: (chunk: string, ctx: unknown, meta?: { stream?: "stdout" | "stderr" }) => void }, ctx?: unknown) {
+        options?.onOutput?.(`${noisyPrefix}\nout-tail secret=${marker}\n`, ctx, { stream: "stdout" });
+        options?.onOutput?.(`err-line key=${marker}\nInvalid private path: /tests\n`, ctx, { stream: "stderr" });
+        return err(new ExecutionError("spawn_error", "EOF"));
+      },
+    };
+
+    const res = await runVerifyCommand(mockExecEnv as never, spec, "/app", Date.now() - 10, BACKGROUND_CONTEXT);
+    assert.equal(res.status, "error");
+    assert.equal(res.error?.code, "verify_exec_failed");
+    assert.notEqual(res.error?.message, "EOF");
+    assert.match(res.error!.message, /closed unexpectedly \(EOF\)/);
+    assert.match(res.error!.message, /stderr tail:.*Invalid private path: \/tests/s);
+    assert.match(res.error!.message, /stdout tail:.*out-tail secret=\*\*\*/s);
+    assert.ok(res.error!.message.length <= VERIFY_ERROR_MESSAGE_MAX_CHARS);
+    assert.equal(JSON.stringify(res).includes(marker), false, "verify.env secret must be scrubbed everywhere");
+  });
+
+  it("recovers real exit code and scrubbed bounded output when an early-closing exec stream carries an exitCode", async () => {
+    const marker = "cr-stream-exitcode-marker-8832";
+    const spec = { command: "pytest", env: { CR_BUNDLE_KEY: marker } };
+    const mockExecEnv = {
+      async exec(_cmd: string | readonly string[], options?: { onOutput?: (chunk: string, ctx: unknown, meta?: { stream?: "stdout" | "stderr" }) => void }, ctx?: unknown) {
+        options?.onOutput?.(`partial stdout ${marker}\n`, ctx, { stream: "stdout" });
+        options?.onOutput?.(`killed by OOM ${marker}\n`, ctx, { stream: "stderr" });
+        const cause = Object.assign(new Error("EOF"), { exitCode: 137 });
+        return err(new ExecutionError("spawn_error", "EOF", cause));
+      },
+    };
+
+    const res = await runVerifyCommand(mockExecEnv as never, spec, "/app", Date.now() - 10, BACKGROUND_CONTEXT);
+    assert.equal(res.status, "failed");
+    assert.equal(res.exitCode, 137);
+    assert.equal(res.error, undefined);
+    assert.equal(res.stdout, "partial stdout ***\n");
+    assert.equal(res.stderr, "killed by OOM ***\n");
+    assert.equal(JSON.stringify(res).includes(marker), false);
+  });
+
+  it("scrubs secrets spanning the error tail boundary before slicing", () => {
+    const marker = "cr-tail-boundary-secret-0123456789";
+    const padded = "a".repeat(1500) + marker + "z".repeat(790);
+    const msg = formatVerifyExecErrorMessage("EOF", { KEY: marker }, "", padded);
+    assert.equal(msg.includes(marker), false);
+    assert.equal(msg.includes(marker.slice(0, 12)), false);
+    assert.equal(msg.includes(marker.slice(-12)), false);
+    assert.ok(msg.length <= VERIFY_ERROR_MESSAGE_MAX_CHARS);
   });
 });
