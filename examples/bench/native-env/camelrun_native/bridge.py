@@ -62,6 +62,7 @@ EXPORTS = re.compile(r"^(?:export \w+='(?:[^']|'\\'')*'; )*")
 BASE_PYTHON = {"ubuntu:24.04": "3.12", "ubuntu:22.04": "3.10", "debian:bookworm": "3.11", "debian:bookworm-slim": "3.11", "debian:bullseye": "3.9"}
 BASE_PATH = 'export PATH="${CR_BASE_PATH:-$PATH}"; unset VIRTUAL_ENV; '
 VFRESH = ".cr-verifier"            # workspace directory staging the separate verifier's seeds
+VARTIFACTS = "/tmp/cr-verifier-artifacts"   # the separate verifier's artifacts, staged until its runtime steps ran
 VFRESH_DIR = "/tmp/cr-verifier"     # VM-local directory backing the separate verifier's fresh task directories
 BUNDLE = ".cr-verifier-bundle.enc"  # model runs: the verifier's files, encrypted until the verify step
 PLAYWRIGHT_BROWSERS = "/opt/ms-playwright"   # the playwright/python image's /ms-playwright
@@ -1231,18 +1232,23 @@ def verifier_script(plan: Plan, bundle: bool, root_users: bool = True) -> str:
         # Fresh task directories live in /tmp, on the VM's disk: a second copy of a large task tree does not fit the
         # workspace's 512 MiB writable layer (atrx-vep-crispr: two extracted VEP trees), and Harbor throws the
         # verifier's container away too. Artifacts are copied from the agent's view first.
-        out += [f"rm -rf {VFRESH_DIR}"] + [f"mkdir -p {VFRESH_DIR}{d}" for d in plan.verifier_fresh]
+        out += [f"rm -rf {VFRESH_DIR} {VARTIFACTS}"] + [f"mkdir -p {VFRESH_DIR}{d}" for d in plan.verifier_fresh]
         out.append(f"if [ -d {VFRESH} ]; then cp -a {VFRESH}/. {VFRESH_DIR}/; fi")
-        for a in plan.artifacts:
-            a_clean = a.rstrip("/") if a else ""
-            if a_clean and under(a_clean, plan.verifier_fresh):
-                q = shlex.quote(a_clean)
-                parent = shlex.quote(os.path.dirname(a_clean))
-                out.append(
-                    f"if [ -d {q} ]; then mkdir -p {VFRESH_DIR}{q} && cp -a {q}/. {VFRESH_DIR}{q}/; "
-                    f"elif [ -e {q} ] || [ -L {q} ]; then mkdir -p {VFRESH_DIR}{parent} && cp -a {q} {VFRESH_DIR}{q}; fi"
-                )
+    # Harbor uploads the artifacts into the verifier's container, after its image is built: staged from the agent's
+    # view here, they go in place after the image's runtime steps (sglang-qwen-burst: the image's `git clone` into
+    # /app/sglang, then the agent's /app/sglang/python/sglang/srt/function_call/ over it).
+    placed: list[str] = []
+    for a in plan.artifacts if plan.verifier_fresh else []:
+        a_clean = a.rstrip("/") if a else ""
+        if a_clean and under(a_clean, plan.verifier_fresh):
+            q, st = shlex.quote(a_clean), shlex.quote(VARTIFACTS + a_clean)
+            parent, st_parent = shlex.quote(os.path.dirname(a_clean)), shlex.quote(os.path.dirname(VARTIFACTS + a_clean))
+            out.append(f"if [ -d {q} ]; then mkdir -p {st} && cp -a {q}/. {st}/; "
+                       f"elif [ -e {q} ] || [ -L {q} ]; then mkdir -p {st_parent} && cp -a {q} {st}; fi")
+            placed.append(f"if [ -d {st} ]; then mkdir -p {q} && cp -a {st}/. {q}/; "
+                          f"elif [ -e {st} ] || [ -L {st} ]; then mkdir -p {parent} && cp -a {st} {q}; fi")
     inner = [f"( cd {shlex.quote(s['cwd'])} && {s['command']} ) || {{ echo \"##CR## verifier step {i + 1} failed: $?\"; exit 98; }}" for i, s in enumerate(plan.verifier_bootstrap)]
+    inner += placed
     inner += site_artifact_copies(plan)
     if root_users:
         expose_verifier = _expose_usr_local_bin_cmd(

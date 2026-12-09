@@ -124,11 +124,18 @@ class TestVerifierScriptFixes(unittest.TestCase):
             verifier_venv_bin="/opt/cr-verifier-local/venv/bin",
             has_bun=True,
         )
+        plan.verifier_bootstrap = [{"command": "git clone u /app/sglang", "cwd": "/"}]
         script = B.verifier_script(plan, bundle=False, root_users=True)
-        self.assertIn("if [ -d /app ]; then mkdir -p /tmp/cr-verifier/app && cp -a /app/. /tmp/cr-verifier/app/;", script)
-        self.assertIn("if [ -d /app/scripts ]; then mkdir -p /tmp/cr-verifier/app/scripts && cp -a /app/scripts/. /tmp/cr-verifier/app/scripts/;", script)
-        self.assertIn("if [ -d /app/src ]; then mkdir -p /tmp/cr-verifier/app/src && cp -a /app/src/. /tmp/cr-verifier/app/src/;", script)
-        self.assertIn("elif [ -e /app/package.json ] || [ -L /app/package.json ]; then mkdir -p /tmp/cr-verifier/app && cp -a /app/package.json /tmp/cr-verifier/app/package.json; fi", script)
+        A = "/tmp/cr-verifier-artifacts"
+        self.assertIn(f"if [ -d /app ]; then mkdir -p {A}/app && cp -a /app/. {A}/app/;", script)
+        self.assertIn(f"if [ -d /app/scripts ]; then mkdir -p {A}/app/scripts && cp -a /app/scripts/. {A}/app/scripts/;", script)
+        self.assertIn(f"if [ -d /app/src ]; then mkdir -p {A}/app/src && cp -a /app/src/. {A}/app/src/;", script)
+        self.assertIn(f"elif [ -e /app/package.json ] || [ -L /app/package.json ]; then mkdir -p {A}/app && cp -a /app/package.json {A}/app/package.json; fi", script)
+        # in place (inside the verifier's namespace, /app is the fresh one) only after the verifier image's runtime steps
+        place = f"if [ -d {A}/app/src ]; then mkdir -p /app/src && cp -a {A}/app/src/. /app/src/;"
+        self.assertIn(place, script)
+        self.assertLess(script.index("git clone u /app/sglang"), script.index(place))
+        self.assertLess(script.index("cp -a /app/src/. " + A), script.index("unshare"))
         self.assertIn("/usr/local/bin/$_n", script)
         self.assertIn("/opt/camelrun/env/npm/bin/$_n", script)
 
