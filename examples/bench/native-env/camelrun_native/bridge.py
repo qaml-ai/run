@@ -1054,6 +1054,13 @@ def _expose_usr_local_bin_cmd(venv_bin: str | None, expose_bun: bool, wrap_usr_b
             '*) [ -e "/usr/local/bin/$_n" ] || { printf \'#!/bin/sh\\nexec %s "$@"\\n\' "$_b" > "/usr/local/bin/$_n" && chmod 755 "/usr/local/bin/$_n"; } ;; '
             'esac; done'
         )
+        # `python3 -I -S` (ontology-kg-querying) skips site, so sys.prefix stays the base interpreter's and sysconfig's
+        # purelib is its site-packages: in a python:<v> image that is where the packages are, so here it is the venv's
+        parts.append(
+            f'_sp=$({qv}/python3 -I -S -c "import sysconfig; print(sysconfig.get_path(\'purelib\'))") && '
+            f'_vp=$({qv}/python3 -c "import sysconfig; print(sysconfig.get_path(\'purelib\'))") && '
+            '{ [ "$_sp" = "$_vp" ] || { { [ -L "$_sp" ] || { rm -rf "$_sp.cr-orig"; mv "$_sp" "$_sp.cr-orig" 2>/dev/null; true; }; } && mkdir -p "$(dirname "$_sp")" && ln -sfn "$_vp" "$_sp"; }; }'
+        )
         # python:<v>'s /usr/local/lib/python<v> (its site-packages, which tasks name: vpp-loss-divergence) is the venv's
         parts.append(
             f'for _l in {shlex.quote(venv_bin[:-4])}/lib/python3.*; do [ -d "$_l" ] || continue; _t=/usr/local/lib/$(basename "$_l"); '

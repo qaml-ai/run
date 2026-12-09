@@ -273,6 +273,15 @@ class TestRootHome(unittest.TestCase):
         self.assertEqual(B.root_home_prefix(["/root/.cargo/bin"]), 'export HOME=/opt/cr-root-home PATH=/opt/cr-root-home/.cargo/bin:"$PATH"; ')
 
 
+class TestExposeStandIn(unittest.TestCase):
+    def test_base_site_packages_is_the_venvs(self):
+        c = B._expose_usr_local_bin_cmd("/opt/cr-verifier-local/venv/bin", False)
+        self.assertIn('_sp=$(/opt/cr-verifier-local/venv/bin/python3 -I -S -c "import sysconfig; print(sysconfig.get_path(\'purelib\'))")', c)
+        self.assertIn('ln -sfn "$_vp" "$_sp"', c)
+        self.assertIn("ln -sfn \"$_l\" \"$_t\"", c)   # /usr/local/lib/python3.X
+        self.assertEqual(B._expose_usr_local_bin_cmd(None, False), "")
+
+
 class TestSharedRootSteps(unittest.TestCase):
     def test_env_sensitive(self):
         self.assertTrue(B.ENV_SENSITIVE.search("python3 -c 'import site'"))
