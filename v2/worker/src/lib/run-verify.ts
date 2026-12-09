@@ -15,14 +15,14 @@ import { ApiError, extractApiError } from "../types.ts";
 import { DeadlineError, withTimeout } from "./reliable.ts";
 import { validEnvName } from "./sandbox-env.ts";
 import {
+  createVerifyScrubber,
   scrubRunVerification,
   scrubVerifyOutput,
-  scrubWithNeedles,
   VERIFY_SCRUB_MIN_LENGTH,
   verifyEnvScrubNeedles,
 } from "./verify-scrub.ts";
 
-export { scrubRunVerification, scrubVerifyOutput, VERIFY_SCRUB_MIN_LENGTH, verifyEnvScrubNeedles };
+export { createVerifyScrubber, scrubRunVerification, scrubVerifyOutput, VERIFY_SCRUB_MIN_LENGTH, verifyEnvScrubNeedles };
 
 /** The per-command limit of the sandbox's exec path (camelfs-env.ts MAX_VM_EXEC_TIMEOUT_S). */
 export const MAX_VERIFY_TIMEOUT_S = 1170;
@@ -165,8 +165,8 @@ export function formatVerifyExecErrorMessage(
   stderr: string,
   exitCode?: number,
 ): string {
-  const needles = verifyEnvScrubNeedles(env);
-  const cleaned = scrubWithNeedles((rawMessage ?? "").trim(), needles);
+  const scrubber = createVerifyScrubber(env);
+  const cleaned = scrubber.scrub((rawMessage ?? "").trim());
   let base: string;
   if (!cleaned) {
     base = "The command could not run";
@@ -179,8 +179,8 @@ export function formatVerifyExecErrorMessage(
   }
 
   // Scrub full streams BEFORE slicing the tail so a secret spanning the tail cut never leaks.
-  const errTail = tailSnippet(scrubWithNeedles(stderr, needles), VERIFY_ERROR_TAIL_MAX_CHARS);
-  const outTail = tailSnippet(scrubWithNeedles(stdout, needles), VERIFY_ERROR_TAIL_MAX_CHARS);
+  const errTail = tailSnippet(scrubber.scrub(stderr), VERIFY_ERROR_TAIL_MAX_CHARS);
+  const outTail = tailSnippet(scrubber.scrub(stdout), VERIFY_ERROR_TAIL_MAX_CHARS);
   const parts = [base];
   if (errTail) parts.push(`stderr tail: ${errTail}`);
   if (outTail) parts.push(`stdout tail: ${outTail}`);
@@ -270,16 +270,16 @@ export function verificationResult(
   startedAt: number,
   res: { exitCode?: number; stdout: string; stderr: string; timedOut?: boolean; error?: { code: string; message: string } },
 ): RunVerification {
-  const needles = verifyEnvScrubNeedles(spec.env);
-  const so = boundOutput(scrubWithNeedles(res.stdout, needles));
-  const se = boundOutput(scrubWithNeedles(res.stderr, needles));
+  const scrubber = createVerifyScrubber(spec.env);
+  const so = boundOutput(scrubber.scrub(res.stdout));
+  const se = boundOutput(scrubber.scrub(res.stderr));
   const error = res.error
-    ? { ...res.error, message: scrubWithNeedles(res.error.message, needles) }
+    ? { ...res.error, message: scrubber.scrub(res.error.message) }
     : undefined;
   const status: RunVerification["status"] = error ? "error" : res.timedOut ? "timed_out" : res.exitCode === 0 ? "passed" : "failed";
   return {
     status,
-    command: scrubWithNeedles(spec.command, needles),
+    command: scrubber.scrub(spec.command),
     startedAt,
     durationMs: Date.now() - startedAt,
     ...(res.exitCode !== undefined && !res.timedOut && !error ? { exitCode: res.exitCode } : {}),
