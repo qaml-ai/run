@@ -403,8 +403,13 @@ export async function executeRun(t: Engine, params: {
     // Native `githubRepos`: cloned once the run passed its checks and holds its lease (renewed per clone step). A run
     // cancelled meanwhile was settled by the abort: nothing is submitted.
     if (cfg.githubRepos?.length && t.host.prepareGitHubRepos) {
-      await t.host.prepareGitHubRepos(runId);
+      const noteChanged = await t.host.prepareGitHubRepos(runId);
       if (t.activeTracker !== tracker || tracker.aborted) return { record: t.host.materializeRunRecord(runId), parked: false };
+      if (noteChanged) {
+        const root = await t.getRootConversation();
+        if (root) await syncConversationConfig(t, root, cfg, maxSteps);
+        if (t.activeTracker !== tracker || tracker.aborted) return { record: t.host.materializeRunRecord(runId), parked: false };
+      }
     }
     provisionRepoEarly(t, cfg);
     // The workspace VM boots while the model reads the prompt (gated: interactive bash agents, not swarm children/bursts).

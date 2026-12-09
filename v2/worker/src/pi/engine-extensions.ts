@@ -1,5 +1,6 @@
 // PiAgentEngine tools and extensions: execution env, skills, custom/web/codemode/MCP extensions, enabled tools.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
+import { readReusedGitHubRepos } from "../lib/github-repos.ts";
 import type { Engine } from "./engine-context.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
@@ -1367,7 +1368,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   }
   // Last, so a facade agent's verbatim system prompt keeps the place pi gives `instructions`: after every other section.
   if (!snap.extension("camelrun-system-prompt")) {
-    t.registry.install(systemPromptExtension(() => t.host.readConfigOrNull()));
+    t.registry.install(systemPromptExtension(() => t.host.readConfigOrNull(), () => readReusedGitHubRepos(t.host.ctx.storage.sql)));
   }
 }
 

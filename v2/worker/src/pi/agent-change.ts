@@ -57,6 +57,7 @@ export const SYSTEM_PROMPT_SECTION_KEY = "system_prompt";
  */
 export function systemPromptExtension(
   readConfig: () => { key: string; instructions: string | null | undefined; language?: string | null; githubRepos?: AgentGitHubRepo[] } | null,
+  readReused: () => ReadonlySet<string> = () => new Set(),
 ): Extension {
   return defineExtension({
     name: "camelrun-system-prompt",
@@ -67,7 +68,7 @@ export function systemPromptExtension(
           const cfg = readConfig();
           if (!cfg || !sendsInstructionsVerbatim(cfg)) return undefined;
           // `githubRepos` gets its note here too (a native agent keyed like a facade one).
-          const instructions = cfg.githubRepos?.length ? agentInstructionsWithRepos(cfg.instructions ?? "", cfg.githubRepos) : cfg.instructions;
+          const instructions = cfg.githubRepos?.length ? agentInstructionsWithRepos(cfg.instructions ?? "", cfg.githubRepos, readReused()) : cfg.instructions;
           return composeInstructionsWithLanguage(instructions, cfg.language ?? null) ?? undefined;
         },
         { tag: false },

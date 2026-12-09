@@ -521,3 +521,16 @@ export async function substituteEgressSecrets(
   };
   return new Request(request.url, init);
 }
+
+/**
+ * The facade's bindings as sent (`undefined`: none sent) against what the agent's object stored: a `503
+ * sandbox_policy_unconfirmed` when they differ (an object on older code drops a field it does not know, e.g. a github
+ * binding's `ghEnv`, and its VM would boot without it), else null.
+ */
+export function egressSecretsUnconfirmed(
+  sent: readonly EgressSecretBinding[] | null | undefined,
+  stored: readonly EgressSecretBinding[] | null | undefined,
+): ApiError | null {
+  if (sent === undefined || egressSecretsKey(sent) === egressSecretsKey(stored)) return null;
+  return new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the session's sandbox credentials (a rollout is in progress); retry shortly");
+}

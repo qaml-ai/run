@@ -22,7 +22,7 @@ import { randomId } from "../crypto.ts";
 import { logEvent } from "../lib/reliable.ts";
 import { trackAuxiliaryWork } from "./maintenance.ts";
 import { recordAndBroadcastEvent } from "./events.ts";
-import { agentRepoMount, classifyCloneFailure, cloneStep, cloneStepId, githubUnreachable, scrub } from "../lib/github-repos.ts";
+import { agentRepoMount, classifyCloneFailure, cloneStep, cloneStepId, GITHUB_REUSED_KV, githubUnreachable, readReusedGitHubRepos, REUSED_CLONE_MARKER, scrub } from "../lib/github-repos.ts";
 
 /**
  * Memory stores mounted into this agent's workspace (a Managed Agents session's `memory_store` resources): set once
@@ -230,23 +230,36 @@ export async function runWorkspaceSetup(t: Agent, steps: WorkspaceSetupStep[]): 
  * turn waits. A failure is a `run_warning` (`github_clone_failed`, with Managed Agents' repository error type) and the
  * turn goes on without that repository; a network policy that cannot reach github.com is `github_unreachable`.
  */
-export async function prepareGitHubRepos(t: Agent, runId: string): Promise<void> {
+export async function prepareGitHubRepos(t: Agent, runId: string): Promise<boolean> {
   const cfg = t.requireConfig();
   const repos = cfg.githubRepos ?? [];
-  if (repos.length === 0) return;
+  if (repos.length === 0) return false;
   const unreachable = githubUnreachable(cfg.network, true);
   // Warned only while something is left to clone.
   if (unreachable && repos.some((r) => !readSetupDone(t).has(cloneStepId(r.id)))) {
     recordAndBroadcastEvent(t, runId, "run_warning", { runId, code: "github_unreachable", message: unreachable });
-    return;
+    return false;
   }
-  if (unreachable) return;
+  if (unreachable) return false;
   // One repository at a time: a run cancelled meanwhile clones nothing more.
   const results: WorkspaceSetupResult[] = [];
   for (const r of repos) {
     const row = t.ctx.storage.sql.exec<{ status: string }>(`SELECT status FROM runs WHERE id = ?1`, runId).toArray()[0];
     if (row && row.status !== "running") break;
     results.push(...(await runWorkspaceSetup(t, [cloneStep(r.id, agentRepoMount(r))])).results);
+  }
+  // A reused clone with a requested checkout the script did not apply: the note says so from now on.
+  const reused = readReusedGitHubRepos(t.ctx.storage.sql);
+  let reusedChanged = false;
+  for (const res of results) {
+    const repo = repos.find((x) => cloneStepId(x.id) === res.id);
+    if (res.ok && !res.done && repo?.checkout && new RegExp(`(?:^|\\n)${REUSED_CLONE_MARKER} `).test(res.stdout) && !reused.has(repo.id)) {
+      reused.add(repo.id);
+      reusedChanged = true;
+    }
+  }
+  if (reusedChanged && !t.destroying) {
+    t.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, ?2)", GITHUB_REUSED_KV, JSON.stringify([...reused]));
   }
   for (const res of results) {
     if (res.ok) continue;
@@ -261,7 +274,9 @@ export async function prepareGitHubRepos(t: Agent, runId: string): Promise<void>
       message: `Cloning ${r.url} into ${r.mountPath} failed${detail ? `: ${detail}` : ""}`,
     });
   }
+  return reusedChanged;
 }
+
 
 export function readSetupDone(t: Agent): Set<string> {
   const row = t.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'workspace_setup_done' LIMIT 1`).toArray()[0];

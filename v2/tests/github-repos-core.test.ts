@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   agentInstructionsWithRepos,
+  REUSED_CLONE_MARKER,
   assertAgentSupportsGitHubRepos,
   agentRepoMount,
   cloneScript,
@@ -149,6 +150,13 @@ describe("githubRepos upsert merge", () => {
     assert.equal(agentInstructionsWithRepos("Be concise.", undefined), "Be concise.");
     assert.match(text, /GH_TOKEN/);
     assert.doesNotMatch(agentInstructionsWithRepos("", repos.filter((r) => !r.hasToken)), /GH_TOKEN/, "no gh hint without a token");
+    // A clone reused without its requested checkout: the note does not claim the checkout.
+    const pinned = planAgentGitHubRepos(normalizeGitHubReposInput([{ url: "https://github.com/acme/rel", checkout: { type: "branch", name: "release" } }]), undefined, undefined).repos;
+    assert.match(agentInstructionsWithRepos("", pinned), /\/workspace\/rel \(branch release\)/);
+    const reusedNote = agentInstructionsWithRepos("", pinned, new Set([pinned[0]!.id]));
+    assert.doesNotMatch(reusedNote, /\(branch release\)/);
+    assert.match(reusedNote, /existing clone, reused as it was: it may not be on the requested branch release/);
+    assert.ok(cloneScript(agentRepoMount(pinned[0]!)).includes(`echo "${REUSED_CLONE_MARKER} $dest"`), "the marker prepareGitHubRepos looks for");
     // The clone never holds the token; it names the variable.
     const script = cloneScript(agentRepoMount(repos[0]!));
     assert.ok(!script.includes(TOKEN));
