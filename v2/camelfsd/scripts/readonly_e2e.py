@@ -186,6 +186,9 @@ def run_vm(vm, tree, access, ro_dir, writable_dir):
     if code != 200:
         return
     check(out.get("fsMode", "").startswith("rofuse_kernel_overlay"), f"[{vm}] kernel overlay mode", out.get("fsMode"))
+    want_mode = os.environ.get("E2E_FS_MODE")
+    if want_mode:
+        check(out.get("fsMode") == want_mode, f"[{vm}] writable layer is {want_mode}", out.get("fsMode"))
     base = os.path.dirname(out["mountDir"])
     # The shell resolves /workspace to the mount point; the attacks address it by its real path.
     sh(vm, f"export CF_WS={out['mountDir']} CF_STATE={base}/state")
