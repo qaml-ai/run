@@ -290,6 +290,15 @@ class TestExposeStandIn(unittest.TestCase):
         self.assertEqual(B._expose_usr_local_bin_cmd(None, False), "")
 
 
+class TestShallowClone(unittest.TestCase):
+    def test_pinned_clone_fetches_one_commit(self):
+        sha = "51a94031042a60c70b38a818e0d26047c1008936"
+        out = B.shallow_pinned_clone(f"git clone https://github.com/sgl-project/sglang.git /app/sglang && git -C /app/sglang checkout --detach {sha}")
+        self.assertEqual(out, "git init -q /app/sglang && git -C /app/sglang remote add origin https://github.com/sgl-project/sglang.git"
+                              f" && git -C /app/sglang fetch -q --depth 1 origin {sha} && git -C /app/sglang checkout -q --detach FETCH_HEAD")
+        self.assertEqual(B.shallow_pinned_clone("git clone https://x/y.git /app/y"), "git clone https://x/y.git /app/y")
+
+
 class TestSharedRootSteps(unittest.TestCase):
     def test_env_sensitive(self):
         self.assertTrue(B.ENV_SENSITIVE.search("python3 -c 'import site'"))

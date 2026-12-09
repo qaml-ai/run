@@ -68,7 +68,10 @@ PLAYWRIGHT_BROWSERS = "/opt/ms-playwright"   # the playwright/python image's /ms
 # Chromium's libraries (`playwright install-deps chromium`), Debian trixie names
 PLAYWRIGHT_DEPS = ["libnss3", "libnspr4", "libatk1.0-0t64", "libatk-bridge2.0-0t64", "libcups2t64", "libdrm2", "libxkbcommon0",
                    "libxcomposite1", "libxdamage1", "libxfixes3", "libxrandr2", "libgbm1", "libpango-1.0-0", "libcairo2",
-                   "libasound2t64", "libatspi2.0-0t64", "libxshmfence1", "fonts-liberation"]
+                   "libasound2t64", "libatspi2.0-0t64", "libxshmfence1",
+                   # and its fonts (rendering tasks compare pixels: layout-config-recreation)
+                   "fonts-liberation", "fonts-noto-color-emoji", "fonts-ipafont-gothic", "fonts-wqy-zenhei", "fonts-tlwg-loma-otf",
+                   "fonts-freefont-ttf", "fonts-unifont", "xfonts-cyrillic", "xfonts-scalable"]
 # fedora package -> Debian trixie package ("" = the sandbox image has it)
 FEDORA_DEBIAN = {"gcc-c++": "g++", "procps-ng": "procps", "nextpnr": "nextpnr-ecp5", "python3": "", "python3-devel": "python3-dev",
                  "openssl-devel": "libssl-dev", "zlib-devel": "zlib1g-dev", "which": "debianutils", "xz": "xz-utils"}
@@ -486,6 +489,16 @@ def root_home_prefix(entries: list[str]) -> str:
     return f"export HOME={ROOT_HOME} PATH={shlex.quote(path)}:\"$PATH\"; "
 
 
+def shallow_pinned_clone(cmd: str) -> str:
+    """`git clone URL DIR && git -C DIR checkout [--detach] <sha>` -> a fetch of that one commit (sglang-qwen-burst:
+    sglang's whole history does not fit the workspace's 512 MiB writable layer, and the task needs the tree only)."""
+    def fix(m: re.Match) -> str:
+        url, d, sha = m.group(1), m.group(2), m.group(4)
+        return (f"git init -q {d} && git -C {d} remote add origin {url} && git -C {d} fetch -q --depth 1 origin {sha} "
+                f"&& git -C {d} checkout -q --detach FETCH_HEAD")
+    return re.sub(r"\bgit clone (?:-q )?(\S+) (\S+) && git -C (\2) checkout (?:--detach )?([0-9a-f]{40})\b", fix, cmd)
+
+
 def base_python(base: dict) -> str | None:
     img = re.sub(r"^(?:docker\.io/)?(?:library/)?", "", base.get("image") or "")
     return BASE_PYTHON.get(f"{img}:{base.get('tag')}")
@@ -864,7 +877,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         if bp:
             cmd = re.sub(r"--python[ =]python3(?=\s|$)", f"--python {bp}", cmd)
             cmd = venv_on(cmd, bp)
-        cmd = uv_copies_to_uv(cmd, uv_dests[v])  # `COPY --from=<uv image> /uv /tmp/uv`: the sandbox image has uv
+        cmd = uv_copies_to_uv(cmd, uv_dests[v])
+        cmd = shallow_pinned_clone(cmd)  # `COPY --from=<uv image> /uv /tmp/uv`: the sandbox image has uv
         return re.sub(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(?=\s|$)", f"UV_PROJECT_ENVIRONMENT={venv}", cmd)
 
     for v in sides:
