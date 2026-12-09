@@ -268,6 +268,8 @@ export interface CamelFsExecutionEnvOptions {
   takePrewarmBootSource?: () => VmBootSource | null;
   /** A boot or reuse answered how long the VM stays up after a command (CamelFsVmInfo.activeIdleTimeoutS). */
   onVmActiveIdle?: (activeIdleTimeoutS: number) => void;
+  /** Optional deterministic execId for an idempotent single-command env (e.g. a run's verify step). */
+  execId?: string;
 }
 
 /**
@@ -1133,7 +1135,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         }
 
         const execRequest: CamelFsVmExecRequest = {
-          execId: randomId("exec", 8),
+          execId: opts.execId || randomId("exec", 8),
           command: commandStr,
           ...(options?.cwd && options.cwd !== WORKSPACE_ROOT ? { cwd: options.cwd } : {}),
           ...(options?.env && Object.keys(options.env).length > 0 ? { env: options.env } : {}),

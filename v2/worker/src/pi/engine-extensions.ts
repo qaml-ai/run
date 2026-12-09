@@ -141,6 +141,10 @@ export function buildExecutionEnv(t: Engine, opts?: {
     standaloneModel?: string;
     onStandaloneSettlement?: (promise: Promise<void>) => void;
     onBillableMs?: (billableMs: number) => void;
+    /** Deterministic execId for an idempotent single-command env (e.g. a run's verify step). */
+    execId?: string;
+    /** Capture VM billable time instead of writing it eagerly, for atomic commit with a verify result. */
+    onCaptureVmBillableMs?: (billableMs: number, size: import("../lib/vm-size.ts").VmSize) => void;
   }) {
   return createCamelFsExecutionEnv(executionEnvOptions(t, opts));
 }
@@ -202,6 +206,10 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
       if (Number.isFinite(billableMs) && billableMs > 0) {
         opts?.onBillableMs?.(billableMs);
       }
+      if (opts?.onCaptureVmBillableMs) {
+        opts.onCaptureVmBillableMs(billableMs, size);
+        return;
+      }
       const pending = t.recordVmBillableMs(billableMs, size, opts?.standaloneByok, opts?.standaloneModel);
       t.host.ctx.waitUntil(pending);
       opts?.onStandaloneSettlement?.(pending);
@@ -246,6 +254,7 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     onVmActiveIdle: (s) => {
       if (t.host.ctx.storage.kv.get<number>(VM_ACTIVE_IDLE_KEY) !== s) t.host.ctx.storage.kv.put(VM_ACTIVE_IDLE_KEY, s);
     },
+    ...(opts?.execId ? { execId: opts.execId } : {}),
   };
 }
 

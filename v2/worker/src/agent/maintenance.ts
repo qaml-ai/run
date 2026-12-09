@@ -9,6 +9,7 @@ import { parentNotificationDueAt } from "../pi/parent-notify-outbox.ts";
 import { SLOT_RELEASE_JOB_FN } from "../pi/agent-engine.ts";
 import { delegateSlotsDueAt, VM_ACTIVE_IDLE_KEY } from "../pi/engine-extensions.ts";
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "../pi/harness-host.ts";
+import { hasRunningVerification, VERIFY_ACTIVE_FN, VERIFY_ACTIVE_JOB } from "../pi/engine-verify.ts";
 import { deliverDueSettlements, closeRunAgentSegmentSql, reconcileUnsettledRuns, settlementDueAt } from "../pi/settlement-outbox.ts";
 import { DREAM_SETTLEMENT_JOB, DREAM_SETTLEMENT_JOB_FN, DREAM_STEP_JOB_FN, drainDreamRunnerSettlements, hasActiveDreamJob, readDreamIdleCooldownUntil, runDreamStepJob, startIdleAgentDream } from "./dreams.ts";
 import { runSwarmCleanupAlarm, runSwarmTickAlarm, SWARM_CLEANUP_JOB_FN, SWARM_TICK_JOB_FN } from "../swarm/batch-engine.ts";
@@ -508,6 +509,11 @@ export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): 
     }
     case WORKFLOW_ACTIVE_FN:
       resumeInterruptedWorkflows(t);
+      return;
+    case VERIFY_ACTIVE_FN:
+      if (!hasRunningVerification(t.ctx.storage.sql)) {
+        t.alarmJobs.cancelSync(VERIFY_ACTIVE_JOB);
+      }
       return;
     case INDEX_MODEL_SYNC_FN: {
       const cfg = t.readConfigOrNull();

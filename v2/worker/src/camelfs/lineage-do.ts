@@ -39,7 +39,7 @@ import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { sandboxServicesKey, type SandboxService } from "../lib/sandbox-env.ts";
 import { effectiveVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { clampVmIdleTimeoutS, VM_IDLE_TIMEOUT_HARD_MAX_S } from "../lib/vm-idle.ts";
-import { logEvent } from "../lib/reliable.ts";
+import { logEvent, singleFlight } from "../lib/reliable.ts";
 import { GC_REGISTER_MAX, gcControl, gcIndexNamespace, registerObjects, type GcItem } from "./object-index.ts";
 import {
   accessFromKey,
@@ -636,6 +636,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private flushInFlight: Promise<number> | null = null;
   /** vmIds with an exec in progress on this isolate (command + collect + commit); reapers skip them. */
   private readonly activeExecs = new Map<string, number>();
+  /** Coalesces concurrent retries of the same `(vmId, execId)` (e.g. a verify step resumed after an AgentDO restart). */
+  private readonly inFlightExecs = singleFlight<string, CamelFsVmExecResult>();
   /** vmIds whose stop is in progress; a concurrent exec waits for it and then reports vm_stopped. */
   private readonly stopping = new Map<string, Promise<unknown>>();
   /** vmIds currently running `tryDestroyPendingVm` on this isolate, so an alarm does not overlap an eager destroy. */
@@ -3479,7 +3481,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   async execVm(vmId: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult> {
-    const calledAt = Date.now();
     if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "execVm");
     this.requireLineage();
     const execId = (req.execId ?? "").trim() || randomId("exec");
@@ -3487,49 +3488,55 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const existingReceipt = this.readExecReceipt(vmId, execId);
     if (existingReceipt) return existingReceipt;
 
-    const status=await getTenantStub(this.env,this.requireLineage().tenant_id).getAbuseStatus();
-    if(isSuspensionEnforced(status)) throw suspensionError(status,false);
-    if(status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay) throw new ApiError(429,"new_tenant_vm_quota","New-account daily VM quota reached. Purchase credits or contact support.");
-    const inProgressStop = this.stopping.get(vmId);
-    if (inProgressStop) await inProgressStop.catch(() => {});
+    return this.inFlightExecs.run(`${vmId}:${execId}`, async () => {
+      const calledAt = Date.now();
+      const settledReceipt = this.readExecReceipt(vmId, execId);
+      if (settledReceipt) return settledReceipt;
 
-    const vm = this.getVmRow(vmId);
-    if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
-    if (vm.state === "lost") throw new ApiError(410, "vm_lost", `vm "${vmId}" was lost`);
-    if (vm.state !== "running") throw new ApiError(410, "vm_stopped", `vm "${vmId}" is stopped`);
-    if (req.networkKey !== undefined && (vm.network_key ?? "") !== req.networkKey) {
-      // The caller's network policy changed since this VM booted: it boots one under the new policy (ensureVm).
-      throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs under another network policy`);
-    }
-    if (req.envKey !== undefined && (vm.env_key ?? "") !== req.envKey) {
-      throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs another sandbox environment`);
-    }
-    if (req.sizeKey !== undefined && (vm.size_key ?? "") !== (req.sizeKey === "" ? effectiveVmSize(null, this.env) : req.sizeKey)) {
-      // A VM booted before sizes (size_key "") or at another default is replaced, never run as this size.
-      throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs at another instance type`);
-    }
-    if ((vm.services_key ?? "") !== (req.servicesKey ?? "") && (req.servicesKey !== undefined || req.envKey !== undefined)) {
-      // The caller's services changed since this VM booted (a caller from before services sends policy keys but no
-      // servicesKey: it runs without them): it boots one with its own services (ensureVm).
-      throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs other sandbox services`);
-    }
-    if (req.accessKey !== undefined && (vm.access_key ?? "") !== req.accessKey) {
-      // The caller's read-only policy changed since this VM booted: it boots one under the new policy (ensureVm).
-      throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs under another workspace policy`);
-    }
-    if (!req.command?.trim()) throw new ApiError(400, "invalid_request", "command is required");
+      const status=await getTenantStub(this.env,this.requireLineage().tenant_id).getAbuseStatus();
+      if(isSuspensionEnforced(status)) throw suspensionError(status,false);
+      if(status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay) throw new ApiError(429,"new_tenant_vm_quota","New-account daily VM quota reached. Purchase credits or contact support.");
+      const inProgressStop = this.stopping.get(vmId);
+      if (inProgressStop) await inProgressStop.catch(() => {});
 
-    this.beginExec(vmId);
-    try {
-      const result = await this.execVmLocked(vm, execId, req);
-      // The lease the command extended, so the agent keeps its VM session (and does not stop the VM) until then.
-      const leaseExpiresAt = this.getVmRow(vmId)?.lease_expires_at;
-      return { ...result, ...(leaseExpiresAt ? { leaseExpiresAt } : {}), serverMs: Date.now() - calledAt };
-    } finally {
-      this.endExec(vmId);
-      // Re-arm the reaper now that this VM counts as idle again (the alarm skips active execs).
-      await this.scheduleReapAlarm().catch((err) => console.error("camelfs: schedule reap alarm", err));
-    }
+      const vm = this.getVmRow(vmId);
+      if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
+      if (vm.state === "lost") throw new ApiError(410, "vm_lost", `vm "${vmId}" was lost`);
+      if (vm.state !== "running") throw new ApiError(410, "vm_stopped", `vm "${vmId}" is stopped`);
+      if (req.networkKey !== undefined && (vm.network_key ?? "") !== req.networkKey) {
+        // The caller's network policy changed since this VM booted: it boots one under the new policy (ensureVm).
+        throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs under another network policy`);
+      }
+      if (req.envKey !== undefined && (vm.env_key ?? "") !== req.envKey) {
+        throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs another sandbox environment`);
+      }
+      if (req.sizeKey !== undefined && (vm.size_key ?? "") !== (req.sizeKey === "" ? effectiveVmSize(null, this.env) : req.sizeKey)) {
+        // A VM booted before sizes (size_key "") or at another default is replaced, never run as this size.
+        throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs at another instance type`);
+      }
+      if ((vm.services_key ?? "") !== (req.servicesKey ?? "") && (req.servicesKey !== undefined || req.envKey !== undefined)) {
+        // The caller's services changed since this VM booted (a caller from before services sends policy keys but no
+        // servicesKey: it runs without them): it boots one with its own services (ensureVm).
+        throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs other sandbox services`);
+      }
+      if (req.accessKey !== undefined && (vm.access_key ?? "") !== req.accessKey) {
+        // The caller's read-only policy changed since this VM booted: it boots one under the new policy (ensureVm).
+        throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs under another workspace policy`);
+      }
+      if (!req.command?.trim()) throw new ApiError(400, "invalid_request", "command is required");
+
+      this.beginExec(vmId);
+      try {
+        const result = await this.execVmLocked(vm, execId, req);
+        // The lease the command extended, so the agent keeps its VM session (and does not stop the VM) until then.
+        const leaseExpiresAt = this.getVmRow(vmId)?.lease_expires_at;
+        return { ...result, ...(leaseExpiresAt ? { leaseExpiresAt } : {}), serverMs: Date.now() - calledAt };
+      } finally {
+        this.endExec(vmId);
+        // Re-arm the reaper now that this VM counts as idle again (the alarm skips active execs).
+        await this.scheduleReapAlarm().catch((err) => console.error("camelfs: schedule reap alarm", err));
+      }
+    });
   }
 
   private async execVmLocked(vm: VmRow, execId: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult> {

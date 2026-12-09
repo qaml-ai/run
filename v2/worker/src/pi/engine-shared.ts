@@ -119,6 +119,8 @@ export interface PiAgentHost {
   notifyRunWaiters(runId: string): void;
   setActiveRunId(runId: string | null): void;
   getActiveRunId(): string | null;
+  /** Marks activity on an active run without emitting a new event (e.g. verify recovery retry). */
+  noteRunActivity?(runId: string): void;
   /** Runs synchronously inside the terminal run SQLite transaction when a run transitions to terminal. */
   onRunTerminalInTx?(runId: string, replyText: string): void;
   onRunInputRequired?(runId: string): void;
