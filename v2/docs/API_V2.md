@@ -330,9 +330,11 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
     files written into a live sandbox (by commands or by writes naming its holder) take room there. It shares the
     disk with the image, `/tmp`, package caches and the environment's layers, so it holds what is free of 8 GB
     (`standard-1`), 12 GB (`standard-2`, the default), 16 GB (`standard-3`) or 20 GB (`standard-4`) once those have
-    taken theirs (`df -h /workspace` shows it), not 512 MiB. Past it a write fails with `no space left on device` (`apply_ops_failed` for a
-    write naming the holder). Where the disk cannot hold an overlay layer (a self-hosted daemon whose data directory
-    is not on ext4, xfs or btrfs, or has under 1 GiB free) it is a 512 MiB RAM tmpfs, as before; `fsMode` on mount
+    taken theirs, less 576 MiB the sandbox holds so that a full workspace can still be checkpointed
+    (`df -h /workspace` shows it), not 512 MiB. Past it a write fails with `no space left on device`
+    (`apply_ops_failed` for a write naming the holder). Where the disk cannot hold an overlay layer (a data directory
+    not on ext4, xfs or btrfs, or with under 1 GiB free), and in a daemon shared by several VMs (not
+    `--container-process-scope`), it is a 512 MiB RAM tmpfs, as before; `fsMode` on mount
     says which (`rofuse_kernel_overlay_disk` or `rofuse_kernel_overlay_tmpfs`). A checkpoint commits files up to
     512 MiB each; a larger file stays in the sandbox and is listed in the checkpoint's skipped files. Committed files
     are read lazily from R2 and take no room in the layer until they change, so seed large data without `holder`

@@ -143,7 +143,9 @@ func (r *Root) GetDirXattr(name, attr string) ([]byte, error) {
 	return nil, unix.ERANGE
 }
 
-// IsOpaqueDir reports whether the directory at name carries OverlayFS's opaque xattr.
+// IsOpaqueDir reports whether the directory at name carries OverlayFS's opaque xattr. Only trusted.overlay.*: the
+// daemon mounts its overlays as root without userxattr, where the kernel ignores user.overlay.* and lets the tenant
+// set it on its own directories.
 func (r *Root) IsOpaqueDir(name string) bool {
 	dir, err := r.openDir(name)
 	if err != nil {
@@ -151,7 +153,7 @@ func (r *Root) IsOpaqueDir(name string) bool {
 	}
 	defer dir.Close()
 	var buf [8]byte
-	for _, attr := range []string{"trusted.overlay.opaque", "user.overlay.opaque"} {
+	for _, attr := range []string{"trusted.overlay.opaque"} {
 		n, err := unix.Fgetxattr(int(dir.Fd()), attr, buf[:])
 		if err == nil && n > 0 && buf[0] == 'y' {
 			return true
@@ -162,7 +164,7 @@ func (r *Root) IsOpaqueDir(name string) bool {
 
 // OverlayRedirect returns OverlayFS's redirect xattr value on the directory at name, if present.
 func (r *Root) OverlayRedirect(name string) (string, bool) {
-	for _, attr := range []string{"trusted.overlay.redirect", "user.overlay.redirect"} {
+	for _, attr := range []string{"trusted.overlay.redirect"} { // not user.*: see IsOpaqueDir
 		val, err := r.GetDirXattr(name, attr)
 		if err == nil {
 			s := strings.TrimRight(string(val), "\x00")
@@ -181,6 +183,12 @@ func (r *Root) ReadFile(name string) ([]byte, fs.FileInfo, error) {
 // ReadFileLimit reads a regular file relative to the pinned root, refusing files
 // larger than maxBytes (when maxBytes > 0) before allocating full file memory.
 func (r *Root) ReadFileLimit(name string, maxBytes int64) ([]byte, fs.FileInfo, error) {
+	return r.ReadFileCheck(name, maxBytes, nil)
+}
+
+// ReadFileCheck is ReadFileLimit with check, called with the open file's stat before any byte is read: an error from
+// it is returned as is (with that stat). The buffer is allocated at the file's size, not grown while reading.
+func (r *Root) ReadFileCheck(name string, maxBytes int64, check func(fs.FileInfo) error) ([]byte, fs.FileInfo, error) {
 	f, err := r.Open(name)
 	if err != nil {
 		return nil, nil, err
@@ -196,13 +204,29 @@ func (r *Root) ReadFileLimit(name string, maxBytes int64) ([]byte, fs.FileInfo, 
 	if maxBytes > 0 && info.Size() > maxBytes {
 		return nil, info, &fs.PathError{Op: "read", Path: name, Err: ErrFileTooLarge}
 	}
-	var rd io.Reader = f
-	if maxBytes > 0 {
-		rd = io.LimitReader(f, maxBytes+1)
+	if check != nil {
+		if err := check(info); err != nil {
+			return nil, info, err
+		}
 	}
-	data, err := io.ReadAll(rd)
-	if err != nil {
+	data := make([]byte, info.Size())
+	n, err := io.ReadFull(f, data)
+	switch {
+	case errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF):
+		data = data[:n] // it shrank since the stat
+	case err != nil:
 		return nil, info, err
+	default:
+		// It may have grown since the stat: the rest, still bounded.
+		var rest io.Reader = f
+		if maxBytes > 0 {
+			rest = io.LimitReader(f, maxBytes+1-int64(n))
+		}
+		more, err := io.ReadAll(rest)
+		if err != nil {
+			return nil, info, err
+		}
+		data = append(data, more...)
 	}
 	if maxBytes > 0 && int64(len(data)) > maxBytes {
 		return nil, info, &fs.PathError{Op: "read", Path: name, Err: ErrFileTooLarge}

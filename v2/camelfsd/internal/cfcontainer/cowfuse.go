@@ -717,8 +717,14 @@ func (s *MountSession) Close() error {
 	if s.fuseDev != nil {
 		_ = s.fuseDev.Close()
 	}
-	if s.overlayMode && s.ovOnTmpfs && s.ovStateDir != "" {
-		_ = unix.Unmount(s.ovStateDir, unix.MNT_DETACH)
+	if s.overlayMode && s.ovStateDir != "" {
+		if s.ovOnTmpfs {
+			_ = unix.Unmount(s.ovStateDir, unix.MNT_DETACH)
+		} else {
+			// A layer on disk frees its room only when removed (the overlay is unmounted, or detached, above).
+			_ = os.RemoveAll(filepath.Join(s.ovStateDir, "upper"))
+			_ = os.RemoveAll(filepath.Join(s.ovStateDir, "work"))
+		}
 	}
 	return firstErr
 }
@@ -949,6 +955,10 @@ func (s *CowFuseServer) CollectDeltaChunk(opts CollectOptions) (*CollectResult, 
 		}
 		var data []byte
 		var err error
+		if budget.blobsOverflow(int64(n.size)) {
+			res.HasMore = true // a large file goes in a chunk of its own (chunkBudget.blobsOverflow)
+			break
+		}
 		if n.upperPath != "" {
 			data, err = readFileBounded(n.upperPath, MaxDeltaFileBytes)
 			if err != nil {

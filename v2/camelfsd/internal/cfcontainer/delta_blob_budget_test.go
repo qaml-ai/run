@@ -120,3 +120,32 @@ func TestCollectLargeBlobGetsItsOwnChunk(t *testing.T) {
 		}
 	}
 }
+
+// A file over MaxDeltaFileBytes is skipped without being read, so it never closes a chunk of blobs.
+func TestCollectSkippedFileDoesNotSplitTheChunk(t *testing.T) {
+	sess, dir := overlayDirSession(t)
+	if err := os.WriteFile(filepath.Join(dir, "a.bin"), make([]byte, 2<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Sparse: no room needed.
+	if err := os.WriteFile(filepath.Join(dir, "b-huge.db"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(dir, "b-huge.db"), MaxDeltaFileBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	r, err := sess.CollectDeltaChunk(CollectOptions{MaxBytes: 1 << 20, BlobMinBytes: 1 << 20, MaxBlobBytes: 4 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.HasMore || !equalStrings(putPaths(r.Delta), []string{"a.bin"}) || len(r.Delta.Skipped) != 1 || r.Delta.Skipped[0].Size != MaxDeltaFileBytes+1 {
+		t.Fatalf("chunk = %v skipped=%+v hasMore=%v", putPaths(r.Delta), r.Delta.Skipped, r.HasMore)
+	}
+}
+
+func TestBlobsOverflowDoesNotWrap(t *testing.T) {
+	b := chunkBudget{opts: CollectOptions{BlobMinBytes: 1, MaxBlobBytes: 10}, blobBytes: 5, count: 1}
+	if !b.blobsOverflow(6) || b.blobsOverflow(5) || b.blobsOverflow(1<<62) {
+		t.Fatal("blobsOverflow: want 6 over, 5 within, a size over MaxDeltaFileBytes never")
+	}
+}

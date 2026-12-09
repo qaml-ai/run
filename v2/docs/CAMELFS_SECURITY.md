@@ -295,9 +295,14 @@ supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon 
   a dedicated container. The microVM is the isolation boundary between tenants. Nothing here changes the network or
   the DO; the platform's runtime state inside the VM is excluded as above.
 - **Resources.** The VM's layer is on the container's disk, as `/tmp` already was for uid 1000, and so is the
-  workspace's writable layer (`<vm>/state/ovstate`, under the masked root-only data directory; a 512 MiB tmpfs only
-  where the disk cannot be an overlay upper): filling it fails this VM only, and a checkpoint that cannot keep a
-  large file for the Worker fails with `delta_failed` rather than commit partial bytes. The daemon's process scope (pause, kill) covers the mapped uids (`isTenantUID`).
+  workspace's writable layer (`<vm>/state/ovstate`, under the masked root-only data directory) in a dedicated
+  container (`--container-process-scope`): filling it fails this VM only. A daemon shared by several VMs keeps each
+  writable layer a 512 MiB tmpfs, so one VM cannot fill the disk of the others (as also where the disk cannot be an
+  overlay upper). Overlay writes run with the daemon's credentials and so also take ext4's root-reserved blocks;
+  instead, so that a full workspace still checkpoints, the session reserves 576 MiB of the disk for the blobs a
+  checkpoint keeps for the Worker (`delta_blobs.go`), and a blob the disk has no room for pushes out older chunks,
+  takes that reserve, and last stays in memory (512 MiB at most). The daemon's process scope (pause, kill) covers the
+  mapped uids (`isTenantUID`).
 
 **Residual risks.**
 - A kernel bug in user namespaces, overlayfs or idmapped mounts: the same exposure as unprivileged user namespaces

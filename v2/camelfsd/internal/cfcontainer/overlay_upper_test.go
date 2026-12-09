@@ -33,10 +33,10 @@ func TestUpperDiskUsable(t *testing.T) {
 	}
 }
 
-func mountOverlayAt(t *testing.T, base string) *MountSession {
+func mountOverlayAt(t *testing.T, base string, diskUpper bool) *MountSession {
 	t.Helper()
 	store := newFakeBlobStore()
-	sess, err := MountBestOwnedAccess(context.Background(), refManifest(store), store, filepath.Join(base, "state"), filepath.Join(base, "ws"), FileOwner{UID: 1000, GID: 1000}, WorkspaceAccess{})
+	sess, err := MountBestOwnedWith(context.Background(), refManifest(store), store, filepath.Join(base, "state"), filepath.Join(base, "ws"), FileOwner{UID: 1000, GID: 1000}, MountOptions{DiskUpper: diskUpper})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,8 +61,8 @@ func requireDiskTempDir(t *testing.T) string {
 // file over MaxDeltaFileBytes as skipped and commits the rest.
 func TestOverlayUpperOnDiskHoldsLargeFiles(t *testing.T) {
 	requireOverlayRoot(t)
-	sess := mountOverlayAt(t, requireDiskTempDir(t))
-	if got := sess.ModeName(); got != "rofuse_kernel_overlay_disk" {
+	sess := mountOverlayAt(t, requireDiskTempDir(t), true)
+	if got := sess.ModeName(); got != "rofuse_kernel_overlay_disk" || !sess.UpperOnDisk() {
 		t.Fatalf("mode = %s, want rofuse_kernel_overlay_disk", got)
 	}
 	f, err := os.Create(filepath.Join(sess.MountDir, "big.db"))
@@ -104,7 +104,7 @@ func TestOverlayUpperOnDiskStartsEmpty(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stale, "leftover.txt"), []byte("old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sess := mountOverlayAt(t, base)
+	sess := mountOverlayAt(t, base, true)
 	if _, err := os.Stat(filepath.Join(sess.MountDir, "leftover.txt")); !os.IsNotExist(err) {
 		t.Fatalf("leftover.txt from an earlier upper is visible: %v", err)
 	}
@@ -128,7 +128,7 @@ func TestOverlayUpperFallsBackToTmpfs(t *testing.T) {
 	upperDiskMinFreeBytes = ^uint64(0)
 	t.Cleanup(func() { upperDiskMinFreeBytes = prev })
 	base := t.TempDir()
-	sess := mountOverlayAt(t, base)
+	sess := mountOverlayAt(t, base, true)
 	if got := sess.ModeName(); got != "rofuse_kernel_overlay_tmpfs" {
 		t.Fatalf("mode = %s, want rofuse_kernel_overlay_tmpfs", got)
 	}
@@ -144,5 +144,31 @@ func TestOverlayUpperFallsBackToTmpfs(t *testing.T) {
 	}
 	if left := mountsUnder(t, base); len(left) != 0 {
 		t.Fatalf("mounts left after Close: %v", left)
+	}
+}
+
+// Without DiskUpper (a daemon shared by several VMs) the writable layer stays a per-VM tmpfs, even on a disk that could
+// hold it: one VM must not fill the disk of the others.
+func TestOverlayUpperOnTmpfsWithoutDiskUpper(t *testing.T) {
+	requireOverlayRoot(t)
+	sess := mountOverlayAt(t, requireDiskTempDir(t), false)
+	if got := sess.ModeName(); got != "rofuse_kernel_overlay_tmpfs" || sess.UpperOnDisk() {
+		t.Fatalf("mode = %s, want rofuse_kernel_overlay_tmpfs", got)
+	}
+}
+
+// Close frees a disk layer's room: the upper and work directories go with the mount.
+func TestOverlayDiskUpperRemovedOnClose(t *testing.T) {
+	requireOverlayRoot(t)
+	sess := mountOverlayAt(t, requireDiskTempDir(t), true)
+	if err := os.WriteFile(filepath.Join(sess.MountDir, "x.bin"), make([]byte, 1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	upper := sess.UpperDir
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(upper); !os.IsNotExist(err) {
+		t.Fatalf("upper after Close: %v", err)
 	}
 }

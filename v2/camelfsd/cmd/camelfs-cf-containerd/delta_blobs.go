@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -19,32 +20,67 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/qaml-ai/camelrun-next/camelfsd/internal/cfcontainer"
+	"golang.org/x/sys/unix"
 )
 
 // Delta blobs: a collected file of at least CollectOptions.BlobMinBytes does not travel inside the collect response
 // (as base64 it would push the response past the Worker's 8 MiB read bound: one 7 MiB file is 9.3 MiB). The daemon
 // keeps the exact bytes it collected, on the container's disk under the session's root-only state directory, and the
-// Worker reads them in ranges with /delta_blob while it stages that chunk. They go when the delta is acked, when the
-// session unmounts, or when newer chunks push them out (deltaBlobKeep): a commit never reads a chunk's blobs after
-// it asked for the next chunk, and a blob that is gone is an error the Worker reports, never other bytes.
+// Worker reads them in ranges with /delta_blob (or has them uploaded, /delta_blob_upload) while it stages that chunk.
+// They go when the delta is acked, when the session unmounts, or when newer chunks push them out (deltaBlobKeep,
+// deltaBlobKeepBytes): the Worker reads a chunk's blobs before it asks for the next chunk, and a blob that is gone is
+// an error the Worker reports, never other bytes.
+//
+// A workspace whose writable layer is on the same disk can fill it. So that a full workspace still checkpoints, a
+// blob the disk has no room for (ENOSPC) first pushes out the older chunks, then takes the room the session reserved
+// at mount (deltaBlobReserveBytes, reserve), and last stays in memory, the bytes the collect already read
+// (deltaBlobMemMax).
 
 // deltaBlobKeep is how many collected chunks keep their blobs at once.
 const deltaBlobKeep = 4
+
+// deltaBlobKeepBytes, deltaBlobReserveBytes and deltaBlobMemMax are variables for tests only.
+
+// deltaBlobKeepBytes bounds the bytes all kept chunks hold: older chunks go before a blob that would pass it (the
+// newest chunk is never pushed out). Two chunks of one largest file, where four would hold 2 GiB.
+var deltaBlobKeepBytes = 2 * cfcontainer.MaxDeltaFileBytes
+
+// deltaBlobReserveBytes is the room a disk-backed workspace's session holds on the disk for the blobs of one chunk:
+// one largest file, or a chunk of smaller ones (the Worker's 64 MiB maxBlobBytes).
+var deltaBlobReserveBytes = cfcontainer.MaxDeltaFileBytes + 64<<20
+
+// deltaBlobMemMax bounds the blobs kept in memory when the disk has no room left even after the reserve.
+var deltaBlobMemMax = cfcontainer.MaxDeltaFileBytes
 
 // deltaBlobRangeMax bounds one /delta_blob read: 6 MiB is 8 MiB of base64, the Worker's read bound.
 const deltaBlobRangeMax = 6 << 20
 
 var objectHashRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+// keptBlob is one blob: a file under dir, or (no room on the disk) its bytes.
+type keptBlob struct {
+	path string
+	data []byte
+	size int64
+}
+
 type deltaBlobStore struct {
-	mu    sync.Mutex
-	dir   string
-	order []string                     // delta ids, oldest first
-	files map[string]map[string]string // delta id -> object hash -> file
+	mu         sync.Mutex
+	dir        string
+	order      []string                        // delta ids, oldest first
+	files      map[string]map[string]*keptBlob // delta id -> object hash -> blob
+	chunkBytes map[string]int64
+	bytes      int64 // every kept blob
+	memBytes   int64 // the blobs kept in memory
+	// reservePath: the file holding deltaBlobReserveBytes of the disk ("" without a reserve); reserved: it is held.
+	reservePath string
+	reserved    bool
 }
 
 func newDeltaBlobStore(dir string) *deltaBlobStore {
-	return &deltaBlobStore{dir: dir, files: make(map[string]map[string]string)}
+	return &deltaBlobStore{dir: dir, files: make(map[string]map[string]*keptBlob), chunkBytes: make(map[string]int64)}
 }
 
 // objectHash is the repository's content address of a file: sha256 of "blob <size>\0" and the bytes.
@@ -55,23 +91,79 @@ func objectHash(data []byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// put keeps data for deltaID and returns its object hash.
+// put keeps data for deltaID and returns its object hash. On an error nothing of data is kept, and deltaID is in the
+// store only if an earlier blob of it was.
 func (s *deltaBlobStore) put(deltaID string, data []byte) (string, error) {
 	hash := objectHash(data)
+	size := int64(len(data))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	byHash, ok := s.files[deltaID]
-	if !ok {
-		byHash = make(map[string]string)
-		s.files[deltaID] = byHash
-		s.order = append(s.order, deltaID)
-		for len(s.order) > deltaBlobKeep {
-			s.dropLocked(s.order[0])
-		}
-	}
+	byHash, known := s.files[deltaID]
 	if _, ok := byHash[hash]; ok {
 		return hash, nil
 	}
+	// Older chunks go first: the Worker read them before it asked for this one.
+	for len(s.order) > 0 && s.order[0] != deltaID {
+		others := len(s.order)
+		if known {
+			others--
+		}
+		if others < deltaBlobKeep && s.bytes+size <= deltaBlobKeepBytes {
+			break
+		}
+		s.dropLocked(s.order[0])
+	}
+	kb, err := s.keepLocked(deltaID, hash, data)
+	if err != nil {
+		return "", err
+	}
+	if !known {
+		byHash = make(map[string]*keptBlob)
+		s.files[deltaID] = byHash
+		s.order = append(s.order, deltaID)
+	}
+	byHash[hash] = kb
+	s.chunkBytes[deltaID] += size
+	s.bytes += size
+	return hash, nil
+}
+
+func isNoSpace(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
+}
+
+// keepLocked stores one blob: on the disk, or, when the disk is full, in the room the older chunks and the reserve
+// held, or in memory.
+func (s *deltaBlobStore) keepLocked(deltaID, hash string, data []byte) (*keptBlob, error) {
+	p, err := s.writeLocked(deltaID, hash, data)
+	if err == nil || !isNoSpace(err) {
+		return &keptBlob{path: p, size: int64(len(data))}, err
+	}
+	for _, id := range append([]string(nil), s.order...) {
+		if id != deltaID {
+			s.dropLocked(id)
+		}
+	}
+	if p, err = s.writeLocked(deltaID, hash, data); err == nil || !isNoSpace(err) {
+		return &keptBlob{path: p, size: int64(len(data))}, err
+	}
+	if s.reserved {
+		_ = os.Remove(s.reservePath)
+		s.reserved = false
+		log.Printf(`{"event":"camelfs_delta_blob_reserve_used","bytes":%d}`, len(data))
+		if p, err = s.writeLocked(deltaID, hash, data); err == nil || !isNoSpace(err) {
+			return &keptBlob{path: p, size: int64(len(data))}, err
+		}
+	}
+	if s.memBytes+int64(len(data)) <= deltaBlobMemMax {
+		s.memBytes += int64(len(data))
+		log.Printf(`{"event":"camelfs_delta_blob_in_memory","bytes":%d}`, len(data))
+		return &keptBlob{data: data, size: int64(len(data))}, nil
+	}
+	return nil, err
+}
+
+func (s *deltaBlobStore) writeLocked(deltaID, hash string, data []byte) (string, error) {
 	dir := filepath.Join(s.dir, deltaID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
@@ -89,33 +181,51 @@ func (s *deltaBlobStore) put(deltaID string, data []byte) (string, error) {
 		_ = os.Remove(p)
 		return "", werr
 	}
-	byHash[hash] = p
-	return hash, nil
+	return p, nil
+}
+
+// reserve holds deltaBlobReserveBytes of the disk for this session's blobs (best effort: a disk without that room
+// keeps none), and holds it again once no blob is kept.
+func (s *deltaBlobStore) reserve() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reservePath = filepath.Join(filepath.Dir(s.dir), "delta-blob-reserve")
+	s.reserveLocked()
+}
+
+func (s *deltaBlobStore) reserveLocked() {
+	if s.reservePath == "" || s.reserved {
+		return
+	}
+	f, err := os.OpenFile(s.reservePath, os.O_WRONLY|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err == nil {
+		err = unix.Fallocate(int(f.Fd()), 0, 0, deltaBlobReserveBytes)
+		_ = f.Close()
+	}
+	if err != nil {
+		_ = os.Remove(s.reservePath)
+		log.Printf(`{"event":"camelfs_delta_blob_reserve_failed","error":%q}`, err.Error())
+		return
+	}
+	s.reserved = true
 }
 
 var errDeltaBlobUnknown = errors.New("delta blob unknown")
 
+func (s *deltaBlobStore) get(deltaID, hash string) (*keptBlob, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kb, ok := s.files[deltaID][hash]
+	return kb, ok
+}
+
 // read returns length bytes at offset of the blob, and the blob's size.
 func (s *deltaBlobStore) read(deltaID, hash string, offset, length int64) ([]byte, int64, error) {
-	s.mu.Lock()
-	p, ok := s.files[deltaID][hash]
-	s.mu.Unlock()
-	if !ok {
-		return nil, 0, errDeltaBlobUnknown
-	}
-	f, err := os.Open(p)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, 0, errDeltaBlobUnknown // dropped meanwhile
-		}
-		return nil, 0, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
+	r, size, err := s.open(deltaID, hash)
 	if err != nil {
 		return nil, 0, err
 	}
-	size := info.Size()
+	defer r.Close()
 	if offset < 0 || offset > size {
 		return nil, size, fmt.Errorf("offset %d is outside the blob (%d bytes)", offset, size)
 	}
@@ -123,7 +233,7 @@ func (s *deltaBlobStore) read(deltaID, hash string, offset, length int64) ([]byt
 		length = size - offset
 	}
 	buf := make([]byte, length)
-	if _, err := f.ReadAt(buf, offset); err != nil && !errors.Is(err, io.EOF) {
+	if _, err := r.ReadAt(buf, offset); err != nil && !errors.Is(err, io.EOF) {
 		return nil, size, err
 	}
 	return buf, size, nil
@@ -135,12 +245,23 @@ func (s *deltaBlobStore) drop(ids []string) {
 	for _, id := range ids {
 		s.dropLocked(id)
 	}
+	if len(s.order) == 0 {
+		s.reserveLocked() // the blobs the reserve gave room to are gone
+	}
 }
 
 func (s *deltaBlobStore) dropLocked(id string) {
-	if _, ok := s.files[id]; !ok {
+	byHash, ok := s.files[id]
+	if !ok {
 		return
 	}
+	for _, kb := range byHash {
+		if kb.data != nil {
+			s.memBytes -= kb.size
+		}
+	}
+	s.bytes -= s.chunkBytes[id]
+	delete(s.chunkBytes, id)
 	delete(s.files, id)
 	for i, v := range s.order {
 		if v == id {
@@ -198,18 +319,30 @@ func (d *daemonServer) handleDeltaBlob(w http.ResponseWriter, r *http.Request) {
 // CamelfsBlobGateway, through the platform's outbound interception). A variable so tests can point it at a server.
 var blobUploadBaseURL = "http://camelfs.internal/uploads"
 
-// open returns the kept file of the blob and its size.
-func (s *deltaBlobStore) open(deltaID, hash string) (*os.File, int64, error) {
-	s.mu.Lock()
-	p, ok := s.files[deltaID][hash]
-	s.mu.Unlock()
+// blobReader is a kept blob, open for reading.
+type blobReader interface {
+	io.Reader
+	io.ReaderAt
+	io.Closer
+}
+
+type memBlob struct{ *bytes.Reader }
+
+func (memBlob) Close() error { return nil }
+
+// open returns the kept blob and its size.
+func (s *deltaBlobStore) open(deltaID, hash string) (blobReader, int64, error) {
+	kb, ok := s.get(deltaID, hash)
 	if !ok {
 		return nil, 0, errDeltaBlobUnknown
 	}
-	f, err := os.Open(p)
+	if kb.data != nil {
+		return memBlob{bytes.NewReader(kb.data)}, kb.size, nil
+	}
+	f, err := os.Open(kb.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, 0, errDeltaBlobUnknown
+			return nil, 0, errDeltaBlobUnknown // dropped meanwhile
 		}
 		return nil, 0, err
 	}

@@ -59,12 +59,21 @@ func isTransientUpperErr(err error) bool {
 //   - On unprivileged hosts (e.g. local Linux dev UID 1000 without CAP_SYS_ADMIN):
 //     falls back to single-layer unprivileged CowFuse via fusermount3.
 func MountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string) (*MountSession, error) {
-	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, nil, WorkspaceAccess{})
+	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, nil, MountOptions{})
+}
+
+// MountOptions are the overlay mode's choices beyond the owner.
+type MountOptions struct {
+	Access WorkspaceAccess
+	// DiskUpper puts the writable layer on the state directory's disk (upperOnDisk) instead of a 512 MiB tmpfs. Only
+	// for a daemon that is the only tenant of that disk (a dedicated container): the layer has no quota of its own, so
+	// on a disk shared by several VMs one could fill it for all.
+	DiskUpper bool
 }
 
 // MountBestOwned gives workspace files to the tenant without granting daemon privileges.
 func MountBestOwned(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner FileOwner) (*MountSession, error) {
-	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, &owner, WorkspaceAccess{})
+	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, &owner, MountOptions{})
 }
 
 // MountBestOwnedAccess is MountBestOwned with a read-only workspace or read-only subtrees.
@@ -75,16 +84,23 @@ func MountBestOwned(ctx context.Context, manifest []TreeEntry, fetcher BlobFetch
 // remount or unmount them. In the CowFuse fallback the FUSE server refuses the writes itself.
 // There is no silent downgrade: a policy a mode cannot enforce fails the mount.
 func MountBestOwnedAccess(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner FileOwner, access WorkspaceAccess) (*MountSession, error) {
-	access, err := NormalizeAccess(access)
+	return MountBestOwnedWith(ctx, manifest, fetcher, stateDir, mountDir, owner, MountOptions{Access: access})
+}
+
+// MountBestOwnedWith is MountBestOwnedAccess with every MountOptions.
+func MountBestOwnedWith(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner FileOwner, opts MountOptions) (*MountSession, error) {
+	access, err := NormalizeAccess(opts.Access)
 	if err != nil {
 		return nil, err
 	}
-	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, &owner, access)
+	opts.Access = access
+	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, &owner, opts)
 }
 
-func mountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner *FileOwner, access WorkspaceAccess) (*MountSession, error) {
+func mountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner *FileOwner, opts MountOptions) (*MountSession, error) {
+	access := opts.Access
 	if os.Geteuid() == 0 {
-		sess, err := mountOverlay(ctx, manifest, fetcher, stateDir, mountDir, owner, access)
+		sess, err := mountOverlay(ctx, manifest, fetcher, stateDir, mountDir, owner, opts)
 		if err == nil {
 			return sess, nil
 		}
@@ -105,9 +121,9 @@ func mountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, s
 }
 
 // MountOverlay mounts Read-Only Lazy FUSE at stateDir/lower, the writable layer at stateDir/ovstate (holding upper/
-// and work/; see upperOnDisk), and native kernel overlayfs at mountDir.
+// and work/; a tmpfs, or the disk with MountOptions.DiskUpper), and native kernel overlayfs at mountDir.
 func MountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string) (*MountSession, error) {
-	return mountOverlay(ctx, manifest, fetcher, stateDir, mountDir, nil, WorkspaceAccess{})
+	return mountOverlay(ctx, manifest, fetcher, stateDir, mountDir, nil, MountOptions{})
 }
 
 // upperTmpfsSize is the writable layer's size when it cannot be on disk: a RAM tmpfs, counted in the container's memory.
@@ -128,8 +144,18 @@ func upperOnDisk(dir string) (bool, string) {
 	if err := unix.Statfs(dir, &st); err != nil {
 		return false, "statfs: " + err.Error()
 	}
+	if st.Flags&unix.ST_RDONLY != 0 {
+		return false, "filesystem is read-only"
+	}
+	// btrfs reports no inode counts (Files 0): it allocates them as needed.
+	if st.Files > 0 && st.Ffree < upperDiskMinFreeInodes {
+		return false, fmt.Sprintf("%d inodes free, under %d", st.Ffree, upperDiskMinFreeInodes)
+	}
 	return upperDiskUsable(int64(st.Type), st.Bavail*uint64(st.Bsize))
 }
+
+// upperDiskMinFreeInodes: a disk out of inodes cannot take a workspace's new files either.
+const upperDiskMinFreeInodes = 10000
 
 func upperDiskUsable(fsType int64, availBytes uint64) (bool, string) {
 	switch fsType {
@@ -163,16 +189,14 @@ func prepareUpper(ovState string, owner *FileOwner) (upperDir, workDir string, e
 	return upperDir, workDir, nil
 }
 
-// logUpperTmpfs reports a writable layer that is not on disk, and why (its mode is rofuse_kernel_overlay_tmpfs then).
-func logUpperTmpfs(why string, mounted bool) {
-	log.Printf(`{"event":"camelfs_upper_tmpfs","reason":%q,"tmpfsMounted":%t}`, why, mounted)
+// logUpperTmpfs reports a writable layer that was meant for the disk and is a tmpfs, and why (its mode is
+// rofuse_kernel_overlay_tmpfs then).
+func logUpperTmpfs(why string) {
+	log.Printf(`{"event":"camelfs_upper_tmpfs","reason":%q}`, why)
 }
 
-func mountUpperTmpfs(ovState string) bool {
-	return unix.Mount("tmpfs", ovState, "tmpfs", 0, "size="+upperTmpfsSize) == nil
-}
-
-func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner *FileOwner, access WorkspaceAccess) (*MountSession, error) {
+func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner *FileOwner, opts MountOptions) (*MountSession, error) {
+	access := opts.Access
 	lowerDir := filepath.Join(stateDir, "lower")
 	ovState := filepath.Join(stateDir, "ovstate")
 	for _, p := range []string{lowerDir, ovState, mountDir} {
@@ -180,20 +204,44 @@ func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 			return nil, fmt.Errorf("mkdir %s: %w", p, err)
 		}
 	}
-	onTmpfs := false
-	if ok, why := upperOnDisk(ovState); !ok {
-		onTmpfs = mountUpperTmpfs(ovState)
-		logUpperTmpfs(why, onTmpfs)
+	var upperDir, workDir string
+	var err error
+	onDisk, why := false, ""
+	if opts.DiskUpper {
+		if onDisk, why = upperOnDisk(ovState); onDisk {
+			if upperDir, workDir, err = prepareUpper(ovState, owner); err != nil {
+				onDisk, why = false, "prepare the layer on disk: "+err.Error()
+			}
+		}
 	}
+	onTmpfs := false
 	dropTmpfs := func() {
 		if onTmpfs {
 			_ = unix.Unmount(ovState, unix.MNT_DETACH)
+			onTmpfs = false
 		}
 	}
-	upperDir, workDir, err := prepareUpper(ovState, owner)
-	if err != nil {
-		dropTmpfs()
-		return nil, err
+	// useTmpfs makes the writable layer a fresh tmpfs. When that fails too the overlay mode fails (never a layer on a
+	// filesystem upperOnDisk refused, under the wrong mode name).
+	useTmpfs := func(why string) error {
+		if err := unix.Mount("tmpfs", ovState, "tmpfs", 0, "size="+upperTmpfsSize); err != nil {
+			return fmt.Errorf("mount the writable layer's tmpfs: %w", err)
+		}
+		onTmpfs = true
+		if opts.DiskUpper {
+			logUpperTmpfs(why)
+		}
+		var err error
+		if upperDir, workDir, err = prepareUpper(ovState, owner); err != nil {
+			dropTmpfs()
+			return err
+		}
+		return nil
+	}
+	if !onDisk {
+		if err := useTmpfs(why); err != nil {
+			return nil, err
+		}
 	}
 
 	// Mount Read-Only Lazy FUSE as lowerdir with long dentry/attr TTL.
@@ -220,11 +268,11 @@ func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 		return unix.Mount("overlay", mountDir, "overlay", ovFlags, opts)
 	}
 	err = mountOv()
-	if err != nil && !onTmpfs && mountUpperTmpfs(ovState) {
-		// The disk refused to be an upper layer: the tmpfs is what every mount used before.
-		onTmpfs = true
-		logUpperTmpfs("overlay on disk: "+err.Error(), true)
-		if upperDir, workDir, err = prepareUpper(ovState, owner); err == nil {
+	if err != nil && !onTmpfs {
+		// The kernel refused the disk as an upper layer: the tmpfs is what every mount used before.
+		if terr := useTmpfs("overlay on disk: " + err.Error()); terr != nil {
+			err = fmt.Errorf("%v; %w", err, terr)
+		} else {
 			err = mountOv()
 		}
 	}
@@ -516,19 +564,29 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 			if statOK && s.ovStatHitLocked(rel, walkStat) {
 				continue // unchanged since its bytes were known to match the baseline
 			}
-			if budget.blobsOverflow(it.info.Size()) {
-				// A large file starts the next chunk rather than joining the blobs read into memory for this one.
+			// A large file starts the next chunk rather than joining the blobs read into memory for this one. Checked on
+			// the open file's size, not the walk's (a kept walk can be two minutes old).
+			data, readInfo, err := root.ReadFileCheck(rel, MaxDeltaFileBytes, func(info fs.FileInfo) error {
+				if budget.blobsOverflow(info.Size()) {
+					return errChunkFull
+				}
+				return nil
+			})
+			if errors.Is(err, errChunkFull) {
 				res.HasMore = true
 				break
 			}
-			data, readInfo, err := root.ReadFileLimit(rel, MaxDeltaFileBytes)
 			if err != nil {
 				if isTransientUpperErr(err) {
 					continue
 				}
 				if errors.Is(err, safepath.ErrFileTooLarge) {
 					// One file over the limit never fails the checkpoint: it is reported, stays dirty, and the rest commits.
-					res.Delta.Skipped = append(res.Delta.Skipped, SkippedFile{Path: rel, Size: it.info.Size()})
+					size := it.info.Size()
+					if readInfo != nil {
+						size = readInfo.Size()
+					}
+					res.Delta.Skipped = append(res.Delta.Skipped, SkippedFile{Path: rel, Size: size})
 					res.NextAfterPath = rel
 					continue
 				}
@@ -705,6 +763,9 @@ func (s *MountSession) ApplyOps(ops []LiveOp) error {
 
 // Access returns the read-only policy the session enforces.
 func (s *MountSession) Access() WorkspaceAccess { return s.access }
+
+// UpperOnDisk reports whether the writable layer is on the state directory's disk (rofuse_kernel_overlay_disk).
+func (s *MountSession) UpperOnDisk() bool { return s.overlayMode && !s.ovOnTmpfs }
 
 // ModeName returns the active mount mode ("rofuse_kernel_overlay_tmpfs", "rofuse_kernel_overlay_disk", or "cowfuse").
 func (s *MountSession) ModeName() string {
