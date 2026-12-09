@@ -1,6 +1,7 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
-import { DeadlineError, FetchError, fetchChecked, readBodyCapped, withTimeout } from "../lib/reliable.ts";
+import { DeadlineError, FetchError, fetchChecked, readBodyCapped, sleep, withTimeout } from "../lib/reliable.ts";
+import { ENV_TRANSIENT_MAX_ATTEMPTS, ENV_TRANSIENT_RETRY_BASE_MS, envBuildRetryDelayMs, isTransientEnvBuildError } from "./env-retry.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { claimIsolateFirst } from "../lib/isolate-first.ts";
 import { bindingPendingError, containerBindingPending, lineageBindingPending, refuseBindingPending } from "./transfer-window.ts";
@@ -385,6 +386,10 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   /** CONTAINER_READY_TIMEOUT_MS; an instance field so a test can shorten it. */
   protected readyTimeoutMs = CONTAINER_READY_TIMEOUT_MS;
   protected readyWaitSlackMs = READY_WAIT_SLACK_MS;
+  /** Environment build poll interval and transient apt-retry controls; instance fields so tests can shorten them. */
+  protected envStatusPollMs = ENV_STATUS_POLL_MS;
+  protected envTransientMaxAttempts = ENV_TRANSIENT_MAX_ATTEMPTS;
+  protected envTransientRetryBaseMs = ENV_TRANSIENT_RETRY_BASE_MS;
   /** transfer-window.ts: whether this object already scheduled its reset. */
   private readonly bindingPending: { abortScheduled?: boolean } = {};
 
@@ -1250,95 +1255,126 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     let nextStage = false;
     const pinned = system.length ? await this.ctx.storage.get<SystemPins>(ENV_SYSTEM_PINS_KEY) : undefined;
     const pins = pinned && pinned.packages.join(" ") === system.join(" ") ? pinned : undefined;
-    try {
-      // The apt stage reaches only the Debian mirror; every other stage runs under the agent's own network policy
-      // (with the package-manager hosts when it installs packages).
-      // A rebuild that pins versions may need the snapshot archive for those the CDN no longer has.
-      const mirror = pins ? [...DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST] : [...DEBIAN_MIRROR_HOSTS];
-      await this.putEgress(mirrorOnly ? { allowedHosts: mirror } : row.network ? sandboxEgress(row.network) : null);
-      if (stage === "tenant") await this.ctx.storage.put(ENV_BUILD_BASE_KEY, { id: row.systemBase!.id });
-      else await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
-      const install = await this.proxy("/env/install", "POST", JSON.stringify({
-        envKey: row.envKey,
-        packages: stage === "system" ? {} : (({ system: _s, ...rest }) => rest)(row.spec.packages ?? {}),
-        setup: stage === "system" ? [] : row.spec.setup ?? [],
-        files: stage === "system" ? [] : row.spec.files ?? [],
-        env: row.spec.env ?? {},
-        ...(stage !== "system" && row.spec.layout ? { layout: row.spec.layout } : {}),
-        shellEnv: row.network && !mirrorOnly ? LIMITED_EGRESS_SHELL_ENV : {},
-        timeoutS: ENV_INSTALL_TIMEOUT_S,
-        ...(system.length ? { system: { packages: system, ...(pins ? { pins: pins.pins, pinnedAt: pins.at } : {}) } } : {}),
-        ...(stage === "system" ? { stage: "system" } : {}),
-        ...(stage === "tenant" ? { systemInstalled: true } : {}),
-      }), 60_000);
-      // The build container's cold start is part of that call.
-      phase.containerStartMs = install.coldStarted ? install.bootMs : 0;
-      const installStartedAt = Date.now();
-      if (install.status !== 202) {
-        await fail("environment_build_failed", `The sandbox refused the environment build (HTTP ${install.status}): ${install.text.slice(0, 500)}`);
-        return false;
-      }
-      let status: {
-        state: string; error?: string; code?: string; logTail?: string; exitCode?: number; step?: string; stage?: string; systemInstalled?: string[];
-        durationMs?: number; aptRetries?: number;
-      } = { state: "running" };
-      while (status.state === "running") {
-        if (Date.now() > deadlineAt) {
-          await fail("environment_build_timeout", `The environment build did not finish within ${Math.round((deadlineAt - t0) / 60_000)} minutes (at: ${status.step ?? "start"})`, status.logTail);
+    const maxAttempts = mirrorOnly ? Math.max(1, this.envTransientMaxAttempts) : 1;
+    let totalAptRetries = 0;
+    for (let attempt = 1; ; attempt++) {
+      let retryDelayMs: number | null = null;
+      try {
+        // The apt stage reaches only the Debian mirror; every other stage runs under the agent's own network policy
+        // (with the package-manager hosts when it installs packages).
+        // A rebuild that pins versions may need the snapshot archive for those the CDN no longer has.
+        const mirror = pins ? [...DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST] : [...DEBIAN_MIRROR_HOSTS];
+        await this.putEgress(mirrorOnly ? { allowedHosts: mirror } : row.network ? sandboxEgress(row.network) : null);
+        if (stage === "tenant") await this.ctx.storage.put(ENV_BUILD_BASE_KEY, { id: row.systemBase!.id });
+        else await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
+        const install = await this.proxy("/env/install", "POST", JSON.stringify({
+          envKey: row.envKey,
+          packages: stage === "system" ? {} : (({ system: _s, ...rest }) => rest)(row.spec.packages ?? {}),
+          setup: stage === "system" ? [] : row.spec.setup ?? [],
+          files: stage === "system" ? [] : row.spec.files ?? [],
+          env: row.spec.env ?? {},
+          ...(stage !== "system" && row.spec.layout ? { layout: row.spec.layout } : {}),
+          shellEnv: row.network && !mirrorOnly ? LIMITED_EGRESS_SHELL_ENV : {},
+          timeoutS: ENV_INSTALL_TIMEOUT_S,
+          ...(system.length ? { system: { packages: system, ...(pins ? { pins: pins.pins, pinnedAt: pins.at } : {}) } } : {}),
+          ...(stage === "system" ? { stage: "system" } : {}),
+          ...(stage === "tenant" ? { systemInstalled: true } : {}),
+        }), 60_000);
+        // The build container's cold start is part of that call.
+        phase.containerStartMs = install.coldStarted ? install.bootMs : 0;
+        const installStartedAt = Date.now();
+        if (install.status !== 202) {
+          await fail("environment_build_failed", `The sandbox refused the environment build (HTTP ${install.status}): ${install.text.slice(0, 500)}`);
           return false;
         }
-        await new Promise((r) => setTimeout(r, ENV_STATUS_POLL_MS));
-        const res = await this.proxy("/env/status", "GET", undefined, 30_000);
-        if (res.status !== 200) throw new Error(`/env/status answered ${res.status}`);
-        status = JSON.parse(res.text) as typeof status;
-      }
-      // The daemon's own install time, and how much later this loop saw it end.
-      const installWallMs = Date.now() - installStartedAt;
-      phase.installMs = status.durationMs ?? installWallMs;
-      phase.statusWaitMs = Math.max(0, installWallMs - phase.installMs);
-      if (status.aptRetries) phase.aptRetries = status.aptRetries;
-      if (status.state !== "ready") {
-        await fail(status.code || "environment_build_failed", status.error ?? `The environment build ended ${status.state}`, status.logTail);
-        return false;
-      }
-      if (stage === "system" && status.stage !== "system") {
-        await fail("environment_build_failed", "The sandbox did not stop after the system packages (daemon too old?)", status.logTail);
-        return false;
-      }
-      // The first build's exact versions are recorded with the environment; rebuilds pin them.
-      const installed = status.systemInstalled ?? [];
-      if (stage !== "tenant" && system.length) {
-        if (!pins && installed.length) {
-          await this.ctx.storage.put(ENV_SYSTEM_PINS_KEY, { packages: system, pins: installed, at: debianTimestamp(t0) } satisfies SystemPins);
+        let status: {
+          state: string; error?: string; code?: string; logTail?: string; exitCode?: number; step?: string; stage?: string; systemInstalled?: string[];
+          durationMs?: number; aptRetries?: number;
+        } = { state: "running" };
+        while (status.state === "running") {
+          if (Date.now() > deadlineAt) {
+            await fail("environment_build_timeout", `The environment build did not finish within ${Math.round((deadlineAt - t0) / 60_000)} minutes (at: ${status.step ?? "start"})`, status.logTail);
+            return false;
+          }
+          await sleep(this.envStatusPollMs);
+          const res = await this.proxy("/env/status", "GET", undefined, 30_000);
+          if (res.status !== 200) throw new Error(`/env/status answered ${res.status}`);
+          status = JSON.parse(res.text) as typeof status;
         }
-        await finish({ systemPackages: installed });
-      }
-      const snapshotter = this.ctx.container as unknown as { snapshotContainer?: (o?: { name?: string }) => Promise<{ id: string; size: number }> };
-      if (!snapshotter?.snapshotContainer) {
-        await fail("environment_snapshot_unavailable", "This runtime cannot snapshot containers (snapshotContainer)");
+        // The daemon's own install time, and how much later this loop saw it end.
+        const installWallMs = Date.now() - installStartedAt;
+        phase.installMs = status.durationMs ?? installWallMs;
+        phase.statusWaitMs = Math.max(0, installWallMs - phase.installMs);
+        totalAptRetries += status.aptRetries ?? 0;
+        if (totalAptRetries) phase.aptRetries = totalAptRetries;
+        if (status.state !== "ready") {
+          const delayMs = envBuildRetryDelayMs(attempt, this.envTransientRetryBaseMs);
+          if (
+            mirrorOnly &&
+            attempt < maxAttempts &&
+            isTransientEnvBuildError(status.code, status.error, status.logTail) &&
+            Date.now() + delayMs + 5_000 < deadlineAt
+          ) {
+            totalAptRetries += 1;
+            phase.aptRetries = totalAptRetries;
+            retryDelayMs = delayMs;
+            console.warn(JSON.stringify({
+              event: "camelfs_env_build_transient_retry",
+              envKey: row.envKey,
+              stage,
+              attempt,
+              maxAttempts,
+              delayMs,
+              code: status.code ?? "environment_build_failed",
+              error: (status.error ?? "").slice(0, 300),
+            }));
+          } else {
+            await fail(status.code || "environment_build_failed", status.error ?? `The environment build ended ${status.state}`, status.logTail);
+            return false;
+          }
+        } else if (stage === "system" && status.stage !== "system") {
+          await fail("environment_build_failed", "The sandbox did not stop after the system packages (daemon too old?)", status.logTail);
+          return false;
+        } else {
+          // The first build's exact versions are recorded with the environment; rebuilds pin them.
+          const installed = status.systemInstalled ?? [];
+          if (stage !== "tenant" && system.length) {
+            if (!pins && installed.length) {
+              await this.ctx.storage.put(ENV_SYSTEM_PINS_KEY, { packages: system, pins: installed, at: debianTimestamp(t0) } satisfies SystemPins);
+            }
+            await finish({ systemPackages: installed });
+          }
+          const snapshotter = this.ctx.container as unknown as { snapshotContainer?: (o?: { name?: string }) => Promise<{ id: string; size: number }> };
+          if (!snapshotter?.snapshotContainer) {
+            await fail("environment_snapshot_unavailable", "This runtime cannot snapshot containers (snapshotContainer)");
+            return false;
+          }
+          const snapshotStartedAt = Date.now();
+          if (stage === "system") {
+            const base = await snapshotter.snapshotContainer({ name: `${row.envKey}-system` });
+            phase.snapshotMs = Date.now() - snapshotStartedAt;
+            // Still pending: the next alarm runs the tenant stage from this snapshot.
+            nextStage = await finish({ systemBase: { id: base.id, size: base.size }, buildStartedAt: Date.now() });
+            return nextStage;
+          }
+          const snap = await snapshotter.snapshotContainer({ name: row.envKey });
+          phase.snapshotMs = Date.now() - snapshotStartedAt;
+          await finish({ state: "ready", snapshot: { id: snap.id, size: snap.size }, error: undefined });
+          console.log(JSON.stringify({ event: "camelfs_env_build_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: snap.size, stage, phase }));
+          return nextStage;
+        }
+      } catch (err) {
+        await fail("environment_build_error", err instanceof Error ? err.message : String(err));
         return false;
+      } finally {
+        await this.destroyContainer().catch((err) => console.error("camelfs env build: destroy failed", err));
+        await this.ctx.storage.delete(NETWORK_KEY);
+        await this.ctx.storage.delete(BLOCKED_KEY);
+        await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
       }
-      const snapshotStartedAt = Date.now();
-      if (stage === "system") {
-        const base = await snapshotter.snapshotContainer({ name: `${row.envKey}-system` });
-        phase.snapshotMs = Date.now() - snapshotStartedAt;
-        // Still pending: the next alarm runs the tenant stage from this snapshot.
-        nextStage = await finish({ systemBase: { id: base.id, size: base.size }, buildStartedAt: Date.now() });
-        return nextStage;
-      }
-      const snap = await snapshotter.snapshotContainer({ name: row.envKey });
-      phase.snapshotMs = Date.now() - snapshotStartedAt;
-      await finish({ state: "ready", snapshot: { id: snap.id, size: snap.size }, error: undefined });
-      console.log(JSON.stringify({ event: "camelfs_env_build_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: snap.size, stage, phase }));
-    } catch (err) {
-      await fail("environment_build_error", err instanceof Error ? err.message : String(err));
-    } finally {
-      await this.destroyContainer().catch((err) => console.error("camelfs env build: destroy failed", err));
-      await this.ctx.storage.delete(NETWORK_KEY);
-      await this.ctx.storage.delete(BLOCKED_KEY);
-      await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
+      if (retryDelayMs === null) return nextStage;
+      if (retryDelayMs > 0) await sleep(retryDelayMs);
     }
-    return nextStage;
   }
 
   async proxy(
