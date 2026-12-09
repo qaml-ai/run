@@ -156,5 +156,70 @@ class TestAlwaysRoot(unittest.TestCase):
         self.assertTrue(R.ROOT_USERS)
 
 
+class TestBuildVersusRuntime(unittest.TestCase):
+    def test_system_writes(self):
+        self.assertEqual(B.system_writes("echo 'eval \"$(opam env)\"' >> /etc/bash.bashrc"), ["/etc/bash.bashrc"])
+        self.assertEqual(B.system_writes("gcc -O2 -static /tmp/l.c -lm -o /usr/local/bin/legacy-score"), ["/usr/local/bin/legacy-score"])
+        self.assertEqual(B.system_writes("install -m 755 /tmp/opam /usr/local/bin/opam && rm /tmp/opam"), ["/usr/local/bin/opam"])
+        self.assertIn("/usr/local/bin/gcc", B.system_writes("chmod 0755 /usr/local/libexec/pc && ln -s /usr/local/libexec/pc /usr/local/bin/gcc"))
+        # cleanups, reads and /dev/null are not writes the build cannot do
+        self.assertEqual(B.system_writes("uv sync --locked && rm -rf /tmp/uv /root/.cache/uv"), [])
+        self.assertEqual(B.system_writes("cp /usr/share/dict/words /app/ && python x.py 2>/dev/null"), [])
+
+    def test_idempotent_users(self):
+        out = B.idempotent_users("useradd -m -s /bin/bash coq && echo 'coq ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers")
+        self.assertTrue(out.startswith("{ id -u coq >/dev/null 2>&1 || useradd "))
+        self.assertIn("&& echo 'coq ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers", out)
+        self.assertIn("getent group dev", B.idempotent_users("groupadd dev"))
+
+    def test_venv_on_base_python(self):
+        self.assertEqual(B.venv_on("python3 -m venv /opt/biped-env", "3.12"), "uv venv --seed --python 3.12 /opt/biped-env")
+        self.assertEqual(B.venv_on("python3 -m venv --without-pip /opt/v && x", "3.11"), "uv venv --python 3.11 /opt/v && x")
+        self.assertEqual(B.venv_on("/opt/v/bin/python -m pip install x", "3.11"), "/opt/v/bin/python -m pip install x")
+
+
+class TestFlattenStages(unittest.TestCase):
+    DF = "\n".join([
+        "FROM ubuntu:24.04@sha256:aa AS input-builder",
+        "WORKDIR /app",
+        "COPY data /root/data",
+        "RUN python3 /root/data/gen.py",
+        "FROM ubuntu:24.04@sha256:aa",
+        "COPY --from=ghcr.io/astral-sh/uv /uv /tmp/uv",
+        "RUN uv sync",
+        "WORKDIR /app",
+        "COPY --from=input-builder /app/input /app/input",
+        "COPY --from=input-builder /app/a.yaml /app/b.yaml",
+    ])
+
+    def test_same_base_merges_and_keeps_lines(self):
+        out, notes = B.flatten_stages(self.DF)
+        lines = out.split("\n")
+        self.assertEqual(len(lines), 10)
+        self.assertEqual(lines[4], "WORKDIR /")          # a stage starts in /
+        self.assertTrue(lines[5].startswith("COPY --from=ghcr.io"))   # an image COPY is left to the translator
+        self.assertTrue(lines[8].startswith("# "))       # same path: already there
+        self.assertEqual(lines[9], "RUN mkdir -p /app && cp -a /app/a.yaml /app/b.yaml")
+        self.assertEqual(len(notes), 1)
+
+    def test_other_base_is_left_alone(self):
+        df = self.DF.replace("FROM ubuntu:24.04@sha256:aa\n", "FROM debian:bookworm\n")
+        self.assertEqual(B.flatten_stages(df), (df, []))
+        self.assertEqual(B.flatten_stages("FROM x\nRUN y"), ("FROM x\nRUN y", []))
+
+
+class TestContextNames(unittest.TestCase):
+    def test_small_context_unchanged(self):
+        self.assertEqual(B.context_names("COPY . /tests/", ["a", "b"]), ["a", "b"])
+
+    def test_large_context_keeps_what_copy_names(self):
+        ctx = [f"cases/c{i}.txt" for i in range(150)] + ["test.sh", "pyproject.toml", "deep/x/y.bin"]
+        names = B.context_names("FROM x\nCOPY pyproject.toml /tmp/d/\nCOPY deep/x/y.bin /opt/y\nCOPY . /tests/\n", ctx)
+        self.assertLessEqual(len(names), 100)
+        for n in ("pyproject.toml", "deep/x/y.bin", "test.sh"):
+            self.assertIn(n, names)
+        self.assertEqual(len([n for n in names if n.startswith("cases/")]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

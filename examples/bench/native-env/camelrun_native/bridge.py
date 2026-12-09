@@ -64,6 +64,11 @@ BASE_PATH = 'export PATH="${CR_BASE_PATH:-$PATH}"; unset VIRTUAL_ENV; '
 VFRESH = ".cr-verifier"            # workspace directory staging the separate verifier's seeds
 VFRESH_DIR = "/tmp/cr-verifier"     # VM-local directory backing the separate verifier's fresh task directories
 BUNDLE = ".cr-verifier-bundle.enc"  # model runs: the verifier's files, encrypted until the verify step
+SYS_STAGE = ".cr-sys"               # workspace directory staging COPYs into system trees (/root/data), copied as root
+SYS_TREE = r"/(?:usr|etc|root|home|var|bin|sbin|lib|lib32|lib64|libx32|srv|mnt|media|boot)(?:/[^\s;&|'\"`)]*)?"
+SYS_TREE_RE = re.compile(SYS_TREE)
+# Translator reports about steps the bridge runs as root after the build, and COPYs it stages (see plan_task).
+HANDLED_UNMAPPED = re.compile(r"runs (useradd|adduser|groupadd|usermod|chown), which needs root|(COPY|ADD) to " + SYS_TREE + r": not a sandbox layout path")
 
 
 def b64(data: bytes) -> str:
@@ -251,6 +256,151 @@ def expand_copy_globs(dockerfile: str, context: list[str], label: str) -> tuple[
     return "\n".join(out_lines), errors
 
 
+def _instructions(dockerfile: str) -> list[tuple[int, int, str, str]]:
+    """(first line index, end line index (exclusive), OP, args) per instruction, continuation lines joined."""
+    lines = dockerfile.replace("\r\n", "\n").split("\n")
+    out = []
+    i = 0
+    while i < len(lines):
+        start = i
+        if re.match(r"^\s*(#.*)?$", lines[i]):
+            i += 1
+            continue
+        buf = lines[i]
+        i += 1
+        while re.search(r"\\\s*$", buf) and i < len(lines):
+            buf = re.sub(r"\\\s*$", " ", buf)
+            if not re.match(r"^\s*#", lines[i]):
+                buf += lines[i]
+            i += 1
+        m = re.match(r"^\s*([A-Za-z]+)\s*([\s\S]*)$", buf)
+        if m:
+            out.append((start, i, m.group(1).upper(), m.group(2).strip()))
+    return out
+
+
+def flatten_stages(dockerfile: str) -> tuple[str, list[str]]:
+    """A multi-stage Dockerfile whose stages share one base image and whose `COPY --from=<earlier stage>` copies take
+    what that stage made (data-anonymization: an input-builder stage generates /app/input; mp-checkpoint-consolidation,
+    risk-scorer-replay) -> one stage, line numbers kept: the later FROMs and the COPY --from=<stage> of a path to the
+    same path become comments, other COPY --from=<stage> a `cp -a`. The translator models the first stage only.
+    In one filesystem the earlier stage's other files stay visible, which Docker would drop (noted). Different base
+    images, or a COPY --from an image, leave the Dockerfile as it is."""
+    ins = _instructions(dockerfile)
+    froms = [x for x in ins if x[2] == "FROM"]
+    if len(froms) < 2:
+        return dockerfile, []
+    names: list[str] = []
+    bases = set()
+    for _, _, _, args in froms:
+        w = args.split()
+        w = [x for x in w if not x.startswith("--")]
+        bases.add(re.sub(r"@sha256:[0-9a-f]+$", "", w[0]))
+        names.append(w[2].lower() if len(w) >= 3 and w[1].lower() == "as" else "")
+    if len(bases) != 1:
+        return dockerfile, []
+    lines = dockerfile.replace("\r\n", "\n").split("\n")
+    stage = -1
+    for start, end, op, args in ins:
+        if op == "FROM":
+            stage += 1
+            if stage:
+                lines[start:end] = ["WORKDIR /"] + [""] * (end - start - 1)   # a new stage starts in /
+            continue
+        if op not in ("COPY", "ADD"):
+            continue
+        m = re.match(r"--from=(\S+)\s+(.*)$", args)
+        if not m:
+            continue
+        ref = m.group(1).lower()
+        idx = names.index(ref) if ref in names else (int(ref) if ref.isdigit() else None)
+        if idx is None or idx >= stage:
+            continue   # an image (`--from=ghcr.io/astral-sh/uv`): the translator reports it
+        w = [x for x in shlex.split(m.group(2)) if not x.startswith("--")]
+        srcs, dest = w[:-1], w[-1]
+        rest = [x for x in srcs if x.rstrip("/") != dest.rstrip("/")]
+        if not rest:
+            new = f"# (COPY --from={m.group(1)} {' '.join(srcs)}: already in place)"
+        else:
+            target = dest if dest.endswith("/") or len(rest) > 1 else os.path.dirname(dest.rstrip("/")) or "/"
+            new = f"RUN mkdir -p {shlex.quote(target)} && cp -a {' '.join(shlex.quote(x) for x in rest)} {shlex.quote(dest)}"
+        lines[start:end] = [new] + [""] * (end - start - 1)
+    return "\n".join(lines), [f"{len(froms)} build stages on {bases.pop()} merged into one (COPY --from=<stage> becomes a copy in place)"]
+
+
+def context_names(dockerfile: str, context: list[str], limit: int = 100) -> list[str]:
+    """`buildContext` holds at most 100 files (rs-archive-clone: tests/ has 196). The names are only for the
+    translator's COPY resolution (the bridge ships the bytes itself), so above the limit: every file a COPY/ADD names,
+    and one file per directory a COPY/ADD names (`.` included), which is enough for it to emit the `cp -a`."""
+    if len(context) <= limit:
+        return context
+    keep: list[str] = []
+    for _, _, op, args in _instructions(dockerfile):
+        if op not in ("COPY", "ADD") or "--from" in args:
+            continue
+        w = [x for x in _shell_words(args) if not x.startswith("--")]
+        for src in w[:-1]:
+            src = re.sub(r"^\./+", "", src.lstrip("/")).rstrip("/")
+            if src in ("", "."):
+                hits = sorted({c.split("/")[0] for c in context})
+                keep += [next(c for c in context if c == h or c.startswith(h + "/")) for h in hits]
+            elif src in context:
+                keep.append(src)
+            else:
+                keep += [c for c in context if c.startswith(src + "/")][:1]
+    keep = list(dict.fromkeys(keep))
+    if len(keep) > limit:
+        raise RuntimeError(f"build context: {len(keep)} names after reduction; buildContext holds at most {limit}")
+    return keep
+
+
+def system_writes(cmd: str) -> list[str]:
+    """System-tree paths (/usr/local/bin/x, /etc/bash.bashrc, /root/...) a RUN step writes: redirections and `tee`,
+    `-o`/`-C`/`--prefix` targets, the destination of `ln`/`cp`/`mv`/`install`, and what `mkdir`/`touch`/`chmod`/
+    `chown`/`sed -i` name. Cleanups (`rm -rf /root/.cache/uv`) do not count: they have nothing to do at build."""
+    out = [m.group(1) for m in re.finditer(rf"""(?:\d?>>?|\btee(?:\s+-a)?|\s-o|\s-C|--prefix[= ])\s*['"]?({SYS_TREE})""", cmd)]
+    for seg in re.split(r"&&|\|\||;|\||\n|\$\(|`", cmd):
+        w = _shell_words(seg.strip())
+        while w and (re.match(r"^[A-Za-z_]\w*=", w[0]) or w[0] in ("sudo", "env", "then", "do", "else", "{", "(", "!", "exec")):
+            w = w[1:]
+        if not w:
+            continue
+        name, args = os.path.basename(w[0]), [x for x in w[1:] if not x.startswith("-")]
+        if name in ("ln", "cp", "mv", "install") and args:
+            cands = args[-1:]
+        elif name in ("mkdir", "touch", "chmod", "chown", "chgrp"):
+            cands = args
+        elif name == "sed" and any(x.startswith("-i") for x in w[1:]):
+            cands = args[1:]
+        else:
+            continue
+        out += [c for c in cands if SYS_TREE_RE.fullmatch(c)]
+    return list(dict.fromkeys(out))
+
+
+def idempotent_users(cmd: str) -> str:
+    """`useradd ... NAME` / `groupadd ... NAME` -> skipped when NAME exists: the agent's and the verifier's images both
+    add the user (coq-block-bound), and here they share one /etc/passwd."""
+    def fix(m: re.Match) -> str:
+        tool, args = m.group(1), m.group(2).rstrip()
+        name = _shell_words(args)[-1] if args else ""
+        check = "getent group" if tool == "groupadd" else "id -u"
+        return f"{{ {check} {shlex.quote(name)} >/dev/null 2>&1 || {tool} {args}; }}"
+    return re.sub(r"\b(useradd|groupadd|adduser)((?:\s+[^\s;&|]+)+?)(?=\s*(?:&&|\|\||;|\||$))", fix, cmd)
+
+
+def venv_on(cmd: str, version: str) -> str:
+    """`python3 -m venv DIR` -> `uv venv --seed --python <version> DIR`: the base image's python3 (biped-contact-
+    dynamics: ubuntu:24.04's 3.12), not the sandbox's 3.13. On the wrong version `uv sync` recreates the venv, and a
+    layout path (/opt/biped-env) cannot be removed ("failed to remove directory ... Permission denied")."""
+    def fix(m: re.Match) -> str:
+        flags = m.group(1).split()
+        keep = [f for f in flags if f in ("--system-site-packages", "--prompt")]
+        seed = [] if "--without-pip" in flags else ["--seed"]
+        return " ".join(["uv venv", *seed, "--python", version, *keep, m.group(2)])
+    return re.sub(r"(?<![\w/.-])(?:/usr/bin/)?python3?(?:\.\d+)? -m venv((?:\s+--[\w-]+)*)\s+([^\s;&|]+)", fix, cmd)
+
+
 def base_python(base: dict) -> str | None:
     img = re.sub(r"^(?:docker\.io/)?(?:library/)?", "", base.get("image") or "")
     return BASE_PYTHON.get(f"{img}:{base.get('tag')}")
@@ -265,7 +415,7 @@ def translate(dockerfile: str, context: list[str], layout: dict | None = None) -
     """`POST /v2/sandbox/dockerfile`. The build context is sent as names with empty text: the Worker then resolves each
     COPY (order, ARG expansion, destination) into a step, and the bridge ships the real bytes itself (binary files and
     files over the build context's limits go to the repository or `files`)."""
-    body: dict = {"dockerfile": dockerfile, "buildContext": {n: "" for n in context}}
+    body: dict = {"dockerfile": dockerfile, "buildContext": {n: "" for n in context_names(dockerfile, context)}}
     if layout:
         body["layout"] = layout
     return call("POST", "/v2/sandbox/dockerfile", body)
@@ -393,6 +543,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
     for v in sides:
         text[v], glob_errs = expand_copy_globs(text[v], ctx[v], "tests" if v else "env")
         plan.unsupported.extend(glob_errs)
+        text[v], merged = flatten_stages(text[v])
+        plan.notes += [f"{'tests' if v else 'env'}: {n}" for n in merged]
 
     # Pass 1, no layout: which directories the Dockerfiles make, work in and copy to.
     first = {v: translate(text[v], ctx[v]) for v in sides}
@@ -411,7 +563,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
 
     env_dir_candidates: list[tuple[str, bool]] = []
 
-    def claim(path: str, v: bool, why: str) -> None:
+    def claim(path: str, v: bool, why: str, copy: bool = False) -> None:
         if path.startswith("/opt/"):
             if not path.startswith("/opt/camelrun"):
                 add_static("/".join(path.split("/")[:3]), v)
@@ -419,7 +571,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         top = "/" + path.strip("/").split("/")[0]
         if top != "/" and not NO_LAYOUT.match(top):
             tops.add(top)
-        elif top not in ("/tmp", "/") and why:
+        elif top not in ("/tmp", "/") and why and not (copy and SYS_TREE_RE.fullmatch(path)):
             plan.unsupported.append(f"{why} {path}: sandbox.layout cannot map {top} (system tree or /root)")
 
     def claim_env_dir(path: str, v: bool) -> None:
@@ -440,7 +592,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         for u in r["unmapped"]:
             m = re.match(r"runs in WORKDIR (\S+),", u["reason"]) or re.match(r"(?:COPY|ADD) to (\S+?):", u["reason"])
             if m:
-                claim(m.group(1), v, f"{'tests' if v else 'env'} L{u['line']}")
+                claim(m.group(1), v, f"{'tests' if v else 'env'} L{u['line']}", copy=not u["reason"].startswith("runs in WORKDIR"))
         # /opt directories the steps write, also through the image's ENV (reserved like VIRTUAL_ENV and non-reserved
         # like UV_PYTHON_INSTALL_DIR, UV_PROJECT_ENVIRONMENT, ELAN_HOME, ...) and inline VAR=/path prefixes.
         sb_env = (r["sandbox"] or {}).get("env", {})
@@ -534,7 +686,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         label = "tests" if v else "env"
         for u in r["unmapped"]:
             # ENV PATH/VIRTUAL_ENV go to env.sh; COPY to /tmp is a setup step here
-            if not (u["instruction"] == "ENV" and re.match(r"ENV \w+: the sandbox sets", u["reason"])) and not re.match(r"(COPY|ADD) to /tmp/", u["reason"]):
+            if not (u["instruction"] == "ENV" and re.match(r"ENV \w+: the sandbox sets", u["reason"])) and not re.match(r"(COPY|ADD) to /tmp/", u["reason"]) \
+                    and not HANDLED_UNMAPPED.match(u["reason"]):
                 plan.unsupported.append(f"{label} L{u['line']} {u['instruction']}: {u['reason']}")
         pk = (r["sandbox"] or {}).get("packages", {})
         system += [p for p in pk.get("system", []) if p not in system]
@@ -578,6 +731,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
     files: list[dict] = []
     setup: list[dict] = []
     seeded: set[str] = set()
+    deferred: dict[bool, set[str]] = {False: set(), True: set()}   # system paths only the runtime (root) writes
 
     def owner(path: str) -> str:
         return next(d for d in task_dirs if under(path, [d]))
@@ -592,6 +746,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         bp = base_python(first[v]["base"])
         if bp:
             cmd = re.sub(r"--python[ =]python3(?=\s|$)", f"--python {bp}", cmd)
+            cmd = venv_on(cmd, bp)
         cmd = re.sub(r"(?<![\w/.-])/tmp/uv(?=\s|$)", "uv", cmd)  # `COPY --from=uv /uv /tmp/uv`: the image has uv
         return re.sub(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(?=\s|$)", f"UV_PROJECT_ENVIRONMENT={venv}", cmd)
 
@@ -610,6 +765,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             cmd, cwd = s["command"], s.get("cwd")
             copies = parse_copy(cmd)
             if copies is not None:
+                sys_copies: list[str] = []
                 for src, dest, contents in copies:
                     base = sides[v] / src if src else sides[v]
                     if contents:
@@ -630,22 +786,38 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
                             tmp = f"cr/ctx/{len(files)}"
                             files.append({"path": tmp, "data": b64(f.read_bytes())})
                             setup.append({"command": f"mkdir -p {shlex.quote(os.path.dirname(d))} && cp {tmp} {shlex.quote(d)} && chmod {mode_of(f):o} {shlex.quote(d)}", "_v": v})
+                        elif SYS_TREE_RE.fullmatch(d):
+                            # /root/data, /usr/local/libexec/x: the build (uid 1000) cannot write there and layout
+                            # cannot map them, but the VM's root can: staged in the workspace, copied after seeding.
+                            staged = f"{SYS_STAGE}/{'verifier' if v else 'agent'}{d}"
+                            (plan.verifier_seeds if v else plan.seeds).append(file_put(staged, f))
+                            sys_copies.append(f"mkdir -p {shlex.quote(os.path.dirname(d))} && cp -a /workspace/{shlex.quote(staged)} {shlex.quote(d)}")
+                            deferred[v].add(d)
                         else:
                             plan.unsupported.append(f"{label} COPY to {d}: not a layout path")
+                if sys_copies:
+                    (plan.verifier_bootstrap if v else plan.bootstrap).append({"command": " && ".join(sys_copies), "cwd": "/"})
+                    plan.notes.append(f"{label} COPY to {', '.join(sorted({os.path.dirname(c.split()[-1]) for c in sys_copies}))}: copied as root after seeding (staged in /workspace/{SYS_STAGE})")
                 continue
             body = cmd[EXPORTS.match(cmd).end():]
-            if NEEDS_ROOT.match(body):
-                if root_users:
-                    (plan.verifier_bootstrap if v else plan.bootstrap).append({"command": redirect(cmd, venv, v), "cwd": cwd or "/"})
-                    plan.notes.append(f"{label} `{body[:60]}` deferred to runtime bootstrap (runs as root; the build runs as uid 1000)")
-                else:
-                    plan.notes.append(f"{label} `{body[:60]}` skipped: needs root, nothing to configure in a sandbox that runs as one user")
-                continue
             if UV_INSTALL.search(body):
                 plan.notes.append(f"{label}: uv installer skipped (the sandbox image has uv)")
                 continue
             cmd = redirect(cmd, venv, v)
+            body = cmd[EXPORTS.match(cmd).end():]
             touched = [d for d in task_dirs if re.search(rf"(^|\s|=|>){re.escape(d)}(/|\s|$)", body)]
+            writes = system_writes(body)
+            if NEEDS_ROOT.match(body) or writes or any(p in body for p in deferred[v]):
+                # The VM's commands run as root of its user namespace; the build's run as uid 1000. Steps that
+                # need root, write a system tree (/usr/local/bin, /etc, /root), or read what such a step left
+                # there run after the build, as root, in order (`useradd` made idempotent for a second image).
+                deferred[v].update(writes)
+                if v and separate:
+                    for d in touched:
+                        fresh(d)
+                (plan.verifier_bootstrap if v else plan.bootstrap).append({"command": idempotent_users(cmd), "cwd": cwd or "/"})
+                plan.notes.append(f"{label} `{body[:60]}` runs as root after the build (the build runs as uid 1000)")
+                continue
             if (cwd and under(cwd, [d for d in seeded if d != "/"])) or touched:
                 if v and separate:
                     for d in touched + ([owner(cwd)] if cwd and under(cwd, task_dirs) else []):
