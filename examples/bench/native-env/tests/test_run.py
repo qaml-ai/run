@@ -264,6 +264,15 @@ class TestPlanTaskWithFakeTranslator(unittest.TestCase):
         self.assertEqual(plan.unsupported, [])
 
 
+class TestRootHome(unittest.TestCase):
+    def test_entries_and_prefix(self):
+        self.assertTrue(B.ROOT_HOME_ENTRY.match("/root/.cargo/bin"))
+        self.assertTrue(B.ROOT_HOME_ENTRY.match("/root/.elan/bin"))
+        self.assertFalse(B.ROOT_HOME_ENTRY.match("/root/.local/bin"))   # uv's copy target: the sandbox has uv
+        self.assertFalse(B.ROOT_HOME_ENTRY.match("/opt/venv/bin"))
+        self.assertEqual(B.root_home_prefix(["/root/.cargo/bin"]), 'export HOME=/opt/cr-root-home PATH=/opt/cr-root-home/.cargo/bin:"$PATH"; ')
+
+
 class TestFlattenStages(unittest.TestCase):
     DF = "\n".join([
         "FROM ubuntu:24.04@sha256:aa AS input-builder",

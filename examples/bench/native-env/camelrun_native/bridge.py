@@ -66,6 +66,13 @@ VFRESH_DIR = "/tmp/cr-verifier"     # VM-local directory backing the separate ve
 BUNDLE = ".cr-verifier-bundle.enc"  # model runs: the verifier's files, encrypted until the verify step
 MAMBA_PREFIX = "/opt/conda"           # mambaorg/micromamba's MAMBA_ROOT_PREFIX
 MICROMAMBA_URL = "https://github.com/mamba-org/micromamba-releases/releases/download/1.5.10-0/micromamba-linux-64"
+# Installers into root's home at build (rustup -> /root/.cargo, elan -> /root/.elan; ENV PATH names them): the build
+# runs as uid 1000 with its own HOME, so build steps get HOME=ROOT_HOME (an env layout path) and the VM's root links
+# what they made into /root. uv's /root/.local/bin is the sandbox's own uv, and caches do not count.
+ROOT_HOME = "/opt/cr-root-home"
+ROOT_HOME_ENTRY = re.compile(r"^/root/\.(?!cache\b)(?!local/bin$)[^/]+")
+ROOT_HOME_LINKS = (f'for _d in {ROOT_HOME}/.[!.]* {ROOT_HOME}/*; do [ -e "$_d" ] || continue; _t=/root/$(basename "$_d"); '
+                   '[ -e "$_t" ] || [ -L "$_t" ] || ln -s "$_d" "$_t"; done')
 SYS_STAGE = ".cr-sys"               # workspace directory staging COPYs into system trees (/root/data), copied as root
 SYS_TREE = r"/(?:usr|etc|root|home|var|bin|sbin|lib|lib32|lib64|libx32|srv|mnt|media|boot)(?:/[^\s;&|'\"`)]*)?"
 SYS_TREE_RE = re.compile(SYS_TREE)
@@ -459,6 +466,12 @@ def bundle_files(files: list[dict]) -> tuple[list[dict], str | None]:
     return packed, "tar -xzf cr/ctx.tgz"
 
 
+def root_home_prefix(entries: list[str]) -> str:
+    """Exports for a build step of an image that installs into root's home: HOME and the ENV PATH entries there."""
+    path = ":".join(e.replace("/root/", f"{ROOT_HOME}/", 1) for e in entries)
+    return f"export HOME={ROOT_HOME} PATH={shlex.quote(path)}:\"$PATH\"; "
+
+
 def base_python(base: dict) -> str | None:
     img = re.sub(r"^(?:docker\.io/)?(?:library/)?", "", base.get("image") or "")
     return BASE_PYTHON.get(f"{img}:{base.get('tag')}")
@@ -622,6 +635,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             static.append(d)
 
     env_dir_candidates: list[tuple[str, bool]] = []
+    root_home: dict[bool, list[str]] = {}   # side -> its ENV PATH entries in root's home (/root/.cargo/bin)
 
     def claim(path: str, v: bool, why: str, copy: bool = False) -> None:
         if path.startswith("/opt/"):
@@ -657,6 +671,9 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         # like UV_PYTHON_INSTALL_DIR, UV_PROJECT_ENVIRONMENT, ELAN_HOME, ...) and inline VAR=/path prefixes.
         sb_env = (r["sandbox"] or {}).get("env", {})
         rpath, rvals = reserved_env(text[v], r, sb_env)
+        if any(ROOT_HOME_ENTRY.match(x) for x in rpath):
+            root_home[v] = sorted({x for x in rpath if ROOT_HOME_ENTRY.match(x)})
+            add_static(ROOT_HOME, v)
         all_env = {**sb_env, **rvals}
         cmds = [x["command"] for x in (r["sandbox"] or {}).get("setup", [])]
         # a file made right under /opt (`ln -s /usr/lib/*/libnss_wrapper.so /opt/libnss_wrapper.so`) is no layout
@@ -972,6 +989,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         plan.notes.append(f"separate verifier: fresh {', '.join(plan.verifier_fresh)} (artifacts: {', '.join(plan.artifacts) or 'none'})")
     for st in setup:
         st["command"] = unmount_safe(st["command"], non_root=True)
+        if st.get("_v", False) in root_home:
+            st["command"] = root_home_prefix(root_home[st.get("_v", False)]) + st["command"].replace("/root/.", f"{ROOT_HOME}/.")
         if st.pop("_v", False):
             st["command"] = in_verifier_ns(vprefix + st["command"], plan.shadowed) if plan.shadowed else vprefix + st["command"]
     for st in plan.bootstrap:
@@ -982,6 +1001,9 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             plan.bootstrap.insert(0, {"command": expose_agent, "cwd": "/"})
     for st in plan.verifier_bootstrap:
         st["command"] = vprefix + unmount_safe(st["command"], non_root=not root_users)
+    for v in root_home:
+        (plan.verifier_bootstrap if v else plan.bootstrap).insert(0, {"command": ROOT_HOME_LINKS, "cwd": "/"})
+        plan.notes.append(f"{'tests' if v else 'env'}: build steps ran with HOME={ROOT_HOME} (ENV PATH {', '.join(root_home[v])}); linked into /root at runtime")
 
     # ENV PATH and the reserved names (VIRTUAL_ENV, ...): the sandbox API does not take them, so a BASH_ENV file sets
     # them for every bash (agent tool, wf.bash, setup steps, verify), once per process tree.
