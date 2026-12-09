@@ -1257,7 +1257,8 @@ export function buildSessionEvents(input: {
     const c = typeof code === "string" ? code : "";
     if (c === "workflow_timeout") return "timeout_error";
     if (c === "workflow_child_limit_exceeded") return "thread_limit_error";
-    if (c === "workflow_failed" || c === "workflow_target_forbidden" || c === "workflow_budget_exceeded" || c === "workflow_limit_exceeded") return "program_error";
+    if (c === "workflow_limit_exceeded") return "max_workflow_runs_error";
+    if (c === "workflow_failed" || c === "workflow_target_forbidden" || c === "workflow_budget_exceeded") return "program_error";
     return "unknown_error";
   };
   const translatedWorkflowEvents: LoggedEvent[] = [];
@@ -1271,12 +1272,16 @@ export function buildSessionEvents(input: {
       const id = `sevt_wf_${ev.seq}`;
       const processed_at = iso(ev.createdAt);
       if (ev.type === "workflow_created" && wrunId) {
+        const wfName =
+          typeof d.name === "string" && d.name.trim()
+            ? d.name.trim()
+            : `workflow_${wrunId.replace(/^wrun_/, "").slice(0, 8)}`;
         translatedWorkflowEvents.push({
           id,
           processed_at,
           type: "workflow_run.created",
           workflow_run_id: wrunId,
-          name: (d.name as string | null) ?? null,
+          name: wfName,
           description: (d.description as string | null) ?? null,
           phases: Array.isArray(d.phases) ? d.phases : [],
         } as unknown as LoggedEvent);
@@ -1288,12 +1293,12 @@ export function buildSessionEvents(input: {
           workflow_run_id: wrunId,
         } as unknown as LoggedEvent);
       } else if (ev.type === "workflow_status_idle" && wrunId) {
+        // Per CMA spec (workflow-runs.md): `workflow_run.status_idle` carries no `stop_reason`.
         translatedWorkflowEvents.push({
           id,
           processed_at,
           type: "workflow_run.status_idle",
           workflow_run_id: wrunId,
-          stop_reason: { type: typeof d.reason === "string" ? d.reason : "budget_reached" },
         } as unknown as LoggedEvent);
       } else if (ev.type === "workflow_phase_started" && wrunId) {
         if (typeof d.startedEventId === "string") phaseStartEventIds.set(d.startedEventId, id);
@@ -1302,7 +1307,7 @@ export function buildSessionEvents(input: {
           processed_at,
           type: "workflow_run.phase_started",
           workflow_run_id: wrunId,
-          phase_id: String(d.phaseId ?? ""),
+          workflow_run_phase_id: String(d.phaseId ?? ""),
         } as unknown as LoggedEvent);
       } else if (ev.type === "workflow_phase_ended" && wrunId) {
         const startedId = typeof d.startedEventId === "string" ? (phaseStartEventIds.get(d.startedEventId) ?? d.startedEventId) : null;
@@ -1311,19 +1316,42 @@ export function buildSessionEvents(input: {
           processed_at,
           type: "workflow_run.phase_ended",
           workflow_run_id: wrunId,
-          phase_id: String(d.phaseId ?? ""),
+          workflow_run_phase_id: String(d.phaseId ?? ""),
           phase_started_id: startedId,
         } as unknown as LoggedEvent);
-      } else if (ev.type === "workflow_child_started" && wrunId && typeof d.childHandleId === "string") {
+      } else if (ev.type === "workflow_child_started" && wrunId && d.retained === true && typeof d.childHandleId === "string") {
         const defSlug = typeof d.definition === "string" ? d.definition : null;
         const matchedName = defSlug && roster ? roster.find((e) => e.slug === defSlug)?.name : undefined;
+        const agentName = matchedName ?? (typeof d.agentName === "string" ? d.agentName : "worker");
+        const tid = childThreadId(d.childHandleId);
         translatedWorkflowEvents.push({
           id,
           processed_at,
           type: "session.thread_created",
-          session_thread_id: childThreadId(d.childHandleId),
-          agent_name: matchedName ?? (typeof d.agentName === "string" ? d.agentName : "worker"),
+          session_thread_id: tid,
+          agent_name: agentName,
           workflow_run_id: wrunId,
+        } as unknown as LoggedEvent);
+        translatedWorkflowEvents.push({
+          id: `${id}_r`,
+          processed_at,
+          type: "session.thread_status_running",
+          session_thread_id: tid,
+          agent_name: agentName,
+        } as unknown as LoggedEvent);
+      } else if (ev.type === "workflow_child_ended" && wrunId && d.retained === true && typeof d.childHandleId === "string") {
+        const tid = childThreadId(d.childHandleId);
+        const matchedChild = children.find((c) => c.id === d.childHandleId);
+        const agentName = nameOf(matchedChild ?? null, "worker");
+        const failed = d.status !== "completed";
+        translatedWorkflowEvents.push({
+          id,
+          processed_at,
+          type: "session.thread_status_idle",
+          session_thread_id: tid,
+          agent_name: agentName,
+          stop_details: null,
+          stop_reason: { type: failed ? "retries_exhausted" : "end_turn" },
         } as unknown as LoggedEvent);
       } else if (ev.type === "workflow_error") {
         translatedWorkflowEvents.push({

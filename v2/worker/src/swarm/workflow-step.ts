@@ -2,15 +2,16 @@
  * Workflow execution controller and `wf.run(...)` / `wf.phase(...)` bridge.
  *
  * Kept separate from `agent/workflows.ts` so `agent/workflows.ts` needs only minimal wiring,
- * minimizing merge conflicts with sibling branches (e.g. `swarm-resume`).
+ * minimizing merge conflicts with sibling branches (e.g. `#1744` `swarm-resume`).
  *
  * Implements the native camelRun workflow fan-out primitives that also back the Claude Managed
  * Agents `multiagent.workflows` compatibility adapter:
  * - Declared `name`, `description`, `phases` + dynamic `wf.phase(nameOrId, fn)` events
- * - Native `workflow_*` lifecycle events on the agent's event stream
+ * - Durable `workflow_events` persistence (never truncated by the 200-row `events` ring buffer)
+ * - Live `workflow_runs` persistence (`costUsd`, `phases`, `state_json`) + bounded `step_cache`
  * - Automatic child retry on failure (default 1 retry on a fresh ephemeral child; catchable in JS)
- * - Optional `workflowRoster` allow-list (predefined definitions + inline agents)
- * - Budget pause (`status: "idle"`, `workflow_status_idle`) and resume when budget is raised
+ * - Strict `workflowRoster` allow-list (predefined definitions + inline agents; strips `key`/`model`/non-inline `instructions`)
+ * - Real-spend budget enforcement: pause (`status: "idle"`) + resume when budget raised, uncatchable 2× runaway abort
  * - Background execution (`wait: false`) from inside an active run with completion wake turn
  * - Cancellation (`cancelWorkflow`, `stopAllWorkflows`) and listing (`listWorkflows`)
  */
@@ -28,42 +29,44 @@ import {
   type WorkflowRecord,
   type WorkflowStatus,
 } from "../workflows.ts";
-import { cleanupEphemeralAgent, executeSwarmChild } from "./child-runner.ts";
+import {
+  cleanupEphemeralAgent,
+  createSwarmBudgetController,
+  executeSwarmChild,
+  projectParentConfig,
+  type SwarmBudgetController,
+} from "./child-runner.ts";
 import {
   normalizeOptionalSpendLimit,
   normalizeSwarmPrompt,
-  SWARM_MAX_ITEMS,
   SWARM_RUNAWAY_SPEND_FACTOR,
   type SwarmBranchMode,
   type SwarmRunOptions,
   type SwarmTarget,
+  type SwarmWorkerConfig,
 } from "./types.ts";
 
 /**
  * Maximum concurrent open (running or idle) workflows per AgentDO.
  *
  * Rationale: each open workflow holds an active RPC to `CODEMODE_SANDBOX` plus wall/script timers
- * in the parent AgentDO's 128 MB isolate memory. 16 allows parallel multi-stage pipelines without
+ * in the parent AgentDO's 128 MiB isolate memory. 16 allows parallel multi-stage pipelines without
  * risking OOM (higher than CMA's 10 open runs per session).
  */
 export const WF_MAX_OPEN_PER_AGENT = 16;
 
 /**
- * Default maximum child runs (`wf.run` invocations) started over a single workflow's lifetime.
+ * Default and maximum child runs (`wf.run` invocations) started in one workflow invocation.
  *
- * Rationale: aligns with `SWARM_MAX_ITEMS = 2_000`; each child writes one small `step_cache` row
- * (~1-4 KB) and ephemeral workers are deleted right after caching, keeping DO SQLite size bounded.
- * Callers can raise this up to `WF_MAX_CHILDREN_HARD` via `maxChildren`.
+ * Rationale: Cloudflare Workers Paid plan caps outbound subrequests at 10,000 per invocation
+ * (see `docs/reference/limits.md`). With per-workflow `definitionCache` and 2-RPC collapsed
+ * ephemeral cleanup (`deleteEphemeralNow` + `cleanupEphemeralAgent`), each ephemeral child uses
+ * ~7-9 DO subrequests. Bounding a single workflow invocation to 1,000 children (~7,000-9,000
+ * subrequests) keeps it inside the 10,000 paid subrequest cap; larger fan-outs (up to 2,000 items)
+ * should use `/v2/swarms`, which chunks 250 items per `AlarmJobs` invocation.
  */
-export const WF_DEFAULT_MAX_CHILDREN = SWARM_MAX_ITEMS;
-
-/**
- * Hard ceiling on `maxChildren` per workflow.
- *
- * Rationale: 10,000 `step_cache` rows stay well inside a DO SQLite database while bounding
- * runaway loops in a single workflow script.
- */
-export const WF_MAX_CHILDREN_HARD = 10_000;
+export const WF_DEFAULT_MAX_CHILDREN = 1_000;
+export const WF_MAX_CHILDREN_HARD = 1_000;
 
 /**
  * Default automatic retries per `wf.run` child failure (on a fresh ephemeral child).
@@ -78,7 +81,7 @@ export const WF_MAX_CHILD_RETRIES = 3;
  * Hard wall-clock ceiling for a workflow (`timeoutSeconds <= 86_400`, 24 hours).
  *
  * Rationale: default remains `WF_MAX_WALL_MS` (6 h) to avoid pinning AgentDO memory indefinitely,
- * while callers running long batch pipelines can opt into up to 24 h (matching CMA's 24 h lifetime).
+ * while callers running long pipelines can opt into up to 24 h (matching CMA's 24 h lifetime).
  */
 export const WF_MAX_WALL_MS_CAP = 24 * 60 * 60 * 1000;
 
@@ -88,6 +91,11 @@ export const WF_MAX_WALL_MS_CAP = 24 * 60 * 60 * 1000;
  * leaking unbounded child DOs on large fan-outs).
  */
 export const WF_ROSTER_KEEP_CHILDREN_CAP = 25;
+
+/** Max durable `workflow_events` rows retained per agent (prevents unbounded SQLite growth). */
+const WF_MAX_EVENTS_RETAINED = 2_000;
+/** Max `step_cache` rows retained across completed workflow scopes per agent. */
+const WF_MAX_STEP_CACHE_ROWS = 2_000;
 
 export interface WorkflowStartOptions {
   code: string;
@@ -251,7 +259,7 @@ function resolveWorkflowTarget(
   cfg: AgentConfig,
   rawTarget: unknown,
   opts: SwarmRunOptions & { name?: string },
-): { target: SwarmTarget; definitionSlug?: string; instructions?: string } {
+): { target: SwarmTarget; definitionSlug?: string; instructions?: string; sanitizedOpts: SwarmRunOptions & { retries?: number; throwOnFailure?: boolean; name?: string } } {
   const roster = cfg.workflowRoster;
   if (!roster) {
     return {
@@ -260,16 +268,29 @@ function resolveWorkflowTarget(
         ? { definitionSlug: String((rawTarget as { definition: unknown }).definition) }
         : {}),
       ...(opts.instructions !== undefined ? { instructions: opts.instructions } : {}),
+      sanitizedOpts: opts,
     };
   }
 
-  // Roster enforced (e.g. CMA `multiagent.workflows` or native `workflowRoster`).
+  // Roster enforced (e.g. CMA `multiagent.workflows` or native `workflowRoster`):
+  // Refuse `key` and `model` overrides, refuse `instructions` on predefined non-inline definitions,
+  // and strip any extra target config overrides so a rostered workflow cannot escape its roster.
+  if (opts.key) {
+    throw new ApiError(403, "workflow_target_forbidden", "'key' is not allowed when workflowRoster is configured");
+  }
+  if (opts.model) {
+    throw new ApiError(403, "workflow_target_forbidden", "'model' override is not allowed when workflowRoster is configured");
+  }
+
   let requestedDef: string | undefined;
   let inlineInstructions: string | undefined = opts.instructions;
   if (typeof rawTarget === "string" && rawTarget.trim()) {
     requestedDef = rawTarget.trim();
   } else if (rawTarget && typeof rawTarget === "object" && !Array.isArray(rawTarget)) {
     const obj = rawTarget as Record<string, unknown>;
+    if (obj.model !== undefined) {
+      throw new ApiError(403, "workflow_target_forbidden", "'model' override is not allowed when workflowRoster is configured");
+    }
     if (typeof obj.definition === "string" && obj.definition.trim()) {
       requestedDef = obj.definition.trim();
     }
@@ -280,6 +301,11 @@ function resolveWorkflowTarget(
     }
   }
 
+  const sanitizedOpts = { ...opts };
+  delete sanitizedOpts.key;
+  delete sanitizedOpts.model;
+  delete sanitizedOpts.instructions;
+
   if (requestedDef) {
     if (!roster.definitions.includes(requestedDef) && roster.inline !== requestedDef) {
       throw new ApiError(
@@ -288,17 +314,33 @@ function resolveWorkflowTarget(
         `Workflow agent '${requestedDef}' is not in this agent's workflowRoster`,
       );
     }
-    if (roster.inline && requestedDef === roster.inline && !inlineInstructions?.trim()) {
+    const isInlineDef = Boolean(roster.inline && requestedDef === roster.inline);
+    if (isInlineDef) {
+      if (!inlineInstructions?.trim()) {
+        throw new ApiError(
+          400,
+          "invalid_request",
+          `Inline workflow definition '${requestedDef}' requires \`instructions\``,
+        );
+      }
+      return {
+        target: { definition: requestedDef },
+        definitionSlug: requestedDef,
+        instructions: inlineInstructions,
+        sanitizedOpts,
+      };
+    }
+    if (inlineInstructions !== undefined && inlineInstructions.trim()) {
       throw new ApiError(
-        400,
-        "invalid_request",
-        `Inline workflow definition '${requestedDef}' requires \`instructions\``,
+        403,
+        "workflow_target_forbidden",
+        `Predefined workflow agent '${requestedDef}' runs with its own system prompt; 'instructions' override is not allowed`,
       );
     }
     return {
       target: { definition: requestedDef },
       definitionSlug: requestedDef,
-      ...(inlineInstructions !== undefined ? { instructions: inlineInstructions } : {}),
+      sanitizedOpts,
     };
   }
 
@@ -307,6 +349,7 @@ function resolveWorkflowTarget(
       target: { definition: roster.inline },
       definitionSlug: roster.inline,
       instructions: inlineInstructions,
+      sanitizedOpts,
     };
   }
 
@@ -327,6 +370,8 @@ function isNonRetryableChildError(err: unknown): boolean {
     err.code === "workflow_budget_exceeded" ||
     err.code === "workflow_stopped" ||
     err.code === "workflow_timeout" ||
+    err.code === "workflow_reentrant_agent" ||
+    err.code === "agent_exists" ||
     err.code === "insufficient_credits" ||
     err.code === "invalid_request"
   );
@@ -340,6 +385,71 @@ function isNonRetryableRunErrorCode(code: string | undefined): boolean {
     code === "run_spend_limit_exceeded" ||
     code === "monthly_spend_limit_exceeded"
   );
+}
+
+/**
+ * Reads the remaining session budget (USD) when a workflow is started from inside a budgeted session
+ * run (such as a Claude Managed Agents session with `budget.max_list_cost`).
+ */
+function readRemainingSessionBudgetUsd(t: Agent, activeRunId: string | null): number | undefined {
+  if (!activeRunId) return undefined;
+  const runRow = t.ctx.storage.sql
+    .exec<{ session_budget_usd: number | null }>(
+      `SELECT session_budget_usd FROM runs WHERE id = ?1 LIMIT 1`,
+      activeRunId,
+    )
+    .toArray()[0];
+  const sessionBudget = runRow?.session_budget_usd;
+  if (typeof sessionBudget !== "number" || !Number.isFinite(sessionBudget) || sessionBudget < 0) {
+    return undefined;
+  }
+  const spentRow = t.ctx.storage.sql
+    .exec<{ total: number | null }>(
+      `SELECT SUM(COALESCE(CAST(json_extract(usage_json, '$.costUsd') AS REAL), 0)) AS total FROM runs`,
+    )
+    .toArray()[0];
+  const spent = typeof spentRow?.total === "number" && Number.isFinite(spentRow.total) ? spentRow.total : 0;
+  return Math.max(0, Number((sessionBudget - spent).toFixed(8)));
+}
+
+function persistWorkflowEvent(
+  t: Agent,
+  workflowId: string | null,
+  type: string,
+  data: Record<string, unknown>,
+  createdAt: number,
+): void {
+  if (t.destroying) return;
+  t.ctx.storage.sql.exec(
+    `INSERT INTO workflow_events (workflow_id, type, data_json, created_at) VALUES (?1, ?2, ?3, ?4)`,
+    workflowId,
+    type,
+    JSON.stringify(data),
+    createdAt,
+  );
+  // Keep `workflow_events` bounded per agent so long-lived agents don't grow unbounded.
+  t.ctx.storage.sql.exec(
+    `DELETE FROM workflow_events WHERE seq <= (SELECT COALESCE(MAX(seq), 0) - ?1 FROM workflow_events)`,
+    WF_MAX_EVENTS_RETAINED,
+  );
+}
+
+function pruneCompletedStepCache(t: Agent): void {
+  if (t.destroying) return;
+  try {
+    t.ctx.storage.sql.exec(
+      `DELETE FROM step_cache
+        WHERE rowid IN (
+          SELECT sc.rowid FROM step_cache sc
+           WHERE sc.scope NOT IN (SELECT scope FROM workflow_runs WHERE status IN ('running', 'idle'))
+           ORDER BY sc.created_at DESC
+           LIMIT -1 OFFSET ?1
+        )`,
+      WF_MAX_STEP_CACHE_ROWS,
+    );
+  } catch {
+    // Best-effort pruning.
+  }
 }
 
 export interface WorkflowExecutionController {
@@ -374,11 +484,10 @@ export function createWorkflowExecutionController(
 
   if (controllers.size >= WF_MAX_OPEN_PER_AGENT) {
     const message = `Agent already has ${WF_MAX_OPEN_PER_AGENT} open workflow runs`;
-    t.recordAndBroadcastEvent(parentRunId, "workflow_error", {
-      workflowId: null,
-      code: "workflow_limit_exceeded",
-      message,
-    });
+    const now = Date.now();
+    const payload = { workflowId: null, code: "workflow_limit_exceeded", message };
+    persistWorkflowEvent(t, null, "workflow_error", payload, now);
+    t.recordAndBroadcastEvent(parentRunId, "workflow_error", payload);
     throw new ApiError(429, "workflow_limit_exceeded", message);
   }
 
@@ -387,9 +496,15 @@ export function createWorkflowExecutionController(
   const phases = normalizeWorkflowPhases(body.phases);
   const maxWallMs = normalizeTimeoutMs(body.timeoutSeconds);
   const maxChildren = normalizeMaxChildren(body.maxChildren);
-  const rawBudget = body.budgetUsd !== undefined ? body.budgetUsd : body.spendLimitUsd;
-  let budgetUsd = normalizeOptionalSpendLimit(rawBudget, "budgetUsd");
-  const pauseOnBudget = body.pauseOnBudget ?? (body.wait === false);
+  const explicitRawBudget = body.budgetUsd !== undefined ? body.budgetUsd : body.spendLimitUsd;
+  const inheritedSessionBudget =
+    explicitRawBudget === undefined ? readRemainingSessionBudgetUsd(t, parentRunId) : undefined;
+  let budgetUsd =
+    explicitRawBudget !== undefined
+      ? normalizeOptionalSpendLimit(explicitRawBudget, "budgetUsd")
+      : inheritedSessionBudget;
+  // Session-budgeted CMA runs pause (idle) on budget even when started synchronously via run_workflow.
+  const pauseOnBudget = body.pauseOnBudget ?? (body.wait === false || inheritedSessionBudget !== undefined);
   const notifyOnComplete = body.notifyOnComplete ?? (insideActiveRun && body.wait === false);
 
   const abortController = new AbortController();
@@ -397,12 +512,59 @@ export function createWorkflowExecutionController(
   let childrenStarted = 0;
   let keptChildrenCount = 0;
   let idle = false;
+  let runawayExceeded = false;
   let idleWaiters: Array<() => void> = [];
   const openPhases: Array<{ phaseId: string; name: string; startedEventId: string }> = [];
+  const definitionCache = new Map<string, { slug: string; config: Partial<SwarmWorkerConfig> } | null>();
+  const projectedParent = projectParentConfig(cfg);
 
-  const emit = (type: string, data: Record<string, unknown>) => {
+  const persistDurableState = (statusOverride?: WorkflowStatus) => {
     if (t.destroying) return;
-    t.recordAndBroadcastEvent(parentRunId, type, { workflowId, ...data });
+    const base = getBaseRecord();
+    const status = statusOverride ?? (idle ? "idle" : "running");
+    const updated: WorkflowRecord = {
+      ...base,
+      status,
+      ...(name !== undefined ? { name } : {}),
+      ...(description !== undefined ? { description } : {}),
+      ...(phases.length > 0 ? { phases: [...phases] } : {}),
+      costUsd: totalCostUsd,
+    };
+    writeRecord(updated);
+    try {
+      t.ctx.storage.sql.exec(
+        `UPDATE workflow_runs SET state_json = ?1 WHERE id = ?2`,
+        JSON.stringify({
+          budgetUsd: budgetUsd ?? null,
+          totalCostUsd,
+          childrenStarted,
+          keptChildrenCount,
+          pauseOnBudget,
+          notifyOnComplete,
+          maxChildren,
+          maxWallMs,
+          insideActiveRun,
+          name: name ?? null,
+          description: description ?? null,
+          phases,
+        }),
+        workflowId,
+      );
+    } catch {
+      // Best-effort state_json update.
+    }
+  };
+
+  const emitDurable = (type: string, data: Record<string, unknown>) => {
+    if (t.destroying) return;
+    const payload = { workflowId, ...data };
+    const ev = t.recordAndBroadcastEvent(parentRunId, type, payload);
+    persistWorkflowEvent(t, workflowId, type, payload, ev.createdAt);
+  };
+
+  const emitEphemeral = (type: string, data: Record<string, unknown>) => {
+    if (t.destroying) return;
+    t.broadcastEphemeralEvent(parentRunId, type, { workflowId, ...data });
   };
 
   const wakeWaiters = () => {
@@ -411,12 +573,41 @@ export function createWorkflowExecutionController(
     for (const resolve of waiters) resolve();
   };
 
+  const triggerRunawayAbort = (spent: number, limit: number) => {
+    if (runawayExceeded) return;
+    runawayExceeded = true;
+    const msg = `workflow_budget_exceeded: runaway spend stopped ($${spent.toFixed(6)} >= ${SWARM_RUNAWAY_SPEND_FACTOR}x budget $${limit.toFixed(6)})`;
+    abortController.abort(new ApiError(402, "workflow_budget_exceeded", msg));
+  };
+
+  // Mutable budget controller adapter passed into `executeSwarmChild` so children get a 2x cap,
+  // slot backoff stops when budget is hit, and 2x runaway immediately aborts all parallel siblings.
+  let innerBudget: SwarmBudgetController | undefined =
+    budgetUsd !== undefined && budgetUsd > 0
+      ? createSwarmBudgetController(budgetUsd, {
+          initialSpentUsd: totalCostUsd,
+          onRunaway: (spent) => triggerRunawayAbort(spent, budgetUsd!),
+        })
+      : undefined;
+
+  const rebuildBudgetController = () => {
+    innerBudget =
+      budgetUsd !== undefined && budgetUsd > 0
+        ? createSwarmBudgetController(budgetUsd, {
+            initialSpentUsd: totalCostUsd,
+            onRunaway: (spent) => triggerRunawayAbort(spent, budgetUsd!),
+          })
+        : undefined;
+  };
+
   const entry: ActiveWorkflowEntry = {
     workflowId,
     abortController,
     getBudgetUsd: () => budgetUsd,
     setBudgetUsd: (next) => {
       budgetUsd = next;
+      rebuildBudgetController();
+      persistDurableState();
     },
     getTotalCostUsd: () => totalCostUsd,
     isIdle: () => idle,
@@ -425,13 +616,8 @@ export function createWorkflowExecutionController(
       if (budgetUsd !== undefined && totalCostUsd >= budgetUsd) return false;
       idle = false;
       if (!t.destroying) {
-        writeRecord({
-          ...getBaseRecord(),
-          status: "running",
-          phases: [...phases],
-          costUsd: totalCostUsd,
-        });
-        emit("workflow_status_running", { costUsd: totalCostUsd });
+        persistDurableState("running");
+        emitDurable("workflow_status_running", { costUsd: totalCostUsd });
       }
       wakeWaiters();
       return true;
@@ -463,6 +649,13 @@ export function createWorkflowExecutionController(
 
   const waitWhilePausedForBudget = async (): Promise<void> => {
     while (budgetUsd !== undefined && totalCostUsd >= budgetUsd) {
+      if (runawayExceeded) {
+        throw new ApiError(
+          402,
+          "workflow_budget_exceeded",
+          `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)} >= ${SWARM_RUNAWAY_SPEND_FACTOR}x budget $${budgetUsd.toFixed(6)})`,
+        );
+      }
       if (abortController.signal.aborted) {
         throw new ApiError(409, "workflow_stopped", "Workflow was stopped");
       }
@@ -476,13 +669,8 @@ export function createWorkflowExecutionController(
       if (!idle) {
         idle = true;
         if (!t.destroying) {
-          writeRecord({
-            ...getBaseRecord(),
-            status: "idle",
-            phases: [...phases],
-            costUsd: totalCostUsd,
-          });
-          emit("workflow_status_idle", {
+          persistDurableState("idle");
+          emitDurable("workflow_status_idle", {
             reason: "budget_reached",
             costUsd: totalCostUsd,
             budgetUsd,
@@ -492,6 +680,13 @@ export function createWorkflowExecutionController(
       await new Promise<void>((resolve) => {
         idleWaiters.push(resolve);
       });
+      if (runawayExceeded) {
+        throw new ApiError(
+          402,
+          "workflow_budget_exceeded",
+          `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)})`,
+        );
+      }
       if (abortController.signal.aborted) {
         throw new ApiError(409, "workflow_stopped", "Workflow was stopped");
       }
@@ -528,7 +723,7 @@ export function createWorkflowExecutionController(
   const closeOpenPhases = () => {
     while (openPhases.length > 0) {
       const open = openPhases.pop()!;
-      emit("workflow_phase_ended", {
+      emitDurable("workflow_phase_ended", {
         phaseId: open.phaseId,
         name: open.name,
         startedEventId: open.startedEventId,
@@ -560,25 +755,36 @@ export function createWorkflowExecutionController(
     idle = false;
     wakeWaiters();
     closeOpenPhases();
+    // Flush any remaining pending cleanups best-effort in background.
+    if (pendingCleanups.size > 0) {
+      const leftovers = [...pendingCleanups.values()];
+      pendingCleanups.clear();
+      t.ctx.waitUntil(
+        Promise.allSettled(
+          leftovers.map((c) => cleanupEphemeralAgent(t.env, cfg.tenantId, c.agentId, c.agentKey)),
+        ).then(() => {}),
+      );
+    }
     if (record.status === "failed" && record.error) {
-      emit("workflow_error", {
+      emitDurable("workflow_error", {
         code: record.error.code,
         message: record.error.message,
       });
-    } else if (failedErr && !record.error) {
-      emit("workflow_error", {
+    } else if (failedErr && !record.error && record.status !== "stopped") {
+      emitDurable("workflow_error", {
         code: failedErr instanceof ApiError ? failedErr.code : "workflow_failed",
         message: failedErr instanceof Error ? failedErr.message : String(failedErr),
       });
     }
     const resultType =
       record.status === "completed" ? "completed" : record.status === "stopped" ? "stopped" : "error";
-    emit("workflow_status_ended", {
+    emitDurable("workflow_status_ended", {
       status: record.status,
       resultType,
       costUsd: record.costUsd ?? totalCostUsd,
       error: record.error ?? null,
     });
+    pruneCompletedStepCache(t);
     scheduleWakeTurn(record);
   };
 
@@ -589,13 +795,14 @@ export function createWorkflowExecutionController(
     maxWallMs,
     signal: abortController.signal,
     emitStarted() {
-      emit("workflow_created", {
+      persistDurableState("running");
+      emitDurable("workflow_created", {
         scope,
-        name: name ?? null,
+        name: name ?? `workflow_${workflowId.replace(/^wf_/, "")}`,
         description: description ?? null,
         phases: [...phases],
       });
-      emit("workflow_status_running", { costUsd: 0 });
+      emitDurable("workflow_status_running", { costUsd: 0 });
     },
     getTotalCostUsd() {
       return totalCostUsd;
@@ -622,10 +829,11 @@ export function createWorkflowExecutionController(
         if (!phase) {
           phase = { id: randomId("wrph", 8), name: trimmed, description: null };
           phases.push(phase);
+          persistDurableState();
         }
         const startedEventId = randomId("wfph", 8);
         openPhases.push({ phaseId: phase.id, name: phase.name, startedEventId });
-        emit("workflow_phase_started", {
+        emitDurable("workflow_phase_started", {
           phaseId: phase.id,
           name: phase.name,
           startedEventId,
@@ -637,7 +845,7 @@ export function createWorkflowExecutionController(
         const idx = openPhases.findIndex((p) => p.startedEventId === startedEventId || p.phaseId === phaseId);
         if (idx === -1) return;
         const [closed] = openPhases.splice(idx, 1);
-        emit("workflow_phase_ended", {
+        emitDurable("workflow_phase_ended", {
           phaseId: closed!.phaseId,
           name: closed!.name,
           startedEventId: closed!.startedEventId,
@@ -645,12 +853,20 @@ export function createWorkflowExecutionController(
       },
 
       async runOtherAgentStep(req: WorkflowRunStepRequest): Promise<unknown> {
+        if (runawayExceeded) {
+          throw new ApiError(
+            402,
+            "workflow_budget_exceeded",
+            `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)})`,
+          );
+        }
         if (abortController.signal.aborted) {
           throw new ApiError(409, "workflow_stopped", "Workflow was stopped");
         }
         const prompt = normalizeSwarmPrompt(req.prompt);
-        const opts = parseWorkflowRunOptions(req.opts);
-        const resolved = resolveWorkflowTarget(cfg, req.target, opts);
+        const rawOpts = parseWorkflowRunOptions(req.opts);
+        const resolved = resolveWorkflowTarget(cfg, req.target, rawOpts);
+        const opts = resolved.sanitizedOpts;
         const retries = opts.retries ?? WF_DEFAULT_CHILD_RETRIES;
         const throwOnFailure = opts.throwOnFailure !== false;
         const explicitKeep = opts.keepAgent ?? opts.keep;
@@ -667,6 +883,13 @@ export function createWorkflowExecutionController(
         let lastError: unknown = null;
 
         for (let attempt = 0; attempt <= retries; attempt++) {
+          if (runawayExceeded) {
+            throw new ApiError(
+              402,
+              "workflow_budget_exceeded",
+              `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)})`,
+            );
+          }
           if (abortController.signal.aborted) {
             throw new ApiError(409, "workflow_stopped", "Workflow was stopped");
           }
@@ -687,15 +910,18 @@ export function createWorkflowExecutionController(
             ? rosterChildKey(resolved.definitionSlug, childHandleId)
             : `wfw_${stepHash}${attemptSuffix}`;
 
-          emit("workflow_child_started", {
+          const emitChild = keepAgent ? emitDurable : emitEphemeral;
+          emitChild("workflow_child_started", {
             childHandleId,
             childAgentKey: ephemeralKey,
             definition: resolved.definitionSlug ?? null,
             agentName: opts.name ?? resolved.definitionSlug ?? null,
             stepKey: req.stepKey,
             attempt,
+            retained: keepAgent,
           });
 
+          let provisionedEphemeral: { agentId: string; agentKey: string } | null = null;
           try {
             const res = await executeSwarmChild({
               env: t.env,
@@ -710,17 +936,25 @@ export function createWorkflowExecutionController(
                 keepAgent,
               },
               cachedDefaultModel,
+              definitionCache,
+              budget: innerBudget,
               parentContext: {
                 parentAgentId: cfg.id,
                 parentKey: cfg.key,
-                parentConfig: cfg,
+                parentConfig: projectedParent,
                 forbidSelfTarget: insideActiveRun,
               },
               signal: abortController.signal,
+              onWorkerProvisioned: (info) => {
+                if (info.ephemeral && !keepAgent) {
+                  provisionedEphemeral = { agentId: info.agentId, agentKey: info.agentKey };
+                }
+              },
             });
 
-            totalCostUsd += res.costUsd ?? 0;
+            totalCostUsd = Number((totalCostUsd + (res.costUsd ?? 0)).toFixed(8));
             lastResult = res;
+            persistDurableState();
 
             if (keepAgent) {
               if (attempt === 0) keptChildrenCount++;
@@ -733,7 +967,7 @@ export function createWorkflowExecutionController(
               });
             }
 
-            emit("workflow_child_ended", {
+            emitChild("workflow_child_ended", {
               childHandleId,
               childAgentId: res.agentId,
               childAgentKey: res.agentKey,
@@ -743,10 +977,16 @@ export function createWorkflowExecutionController(
               branch: res.branch ?? null,
               error: res.error ?? null,
               attempt,
+              retained: keepAgent,
             });
 
-            // Hard runaway safety stop (2x budget per AGENTS.md spend-limit rule).
+            // Hard runaway safety stop (2x budget per AGENTS.md spend-limit rule): abort siblings,
+            // clean up ephemeral worker before throwing, and make runaway uncatchable.
             if (budgetUsd !== undefined && budgetUsd > 0 && totalCostUsd >= budgetUsd * SWARM_RUNAWAY_SPEND_FACTOR) {
+              triggerRunawayAbort(totalCostUsd, budgetUsd);
+              if (res.ephemeral && !keepAgent) {
+                await cleanupEphemeralAgent(t.env, cfg.tenantId, res.agentId, res.agentKey);
+              }
               throw new ApiError(
                 402,
                 "workflow_budget_exceeded",
@@ -802,8 +1042,12 @@ export function createWorkflowExecutionController(
               `Child run failed (${res.error?.code ?? res.status}): ${res.error?.message ?? "unknown error"}`,
             );
           } catch (err) {
+            if (provisionedEphemeral) {
+              const ep = provisionedEphemeral as { agentId: string; agentKey: string };
+              await cleanupEphemeralAgent(t.env, cfg.tenantId, ep.agentId, ep.agentKey);
+            }
             lastError = err;
-            if (abortController.signal.aborted || isNonRetryableChildError(err) || attempt >= retries) {
+            if (runawayExceeded || abortController.signal.aborted || isNonRetryableChildError(err) || attempt >= retries) {
               throw err;
             }
           }

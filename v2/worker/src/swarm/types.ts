@@ -29,14 +29,16 @@ import type {
 export const SWARM_DEFAULT_CONCURRENCY = 25;
 
 /**
- * Maximum concurrent child runs per fan-out.
+ * Maximum concurrent child runs per fan-out (`wf.map`, `wf.parallel`, `POST /v2/swarms`, `map_agents`).
  *
  * Reason:
- * - Each child run makes ~5-7 RPCs against the account's single TenantDO (slot acquire/release,
- *   abuse admission, agent index upsert/delete, usage settlement). At 100 concurrent launches the
- *   burst is ~500-700 RPCs, staying under Cloudflare Durable Objects' 1,000 req/s soft ceiling per
- *   object and within a single Swarm DO's 128 MB isolate memory budget.
- * - Larger batches (up to SWARM_MAX_ITEMS) stream through this concurrency window over time.
+ * - Cloudflare Workers Paid plan allows 10,000 subrequests per invocation (see `docs/reference/limits.md`).
+ * - With `getDefinition` cached per fan-out and 2-RPC collapsed ephemeral cleanup (`deleteEphemeralNow` +
+ *   `cleanupEphemeralAgent`), each ephemeral child uses ~7-9 DO subrequests (`resolveAgent`, `upsertAgentIndex`,
+ *   `initAgent`, `startRun`, cleanup). Bounding peak concurrent launches to 100 keeps burst load under
+ *   Cloudflare Durable Objects' 1,000 req/s soft ceiling per object and within the 128 MiB isolate budget.
+ * - Larger batches (up to SWARM_MAX_ITEMS) chunk across invocations via `AlarmJobs` in `/v2/swarms`
+ *   (250 items/wave ≈ 2,000 subrequests/invocation, well under the 10,000 subrequest ceiling).
  */
 export const SWARM_MAX_CONCURRENCY = 100;
 
@@ -107,6 +109,7 @@ export interface SwarmWorkerConfig {
   language?: string | null;
   builtins?: BuiltinSuite[];
   builtinTools?: string[];
+  approvalRequired?: string[];
   skills?: string[];
   tools?: CustomToolSpec[];
   mcpServers?: McpServerSpec[];

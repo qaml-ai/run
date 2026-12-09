@@ -17,15 +17,20 @@ import { getAgentStub } from "../agent/shared.ts";
 import { startAgentDeletion } from "../agent-deletion.ts";
 import { releasePreacquiredSlot } from "../agent-run-start.ts";
 import { CamelFsClient } from "../camelfs.ts";
+import { normalizeApprovalRequired, resolveAgentPolicy, splitSandboxInput } from "../lib/agent-policy.ts";
 import { provisionChildWorkspace } from "../lib/child-branch.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultKeys } from "../crypto.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { DeadlineError, logEvent, sleep, withTimeout } from "../lib/reliable.ts";
+import { normalizeSandboxEnvironment, sandboxBuildSpec } from "../lib/sandbox-env.ts";
+import { effectiveVmSize, normalizeInstanceType } from "../lib/vm-size.ts";
+import { normalizeVmIdleTimeout } from "../lib/vm-idle.ts";
 import { combineWebTools } from "../lib/web-tool-policy.ts";
-import { hasWorkspacePolicy } from "../lib/workspace-access.ts";
+import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
+import { hasWorkspacePolicy, isRestricted } from "../lib/workspace-access.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import { getTenantStub } from "../tenant-rpc.ts";
+import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import {
   emptyUsage,
   extractApiError,
@@ -51,11 +56,58 @@ import {
   type SwarmWorkerConfig,
 } from "./types.ts";
 
+/**
+ * Minimal projected subset of a parent agent's config needed by child workers.
+ * Excludes sensitive or unrelated parent fields (such as `verify.env`, `instructions`, `tools`, `mcpServers`).
+ */
+export type SwarmProjectedParentConfig = Pick<
+  AgentConfig,
+  | "id"
+  | "key"
+  | "model"
+  | "keyScope"
+  | "network"
+  | "workspace"
+  | "webTools"
+  | "browser"
+  | "search"
+  | "language"
+  | "instanceType"
+  | "vmIdleTimeoutS"
+  | "history"
+  | "repoId"
+  | "lineage"
+  | "branch"
+  | "approvalRequired"
+>;
+
+export function projectParentConfig(cfg: AgentConfig): SwarmProjectedParentConfig {
+  return {
+    id: cfg.id,
+    key: cfg.key,
+    model: cfg.model,
+    keyScope: cfg.keyScope,
+    ...(cfg.network !== undefined ? { network: cfg.network } : {}),
+    ...(cfg.workspace !== undefined ? { workspace: cfg.workspace } : {}),
+    ...(cfg.webTools !== undefined ? { webTools: cfg.webTools } : {}),
+    ...(cfg.browser !== undefined ? { browser: cfg.browser } : {}),
+    ...(cfg.search !== undefined ? { search: cfg.search } : {}),
+    ...(cfg.language !== undefined ? { language: cfg.language } : {}),
+    ...(cfg.instanceType !== undefined ? { instanceType: cfg.instanceType } : {}),
+    ...(cfg.vmIdleTimeoutS !== undefined ? { vmIdleTimeoutS: cfg.vmIdleTimeoutS } : {}),
+    ...(cfg.history !== undefined ? { history: cfg.history } : {}),
+    repoId: cfg.repoId,
+    lineage: cfg.lineage,
+    branch: cfg.branch,
+    ...(cfg.approvalRequired?.length ? { approvalRequired: [...cfg.approvalRequired] } : {}),
+  };
+}
+
 /** Optional parent context when launched from an agent's workflow or leader tool. */
 export interface SwarmParentContext {
   parentAgentId: string;
   parentKey: string;
-  parentConfig: AgentConfig;
+  parentConfig: SwarmProjectedParentConfig;
   /** If true, targeting `parentAgentId` itself throws `409 workflow_reentrant_agent`. */
   forbidSelfTarget?: boolean;
 }
@@ -126,8 +178,17 @@ export interface ExecuteSwarmChildParams {
   parentContext?: SwarmParentContext;
   /** Optional cached concrete default model for the tenant (avoids N calls to `tenant.getMe()`). */
   cachedDefaultModel?: string;
+  /** Optional per-fan-out definition cache (avoids N redundant `tenant.getDefinition()` RPCs). */
+  definitionCache?: Map<string, { slug: string; config: Partial<SwarmWorkerConfig> } | null>;
   budget?: SwarmBudgetController;
   signal?: AbortSignal;
+  /** Called immediately after an ephemeral worker is created/resolved, before `startRun`, so callers can clean it up on throw/timeout. */
+  onWorkerProvisioned?: (info: {
+    agentId: string;
+    agentKey: string;
+    ephemeral: boolean;
+    branch: string | null;
+  }) => void;
   /** Called as soon as the child agent/run is resolved or started, for durable checkpointing and cancel. */
   onChildStarted?: (info: {
     agentId: string;
@@ -136,6 +197,47 @@ export interface ExecuteSwarmChildParams {
     ephemeral: boolean;
     branch: string | null;
   }) => void;
+}
+
+/**
+ * Validates custom tool webhook URLs, MCP server URLs, and sandbox/policy fields on an inline
+ * `SwarmWorkerConfig` using the exact same guards as `PUT /v2/agents/:key`.
+ */
+export function validateSwarmWorkerConfig(env: Env, cfg: Partial<SwarmWorkerConfig> | null | undefined): void {
+  if (!cfg) return;
+  if (cfg.tools) {
+    for (const tool of cfg.tools) {
+      if (tool?.url) assertSafeWebhookUrl(tool.url, env);
+    }
+  }
+  if (cfg.mcpServers) {
+    for (const server of cfg.mcpServers) {
+      if (server?.url) assertSafeWebhookUrl(server.url, env);
+    }
+  }
+  if (cfg.sandbox !== undefined && cfg.sandbox !== null) {
+    const split = splitSandboxInput(cfg.sandbox);
+    const environment = normalizeSandboxEnvironment(split.environment);
+    const instanceType = normalizeInstanceType(split.instanceType, env);
+    normalizeVmIdleTimeout(split.idleTimeoutSeconds, effectiveVmSize(instanceType, env));
+    if (sandboxBuildSpec(environment) && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
+      throw apiError(
+        "environment_unsupported",
+        "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots",
+      );
+    }
+  }
+  if (cfg.instanceType !== undefined && cfg.instanceType !== null) {
+    normalizeInstanceType(cfg.instanceType, env);
+  }
+  if (cfg.vmIdleTimeoutS !== undefined && cfg.vmIdleTimeoutS !== null) {
+    const resolvedSize = cfg.instanceType ? normalizeInstanceType(cfg.instanceType, env) : null;
+    normalizeVmIdleTimeout(cfg.vmIdleTimeoutS, effectiveVmSize(resolvedSize, env), "vmIdleTimeoutS");
+  }
+  if (cfg.approvalRequired !== undefined) {
+    normalizeApprovalRequired(cfg.approvalRequired);
+  }
+  resolveAgentPolicy(env, cfg as Partial<import("../types.ts").AgentUpsertInput>);
 }
 
 const RECURSIVE_SUITES = new Set<string>(["delegate", "swarm"]);
@@ -189,14 +291,30 @@ async function resolveOrCreateWorkerAgent(
     };
   }
 
-  // Ephemeral worker from `{ definition }` or `{ config }`: deterministic key for idempotent reattachment.
+  // Worker from `{ definition }` or `{ config }`:
+  // Only engine-generated deterministic keys (`wfw_*` / `swm_*`) are ephemeral and auto-deleted.
+  // Caller-supplied `options.key` is NEVER ephemeral and NEVER allowed to hijack an existing agent.
+  const callerKey = options?.key?.trim() || "";
+  const isCallerKey = callerKey.length > 0;
   const workerKey =
-    options?.key?.trim() ||
+    callerKey ||
     params.ephemeralKey ||
     `swm_${(await sha256Hex(`${tenantId}:${params.idempotencyKey}`)).slice(0, 20)}`;
 
   const existing = await tenantStub.resolveAgent(workerKey);
   if (existing) {
+    if (parentContext?.forbidSelfTarget && existing.id === parentContext.parentAgentId) {
+      throw apiError(
+        "workflow_reentrant_agent",
+        "wf.run() cannot target the same agent from inside an active run on that agent (would deadlock). Target another agent or an ephemeral { definition } / { config } worker instead.",
+      );
+    }
+    if (isCallerKey) {
+      throw apiError(
+        "agent_exists",
+        `Agent key '${workerKey}' already exists; pass '${workerKey}' directly as the target to run on an existing agent instead of options.key`,
+      );
+    }
     return {
       agentId: existing.id,
       agentKey: existing.key,
@@ -209,17 +327,51 @@ async function resolveOrCreateWorkerAgent(
   let defCfg: Partial<SwarmWorkerConfig> | null = null;
   let definitionSlug: string | null = null;
   if (normalized.kind === "definition") {
-    const defEntry = await tenantStub.getDefinition(normalized.definition);
-    if (!defEntry) {
+    let cachedDef = params.definitionCache?.get(normalized.definition);
+    if (cachedDef === undefined) {
+      const defEntry = await tenantStub.getDefinition(normalized.definition);
+      cachedDef = defEntry
+        ? { slug: defEntry.slug, config: defEntry.config as Partial<SwarmWorkerConfig> }
+        : null;
+      params.definitionCache?.set(normalized.definition, cachedDef);
+    }
+    if (!cachedDef) {
       throw apiError("definition_not_found", `Agent definition '${normalized.definition}' not found`);
     }
-    definitionSlug = defEntry.slug;
-    defCfg = defEntry.config as Partial<SwarmWorkerConfig>;
+    definitionSlug = cachedDef.slug;
+    defCfg = cachedDef.config;
   }
 
   const overrides: Partial<SwarmWorkerConfig> =
     normalized.kind === "definition" ? normalized.overrides : normalized.config;
   const parentCfg = parentContext?.parentConfig;
+
+  // Validate overrides and definition policies through the exact same SSRF/policy/instanceType guards as PUT /v2/agents/:key.
+  validateSwarmWorkerConfig(env, overrides);
+  const resolvedDefPolicy = resolveAgentPolicy(env, defCfg as Partial<import("../types.ts").AgentUpsertInput> | null);
+  const resolvedOverridePolicy = resolveAgentPolicy(env, overrides as Partial<import("../types.ts").AgentUpsertInput>);
+
+  // Never allow per-call overrides to weaken a restricted definition's network or workspace policy.
+  if (resolvedDefPolicy.network && overrides.network !== undefined) {
+    const defJson = JSON.stringify(resolvedDefPolicy.network);
+    const ovJson = JSON.stringify(resolvedOverridePolicy.network ?? null);
+    if (defJson !== ovJson) {
+      throw apiError(
+        "invalid_request",
+        `Cannot override or clear restricted network policy on definition '${definitionSlug ?? ""}'`,
+      );
+    }
+  }
+  if (isRestricted(resolvedDefPolicy.workspace ?? undefined) && overrides.workspace !== undefined) {
+    const defJson = JSON.stringify(resolvedDefPolicy.workspace);
+    const ovJson = JSON.stringify(resolvedOverridePolicy.workspace ?? null);
+    if (defJson !== ovJson) {
+      throw apiError(
+        "invalid_request",
+        `Cannot override or clear restricted workspace policy on definition '${definitionSlug ?? ""}'`,
+      );
+    }
+  }
 
   const mergedModelRaw =
     options?.model ?? overrides.model ?? defCfg?.model ?? parentCfg?.model ?? "camelrun/default";
@@ -255,17 +407,56 @@ async function resolveOrCreateWorkerAgent(
     ? rawBuiltinTools.filter((t) => !RECURSIVE_TOOL_NAMES.has(t))
     : undefined;
 
-  // Inherit parent security/sandbox restrictions (same invariant as `delegate`).
-  const mergedNetwork = parentCfg?.network ?? overrides.network ?? defCfg?.network ?? null;
+  // Preserve `approvalRequired` from definition (and allow overrides to add, never strip, approvals).
+  const mergedApprovalRequired = [
+    ...new Set([
+      ...(resolvedDefPolicy.approvalRequired ?? []),
+      ...(resolvedOverridePolicy.approvalRequired ?? []),
+    ]),
+  ];
+
+  // Inherit parent security/sandbox restrictions (same invariant as `delegate`), then definition, then overrides.
+  const mergedNetwork = parentCfg?.network ?? resolvedDefPolicy.network ?? resolvedOverridePolicy.network ?? null;
   const mergedWorkspace = hasWorkspacePolicy(parentCfg?.workspace)
     ? parentCfg!.workspace!
-    : hasWorkspacePolicy(overrides.workspace ?? undefined)
-      ? overrides.workspace!
-      : hasWorkspacePolicy(defCfg?.workspace ?? undefined)
-        ? defCfg!.workspace!
+    : hasWorkspacePolicy(resolvedDefPolicy.workspace ?? undefined)
+      ? resolvedDefPolicy.workspace!
+      : hasWorkspacePolicy(resolvedOverridePolicy.workspace ?? undefined)
+        ? resolvedOverridePolicy.workspace!
         : null;
   const mergedWebTools =
-    combineWebTools(parentCfg?.webTools, overrides.webTools ?? defCfg?.webTools ?? undefined) ?? null;
+    combineWebTools(parentCfg?.webTools, resolvedOverridePolicy.webTools ?? resolvedDefPolicy.webTools ?? undefined) ?? null;
+
+  const mergedSandbox =
+    overrides.sandbox !== undefined
+      ? (resolvedOverridePolicy.sandbox ?? null)
+      : defCfg?.sandbox !== undefined
+        ? (resolvedDefPolicy.sandbox ?? null)
+        : undefined;
+  const mergedInstanceType =
+    resolvedOverridePolicy.instanceType !== undefined
+      ? resolvedOverridePolicy.instanceType
+      : overrides.instanceType !== undefined
+        ? (overrides.instanceType ? normalizeInstanceType(overrides.instanceType, env) : null)
+        : resolvedDefPolicy.instanceType !== undefined
+          ? resolvedDefPolicy.instanceType
+          : defCfg?.instanceType !== undefined
+            ? (defCfg.instanceType ? normalizeInstanceType(defCfg.instanceType, env) : null)
+            : parentCfg?.instanceType;
+  const mergedVmIdleTimeoutS =
+    resolvedOverridePolicy.vmIdleTimeoutS !== undefined
+      ? resolvedOverridePolicy.vmIdleTimeoutS
+      : overrides.vmIdleTimeoutS !== undefined
+        ? (overrides.vmIdleTimeoutS !== null
+            ? normalizeVmIdleTimeout(overrides.vmIdleTimeoutS, effectiveVmSize(mergedInstanceType ?? null, env), "vmIdleTimeoutS")
+            : null)
+        : resolvedDefPolicy.vmIdleTimeoutS !== undefined
+          ? resolvedDefPolicy.vmIdleTimeoutS
+          : defCfg?.vmIdleTimeoutS !== undefined
+            ? (defCfg.vmIdleTimeoutS !== null
+                ? normalizeVmIdleTimeout(defCfg.vmIdleTimeoutS, effectiveVmSize(mergedInstanceType ?? null, env), "vmIdleTimeoutS")
+                : null)
+            : parentCfg?.vmIdleTimeoutS;
 
   const agentId = randomId("agt", 8);
   const wantsFork = Boolean(options?.fork || options?.forkRepo);
@@ -383,6 +574,7 @@ async function resolveOrCreateWorkerAgent(
         : {}),
     builtins: mergedBuiltins,
     ...(mergedBuiltinTools ? { builtinTools: mergedBuiltinTools } : {}),
+    ...(mergedApprovalRequired.length > 0 ? { approvalRequired: mergedApprovalRequired } : {}),
     skills: overrides.skills ?? defCfg?.skills ?? [],
     tools: overrides.tools ?? defCfg?.tools ?? [],
     mcpServers: overrides.mcpServers ?? defCfg?.mcpServers ?? [],
@@ -395,25 +587,9 @@ async function resolveOrCreateWorkerAgent(
     ...((overrides.search ?? defCfg?.search ?? parentCfg?.search)
       ? { search: (overrides.search ?? defCfg?.search ?? parentCfg?.search)! }
       : {}),
-    ...(overrides.sandbox !== undefined
-      ? { sandbox: overrides.sandbox }
-      : defCfg?.sandbox !== undefined
-        ? { sandbox: defCfg.sandbox }
-        : {}),
-    ...(overrides.instanceType !== undefined
-      ? { instanceType: overrides.instanceType }
-      : defCfg?.instanceType !== undefined
-        ? { instanceType: defCfg.instanceType }
-        : parentCfg?.instanceType !== undefined
-          ? { instanceType: parentCfg.instanceType }
-          : {}),
-    ...(overrides.vmIdleTimeoutS !== undefined
-      ? { vmIdleTimeoutS: overrides.vmIdleTimeoutS }
-      : defCfg?.vmIdleTimeoutS !== undefined
-        ? { vmIdleTimeoutS: defCfg.vmIdleTimeoutS }
-        : parentCfg?.vmIdleTimeoutS !== undefined
-          ? { vmIdleTimeoutS: parentCfg.vmIdleTimeoutS }
-          : {}),
+    ...(mergedSandbox !== undefined ? { sandbox: mergedSandbox } : {}),
+    ...(mergedInstanceType !== undefined ? { instanceType: mergedInstanceType } : {}),
+    ...(mergedVmIdleTimeoutS !== undefined ? { vmIdleTimeoutS: mergedVmIdleTimeoutS } : {}),
     ...((overrides.history ?? defCfg?.history ?? parentCfg?.history)?.enabled === false
       ? { history: { enabled: false as const } }
       : {}),
@@ -423,7 +599,7 @@ async function resolveOrCreateWorkerAgent(
     branch: childBranch,
   });
 
-  return { agentId, agentKey: workerKey, ephemeral: true, repoId: childRepoId, branch: childBranch };
+  return { agentId, agentKey: workerKey, ephemeral: !isCallerKey, repoId: childRepoId, branch: childBranch };
 }
 
 function isBackpressureError(err: unknown): boolean {
@@ -516,22 +692,23 @@ async function startSwarmChildRun(params: {
     }
   }
 
-  // Re-evaluate effective spend limit right before starting, using real spend accrued while waiting.
-  const effectiveSpendLimit = resolveChildEffectiveSpendLimit(body.spendLimitUsd, budget);
-  const startBody: StartRunInput = {
-    ...body,
-    wait: false,
-    ...(effectiveSpendLimit !== undefined ? { spendLimitUsd: effectiveSpendLimit } : {}),
-  };
-  const hints: StartRunHints = {
-    runId,
-    preacquiredSlot: true,
-    defaultModel: slot.defaultModel,
-    prefetchedBalanceUsd: slot.balanceUsd,
-  };
-
+  let startBody: StartRunInput;
   let started: RunRecord;
   try {
+    // Re-evaluate effective spend limit INSIDE the slot-release try/catch so a concurrent budget
+    // exhaustion race never leaks the pre-acquired tenant concurrency slot.
+    const effectiveSpendLimit = resolveChildEffectiveSpendLimit(body.spendLimitUsd, budget);
+    startBody = {
+      ...body,
+      wait: false,
+      ...(effectiveSpendLimit !== undefined ? { spendLimitUsd: effectiveSpendLimit } : {}),
+    };
+    const hints: StartRunHints = {
+      runId,
+      preacquiredSlot: true,
+      defaultModel: slot.defaultModel,
+      prefetchedBalanceUsd: slot.balanceUsd,
+    };
     started = await childStub.startRun(startBody, hints);
   } catch (err) {
     await releasePreacquiredSlot(tenantStub, runId, { tenantId, reason: "swarm_child_start_failed" });
@@ -600,6 +777,12 @@ export async function executeSwarmChild(params: ExecuteSwarmChildParams): Promis
   const deadlineMs = Date.now() + timeoutSeconds * 1000;
 
   const worker = await resolveOrCreateWorkerAgent(params, normalized);
+  params.onWorkerProvisioned?.({
+    agentId: worker.agentId,
+    agentKey: worker.agentKey,
+    ephemeral: worker.ephemeral,
+    branch: worker.branch,
+  });
 
   const runBody: StartRunInput = {
     prompt: params.prompt,
@@ -665,29 +848,38 @@ export async function cleanupEphemeralAgent(
   const instanceId = `ephemeral-${agentId}`;
 
   try {
-    await stub.beginDeletion({
-      v: 1,
-      tenantId,
-      agentId,
-      instanceId,
-      requestedAt: Date.now(),
-      keepRepo: false,
-    });
-    await stub.deletionCloseSessions();
-    await stub.deletionFlushSettlements();
-    const { vmIds } = await stub.deletionListVms();
-    if (vmIds.length > 0 && env.DURABLE_TASK_ENGINE) {
-      // Hand off VM teardown to the durable deletion task when configured.
+    // Collapsed 2-RPC fast path (saves 6 DO subrequests per ephemeral worker):
+    // 1. AgentDO.deleteEphemeralNow (falls back to 6 legacy RPCs during 24h deferred DO rollout)
+    let handedOff = false;
+    try {
+      const res = await stub.deleteEphemeralNow({ tenantId, agentId, instanceId, keepRepo: false });
+      handedOff = res.handedOff;
+    } catch (rpcErr) {
+      if (!isMissingRpcMethod(rpcErr, "deleteEphemeralNow")) throw rpcErr;
+      await stub.beginDeletion({ v: 1, tenantId, agentId, instanceId, requestedAt: Date.now(), keepRepo: false });
+      await stub.deletionCloseSessions();
+      await stub.deletionFlushSettlements();
+      const { vmIds } = await stub.deletionListVms();
+      if (vmIds.length > 0 && env.DURABLE_TASK_ENGINE) {
+        handedOff = true;
+      } else {
+        for (const vmId of vmIds) await stub.deletionStopVm(vmId);
+        await stub.deletionWipe();
+        await stub.deletionFinish();
+      }
+    }
+    if (handedOff) {
       await startAgentDeletion(env, { tenantId, agentId, agentKey, keepRepo: false });
       return true;
     }
-    for (const vmId of vmIds) {
-      await stub.deletionStopVm(vmId);
+    // 2. TenantDO.cleanupEphemeralAgent (falls back to 2 legacy RPCs during 24h deferred DO rollout)
+    try {
+      await tenantStub.cleanupEphemeralAgent(agentId);
+    } catch (rpcErr) {
+      if (!isMissingRpcMethod(rpcErr, "cleanupEphemeralAgent")) throw rpcErr;
+      await tenantStub.deleteAgentIndex(agentId);
+      await tenantStub.deleteAgentOwnedRepos(agentId);
     }
-    await stub.deletionWipe();
-    await tenantStub.deleteAgentIndex(agentId);
-    await tenantStub.deleteAgentOwnedRepos(agentId);
-    await stub.deletionFinish();
     return true;
   } catch (err) {
     // If durable deletion engine is available, ensure cleanup finishes durably in the background.

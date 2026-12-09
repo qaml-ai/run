@@ -307,6 +307,19 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
       "The session is waiting for a custom tool result or a tool confirmation: answer it (or send user.interrupt) before updating the agent",
     );
   }
+  if (doc.workflowRoster?.length) {
+    const openWf = await getAgentStub(cma.env, doc.camelAgentId)
+      .hasOpenWorkflows()
+      .catch((err) => (isMissingRpcMethod(err, "hasOpenWorkflows") ? false : Promise.reject(err)));
+    if (openWf) {
+      throw new CompatError(
+        400,
+        "invalid_request_error",
+        "Cannot update the session agent while a workflow run is open; stop or wait for open workflow runs first",
+        { error_code: "workflow_run_open" },
+      );
+    }
+  }
   // Read while the session is idle: every message so far ran under the current tools.
   const lastSeq = await historyLastSeq(cma, doc);
   const merged = buildAgent(cma.env, patch, current);
@@ -2078,6 +2091,34 @@ async function childRows(cma: Cma, doc: SessionDoc): Promise<ChildRow[]> {
   return rows.filter((r) => entryOfChild(combined, r) !== null);
 }
 
+async function readAllWorkflowEvents(
+  cma: Cma,
+  agentId: string,
+): Promise<Array<{ seq: number; type: string; data: Record<string, unknown>; createdAt: number }>> {
+  const stub = getAgentStub(cma.env, agentId);
+  const all: Array<{ seq: number; type: string; data: Record<string, unknown>; createdAt: number }> = [];
+  let after = 0;
+  for (let page = 0; page < 10; page++) {
+    try {
+      const res = await stub.getWorkflowEvents({ after, limit: 500 });
+      for (const ev of res.events) {
+        all.push({ seq: ev.seq, type: ev.type, data: ev.data, createdAt: ev.createdAt });
+      }
+      if (!res.hasMore || res.events.length === 0) break;
+      after = res.nextAfter;
+    } catch (err) {
+      if (isMissingRpcMethod(err, "getWorkflowEvents")) {
+        const legacy = await stub.getEvents({ after: 0 }).catch(() => ({ events: [] }));
+        return legacy.events
+          .filter((ev) => ev.type.startsWith("workflow_"))
+          .map((ev) => ({ seq: ev.seq, type: ev.type, data: ev.data, createdAt: ev.createdAt }));
+      }
+      break;
+    }
+  }
+  return all;
+}
+
 /** What `buildSessionEvents` needs to show a multiagent session's delegation and workflow runs. */
 async function rosterView(
   cma: Cma,
@@ -2089,17 +2130,10 @@ async function rosterView(
 }> {
   const combined = allSessionRoster(doc);
   if (combined.length === 0) return {};
-  const [children, eventsRes] = await Promise.all([
+  const [children, workflowEvents] = await Promise.all([
     childRows(cma, doc),
-    doc.workflowRoster?.length
-      ? getAgentStub(cma.env, doc.camelAgentId)
-          .getEvents({ after: 0 })
-          .catch(() => ({ events: [] }))
-      : Promise.resolve({ events: [] }),
+    doc.workflowRoster?.length ? readAllWorkflowEvents(cma, doc.camelAgentId) : Promise.resolve([]),
   ]);
-  const workflowEvents = eventsRes.events
-    .filter((ev) => ev.type.startsWith("workflow_"))
-    .map((ev) => ({ seq: ev.seq, type: ev.type, data: ev.data, createdAt: ev.createdAt }));
   return {
     roster: combined,
     children,
@@ -2244,12 +2278,18 @@ const STREAM_SETTLE_MS = 600;
 /** Reads never come closer together than this, however many frames arrive. */
 const STREAM_MIN_GAP_MS = 250;
 /** Triggers read at once, without the minimum gap: the end of a turn, or a stop for a tool result or confirmation. */
-const STREAM_URGENT_TRIGGERS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
+const STREAM_URGENT_TRIGGERS = new Set([
+  "run_completed", "run_failed", "run_cancelled", "input_required",
+  "workflow_status_idle", "workflow_status_ended", "workflow_error",
+]);
 /** Agent events that can change what the session's event list shows. Deltas are not among them. */
 const LIVE_TRIGGERS = new Set([
   "run_queued", "run_started", "run_resumed", "run_completed", "run_failed", "run_cancelled",
   "input_required", "input_resolved", "tool_call_start", "tool_call_end", "context_compacted", "output_graded",
   "outcome_evaluation",
+  "workflow_created", "workflow_status_running", "workflow_status_idle",
+  "workflow_phase_started", "workflow_phase_ended", "workflow_child_started", "workflow_child_ended",
+  "workflow_error", "workflow_status_ended",
 ]);
 /** `event_deltas[]` values Anthropic accepts, and how many. */
 const DELTA_TYPES = new Set(["agent.message", "agent.thinking"]);
@@ -3494,6 +3534,19 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       const childState = await readSessionState(cma, pseudo);
       if (isActive(childState)) {
         throw invalid("Running session threads cannot be archived; send a user.interrupt event for the thread first");
+      }
+      if (child.row.workflowRunId && doc.workflowRoster?.length) {
+        const openWf = await getAgentStub(cma.env, doc.camelAgentId)
+          .hasOpenWorkflows()
+          .catch((err) => (isMissingRpcMethod(err, "hasOpenWorkflows") ? false : Promise.reject(err)));
+        if (openWf) {
+          throw new CompatError(
+            400,
+            "invalid_request_error",
+            "Cannot archive a workflow thread while a workflow run is open",
+            { error_code: "workflow_run_open" },
+          );
+        }
       }
       const now = new Date().toISOString();
       doc.archivedThreads = { ...(doc.archivedThreads ?? {}), [child.row.id]: now };

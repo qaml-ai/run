@@ -211,6 +211,17 @@ export function stopAllWorkflows(t: Agent): number {
   return stopAllWorkflowsCtrl(t);
 }
 
+export function hasOpenWorkflows(t: Agent): boolean {
+  if (t.activeWorkflows.size > 0) return true;
+  t.ensureSql();
+  const row = t.ctx.storage.sql
+    .exec<{ id: string }>(`SELECT id FROM workflow_runs WHERE status IN ('running', 'idle') LIMIT 1`)
+    .toArray()[0];
+  if (!row) return false;
+  const rec = readWorkflowRecord(t, row.id);
+  return rec?.status === "running" || rec?.status === "idle";
+}
+
 /** `GET /v2/agents/:id/workflows/:workflowId`: a workflow's record, `running` until its script ends. */
 export async function getWorkflow(t: Agent, workflowId: string): Promise<WorkflowRecord> {
   t.ensureSql();
@@ -587,14 +598,30 @@ function launchWorkflowAttempt(
     );
 
   const settle = (summary: WorkflowExecutionSummary): WorkflowRecord => {
-    const record: WorkflowRecord = {
-      ...ctrl.enrichSummary(summary),
-      startedAt,
-      endedAt: Date.now(),
-      resumeCount,
-      resumedAt,
-    };
+    const prevStopped = !t.destroying
+      ? t.ctx.storage.sql
+          .exec<{ status: string; ended_at: number | null }>(`SELECT status, ended_at FROM workflow_runs WHERE id = ?1`, workflowId)
+          .toArray()[0]
+      : undefined;
     t.activeWorkflows.delete(workflowId);
+    const record: WorkflowRecord =
+      prevStopped?.status === "stopped"
+        ? {
+            ...ctrl.enrichSummary(summary),
+            status: "stopped",
+            error: null,
+            startedAt,
+            endedAt: prevStopped.ended_at ?? Date.now(),
+            resumeCount,
+            resumedAt,
+          }
+        : {
+            ...ctrl.enrichSummary(summary),
+            startedAt,
+            endedAt: Date.now(),
+            resumeCount,
+            resumedAt,
+          };
     if (!t.destroying) {
       writeWorkflowRecord(t, record, { code: null });
       if (persistResumable) cancelWorkflowActiveJobIfIdle(t);
@@ -608,24 +635,43 @@ function launchWorkflowAttempt(
   };
   const fail = (err: unknown): never => {
     t.activeWorkflows.delete(workflowId);
-    const failedRecord: WorkflowRecord = {
-      ...runningRecord,
-      ...(ctrl.phases.length > 0 ? { phases: [...ctrl.phases] } : {}),
-      costUsd: ctrl.getTotalCostUsd(),
-      status: "failed",
-      endedAt: Date.now(),
-      error: {
-        code: err instanceof ApiError ? err.code : "workflow_failed",
-        message: err instanceof Error ? err.message : String(err),
-      },
-    };
+    const prevRow = !t.destroying
+      ? t.ctx.storage.sql
+          .exec<{ status: string; record_json: string }>(`SELECT status, record_json FROM workflow_runs WHERE id = ?1`, workflowId)
+          .toArray()[0]
+      : undefined;
+    const prevRecord = prevRow?.status === "stopped" ? (JSON.parse(prevRow.record_json) as WorkflowRecord) : null;
+    const record: WorkflowRecord = prevRecord
+      ? {
+          ...prevRecord,
+          ...(ctrl.phases.length > 0 ? { phases: [...ctrl.phases] } : {}),
+          costUsd: ctrl.getTotalCostUsd(),
+          status: "stopped",
+          error: null,
+          endedAt: prevRecord.endedAt ?? Date.now(),
+          resumeCount,
+          resumedAt,
+        }
+      : {
+          ...runningRecord,
+          ...(ctrl.phases.length > 0 ? { phases: [...ctrl.phases] } : {}),
+          costUsd: ctrl.getTotalCostUsd(),
+          status: "failed",
+          endedAt: Date.now(),
+          resumeCount,
+          resumedAt,
+          error: {
+            code: err instanceof ApiError ? err.code : "workflow_failed",
+            message: err instanceof Error ? err.message : String(err),
+          },
+        };
     if (!t.destroying) {
-      writeWorkflowRecord(t, failedRecord, { code: null });
+      writeWorkflowRecord(t, record, { code: null });
       if (persistResumable) cancelWorkflowActiveJobIfIdle(t);
-      ctrl.onFailed(err, failedRecord);
-      notifyWorkflowWaiters(t, workflowId, failedRecord);
+      ctrl.onFailed(err, record);
+      notifyWorkflowWaiters(t, workflowId, record);
     } else {
-      ctrl.onFailed(err, failedRecord);
+      ctrl.onFailed(err, record);
       rejectWorkflowWaiters(t, workflowId, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
     }
     throw err;

@@ -674,10 +674,24 @@ ${code}
   const maxWallMs = sandboxConfig.maxWallMs ?? WF_MAX_WALL_MS;
   const reportedMaxWallMs = sandboxConfig.reportedMaxWallMs ?? maxWallMs;
   const deadline = new AbortController();
-  let abortReasonCode: "workflow_stopped" | "workflow_timeout" | null = null;
+  let abortReasonCode: "workflow_stopped" | "workflow_budget_exceeded" | "workflow_timeout" | null = null;
+  let abortReasonMessage = "Workflow was stopped";
   const onExternalAbort = () => {
-    abortReasonCode = "workflow_stopped";
-    deadline.abort(new Error("Workflow was stopped"));
+    const reason = sandboxConfig.signal?.reason;
+    const reasonCode =
+      reason && typeof reason === "object" && "code" in reason && typeof (reason as { code?: unknown }).code === "string"
+        ? (reason as { code: string }).code
+        : null;
+    const reasonMsg = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "Workflow was stopped";
+    if (reasonCode === "workflow_budget_exceeded" || reasonMsg.includes("workflow_budget_exceeded")) {
+      abortReasonCode = "workflow_budget_exceeded";
+      abortReasonMessage = reasonMsg;
+      deadline.abort(new Error(reasonMsg));
+    } else {
+      abortReasonCode = "workflow_stopped";
+      abortReasonMessage = reasonMsg;
+      deadline.abort(new Error(reasonMsg));
+    }
   };
   if (sandboxConfig.signal?.aborted) {
     onExternalAbort();
@@ -686,15 +700,13 @@ ${code}
   }
   const clock = new ScriptClock(scriptMaxMs, () => {
     abortReasonCode = "workflow_timeout";
-    deadline.abort(
-      new Error(
-        `Workflow script time limit: the script ran ${scriptMaxMs / 1000} s outside its steps (time inside wf.bash, wf.agent, wf.tool and wf.commit does not count)`,
-      ),
-    );
+    abortReasonMessage = `Workflow script time limit: the script ran ${scriptMaxMs / 1000} s outside its steps (time inside wf.bash, wf.agent, wf.tool and wf.commit does not count)`;
+    deadline.abort(new Error(abortReasonMessage));
   });
   const wallTimer = setTimeout(() => {
     abortReasonCode = "workflow_timeout";
-    deadline.abort(new Error(`Workflow time limit: the workflow ran ${reportedMaxWallMs / 1000} s, steps included`));
+    abortReasonMessage = `Workflow time limit: the workflow ran ${reportedMaxWallMs / 1000} s, steps included`;
+    deadline.abort(new Error(abortReasonMessage));
   }, maxWallMs);
   try {
     const sandbox = new RemoteCodemodeSandbox({
@@ -710,6 +722,20 @@ ${code}
     const logs = outcome.output
       .filter((item): item is { type: "text"; text: string; console?: true } => item.type === "text")
       .map((item) => item.text);
+
+    if (abortReasonCode === "workflow_budget_exceeded") {
+      return {
+        workflowId,
+        scope,
+        status: "failed",
+        result: null,
+        output: null,
+        logs,
+        stepsExecuted,
+        cachedSteps,
+        error: { code: "workflow_budget_exceeded", message: abortReasonMessage },
+      };
+    }
 
     if (!outcome.ok) {
       if (abortReasonCode === "workflow_stopped") {
@@ -778,6 +804,19 @@ ${code}
         stepsExecuted,
         cachedSteps,
         error: null,
+      };
+    }
+    if (abortReasonCode === "workflow_budget_exceeded") {
+      return {
+        workflowId,
+        scope,
+        status: "failed",
+        result: null,
+        output: null,
+        logs: [],
+        stepsExecuted,
+        cachedSteps,
+        error: { code: "workflow_budget_exceeded", message: abortReasonMessage },
       };
     }
     return {
