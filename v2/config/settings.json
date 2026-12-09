@@ -496,6 +496,42 @@
       }
     },
     {
+      "name": "TOOL_IDENTITY_NEXT_PUBLIC_JWK",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "tool-identity",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Rotation only: public Ed25519 JWK of the next tool identity key, published in JWKS before the switch"
+    },
+    {
+      "name": "TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "tool-identity",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Rotation only: public Ed25519 JWK of the key that signed until a planned switch; never a leaked key"
+    },
+    {
+      "name": "MCP_AUDIENCE_POLICY",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "tool-identity",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Rollout only: observe signs MCP runtime audiences the old way and logs mcp_runtime_audience_change for calls the tenant-bound rule would change; unset enforces"
+    },
+    {
       "name": "CAMELFS_SIGNING_KEY",
       "kind": "secret",
       "workers": [
@@ -1134,7 +1170,10 @@
     {
       "name": "TEAMS_ENABLED",
       "kind": "var",
-      "workers": ["api", "tenant"],
+      "workers": [
+        "api",
+        "tenant"
+      ],
       "required": "optional",
       "feature": "teams",
       "default": "false",

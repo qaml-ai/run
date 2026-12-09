@@ -229,6 +229,8 @@ export const API_ERROR_CODES = {
   invalid_invite: { status: 400 },
   invalid_json: { status: 400 },
   invalid_language: { status: 400 },
+  /** An MCP server `audience` URL on another origin than the server (tool-identity.ts, security review R4). */
+  invalid_mcp_audience: { status: 400 },
   invalid_outcome: { status: 400 },
   invalid_verify: { status: 400 },
   invalid_output_schema_retries: { status: 400 },
