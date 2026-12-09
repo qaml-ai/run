@@ -26,7 +26,7 @@ export interface RunVerifySpec {
   command: string;
   /** Seconds, 1 to 1170 (default 600). */
   timeoutSeconds?: number;
-  /** Non-secret variables for the command. */
+  /** Environment variables for the command; values are redacted to `"***"` on API reads. */
   env?: Record<string, string>;
   /** Absolute; default: the sandbox layout's workdir, else /workspace. */
   cwd?: string;

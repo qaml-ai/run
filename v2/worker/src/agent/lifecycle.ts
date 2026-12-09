@@ -13,6 +13,7 @@ import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
 import { normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
+import { restoreVerifySpec } from "../lib/redact.ts";
 import { syncAgentMemoryStoreRefs } from "../memory-stores.ts";
 import { noteConfigEdit } from "./followup.ts";
 import { assertNotDeleting } from "./deletion.ts";
@@ -192,7 +193,9 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       return hasWorkspacePolicy(workspace) ? { workspace } : {};
     })(),
     ...(() => {
-      const verify = incoming.verify !== undefined ? incoming.verify : existing?.verify;
+      const verify = incoming.verify !== undefined
+        ? restoreVerifySpec(incoming.verify, [existing?.verify])
+        : existing?.verify;
       return verify ? { verify } : {};
     })(),
     ...(() => {
