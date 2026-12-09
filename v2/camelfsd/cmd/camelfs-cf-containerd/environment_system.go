@@ -356,6 +356,8 @@ func aptOptions(aptDir string) []string {
 		"-o", "Acquire::AllowDowngradeToInsecureRepositories=false",
 		"-o", "APT::Get::AllowUnauthenticated=false",
 		"-o", "Acquire::Retries=3",
+		"-o", "Acquire::http::Timeout=30",
+		"-o", "Acquire::https::Timeout=30",
 		"-o", "Acquire::Languages=none",
 		// No SRV lookup (_https._tcp.<mirror>) before connecting: under limited egress the platform's DNS does not
 		// answer SRV queries, so that one went unanswered until the resolver gave up: about 28 s before apt first reached a
@@ -432,46 +434,96 @@ var rootSystemEnv = []string{
 var (
 	aptNotFoundRE = regexp.MustCompile(`(?m)^E: (Unable to locate package .*|Package '[^']*' has no installation candidate|Version '[^']*' for '[^']*' was not found|Couldn't find any package by .*)$`)
 	aptErrorRE    = regexp.MustCompile(`(?m)^(E|Err|W): .*$`)
-	// aptFetchFailedRE: a download failed (a file whose hash or size did not match the signed Release, a mirror
-	// error, a dropped connection). apt fails such a step before dpkg runs, so running it again is safe.
-	aptFetchFailedRE = regexp.MustCompile(`(?m)^E: (Failed to fetch .*|Some index files failed to download.*|Unable to fetch some archives.*)$`)
+	// aptPermanentErrorRE: non-transient apt/dpkg/HTTP failures that must fail fast without retrying.
+	aptPermanentErrorRE = regexp.MustCompile(`(?i)Sub-process /usr/bin/dpkg|held broken packages|unmet dependencies|\b(?:400\s+Bad Request|401\s+Unauthorized|403\s+Forbidden|404\s+Not Found|410\s+Gone)\b|\b(?:NO_PUBKEY|EXPKEYSIG|REVKEYSIG|KEYEXPIRED)\b|does not have a Release file`)
+	// aptTransientErrorRE: transient mirror/network/transfer failures on apt-get update or install. Includes:
+	// - connection resets / TLS I/O errors (e.g. OpenSSL 104 Connection reset by peer on InRelease, which leaves a
+	//   truncated partial file and also turns into "Splitting up ... into data and signature failed" + "is not signed"),
+	// - socket timeouts and connect failures,
+	// - DNS temporary/resolution failures,
+	// - HTTP 5xx / 429 mirror errors,
+	// - integrity/truncation failures (Hash Sum mismatch, unexpected size, Mirror sync in progress, Clearsigned invalid).
+	// apt checks every file against the signed Release before dpkg runs, so retrying after cleaning partial/ is safe.
+	aptTransientErrorRE = regexp.MustCompile(`(?i)connection reset by peer|connection closed prematurely|error reading from server|openssl system call error|gnutls recv error|unexpected end of file|broken pipe|\beconnreset\b|could not handshake|connection timed out|operation timed out|\btimed out\b|could not connect to|network is unreachable|no route to host|connection refused|temporary failure resolving|could not resolve|\b(?:500|502|503|504|429)\s+(?:internal server error|bad gateway|service unavailable|gateway timeout|too many requests|\[)|internal server error|bad gateway|service unavailable|gateway timeout|too many requests|hash sum mismatch|file has unexpected size|size mismatch|mirror sync in progress|writing more data than expected|undetermined error|splitting up .* into data and signature failed|clearsigned file isn't valid`)
 )
 
-// aptFetchAttempts is how often an apt step whose download failed is run; aptFetchRetryDelay the pause between runs.
+// aptFetchAttempts is how often an apt step that hit a transient download/mirror error is run;
+// aptFetchRetryDelay is the initial backoff (doubled per retry up to aptFetchMaxRetryDelay).
 //
-// Why a retry: a limited-egress build container reaches the mirror only through the platform's outbound interception,
-// and that path sometimes hands apt a file of the right size with one region of its bytes wrong, although the gateway
-// received the right bytes (a platform bug, reported 2026-12-03). Dropping the hop-by-hop headers (withoutHopByHop,
-// container-do.ts) made it rarer, not gone. Prod, 2026-12-08, the 276 files (354 MB) of libreoffice, chromium and
-// xvfb: environment builds failed with "Hash Sum mismatch" 3 times in 12; an unprivileged apt download of the same
-// files in a sandbox through the gateway had a bad file in 4 runs of 9 (5 files of 2,484, with or without HTTP
-// pipelining); the same download with direct internet, 0 in 7. apt's Acquire::Retries does not cover it: apt retries
-// only transient failures, and a hash mismatch is not one.
-//
-// Why 3 runs: apt keeps every file that verified, so a rerun fetches only the one or two that failed; at the measured
-// ~0.2% of files bad, a second rerun is rarely needed and a third almost never. A failure that is not transient (a
-// 404, a blocked host) costs two quick reruns that download nothing new, and still fails with apt's message.
+// Why a step-level retry in addition to Acquire::Retries=3:
+//  1. A limited-egress build container reaches deb.debian.org through the platform's outbound interception, which can
+//     reset TLS mid-InRelease (prod react-lead-form, 2026-12-08: OpenSSL 104 Connection reset by peer -> truncated
+//     partial InRelease -> "Splitting up ... failed" + "E: The repository ... is not signed.") or corrupt bytes inside
+//     a downloaded file ("Hash Sum mismatch", prod 2026-12-08: 3 of 12 large installs). apt's Acquire::Retries stops
+//     once a truncated InRelease fails signature splitting or a .deb fails its hash check.
+//  2. Cleaning partial/ before each retry prevents apt from resuming onto corrupted bytes while keeping every verified
+//     list and .deb already downloaded. apt verifies every file against the signed Release on every run.
+//  3. Permanent errors (package not found, 404/403, untrusted NO_PUBKEY, dpkg/dependency errors) fail fast (0 retries).
 var (
-	aptFetchAttempts   = 3
-	aptFetchRetryDelay = 2 * time.Second
+	aptFetchAttempts      = 4
+	aptFetchRetryDelay    = 2 * time.Second
+	aptFetchMaxRetryDelay = 16 * time.Second
 )
 
-// runAptFetching runs an apt step that downloads, again when it failed only because a download did. apt checks every
-// file against the signed Release whichever run fetched it, so a retry never installs a bad file.
-func (b *envBuilder) runAptFetching(ctx context.Context, step string, argv ...string) (string, int, error) {
+// isTransientAptError reports whether apt's output indicates a transient mirror/network/transfer error safe to retry.
+func isTransientAptError(out string) bool {
+	if aptNotFoundRE.MatchString(out) || aptPermanentErrorRE.MatchString(out) {
+		return false
+	}
+	return aptTransientErrorRE.MatchString(out)
+}
+
+// aptRetryBackoff returns the bounded exponential backoff before retry `attempt` (1-indexed: base, 2*base, 4*base, ...).
+func aptRetryBackoff(attempt int) time.Duration {
+	if aptFetchRetryDelay <= 0 || attempt <= 0 {
+		return 0
+	}
+	shift := attempt - 1
+	if shift > 10 {
+		shift = 10
+	}
+	d := aptFetchRetryDelay << shift
+	if d <= 0 || d > aptFetchMaxRetryDelay {
+		return aptFetchMaxRetryDelay
+	}
+	return d
+}
+
+// cleanAptPartial removes incomplete/corrupted downloads from apt's partial directory without touching verified files.
+func cleanAptPartial(partialDir string) {
+	if partialDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(partialDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		_ = os.RemoveAll(filepath.Join(partialDir, e.Name()))
+	}
+}
+
+// runAptFetching runs an apt step that downloads, retrying with bounded backoff when it fails with a classified-transient
+// mirror/network error. apt checks every file against the signed Release whichever run fetched it, so a retry never
+// installs a bad file.
+func (b *envBuilder) runAptFetching(ctx context.Context, step, partialDir string, argv ...string) (string, int, error) {
 	for attempt := 1; ; attempt++ {
 		out, code, err := b.runRoot(ctx, step, argv...)
-		if err == nil || ctx.Err() != nil || attempt >= aptFetchAttempts || !aptFetchFailedRE.MatchString(out) {
+		if err == nil || ctx.Err() != nil || attempt >= aptFetchAttempts || !isTransientAptError(out) {
 			return out, code, err
 		}
+		cleanAptPartial(partialDir)
+		delay := aptRetryBackoff(attempt)
 		b.mu.Lock()
 		b.status.AptRetries++
 		b.mu.Unlock()
-		fmt.Fprintf(b.log, "a download failed; running %s again (attempt %d of %d)\n", step, attempt+1, aptFetchAttempts)
-		select {
-		case <-ctx.Done():
-			return out, code, err
-		case <-time.After(aptFetchRetryDelay):
+		fmt.Fprintf(b.log, "transient apt error; running %s again in %s (attempt %d of %d)\n", step, delay, attempt+1, aptFetchAttempts)
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return out, code, err
+			case <-time.After(delay):
+			}
 		}
 	}
 }
@@ -661,7 +713,7 @@ func (b *envBuilder) aptInstall(ctx context.Context, sys *envSystemSpec, want []
 	pids := pidSet()
 	opts := aptOptions(sp.AptDir)
 	// --error-on=any: a source that fails to download or verify fails the update (apt otherwise warns and goes on).
-	out, code, err := b.runAptFetching(ctx, "apt-get update", append(append([]string{aptGetPath}, opts...), "update", "-q", "--error-on=any")...)
+	out, code, err := b.runAptFetching(ctx, "apt-get update", filepath.Join(sp.AptLists, "partial"), append(append([]string{aptGetPath}, opts...), "update", "-q", "--error-on=any")...)
 	if err != nil {
 		killNew(pids)
 		if ctx.Err() != nil {
@@ -670,7 +722,7 @@ func (b *envBuilder) aptInstall(ctx context.Context, sys *envSystemSpec, want []
 		return nil, nil, code, envErr(errPackageInstallFailed, "apt-get update from %s failed: %s", debianMirror, aptMessage(out))
 	}
 	args := append(append([]string{aptGetPath}, opts...), "install", "-y", "-q", "--no-install-recommends", "--no-remove")
-	out, code, err = b.runAptFetching(ctx, "apt-get install "+strings.Join(want, " "), append(args, want...)...)
+	out, code, err = b.runAptFetching(ctx, "apt-get install "+strings.Join(want, " "), filepath.Join(sp.AptCache, "partial"), append(args, want...)...)
 	killed := killNew(pids)
 	if len(killed) > 0 {
 		fmt.Fprintf(b.log, "killed %d process(es) the install left running\n", len(killed))
