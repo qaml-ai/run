@@ -38,9 +38,14 @@ signals the parent when its run settles or needs input. `delegate` gives up afte
     `grep_files({ pattern, at: child.branch })`, or `repo_diff({ from: parentBranch, to: child.branch })`.
   - Over the API: `GET /v2/repos/:repoId/files?at=<child.branch>&path=...` (or `/ls`, `/read-all`, `/diff`).
   Pass `branch: "shared"` to explicitly opt out and share the parent's branch (subject to single-holder ref leases),
-  pass an explicit branch name (e.g. `branch: "worker-1"` or `"refs/heads/worker-1"`), or pass `forkRepo: true` to
-  fork the parent's repository into an entirely separate repo. When the parent has no repository yet, pure-LLM children
-  create no repo and bash children lazily provision their own independent repos.
+  pass a name under `refs/heads/sub/` (e.g. `branch: "worker-1"` or `"refs/heads/sub/worker-1"`; refs outside
+  `refs/heads/sub/` are rejected so children cannot attach to another agent's branch), or pass `forkRepo: true` to
+  fork the parent's repository into an entirely separate repo. When the parent has a read-only `workspace` policy,
+  default delegation reuses the parent's branch without creating new refs. Native `/v2` agents default to
+  `delegate.defaultBranch: "new"`; Claude Managed Agents and OpenAI Agents facade sessions default to
+  `delegate.defaultBranch: "shared"` so child writes land on the session branch for output/artifact publishing. When
+  the parent has no repository yet, pure-LLM children create no repo and bash children lazily provision their own
+  independent repos.
 - **Budget**: the child's spend limit is the smaller of its configured `spendLimitUsd` and what is left of the parent
   run's limit. What the child spends counts toward the parent run's spend limit.
 

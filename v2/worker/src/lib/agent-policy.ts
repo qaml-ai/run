@@ -146,7 +146,7 @@ export const DELEGATE_MAX_PARALLEL_DEFAULT = 16;
 export const DELEGATE_MAX_PARALLEL_MIN = 1;
 export const DELEGATE_MAX_PARALLEL_MAX = 100;
 
-/** Validates `delegate` config (`{ maxParallel?: number }`) or `null` (clears back to defaults). */
+/** Validates `delegate` config (`{ maxParallel?, defaultBranch? }`) or `null` (clears back to defaults). */
 export function normalizeDelegateConfig(raw: unknown): DelegateConfig | null {
   if (raw === null) return null;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -154,27 +154,35 @@ export function normalizeDelegateConfig(raw: unknown): DelegateConfig | null {
   }
   const obj = raw as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
-    if (key !== "maxParallel") {
+    if (key !== "maxParallel" && key !== "defaultBranch") {
       throw new ApiError(400, "invalid_request", `Unknown field \`delegate.${key}\``);
     }
   }
+  const out: DelegateConfig = {};
   const maxParallel = obj.maxParallel;
-  if (maxParallel === undefined || maxParallel === null) {
-    return null;
+  if (maxParallel !== undefined && maxParallel !== null) {
+    if (
+      typeof maxParallel !== "number" ||
+      !Number.isInteger(maxParallel) ||
+      maxParallel < DELEGATE_MAX_PARALLEL_MIN ||
+      maxParallel > DELEGATE_MAX_PARALLEL_MAX
+    ) {
+      throw new ApiError(
+        400,
+        "invalid_request",
+        `\`delegate.maxParallel\` must be an integer between ${DELEGATE_MAX_PARALLEL_MIN} and ${DELEGATE_MAX_PARALLEL_MAX}`,
+      );
+    }
+    out.maxParallel = maxParallel;
   }
-  if (
-    typeof maxParallel !== "number" ||
-    !Number.isInteger(maxParallel) ||
-    maxParallel < DELEGATE_MAX_PARALLEL_MIN ||
-    maxParallel > DELEGATE_MAX_PARALLEL_MAX
-  ) {
-    throw new ApiError(
-      400,
-      "invalid_request",
-      `\`delegate.maxParallel\` must be an integer between ${DELEGATE_MAX_PARALLEL_MIN} and ${DELEGATE_MAX_PARALLEL_MAX}`,
-    );
+  const defaultBranch = obj.defaultBranch;
+  if (defaultBranch !== undefined && defaultBranch !== null) {
+    if (defaultBranch !== "new" && defaultBranch !== "shared") {
+      throw new ApiError(400, "invalid_request", "`delegate.defaultBranch` must be 'new' or 'shared'");
+    }
+    out.defaultBranch = defaultBranch;
   }
-  return { maxParallel };
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 /** Effective `delegate.maxParallel` for an agent config (default 16, clamped to 1–100). */

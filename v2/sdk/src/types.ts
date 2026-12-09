@@ -202,6 +202,8 @@ export interface RunBrowserCredential { origin: string; headers?: Record<string,
 export interface DelegateConfig {
   /** Maximum concurrent in-flight `delegate` child runs started by this agent (1–100, default 16). */
   maxParallel?: number;
+  /** Default branch policy for delegated/spawned children (`"new"` default, or `"shared"`). */
+  defaultBranch?: "new" | "shared";
 }
 
 export interface AgentConfig {

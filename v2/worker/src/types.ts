@@ -457,6 +457,13 @@ export interface DelegateConfig {
    * Excess `delegate` calls wait in FIFO order until a running child settles.
    */
   maxParallel?: number;
+  /**
+   * Default branch policy for delegated/spawned children on the parent's repository:
+   * - `"new"` (default for native `/v2` agents): each child gets `refs/heads/sub/<slug>`.
+   * - `"shared"`: children share the parent's branch (used by CMA and OpenAI facade sessions so child writes land on
+   *   the session branch for output/artifact publishing).
+   */
+  defaultBranch?: "new" | "shared";
 }
 
 export type AgentEngine = "pi";

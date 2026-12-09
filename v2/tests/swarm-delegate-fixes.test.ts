@@ -15,7 +15,8 @@ import {
   normalizeDelegateConfig,
   resolveDelegateMaxParallel,
 } from "../worker/src/lib/agent-policy.ts";
-import { normalizeChildBranchRef } from "../worker/src/lib/child-branch.ts";
+import { normalizeChildBranchRef, provisionChildWorkspace } from "../worker/src/lib/child-branch.ts";
+import type { Env } from "../worker/src/types.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -78,6 +79,11 @@ describe("delegate.maxParallel validation (unit)", () => {
     assert.deepEqual(normalizeDelegateConfig({ maxParallel: 1 }), { maxParallel: 1 });
     assert.deepEqual(normalizeDelegateConfig({ maxParallel: 16 }), { maxParallel: 16 });
     assert.deepEqual(normalizeDelegateConfig({ maxParallel: 100 }), { maxParallel: 100 });
+    assert.deepEqual(normalizeDelegateConfig({ defaultBranch: "shared" }), { defaultBranch: "shared" });
+    assert.deepEqual(normalizeDelegateConfig({ maxParallel: 8, defaultBranch: "new" }), {
+      maxParallel: 8,
+      defaultBranch: "new",
+    });
     assert.equal(resolveDelegateMaxParallel(undefined), 16);
     assert.equal(resolveDelegateMaxParallel({}), 16);
     assert.equal(resolveDelegateMaxParallel({ delegate: { maxParallel: 7 } }), 7);
@@ -91,25 +97,139 @@ describe("delegate.maxParallel validation (unit)", () => {
       { maxParallel: 101 },
       { maxParallel: 2.5 },
       { maxParallel: "4" },
+      { defaultBranch: "other" },
       { maxParallel: 8, extra: true },
     ]) {
       assert.throws(() => normalizeDelegateConfig(bad), /invalid_request|must be|Unknown field/);
     }
   });
 
-  it("normalizes child branch refs and preserves uniqueness on long keys", () => {
+  it("namespaces explicit child branches under refs/heads/sub/ and preserves uniqueness on long keys", () => {
     assert.equal(normalizeChildBranchRef(undefined, "worker-1", "sub_a"), "refs/heads/sub/worker-1");
     assert.equal(normalizeChildBranchRef("new", "worker-2", "sub_b"), "refs/heads/sub/worker-2");
-    assert.equal(normalizeChildBranchRef("feature/fix-1", "worker-3", "sub_c"), "refs/heads/feature/fix-1");
-    assert.equal(normalizeChildBranchRef("refs/heads/custom", "worker-3", "sub_c"), "refs/heads/custom");
+    assert.equal(normalizeChildBranchRef("feature/fix-1", "worker-3", "sub_c"), "refs/heads/sub/feature/fix-1");
+    assert.equal(normalizeChildBranchRef("refs/heads/sub/custom", "worker-3", "sub_c"), "refs/heads/sub/custom");
     const longKey = `${"a".repeat(100)}__sub_1234`;
     const b1 = normalizeChildBranchRef(undefined, longKey, "sub_1111");
     const b2 = normalizeChildBranchRef(undefined, longKey, "sub_2222");
     assert.notEqual(b1, b2, "long keys keep handleId suffix so parallel children never collide");
     assert.ok(b1.endsWith("-sub_1111"));
-    for (const bad of ["../escape", "refs/tags/v1", "a//b", "a/./b", ".hidden", "has space"]) {
+    for (const bad of [
+      "../escape",
+      "refs/heads/main",
+      "refs/heads/other",
+      "refs/tags/v1",
+      "refs",
+      "a//b",
+      "a/./b",
+      ".hidden",
+      "has space",
+    ]) {
       assert.throws(() => normalizeChildBranchRef(bad, "w", "sub_x"), /Invalid child branch/);
     }
+  });
+
+  it("provisionChildWorkspace: requires exact parent ref, honors read-only workspace, preserves existing fork, and respects defaultBranch:'shared'", async () => {
+    const calls: string[] = [];
+    const lineageStub = {
+      async listRefs(prefix?: string) {
+        calls.push(`listRefs:${prefix ?? ""}`);
+        if (prefix === "refs/heads/main") {
+          // Only a prefix sibling exists — exact refs/heads/main is missing (Finding 4).
+          return { refs: [{ name: "refs/heads/main-other", commit: "c_wrong", tree: "t", updatedAt: 1 }] };
+        }
+        return { refs: [] };
+      },
+      async setRef(req: Record<string, unknown>) {
+        calls.push(`setRef:${String(req.ref)}:${String(req.holder ?? "")}`);
+        return { ref: String(req.ref), commit: String(req.commit), tree: "t" };
+      },
+      async forkLineage() {
+        calls.push("forkLineage");
+        return { lineage: "lin_fork_new", ref: "refs/heads/main", commit: "c1", tree: "t1" };
+      },
+    };
+    const env = {
+      CAMELFS_BACKEND: "cloudflare",
+      CAMELFS_LINEAGE_DO: { idFromName: (n: string) => n, get: () => lineageStub },
+    } as unknown as Env;
+    const tenantStub = {
+      async getRepo() {
+        throw new Error("unexpected getRepo");
+      },
+      async createRepo() {
+        calls.push("createRepo");
+        return { repoId: "repo_new_fork", lineage: "lin_fork_new", defaultRef: "refs/heads/main", commit: "c1" };
+      },
+    } as unknown as Parameters<typeof provisionChildWorkspace>[0]["tenantStub"];
+
+    // Finding 4: must NOT fall back to refs/heads/main-other when exact refs/heads/main is absent.
+    await assert.rejects(
+      provisionChildWorkspace({
+        env,
+        tenantId: "tnt_1",
+        tenantStub,
+        parent: { agentId: "agt_p", repoId: "repo_p", lineage: "lin_p", branch: "refs/heads/main" },
+        childKey: "c1",
+        handleId: "sub_1",
+      }),
+      /Parent branch 'refs\/heads\/main' not found/,
+    );
+
+    // Finding 2: read-only parent skips ref creation on default delegation and reuses parent.branch.
+    calls.length = 0;
+    const roRes = await provisionChildWorkspace({
+      env,
+      tenantId: "tnt_1",
+      tenantStub,
+      parent: {
+        agentId: "agt_p",
+        repoId: "repo_p",
+        lineage: "lin_p",
+        branch: "refs/heads/main",
+        workspace: { readOnly: true },
+      },
+      childKey: "c_ro",
+      handleId: "sub_ro",
+    });
+    assert.deepEqual(roRes, { repoId: "repo_p", lineage: "lin_p", branch: "refs/heads/main" });
+    assert.deepEqual(calls, [], "read-only parent must not touch lineage refs on default delegation");
+
+    // Finding 1: defaultBranch:'shared' (CMA/OpenAI facades) reuses parent.branch without creating refs.
+    const sharedRes = await provisionChildWorkspace({
+      env,
+      tenantId: "tnt_1",
+      tenantStub,
+      parent: {
+        agentId: "agt_p",
+        repoId: "repo_p",
+        lineage: "lin_p",
+        branch: "refs/heads/main",
+        defaultBranch: "shared",
+      },
+      childKey: "c_facade",
+      handleId: "sub_facade",
+    });
+    assert.deepEqual(sharedRes, { repoId: "repo_p", lineage: "lin_p", branch: "refs/heads/main" });
+    assert.deepEqual(calls, []);
+
+    // Finding 6: re-delegating with forkRepo:true to an existing child that already owns a forked repo does NOT re-fork.
+    const resumeForkRes = await provisionChildWorkspace({
+      env,
+      tenantId: "tnt_1",
+      tenantStub,
+      parent: { agentId: "agt_p", repoId: "repo_p", lineage: "lin_p", branch: "refs/heads/main" },
+      childKey: "c_fork",
+      handleId: "sub_fork",
+      existingChild: { repoId: "repo_existing_fork", branch: "refs/heads/main" },
+      forkRepo: true,
+    });
+    assert.deepEqual(resumeForkRes, {
+      repoId: "repo_existing_fork",
+      lineage: undefined,
+      branch: "refs/heads/main",
+    });
+    assert.deepEqual(calls, [], "must not call forkLineage/createRepo when existing child already has a forked repo");
   });
 });
 
@@ -457,6 +577,57 @@ describe("swarm primitive fixes E2E (workflow delegate/wait_agent, child branche
       assert.equal(sharedWf.output?.branch, "refs/heads/main");
       assert.equal(sharedWf.output?.repoId, repo.repoId);
       assert.match(sharedWf.output?.text ?? "", /ref_leased|leased by/i);
+
+      // Finding 2: explicit branch outside refs/heads/sub/ is rejected (cannot hijack another agent's branch).
+      await assert.rejects(
+        parent.runWorkflow(`
+          return await wf.tool("delegate", {
+            prompt: "hijack",
+            key: "hijack-child",
+            branch: "refs/heads/other-agent",
+          });
+        `),
+        /Invalid child branch.*refs\/heads\/sub\//i,
+      );
+
+      // Finding 1: bash-only parent (no `files` builtin) receives branchNote pointing to changed files / files builtin / API,
+      // and delegate with `files` builtin receives branchNote pointing to `at: <branch>` / `repo_diff`.
+      const filesNoteWf = await parent.runWorkflow<{ branch: string; branchNote?: string }>(`
+        return await wf.tool("delegate", { prompt: "quick check", key: "note-files-child" });
+      `);
+      assert.equal(filesNoteWf.status, "completed", JSON.stringify(filesNoteWf.error));
+      assert.match(filesNoteWf.output?.branchNote ?? "", /at:.*refs\/heads\/sub\/note-files-child/);
+      assert.match(filesNoteWf.output?.branchNote ?? "", /repo_diff/);
+
+      const bashOnlyParent = await camel.agents.upsert("bash-only-parent", {
+        model: "mock/default",
+        repoId: repo.repoId,
+        builtins: ["bash", "delegate", "workflows"],
+      });
+      const bashOnlyWf = await bashOnlyParent.runWorkflow<{ branch: string; branchNote?: string }>(`
+        const cmd = "echo bo > bo.txt";
+        return await wf.tool("delegate", {
+          prompt: "Write " + "[CALL:bash " + JSON.stringify({ command: cmd }) + "]",
+          key: "note-bashonly-child",
+        });
+      `);
+      assert.equal(bashOnlyWf.status, "completed", JSON.stringify(bashOnlyWf.error));
+      assert.match(bashOnlyWf.output?.branchNote ?? "", /Enable the 'files' builtin/i);
+      assert.match(bashOnlyWf.output?.branchNote ?? "", /\/v2\/repos\//);
+
+      // Finding 1: delegate.defaultBranch: "shared" keeps children on the parent's branch by default (as CMA/OpenAI facades do).
+      const sharedDefaultParent = await camel.agents.upsert("shared-default-parent", {
+        model: "mock/default",
+        repoId: repo.repoId,
+        builtins: ["files", "delegate", "workflows"],
+        delegate: { defaultBranch: "shared" },
+      });
+      const sharedDefWf = await sharedDefaultParent.runWorkflow<{ branch: string; branchNote?: string }>(`
+        return await wf.tool("delegate", { prompt: "stay on main", key: "shared-default-child" });
+      `);
+      assert.equal(sharedDefWf.status, "completed", JSON.stringify(sharedDefWf.error));
+      assert.equal(sharedDefWf.output?.branch, "refs/heads/main");
+      assert.equal(sharedDefWf.output?.branchNote, undefined);
     } finally {
       await camel.close();
     }

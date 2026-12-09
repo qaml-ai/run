@@ -2193,7 +2193,7 @@ export function createCamelRunDelegateExtension(
       branch: opt(
         str({
           description:
-            "Branch on the parent repository: 'new' (default, creates refs/heads/sub/<key>), 'shared' (reuse parent branch), or an explicit branch name",
+            "Branch on the parent repository: 'new' (default, creates refs/heads/sub/<key>), 'shared' (reuse parent branch), or a name under refs/heads/sub/ (e.g. 'worker-1')",
         }),
       ),
     },
@@ -2399,6 +2399,10 @@ export function createCamelRunDelegateExtension(
     }
 
     const handleId = park?.plan.handleId ?? ids?.handleId ?? randomId("sub", 6);
+    // CMA/OpenAI facade sessions keep `defaultBranch: "shared"` so child writes land on the session branch for
+    // output/artifact publishing. `delegateRoster` also implies `"shared"` for warm CMA sessions created before
+    // `delegate.defaultBranch` was stored.
+    const parentDefaultBranch = config.delegate?.defaultBranch ?? (config.delegateRoster ? "shared" : undefined);
     const {
       repoId: childRepoId,
       lineage: childLineage,
@@ -2407,7 +2411,14 @@ export function createCamelRunDelegateExtension(
       env,
       tenantId: config.tenantId,
       tenantStub,
-      parent: { repoId: config.repoId, lineage: config.lineage, branch: config.branch },
+      parent: {
+        agentId: config.id,
+        repoId: config.repoId,
+        lineage: config.lineage,
+        branch: config.branch,
+        workspace: config.workspace,
+        defaultBranch: parentDefaultBranch,
+      },
       childKey,
       handleId,
       existingChild: existingTarget,
@@ -2493,6 +2504,25 @@ export function createCamelRunDelegateExtension(
     return { handleId, childAgentId: childAgent.id, childKey, runRecord, parentRunId, branch: childBranch, repoId: childRepoId };
   };
 
+  const buildChildBranchNote = (
+    childBranch: string,
+    childRepoId: string | null | undefined,
+    filesChanged?: unknown,
+  ): string | undefined => {
+    const cfg = getConfig();
+    if (!cfg || !childRepoId || childRepoId !== cfg.repoId || childBranch === cfg.branch) return undefined;
+    const hasFilesTools = (cfg.builtins ?? []).includes("files");
+    if (hasFilesTools) {
+      return `Child changes live on branch '${childBranch}' (not merged into '${cfg.branch}'). Read them with read/list_files/grep_files({ at: '${childBranch}' }) or diff with repo_diff({ from: '${cfg.branch}', to: '${childBranch}' }).`;
+    }
+    const changed = Array.isArray(filesChanged) && filesChanged.length > 0 ? filesChanged.join(", ") : null;
+    return (
+      `Child changes live on branch '${childBranch}' of repo '${childRepoId}' (not merged into '${cfg.branch}').` +
+      (changed ? ` Files changed: ${changed}.` : "") +
+      ` Enable the 'files' builtin to inspect them with read/list_files({ at: '${childBranch}' }), or read via GET /v2/repos/${childRepoId}/files?at=${encodeURIComponent(childBranch)}&path=<file>.`
+    );
+  };
+
   const runDelegation = async (synchronous: boolean, args: DelegateArgs, callId = "") => {
     if (options.onDelegate) {
       return options.onDelegate({ synchronous, ...args });
@@ -2503,6 +2533,7 @@ export function createCamelRunDelegateExtension(
       started.runRecord,
       started.runRecord.status === "completed" ? "completed" : "running",
     );
+    const branchNote = buildChildBranchNote(started.branch, started.repoId);
     return {
       id: started.handleId,
       childAgentId: started.childAgentId,
@@ -2511,6 +2542,7 @@ export function createCamelRunDelegateExtension(
       status: started.runRecord.status,
       branch: started.branch,
       ...(started.repoId ? { repoId: started.repoId } : {}),
+      ...(branchNote ? { branchNote } : {}),
     };
   };
 
@@ -2538,6 +2570,8 @@ export function createCamelRunDelegateExtension(
     beforePark?: () => Promise<RunRecordLike | null>;
     onSettled: (rec: RunRecordLike) => ToolExecutionResult | Promise<ToolExecutionResult>;
     onTimeout: (rec: RunRecordLike) => ToolExecutionResult | Promise<ToolExecutionResult>;
+    /** Called if fetching the child run throws so callers can release concurrency slots without leaking for 6 h. */
+    onError?: () => void;
   }): Promise<ToolExecutionResult | ToolPark<C>> => {
     const {
       api,
@@ -2551,13 +2585,22 @@ export function createCamelRunDelegateExtension(
       beforePark,
       onSettled,
       onTimeout,
+      onError,
     } = params;
+    const readChildOrRelease = async (): Promise<RunRecordLike> => {
+      try {
+        return await fetchChildRun(childAgentId, runId);
+      } catch (err) {
+        onError?.();
+        throw err;
+      }
+    };
     const state = await api.readSignal(ChildRunSettled, runId, context);
     if (state?.kind === "value") {
-      return onSettled(await fetchChildRun(childAgentId, runId));
+      return onSettled(await readChildOrRelease());
     }
     if (state?.kind === "expired" || (checkWake && api.wake)) {
-      const rec = await fetchChildRun(childAgentId, runId);
+      const rec = await readChildOrRelease();
       if (isSettledChildStatus(rec.status)) return onSettled(rec);
       unparkRow(api);
       return onTimeout(rec);
@@ -2586,6 +2629,7 @@ export function createCamelRunDelegateExtension(
       rec.status === "completed" ? "completed" : "failed",
       true,
     );
+    const branchNote = buildChildBranchNote(started.branch, started.repoId, rec.filesChanged);
     return childRunToolResult(rec, {
       id: started.handleId,
       childAgentId: started.childAgentId,
@@ -2594,6 +2638,7 @@ export function createCamelRunDelegateExtension(
       status: rec.status,
       branch: started.branch,
       ...(started.repoId ? { repoId: started.repoId } : {}),
+      ...(branchNote ? { branchNote } : {}),
       text: rec.text,
       output: rec.output,
       filesChanged: rec.filesChanged,
@@ -2610,7 +2655,7 @@ export function createCamelRunDelegateExtension(
   const delegateTool = defineTool<typeof delegateParams, JsonValue, DelegateCheckpoint>({
     name: "delegate",
     description:
-      "Synchronously delegate a task to a child agent (on its own branch of the parent's repository by default, or with branch:'shared' / forkRepo:true) and return its result.",
+      "Synchronously delegate a task to a child agent and return its result. By default on a shared repo, the child works on its own branch (refs/heads/sub/<key>); inspect child files with read/list_files/grep_files({ at: branch }) or repo_diff({ from, to: branch }). Pass branch:'shared' to share the parent's branch or forkRepo:true for a separate repo.",
     parameters: delegateParams,
     // A rerun finds the same child and run through the memoized plan and the run's idempotency key.
     replay: "safe",
@@ -2705,6 +2750,10 @@ export function createCamelRunDelegateExtension(
         checkpoint: current,
         checkWake: wasAlreadyStarted,
         onSettled: (rec) => finishDelegate(api, current, rec),
+        onError: () => {
+          unparkRow(api);
+          options.releaseDelegateSlot?.(current.handleId);
+        },
         onTimeout: async (rec) => {
           options.releaseDelegateSlot?.(current.handleId);
           await abortChild(current.childAgentId);
@@ -2741,7 +2790,7 @@ export function createCamelRunDelegateExtension(
   const spawnAgentTool = defineTool({
     name: "spawn_agent",
     description:
-      "Start an asynchronous child agent run (on its own branch of the parent's repository by default) and return its handle.",
+      "Start an asynchronous child agent run and return its handle (including its branch). By default on a shared repo, the child works on its own branch (refs/heads/sub/<key>); inspect child files with read/list_files/grep_files({ at: branch }) or repo_diff({ from, to: branch }).",
     parameters: delegateParams,
     async execute(args, api) {
       return formatToolOutput(await runDelegation(false, args, api.callId));

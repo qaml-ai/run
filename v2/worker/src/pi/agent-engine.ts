@@ -200,6 +200,7 @@ export class PiAgentEngine {
   executeRun(params: Parameters<typeof runs.executeRun>[1]): Promise<{ record: RunRecord; parked: boolean }> { return runs.executeRun(engine(this), params); }
   deliverSignal<T>(taskId: number, token: import("@earendil-works/pi-durable").SignalToken<T>, key: string, value: T): Promise<import("@earendil-works/pi-durable").SignalResult> { return runs.deliverSignal<T>(engine(this), taskId, token, key, value); }
   deliverStandaloneSignal(signalName: string, key: string, value: unknown): "delivered" | "duplicate" { return steps.deliverStandaloneSignal(engine(this), signalName, key, value); }
+  promoteWaitingDelegateSlots(): Promise<void> { return extensions.promoteWaitingDelegateSlots(engine(this)); }
   supersedePendingInputRuns(actor?: string): Promise<string[]> { return runs.supersedePendingInputRuns(engine(this), actor); }
   respondToInput(inputRow: Parameters<typeof runs.respondToInput>[1], body?: Parameters<typeof runs.respondToInput>[2], trustedResponder = false): Promise<RunRecord> { return runs.respondToInput(engine(this), inputRow, body, trustedResponder); }
   abortRuns(body?: Parameters<typeof runs.abortRuns>[1]): ReturnType<typeof runs.abortRuns> { return runs.abortRuns(engine(this), body); }
@@ -258,7 +259,7 @@ export class PiAgentEngine {
   executeBashStep(command: string, opts?: Record<string, unknown>): ReturnType<typeof steps.executeBashStep> { return steps.executeBashStep(engine(this), command, opts); }
   executeSetupCommand(command: string, timeoutSeconds: number): ReturnType<typeof steps.executeSetupCommand> { return steps.executeSetupCommand(engine(this), command, timeoutSeconds); }
   executeCommitStep(message: string): Promise<{ ref: string; commit: string }> { return steps.executeCommitStep(engine(this), message); }
-  executeRegisteredTool(toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false): Promise<unknown> { return steps.executeRegisteredTool(engine(this), toolName, args, callId, insideActiveRun); }
+  executeRegisteredTool(toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false, signal?: AbortSignal): Promise<unknown> { return steps.executeRegisteredTool(engine(this), toolName, args, callId, insideActiveRun, signal); }
   consolidateDream(): ReturnType<typeof compaction.consolidateDream> { return compaction.consolidateDream(engine(this)); }
   memoryFileWritten(): boolean { return compaction.memoryFileWritten(engine(this)); }
 }

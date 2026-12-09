@@ -54,16 +54,19 @@ export function deliverStandaloneSignal(
   const mapKey = `${signalName}\0${key}`;
   let slot = t.standaloneSignals.get(mapKey);
   if (slot && slot.value !== undefined) return "duplicate";
+  if (slot && slot.waiters.size > 0) {
+    const waiters = [...slot.waiters];
+    slot.waiters.clear();
+    // All active waiters receive the value now; remove the entry so an in-isolate retry never reads a stale signal.
+    t.standaloneSignals.delete(mapKey);
+    for (const wake of waiters) wake(value);
+    return "delivered";
+  }
   if (!slot) {
     slot = { waiters: new Set() };
     t.standaloneSignals.set(mapKey, slot);
   }
   slot.value = value;
-  if (slot.waiters.size > 0) {
-    const waiters = [...slot.waiters];
-    slot.waiters.clear();
-    for (const wake of waiters) wake(value);
-  }
   if (t.standaloneSignals.size > MAX_STANDALONE_SIGNAL_BUFFER) {
     for (const [k, entry] of t.standaloneSignals) {
       if (entry.waiters.size === 0) {
@@ -79,12 +82,27 @@ function waitForStandaloneSignals(
   t: Engine,
   signals: ReadonlyArray<{ signal: string; key: string }>,
   timeoutMs: number,
-): Promise<{ mapKey: string; state: StandaloneSignalState }> {
+  abortSignal?: AbortSignal,
+): Promise<{ mapKey: string; state: StandaloneSignalState; aborted?: boolean }> {
+  if (abortSignal?.aborted) {
+    return Promise.resolve({
+      mapKey: `${signals[0]!.signal}\0${signals[0]!.key}`,
+      state: { kind: "expired" },
+      aborted: true,
+    });
+  }
   for (const s of signals) {
     const mapKey = `${s.signal}\0${s.key}`;
     const existing = t.standaloneSignals.get(mapKey);
     if (existing && existing.value !== undefined) {
-      return Promise.resolve({ mapKey, state: { kind: "value", value: existing.value } });
+      const value = existing.value;
+      // Consume buffered early delivery so a later retry with the same key never sees stale state.
+      if (existing.waiters.size === 0) {
+        t.standaloneSignals.delete(mapKey);
+      } else {
+        existing.value = undefined;
+      }
+      return Promise.resolve({ mapKey, state: { kind: "value", value } });
     }
   }
   const firstKey = `${signals[0]!.signal}\0${signals[0]!.key}`;
@@ -94,13 +112,18 @@ function waitForStandaloneSignals(
   return new Promise((resolve) => {
     const cleanups: Array<() => void> = [];
     let settled = false;
-    const finish = (mapKey: string, state: StandaloneSignalState) => {
+    const finish = (mapKey: string, state: StandaloneSignalState, aborted?: boolean) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (abortSignal && onAbort) abortSignal.removeEventListener("abort", onAbort);
       for (const cleanup of cleanups) cleanup();
-      resolve({ mapKey, state });
+      resolve({ mapKey, state, ...(aborted ? { aborted: true } : {}) });
     };
+    const onAbort = abortSignal
+      ? () => finish(firstKey, { kind: "expired" }, true)
+      : undefined;
+    if (abortSignal && onAbort) abortSignal.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => finish(firstKey, { kind: "expired" }), Math.min(timeoutMs, MAX_TIMER_MS));
     for (const s of signals) {
       const mapKey = `${s.signal}\0${s.key}`;
@@ -202,7 +225,7 @@ export async function executeCommitStep(t: Engine, message: string): Promise<{ r
   });
 }
 
-export async function executeRegisteredTool(t: Engine, toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false): Promise<unknown> {
+export async function executeRegisteredTool(t: Engine, toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false, abortSignal?: AbortSignal): Promise<unknown> {
   const cfg = t.host.getConfig();
   await ensureExtensionsInstalled(t, cfg);
   if ((cfg.mcpServers?.length ?? 0) > 0) {
@@ -273,7 +296,15 @@ export async function executeRegisteredTool(t: Engine, toolName: string, args: R
         throw new Error(`Tool '${toolName}' parked too many times`);
       }
       const until = typeof out.until === "number" && Number.isFinite(out.until) ? out.until : Date.now();
-      const waited = await waitForStandaloneSignals(t, out.signals!, Math.max(0, until - Date.now()));
+      const waited = await waitForStandaloneSignals(t, out.signals!, Math.max(0, until - Date.now()), abortSignal);
+      if (waited.aborted) {
+        checkpoint = out.checkpoint;
+        if (typeof entry.tool.cancel === "function") {
+          await entry.tool.cancel(args as never, fakeApi as never, BG).catch(() => undefined);
+        }
+        const reason = abortSignal?.reason;
+        throw reason instanceof Error ? reason : new Error(String(reason ?? `Tool '${toolName}' aborted`));
+      }
       signals.set(waited.mapKey, waited.state);
       checkpoint = out.checkpoint;
       wake = { reason: waited.state.kind === "value" ? "woken" : "expired" };

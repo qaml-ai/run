@@ -45,6 +45,10 @@ Other vendor material:
   multi-agent model drives the Responses API over a WebSocket (`/responses`). It is not counted here.
 - **Cookbooks** (`anthropics/claude-cookbooks` `managed_agents/`, `openai/openai-cookbook` `examples/agents_api/`)
   are Python notebooks against live accounts; the SDK calls they make are the methods counted above.
+- **Multi-agent workspace branch default:** native `/v2` agents give each delegated/spawned child its own lightweight
+  branch (`refs/heads/sub/<slug>`) by default so parallel children never collide on `409 ref_leased`. Claude Managed
+  Agents and OpenAI Agents facade sessions keep `delegate.defaultBranch: "shared"` by default so subagent writes
+  land on the session branch for `/mnt/session/outputs/` (CMA) and `/workspace/outputs/` (OpenAI) artifact publishing.
 
 ## Claude Managed Agents API
 

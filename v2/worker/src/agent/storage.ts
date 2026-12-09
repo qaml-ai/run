@@ -344,8 +344,10 @@ export function ensureSql(t: Agent): void {
   t.ctx.storage.sql.exec(RUN_REPORT_SCHEMA);
   t.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
   t.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
-  // Standalone workflow tool calls (`task_id = 0`) live in isolate memory; clear any rows left by a prior isolate.
+  // Standalone workflow tool calls (`task_id = 0`) live in isolate memory: clear rows left by a prior isolate
+  // and revert any pi-task slot promotions interrupted mid-delivery.
   t.ctx.storage.sql.exec(`DELETE FROM delegate_slots WHERE task_id = 0`);
+  t.ctx.storage.sql.exec(`UPDATE delegate_slots SET state = 'waiting' WHERE state = 'promoting'`);
 function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<readonly [name: string, definition: string]>): Set<string> {
   const existing = new Set(sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((c) => c.name));
   const added = new Set<string>();
@@ -417,6 +419,9 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
       if (hasQueued.length > 0) {
         t.ctx.waitUntil(t.drainRunQueue());
       }
+    }
+    if (t.ctx.storage.sql.exec(`SELECT 1 FROM delegate_slots WHERE state = 'waiting' LIMIT 1`).toArray().length > 0) {
+      t.ctx.waitUntil(t.ensurePiEngine().promoteWaitingDelegateSlots().catch(() => {}));
     }
   }
 }
