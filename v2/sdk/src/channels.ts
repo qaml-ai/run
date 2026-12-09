@@ -60,6 +60,16 @@ export interface ChannelCreateInput {
   [key: string]: unknown;
 }
 
+export interface ChannelSetupStatus {
+  manifestVersion?: number;
+  installedManifestVersion?: number;
+  requiredScopes?: string[];
+  grantedScopes?: string[];
+  missingScopes?: string[];
+  permissionsUnknown?: boolean;
+  manifestJson?: string;
+}
+
 export interface Channel {
   id: string;
   kind: string;
@@ -81,6 +91,7 @@ export interface Channel {
   hasSecret?: boolean;
   webhookUrl: string;
   installUrl?: string;
+  setup?: ChannelSetupStatus;
   pairUrl?: string | null;
   pairingCode?: string;
   pairingExpiresAt?: number;
@@ -160,7 +171,7 @@ export function createChannelsApi(transport: ChannelsTransport) {
       transport.requestJson("POST", "/v2/channels", { ...input, kind: input.kind ?? type ?? "http" }),
     list: async (): Promise<Channel[]> => (await transport.requestJson<{ channels: Channel[] }>("GET", "/v2/channels")).channels ?? [],
     get: (id: string): Promise<Channel & { summary?: Record<string, unknown> }> => transport.requestJson("GET", path(id)),
-    update: (id: string, patch: Partial<ChannelCreateInput> & { status?: "active" | "disabled" }): Promise<Channel> => transport.requestJson("PATCH", path(id), patch),
+    update: (id: string, patch: Partial<ChannelCreateInput> & { status?: "active" | "disabled"; check?: boolean }): Promise<Channel> => transport.requestJson("PATCH", path(id), patch),
     delete: (id: string): Promise<{ deleted: boolean; disconnected?: boolean; disconnectError?: string }> => transport.requestJson("DELETE", path(id)),
     /** A fresh single-use pairing code and link (24 hours): the first sender to use it becomes the owner. */
     pair: (id: string): Promise<{ code: string; expiresAt: number; pairUrl: string | null }> => transport.requestJson("POST", path(id, "/pair")),

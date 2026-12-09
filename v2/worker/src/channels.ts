@@ -8,7 +8,7 @@ import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings, type Env 
 import { adapterAgentKey, ensureChannelAgent } from "./channels/agents.ts";
 import { getChannelStub } from "./channels/stub.ts";
 import { buildAdapterCtx } from "./channels/ctx.ts";
-import { isSendError, type AccessMode, type ChannelScope, type RawRequest } from "./channels/contract.ts";
+import { isSendError, type AccessMode, type ChannelScope, type ChannelSetupStatus, type RawRequest } from "./channels/contract.ts";
 import { getAdapter, isAdapterId, type AdapterId } from "./channels/registry.ts";
 import { processHttpInbound } from "./channels/http-inbound.ts";
 import { sharedBeyondOwner } from "./channels/channel-do-pure.ts";
@@ -50,11 +50,14 @@ export interface ChannelCreateBody {
   settings?: Record<string, unknown>;
   /** #1388: an existing agent (id or key) to answer as, instead of `definition`. `null` on PATCH goes back. */
   agent?: string | null;
+  /** Re-verify credentials and refresh adapter metadata without modifying channel settings (PATCH only). */
+  check?: boolean;
 }
 
 export interface ChannelResponse extends ChannelView {
   webhookUrl: string;
   installUrl?: string;
+  setup?: ChannelSetupStatus;
   pairUrl?: string | null;
   pairingCode?: string;
   pairingExpiresAt?: number;
@@ -319,11 +322,11 @@ function webhookSecret(): string {
 async function connectAdapter(
   env: Env,
   adapter: AdapterId,
-  input: { channelId: string; credentials: Record<string, string>; settings: Record<string, unknown>; webhookUrl: string; secret: string },
+  input: { channelId: string; credentials: Record<string, string>; settings: Record<string, unknown>; account?: Record<string, string>; webhookUrl: string; secret: string },
 ): Promise<Record<string, string>> {
   const impl = getAdapter(adapter);
   const ctx = buildAdapterCtx(env, impl, {
-    channelId: input.channelId, credentials: input.credentials, settings: input.settings, account: {},
+    channelId: input.channelId, credentials: input.credentials, settings: input.settings, account: input.account ?? {},
     log: (event, fields) => console.log(JSON.stringify({ type: "channel_connect", channel: input.channelId, event, ...fields })),
   });
   try {
@@ -335,6 +338,11 @@ async function connectAdapter(
     }
     throw error;
   }
+}
+
+function adapterAppName(view: ChannelView): string {
+  if (view.name === `${view.kind}-${view.id}` && view.definition) return view.definition;
+  return view.name;
 }
 
 async function finishResponse(
@@ -351,7 +359,16 @@ async function finishResponse(
     return response;
   }
   const impl = getAdapter(view.adapter);
-  if (impl.installLink) response.installUrl = impl.installLink(webhookUrl, view.name);
+  const appName = adapterAppName(view);
+  if (impl.installLink) response.installUrl = impl.installLink(webhookUrl, appName);
+  if (impl.setupStatus) {
+    response.setup = impl.setupStatus({
+      webhookUrl,
+      channelName: appName,
+      account: view.account ?? {},
+      status: view.status ?? "active",
+    });
+  }
   if (view.adapter === "email" && typeof view.settings?.address === "string") response.address = view.settings.address;
   if (options.pair && view.adapter !== "http" && view.status === "active" && !view.access?.owner) {
     const pairing = await getChannelStub(env, view.id).newPairingCode();
@@ -502,6 +519,9 @@ export async function createChannelRecord(
   if (input.id !== undefined && (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id))) {
     throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
   }
+  if (input.check !== undefined) {
+    throw new ApiError(400, "invalid_request", "check is only supported on PATCH /v2/channels/:id");
+  }
   // Before any route or webhook is registered: a refused config leaves nothing behind.
   refuseGitHubRepos(input.agentConfig, "a channel's agentConfig");
   const resolved = resolveKind(input);
@@ -593,6 +613,7 @@ export async function updateChannelRecord(
   if (!runtime) throw new ApiError(404, "not_found", "Channel not found");
   const origin = channelPublicOrigin(env, request);
   if (input.kind !== undefined && input.kind !== runtime.kind) throw new ApiError(400, "invalid_request", "A channel's kind can't change");
+  if (input.check !== undefined && typeof input.check !== "boolean") throw new ApiError(400, "invalid_request", "check must be a boolean");
   const agentChange = await checkChannelAgentChange(env, tenantId, runtime, input);
   for (const field of ["id", "outboundUrl", "secret", "webhookSettings"] as const) {
     if (field === "secret" && runtime.kind === "http") continue;
@@ -608,7 +629,7 @@ export async function updateChannelRecord(
     }
   }
   refuseGitHubRepos(input.agentConfig, "a channel's agentConfig");
-  const save = async (adapterRecord?: ChannelAdapterRecord) => {
+  const save = async (adapterRecord?: ChannelAdapterRecord, options: { silent?: boolean } = {}) => {
     const channel = adapterRecord || env.CHANNEL_DO ? getChannelStub(env, channelId) : undefined;
     if (secret !== undefined) {
       const sealed = await sealSecret(secret, vaultKeys(env));
@@ -622,11 +643,11 @@ export async function updateChannelRecord(
       ...(adapterRecord ? { adapterRecord } : {}),
     });
     if (!updated) throw new ApiError(404, "not_found", "Channel not found");
-    await channel?.configure(updated.runtime, { clearOwner: input.access?.owner === null });
+    await channel?.configure(updated.runtime, { clearOwner: input.access?.owner === null, ...(options.silent ? { silent: true } : {}) });
     return updated.view;
   };
   if (!runtime.adapter) {
-    for (const field of ["credentials", "scope", "keyTemplate", "access", "limits", "settings", "status"] as const) {
+    for (const field of ["credentials", "scope", "keyTemplate", "access", "limits", "settings", "status", "check"] as const) {
       if (input[field] !== undefined) throw new ApiError(400, "invalid_request", `${field} is for adapter channels; this is a legacy ${runtime.kind} channel`);
     }
     return finishResponse(env, await save(), origin, {});
@@ -647,7 +668,23 @@ export async function updateChannelRecord(
   let sealedCredentials = runtime.sealedCredentials;
   let masked = view.credentials ?? {};
   const credentials = credentialInput(adapter, input.credentials, false);
-  const reconnect = credentials !== null || (input.status === "active" && runtime.status !== "active");
+  if (input.check === true && runtime.status !== "active" && input.status !== "active" && credentials === null) {
+    throw new ApiError(409, "channel_not_active", `The channel is ${runtime.status}`);
+  }
+  const checkOnly = input.check === true
+    && input.name === undefined
+    && input.definition === undefined
+    && input.agentConfig === undefined
+    && input.agent === undefined
+    && input.credentials === undefined
+    && input.scope === undefined
+    && input.keyTemplate === undefined
+    && input.access === undefined
+    && input.limits === undefined
+    && input.settings === undefined
+    && input.status === undefined
+    && input.secret === undefined;
+  const reconnect = credentials !== null || (input.status === "active" && runtime.status !== "active") || input.check === true;
   if (input.status !== undefined && input.status !== "active" && input.status !== "disabled") {
     throw new ApiError(400, "invalid_request", 'status is "active" or "disabled"');
   }
@@ -664,9 +701,14 @@ export async function updateChannelRecord(
       throw new ApiError(400, "invalid_request", "Send credentials to activate this channel");
     }
     const secret = runtime.sealedWebhookSecret ? await openSecret(runtime.sealedWebhookSecret, vaultKeys(env)) : webhookSecret();
-    account = await connectAdapter(env, adapter, { channelId, credentials: current ?? {}, settings, webhookUrl: channelWebhookUrl(origin, channelId), secret });
-    status = "active";
-    statusReason = undefined;
+    account = await connectAdapter(env, adapter, {
+      channelId, credentials: current ?? {}, settings, account: credentials ? {} : runtime.account,
+      webhookUrl: channelWebhookUrl(origin, channelId), secret,
+    });
+    if (credentials !== null || input.status === "active") {
+      status = "active";
+      statusReason = undefined;
+    }
     if (credentials) {
       sealedCredentials = await sealSecret(JSON.stringify(credentials), vaultKeys(env));
       masked = maskCredentials(credentials);
@@ -681,7 +723,7 @@ export async function updateChannelRecord(
     adapter, scope, ...(keyTemplate ? { keyTemplate } : {}), access, limits, settings, account, status,
     ...(statusReason ? { statusReason } : {}),
     sealedCredentials, sealedWebhookSecret: runtime.sealedWebhookSecret, maskedCredentials: masked,
-  });
+  }, { silent: checkOnly });
   // A channel activated just now (Slack credentials pasted) gets its pairing link.
   return finishResponse(env, updated, origin, { pair: runtime.status !== "active" && status === "active" && access.mode !== "anyone" });
 }

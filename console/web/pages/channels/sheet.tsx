@@ -22,8 +22,8 @@ import {
   CREDENTIAL_LABEL, howItWorks, CopyField, DoneLine, useTabVisible, readFlag, writeFlag, readNumber, writeNumber, copyLinkItem,
 } from "./shared";
 import { type HeldCode, heldCode, ownerWords, whoPairs, PairingPanel } from "./pairing";
-import { SlackChecklist } from "./slack";
-import { ReconnectDialog } from "./dialogs";
+import { SlackChecklist, SlackConnectionActions, slackRefusalText, SlackReinstallBanner } from "./slack";
+import { ReconnectDialog, type ReconnectReason } from "./dialogs";
 import { HttpSteps, SlackWebhookSteps, CantDoYet } from "./how-to";
 import { TestPanel, type EventsResponse, eventsPath, ActivityList } from "./activity";
 
@@ -69,8 +69,8 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [reconnecting, setReconnecting] = useState(false);
-  // Slack's requests fail the signing-secret check: the same dialog, to paste the app's keys again.
-  const [fixingKeys, setFixingKeys] = useState(false);
+  // Slack's requests fail the signing-secret check, token check, or reinstall: the dialog to paste the app's keys again.
+  const [fixingKeys, setFixingKeys] = useState<ReconnectReason>();
   // Opened from the list's "Reconnect": the dialog opens once the sheet has focus, so closing it returns there (not to
   // the list behind the sheet).
   useEffect(() => {
@@ -176,6 +176,45 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
   // Slack's checklist ticks from the event log (re-read every 5 seconds while it shows) until people reach the app: a
   // message from a Slack channel, or any conversation besides the owner's pairing DM. Once seen, it's remembered here.
   const slackApp = channel.adapter === "slack" && !legacy && !disconnected(channel) && channel.status !== "disabled";
+  const activeSlack = channel.adapter === "slack" && !legacy && channel.status === "active";
+  const missingSlackScopes = activeSlack ? (channel.setup?.missingScopes ?? []) : [];
+  const autoCheckedId = useRef<string | undefined>(undefined);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const [autoCheckError, setAutoCheckError] = useState<string>();
+  const [autoCheckBusy, setAutoCheckBusy] = useState(false);
+  useEffect(() => {
+    if (!activeSlack || !channel.setup?.permissionsUnknown || autoCheckedId.current === channel.id) return;
+    autoCheckedId.current = channel.id;
+    let cancelled = false;
+    let settled = false;
+    setAutoCheckBusy(true);
+    setAutoCheckError(undefined);
+    api<Channel>(channelPath(channel.id), { method: "PATCH", body: { check: true } }).then(
+      updated => {
+        settled = true;
+        if (cancelled) return;
+        setAutoCheckBusy(false);
+        changed(updated);
+      },
+      caught => {
+        settled = true;
+        if (cancelled) return;
+        setAutoCheckBusy(false);
+        setAutoCheckError(slackRefusalText(caught).message);
+      },
+    );
+    return () => {
+      cancelled = true;
+      if (!settled && autoCheckedId.current === channel.id) {
+        autoCheckedId.current = undefined;
+        setAutoCheckBusy(false);
+      }
+    };
+  }, [activeSlack, channel.id, channel.setup?.permissionsUnknown]);
   const doneKey = `camelrun:slack-setup-done:${listed.id}`;
   const [slackDone, setSlackDone] = useState(() => readFlag(doneKey));
   const reached = !!summary && summary.conversations > (ownerNeeded(channel) && paired ? 1 : 0);
@@ -244,6 +283,8 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
 
   /** It changed here (Slack connected, reconnected): show the new channel, keep a code it came with, read it again. */
   function changed(updated: Channel) {
+    autoCheckedId.current = updated.id;
+    setAutoCheckError(undefined);
     setLocal(updated);
     const code = heldCode(updated);
     if (code) onPairing(code);
@@ -499,6 +540,12 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
           <dd className="min-w-0 truncate">{channel.account.team}</dd>
         </>
       )}
+      {channel.adapter === "slack" && channel.account?.username && (
+        <>
+          <dt className="text-muted-foreground">Bot user</dt>
+          <dd className="min-w-0 truncate font-mono text-xs/5">@{channel.account.username}</dd>
+        </>
+      )}
       {channel.adapter === "email" && address && (
         <>
           <dt className="text-muted-foreground">Replies come from</dt>
@@ -568,6 +615,56 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         <ErrorAlert error={showSlackChecklist ? slackEvents.error : undefined} title="Slack's progress didn't load" className="mb-0" />
         {alert}
         {just}
+        {autoCheckError && (
+          <Alert variant="destructive">
+            <AlertTriangle />
+            <AlertTitle>Slack connection check failed</AlertTitle>
+            <AlertDescription>{autoCheckError}</AlertDescription>
+            <AlertAction>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={autoCheckBusy}
+                onClick={() => {
+                  setAutoCheckBusy(true);
+                  setAutoCheckError(undefined);
+                  api<Channel>(channelPath(channel.id), { method: "PATCH", body: { check: true } }).then(
+                    updated => {
+                      if (!mountedRef.current) return;
+                      setAutoCheckBusy(false);
+                      changed(updated);
+                    },
+                    caught => {
+                      if (!mountedRef.current) return;
+                      setAutoCheckBusy(false);
+                      setAutoCheckError(slackRefusalText(caught).message);
+                    },
+                  );
+                }}
+              >
+                {autoCheckBusy && <Loader2 data-icon="inline-start" className="animate-spin" />}Check connection
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setFixingKeys("token")}>Paste the keys again</Button>
+            </AlertAction>
+          </Alert>
+        )}
+        {missingSlackScopes.length > 0 && (
+          <SlackReinstallBanner
+            channel={channel}
+            missingScopes={missingSlackScopes}
+            onChecked={updated => {
+              if ((updated.setup?.missingScopes?.length ?? 0) === 0) {
+                setJustDone(
+                  updated.setup?.permissionsUnknown
+                    ? "Connection verified."
+                    : "Connection verified. All Slack permissions are granted.",
+                );
+              }
+              changed(updated);
+            }}
+            onFixKeys={() => setFixingKeys("reinstall")}
+          />
+        )}
         {created?.copied && (
           <p className="text-muted-foreground text-[13px]/5 text-pretty">
             The agent's setup is saved as the definition <RefLink to={`definitions?edit=${encodeURIComponent(created.copied.slug)}`}>{created.copied.slug}</RefLink>; edit it to change how this channel answers.
@@ -589,7 +686,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
             onConnected={changed}
             pair={pairStep}
             rejecting={rejectingSignature}
-            onFixKeys={() => setFixingKeys(true)}
+            onFixKeys={reason => setFixingKeys(reason ?? "signature")}
           />
         )}
         {reach}
@@ -607,6 +704,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         </div>
         <Disclosure title="Details" open={detailsChoice ?? detailsOpen.current.open} onOpenChange={setDetailsChoice} reveal>
           {details}
+          {activeSlack && <SlackConnectionActions channel={channel} onChecked={changed} />}
           {pairingInDetails && (
             <div className="grid gap-3 empty:hidden">
               {(live || repairing) && <p className="text-muted-foreground text-[13px]/5 text-pretty">{whoPairs(channel, repairing)}</p>}
@@ -625,11 +723,20 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
       {fixingKeys && (
         <ReconnectDialog
           channel={channel}
-          reason="signature"
-          onClose={() => setFixingKeys(false)}
+          reason={fixingKeys}
+          onClose={() => setFixingKeys(undefined)}
           onReconnected={updated => {
-            setFixingKeys(false);
-            setJustDone("Keys saved. Slack's next message is checked with the new signing secret.");
+            const reason = fixingKeys;
+            setFixingKeys(undefined);
+            setJustDone(
+              reason === "signature"
+                ? "Keys saved. Slack's next message is checked with the new signing secret."
+                : reason === "reinstall"
+                  ? (!updated.setup?.missingScopes?.length && !updated.setup?.permissionsUnknown
+                    ? "Keys saved. All Slack permissions are granted."
+                    : "Keys saved.")
+                  : "Keys saved. Connection verified.",
+            );
             changed(updated);
             focusDone();
           }}

@@ -70,14 +70,16 @@ How it behaves:
 - Files people share are downloaded with the bot token, only from `files.slack.com`.
 - Uninstalling the app, or a revoked token, disables the channel (`status: "disabled"`, `statusReason` says why).
 
-The scopes: `app_mentions:read`, `chat:write`, `im:history`, `im:read`, `im:write`, `channels:history`,
-`groups:history`, `files:read`, `files:write`, `assistant:write`, `users:read`, `channels:read`, `groups:read`. The
-events: `app_mention`, `message.im`, `message.channels`, `message.groups`, `app_uninstalled`, `tokens_revoked`. A
-published camelRun Slack app (one-click install across workspaces) comes later.
+The scopes: `app_mentions:read`, `chat:write`, `im:history`, `im:read`, `im:write`, `mpim:history`, `mpim:read`,
+`channels:history`, `channels:read`, `groups:history`, `groups:read`, `files:read`, `files:write`, `reactions:write`,
+`assistant:write`, `users:read`. The events: `app_mention`, `message.im`, `message.mpim`, `message.channels`,
+`message.groups`, `app_uninstalled`, `tokens_revoked`.
 
-`users:read`, `channels:read` and `groups:read` let the event log name who wrote and in which channel (Slack's events
-carry only ids). An app made from a manifest link before `channels:read` and `groups:read` were added keeps working,
-but its log names no channels: add the two scopes under **OAuth & Permissions** and reinstall the app.
+`users:read`, `channels:read`, `groups:read` and `mpim:read` let the event log name who wrote and in which channel
+(Slack's events carry only ids). Apps created from an earlier manifest keep working—new optional features degrade
+gracefully until you reinstall. The console shows a reinstall banner with the updated manifest JSON when any scopes
+are missing, and `PATCH /v2/channels/:id` with `{"check":true}` re-verifies the bot token and granted scopes via
+`auth.test`.
 
 ## Email
 
