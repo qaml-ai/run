@@ -1461,6 +1461,16 @@ def read_reward(repo_id: str) -> dict:
     return {"reward": None, "raw": None, "from": None}
 
 
+def read_failed_checks(repo_id: str, limit: int = 20) -> list[dict]:
+    """Diagnostics only (not the reward): the failed tests a verifier reported in /logs/verifier/ctrf.json."""
+    try:
+        txt = call("GET", f"/v2/repos/{repo_id}/files?path=logs/verifier/ctrf.json").get("content") or ""
+        tests = json.loads(txt)["results"]["tests"]
+    except (ApiError, ValueError, KeyError, TypeError):
+        return []
+    return [{"name": t.get("name"), "message": str(t.get("message") or "")[:600]} for t in tests if t.get("status") != "passed"][:limit]
+
+
 # --- apt Recommends -----------------------------------------------------------------------------------------------
 
 RECOMMENDS_CACHE = Path(os.environ.get("NATIVE_CACHE", Path.home() / ".cache/camelrun-native")) / "apt-recommends.json"

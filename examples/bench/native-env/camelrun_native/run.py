@@ -193,6 +193,8 @@ def main() -> int:
             result["verifier"] = {"status": vr.get("status"), "exit": vr.get("exitCode"), "durationMs": vr.get("durationMs"), "error": vr.get("error"),
                                   "tail": ((vr.get("stdout") or "") + (vr.get("stderr") or ""))[-1800:]}
         result["verifier"]["reward"] = bridge.read_reward(repo_id)
+        if result["verifier"]["reward"].get("reward") != 1.0:
+            result["verifier"]["failed_checks"] = bridge.read_failed_checks(repo_id)
         # like Harbor, still graded after an agent timeout; `wall_timeout: true` stays as a separate flag
         result["outcome"] = "pass" if result["verifier"]["reward"].get("reward") == 1.0 else "fail"
         result["timing_s"] = {"translate": plan.translate_s, "env_build": round(t_env - t0, 1), "bootstrap": round(t_boot - t_env, 1), "total": round(time.time() - t0, 1)}

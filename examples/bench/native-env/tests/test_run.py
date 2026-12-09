@@ -140,6 +140,15 @@ class TestVerifierScriptFixes(unittest.TestCase):
         self.assertIn("/opt/camelrun/env/npm/bin/$_n", script)
 
 
+class TestFailedChecks(unittest.TestCase):
+    def test_failed_checks_from_ctrf(self):
+        doc = {"results": {"tests": [{"name": "a", "status": "passed"}, {"name": "b", "status": "failed", "message": "AssertionError: x"}]}}
+        with mock.patch.object(B, "call", return_value={"content": json.dumps(doc)}):
+            self.assertEqual(B.read_failed_checks("r"), [{"name": "b", "message": "AssertionError: x"}])
+        with mock.patch.object(B, "call", side_effect=B.ApiError(404, "nf")):
+            self.assertEqual(B.read_failed_checks("r"), [])
+
+
 class TestAlwaysRoot(unittest.TestCase):
     """Every sandbox VM is root of its user namespace: no `workspace.rootUsers`, no `unshare -Ur` in the verifier."""
 
