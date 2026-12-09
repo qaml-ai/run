@@ -34,3 +34,17 @@ export function egressBindingsFor(s: { prefix: "cma" | "oai" }, bound: Map<strin
 export function envBindingFingerprint(bound: Map<string, CredentialRecord>): Record<string, string> {
   return Object.fromEntries([...bound].map(([name, c]) => [name, c.id]).sort(([a], [b]) => a.localeCompare(b)));
 }
+
+/**
+ * `bindings` with this agent's own placeholders: one it already has for the same variable, source, record and kind is
+ * kept (its VM is reused), any other gets a new one.
+ */
+export function rebindPlaceholders(bindings: EgressSecretBinding[], own: readonly EgressSecretBinding[] | undefined): EgressSecretBinding[] {
+  const id = (b: EgressSecretBinding) => `${b.name}\n${b.facade}\n${b.credentialId}\n${b.kind ?? ""}\n${JSON.stringify(b.git ?? null)}`;
+  const mine = new Map((own ?? []).map((b) => [id(b), b.placeholder]));
+  return bindings.map((b) => {
+    const kept = mine.get(id(b));
+    // Never the other agent's placeholder (a child from before this rule stored its parent's: it gets a new one).
+    return { ...b, placeholder: kept && kept !== b.placeholder ? kept : newEgressPlaceholder() };
+  });
+}

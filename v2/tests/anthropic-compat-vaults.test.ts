@@ -60,6 +60,7 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
   const mcpRequests: Array<{ path: string; method: string; authorization: string | null; team: string | null }> = [];
   let client: Anthropic;
   let tenantKey: string;
+  let tenantId: string;
   let otherClient: Anthropic;
   const logs: string[] = [];
   const realStdout = process.stdout.write.bind(process.stdout);
@@ -132,6 +133,7 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
     const a = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "vaults-a", initialCreditsUsd: 5 });
     const b = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "vaults-b", initialCreditsUsd: 5 });
     tenantKey = a.apiKey;
+    tenantId = a.tenantId;
     client = new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: a.apiKey, maxRetries: 0 });
     otherClient = new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: b.apiKey, maxRetries: 0 });
   });
@@ -520,8 +522,11 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
   it("gives a session's sandbox placeholders, never secrets, and follows the vault at the next turn", async () => {
     type Native = { egressSecrets?: Array<{ name: string; placeholder: string; facade: string; credentialId: string }> };
     const native = async (sessionId: string): Promise<{ body: Native; text: string }> => {
-      const text = await (await fetch(`${workerUrl}/v2/agents/cma_${sessionId}`, { headers: { authorization: `Bearer ${tenantKey}` } })).text();
-      return { body: JSON.parse(text) as Native, text };
+      // Bindings (placeholders) are stripped from every tenant read; the operator's admin read shows them.
+      const tenantView = await (await fetch(`${workerUrl}/v2/agents/cma_${sessionId}`, { headers: { authorization: `Bearer ${tenantKey}` } })).text();
+      assert.ok(!tenantView.includes("camelrun_ph_"), "no placeholder in a tenant read");
+      const text = await (await fetch(`${workerUrl}/v2/agents/cma_${sessionId}`, { headers: { "x-admin-key": ADMIN_SECRET, "x-tenant-id": tenantId } })).text();
+      return { body: JSON.parse(text) as Native, text: `${tenantView}\n${text}` };
     };
     const v = await client.beta.vaults.create({ display_name: "sandbox env" });
     const first = await client.beta.vaults.create({ display_name: "first" });

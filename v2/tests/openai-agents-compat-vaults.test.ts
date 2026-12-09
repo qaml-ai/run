@@ -143,6 +143,7 @@ test("OpenAI Agents API vaults with the official SDK", { timeout: 600_000 }, asy
   t.after(() => mf.dispose());
   await mf.ready;
   const base = `http://127.0.0.1:${port}`;
+  const tenantIds = new Map<string, string>();
   const tenant = async (name: string) => {
     const res = await fetch(`${base}/v2/tenants`, {
       method: "POST",
@@ -150,7 +151,9 @@ test("OpenAI Agents API vaults with the official SDK", { timeout: 600_000 }, asy
       body: JSON.stringify({ name, initialCreditsUsd: 5 }),
     });
     assert.equal(res.status, 201, await res.clone().text());
-    return ((await res.json()) as { apiKey: string }).apiKey;
+    const created = (await res.json()) as { apiKey: string; tenantId: string };
+    tenantIds.set(created.apiKey, created.tenantId);
+    return created.apiKey;
   };
   const keyA = await tenant("vaults-a");
   const keyB = await tenant("vaults-b");
@@ -416,8 +419,11 @@ test("OpenAI Agents API vaults with the official SDK", { timeout: 600_000 }, asy
   await t.test("a session's sandbox gets placeholders, never secrets, under OpenAI's session rules", async () => {
     type Native = { egressSecrets?: Array<{ name: string; placeholder: string; facade: string; credentialId: string }> };
     const native = async (sessionId: string) => {
-      const text = await (await fetch(`${base}/v2/agents/oai_${sessionId}`, { headers: { authorization: `Bearer ${keyA}` } })).text();
-      return { body: JSON.parse(text) as Native, text };
+      // Bindings (placeholders) are stripped from every tenant read; the operator's admin read shows them.
+      const tenantView = await (await fetch(`${base}/v2/agents/oai_${sessionId}`, { headers: { authorization: `Bearer ${keyA}` } })).text();
+      assert.ok(!tenantView.includes("camelrun_ph_"), "no placeholder in a tenant read");
+      const text = await (await fetch(`${base}/v2/agents/oai_${sessionId}`, { headers: { "x-admin-key": adminSecret, "x-tenant-id": tenantIds.get(keyA)! } })).text();
+      return { body: JSON.parse(text) as Native, text: `${tenantView}\n${text}` };
     };
     const v = await agents.vaults.create({ name: "sandbox env" });
     const gh = await agents.vaults.credentials.create(v.id, {

@@ -1,0 +1,440 @@
+/**
+ * Proxied credentials, the shared core (credentials/, lib/egress-secrets.ts, lib/egress-mask.ts,
+ * lib/public-suffix.ts): host rules, native bindings and their VM key, the git helper's environment, the gateway's
+ * substitution rules (host first, query per parameter, Basic opt-in, never to IPs or other ports, the pre-scan),
+ * response masking, attachments and their merge, placeholders of children and forks, and that facade records sealed
+ * before the core existed still open (fixtures).
+ */
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, it } from "node:test";
+import { gzipSync } from "node:zlib";
+import { rebindPlaceholders } from "../worker/src/credentials/bindings.ts";
+import {
+  childEgressSecrets,
+  credentialHostReachable,
+  normalizeCredentialAttachments,
+  parseAllowedHosts,
+  parseCredentialPut,
+  renderCredential,
+  resolveNativeBindings,
+  type NativeCredentialRecord,
+} from "../worker/src/credentials/native.ts";
+import { resolveEgressCredentials } from "../worker/src/credentials/resolver.ts";
+import { openCredentialValue, sealCredentialValue } from "../worker/src/credentials/store.ts";
+import { bindingsFor } from "../worker/src/credentials/bindings.ts";
+import { EGRESS_MASK_MARKER, maskChunks, maskEgressResponse, secretMaskForms } from "../worker/src/lib/egress-mask.ts";
+import {
+  egressSecretsKey,
+  egressSecretsShellEnv,
+  gitHelperShellEnv,
+  nativeEnvNameProblem,
+  newEgressPlaceholder,
+  normalizeEgressSecrets,
+  secretNameProblem,
+  substituteEgressRequest,
+  unsubstitutableReason,
+  type EgressCredentialState,
+  type EgressSecretBinding,
+} from "../worker/src/lib/egress-secrets.ts";
+import { credentialHostRuleProblem } from "../worker/src/lib/public-suffix.ts";
+import { validEnvName } from "../worker/src/lib/sandbox-env.ts";
+import { redactAgentConfigFields } from "../worker/src/lib/redact.ts";
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const SECRET = "sk_live_REAL-value_9f3a&x=1#frag+%2F";
+const CRD = "crd_AAAAAAAAAAAAAAAAAAAAAAAA";
+
+function nb(name: string, over: Partial<EgressSecretBinding> = {}): EgressSecretBinding {
+  return { name, placeholder: newEgressPlaceholder(), facade: "v2", credentialId: CRD, key: "stripe", ...over };
+}
+
+function ok(secret: string, opts: { hosts?: string[]; header?: boolean; body?: boolean; query?: boolean; basic?: boolean } = {}): EgressCredentialState {
+  return {
+    ok: true,
+    networking: { type: "limited", allowed_hosts: opts.hosts ?? ["api.example.com"] },
+    injection: { header: opts.header ?? true, body: opts.body ?? false, query: opts.query ?? false, basic: opts.basic ?? false },
+    open: async () => secret,
+  };
+}
+
+function resolver(states: Record<string, EgressCredentialState>) {
+  const calls: string[][] = [];
+  const fn = async (bs: EgressSecretBinding[]) => {
+    calls.push(bs.map((b) => b.name));
+    const out = new Map<string, EgressCredentialState>();
+    for (const b of bs) if (states[b.name]) out.set(b.placeholder, states[b.name]!);
+    return out;
+  };
+  return Object.assign(fn, { calls });
+}
+
+async function sent(r: Awaited<ReturnType<typeof substituteEgressRequest>>): Promise<{ url: string; headers: Headers; body: string; masks: string[] }> {
+  assert.ok(!(r instanceof Response), "the request is sent");
+  return { url: r.request.url, headers: r.request.headers, body: r.request.body ? dec.decode(new Uint8Array(await r.request.arrayBuffer())) : "", masks: r.masks };
+}
+
+describe("host rules: public suffixes, internal names, IPs and ports", () => {
+  it("refuses wildcards over public and private suffixes, and internal names", () => {
+    for (const bad of ["*.com", "*.co.uk", "*.com.au", "*.workers.dev", "*.github.io", "*.githubusercontent.com", "*.amazonaws.com", "*.s3.amazonaws.com", "*.eu-west-1.amazonaws.com", "*.vercel.app", "*.herokuapp.com", "*.ngrok-free.app", "localhost", "metadata.google.internal", "*.internal", "db.local", "x.test", "co.uk", "com"]) {
+      assert.notEqual(credentialHostRuleProblem(bad), null, bad);
+    }
+    // Exact hosts on a platform's suffix are one destination each (as v1): httpbin.org, herokuapp.com, workers.dev.
+    for (const good of ["api.stripe.com", "*.example.com", "myapp.workers.dev", "*.myapp.workers.dev", "api.github.com", "*.bbc.co.uk", "example.co.uk", "httpbin.org", "herokuapp.com", "workers.dev"]) {
+      assert.equal(credentialHostRuleProblem(good), null, good);
+    }
+  });
+
+  it("parses allowedHosts: 1 to 100 names, no IP, port, scheme or path", () => {
+    assert.deepEqual(parseAllowedHosts(["API.Stripe.com", "*.example.com", "api.stripe.com"]), ["*.example.com", "api.stripe.com"]);
+    for (const bad of [[], ["10.0.0.1"], ["api.example.com:8443"], ["https://api.example.com"], ["api.example.com/v1"], ["*.com"], ["[::1]"], Array.from({ length: 101 }, (_, i) => `h${i}.example.com`)]) {
+      assert.throws(() => parseAllowedHosts(bad), /allowedHosts/, JSON.stringify(bad).slice(0, 60));
+    }
+  });
+
+  it("validates a credential PUT: min 8 characters, known fields, inject values, native names", () => {
+    assert.throws(() => parseCredentialPut({ value: "short" }), /8 to 8192/);
+    assert.throws(() => parseCredentialPut({ value: "x".repeat(8193) }), /8 to 8192/);
+    assert.throws(() => parseCredentialPut({ value: "abcdefgh\n" }), /line breaks/);
+    assert.throws(() => parseCredentialPut({ secret: "abcdefgh" }), /not a credential field/);
+    assert.throws(() => parseCredentialPut({ inject: ["cookie"] }), /inject/);
+    assert.throws(() => parseCredentialPut({ envName: "GIT_CONFIG_COUNT" }), /reserved/);
+    assert.deepEqual(parseCredentialPut({ value: "abcdefgh", inject: ["query", "basic"] }).inject, { header: false, query: true, body: false, basic: true });
+  });
+
+  it("reserves git and facade prefixes for native names only, and GIT_CONFIG_* in sandbox.env", () => {
+    for (const bad of ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_ASKPASS", "SSH_AUTH_SOCK", "CMA_X", "PATH"]) assert.notEqual(nativeEnvNameProblem(bad), null, bad);
+    // A facade's existing secret_name keeps working.
+    assert.equal(secretNameProblem("CMA_X"), null);
+    assert.equal(validEnvName("GIT_CONFIG_COUNT"), false);
+    assert.equal(validEnvName("GIT_CONFIG_VALUE_0"), false);
+    assert.equal(validEnvName("MY_VAR"), true);
+  });
+});
+
+describe("native bindings: validation, VM key, git helper environment", () => {
+  it("accepts v2 bindings with an immutable id and key, refuses malformed ones and old-code shapes", () => {
+    const b = nb("STRIPE_KEY");
+    assert.deepEqual(normalizeEgressSecrets([b]), [b]);
+    assert.throws(() => normalizeEgressSecrets([{ ...b, credentialId: "stripe" }]), /native credentialId/);
+    assert.throws(() => normalizeEgressSecrets([{ ...b, key: undefined }]), /native key/);
+    assert.throws(() => normalizeEgressSecrets([{ ...b, name: "GIT_CONFIG_COUNT" }]), /reserved/);
+    assert.throws(() => normalizeEgressSecrets([{ ...b, facade: "cma", key: undefined, git: { username: "x", hosts: ["a.example.com"] } }]), /native/);
+    assert.throws(() => normalizeEgressSecrets([{ ...b, git: { username: "x'; rm -rf /", hosts: ["a.example.com"] } }]), /git username/);
+    assert.throws(() => normalizeEgressSecrets([{ ...b, git: { username: "x", hosts: Array.from({ length: 17 }, (_, i) => `h${i}.example.com`) } }]), /git hosts/);
+  });
+
+  it("keeps facade VM keys exactly as before and marks native ones (id and git helper included)", () => {
+    const ph = newEgressPlaceholder();
+    assert.equal(egressSecretsKey([{ name: "A", placeholder: ph, facade: "cma", credentialId: "vcrd_1" }]), `secrets:A=${ph}`);
+    const n = nb("A", { placeholder: ph });
+    assert.equal(egressSecretsKey([n]), `secrets:v2:A=${ph}@${CRD}`);
+    const withGit = { ...n, git: { username: "oauth2", hosts: ["gitlab.example.com"] } };
+    assert.notEqual(egressSecretsKey([withGit]), egressSecretsKey([n]));
+    assert.notEqual(egressSecretsKey([{ ...n, credentialId: "crd_BBBBBBBBBBBBBBBBBBBBBBBB" }]), egressSecretsKey([n]));
+  });
+
+  it("puts git's configuration in the environment: helper list reset, then a helper that prints the variable", () => {
+    const b = nb("GITLAB_TOKEN", { git: { username: "oauth2", hosts: ["gitlab.example.com", "git.example.org"] } });
+    const env = egressSecretsShellEnv([b]);
+    assert.equal(env.GITLAB_TOKEN, b.placeholder);
+    assert.equal(env.GIT_CONFIG_COUNT, "4");
+    assert.equal(env.GIT_CONFIG_KEY_0, "credential.https://git.example.org.helper");
+    assert.equal(env.GIT_CONFIG_VALUE_0, "");
+    assert.equal(env.GIT_CONFIG_VALUE_1, `!f() { test "$1" = get || return 0; echo 'username=oauth2'; echo "password=$GITLAB_TOKEN"; }; f`);
+    assert.equal(env.GIT_CONFIG_KEY_3, "credential.https://gitlab.example.com.helper");
+    for (const v of Object.values(env)) assert.ok(!v.includes(SECRET));
+    // A username outside the strict charset never reaches the environment.
+    assert.deepEqual(gitHelperShellEnv([{ ...b, git: { username: "a b", hosts: ["gitlab.example.com"] } }]), {});
+  });
+
+  it("keeps facade placeholders stable for the same name and record", () => {
+    const first = bindingsFor("oai", [{ name: "A", credentialId: "vcrd_1" }]);
+    const again = bindingsFor("oai", [{ name: "A", credentialId: "vcrd_1" }, { name: "B", credentialId: "vcrd_2" }], first);
+    assert.equal(again.find((b) => b.name === "A")!.placeholder, first[0]!.placeholder);
+    assert.notEqual(again.find((b) => b.name === "B")!.placeholder, first[0]!.placeholder);
+  });
+});
+
+describe("gateway substitution rules", () => {
+  it("substitutes headers on allowed hosts only; another host gets the placeholder", async () => {
+    const b = nb("K");
+    const r = resolver({ K: ok(SECRET) });
+    const allowed = await sent(await substituteEgressRequest(new Request("https://api.example.com/x", { headers: { authorization: `Bearer ${b.placeholder}` } }), [b], r));
+    assert.equal(allowed.headers.get("authorization"), `Bearer ${SECRET}`);
+    assert.ok(allowed.masks.includes(SECRET));
+    assert.equal(allowed.headers.get("accept-encoding"), "gzip, br");
+    const other = await substituteEgressRequest(new Request("https://evil.example.net/x", { headers: { authorization: `Bearer ${b.placeholder}` } }), [b], r);
+    const o = await sent(other);
+    assert.equal(o.headers.get("authorization"), `Bearer ${b.placeholder}`);
+    assert.deepEqual(o.masks, []);
+    assert.equal((other as { usage: Array<{ result: string }> }).usage[0]!.result, "host_not_allowed");
+  });
+
+  it("never substitutes to an IP address, another port, userinfo or plain HTTP, and does not even resolve", async () => {
+    const b = nb("K");
+    const r = resolver({ K: ok(SECRET, { hosts: ["api.example.com", "192.0.2.1"] }) });
+    for (const url of ["https://192.0.2.1/x", "https://[2001:db8::1]/x", "https://api.example.com:8443/x", "http://api.example.com/x"]) {
+      const out = await sent(await substituteEgressRequest(new Request(url, { headers: { "x-key": b.placeholder } }), [b], r));
+      assert.equal(out.headers.get("x-key"), b.placeholder, url);
+    }
+    assert.equal(r.calls.length, 0);
+    // Userinfo (a Request cannot carry it in Node; the gateway's URL can).
+    assert.equal(unsubstitutableReason(new URL("https://u:p@api.example.com/x")), "userinfo in the URL");
+    assert.equal(unsubstitutableReason(new URL("https://api.example.com:443/x")), null);
+  });
+
+  it("checks the host before the credential's state: a disallowed host never learns it is gone", async () => {
+    const b = nb("K");
+    const gone: EgressCredentialState = { ok: false, reason: "credential 'stripe' was deleted", networking: { type: "limited", allowed_hosts: ["api.example.com"] } };
+    const r = resolver({ K: gone });
+    const other = await sent(await substituteEgressRequest(new Request("https://elsewhere.example.net/", { headers: { "x-key": b.placeholder } }), [b], r));
+    assert.equal(other.headers.get("x-key"), b.placeholder);
+    const allowed = await substituteEgressRequest(new Request("https://api.example.com/", { headers: { "x-key": b.placeholder } }), [b], r);
+    assert.ok(allowed instanceof Response);
+    assert.equal(allowed.status, 502);
+    assert.match(await allowed.text(), /\$K .*deleted/);
+    // Hosts unknown (a facade credential deleted outright): the request fails, never sent pretending to work.
+    const unknown = await substituteEgressRequest(new Request("https://elsewhere.example.net/", { headers: { "x-key": b.placeholder } }), [b], resolver({}));
+    assert.ok(unknown instanceof Response && unknown.status === 502);
+  });
+
+  it("substitutes query parameter values only when allowed, encoded, never names or the path", async () => {
+    const b = nb("K");
+    const url = `https://api.example.com/v1/${b.placeholder}?a=1&key=${b.placeholder}&${b.placeholder}=x&b=%20`;
+    const off = await sent(await substituteEgressRequest(new Request(url), [b], resolver({ K: ok(SECRET) })));
+    assert.equal(off.url, url, "no query injection by default");
+    const on = await sent(await substituteEgressRequest(new Request(url), [b], resolver({ K: ok(SECRET, { query: true }) })));
+    const u = new URL(on.url);
+    assert.equal(u.searchParams.get("key"), SECRET, "decoded back to the exact secret: & = # + % do not split or inject");
+    assert.equal(u.searchParams.get("a"), "1");
+    assert.equal([...u.searchParams.keys()].length, 4);
+    assert.ok(u.pathname.includes(b.placeholder), "the path is never substituted");
+    assert.ok(u.search.includes(`${b.placeholder}=x`), "a parameter name is never substituted");
+    assert.ok(on.masks.includes(encodeURIComponent(SECRET)));
+  });
+
+  it("substitutes inside Basic only for opted-in credentials and masks the exact Basic value", async () => {
+    const b = nb("K");
+    const basic = `Basic ${btoa(`oauth2:${b.placeholder}`)}`;
+    const off = await sent(await substituteEgressRequest(new Request("https://api.example.com/", { headers: { authorization: basic } }), [b], resolver({ K: ok("secret-basic-123") })));
+    assert.equal(off.headers.get("authorization"), basic);
+    const on = await sent(await substituteEgressRequest(new Request("https://api.example.com/", { headers: { authorization: basic } }), [b], resolver({ K: ok("secret-basic-123", { basic: true }) })));
+    const encoded = btoa("oauth2:secret-basic-123");
+    assert.equal(on.headers.get("authorization"), `Basic ${encoded}`);
+    assert.ok(on.masks.includes(encoded));
+    // A git helper turns it on for its binding.
+    const git = { ...b, git: { username: "oauth2", hosts: ["api.example.com"] } };
+    const viaGit = await sent(await substituteEgressRequest(new Request("https://api.example.com/", { headers: { authorization: basic } }), [git], resolver({ K: ok("secret-basic-123") })));
+    assert.equal(viaGit.headers.get("authorization"), `Basic ${encoded}`);
+  });
+
+  it("pre-scans: a body without a placeholder skips the resolver; one with it resolves only that binding", async () => {
+    const a = nb("A");
+    const b = nb("B", { credentialId: "crd_BBBBBBBBBBBBBBBBBBBBBBBB" });
+    const r = resolver({ A: ok(SECRET, { body: true }), B: ok(SECRET, { body: true }) });
+    const none = await sent(await substituteEgressRequest(new Request("https://api.example.com/", { method: "POST", body: "hello" }), [a, b], r));
+    assert.equal(none.body, "hello");
+    assert.equal(r.calls.length, 0);
+    const one = await sent(await substituteEgressRequest(new Request("https://api.example.com/", { method: "POST", body: `t=${a.placeholder}` }), [a, b], r));
+    assert.equal(one.body, `t=${SECRET}`);
+    assert.deepEqual(r.calls, [["A"]]);
+  });
+
+  it("resolves a renamed native variable (no name check) and reports a deleted one with its hosts", async () => {
+    const env = { VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!" } as never;
+    const tenantId = "ten_1";
+    const sealed = await sealCredentialValue(env, tenantId, "v2", CRD, "native-value-123");
+    const docs = new Map<string, Record<string, unknown>>([
+      [`v2.credential ${CRD}`, { credential: { id: CRD, key: "stripe", env_name: "STRIPE_KEY", allowed_hosts: ["api.stripe.com"], inject: { header: true, query: false, body: false, basic: false }, sealed } }],
+      ["v2.credential_tombstone crd_GONEGONEGONEGONEGONEGONE", { tombstone: { allowed_hosts: ["api.gone.com"] } }],
+    ]);
+    const tenant = { compatGetMany: async (ns: string, ids: string[]) => ids.map((id) => docs.get(`${ns} ${id}`) ?? null) };
+    const renamed = nb("PAY_KEY");
+    const gone = nb("OLD", { credentialId: "crd_GONEGONEGONEGONEGONEGONE", key: "old" });
+    const states = await resolveEgressCredentials(env, tenant as never, tenantId, [renamed, gone]);
+    const s = states.get(renamed.placeholder)!;
+    assert.ok(s.ok);
+    assert.equal(await s.open(), "native-value-123");
+    const g = states.get(gone.placeholder)!;
+    assert.ok(!g.ok);
+    assert.deepEqual(g.networking, { type: "limited", allowed_hosts: ["api.gone.com"] });
+    // Bound to its id: a value sealed for another record does not open.
+    await assert.rejects(openCredentialValue(env, tenantId, "v2", "crd_OTHEROTHEROTHEROTHEROTH", sealed));
+  });
+});
+
+describe("response masking", () => {
+  const forms = secretMaskForms(SECRET);
+
+  it("masks the raw, URL-encoded and JSON-escaped forms with a fixed marker", () => {
+    assert.deepEqual(forms.sort(), [SECRET, encodeURIComponent(SECRET), JSON.stringify(SECRET).slice(1, -1)].filter((v, i, a) => a.indexOf(v) === i).sort());
+    const { bytes, fired } = maskChunks([enc.encode(`a ${SECRET} b ${encodeURIComponent(SECRET)} c`)], forms);
+    assert.ok(fired);
+    assert.equal(dec.decode(bytes), `a ${EGRESS_MASK_MARKER} b ${EGRESS_MASK_MARKER} c`);
+  });
+
+  it("masks across every chunk boundary and holds back only a possible prefix", () => {
+    const text = `{"echo":"${SECRET}","n":1}`;
+    const all = enc.encode(text);
+    for (let cut = 1; cut < all.length; cut++) {
+      const { bytes } = maskChunks([all.subarray(0, cut), all.subarray(cut)], forms);
+      assert.equal(dec.decode(bytes), `{"echo":"${EGRESS_MASK_MARKER}","n":1}`, `cut at ${cut}`);
+    }
+    // A chunk that cannot start a secret is passed on whole (server-sent events keep flowing).
+    const { bytes } = maskChunks([enc.encode("data: hello\n\n")], forms);
+    assert.equal(dec.decode(bytes), "data: hello\n\n");
+  });
+
+  it("prefers the longer of overlapping forms and skips forms shorter than 8 characters", () => {
+    const { bytes } = maskChunks([enc.encode("xx abcdefghij yy abcdefgh")], ["abcdefgh", "abcdefghij", "short"]);
+    assert.equal(dec.decode(bytes), `xx ${EGRESS_MASK_MARKER} yy ${EGRESS_MASK_MARKER}`);
+    const short = maskChunks([enc.encode("a short b")], ["short"]);
+    assert.equal(short.fired, false);
+  });
+
+  it("masks headers (Location too), drops length, ETag and encoding, and sets the masked header", async () => {
+    const res = new Response(JSON.stringify({ headers: { "X-Key": SECRET } }), {
+      status: 302,
+      headers: { "content-type": "application/json", location: `https://x.example.com/?t=${encodeURIComponent(SECRET)}`, etag: '"abc"', "content-length": "999" },
+    });
+    const out = await maskEgressResponse(res, forms);
+    assert.equal(out.status, 302);
+    assert.equal(out.headers.get("location"), `https://x.example.com/?t=${EGRESS_MASK_MARKER}`);
+    assert.equal(out.headers.get("etag"), null);
+    assert.equal(out.headers.get("content-length"), null);
+    assert.equal(out.headers.get("x-camelrun-egress-masked"), "1");
+    assert.equal(await out.text(), JSON.stringify({ headers: { "X-Key": EGRESS_MASK_MARKER } }));
+  });
+
+  it("masks octet-stream and untyped bodies, passes git and known binary types, refuses undecodable encodings", async () => {
+    for (const type of ["application/octet-stream", ""]) {
+      const out = await maskEgressResponse(new Response(`x${SECRET}x`, { headers: type ? { "content-type": type, "content-length": "10" } : {} }), forms);
+      assert.equal(await out.text(), `x${EGRESS_MASK_MARKER}x`, type || "untyped");
+    }
+    for (const type of ["application/x-git-upload-pack-result", "image/png", "application/zip"]) {
+      const out = await maskEgressResponse(new Response(`x${SECRET}x`, { headers: { "content-type": type } }), forms);
+      assert.equal(await out.text(), `x${SECRET}x`, type);
+    }
+    const zstd = await maskEgressResponse(new Response(gzipSync(Buffer.from(SECRET)), { headers: { "content-type": "text/plain", "content-encoding": "zstd" } }), forms);
+    assert.equal(zstd.status, 502);
+    assert.equal(zstd.headers.get("x-camelrun-egress"), "mask_failed");
+  });
+
+  it("streams an event stream through the masker without the masked header", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(enc.encode(`data: ${SECRET.slice(0, 5)}`));
+        c.enqueue(enc.encode(`${SECRET.slice(5)}\n\n`));
+        c.close();
+      },
+    });
+    const out = await maskEgressResponse(new Response(stream, { headers: { "content-type": "text/event-stream" } }), forms);
+    assert.equal(out.headers.get("x-camelrun-egress-masked"), null);
+    assert.equal(await out.text(), `data: ${EGRESS_MASK_MARKER}\n\n`);
+  });
+
+  it("returns the response as it is when nothing was substituted", async () => {
+    const res = new Response("plain", { headers: { etag: '"e"' } });
+    assert.equal(await maskEgressResponse(res, []), res);
+  });
+});
+
+describe("attachments, merge and children", () => {
+  function fakeTenant(records: NativeCredentialRecord[]) {
+    const docs = new Map<string, Record<string, unknown>>();
+    for (const r of records) {
+      docs.set(`v2.credential_key ${r.key}`, { credential_id: r.id });
+      docs.set(`v2.credential ${r.id}`, { credential: r });
+    }
+    return { compatGetMany: async (ns: string, ids: string[]) => ids.map((id) => docs.get(`${ns} ${id}`) ?? null) };
+  }
+  const rec = (key: string, id: string, hosts: string[], env_name = key.toUpperCase()): NativeCredentialRecord => ({
+    id, key, env_name, allowed_hosts: hosts, inject: { header: true, query: false, body: false, basic: false },
+    description: null, metadata: {}, created_at: 1, updated_at: 1, rotated_at: 1, sealed: "sealed-not-a-value",
+  });
+  const stripe = rec("stripe", "crd_STRIPESTRIPESTRIPESTRIP", ["api.stripe.com"]);
+  const gitlab = rec("gitlab", "crd_GITLABGITLABGITLABGITL", ["gitlab.example.com", "*.gitlab-cdn.example.com"], "GITLAB_TOKEN");
+  const ctx = { env: {} as never, tenantId: "ten_1", tenant: fakeTenant([stripe, gitlab]) as never };
+
+  it("validates attachment lists", () => {
+    assert.deepEqual(normalizeCredentialAttachments(["stripe"]), [{ credential: "stripe" }]);
+    assert.throws(() => normalizeCredentialAttachments([{ credential: null }]), /needs `env`/);
+    assert.throws(() => normalizeCredentialAttachments([{ credential: "a", env: "X" }, { credential: "b", env: "X" }]), /twice/);
+    assert.throws(() => normalizeCredentialAttachments([{ credential: "a", git: { username: "a b" } }]), /git.username/);
+    assert.throws(() => normalizeCredentialAttachments([{ credential: "bad key" }]), /credential key/);
+    assert.equal(normalizeCredentialAttachments([]), null);
+  });
+
+  it("merges agent over definition by variable, removes with null, keeps placeholders, refuses unknown and unreachable", async () => {
+    const network = { allowedHosts: ["api.stripe.com", "gitlab.example.com"] };
+    const first = await resolveNativeBindings(ctx, { definition: [{ credential: "stripe" }, { credential: "gitlab", git: { username: "oauth2" } }] }, { network });
+    assert.deepEqual(first.map((b) => [b.name, b.key, b.git?.hosts]), [["GITLAB_TOKEN", "gitlab", ["gitlab.example.com"]], ["STRIPE", "stripe", undefined]]);
+    const merged = await resolveNativeBindings(ctx, { definition: [{ credential: "stripe" }, { credential: "gitlab" }], agent: [{ env: "GITLAB_TOKEN", credential: null }, { credential: "stripe", env: "PAY" }] }, { network, previous: first });
+    assert.deepEqual(merged.map((b) => b.name), ["PAY", "STRIPE"]);
+    assert.equal(merged.find((b) => b.name === "STRIPE")!.placeholder, first.find((b) => b.name === "STRIPE")!.placeholder, "same variable and record: same placeholder");
+    await assert.rejects(resolveNativeBindings(ctx, { agent: [{ credential: "nope" }] }, {}), /credential_not_found|not found/);
+    await assert.rejects(resolveNativeBindings(ctx, { agent: [{ credential: "stripe" }] }, { network: { allowedHosts: ["example.org"] } }), (e: Error & { code?: string }) => e.code === "credential_hosts_unreachable");
+    await assert.rejects(resolveNativeBindings(ctx, { agent: [{ credential: "stripe" }] }, { sandboxEnv: { STRIPE: "x" } }), (e: Error & { code?: string }) => e.code === "credential_env_conflict");
+  });
+
+  it("reaches wildcard hosts through overlapping network patterns", () => {
+    assert.equal(credentialHostReachable("*.example.com", { allowedHosts: ["api.example.com"] }), true);
+    assert.equal(credentialHostReachable("*.example.com", { allowedHosts: ["*.example.com"] }), true);
+    assert.equal(credentialHostReachable("api.example.com", { allowedHosts: ["*.example.com"] }), true);
+    assert.equal(credentialHostReachable("api.example.com", { allowedHosts: ["example.com"] }), false);
+    assert.equal(credentialHostReachable("api.example.com", { allowedHosts: [], blockedHosts: ["x.com"] }), true);
+  });
+
+  it("gives children their definition's credentials or the parent's, with their own placeholders", async () => {
+    const parent = [nb("STRIPE", { credentialId: stripe.id, key: "stripe" }), { name: "VAULT_X", placeholder: newEgressPlaceholder(), facade: "cma" as const, credentialId: "vcrd_1" }];
+    const inline = await childEgressSecrets(ctx, parent, null, null);
+    assert.deepEqual(inline?.map((b) => b.name), ["STRIPE", "VAULT_X"]);
+    const def = await childEgressSecrets(ctx, parent, { credentials: [{ credential: "gitlab" }] }, { allowedHosts: ["gitlab.example.com"] });
+    assert.deepEqual(def?.map((b) => b.name), ["GITLAB_TOKEN", "VAULT_X"], "a definition child: its definition's native credentials and the session's vault bindings");
+    // The child's AgentDO rebinds: never the parent's placeholder; its own kept across delegations.
+    const rebound = rebindPlaceholders(inline!, undefined);
+    for (const b of rebound) assert.ok(!parent.some((p) => p.placeholder === b.placeholder));
+    const again = rebindPlaceholders(inline!, rebound);
+    assert.deepEqual(again.map((b) => b.placeholder), rebound.map((b) => b.placeholder));
+    // A child from before this rule (it stored its parent's placeholders) gets new ones.
+    const legacy = rebindPlaceholders(inline!, inline!);
+    for (const b of legacy) assert.ok(!parent.some((p) => p.placeholder === b.placeholder));
+  });
+
+  it("never renders a value, sealed value or placeholder; agent reads strip egressSecrets", () => {
+    const shown = JSON.stringify(renderCredential(stripe));
+    assert.ok(!shown.includes("sealed"));
+    const view = redactAgentConfigFields({ egressSecrets: [nb("A")], credentials: [{ credential: "stripe" }] } as never) as Record<string, unknown>;
+    assert.equal(view.egressSecrets, undefined);
+    assert.deepEqual(view.credentials, [{ credential: "stripe" }]);
+  });
+});
+
+describe("facade records sealed before the credentials core still open (fixtures)", () => {
+  const fixture = JSON.parse(readFileSync(new URL("./fixtures/proxied-credentials-sealed.json", import.meta.url), "utf8")) as {
+    vaultSecret: string;
+    tenantId: string;
+    records: Array<{ prefix: "cma" | "oai"; id: string; value: string; sealed: string }>;
+  };
+  const env = { VAULT_SECRET: fixture.vaultSecret } as never;
+
+  it("opens through credentials/store.ts and the gateway resolver", async () => {
+    for (const r of fixture.records) {
+      assert.equal(await openCredentialValue(env, fixture.tenantId, r.prefix, r.id, r.sealed), r.value);
+      const tenant = {
+        compatGetMany: async (ns: string, ids: string[]) => ids.map((id) => (ns === `${r.prefix}.vault_credential` && id === r.id
+          ? { credential: { id: r.id, auth_type: "environment_variable", secret_name: "FIXTURE_KEY", networking: { type: "limited", allowed_hosts: ["api.example.com"] }, injection_location: { header: true, body: false }, sealed: r.sealed, archived_at: null } }
+          : null)),
+      };
+      const b: EgressSecretBinding = { name: "FIXTURE_KEY", placeholder: newEgressPlaceholder(), facade: r.prefix, credentialId: r.id };
+      const s = (await resolveEgressCredentials(env, tenant as never, fixture.tenantId, [b])).get(b.placeholder)!;
+      assert.ok(s.ok, r.prefix);
+      assert.equal(await s.open(), r.value);
+      // A facade binding still checks its name (a renamed facade credential is not this variable).
+      const renamed = (await resolveEgressCredentials(env, tenant as never, fixture.tenantId, [{ ...b, name: "OTHER" }])).get(b.placeholder)!;
+      assert.equal(renamed.ok, false);
+    }
+  });
+});

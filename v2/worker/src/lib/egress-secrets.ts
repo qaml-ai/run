@@ -320,7 +320,7 @@ export function gitHelperShellEnv(bindings: readonly EgressSecretBinding[]): Rec
   for (const b of [...bindings].sort((x, y) => x.name.localeCompare(y.name))) {
     if (!b.git || !GIT_USERNAME_RE.test(b.git.username) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(b.name)) continue;
     const helper = `!f() { test "$1" = get || return 0; echo 'username=${b.git.username}'; echo "password=$${b.name}"; }; f`;
-    for (const host of b.git.hosts) {
+    for (const host of [...b.git.hosts].sort()) {
       entries.push([`credential.https://${host}.helper`, ""], [`credential.https://${host}.helper`, helper]);
     }
   }
@@ -540,6 +540,37 @@ export async function replaceBodyChunks(chunks: Uint8Array[], lookup: BodyLookup
 }
 
 
+/** Reads `body` up to `max` bytes: all of it (`done`), or what was read so far and a stream of the whole body. */
+async function readUpTo(body: ReadableStream<Uint8Array>, max: number): Promise<{ done: true; bytes: Uint8Array } | { done: false; rest: ReadableStream<Uint8Array> }> {
+  const reader = body.getReader();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const r = await reader.read();
+    if (r.done) return { done: true, bytes: concat(parts) };
+    parts.push(r.value);
+    size += r.value.byteLength;
+    if (size > max) break;
+  }
+  const head = parts;
+  return {
+    done: false,
+    rest: new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const p of head) controller.enqueue(p);
+      },
+      async pull(controller) {
+        const r = await reader.read();
+        if (r.done) controller.close();
+        else controller.enqueue(r.value);
+      },
+      cancel(reason) {
+        return reader.cancel(reason);
+      },
+    }),
+  };
+}
+
 /** Where a placeholder was found in a request. */
 export type EgressLocation = "header" | "basic" | "query" | "body";
 
@@ -609,8 +640,10 @@ export async function substituteEgressRequest(
   });
   const inQuery = url.search.includes(EGRESS_PLACEHOLDER_PREFIX) ? bindings.filter((b) => url.search.includes(b.placeholder)) : [];
   const hasBody = request.body !== null;
-  const length = Number(request.headers.get("content-length") ?? NaN);
-  const buffered = hasBody && Number.isFinite(length) && length <= EGRESS_BODY_BUFFER_MAX ? new Uint8Array(await request.arrayBuffer()) : null;
+  // A body up to the buffer limit is read here (with or without a Content-Length); a larger one streams.
+  const read = hasBody ? await readUpTo(request.body!, EGRESS_BODY_BUFFER_MAX) : null;
+  const buffered = read?.done ? read.bytes : null;
+  const streamed = read && !read.done ? read.rest : null;
   let inBody: EgressSecretBinding[] = [];
   if (buffered) {
     const found = placeholdersIn(buffered);
@@ -625,7 +658,8 @@ export async function substituteEgressRequest(
       headers.delete("content-length");
       return new Request(href, { method: request.method, headers, body: buffered, redirect: "manual" });
     }
-    const init: RequestInit & { duplex?: "half" } = { method: request.method, headers, body: request.body, redirect: "manual", duplex: "half" };
+    headers.delete("content-length");
+    const init: RequestInit & { duplex?: "half" } = { method: request.method, headers, body: streamed, redirect: "manual", duplex: "half" };
     return new Request(href, init);
   };
   if (wanted.length === 0) return unchanged(buffered ? rebuilt(new Headers(request.headers)) : request);
@@ -790,7 +824,7 @@ export async function substituteEgressRequest(
   const init: RequestInit & { duplex?: "half" } = {
     method: request.method,
     headers,
-    body: replaceBodyStream(request.body!, lookup),
+    body: replaceBodyStream(streamed!, lookup),
     redirect: "manual",
     duplex: "half",
   };

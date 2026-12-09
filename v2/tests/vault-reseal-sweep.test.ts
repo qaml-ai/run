@@ -416,3 +416,29 @@ test("a resumable vault reseal preserves API credentials across promotion", { ti
   });
   assert.ok(authenticated.ok, "promoted AgentCore access key authenticates");
 });
+
+test("native credentials (v2.credential) are re-sealed under their own id and written compare-and-set", async t => {
+  const env = { VAULT_SECRET: fresh(), VAULT_SECRET_NEXT: fresh(), VAULT_SEAL_KEY: "next" };
+  const ns = "v2.credential", id = "crd_RESEALRESEALRESEALRESEA";
+  const aad = `vault-credential:tenant:v2:${id}`;
+  const value = fresh();
+  const original = { id, key: "stripe", env_name: "STRIPE_KEY", allowed_hosts: ["api.stripe.com"], updated_at: 1, sealed: await sealSecretBound(value, env.VAULT_SECRET, aad) };
+  const sql = nodeSqlStorage();
+  t.after(() => sql.db.close());
+  sql.exec("CREATE TABLE tenant_profile(id INTEGER PRIMARY KEY, tenant_id TEXT)");
+  sql.exec("INSERT INTO tenant_profile VALUES (1, 'tenant')");
+  sql.exec("CREATE TABLE compat_docs(namespace TEXT, id TEXT, parent TEXT, doc_json TEXT, created_at INTEGER, updated_at INTEGER, PRIMARY KEY(namespace,id))");
+  sql.exec("INSERT INTO compat_docs VALUES (?, ?, NULL, ?, 1, 1)", ns, id, JSON.stringify({ credential: original }));
+  const storage = { sql, kv: { get: () => undefined }, transactionSync: (fn: () => void) => fn() } as unknown as DurableObjectStorage;
+  const step = await vaultResealStep(storage, env, "TenantDO", { expectSealing: await vaultKeyId(env.VAULT_SECRET_NEXT) });
+  assert.equal(step.resealed, 1);
+  const read = () => JSON.parse(sql.exec<{ doc_json: string }>("SELECT doc_json FROM compat_docs").one().doc_json).credential;
+  const resealed = read();
+  assert.notEqual(resealed.sealed, original.sealed);
+  assert.equal(await openSecretBound(resealed.sealed, env.VAULT_SECRET_NEXT, aad), value);
+  // A policy-only write that still carries the old sealed value loses the race instead of undoing the re-seal.
+  const tenant = { ctx: { storage } } as unknown as Tenant;
+  assert.equal(vaultCredentialCasSync(tenant, ns, id, 1, { ...original, allowed_hosts: ["x.example.com"], updated_at: 2 }, null, [original.sealed, null, null]), false);
+  assert.equal(vaultCredentialCasSync(tenant, ns, id, 1, { ...resealed, allowed_hosts: ["x.example.com"], updated_at: 2 }, null, [resealed.sealed, null, null]), true);
+  assert.deepEqual(read().allowed_hosts, ["x.example.com"]);
+});

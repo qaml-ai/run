@@ -12,7 +12,8 @@ import { useCloudflareCamelfsBackend } from "../camelfs.ts";
 import { assertRootUsersSupported, hasWorkspacePolicy, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
 import { normalizeDelegateConfig, normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
-import { newEgressPlaceholder, normalizeEgressSecrets, type EgressSecretBinding } from "../lib/egress-secrets.ts";
+import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
+import { rebindPlaceholders } from "../credentials/bindings.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { restoreVerifySpec } from "../lib/redact.ts";
 import { syncAgentMemoryStoreRefs } from "../memory-stores.ts";
@@ -495,19 +496,6 @@ export function updateSpendLimitIfIdle(t: Agent, scope: { tenantId: string; agen
   return { spendLimitUsd, changed: true };
 }
 
-/**
- * `bindings` with this agent's own placeholders: one it already has for the same variable, source, record and kind is
- * kept (its VM is reused), any other gets a new one.
- */
-export function rebindPlaceholders(bindings: EgressSecretBinding[], own: readonly EgressSecretBinding[] | undefined): EgressSecretBinding[] {
-  const id = (b: EgressSecretBinding) => `${b.name}\n${b.facade}\n${b.credentialId}\n${b.kind ?? ""}\n${JSON.stringify(b.git ?? null)}`;
-  const mine = new Map((own ?? []).map((b) => [id(b), b.placeholder]));
-  return bindings.map((b) => {
-    const kept = mine.get(id(b));
-    // Never the other agent's placeholder (a child from before this rule stored its parent's: it gets a new one).
-    return { ...b, placeholder: kept && kept !== b.placeholder ? kept : newEgressPlaceholder() };
-  });
-}
 
 /**
  * One page of a fork's history. The source AgentDO streams its entries here oldest first

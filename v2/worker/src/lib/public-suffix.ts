@@ -3,11 +3,12 @@
  * List (`tldts`); v2 keeps a small table instead of a 100 KB dependency, covering what matters for a credential's
  * `*.` wildcard: a wildcard may sit only below a registrable domain, never over a suffix anyone can register a
  * subdomain of. That means a TLD (`*.com`), a second-level ccTLD suffix (`*.co.uk`, `*.com.au`), or a private suffix
- * of a shared platform (`*.workers.dev`, `*.github.io`, `*.amazonaws.com`, ...). Internal names (`localhost`,
- * `*.internal`, `*.local`, ...) are refused for exact hosts too (as `lib/webhook-url.ts`).
+ * of a shared platform (`*.workers.dev`, `*.github.io`, `*.amazonaws.com`, ...). An ICANN suffix is never an exact
+ * host (`co.uk`). Internal names (`localhost`, `*.internal`, `*.local`, ...) are refused for exact hosts too (as
+ * `lib/webhook-url.ts`).
  *
  * The table is conservative: a suffix missing from it is treated as a registrable domain, so add a platform here
- * when one is found. An exact host on a private suffix is allowed (`myapp.workers.dev` is one destination).
+ * when one is found. As in v1, an exact host on the private section is allowed (`herokuapp.com`, `myapp.workers.dev`).
  */
 
 /** Second-level labels that ccTLDs use as public suffixes (`co.uk`, `com.au`, `ac.jp`, ...). */
@@ -48,6 +49,12 @@ export function isPublicSuffix(host: string): boolean {
   return false;
 }
 
+/** True when `host` is an ICANN public suffix (a TLD or a ccTLD's second level), as far as this table knows. */
+export function isIcannSuffix(host: string): boolean {
+  const labels = host.split(".");
+  return labels.length === 1 || (labels.length === 2 && labels[1]!.length === 2 && CC_SECOND_LEVEL.has(labels[0]!));
+}
+
 /** True when `host` is a name that resolves only inside private networks. */
 export function isInternalHostName(host: string): boolean {
   return INTERNAL_NAMES.has(host) || INTERNAL_RE.test(host);
@@ -67,6 +74,8 @@ export function credentialHostRuleProblem(rule: string): string | null {
     // `*.foo.workers.dev` is fine (below `foo.workers.dev`); `*.x.co.uk` too.
     return null;
   }
-  if (isPublicSuffix(host)) return "is a public suffix, not a host";
+  // As v1: an exact host on the private (platform) section is one destination (`herokuapp.com`, `myapp.workers.dev`);
+  // an ICANN suffix (`com`, `co.uk`) is not a host.
+  if (isIcannSuffix(host)) return "is a public suffix, not a host";
   return null;
 }
