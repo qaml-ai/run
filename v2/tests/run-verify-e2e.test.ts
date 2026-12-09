@@ -136,18 +136,20 @@ describe("run verify step and Dockerfile translation (native API, local camelfsd
 
     const res = await call("POST", "/v2/agents/verifier/runs", {
       prompt: `Write it ${bashCall("echo 42 > answer.txt && export AGENT_VAR=kept && cd /tmp")}`,
-      verify: { command: 'test "$(cat answer.txt)" = 42 && echo "ok $MODE $(pwd)" && echo note >&2', timeoutSeconds: 60, env: { MODE: "strict" } },
+      verify: { command: 'test "$(cat answer.txt)" = 42 && test "${MODE#str}" = ict && echo "ok $MODE $(pwd)" && echo note >&2', timeoutSeconds: 60, env: { MODE: "strict" } },
       wait: true,
     });
     assert.equal(res.status, 200, JSON.stringify(res.body).slice(0, 800));
     const run = res.body;
     assert.equal(run.status, "completed");
-    assert.deepEqual(run.verify, { command: 'test "$(cat answer.txt)" = 42 && echo "ok $MODE $(pwd)" && echo note >&2', timeoutSeconds: 60, env: { MODE: "***" } });
+    assert.deepEqual(run.verify, { command: 'test "$(cat answer.txt)" = 42 && test "${MODE#str}" = ict && echo "ok $MODE $(pwd)" && echo note >&2', timeoutSeconds: 60, env: { MODE: "***" } });
     const v = run.verification;
     assert.equal(v.status, "passed", JSON.stringify(v));
     assert.equal(v.exitCode, 0);
-    // In the workspace (the local daemon mounts it outside /workspace), not where the agent's shell was (/tmp).
-    assert.match(v.stdout, /^ok strict \/\S+\n$/);
+    // In the workspace (the local daemon mounts it outside /workspace), not where the agent's shell was (/tmp);
+    // MODE ("strict", 6 chars) is verified inside the subshell and scrubbed from recorded output.
+    assert.match(v.stdout, /^ok \*\*\* \/\S+\n$/);
+    assert.equal(v.stdout.includes("strict"), false);
     assert.doesNotMatch(v.stdout, /\/tmp\n/);
     assert.equal(v.stderr, "note\n");
     assert.equal(v.stdoutBytes, new TextEncoder().encode(v.stdout).length);
@@ -274,10 +276,28 @@ describe("run verify step and Dockerfile translation (native API, local camelfsd
 
     const gotEvents = await call("GET", `/v2/agents/secret-verifier/events?runId=${run.id}`);
     assert.equal(gotEvents.status, 200);
-    // Events carry verification (including command), never verify.env.
+    // Events carry verification (with command scrubbed of verify.env values), never verify.env.
     for (const ev of gotEvents.body.events as Array<Record<string, any>>) {
       assert.equal(ev.data?.env, undefined);
       assert.equal(ev.data?.verify, undefined);
+    }
+    // Even though marker/extraMarker appeared in cmd, execution still passed (stored spec untouched),
+    // while run reads and run_verification events scrub them out of command.
+    const expectedScrubbedCmd = 'test "$CR_BUNDLE_KEY" = "***" && test "$EXTRA_FLAG" = "***" && echo verified';
+    assert.equal(run.verify.command, expectedScrubbedCmd);
+    assert.equal(run.verification.command, expectedScrubbedCmd);
+    assert.equal(gotRun.body.verify.command, expectedScrubbedCmd);
+    assert.equal(gotRun.body.verification.command, expectedScrubbedCmd);
+    for (const [label, payload] of [
+      ["POST run (cmd)", run],
+      ["GET run (cmd)", gotRun.body],
+      ["GET runs (cmd)", gotRuns.body],
+      ["GET agent (cmd)", gotAgent.body],
+      ["GET events (cmd)", gotEvents.body],
+    ] as const) {
+      const json = JSON.stringify(payload);
+      assert.equal(json.includes(marker), false, `${label} must not leak marker via command`);
+      assert.equal(json.includes(extraMarker), false, `${label} must not leak extraMarker via command`);
     }
 
     // Use a marker checked via sha256 so the marker does not appear in verify.command either, proving zero leak
@@ -456,5 +476,111 @@ describe("run verify step and Dockerfile translation (native API, local camelfsd
     });
     assert.equal(diffCwdRun.status, 400, JSON.stringify(diffCwdRun.body));
     assert.equal(diffCwdRun.body.error.code, "redacted_value_unmatched");
+  });
+
+  it("scrubs echoed, set -x traced, and encoded verify.env values out of verification stdout, stderr, and events", async () => {
+    const { call, camel } = await tenant("verify-output-scrub");
+    const repo = await camel.repos.create({ name: "verify-output-scrub-repo" });
+    const put = await call("PUT", "/v2/agents/scrub-verifier", { model: "mock/default", repoId: repo.repoId, builtins: ["files", "bash"] });
+    assert.equal(put.status, 201, JSON.stringify(put.body));
+
+    const sha256 = async (s: string) => {
+      const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+      return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    };
+
+    const marker = "cr-test-marker-output-scrub-8a4f";
+    const quotedMarker = "cr-it's-quoted-marker-3d9b";
+    const markerB64 = Buffer.from(marker, "utf8").toString("base64");
+    const quotedShEscaped = quotedMarker.replace(/'/g, "'\\''");
+    const [markerHash, quotedHash] = await Promise.all([sha256(marker), sha256(quotedMarker)]);
+
+    // Command checks sha256 (so markers are not in command), enables set -x, echoes to stdout & stderr,
+    // prints base64, and echoes a 1-char env var that must not be mangled.
+    const cmd = [
+      "set -x",
+      `test "$(printf '%s' "$CR_BUNDLE_KEY" | sha256sum | cut -d' ' -f1)" = "${markerHash}"`,
+      `test "$(printf '%s' "$QUOTED_KEY" | sha256sum | cut -d' ' -f1)" = "${quotedHash}"`,
+      'echo "key=$CR_BUNDLE_KEY"',
+      'echo "$CR_BUNDLE_KEY" >&2',
+      'echo "quoted=$QUOTED_KEY"',
+      'printf \'b64=%s\\n\' "$(printf \'%s\' "$CR_BUNDLE_KEY" | base64 | tr -d \'\\n\')"',
+      'echo "debug=$DEBUG"',
+    ].join(" && ");
+    assert.equal(cmd.includes(marker), false);
+    assert.equal(cmd.includes(quotedMarker), false);
+
+    const res = await call("POST", "/v2/agents/scrub-verifier/runs", {
+      prompt: "Just finish",
+      verify: {
+        command: cmd,
+        timeoutSeconds: 60,
+        env: { CR_BUNDLE_KEY: marker, QUOTED_KEY: quotedMarker, DEBUG: "1" },
+      },
+      wait: true,
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body).slice(0, 800));
+    const run = res.body;
+    assert.equal(run.status, "completed");
+    assert.equal(run.verification.status, "passed", JSON.stringify(run.verification));
+    assert.equal(run.verification.exitCode, 0);
+    assert.match(run.verification.stdout, /key=\*\*\*/);
+    assert.match(run.verification.stdout, /quoted=\*\*\*/);
+    assert.match(run.verification.stdout, /b64=\*\*\*/);
+    assert.match(run.verification.stdout, /debug=1/);
+    assert.match(run.verification.stderr, /\*\*\*/);
+
+    const gotRun = await call("GET", `/v2/agents/scrub-verifier/runs/${run.id}`);
+    const gotRuns = await call("GET", "/v2/agents/scrub-verifier/runs");
+    const gotAgent = await call("GET", "/v2/agents/scrub-verifier");
+    const gotEvents = await call("GET", `/v2/agents/scrub-verifier/events?runId=${run.id}`);
+    assert.equal(gotRun.status, 200);
+    assert.equal(gotRuns.status, 200);
+    assert.equal(gotAgent.status, 200);
+    assert.equal(gotEvents.status, 200);
+
+    assert.deepEqual(gotRun.body.verification, run.verification);
+    const verifyEvents = (gotEvents.body.events as Array<{ type: string; data?: Record<string, any> }>).filter(
+      (e) => e.type === "run_verification",
+    );
+    assert.ok(verifyEvents.some((e) => e.data?.status === "running"), "expected running run_verification event");
+    const endEvent = verifyEvents.find((e) => e.data?.status === "passed");
+    assert.ok(endEvent, "expected passed run_verification event");
+    assert.match(endEvent.data?.stdout ?? "", /key=\*\*\*/);
+    assert.match(endEvent.data?.stderr ?? "", /\*\*\*/);
+
+    const forbidden = [marker, quotedMarker, quotedShEscaped, markerB64];
+    for (const [label, payload] of [
+      ["POST run", run],
+      ["GET run", gotRun.body],
+      ["GET runs", gotRuns.body],
+      ["GET agent", gotAgent.body],
+      ["GET events", gotEvents.body],
+    ] as const) {
+      const json = JSON.stringify(payload);
+      for (const secret of forbidden) {
+        assert.equal(json.includes(secret), false, `${label} must not contain scrubbed value (${secret.slice(0, 8)}...)`);
+      }
+    }
+
+    // Failing verifier: exit code and failed status are preserved, and echoed values are still scrubbed.
+    const failRes = await call("POST", "/v2/agents/scrub-verifier/runs", {
+      prompt: "Fail check",
+      verify: {
+        command: 'set -x; echo "out=$CR_BUNDLE_KEY"; echo "err=$CR_BUNDLE_KEY" >&2; exit 2',
+        timeoutSeconds: 60,
+        env: { CR_BUNDLE_KEY: marker },
+      },
+      wait: true,
+    });
+    assert.equal(failRes.status, 200, JSON.stringify(failRes.body).slice(0, 800));
+    assert.equal(failRes.body.status, "completed");
+    assert.equal(failRes.body.verification.status, "failed");
+    assert.equal(failRes.body.verification.exitCode, 2);
+    assert.match(failRes.body.verification.stdout, /out=\*\*\*/);
+    assert.match(failRes.body.verification.stderr, /err=\*\*\*/);
+    const failEvents = await call("GET", `/v2/agents/scrub-verifier/events?runId=${failRes.body.id}`);
+    assert.equal(JSON.stringify(failRes.body).includes(marker), false);
+    assert.equal(JSON.stringify(failEvents.body).includes(marker), false);
   });
 });
