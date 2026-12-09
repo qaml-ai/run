@@ -17,8 +17,9 @@ curl -X PUT https://run.camelai.com/v2/credentials/stripe \
 
 - **Write-only.** No read returns the value, a sealed form of it or a placeholder.
 - **Who can manage credentials.** Only tenant API keys can. OAuth tokens (connected apps, Hosted MCP) and
-  agent-scoped tokens (the ones handed to browsers) are refused. A scoped key needs `credential:write` (and
-  `credential:read` to list).
+  agent-scoped tokens (the ones handed to browsers) are refused. A team admin's key holds the credential scopes; a
+  team member's session key does not. A scoped key needs `credential:write` (and `credential:read` to list).
+  Attaching a credential to an agent or definition needs one of them as well.
 - **`allowedHosts`** is required: there are no unrestricted credentials.
   - `*.example.com` covers subdomains, not the apex.
   - Wildcards over a public or platform suffix are refused: `*.com`, `*.co.uk`, `*.workers.dev`, `*.github.io`,
@@ -87,9 +88,12 @@ $ curl -s https://api.stripe.com/v1/balance -H "Authorization: Bearer $STRIPE_AP
 ## What you get back
 
 The gateway masks the response to every substituted request:
-- **What is masked.** The value, its URL-encoded and JSON-escaped forms, and the exact Basic credentials sent all
-  become `[camelrun_masked]`. This covers headers (`Location` too) and bodies.
-- **Header.** `X-Camelrun-Egress-Masked: 1` says it fired.
+- **What is masked.** The value, its URL-encoded (either hex case, or form-encoded) and JSON-escaped forms, and the
+  exact Basic credentials sent (also URL-encoded) all become `[camelrun_masked]`. This covers headers (`Location`
+  too) and bodies.
+- **Header.** `X-Camelrun-Egress-Masked: 1` says it fired in the headers or in a body scanned before the headers
+  went: one with a known length up to 8 MiB, or one without (chunked or compressed) up to 256 KiB that arrives within
+  2 seconds. A longer body, an event stream or NDJSON is masked as it streams, without the header.
 - **What passes through.** Binary downloads and git packs. `application/octet-stream` and untyped bodies are masked.
   Server-sent events keep streaming.
 

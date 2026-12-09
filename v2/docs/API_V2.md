@@ -340,8 +340,9 @@ credential's `allowedHosts`, and only in the parts of the request its `inject` a
 
 **Auth.** These routes take tenant API keys only: OAuth tokens and agent-scoped tokens get a 403.
 - Writes need `credential:write`; reads need `credential:read` or `credential:write`.
-- A full-access key and a team member's session key hold both, as they do `/v2/providers`.
+- A full-access key (a team admin's) holds both. A team member's session key holds neither and cannot mint them.
 - A scoped key holds them only when it was minted with them.
+- Attaching a credential (`credentials` on `PUT /v2/agents/:key` or `PUT /v2/definitions/:slug`) needs one of them too, besides `agent:admin`. An agent made from a definition inherits its credentials without one. Hosted MCP's OAuth sessions cannot create an agent from a definition that attaches credentials (403).
 
 **Routes**
 
@@ -387,7 +388,8 @@ credential's `allowedHosts`, and only in the parts of the request its `inject` a
   - a credential helper for each exact allowed host the network reaches (1 to 16, else `400 credential_git_hosts`);
   - it hands git `username` and the placeholder;
   - it turns on Basic substitution for that binding.
-- Reads of agents and definitions return `credentials` as written. Placeholders are never returned (`egressSecrets` is stripped from every read).
+- Reads of agents and definitions return `credentials` as written. Placeholders are never returned (`egressSecrets` is stripped from every read). The operator's `X-Admin-Key` read of an agent is the one exception: it shows `egressSecrets` (names, placeholders and record ids; never a value).
+- An update re-resolves the bindings whenever the attachments, `definition`, `network` or `sandbox` change. Without `definition` in the request, an agent made from one gets that definition's current credentials. Channel agents and Hosted MCP agents made from a definition get its credentials the same way.
 - An AgentDO that does not echo the bindings and attachments it was sent fails the upsert with `503 sandbox_policy_unconfirmed` (a rollout in progress).
 - Changing an attachment replaces the agent's VM (bindings are part of its policy key). Rotating a value or changing a credential's hosts or `inject` reaches running VMs on their next request.
 - **Delegation:**
