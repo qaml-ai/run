@@ -20,6 +20,7 @@ the sandbox API does not take).
 from __future__ import annotations
 
 import base64
+import fnmatch
 import hashlib
 import json
 import os
@@ -42,14 +43,18 @@ ALWAYS = {"/app", "/logs", "/tests", "/solution"}
 # Top-level directories sandbox.layout refuses (API_V2.md sandbox.layout), and /opt (only its subdirectories map).
 NO_LAYOUT = re.compile(r"^/(bin|boot|dev|etc|home|lib\w*|proc|root|run|sbin|sys|tmp|usr|var|workspace|mnt|nix|snap|opt|srv|media)$")
 SIZES = [("standard-1", 0.5, 4096), ("standard-2", 1, 6144), ("standard-3", 2, 8192), ("standard-4", 4, 12288)]
-AGENT_VENV = "/opt/cr-usr-local"           # the agent image's global python (python:<v> base): a venv on that version
-VERIFIER_VENV = "/opt/cr-verifier-local"   # the verifier image's
+AGENT_VENV_ROOT = "/opt/cr-usr-local"
+AGENT_VENV = f"{AGENT_VENV_ROOT}/venv"         # the agent image's global python (python:<v> base): a venv on that version
+VERIFIER_VENV_ROOT = "/opt/cr-verifier-local"
+VERIFIER_VENV = f"{VERIFIER_VENV_ROOT}/venv"   # the verifier image's (subdir of layout root so uv can remove/recreate it)
 UV_PYTHONS = "/opt/cr-uv-python"
 SHADOW = "/opt/cr-verifier-shadow"         # the verifier image's own copy of /opt directories both images write
 ENV_SH = "/opt/camelrun/env/cr/env.sh"
 CTX = ".dockerfile-context"
 SYSTEM_PATH = ("$PATH", "${PATH}", "/usr/local/bin", "/usr/bin", "/bin", "/usr/local/sbin", "/usr/sbin", "/sbin")
 RESERVED = {"HOME", "USER", "LOGNAME", "LANG", "PWD", "SHELL", "VIRTUAL_ENV", "NODE_PATH", "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOBIN", "GOTOOLCHAIN", "GEM_HOME", "GEM_PATH"}
+# ENV variables (and inline VAR=/path prefixes) naming directories tools create under root-owned prefixes.
+ENV_DIR_VARS = {"UV_PYTHON_INSTALL_DIR", "UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV", "UV_TOOL_DIR", "UV_TOOL_BIN_DIR"}
 NEEDS_ROOT = re.compile(r"^(update-ca-certificates|ldconfig|update-alternatives|apt-get clean|dpkg-reconfigure|locale-gen|useradd|adduser|groupadd|usermod|chown|a2enmod|systemctl)\b")
 UV_INSTALL = re.compile(r"astral\.sh/uv/|^(cp|ln -s|install|mv) \S*/uvx?\b.*(/usr/local/bin|/\.local/bin)")
 EXPORTS = re.compile(r"^(?:export \w+='(?:[^']|'\\'')*'; )*")
@@ -90,6 +95,170 @@ def pick_size(cpus: float, memory_mb: int) -> tuple[str, str | None]:
         if vcpu >= cpus and mem >= memory_mb:
             return name, None
     return "standard-4", f"task wants {cpus} CPU / {memory_mb} MB; the largest instance is 4 vCPU / 12 GiB"
+
+
+def _shell_words(s: str) -> list[str]:
+    return [m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+            for m in re.finditer(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'|(\S+)', s)]
+
+
+def _env_pairs(args: str) -> list[tuple[str, str]]:
+    body = args if "=" in args else re.sub(r"^(\S+)\s+", r"\1=", args)
+    out: list[tuple[str, str]] = []
+    for m in re.finditer(r'([A-Za-z_][A-Za-z0-9_]*)(?:=|\s+)("(?:[^"\\]|\\.)*"|\'[^\']*\'|\S*)', body):
+        v = m.group(2)
+        if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+            v = v[1:-1]
+        out.append((m.group(1), v))
+    return out
+
+
+def _expand_df_vars(val: str, known: dict[str, str]) -> str:
+    def sub(m: re.Match) -> str:
+        name = m.group(1) or m.group(3)
+        if name in known:
+            return known[name]
+        return m.group(2) if m.group(2) is not None else ""
+    return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)", sub, val)
+
+
+def _df_quote(token: str) -> str:
+    if not token or re.search(r'[\s"\']', token):
+        return '"' + token.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return token
+
+
+def _match_glob_parts(pat: list[str], parts: list[str]) -> bool:
+    if not pat and not parts:
+        return True
+    if not pat:
+        return False
+    if pat[0] == "**":
+        return _match_glob_parts(pat[1:], parts) or (bool(parts) and _match_glob_parts(pat, parts[1:]))
+    if not parts:
+        return False
+    return fnmatch.fnmatchcase(parts[0], pat[0]) and _match_glob_parts(pat[1:], parts[1:])
+
+
+def _match_context_glob(pattern: str, ctx_dirs: list[str], ctx_all: list[str]) -> list[str]:
+    dirs_only = pattern.endswith("/")
+    norm = re.sub(r"^\./+", "", pattern.lstrip("/")).rstrip("/")
+    pat_parts = [p for p in norm.split("/") if p and p != "."]
+    if not pat_parts:
+        return []
+    pool = ctx_dirs if dirs_only else ctx_all
+    hits = [c for c in pool if _match_glob_parts(pat_parts, c.split("/"))]
+    if "**" in pat_parts and len(hits) > 1:
+        dir_set = set(ctx_dirs)
+        matched_dirs = [h for h in hits if h in dir_set]
+        if matched_dirs:
+            hits = [h for h in hits if not any(h.startswith(d + "/") for d in matched_dirs)]
+    return hits
+
+
+def expand_copy_globs(dockerfile: str, context: list[str], label: str) -> tuple[str, list[str]]:
+    """Expands wildcard COPY/ADD sources against the build context (Docker filepath.Match semantics) before calling
+    POST /v2/sandbox/dockerfile, preserving line numbers. Reports an error only if a wildcard COPY matches nothing."""
+    lines = dockerfile.replace("\r\n", "\n").split("\n")
+    out_lines = list(lines)
+    errors: list[str] = []
+    known: dict[str, str] = {}
+    ctx_dirs: list[str] | None = None
+    ctx_all: list[str] | None = None
+    stages = 0
+    i = 0
+    while i < len(lines):
+        first = lines[i]
+        start = i
+        if re.match(r"^\s*(#.*)?$", first):
+            i += 1
+            continue
+        buf = first
+        i += 1
+        while re.search(r"\\\s*$", buf) and i < len(lines):
+            buf = re.sub(r"\\\s*$", "", buf)
+            nxt = lines[i]
+            i += 1
+            if re.match(r"^\s*#", nxt):
+                buf += "\\\n"
+                continue
+            buf += nxt
+        for hm in re.finditer(r'<<-?\s*(["\']?)([A-Za-z_][A-Za-z0-9_]*)\1', buf):
+            tag = hm.group(2)
+            while i < len(lines):
+                ln = lines[i]
+                buf += "\n" + ln
+                i += 1
+                if ln.strip() == tag:
+                    break
+        end = i
+        m = re.match(r"^\s*([A-Za-z]+)\s*([\s\S]*)$", buf)
+        if not m:
+            continue
+        op, args = m.group(1).upper(), m.group(2).strip()
+        if op == "FROM":
+            stages += 1
+            if stages > 1:
+                break
+            continue
+        if op == "ARG":
+            am = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$", args)
+            if am and am.group(2) is not None:
+                v = am.group(2).strip()
+                if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+                    v = v[1:-1]
+                known[am.group(1)] = _expand_df_vars(v, known)
+            continue
+        if op == "ENV":
+            for k, v in _env_pairs(args):
+                known[k] = _expand_df_vars(v, known)
+            continue
+        if op not in ("COPY", "ADD"):
+            continue
+        w = _shell_words(args)
+        flags = [x for x in w if x.startswith("--")]
+        rest = [x for x in w if not x.startswith("--")]
+        if any(f.startswith("--from") for f in flags) or len(rest) < 2 or rest[0].startswith("[") or any(re.match(r"^https?://", r) for r in rest):
+            continue
+        raw_srcs, dest = rest[:-1], rest[-1]
+        exp_srcs = [_expand_df_vars(r, known) for r in raw_srcs]
+        if not any(re.search(r"[*?\[]", r) for r in exp_srcs):
+            continue
+        if ctx_all is None:
+            norm_files = sorted({re.sub(r"^\./+", "", c.replace("\\", "/").lstrip("/")) for c in context if c})
+            dirs_set: set[str] = set()
+            for f in norm_files:
+                parts = f.split("/")
+                for k in range(1, len(parts)):
+                    dirs_set.add("/".join(parts[:k]))
+            ctx_dirs = sorted(dirs_set)
+            ctx_all = sorted(set(norm_files) | dirs_set)
+        expanded: list[str] = []
+        for raw, exp in zip(raw_srcs, exp_srcs):
+            if re.search(r"[*?\[]", exp):
+                expanded.extend(_match_context_glob(exp, ctx_dirs, ctx_all))
+            else:
+                expanded.append(raw)
+        expanded = list(dict.fromkeys(expanded))
+        if not expanded:
+            errors.append(f"{label} L{start + 1} {op}: wildcard source matched no files in build context ({', '.join(raw_srcs)})")
+            out_lines[start:end] = ["# (unmatched COPY glob)"] * (end - start)
+        else:
+            rebuilt = " ".join([op, *flags, *(_df_quote(x) for x in expanded), _df_quote(dest)])
+            out_lines[start] = rebuilt
+            for k in range(start + 1, end):
+                out_lines[k] = ""
+    return "\n".join(out_lines), errors
+
+
+def base_python(base: dict) -> str | None:
+    img = re.sub(r"^(?:docker\.io/)?(?:library/)?", "", base.get("image") or "")
+    return BASE_PYTHON.get(f"{img}:{base.get('tag')}")
+
+
+def dedupe_puts(puts: list[dict]) -> list[dict]:
+    last = {p["path"]: i for i, p in enumerate(puts)}
+    return [p for i, p in enumerate(puts) if last[p["path"]] == i]
 
 
 def translate(dockerfile: str, context: list[str], layout: dict | None = None) -> dict:
@@ -216,6 +385,11 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
     if warn:
         plan.notes.append(warn)
 
+    # Expand wildcard COPY/ADD sources against the build context (preserving line numbers) before translation.
+    for v in sides:
+        text[v], glob_errs = expand_copy_globs(text[v], ctx[v], "tests" if v else "env")
+        plan.unsupported.extend(glob_errs)
+
     # Pass 1, no layout: which directories the Dockerfiles make, work in and copy to.
     first = {v: translate(text[v], ctx[v]) for v in sides}
     corpus = [plan.instruction, (task_dir / "task.toml").read_text(), *text.values()]
@@ -231,6 +405,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
         if d not in static:
             static.append(d)
 
+    env_dir_candidates: list[tuple[str, bool]] = []
+
     def claim(path: str, v: bool, why: str) -> None:
         if path.startswith("/opt/"):
             if not path.startswith("/opt/camelrun"):
@@ -242,6 +418,17 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
         elif top not in ("/tmp", "/") and why:
             plan.unsupported.append(f"{why} {path}: sandbox.layout cannot map {top} (system tree or /root)")
 
+    def claim_env_dir(path: str, v: bool) -> None:
+        if not path.startswith("/"):
+            return
+        if path.startswith("/opt/"):
+            if not path.startswith("/opt/camelrun"):
+                add_static("/".join(path.split("/")[:3]), v)
+            return
+        top = "/" + path.strip("/").split("/")[0]
+        if top != "/" and not NO_LAYOUT.match(top):
+            env_dir_candidates.append((top, v))
+
     for v, r in first.items():
         for p in (r.get("suggestedLayout") or {}).get("paths", {}):
             if not NO_LAYOUT.match(p):
@@ -250,11 +437,25 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
             m = re.match(r"runs in WORKDIR (\S+),", u["reason"]) or re.match(r"(?:COPY|ADD) to (\S+?):", u["reason"])
             if m:
                 claim(m.group(1), v, f"{'tests' if v else 'env'} L{u['line']}")
-        # /opt directories the steps write, also through the image's reserved ENV (hof: `python3 -m venv "$VIRTUAL_ENV"`)
-        rpath, rvals = reserved_env(text[v], r, {})
-        for s in [*(x["command"] for x in (r["sandbox"] or {}).get("setup", [])), *rpath, *rvals.values()]:
-            for m in re.finditer(r"(?<![\w/.-])(/opt/[A-Za-z0-9_.-]+)", expand(s, rvals)):
+        # /opt directories the steps write, also through the image's ENV (reserved like VIRTUAL_ENV and non-reserved
+        # like UV_PYTHON_INSTALL_DIR, UV_PROJECT_ENVIRONMENT, ELAN_HOME, ...) and inline VAR=/path prefixes.
+        sb_env = (r["sandbox"] or {}).get("env", {})
+        rpath, rvals = reserved_env(text[v], r, sb_env)
+        all_env = {**sb_env, **rvals}
+        cmds = [x["command"] for x in (r["sandbox"] or {}).get("setup", [])]
+        for s in [*cmds, *rpath, *all_env.values()]:
+            for m in re.finditer(r"(?<![\w/.-])(/opt/[A-Za-z0-9_.-]+)", expand(s, all_env)):
                 claim(m.group(1), v, "")
+        for k, val in all_env.items():
+            if k in ENV_DIR_VARS:
+                claim_env_dir(val, v)
+        for cmd in cmds:
+            for m in re.finditer(r"""(?:^|[\s;&|(])([A-Za-z_][A-Za-z0-9_]*)=([^\s;&|"']+|"[^"]+"|'[^']+')""", expand(cmd, all_env)):
+                if m.group(1) in ENV_DIR_VARS:
+                    claim_env_dir(m.group(2).strip('"' + "'"), v)
+    for top, v in env_dir_candidates:
+        if top not in tops:
+            add_static(top, v)
     wd = (first[False].get("suggestedLayout") or {}).get("workdir")
     plan.workdir = wd if wd and under(wd, tops) else "/app"
     task_dirs = sorted(tops)
@@ -266,19 +467,34 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
         m = re.match(r"(\d+\.\d+)", b.get("tag") or "")
         if b.get("image", "").endswith("python") and m:
             return m.group(1)
+        sb_env = (first[v]["sandbox"] or {}).get("env", {})
         steps = (first[v]["sandbox"] or {}).get("setup", [])
-        return "3.13" if any(re.search(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(\s|$)", s["command"]) for s in steps) else None
+        if re.fullmatch(r"/usr(/local)?", sb_env.get("UV_PROJECT_ENVIRONMENT", "")) or any(
+            re.search(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(\s|$)", s["command"]) for s in steps
+        ):
+            return base_python(b) or "3.13"
+        return None
 
     pyv = {v: py_version(v) for v in sides}
     for v in sides:
         if pyv[v]:
-            for d in (VERIFIER_VENV if v else AGENT_VENV, UV_PYTHONS):
+            for d in (VERIFIER_VENV_ROOT if v else AGENT_VENV_ROOT, UV_PYTHONS):
                 add_static(d, v)
+        else:
+            # If a side runs uv without setting UV_PYTHON_INSTALL_DIR, uv may download Python into UV_PYTHONS.
+            sb_env = (first[v]["sandbox"] or {}).get("env", {})
+            steps = (first[v]["sandbox"] or {}).get("setup", [])
+            if not sb_env.get("UV_PYTHON_INSTALL_DIR") and any(
+                re.search(r"(?:^|[\s;&|(/])uv(?:\s|$)", s["command"]) and "UV_PYTHON_INSTALL_DIR=" not in s["command"]
+                for s in steps
+            ):
+                add_static(UV_PYTHONS, v)
     shared = sorted((image_static[True] & image_static[False]) - {UV_PYTHONS}) if True in sides else []
     if shared:
         add_static(SHADOW, True)
         plan.shadowed = shared
         plan.notes.append(f"verifier image has its own copy of {', '.join(shared)}")
+    static = [d for d in static if d not in tops]
     paths = {d: {"source": "workspace"} for d in task_dirs} | {d: {"source": "env"} for d in static}
     if len(paths) > 16:
         raise RuntimeError(f"{len(paths)} layout paths ({', '.join(paths)}); sandbox.layout takes at most 16")
@@ -304,10 +520,14 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
             plan.apt_recommends += [p for p in pk.get("system", []) if p not in plan.apt_recommends]
 
     env = dict((second[False]["sandbox"] or {}).get("env", {}))
+    if pyv[False] and re.fullmatch(r"/usr(/local)?", env.get("UV_PROJECT_ENVIRONMENT", "")):
+        env["UV_PROJECT_ENVIRONMENT"] = AGENT_VENV
     agent_path, agent_exports = reserved_env(text[False], first[False], env)
     agent_exports.pop("HOME", None)  # the sandbox user's home stays writable (Docker's /root is not mappable)
     if True in sides:
         venv_env = dict((second[True]["sandbox"] or {}).get("env", {}))
+        if pyv[True] and re.fullmatch(r"/usr(/local)?", venv_env.get("UV_PROJECT_ENVIRONMENT", "")):
+            venv_env["UV_PROJECT_ENVIRONMENT"] = VERIFIER_VENV
         vpath, vres = reserved_env(text[True], first[True], venv_env)
         vres.pop("HOME", None)
         if separate:
@@ -337,7 +557,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
     def redirect(cmd: str, venv: str, v: bool) -> str:
         # `uv venv X --python python3`: the base image's python3, not the sandbox's 3.13 (glycan: ubuntu:24.04's 3.12; a
         # venv on the wrong version is recreated by `uv sync`, and a layout path cannot be removed)
-        bp = BASE_PYTHON.get(f"{first[v]['base'].get('image')}:{first[v]['base'].get('tag')}")
+        bp = base_python(first[v]["base"])
         if bp:
             cmd = re.sub(r"--python[ =]python3(?=\s|$)", f"--python {bp}", cmd)
         cmd = re.sub(r"(?<![\w/.-])/tmp/uv(?=\s|$)", "uv", cmd)  # `COPY --from=uv /uv /tmp/uv`: the image has uv
@@ -400,6 +620,11 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
         if pyv[v]:
             setup.append({"command": f"uv pip install --python {venv}/bin/python pip -q", "_v": v})  # `uv sync` removes the seeded pip
 
+    plan.seeds = dedupe_puts(plan.seeds)
+    plan.verifier_seeds = dedupe_puts(plan.verifier_seeds)
+    if plan.verifier_tests is not None:
+        plan.verifier_tests = dedupe_puts(plan.verifier_tests)
+
     if hoist_oracle_apt:
         sol = (task_dir / "solution/solve.sh").read_text() if (task_dir / "solution/solve.sh").exists() else ""
         for m in re.finditer(r"apt-get install(?: -\S+)* ([^\n&|;]+)", sol.replace("\\\n", " ")):
@@ -457,8 +682,9 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False) -> Plan:
     env_sh += "".join(f"export {k}={shlex.quote(x)}\n" for k, x in agent_exports.items())
     files.append({"path": "cr/env.sh", "data": b64(env_sh.encode())})
     setup.insert(0, {"command": f"install -D -m644 cr/env.sh {ENV_SH} && mkdir -p /opt/camelrun/env/bin && printf '#!/bin/sh\\nexec uv tool uvx \"$@\"\\n' > /opt/camelrun/env/bin/uvx && chmod +x /opt/camelrun/env/bin/uvx"})  # `COPY --from=uv /uv /uvx`: the image has uv only
-    env.update({"BASH_ENV": ENV_SH, "UV_PYTHON_INSTALL_DIR": UV_PYTHONS, "UV_CACHE_DIR": "/tmp/cr-uv-cache", "PIP_CACHE_DIR": "/tmp/cr-pip-cache",
+    env.update({"BASH_ENV": ENV_SH, "UV_CACHE_DIR": "/tmp/cr-uv-cache", "PIP_CACHE_DIR": "/tmp/cr-pip-cache",
                 "PIP_BREAK_SYSTEM_PACKAGES": "1", "UV_BREAK_SYSTEM_PACKAGES": "1", "UV_VENV_CLEAR": "1", "TAR_OPTIONS": "--no-same-owner"})
+    env.setdefault("UV_PYTHON_INSTALL_DIR", UV_PYTHONS)
     packages = {k: x for k, x in {"system": system, "pip": pip, "npm": npm}.items() if x}
     plan.sandbox = {"packages": packages, "setup": setup, "env": env, "files": files, "layout": layout, "instanceType": plan.instance}
     return plan
