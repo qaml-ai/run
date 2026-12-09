@@ -54,7 +54,8 @@ export interface PiAgentHost {
   runOrigin?(runId: string): Record<string, unknown> | undefined;
   isDestroying(): boolean;
   /** Native `githubRepos`: clones what is not cloned yet, after `run_started` (agent/workspace.ts). */
-  prepareGitHubRepos?(runId: string): Promise<void>;
+  /** True when the repo note changed (a clone was reused without its checkout): the conversation config is synced again. */
+  prepareGitHubRepos?(runId: string): Promise<boolean | void>;
   ensureAgentRepository(): Promise<{ repoId: string; lineage: string; branch: string }>;
   /**
    * The lineage and branch the workspace VM boots on, without waiting for the repository record (a new agent's own

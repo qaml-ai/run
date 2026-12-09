@@ -51,7 +51,7 @@ import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
 import { normalizeVmIdleTimeout } from "./lib/vm-idle.ts";
 import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
-import { egressSecretsKey, type EgressSecretBinding } from "./lib/egress-secrets.ts";
+import { egressSecretsUnconfirmed, type EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { assertAgentSupportsGitHubRepos, normalizeGitHubReposInput, refuseGitHubRepos } from "./lib/github-repos.ts";
 import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
 import { normalizeRunVerify, type RunVerifySpec } from "./lib/run-verify.ts";
@@ -1775,9 +1775,10 @@ export async function upsertKeyedAgent(
   // The agent's object must have stored the egress bindings it was given: an AgentDO on older code (a pre-warmed spare
   // under deferred updates) drops fields it does not know (e.g. a github binding's `ghEnv`), and the VM would boot
   // without them. Fail closed; the caller retries once the object runs current code.
-  if (opts.egressSecrets !== undefined && egressSecretsKey(opts.egressSecrets) !== egressSecretsKey(initResult.config.egressSecrets)) {
+  const unconfirmed = egressSecretsUnconfirmed(opts.egressSecrets, initResult.config.egressSecrets);
+  if (unconfirmed) {
     await cleanupClaim(true);
-    throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the session's sandbox credentials (a rollout is in progress); retry shortly");
+    throw unconfirmed;
   }
   if (!opts.compatPut && (normalizedHistoryStores !== undefined || (prep.created && defCfg?.historyStores !== undefined))) {
     const hCtx = { env, tenantId: initResult.config.tenantId, tenant: tenantStub };

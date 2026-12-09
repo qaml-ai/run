@@ -88,6 +88,7 @@ export async function beginDeletion(t: Agent, input: { v: 1; tenantId: string; a
   }
   t.ensureSql();
   const cfg = t.readConfigOrNull();
+  if (!cfg) await deleteUnboundGitHubTokens(t, input.tenantId, input.agentId);
   if (!cfg || cfg.id !== input.agentId) throw new ApiError(404, "not_found", "Agent not found");
   if (cfg.tenantId !== input.tenantId) throw new ApiError(404, "not_found", "Agent not found");
   const record: AgentDeletionRecord = {
@@ -107,6 +108,23 @@ export async function beginDeletion(t: Agent, input: { v: 1; tenantId: string; a
     console.error({ message: "cancelling runs at deletion start failed", agentId: cfg.id, error: error instanceof Error ? error.message : String(error) });
   }));
   return record;
+}
+
+/**
+ * An agent whose config was never written (its upsert failed after sealing, or its object was evicted mid-seal) has no
+ * deletion to run, but may hold sealed GitHub token rows (`github_tokens_written`, agent/lifecycle.ts): they go when
+ * its deletion is asked for. They are unreferenced (no binding names them) and the ids are random, so the deletion
+ * request's tenant and agent ids are enough to find them.
+ */
+async function deleteUnboundGitHubTokens(t: Agent, tenantId: string, agentId: string): Promise<void> {
+  const flagged = t.ctx.storage.sql.exec(`SELECT 1 FROM runtime_kv WHERE k = 'github_tokens_written' LIMIT 1`).toArray().length > 0;
+  if (!flagged) return;
+  try {
+    await getTenantStub(t.env, tenantId).compatDeleteByParent(NS_GITHUB_TOKEN, agentId);
+    t.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = 'github_tokens_written'`);
+  } catch (error) {
+    console.error({ message: "deleting an unconfigured agent's GitHub tokens failed", agentId, error: error instanceof Error ? error.message : String(error) });
+  }
 }
 
 /** What a status read needs: the marker, without creating any table on an object that never existed. */

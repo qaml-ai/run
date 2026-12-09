@@ -15,6 +15,7 @@ import { normalizeDelegateConfig, normalizeHistoryConfig, normalizeHistoryStoreB
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { NS_GITHUB_TOKEN, planAgentGitHubRepos, storeGitHubToken, withGitHubRepoBindings, type AgentGitHubRepoUpsert } from "../lib/github-repos.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
+import { DeadlineError, withTimeout } from "../lib/reliable.ts";
 import { restoreVerifySpec } from "../lib/redact.ts";
 import { syncAgentMemoryStoreRefs } from "../memory-stores.ts";
 import { noteConfigEdit } from "./followup.ts";
@@ -72,6 +73,10 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
   toolIdentity?: AgentConfig["toolIdentity"] | null;
 };
 
+/** Bounds of the token seal under `blockConcurrencyWhile` (the platform resets an object blocked for 30 s). */
+const SEAL_TIMEOUT_MS = 15_000;
+const SEAL_ROLLBACK_TIMEOUT_MS = 2_000;
+
 /** Set before this agent first seals a GitHub token: its deletion then deletes every token it owns (orphans too). */
 export const GITHUB_TOKENS_WRITTEN_KV = "github_tokens_written";
 
@@ -80,28 +85,36 @@ export const GITHUB_TOKENS_WRITTEN_KV = "github_tokens_written";
  * valid and before the config that binds them is written. The seal runs under `blockConcurrencyWhile`, so no other
  * request to this agent (another upsert's seal or write, a deletion) interleaves with it. Backstops: a config written
  * meanwhile is a retryable `409 agent_busy` (checked before any token is written), a deletion begun meanwhile is
- * refused after, and a failure part way deletes the new token rows it wrote.
+ * refused before and after, and a failure part way deletes the new token rows it wrote. The block holds every other
+ * request to the agent, so it is bounded: `SEAL_TIMEOUT_MS` for the seal, `SEAL_ROLLBACK_TIMEOUT_MS` per rollback.
  */
 async function sealGitHubRepoTokens(t: Agent, merged: AgentConfig, existing: AgentConfig | null, plan: ReturnType<typeof planAgentGitHubRepos>): Promise<void> {
   if (plan.tokens.length === 0) return;
   const changed = () => (t.readConfigOrNull()?.updatedAt ?? null) !== (existing?.updatedAt ?? null);
   // A callback that throws would reset the object: failures come back as a value and are thrown outside.
   const failure = await t.ctx.blockConcurrencyWhile(async (): Promise<unknown> => {
-    if (changed()) return new ApiError(409, "agent_busy", "The agent's config changed while this request was prepared; retry the request");
-    t.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, '1')", GITHUB_TOKENS_WRITTEN_KV);
     const tenant = getTenantStub(t.env, merged.tenantId);
     const known = new Set((existing?.githubRepos ?? []).map((r) => r.id));
     const written: string[] = [];
     try {
-      for (const { id, token } of plan.tokens) {
-        await storeGitHubToken(t.env, tenant, merged.tenantId, merged.id, id, token);
-        if (!known.has(id)) written.push(id);
-      }
+      assertNotDeleting(t);
+      if (changed()) throw new ApiError(409, "agent_busy", "The agent's config changed while this request was prepared; retry the request");
+      t.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, '1')", GITHUB_TOKENS_WRITTEN_KV);
+      await withTimeout(async () => {
+        for (const { id, token } of plan.tokens) {
+          await storeGitHubToken(t.env, tenant, merged.tenantId, merged.id, id, token);
+          if (!known.has(id)) written.push(id);
+        }
+      }, SEAL_TIMEOUT_MS, "seal GitHub tokens").catch((err: unknown) => {
+        // A late write is unreferenced (no config binds its id) and goes with the agent (GITHUB_TOKENS_WRITTEN_KV).
+        if (err instanceof DeadlineError) throw new ApiError(409, "agent_busy", "Sealing the GitHub tokens took too long; retry the request");
+        throw err;
+      });
       assertNotDeleting(t);
       if (changed()) throw new ApiError(409, "agent_busy", "The agent's config changed while its GitHub tokens were sealed; retry the request");
       return null;
     } catch (err) {
-      for (const id of written) await tenant.compatDelete(NS_GITHUB_TOKEN, id).catch(() => false);
+      for (const id of written) await withTimeout(tenant.compatDelete(NS_GITHUB_TOKEN, id), SEAL_ROLLBACK_TIMEOUT_MS, "unseal GitHub token").catch(() => false);
       return err ?? new Error("sealing GitHub tokens failed");
     }
   });
@@ -355,7 +368,7 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     ) {
       // The agent points at a different repository or lineage: drop cached VM sessions from the old lineage, and
       // the setup steps done there (its `githubRepos` are cloned into the new workspace at the next run).
-      t.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = 'workspace_setup_done'`);
+      t.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k IN ('workspace_setup_done', 'github_reused')`);
       if (written.lineage) {
         t.ctx.storage.sql.exec(`DELETE FROM vm_session WHERE lineage != ?1`, written.lineage);
       } else {
