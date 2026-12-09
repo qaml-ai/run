@@ -12,7 +12,7 @@ import { useCloudflareCamelfsBackend } from "../camelfs.ts";
 import { assertRootUsersSupported, hasWorkspacePolicy, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
 import { normalizeDelegateConfig, normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
-import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
+import { newEgressPlaceholder, normalizeEgressSecrets, type EgressSecretBinding } from "../lib/egress-secrets.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { restoreVerifySpec } from "../lib/redact.ts";
 import { syncAgentMemoryStoreRefs } from "../memory-stores.ts";
@@ -23,7 +23,7 @@ import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 import { readDefaultMemoryStoreId } from "./workspace.ts";
 
-export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "workflowRoster" | "instanceType" | "vmIdleTimeoutS" | "vmPrewarm" | "parentAgentId" | "egressSecrets" | "history" | "memoryStores" | "historyStores" | "verify">> & {
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "workflowRoster" | "instanceType" | "vmIdleTimeoutS" | "vmPrewarm" | "parentAgentId" | "egressSecrets" | "credentials" | "history" | "memoryStores" | "historyStores" | "verify">> & {
   /** The runs' default verify step (normalized by the Worker, lib/run-verify.ts); `null` clears it. */
   verify?: AgentConfig["verify"] | null;
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
@@ -32,8 +32,15 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
   memoryStores?: AgentConfig["memoryStores"] | null;
   /** Attached core history stores; `null` or `[]` clears them. */
   historyStores?: AgentConfig["historyStores"] | null;
-  /** The facades' vault environment variables (`lib/egress-secrets.ts`); `null` removes them. */
+  /** The agent's bound credentials (`lib/egress-secrets.ts`); `null` removes them. */
   egressSecrets?: AgentConfig["egressSecrets"] | null;
+  /**
+   * `egressSecrets` come from another agent (a delegating parent): each keeps this agent's own placeholder for the
+   * same variable and credential, or gets a new one, so no two agents share a placeholder.
+   */
+  egressSecretsRebind?: boolean;
+  /** The agent's own native credential attachments as written (`credentials/native.ts`); `null` clears them. */
+  credentials?: AgentConfig["credentials"] | null;
   /** `null` returns to the bare image. */
   sandbox?: AgentConfig["sandbox"] | null;
   /** `null` returns to the deployment's default instance type. */
@@ -250,8 +257,13 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       return parentAgentId ? { parentAgentId } : {};
     })(),
     ...(() => {
-      const secrets = incoming.egressSecrets !== undefined ? normalizeEgressSecrets(incoming.egressSecrets) : existing?.egressSecrets;
+      let secrets = incoming.egressSecrets !== undefined ? normalizeEgressSecrets(incoming.egressSecrets) : existing?.egressSecrets;
+      if (secrets && incoming.egressSecrets !== undefined && incoming.egressSecretsRebind) secrets = rebindPlaceholders(secrets, existing?.egressSecrets);
       return secrets?.length ? { egressSecrets: secrets } : {};
+    })(),
+    ...(() => {
+      const credentials = incoming.credentials !== undefined ? incoming.credentials : existing?.credentials;
+      return credentials?.length ? { credentials } : {};
     })(),
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
@@ -484,6 +496,20 @@ export function updateSpendLimitIfIdle(t: Agent, scope: { tenantId: string; agen
 }
 
 /**
+ * `bindings` with this agent's own placeholders: one it already has for the same variable, source, record and kind is
+ * kept (its VM is reused), any other gets a new one.
+ */
+export function rebindPlaceholders(bindings: EgressSecretBinding[], own: readonly EgressSecretBinding[] | undefined): EgressSecretBinding[] {
+  const id = (b: EgressSecretBinding) => `${b.name}\n${b.facade}\n${b.credentialId}\n${b.kind ?? ""}\n${JSON.stringify(b.git ?? null)}`;
+  const mine = new Map((own ?? []).map((b) => [id(b), b.placeholder]));
+  return bindings.map((b) => {
+    const kept = mine.get(id(b));
+    // Never the other agent's placeholder (a child from before this rule stored its parent's: it gets a new one).
+    return { ...b, placeholder: kept && kept !== b.placeholder ? kept : newEgressPlaceholder() };
+  });
+}
+
+/**
  * One page of a fork's history. The source AgentDO streams its entries here oldest first
  * (`first` creates the conversation, `last` finishes the seed); a one-page fork is both.
  */
@@ -496,7 +522,9 @@ export async function seedFork(t: Agent, payload: {
   }): Promise<{ seeded: true }> {
   assertNotDeleting(t);
   t.ensureSql();
-  const cfg: AgentConfig = { ...(await sealConfigHeaders(t.env, payload.config.tenantId, payload.config)), engine: "pi" };
+  const sealed: AgentConfig = { ...(await sealConfigHeaders(t.env, payload.config.tenantId, payload.config)), engine: "pi" };
+  // A fork is another agent: its bound credentials get their own placeholders (the source's stay the source's).
+  const cfg: AgentConfig = sealed.egressSecrets?.length ? { ...sealed, egressSecrets: rebindPlaceholders(sealed.egressSecrets, t.readConfigOrNull()?.egressSecrets) } : sealed;
   const page = payload.page ?? { first: true, last: true };
   if (page.first) {
     // Marked before anything is copied; cleared only once the last page and the id map committed.
@@ -558,8 +586,10 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     ...(cfg.builtinTools ? { builtinTools: cfg.builtinTools } : {}),
     ...(cfg.network ? { network: cfg.network } : {}),
     ...(cfg.webTools ? { webTools: cfg.webTools } : {}),
-    // Vault environment variables: names, placeholders and credential ids only (never a secret).
+    // Bound credentials: names, placeholders and record ids only (never a secret). For the Worker and operators: every
+    // API read strips them (lib/redact.ts).
     ...(cfg.egressSecrets?.length ? { egressSecrets: cfg.egressSecrets } : {}),
+    ...(cfg.credentials?.length ? { credentials: cfg.credentials } : {}),
     skills: cfg.skills ?? [],
     queue: cfg.queue,
     repoId: cfg.repoId,

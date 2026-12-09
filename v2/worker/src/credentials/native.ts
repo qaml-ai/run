@@ -527,3 +527,23 @@ export function attachmentChanges(before: readonly EgressSecretBinding[], after:
     ...after.filter((b) => b.facade === "v2" && !p.has(id(b))).map((binding) => ({ action: "attach" as const, binding })),
   ];
 }
+
+/**
+ * A delegated child's bindings (pi `delegate`, swarm workers): an inline child (no definition) inherits its parent's;
+ * a definition child gets its definition's native credentials and its parent's session (facade) bindings, which
+ * belong to the whole session. The child's AgentDO gives each its own placeholder (`egressSecretsRebind`).
+ */
+export async function childEgressSecrets(
+  ctx: NativeCtx,
+  parent: readonly EgressSecretBinding[] | undefined,
+  definition: { credentials?: unknown } | null | undefined,
+  network: NetworkPolicy | null | undefined,
+): Promise<EgressSecretBinding[] | null> {
+  const inherited = [...(parent ?? [])];
+  if (!definition) return inherited.length ? inherited : null;
+  const own = normalizeCredentialAttachments(definition.credentials, "definition.credentials");
+  const native = own ? await resolveNativeBindings(ctx, { definition: own }, { network }) : [];
+  const facade = inherited.filter((b) => b.facade !== "v2" && !native.some((n) => n.name === b.name));
+  const all = [...facade, ...native].sort((a, b) => a.name.localeCompare(b.name));
+  return all.length ? all : null;
+}

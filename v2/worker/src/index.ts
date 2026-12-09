@@ -51,7 +51,9 @@ import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
 import { normalizeVmIdleTimeout } from "./lib/vm-idle.ts";
 import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
-import { egressSecretsKey, type EgressSecretBinding } from "./lib/egress-secrets.ts";
+import { MAX_EGRESS_SECRETS, egressSecretsKey, type EgressSecretBinding } from "./lib/egress-secrets.ts";
+import { actorOf, attachmentChanges, findCredentials, normalizeCredentialAttachments, recordAudit, resolveNativeBindings } from "./credentials/native.ts";
+import { registerCredentialRoutes } from "./credential-routes.ts";
 import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
 import { normalizeRunVerify, type RunVerifySpec } from "./lib/run-verify.ts";
 import { normalizeSandboxEnvironment, sandboxBuildSpec } from "./lib/sandbox-env.ts";
@@ -720,6 +722,9 @@ for (const base of ["/v2/providers", "/v2/key-scopes/:scope/providers"]) {
   app.delete(`${base}/:provider`, deleteProviderHandler);
 }
 
+// ---- Native proxied credentials (`/v2/credentials`, credentials/native.ts) ----
+registerCredentialRoutes(app, (scope, opts, fn) => tenantRoute(scope, opts, fn), createOnlyRequested);
+
 app.delete("/v2/key-scopes/:scope", tenantRoute(async (c, auth) => {
   await getTenantStub(c.env, auth.tenantId).deleteKeyScope(param(c, "scope").trim());
   return c.json({ deleted: true });
@@ -860,10 +865,22 @@ app.put("/v2/definitions/:slug", tenantRoute("*", { allowAdmin: true }, async (c
   normalizeField("compactOnIdle", normalizeCompactOnIdleConfig);
   normalizeField("verify", normalizeRunVerify);
   normalizeField("delegate", normalizeDelegateConfig);
+  normalizeField("credentials", normalizeCredentialAttachments);
   if (config.workspace !== undefined && config.workspace !== null) {
     const rawWorkspace = config.workspace;
     config.workspace = normalizeWorkspaceAccess(rawWorkspace);
     assertRootUsersSupported(rawWorkspace, useCloudflareCamelfsBackend(c.env));
+  }
+  const tenantForCredentials = getTenantStub(c.env, auth.tenantId);
+  const nctx = { env: c.env, tenantId: auth.tenantId, tenant: tenantForCredentials };
+  // For the audit's attach/detach events (keys only).
+  const previousDefinitionCredentials = normalizeCredentialAttachments((await tenantForCredentials.getDefinition(slug))?.config.credentials) ?? [];
+  if (config.credentials?.length) {
+    // Every key must exist now (an agent made from this definition resolves them at its upsert).
+    const keys = [...new Set(config.credentials.map((a) => a.credential).filter((k): k is string => k !== null))];
+    const found = await findCredentials(nctx, keys);
+    const missing = keys.find((_, i) => !found[i]);
+    if (missing) throw new ApiError(404, "credential_not_found", `Credential '${missing}' not found`);
   }
   if (config.sandbox !== undefined && config.sandbox !== null && typeof config.sandbox === "object" && !Array.isArray(config.sandbox)) {
     const rawPrewarm = (config.sandbox as Record<string, unknown>).prewarm;
@@ -874,6 +891,11 @@ app.put("/v2/definitions/:slug", tenantRoute("*", { allowAdmin: true }, async (c
   const saved = createOnly
     ? await tenant.createDefinition(slug, restored)
     : await tenant.upsertDefinition(slug, restored);
+  const nextKeys = new Set((config.credentials ?? []).map((a) => a.credential).filter((k): k is string => k !== null));
+  const prevKeys = new Set(previousDefinitionCredentials.map((a) => a.credential).filter((k): k is string => k !== null));
+  const actor = actorOf(auth);
+  for (const k of nextKeys) if (!prevKeys.has(k)) await recordAudit(nctx, { actor, action: "attach", credential: k, credentialId: "", scope: `definition:${slug}` }).catch(() => {});
+  for (const k of prevKeys) if (!nextKeys.has(k)) await recordAudit(nctx, { actor, action: "detach", credential: k, credentialId: "", scope: `definition:${slug}` }).catch(() => {});
   return c.json(redactDefinition(saved));
 }));
 
@@ -1388,6 +1410,16 @@ export interface UpsertKeyedAgentOptions {
   egressSecrets?: EgressSecretBinding[] | null;
 }
 
+/** Throws 503 unless the AgentDO stored exactly the bindings and attachments it was sent. */
+function assertCredentialsConfirmed(config: { egressSecrets?: EgressSecretBinding[]; credentials?: unknown }, bindings: EgressSecretBinding[] | undefined, attachments: unknown): void {
+  const bindingsOk = bindings === undefined || egressSecretsKey(config.egressSecrets) === egressSecretsKey(bindings);
+  const want = Array.isArray(attachments) && attachments.length ? attachments : null;
+  const attachmentsOk = attachments === undefined || JSON.stringify(config.credentials ?? null) === JSON.stringify(want);
+  if (!bindingsOk || !attachmentsOk) {
+    throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not confirm its credentials; refused rather than run without them. Retry: a rollout may be in progress");
+  }
+}
+
 /**
  * `PUT /v2/agents/:key` after its credentials are parsed: the route and the Managed Agents facade both call this, so
  * the facade's session creation runs the same validation and authorization without a second HTTP pass.
@@ -1432,6 +1464,11 @@ export async function upsertKeyedAgent(
   }
   if (input.webTools !== undefined) {
     input.webTools = normalizeWebTools(input.webTools);
+  }
+  if (input.credentials !== undefined) {
+    // Native proxied credentials: tenant API keys (and operators) only, never an agent-scoped token.
+    if (creds.kind === "agent") throw new ApiError(403, "forbidden", "Agent-scoped tokens cannot attach credentials");
+    input.credentials = normalizeCredentialAttachments(input.credentials);
   }
   if (input.workspace !== undefined && input.workspace !== null) {
     const rawWorkspace = input.workspace;
@@ -1566,6 +1603,7 @@ export async function upsertKeyedAgent(
 
   const defCfg = prep.definitionConfig;
   let initResult: Awaited<ReturnType<ReturnType<typeof getAgentStub>["initAgent"]>>;
+  let nativeCredentials: { previous: EgressSecretBinding[]; next: EgressSecretBinding[] } | undefined;
   const { model, followsDefault } = prep;
   try {
     const resolvedLanguage = resolveUpsertLanguage({
@@ -1648,6 +1686,29 @@ export async function upsertKeyedAgent(
       }
     }
 
+    // Native credentials (credentials/native.ts): the definition's attachments, then the agent's, resolved now into
+    // bindings, as `network` and `sandbox` are; the facades' bindings (or this agent's existing ones) are kept beside them.
+    const definitionCredentials = defCfg?.credentials !== undefined ? normalizeCredentialAttachments(defCfg.credentials, "definition.credentials") : undefined;
+    if (input.credentials !== undefined || definitionCredentials !== undefined) {
+      const existingState = prep.created ? null : await agentStub.getState();
+      const native = await resolveNativeBindings(
+        { env, tenantId: prep.tenantId, tenant: tenantStub },
+        { definition: definitionCredentials, agent: input.credentials !== undefined ? input.credentials : existingState?.credentials },
+        {
+          network: policy.network !== undefined ? policy.network : existingState?.network,
+          sandboxEnv: (policy.sandbox !== undefined ? policy.sandbox : existingState?.sandbox)?.env ?? null,
+          previous: existingState?.egressSecrets,
+        },
+      );
+      const base = opts.egressSecrets !== undefined ? (opts.egressSecrets ?? []) : (existingState?.egressSecrets ?? []).filter((b) => b.facade !== "v2");
+      const taken = new Set(base.map((b) => b.name));
+      const clash = native.find((b) => taken.has(b.name));
+      if (clash) throw new ApiError(400, "credential_env_conflict", `Variable '${clash.name}' is bound twice (a session vault credential and a native credential)`);
+      const combined = [...base, ...native];
+      if (combined.length > MAX_EGRESS_SECRETS) throw new ApiError(400, "invalid_request", `An agent binds at most ${MAX_EGRESS_SECRETS} credentials (these are ${combined.length})`);
+      nativeCredentials = { previous: existingState?.egressSecrets ?? [], next: combined.sort((a, b) => a.name.localeCompare(b.name)) };
+    }
+
     const defVerify = defCfg?.verify !== undefined ? normalizeRunVerify(defCfg.verify) : undefined;
     let resolvedVerify: RunVerifySpec | null | undefined =
       input.verify !== undefined ? (input.verify as RunVerifySpec | null) : defVerify;
@@ -1721,7 +1782,10 @@ export async function upsertKeyedAgent(
           : {}),
         ...(input.workflowRoster !== undefined ? { workflowRoster: input.workflowRoster } : {}),
         ...(resolvedVerify !== undefined ? { verify: resolvedVerify } : {}),
-        ...(opts.egressSecrets !== undefined ? { egressSecrets: opts.egressSecrets } : {}),
+        ...(nativeCredentials
+          ? { egressSecrets: nativeCredentials.next.length ? nativeCredentials.next : null }
+          : opts.egressSecrets !== undefined ? { egressSecrets: opts.egressSecrets } : {}),
+        ...(input.credentials !== undefined ? { credentials: input.credentials } : {}),
       },
       hasInitialPrompt
         ? {
@@ -1748,15 +1812,31 @@ export async function upsertKeyedAgent(
           }
         : undefined,
     );
+    // An AgentDO on code from before native credentials refuses a `v2` binding or drops `credentials`: never run
+    // without them (lib/sandbox-policy.ts pattern).
+    if (nativeCredentials || input.credentials !== undefined) assertCredentialsConfirmed(initResult.config, nativeCredentials?.next, input.credentials);
   } catch (err) {
     await cleanupClaim(Boolean(opts.createOnly) || extractApiError(err)?.code === "redacted_value_unmatched");
+    if (nativeCredentials && err instanceof Error && /facade must be cma or oai|key and git are for native/.test(err.message)) {
+      throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object runs code from before native credentials; refused rather than run without them. Retry: a rollout may be in progress");
+    }
     throw err;
+  }
+  if (nativeCredentials) {
+    const actor = creds.kind === "tenant" ? `key:${creds.tokenHash.slice(0, 12)}` : creds.kind;
+    const nctx = { env, tenantId: prep.tenantId, tenant: tenantStub };
+    for (const { action, binding } of attachmentChanges(nativeCredentials.previous, nativeCredentials.next)) {
+      await recordAudit(nctx, { actor, action, credential: binding.key ?? binding.credentialId, credentialId: binding.credentialId, scope: `agent:${key}`, env: binding.name })
+        .catch((error) => console.error({ message: "credential audit write failed", error: error instanceof Error ? error.message : String(error) }));
+    }
   }
   opts.mark?.("init");
   // The agent's object must have stored the egress bindings it was given: an AgentDO on older code (a pre-warmed spare
   // under deferred updates) drops fields it does not know (e.g. a github binding's `ghEnv`), and the VM would boot
-  // without them. Fail closed; the caller retries once the object runs current code.
-  if (opts.egressSecrets !== undefined && egressSecretsKey(opts.egressSecrets) !== egressSecretsKey(initResult.config.egressSecrets)) {
+  // without them. Fail closed; the caller retries once the object runs current code. With native credentials the
+  // bindings sent are the facade ones plus the native ones (`nativeCredentials.next`).
+  const sentEgressSecrets = nativeCredentials ? nativeCredentials.next : opts.egressSecrets;
+  if (sentEgressSecrets !== undefined && egressSecretsKey(sentEgressSecrets) !== egressSecretsKey(initResult.config.egressSecrets)) {
     await cleanupClaim(true);
     throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the session's sandbox credentials (a rollout is in progress); retry shortly");
   }
@@ -1850,15 +1930,18 @@ function agentRoute(
   };
 }
 
-app.get("/v2/agents/:idOrKey", agentRoute("read", async (c, { stub, defaultModel }) => {
+app.get("/v2/agents/:idOrKey", agentRoute("read", async (c, { auth, stub, defaultModel }) => {
   // MCP and webhook tool headers are write-only: agent tokens with agent:read are handed to browsers.
   const { followsDefault, ...state } = await stub.getState(defaultModel);
+  // Bound credentials' placeholders (`egressSecrets`) are stripped from every read; an operator (admin key) sees them.
+  const operatorView = auth.kind === "admin" && state.egressSecrets?.length ? { egressSecrets: state.egressSecrets } : {};
   const buildSpec = sandboxBuildSpec(state.sandbox);
   const sandboxStatus = buildSpec
     ? (await sandboxEnvironmentStatus(c.env, state.tenantId, buildSpec, state.network).catch(() => null)) ?? { state: "pending" }
     : undefined;
   const { instanceType, vmIdleTimeoutS, vmPrewarm, ...rest } = state;
-  return c.json(redactAgentConfigFields({
+  return c.json({
+    ...redactAgentConfigFields({
     ...rest,
     model: followsDefault ? "camelrun/default" : state.model,
     // The environment and the instance type the agent's VMs start at (the default when it names none), plus the idle
@@ -1870,8 +1953,10 @@ app.get("/v2/agents/:idOrKey", agentRoute("read", async (c, { stub, defaultModel
       ...(vmPrewarm ? { prewarm: vmPrewarm } : {}),
     },
     ...(sandboxStatus ? { sandboxStatus } : {}),
-  }));
-}));
+  }),
+    ...operatorView,
+  });
+}, { allowAdmin: true }));
 
 app.patch("/v2/agents/:idOrKey/model", agentRoute("admin", async (c, { auth, stub, defaultModel }) => {
   const body = await c.req.json().catch(() => null) as { model?: unknown; expectedModel?: unknown; keyScope?: unknown } | null;

@@ -9,6 +9,7 @@ import type { VoiceCallDO } from "./voice-call-do.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { WorkspaceAccess } from "./lib/workspace-access.ts";
 import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
+import type { CredentialAttachment } from "./credentials/native.ts";
 import type { SandboxEnvironment } from "./lib/sandbox-env.ts";
 import type { RunVerification, RunVerifySpec } from "./lib/run-verify.ts";
 import type { DelegateRoster } from "./lib/delegate-roster.ts";
@@ -588,12 +589,22 @@ export interface AgentConfig {
    * the facades (never the public `/v2` input); no secret.
    */
   egressSecrets?: EgressSecretBinding[];
+  /**
+   * The agent's own native credential attachments as written (`credentials/native.ts`): keys, variable names and git
+   * usernames only. The Worker resolves them with the definition's into `egressSecrets` at each upsert.
+   */
+  credentials?: CredentialAttachment[];
   createdAt: number;
   updatedAt: number;
 }
 
 export interface AgentUpsertInput {
   engine?: AgentEngine;
+  /**
+   * Native proxied credentials (`/v2/credentials`): `[{ credential, env?, git? }]`, merged over the definition's by
+   * variable name; `{ env, credential: null }` removes an inherited one; `null` or `[]` clears the agent's own.
+   */
+  credentials?: CredentialAttachment[] | null;
   model?: string;
   thinkingLevel?: AgentChange["thinkingLevel"];
   keyScope?: string | null;
