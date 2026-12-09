@@ -429,8 +429,20 @@ func (s *sandboxRoot) overlay(name, src, dst string, info fs.FileInfo, userns *o
 	return nil
 }
 
+// shouldBindContainerFileMount reports whether a container file mount at mp should be bound read-only into the
+// sandbox root. Only file mounts inside allowlisted image directories (such as /etc/resolv.conf, /etc/hosts,
+// /etc/hostname) qualify: never /run (the platform runtime's tmpfs), /tmp, pseudo filesystems, the daemon's data
+// directory, or any non-allowlisted top-level path.
+func shouldBindContainerFileMount(mp, dataDir string) bool {
+	if mp == "" || mp == "/" || under(mp, dataDir) {
+		return false
+	}
+	return sandboxOverlayDirs[topComponent(mp)]
+}
+
 // bindContainerMounts binds the platform's file mounts (/etc/resolv.conf, /etc/hosts, /etc/hostname) over the
-// overlays, read-only. The pseudo filesystems are already there, /tmp is new, and the data directory is masked.
+// overlays, read-only. The pseudo filesystems are already there, /tmp and /run are new, and the data directory is
+// masked.
 func (s *sandboxRoot) bindContainerMounts(imageRoot, dataDir string) error {
 	if imageRoot != "/" {
 		return nil // tests: a directory, not the container's root
@@ -440,14 +452,13 @@ func (s *sandboxRoot) bindContainerMounts(imageRoot, dataDir string) error {
 		return err
 	}
 	for _, mp := range points {
-		top := topComponent(mp)
-		if mp == "/" || sandboxSystemDirs[top] || top == "tmp" || under(mp, dataDir) {
+		if !shouldBindContainerFileMount(mp, dataDir) {
 			continue
 		}
 		info, err := os.Stat(mp)
 		if err != nil || info.IsDir() {
-			// Directory mounts (the platform's /run tmpfs and its /run/cloudchamber/{proc,sys}) are not carried over:
-			// the overlay of their top-level directory shows the topmost filesystem there, idmapped.
+			// Directory mounts are never carried over: /run is a fresh tmpfs, and only allowlisted directories on /
+			// are overlaid.
 			continue
 		}
 		dst := filepath.Join(s.root, mp)

@@ -193,8 +193,8 @@ purpose; scope it, e.g. a fine-grained token on one repository).
 picks a random uid from 10000 up), `useradd`/`su`, Postgres and nginx dropping privileges. Code:
 `camelfsd/cmd/camelfs-cf-containerd/rootns.go`. Off unless the agent sets it, and refused (`403
 workspace_root_users_not_enabled`) unless the deployment sets `CAMELFS_ROOT_USERS=on` and lists the tenant in
-`CAMELFS_ROOT_USERS_TENANTS`. That is checked when the agent is configured and again by the lineage DO before every
-boot. The daemon refuses it outside a dedicated container (`--container-process-scope`, one VM): every root-users VM
+`CAMELFS_ROOT_USERS_TENANTS`. That is checked at definition upsert, agent upsert/`initAgent`, swarm child launch, and
+again by the lineage DO before every boot. The daemon refuses it outside a dedicated container (`--container-process-scope`, one VM): every root-users VM
 has the same kernel ids.
 
 **What the platform gives us.** Measured in a Cloudflare container (`standard-2`, kernel 6.18.66 microVM): the daemon
@@ -219,7 +219,8 @@ supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon 
   `/proc`, `/sys` and `/dev` are recursive binds of the container's. `/tmp` is new. `/run` is a **new tmpfs** owned by
   root inside, with `/run/lock`: never the container's `/run`, which is the platform's tmpfs with the container
   runtime's state (see C1 below). Everything else at the top level (`lost+found`, anything added later) is left out.
-  The platform's file mounts (`/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname`) are bound read-only; a failed
+  The platform's file mounts inside allowlisted image directories (`/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname`)
+  are bound read-only (file mounts under `/run` or any non-allowlisted top-level path are never carried over); a failed
   read-only remount fails the mount. The daemon's data directory is masked by an empty root-owned tmpfs that holds only
   this VM's workspace, cache and home, bound nosuid,nodev; the workspace mount itself is made nosuid,nodev too.
 - **Entering.** `__sandbox-init` makes its mount namespace private, binds the prepared root onto itself, `pivot_root`s

@@ -888,9 +888,10 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 			sbx, err = prepareSandboxRoot("/", baseDir, d.rootDir, append([]string{mountDir, cacheDir, homeIfScratch(shell, mountDir)}, layoutTargets(d.layoutRoot)...))
 		}
 		if err != nil {
+			sandboxGone := sbx == nil || sbx.Close() == nil
 			undoLayout(sess.layout)
 			_ = mnt.Close()
-			if sbx == nil || sbx.Close() == nil {
+			if sandboxGone {
 				_ = os.RemoveAll(baseDir)
 			}
 			writeErr(w, http.StatusInternalServerError, "root_users_failed", err.Error())

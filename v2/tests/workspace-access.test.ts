@@ -117,6 +117,22 @@ describe("read-only workspace policy (unit)", () => {
     assert.equal(rootUsersEnabled({ CAMELFS_ROOT_USERS: "on", CAMELFS_ROOT_USERS_TENANTS: "tnt_a" }, "tnt_a"), true);
   });
 
+  it("a daemon that does not echo rootUsers is refused with sandbox_policy_unconfirmed", () => {
+    const want = { readOnly: true, rootUsers: true };
+    const expected = sandboxPolicyKeys(null, want);
+    // An older container image ignores rootUsers and echoes only readOnly.
+    const old = { readOnly: true };
+    assert.throws(
+      () => assertSandboxPolicyConfirmed("the workspace container", expected, { networkKey: "", accessKey: workspaceAccessKey(normalizeWorkspaceAccess(old)) }),
+      (e: { status?: number; code?: string }) => e.status === 503 && e.code === "sandbox_policy_unconfirmed",
+    );
+    assert.doesNotThrow(() =>
+      assertSandboxPolicyConfirmed("the workspace container", expected, {
+        networkKey: "",
+        accessKey: workspaceAccessKey(normalizeWorkspaceAccess({ ...old, rootUsers: true })),
+      }));
+  });
+
   it("carries memoryDir in the policy and its key, apart from sessionDir and any restriction", () => {
     assert.deepEqual(normalizeWorkspaceAccess({ memoryDir: true }), { memoryDir: true });
     assert.deepEqual(normalizeWorkspaceAccess({ memoryDir: false }), {});

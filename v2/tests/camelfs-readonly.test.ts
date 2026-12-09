@@ -156,7 +156,7 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
     });
     const commits = async () => (await camel.repos.history(repo.repoId, { limit: 50 })).commits.length;
     const read = async (path: string) => (await camel.repos.read(repo.repoId, { path })).content;
-    return { camel, repo, commits, read };
+    return { apiKey, camel, repo, commits, read };
   }
 
   it("a read-only workspace: bash, git and the file tools cannot change it, /tmp works, and nothing is committed", async () => {
@@ -370,5 +370,27 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
       camel.agents.upsert("ro-bad", { model: "mock/default", repoId: repo.repoId, workspace: { readOnlyPaths: ["../etc"] } }),
       /invalid path/,
     );
+  });
+
+  it("refuses workspace.rootUsers on agent and definition upserts when CAMELFS_ROOT_USERS is off", async () => {
+    const { apiKey, repo } = await setup("ro-root-users-gated");
+    const headers = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
+    const agentRes = await fetch(`${workerUrl}/v2/agents/ru-gated`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ model: "mock/default", repoId: repo.repoId, workspace: { rootUsers: true } }),
+    });
+    const agentBody = (await agentRes.json()) as { error?: { code?: string } };
+    assert.equal(agentRes.status, 403, JSON.stringify(agentBody));
+    assert.equal(agentBody.error?.code, "workspace_root_users_not_enabled");
+
+    const defRes = await fetch(`${workerUrl}/v2/definitions/ru-def-gated`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ model: "mock/default", workspace: { rootUsers: true } }),
+    });
+    const defBody = (await defRes.json()) as { error?: { code?: string } };
+    assert.equal(defRes.status, 403, JSON.stringify(defBody));
+    assert.equal(defBody.error?.code, "workspace_root_users_not_enabled");
   });
 });

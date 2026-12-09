@@ -100,6 +100,61 @@ func TestRootUsersIDMapping(t *testing.T) {
 	}
 }
 
+func TestShouldBindContainerFileMount(t *testing.T) {
+	const dataDir = "/var/lib/camelfs"
+	for _, wantTrue := range []string{
+		"/etc/resolv.conf",
+		"/etc/hosts",
+		"/etc/hostname",
+		"/usr/share/zoneinfo/UTC",
+	} {
+		if !shouldBindContainerFileMount(wantTrue, dataDir) {
+			t.Errorf("shouldBindContainerFileMount(%q) = false, want true", wantTrue)
+		}
+	}
+	for _, wantFalse := range []string{
+		"",
+		"/",
+		"/run/crun/cloudchamber/config.json",
+		"/run/secrets/token",
+		"/run/cloudchamber.pid",
+		"/tmp/file",
+		"/proc/sys/kernel/hostname",
+		"/sys/fs/cgroup",
+		"/dev/null",
+		"/lost+found/x",
+		"/cloudchamber/config.json",
+		"/.dockerenv",
+		"/var/lib/camelfs",
+		"/var/lib/camelfs/vm1/state/secret",
+	} {
+		if shouldBindContainerFileMount(wantFalse, dataDir) {
+			t.Errorf("shouldBindContainerFileMount(%q) = true, want false", wantFalse)
+		}
+	}
+}
+
+func TestRootUsersEnv(t *testing.T) {
+	in := []string{"USER=node", "LOGNAME=node", "HOME=/workspace", "PATH=/usr/local/bin:/usr/bin:/bin", "FOO=bar"}
+	got := rootUsersEnv(in)
+	m := map[string]string{}
+	for _, kv := range got {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			t.Fatalf("bad env %q", kv)
+		}
+		m[k] = v
+	}
+	if m["USER"] != "root" || m["LOGNAME"] != "root" || m["HOME"] != "/workspace" || m["FOO"] != "bar" {
+		t.Fatalf("env = %v", m)
+	}
+	for _, d := range []string{"/sbin", "/usr/sbin", "/usr/local/sbin"} {
+		if !strings.Contains(":"+m["PATH"]+":", ":"+d+":") {
+			t.Errorf("PATH %q missing %s", m["PATH"], d)
+		}
+	}
+}
+
 // useradd, su to uid 10001, chown across users, privilege-dropping subprocesses, and what the tenant's root must not
 // reach: the daemon's process, memory, data directory and the image's real files.
 func TestRootUsersDaemon(t *testing.T) {

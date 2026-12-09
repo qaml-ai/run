@@ -860,6 +860,10 @@ app.put("/v2/definitions/:slug", tenantRoute("*", { allowAdmin: true }, async (c
   normalizeField("compactOnIdle", normalizeCompactOnIdleConfig);
   normalizeField("verify", normalizeRunVerify);
   normalizeField("delegate", normalizeDelegateConfig);
+  if (config.workspace !== undefined && config.workspace !== null) {
+    config.workspace = normalizeWorkspaceAccess(config.workspace);
+    assertRootUsersAllowed(c.env, auth.tenantId, config.workspace);
+  }
   if (config.sandbox !== undefined && config.sandbox !== null && typeof config.sandbox === "object" && !Array.isArray(config.sandbox)) {
     const rawPrewarm = (config.sandbox as Record<string, unknown>).prewarm;
     if (rawPrewarm !== undefined) normalizeVmPrewarm(rawPrewarm);
@@ -1621,6 +1625,14 @@ export async function upsertKeyedAgent(
     // The policy fields as the definition and the request resolve them (lib/agent-policy.ts): the policy check, the
     // stored config and the environment build all use these.
     const policy = resolveAgentPolicy(env, defCfg, input);
+    if (policy.workspace?.rootUsers) {
+      try {
+        assertRootUsersAllowed(env, creds.tenantId, policy.workspace);
+      } catch (err) {
+        await cleanupClaim(true);
+        throw err;
+      }
+    }
     if (sandboxBuildSpec(policy.sandbox) && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
       await cleanupClaim(true);
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
