@@ -122,6 +122,21 @@ export const TRIGGER_SETTING = {
 } as const;
 
 /**
+ * What one agent answers (the core's `conversation` setting, for adapters that list it in `manifest.settings`, on a
+ * channel of scope `thread`). `thread` (the default): one agent per thread. `channel`: one agent per group conversation
+ * (a Slack channel), every thread in it a part of that agent's conversation: each message names its thread to the
+ * model, and its turn's reply goes to that thread. DMs stay conversations of their own.
+ */
+export type ConversationMode = "thread" | "channel";
+export const CONVERSATION_MODES: readonly ConversationMode[] = ["thread", "channel"];
+export const CONVERSATION_SETTING = {
+  type: "string",
+  enum: CONVERSATION_MODES,
+  default: "thread",
+  description: "thread: one agent per thread. channel: one agent per channel; every thread in it is part of that agent's conversation (DMs stay their own).",
+} as const;
+
+/**
  * A final reply that is exactly this (trimmed), on a channel whose trigger is `thread` or `all`, posts nothing: the
  * agent saw a message that needs no answer from it. Elsewhere it is an ordinary reply.
  */

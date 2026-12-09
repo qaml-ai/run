@@ -927,6 +927,89 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     await waitFor("the mention gets the notice", () => posts("C41").some(call => call.body.thread_ts === "1700002103.000100" && /faster than this agent accepts/.test(String(call.body.text))));
   });
 
+  await t.test("slack: one agent per channel (conversation: channel), each reply in its thread", async () => {
+    // Scopes other than per-thread already pick the agent: the setting refuses to be combined with one.
+    const refused = async (response: Response) => ((await response.json()) as any).error.message as string;
+    assert.match(await refused(await request("/v2/channels", "POST", {
+      kind: "slack", definition: "asker", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, scope: "user", settings: { conversation: "channel" },
+    }, auth)), /settings\.conversation "channel" applies to scope "thread"/);
+    const cc = await json(await request("/v2/channels", "POST", {
+      kind: "slack", definition: "asker", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "workspace" },
+      settings: { conversation: "channel", trigger: "thread" },
+    }, auth), 201);
+    assert.deepEqual(cc.settings, { conversation: "channel", trigger: "thread" });
+    assert.match(await refused(await request(`/v2/channels/${cc.id}`, "PATCH", { scope: "chat" }, auth)), /applies to scope "thread"/);
+    const C = "C40";
+    let n = 0;
+    const ts = () => `1700040${String(++n).padStart(3, "0")}.000100`;
+    const settle = () => new Promise(resolve => setTimeout(resolve, 1_500));
+    const prefix = `ch_${cc.id.replace(/[^a-zA-Z0-9_-]/g, "_")}_`;
+    const agentsOf = async () => (await json(await request(`/v2/agents?limit=200&prefix=${prefix}`, "GET", undefined, auth))).agents as any[];
+    const all = () => callsOf("slack:chat.postMessage").filter(call => call.body.channel === C).map(call => ({ thread: call.body.thread_ts, text: String(call.body.text) }));
+
+    // Two threads, one agent; each reply lands in its own thread and names it (the echo model repeats the prompt).
+    const a = ts(), b = ts();
+    await slackEvent(cc.id, { type: "app_mention", channel: C, user: "U1", ts: a, text: "<@UBOT> thread A here" });
+    await slackEvent(cc.id, { type: "app_mention", channel: C, user: "U2", ts: b, text: "<@UBOT> thread B here" });
+    await waitFor("both threads answered", () => inThread(C, a).length > 0 && inThread(C, b).length > 0, 30_000);
+    assert.match(inThread(C, a).join("\n"), new RegExp(`thread ${a.replace(".", "\\.")} .*thread A here`, "s"));
+    assert.match(inThread(C, b).join("\n"), /thread B here/);
+    assert.doesNotMatch(inThread(C, a).join("\n"), /thread B here/, "each turn's reply goes to its own thread");
+    assert.equal((await agentsOf()).length, 1, "one agent for the whole channel");
+
+    // A reply in thread A without a mention reaches the same agent (trigger: thread); a thread it was never brought
+    // into does not. Timed from the webhook to the first call to (fake) Slack for that turn.
+    const timings: { ack: number; status: number; reply: number }[] = [];
+    for (let i = 0; i < 6; i++) {
+      const before = inThread(C, a).length;
+      const reply = ts();
+      const sent = Date.now();
+      const response = await slackEvent(cc.id, { type: "message", channel: C, user: "U2", ts: reply, thread_ts: a, text: `follow-up ${i}` });
+      assert.equal(response.status, 200);
+      const ack = Date.now() - sent;
+      await waitFor("thread reply answered", () => inThread(C, a).length > before, 30_000);
+      const first = (path: string) => Math.min(...callsOf(path)
+        .filter(call => (call.body.channel ?? call.body.channel_id) === C && call.body.thread_ts === a && call.at >= sent).map(call => call.at));
+      timings.push({ ack, status: first("slack:assistant.threads.setStatus") - sent, reply: Math.min(first("slack:chat.startStream"), first("slack:chat.postMessage")) - sent });
+    }
+    // Back to back, the reply waits on Slack's one-message-a-second channel bucket (modelled by the outbox). Once
+    // more with the bucket full: our code only.
+    await new Promise(resolve => setTimeout(resolve, 3_500));
+    {
+      const before = inThread(C, a).length;
+      const sent = Date.now();
+      const response = await slackEvent(cc.id, { type: "message", channel: C, user: "U2", ts: ts(), thread_ts: a, text: "rested follow-up" });
+      const ack = Date.now() - sent;
+      await waitFor("rested reply", () => inThread(C, a).length > before, 30_000);
+      const first = (path: string) => Math.min(...callsOf(path)
+        .filter(call => (call.body.channel ?? call.body.channel_id) === C && call.body.thread_ts === a && call.at >= sent).map(call => call.at));
+      assert.equal(response.status, 200);
+      timings.push({ ack, status: first("slack:assistant.threads.setStatus") - sent, reply: Math.min(first("slack:chat.startStream"), first("slack:chat.postMessage")) - sent });
+    }
+    console.log(`CHANNEL_CONVERSATION_TIMINGS ${JSON.stringify(timings)}`);
+    assert.match(inThread(C, a).join("\n"), /follow-up 5/);
+    const stranger = ts();
+    await slackEvent(cc.id, { type: "message", channel: C, user: "U1", ts: stranger, text: "not for the bot" });
+    await slackEvent(cc.id, { type: "message", channel: C, user: "U2", ts: ts(), thread_ts: stranger, text: "nor this" });
+    await settle();
+    assert.equal(inThread(C, stranger).length, 0);
+    assert.equal((await agentsOf()).length, 1);
+
+    // send_channel_message from thread B: `thread` alone writes in a thread the agent saw, "new" at the top level, and
+    // never in a thread it did not see.
+    await slackEvent(cc.id, { type: "app_mention", channel: C, user: "U1", ts: ts(), thread_ts: b,
+      text: `<@UBOT> [CALL:send_channel_message {"text":"CROSS-POST to A","thread":"${a}"}] [CALL:send_channel_message {"text":"TOP-LEVEL summary","thread":"new"}] [CALL:send_channel_message {"text":"STRANGER post","thread":"${stranger}"}]` });
+    await waitFor("cross-thread send", () => all().some(post => post.thread === a && post.text === "CROSS-POST to A"), 30_000);
+    await waitFor("top-level send", () => all().some(post => post.thread === undefined && post.text === "TOP-LEVEL summary"), 30_000);
+    await settle();
+    assert.ok(!all().some(post => post.text.startsWith("STRANGER post")), "not a thread the agent has seen");
+
+    // A DM stays a conversation of its own: a second agent.
+    await slackEvent(cc.id, { type: "message", channel_type: "im", channel: "D40", user: "U1", ts: ts(), text: "a DM" });
+    await waitFor("DM answered", () => posts("D40").length > 0, 30_000);
+    assert.equal((await agentsOf()).length, 2);
+  });
+
   // ---------------------------------------------------------------- Email
   const deliverMail = (from: string, to: string, raw: string) =>
     fetch(`${origin}/cdn-cgi/local/email?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`, { method: "POST", body: raw });

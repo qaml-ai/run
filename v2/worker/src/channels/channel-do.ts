@@ -26,7 +26,7 @@ import type { ChannelOrigin, ChannelRunEvent, ChannelRuntimeConfig } from "./typ
 
 export { getChannelStub } from "./stub.ts";
 import { approvalVerdict, configChanges, framePrompt, mayAnswer, pairingCodeIn, readInboundFile, replyBody, sharedBeyondOwner } from "./channel-do-pure.ts";
-import { isQuietReply, mayBecomeQuiet, quietAllowed, triggerMode, triggers } from "./channel-do-pure.ts";
+import { conversationMode, isQuietReply, mayBecomeQuiet, quietAllowed, spansThreads, triggerMode, triggers } from "./channel-do-pure.ts";
 import { outboxBackoffMs } from "../lib/retry-schedules.ts";
 import { createKeyedSerializer } from "../lib/reliable.ts";
 
@@ -714,6 +714,11 @@ export class ChannelDO extends DurableObject<Env> {
     }
   }
 
+  /** The thread to name to the model: only when its agent answers many threads of this conversation. */
+  private threadOf(cfg: ChannelRuntimeConfig, event: InboundEvent, target: Target): string | undefined {
+    return typeof target.thread === "string" && target.thread !== "new" && spansThreads(cfg, event.conversation.type) ? target.thread : undefined;
+  }
+
   private conversationKey(cfg: ChannelRuntimeConfig, event: InboundEvent, target: Target): string {
     const conversation = target.conversation;
     const thread = typeof target.thread === "string" ? target.thread : "-";
@@ -724,7 +729,11 @@ export class ChannelDO extends DurableObject<Env> {
       case "key": return (cfg.keyTemplate ?? "{conversation}")
         .replaceAll("{conversation}", conversation).replaceAll("{thread}", thread)
         .replaceAll("{sender}", event.sender.id).replaceAll("{channel}", cfg.id);
-      default: return `t:${conversation}:${thread}`;
+      // `conversation: "channel"`: one agent for a group conversation's every thread (the same key as scope `chat`);
+      // a DM stays its own.
+      default: return conversationMode(cfg.settings) === "channel" && event.conversation.type !== "dm"
+        ? `c:${conversation}`
+        : `t:${conversation}:${thread}`;
     }
   }
 
@@ -823,8 +832,9 @@ export class ChannelDO extends DurableObject<Env> {
       const taken = wanted && allowed!.ok;
       if (!taken && thread?.agent_id) {
         const senderLabel = event.sender.name ?? event.sender.handle ?? event.sender.id;
+        const inThread = this.threadOf(cfg, event, target);
         await getAgentStub(this.env, thread.agent_id).appendPassiveNote(
-          `[Channel message from ${senderLabel} (id ${event.sender.id}) in this thread, not addressed to you]\n${event.text}`,
+          `[Channel message from ${senderLabel} (id ${event.sender.id}) in ${inThread ? `thread ${inThread}` : "this thread"}, not addressed to you]\n${event.text}`,
           { channel: cfg.id, eventId: event.id },
         );
         this.log("inbound", "context_note", { eventId: event.id, conversation: target.conversation, who });
@@ -913,7 +923,7 @@ export class ChannelDO extends DurableObject<Env> {
         public: cfg.adapter === "email",
       };
       const run: RunRecord = await agentStub.startRun({
-        prompt: framePrompt(event, origin, notes, trigger),
+        prompt: framePrompt(event, origin, notes, trigger, this.threadOf(cfg, event, target)),
         actor: `channel:${cfg.adapter}:${event.sender.id}`,
         idempotencyKey: `channel:${cfg.id}:${event.id}`,
         wait: false,
@@ -1765,7 +1775,8 @@ export class ChannelDO extends DurableObject<Env> {
   async agentSend(input: {
     tenantId: string;
     agentId: string;
-    to: "this" | "new" | { conversation: string; thread?: string };
+    /** `{ thread }`: a thread of this agent's conversation it has seen (an agent that answers many threads). */
+    to: "this" | "new" | { conversation: string; thread?: string } | { thread: string };
     text?: string;
     files?: { r2Key: string; name: string; contentType: string; size: number }[];
     runId?: string;
@@ -1787,9 +1798,21 @@ export class ChannelDO extends DurableObject<Env> {
     const own = sql.exec("SELECT * FROM threads WHERE agent_id = ?1 ORDER BY updated_at DESC LIMIT 1", input.agentId).toArray()[0] as unknown as ThreadRow | undefined;
     let thread: ThreadRow | undefined;
     let targetThread: string | undefined;
+    let topLevel = false;
     if (input.to === "this") {
       const active = input.runId ? this.readTurn(input.runId) : null;
       thread = active ? this.readThread(active.target_key) ?? undefined : own;
+      // An agent of many threads, with no turn to answer (a schedule): the conversation's top level, not whichever
+      // thread it last spoke in.
+      topLevel = !active && Boolean(own?.thread) && spansThreads(cfg, JSON.parse(own!.meta_json).chatType ?? "");
+    } else if (typeof input.to === "object" && !("conversation" in input.to)) {
+      // A thread of the conversation it is answering (or last answered), and one it has seen: never a stranger's.
+      const active = input.runId ? this.readTurn(input.runId) : null;
+      const base = active ? this.readThread(active.target_key) ?? own : own;
+      if (!base) throw new ApiError(404, "no_conversation", "This agent has no conversation yet; it can only reply where it has been spoken to");
+      const seen = this.readThread(`${base.conversation}|${input.to.thread}`);
+      if (!seen || seen.agent_id !== input.agentId) throw new ApiError(404, "unknown_thread", `Thread ${input.to.thread} is not one this agent has seen; use a thread from a message's header, or "new"`);
+      thread = seen;
     } else if (input.to === "new") {
       thread = own;
       if (!adapter.manifest.capabilities.threads) throw new ApiError(400, "invalid_request", `${adapter.manifest.label} has no threads; send to "this"`);
@@ -1803,7 +1826,7 @@ export class ChannelDO extends DurableObject<Env> {
     const day = this.overProactive(cfg);
     if (day) throw new ApiError(429, "proactive_limit", `This channel's proactive send limit (${cfg.limits.proactivePerDay} a day) is reached`);
     const base = this.threadTarget(thread);
-    const target: Target = input.to === "new"
+    const target: Target = input.to === "new" || topLevel
       ? { conversation: base.conversation, meta: base.meta }
       : { conversation: base.conversation, ...(targetThread ?? base.thread ? { thread: targetThread ?? base.thread } : {}), meta: base.meta };
     const tkey = this.targetKey(target);

@@ -4,6 +4,7 @@ import {
   CredentialRevokedError,
   SendError,
   TRIGGER_SETTING,
+  CONVERSATION_SETTING,
   type ChannelAdapter,
   type Ctx,
   type InboundEvent,
@@ -80,7 +81,7 @@ export const SLACK_MANIFEST = {
     // Never sent anywhere: it verifies Slack's signatures.
     { name: "signingSecret", label: "Signing Secret (Basic Information)", pattern: "^[a-f0-9]{16,128}$", hosts: [] },
   ],
-  settings: { type: "object", properties: { trigger: TRIGGER_SETTING }, additionalProperties: false },
+  settings: { type: "object", properties: { trigger: TRIGGER_SETTING, conversation: CONVERSATION_SETTING }, additionalProperties: false },
   capabilities: {
     threads: true,
     edit: true,

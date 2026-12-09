@@ -8,7 +8,8 @@ import { getChannelStub } from "./stub.ts";
  * `send_channel_message`: a channel agent posts on its channel outside a reply, for schedules and proactive messages.
  *
  * It goes to this thread (the turn's, or the agent's latest conversation when a schedule runs it), to a conversation
- * the channel already knows (`conversation`, optionally `thread`), or to a new thread in it (`to: "new"`). Files are
+ * the channel already knows (`conversation`, optionally `thread`), or to a new thread in it (`to: "new"`). An agent that
+ * answers a whole channel (`conversation: "channel"`) names a thread it has seen with `thread` alone (or `"new"`). Files are
  * workspace paths. The ChannelDO checks the conversation is known, applies the channel's proactive cap, and sends
  * through the same ordered outbox as replies.
  *
@@ -40,13 +41,15 @@ export function createChannelToolExtension(options: ChannelToolOptions): Extensi
     description:
       "Send a message on this agent's channel (Telegram, Slack or email): to this thread (default), to a known conversation " +
       "(`conversation`, optional `thread`), or as a new thread in it (`to: \"new\"`). Use it for scheduled or proactive " +
-      "messages; your normal reply already goes to the person who wrote. `files` are workspace paths to attach.",
+      "messages; your normal reply already goes to the person who wrote. `files` are workspace paths to attach. " +
+      "Where messages name their thread (you answer a whole channel), `thread` alone writes in a thread you have seen, " +
+      "or `\"new\"` for a top-level message; left out, the thread you are answering.",
     parameters: obj(
       {
         text: opt(str({ description: "Markdown text to send." })),
         to: opt(str({ description: '"this" (default) or "new" (a new thread in this agent\'s conversation).' })),
         conversation: opt(str({ description: "A conversation id the channel already knows (from a message's origin)." })),
-        thread: opt(str({ description: "A thread in that conversation." })),
+        thread: opt(str({ description: 'A thread in that conversation; without `conversation`, a thread of yours you have seen (from a message header), or "new" for a top-level message.' })),
         files: opt(arr(str(), { description: `Workspace file paths to attach (at most ${MAX_FILES}).` })),
       },
       { open: false },
@@ -77,7 +80,9 @@ export function createChannelToolExtension(options: ChannelToolOptions): Extensi
         }
       }
       const to = args.conversation ? { conversation: args.conversation, ...(args.thread ? { thread: args.thread } : {}) }
-        : args.to === "new" ? "new" as const : "this" as const;
+        : args.to === "new" || args.thread === "new" ? "new" as const
+        : args.thread ? { thread: args.thread }
+        : "this" as const;
       try {
         const result = await getChannelStub(options.env, cfg.channel.id).agentSend({
           tenantId: cfg.tenantId, agentId: cfg.id, to, ...(args.text ? { text: args.text } : {}), files,
