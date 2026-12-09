@@ -171,7 +171,7 @@
      "file": "tests/api-resources/beta/agents/agents.test.ts",
      "test": "create: required and optional params",
      "status": "unsupported",
-     "reason": "Dynamic workflow runs (multiagent.workflows) are not supported; the subagents roster is. (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: multiagent.workflows (dynamic workflow runs). They are on by default on multiagent_20261001, so send \"workflows\": {\"type\": \"disabled\"}; the subagents roster is supported)",
+     "reason": "AWS IAM execution_identity (type 'aws_role') is not supported; camelRun runs on Cloudflare Workers and supports service_account only (multiagent.workflows in this case is now supported). (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: execution_identity type 'aws_role')",
      "substitutions": [
       "predefined_agents: agent_011CZkYqphY8vELVzwCUpqiQ → <agent2>",
       "id: agent_011CZkYqphY8vELVzwCUpqiQ → <agent2>",

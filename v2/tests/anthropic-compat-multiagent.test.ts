@@ -170,9 +170,34 @@ describe("Claude Managed Agents compatibility: multiagent", () => {
         String(re),
       );
     };
-    // Dynamic workflows are on by default on this type: leaving them out is refused, never run without them.
-    await refused({ type: "multiagent_20261001", subagents: { type: "enabled", predefined_agents: [worker1.id] } }, /multiagent\.workflows \(dynamic workflow runs\)\. They are on by default on multiagent_20261001, so send .*workflows.*disabled/);
-    await refused({ type: "multiagent_20261001", workflows: { type: "enabled" } }, /multiagent\.workflows/);
+    // Dynamic workflows are enabled by default on multiagent_20261001 (matching Managed Agents).
+    const wfDefault = await client.beta.agents.create({
+      name: "WfDefault",
+      model: "mock/default",
+      multiagent: { type: "multiagent_20261001", subagents: { type: "enabled", predefined_agents: [worker1.id] } },
+    } as never);
+    assert.deepEqual(wfDefault.multiagent, {
+      advisor: DISABLED,
+      subagents: { inline_agents: { type: "enabled" }, predefined_agents: [{ id: worker1.id, type: "agent", version: 1 }], type: "enabled" },
+      type: "multiagent_20261001",
+      workflows: { inline_agents: { type: "enabled" }, predefined_agents: [], type: "enabled" },
+    });
+    const wfPredefined = await client.beta.agents.create({
+      name: "WfPredefined",
+      model: "mock/default",
+      multiagent: {
+        type: "multiagent_20261001",
+        subagents: DISABLED,
+        workflows: { type: "enabled", inline_agents: DISABLED, predefined_agents: [worker1.id] },
+      },
+    } as never);
+    assert.deepEqual(wfPredefined.multiagent, {
+      advisor: DISABLED,
+      subagents: DISABLED,
+      type: "multiagent_20261001",
+      workflows: { inline_agents: DISABLED, predefined_agents: [{ id: worker1.id, type: "agent", version: 1 }], type: "enabled" },
+    });
+    await refused({ type: "multiagent_20261001", workflows: { type: "enabled", inline_agents: DISABLED } }, /multiagent\.workflows: with inline_agents disabled, list at least one agent/);
     await refused({ type: "multiagent_20261001", workflows: DISABLED, advisor: { type: "enabled", model: "claude-opus-5-5" } }, /Not supported.*multiagent\.advisor/);
     await refused({ type: "multiagent_20261001", workflows: DISABLED, subagents: { type: "enabled", inline_agents: DISABLED } }, /with inline_agents disabled, list at least one agent/);
     await refused({ type: "multiagent_20261001", workflows: DISABLED, subagents: { type: "enabled", predefined_agents: [{ type: "self" }, { type: "self" }] } }, /at most one \{type: \\?"self\\?"\} entry/);
@@ -380,6 +405,78 @@ describe("Claude Managed Agents compatibility: multiagent", () => {
     // Deleting the session removes its roster definitions.
     await client.beta.sessions.delete(session.id);
     assert.equal((await v2("GET", `/v2/definitions/${encodeURIComponent(slug)}`)).status, 404);
+  });
+
+  it("runs dynamic workflows (multiagent.workflows): emits workflow_run.* events, attaches workflow_run_id to threads, and cleans up definitions", async () => {
+    const analyst = await client.beta.agents.create({
+      name: "Analyst",
+      description: "Analyzes a single item.",
+      model: "mock/echo",
+      system: "Return a concise analysis.",
+    });
+    const lead = await client.beta.agents.create({
+      name: "WorkflowLead",
+      model: "mock/default",
+      multiagent: {
+        type: "multiagent_20261001",
+        subagents: DISABLED,
+        workflows: { type: "enabled", inline_agents: DISABLED, predefined_agents: [analyst.id] },
+      },
+    } as never);
+    const env = await client.beta.environments.create({ name: "wf-env", config: { type: "cloud" } });
+    const session = await client.beta.sessions.create({ agent: lead.id, environment_id: env.id });
+    const wfSlug = `cma_${session.id}_w0`;
+    assert.equal((await v2("GET", `/v2/definitions/${encodeURIComponent(wfSlug)}`)).status, 200);
+
+    const script = [
+      `const items = ["alpha", "beta"];`,
+      `return await wf.phase("analyze", async () => {`,
+      `  return await wf.map(items, (x) => wf.run({ definition: "${wfSlug}" }, "analyze " + x), { concurrency: 2 });`,
+      `});`,
+    ].join("\n");
+    const callArgs = JSON.stringify({
+      name: "Analyze batch",
+      description: "Run analyst over two items",
+      phases: [{ id: "wrph_analyze", name: "analyze", description: "Parallel analysis" }],
+      code: script,
+    });
+    await client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.message", content: [{ type: "text", text: `Run workflow [CALL:run_workflow ${callArgs}]` }] }],
+    });
+    for (let i = 0; i < 120; i++) {
+      if ((await client.beta.sessions.retrieve(session.id)).status === "idle") break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    const events: Ev[] = [];
+    for await (const ev of client.beta.sessions.events.list(session.id) as AsyncIterable<Ev>) events.push(ev);
+    const types = events.map((e) => e.type);
+    assert.ok(types.includes("workflow_run.created"), `expected workflow_run.created in ${JSON.stringify(types)}`);
+    assert.ok(types.includes("workflow_run.status_running"), `expected workflow_run.status_running in ${JSON.stringify(types)}`);
+    assert.ok(types.includes("workflow_run.phase_started"), `expected workflow_run.phase_started in ${JSON.stringify(types)}`);
+    assert.ok(types.includes("workflow_run.phase_ended"), `expected workflow_run.phase_ended in ${JSON.stringify(types)}`);
+    assert.ok(types.includes("workflow_run.status_ended"), `expected workflow_run.status_ended in ${JSON.stringify(types)}`);
+
+    const createdEv = events.find((e) => e.type === "workflow_run.created")!;
+    assert.match(String(createdEv.workflow_run_id), /^wrun_/);
+    assert.equal(createdEv.name, "Analyze batch");
+    const phaseStarted = events.find((e) => e.type === "workflow_run.phase_started")!;
+    const phaseEnded = events.find((e) => e.type === "workflow_run.phase_ended")!;
+    assert.equal(phaseStarted.phase_id, "wrph_analyze");
+    assert.equal(phaseEnded.phase_id, "wrph_analyze");
+    assert.equal(phaseEnded.phase_started_id, phaseStarted.id);
+    const endedEv = events.find((e) => e.type === "workflow_run.status_ended")!;
+    assert.deepEqual(endedEv.result, { type: "completed" });
+
+    // Workflow child threads appear on GET /v1/sessions/:id/threads with workflow_run_id set.
+    const threads: Array<Record<string, unknown>> = [];
+    for await (const t of client.beta.sessions.threads.list(session.id) as AsyncIterable<Record<string, unknown>>) threads.push(t);
+    const wfThreads = threads.filter((t) => t.workflow_run_id === createdEv.workflow_run_id);
+    assert.equal(wfThreads.length, 2, `expected 2 workflow child threads, got ${JSON.stringify(threads)}`);
+
+    // Deleting the session cleans up its workflow roster definition.
+    await client.beta.sessions.delete(session.id);
+    assert.equal((await v2("GET", `/v2/definitions/${encodeURIComponent(wfSlug)}`)).status, 404);
   });
 
   it("a session in an environment with packages is refused rather than run without them in its threads", async () => {

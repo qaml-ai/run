@@ -134,6 +134,12 @@ import {
   rosterNote,
   rosterOf,
   sessionRoster,
+  sessionWorkflowRoster,
+  usesWorkflows,
+  WORKFLOW_BUILTIN_TOOLS,
+  workflowRosterNote,
+  workflowRosterOf,
+  workflowRunIdFor,
   type ChildRow,
   type SessionRosterEntry,
 } from "./multiagent.ts";
@@ -217,6 +223,8 @@ interface SessionDoc extends Json {
   policy?: number;
   /** A multiagent session's roster: one camelRun definition per entry (`multiagent.ts`). */
   roster?: SessionRosterEntry[];
+  /** A multiagent session's workflow roster (`multiagent.workflows`), one definition per entry. */
+  workflowRoster?: SessionRosterEntry[];
   /** Archived child threads of a multiagent session: child handle (`sub_…`) → ISO timestamp (`archived_at`). */
   archivedThreads?: Record<string, string>;
   /**
@@ -304,7 +312,7 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
   const merged = buildAgent(cma.env, patch, current);
   const next = sessionAgentSnapshot({ ...current, mcp_servers: merged.mcp_servers, tools: merged.tools });
   // The coordinator's copies (`self`, inline agents) run its tools: they get the new ones, under the same rule.
-  const copies = (doc.roster ?? []).filter((e) => e.kind !== "agent");
+  const copies = [...(doc.roster ?? []), ...(doc.workflowRoster ?? [])].filter((e) => e.kind !== "agent");
   if (copies.length > 0) {
     const blocker = delegationBlocker(next);
     if (blocker) {
@@ -341,6 +349,10 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
     cfg.builtinTools = [...new Set([...(cfg.builtinTools ?? []), ...DELEGATE_BUILTIN_TOOLS])];
     // CMA session threads share the session branch so `/mnt/session/outputs/` publishing sees child writes.
     cfg.delegate = { ...(cfg.delegate ?? {}), defaultBranch: "shared" };
+  }
+  if (doc.workflowRoster?.length) {
+    cfg.builtins = [...new Set([...(cfg.builtins ?? []), "workflows" as const])];
+    cfg.builtinTools = [...new Set([...(cfg.builtinTools ?? []), ...WORKFLOW_BUILTIN_TOOLS])];
   }
   // A server kept with the same name and URL keeps what was added to it through /v2 (headers, runtime auth) and its
   // vault header. The values come from the agent's object (`getState` opens sealed headers for the caller), never from
@@ -1923,9 +1935,10 @@ async function addFileResource(cma: Cma, doc: SessionDoc, input: ResourceInput):
 function sessionInstructions(doc: SessionDoc, filesNote: string | null, linked: boolean): string {
   const system = ((doc.session.agent as Json).system as string | null) ?? "";
   const roster = doc.roster?.length ? rosterNote(doc.roster) : "";
+  const wfRoster = doc.workflowRoster?.length ? workflowRosterNote(doc.workflowRoster) : "";
   const stores = (doc.resources ?? []).filter((r) => r.resource.type === "memory_store").map((r) => r.resource);
   const repos = (doc.resources ?? []).flatMap((r) => (r.github ? [r.github] : []));
-  return [system, roster, filesNote ?? "", stores.length > 0 ? memory.memoryNote(stores, linked) : "", repos.length > 0 ? github.githubNote(repos) : "", ...(doc.systemMessages ?? [])]
+  return [system, roster, wfRoster, filesNote ?? "", stores.length > 0 ? memory.memoryNote(stores, linked) : "", repos.length > 0 ? github.githubNote(repos) : "", ...(doc.systemMessages ?? [])]
     .filter(Boolean)
     .join("\n\n");
 }
@@ -2053,21 +2066,49 @@ interface ChildThread {
   view: { threadId: string; parentThreadId: string; parentAgentName: string };
 }
 
-/** The session agent's children made from its roster (its `children` table; at most `MAX_CHILD_THREADS`). */
-async function childRows(cma: Cma, doc: SessionDoc): Promise<ChildRow[]> {
-  if (!doc.roster?.length) return [];
-  const rows = (await getAgentStub(cma.env, doc.camelAgentId).listChildAgents(1000)) as ChildRow[];
-  return rows.filter((r) => entryOfChild(doc.roster!, r) !== null);
+function allSessionRoster(doc: SessionDoc): SessionRosterEntry[] {
+  return [...(doc.roster ?? []), ...(doc.workflowRoster ?? [])];
 }
 
-/** What `buildSessionEvents` needs to show a multiagent session's delegation (nothing for any other session). */
-async function rosterView(cma: Cma, doc: SessionDoc): Promise<{ roster?: SessionRosterEntry[]; children?: ChildRow[] }> {
-  if (!doc.roster?.length) return {};
-  return { roster: doc.roster, children: await childRows(cma, doc) };
+/** The session agent's children made from its subagent or workflow roster. */
+async function childRows(cma: Cma, doc: SessionDoc): Promise<ChildRow[]> {
+  const combined = allSessionRoster(doc);
+  if (combined.length === 0) return [];
+  const rows = (await getAgentStub(cma.env, doc.camelAgentId).listChildAgents(1000)) as ChildRow[];
+  return rows.filter((r) => entryOfChild(combined, r) !== null);
+}
+
+/** What `buildSessionEvents` needs to show a multiagent session's delegation and workflow runs. */
+async function rosterView(
+  cma: Cma,
+  doc: SessionDoc,
+): Promise<{
+  roster?: SessionRosterEntry[];
+  children?: ChildRow[];
+  workflowEvents?: Array<{ seq: number; type: string; data: Record<string, unknown>; createdAt: number }>;
+}> {
+  const combined = allSessionRoster(doc);
+  if (combined.length === 0) return {};
+  const [children, eventsRes] = await Promise.all([
+    childRows(cma, doc),
+    doc.workflowRoster?.length
+      ? getAgentStub(cma.env, doc.camelAgentId)
+          .getEvents({ after: 0 })
+          .catch(() => ({ events: [] }))
+      : Promise.resolve({ events: [] }),
+  ]);
+  const workflowEvents = eventsRes.events
+    .filter((ev) => ev.type.startsWith("workflow_"))
+    .map((ev) => ({ seq: ev.seq, type: ev.type, data: ev.data, createdAt: ev.createdAt }));
+  return {
+    roster: combined,
+    children,
+    ...(workflowEvents.length > 0 ? { workflowEvents } : {}),
+  };
 }
 
 async function childThread(cma: Cma, doc: SessionDoc, row: ChildRow): Promise<ChildThread> {
-  const entry = entryOfChild(doc.roster ?? [], row)!;
+  const entry = entryOfChild(allSessionRoster(doc), row)!;
   let agent = entry.agent;
   if (entry.kind === "inline") {
     const state = await getAgentStub(cma.env, row.childAgentId).getState();
@@ -2117,7 +2158,7 @@ async function renderChildThread(cma: Cma, doc: SessionDoc, child: ChildThread):
     type: "session_thread",
     updated_at: new Date(updatedMs).toISOString(),
     usage: sumUsage(state.runs),
-    workflow_run_id: null,
+    workflow_run_id: child.row.workflowRunId ? workflowRunIdFor(child.row.workflowRunId) : null,
   };
 }
 
@@ -2139,10 +2180,19 @@ async function childThreadEvents(cma: Cma, doc: SessionDoc, child: ChildThread):
 }
 
 /** The session's `multiagent` with each rostered agent's snapshot (`BetaManagedAgentsSessionThreadAgent`). */
-function sessionMultiagent(block: Json, entries: SessionRosterEntry[]): Json {
-  const listed = entries.filter((e) => e.kind !== "inline").map((e) => (e.kind === "self" ? { type: "self" } : e.agent));
-  if (block.type === "coordinator") return { agents: listed, type: "coordinator" };
-  return { ...block, subagents: { ...(block.subagents as Json), predefined_agents: listed } };
+function sessionMultiagent(block: Json, subEntries: SessionRosterEntry[], wfEntries: SessionRosterEntry[]): Json {
+  const toListed = (entries: SessionRosterEntry[]) =>
+    entries.filter((e) => e.kind !== "inline").map((e) => (e.kind === "self" ? { type: "self" } : e.agent));
+  if (block.type === "coordinator") return { agents: toListed(subEntries), type: "coordinator" };
+  return {
+    ...block,
+    ...(subEntries.length > 0 && (block.subagents as Json | undefined)?.type === "enabled"
+      ? { subagents: { ...(block.subagents as Json), predefined_agents: toListed(subEntries) } }
+      : {}),
+    ...(wfEntries.length > 0 && (block.workflows as Json | undefined)?.type === "enabled"
+      ? { workflows: { ...(block.workflows as Json), predefined_agents: toListed(wfEntries) } }
+      : {}),
+  };
 }
 
 /** Removes a session's roster definitions (on delete, or when its creation failed). */
@@ -2950,12 +3000,22 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       for (const k of ["mcp_servers", "model", "skills", "system", "tools"]) if (overrides[k] !== undefined) patch[k] = overrides[k];
       agent = { ...buildAgent(cma.env, patch, agent), id: agent.id, version: agent.version };
     }
-    // The roster: each rostered agent's pinned version, checked again (overrides can change the coordinator's tools).
+    // The rosters (subagents + workflows): each rostered agent's pinned version, checked again (overrides can change tools).
     const rostered: Json[] = [];
-    if (delegates(agent.multiagent as Json | null)) {
-      for (const e of rosterOf(agent.multiagent as Json).entries) {
+    const hasSubagents = delegates(agent.multiagent as Json | null);
+    const hasWorkflows = usesWorkflows(agent.multiagent as Json | null);
+    if (hasSubagents || hasWorkflows) {
+      const seenVersion = new Set<string>();
+      const allEntries = [
+        ...rosterOf(agent.multiagent as Json).entries,
+        ...workflowRosterOf(agent.multiagent as Json).entries,
+      ];
+      for (const e of allEntries) {
         if (e.type !== "agent") continue;
-        const v = (await cma.tenant.compatGet(NS_AGENT_VERSION, versionId(e.id as string, e.version as number))) as Json | null;
+        const vid = versionId(e.id as string, e.version as number);
+        if (seenVersion.has(vid)) continue;
+        seenVersion.add(vid);
+        const v = (await cma.tenant.compatGet(NS_AGENT_VERSION, vid)) as Json | null;
         if (!v) throw invalid(`multiagent: agent '${String(e.id)}' version ${String(e.version)} not found`);
         rostered.push(v);
       }
@@ -3011,17 +3071,10 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // A model this account cannot pay for (no cash, not the starter credit's model, no key of its own) is refused now,
     // with the run's own 402, before the session, its agent or anything else exists.
     await assertSetupFunding(cma.env, cma.auth.tenantId, String(config.model ?? ""), { surface: "cma_session_create", keyScope: config.keyScope ?? null });
-      let roster: SessionRosterEntry[] | undefined;
-    if (delegates(snapshot.multiagent as Json | null)) {
-      if (sandbox) {
-        throw notSupported(
-          "multiagent sessions in an environment with packages: camelRun's delegated threads boot without the environment's packages yet",
-        );
-      }
-      const planned = sessionRoster(camelKey, snapshot, rostered);
-      roster = planned.entries;
-      // One definition per roster entry; the coordinator's copies take its config without delegation.
-      for (const e of planned.entries) {
+    let roster: SessionRosterEntry[] | undefined;
+    let workflowRoster: SessionRosterEntry[] | undefined;
+    const provisionRosterEntries = async (entries: SessionRosterEntry[]) => {
+      for (const e of entries) {
         const source = e.kind === "agent" ? rostered.find((r) => r.id === e.agent.id && r.version === e.agent.version)! : snapshot;
         const skills = e.kind === "agent" ? await resolveSkillRefs(skillRefDeps(cma), source.skills) : skillSlugs;
         const { queue: _queue, ...def } = camelConfigFor({ ...source, multiagent: null }, { model: route, skills });
@@ -3032,13 +3085,34 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         }
         await cma.tenant.upsertDefinition(e.slug, def);
       }
-      config.builtins = [...new Set([...(config.builtins ?? []), "delegate" as const])];
-      config.builtinTools = [...new Set([...(config.builtinTools ?? []), ...DELEGATE_BUILTIN_TOOLS])];
-      config.delegateRoster = planned.roster;
-      // CMA session threads share the session branch so `/mnt/session/outputs/` publishing sees child writes.
-      config.delegate = { ...(config.delegate ?? {}), defaultBranch: "shared" };
-      config.instructions = [config.instructions, rosterNote(planned.entries)].filter(Boolean).join("\n\n");
-      snapshot.multiagent = sessionMultiagent(snapshot.multiagent as Json, planned.entries);
+    };
+    if (hasSubagents || hasWorkflows) {
+      if (sandbox) {
+        throw notSupported(
+          "multiagent sessions in an environment with packages: camelRun's delegated threads boot without the environment's packages yet",
+        );
+      }
+      if (hasSubagents) {
+        const planned = sessionRoster(camelKey, snapshot, rostered);
+        roster = planned.entries;
+        await provisionRosterEntries(planned.entries);
+        config.builtins = [...new Set([...(config.builtins ?? []), "delegate" as const])];
+        config.builtinTools = [...new Set([...(config.builtinTools ?? []), ...DELEGATE_BUILTIN_TOOLS])];
+        config.delegateRoster = planned.roster;
+        // CMA session threads share the session branch so `/mnt/session/outputs/` publishing sees child writes.
+        config.delegate = { ...(config.delegate ?? {}), defaultBranch: "shared" };
+        config.instructions = [config.instructions, rosterNote(planned.entries)].filter(Boolean).join("\n\n");
+      }
+      if (hasWorkflows) {
+        const plannedWf = sessionWorkflowRoster(camelKey, snapshot, rostered);
+        workflowRoster = plannedWf.entries;
+        await provisionRosterEntries(plannedWf.entries);
+        config.builtins = [...new Set([...(config.builtins ?? []), "workflows" as const])];
+        config.builtinTools = [...new Set([...(config.builtinTools ?? []), ...WORKFLOW_BUILTIN_TOOLS])];
+        config.workflowRoster = plannedWf.roster;
+        config.instructions = [config.instructions, workflowRosterNote(plannedWf.entries)].filter(Boolean).join("\n\n");
+      }
+      snapshot.multiagent = sessionMultiagent(snapshot.multiagent as Json, roster ?? [], workflowRoster ?? []);
     }
     let vaults: SessionVaults | undefined;
     let egressSecrets: EgressSecretBinding[] | undefined;
@@ -3098,6 +3172,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       resources: [...mounts.map((m) => ({ resource: m.resource, repoPath: m.prefix })), ...repoResources],
       policy: SESSION_POLICY,
       ...(roster ? { roster } : {}),
+      ...(workflowRoster ? { workflowRoster } : {}),
       ...(vaults ? { vaults } : {}),
     };
     if (mounts.length > 0 || repoResources.length > 0) config.instructions = sessionInstructions(doc, null, workspace?.memoryDir === true);
@@ -3124,6 +3199,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       await cma.tenant.compatDelete(NS_SESSION, id).catch(() => false);
       if (repoResources.length > 0) await cma.tenant.compatDeleteByParent(github.NS_GITHUB_TOKEN, id).catch(() => 0);
       await deleteRosterDefinitions(cma, roster);
+      await deleteRosterDefinitions(cma, workflowRoster);
       throw err;
     }
     doc.camelAgentId = created.id;
@@ -3215,7 +3291,11 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     if (body.agent !== undefined) doc.session.agent = await updateSessionAgent(cma, doc, body.agent);
     if (body.title !== undefined) doc.session.title = body.title ?? null;
     if (metadata !== undefined) doc.session.metadata = metadata;
-    if (body.budget !== undefined) doc.session.budget = body.budget;
+    if (body.budget !== undefined) {
+      doc.session.budget = body.budget;
+      const nextBudgetUsd = budgetToUsd(body.budget) ?? null;
+      cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).resumeIdleWorkflows(nextBudgetUsd).catch(() => ({ resumed: 0 })));
+    }
     doc.session.updated_at = new Date().toISOString();
     // Managed Agents logs a `session.updated` event when the update changed at least one field.
     const updated = sessionUpdatedEvent(newId("sesn").replace(/^sesn_/, "sevt_g"), doc.session.updated_at as string, before, fieldsOf(doc.session));
@@ -3252,6 +3332,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     await cma.tenant.compatDeleteByParent(github.NS_GITHUB_TOKEN, doc.session.id as string);
     await cma.tenant.compatDelete(NS_SESSION, doc.session.id as string);
     await deleteRosterDefinitions(cma, doc.roster);
+    await deleteRosterDefinitions(cma, doc.workflowRoster);
     await hook(cma, "session.deleted", doc.session.id as string);
     return c.json({ id: doc.session.id, type: "session_deleted" });
   }));
@@ -3266,7 +3347,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       doc.logged.push({ id: newId("sesn").replace(/^sesn_/, "sevt_x"), processed_at: doc.session.archived_at as string, type: "session.status_terminated" });
       doc.logged = doc.logged.slice(-MAX_LOGGED_EVENTS);
       await saveSession(cma, doc);
-      // An archived session runs no more: its GitHub tokens are deleted.
+      // An archived session runs no more: stop open workflow runs and delete GitHub tokens.
+      await getAgentStub(cma.env, doc.camelAgentId).stopAllWorkflows().catch(() => 0);
       if ((doc.resources ?? []).some((r) => r.github)) await cma.tenant.compatDeleteByParent(github.NS_GITHUB_TOKEN, doc.session.id as string);
       cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
       await hook(cma, "session.status_terminated", doc.session.id as string);

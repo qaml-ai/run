@@ -13,7 +13,7 @@ import { modelRetiredError, modelRetirement } from "../../model-ids.ts";
 import { placeSessionUpdates } from "./session-updated.ts";
 import { expandCodemodeMessages, openCodemodeSeq } from "../codemode-history.ts";
 import { assertDelegateAllowed, DELEGATE_TOOL_NAMES, delegateHandleId, type DelegateRoster } from "../../lib/delegate-roster.ts";
-import { childThreadId, entryOfChild, type ChildRow, type SessionRosterEntry } from "./multiagent.ts";
+import { childThreadId, entryOfChild, workflowRunIdFor, type ChildRow, type SessionRosterEntry } from "./multiagent.ts";
 import { attributeOutcomeRun, isOutcomeInput, outcomeEvents, outcomeInputIteration } from "./outcomes.ts";
 
 export type Json = Record<string, unknown>;
@@ -848,6 +848,8 @@ export function buildSessionEvents(input: {
    */
   roster?: SessionRosterEntry[];
   children?: ChildRow[];
+  /** Native `workflow_*` events from `AgentDO.getEvents()`, mapped to CMA `workflow_run.*` events. */
+  workflowEvents?: Array<{ seq: number; type: string; data: Record<string, unknown>; createdAt: number }>;
   /**
    * The view of a child thread: its own id, and the coordinator's thread and name. The coordinator's tasks are
    * `agent.thread_message_received` instead of `user.message`, and only thread-level status events are sent.
@@ -1251,17 +1253,125 @@ export function buildSessionEvents(input: {
       late.push({ id: `sevt_hc${call}`, processed_at: conf.processed_at, ...thread, type: "session.thread_status_running" });
     }
   }
-  // Session updates go among the turns by their time.
+  const mapWorkflowErrorType = (code: unknown): string => {
+    const c = typeof code === "string" ? code : "";
+    if (c === "workflow_timeout") return "timeout_error";
+    if (c === "workflow_child_limit_exceeded") return "thread_limit_error";
+    if (c === "workflow_failed" || c === "workflow_target_forbidden" || c === "workflow_budget_exceeded" || c === "workflow_limit_exceeded") return "program_error";
+    return "unknown_error";
+  };
+  const translatedWorkflowEvents: LoggedEvent[] = [];
+  if (!view && input.workflowEvents?.length) {
+    const phaseStartEventIds = new Map<string, string>();
+    for (const ev of input.workflowEvents) {
+      if (input.sinceMs !== undefined && ev.createdAt < input.sinceMs) continue;
+      const d = ev.data ?? {};
+      const rawWfId = typeof d.workflowId === "string" ? d.workflowId : null;
+      const wrunId = rawWfId ? workflowRunIdFor(rawWfId) : null;
+      const id = `sevt_wf_${ev.seq}`;
+      const processed_at = iso(ev.createdAt);
+      if (ev.type === "workflow_created" && wrunId) {
+        translatedWorkflowEvents.push({
+          id,
+          processed_at,
+          type: "workflow_run.created",
+          workflow_run_id: wrunId,
+          name: (d.name as string | null) ?? null,
+          description: (d.description as string | null) ?? null,
+          phases: Array.isArray(d.phases) ? d.phases : [],
+        } as unknown as LoggedEvent);
+      } else if (ev.type === "workflow_status_running" && wrunId) {
+        translatedWorkflowEvents.push({
+          id,
+          processed_at,
+          type: "workflow_run.status_running",
+          workflow_run_id: wrunId,
+        } as unknown as LoggedEvent);
+      } else if (ev.type === "workflow_status_idle" && wrunId) {
+        translatedWorkflowEvents.push({
+          id,
+          processed_at,
+          type: "workflow_run.status_idle",
+          workflow_run_id: wrunId,
+          stop_reason: { type: typeof d.reason === "string" ? d.reason : "budget_reached" },
+        } as unknown as LoggedEvent);
+      } else if (ev.type === "workflow_phase_started" && wrunId) {
+        if (typeof d.startedEventId === "string") phaseStartEventIds.set(d.startedEventId, id);
+        translatedWorkflowEvents.push({
+          id,
+          processed_at,
+          type: "workflow_run.phase_started",
+          workflow_run_id: wrunId,
+          phase_id: String(d.phaseId ?? ""),
+        } as unknown as LoggedEvent);
+      } else if (ev.type === "workflow_phase_ended" && wrunId) {
+        const startedId = typeof d.startedEventId === "string" ? (phaseStartEventIds.get(d.startedEventId) ?? d.startedEventId) : null;
+        translatedWorkflowEvents.push({
+          id,
+          processed_at,
+          type: "workflow_run.phase_ended",
+          workflow_run_id: wrunId,
+          phase_id: String(d.phaseId ?? ""),
+          phase_started_id: startedId,
+        } as unknown as LoggedEvent);
+      } else if (ev.type === "workflow_child_started" && wrunId && typeof d.childHandleId === "string") {
+        const defSlug = typeof d.definition === "string" ? d.definition : null;
+        const matchedName = defSlug && roster ? roster.find((e) => e.slug === defSlug)?.name : undefined;
+        translatedWorkflowEvents.push({
+          id,
+          processed_at,
+          type: "session.thread_created",
+          session_thread_id: childThreadId(d.childHandleId),
+          agent_name: matchedName ?? (typeof d.agentName === "string" ? d.agentName : "worker"),
+          workflow_run_id: wrunId,
+        } as unknown as LoggedEvent);
+      } else if (ev.type === "workflow_error") {
+        translatedWorkflowEvents.push({
+          id,
+          processed_at,
+          type: "workflow_run.error",
+          workflow_run_id: wrunId,
+          error: {
+            type: mapWorkflowErrorType(d.code),
+            message: typeof d.message === "string" ? d.message : "Workflow error",
+          },
+        } as unknown as LoggedEvent);
+      } else if (ev.type === "workflow_status_ended" && wrunId) {
+        const rt = d.resultType === "completed" || d.resultType === "stopped" ? d.resultType : "error";
+        const errObj = d.error && typeof d.error === "object" ? (d.error as Record<string, unknown>) : null;
+        translatedWorkflowEvents.push({
+          id,
+          processed_at,
+          type: "workflow_run.status_ended",
+          workflow_run_id: wrunId,
+          result:
+            rt === "error"
+              ? {
+                  type: "error",
+                  error: {
+                    type: mapWorkflowErrorType(errObj?.code),
+                    message: typeof errObj?.message === "string" ? errObj.message : "Workflow failed",
+                  },
+                }
+              : { type: rt },
+        } as unknown as LoggedEvent);
+      }
+    }
+  }
+  // Session updates and workflow run events go among the turns by their time.
   const placed = placeSessionUpdates(
     events,
-    input.logged.filter(
-      (e) =>
-        e.type === "session.updated" ||
-        e.type === "system.message" ||
-        e.type === "session.status_terminated" ||
-        e.type === "session.thread_status_terminated" ||
-        e.type === "session.error",
-    ),
+    [
+      ...input.logged.filter(
+        (e) =>
+          e.type === "session.updated" ||
+          e.type === "system.message" ||
+          e.type === "session.status_terminated" ||
+          e.type === "session.thread_status_terminated" ||
+          e.type === "session.error",
+      ),
+      ...translatedWorkflowEvents,
+    ],
   );
   // In the stream a confirmation is older than the history read with it (the tool result it allowed or denied).
   return input.sinceMs !== undefined ? [...late, ...placed] : [...placed, ...late];
