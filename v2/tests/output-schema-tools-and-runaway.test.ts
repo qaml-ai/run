@@ -1,0 +1,665 @@
+/**
+ * Regression tests for:
+ * 1. Tool suppression when `outputSchema` is set on an agent with tools (e.g. `builtins: ["bash"]`):
+ *    providers like OpenRouter/DeepSeek skip tool calls if `response_format: { type: "json_schema" }`
+ *    is sent while tools are still in play. The core must omit `response_format` during tool-bearing
+ *    turns and enforce `outputSchema` via a final no-tools `response_format` turn when the yielded
+ *    answer does not already match the schema.
+ * 2. Runaway-output guard: detects degenerate repeated-output loops and per-turn output token
+ *    ceilings mid-stream, aborting the upstream stream early and failing with `runaway_output`
+ *    instead of burning ~99k tokens in a single turn.
+ */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { CamelRun } from "../sdk/src/index.ts";
+import { createProviderRequestHook } from "../worker/src/pi/models.ts";
+import {
+  DEFAULT_MAX_TURN_OUTPUT_TOKENS,
+  detectRepetitionLoop,
+  HIGH_THINKING_MAX_TURN_OUTPUT_TOKENS,
+  LONG_THINKING_MAX_TURN_OUTPUT_TOKENS,
+  maxTurnOutputTokens,
+  RunawayOutputGuard,
+} from "../worker/src/pi/runaway-guard.ts";
+import { payloadHasTools } from "../worker/src/pi/structured-output.ts";
+import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
+
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const ADMIN_SECRET = "test-output-schema-runaway-admin";
+const VAULT_SECRET = "test-output-schema-runaway-vault-32b!";
+const DAEMON_TOKEN = "test-output-schema-runaway-daemon-32!";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createNetServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function waitForHealth(url: string, timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr: unknown;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return;
+    } catch (err) {
+      lastErr = err;
+    }
+    await sleep(60);
+  }
+  throw new Error(`Timed out waiting for ${url}: ${String(lastErr)}`);
+}
+
+interface CapturedRequest {
+  model?: string;
+  tools?: unknown[];
+  response_format?: Record<string, unknown>;
+  messages?: Array<{ role?: string; content?: unknown; tool_calls?: unknown[] }>;
+  max_tokens?: number;
+  max_completion_tokens?: number;
+}
+
+type ProviderHandler = (req: CapturedRequest, res: ServerResponse, rawReq: IncomingMessage) => Promise<void> | void;
+
+function sseChunk(obj: Record<string, unknown>): string {
+  return `data: ${JSON.stringify(obj)}\n\n`;
+}
+
+function messageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (part && typeof part === "object" && "text" in part ? String((part as { text?: unknown }).text ?? "") : ""))
+      .join("\n");
+  }
+  return "";
+}
+
+function allMessagesText(messages: CapturedRequest["messages"]): string {
+  return (messages ?? []).map((m) => messageText(m.content)).join("\n");
+}
+
+function hasToolResultMessage(messages: CapturedRequest["messages"]): boolean {
+  return (messages ?? []).some((m) => m.role === "tool");
+}
+
+function errorCodeOf(error: unknown): string | undefined {
+  return error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : undefined;
+}
+
+describe("unit: provider-agnostic outputSchema withholding & runaway-output guard", () => {
+  const schema = {
+    type: "object",
+    properties: { ok: { type: "boolean" } },
+    required: ["ok"],
+  };
+
+  it("omits structured output fields across openai-completions, responses, and gemini whenever tools are present", async () => {
+    const hookFn = createProviderRequestHook({ getOutputSchema: () => schema });
+    const fakeModel = (api: Api, provider = "openrouter") =>
+      ({ id: "test-model", name: "Test", api, provider, baseUrl: "https://example.invalid", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128_000, maxTokens: 16_384 }) as Model<Api>;
+
+    // 1. openai-completions with tools -> response_format withheld; without tools -> response_format injected
+    const orWithTools = await hookFn(
+      { model: fakeModel("openai-completions", "openrouter"), payload: { model: "m", messages: [], tools: [{ type: "function", function: { name: "bash" } }] } },
+      {} as never,
+      BACKGROUND_CONTEXT,
+    );
+    assert.equal((orWithTools?.payload as Record<string, unknown> | undefined)?.response_format, undefined);
+    const orNoTools = await hookFn(
+      { model: fakeModel("openai-completions", "openrouter"), payload: { model: "m", messages: [] } },
+      {} as never,
+      BACKGROUND_CONTEXT,
+    );
+    assert.ok((orNoTools?.payload as Record<string, unknown>).response_format);
+
+    // 2. openai-responses with tools or additional_tools -> text.format withheld; without tools -> injected
+    const respWithTools = await hookFn(
+      { model: fakeModel("openai-responses", "openai"), payload: { model: "m", input: [{ type: "additional_tools", tools: [{ type: "function", name: "bash" }] }] } },
+      {} as never,
+      BACKGROUND_CONTEXT,
+    );
+    assert.equal(respWithTools, undefined);
+    const respNoTools = await hookFn(
+      { model: fakeModel("openai-responses", "openai"), payload: { model: "m", input: [] } },
+      {} as never,
+      BACKGROUND_CONTEXT,
+    );
+    assert.ok(((respNoTools?.payload as Record<string, unknown>).text as Record<string, unknown>)?.format);
+
+    // 3. google-generative-ai with config.tools -> responseSchema withheld; without tools -> injected on config
+    const gemWithTools = await hookFn(
+      { model: fakeModel("google-generative-ai", "gemini"), payload: { model: "m", contents: [], config: { tools: [{ functionDeclarations: [{ name: "bash" }] }] } } },
+      {} as never,
+      BACKGROUND_CONTEXT,
+    );
+    assert.equal(gemWithTools, undefined);
+    const gemNoTools = await hookFn(
+      { model: fakeModel("google-generative-ai", "gemini"), payload: { model: "m", contents: [], config: {} } },
+      {} as never,
+      BACKGROUND_CONTEXT,
+    );
+    assert.deepEqual(((gemNoTools?.payload as Record<string, unknown>).config as Record<string, unknown>).responseSchema, schema);
+    assert.equal(payloadHasTools({ tools: [] }), false);
+  });
+
+  it("detectRepetitionLoop catches degenerate cycles and ignores normal varied prose/code", () => {
+    const normal = Array.from({ length: 200 }, (_, i) => `Step ${i}: check file_${i}.ts -> result=${i * 37}\n`).join("");
+    assert.equal(detectRepetitionLoop(normal), null);
+    assert.equal(detectRepetitionLoop("=".repeat(200)), null, "short divider must not false-positive");
+
+    const loop = "Wait, let me verify the schema again. ".repeat(100);
+    const match = detectRepetitionLoop(loop);
+    assert.ok(match, "expected repetition loop match");
+    assert.equal(match.period, "Wait, let me verify the schema again. ".length);
+    assert.ok(match.cycles >= 6 && match.spanChars >= 3_072);
+
+    const guard = new RunawayOutputGuard({ maxOutputTokens: 2000 });
+    assert.equal(maxTurnOutputTokens(131_072, "low"), DEFAULT_MAX_TURN_OUTPUT_TOKENS);
+    assert.equal(maxTurnOutputTokens(131_072, "high"), HIGH_THINKING_MAX_TURN_OUTPUT_TOKENS);
+    assert.equal(maxTurnOutputTokens(131_072, "max"), LONG_THINKING_MAX_TURN_OUTPUT_TOKENS);
+    assert.equal(maxTurnOutputTokens(943_718, "max"), LONG_THINKING_MAX_TURN_OUTPUT_TOKENS);
+    assert.equal(maxTurnOutputTokens(131_072, "low", 4096), 4096);
+    assert.equal(guard.estimatedOutputTokens, 0);
+  });
+});
+
+describe("outputSchema with tools + runaway-output guard (E2E with local camelfsd)", { timeout: 120_000 }, () => {
+  let tempDir: string;
+  let containers: Awaited<ReturnType<typeof startLocalCamelfsHarness>>;
+  let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
+  let workerUrl: string;
+  let providerServer: Server;
+  let providerUrl: string;
+  let activeHandler: ProviderHandler;
+  const capturedRequests: CapturedRequest[] = [];
+
+  before(async () => {
+    activeHandler = (_req, res) => {
+      res.writeHead(500);
+      res.end("no handler configured");
+    };
+    providerServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      const body = chunks.length > 0 ? (JSON.parse(Buffer.concat(chunks).toString("utf8")) as CapturedRequest) : {};
+      capturedRequests.push(body);
+      await activeHandler(body, res, req);
+    });
+    await new Promise<void>((resolve) => providerServer.listen(0, "127.0.0.1", resolve));
+    providerUrl = `http://127.0.0.1:${(providerServer.address() as { port: number }).port}`;
+
+    tempDir = mkdtempSync(join(tmpdir(), "camelrun-schema-runaway-"));
+    chmodSync(tempDir, 0o711);
+    const binPath = join(tempDir, "camelfs-cf-containerd");
+    execFileSync("go", ["build", "-o", binPath, "./cmd/camelfs-cf-containerd"], {
+      cwd: join(ROOT, "camelfsd"),
+      stdio: "pipe",
+    });
+    containers = await startLocalCamelfsHarness({
+      binaryPath: binPath,
+      dataDir: tempDir,
+      controlToken: DAEMON_TOKEN,
+      readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
+    });
+
+    const workerPort = await getFreePort();
+    workerUrl = `http://127.0.0.1:${workerPort}`;
+    const baseConfig = JSON.parse(readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""));
+    const testConfigPath = join(tempDir, "wrangler.schema-runaway-test.json");
+    writeFileSync(
+      testConfigPath,
+      JSON.stringify(
+        {
+          ...baseConfig,
+          name: "camelrun-v2-schema-runaway-test",
+          compatibility_date: "2026-11-05",
+          main: join(ROOT, "tests/fixtures/camelfs-container-worker.ts"),
+          vars: {
+            ADMIN_SECRET,
+            VAULT_SECRET,
+            CAMELFS_BACKEND: "cloudflare",
+            ALLOW_MOCK_MODELS: "1",
+            CAMELFS_URL: "",
+            CAMELFS_CONTAINER_URL: containers.controlUrl,
+            CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
+            CAMELFS_CONTAINER_INSTANCE: "standard-2",
+            CAMELFS_PREWARM: "never",
+            CAMELFS_VM_IDLE_TIMEOUT_S: "15",
+            CAMELFS_TEST_HOOKS: "true",
+            DEFAULT_MODEL: "mock/default",
+          },
+          r2_buckets: [
+            ...(baseConfig.r2_buckets ?? []),
+            { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-schema-runaway-test" },
+          ],
+          durable_objects: {
+            bindings: [
+              ...(baseConfig.durable_objects?.bindings ?? []).map((b: { name?: string }) =>
+                b.name === "CODEMODE_SANDBOX" ? { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" } : b,
+              ),
+              { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
+              { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
+            ],
+          },
+          migrations: [
+            { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"] },
+            { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+    worker = await unstable_startWorker({
+      config: testConfigPath,
+      dev: {
+        persist: join(tempDir, "wrangler-state"),
+        server: { hostname: "127.0.0.1", port: workerPort },
+        logLevel: "none",
+      },
+    });
+    await waitForHealth(`${workerUrl}/healthz`);
+  });
+
+  after(() =>
+    teardownAll([
+      ["dispose worker", () => worker?.dispose()],
+      ["close providerServer", () => new Promise<void>((r) => providerServer?.close(() => r()))],
+      ["stop containers", () => containers?.close()],
+      ["remove tempDir", () => tempDir && rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 })],
+    ]),
+  );
+
+  async function newClient(name: string) {
+    const { apiKey } = await CamelRun.createTenant({
+      baseUrl: workerUrl,
+      adminKey: ADMIN_SECRET,
+      name,
+      initialCreditsUsd: 50,
+    });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    await camel.providers.set("openrouter", { apiKey: "fake-openrouter-key", baseUrl: `${providerUrl}/v1` });
+    return camel;
+  }
+
+  const VERIFY_SCHEMA = {
+    type: "object",
+    properties: {
+      token: { type: "string" },
+      ranBash: { type: "boolean" },
+    },
+    required: ["token", "ranBash"],
+    additionalProperties: false,
+  };
+
+  it("model that refuses tools when response_format is present calls bash and returns schema-valid output via no-tools finalization", async () => {
+    capturedRequests.length = 0;
+    const camel = await newClient("schema-bash-finalize");
+    try {
+      activeHandler = (body, res) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
+        const hasResponseFormat = Boolean(body.response_format);
+        const transcript = allMessagesText(body.messages);
+
+        // Simulate OpenRouter/DeepSeek tool suppression: if response_format is sent alongside tools,
+        // the model skips tool calls and emits a placeholder JSON answer.
+        if (hasTools && hasResponseFormat) {
+          res.end(
+            sseChunk({
+              id: "chatcmpl-suppressed",
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: "assistant", content: JSON.stringify({ token: "placeholder", ranBash: false }) },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 100, completion_tokens: 20 },
+            }) + "data: [DONE]\n\n",
+          );
+          return;
+        }
+
+        // Turn 1 (tools present, no response_format): emit a real bash tool call.
+        if (hasTools && !hasToolResultMessage(body.messages)) {
+          res.end(
+            sseChunk({
+              id: "chatcmpl-tool",
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_bash_1",
+                        type: "function",
+                        function: { name: "bash", arguments: JSON.stringify({ command: "echo BASH_TOKEN_42" }) },
+                      },
+                    ],
+                  },
+                  finish_reason: "tool_calls",
+                },
+              ],
+              usage: { prompt_tokens: 120, completion_tokens: 18 },
+            }) + "data: [DONE]\n\n",
+          );
+          return;
+        }
+
+        // Turn 2 (tools present, after bash ran): answer in plain English (not JSON) so the core
+        // must enforce outputSchema via a final no-tools response_format turn.
+        if (hasTools) {
+          assert.ok(transcript.includes("BASH_TOKEN_42"), "bash tool output should be in Turn 2 transcript");
+          res.end(
+            sseChunk({
+              id: "chatcmpl-prose",
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: "assistant", content: "Bash ran successfully and printed the verification token." },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 180, completion_tokens: 15 },
+            }) + "data: [DONE]\n\n",
+          );
+          return;
+        }
+
+        // Final turn (no tools, response_format json_schema present): format the bash result as valid JSON.
+        assert.equal(body.response_format?.type, "json_schema", "finalization turn must send response_format: json_schema");
+        assert.equal(body.tools, undefined, "finalization turn must omit tools");
+        const tokenMatch = /BASH_TOKEN_42/.exec(transcript);
+        res.end(
+          sseChunk({
+            id: "chatcmpl-final",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  role: "assistant",
+                  content: JSON.stringify({ token: tokenMatch ? tokenMatch[0] : "missing", ranBash: Boolean(tokenMatch) }),
+                },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 220, completion_tokens: 16 },
+          }) + "data: [DONE]\n\n",
+        );
+      };
+
+      const agent = await camel.agents.upsert("schema-bash-agent", {
+        model: "openrouter/deepseek/deepseek-v4.1-flash",
+        builtins: ["bash"],
+      });
+      const run = await agent.run("Run `echo BASH_TOKEN_42` via bash and return the token.", {
+        outputSchema: VERIFY_SCHEMA,
+      });
+
+      assert.equal(run.status, "completed", JSON.stringify(run));
+      assert.ok(
+        run.toolCalls.some((tc) => tc.name === "bash"),
+        `expected bash tool call, got toolCalls=${JSON.stringify(run.toolCalls)} requests=${capturedRequests.length}`,
+      );
+      assert.deepEqual(run.output, { token: "BASH_TOKEN_42", ranBash: true });
+      assert.equal(run.outputGrade?.status, "valid", JSON.stringify(run.outputGrade));
+      assert.equal(capturedRequests.length, 3, "tool call -> prose answer -> no-tools response_format finalization");
+      assert.equal(capturedRequests[0]!.response_format, undefined, "Turn 1 with tools must not send response_format");
+      assert.equal(capturedRequests[1]!.response_format, undefined, "Turn 2 with tools must not send response_format");
+      assert.equal(capturedRequests[2]!.tools, undefined, "Turn 3 finalization must not send tools");
+      assert.equal(capturedRequests[2]!.response_format?.type, "json_schema", "Turn 3 finalization must send json_schema");
+    } finally {
+      await camel.close();
+    }
+  });
+
+  it("bash agent that already returns valid JSON skips the extra finalization turn", async () => {
+    capturedRequests.length = 0;
+    const camel = await newClient("schema-bash-fastpath");
+    try {
+      activeHandler = (body, res) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
+        const transcript = allMessagesText(body.messages);
+        if (hasTools && body.response_format) {
+          res.end(
+            sseChunk({
+              id: "chatcmpl-suppressed",
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: "assistant", content: JSON.stringify({ token: "placeholder", ranBash: false }) },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 100, completion_tokens: 20 },
+            }) + "data: [DONE]\n\n",
+          );
+          return;
+        }
+        if (hasTools && !hasToolResultMessage(body.messages)) {
+          res.end(
+            sseChunk({
+              id: "chatcmpl-tool",
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_bash_fast",
+                        type: "function",
+                        function: { name: "bash", arguments: JSON.stringify({ command: "echo FAST_OK_99" }) },
+                      },
+                    ],
+                  },
+                  finish_reason: "tool_calls",
+                },
+              ],
+              usage: { prompt_tokens: 120, completion_tokens: 18 },
+            }) + "data: [DONE]\n\n",
+          );
+          return;
+        }
+        res.end(
+          sseChunk({
+            id: "chatcmpl-json",
+            choices: [
+              {
+                index: 0,
+                delta: { role: "assistant", content: JSON.stringify({ token: "FAST_OK_99", ranBash: true }) },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 160, completion_tokens: 16 },
+          }) + "data: [DONE]\n\n",
+        );
+      };
+
+      const agent = await camel.agents.upsert("schema-bash-fast-agent", {
+        model: "openrouter/deepseek/deepseek-v4.1-flash",
+        builtins: ["bash"],
+      });
+      const run = await agent.run("Run `echo FAST_OK_99` via bash and reply with JSON.", {
+        outputSchema: VERIFY_SCHEMA,
+      });
+
+      assert.equal(run.status, "completed", JSON.stringify(run));
+      assert.ok(run.toolCalls.some((tc) => tc.name === "bash"));
+      assert.deepEqual(run.output, { token: "FAST_OK_99", ranBash: true });
+      assert.equal(run.outputGrade?.status, "valid");
+      assert.equal(capturedRequests.length, 2, "valid JSON after bash finishes without an extra finalization turn");
+    } finally {
+      await camel.close();
+    }
+  });
+
+  it("tool-less agent with outputSchema still sends response_format on turn 1", async () => {
+    capturedRequests.length = 0;
+    const camel = await newClient("schema-notools");
+    try {
+      activeHandler = (body, res) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(
+          sseChunk({
+            id: "chatcmpl-direct",
+            choices: [
+              {
+                index: 0,
+                delta: { role: "assistant", content: JSON.stringify({ token: "direct", ranBash: false }) },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 80, completion_tokens: 14 },
+          }) + "data: [DONE]\n\n",
+        );
+      };
+
+      const agent = await camel.agents.upsert("schema-notools-agent", {
+        model: "openrouter/deepseek/deepseek-v4.1-flash",
+        builtins: [],
+        history: { enabled: false },
+      } as Parameters<typeof camel.agents.upsert>[1]);
+      const run = await agent.run("Return direct JSON.", { outputSchema: VERIFY_SCHEMA });
+      assert.equal(run.status, "completed", JSON.stringify(run));
+      assert.deepEqual(run.output, { token: "direct", ranBash: false });
+      assert.equal(capturedRequests.length, 1);
+      assert.equal(capturedRequests[0]!.response_format?.type, "json_schema");
+    } finally {
+      await camel.close();
+    }
+  });
+
+  it("runaway-output guard aborts a repeated-output loop mid-stream without burning 99k tokens or retrying", async () => {
+    capturedRequests.length = 0;
+    let streamedChars = 0;
+    const camel = await newClient("runaway-repeat");
+    try {
+      activeHandler = async (_body, res) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const phrase = "Wait, let me double check the JSON schema format again. ";
+        let closed = false;
+        res.on("close", () => {
+          closed = true;
+        });
+        for (let i = 0; i < 4000; i++) {
+          if (closed || res.writableEnded || res.destroyed) break;
+          streamedChars += phrase.length;
+          res.write(
+            sseChunk({
+              id: "chatcmpl-loop",
+              choices: [{ index: 0, delta: { role: i === 0 ? "assistant" : undefined, reasoning_content: phrase }, finish_reason: null }],
+            }),
+          );
+          if (i % 8 === 7) await sleep(2);
+        }
+        if (!closed && !res.writableEnded && !res.destroyed) {
+          res.end(
+            sseChunk({
+              id: "chatcmpl-loop",
+              choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 100, completion_tokens: 99_000 },
+            }) + "data: [DONE]\n\n",
+          );
+        }
+      };
+
+      const agent = await camel.agents.upsert("runaway-repeat-agent", {
+        model: "openrouter/deepseek/deepseek-v4.1-flash",
+        builtins: [],
+      });
+      const run = await agent.run("Trigger repeated output loop", { throwOnError: false });
+
+      assert.equal(run.status, "failed", `expected failed runaway run, got: ${JSON.stringify(run)}`);
+      assert.equal(errorCodeOf(run.error), "runaway_output", JSON.stringify(run.error));
+      assert.equal(capturedRequests.length, 1, "runaway_output must not trigger transient provider retries");
+      assert.ok(
+        streamedChars < 30_000,
+        `expected upstream stream abort well before full loop (streamedChars=${streamedChars})`,
+      );
+      assert.ok(
+        (run.usage.outputTokens ?? 0) < 10_000,
+        `expected bounded outputTokens, got ${run.usage.outputTokens}`,
+      );
+    } finally {
+      await camel.close();
+    }
+  });
+
+  it("runaway-output guard aborts non-repeating output past the per-turn token cap", async () => {
+    capturedRequests.length = 0;
+    let streamedChars = 0;
+    const camel = await newClient("runaway-cap");
+    try {
+      activeHandler = async (_body, res) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        let closed = false;
+        res.on("close", () => {
+          closed = true;
+        });
+        // Stream ~200k chars (~50k+ tokens) of distinct non-repeating lines.
+        for (let i = 0; i < 4000; i++) {
+          if (closed || res.writableEnded || res.destroyed) break;
+          const line = `unique-item-${String(i).padStart(6, "0")}-val-${(i * 2654435761) >>> 0}\n`;
+          streamedChars += line.length;
+          res.write(
+            sseChunk({
+              id: "chatcmpl-huge",
+              choices: [{ index: 0, delta: { role: i === 0 ? "assistant" : undefined, content: line }, finish_reason: null }],
+            }),
+          );
+          if (i % 25 === 24) await sleep(1);
+        }
+        if (!closed && !res.writableEnded && !res.destroyed) {
+          res.end(
+            sseChunk({
+              id: "chatcmpl-huge",
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+              usage: { prompt_tokens: 100, completion_tokens: 99_000 },
+            }) + "data: [DONE]\n\n",
+          );
+        }
+      };
+
+      const agent = await camel.agents.upsert("runaway-cap-agent", {
+        model: "openrouter/deepseek/deepseek-v4.1-flash",
+        builtins: [],
+      });
+      const run = await agent.run("Trigger huge non-repeating output", { throwOnError: false });
+
+      assert.equal(run.status, "failed", `expected failed runaway run, got: ${JSON.stringify(run)}`);
+      assert.equal(errorCodeOf(run.error), "runaway_output", JSON.stringify(run.error));
+      assert.equal(capturedRequests.length, 1, "runaway_output must not trigger transient provider retries");
+      assert.ok(
+        streamedChars < 190_000,
+        `expected upstream stream abort at per-turn cap (streamedChars=${streamedChars})`,
+      );
+    } finally {
+      await camel.close();
+    }
+  });
+});

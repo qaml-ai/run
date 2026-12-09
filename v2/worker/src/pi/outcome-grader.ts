@@ -2,7 +2,9 @@ import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { AgentDoc, defineExtension, GenerationTask, hook, type EntryRecord, type Extension, type HookApi } from "@earendil-works/pi-durable";
 import { countCorrections, parseStructuredAnswer } from "./output-grader.ts";
-import { LENGTH_CONTINUATION_MARKER } from "./run-input-markers.ts";
+import { LENGTH_CONTINUATION_MARKER, OUTCOME_MARKER, STRUCTURED_OUTPUT_MARKER } from "./run-input-markers.ts";
+
+export { OUTCOME_MARKER };
 
 /**
  * Outcome grader: a model grades the agent's work against a rubric, and the agent revises until the rubric is met.
@@ -27,8 +29,6 @@ import { LENGTH_CONTINUATION_MARKER } from "./run-input-markers.ts";
  * recorded as the evaluation's `error`, the answer stands, and the host fails the run with `outcome_grader_failed`.
  */
 
-/** Prefix of every input the outcome grader adds; how iterations are counted and how history readers recognise them. */
-export const OUTCOME_MARKER = "[outcome grader]";
 /** Default and maximum `maxIterations` (Managed Agents: default 3, max 20). */
 export const DEFAULT_OUTCOME_ITERATIONS = 3;
 export const MAX_OUTCOME_ITERATIONS = 20;
@@ -183,7 +183,7 @@ async function runMessages(api: HookApi, context: Context): Promise<Message[]> {
       const first = entry.model?.[0];
       if (first?.role === "user") {
         const text = partsText(first.content);
-        if (!text.startsWith(OUTCOME_MARKER) && !text.startsWith(LENGTH_CONTINUATION_MARKER)) break outer;
+        if (!text.startsWith(OUTCOME_MARKER) && !text.startsWith(LENGTH_CONTINUATION_MARKER) && !text.startsWith(STRUCTURED_OUTPUT_MARKER)) break outer;
       }
       entries.push(entry);
     }
