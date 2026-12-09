@@ -386,6 +386,11 @@ class TestBuildVersusRuntime(unittest.TestCase):
         self.assertEqual(B.base_home_mode({"image": "mcr.microsoft.com/playwright/python", "tag": "v1.40.0-focal", "family": "ubuntu"}), "0755")
         self.assertEqual(B.base_home_mode({"image": "ubuntu", "tag": "22.04", "family": "ubuntu"}), "0750")
         self.assertEqual(B.base_home_mode({"image": "ubuntu", "tag": "latest", "family": "ubuntu"}), "0750")
+        # other images on Ubuntu: their numeric tag is their own version, the codename is Ubuntu's
+        self.assertEqual(B.base_home_mode({"image": "node", "tag": "20.11-noble", "family": "ubuntu"}), "0750")
+        self.assertEqual(B.base_home_mode({"image": "postgres", "tag": "16.4-jammy", "family": "ubuntu"}), "0750")
+        self.assertEqual(B.base_home_mode({"image": "node", "tag": "18.20-focal", "family": "ubuntu"}), "0755")
+        self.assertEqual(B.base_home_mode({"image": "docker.io/library/ubuntu", "tag": "18.04", "family": "ubuntu"}), "0755")
 
     def test_venv_on_base_python(self):
         self.assertEqual(B.venv_on("python3 -m venv /opt/biped-env", "3.12"), "uv venv --seed --python 3.12 /opt/biped-env")
@@ -502,6 +507,12 @@ class TestPlanStandIns(TestPlanTaskWithFakeTranslator):
         setup = " ".join(s["command"] for s in plan.sandbox["setup"])
         self.assertIn(f"--python {venv}/bin/python playwright==1.50.0", setup)
         self.assertNotIn("playwright==1.52.0", setup)
+        for own in ("Playwright==1.50.0", "playwright", "playwright[extra]>=1.4", "playwright ; python_version>'3'"):
+            plan = self._plan("FROM x\n", base, ["mkdir -p /app"], pip=[own])
+            self.assertNotIn("playwright==1.52.0", " ".join(s["command"] for s in plan.sandbox["setup"]), own)
+        # another distribution whose name starts with playwright is no pin of playwright
+        plan = self._plan("FROM x\n", base, ["mkdir -p /app"], pip=["playwright-stealth==1.0.6"])
+        self.assertIn(f"--python {venv}/bin/python playwright==1.52.0 playwright-stealth==1.0.6", " ".join(s["command"] for s in plan.sandbox["setup"]))
 
     def test_fedora_rpms_for_a_multiline_dnf_install(self):
         base = {"image": "fedora", "tag": "42", "family": "fedora"}
@@ -518,6 +529,24 @@ class TestPlanStandIns(TestPlanTaskWithFakeTranslator):
         self.assertNotIn("verilator", plan.sandbox["packages"]["system"])
         self.assertIn("make", plan.sandbox["packages"]["system"])
 
+    def test_verifier_only_fedora_links_only_in_the_verifier(self):
+        fedora = {"image": "fedora", "tag": "42", "family": "fedora"}
+        debian = {"image": "debian", "tag": "trixie-slim", "family": "debian"}
+
+        def translate(df, context, layout=None):
+            fed = df.startswith("FROM fedora")
+            return {"sandbox": {"packages": {"system": []}, "setup": [{"command": "dnf install -y verilator" if fed else "mkdir -p /app"}], "env": {}},
+                    "unmapped": [], "base": fedora if fed else debian,
+                    "suggestedLayout": {"paths": {"/app": {"source": "workspace"}}, "workdir": "/app"}}
+        with tempfile.TemporaryDirectory() as td:
+            t = self._task(Path(td), "FROM debian:trixie-slim\n", {})
+            (t / "tests/Dockerfile").write_text("FROM fedora:42\nRUN dnf install -y verilator\n")
+            with mock.patch.object(B, "translate", side_effect=translate):
+                plan = B.plan_task(t)
+        links = B.fedora_rpm_links()
+        self.assertTrue(any(links in s["command"] for s in plan.verifier_bootstrap), plan.notes)
+        self.assertFalse(any(links in s["command"] for s in plan.bootstrap))
+
     def test_fedora_latest_and_rhel_family_keep_debians_package(self):
         for image, tag in (("fedora", "latest"), ("rockylinux", "9")):
             base = {"image": image, "tag": tag, "family": "fedora"}
@@ -531,6 +560,9 @@ class TestPlanStandIns(TestPlanTaskWithFakeTranslator):
         base = {"image": "ubuntu", "tag": "24.04", "family": "ubuntu"}
         plan = self._plan("FROM ubuntu:24.04\n", base, ["cd /tmp && 7z x a.7z -o/opt/tool && /opt/tool/bin/t --version"])
         self.assertIn("/opt/tool", plan.sandbox["layout"]["paths"])
+        # ... and the step writing it is a build step, not deferred to the runtime
+        self.assertTrue(any(c["command"].endswith("7z x a.7z -o/opt/tool && /opt/tool/bin/t --version") for c in plan.sandbox["setup"]))
+        self.assertFalse(any("7z x" in c["command"] for c in plan.bootstrap))
         plan = self._plan("FROM ubuntu:24.04\n", base, ["gcc -O2 -o /opt/legacy-score /tmp/l.c"])
         self.assertNotIn("/opt/legacy-score", plan.sandbox["layout"]["paths"])
 

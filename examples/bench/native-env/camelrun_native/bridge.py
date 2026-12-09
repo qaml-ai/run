@@ -436,7 +436,8 @@ def base_home_mode(base: dict) -> str | None:
     uid), Ubuntu sets 0750 since 21.04 (each image's /etc/login.defs); 20.04 and older have UMASK 022 (0755)."""
     tag = (base.get("tag") or "").lower()
     if base.get("family") == "ubuntu":
-        ver = re.match(r"(\d+)\.(\d+)", tag)
+        # a numeric tag is Ubuntu's release only on ubuntu itself (node:20.11-noble is noble, not 20.11)
+        ver = re.match(r"(\d+)\.(\d+)", tag) if re.sub(r"^(docker\.io/)?(library/)?", "", base.get("image") or "") == "ubuntu" else None
         old = re.search(r"(^|[-.])(focal|bionic|xenial|trusty)($|[-.])", tag) or (ver and (int(ver[1]), int(ver[2])) < (21, 4))
         return "0755" if old else "0750"
     old_debian = r"bookworm|bullseye|buster|stretch" + (r"|12|11|10|9" if re.sub(r"^(docker\.io/)?(library/)?", "", base.get("image") or "") == "debian" else "")
@@ -999,7 +1000,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             # this python), and playwright/python:v<ver>-<ubuntu> has playwright==<ver> (pip list in the image)
             reqs = list(side_pip.get(v, []))
             pw = re.match(r"v(\d+\.\d+\.\d+)\b", first[v]["base"].get("tag") or "") if v in playwright else None
-            if pw and not any(re.match(r"playwright\b", x) for x in reqs):
+            if pw and not any(re.match(r"playwright(?:$|[\s\[=<>!~;@])", x, re.I) for x in reqs):
                 reqs.insert(0, f"playwright=={pw.group(1)}")
             if reqs:
                 setup.append({"command": f"uv pip install -q --python {venv}/bin/python {' '.join(map(shlex.quote, reqs))}", "_v": v})
@@ -1077,7 +1078,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             cmd = redirect(cmd, venv, v)
             body = cmd[EXPORTS.match(cmd).end():]
             touched = [d for d in task_dirs if re.search(rf"(^|\s|=|>){re.escape(d)}(/|\s|$)", body)]
-            writes = system_writes(body)
+            # an /opt/<name> output the image also uses as a directory is a layout path (Pass 1): the build writes it
+            writes = [w for w in system_writes(body) if w not in static]
             if NEEDS_ROOT.match(body) or writes or any(p in body for p in deferred[v]):
                 # The VM's commands run as root of its user namespace; the build's run as uid 1000. Steps that
                 # need root, write a system tree (/usr/local/bin, /etc, /root), or read what such a step left
@@ -1189,7 +1191,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             (plan.verifier_bootstrap if v else plan.bootstrap).insert(0, {"command": UBUNTU_FONTCONFIG, "cwd": "/"})
             plan.notes.append(f"{'tests' if v else 'env'}: Ubuntu base: fontconfig subpixel rendering rgb, as Ubuntu's default")
     if fedora_rpms:
-        plan.bootstrap.insert(0, {"command": fedora_rpm_links(), "cwd": "/"})
+        if False in fedora_sides:   # the agent image's own RPMs; a verifier-only fedora image links them in its own steps
+            plan.bootstrap.insert(0, {"command": fedora_rpm_links(), "cwd": "/"})
         if True in fedora_sides:   # idempotent; a fedora verifier image links them as well
             plan.verifier_bootstrap.insert(0, {"command": fedora_rpm_links(), "cwd": "/"})
     for v in root_home:
