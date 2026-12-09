@@ -16,6 +16,7 @@ import {
   runDeploy,
   runPreflight,
   runSmokeTest,
+  verifyHealth,
   waitForEndpointReady,
   resolveWorkersDevSubdomain,
   accountWideChangeText,
@@ -29,6 +30,12 @@ import { checkWorkerConfig, parseJsonc } from "../scripts/check-worker-config.ts
 
 const FAKE_ACCOUNT = "11111111111111111111111111111111";
 const PROD_ACCOUNT = "85bbd288051330fb51ee1c86031a299b";
+
+// Instant sleeps so readiness/health retries never wait in real time.
+const FAST_POLL = {
+  readyPoll: { intervalMs: 1, timeoutMs: 5_000, sleep: async () => {} },
+  healthRetry: { intervalMs: 1, timeoutMs: 1_000, sleep: async () => {} },
+};
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -503,11 +510,11 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     try {
       // 1. Fresh install (with 2 initial Cloudflare HTML 404s before workers.dev goes live)
       const first = await runDeploy(opts, {
+        ...FAST_POLL,
         runner: mock.runner,
         repoRoot: fakeRepo,
         baseEnv: { PATH: process.env.PATH, CLOUDFLARE_ACCOUNT_ID: PROD_ACCOUNT, CLOUDFLARE_API_TOKEN: "ambient-prod" },
         log: (line) => logs.push(line),
-        readyPoll: { intervalMs: 1, timeoutMs: 5_000, sleep: async () => {} },
       });
       assert.equal(first.ok, true);
       assert.equal(first.d1Enabled, true);
@@ -517,7 +524,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
       assert.equal(first.smoke?.write.vmBootSource, "cold_image");
       assert.equal(first.smoke?.read.vmBootMs, 0);
       assert.equal(first.smoke?.read.vmBootSource, "warm");
-      assert.ok(logs.some((l) => l.includes("wait-for-ingress") && l.includes("3 attempts")));
+      assert.ok(logs.some((l) => l.includes("wait-for-ingress") && l.includes("5 attempts")));
       assert.ok(logs.some((l) => l.includes("vmBootMs=4200, vmBootSource=cold_image")));
 
       // Verify unrelated resources untouched and instance resources created
@@ -559,6 +566,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
       mock.execCalls.length = 0;
       const beforePosts = mock.fetchCalls.filter((c) => c.method === "POST").length;
       const second = await runDeploy({ ...opts, modelKeyFile: undefined, smoke: false }, {
+        ...FAST_POLL,
         runner: mock.runner,
         repoRoot: fakeRepo,
         baseEnv: { PATH: process.env.PATH },
@@ -608,7 +616,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
           dryRun: false,
           yes: true,
         },
-        { runner: mock.runner, repoRoot: fakeRepo, baseEnv: { PATH: process.env.PATH }, log: (l) => logs.push(l) },
+        { ...FAST_POLL, runner: mock.runner, repoRoot: fakeRepo, baseEnv: { PATH: process.env.PATH }, log: (l) => logs.push(l) },
       );
       assert.equal(res.ok, true);
       assert.equal(res.d1Enabled, false);
@@ -647,6 +655,27 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     return { tmp, fakeRepo, opts, cleanup: () => rmSync(tmp, { recursive: true, force: true }) };
   }
 
+  it("runDeploy verify-health waits out a workers.dev 404 after the operator tenant is created", async () => {
+    const env = freshEnv("byo-propagation-");
+    try {
+      let healthCalls = 0;
+      const base = makeMockRunner({});
+      const runner: Runner = {
+        exec: base.runner.exec,
+        async fetch(url, init) {
+          // First /v2/health after ingress is live and the tenant exists: Cloudflare's own 404 page.
+          if (url.endsWith("/v2/health") && healthCalls++ < 2) return new Response("<html>404</html>", { status: 404, headers: { "Content-Type": "text/html" } });
+          return base.runner.fetch(url, init);
+        },
+      };
+      const res = await runDeploy(env.opts, { ...FAST_POLL, runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} });
+      assert.equal(res.ok, true);
+      assert.equal(healthCalls, 3);
+    } finally {
+      env.cleanup();
+    }
+  });
+
   it("refuses camelAI accounts by Worker script or zone name before creating anything (no override)", async () => {
     for (const signal of [
       { scripts: ["camelrun-v2-prod"] },
@@ -670,7 +699,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     try {
       const mock = makeMockRunner({ scripts: ["camelrun-v2-pilot"] });
       await assert.rejects(
-        runDeploy({ ...env.opts, resetSecrets: true, newOperator: true }, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
+        runDeploy({ ...env.opts, resetSecrets: true, newOperator: true }, { ...FAST_POLL, runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
         /looks like a camelAI account \(Worker script camelrun-v2-pilot\)/,
       );
       assert.equal(mock.fetchCalls.some((c) => c.method !== "GET"), false);
@@ -698,7 +727,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
       const mock = makeMockRunner({ scripts: ["acme-api"] });
       const secretsPath = join(env.opts.stateDir, "secrets.json");
       await assert.rejects(
-        runDeploy(env.opts, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
+        runDeploy(env.opts, { ...FAST_POLL, runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
         (err: Error) => err.message.includes("Existing instance found") && err.message.includes(secretsPath) && err.message.includes("--reset-secrets"),
       );
       assert.equal(existsSync(secretsPath), false, "no secrets generated");
@@ -708,19 +737,19 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
       // An incomplete secrets.json (VAULT_SECRET lost) is refused too, naming the missing key.
       writeFileSync(secretsPath, JSON.stringify({ ADMIN_SECRET: "a", CONSOLE_SESSION_SECRET: "c", TOOL_IDENTITY_PRIVATE_JWK: "{}" }));
       await assert.rejects(
-        runDeploy(env.opts, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
+        runDeploy(env.opts, { ...FAST_POLL, runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
         /lacks VAULT_SECRET/,
       );
       rmSync(secretsPath);
 
       const logs: string[] = [];
-      const res = await runDeploy({ ...env.opts, resetSecrets: true }, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: (l) => logs.push(l) });
+      const res = await runDeploy({ ...env.opts, resetSecrets: true }, { ...FAST_POLL, runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: (l) => logs.push(l) });
       assert.equal(res.ok, true);
       assert.ok(logs.some((l) => l.startsWith("WARNING: --reset-secrets") && /sealed tenant secret .* unreadable/.test(l)));
       assert.ok(existsSync(secretsPath));
 
       // With complete secrets.json, an existing API Worker is a normal upgrade (no flag needed).
-      const again = await runDeploy(env.opts, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} });
+      const again = await runDeploy(env.opts, { ...FAST_POLL, runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} });
       assert.equal(again.ok, true);
     } finally {
       env.cleanup();
@@ -747,7 +776,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
         d1: [{ name: "acme-ops", uuid: "d1-existing-uuid" }],
         staleFirstListing: true,
       });
-      const res = await runDeploy(env.opts, { runner: stale.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} });
+      const res = await runDeploy(env.opts, { ...FAST_POLL, runner: stale.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} });
       assert.equal(res.ok, true);
       const detail = res.steps.find((s) => s.name === "provision-resources")!.detail;
       assert.match(detail, /reused .*r2:acme-media.*r2:acme-camelfs.*queue:acme-events.*d1:acme-ops/);
@@ -764,7 +793,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
       const env = freshEnv("byo-op-");
       try {
         const mock = makeMockRunner();
-        const res = await runDeploy({ ...env.opts, mode }, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} });
+        const res = await runDeploy({ ...env.opts, mode }, { ...FAST_POLL, runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} });
         assert.equal(res.ok, true);
         const posts = mock.fetchCalls.filter((c) => c.method === "POST" && c.url.includes("tenants")).map((c) => new URL(c.url).pathname);
         assert.deepEqual(posts, ["/ops/v2/tenants"], mode.kind);
@@ -779,12 +808,12 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     try {
       const mock = makeMockRunner({ tenants: [{ tenantId: "tnt_old", name: "operator" }] });
       await assert.rejects(
-        runDeploy(env.opts, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
+        runDeploy(env.opts, { ...FAST_POLL, runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
         (err: Error) => err.message.includes("operator tenant already exists (tnt_old)") && err.message.includes("--new-operator") && err.message.includes("POST /v2/tokens"),
       );
       assert.equal(mock.fetchCalls.some((c) => c.method === "POST" && c.url.endsWith("/ops/v2/tenants")), false, "no second operator minted");
 
-      const ok = await runDeploy({ ...env.opts, newOperator: true }, { runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} });
+      const ok = await runDeploy({ ...env.opts, newOperator: true }, { ...FAST_POLL, runner: mock.runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} });
       assert.equal(ok.ok, true);
       assert.equal(mock.fetchCalls.filter((c) => c.method === "POST" && c.url.endsWith("/ops/v2/tenants")).length, 1);
     } finally {
@@ -795,7 +824,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     try {
       const mock = makeMockRunner({ tenantBody: "{\"apiKey\":\"cr_live_x.truncated" });
       await assert.rejects(
-        runDeploy(bad.opts, { runner: mock.runner, repoRoot: bad.fakeRepo, baseEnv: {}, log: () => {} }),
+        runDeploy(bad.opts, { ...FAST_POLL, runner: mock.runner, repoRoot: bad.fakeRepo, baseEnv: {}, log: () => {} }),
         /not JSON; it was saved as-is/,
       );
       const operatorPath = join(bad.opts.stateDir, "operator.json");
@@ -803,12 +832,12 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
       assert.equal(statSync(operatorPath).mode & 0o777, 0o600);
       // The re-run does not treat the broken file as a saved operator key.
       await assert.rejects(
-        runDeploy(bad.opts, { runner: mock.runner, repoRoot: bad.fakeRepo, baseEnv: {}, log: () => {} }),
+        runDeploy(bad.opts, { ...FAST_POLL, runner: mock.runner, repoRoot: bad.fakeRepo, baseEnv: {}, log: () => {} }),
         /operator\.json exists but is not JSON with an apiKey/,
       );
       writeFileSync(operatorPath, JSON.stringify({ tenantId: "tnt_x" }));
       await assert.rejects(
-        runDeploy(bad.opts, { runner: mock.runner, repoRoot: bad.fakeRepo, baseEnv: {}, log: () => {} }),
+        runDeploy(bad.opts, { ...FAST_POLL, runner: mock.runner, repoRoot: bad.fakeRepo, baseEnv: {}, log: () => {} }),
         /not JSON with an apiKey/,
       );
     } finally {
@@ -884,7 +913,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
         },
       };
       await assert.rejects(
-        runDeploy(env.opts, { runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
+        runDeploy(env.opts, { ...FAST_POLL, runner, repoRoot: env.fakeRepo, baseEnv: {}, log: () => {} }),
         /Queue acme-events is not present in the Queues listing \(create error: 11009: Queue name is already taken\)/,
       );
     } finally {
@@ -899,6 +928,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
       mkdirSync(join(env.fakeRepo, "node_modules"));
       const mock = makeMockRunner();
       await runDeploy(env.opts, {
+        ...FAST_POLL,
         runner: mock.runner,
         repoRoot: env.fakeRepo,
         baseEnv: { PATH: "/usr/bin", CLOUDFLARE_API_TOKEN: "ambient", CLOUDFLARE_ACCOUNT_ID: PROD_ACCOUNT, CF_API_KEY: "k" },
@@ -974,7 +1004,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
             dryRun: true,
             yes: false,
           },
-          { runner: strictRunner, log: (l) => lines.push(l) },
+          { ...FAST_POLL, runner: strictRunner, log: (l) => lines.push(l) },
         );
         assert.equal(res.ok, true);
         assert.equal(existsSync(stateDir), false, "dry-run must not write stateDir");
@@ -1020,11 +1050,13 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
 });
 
 describe("byo-deploy readiness polling and strict smoke verification", () => {
-  it("waitForEndpointReady retries through HTML 404s and non-JSON 200s until 200 JSON { ok: true }", async () => {
+  it("waitForEndpointReady retries through HTML 404s and non-JSON 200s until 3x 200 JSON { ok: true }", async () => {
     const responses: Array<() => Response> = [
       () => new Response("<html>404</html>", { status: 404, headers: { "Content-Type": "text/html" } }),
       () => new Response("<html>edge warming</html>", { status: 200, headers: { "Content-Type": "text/html" } }),
       () => Response.json({ ok: false }, { status: 200 }),
+      () => Response.json({ ok: true, service: "camelrun-worker-v2" }, { status: 200 }),
+      () => Response.json({ ok: true, service: "camelrun-worker-v2" }, { status: 200 }),
       () => Response.json({ ok: true, service: "camelrun-worker-v2" }, { status: 200 }),
     ];
     let idx = 0;
@@ -1043,8 +1075,8 @@ describe("byo-deploy readiness polling and strict smoke verification", () => {
       timeoutMs: 120_000,
       sleep: async (ms) => { sleeps.push(ms); },
     });
-    assert.equal(res.attempts, 4);
-    assert.equal(sleeps.length, 3);
+    assert.equal(res.attempts, 6);
+    assert.equal(sleeps.length, 5);
   });
 
   it("waitForEndpointReady fails clearly on timeout", async () => {
@@ -1064,6 +1096,87 @@ describe("byo-deploy readiness polling and strict smoke verification", () => {
       }),
       /Timed out waiting for https:\/\/camelrun-ingress\.sub\.workers\.dev\/healthz.*HTTP 404/,
     );
+  });
+
+  function scriptedRunner(script: Record<string, Array<() => Response>>, calls: string[] = []): Runner {
+    const idx: Record<string, number> = {};
+    return {
+      exec() {
+        throw new Error("unused");
+      },
+      async fetch(url) {
+        calls.push(url);
+        const path = new URL(url).pathname;
+        const list = script[path];
+        if (!list) throw new Error(`unexpected fetch ${url}`);
+        const i = idx[path] ?? 0;
+        idx[path] = i + 1;
+        return list[Math.min(i, list.length - 1)]!();
+      },
+    };
+  }
+  const html404 = () => new Response("<html>404</html>", { status: 404, headers: { "Content-Type": "text/html" } });
+  const okJson = () => Response.json({ ok: true, service: "camelrun-worker-v2" });
+
+  it("waitForEndpointReady needs 3 consecutive 200 JSON responses; a 404 between them resets the streak", async () => {
+    // The real fresh-install flake: 404, 200, then a different edge still serving Cloudflare's 404.
+    const runner = scriptedRunner({ "/healthz": [html404, okJson, html404, okJson, okJson, html404, okJson, okJson, okJson] });
+    const res = await waitForEndpointReady(runner, "https://camelrun-ingress.sub.workers.dev", {
+      intervalMs: 3_000,
+      timeoutMs: 120_000,
+      sleep: async () => {},
+    });
+    assert.equal(res.attempts, 9);
+  });
+
+  it("waitForEndpointReady timeout reports the consecutive-success streak", async () => {
+    const runner = scriptedRunner({ "/healthz": [okJson, html404] });
+    await assert.rejects(
+      waitForEndpointReady(runner, "https://camelrun-ingress.sub.workers.dev", { intervalMs: 10, timeoutMs: 0, sleep: async () => {} }),
+      /needed 3 consecutive 200 JSON responses, got 1/,
+    );
+  });
+
+  it("verifyHealth retries 404, 5xx and non-JSON every interval until both endpoints are 200 { ok: true }", async () => {
+    const sleeps: number[] = [];
+    const calls: string[] = [];
+    const runner = scriptedRunner(
+      {
+        "/v2/health": [html404, () => new Response("bad gateway", { status: 502 }), okJson],
+        "/healthz": [() => new Response("<html>warming</html>", { status: 200, headers: { "Content-Type": "text/html" } }), html404, okJson],
+      },
+      calls,
+    );
+    const res = await verifyHealth(runner, "https://x.sub.workers.dev", { sleep: async (ms) => { sleeps.push(ms); } });
+    assert.equal(res.attempts, 6);
+    assert.deepEqual(sleeps, [3_000, 3_000, 3_000, 3_000]);
+    assert.equal(calls.filter((u) => u.endsWith("/v2/health")).length, 3);
+    assert.equal(calls.filter((u) => u.endsWith("/healthz")).length, 3);
+  });
+
+  it("verifyHealth gives up after 60s of retries with the last failure", async () => {
+    const sleeps: number[] = [];
+    const runner = scriptedRunner({ "/v2/health": [html404] });
+    await assert.rejects(
+      verifyHealth(runner, "https://x.sub.workers.dev", { sleep: async (ms) => { sleeps.push(ms); } }),
+      /GET https:\/\/x\.sub\.workers\.dev\/v2\/health still failing after 60s of retries \(21 attempts; last: HTTP 404 \(non-JSON\)\)/,
+    );
+    assert.equal(sleeps.reduce((a, b) => a + b, 0), 60_000);
+    assert.equal(sleeps.length, 20);
+  });
+
+  it("verifyHealth fails immediately on non-propagation errors (401, JSON ok:false)", async () => {
+    const sleeps: number[] = [];
+    const sleep = async (ms: number) => { sleeps.push(ms); };
+    await assert.rejects(
+      verifyHealth(scriptedRunner({ "/v2/health": [() => new Response("nope", { status: 401 })] }), "https://x", { sleep }),
+      /GET https:\/\/x\/v2\/health returned HTTP 401/,
+    );
+    await assert.rejects(
+      verifyHealth(scriptedRunner({ "/v2/health": [() => Response.json({ ok: false })] }), "https://x", { sleep }),
+      /did not return \{ ok: true \}/,
+    );
+    assert.equal(sleeps.length, 0);
   });
 
   it("runSmokeTest rejects prompt-echoing without a real bash tool execution", async () => {
