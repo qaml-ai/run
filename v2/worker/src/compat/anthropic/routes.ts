@@ -3181,7 +3181,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         repoResources.push({
           resource: github.githubResourceObject(rid, g, now),
           repoPath: github.githubRepoPath(g.mountPath),
-          github: { url: g.url, mountPath: g.mountPath, checkout: g.checkout, envName: binding.name, hasToken: g.token !== null, ...(unreachable ? { unreachable } : {}) },
+          github: { url: g.url, mountPath: g.mountPath, checkout: g.checkout, envName: binding.name, hasToken: g.token !== null, ...(i === ghEnvIndex ? { ghEnv: true } : {}), ...(unreachable ? { unreachable } : {}) },
         });
       }
       egressSecrets = [...(egressSecrets ?? []), ...bindings];

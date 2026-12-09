@@ -58,8 +58,9 @@ The repository is cloned into `/workspace/app` before the first turn runs. Insid
 `git commit`, `git push` and `gh pr create`:
 
 - Each clone has a default commit identity (`camelRun Agent <agent@users.noreply.run.camelai.com>`) in its own
-  `.git/config`, set only when none is configured. Set your own with `git config user.name/user.email`, or tell the
-  agent to in its system prompt.
+  `.git/config`, set only when none is configured. To commit as someone else, tell the agent (in its system prompt)
+  to run `git config user.name …` and `git config user.email …` **inside the clone**. `--global` doesn't work here,
+  because the clone's local value takes precedence over it.
 - `GH_TOKEN` and `GITHUB_TOKEN` are set for `gh`, curl and GitHub SDKs. With several repositories they belong to the
   first one in `resources` that has an `authorization_token`; for another, use its clone's credentials
   (`git credential fill`) or `$CMA_GITHUB_TOKEN_<resource id suffix>`. A vault `environment_variable` credential
@@ -73,8 +74,10 @@ The token is sealed (encrypted) when the session is created and is never returne
 sandbox, its workspace, events or logs. The sandbox holds only a random placeholder (`camelrun_ph_…`) in
 `CMA_GITHUB_TOKEN_<id>`, `GH_TOKEN` and `GITHUB_TOKEN`. Each clone's credential helper hands that placeholder to git.
 Every HTTPS request from the sandbox goes through camelRun's egress gateway. The gateway swaps the placeholder for the
-real token **only** in request headers to `github.com` and `api.github.com`, including git's `Authorization: Basic`
-and gh's `Authorization: token …`. Any other host, plain HTTP and request bodies get the useless placeholder.
+real token **only** in the `Authorization` header of requests to `github.com` and `api.github.com`. That covers
+git's `Authorization: Basic` and gh's `Authorization: token …`. Other headers, other hosts, plain HTTP and request
+bodies get the useless placeholder. GitHub echoes some request headers back in its responses, so substituting
+anywhere else could leak the token.
 If the agent prints or leaks its environment, nothing secret is exposed.
 
 ## Rotation and revocation

@@ -265,7 +265,7 @@ describe("github_repository resources: the clone", () => {
   });
 
   it("gives the clone a default commit identity only when none is set, so a plain git commit works", () => {
-    const identity = cloneScript(mount).split("\n").filter((l) => /^git config user\./.test(l)).join("\n");
+    const identity = cloneScript(mount).split("\n").filter((l) => /git config --local user\./.test(l)).join("\n");
     assert.match(identity, /user\.name/);
     assert.match(identity, /user\.email/);
     const dir = mkdtempSync(join(tmpdir(), "gh-identity-"));
@@ -273,24 +273,35 @@ describe("github_repository resources: the clone", () => {
     for (const k of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"]) delete gitEnv[k];
     const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, env: gitEnv, encoding: "utf8" }).trim();
     try {
-      for (const [name, preset] of [["fresh", null], ["preset", "Jane Dev"]] as const) {
+      // [case, local user.name before, global user.name before, the author name after]
+      const cases = [
+        ["fresh", null, null, DEFAULT_COMMIT_NAME],
+        ["preset", "Jane Dev", null, "Jane Dev"],
+        ["blank", "   ", null, DEFAULT_COMMIT_NAME], // whitespace only: git would refuse it, so the default replaces it
+        ["global", null, "Global Dev", "Global Dev"], // an identity configured before the clone is kept, not shadowed
+      ] as const;
+      for (const [name, local, global, want] of cases) {
         const repo = join(dir, name);
         execFileSync("git", ["init", "-q", repo], { env: gitEnv });
-        if (preset) git(repo, "config", "--local", "user.name", preset);
+        rmSync(join(dir, "none"), { force: true });
+        if (global) git(repo, "config", "--global", "user.name", global);
+        if (local) git(repo, "config", "--local", "user.name", local);
         execFileSync("bash", ["-ec", identity], { cwd: repo, env: gitEnv });
-        assert.equal(git(repo, "config", "user.name"), preset ?? DEFAULT_COMMIT_NAME);
+        assert.equal(git(repo, "config", "user.name"), want, name);
         assert.equal(git(repo, "config", "user.email"), DEFAULT_COMMIT_EMAIL);
         git(repo, "commit", "-q", "--allow-empty", "-m", "plain commit");
-        assert.equal(git(repo, "log", "-1", "--format=%an <%ae>"), `${preset ?? DEFAULT_COMMIT_NAME} <${DEFAULT_COMMIT_EMAIL}>`);
+        assert.equal(git(repo, "log", "-1", "--format=%an <%ae>"), `${want} <${DEFAULT_COMMIT_EMAIL}>`, name);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("tells the agent gh works only when a repository has a token", () => {
-    assert.match(githubNote([mount]), /gh pr create/);
-    assert.doesNotMatch(githubNote([{ ...mount, hasToken: false }]), /gh pr create/);
+  it("tells the agent gh works only when the session has a GH_TOKEN repository (chosen at create, never moved)", () => {
+    assert.match(githubNote([{ ...mount, ghEnv: true }]), /gh pr create/);
+    // A token added later by rotation, or the ghEnv repository deleted: no GH_TOKEN, so no claim that gh works.
+    assert.doesNotMatch(githubNote([mount]), /gh pr create/);
+    assert.match(githubNote([mount]), /inside the clone \(not --global/);
   });
 
   it("names a failed clone with Managed Agents' repository error types", () => {

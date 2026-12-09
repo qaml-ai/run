@@ -74,6 +74,8 @@ export interface GitHubMount {
   unreachable?: string;
   /** The `unreachable` error was logged (once per session). */
   unreachableLogged?: boolean;
+  /** Its binding is the session's `ghEnv` one (GH_TOKEN/GITHUB_TOKEN), chosen at session create and never moved. */
+  ghEnv?: boolean;
 }
 
 /**
@@ -243,8 +245,9 @@ export function cloneScript(m: GitHubMount): string {
     // Later fetches and pushes: only this helper, for github.com.
     `git config --local credential.helper '' && git config --local credential.https://github.com.helper "$helper" || exit ${EXIT_CLONE}`,
     // A plain `git commit` works: a default identity in the clone only, when none is configured anywhere.
-    `git config user.name >/dev/null || git config --local user.name ${shq(DEFAULT_COMMIT_NAME)} || exit ${EXIT_CLONE}`,
-    `git config user.email >/dev/null || git config --local user.email ${shq(DEFAULT_COMMIT_EMAIL)} || exit ${EXIT_CLONE}`,
+    // (Local config beats --global: to change it later, set it in the clone, with -c, or GIT_AUTHOR_*/GIT_COMMITTER_*.)
+    `[ -n "$(git config user.name | tr -d '[:space:]')" ] || git config --local user.name ${shq(DEFAULT_COMMIT_NAME)} || exit ${EXIT_CLONE}`,
+    `[ -n "$(git config user.email | tr -d '[:space:]')" ] || git config --local user.email ${shq(DEFAULT_COMMIT_EMAIL)} || exit ${EXIT_CLONE}`,
   ];
   if (m.checkout?.type === "commit") {
     const sha = shq(m.checkout.sha);
@@ -317,8 +320,9 @@ export function githubNote(mounts: GitHubMount[]): string {
   });
   return [
     `GitHub repositories cloned into this session (git clones: commit, fetch and push with git; github.com credentials are configured in each clone${
-      mounts.some((m) => m.hasToken) ? "; gh and the GitHub API are authenticated through GH_TOKEN, so `gh pr create` works" : ""
+      mounts.some((m) => m.ghEnv) ? "; gh and the GitHub API are authenticated through GH_TOKEN, so `gh pr create` works" : ""
     }):`,
     ...lines,
+    "Each clone has a default commit identity in its local config when none was configured; to commit as someone else, run `git config user.name …` and `git config user.email …` inside the clone (not --global, which the local value overrides).",
   ].join("\n");
 }

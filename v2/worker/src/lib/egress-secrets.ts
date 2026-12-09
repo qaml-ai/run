@@ -58,13 +58,13 @@ export interface EgressSecretBinding {
   credentialId: string;
   /**
    * `github`: a `github_repository` session resource's token (`credentialId` is the resource id), substituted for
-   * github.com and api.github.com, also inside `Authorization: Basic`. Absent: a vault `environment_variable` credential.
+   * github.com and api.github.com in the Authorization header (also inside Basic). Absent: a vault `environment_variable` credential.
    */
   kind?: "github";
   /**
    * A `github` binding only, at most one per agent: its placeholder is also in `GH_TOKEN` and `GITHUB_TOKEN` (so `gh`,
    * curl and SDKs authenticate to api.github.com), unless another binding has one of those names (a vault credential
-   * wins) or the sandbox env sets it.
+   * wins) or the VM request's own `env` sets it (camelfs/lineage-do.ts).
    */
   ghEnv?: true;
 }
@@ -209,7 +209,9 @@ export function egressSecretsShellEnv(bindings: readonly EgressSecretBinding[] |
 
 /**
  * `GH_TOKEN` and `GITHUB_TOKEN` holding the `ghEnv` binding's placeholder, without a name another binding has (a vault
- * credential of that name wins). Below the sandbox env in precedence (`{...this, ...env, ...egressSecretsShellEnv}`).
+ * credential of that name wins). In the VM's `/mount` env it is below the `ensureVm` request's `env` and the bindings
+ * (`{...this, ...req.env, ...egressSecretsShellEnv}`); that env as a whole overrides the image's or environment
+ * snapshot's own `ENV`.
  */
 export function githubTokenAliasEnv(bindings: readonly EgressSecretBinding[] | null | undefined): Record<string, string> {
   const gh = (bindings ?? []).find((b) => b.kind === "github" && b.ghEnv);

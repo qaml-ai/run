@@ -552,8 +552,11 @@ repository](../../../docs/guides/coding-agent-github.md).
   placeholder). The choice is made at session create: a token given later by rotation does not move it, and deleting
   that resource makes `gh` requests fail (502) instead of falling back to another repository's token.
 - **Commit identity.** Each clone gets `user.name "camelRun Agent"` and
-  `user.email agent@users.noreply.run.camelai.com` in its own `.git/config`, only when no identity is configured, so a
-  plain `git commit` works. `git config user.name/user.email` (or `-c`) overrides it.
+  `user.email agent@users.noreply.run.camelai.com` in its own `.git/config` when no identity (or only a blank one) is
+  configured at clone time, so a plain `git commit` works. An identity configured before the clone (e.g. in the
+  image) is kept. Being local config, the default beats a later `git config --global`: to change it, run
+  `git config user.name/user.email` inside the clone, or use `-c` or `GIT_AUTHOR_*`/`GIT_COMMITTER_*`. The agent's
+  instructions say so.
 - **Rotation.** `POST /v1/sessions/:id/resources/:resource_id` with `{ authorization_token }` (the only field; another
   is `Failed to parse request body: unknown field`) re-seals the token and answers the resource with a new
   `updated_at`. The gateway reads the token on every request, so the next git request uses the new one, in the same
@@ -565,8 +568,9 @@ repository](../../../docs/guides/coding-agent-github.md).
 - **Not done.** Skills in the repository's `.claude/skills` are not loaded (camelRun skills are attached to the agent),
   and clones are not cached across sessions.
 - **Rollout.** The bindings are a marked part of the VM's egress key (`github:`, `github+gh:` for the one in
-  `GH_TOKEN`), so an agent, lineage or container
-  object on code from before them is `503 sandbox_policy_unconfirmed` at session create or refuses the VM; a session
+  `GH_TOKEN`), so an agent, lineage or container object on code from before them is `503 sandbox_policy_unconfirmed`
+  at session create or refuses the VM (session create checks that the agent object stored exactly the bindings it
+  was given, so an older pre-warmed agent that drops `ghEnv` is a 503 too, and the session is not created); a session
   agent from before `runWorkspaceSetup` makes the turn a 503 (`overloaded_error`, nothing sent), never a turn without
   its repositories.
 
