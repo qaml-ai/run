@@ -522,7 +522,7 @@ const (
 // the window past the one being hashed), POST .../complete makes the object visible once the Worker verified every
 // byte. It returns the parts sent (1 for an object already stored) and the last HTTP status. Any refusal is final
 // (the caller sends the file whole); after the upload began, a failure abandons it (DELETE .../parts) first.
-func (d *daemonServer) uploadBlobParts(ctx context.Context, f *os.File, size int64, hash, ticket string) (int, int, error) {
+func (d *daemonServer) uploadBlobParts(ctx context.Context, f io.ReaderAt, size int64, hash, ticket string) (int, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second+time.Duration(size/(1<<20))*time.Second)
 	defer cancel()
 	client := &http.Client{Transport: d.httpCli.Transport, CheckRedirect: d.httpCli.CheckRedirect}
