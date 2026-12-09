@@ -130,8 +130,9 @@ func MountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 const upperTmpfsSize = "512m"
 
 // upperDiskMinFreeBytes is the free space the state directory's filesystem needs for the writable layer to go there.
-// Less than this (or a filesystem overlayfs cannot use as an upper layer) and it is the upperTmpfsSize tmpfs.
-var upperDiskMinFreeBytes uint64 = 1 << 30
+// Less than this (or a filesystem overlayfs cannot use as an upper layer) and it is the upperTmpfsSize tmpfs. 1.5 GiB:
+// after the daemon's checkpoint reserve (576 MiB, delta_blobs.go) the disk still holds more than that tmpfs would.
+var upperDiskMinFreeBytes uint64 = 1536 << 20
 
 // upperOnDisk reports whether the writable layer goes directly on the filesystem of dir. On Cloudflare Containers the
 // daemon's data directory is on the container's own ext4 disk (8-20 GB by instance type), where the root users

@@ -53,6 +53,125 @@ func TestDeltaBlobStoreBoundsKeptBytes(t *testing.T) {
 	}
 }
 
+// A blob that cannot be kept leaves nothing behind, and no older chunk is lost to it, even with the store at its
+// chunk limit.
+func TestDeltaBlobStorePutFailureAtTheCapKeepsEveryChunk(t *testing.T) {
+	base := t.TempDir()
+	s := newDeltaBlobStore(filepath.Join(base, "blobs"))
+	ids := []string{"dlt_1", "dlt_2", "dlt_3", "dlt_4"}
+	for _, id := range ids {
+		if _, err := s.put(id, []byte(id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(base, "blobs", "dlt_5"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.put("dlt_5", []byte("five")); err == nil {
+		t.Fatal("put succeeded")
+	}
+	if len(s.order) != 4 || s.order[0] != "dlt_1" {
+		t.Fatalf("after a failed put at the cap: order %v", s.order)
+	}
+	// The next kept chunk pushes the oldest out.
+	if _, err := s.put("dlt_6", []byte("six")); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.order) != 4 || s.order[0] != "dlt_2" {
+		t.Fatalf("order %v", s.order)
+	}
+}
+
+// Review M1 (third review): the Worker leaves a chunk it collected ahead for the next batch and never acks it. The
+// ack of a chunk collected after it lets it go (even one that kept no blob), and the reserve a full disk used is
+// held again.
+func TestDeltaBlobStoreAckDropsTheReadAheadChunkAndRestoresTheReserve(t *testing.T) {
+	setVar(t, &deltaBlobReserveBytes, 1<<20)
+	state := t.TempDir()
+	s := newDeltaBlobStore(filepath.Join(state, "delta-blobs"))
+	s.reserve()
+	if !s.reserved {
+		t.Skip("no fallocate here")
+	}
+	// A full disk took the reserve (keepLocked does this on ENOSPC; TestDeltaBlobStoreFullDisk).
+	_ = os.Remove(s.reservePath)
+	s.reserved = false
+
+	// Batch 0: dlt_1 staged, dlt_2 collected ahead and left for the next batch.
+	s.collected("dlt_1")
+	if _, err := s.put("dlt_1", blobOf(100, 1)); err != nil {
+		t.Fatal(err)
+	}
+	s.collected("dlt_2")
+	if _, err := s.put("dlt_2", blobOf(200, 2)); err != nil {
+		t.Fatal(err)
+	}
+	s.dropAcked([]string{"dlt_1"})
+	if len(s.order) != 1 || s.order[0] != "dlt_2" || s.reserved {
+		t.Fatalf("after batch 0's ack: order %v reserved %v (dlt_2 is newer than the ack)", s.order, s.reserved)
+	}
+	// Batch 1 collects dlt_2's paths again as dlt_3, which keeps no blob (small files only), and is acked.
+	s.collected("dlt_3")
+	s.dropAcked([]string{"dlt_3"})
+	if len(s.order) != 0 || s.bytes != 0 || s.memBytes != 0 {
+		t.Fatalf("after batch 1's ack: order %v bytes %d mem %d", s.order, s.bytes, s.memBytes)
+	}
+	if _, err := os.Stat(filepath.Join(state, "delta-blobs", "dlt_2")); !os.IsNotExist(err) {
+		t.Fatalf("dlt_2's blobs are still on disk: %v", err)
+	}
+	if st, err := os.Stat(s.reservePath); !s.reserved || err != nil || st.Size() != 1<<20 {
+		t.Fatalf("reserve not held again: reserved %v, %v", s.reserved, err)
+	}
+	if len(s.seq) != 0 {
+		t.Fatalf("seq keeps acked chunks: %v", s.seq)
+	}
+	// An ack of an id the store never saw drops only that id.
+	s.collected("dlt_4")
+	if _, err := s.put("dlt_4", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	s.dropAcked([]string{"dlt_unknown"})
+	if len(s.order) != 1 {
+		t.Fatalf("unknown ack dropped %v", s.order)
+	}
+}
+
+// A first blob that cannot be written leaves no empty chunk directory behind.
+func TestDeltaBlobStoreFailedFirstBlobLeavesNoDirectory(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to mount a small tmpfs")
+	}
+	disk := t.TempDir()
+	if err := unix.Mount("tmpfs", disk, "tmpfs", 0, "size=1m"); err != nil {
+		t.Skipf("mount tmpfs: %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Unmount(disk, unix.MNT_DETACH) })
+	setVar(t, &deltaBlobMemMax, 0)
+	s := newDeltaBlobStore(filepath.Join(disk, "delta-blobs"))
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(filepath.Join(disk, "filler"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := f.Write(make([]byte, 64<<10)); err != nil {
+			break
+		}
+	}
+	_ = f.Close()
+	if _, err := s.put("dlt_1", blobOf(256<<10, 1)); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("put on a full disk: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.dir, "dlt_1")); !os.IsNotExist(err) {
+		t.Fatalf("dlt_1's directory left behind: %v", err)
+	}
+	if len(s.order) != 0 {
+		t.Fatalf("order %v", s.order)
+	}
+}
+
 // A blob that cannot be kept leaves nothing behind, and no older chunk is lost to it.
 func TestDeltaBlobStorePutFailureKeepsNothing(t *testing.T) {
 	base := t.TempDir()

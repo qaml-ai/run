@@ -77,10 +77,42 @@ type deltaBlobStore struct {
 	// reservePath: the file holding deltaBlobReserveBytes of the disk ("" without a reserve); reserved: it is held.
 	reservePath string
 	reserved    bool
+	// seq numbers every collected chunk (blobs or not) in collect order (collected), so that an ack can tell which
+	// kept chunks were collected before the acked ones (dropAcked). Delta ids are random.
+	seq     map[string]uint64
+	nextSeq uint64
 }
 
+// deltaSeqMax bounds seq: chunks never acked (a one-shot client, a failed checkpoint) are forgotten oldest first.
+const deltaSeqMax = 1024
+
 func newDeltaBlobStore(dir string) *deltaBlobStore {
-	return &deltaBlobStore{dir: dir, files: make(map[string]map[string]*keptBlob), chunkBytes: make(map[string]int64)}
+	return &deltaBlobStore{dir: dir, files: make(map[string]map[string]*keptBlob), chunkBytes: make(map[string]int64),
+		seq: make(map[string]uint64)}
+}
+
+// collected records that the chunk deltaID was collected now, before any of its blobs is kept.
+func (s *deltaBlobStore) collected(deltaID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.collectedLocked(deltaID)
+}
+
+func (s *deltaBlobStore) collectedLocked(deltaID string) {
+	if _, ok := s.seq[deltaID]; ok {
+		return
+	}
+	s.nextSeq++
+	s.seq[deltaID] = s.nextSeq
+	if len(s.seq) > deltaSeqMax {
+		oldest, min := "", uint64(0)
+		for id, n := range s.seq {
+			if oldest == "" || n < min {
+				oldest, min = id, n
+			}
+		}
+		delete(s.seq, oldest)
+	}
 }
 
 // objectHash is the repository's content address of a file: sha256 of "blob <size>\0" and the bytes.
@@ -102,17 +134,9 @@ func (s *deltaBlobStore) put(deltaID string, data []byte) (string, error) {
 	if _, ok := byHash[hash]; ok {
 		return hash, nil
 	}
-	// Older chunks go first: the Worker read them before it asked for this one.
-	for len(s.order) > 0 && s.order[0] != deltaID {
-		others := len(s.order)
-		if known {
-			others--
-		}
-		if others < deltaBlobKeep && s.bytes+size <= deltaBlobKeepBytes {
-			break
-		}
-		s.dropLocked(s.order[0])
-	}
+	s.collectedLocked(deltaID)
+	// Only a blob that was kept pushes older chunks out (a failed put changes nothing kept before it). A full disk
+	// makes room inside keepLocked.
 	kb, err := s.keepLocked(deltaID, hash, data)
 	if err != nil {
 		return "", err
@@ -125,6 +149,11 @@ func (s *deltaBlobStore) put(deltaID string, data []byte) (string, error) {
 	byHash[hash] = kb
 	s.chunkBytes[deltaID] += size
 	s.bytes += size
+	// Older chunks go: the Worker read them before it asked for this one. At most deltaBlobKeep chunks and
+	// deltaBlobKeepBytes, and never the chunk being kept.
+	for len(s.order) > 1 && s.order[0] != deltaID && (len(s.order) > deltaBlobKeep || s.bytes > deltaBlobKeepBytes) {
+		s.dropLocked(s.order[0])
+	}
 	return hash, nil
 }
 
@@ -170,18 +199,18 @@ func (s *deltaBlobStore) writeLocked(deltaID, hash string, data []byte) (string,
 	}
 	p := filepath.Join(dir, hash)
 	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return "", err
-	}
-	_, werr := f.Write(data)
-	if err := f.Close(); werr == nil {
-		werr = err
-	}
-	if werr != nil {
+	if err == nil {
+		_, err = f.Write(data)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			return p, nil
+		}
 		_ = os.Remove(p)
-		return "", werr
 	}
-	return p, nil
+	_ = os.Remove(dir) // the chunk's directory, when this was to be its first blob (only an empty one goes)
+	return "", err
 }
 
 // reserve holds deltaBlobReserveBytes of the disk for this session's blobs (best effort: a disk without that room
@@ -239,6 +268,40 @@ func (s *deltaBlobStore) read(deltaID, hash string, offset, length int64) ([]byt
 	return buf, size, nil
 }
 
+// dropAcked drops the chunks the Worker acked, and every chunk collected before the last of them: the Worker stages
+// a VM's chunks in collect order and never reads a chunk older than one it acked. That includes a chunk it collected
+// ahead and then left for the next batch (lineage-do.ts collectWorkspaceDelta), which is never acked itself: the next
+// batch's ack lets it go, even when that batch kept no blob. With nothing kept the reserve is held again.
+func (s *deltaBlobStore) dropAcked(ids []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var last uint64
+	for _, id := range ids {
+		if n, ok := s.seq[id]; ok && n > last {
+			last = n
+		}
+	}
+	for _, id := range ids {
+		s.dropLocked(id)
+	}
+	if last > 0 {
+		for _, id := range append([]string(nil), s.order...) {
+			if n, ok := s.seq[id]; ok && n <= last {
+				s.dropLocked(id)
+			}
+		}
+		for id, n := range s.seq {
+			if n <= last {
+				delete(s.seq, id)
+			}
+		}
+	}
+	if len(s.order) == 0 {
+		s.reserveLocked()
+	}
+}
+
+// drop drops the chunks ids (an error's cleanup: nothing older goes).
 func (s *deltaBlobStore) drop(ids []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

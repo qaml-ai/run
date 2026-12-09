@@ -926,7 +926,7 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		fuse:     mnt,
 		shell:    shell,
 	}
-	if mnt.UpperOnDisk() {
+	if mnt.UpperOnDisk() && !access.ReadOnly { // a read-only workspace never checkpoints
 		// The workspace shares the disk with the blobs a checkpoint keeps for the Worker: hold room for them.
 		sess.deltaBlobs().reserve()
 	}
@@ -1261,6 +1261,7 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase, bin
 		res, err = sess.fuse.CollectDeltaChunk(opts)
 		if err == nil {
 			delta = res.Delta
+			sess.deltaBlobs().collected(res.DeltaID) // its place in collect order (deltaBlobStore.dropAcked)
 		}
 	} else {
 		delta, err = sess.fuse.CollectDelta()
@@ -1370,8 +1371,8 @@ func (d *daemonServer) handleAckDelta(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	acked, unknown := 0, 0
-	// Acked chunks are committed: their blobs were read.
-	defer sess.deltaBlobs().drop(req.DeltaIDs)
+	// Acked chunks are committed: their blobs were read, and so were those of every chunk collected before them.
+	defer sess.deltaBlobs().dropAcked(req.DeltaIDs)
 	for _, id := range req.DeltaIDs {
 		if err := sess.fuse.AckDelta(id); err != nil {
 			unknown++

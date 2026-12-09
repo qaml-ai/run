@@ -22,6 +22,9 @@ func TestUpperDiskUsable(t *testing.T) {
 		{"xfs", unix.XFS_SUPER_MAGIC, 10 * gib, true},
 		{"btrfs", unix.BTRFS_SUPER_MAGIC, 10 * gib, true},
 		{"ext4 nearly full", unix.EXT4_SUPER_MAGIC, gib - 1, false},
+		// After the 576 MiB checkpoint reserve less would be left than the 512 MiB tmpfs holds.
+		{"ext4 under 1.5 GiB", unix.EXT4_SUPER_MAGIC, 1536<<20 - 1, false},
+		{"ext4 at 1.5 GiB", unix.EXT4_SUPER_MAGIC, 1536 << 20, true},
 		{"tmpfs", unix.TMPFS_MAGIC, 10 * gib, false},
 		{"overlayfs", unix.OVERLAYFS_SUPER_MAGIC, 10 * gib, false},
 		{"fuse", unix.FUSE_SUPER_MAGIC, 10 * gib, false},

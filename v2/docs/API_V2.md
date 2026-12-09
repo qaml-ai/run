@@ -333,7 +333,7 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
     taken theirs, less 576 MiB the sandbox holds so that a full workspace can still be checkpointed
     (`df -h /workspace` shows it), not 512 MiB. Past it a write fails with `no space left on device`
     (`apply_ops_failed` for a write naming the holder). Where the disk cannot hold an overlay layer (a data directory
-    not on ext4, xfs or btrfs, or with under 1 GiB free), and in a daemon shared by several VMs (not
+    not on ext4, xfs or btrfs, or with under 1.5 GiB free), and in a daemon shared by several VMs (not
     `--container-process-scope`), it is a 512 MiB RAM tmpfs, as before; `fsMode` on mount
     says which (`rofuse_kernel_overlay_disk` or `rofuse_kernel_overlay_tmpfs`). A checkpoint commits files up to
     512 MiB each; a larger file stays in the sandbox and is listed in the checkpoint's skipped files. Committed files
