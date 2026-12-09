@@ -225,6 +225,12 @@ export class TenantDO extends DurableObject<Env> {
   listProviders(scope?: string | null): ReturnType<typeof keys.listProviders> { return keys.listProviders(tenant(this), scope); }
   deleteProvider(provider: string, scope?: string | null): Promise<void> { return keys.deleteProvider(tenant(this), provider, scope); }
   deleteKeyScope(scope: string): Promise<void> { return keys.deleteKeyScope(tenant(this), scope); }
+  // Operator credential management (`/v2/admin/ops/tenants/:tenant/...`): audited, never returns secret values.
+  opsListProviderKeys(actor: string, reason: string) { return keys.opsListProviderKeys(tenant(this), actor, reason); }
+  opsDeleteProviderKey(provider: string, scope: string | null, actor: string, reason: string) { return keys.opsDeleteProviderKey(tenant(this), provider, scope, actor, reason); }
+  opsListApiKeys(actor: string, reason: string) { return keys.opsListApiKeys(tenant(this), actor, reason); }
+  opsCreateApiKey(input: { id: string; name: string; prefix: string; keyHash: string }, actor: string, reason: string) { return keys.opsCreateApiKey(tenant(this), input, actor, reason); }
+  opsRevokeApiKey(id: string, actor: string, reason: string) { return keys.opsRevokeApiKey(tenant(this), id, actor, reason); }
   getBillingPage(input: { limit: number; cursor?: string }) { return ledger.getBillingPage(tenant(this), input); }
   getBillingControls() { return ledger.getBillingControls(tenant(this)); }
   applyBillingPatch(body: unknown, keyId: string) { return ledger.applyBillingPatch(tenant(this), body, keyId); }

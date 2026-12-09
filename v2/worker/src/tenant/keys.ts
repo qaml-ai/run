@@ -526,3 +526,136 @@ export function findSealedProviderRow(t: Tenant, candidates: string[], scope?: s
   }
   return null;
 }
+
+// ---- 6. Operator credential management (`/v2/admin/ops/tenants/:tenant/...`) ----
+// Explicit, narrow operations on this tenant's stored credentials. Operators never act as the tenant: each call is
+// one audited `ops_audit` row (operator identity + required reason), and no stored secret value ever leaves the DO.
+
+/** One stored provider credential as an operator sees it: names, scope and the base URL's host, never values. */
+export type OpsProviderKeyView = {
+  provider: string;
+  scope: string | null;
+  baseUrlHost: string | null;
+  apiStyle: string | null;
+  hasApiKey: boolean;
+  hasHeaders: boolean;
+  modelAliasCount: number;
+  updatedAt: number;
+};
+
+function baseUrlHost(baseUrl: string | null): string | null {
+  if (!baseUrl) return null;
+  try {
+    return new URL(baseUrl).host || "unparseable";
+  } catch {
+    return "unparseable";
+  }
+}
+
+type ProviderKeyRow = { scope: string | null; provider: string; base_url: string | null; api_style: string | null;
+  has_key: number; has_headers: number; model_aliases_json: string | null; updated_at: number };
+
+function providerKeyView(r: ProviderKeyRow): OpsProviderKeyView {
+  let modelAliasCount = 0;
+  try {
+    const parsed: unknown = r.model_aliases_json ? JSON.parse(r.model_aliases_json) : null;
+    if (parsed && typeof parsed === "object") modelAliasCount = Object.keys(parsed).length;
+  } catch {
+    // An unreadable alias map counts as none; the listing never fails on it.
+  }
+  return {
+    provider: r.provider, scope: r.scope, baseUrlHost: baseUrlHost(r.base_url), apiStyle: r.api_style,
+    hasApiKey: r.has_key === 1, hasHeaders: r.has_headers === 1, modelAliasCount, updatedAt: r.updated_at,
+  };
+}
+
+const PROVIDER_KEY_COLUMNS = `provider, base_url, api_style, model_aliases_json, updated_at,
+  (sealed_api_key IS NOT NULL AND sealed_api_key != '') AS has_key, (sealed_headers_json IS NOT NULL) AS has_headers`;
+
+function readProviderKeyRows(t: Tenant): ProviderKeyRow[] {
+  return [
+    ...t.ctx.storage.sql.exec<ProviderKeyRow>(`SELECT NULL AS scope, ${PROVIDER_KEY_COLUMNS} FROM provider_keys ORDER BY provider`).toArray(),
+    ...t.ctx.storage.sql.exec<ProviderKeyRow>(`SELECT scope, ${PROVIDER_KEY_COLUMNS} FROM scoped_provider_keys ORDER BY scope, provider`).toArray(),
+  ];
+}
+
+/** Every stored provider credential (tenant-level and per key scope), with the read recorded in `ops_audit`. */
+export function opsListProviderKeys(t: Tenant, actor: string, reason: string): OpsProviderKeyView[] {
+  requireProfile(t);
+  return t.ctx.storage.transactionSync(() => {
+    const rows = readProviderKeyRows(t).map(providerKeyView);
+    recordOpsAuditSync(t, [{ action: "provider_keys_listed", field: "provider_keys", oldValue: null, newValue: rows.length }], actor, reason);
+    return rows;
+  });
+}
+
+/** Removes one stored provider credential. False when there was none; the removal is audited with what it held. */
+export function opsDeleteProviderKey(t: Tenant, provider: string, scope: string | null, actor: string, reason: string): OpsProviderKeyView | null {
+  requireProfile(t);
+  const norm = provider.toLowerCase();
+  return t.ctx.storage.transactionSync(() => {
+    const row = readProviderKeyRows(t).find((r) => r.provider === norm && r.scope === scope);
+    if (!row) return null;
+    if (scope) {
+      t.ctx.storage.sql.exec(`DELETE FROM scoped_provider_keys WHERE scope = ?1 AND provider = ?2`, scope, norm);
+    } else {
+      t.ctx.storage.sql.exec(`DELETE FROM provider_keys WHERE provider = ?1`, norm);
+    }
+    const view = providerKeyView(row);
+    recordOpsAuditSync(t, [{
+      action: "provider_key_deleted", field: `provider_key:${scope ?? ""}:${norm}`,
+      oldValue: { baseUrlHost: view.baseUrlHost, apiStyle: view.apiStyle, updatedAt: view.updatedAt }, newValue: null,
+    }], actor, reason);
+    return view;
+  });
+}
+
+/** Every API key's metadata (never a value or hash), with the read recorded in `ops_audit`. */
+export function opsListApiKeys(t: Tenant, actor: string, reason: string) {
+  requireProfile(t);
+  return t.ctx.storage.transactionSync(() => {
+    const rows = t.ctx.storage.sql.exec<{ id: string; name: string; prefix: string; scopes_json: string; created_at: number;
+      last_used_at: number | null; account_id: string | null; created_by_account_id: string | null }>(
+      `SELECT id, name, prefix, scopes_json, created_at, last_used_at, account_id, created_by_account_id FROM api_keys ORDER BY created_at DESC`,
+    ).toArray().map((r) => ({
+      id: r.id, name: r.name, prefix: r.prefix, scopes: JSON.parse(r.scopes_json) as string[], createdAt: r.created_at,
+      lastUsedAt: r.last_used_at, accountId: r.account_id, createdByAccountId: r.created_by_account_id,
+      // Console sign-in and team-member keys belong to their sessions; operators revoke only plain API keys.
+      revocable: isOpsRevocable(r),
+    }));
+    recordOpsAuditSync(t, [{ action: "api_keys_listed", field: "api_keys", oldValue: null, newValue: rows.length }], actor, reason);
+    return rows;
+  });
+}
+
+function isOpsRevocable(r: { name: string; account_id: string | null }): boolean {
+  return r.account_id === null && !isConsoleSignInKeyName(r.name);
+}
+
+/** Stores a key the API Worker minted for an operator (`mintTenantApiKey`); the token itself never reaches the DO. */
+export function opsCreateApiKey(t: Tenant, input: { id: string; name: string; prefix: string; keyHash: string }, actor: string, reason: string): ApiKeyView {
+  requireProfile(t);
+  const key = t.ctx.storage.transactionSync(() => {
+    const created = insertApiKey(t, { ...input, scopes: ["*"] });
+    recordOpsAuditSync(t, [{ action: "key_minted", field: input.id, oldValue: null, newValue: { name: input.name, scopes: ["*"] } }],
+      actor, reason, created.createdAt);
+    return created;
+  });
+  t.lastKeyTouchAt.set(input.id, key.createdAt);
+  return key;
+}
+
+/** Revokes one plain API key. `not_found` when it doesn't exist, `not_revocable` for a console or team-member key. */
+export function opsRevokeApiKey(t: Tenant, id: string, actor: string, reason: string): "revoked" | "not_found" | "not_revocable" {
+  requireProfile(t);
+  return t.ctx.storage.transactionSync(() => {
+    const row = t.ctx.storage.sql.exec<{ name: string; prefix: string; account_id: string | null }>(
+      `SELECT name, prefix, account_id FROM api_keys WHERE id = ?1`, id).toArray()[0];
+    if (!row) return "not_found";
+    if (!isOpsRevocable(row)) return "not_revocable";
+    t.ctx.storage.sql.exec("DELETE FROM api_keys WHERE id = ?1", id);
+    t.ctx.storage.sql.exec("DELETE FROM tenant_kv WHERE k = ?1", `member_scope:${id}`);
+    recordOpsAuditSync(t, [{ action: "key_revoked", field: id, oldValue: { name: row.name, prefix: row.prefix }, newValue: null }], actor, reason);
+    return "revoked";
+  });
+}
