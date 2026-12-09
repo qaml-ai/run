@@ -502,6 +502,8 @@ export async function createChannelRecord(
   if (input.id !== undefined && (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id))) {
     throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
   }
+  // Before any route or webhook is registered: a refused config leaves nothing behind.
+  refuseGitHubRepos(input.agentConfig, "a channel's agentConfig");
   const resolved = resolveKind(input);
   const origin = channelPublicOrigin(env, request);
   const tenantStub = getTenantStub(env, tenantId);

@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   agentInstructionsWithRepos,
+  assertAgentSupportsGitHubRepos,
   agentRepoMount,
   cloneScript,
   githubBinding,
@@ -105,6 +106,26 @@ describe("githubRepos upsert merge", () => {
     assert.equal(normalizeEgressSecrets(added.bindings)!.filter((b) => b.ghEnv).length, 1);
     const moved = planAgentGitHubRepos(normalizeGitHubReposInput([{ url: "https://github.com/acme/new", token: TOKEN2 }]), one.repos, secrets);
     assert.equal(moved.bindings[0]!.ghEnv, true);
+    // token: null on the ghEnv repo strips ghEnv (repo and binding); another kept repo with a token takes it.
+    const two = planAgentGitHubRepos(normalizeGitHubReposInput([{ url: "https://github.com/acme/app", token: TOKEN }, { url: "https://github.com/acme/lib", token: TOKEN2 }]), undefined, undefined);
+    const twoSecrets = withGitHubRepoBindings([], [], two.bindings);
+    const nulledGh = planAgentGitHubRepos(normalizeGitHubReposInput([{ url: "https://github.com/acme/app", token: null }, { url: "https://github.com/acme/lib" }]), two.repos, twoSecrets);
+    assert.equal(nulledGh.repos[0]!.ghEnv, undefined);
+    assert.equal(nulledGh.bindings[0]!.ghEnv, undefined);
+    assert.equal(nulledGh.bindings[0]!.placeholder, two.bindings[0]!.placeholder, "same placeholder, only ghEnv moves");
+    assert.deepEqual([nulledGh.repos[1]!.ghEnv, nulledGh.bindings[1]!.ghEnv], [true, true]);
+    // Detaching the ghEnv repo: the remaining kept repo with a token gets it.
+    const detachedGh = planAgentGitHubRepos(normalizeGitHubReposInput([{ url: "https://github.com/acme/lib" }]), two.repos, twoSecrets);
+    assert.equal(detachedGh.bindings[0]!.ghEnv, true);
+    // A repo attached without a token gets ghEnv once a token is added.
+    const pub = planAgentGitHubRepos(normalizeGitHubReposInput([{ url: "https://github.com/acme/pub" }]), undefined, undefined);
+    assert.equal(pub.bindings[0]!.ghEnv, undefined);
+    const late = planAgentGitHubRepos(normalizeGitHubReposInput([{ url: "https://github.com/acme/pub", token: TOKEN }]), pub.repos, withGitHubRepoBindings([], [], pub.bindings));
+    assert.deepEqual([late.repos[0]!.ghEnv, late.bindings[0]!.ghEnv], [true, true]);
+    // Never more than one, and the merge is capped at MAX_EGRESS_SECRETS.
+    for (const p of [nulledGh, detachedGh, late]) assert.ok(p.bindings.filter((b) => b.ghEnv).length <= 1);
+    const vaults: EgressSecretBinding[] = Array.from({ length: 63 }, (_, i) => ({ name: `V${i}`, placeholder: githubBinding(`sesrsc_v${i}`).placeholder, facade: "cma", credentialId: `vcrd_${i}` }));
+    assert.throws(() => normalizeEgressSecrets(withGitHubRepoBindings(vaults, [], two.bindings)), /at most 64/);
     const cleared = planAgentGitHubRepos(null, one.repos, secrets);
     assert.deepEqual(cleared.repos, []);
     assert.deepEqual(cleared.removed.sort(), one.repos.map((r) => r.id).sort());
@@ -136,6 +157,8 @@ describe("githubRepos upsert merge", () => {
     const reuse = script.slice(script.indexOf('if [ -d "$dest/.git" ]'), script.indexOf("\nfi", script.indexOf('if [ -d "$dest/.git" ]')));
     assert.match(reuse, /remote\.origin\.url/);
     assert.match(reuse, /credential\.https:\/\/github\.com\.helper/);
+    // Several values for a helper key (git config --add) are rewritten, not refused (exit 5).
+    assert.equal((script.match(/--replace-all credential\./g) ?? []).length, 4);
   });
 
   it("names the v2 network fields when the agent cannot reach github.com, and keeps the CMA message", () => {
@@ -167,7 +190,24 @@ describe("githubRepos tokens at the egress gateway", () => {
     assert.equal(((await send()) as Request).headers.get("authorization"), `token ${TOKEN}`);
     await storeGitHubToken(env, tenant as never, "tenant-1", "agent_1", repos[0]!.id, TOKEN2);
     assert.equal(((await send()) as Request).headers.get("authorization"), `token ${TOKEN2}`);
+    // Only the Authorization header: GitHub reflects others (X-GitHub-Api-Version) in its responses.
+    const reflected = await substituteEgressSecrets(new Request("https://api.github.com/user", { headers: { "x-github-api-version": b.placeholder } }), bindings, (bs) => resolveEgressCredentials(env, tenant as never, "tenant-1", bs));
+    assert.equal((reflected as Request).headers.get("x-github-api-version"), b.placeholder);
     const elsewhere = await substituteEgressSecrets(new Request("https://evil.test/x", { headers: { authorization: `token ${b.placeholder}` } }), bindings, (bs) => resolveEgressCredentials(env, tenant as never, "tenant-1", bs));
     assert.equal((elsewhere as Request).headers.get("authorization"), `token ${b.placeholder}`);
+  });
+});
+
+describe("githubRepos rollout guard", () => {
+  it("refuses an agent object on code from before githubRepos with 503 github_repos_unavailable, and passes current code", async () => {
+    await assertAgentSupportsGitHubRepos({ githubReposVersion: async () => 1 });
+    for (const stub of [
+      { githubReposVersion: async (): Promise<number> => { throw new Error("The RPC receiver does not implement the method \"githubReposVersion\"."); } },
+      { githubReposVersion: async () => 2 },
+    ]) {
+      await assert.rejects(assertAgentSupportsGitHubRepos(stub), (e: Error & { status?: number; code?: string }) => e.status === 503 && e.code === "github_repos_unavailable");
+    }
+    // Any other failure is not mistaken for old code.
+    await assert.rejects(assertAgentSupportsGitHubRepos({ githubReposVersion: async (): Promise<number> => { throw new Error("network down"); } }), /network down/);
   });
 });

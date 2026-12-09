@@ -418,16 +418,19 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     **The token never enters the VM**: it is sealed (AES-GCM under the deployment's vault key, bound to the account
     and the repository) in the account's storage, and the sandbox holds an opaque placeholder
     (`CMA_GITHUB_TOKEN_<id>=camelrun_ph_…`) that the egress gateway replaces with the token only on HTTPS requests to
-    `github.com` and `api.github.com`, in headers (also inside git's `Authorization: Basic`). Anywhere else the
+    `github.com` and `api.github.com`, in the `Authorization` header only (also inside git's `Authorization: Basic`;
+    GitHub reflects other headers in responses). Anywhere else the
     placeholder goes out as it is. Saving again with the same `url` and `mountPath` keeps the repository (no new
     clone, no new VM); a `token` given then replaces the stored one from the next git request on, `token: null`
     clears it, and no `token` keeps it. Its `checkout` cannot change once attached (`400`; switch branches with git,
     or use another `mountPath`). A clone already at `mountPath` (attached again, or a fork's workspace) is reused as
-    it is if it is the same repository, with its credentials pointed at the new attachment; another repository there
+    it is if it is the same repository (its `checkout` is not applied), with its credentials pointed at the new attachment; another repository there
     is a `github_clone_failed` warning. The clone runs after `run_started`, under the run's concurrency lease, and a
     run cancelled meanwhile sends nothing to the model. Definitions and channels' `agentConfig` refuse `githubRepos`
     (`400 invalid_request`: they cannot seal a token), and `POST /v2/agents/:idOrKey/fork` does not copy it (the fork
-    attaches its own). Read back as `githubRepos: [{ id, url, mountPath, checkout, hasToken }]`, never the token. Deleting the
+    attaches its own). Read back as `githubRepos: [{ id, url, mountPath, checkout, hasToken, ghEnv? }]` (`ghEnv`: the repo whose
+    placeholder is also in `GH_TOKEN`/`GITHUB_TOKEN`; it moves only when that repo loses its token or is detached),
+    never the token. Deleting the
     agent deletes its tokens; detaching a repository deletes its token and leaves its files in the workspace. For up
     to a day after a deploy, an agent whose object still runs older code answers `503 github_repos_unavailable` and
     changes nothing (no config written, no run started). Each clone gets the default commit identity and the first

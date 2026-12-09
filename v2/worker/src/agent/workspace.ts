@@ -241,8 +241,14 @@ export async function prepareGitHubRepos(t: Agent, runId: string): Promise<void>
     return;
   }
   if (unreachable) return;
-  const out = await runWorkspaceSetup(t, repos.map((r) => cloneStep(r.id, agentRepoMount(r))));
-  for (const res of out.results) {
+  // One repository at a time: a run cancelled meanwhile clones nothing more.
+  const results: WorkspaceSetupResult[] = [];
+  for (const r of repos) {
+    const row = t.ctx.storage.sql.exec<{ status: string }>(`SELECT status FROM runs WHERE id = ?1`, runId).toArray()[0];
+    if (row && row.status !== "running") break;
+    results.push(...(await runWorkspaceSetup(t, [cloneStep(r.id, agentRepoMount(r))])).results);
+  }
+  for (const res of results) {
     if (res.ok) continue;
     const r = repos.find((x) => cloneStepId(x.id) === res.id)!;
     const detail = scrub((res.error ?? res.stderr).trim()).split("\n").filter(Boolean).slice(-6).join("\n").slice(-1000);

@@ -227,8 +227,8 @@ export async function resolveGitHubTokens(
   const docs = await tenant.compatGetMany(NS_GITHUB_TOKEN, bindings.map((b) => b.credentialId));
   bindings.forEach((b, i) => {
     const t = (docs[i]?.token ?? null) as { sealed?: string | null } | null;
-    if (!t) return out.set(b.placeholder, { ok: false, reason: "the session's github_repository resource was deleted" });
-    if (!t.sealed) return out.set(b.placeholder, { ok: false, reason: "the github_repository resource has no authorization_token" });
+    if (!t) return out.set(b.placeholder, { ok: false, reason: "the GitHub repository was detached (its github_repository resource was deleted, or its githubRepos entry removed)" });
+    if (!t.sealed) return out.set(b.placeholder, { ok: false, reason: "the GitHub repository has no token (no authorization_token on the resource, or no token in githubRepos)" });
     const sealed = t.sealed;
     out.set(b.placeholder, {
       ok: true,
@@ -267,7 +267,9 @@ export function cloneScript(m: GitHubMount): string {
     `if [ -d "$dest/.git" ]; then`,
     `  have="$(git -C "$dest" config --get remote.origin.url 2>/dev/null)"`,
     `  if [ "$have" != ${shq(`${m.url}.git`)} ] && [ "$have" != ${shq(m.url)} ]; then echo "$dest already holds another repository" >&2; exit ${EXIT_NOT_EMPTY}; fi`,
-    `  git -C "$dest" config --local credential.helper '' && git -C "$dest" config --local credential.https://github.com.helper "$helper" || exit ${EXIT_CLONE}`,
+    // --replace-all: a config that has several values for either key (git config --add) is rewritten, not refused.
+    // The requested `checkout` is not applied to a reused clone (its branch is the agent's to change with git).
+    `  git -C "$dest" config --local --replace-all credential.helper '' && git -C "$dest" config --local --replace-all credential.https://github.com.helper "$helper" || exit ${EXIT_CLONE}`,
     `  [ -n "$(git -C "$dest" config user.name | tr -d '[:space:]')" ] || git -C "$dest" config --local user.name ${shq(DEFAULT_COMMIT_NAME)} || exit ${EXIT_CLONE}`,
     `  [ -n "$(git -C "$dest" config user.email | tr -d '[:space:]')" ] || git -C "$dest" config --local user.email ${shq(DEFAULT_COMMIT_EMAIL)} || exit ${EXIT_CLONE}`,
     `  echo "already cloned at $dest"; exit 0`,
@@ -277,11 +279,12 @@ export function cloneScript(m: GitHubMount): string {
     `${clone} || { rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
     `cd "$dest" || exit ${EXIT_CLONE}`,
     // Later fetches and pushes: only this helper, for github.com.
-    `git config --local credential.helper '' && git config --local credential.https://github.com.helper "$helper" || exit ${EXIT_CLONE}`,
+    `git config --local --replace-all credential.helper '' && git config --local --replace-all credential.https://github.com.helper "$helper" || { cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
     // A plain `git commit` works: a default identity in the clone only, when none is configured anywhere.
     // (Local config beats --global: to change it later, set it in the clone, with -c, or GIT_AUTHOR_*/GIT_COMMITTER_*.)
-    `[ -n "$(git config user.name | tr -d '[:space:]')" ] || git config --local user.name ${shq(DEFAULT_COMMIT_NAME)} || exit ${EXIT_CLONE}`,
-    `[ -n "$(git config user.email | tr -d '[:space:]')" ] || git config --local user.email ${shq(DEFAULT_COMMIT_EMAIL)} || exit ${EXIT_CLONE}`,
+    // A fresh clone that cannot be configured is removed, so the retry clones again instead of reusing it half-made.
+    `[ -n "$(git config user.name | tr -d '[:space:]')" ] || git config --local user.name ${shq(DEFAULT_COMMIT_NAME)} || { cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
+    `[ -n "$(git config user.email | tr -d '[:space:]')" ] || git config --local user.email ${shq(DEFAULT_COMMIT_EMAIL)} || { cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
   ];
   if (m.checkout?.type === "commit") {
     const sha = shq(m.checkout.sha);
@@ -421,8 +424,12 @@ export function planAgentGitHubRepos(
       }
       kept.add(prev.id);
       const keep = r.token === null && r.keepToken === true;
-      repos.push({ id: prev.id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken: keep ? prev.hasToken : r.token !== null, ...(prevBinding.ghEnv ? { ghEnv: true as const } : {}) });
-      bindings.push(prevBinding);
+      const hasToken = keep ? prev.hasToken : r.token !== null;
+      // A repo without a token cannot authenticate gh: it loses `ghEnv` (another one with a token takes it, below).
+      const ghEnv = prevBinding.ghEnv === true && hasToken;
+      const { ghEnv: _gh, ...plain } = prevBinding;
+      repos.push({ id: prev.id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken, ...(ghEnv ? { ghEnv: true as const } : {}) });
+      bindings.push(ghEnv ? prevBinding : plain);
       if (!keep) tokens.push({ id: prev.id, token: r.token });
       continue;
     }
@@ -431,10 +438,11 @@ export function planAgentGitHubRepos(
     bindings.push(githubBinding(id));
     tokens.push({ id, token: r.token });
   }
-  // `ghEnv` (GH_TOKEN/GITHUB_TOKEN) stays on the kept binding that has it, never moved (that would replace the VM);
-  // only when none has it does the first new repo with a token get it.
+  // `ghEnv` (GH_TOKEN/GITHUB_TOKEN) stays on the kept binding that has it while it has a token, never moved (that
+  // would replace the VM); when none has it (cleared, detached, or no token until now) the first repo with a token,
+  // kept or new, gets it.
   if (!bindings.some((b) => b.ghEnv)) {
-    const i = repos.findIndex((r) => !kept.has(r.id) && r.hasToken);
+    const i = repos.findIndex((r) => r.hasToken);
     if (i >= 0) {
       bindings[i] = { ...bindings[i]!, ghEnv: true };
       repos[i] = { ...repos[i]!, ghEnv: true };
@@ -463,4 +471,21 @@ export function agentRepoMount(r: AgentGitHubRepo): GitHubMount {
 export function agentInstructionsWithRepos(instructions: string, repos: readonly AgentGitHubRepo[] | undefined): string {
   if (!repos?.length) return instructions;
   return [instructions, githubNote(repos.map(agentRepoMount), "this workspace")].filter(Boolean).join("\n\n");
+}
+
+/**
+ * `AgentDO.githubReposVersion` answers 1 from the code that takes `githubRepos`; an object still on older code
+ * (deferred updates during a rollout) has no such method: `503 github_repos_unavailable`, before anything changes.
+ */
+export async function assertAgentSupportsGitHubRepos(stub: { githubReposVersion(): Promise<number> | number }): Promise<void> {
+  let v: number | null = null;
+  try {
+    v = await stub.githubReposVersion();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/githubReposVersion|not a function|does not exist|no such method/i.test(msg)) throw err;
+  }
+  if (v !== 1) {
+    throw new ApiError(503, "github_repos_unavailable", "This agent runs code from before githubRepos (a rollout is in progress); nothing was changed. Retry shortly.");
+  }
 }

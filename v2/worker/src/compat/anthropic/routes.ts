@@ -3174,6 +3174,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       const unreachable = github.githubUnreachable(network);
       // The first repository with a token also fills GH_TOKEN and GITHUB_TOKEN (gh, curl), unless a vault credential has the name.
       const ghEnvIndex = githubInputs.findIndex((g) => g.token !== null);
+      // A vault credential named GH_TOKEN keeps that variable: the note then does not claim gh uses the repository's.
+      const vaultGhToken = (egressSecrets ?? []).some((b) => b.name === "GH_TOKEN");
       for (const [i, g] of githubInputs.entries()) {
         const rid = newId("sesrsc");
         const binding = github.githubBinding(rid, i === ghEnvIndex);
@@ -3181,7 +3183,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         repoResources.push({
           resource: github.githubResourceObject(rid, g, now),
           repoPath: github.githubRepoPath(g.mountPath),
-          github: { url: g.url, mountPath: g.mountPath, checkout: g.checkout, envName: binding.name, hasToken: g.token !== null, ...(i === ghEnvIndex ? { ghEnv: true } : {}), ...(unreachable ? { unreachable } : {}) },
+          github: { url: g.url, mountPath: g.mountPath, checkout: g.checkout, envName: binding.name, hasToken: g.token !== null, ...(i === ghEnvIndex && !vaultGhToken ? { ghEnv: true } : {}), ...(unreachable ? { unreachable } : {}) },
         });
       }
       egressSecrets = [...(egressSecrets ?? []), ...bindings];
@@ -3489,6 +3491,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       doc.resources = (doc.resources ?? []).filter((r) => r !== found);
       doc.session.updated_at = new Date().toISOString();
       await saveSession(cma, doc);
+      // The agent's note no longer names the repository (nor GH_TOKEN, if it was the ghEnv one).
+      await refreshSessionInstructions(cma, doc);
       return c.json({ id: found.resource.id, type: "session_resource_deleted" });
     }
     const repo = await getAgentStub(cma.env, doc.camelAgentId).ensureAgentRepository();

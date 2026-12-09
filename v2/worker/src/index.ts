@@ -52,7 +52,7 @@ import { normalizeVmIdleTimeout } from "./lib/vm-idle.ts";
 import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import { egressSecretsKey, type EgressSecretBinding } from "./lib/egress-secrets.ts";
-import { normalizeGitHubReposInput, refuseGitHubRepos } from "./lib/github-repos.ts";
+import { assertAgentSupportsGitHubRepos, normalizeGitHubReposInput, refuseGitHubRepos } from "./lib/github-repos.ts";
 import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
 import { normalizeRunVerify, type RunVerifySpec } from "./lib/run-verify.ts";
 import { normalizeSandboxEnvironment, sandboxBuildSpec } from "./lib/sandbox-env.ts";
@@ -1377,20 +1377,6 @@ function withoutGitHubRepos(input: AgentUpsertInput): AgentUpsertInput {
   return rest;
 }
 
-/** `AgentDO.githubReposVersion` answers 1 from the code that knows `githubRepos`; older code has no such method. */
-async function assertAgentSupportsGitHubRepos(stub: ReturnType<typeof getAgentStub>): Promise<void> {
-  let v: number | null = null;
-  try {
-    v = await stub.githubReposVersion();
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (!/githubReposVersion|not a function|does not exist|no such method/i.test(msg)) throw err;
-  }
-  if (v !== 1) {
-    throw new ApiError(503, "github_repos_unavailable", "This agent runs code from before githubRepos (a rollout is in progress); nothing was changed. Retry shortly.");
-  }
-}
-
 /** Options for `upsertKeyedAgent`: the route's create-only flag, and what the Managed Agents facade passes (see `compat/anthropic/routes.ts`). */
 export interface UpsertKeyedAgentOptions {
   /** `If-None-Match: *`: claim a new key, or fail with `412 agent_exists` and write nothing (V2-L22). */
@@ -1567,7 +1553,10 @@ export async function upsertKeyedAgent(
     try {
       await startAgentDeletion(env, { tenantId: creds.tenantId, agentId: prep.agentId, ...(opts.createOnly ? { agentKey: key } : {}) })
         .catch((err) => {
-          if (opts.createOnly && extractApiError(err)?.status !== 404) throw err;
+          if (extractApiError(err)?.status === 404) return;
+          if (opts.createOnly) throw err;
+          // Never silent: a half-made agent whose deletion could not start is logged for cleanup.
+          console.error({ message: "upsert cleanup: agent deletion did not start", agentId: prep.agentId, error: err instanceof Error ? err.message : String(err) });
         });
       await tenantStub.deleteAgentIndex(prep.agentId);
     } catch (error) {
@@ -1593,6 +1582,9 @@ export async function upsertKeyedAgent(
   let initResult: Awaited<ReturnType<ReturnType<typeof getAgentStub>["initAgent"]>>;
   const { model, followsDefault } = prep;
   try {
+    // An agent object on code from before `githubRepos` (deferred updates during a rollout) would drop the field:
+    // refused first, before any side effect (a default memory store), config write or run.
+    if (normalizedGitHubRepos !== undefined) await assertAgentSupportsGitHubRepos(agentStub);
     const resolvedLanguage = resolveUpsertLanguage({
       inputLanguage: normalizedInputLanguage,
       definitionLanguage: defCfg?.language,
@@ -1681,9 +1673,6 @@ export async function upsertKeyedAgent(
       resolvedVerify = restoreVerifySpec(resolvedVerify, [existingVerify, defVerify]);
     }
 
-    // An agent object on code from before `githubRepos` (deferred updates during a rollout) would drop the field:
-    // refused before anything is written or any run starts.
-    if (normalizedGitHubRepos !== undefined) await assertAgentSupportsGitHubRepos(agentStub);
     initResult = await agentStub.initAgent(
       {
         id: prep.agentId,

@@ -77,19 +77,35 @@ export const GITHUB_TOKENS_WRITTEN_KV = "github_tokens_written";
 
 /**
  * The upsert's new or rotated GitHub tokens, sealed into the TenantDO (parent: the agent) once the whole config is
- * valid and before the config that binds them is written. The seal awaits the TenantDO, so a config another call
- * wrote meanwhile is a retryable `409 agent_busy`, and this call's new token rows are deleted again.
+ * valid and before the config that binds them is written. The seal runs under `blockConcurrencyWhile`, so no other
+ * request to this agent (another upsert's seal or write, a deletion) interleaves with it. Backstops: a config written
+ * meanwhile is a retryable `409 agent_busy` (checked before any token is written), a deletion begun meanwhile is
+ * refused after, and a failure part way deletes the new token rows it wrote.
  */
 async function sealGitHubRepoTokens(t: Agent, merged: AgentConfig, existing: AgentConfig | null, plan: ReturnType<typeof planAgentGitHubRepos>): Promise<void> {
   if (plan.tokens.length === 0) return;
-  t.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, '1')", GITHUB_TOKENS_WRITTEN_KV);
-  const tenant = getTenantStub(t.env, merged.tenantId);
-  for (const { id, token } of plan.tokens) await storeGitHubToken(t.env, tenant, merged.tenantId, merged.id, id, token);
-  if ((t.readConfigOrNull()?.updatedAt ?? null) !== (existing?.updatedAt ?? null)) {
+  const changed = () => (t.readConfigOrNull()?.updatedAt ?? null) !== (existing?.updatedAt ?? null);
+  // A callback that throws would reset the object: failures come back as a value and are thrown outside.
+  const failure = await t.ctx.blockConcurrencyWhile(async (): Promise<unknown> => {
+    if (changed()) return new ApiError(409, "agent_busy", "The agent's config changed while this request was prepared; retry the request");
+    t.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, '1')", GITHUB_TOKENS_WRITTEN_KV);
+    const tenant = getTenantStub(t.env, merged.tenantId);
     const known = new Set((existing?.githubRepos ?? []).map((r) => r.id));
-    for (const { id } of plan.tokens) if (!known.has(id)) await tenant.compatDelete(NS_GITHUB_TOKEN, id).catch(() => false);
-    throw new ApiError(409, "agent_busy", "The agent's config changed while its GitHub tokens were sealed; retry the request");
-  }
+    const written: string[] = [];
+    try {
+      for (const { id, token } of plan.tokens) {
+        await storeGitHubToken(t.env, tenant, merged.tenantId, merged.id, id, token);
+        if (!known.has(id)) written.push(id);
+      }
+      assertNotDeleting(t);
+      if (changed()) throw new ApiError(409, "agent_busy", "The agent's config changed while its GitHub tokens were sealed; retry the request");
+      return null;
+    } catch (err) {
+      for (const id of written) await tenant.compatDelete(NS_GITHUB_TOKEN, id).catch(() => false);
+      return err ?? new Error("sealing GitHub tokens failed");
+    }
+  });
+  if (failure) throw failure;
 }
 
 // ---- Native Durable Object RPC Methods ----

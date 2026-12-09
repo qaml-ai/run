@@ -364,7 +364,11 @@ the placeholder, that an allowed host receives the secret and another host the p
 VMs), rotation, the archived 502, and that no secret is in the sandbox's environment or files.
 GitHub repository tokens: `tests/anthropic-github-repos.test.ts` covers the Basic substitution for `github.com` and
 `api.github.com` only, the `Authorization` header only (`X-GitHub-Api-Version` and other headers keep the placeholder), vault bindings never decoded, rotation and the 502 on a deleted or tokenless resource, and the
-seal's binding to tenant and resource; `tests/camelfs-outbound-container.test.ts` clones and pushes with git in the
+seal's binding to tenant and resource, the `ghEnv` binding's placeholder in `GH_TOKEN`/`GITHUB_TOKEN` (one at most,
+a vault credential of either name wins, `github+gh:` in the VM key) and the default commit identity (blank and
+`--global` cases); `tests/github-repos-core.test.ts` covers native `githubRepos` (validation, the upsert merge keeping
+ids and placeholders, `ghEnv` moving only when its repo loses its token or is detached, the 64-binding cap, the
+`Authorization`-only substitution of a native agent's token, rotation); `tests/camelfs-outbound-container.test.ts` clones and pushes with git in the
 real image against a git-over-HTTPS server standing in for github.com (the server receives the token, the sandbox
 and the clone's files hold neither it nor the placeholder, rotation in the same VM, the deleted resource's push not
 sent, anonymous public and refused private clones).
