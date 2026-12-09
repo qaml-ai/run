@@ -35,7 +35,9 @@ and `VAULT_SECRET` through that file and keep the file outside the checkout.
 No external AWS host, S3 bucket, DynamoDB table, or signing key is needed:
 `CAMELFS_BACKEND="cloudflare"` runs repo storage directly in `CamelfsLineageDO`
 SQLite + R2 (`CAMELFS_BUCKET`) and workspace shells in `CamelfsContainerDO`
-(`camelfsd/Dockerfile.cf-container` with RO Lazy FUSE + `tmpfs` + kernel `overlayfs`).
+(`camelfsd/Dockerfile.cf-container` with RO Lazy FUSE + a writable layer on the container's disk + kernel
+`overlayfs`; the layer holds what is free of the instance's 8-20 GB disk, or a 512 MiB `tmpfs` where the disk
+cannot be an overlay upper layer).
 
 Worker to container daemon (`camelfsd/cmd/camelfs-cf-containerd`), per VM: `POST /mount`,
 `/exec`, `/collect_delta`, `/ack_delta`, `/apply_ops`, `/read_file`, `/list_files`,

@@ -1,7 +1,9 @@
 package safepath_test
 
 import (
+	"bytes"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -150,9 +152,10 @@ func TestReadlinkAndDirXattrRefuseSymlinkAncestors(t *testing.T) {
 		t.Fatalf("GetDirXattr on symlink err = %v, want ELOOP or ENOTDIR", err)
 	}
 
-	// Exercise user.overlay.opaque and user.overlay.redirect when the filesystem supports user xattrs.
+	// Exercise trusted.overlay.opaque and trusted.overlay.redirect where they can be set (root; user.* never counts,
+	// TestIsOpaqueDirIgnoresUserXattr).
 	subPath := filepath.Join(workspace, "sub")
-	if err := unix.Setxattr(subPath, "user.overlay.opaque", []byte("y"), 0); err == nil {
+	if err := unix.Setxattr(subPath, "trusted.overlay.opaque", []byte("y"), 0); err == nil {
 		if !root.IsOpaqueDir("sub") {
 			t.Fatal("IsOpaqueDir(sub) = false, want true")
 		}
@@ -160,7 +163,7 @@ func TestReadlinkAndDirXattrRefuseSymlinkAncestors(t *testing.T) {
 			t.Fatal("IsOpaqueDir(escape) must be false for symlink")
 		}
 	}
-	if err := unix.Setxattr(subPath, "user.overlay.redirect", []byte("/old/sub"), 0); err == nil {
+	if err := unix.Setxattr(subPath, "trusted.overlay.redirect", []byte("/old/sub"), 0); err == nil {
 		redir, ok := root.OverlayRedirect("sub")
 		if !ok || redir != "/old/sub" {
 			t.Fatalf("OverlayRedirect(sub) = (%q, %v), want (%q, true)", redir, ok, "/old/sub")
@@ -168,5 +171,59 @@ func TestReadlinkAndDirXattrRefuseSymlinkAncestors(t *testing.T) {
 		if _, ok := root.OverlayRedirect("escape"); ok {
 			t.Fatal("OverlayRedirect(escape) must be false for symlink")
 		}
+	}
+}
+
+func TestReadFileCheckRunsBeforeTheRead(t *testing.T) {
+	dir := t.TempDir()
+	want := make([]byte, 3<<20+7)
+	for i := range want {
+		want[i] = byte(i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "f"), want, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "empty"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := safepath.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	stop := errors.New("stop")
+	var seen int64
+	if _, info, err := root.ReadFileCheck("f", 0, func(i fs.FileInfo) error { seen = i.Size(); return stop }); !errors.Is(err, stop) || info == nil || seen != int64(len(want)) {
+		t.Fatalf("check error = %v (size seen %d)", err, seen)
+	}
+	got, _, err := root.ReadFileCheck("f", 4<<20, func(fs.FileInfo) error { return nil })
+	if err != nil || !bytes.Equal(got, want) || cap(got) != len(want) {
+		t.Fatalf("read: err=%v len=%d cap=%d", err, len(got), cap(got))
+	}
+	if _, _, err := root.ReadFileLimit("f", 1<<20); !errors.Is(err, safepath.ErrFileTooLarge) {
+		t.Fatalf("over the limit: %v", err)
+	}
+	if got, _, err := root.ReadFileLimit("empty", 1<<20); err != nil || len(got) != 0 {
+		t.Fatalf("empty: %v %d", err, len(got))
+	}
+}
+
+// The tenant can set user.overlay.opaque on its own directories (a root overlay without userxattr ignores it): it
+// must never read as opaque.
+func TestIsOpaqueDirIgnoresUserXattr(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setxattr(filepath.Join(dir, "d"), "user.overlay.opaque", []byte("y"), 0); err != nil {
+		t.Skipf("user xattrs unsupported here: %v", err)
+	}
+	root, err := safepath.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if root.IsOpaqueDir("d") {
+		t.Fatal("user.overlay.opaque read as opaque")
 	}
 }

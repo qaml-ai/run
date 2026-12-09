@@ -67,7 +67,8 @@ def manifest_for(root, prefix=""):
                 entries.append({"path": rel, "type": "dir", "mode": 0o755, "size": 0, "hash": ""})
             else:
                 data = open(full, "rb").read()
-                h = hashlib.sha256(data).hexdigest()
+                # The repository's content address (objectHash in the daemon): sha256 of "blob <size>\0" and the bytes.
+                h = hashlib.sha256(b"blob %d\x00" % len(data) + data).hexdigest()
                 with open(os.path.join(BLOBS, h), "wb") as f:
                     f.write(data)
                 entries.append({"path": rel, "type": "file", "mode": st.st_mode & 0o777, "size": len(data), "hash": h})
@@ -186,6 +187,9 @@ def run_vm(vm, tree, access, ro_dir, writable_dir):
     if code != 200:
         return
     check(out.get("fsMode", "").startswith("rofuse_kernel_overlay"), f"[{vm}] kernel overlay mode", out.get("fsMode"))
+    want_mode = os.environ.get("E2E_FS_MODE")
+    if want_mode:
+        check(out.get("fsMode") == want_mode, f"[{vm}] writable layer is {want_mode}", out.get("fsMode"))
     base = os.path.dirname(out["mountDir"])
     # The shell resolves /workspace to the mount point; the attacks address it by its real path.
     sh(vm, f"export CF_WS={out['mountDir']} CF_STATE={base}/state")
@@ -244,7 +248,9 @@ def main():
     srv = socketserver.ThreadingTCPServer(("127.0.0.1", 80), BlobHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     env = dict(os.environ, CAMELFS_DAEMON_TOKEN=TOKEN)
-    daemon = subprocess.Popen(["/usr/local/bin/camelfs-cf-containerd", "--listen", "127.0.0.1:8080", "--data-dir", "/camelfs"], env=env)
+    # --disk-upper: the writable layer on the data directory's disk, as in a dedicated Cloudflare container.
+    disk = ["--disk-upper"] if os.environ.get("E2E_FS_MODE") == "rofuse_kernel_overlay_disk" else []
+    daemon = subprocess.Popen(["/usr/local/bin/camelfs-cf-containerd", "--listen", "127.0.0.1:8080", "--data-dir", "/camelfs"] + disk, env=env)
     for _ in range(100):
         try:
             urllib.request.urlopen(DAEMON + "/healthz", timeout=1)

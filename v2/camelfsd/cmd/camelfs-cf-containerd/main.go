@@ -636,13 +636,15 @@ func (s *vmSession) close() (sandboxGone bool) {
 type daemonServer struct {
 	controlResponseBytes  atomic.Uint64
 	containerProcessScope bool
-	mountMu               sync.Mutex
-	rootDir               string
-	mu                    sync.RWMutex
-	sessions              map[string]*vmSession
-	mounting              map[string]struct{}
-	httpCli               *http.Client
-	env                   envBuilder
+	// diskUpper: workspaces' writable layers on the data directory's disk (cfcontainer.MountOptions.DiskUpper).
+	diskUpper bool
+	mountMu   sync.Mutex
+	rootDir   string
+	mu        sync.RWMutex
+	sessions  map[string]*vmSession
+	mounting  map[string]struct{}
+	httpCli   *http.Client
+	env       envBuilder
 	// sessionLinkPath is where a sessionDir mount links the workspace's mnt/session, memoryLinkPath where a memoryDir
 	// mount links its mnt/memory, and workspaceLinkPath where a dedicated container links the workspace root. main
 	// sets them; empty (tests) never links.
@@ -904,7 +906,8 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	fetcher := &httpBlobFetcher{client: d.httpCli}
-	mnt, err := cfcontainer.MountBestOwnedAccess(context.Background(), req.Tree, fetcher, stateDir, mountDir, tenantFileOwner(), access)
+	mnt, err := cfcontainer.MountBestOwnedWith(context.Background(), req.Tree, fetcher, stateDir, mountDir, tenantFileOwner(),
+		cfcontainer.MountOptions{Access: access, DiskUpper: d.diskUpper})
 	if err != nil {
 		_ = os.RemoveAll(baseDir)
 		if errors.Is(err, cfcontainer.ErrInvalidTree) {
@@ -922,6 +925,10 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		mountDir: mountDir,
 		fuse:     mnt,
 		shell:    shell,
+	}
+	if mnt.UpperOnDisk() && !access.ReadOnly { // a read-only workspace never checkpoints
+		// The workspace shares the disk with the blobs a checkpoint keeps for the Worker: hold room for them.
+		sess.deltaBlobs().reserve()
 	}
 	if d.containerProcessScope && d.workspaceLinkPath != "" {
 		// One VM per container: /workspace is this VM's workspace root (see session_dir.go).
@@ -1254,6 +1261,7 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase, bin
 		res, err = sess.fuse.CollectDeltaChunk(opts)
 		if err == nil {
 			delta = res.Delta
+			sess.deltaBlobs().collected(res.DeltaID) // its place in collect order (deltaBlobStore.dropAcked)
 		}
 	} else {
 		delta, err = sess.fuse.CollectDelta()
@@ -1285,7 +1293,7 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase, bin
 	puts := make([]wirePut, 0, len(delta.Puts))
 	var data [][]byte
 	var dataBytes int64
-	for _, p := range delta.Puts {
+	for i, p := range delta.Puts {
 		mode := uint32(0o644)
 		if p.Mode&cfcontainer.S_IFMT == cfcontainer.S_IFLNK {
 			mode = 0o777
@@ -1295,8 +1303,11 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase, bin
 		if p.LinkTarget == "" && opts.IsBlob(int64(len(p.Data))) {
 			hash, err := sess.deltaBlobs().put(res.DeltaID, p.Data)
 			if err != nil {
+				// The chunk is never answered: its blobs kept so far are no one's.
+				sess.deltaBlobs().drop([]string{res.DeltaID})
 				return nil, nil, http.StatusInternalServerError, "delta_failed", fmt.Errorf("keep %s for the Worker: %w", p.Path, err)
 			}
+			delta.Puts[i].Data = nil // the store has it (on disk, or this slice); the loop does not need it again
 			puts = append(puts, wirePut{Path: p.Path, Mode: mode, Blob: &wireBlob{Size: int64(len(p.Data)), ObjectHash: hash}})
 			continue
 		}
@@ -1360,8 +1371,8 @@ func (d *daemonServer) handleAckDelta(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	acked, unknown := 0, 0
-	// Acked chunks are committed: their blobs were read.
-	defer sess.deltaBlobs().drop(req.DeltaIDs)
+	// Acked chunks are committed: their blobs were read, and so were those of every chunk collected before them.
+	defer sess.deltaBlobs().dropAcked(req.DeltaIDs)
 	for _, id := range req.DeltaIDs {
 		if err := sess.fuse.AckDelta(id); err != nil {
 			unknown++
@@ -1425,8 +1436,8 @@ func (d *daemonServer) applyOps(w http.ResponseWriter, r *http.Request, byHash b
 			blobBytes += op.Size
 		}
 	}
-	// Each blob is held in memory before it is written into the writable layer (a MaxDeltaFileBytes tmpfs): more than
-	// that in one call could never fit, and could exhaust the sandbox's memory on the way. The Worker refuses it first.
+	// Each blob is held in memory before it is written into the writable layer: more than MaxDeltaFileBytes in one call
+	// could exhaust the sandbox's memory on the way. The Worker refuses it first.
 	if blobBytes > cfcontainer.MaxDeltaFileBytes {
 		writeErr(w, http.StatusRequestEntityTooLarge, "payload_too_large", fmt.Sprintf("%d bytes of blobs in one call (at most %d)", blobBytes, cfcontainer.MaxDeltaFileBytes))
 		return
@@ -1630,6 +1641,7 @@ func main() {
 	listen := flag.String("listen", ":8080", "HTTP listen address")
 	dataDir := flag.String("data-dir", "", "Scratch directory for mounted VM sessions")
 	containerProcessScope := flag.Bool("container-process-scope", false, "Pause every tenant process in this dedicated container PID namespace")
+	diskUpper := flag.Bool("disk-upper", false, "Keep workspaces' writable layers on the data directory's disk even without --container-process-scope (tests: one VM at a time)")
 	flag.Parse()
 	useContainerProcessScope := enabledContainerProcessScope(*containerProcessScope, os.Getpid(), os.Geteuid())
 
@@ -1665,6 +1677,8 @@ func main() {
 	}
 	srv := newDaemonServer(rootDir)
 	srv.containerProcessScope = useContainerProcessScope
+	// The writable layer goes on the disk only where this daemon's VM is its only user (cfcontainer.MountOptions).
+	srv.diskUpper = useContainerProcessScope || *diskUpper
 	srv.sessionLinkPath, srv.memoryLinkPath, srv.workspaceLinkPath = sessionLinkPath, memoryLinkPath, workspaceLinkPath
 	if useContainerProcessScope {
 		srv.servicesDir = containerServicesDir
@@ -1688,7 +1702,9 @@ func main() {
 		}
 		srv.mu.Unlock()
 		for _, s := range all {
-			s.close()
+			if s.close() && s.baseDir != "" {
+				_ = os.RemoveAll(s.baseDir)
+			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
