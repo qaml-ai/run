@@ -57,26 +57,30 @@ test("legacy webhook callers and email-only admin provisioning work through ingr
     dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false },
   });
   t.after(() => worker.dispose());
-  const env = { ...CAMELAI_INGRESS, V2: { fetch: async (request: Request): Promise<Response> => {
-    const response = await worker.fetch(request.url, {
+  async function forwardToWorker(request: Request, streamBody = false): Promise<Response> {
+    const body = request.body && (streamBody ? request.body : await request.text());
+    const options = {
       method: request.method,
       headers: Array.from(request.headers.entries()),
-      ...(request.body ? { body: await request.text() } : {}),
-    });
+      body: body ?? undefined,
+      ...(streamBody ? { duplex: "half" as const } : {}),
+    };
+    const response = await worker.fetch(request.url, options);
     return new Response(await response.arrayBuffer(), {
       status: response.status, headers: Array.from(response.headers.entries()),
     });
-  } } };
+  }
+  const env = { ...CAMELAI_INGRESS, V2: { fetch: forwardToWorker } };
   // The ingress strips X-Admin-Key and X-Tenant-Id from every public request (security review R1), so operator calls
   // (the ones carrying the admin key) go straight to the API Worker, as the ingress's own operator paths do. Everything
   // else, the legacy webhook callers above all, goes through the public ingress.
-  const request = (path: string, method = "GET", body?: unknown, headers?: Record<string, string>) => {
+  const request = (path: string, method = "GET", body?: unknown, headers?: Record<string, string>, requestEnv = env) => {
     const req = new Request(`https://run.camelai.com${path}`, {
       method, headers: { "Content-Type": "application/json", ...headers },
       ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
       signal: AbortSignal.timeout(20_000),
     });
-    return headers && "X-Admin-Key" in headers ? env.V2.fetch(req) : ingress.fetch(req, env);
+    return headers && "X-Admin-Key" in headers ? requestEnv.V2.fetch(req) : ingress.fetch(req, requestEnv);
   };
   const json = async (response: Response, status = 200): Promise<any> => {
     assert.equal(response.status, status, await response.clone().text());
@@ -289,8 +293,11 @@ test("legacy webhook callers and email-only admin provisioning work through ingr
 
   await t.test("oversized public channel webhook payloads are rejected with 413 before lookup or HMAC", async () => {
     const huge = JSON.stringify({ text: "x".repeat(1024 * 1024 + 64) });
+    // Stream through the local Wrangler proxy so the limit is hit while reading the body.
+    // Rejecting a declared length can close the local socket before the 413 reaches the test.
+    const streamingEnv = { ...env, V2: { fetch: (req: Request) => forwardToWorker(req, true) } };
     for (const path of [`/channels/webhook/${LEGACY_ID}`, `/v2/channels/${LEGACY_ID}/inbound`]) {
-      const res = await request(path, "POST", huge);
+      const res = await request(path, "POST", huge, undefined, streamingEnv);
       assert.equal(res.status, 413, path);
       const body = (await res.json()) as { error: { code: string } };
       assert.equal(body.error.code, "payload_too_large");
