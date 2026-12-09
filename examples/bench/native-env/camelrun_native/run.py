@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import signal
 import sys
 import tempfile
@@ -32,6 +33,13 @@ OUT = Path(os.environ.get("NATIVE_OUT", Path.home() / "camelrun-reports/bench-na
 
 def slug(name: str) -> str:
     return re.sub(r"[^a-z0-9-]", "-", name.lower())[:40]
+
+
+def make_agent_key(task: str, mode: str, now: float | None = None) -> str:
+    """Collision-free agent key (<= 55 chars, [a-z0-9-]+): includes random entropy so concurrent runs of the
+    same task started in the same second never share an agent or VM."""
+    ts = int(time.time() if now is None else now) % 100000
+    return f"bn-{slug(task)[:32]}-{mode}-{ts}-{secrets.token_hex(3)}"
 
 
 def env_root_users() -> bool:
@@ -69,7 +77,7 @@ def main() -> int:
         print(json.dumps(out, indent=2))
         return 0
 
-    key = f"bn-{slug(plan.task)}-{a.mode}-{int(time.time()) % 100000}"
+    key = make_agent_key(plan.task, a.mode)
     result["agent_key"] = key
     t0 = time.time()
     run: dict = {}

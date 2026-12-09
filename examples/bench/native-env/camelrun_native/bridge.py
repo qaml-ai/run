@@ -814,7 +814,9 @@ def verifier_script(plan: Plan, bundle: bool, root_users: bool = False) -> str:
     inner = [f"( cd {shlex.quote(s['cwd'])} && {s['command']} ) || {{ echo \"##CR## verifier step {i + 1} failed: $?\"; exit 98; }}" for i, s in enumerate(plan.verifier_bootstrap)]
     if root_users:
         expose_verifier = _expose_usr_local_bin_cmd(
-            plan.verifier_venv_bin or plan.agent_venv_bin, plan.has_bun, wrap_usr_bin_python=plan.verifier_usr_python
+            getattr(plan, "verifier_venv_bin", None) or getattr(plan, "agent_venv_bin", None),
+            getattr(plan, "has_bun", False),
+            wrap_usr_bin_python=getattr(plan, "verifier_usr_python", False),
         )
         if expose_verifier:
             inner.insert(0, expose_verifier)
