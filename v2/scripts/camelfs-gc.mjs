@@ -11,8 +11,9 @@
 //   node scripts/camelfs-gc.mjs orphans-condemn --run <id> --file orphans.json [--grace-hours 24]   condemn (dry run sweep)
 //   node scripts/camelfs-gc.mjs approve <owner> --yes-delete <owner>   REAL deletion of that purge's eligible objects
 //
-// Environment: CAMELRUN_URL (default https://run.camelai.com), CAMELRUN_ADMIN_KEY or CAMELRUN_ADMIN_KEY_FILE (the
-// Worker's ADMIN_SECRET), and for backfill/orphans CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
+// Environment: CAMELRUN_URL (default https://run.camelai.com), CF_ACCESS_CLIENT_ID + CF_ACCESS_CLIENT_SECRET (an Access
+// service token for the ops app: calls go to /ops/v2/*) or CAMELRUN_ADMIN_KEY / CAMELRUN_ADMIN_KEY_FILE (the
+// Worker's ADMIN_SECRET, for a Worker reached directly), and for backfill/orphans CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
 // CAMELFS_LINEAGE_NAMESPACE (default: looked up as camelrun-v2-prod-camelfs_CamelfsLineageDO) and CAMELFS_BUCKET
 // (default camelrun-v2-prod-camelfs). Keys are never printed.
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
@@ -25,18 +26,23 @@ const flag = (name, dflt) => {
 };
 const has = (name) => args.includes(`--${name}`);
 const BASE = (process.env.CAMELRUN_URL || "https://run.camelai.com").replace(/\/$/, "");
-const adminKey = () => {
+// The hosted API Worker has no public route: through the ingress, admin calls go to /ops/v2/* with a Cloudflare Access
+// service token (CF_ACCESS_CLIENT_ID + CF_ACCESS_CLIENT_SECRET); a Worker reached directly takes CAMELRUN_ADMIN_KEY.
+const adminRequest = (path) => {
+  const id = process.env.CF_ACCESS_CLIENT_ID, secret = process.env.CF_ACCESS_CLIENT_SECRET;
+  if (id && secret) return { url: `${BASE}/ops${path}`, headers: { "CF-Access-Client-Id": id, "CF-Access-Client-Secret": secret } };
   const k = process.env.CAMELRUN_ADMIN_KEY || (process.env.CAMELRUN_ADMIN_KEY_FILE ? readFileSync(process.env.CAMELRUN_ADMIN_KEY_FILE, "utf8").trim() : "");
-  if (!k) throw new Error("set CAMELRUN_ADMIN_KEY or CAMELRUN_ADMIN_KEY_FILE");
-  return k;
+  if (!k) throw new Error("set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET (through the ingress), or CAMELRUN_ADMIN_KEY / CAMELRUN_ADMIN_KEY_FILE");
+  return { url: `${BASE}${path}`, headers: { "X-Admin-Key": k } };
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function gc(body, { retries = 5 } = {}) {
   for (let attempt = 0; ; attempt++) {
-    const res = await fetch(`${BASE}/v2/admin/camelfs-gc`, {
+    const { url, headers } = adminRequest("/v2/admin/camelfs-gc");
+    const res = await fetch(url, {
       method: "POST",
-      headers: { "X-Admin-Key": adminKey(), "Content-Type": "application/json" },
+      headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(120_000),
     }).catch((err) => ({ ok: false, status: 0, text: async () => String(err) }));

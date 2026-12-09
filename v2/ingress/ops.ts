@@ -8,9 +8,9 @@
  * - Enforces STRICT operator access control (NEVER public):
  *   1. Valid Cloudflare Access RS256 JWT (`Cf-Access-Jwt-Assertion` verified against
  *      `AGENT_ADMIN_ACCESS_TEAM` + `AGENT_ADMIN_ACCESS_AUD`, matching `Cf-Access-Authenticated-User-Email`), OR
- *   2. Valid signed-in `cr_console` session cookie whose verified OAuth/OIDC email ends in
- *      is in `OPS_ALLOWED_EMAIL_DOMAINS` (or matches `OPS_ALLOWED_EMAILS` / `AGENT_ADMIN_EMAILS`),
- *      or GitHub login matches `OPS_ALLOWED_GITHUB`, OR
+ *   2. Valid signed-in `cr_console` session cookie whose account (looked up server-side from the cookie's API key,
+ *      never from identity fields in the cookie) has a provider-verified email in `OPS_ALLOWED_EMAIL_DOMAINS`
+ *      (or matching `OPS_ALLOWED_EMAILS` / `AGENT_ADMIN_EMAILS`), or a bound GitHub login in `OPS_ALLOWED_GITHUB`, OR
  *   3. Direct `X-Admin-Key` matching `env.ADMIN_SECRET` (for operator API calls / scripts), OR
  *   4. Only at `/ops/mcp`, a resource-bound v2 OAuth token with the same verified operator identity.
  */
@@ -142,6 +142,43 @@ export function authorizeOperatorIdentity(
   };
 }
 
+/** The account behind a console session, as the API Worker's directory holds it (`/v2/admin/ops/console-identity`). */
+type ConsoleAccountIdentity = { tenantId: string; accountId: string; verifiedEmails: string[]; githubLogin: string | null };
+
+/**
+ * Security review R6: a console cookie authorizes /ops (and ops OAuth grants) only through the account behind its API
+ * key, which the API Worker looks up server-side: the key must be live, bound to an account, and issued after that
+ * account's last sign-out-everywhere; the emails and GitHub login checked against the allowlist come from the
+ * account's bound provider identities. The identity fields sealed inside the cookie are not trusted, so a cookie forged
+ * with a leaked CONSOLE_SESSION_SECRET authorizes nothing without a live key of an operator's own account.
+ * Throws when the lookup is unavailable (an outage is not a refusal).
+ */
+export async function authorizeConsoleSessionOperator(
+  request: Request,
+  env: OpsEnv,
+  session: { apiKey: string; iat?: number },
+): Promise<OpsAuthResult> {
+  if (!env.ADMIN_SECRET) return { ok: false, reason: "unauthenticated" };
+  const response = await env.V2.fetch(new Request(new URL("/v2/admin/ops/console-identity", request.url), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Admin-Key": env.ADMIN_SECRET },
+    body: JSON.stringify({ apiKey: session.apiKey, issuedAt: session.iat ?? 0 }),
+  }));
+  if (response.status === 401) return { ok: false, reason: "unauthenticated", reauthenticate: true };
+  if (!response.ok) throw new Error("Unable to validate the console session");
+  const identity = await response.json() as ConsoleAccountIdentity;
+  const allowedEmails = new Set([...parseCsvLower(env.OPS_ALLOWED_EMAILS), ...parseCsvLower(env.AGENT_ADMIN_EMAILS)]);
+  const allowedDomains = new Set(parseCsvLower(env.OPS_ALLOWED_EMAIL_DOMAINS));
+  const verifiedEmails = Array.isArray(identity.verifiedEmails) ? identity.verifiedEmails.filter(e => typeof e === "string") : [];
+  const email = verifiedEmails.find(value => isAllowedEmail(value, allowedEmails, allowedDomains));
+  if (email) return { ok: true, viewer: email.toLowerCase(), method: "console_session" };
+  const login = typeof identity.githubLogin === "string" ? identity.githubLogin : null;
+  if (login && parseCsvLower(env.OPS_ALLOWED_GITHUB).has(login.toLowerCase())) {
+    return { ok: true, viewer: login, method: "console_session" };
+  }
+  return { ok: false, reason: "forbidden", viewer: verifiedEmails[0] || login || identity.tenantId || "signed-in user" };
+}
+
 export function resolveCloudflareAccessIssuer(rawTeam: string | undefined): URL | null {
   const team = rawTeam?.trim();
   if (!team) return null;
@@ -180,6 +217,7 @@ async function verifyCloudflareAccess(request: Request, env: OpsEnv): Promise<Op
   if (!token) return null;
 
   let verifiedEmail: string | undefined;
+  let serviceToken: string | undefined;
   try {
     let jwks = jwksCache.get(issuer.origin);
     if (!jwks) {
@@ -194,11 +232,15 @@ async function verifyCloudflareAccess(request: Request, env: OpsEnv): Promise<Op
     });
     if (typeof payload.email === "string" && payload.email.trim()) {
       verifiedEmail = payload.email.trim().toLowerCase();
+    } else if (typeof payload.common_name === "string" && payload.common_name.trim()) {
+      // An Access service token (CF-Access-Client-Id/Secret, for operator scripts): the Access policy admitted it.
+      serviceToken = payload.common_name.trim();
     }
   } catch {
     return null;
   }
 
+  if (serviceToken) return { ok: true, viewer: `access-service-token:${serviceToken}`, method: "cloudflare_access" };
   if (!verifiedEmail) return null;
 
   const headerEmail = request.headers.get("cf-access-authenticated-user-email")?.trim().toLowerCase();
@@ -236,10 +278,12 @@ export async function authorizeOpsRequest(request: Request, env: OpsEnv): Promis
     if (session) {
       // V2-L3: legacy cookies can contain stored account metadata rather than
       // provider-verified identity. Require fresh sign-in on every ops route.
-      if (session.identityVerified !== true && session.provider !== "password") {
+      // Password sign-ins never reach /ops, whatever the account's linked identities prove.
+      if (session.provider === "password") return { ok: false, reason: "forbidden", viewer: session.email ?? undefined };
+      if (session.identityVerified !== true || (session.provider !== "google" && session.provider !== "github")) {
         return { ok: false, reason: "unauthenticated", reauthenticate: true };
       }
-      return authorizeOperatorIdentity(session, env, "console_session");
+      return authorizeConsoleSessionOperator(request, env, session);
     }
   }
 
@@ -317,6 +361,49 @@ function injectAdminBase(html: string, base: string): string {
   return `${meta}\n${html}`;
 }
 
+/** `/ops/v2/<path>` reaches these API Worker routes, and only these. */
+const OPS_ADMIN_PASSTHROUGH = /^\/v2\/(?:admin\/.+|tenants|billing\/credits|health\/deep)$/;
+
+/**
+ * Operator scripts' door to the admin API now that the API Worker has no public route (security review R1):
+ * `/ops/v2/<path>` -> `/v2/<path>` for the paths above, with the ingress's `X-Admin-Key` and the Access identity as
+ * `X-Ops-Viewer`. The ONLY credential it accepts is a Cloudflare Access JWT for the ops Access application
+ * (`AGENT_ADMIN_ACCESS_TEAM` + `AGENT_ADMIN_ACCESS_AUD`: signature against the team's JWKS, issuer, audience, expiry),
+ * e.g. an Access service token's (`CF-Access-Client-Id`/`CF-Access-Client-Secret`). No admin key, no console cookie.
+ * Browser-shaped cross-site requests are refused, and writes must be JSON, so a browser's Access cookie cannot be
+ * ridden cross-site.
+ */
+async function handleOpsAdminPassthrough(request: Request, env: OpsEnv, url: URL, rawPathname: string): Promise<Response> {
+  const headers = { "Cache-Control": "no-store" };
+  const auth = await verifyCloudflareAccess(request, env).catch(() => null);
+  if (!auth) return Response.json({ error: "cloudflare_access_required" }, { status: 401, headers });
+  if (!auth.ok) return Response.json({ error: "admin_required" }, { status: 403, headers });
+  if (!env.ADMIN_SECRET) return Response.json({ error: "ops_unconfigured" }, { status: 503, headers });
+  const origin = request.headers.get("origin");
+  const site = request.headers.get("sec-fetch-site");
+  const isRead = request.method === "GET" || request.method === "HEAD";
+  if ((origin !== null && origin !== url.origin) || (site && site !== "same-origin" && site !== "none") ||
+      (!isRead && !(request.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json"))) {
+    return Response.json({ error: "cross_site" }, { status: 403, headers });
+  }
+  const target = resolveSafeProxyTarget(rawPathname.slice("/ops".length), "/v2", url.search, url.origin);
+  const decoded = resolveSafeProxyTarget(url.pathname.slice("/ops".length), "/v2", url.search, url.origin);
+  if (!target || !decoded || !OPS_ADMIN_PASSTHROUGH.test(target.pathname) || !OPS_ADMIN_PASSTHROUGH.test(decoded.pathname)) {
+    return Response.json({ error: "invalid_path" }, { status: 400, headers });
+  }
+  const forwardHeaders = new Headers({ "X-Admin-Key": env.ADMIN_SECRET, "X-Ops-Viewer": auth.viewer });
+  for (const name of ["accept", "content-type", "idempotency-key"]) {
+    const value = request.headers.get(name);
+    if (value) forwardHeaders.set(name, value);
+  }
+  const upstream = await env.V2.fetch(new Request(decoded, {
+    method: request.method, headers: forwardHeaders, body: isRead ? undefined : await request.arrayBuffer(),
+  }));
+  const out = new Headers(upstream.headers);
+  out.set("Cache-Control", "no-store");
+  return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: out });
+}
+
 export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<Response | null> {
   const url = new URL(request.url);
   const { pathname, search } = url;
@@ -342,6 +429,10 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
     !rawPathname.startsWith("/ops/")
   ) {
     return null;
+  }
+
+  if (pathname.startsWith("/ops/v2/") || rawPathname.startsWith("/ops/v2/")) {
+    return handleOpsAdminPassthrough(request, env, url, rawPathname);
   }
 
   const isApi =

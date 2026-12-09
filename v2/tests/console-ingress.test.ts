@@ -801,6 +801,12 @@ test("a verified secondary GitHub email authorizes ops and the ops OAuth identit
         oauthEmail = JSON.parse(request.headers.get("x-oauth-session")!).email;
         return new Response("consent");
       }
+      if (path === "/v2/admin/ops/console-identity") {
+        // The directory's record of the account: what /ops authorizes from (security review R6).
+        assert.equal((await request.json() as { apiKey: string }).apiKey, "cr_live_tnt_operator.test_only");
+        return Response.json({ tenantId: "tnt_operator", accountId: "acct_operator", githubLogin: "operator",
+          verifiedEmails: ["personal@example.com", "operator@camelai.com"] });
+      }
       return Response.json({ viewer: request.headers.get("x-ops-viewer") });
     } },
   };

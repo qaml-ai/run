@@ -67,17 +67,26 @@ test("legacy webhook callers and email-only admin provisioning work through ingr
       status: response.status, headers: Array.from(response.headers.entries()),
     });
   } } };
-  const request = (path: string, method = "GET", body?: unknown, headers?: HeadersInit) =>
-    ingress.fetch(new Request(`https://run.camelai.com${path}`, {
+  // The ingress strips X-Admin-Key and X-Tenant-Id from every public request (security review R1), so operator calls
+  // (the ones carrying the admin key) go straight to the API Worker, as the ingress's own operator paths do. Everything
+  // else, the legacy webhook callers above all, goes through the public ingress.
+  const request = (path: string, method = "GET", body?: unknown, headers?: Record<string, string>) => {
+    const req = new Request(`https://run.camelai.com${path}`, {
       method, headers: { "Content-Type": "application/json", ...headers },
       ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
       signal: AbortSignal.timeout(20_000),
-    }), env);
+    });
+    return headers && "X-Admin-Key" in headers ? env.V2.fetch(req) : ingress.fetch(req, env);
+  };
   const json = async (response: Response, status = 200): Promise<any> => {
     assert.equal(response.status, status, await response.clone().text());
     return response.json();
   };
   const admin = { "X-Admin-Key": ADMIN };
+  const publicAdmin = await ingress.fetch(new Request("https://run.camelai.com/v2/tenants", {
+    method: "POST", headers: { "Content-Type": "application/json", ...admin }, body: JSON.stringify({ name: "x" }),
+  }), env);
+  assert.equal(publicAdmin.status, 401, "the public ingress drops X-Admin-Key");
   const tenant = await json(await request("/v2/tenants", "POST", { name: "Migrated email account", initialCreditsUsd: 0 }, admin), 201);
   const bearer = { Authorization: `Bearer ${tenant.apiKey}` };
   const scopedAdmin = { ...admin, "X-Tenant-Id": tenant.tenantId };

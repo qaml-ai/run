@@ -537,7 +537,11 @@ Ingress settings. Password sign-in needs only `ADMIN_SECRET` and `CONSOLE_SESSIO
 | `AGENT_ADMIN_ACCESS_TEAM`, `AGENT_ADMIN_ACCESS_AUD` | var | Cloudflare Access in front of `/ops`: `https://<team>.cloudflareaccess.com` and the Access application's AUD tag |
 | `AGENT_OPENAI_APPS_CHALLENGE` | var | camelAI's OpenAI Apps domain verification. Leave it unset |
 
-`/ops` also accepts `X-Admin-Key`.
+`/ops` also accepts `X-Admin-Key`. `/ops/v2/<path>` forwards to the API Worker's `/v2/admin/*`, `/v2/tenants`,
+`/v2/billing/credits` and `/v2/health/deep` with the ingress's admin key, and accepts only a Cloudflare Access JWT for
+the ops application (`AGENT_ADMIN_ACCESS_TEAM` + `AGENT_ADMIN_ACCESS_AUD`), for example a service token's
+(`CF-Access-Client-Id`/`CF-Access-Client-Secret`): the way operator scripts reach admin routes when the API Worker
+has no public route. The Access application must cover `/ops/v2/*`.
 
 ### Long-term analytics
 
