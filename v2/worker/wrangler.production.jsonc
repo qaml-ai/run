@@ -18,9 +18,6 @@
   "vars": {
     "EMAIL_FROM": "camelRun <no-reply@mail.camelai.com>",
     "TEAMS_ENABLED": "true",
-    // Security review R4 rollout: sign MCP audiences the old way and log mcp_runtime_audience_change for a short
-    // scan window (PR #1738). Remove to enforce the tenant-bound audience.
-    "MCP_AUDIENCE_POLICY": "observe",
     // Durable tasks (agent deletion, the ops rollup) run on Cloudflare Workflows, the "workflows" bindings below
     // (worker/src/lib/durable-task.ts; docs/operations/self-host.md#durable-tasks).
     "DURABLE_TASK_ENGINE": "cloudflare_workflows",
