@@ -243,11 +243,15 @@ See [Workflows](../guides/workflows.md).
 
 | Limit | Value |
 | --- | --- |
-| The script's own time | 120 s: computing, `wf.sleep` and waiting outside its steps. Time inside `wf.bash`, `wf.agent`, `wf.tool` and `wf.commit` does not count; each step has its own limit |
+| The script's own time | 120 s per attempt: computing, `wf.sleep` and waiting outside its steps. Time inside `wf.bash`, `wf.agent`, `wf.tool` and `wf.commit` does not count; each step has its own limit |
 | One `wf.bash` call | `timeoutSeconds`, 60 s by default, at most 1,170 s, as a `bash` tool call |
 | One `wf.sleep` call | 10,000 ms |
-| A whole workflow | 6 hours, steps included |
+| A whole workflow | 6 hours from `startedAt`, steps and automatic resumes included |
+| Automatic resumes after agent restarts | 5 per workflow (`WF_MAX_RESUME_ATTEMPTS`); past it, the workflow fails with `workflow_resume_limit`. Five resumes survives multiple deploys or DO migrations across a 6-hour workflow while capping a crash-looping script to at most ~2.5 minutes at the 30 s recovery alarm cadence |
+| Recovery alarm cadence | 30 s (`WORKFLOW_ACTIVE_INTERVAL_MS`), aligned with active Pi run recovery (`PI_ACTIVE_INTERVAL_MS`) |
 | Script memory | 32 MiB |
+| Script body (`code`) | 512 KiB UTF-8 (`413 payload_too_large`); keeps `code` + `record_json` comfortably under the 2 MB DO SQLite row limit |
+| Stored workflow record (`workflow_runs.record_json`) | 1,000,000 characters as JSON (`workflow_result_too_large`) |
 
 ## People
 
@@ -267,7 +271,7 @@ See [Multi-agent](../guides/multi-agent.md).
 | Limit | Value |
 | --- | --- |
 | Delegation depth (`delegate.maxDepth`) | 2 by default (a parent, its children and theirs); 1–5 |
-| `delegate` calls in flight per run (`delegate.maxParallel`) | 4 by default, 1–64; more wait their turn; node and tenant capacity limits still apply |
+| `delegate` calls in flight per parent agent (`delegate.maxParallel`) | 16 by default, 1–100; excess calls queue durably in FIFO order until a running child settles; tenant busy-agent limits still apply. Default 16 fits under Free tier's 50 busy-agent cap (17 slots per parent), stays in the measured flat commit-latency region of a shared `CamelfsLineageDO` (10–25 concurrent writers at ~170–250 ms p50), uses ~130 subrequests per wave (<2% of Cloudflare's 10,000 paid subrequest limit), and bounds parallel spend overshoot before the 2× runaway backstop fires. Max 100 matches our measured 100-worker `TenantDO` fan-out (100/100 in 7.5 s, <10% of the subrequest cap, 40% of Tier 1's 250 busy-agent limit) |
 | A sub-agent's spend | what its parent's run and agent spend limits have left when it starts, as its run's spend limit; what it spent counts against both |
 | A sub-agent's lifetime | a day (86,400 s), as a scratch agent's; one named by key (`{ agent }`) is yours and keeps its own |
 | A `delegate` task | 100,000 characters; inline `instructions` 32,000 |
@@ -312,6 +316,27 @@ spend limits like any other.
 | Run limits | 1,000 model responses and 2 hours a run (see [Runs and requests](#runs-and-requests)): `stopped: "turn_limit"` |
 | A tenant's monthly cap (`maxMonthlyCost`) | 402 for new runs once reached |
 | Prepaid credit | 402 at a zero balance, for runs and for storing files; free credit allows $1 of usage per hour (429 past it) |
+
+## Workflows and fan-out (v2)
+
+Every limit is chosen for Cloudflare Workers / Durable Objects memory, SQLite row size, and subrequest budgets (not copied from vendor limits):
+
+| Limit | Value | Rationale (and comparison with Claude Managed Agents) |
+| --- | --- | --- |
+| Open workflows per agent (`WF_MAX_OPEN_PER_AGENT`) | 16 (running or idle) | Each open workflow pins one `CODEMODE_SANDBOX` RPC and timers in the parent AgentDO's 128 MiB isolate (vs CMA's 10 open runs per session). Past it: `429 workflow_limit_exceeded` + `workflow_error` event. |
+| Concurrent `wf.run` children per `wf.map` / `wf.parallel` | Default 25, max 100 | 100 concurrent child waves use ~700–900 DO subrequests (<10% of Cloudflare Workers Paid plan's 10,000 subrequest budget per invocation) and stay well below Tier 1's 250 busy-agent cap while maximizing parallel fan-out (vs CMA's 64 threads per run). |
+| Total children started per workflow invocation (`maxChildren`) | Default 1,000, max 1,000 | With per-workflow definition caching and 2-RPC collapsed ephemeral cleanup (`deleteEphemeralNow` + `cleanupEphemeralAgent`), each ephemeral child uses ~7–9 DO subrequests; 1,000 children (~7,000–9,000 subrequests) stays safely inside Cloudflare Workers Paid plan's 10,000 subrequest limit per invocation (matches CMA's 1,000 agents per run). Past it: `429 workflow_child_limit_exceeded`. |
+| Workflow wall-clock lifetime (`timeoutSeconds`) | Default 6 hours (21,600 s), max 24 hours (86,400 s) | Default 6 h matches `delegate` wait timeout so forgotten loops don't pin DO memory; callers can opt up to 24 h (matching CMA's 24 h default lifetime). |
+| Workflow script compute time (`WF_SCRIPT_MAX_MS`) | 120 s (steps excluded) | Bounds JS compute and `wf.sleep` (max 10 s per call); time spent inside `wf.run`, `wf.agent`, `wf.bash`, `wf.tool`, and `wf.commit` does not count. |
+| Workflow sandbox memory | 32 MiB | Isolate heap limit in `CODEMODE_SANDBOX`. |
+| Stored workflow record (`workflow_runs.record_json`) | 1,000,000 JSON chars | Stays safely inside Cloudflare DO SQLite's 2 MiB row limit. |
+| Durable workflow lifecycle events (`workflow_events`) | 2,000 rows per agent | Stored in a dedicated table isolated from the 200-row `events` ring buffer so chat/tool bursts never truncate workflow lifecycle history; non-retained `workflow_child_*` events broadcast ephemerally to avoid SQL bloat. |
+| Completed workflow step cache (`step_cache`) | 2,000 newest rows across completed scopes | Active (`running`/`idle`) scopes are never pruned; completed scopes are trimmed on settlement so long-lived agents do not grow SQLite unbounded. |
+| Automatic child retries (`wf.run` `retries`) | Default 1, max 3 | Retries transient child failures once on a fresh ephemeral worker while siblings continue (matching CMA's 1 automatic retry). |
+| Declared `phases` per workflow | Up to 64 (`name` <= 128 chars, `description` <= 512 chars) | Keeps workflow metadata and event payloads small. |
+| Retained roster child threads (`WF_ROSTER_KEEP_CHILDREN_CAP`) | 25 per workflow | Allows post-hoc thread inspection (`GET /v1/sessions/:id/threads`) without leaking unbounded child DOs on large fan-outs. Non-roster ephemeral workers are deleted automatically unless `keepAgent: true` (caller-supplied `options.key` is never ephemeral and refuses existing keys with `409 agent_exists`). |
+| Workflow budget pause & runaway stop | Pause (`status: "idle"`) at `1× budgetUsd` on background runs; hard stop at `2× budgetUsd` | Matches camelRun's spend-limit rule: never reserve up front or fail normal work early; pause launching new children at `1×`, hard-abort siblings and fail uncatchably (`workflow_budget_exceeded`) at `2×`. |
+| Per-child branch isolation | Default `branch: "new"` (`refs/heads/sub/<slug>`) when sharing a repo | Prevents `409 ref_leased` and workspace races across parallel children via shared `provisionChildWorkspace` (intentional difference from CMA, where all threads share one sandbox filesystem). |
 
 ### Decision inbox
 

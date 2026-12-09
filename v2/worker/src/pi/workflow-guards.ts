@@ -6,7 +6,9 @@ import { ApiError, type AgentConfig, type CustomToolSpec } from "../types.ts";
  * Tools directly callable by the model (`callers: ["model", "tools"]`).
  * Note: `{ kind: "sleep" }` parking tools (`delegate`, `wait_agent`, and parking custom tools) stay directly callable;
  * `ask_human` is model-only (`MODEL_ONLY_PARKING_TOOL_NAMES`) until codemode can park and resume; `spawn_agent` and
- * `send_message` remain codemode-only.
+ * `send_message` remain codemode-only. Workflow lifecycle tools (`run_workflow`, `get_workflow`, `stop_workflow`) are
+ * opt-in via `builtins: ["workflows"]` and directly model-callable so the model can launch/inspect/stop background
+ * workflow programs in one turn without double-escaping JS scripts inside `codemode` (matching CMA dynamic workflows).
  */
 export const DIRECT_MODEL_TOOL_NAMES: ReadonlySet<string> = new Set([
   "codemode",
@@ -19,6 +21,9 @@ export const DIRECT_MODEL_TOOL_NAMES: ReadonlySet<string> = new Set([
   "ask_human",
   "delegate",
   "wait_agent",
+  "run_workflow",
+  "get_workflow",
+  "stop_workflow",
 ]);
 
 /** True when a custom tool may park (`{ kind: "sleep" }`): async webhooks, `client: true` tools, and WS tools (no `url`). */
@@ -142,7 +147,7 @@ function enabledBySuite(
     (extensionName === "camelrun-delegate" && builtins.has("delegate")) ||
     (name === "web_fetch" && builtins.has("web_fetch")) ||
     (name === "web_search" && builtins.has("web_search")) ||
-    (name === "run_workflow" && builtins.has("workflows"))
+    ((name === "run_workflow" || name === "get_workflow" || name === "stop_workflow") && builtins.has("workflows"))
   );
 }
 

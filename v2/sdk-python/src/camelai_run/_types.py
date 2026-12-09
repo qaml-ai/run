@@ -198,7 +198,12 @@ class OutputGrade(TypedDict, total=False):
 
 
 class RunVerifySpec(TypedDict, total=False):
-    """A run's verify step: a command run in the sandbox after the agent's turns (see API_V2.md)."""
+    """A run's verify step: a command run in the sandbox after the agent's turns (see API_V2.md).
+
+    API reads return each key in ``env`` with ``"***"``; sending ``"***"`` back on agent or
+    definition updates (or a run with the same ``command`` and ``cwd`` as the agent default)
+    keeps the saved value.
+    """
 
     command: str
     timeoutSeconds: int

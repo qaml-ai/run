@@ -23,7 +23,7 @@
     },
     {
       "kind": "camelrun",
-      "reason": "Dynamic workflow runs (multiagent.workflows) are not supported; the subagents roster is.",
+      "reason": "AWS IAM execution_identity (type 'aws_role') is not supported; camelRun runs on Cloudflare Workers and supports service_account only (multiagent.workflows in this case is now supported).",
       "cases": [
         "beta.agents.create#create-required-and-optional-params"
       ]

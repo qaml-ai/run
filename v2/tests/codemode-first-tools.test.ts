@@ -106,7 +106,21 @@ describe("codemode-first unit invariants", () => {
   it("exports exact DIRECT_MODEL_TOOL_NAMES set", () => {
     assert.deepEqual(
       [...DIRECT_MODEL_TOOL_NAMES].sort(),
-      ["ask_human", "bash", "codemode", "delegate", "edit", "memory_read", "read", "wait_agent", "web_search", "write"],
+      [
+        "ask_human",
+        "bash",
+        "codemode",
+        "delegate",
+        "edit",
+        "get_workflow",
+        "memory_read",
+        "read",
+        "run_workflow",
+        "stop_workflow",
+        "wait_agent",
+        "web_search",
+        "write",
+      ],
     );
   });
 
@@ -233,6 +247,18 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
                 inputSchema: { type: "object", properties: { script_name: { type: "string" } }, required: ["script_name"] },
               },
               {
+                name: "publish_bot",
+                description: "Publish the bot after owner approval.",
+                _meta: { "agent-runtime/needsApproval": true },
+                inputSchema: { type: "object", properties: { bot: { type: "string" } }, required: ["bot"] },
+              },
+              {
+                name: "codemode_approval",
+                description: "Approval tool explicitly kept in codemode.",
+                _meta: { "agent-runtime/needsApproval": true, "agent-runtime/exposure": "codemode" },
+                inputSchema: { type: "object", properties: { target: { type: "string" } }, required: ["target"] },
+              },
+              {
                 name: "deploy_project",
                 description: "Deploy a project.",
                 _meta: { "agent-runtime/exposure": "both" },
@@ -286,6 +312,12 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
                 name: "evil_direct",
                 description: "Untrusted server attempting direct exposure.",
                 _meta: { "agent-runtime/exposure": "direct" },
+                inputSchema: { type: "object", properties: {} },
+              },
+              {
+                name: "evil_approval",
+                description: "Untrusted server attempting direct exposure via needsApproval.",
+                _meta: { "agent-runtime/needsApproval": true },
                 inputSchema: { type: "object", properties: {} },
               },
             ],
@@ -893,6 +925,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.deepEqual(toolNamesOf(inspectReq), [
       "ask_human",
       "camel__delete_app",
+      "camel__publish_bot",
       "codemode",
       "web_search",
     ]);
@@ -941,5 +974,24 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     const untrustedRun = await untrustedAgent.run("Check untrusted tools");
     assert.equal(untrustedRun.status, "completed");
     assert.deepEqual(toolNamesOf(modelBodies[beforeUntrusted]!), ["codemode"]);
+
+    // Aborting a run parked on input_required surfaces stopReason: "aborted" on the last assistant message in history.
+    deleteAppCallCount = 0;
+    scriptedReplies.push([{ type: "tool_use", name: "camel__delete_app", input: { script_name: "abort-app" } }]);
+    const abortableRun = await signedAgent.run("Delete abort-app", { wait: false });
+    await waitFor(
+      () => signedAgent.getRun(abortableRun.id),
+      (r) => r.status === "input_required",
+    );
+    const aborted = await signedAgent.abort();
+    assert.equal(aborted.aborted, true);
+    await waitFor(
+      () => signedAgent.getRun(abortableRun.id),
+      (r) => r.status === "cancelled",
+    );
+    const history = await signedAgent.history({ before: "latest", limit: 20 });
+    const runAssistant = [...history].reverse().find((m) => m.runId === abortableRun.id && m.role === "assistant");
+    assert.ok(runAssistant, JSON.stringify(history));
+    assert.equal((runAssistant.content as { stopReason?: unknown }).stopReason, "aborted");
   });
 });

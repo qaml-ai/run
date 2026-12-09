@@ -21,7 +21,67 @@ interface ParsedMockDirective {
   args: JsonObject;
 }
 
-const DIRECTIVE_RE = /\[(PARALLEL_CALL|CALL):([A-Za-z0-9_.:-]+)(?:\(([\s\S]*?)\)|\s+(\{[\s\S]*?\}))?\]/g;
+const DIRECTIVE_START_RE = /\[(PARALLEL_CALL|CALL):([A-Za-z0-9_.:-]+)/g;
+
+function scanMockDirectives(text: string): Array<ParsedMockDirective & { start: number; end: number }> {
+  const out: Array<ParsedMockDirective & { start: number; end: number }> = [];
+  const regex = new RegExp(DIRECTIVE_START_RE.source, "g");
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const start = match.index;
+    const parallel = match[1] === "PARALLEL_CALL";
+    const name = match[2]!;
+    let pos = regex.lastIndex;
+    let rawArgs = "{}";
+    let end = -1;
+
+    if (text[pos] === "]") {
+      end = pos + 1;
+    } else if (text[pos] === "(") {
+      const closeIdx = text.indexOf(")]", pos + 1);
+      if (closeIdx !== -1) {
+        rawArgs = text.slice(pos + 1, closeIdx).trim() || "{}";
+        end = closeIdx + 2;
+      }
+    } else if (pos < text.length && /\s/.test(text[pos]!)) {
+      while (pos < text.length && /\s/.test(text[pos]!)) pos++;
+      if (text[pos] === "{") {
+        // Balanced JSON object scan (handles nested `{...}`, `[...]`, and strings with escapes).
+        let depth = 0;
+        let inStr = false;
+        let escaped = false;
+        const jsonStart = pos;
+        for (let i = pos; i < text.length; i++) {
+          const ch = text[i]!;
+          if (inStr) {
+            if (escaped) escaped = false;
+            else if (ch === "\\") escaped = true;
+            else if (ch === "\"") inStr = false;
+            continue;
+          }
+          if (ch === "\"") inStr = true;
+          else if (ch === "{") depth++;
+          else if (ch === "}") {
+            depth--;
+            if (depth === 0) {
+              if (text[i + 1] === "]") {
+                rawArgs = text.slice(jsonStart, i + 1);
+                end = i + 2;
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (end !== -1) {
+      out.push({ start, end, parallel, name, args: safeParseArgs(rawArgs) });
+      regex.lastIndex = end;
+    }
+  }
+  return out;
+}
 
 function safeParseArgs(jsonStr: string): JsonObject {
   if (!jsonStr || !jsonStr.trim()) return {};
@@ -36,23 +96,16 @@ function safeParseArgs(jsonStr: string): JsonObject {
 }
 
 function extractMockDirectives(text: string): ParsedMockDirective[] {
-  const out: ParsedMockDirective[] = [];
-  const regex = new RegExp(DIRECTIVE_RE.source, "g");
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
-    const rawArgs = (match[3] ?? match[4])?.trim() || "{}";
-    out.push({
-      parallel: match[1] === "PARALLEL_CALL",
-      name: match[2]!,
-      args: safeParseArgs(rawArgs),
-    });
-  }
-  return out;
+  return scanMockDirectives(text).map(({ parallel, name, args }) => ({ parallel, name, args }));
 }
 
 function stripMockDirectives(text: string): string {
-  return text
-    .replace(DIRECTIVE_RE, "")
+  const spans = scanMockDirectives(text);
+  let stripped = text;
+  for (let i = spans.length - 1; i >= 0; i--) {
+    stripped = stripped.slice(0, spans[i]!.start) + stripped.slice(spans[i]!.end);
+  }
+  return stripped
     .replace(/\[COST:[^\]]+\]/g, "")
     .replace(/\[DELAY:\d+\]/g, "")
     .replace(/\[THINK(?::\d+)?\]/g, "")
@@ -78,6 +131,7 @@ const REPO_CODEMODE_TOOLS = new Set([
   "render_image",
 ]);
 const DELEGATE_CODEMODE_TOOLS = new Set(["delegate", "spawn_agent", "send_message", "wait_agent"]);
+const SWARM_CODEMODE_TOOLS = new Set(["map_agents", "run_agents", "get_swarm_result"]);
 const SKILLS_CODEMODE_TOOLS = new Set(["read_skill", "search_skills"]);
 const HISTORY_CODEMODE_TOOLS = new Set(["history_search", "history_read", "history_list"]);
 const MEMORY_CODEMODE_TOOLS = new Set(["memory_list", "memory_read", "memory_write", "memory_delete"]);
@@ -87,6 +141,7 @@ function inferredCodemodeNamespace(name: string): string | undefined {
   if (name.startsWith("browser_")) return "browser";
   if (REPO_CODEMODE_TOOLS.has(name)) return "repo";
   if (DELEGATE_CODEMODE_TOOLS.has(name)) return "delegate";
+  if (SWARM_CODEMODE_TOOLS.has(name)) return "swarm";
   if (SKILLS_CODEMODE_TOOLS.has(name)) return "skills";
   if (HISTORY_CODEMODE_TOOLS.has(name)) return "history";
   if (MEMORY_CODEMODE_TOOLS.has(name)) return "memory";
@@ -512,6 +567,27 @@ export function createMockProvider(options?: {
   }));
 
   const runStream: ProviderStreams["stream"] = (model, context, streamOpts) => {
+    const lastMsg = context.messages[context.messages.length - 1];
+    const failMatch = lastMsg && lastMsg.role === "user" ? /\[FAIL:([^\]]+)\]/.exec(extractText(lastMsg.content)) : null;
+    if (failMatch) {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const failed: AssistantMessage = {
+          role: "assistant",
+          content: [],
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          stopReason: "error",
+          errorMessage: failMatch[1]!.trim(),
+          timestamp: Date.now(),
+        };
+        stream.push({ type: "error", reason: "error", error: failed });
+        stream.end(failed);
+      });
+      return stream;
+    }
     const msg = buildMockAssistantMessage(model, context, {
       outputSchema: options?.getOutputSchema?.(),
       mockCostPerCallUsd: options?.mockCostPerCallUsd,

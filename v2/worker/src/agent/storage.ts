@@ -8,6 +8,7 @@ import { runAgentDreamNow } from "./dreams.ts";
 import { failRunsForCrashLoop, scheduleKeepResident, startAlarmJobs } from "./maintenance.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, materializeRunRecordOrNull, notifyRunWaiters, waitForRunSettlement } from "./runs.ts";
 import { applyMemoryMountMutation, readMemoryMounts } from "./workspace.ts";
+import { resumeInterruptedWorkflows } from "./workflows.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
@@ -200,7 +201,9 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
         // MONEY: the last park of the run waking reopens its agent-time segment.
         if (parkedRunId) t.piEngine?.syncAgentTimeToParks(parkedRunId);
       },
-      runWorkflow: (body) => t.executeWorkflowInternal(body, true),
+      runWorkflow: (body) => t.runWorkflow(body, true),
+      getWorkflow: (workflowId) => t.getWorkflow(workflowId),
+      cancelWorkflow: (workflowId) => t.cancelWorkflow(workflowId),
       failRunsForCrashLoop: (strikes) => failRunsForCrashLoop(t, strikes),
     });
   }
@@ -306,6 +309,14 @@ export function ensureSql(t: Agent): void {
         status TEXT NOT NULL,
         result_json TEXT
       );
+      CREATE TABLE IF NOT EXISTS delegate_slots (
+        slot_id TEXT PRIMARY KEY,
+        task_id INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_delegate_slots_state ON delegate_slots(state, created_at ASC);
       CREATE TABLE IF NOT EXISTS workflow_runs (
         id TEXT PRIMARY KEY,
         scope TEXT NOT NULL,
@@ -315,6 +326,14 @@ export function ensureSql(t: Agent): void {
         ended_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_workflow_runs_scope ON workflow_runs(scope, status);
+      CREATE TABLE IF NOT EXISTS workflow_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        workflow_id TEXT,
+        type TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_workflow_events_wf ON workflow_events(workflow_id, seq);
       CREATE TABLE IF NOT EXISTS step_cache (
         scope TEXT NOT NULL,
         step_key TEXT NOT NULL,
@@ -336,6 +355,10 @@ export function ensureSql(t: Agent): void {
   t.ctx.storage.sql.exec(RUN_REPORT_SCHEMA);
   t.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
   t.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
+  // Standalone workflow tool calls (`task_id = 0`) live in isolate memory: clear rows left by a prior isolate
+  // and revert any pi-task slot promotions interrupted mid-delivery.
+  t.ctx.storage.sql.exec(`DELETE FROM delegate_slots WHERE task_id = 0`);
+  t.ctx.storage.sql.exec(`UPDATE delegate_slots SET state = 'waiting' WHERE state = 'promoting'`);
 function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<readonly [name: string, definition: string]>): Set<string> {
   const existing = new Set(sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((c) => c.name));
   const added = new Set<string>();
@@ -349,7 +372,12 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
 }
 
   ensureColumns(t.ctx.storage.sql, "config", [["headers_sealed_by", "TEXT"]]);
-  ensureColumns(t.ctx.storage.sql, "vm_session", [["policy_key", "TEXT NOT NULL DEFAULT ''"]]);
+  ensureColumns(t.ctx.storage.sql, "children", [["workflow_run_id", "TEXT"]]);
+  ensureColumns(t.ctx.storage.sql, "workflow_runs", [["state_json", "TEXT"]]);
+  ensureColumns(t.ctx.storage.sql, "vm_session", [
+    ["policy_key", "TEXT NOT NULL DEFAULT ''"],
+    ["lineage", "TEXT NOT NULL DEFAULT ''"],
+  ]);
   ensureColumns(t.ctx.storage.sql, "schedules", [["time_zone", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "app_webhook_deliveries", [["required", "INTEGER NOT NULL DEFAULT 1"]]);
   const addedRunsCols = ensureColumns(t.ctx.storage.sql, "runs", [
@@ -377,6 +405,11 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
   }
   ensureRunSettlementColumn(t.ctx.storage.sql);
   ensureColumns(t.ctx.storage.sql, "pi_entry_meta", [["repo_commit", "TEXT"]]);
+  ensureColumns(t.ctx.storage.sql, "workflow_runs", [
+    ["code", "TEXT"],
+    ["resume_count", "INTEGER NOT NULL DEFAULT 0"],
+    ["resumed_at", "INTEGER"],
+  ]);
   t.sqlReady = true;
   startAlarmJobs(t);
 
@@ -404,6 +437,18 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
       if (hasQueued.length > 0) {
         t.ctx.waitUntil(t.drainRunQueue());
       }
+    }
+    if (t.ctx.storage.sql.exec(`SELECT 1 FROM delegate_slots WHERE state = 'waiting' LIMIT 1`).toArray().length > 0) {
+      t.ctx.waitUntil(t.ensurePiEngine().promoteWaitingDelegateSlots().catch(() => {}));
+    }
+    const hasRunningWorkflow = t.ctx.storage.sql
+      .exec<{ id: string }>(`SELECT id FROM workflow_runs WHERE status = 'running' AND code IS NOT NULL LIMIT 1`)
+      .toArray();
+    if (hasRunningWorkflow.length > 0) {
+      // Defer to a microtask so callers like beginDeletion that set `destroying = true` right after ensureSql win.
+      t.ctx.waitUntil(Promise.resolve().then(() => {
+        resumeInterruptedWorkflows(t);
+      }));
     }
   }
 }

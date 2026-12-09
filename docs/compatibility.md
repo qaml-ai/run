@@ -45,6 +45,10 @@ Other vendor material:
   multi-agent model drives the Responses API over a WebSocket (`/responses`). It is not counted here.
 - **Cookbooks** (`anthropics/claude-cookbooks` `managed_agents/`, `openai/openai-cookbook` `examples/agents_api/`)
   are Python notebooks against live accounts; the SDK calls they make are the methods counted above.
+- **Multi-agent workspace branch default:** native `/v2` agents give each delegated/spawned child its own lightweight
+  branch (`refs/heads/sub/<slug>`) by default so parallel children never collide on `409 ref_leased`. Claude Managed
+  Agents and OpenAI Agents facade sessions keep `delegate.defaultBranch: "shared"` by default so subagent writes
+  land on the session branch for `/mnt/session/outputs/` (CMA) and `/workspace/outputs/` (OpenAI) artifact publishing.
 
 ## Claude Managed Agents API
 
@@ -80,7 +84,7 @@ None.
 
 ### Unsupported
 
-- Dynamic workflow runs (multiagent.workflows) are not supported; the subagents roster is: 1 case: `beta.agents.create`.
+- AWS IAM execution_identity (type 'aws_role') is not supported; camelRun runs on Cloudflare Workers and supports service_account only (multiagent.workflows in this case is now supported): 1 case: `beta.agents.create`.
 - Ruby gem packages: the sandbox image has no Ruby: 1 case: `beta.environments.create`.
 - Self-hosted environments and their work queues: camelRun runs tools in its own containers: 16 cases: `beta.environments.work.retrieve`, `beta.environments.work.update`, `beta.environments.work.list`, `beta.environments.work.ack`, `beta.environments.work.heartbeat`, `beta.environments.work.poll`, `beta.environments.work.stats`, `beta.environments.work.stop`.
 - Redacting a memory version: a memory store's history is camelFS commits, which camelRun cannot rewrite: 2 cases: `beta.memoryStores.memoryVersions.redact`.

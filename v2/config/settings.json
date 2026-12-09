@@ -508,6 +508,42 @@
       }
     },
     {
+      "name": "TOOL_IDENTITY_NEXT_PUBLIC_JWK",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "tool-identity",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Rotation only: public Ed25519 JWK of the next tool identity key, published in JWKS before the switch"
+    },
+    {
+      "name": "TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "tool-identity",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Rotation only: public Ed25519 JWK of the key that signed until a planned switch; never a leaked key"
+    },
+    {
+      "name": "MCP_AUDIENCE_POLICY",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "tool-identity",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Rollout only: observe signs MCP runtime audiences the old way and logs mcp_runtime_audience_change for calls the tenant-bound rule would change; unset enforces"
+    },
+    {
       "name": "CAMELFS_SIGNING_KEY",
       "kind": "secret",
       "workers": [
@@ -1493,7 +1529,7 @@
           "required": true,
           "source": "same-as:ingress",
           "deployedAs": "secret",
-          "note": "console sign-in GitHub proofs must be tokens of this app (CONSOLE_OAUTH_PROOF=required)"
+          "note": "public (OAuth redirects carry it); production holds it as a secret, the same value as the ingress (set 2026-12-09 for the console OAuth proof, security review R2)"
         },
         "ingress": {
           "required": true,
@@ -1518,13 +1554,13 @@
       "production": {
         "api": {
           "required": true,
-          "source": "cloudflare-only",
-          "note": "console sign-in GitHub proofs must be tokens of this app (CONSOLE_OAUTH_PROOF=required); a second client secret of the same GitHub OAuth app"
+          "source": "aws:camelrun/v2/production/worker#GITHUB_CLIENT_SECRET",
+          "note": "same value as the ingress; console sign-in GitHub proofs must be tokens issued to this app"
         },
         "ingress": {
           "required": true,
-          "source": "cloudflare-only",
-          "note": "no copy outside the Worker (Varlock spike #1693); a new one comes from the GitHub OAuth app's settings"
+          "source": "same-as:api",
+          "note": "same value as the API Worker; a new one comes from the GitHub OAuth app's settings"
         }
       }
     },
@@ -1545,7 +1581,7 @@
           "required": true,
           "source": "same-as:ingress",
           "deployedAs": "secret",
-          "note": "the audience of console sign-in ID token proofs (CONSOLE_OAUTH_PROOF=required)"
+          "note": "public (OAuth redirects carry it); production holds it as a secret, the same value as the ingress (set 2026-12-09: the audience console sign-in ID token proofs must name, security review R2)"
         },
         "ingress": {
           "required": true,

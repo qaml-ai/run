@@ -6,7 +6,18 @@ import type { Engine } from "./engine-context.ts";
 import { BG, type ActiveRunTracker } from "./engine-shared.ts";
 import { buildExecutionEnv, ENVIRONMENT_COMMAND_WAIT_MS } from "./engine-extensions.ts";
 import { extractApiError } from "../types.ts";
-import { DEFAULT_VERIFY_TIMEOUT_S, verificationResult, verifyCwd, verifyDeadlineMs, verifyScript, withDeadline, type RunVerification, type RunVerifySpec } from "../lib/run-verify.ts";
+import {
+  DEFAULT_VERIFY_TIMEOUT_S,
+  scrubRunVerification,
+  scrubVerifyOutput,
+  verificationResult,
+  verifyCwd,
+  verifyDeadlineMs,
+  verifyScript,
+  withDeadline,
+  type RunVerification,
+  type RunVerifySpec,
+} from "../lib/run-verify.ts";
 
 export async function runVerification(t: Engine, tracker: ActiveRunTracker): Promise<RunVerification | null> {
   const sql = t.host.ctx.storage.sql;
@@ -21,15 +32,18 @@ export async function runVerification(t: Engine, tracker: ActiveRunTracker): Pro
   if (prior && prior.status !== "running") return prior;
   let result: RunVerification;
   if (prior) {
-    result = {
-      ...prior,
-      status: "error",
-      durationMs: Date.now() - prior.startedAt,
-      error: { code: "verify_interrupted", message: "The verify step was interrupted (the agent restarted while it ran); it is not run twice" },
-    };
+    result = scrubRunVerification(
+      {
+        ...prior,
+        status: "error",
+        durationMs: Date.now() - prior.startedAt,
+        error: { code: "verify_interrupted", message: "The verify step was interrupted (the agent restarted while it ran); it is not run twice" },
+      },
+      spec.env,
+    );
   } else {
     const startedAt = Date.now();
-    const running: RunVerification = { status: "running", command: spec.command, startedAt };
+    const running: RunVerification = { status: "running", command: scrubVerifyOutput(spec.command, spec.env), startedAt };
     sql.exec("UPDATE runs SET verification_json = ?1 WHERE id = ?2", JSON.stringify(running), tracker.runId);
     // The start is the run's progress too (the stalled-run watchdog reads the newest event).
     t.host.recordAndBroadcastEvent(tracker.runId, "run_verification", { runId: tracker.runId, ...running });
@@ -88,10 +102,11 @@ async function execVerify(t: Engine, spec: RunVerifySpec, startedAt: number): Pr
     return verificationResult(spec, startedAt, { exitCode: res.value.exitCode, stdout, stderr });
   } catch (err) {
     const apiErr = extractApiError(err);
+    const rawMessage = apiErr?.message ?? (err instanceof Error ? err.message : String(err));
     return verificationResult(spec, startedAt, {
       stdout,
       stderr,
-      error: { code: apiErr?.code ?? "verify_exec_failed", message: (apiErr?.message ?? (err instanceof Error ? err.message : String(err))).slice(0, 2000) },
+      error: { code: apiErr?.code ?? "verify_exec_failed", message: scrubVerifyOutput(rawMessage, spec.env).slice(0, 2000) },
     });
   } finally {
     if (pending.length) await Promise.all(pending).catch(() => {});

@@ -139,6 +139,46 @@ test("unmatched headers, URLs, and dotted paths report the first error and count
     headerMessage + " (2 more like it)");
 });
 
+test("redacts and restores definition verify.env placeholders via current and secretsFrom", async (t) => {
+  const source: AgentUpsertInput = {
+    verify: { command: "pytest", timeoutSeconds: 90, env: { CR_BUNDLE_KEY: "fake-bundle-marker", MODE: "strict" } },
+  };
+  const redacted = redactDefinition({ config: source }).config;
+  assert.deepEqual(redacted.verify, {
+    command: "pytest",
+    timeoutSeconds: 90,
+    env: { CR_BUNDLE_KEY: "***", MODE: "***" },
+  });
+  assert.deepEqual(restoreRedactedSecrets(redacted, [source]), source);
+
+  const edited: AgentUpsertInput = {
+    verify: { command: "pytest -k smoke", timeoutSeconds: 120, env: { CR_BUNDLE_KEY: "***", MODE: "fast" } },
+  };
+  assert.deepEqual(restoreRedactedSecrets(edited, [source]), {
+    verify: { command: "pytest -k smoke", timeoutSeconds: 120, env: { CR_BUNDLE_KEY: "fake-bundle-marker", MODE: "fast" } },
+  });
+
+  // Placeholder-free verify skips definition reads.
+  const noRead = t.mock.fn(async () => null);
+  const plain: AgentUpsertInput = { verify: { command: "pytest", env: { MODE: "strict" } } };
+  assert.deepEqual(await restoreDefinitionForWrite({ getDefinition: noRead }, "a", plain, "missing"), plain);
+  assert.equal(noRead.mock.callCount(), 0);
+
+  // Placeholder in verify triggers definition read and restores from secretsFrom.
+  const getDefinition = t.mock.fn(async (slug: string) =>
+    slug === "src" ? { slug, config: source, createdAt: 1, updatedAt: 1 } : null,
+  );
+  assert.deepEqual(await restoreDefinitionForWrite({ getDefinition }, "dst", edited, "src"), {
+    verify: { command: "pytest -k smoke", timeoutSeconds: 120, env: { CR_BUNDLE_KEY: "fake-bundle-marker", MODE: "fast" } },
+  });
+  assert.equal(getDefinition.mock.callCount(), 2);
+
+  assert.throws(
+    () => restoreRedactedSecrets({ verify: { command: "pytest", env: { UNKNOWN: "***" } } }, [source]),
+    (err: unknown) => err instanceof ApiError && err.status === 400 && err.code === "redacted_value_unmatched",
+  );
+});
+
 test("HTTP and hosted MCP edits preserve credentials inherited by new agents", { timeout: 60_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "v2-definition-secrets-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

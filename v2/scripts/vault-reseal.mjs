@@ -2,7 +2,8 @@
 // Usage: node scripts/vault-reseal.mjs fingerprint <file>
 //        node scripts/vault-reseal.mjs status|dry-run|run|verify [--url base] [--namespace TenantDO] [--state file] [--baseline file]
 //          [--allow-empty namespace] [--concurrency 4] [--accept-unopenable n] [--accept-waiting]
-// Network commands need --url or CAMELRUN_URL. For run and verify, pass --expect-sealing <key id> [--rollback].
+// Network commands need --url or CAMELRUN_URL, and CF_ACCESS_CLIENT_ID/CF_ACCESS_CLIENT_SECRET (hosted, via /ops/v2) or
+//        CAMELRUN_ADMIN_KEY (a Worker reached directly). For run and verify, pass --expect-sealing <key id> [--rollback].
 // Override discovery with VAULT_RESEAL_<CLASS IN UPPERCASE>_NAMESPACE or set VAULT_RESEAL_API_SCRIPT / VAULT_RESEAL_TENANT_SCRIPT.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -36,11 +37,20 @@ async function request(name, url, options) {
     await sleep(500 * 2 ** i);
   }
 }
-function admin(body) {
+// The hosted API Worker has no public route: through the ingress, admin calls go to /ops/v2/* with a Cloudflare Access
+// service token (CF_ACCESS_CLIENT_ID + CF_ACCESS_CLIENT_SECRET). A Worker you reach directly (self-host without the
+// ingress, local dev) takes CAMELRUN_ADMIN_KEY on /v2/*.
+function adminRequest(path) {
+  const id = process.env.CF_ACCESS_CLIENT_ID, secret = process.env.CF_ACCESS_CLIENT_SECRET;
+  if (id && secret) return { url: base + "/ops" + path, headers: { "CF-Access-Client-Id": id, "CF-Access-Client-Secret": secret } };
   const key = process.env.CAMELRUN_ADMIN_KEY || (process.env.CAMELRUN_ADMIN_KEY_FILE && readFileSync(process.env.CAMELRUN_ADMIN_KEY_FILE, "utf8").trim());
-  if (!key) throw new Error("Set CAMELRUN_ADMIN_KEY or CAMELRUN_ADMIN_KEY_FILE");
-  return request("vault-reseal", base + "/v2/admin/vault-reseal", { method: "POST",
-    headers: { "content-type": "application/json", "X-Admin-Key": key }, body: JSON.stringify(body) });
+  if (!key) throw new Error("Set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET (through the ingress), or CAMELRUN_ADMIN_KEY / CAMELRUN_ADMIN_KEY_FILE (a Worker reached directly)");
+  return { url: base + path, headers: { "X-Admin-Key": key } };
+}
+function admin(body) {
+  const { url, headers } = adminRequest("/v2/admin/vault-reseal");
+  return request("vault-reseal", url, { method: "POST",
+    headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
 }
 async function cf(path) {
   const { CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_API_TOKEN: token } = process.env;

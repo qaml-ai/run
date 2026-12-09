@@ -4,7 +4,25 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { boundOutput, normalizeRunVerify, verifyDeadlineMs, VERIFY_BOOT_GRACE_MS, VERIFY_DEADLINE_CAP_MS, withDeadline, verificationResult, verifyCwd, verifyScript, VERIFY_OUTPUT_HEAD_BYTES, VERIFY_OUTPUT_TAIL_BYTES } from "../worker/src/lib/run-verify.ts";
+import {
+  boundOutput,
+  normalizeRunVerify,
+  scrubRunVerification,
+  scrubVerifyOutput,
+  shQuote,
+  VERIFY_BOOT_GRACE_MS,
+  VERIFY_DEADLINE_CAP_MS,
+  VERIFY_OUTPUT_HEAD_BYTES,
+  VERIFY_OUTPUT_TAIL_BYTES,
+  VERIFY_SCRUB_MIN_LENGTH,
+  verificationResult,
+  verifyCwd,
+  verifyDeadlineMs,
+  verifyScript,
+  withDeadline,
+} from "../worker/src/lib/run-verify.ts";
+import { REDACTED, redactAgentConfigFields, redactRunRecord, redactVerifySpec, restoreVerifySpec, verifyHasRedactedValue } from "../worker/src/lib/redact.ts";
+import { ApiError } from "../worker/src/types.ts";
 
 /** A run's `verify` option: validation, the script the sandbox runs, and the recorded result. */
 
@@ -88,5 +106,219 @@ describe("verify deadline", () => {
     const late = new Promise<string>((_, reject) => setTimeout(() => reject(new Error("late")), 30));
     assert.equal(await withDeadline(late, 5, () => "deadline"), "deadline");
     await new Promise((r) => setTimeout(r, 40)); // the late rejection is not unhandled
+  });
+});
+
+describe("verify.env redaction and restore", () => {
+  it("redacts verify.env values on specs, run records, and agent configs without mutating inputs", () => {
+    const spec = { command: "pytest", timeoutSeconds: 60, cwd: "/app", env: { CR_BUNDLE_KEY: "marker-bundle-1", OTHER: "marker-2" } };
+    const before = structuredClone(spec);
+    assert.deepEqual(redactVerifySpec(spec), {
+      command: "pytest",
+      timeoutSeconds: 60,
+      cwd: "/app",
+      env: { CR_BUNDLE_KEY: REDACTED, OTHER: REDACTED },
+    });
+    assert.deepEqual(spec, before);
+    assert.deepEqual(redactVerifySpec({ command: "pytest" }), { command: "pytest" });
+    assert.equal(redactVerifySpec("pytest"), "pytest");
+
+    const run = { id: "run_1", verify: spec };
+    assert.deepEqual(redactRunRecord(run).verify, {
+      command: "pytest",
+      timeoutSeconds: 60,
+      cwd: "/app",
+      env: { CR_BUNDLE_KEY: REDACTED, OTHER: REDACTED },
+    });
+
+    const agent = redactAgentConfigFields({ id: "agt_1", verify: spec, lastRun: run });
+    assert.deepEqual((agent.verify as typeof spec).env, { CR_BUNDLE_KEY: REDACTED, OTHER: REDACTED });
+    assert.deepEqual(((agent.lastRun as typeof run).verify as typeof spec).env, { CR_BUNDLE_KEY: REDACTED, OTHER: REDACTED });
+    assert.equal(verifyHasRedactedValue(agent.verify), true);
+    assert.equal(verifyHasRedactedValue(spec), false);
+  });
+
+  it("restores placeholders from sources in order, rejects unmatched ones, and guards run-level command/cwd", () => {
+    const primary = { command: "pytest", cwd: "/app", env: { A: "marker-a1", B: "marker-b1" } };
+    const fallback = { command: "pytest", cwd: "/app", env: { B: "marker-b2", C: "marker-c2" } };
+    const incoming = { command: "pytest -v", cwd: "/app", env: { A: REDACTED, B: "marker-b-new", C: REDACTED } };
+
+    assert.deepEqual(restoreVerifySpec(incoming, [primary, fallback]), {
+      command: "pytest -v",
+      cwd: "/app",
+      env: { A: "marker-a1", B: "marker-b-new", C: "marker-c2" },
+    });
+    // Legacy "***" stored in a source never supplies a credential.
+    assert.deepEqual(
+      restoreVerifySpec({ command: "pytest", env: { A: REDACTED } }, [{ command: "pytest", env: { A: REDACTED } }, primary]),
+      { command: "pytest", env: { A: "marker-a1" } },
+    );
+    assert.throws(
+      () => restoreVerifySpec({ command: "pytest", env: { MISSING: REDACTED, ALSO: REDACTED } }, [primary]),
+      (err: unknown) => err instanceof ApiError && err.status === 400 && err.code === "redacted_value_unmatched" && err.message.includes("(1 more like it)"),
+    );
+
+    // Run-level restore requires matching command and cwd.
+    assert.deepEqual(
+      restoreVerifySpec({ command: "pytest", cwd: "/app", timeoutSeconds: 30, env: { A: REDACTED } }, [primary], { requireSameCommandAndCwd: true }),
+      { command: "pytest", cwd: "/app", timeoutSeconds: 30, env: { A: "marker-a1" } },
+    );
+    assert.throws(
+      () => restoreVerifySpec({ command: "echo $A", cwd: "/app", env: { A: REDACTED } }, [primary], { requireSameCommandAndCwd: true }),
+      (err: unknown) => err instanceof ApiError && err.status === 400 && err.code === "redacted_value_unmatched" && /command or cwd/.test(err.message),
+    );
+    assert.throws(
+      () => restoreVerifySpec({ command: "pytest", cwd: "/tmp", env: { A: REDACTED } }, [primary], { requireSameCommandAndCwd: true }),
+      (err: unknown) => err instanceof ApiError && err.status === 400 && err.code === "redacted_value_unmatched" && /command or cwd/.test(err.message),
+    );
+  });
+
+  it("scrubs exact, multiple, overlapping, and encoded verify.env values while skipping empty/short values", () => {
+    assert.equal(VERIFY_SCRUB_MIN_LENGTH, 4);
+
+    // Exact match and multiple occurrences / multiple keys.
+    assert.equal(
+      scrubVerifyOutput("k1=marker-alpha-1 k2=marker-beta-2 again=marker-alpha-1", {
+        K1: "marker-alpha-1",
+        K2: "marker-beta-2",
+      }),
+      "k1=*** k2=*** again=***",
+    );
+
+    // Overlapping values: longer values must be replaced before shorter substrings.
+    assert.equal(
+      scrubVerifyOutput("full=prefix-secret-suffix short=secret", {
+        SHORT: "secret",
+        LONG: "prefix-secret-suffix",
+      }),
+      "full=*** short=***",
+    );
+
+    // Empty and short values (< 4 chars) are skipped so output is not mangled; length 4 is scrubbed.
+    assert.equal(
+      scrubVerifyOutput("empty= a=1 b=ok c=yes d=abcd", {
+        EMPTY: "",
+        ONE: "1",
+        TWO: "ok",
+        THREE: "yes",
+        FOUR: "abcd",
+      }),
+      "empty= a=1 b=ok c=yes d=***",
+    );
+
+    // Encodings: shell-quoted (shQuote & bash set -x), base64 (UTF-8), URL-encoded, JSON-escaped.
+    const quoted = "it's-a-secret-marker";
+    const special = 'tok+a/b=c&"d\\e\nf';
+    const utf8 = "café-secret-marker";
+    const env = { QUOTED: quoted, SPECIAL: special, UTF8: utf8 };
+    const quotedB64 = Buffer.from(quoted, "utf8").toString("base64");
+    const utf8B64 = Buffer.from(utf8, "utf8").toString("base64");
+    const specialUrl = encodeURIComponent(special);
+    const specialJson = JSON.stringify({ SPECIAL: special });
+
+    const sample = [
+      `sh=${shQuote(quoted)}`,
+      `+ export 'QUOTED=${quoted.replace(/'/g, "'\\''")}'`,
+      `b64=${quotedB64}`,
+      `utf8=${utf8} utf8b64=${utf8B64} utf8url=${encodeURIComponent(utf8)}`,
+      `url=${specialUrl}`,
+      `json=${specialJson}`,
+    ].join("\n");
+    const scrubbed = scrubVerifyOutput(sample, env);
+    assert.equal(
+      scrubbed,
+      [
+        "sh='***'",
+        "+ export 'QUOTED=***'",
+        "b64=***",
+        "utf8=*** utf8b64=*** utf8url=***",
+        "url=***",
+        'json={"SPECIAL":"***"}',
+      ].join("\n"),
+    );
+
+    // Unpaired UTF-16 surrogate in an env value does not throw URIError.
+    const surrogate = "\uD800marker-surrogate";
+    assert.equal(scrubVerifyOutput(`v=${surrogate}`, { S: surrogate }), "v=***");
+  });
+
+  it("scrubs stdout, stderr, error.message, and command before boundOutput truncation without changing pass/fail", () => {
+    const marker = "cr-boundary-marker-9876543210";
+    const spec = {
+      command: `test "$KEY" = "${marker}" && echo ok`,
+      env: { KEY: marker, SHORT: "1" },
+    };
+    const t0 = Date.now() - 5;
+
+    // Place marker directly across both the head (8 KiB) and tail (24 KiB) cut boundaries.
+    const headPrefix = marker.slice(0, 10);
+    const tailSuffix = marker.slice(-10);
+    const bigStdout =
+      "a".repeat(VERIFY_OUTPUT_HEAD_BYTES - 10) +
+      marker +
+      "m".repeat(5_000) +
+      marker +
+      "z".repeat(VERIFY_OUTPUT_TAIL_BYTES - 10);
+
+    const passed = verificationResult(spec, t0, {
+      exitCode: 0,
+      stdout: bigStdout,
+      stderr: `trace: ${marker} short=1`,
+    });
+    assert.equal(passed.status, "passed");
+    assert.equal(passed.exitCode, 0);
+    assert.equal(passed.stdoutTruncated, true);
+    assert.equal(passed.command, 'test "$KEY" = "***" && echo ok');
+    assert.equal(passed.stdout!.includes(marker), false);
+    assert.equal(passed.stdout!.includes(headPrefix), false, "head fragment must not survive boundary cut");
+    assert.equal(passed.stdout!.includes(tailSuffix), false, "tail fragment must not survive boundary cut");
+    assert.equal(passed.stderr, "trace: *** short=1");
+    assert.equal(passed.stderrBytes, new TextEncoder().encode("trace: *** short=1").length);
+
+    // Failed outcome and error.message scrubbing preserve status/exitCode.
+    const failed = verificationResult(spec, t0, { exitCode: 2, stdout: marker, stderr: marker });
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.exitCode, 2);
+    assert.equal(failed.stdout, "***");
+    assert.equal(failed.stderr, "***");
+
+    const errored = verificationResult(spec, t0, {
+      stdout: "",
+      stderr: "",
+      error: { code: "verify_exec_failed", message: `sandbox failed with ${marker}` },
+    });
+    assert.equal(errored.status, "error");
+    assert.equal(errored.error?.message, "sandbox failed with ***");
+  });
+
+  it("scrubs command and verification on run reads while keeping agent/definition verify.command lossless", () => {
+    const marker = "cr-cmd-marker-44f2";
+    const spec = { command: `test "$KEY" = "${marker}"`, env: { KEY: marker } };
+    const rawVerification = {
+      status: "passed" as const,
+      command: spec.command,
+      startedAt: 1,
+      stdout: `got ${marker}`,
+      stderr: `err ${marker}`,
+      error: { code: "verify_exec_failed", message: `msg ${marker}` },
+    };
+
+    // Default redactVerifySpec (agent / definition configs) preserves command for lossless round-trip writes.
+    assert.deepEqual(redactVerifySpec(spec), { command: spec.command, env: { KEY: REDACTED } });
+
+    // Run reads scrub verify.command and verification fields without mutating inputs.
+    const run = { id: "run_1", verify: spec, verification: rawVerification };
+    const before = structuredClone(run);
+    const redactedRun = redactRunRecord(run);
+    assert.deepEqual(run, before);
+    assert.deepEqual(redactedRun.verify, { command: 'test "$KEY" = "***"', env: { KEY: REDACTED } });
+    assert.equal(redactedRun.verification?.command, 'test "$KEY" = "***"');
+    assert.equal(redactedRun.verification?.stdout, "got ***");
+    assert.equal(redactedRun.verification?.stderr, "err ***");
+    assert.equal(redactedRun.verification?.error?.message, "msg ***");
+
+    // Already-clean verification returns the same reference.
+    const clean = { status: "passed" as const, command: "pytest", startedAt: 1, stdout: "ok", stderr: "" };
+    assert.equal(scrubRunVerification(clean, spec.env), clean);
   });
 });

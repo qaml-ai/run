@@ -14,6 +14,7 @@
  */
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import { ApiError, type Env } from "./types.ts";
+import { fetchChecked } from "./lib/reliable.ts";
 
 type ProofEnv = Pick<Env, "CONSOLE_OAUTH_PROOF" | "GOOGLE_CLIENT_ID" | "GOOGLE_ISSUER" | "GITHUB_API_URL" | "GITHUB_CLIENT_ID" | "GITHUB_CLIENT_SECRET">;
 
@@ -45,18 +46,19 @@ function unavailable(provider: string): ApiError {
 }
 
 async function getJson(url: string, init: RequestInit, provider: string): Promise<{ status: number; body: unknown }> {
-  let response: Response;
+  let response: Awaited<ReturnType<typeof fetchChecked>>;
   try {
-    response = await fetch(url, { ...init, redirect: "manual", signal: AbortSignal.timeout(10_000) });
+    // A provider outage (5xx, 429, a transport failure or the deadline) is retryable; any other status is an answer.
+    response = await fetchChecked(url, {
+      label: `console OAuth proof (${provider})`, timeoutMs: 10_000, maxBytes: 1 << 20,
+      init: { ...init, redirect: "manual" }, okStatuses: (status) => status < 500 && status !== 429,
+    });
   } catch {
     throw unavailable(provider);
   }
-  if (response.status >= 500 || response.status === 429) {
-    await response.body?.cancel().catch(() => {});
-    throw unavailable(provider);
-  }
-  const body: unknown = response.ok ? await response.json().catch(() => null) : null;
-  if (!response.ok) await response.body?.cancel().catch(() => {});
+  if (response.status < 200 || response.status >= 300) return { status: response.status, body: null };
+  let body: unknown = null;
+  try { body = response.json(); } catch { body = null; }
   return { status: response.status, body };
 }
 

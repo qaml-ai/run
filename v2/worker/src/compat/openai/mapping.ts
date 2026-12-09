@@ -789,6 +789,15 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
     }
   }
   if (cfg.multi_agent.enabled) builtins.add("delegate");
+  // OpenAI session subagents share the session branch so `/workspace/outputs/` artifact publishing sees child writes.
+  const delegate = cfg.multi_agent.enabled
+    ? {
+        defaultBranch: "shared" as const,
+        ...(typeof cfg.multi_agent.max_concurrent_subagents === "number"
+          ? { maxParallel: cfg.multi_agent.max_concurrent_subagents }
+          : {}),
+      }
+    : undefined;
   const effort = cfg.reasoning.effort;
   const network = environmentNetworkPolicy(environment);
   const sandbox = environmentSandbox(environment);
@@ -801,6 +810,7 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
     tools,
     mcpServers,
     builtins: [...builtins],
+    ...(delegate ? { delegate } : {}),
     ...(effort ? { thinkingLevel: THINKING[effort] ?? "medium" } : {}),
     ...(network ? { network } : {}),
     ...(memoryStores.length > 0 ? { memoryStores } : {}),

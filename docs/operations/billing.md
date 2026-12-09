@@ -46,7 +46,12 @@ Subscribe to these snapshot events:
 
 The webhook checks the HMAC-SHA256 signature against the raw request body using
 Web Crypto, with a five-minute timestamp tolerance. Unknown events and payments
-for another purpose return 200 without changing credit. Paid events credit once
+for another purpose return 200 without changing credit. A paid event's body only
+names the payment: before crediting, the Worker reads the PaymentIntent from Stripe
+with its own key and credits the tenant, amount and order Stripe holds. An event
+whose tenant, credit, order, amount, status or (for auto top-up) customer differs
+from Stripe's record returns `502 stripe_credit_conflict` and credits nothing, so
+a leaked webhook signing secret cannot mint credit. Paid events credit once
 per PaymentIntent with ledger reference `stripe:<payment_intent id>` and kind
 `topup`; Checkout and PaymentIntent notifications cannot credit it twice.
 Refunds and lost disputes remove the refunded share of the purchased credit,

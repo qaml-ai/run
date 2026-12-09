@@ -13,6 +13,7 @@ import type { AgentDeletionRecord } from "../agent-deletion-record.ts";
 import { waitForAllBillableWork } from "./maintenance.ts";
 import { flushOutlivingWebhooks } from "./delivery.ts";
 import { releaseUnusedPreacquiredHint } from "./runs.ts";
+import { rejectAllWorkflowWaiters } from "./workflows.ts";
 
 export function assertNotDeleting(t: Agent): void {
   if (t.destroying) throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
@@ -98,6 +99,8 @@ export async function beginDeletion(t: Agent, input: { v: 1; tenantId: string; a
   if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live", deletedAt: input.requestedAt });
   writeDeletion(t, record);
   t.destroying = true;
+  rejectAllWorkflowWaiters(t, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
+  t.stopAllWorkflows();
   // Active runs stop now; the first step cancels again and waits for them.
   t.ctx.waitUntil(t.abortRuns().catch((error) => {
     console.error({ message: "cancelling runs at deletion start failed", agentId: cfg.id, error: error instanceof Error ? error.message : String(error) });
@@ -115,6 +118,7 @@ export async function deletionCloseSessions(t: Agent): Promise<{ v: 1; cancelled
   const record = requireDeletion(t);
   if (record.state !== "deleting") return { v: 1, cancelledRunIds: [] };
   t.destroying = true;
+  rejectAllWorkflowWaiters(t, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
   t.ensureSql();
   const { cancelledRunIds } = await t.abortRuns();
   await t.ensurePiEngine().browserSessions().closeAll("agent_deleted");
@@ -181,8 +185,11 @@ export async function deletionStopVm(t: Agent, vmId: string): Promise<{ v: 1; vm
   if (record.state !== "deleting") return { v: 1, vmId, state: "gone" };
   t.ensureSql();
   const cfg = t.readConfigOrNull();
-  // A VM prewarmed on the agent's own lineage before its repository was recorded (workspace.ensureAgentLineage).
-  const lineage = cfg?.lineage || readReservedLineage(t);
+  const row = t.ctx.storage.sql
+    .exec<{ lineage: string }>("SELECT lineage FROM vm_session WHERE vm_id = ?1 LIMIT 1", vmId)
+    .toArray()[0];
+  // Prefer the session's own lineage; fall back to the agent's current or reserved lineage for pre-migration rows.
+  const lineage = row?.lineage || cfg?.lineage || readReservedLineage(t);
   let state = "gone";
   if (cfg && lineage) {
     try {
@@ -207,6 +214,7 @@ export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }>
   const record = requireDeletion(t);
   if (record.wipedAt !== null) return { v: 1, wipedAt: record.wipedAt };
   t.destroying = true;
+  rejectAllWorkflowWaiters(t, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
   t.ensureSql();
   if (t.piEngine) {
     await t.piEngine.dispose().catch((error) => {
@@ -255,6 +263,30 @@ export async function deletionFinish(t: Agent): Promise<{ v: 1; completedAt: num
   const completedAt = Date.now();
   writeDeletion(t, { ...record, state: "deleted", completedAt });
   return { v: 1, completedAt };
+}
+
+/**
+ * Single-RPC fast-path teardown for ephemeral workflow/swarm workers (collapses 6 DO RPCs into 1).
+ * If VMs are running and a durable deletion engine is configured, stops after `beginDeletion` +
+ * `deletionFlushSettlements` and returns `{ handedOff: true }` so the caller starts `AGENT_DELETION_WORKFLOW`.
+ */
+export async function deleteEphemeralNow(
+  t: Agent,
+  input: { tenantId: string; agentId: string; instanceId: string; keepRepo?: boolean },
+): Promise<{ handedOff: boolean }> {
+  await beginDeletion(t, { v: 1, ...input, requestedAt: Date.now() });
+  await deletionCloseSessions(t);
+  await deletionFlushSettlements(t);
+  const { vmIds } = await deletionListVms(t);
+  if (vmIds.length > 0 && t.env.DURABLE_TASK_ENGINE) {
+    return { handedOff: true };
+  }
+  for (const vmId of vmIds) {
+    await deletionStopVm(t, vmId);
+  }
+  await deletionWipe(t);
+  await deletionFinish(t);
+  return { handedOff: false };
 }
 
 export function resetAfterWipe(t: Agent): void {

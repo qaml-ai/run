@@ -286,6 +286,10 @@ export class TenantDO extends DurableObject<Env> {
   disableAgentChannels(agentId: string): Promise<void> { return agents.disableAgentChannels(tenant(this), agentId); }
   detachAgentHistoryStores(agentId: string): Promise<void> { return agents.detachAgentHistoryStores(tenant(this), agentId); }
   deleteAgentIndex(agentId: string): Promise<void> { return agents.deleteAgentIndex(tenant(this), agentId); }
+  async cleanupEphemeralAgent(agentId: string): Promise<ReturnType<typeof repos.deleteAgentOwnedRepos>> {
+    await agents.deleteAgentIndex(tenant(this), agentId);
+    return repos.deleteAgentOwnedRepos(tenant(this), agentId);
+  }
   createRepo(body?: Parameters<typeof repos.createRepo>[1]): Promise<RepoRecord> { return repos.createRepo(tenant(this), body); }
 
   async listRepos(): Promise<RepoRecord[]>;
@@ -383,6 +387,8 @@ export class TenantDO extends DurableObject<Env> {
   rotateConsoleSessionKey(tenantId: string, notBefore: number) { return accountSessions.rotateConsoleSessionKey(tenant(this), tenantId, notBefore); }
   finishAccountSessionsEnd(rotation: accountSessions.SessionRotation) { return accountSessions.finishAccountSessionsEnd(tenant(this), rotation); }
   async accountSessionsNotBefore(accountId: string) { return accountSessions.accountSessionsNotBefore(tenant(this), accountId); }
+  legacyConsoleAccount(tenantId: string) { return accounts.legacyConsoleAccount(tenant(this), tenantId); }
+  consoleOperatorIdentity(accountId: string) { return accounts.consoleOperatorIdentity(tenant(this), accountId); }
   lookupConsoleAccount(input: Parameters<typeof accounts.lookupConsoleAccount>[1]): ReturnType<typeof accounts.lookupConsoleAccount> { return accounts.lookupConsoleAccount(tenant(this), input); }
   saveConsoleAccount(input: Parameters<typeof accounts.saveConsoleAccount>[1]): ReturnType<typeof accounts.saveConsoleAccount> { return accounts.saveConsoleAccount(tenant(this), input); }
   linkConsoleAccountToTenant(input: Parameters<typeof accounts.linkConsoleAccountToTenant>[1]): ReturnType<typeof accounts.linkConsoleAccountToTenant> { return accounts.linkConsoleAccountToTenant(tenant(this), input); }

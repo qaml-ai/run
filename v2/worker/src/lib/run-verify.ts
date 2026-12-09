@@ -12,6 +12,15 @@
 import { ApiError } from "../types.ts";
 import { DeadlineError, withTimeout } from "./reliable.ts";
 import { validEnvName } from "./sandbox-env.ts";
+import {
+  scrubRunVerification,
+  scrubVerifyOutput,
+  scrubWithNeedles,
+  VERIFY_SCRUB_MIN_LENGTH,
+  verifyEnvScrubNeedles,
+} from "./verify-scrub.ts";
+
+export { scrubRunVerification, scrubVerifyOutput, VERIFY_SCRUB_MIN_LENGTH, verifyEnvScrubNeedles };
 
 /** The per-command limit of the sandbox's exec path (camelfs-env.ts MAX_VM_EXEC_TIMEOUT_S). */
 export const MAX_VERIFY_TIMEOUT_S = 1170;
@@ -26,7 +35,7 @@ export interface RunVerifySpec {
   command: string;
   /** Seconds, 1 to 1170 (default 600). */
   timeoutSeconds?: number;
-  /** Non-secret variables for the command. */
+  /** Environment variables for the command; values are redacted to `"***"` on API reads. */
   env?: Record<string, string>;
   /** Absolute; default: the sandbox layout's workdir, else /workspace. */
   cwd?: string;
@@ -92,7 +101,7 @@ export function normalizeRunVerify(raw: unknown, field = "verify"): RunVerifySpe
   return out;
 }
 
-function shQuote(s: string): string {
+export function shQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
@@ -127,28 +136,32 @@ export function boundOutput(text: string): { text: string; bytes: number; trunca
   return { text: `${head}\n[verify: output truncated, ${omitted} bytes omitted]\n${tail}`, bytes: bytes.length, truncated: true };
 }
 
-/** The recorded result of a command that ran (or timed out). */
+/** The recorded result of a command that ran (or timed out), with `verify.env` values scrubbed before bounding. */
 export function verificationResult(
   spec: RunVerifySpec,
   startedAt: number,
   res: { exitCode?: number; stdout: string; stderr: string; timedOut?: boolean; error?: { code: string; message: string } },
 ): RunVerification {
-  const so = boundOutput(res.stdout);
-  const se = boundOutput(res.stderr);
-  const status: RunVerification["status"] = res.error ? "error" : res.timedOut ? "timed_out" : res.exitCode === 0 ? "passed" : "failed";
+  const needles = verifyEnvScrubNeedles(spec.env);
+  const so = boundOutput(scrubWithNeedles(res.stdout, needles));
+  const se = boundOutput(scrubWithNeedles(res.stderr, needles));
+  const error = res.error
+    ? { ...res.error, message: scrubWithNeedles(res.error.message, needles) }
+    : undefined;
+  const status: RunVerification["status"] = error ? "error" : res.timedOut ? "timed_out" : res.exitCode === 0 ? "passed" : "failed";
   return {
     status,
-    command: spec.command,
+    command: scrubWithNeedles(spec.command, needles),
     startedAt,
     durationMs: Date.now() - startedAt,
-    ...(res.exitCode !== undefined && !res.timedOut && !res.error ? { exitCode: res.exitCode } : {}),
+    ...(res.exitCode !== undefined && !res.timedOut && !error ? { exitCode: res.exitCode } : {}),
     stdout: so.text,
     stderr: se.text,
     stdoutBytes: so.bytes,
     stderrBytes: se.bytes,
     ...(so.truncated ? { stdoutTruncated: true } : {}),
     ...(se.truncated ? { stderrTruncated: true } : {}),
-    ...(res.error ? { error: res.error } : {}),
+    ...(error ? { error } : {}),
   };
 }
 

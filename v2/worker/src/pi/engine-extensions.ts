@@ -10,7 +10,7 @@ import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import { imageLimits } from "@earendil-works/pi-durable/tools";
-import { num, obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { createCodemodeAttachOutputExtension, createCodemodeAttachmentsExtension, sqlAttachmentStore, sqlNestedCallStore } from "./codemode-attachments.ts";
 import { parsePiModelRef } from "../model-ids.ts";
 import { defaultVmIdleTimeoutS } from "../camelfs.ts";
@@ -50,6 +50,8 @@ import { createProviderRequestExtension, type BlockedImagesStore } from "./model
 import { concreteModelId } from "../model-ids.ts";
 import { scrubProviderError } from "./provider-errors.ts";
 import { approvalListMatches } from "../lib/approval.ts";
+import { resolveDelegateMaxParallel } from "../lib/agent-policy.ts";
+import { DelegateSlotAvailable } from "./park-signals.ts";
 import { BG } from "./engine-shared.ts";
 import { vmBootSourceOf } from "./run-speed.ts";
 
@@ -163,25 +165,31 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     getResolvedSkills: () => getResolvedSkills(t),
     onFilesChanged: (files) => recordFilesChanged(t, files),
     onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
-    getVmSession: (branch, policyKey) => {
+    getVmSession: (branch, policyKey, lineage) => {
       const row = sql
-        .exec<{ vm_id: string; lease_expires_at: number }>(
-          `SELECT vm_id, lease_expires_at FROM vm_session WHERE branch = ?1 AND policy_key = ?2 LIMIT 1`,
+        .exec<{ vm_id: string; lease_expires_at: number; lineage: string }>(
+          `SELECT vm_id, lease_expires_at, lineage FROM vm_session WHERE branch = ?1 AND policy_key = ?2 LIMIT 1`,
           branch,
           policyKey,
         )
         .toArray()[0];
-      return row ? { vmId: row.vm_id, leaseExpiresAt: row.lease_expires_at } : null;
+      if (!row) return null;
+      if (row.lineage !== lineage) {
+        sql.exec(`DELETE FROM vm_session WHERE branch = ?1 AND vm_id = ?2`, branch, row.vm_id);
+        return null;
+      }
+      return { vmId: row.vm_id, leaseExpiresAt: row.lease_expires_at };
     },
-    saveVmSession: (branch, vmId, leaseExpiresAt, policyKey) => {
+    saveVmSession: (branch, vmId, leaseExpiresAt, policyKey, lineage) => {
       sql.exec(
-        `INSERT INTO vm_session (branch, vm_id, lease_expires_at, policy_key)
-           VALUES (?1, ?2, ?3, ?4)
-           ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at, policy_key = excluded.policy_key`,
+        `INSERT INTO vm_session (branch, vm_id, lease_expires_at, policy_key, lineage)
+           VALUES (?1, ?2, ?3, ?4, ?5)
+           ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at, policy_key = excluded.policy_key, lineage = excluded.lineage`,
         branch,
         vmId,
         leaseExpiresAt,
         policyKey,
+        lineage,
       );
       void t.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
     },
@@ -567,11 +575,27 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
     defineTool({
       name: "run_workflow",
       description:
-        "Execute a deterministic replay-cached workflow script with `wf.agent`, `wf.parallel`, `wf.bash`, `wf.commit`, `wf.sleep`, `wf.tool`, `wf.step`.",
+        "Execute a deterministic replay-cached workflow script with `wf.run`, `wf.map`, `wf.phase`, `wf.parallel`, `wf.agent`, `wf.bash`, `wf.commit`, `wf.sleep`, `wf.tool`, `wf.step`. Set `wait: false` to run in the background and receive a follow-up turn when it finishes.",
       parameters: obj(
         {
           code: str({ description: "JavaScript workflow body" }),
           idempotencyKey: opt(str({ description: "Optional idempotency scope key" })),
+          wait: opt(bool({ description: "Wait for completion (default true) or false to run in the background" })),
+          name: opt(str({ description: "Optional workflow name (<= 128 chars)" })),
+          description: opt(str({ description: "Optional workflow description (<= 512 chars)" })),
+          phases: opt(
+            arr(
+              obj({
+                id: opt(str({ description: "Optional phase id" })),
+                name: str({ description: "Phase name" }),
+                description: opt(str({ description: "Optional phase description" })),
+              }),
+              { description: "Optional declared phases tracked by `wf.phase(nameOrId, fn)`" },
+            ),
+          ),
+          budgetUsd: opt(num({ description: "Optional workflow spend cap in USD" })),
+          timeoutSeconds: opt(num({ description: "Optional wall-clock timeout in seconds (up to 86400)" })),
+          maxChildren: opt(num({ description: "Optional maximum child runs started by this workflow" })),
         },
         { open: true },
       ),
@@ -582,7 +606,48 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
         const res = await host.runWorkflow({
           code: args.code,
           ...(args.idempotencyKey ? { idempotencyKey: args.idempotencyKey } : {}),
+          ...(args.wait !== undefined ? { wait: args.wait } : {}),
+          ...(args.name ? { name: args.name } : {}),
+          ...(args.description !== undefined ? { description: args.description } : {}),
+          ...(args.phases ? { phases: args.phases } : {}),
+          ...(args.budgetUsd !== undefined ? { budgetUsd: args.budgetUsd } : {}),
+          ...(args.timeoutSeconds !== undefined ? { timeoutSeconds: args.timeoutSeconds } : {}),
+          ...(args.maxChildren !== undefined ? { maxChildren: args.maxChildren } : {}),
         });
+        return {
+          output: [{ type: "text", text: JSON.stringify(res ?? null) }],
+          structuredOutput: JSON.parse(JSON.stringify(res ?? null)),
+        };
+      },
+    }) as unknown as ToolRegistration,
+    defineTool({
+      name: "get_workflow",
+      description: "Read the current status, phases, cost, and result of a workflow started on this agent.",
+      parameters: obj({
+        workflowId: str({ description: "Workflow ID returned by `run_workflow`" }),
+      }),
+      async execute(args) {
+        if (!host.getWorkflow) {
+          throw new Error("Workflow inspection is not configured on this agent");
+        }
+        const res = await host.getWorkflow(args.workflowId);
+        return {
+          output: [{ type: "text", text: JSON.stringify(res ?? null) }],
+          structuredOutput: JSON.parse(JSON.stringify(res ?? null)),
+        };
+      },
+    }) as unknown as ToolRegistration,
+    defineTool({
+      name: "stop_workflow",
+      description: "Stop a running or idle workflow started on this agent.",
+      parameters: obj({
+        workflowId: str({ description: "Workflow ID returned by `run_workflow`" }),
+      }),
+      async execute(args) {
+        if (!host.cancelWorkflow) {
+          throw new Error("Workflow cancellation is not configured on this agent");
+        }
+        const res = await host.cancelWorkflow(args.workflowId);
         return {
           output: [{ type: "text", text: JSON.stringify(res ?? null) }],
           structuredOutput: JSON.parse(JSON.stringify(res ?? null)),
@@ -595,6 +660,108 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
     name: "camelrun-custom-and-web",
     tools,
   });
+}
+
+/** Next alarm timestamp for `delegate_slots` maintenance (null when no slot rows exist). */
+export function delegateSlotsDueAt(sql: SqlStorage, cfg: AgentConfig, now: number): number | null {
+  if (sql.exec(`SELECT 1 FROM delegate_slots LIMIT 1`).toArray().length === 0) return null;
+  if (sql.exec(`SELECT 1 FROM delegate_slots WHERE expires_at <= ?1 LIMIT 1`, now).toArray().length > 0) {
+    return now;
+  }
+  const hasWaiting =
+    sql.exec(`SELECT 1 FROM delegate_slots WHERE state = 'waiting' LIMIT 1`).toArray().length > 0;
+  if (hasWaiting) {
+    const active =
+      sql
+        .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM delegate_slots WHERE state IN ('running', 'promoting')`)
+        .one()?.n ?? 0;
+    if (active < resolveDelegateMaxParallel(cfg)) return now;
+  }
+  const earliest = sql
+    .exec<{ due: number | null }>(`SELECT MIN(expires_at) AS due FROM delegate_slots`)
+    .one()?.due;
+  return earliest !== null && earliest !== undefined ? Math.max(now + 1_000, earliest) : null;
+}
+
+/**
+ * Promotes queued `delegate_slots` waiters whenever running capacity is below `delegate.maxParallel`.
+ *
+ * Uses a 3-state transition (`waiting` -> `promoting` -> `running`) so:
+ * - Synchronous standalone workflow waiters (`task_id = 0`) are woken immediately and marked `running`.
+ * - Durable pi-task waiters (`task_id > 0`) stay `promoting` until `deliverSignal` succeeds: if delivery throws
+ *   (or the isolate evicts mid-delivery), the slot reverts to `waiting` and the alarm retries instead of wedging
+ *   for 6 hours. If pi answers `closed` or `invalid`, the dead slot is deleted and the next waiter is promoted.
+ */
+export async function promoteWaitingDelegateSlots(t: Engine): Promise<void> {
+  const sql = t.host.ctx.storage.sql;
+  const maxParallel = resolveDelegateMaxParallel(t.host.readConfigOrNull() ?? undefined);
+  let needAlarm = false;
+
+  for (;;) {
+    const toWake: Array<{ slotId: string; taskId: number }> = [];
+    t.host.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      sql.exec(`DELETE FROM delegate_slots WHERE expires_at <= ?1`, now);
+      let active =
+        sql
+          .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM delegate_slots WHERE state IN ('running', 'promoting')`)
+          .one()?.n ?? 0;
+      while (active < maxParallel) {
+        const next = sql
+          .exec<{ slot_id: string; task_id: number }>(
+            `SELECT slot_id, task_id FROM delegate_slots WHERE state = 'waiting' ORDER BY created_at ASC, rowid ASC LIMIT 1`,
+          )
+          .toArray()[0];
+        if (!next) break;
+        sql.exec(`UPDATE delegate_slots SET state = 'promoting' WHERE slot_id = ?1`, next.slot_id);
+        toWake.push({ slotId: next.slot_id, taskId: next.task_id });
+        active++;
+      }
+    });
+    if (toWake.length === 0) break;
+
+    const piWakes: Array<{ slotId: string; taskId: number }> = [];
+    for (const wake of toWake) {
+      if (wake.taskId === 0) {
+        sql.exec(`UPDATE delegate_slots SET state = 'running' WHERE slot_id = ?1 AND state = 'promoting'`, wake.slotId);
+        t.deliverStandaloneSignal(DelegateSlotAvailable.name, wake.slotId, { slotId: wake.slotId, at: Date.now() });
+      } else {
+        piWakes.push(wake);
+      }
+    }
+    if (piWakes.length === 0) break;
+
+    let freedAny = false;
+    for (const wake of piWakes) {
+      try {
+        const res = await t.deliverSignal(wake.taskId, DelegateSlotAvailable, wake.slotId, {
+          slotId: wake.slotId,
+          at: Date.now(),
+        });
+        if (res === "closed" || res === "invalid") {
+          sql.exec(`DELETE FROM delegate_slots WHERE slot_id = ?1`, wake.slotId);
+          freedAny = true;
+        } else {
+          sql.exec(
+            `UPDATE delegate_slots SET state = 'running' WHERE slot_id = ?1 AND state = 'promoting'`,
+            wake.slotId,
+          );
+        }
+      } catch {
+        // Revert to waiting so the next alarm tick retries promotion rather than wedging the slot for 6 hours.
+        sql.exec(
+          `UPDATE delegate_slots SET state = 'waiting' WHERE slot_id = ?1 AND state = 'promoting'`,
+          wake.slotId,
+        );
+        needAlarm = true;
+      }
+    }
+    if (!freedAny) break;
+  }
+
+  if (needAlarm) {
+    await t.host.scheduleNextAlarm().catch(() => {});
+  }
 }
 
 export function buildCodemodeFsGlobals(t: Engine): CodemodeGlobal[] {
@@ -904,6 +1071,12 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
 
   if (!snap.extension("camelrun-delegate")) {
     const sql = t.host.ctx.storage.sql;
+    const releaseDelegateSlot = (slotId: string): void => {
+      sql.exec(`DELETE FROM delegate_slots WHERE slot_id = ?1`, slotId);
+      // Synchronous standalone (`task_id = 0`) promotions run before the first await; async pi-task wakes run under waitUntil.
+      const work = promoteWaitingDelegateSlots(t).catch(() => undefined);
+      t.host.ctx.waitUntil(work);
+    };
     t.registry.install(
       applyCodemodeCallers(
         createCamelRunDelegateExtension({
@@ -911,10 +1084,59 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         getConfig: () => t.host.getConfig(),
         getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
         onPark: ({ taskId, kind, until }) => {
+          // Standalone workflow tool calls (`taskId === 0`) are not pi tasks and must not write `parked_waits`.
+          if (taskId <= 0) return;
           const runId = getOrRehydrateActiveTracker(t)?.runId;
           if (runId) t.host.markParked?.(taskId, runId, kind, until);
         },
-        onUnpark: (taskId) => t.host.clearParked?.(taskId),
+        onUnpark: (taskId) => {
+          if (taskId <= 0) return;
+          t.host.clearParked?.(taskId);
+        },
+        acquireDelegateSlot: ({ slotId, taskId, maxParallel, expiresAt }) =>
+          t.host.ctx.storage.transactionSync(() => {
+            const now = Date.now();
+            sql.exec(`DELETE FROM delegate_slots WHERE expires_at <= ?1`, now);
+            const existing = sql
+              .exec<{ state: string }>(`SELECT state FROM delegate_slots WHERE slot_id = ?1 LIMIT 1`, slotId)
+              .toArray()[0];
+            if (existing?.state === "running" || existing?.state === "promoting") {
+              sql.exec(
+                `UPDATE delegate_slots SET task_id = ?2, state = 'running', expires_at = ?3 WHERE slot_id = ?1`,
+                slotId,
+                taskId,
+                expiresAt,
+              );
+              return true;
+            }
+            const active =
+              sql
+                .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM delegate_slots WHERE state IN ('running', 'promoting')`)
+                .one()?.n ?? 0;
+            if (active < maxParallel) {
+              sql.exec(
+                `INSERT INTO delegate_slots (slot_id, task_id, state, created_at, expires_at)
+                   VALUES (?1, ?2, 'running', ?3, ?4)
+                   ON CONFLICT(slot_id) DO UPDATE SET task_id = excluded.task_id, state = 'running', expires_at = excluded.expires_at`,
+                slotId,
+                taskId,
+                now,
+                expiresAt,
+              );
+              return true;
+            }
+            sql.exec(
+              `INSERT INTO delegate_slots (slot_id, task_id, state, created_at, expires_at)
+                 VALUES (?1, ?2, 'waiting', ?3, ?4)
+                 ON CONFLICT(slot_id) DO UPDATE SET task_id = excluded.task_id, expires_at = excluded.expires_at`,
+              slotId,
+              taskId,
+              now,
+              expiresAt,
+            );
+            return false;
+          }),
+        releaseDelegateSlot,
         // Real spend only (#1511): reservations an older version persisted in the tracker still load, but no longer
         // count against the budget a child is handed.
         getRunBudgetUsd: () => {

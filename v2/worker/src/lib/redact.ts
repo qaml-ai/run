@@ -1,9 +1,10 @@
-// Redaction for agent and definition config returned to callers. MCP server and webhook tool headers are write-only
-// secrets: a read returns each header name with the value "***", and secret-named fields are masked the same way.
-// URLs keep their shape but lose userinfo and credential-looking query values (`?api_key=…`).
+// Redaction for agent, definition and run config returned to callers. MCP server headers, webhook tool headers and
+// verify.env values are write-only secrets: a read returns each key with the value "***", and secret-named fields are
+// masked the same way. URLs keep their shape but lose userinfo and credential-looking query values (`?api_key=…`).
 
 import type { TenantDO } from "../tenant-do.ts";
 import { ApiError, type AgentUpsertInput } from "../types.ts";
+import { scrubRunVerification, scrubVerifyOutput, type ScrubbableVerification } from "./verify-scrub.ts";
 
 const SECRET_KEY_RE = /^(token|agentToken|sealedToken|apiKey|secret|password|authorization)$/i;
 export const REDACTED = "***";
@@ -30,17 +31,78 @@ export function redactSecretObject(value: unknown): unknown {
   return out;
 }
 
+export interface RedactVerifyOptions {
+  /**
+   * When true (run records), scrub known `verify.env` values from `verify.command` before masking `verify.env`.
+   * Kept false for agent and definition configs so read-modify-write and run-level `command`/`cwd` matching stay lossless.
+   */
+  scrubCommand?: boolean;
+}
+
+function stringEnvRecord(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "string") {
+      out[k] = v;
+      count++;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+export function redactVerifySpec<T>(verify: T, opts: RedactVerifyOptions = {}): T {
+  if (!verify || typeof verify !== "object" || Array.isArray(verify)) return verify;
+  const spec = verify as Record<string, unknown>;
+  if (!spec.env || typeof spec.env !== "object" || Array.isArray(spec.env)) return verify;
+  const env = spec.env as Record<string, unknown>;
+  const nextCommand =
+    opts.scrubCommand && typeof spec.command === "string"
+      ? scrubVerifyOutput(spec.command, stringEnvRecord(env))
+      : spec.command;
+  return {
+    ...spec,
+    ...(typeof nextCommand === "string" ? { command: nextCommand } : {}),
+    env: redactHeaderRecord(env),
+  } as T;
+}
+
+export function redactRunRecord<T extends { verify?: unknown; verification?: unknown }>(run: T): T {
+  if (!run || typeof run !== "object") return run;
+  if (run.verify === undefined && run.verification === undefined) return run;
+  const rawEnv =
+    run.verify && typeof run.verify === "object" && !Array.isArray(run.verify)
+      ? stringEnvRecord((run.verify as Record<string, unknown>).env)
+      : undefined;
+  const verify = run.verify !== undefined ? redactVerifySpec(run.verify, { scrubCommand: true }) : run.verify;
+  const verification =
+    rawEnv && run.verification && typeof run.verification === "object" && !Array.isArray(run.verification)
+      ? scrubRunVerification(run.verification as ScrubbableVerification, rawEnv)
+      : run.verification;
+  if (verify === run.verify && verification === run.verification) return run;
+  return {
+    ...run,
+    ...(run.verify !== undefined ? { verify } : {}),
+    ...(run.verification !== undefined ? { verification } : {}),
+  };
+}
+
 export function redactAgentConfigFields<T extends {
   agentToken?: unknown;
   sealedToken?: unknown;
   mcpServers?: unknown;
   tools?: unknown;
+  verify?: unknown;
+  lastRun?: unknown;
 }>(obj: T): T {
   const copy = { ...obj };
   delete copy.agentToken;
   delete copy.sealedToken;
   if (Array.isArray(copy.mcpServers)) copy.mcpServers = copy.mcpServers.map((s) => redactSecretObject(s));
   if (Array.isArray(copy.tools)) copy.tools = copy.tools.map((t) => redactSecretObject(t));
+  if (copy.verify !== undefined) copy.verify = redactVerifySpec(copy.verify);
+  if (copy.lastRun && typeof copy.lastRun === "object") copy.lastRun = redactRunRecord(copy.lastRun as { verify?: unknown; verification?: unknown });
   return copy;
 }
 
@@ -101,10 +163,90 @@ function urlOrigin(url: unknown): string | null {
   }
 }
 
+export interface RestoreVerifyOptions {
+  /**
+   * When true (run-level `verify` on `POST /v2/agents/:idOrKey/runs`), a saved default value is kept only when
+   * `command` and `cwd` match the saved default, so a run cannot redirect a hidden variable to another command or cwd.
+   */
+  requireSameCommandAndCwd?: boolean;
+}
+
+export function verifyHasRedactedValue(verify: unknown): boolean {
+  if (!verify || typeof verify !== "object" || Array.isArray(verify)) return false;
+  const env = (verify as Record<string, unknown>).env;
+  if (!env || typeof env !== "object" || Array.isArray(env)) return false;
+  return Object.values(env as Record<string, unknown>).some((value) => value === REDACTED);
+}
+
+function restoreVerifyIntoErrors<T>(
+  incoming: T,
+  sources: ReadonlyArray<unknown>,
+  errors: string[],
+  opts: RestoreVerifyOptions = {},
+): T {
+  if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) return incoming;
+  const spec = incoming as Record<string, unknown>;
+  if (!spec.env || typeof spec.env !== "object" || Array.isArray(spec.env)) return incoming;
+  const entries = Object.entries(spec.env as Record<string, unknown>);
+  if (!entries.some(([, value]) => value === REDACTED)) return incoming;
+
+  const restoredEnv: Record<string, unknown> = {};
+  for (const [key, value] of entries) {
+    if (value !== REDACTED) {
+      restoredEnv[key] = value;
+      continue;
+    }
+    let matched = false;
+    let scopeChanged = false;
+    for (const rawSource of sources) {
+      if (!rawSource || typeof rawSource !== "object" || Array.isArray(rawSource)) continue;
+      const src = rawSource as Record<string, unknown>;
+      if (!src.env || typeof src.env !== "object" || Array.isArray(src.env)) continue;
+      if (!Object.hasOwn(src.env, key)) continue;
+      const saved = (src.env as Record<string, unknown>)[key];
+      if (typeof saved !== "string" || saved === REDACTED) continue;
+      if (opts.requireSameCommandAndCwd && (src.command !== spec.command || (src.cwd ?? undefined) !== (spec.cwd ?? undefined))) {
+        scopeChanged = true;
+        continue;
+      }
+      restoredEnv[key] = saved;
+      matched = true;
+      break;
+    }
+    if (!matched) {
+      restoredEnv[key] = value;
+      if (scopeChanged) {
+        errors.push(`Verify env "${key}": command or cwd differs from the agent default, so its saved value can't be kept. Enter the value again.`);
+      } else {
+        errors.push(`Verify env "${key}" is "***", which stands for a saved value, but there is no saved value to keep. Enter the value again.`);
+      }
+    }
+  }
+  return { ...spec, env: restoredEnv } as T;
+}
+
+/**
+ * Restore `"***"` placeholders in `verify.env` from `sources` in priority order; throws `400 redacted_value_unmatched`
+ * if any placeholder has no saved non-placeholder value to keep.
+ */
+export function restoreVerifySpec<T>(
+  incoming: T,
+  sources: ReadonlyArray<unknown>,
+  opts: RestoreVerifyOptions = {},
+): T {
+  const errors: string[] = [];
+  const restored = restoreVerifyIntoErrors(incoming, sources, errors, opts);
+  if (errors.length) {
+    const suffix = errors.length > 1 ? ` (${errors.length - 1} more like it)` : "";
+    throw new ApiError(400, "redacted_value_unmatched", errors[0] + suffix);
+  }
+  return restored;
+}
+
 /**
  * Restore only placeholders present in the submitted items, using sources in priority order. A saved value is kept
  * only for an item of the same name whose URL keeps the saved URL's origin, so a write can't send a hidden secret to
- * another host; a name used twice in the config or in a source matches nothing.
+ * another host; a name used twice in the config or in a source matches nothing. Also restores `verify.env` keys.
  */
 export function restoreRedactedSecrets(
   incoming: AgentUpsertInput,
@@ -161,6 +303,9 @@ export function restoreRedactedSecrets(
   const result = { ...incoming };
   if (Array.isArray(incoming.mcpServers)) result.mcpServers = incoming.mcpServers.map(item => restoreItem(item, "mcpServers"));
   if (Array.isArray(incoming.tools)) result.tools = incoming.tools.map(item => restoreItem(item, "tools"));
+  if (incoming.verify !== undefined) {
+    result.verify = restoreVerifyIntoErrors(incoming.verify, sources.map(source => source?.verify), errors);
+  }
   if (errors.length) {
     const suffix = errors.length > 1 ? ` (${errors.length - 1} more like it)` : "";
     throw new ApiError(400, "redacted_value_unmatched", errors[0] + suffix);
@@ -174,7 +319,7 @@ export async function restoreDefinitionForWrite(
   incoming: AgentUpsertInput,
   secretsFrom?: string,
 ): Promise<AgentUpsertInput> {
-  if (!JSON.stringify([incoming.mcpServers, incoming.tools]).includes(REDACTED)) return incoming;
+  if (!JSON.stringify([incoming.mcpServers, incoming.tools, incoming.verify]).includes(REDACTED)) return incoming;
   // Separate RPCs work with older TenantDOs. A concurrent write can restore a prior saved value, never a placeholder.
   const [current, source] = await Promise.all([
     tenant.getDefinition(slug),

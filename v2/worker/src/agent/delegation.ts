@@ -94,11 +94,12 @@ export async function listChildAgents(t: Agent, limit = 1000): Promise<Array<{
     parentRunId: string | null;
     status: string;
     result: unknown;
+    workflowRunId: string | null;
   }>> {
   t.ensureSql();
   return t.ctx.storage.sql
-    .exec<{ id: string; child_agent_id: string; child_agent_key: string; parent_run_id: string | null; status: string; result_json: string | null }>(
-      "SELECT id, child_agent_id, child_agent_key, parent_run_id, status, result_json FROM children ORDER BY rowid LIMIT ?1",
+    .exec<{ id: string; child_agent_id: string; child_agent_key: string; parent_run_id: string | null; status: string; result_json: string | null; workflow_run_id: string | null }>(
+      "SELECT id, child_agent_id, child_agent_key, parent_run_id, status, result_json, workflow_run_id FROM children ORDER BY rowid LIMIT ?1",
       Math.max(1, Math.min(1000, Math.floor(limit))),
     )
     .toArray()
@@ -109,6 +110,7 @@ export async function listChildAgents(t: Agent, limit = 1000): Promise<Array<{
       parentRunId: r.parent_run_id,
       status: r.status,
       result: r.result_json ? (JSON.parse(r.result_json) as unknown) : null,
+      workflowRunId: r.workflow_run_id ?? null,
     }));
 }
 
@@ -149,12 +151,17 @@ export async function deliverChildRunSettled(t: Agent, msg: {
     .toArray();
   if (owned.length === 0) return "rejected";
   if (!Number.isInteger(msg.parentTaskId) || msg.parentTaskId < 0) return "rejected";
-  const result = await t.ensurePiEngine().deliverSignal(msg.parentTaskId, ChildRunSettled, msg.runId, {
+  const payload = {
     runId: msg.runId,
     childAgentId: msg.childAgentId,
     status: msg.status,
     at: Date.now(),
-  });
+  };
+  const result =
+    msg.parentTaskId === 0
+      // Standalone workflow tool call (`executeRegisteredTool`, taskId = 0): no pi task exists, so wake the in-DO waiter.
+      ? t.ensurePiEngine().deliverStandaloneSignal(ChildRunSettled.name, msg.runId, payload)
+      : await t.ensurePiEngine().deliverSignal(msg.parentTaskId, ChildRunSettled, msg.runId, payload);
   const sessionId = cmaSessionIdOfKey(cfg.key);
   if (sessionId && result === "delivered" && isParentWaitSettled(msg.status)) {
     // A coordinator told its child's run settled: the child thread is idle (Managed Agents `session.thread_idled`).
