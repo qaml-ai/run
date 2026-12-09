@@ -80,6 +80,8 @@ export interface Env {
   OPS_ROLLUP_WORKFLOW?: Workflow;
   /** Where cross-tenant ops reports read: `d1` (default, needs OPS_DB) or `live` (every TenantDO, for self-host). */
   OPS_REPORT_SOURCE?: string;
+  /** `self_host` (set by `npm run byo:deploy`): not camelAI production, so deep health checks only universally required config. */
+  DEPLOYMENT_KIND?: string;
   MEDIA_BUCKET?: R2Bucket;
   CAMELFS_BUCKET?: R2Bucket;
   IMAGES?: ImagesBinding;

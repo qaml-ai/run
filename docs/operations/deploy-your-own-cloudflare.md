@@ -17,6 +17,12 @@ It runs preflight permission checks first, creates only missing resources prefix
 anything, ignores unrelated Workers/buckets/zones), generates secrets once, deploys all five Workers in order, and
 bootstraps the operator tenant.
 
+It refuses camelAI's own Cloudflare accounts, with no override: the production account ID, and any account with a
+Worker script named `camelrun-v2-prod`, `camelrun-v2-prod-tenant`, `camelrun-v2-prod-camelfs`, `camelrun-v2-pilot`,
+`camelrun-v2-chiridion-staging`, `camelrun-v2-scan-login-edge`, `chiridion-app` or `chiridion-app-staging`, or a zone
+named `camelai.com`, `camelai.dev` or `qaml.ai`. The zone part
+needs **Zone: Read**; without it, preflight skips that part and says so.
+
 **Prerequisites:**
 
 - Cloudflare **Workers Paid** account with **R2** enabled once in the dashboard.
@@ -40,12 +46,20 @@ npm run byo:deploy -- \
   --smoke
 ```
 
-Only the ingress Worker is public (`<instance>-ingress.<subdomain>.workers.dev`, `workers_dev: true`); the API Worker
-and helper Workers stay private (`workers_dev: false`, no routes) and receive traffic through the ingress `V2` service
-binding. Any unlisted `*.workers.dev` hostname is refused with `403 host_not_allowed`. Because the ingress strips
-`X-Admin-Key` on `/v2/*`, the installer enables `OPS_ADMIN_KEY_DOOR=on` on the rendered ingress config so admin calls
-without Cloudflare Access go to `/ops/v2/*` (for example `POST /ops/v2/tenants` and `POST /ops/v2/billing/credits`).
-Once Cloudflare Access (`AGENT_ADMIN_ACCESS_TEAM` / `AGENT_ADMIN_ACCESS_AUD`) is configured, Access always wins.
+Only the ingress Worker is public (`<instance>-ingress.<subdomain>.workers.dev`, `workers_dev: true`). The account must
+already have a workers.dev subdomain. `--workers-dev-subdomain <name>` claims one when it has none. That is an
+**account-wide** change (every Worker in the account shares the subdomain), so it only happens with that flag, and the
+dry-run plan and confirm prompt list it.
+
+In both modes the API Worker and helper Workers stay private (`workers_dev: false`, no routes; security review R1)
+and get traffic only through the ingress `V2` service binding, so the ingress's header stripping always applies.
+Any unlisted `*.workers.dev` hostname is refused with `403 host_not_allowed`. Because the ingress strips
+`X-Admin-Key` on `/v2/*`, the installer enables `OPS_ADMIN_KEY_DOOR=on` on the rendered ingress config. Admin calls
+without Cloudflare Access then go to `/ops/v2/*` (for example `POST /ops/v2/tenants`, which the installer uses to
+create the operator tenant in both modes, and `POST /ops/v2/billing/credits`). Once Cloudflare Access
+(`AGENT_ADMIN_ACCESS_TEAM` / `AGENT_ADMIN_ACCESS_AUD`) is configured, Access always wins. The installer also sets
+`INGRESS_ROOT_REDIRECT_URL=/console/` (so `GET /` opens your console) and `DEPLOYMENT_KIND=self_host` on the API Worker
+(so `GET /v2/health/deep` checks only settings every deployment needs, not camelAI production's list).
 
 **Option 2 — custom domain on a Cloudflare zone:**
 
@@ -70,7 +84,9 @@ npm run byo:deploy -- \
 **State and upgrades:**
 
 - State lives in `~/.camelrun-deploy/<instance>/` (override with `--state-dir`), mode `0700`: `secrets.json` (mode `0600`), `operator.json` (mode `0600`), rendered Wrangler `configs/`, and `last-run.json` (step timings, health, and smoke status; never secret values).
-- **Re-running the same command upgrades in place**: it reuses existing secrets (never regenerates `VAULT_SECRET`), re-renders configs from the current `wrangler.example.jsonc` templates so new bindings and migrations flow through, skips creating existing resources, redeploys every Worker, and keeps `operator.json`.
+- **Re-running the same command upgrades in place**: it reuses existing secrets (never regenerates `VAULT_SECRET`), re-renders configs from the current `wrangler.example.jsonc` templates so new bindings and migrations flow through, skips creating existing resources, redeploys every Worker, and keeps `operator.json`. R2 buckets and the D1 database are looked up by name and Queues read every page, so a large account never hides an existing resource; a create that answers "already exists" reuses it.
+- **Keep `secrets.json` safe.** If `<instance>-api` already exists in the account but `secrets.json` is missing or incomplete (another machine, a lost or different `--state-dir`), the installer stops and names the path to restore. New secrets would make every sealed tenant secret (provider keys and other vault data) unreadable and end existing console sessions. If that data is already lost, `--reset-secrets` generates new secrets anyway and warns.
+- **Keep `operator.json` safe.** It is the only copy of the operator API key: the installer writes the raw response there (mode `0600`) before parsing it. If `operator.json` is missing but a tenant named `operator` exists, the installer stops instead of minting a second one. Restore the file, or mint a new key for that tenant with `POST /v2/tokens` using a key it still has (or from the console), or pass `--new-operator` to create another operator tenant.
 
 The rest of this page is the manual step-by-step guide and complete settings reference.
 
@@ -81,7 +97,7 @@ The rest of this page is the manual step-by-step guide and complete settings ref
 | `camelrun-v2-codemode-sandbox` | `v2/codemode-sandbox/wrangler.example.jsonc` | The `CodemodeSandbox` Durable Object that runs `codemode` scripts. The API Worker binds it by script name |
 | `camelrun-v2-svg-renderer` | `v2/svg-renderer/wrangler.example.jsonc` | Renders SVG to PNG. Bound by the API Worker as `SVG_RENDERER` |
 | `camelrun-v2` | `v2/worker/wrangler.example.jsonc` | The API (`/v2`), every Durable Object, and the camelFS workspace container |
-| `camelrun-v2-ingress` | `v2/ingress/wrangler.example.jsonc` | The console, `/ops`, OAuth, `/mcp` and the compatibility APIs (`/anthropic`, `/openai`, `/agentcore`). Optional: the API works without it |
+| `camelrun-v2-ingress` | `v2/ingress/wrangler.example.jsonc` | The public front door: `/v2` (forwarded to the API Worker over its `V2` binding, with admin and internal headers stripped), the console, `/ops`, OAuth, `/mcp` and the compatibility APIs (`/anthropic`, `/openai`, `/agentcore`) |
 | `camelrun-v2-ops-mcp` | `v2/ops-mcp/wrangler.example.jsonc` | The operator MCP servers at `/ops/mcp` and `/ops/scan-login/mcp`. No route and no secrets: the ingress authorizes each request and calls it over its `OPS_MCP` binding. Optional: without it those two routes answer `503` |
 
 The example configs match production (`wrangler.production.jsonc` and the others) in everything but names, routes
@@ -182,8 +198,13 @@ Then, in each `wrangler.mine.jsonc`:
 
 - **Account.** The examples name no account. Set `CLOUDFLARE_ACCOUNT_ID` in your shell, or add
   `"account_id": "<your account id>"` (dashboard: **Workers & Pages**, right-hand column).
-- **Routes.** Replace `run.example.com` and `example.com` in `worker/` and `ingress/`. The API Worker takes
-  `<host>/v2` and `<host>/v2/*`; the ingress takes `<host>/*` on the same host (the more specific route wins).
+- **Routes.** Replace `run.example.com` and `example.com` in `ingress/`; the ingress takes `<host>/*`. The API Worker
+  has **no routes** and `workers_dev: false` (security review R1): the ingress forwards `/v2` to it over the `V2`
+  service binding after stripping `X-Admin-Key`, `X-Tenant-Id`, `X-OAuth-Session`, `X-Ops-Viewer` and `x-internal-*`.
+  Don't add a route to it; a public API route would skip that stripping. Admin calls go through the ingress's
+  `/ops/v2/*` door (see [First run](#first-run)).
+- **Deployment kind.** Keep `DEPLOYMENT_KIND` set to `self_host` in `worker/` (the example sets it), so
+  `GET /v2/health/deep` checks only the settings every deployment needs, not camelAI production's list.
 - **Hostnames.** Set `PUBLIC_HOSTNAMES` to your host in `worker/` and `ingress/` (comma-separated if you have
   aliases; the first is the primary). The ingress answers only on these and refuses every request without them.
 - **Public URLs.** In `worker/wrangler.mine.jsonc`, set `TOOL_IDENTITY_ISSUER` to `https://<host>/v2` and
@@ -212,11 +233,12 @@ node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/ch
 
 `npm run check:config` runs the same check on every checked-in config.
 
-### Without the ingress
+### The ingress is required
 
-The ingress is optional. Without it you call the API Worker directly at `https://<host>/v2`; the console, `/ops`,
-OAuth, `/mcp` and the compatibility APIs are not served. The ingress sends `/` and `/docs` to camelai.com; change
-those redirects in `v2/ingress/index.ts` if you want.
+The API Worker has no public route, so the ingress is how anything reaches it. By default the ingress sends `/` to
+camelai.com and `/docs` to camelAI's docs; set `INGRESS_ROOT_REDIRECT_URL=/console/` and
+`INGRESS_DOCS_REDIRECT_URL=/SKILL.md` in `ingress/wrangler.mine.jsonc` to keep visitors on your host (the
+`byo:deploy` installer does).
 
 ## Secrets
 
@@ -328,12 +350,16 @@ npx wrangler deploy -c ingress/wrangler.mine.jsonc --secrets-file ~/camelrun-sec
 
 ## First run
 
-Create an operator tenant with the admin key. Its API key is printed once, so write it to a private file:
+Create an operator tenant with the admin key. The ingress strips `X-Admin-Key` from `/v2/*`, so admin calls use its
+`/ops/v2/*` door: with Cloudflare Access configured, an Access service token (`CF-Access-Client-Id` and
+`CF-Access-Client-Secret` headers instead of `X-Admin-Key`); without Access, set `OPS_ADMIN_KEY_DOOR=on` on the
+ingress and send `X-Admin-Key` (see [Console and ops](#console-and-ops)). Its API key is printed once, so write it to
+a private file:
 
 ```sh
 export CR=https://run.example.com
 umask 077
-curl -sS -X POST "$CR/v2/tenants" -H "X-Admin-Key: $ADMIN_SECRET" -H "Content-Type: application/json" \
+curl -sS -X POST "$CR/ops/v2/tenants" -H "X-Admin-Key: $ADMIN_SECRET" -H "Content-Type: application/json" \
   -d '{"name": "operator", "kind": "operator", "initialCreditsUsd": 25}' > ~/camelrun-secrets/operator.json
 export CR_KEY=$(jq -r .apiKey ~/camelrun-secrets/operator.json)
 curl -sS "$CR/v2/me" -H "Authorization: Bearer $CR_KEY" | jq
@@ -346,7 +372,7 @@ credit runs on platform keys draw from; `POST /v2/billing/credits` adds more. Te
 With `SIGNUP_MODE=invite`, people need an invite to create a console account:
 
 ```sh
-curl -sS -X POST "$CR/v2/admin/ops/invites" -H "X-Admin-Key: $ADMIN_SECRET" -H "Content-Type: application/json" \
+curl -sS -X POST "$CR/ops/v2/admin/ops/invites" -H "X-Admin-Key: $ADMIN_SECRET" -H "Content-Type: application/json" \
   -d '{"expiresInHours": 72, "uses": 1, "note": "first operator"}' | jq -r .invite.code
 ```
 
@@ -439,6 +465,7 @@ All in the example configs; you only change resource names.
 | `CAMELFS_URL` | `http://127.0.0.1:8790` | An external camelfsd, with `CAMELFS_BACKEND=http` (self-hosting) |
 | `AGENTCORE_COMPAT_ENABLED` | on | `false`, `0`, `off` or `no` answers 404 on the AgentCore routes |
 | `V1_MIGRATION` | `off` | camelAI's own v1 account claims (`claim`). Leave it `off` |
+| `DEPLOYMENT_KIND` | unset (the example sets `self_host`) | `self_host`: this deployment is not camelAI production, so `GET /v2/health/deep` reports only settings every deployment needs (`ADMIN_SECRET`, `VAULT_SECRET`, `CAMELFS_BACKEND`, `DURABLE_TASK_ENGINE`) as missing, not camelAI's Azure, ElevenLabs, Turnstile and other keys, and no camelAI pending config. The example config and the `byo:deploy` installer set it |
 
 ### Model provider keys
 
@@ -476,7 +503,7 @@ need no key.
 onboarded domain and update the `EMAIL` binding's sender allowlist to match. If `TenantDO` runs in a separate Worker,
 give it the same `EMAIL` binding, sender allowlist and `EMAIL_FROM`. The directory object sends team invitations.
 To test delivery from the API Worker, send
-`POST /v2/admin/email/test` with `X-Admin-Key` and a JSON body containing `to`.
+`POST /ops/v2/admin/email/test` (the `/ops/v2` door) with `X-Admin-Key` and a JSON body containing `to`.
 
 ### Channels
 
@@ -600,7 +627,7 @@ Ingress settings. Password sign-in needs only `ADMIN_SECRET` and `CONSOLE_SESSIO
 | `OPS_ALLOWED_GITHUB` | var | GitHub logins allowed into `/ops` |
 | `AGENT_ADMIN_ACCESS_TEAM`, `AGENT_ADMIN_ACCESS_AUD` | var | Cloudflare Access in front of `/ops`: `https://<team>.cloudflareaccess.com` and the Access application's AUD tag |
 | `AGENT_OPENAI_APPS_CHALLENGE` | var | camelAI's OpenAI Apps domain verification. Leave it unset |
-| `INGRESS_ROOT_REDIRECT_URL` | var | Optional redirect target for `GET /` on the ingress (absolute `http(s)` URL or root-relative path; defaults to `/console/` when `ASSETS` is bound, else `https://camelai.com/run`) |
+| `INGRESS_ROOT_REDIRECT_URL` | var | Optional redirect target for `GET /` on the ingress (absolute `http(s)` URL or root-relative path; default `https://camelai.com/run`). The `byo:deploy` installer sets `/console/`; set the same on a manual deploy to open your console |
 | `INGRESS_DOCS_REDIRECT_URL` | var | Optional redirect target for `GET /docs` and `/docs/*` (and the `docs` field in 404 JSON; defaults to `https://camelai.com/docs/camelrun/overview`) |
 | `OPS_ADMIN_KEY_DOOR` | var | Explicit self-host opt-in (`on`, default `off`): allows `X-Admin-Key` on `/ops/v2/*` (without `X-Internal-Ops-Door`) only when Cloudflare Access is unset. Ignored whenever `AGENT_ADMIN_ACCESS_TEAM` or `AGENT_ADMIN_ACCESS_AUD` is configured. Never set in production |
 
@@ -666,7 +693,7 @@ figures as of the newest complete slot and say so (`snapshot.as_of`, header `X-O
 | `OPS_ROLLUP_WORKFLOW` | Workflow binding | `OpsRollupWorkflow`; the deploy creates it. Without it the cron logs `workflows_not_configured` and starts nothing |
 | `OPS_REPORT_SOURCE` | var | `d1` (default): reports read `OPS_DB`, and answer `ops_db_not_configured` without it, `ops_rollup_pending` until the first slot completes. `live`: reports read every tenant's Durable Object on each request, as before (self-host without D1) |
 
-To fill it now instead of waiting for the cron, `POST /v2/admin/ops/rollup` with `X-Admin-Key` starts the current
+To fill it now instead of waiting for the cron, `POST /ops/v2/admin/ops/rollup` (the `/ops/v2` door) with `X-Admin-Key` starts the current
 slot; `GET /v2/admin/ops/rollup` shows the newest slot and its Workflow state. The usage report keeps agent and
 end-user counts for 1, 7, 14, 30 and 90 days; another `days` answers `400 ops_window_not_rolled_up`.
 
@@ -774,7 +801,7 @@ Errors name what is missing. In a run they are in `error.code`; from the API, in
 | `stripe_unavailable` | Stripe not configured, or an invalid billing URL | See [Billing](#billing-stripe) |
 | `console_auth_unconfigured` | The ingress lacks `ADMIN_SECRET` or `CONSOLE_SESSION_SECRET` | Put both on the ingress, with the Worker's values |
 | `invite_required` | `SIGNUP_MODE=invite` and no valid invite | Mint one (`POST /v2/admin/ops/invites`) |
-| `unauthorized` on `/v2/tenants` | Wrong or missing `X-Admin-Key` | Use the Worker's `ADMIN_SECRET` |
+| `unauthorized` on `/v2/tenants` | Wrong or missing `X-Admin-Key`, or the call went to `/v2/tenants` through the ingress (which strips it) | Use `/ops/v2/tenants` with the Worker's `ADMIN_SECRET` (`OPS_ADMIN_KEY_DOOR=on`) or an Access service token |
 | `public_hostnames_not_configured` (every ingress request) | The ingress has no `PUBLIC_HOSTNAMES` | Set it to your host(s) |
 | The console or `/healthz` returns your origin's page | The host is not in the ingress's `PUBLIC_HOSTNAMES` | Add it |
 | `vault_secret_missing` | `VAULT_SECRET` is not set on the API Worker | `npx wrangler secret put VAULT_SECRET` (the value sealed keys were made with) |

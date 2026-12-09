@@ -236,6 +236,18 @@
       "note": "Workflow ops-rollup (OpsRollupWorkflow): the 15-minute cron starts one per slot. Missing: workflows_not_configured"
     },
     {
+      "name": "DEPLOYMENT_KIND",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "self-host",
+      "feature": "ops",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "self_host: not camelAI production, so GET /v2/health/deep counts only settings every deployment needs (npm run byo:deploy sets it)"
+    },
+    {
       "name": "OPS_REPORT_SOURCE",
       "kind": "var",
       "workers": [
@@ -2652,7 +2664,7 @@
       ],
       "required": "optional",
       "feature": "console",
-      "default": "/console/ when ASSETS is bound, else https://camelai.com/run",
+      "default": "https://camelai.com/run (npm run byo:deploy sets /console/)",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
       "note": "Override where GET / on the ingress redirects (absolute http(s) URL or root-relative path)"
     },
