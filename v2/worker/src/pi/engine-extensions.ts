@@ -163,25 +163,31 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     getResolvedSkills: () => getResolvedSkills(t),
     onFilesChanged: (files) => recordFilesChanged(t, files),
     onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
-    getVmSession: (branch, policyKey) => {
+    getVmSession: (branch, policyKey, lineage) => {
       const row = sql
-        .exec<{ vm_id: string; lease_expires_at: number }>(
-          `SELECT vm_id, lease_expires_at FROM vm_session WHERE branch = ?1 AND policy_key = ?2 LIMIT 1`,
+        .exec<{ vm_id: string; lease_expires_at: number; lineage: string }>(
+          `SELECT vm_id, lease_expires_at, lineage FROM vm_session WHERE branch = ?1 AND policy_key = ?2 LIMIT 1`,
           branch,
           policyKey,
         )
         .toArray()[0];
-      return row ? { vmId: row.vm_id, leaseExpiresAt: row.lease_expires_at } : null;
+      if (!row) return null;
+      if (row.lineage !== lineage) {
+        sql.exec(`DELETE FROM vm_session WHERE branch = ?1 AND vm_id = ?2`, branch, row.vm_id);
+        return null;
+      }
+      return { vmId: row.vm_id, leaseExpiresAt: row.lease_expires_at };
     },
-    saveVmSession: (branch, vmId, leaseExpiresAt, policyKey) => {
+    saveVmSession: (branch, vmId, leaseExpiresAt, policyKey, lineage) => {
       sql.exec(
-        `INSERT INTO vm_session (branch, vm_id, lease_expires_at, policy_key)
-           VALUES (?1, ?2, ?3, ?4)
-           ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at, policy_key = excluded.policy_key`,
+        `INSERT INTO vm_session (branch, vm_id, lease_expires_at, policy_key, lineage)
+           VALUES (?1, ?2, ?3, ?4, ?5)
+           ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at, policy_key = excluded.policy_key, lineage = excluded.lineage`,
         branch,
         vmId,
         leaseExpiresAt,
         policyKey,
+        lineage,
       );
       void t.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
     },

@@ -194,12 +194,15 @@ export async function discoverMcpTools(
           if (!t.name || (server.allowTools && !server.allowTools.includes(t.name))) continue;
           if (server.denyTools?.includes(t.name)) continue;
           const qualifiedName = `${server.name}__${t.name}`;
-          const rawExposure =
-            server.auth?.type === "runtime" ? t._meta?.["agent-runtime/exposure"] : undefined;
+          const isRuntimeAuth = server.auth?.type === "runtime";
+          const rawExposure = isRuntimeAuth ? t._meta?.["agent-runtime/exposure"] : undefined;
+          const needsApproval = isRuntimeAuth && t._meta?.["agent-runtime/needsApproval"] === true;
           const exposure: McpToolExposure | undefined =
             rawExposure === "direct" || rawExposure === "both" || rawExposure === "codemode"
               ? rawExposure
-              : undefined;
+              : needsApproval
+                ? "direct"
+                : undefined;
           discovered.push({
             qualifiedName,
             remoteName: t.name,

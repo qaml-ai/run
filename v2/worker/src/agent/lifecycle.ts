@@ -13,6 +13,7 @@ import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
 import { normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
+import { restoreVerifySpec } from "../lib/redact.ts";
 import { syncAgentMemoryStoreRefs } from "../memory-stores.ts";
 import { noteConfigEdit } from "./followup.ts";
 import { assertNotDeleting } from "./deletion.ts";
@@ -192,7 +193,9 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       return hasWorkspacePolicy(workspace) ? { workspace } : {};
     })(),
     ...(() => {
-      const verify = incoming.verify !== undefined ? incoming.verify : existing?.verify;
+      const verify = incoming.verify !== undefined
+        ? restoreVerifySpec(incoming.verify, [existing?.verify])
+        : existing?.verify;
       return verify ? { verify } : {};
     })(),
     ...(() => {
@@ -262,7 +265,20 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     t.writeConfig(merged);
     written = t.requireConfig();
   }
-  if (existing) noteConfigEdit(t, existing, written);
+  if (existing) {
+    if (
+      (written.lineage ?? null) !== (existing.lineage ?? null) ||
+      (written.repoId ?? null) !== (existing.repoId ?? null)
+    ) {
+      // The agent points at a different repository or lineage: drop cached VM sessions from the old lineage.
+      if (written.lineage) {
+        t.ctx.storage.sql.exec(`DELETE FROM vm_session WHERE lineage != ?1`, written.lineage);
+      } else {
+        t.ctx.storage.sql.exec(`DELETE FROM vm_session`);
+      }
+    }
+    noteConfigEdit(t, existing, written);
+  }
   if (needsIndexSync) await t.alarmJobs.rearm();
   // Keep tenant-side attachment refs in sync so agent deletion never deletes a default memory store shared by another agent.
   const prevStoreIds = (existing?.memoryStores ?? []).map((b) => b.storeId);

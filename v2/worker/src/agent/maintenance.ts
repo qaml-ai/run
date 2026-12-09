@@ -641,16 +641,17 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
 
     // 2. Clean up expired VM session leases
     const expiredVms = t.ctx.storage.sql
-      .exec<{ branch: string; vm_id: string }>(
-        `SELECT branch, vm_id FROM vm_session WHERE lease_expires_at <= ?1`,
+      .exec<{ branch: string; vm_id: string; lineage: string }>(
+        `SELECT branch, vm_id, lineage FROM vm_session WHERE lease_expires_at <= ?1`,
         now,
       )
       .toArray();
     for (const vm of expiredVms) {
       t.ctx.storage.sql.exec(`DELETE FROM vm_session WHERE branch = ?1`, vm.branch);
-      if (cfg.lineage) {
+      const vmLineage = vm.lineage || cfg.lineage;
+      if (vmLineage) {
         const cfs = new CamelFsClient(t.env, cfg.tenantId);
-        await cfs.stopVm(vm.vm_id, cfg.lineage).catch(() => {});
+        await cfs.stopVm(vm.vm_id, vmLineage).catch(() => {});
         if (stopping()) return;
       }
     }
