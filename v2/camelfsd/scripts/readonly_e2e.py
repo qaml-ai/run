@@ -242,7 +242,7 @@ def main():
     srv = socketserver.ThreadingTCPServer(("127.0.0.1", 80), BlobHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     env = dict(os.environ, CAMELFS_DAEMON_TOKEN=TOKEN)
-    daemon = subprocess.Popen(["/usr/local/bin/camelfs-cf-containerd", "--listen", "127.0.0.1:8080", "--data-dir", "/tmp/camelfs"], env=env)
+    daemon = subprocess.Popen(["/usr/local/bin/camelfs-cf-containerd", "--listen", "127.0.0.1:8080", "--data-dir", "/camelfs"], env=env)
     for _ in range(100):
         try:
             urllib.request.urlopen(DAEMON + "/healthz", timeout=1)

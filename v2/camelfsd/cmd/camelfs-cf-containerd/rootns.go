@@ -16,10 +16,13 @@ package main
 // The root filesystem: a directory on the container's disk (owned by the tenant's root) whose top-level directories
 // are overlays. Each lower layer is an idmapped, read-only clone of the image's directory (on-disk uid 0 reads as
 // root inside; the image's files never change); each upper layer is a directory beside it on the container's disk.
-// /proc, /sys and /dev are the container's (recursive binds). /tmp is a new empty directory. The daemon's data
-// directory is masked by an empty tmpfs that holds only this VM's workspace, cache and home. The tenant shell enters
-// it with pivot_root in a mount namespace of its own (sandboxInitMain), so the daemon's view of the container is not
-// reachable from it. Nothing outside /workspace is checkpointed, as before.
+// /proc, /sys and /dev are the container's (recursive binds). /tmp is an overlay over a read-only, nosuid, nodev,
+// non-idmapped clone of the image's /tmp (so files an environment build wrote as uid 1000 read as root inside while
+// real uid 0 files stay unmapped; when /tmp is a separate mount or holds the daemon's data directory it falls back to
+// a new empty directory). /run is a new tmpfs. The daemon's data directory is masked by an empty tmpfs that holds only
+// this VM's workspace, cache and home. The tenant shell enters it with pivot_root in a mount namespace of its own
+// (sandboxInitMain), so the daemon's view of the container is not reachable from it. Nothing outside /workspace is
+// checkpointed, as before.
 
 import (
 	"bufio"
@@ -218,6 +221,27 @@ func idmappedClone(src, dst string, userns *os.File) error {
 	return nil
 }
 
+// readOnlyClone attaches a read-only, nosuid, nodev clone of src (not its submounts) at dst, without idmapping:
+// real uid 0 on disk stays unmapped (65534) inside the user namespace, while uid 1000 (files an environment build
+// wrote as the tenant) reads as root inside.
+func readOnlyClone(src, dst string) error {
+	fd, err := unix.OpenTree(unix.AT_FDCWD, src, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
+	if err != nil {
+		return fmt.Errorf("open_tree %s: %w", src, err)
+	}
+	defer unix.Close(fd)
+	attr := &unix.MountAttr{
+		Attr_set: unix.MOUNT_ATTR_RDONLY | unix.MOUNT_ATTR_NOSUID | unix.MOUNT_ATTR_NODEV,
+	}
+	if err := unix.MountSetattr(fd, "", unix.AT_EMPTY_PATH, attr); err != nil {
+		return fmt.Errorf("mount_setattr %s: %w", src, err)
+	}
+	if err := unix.MoveMount(fd, "", unix.AT_FDCWD, dst, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
+		return fmt.Errorf("attach %s: %w", dst, err)
+	}
+	return nil
+}
+
 // chownLikeImage gives path the owner and mode src has inside (an overlay's root directory takes its upper's).
 func chownLikeImage(path string, src fs.FileInfo) error {
 	st, ok := src.Sys().(*syscall.Stat_t)
@@ -241,7 +265,8 @@ func chownLikeImage(path string, src fs.FileInfo) error {
 // and only while they are on the root filesystem's own mount (a directory with a filesystem of its own, such as the
 // platform's /run tmpfs, is never cloned: security review C1, 2026-12-08, where the idmapped /run exposed the runtime's
 // OCI config with the container's start environment). Everything else at the top level (lost+found, a directory the
-// image or platform adds later) is left out. /tmp and /run are new and empty; /proc, /sys and /dev are bound.
+// image or platform adds later) is left out. /run is a new tmpfs; /tmp overlays a non-idmapped read-only clone of the
+// image's /tmp (or falls back to a new empty directory); /proc, /sys and /dev are bound.
 var sandboxOverlayDirs = map[string]bool{
 	"usr": true, "etc": true, "var": true, "opt": true, "home": true, "srv": true, "root": true, "media": true,
 	"mnt": true, "boot": true, "bin": true, "sbin": true, "lib": true, "lib32": true, "lib64": true, "libx32": true,
@@ -348,11 +373,10 @@ func prepareSandboxRoot(imageRoot, baseDir, dataDir string, keep []string) (s *s
 				return s, fmt.Errorf("bind %s: %w", src, err)
 			}
 		case name == "tmp":
-			// A new, empty /tmp on the container's disk.
-			if err := os.Mkdir(dst, 0o1777); err != nil {
-				return s, err
-			}
-			if err := chownLikeImage(dst, info); err != nil {
+			// Overlay the image's /tmp with a non-idmapped read-only lower layer when it is on the root filesystem's
+			// own mount and does not hold the daemon's data directory or this sandbox's layers (which would overlap
+			// overlayfs upperdir/workdir with lowerdir). Otherwise fall back to a new, empty 01777 /tmp.
+			if err := s.prepareTmp(src, dst, imageRoot, dataDir); err != nil {
 				return s, err
 			}
 		case name == "run":
@@ -429,6 +453,77 @@ func (s *sandboxRoot) overlay(name, src, dst string, info fs.FileInfo, userns *o
 	return nil
 }
 
+// overlapsTmpLower reports whether dataDir or sbxDir lies inside src (/tmp), which would both expose the daemon's
+// data directory inside /tmp's lower layer and make overlayfs reject upperdir/workdir overlapping lowerdir.
+func overlapsTmpLower(src, dataDir, sbxDir string) bool {
+	src = filepath.Clean(src)
+	if dataDir != "" && under(filepath.Clean(dataDir), src) {
+		return true
+	}
+	if sbxDir != "" && under(filepath.Clean(sbxDir), src) {
+		return true
+	}
+	return false
+}
+
+// prepareTmp mounts a non-idmapped overlay over src (/tmp) when it is on the same mount as imageRoot and does not
+// contain dataDir or s.dir; otherwise it creates a fresh empty 01777 directory owned by root inside.
+func (s *sandboxRoot) prepareTmp(src, dst, imageRoot, dataDir string) error {
+	if overlapsTmpLower(src, dataDir, s.dir) {
+		return freshTmp(dst)
+	}
+	same, err := sameMount(src, imageRoot)
+	if err != nil {
+		return err
+	}
+	if !same {
+		return freshTmp(dst)
+	}
+	return s.overlayTmp(src, dst)
+}
+
+// freshTmp makes a new, empty 01777 /tmp on the container's disk, owned by root inside.
+func freshTmp(dst string) error {
+	if err := os.Mkdir(dst, 0o755); err != nil {
+		return err
+	}
+	if err := os.Lchown(dst, rootUsersTenantUID, rootUsersTenantUID); err != nil {
+		return err
+	}
+	return os.Chmod(dst, 0o777|fs.ModeSticky)
+}
+
+// overlayTmp mounts a per-VM overlay at dst (/tmp) over a read-only, nosuid, nodev, non-idmapped clone of src.
+// Environment build steps run as uid 1000, which maps directly to root inside without idmapping, so files the build
+// placed in /tmp read as root and can be modified or removed in the VM's upper layer. Real uid 0 files remain
+// unmapped (65534) so root-only files stay unreadable. The upper directory is owned by rootUsersTenantUID with mode
+// 01777 so root inside owns /tmp and can clean up files created by unprivileged worker uids.
+func (s *sandboxRoot) overlayTmp(src, dst string) error {
+	lower := filepath.Join(s.dir, "lower", "tmp")
+	upper := filepath.Join(s.dir, "upper", "tmp")
+	work := filepath.Join(s.dir, "work", "tmp")
+	for _, d := range []string{lower, upper, work, dst} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			return err
+		}
+	}
+	if err := readOnlyClone(src, lower); err != nil {
+		return err
+	}
+	s.lowers = append(s.lowers, lower)
+	if err := os.Lchown(upper, rootUsersTenantUID, rootUsersTenantUID); err != nil {
+		return err
+	}
+	if err := os.Chmod(upper, 0o777|fs.ModeSticky); err != nil {
+		return err
+	}
+	opts := "lowerdir=" + lower + ",upperdir=" + upper + ",workdir=" + work
+	if err := unix.Mount("overlay", dst, "overlay", unix.MS_NOSUID|unix.MS_NODEV, opts); err != nil {
+		return fmt.Errorf("overlay %s: %w", src, err)
+	}
+	return nil
+}
+
 // shouldBindContainerFileMount reports whether a container file mount at mp should be bound read-only into the
 // sandbox root. Only file mounts inside allowlisted image directories (such as /etc/resolv.conf, /etc/hosts,
 // /etc/hostname) qualify: never /run (the platform runtime's tmpfs), /tmp, pseudo filesystems, the daemon's data
@@ -441,8 +536,8 @@ func shouldBindContainerFileMount(mp, dataDir string) bool {
 }
 
 // bindContainerMounts binds the platform's file mounts (/etc/resolv.conf, /etc/hosts, /etc/hostname) over the
-// overlays, read-only. The pseudo filesystems are already there, /tmp and /run are new, and the data directory is
-// masked.
+// overlays, read-only. The pseudo filesystems are already there, /run is a new tmpfs, /tmp is overlaid (or new),
+// and the data directory is masked.
 func (s *sandboxRoot) bindContainerMounts(imageRoot, dataDir string) error {
 	if imageRoot != "/" {
 		return nil // tests: a directory, not the container's root

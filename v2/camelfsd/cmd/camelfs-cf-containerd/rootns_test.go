@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -125,6 +126,8 @@ func TestShouldBindContainerFileMount(t *testing.T) {
 		"/lost+found/x",
 		"/cloudchamber/config.json",
 		"/.dockerenv",
+		"/camelfs",
+		"/camelfs/vm1/state/secret",
 		"/var/lib/camelfs",
 		"/var/lib/camelfs/vm1/state/secret",
 	} {
@@ -152,6 +155,46 @@ func TestRootUsersEnv(t *testing.T) {
 		if !strings.Contains(":"+m["PATH"]+":", ":"+d+":") {
 			t.Errorf("PATH %q missing %s", m["PATH"], d)
 		}
+	}
+}
+
+func TestOverlapsTmpLower(t *testing.T) {
+	for _, tc := range []struct {
+		src, dataDir, sbxDir string
+		want                 bool
+	}{
+		{"/tmp", "/camelfs", "/camelfs/vm1/sbx", false},
+		{"/tmp", "/tmp/camelfs", "/tmp/camelfs/vm1/sbx", true},
+		{"/tmp", "/tmp", "/tmp/vm1/sbx", true},
+		{"/tmp", "/tmp/camelfs/", "/tmp/camelfs/vm1/sbx", true},
+		{"/tmp/", "/tmp//camelfs", "/camelfs/vm1/sbx", true},
+		{"/tmp", "/camelfs", "/tmp/vm1/sbx", true},
+		{"/tmp", "/tmp2/camelfs", "/tmp2/camelfs/vm1/sbx", false},
+		{"/tmp", "", "", false},
+	} {
+		if got := overlapsTmpLower(tc.src, tc.dataDir, tc.sbxDir); got != tc.want {
+			t.Errorf("overlapsTmpLower(%q, %q, %q) = %v, want %v", tc.src, tc.dataDir, tc.sbxDir, got, tc.want)
+		}
+	}
+}
+
+func TestSameMount(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	same, err := sameMount(sub, dir)
+	if err != nil {
+		t.Fatalf("sameMount(%q, %q): %v", sub, dir, err)
+	}
+	if !same {
+		t.Errorf("sameMount(%q, %q) = false, want true", sub, dir)
+	}
+	if sameProc, err := sameMount("/proc", "/"); err != nil {
+		t.Fatalf("sameMount(/proc, /): %v", err)
+	} else if sameProc {
+		t.Errorf("sameMount(/proc, /) = true, want false")
 	}
 }
 
@@ -538,5 +581,343 @@ func TestRootUsersLayout(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(filepath.Join(logs, "a.log")); err != nil || string(raw) != "log\n" {
 		t.Errorf("/logs write did not reach the layout directory: %q %v", raw, err)
+	}
+}
+
+// rootDataDirOutsideTmp creates a 0711 data directory at "/" (like production's /camelfs), outside /tmp and
+// outside sandboxOverlayDirs, so /tmp is overlaid rather than hitting the overlap fallback.
+func rootDataDirOutsideTmp(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/", "camelfs-rootns-test-")
+	if err != nil {
+		if os.Getenv("CAMELFS_REQUIRE_ROOT_USERS") == "1" {
+			t.Fatalf("mkdirtemp /: %v", err)
+		}
+		t.Skipf("cannot create dataDir outside /tmp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// When dataDir is outside /tmp and /tmp is on the root mount, a root-users VM overlays /tmp over a non-idmapped
+// read-only clone of the image's /tmp:
+//   - files an environment build placed in /tmp (uid 1000) are visible, readable, modifiable and deletable by
+//     tenant root without mutating the container's /tmp;
+//   - real-root (uid 0) 0700 files and directories in /tmp remain unmapped (65534) and unreadable even to tenant root;
+//   - /tmp's upper layer is 01777 owned by tenant root so sticky-bit enforcement works between worker uids and
+//     tenant root can clean up files created by unprivileged worker uids.
+func TestRootUsersTmpOverlay(t *testing.T) {
+	requireRootFuse(t)
+	same, err := sameMount("/tmp", "/")
+	if err != nil {
+		t.Fatalf("sameMount(/tmp, /): %v", err)
+	}
+	if !same {
+		if os.Getenv("CAMELFS_REQUIRE_ROOT_USERS") == "1" {
+			t.Fatal("/tmp is not on the same mount as /")
+		}
+		t.Skip("/tmp is on a separate mount from /")
+	}
+
+	pid := os.Getpid()
+	envFile := filepath.Join("/tmp", fmt.Sprintf("camelfs-env-%d.py", pid))
+	envPriv := filepath.Join("/tmp", fmt.Sprintf("camelfs-env-priv-%d", pid))
+	rootSecret := filepath.Join("/tmp", fmt.Sprintf("camelfs-root-secret-%d", pid))
+	rootDir := filepath.Join("/tmp", fmt.Sprintf("camelfs-root-dir-%d", pid))
+	rootInner := filepath.Join(rootDir, "inner")
+	for _, p := range []string{envFile, envPriv, rootSecret, rootDir} {
+		t.Cleanup(func() { _ = os.RemoveAll(p) })
+	}
+
+	const envBody = "print('from-env-build')\n"
+	if err := os.WriteFile(envFile, []byte(envBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(envFile, rootUsersTenantUID, rootUsersTenantUID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(envPriv, []byte("env-private\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(envPriv, rootUsersTenantUID, rootUsersTenantUID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootSecret, []byte("real-root-only-secret\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootInner, []byte("inside-root-dir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := rootDataDirOutsideTmp(t)
+	d := dedicatedDaemon(dataDir)
+	sess := mountRootUsers(t, d, "vm_root_users_tmp", []any{})
+
+	// /tmp is an overlay owned by tenant root with sticky 01777 and nosuid,nodev.
+	if got := mustRun(t, sess, "stat -c '%U:%G %a' /tmp"); got != "root:root 1777" {
+		t.Errorf("/tmp stat: %q, want root:root 1777", got)
+	}
+	if got := mustRun(t, sess, "findmnt -no FSTYPE,OPTIONS --target /tmp"); !strings.HasPrefix(got, "overlay ") || !strings.Contains(got, "nosuid") || !strings.Contains(got, "nodev") {
+		t.Errorf("/tmp mount: %q, want overlay with nosuid,nodev", got)
+	}
+
+	// Env-build files are visible, owned by tenant root, readable, copy-up writable, and deletable.
+	if got := mustRun(t, sess, "stat -c '%u:%g' "+envFile+" && cat "+envFile+" && cat "+envPriv); got != "0:0\nprint('from-env-build')\nenv-private" {
+		t.Errorf("env /tmp files: %q", got)
+	}
+	if got := mustRun(t, sess, "echo '# edited' >> "+envFile+" && tail -1 "+envFile); got != "# edited" {
+		t.Errorf("modify env /tmp file: %q", got)
+	}
+	if raw, err := os.ReadFile(envFile); err != nil || string(raw) != envBody {
+		t.Errorf("modify reached container /tmp: %q %v", raw, err)
+	}
+	mustRun(t, sess, "rm "+envFile+" && test ! -e "+envFile)
+	if raw, err := os.ReadFile(envFile); err != nil || string(raw) != envBody {
+		t.Errorf("delete reached container /tmp: %q %v", raw, err)
+	}
+
+	// Real-root 0700 file and dir stay unmapped (65534) and unreadable even to tenant root.
+	if got := mustRun(t, sess, "stat -c '%u:%g' "+rootSecret); got != "65534:65534" {
+		t.Errorf("real-root file owner inside: %q, want 65534:65534", got)
+	}
+	for _, cmd := range []string{
+		"cat " + rootSecret,
+		"chmod 644 " + rootSecret,
+		"ls " + rootDir,
+		"cat " + rootInner,
+		"(mv " + rootSecret + " " + rootSecret + ".moved 2>/dev/null || true) && cat " + rootSecret + ".moved",
+	} {
+		if res := shellRun(t, sess, cmd+" 2>/dev/null", 30); res.ExitCode == 0 || strings.Contains(res.Stdout, "real-root-only-secret") || strings.Contains(res.Stdout, "inside-root-dir") {
+			t.Errorf("%q unexpectedly exposed real-root /tmp content: exit=%d stdout=%q", cmd, res.ExitCode, res.Stdout)
+		}
+	}
+	if raw, err := os.ReadFile(rootSecret); err != nil || string(raw) != "real-root-only-secret\n" {
+		t.Errorf("container /tmp root secret altered: %q %v", raw, err)
+	}
+
+	// Sticky /tmp: another unprivileged user cannot delete worker1's file, but tenant root can clean it up.
+	mustRun(t, sess, "useradd -u 10001 w1 && useradd -u 10002 w2")
+	mustRun(t, sess, "su w1 -c 'echo worker-data > /tmp/w1-file && chmod 600 /tmp/w1-file && mkdir -m 700 /tmp/w1-dir && echo nested > /tmp/w1-dir/f'")
+	if res := shellRun(t, sess, "su w2 -c 'rm /tmp/w1-file' 2>/dev/null", 30); res.ExitCode == 0 {
+		t.Error("w2 deleted w1's file in sticky /tmp")
+	}
+	if got := mustRun(t, sess, "cat /tmp/w1-file && rm -rf /tmp/w1-file /tmp/w1-dir && test ! -e /tmp/w1-file && test ! -e /tmp/w1-dir && echo cleaned"); got != "worker-data\ncleaned" {
+		t.Errorf("tenant root sticky /tmp cleanup: %q", got)
+	}
+	if _, err := os.Lstat("/tmp/w1-file"); err == nil {
+		t.Error("VM write to /tmp reached container /tmp")
+	}
+}
+
+// When dataDir lives inside /tmp (for example unit tests using t.TempDir or legacy --data-dir /tmp/camelfs),
+// prepareTmp falls back to a fresh empty 01777 /tmp rather than failing overlayfs with upperdir-overlaps-lowerdir.
+func TestRootUsersTmpOverlapFallback(t *testing.T) {
+	requireRootFuse(t)
+	probe := filepath.Join("/tmp", fmt.Sprintf("camelfs-fallback-probe-%d", os.Getpid()))
+	if err := os.WriteFile(probe, []byte("probe\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(probe, rootUsersTenantUID, rootUsersTenantUID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(probe) })
+
+	d := dedicatedDaemon(tenantReachableRoot(t))
+	sess := mountRootUsers(t, d, "vm_root_users_tmp_fb", []any{})
+	if got := mustRun(t, sess, "stat -c '%U:%G %a' /tmp"); got != "root:root 1777" {
+		t.Errorf("fallback /tmp stat: %q, want root:root 1777", got)
+	}
+	if res := shellRun(t, sess, "test -e "+probe, 30); res.ExitCode == 0 {
+		t.Errorf("fallback /tmp unexpectedly showed container /tmp file %s", probe)
+	}
+}
+
+// TestPrepareTmpOverlayKernel exercises prepareTmp / overlayTmp / readOnlyClone / freshTmp directly against a real
+// Linux user namespace (rootUsersIDMaps) without requiring idmapped mounts on the host's "/", so it runs live as root
+// even on hosts whose "/" is overlayfs (e.g. Fly.io sprites where /tmp is ext4).
+func TestPrepareTmpOverlayKernel(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root (open_tree, mount_setattr, overlayfs, userns)")
+	}
+	root := tenantReachableRoot(t)
+	imgRoot := filepath.Join(root, "img")
+	imgTmp := filepath.Join(imgRoot, "tmp")
+	if err := os.MkdirAll(imgTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(imgTmp, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+
+	const envBody = "print('from-env-build')\n"
+	envFile := filepath.Join(imgTmp, "env.py")
+	envPriv := filepath.Join(imgTmp, "env-priv")
+	rootSecret := filepath.Join(imgTmp, "root-secret")
+	rootDir := filepath.Join(imgTmp, "root-dir")
+	rootInner := filepath.Join(rootDir, "inner")
+	if err := os.WriteFile(envFile, []byte(envBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(envFile, rootUsersTenantUID, rootUsersTenantUID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(envPriv, []byte("env-private\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(envPriv, rootUsersTenantUID, rootUsersTenantUID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootSecret, []byte("real-root-only-secret\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootInner, []byte("inside-root-dir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	newBox := func(name string) (*sandboxRoot, string) {
+		t.Helper()
+		baseDir := filepath.Join(root, name)
+		s := &sandboxRoot{dir: filepath.Join(baseDir, "sbx")}
+		s.root = filepath.Join(s.dir, "root")
+		for _, d := range []string{baseDir, s.dir} {
+			if err := os.MkdirAll(d, 0o711); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(d, 0o711); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, d := range []string{filepath.Join(s.dir, "lower"), filepath.Join(s.dir, "upper"), filepath.Join(s.dir, "work")} {
+			if err := os.Mkdir(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Mkdir(s.root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mount(s.root, s.root, "", unix.MS_BIND, ""); err != nil {
+			t.Fatalf("bind s.root: %v", err)
+		}
+		if err := unix.Mount("", s.root, "", unix.MS_PRIVATE, ""); err != nil {
+			_ = unix.Unmount(s.root, unix.MNT_DETACH)
+			t.Fatalf("private s.root: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := s.Close(); err != nil {
+				t.Errorf("sandboxRoot.Close(%s): %v", name, err)
+			}
+		})
+		return s, filepath.Join(s.root, "tmp")
+	}
+
+	runInUserNS := func(script string) (string, error) {
+		cmd := exec.Command("/bin/bash", "-c", script)
+		cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Cloneflags:                 syscall.CLONE_NEWUSER,
+			Credential:                 &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{}},
+			UidMappings:                rootUsersIDMaps(),
+			GidMappings:                rootUsersIDMaps(),
+			GidMappingsEnableSetgroups: true,
+		}
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+
+	// 1. Normal case: dataDir outside imgTmp, sameMount(imgTmp, imgRoot) == true -> non-idmapped overlay.
+	dataDir := filepath.Join(root, "camelfs")
+	s, dst := newBox("camelfs/vm1")
+	if err := s.prepareTmp(imgTmp, dst, imgRoot, dataDir); err != nil {
+		if os.Getenv("CAMELFS_REQUIRE_ROOT_USERS") == "1" {
+			t.Fatalf("prepareTmp overlay: %v", err)
+		}
+		t.Skipf("prepareTmp overlay unavailable on this kernel/fs: %v", err)
+	}
+	var stfs unix.Statfs_t
+	if err := unix.Statfs(dst, &stfs); err != nil || stfs.Flags&unix.ST_NOSUID == 0 || stfs.Flags&unix.ST_NODEV == 0 {
+		t.Errorf("overlay /tmp flags %#x (%v): want nosuid,nodev", stfs.Flags, err)
+	}
+
+	// Verify inside userns as tenant root (uid 0 -> kernel 1000).
+	out, err := runInUserNS(fmt.Sprintf(`set -eu
+T=%q
+test "$(stat -c '%%u:%%g %%a' "$T")" = "0:0 1777"
+test "$(stat -c '%%u:%%g' "$T/env.py")" = "0:0"
+grep -qx "print('from-env-build')" "$T/env.py"
+grep -qx "env-private" "$T/env-priv"
+echo "# edited" >> "$T/env.py"
+tail -1 "$T/env.py" | grep -qx "# edited"
+rm "$T/env.py"
+test ! -e "$T/env.py"
+test "$(stat -c '%%u:%%g' "$T/root-secret")" = "65534:65534"
+if cat "$T/root-secret" 2>/dev/null; then echo "FAIL: read root-secret"; exit 1; fi
+if chmod 644 "$T/root-secret" 2>/dev/null; then echo "FAIL: chmod root-secret"; exit 1; fi
+if ls "$T/root-dir" 2>/dev/null; then echo "FAIL: ls root-dir"; exit 1; fi
+if cat "$T/root-dir/inner" 2>/dev/null; then echo "FAIL: read root-dir/inner"; exit 1; fi
+if (mv "$T/root-secret" "$T/root-secret.moved" 2>/dev/null && cat "$T/root-secret.moved" 2>/dev/null); then echo "FAIL: mv+read root-secret"; exit 1; fi
+python3 - "$T" <<'PY'
+import os, subprocess, sys
+t = sys.argv[1]
+f = os.path.join(t, "w1-file")
+d = os.path.join(t, "w1-dir")
+subprocess.run(["sh", "-c", f"echo worker-data > {f!r} && chmod 600 {f!r} && mkdir -m 700 {d!r} && echo nested > {d!r}/f"], user=10001, group=10001, check=True)
+r = subprocess.run(["rm", f], user=10002, group=10002, capture_output=True)
+assert r.returncode != 0, "worker2 deleted worker1 file in sticky /tmp"
+PY
+grep -qx "worker-data" "$T/w1-file"
+rm -rf "$T/w1-file" "$T/w1-dir"
+test ! -e "$T/w1-file" && test ! -e "$T/w1-dir"
+echo OK
+`, dst))
+	if err != nil || out != "OK" {
+		t.Fatalf("userns /tmp overlay checks failed: err=%v out=%q", err, out)
+	}
+	// Image /tmp must be untouched by VM writes, edits and deletes.
+	if raw, err := os.ReadFile(envFile); err != nil || string(raw) != envBody {
+		t.Errorf("image env.py mutated: %q %v", raw, err)
+	}
+	if raw, err := os.ReadFile(rootSecret); err != nil || string(raw) != "real-root-only-secret\n" {
+		t.Errorf("image root-secret mutated: %q %v", raw, err)
+	}
+	if _, err := os.Lstat(filepath.Join(imgTmp, "w1-file")); err == nil {
+		t.Error("VM write leaked into image /tmp")
+	}
+
+	// 2. Overlap fallback: dataDir inside imgTmp -> fresh empty 01777 dir, env.py not visible.
+	sOverlap, dstOverlap := newBox("overlap/vm1")
+	if err := sOverlap.prepareTmp(imgTmp, dstOverlap, imgRoot, filepath.Join(imgTmp, "camelfs")); err != nil {
+		t.Fatalf("prepareTmp overlap fallback: %v", err)
+	}
+	if out, err := runInUserNS(fmt.Sprintf(`set -eu; T=%q; test "$(stat -c '%%u:%%g %%a' "$T")" = "0:0 1777"; test ! -e "$T/env.py"; echo OK`, dstOverlap)); err != nil || out != "OK" {
+		t.Fatalf("overlap fallback check failed: err=%v out=%q", err, out)
+	}
+
+	// 3. Separate-mount fallback: tmpfs mounted on imgTmp -> sameMount is false -> fresh empty 01777 dir.
+	if err := unix.Mount("tmpfs", imgTmp, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=1777,size=1m"); err != nil {
+		t.Fatalf("mount tmpfs on imgTmp: %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Unmount(imgTmp, unix.MNT_DETACH) })
+	sepFile := filepath.Join(imgTmp, "platform-file")
+	if err := os.WriteFile(sepFile, []byte("from-platform-mount\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(sepFile, rootUsersTenantUID, rootUsersTenantUID); err != nil {
+		t.Fatal(err)
+	}
+	sSep, dstSep := newBox("sepmnt/vm1")
+	if err := sSep.prepareTmp(imgTmp, dstSep, imgRoot, dataDir); err != nil {
+		t.Fatalf("prepareTmp separate-mount fallback: %v", err)
+	}
+	if out, err := runInUserNS(fmt.Sprintf(`set -eu; T=%q; test "$(stat -c '%%u:%%g %%a' "$T")" = "0:0 1777"; test ! -e "$T/platform-file"; echo OK`, dstSep)); err != nil || out != "OK" {
+		t.Fatalf("separate-mount fallback check failed: err=%v out=%q", err, out)
 	}
 }

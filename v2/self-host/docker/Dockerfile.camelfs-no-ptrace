@@ -2,4 +2,4 @@
 # container whose PID 1 is non-dumpable, which camelfs-cf-containerd makes itself. A dumpable
 # shell as PID 1 keeps `docker exec` working there. Not for production.
 FROM camelfs:selfhost
-ENTRYPOINT ["/bin/bash", "-c", "/usr/local/bin/camelfs-cf-containerd --listen :8080 --data-dir /tmp/camelfs --container-process-scope & wait"]
+ENTRYPOINT ["/bin/bash", "-c", "/usr/local/bin/camelfs-cf-containerd --listen :8080 --data-dir /camelfs --container-process-scope & wait"]

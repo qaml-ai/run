@@ -31,6 +31,8 @@ func TestValidateLayout(t *testing.T) {
 		"unclean":       {Paths: map[string]layoutPath{"/app/../etc": {Source: "tmp"}}},
 		"usr":           {Paths: map[string]layoutPath{"/usr/local/app": {Source: "tmp"}}},
 		"etc":           {Paths: map[string]layoutPath{"/etc": {Source: "env"}}},
+		"camelfs":       {Paths: map[string]layoutPath{"/camelfs": {Source: "tmp"}}},
+		"camelfs sub":   {Paths: map[string]layoutPath{"/camelfs/vm1": {Source: "tmp"}}},
 		"proc":          {Paths: map[string]layoutPath{"/proc/x": {Source: "env"}}},
 		"workspace":     {Paths: map[string]layoutPath{"/workspace/app": {Source: "tmp"}}},
 		"above session": {Paths: map[string]layoutPath{"/mnt": {Source: "tmp"}}},

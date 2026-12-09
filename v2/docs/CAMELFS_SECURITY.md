@@ -216,9 +216,18 @@ supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon 
   and whose upper layer is `<vm>/sbx/upper/<dir>` on the container's disk. The image's files never change: writes to
   `/etc/passwd`, `/usr/local/bin` or `/etc/ld.so.preload` land in the VM's own layer, which the daemon never executes or
   reads as configuration. (One overlay over all of `/` is impossible: the upper layer would be inside the lower one.)
-  `/proc`, `/sys` and `/dev` are recursive binds of the container's. `/tmp` is new. `/run` is a **new tmpfs** owned by
+  `/proc`, `/sys` and `/dev` are recursive binds of the container's. `/tmp` is an overlay over a read-only, nosuid,
+  nodev, **non-idmapped** clone of the image's `/tmp` (only when `/tmp` is on the root filesystem's own mount and does
+  not hold the daemon's data directory or sandbox layers; otherwise it falls back to a new, empty `01777` directory).
+  The daemon's `--data-dir` lives at `/camelfs` (outside `/tmp`, and blocked from `sandbox.layout`), so it never
+  overlaps `/tmp`. Because environment build steps run as uid 1000 — which maps directly to root inside without
+  idmapping — files the build placed in `/tmp` read as `root:root` and can be modified (copy-up) or deleted (whiteout)
+  in the VM's `01777` upper layer (owned by uid 1000, so tenant root owns `/tmp` and can clean up files created by
+  worker uids `10000+`), while any real uid 0 file in `/tmp` stays unmapped (`65534:65534`) and root-only files remain
+  unreadable even to tenant root. `/run` is a **new tmpfs** owned by
   root inside, with `/run/lock`: never the container's `/run`, which is the platform's tmpfs with the container
-  runtime's state (see C1 below). Everything else at the top level (`lost+found`, anything added later) is left out.
+  runtime's state (see C1 below). Everything else at the top level (`lost+found`, `/camelfs` outside its masked tmpfs,
+  anything added later) is left out.
   The platform's file mounts inside allowlisted image directories (`/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname`)
   are bound read-only (file mounts under `/run` or any non-allowlisted top-level path are never carried over); a failed
   read-only remount fails the mount. The daemon's data directory is masked by an empty root-owned tmpfs that holds only
@@ -317,7 +326,10 @@ DOs, or never have enabled `CAMELFS_ROOT_USERS`. From #1729 on, an unknown `xx;`
 environment, root and data directory refused, sysrq, uevent_helper, `mknod`, unmounting or rebinding to uncover the
 masked paths, the process scope covering uid 10001, a locked read-only workspace, only allowlisted top-level
 directories and a fresh `/run` (root-only canaries in the container's `/run` and the data directory unreadable;
-`config.json` absent), nosuid/nodev on the workspace, the refusal in a shared daemon, a leftover process surviving
+`config.json` absent), `/tmp` non-idmapped overlay (env-build uid-1000 files visible, readable, copy-up writable and
+deletable without mutating container `/tmp`; real-root `0700` files/dirs unmapped and unreadable; sticky `/tmp`
+cleanup of worker-uid files; overlap fallback when `dataDir` is under `/tmp`), nosuid/nodev on the workspace, the
+refusal in a shared daemon, a leftover process surviving
 a shell restart, the checkpoint round trip, Postgres
 from apt started as `postgres` and queried (`CAMELFS_ROOT_USERS_POSTGRES=1`), and an overhead benchmark
 (`CAMELFS_ROOT_USERS_BENCH=1`). All ran in a real Cloudflare container on 2026-12-08.

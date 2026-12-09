@@ -37,7 +37,7 @@ export const MAX_LAYOUT_DEPTH = 4;
 
 /** Kept equal to camelfsd layout.go layoutProtected. */
 export const LAYOUT_PROTECTED: readonly string[] = [
-  "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/root", "/run", "/sbin",
+  "/bin", "/boot", "/camelfs", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/root", "/run", "/sbin",
   "/sys", "/tmp", "/usr", "/var", "/workspace", "/mnt/session", "/mnt/memory", "/opt/camelrun", "/nix", "/snap",
   "/lost+found",
 ];
