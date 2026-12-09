@@ -780,7 +780,7 @@ open workflow runs; deleting the session deletes its workflow roster definitions
 **Intentional differences from Anthropic Managed Agents dynamic workflows:**
 
 - **Per-child branch isolation by default:** Unlike CMA (where all workflow threads share one sandbox filesystem),
-  camelRun defaults each child sharing a repo to its own branch (`refs/heads/sw-<hash>`) to prevent `409 ref_leased` and
+  camelRun defaults each child sharing a repo to its own branch (`refs/heads/sub/<slug>`) to prevent `409 ref_leased` and
   file write races across parallel workers. Children return `{ branch, filesChanged }` so the workflow can inspect or
   merge outputs.
 - **Higher native limits chosen for Cloudflare Workers/DO capacity:** up to **16** open workflow runs per agent (vs

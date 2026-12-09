@@ -334,7 +334,7 @@ Every limit is chosen for Cloudflare Workers / Durable Objects memory, SQLite ro
 | Declared `phases` per workflow | Up to 64 (`name` <= 128 chars, `description` <= 512 chars) | Keeps workflow metadata and event payloads small. |
 | Retained roster child threads (`WF_ROSTER_KEEP_CHILDREN_CAP`) | 25 per workflow | Allows post-hoc thread inspection (`GET /v1/sessions/:id/threads`) without leaking unbounded child DOs on large fan-outs. Non-roster ephemeral workers are deleted automatically unless `keepAgent: true`. |
 | Workflow budget pause & runaway stop | Pause (`status: "idle"`) at `1× budgetUsd` on background runs; hard stop at `2× budgetUsd` | Matches camelRun's spend-limit rule: never reserve up front or fail normal work early; pause launching new children at `1×`, hard-abort clear runaway spend at `2×`. |
-| Per-child branch isolation | Default `branch: "new"` (`refs/heads/sw-<hash>`) when sharing a repo | Prevents `409 ref_leased` and workspace races across parallel children (intentional difference from CMA, where all threads share one sandbox filesystem). |
+| Per-child branch isolation | Default `branch: "new"` (`refs/heads/sub/<slug>`) when sharing a repo | Prevents `409 ref_leased` and workspace races across parallel children via shared `provisionChildWorkspace` (intentional difference from CMA, where all threads share one sandbox filesystem). |
 
 ### Decision inbox
 

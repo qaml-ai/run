@@ -17,6 +17,7 @@ import { getAgentStub } from "../agent/shared.ts";
 import { startAgentDeletion } from "../agent-deletion.ts";
 import { releasePreacquiredSlot } from "../agent-run-start.ts";
 import { CamelFsClient } from "../camelfs.ts";
+import { provisionChildWorkspace } from "../lib/child-branch.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultKeys } from "../crypto.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { DeadlineError, logEvent, sleep, withTimeout } from "../lib/reliable.ts";
@@ -140,12 +141,6 @@ export interface ExecuteSwarmChildParams {
 const RECURSIVE_SUITES = new Set<string>(["delegate", "swarm"]);
 const RECURSIVE_TOOL_NAMES = new Set(["delegate", "spawn_agent", "send_message", "wait_agent", "map_agents", "run_agents", "get_swarm_result"]);
 
-function normalizeBranchRef(branch: string): string {
-  const trimmed = branch.trim();
-  if (trimmed.startsWith("refs/")) return trimmed;
-  return `refs/heads/${trimmed.replace(/^\/+/, "")}`;
-}
-
 function resolveChildEffectiveSpendLimit(
   itemLimit: number | undefined,
   budget: SwarmBudgetController | undefined,
@@ -165,37 +160,6 @@ function resolveChildEffectiveSpendLimit(
     return budget.limitUsd > 0 ? budget.limitUsd * SWARM_RUNAWAY_SPEND_FACTOR : undefined;
   }
   return itemLimit !== undefined && Number.isFinite(itemLimit) && itemLimit >= 0 ? itemLimit : undefined;
-}
-
-/**
- * Ensures an isolated branch ref exists on `lineage` pointing at `sourceBranch`'s current head commit.
- * If the lineage has no refs yet or camelFS is unavailable in a pure-LLM test fixture, returns `newBranch`
- * gracefully without failing the launch.
- */
-async function createChildBranchOnLineage(
-  env: Env,
-  tenantId: string,
-  lineage: string,
-  sourceBranch: string,
-  newBranch: string,
-): Promise<void> {
-  try {
-    const cfs = new CamelFsClient(env, tenantId);
-    const { refs } = await cfs.listRefs(lineage);
-    const already = refs.find((r) => r.name === newBranch);
-    if (already) return;
-    const source = refs.find((r) => r.name === sourceBranch) ?? refs[0];
-    if (!source?.commit) return;
-    await cfs.updateRef(lineage, { ref: newBranch, commit: source.commit });
-  } catch (err) {
-    // Log and continue: if the lineage has not been materialized or camelFS is unconfigured,
-    // pure-LLM workers should not fail; bash/file calls will surface any real camelFS error.
-    logEvent(
-      "swarm_branch_create_skipped",
-      { tenantId, lineage, sourceBranch, newBranch, error: err },
-      { level: "warn" },
-    );
-  }
 }
 
 async function resolveOrCreateWorkerAgent(
@@ -339,6 +303,8 @@ async function resolveOrCreateWorkerAgent(
 
   if (sourceRepoId && sourceLineage) {
     if (wantsFork) {
+      // Tag forked repo with `forAgent` so `cleanupEphemeralAgent` -> `deleteAgentOwnedRepos`
+      // deletes it automatically unless `keepAgent: true`.
       const cfs = new CamelFsClient(env, tenantId);
       const forked = await cfs.forkLineage(sourceLineage, { sourceRef: sourceBranch });
       const repoRec = await tenantStub.createRepo({
@@ -351,15 +317,28 @@ async function resolveOrCreateWorkerAgent(
       childRepoId = repoRec.repoId;
       childLineage = repoRec.lineage;
       childBranch = repoRec.defaultRef;
-    } else if (requestedBranch !== "inherit") {
+    } else {
       const shortTag = (await sha256Hex(`${workerKey}:${agentId}`)).slice(0, 12);
-      childBranch =
-        requestedBranch && requestedBranch !== "new"
-          ? normalizeBranchRef(requestedBranch)
-          : `refs/heads/sw-${shortTag}`;
-      if (childBranch !== sourceBranch) {
-        await createChildBranchOnLineage(env, tenantId, sourceLineage, sourceBranch, childBranch);
-      }
+      const provisioned = await provisionChildWorkspace({
+        env,
+        tenantId,
+        tenantStub,
+        parent: {
+          agentId: parentCfg?.id,
+          repoId: sourceRepoId,
+          lineage: sourceLineage,
+          branch: sourceBranch,
+          workspace: mergedWorkspace ?? undefined,
+          defaultBranch: "new",
+        },
+        childKey: workerKey,
+        handleId: shortTag,
+        forkRepo: false,
+        branch: requestedBranch === "inherit" ? "shared" : requestedBranch,
+      });
+      childRepoId = provisioned.repoId;
+      childLineage = provisioned.lineage ?? sourceLineage;
+      childBranch = provisioned.branch;
     }
   }
 

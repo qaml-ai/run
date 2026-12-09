@@ -3,9 +3,10 @@ title: Native workflow fan-out engine and Claude Managed Agents dynamic workflow
 ---
 
 - Added parallel multi-agent fan-out directly in camelRun v2 workflows (`wf.run`, `wf.map`, `wf.phase`, and bounded
-  `wf.parallel`), backed by deterministic step idempotency keys, per-child branch isolation by default (`refs/heads/sw-*`),
-  minimal default worker configuration (`builtins: []`, no inherited parent builtins or instructions), automatic 1x child
-  retry on failure, busy-agent concurrency backoff, and automatic ephemeral worker and forked-repo cleanup.
+  `wf.parallel`), backed by deterministic step idempotency keys, per-child branch isolation by default (`refs/heads/sub/*`
+  via `lib/child-branch.ts`), minimal default worker configuration (`builtins: []`, no inherited parent builtins or
+  instructions), automatic 1x child retry on failure, busy-agent concurrency backoff, and automatic ephemeral worker and
+  forked-repo cleanup.
 - Added workflow metadata (`name`, `description`, `phases`), lifecycle events (`workflow_created`, `workflow_status_running`,
   `workflow_status_idle`, `workflow_phase_started`, `workflow_phase_ended`, `workflow_child_started`, `workflow_child_ended`,
   `workflow_error`, `workflow_status_ended`), budget pause/resume (`status: "idle"`), background `run_workflow` (`wait: false`)

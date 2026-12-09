@@ -63,10 +63,11 @@ child runs instead of starting duplicate runs or re-forking repositories.
 - **Automatic cleanup:** Ephemeral workers created by `wf.run` (and any forked repos they own) are deleted automatically
   right after their step result is written to `step_cache`. Pass `{ keepAgent: true }` to keep a worker and inspect its
   history or branch afterward.
-- **Per-child branch isolation:** When a worker shares a repository (`repoId`), `wf.run` creates a dedicated branch
-  (`refs/heads/sw-<hash>`) by default (`branch: "new"`) so parallel children using `bash` or file writes never hit
-  `409 ref_leased`. Pass `branch: "inherit"` to share the parent branch or `fork: true` / `forkRepo: true` for a full
-  forked repository. Pure-LLM workers without a repo create zero lineages and boot zero VMs.
+- **Per-child branch isolation:** When a worker shares a repository (`repoId`), `wf.run` uses the shared
+  `provisionChildWorkspace` helper to create a dedicated branch (`refs/heads/sub/<slug>`) by default (`branch: "new"`)
+  so parallel children using `bash` or file writes never hit `409 ref_leased`. Pass `branch: "inherit"` (or
+  `"shared"`) to share the parent branch or `fork: true` / `forkRepo: true` for a full forked repository. Pure-LLM
+  workers without a repo create zero lineages and boot zero VMs.
 - **Busy-agent backpressure:** If the tenant hits its busy-agents concurrency limit, `wf.run` waits and retries slot
   acquisition with jittered backoff instead of failing the workflow with `429`.
 
