@@ -43,8 +43,8 @@ Set these on the v2 Worker unless noted. All numeric values are strings in Wrang
 | `TURNSTILE_SITE_KEY` | unset | Public widget key |
 | `TURNSTILE_SECRET` | unset | Secret for server-side Siteverify |
 | `AUTH_RATE_LIMIT_ENABLED` | `true` | Set `false` to disable authentication rate counters |
-| `SIGNUP_IP_LIMIT` | `3` | Verified-challenge attempts per IP in a rolling hour; IPv6 addresses share a /64 |
-| `SIGNUP_ASN_LIMIT` | `200` | Verified-challenge attempts per ASN in a rolling hour; absent ASN omits this dimension |
+| `SIGNUP_IP_LIMIT` | `3` | Verified-challenge attempts per IP in a rolling hour; IPv6 addresses share a /64; production sets `25` |
+| `SIGNUP_ASN_LIMIT` | `200` | Verified-challenge attempts per ASN in a rolling hour; absent ASN omits this dimension; production sets `2000` |
 | `SIGNIN_IP_LIMIT` | `30` | Password sign-in attempts per IP per window |
 | `SIGNIN_ACCOUNT_LIMIT` | `10` | Failed password attempts per normalized account per window, after Turnstile; correct passwords are never denied by this bucket |
 | `SIGNIN_WINDOW_SECONDS` | `900` | Rolling password sign-in window |

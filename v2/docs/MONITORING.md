@@ -69,13 +69,13 @@ These are pending. Each warns in the deploy and, after 3 days, in the ops Health
 
 | Worker | Name | State | Make it required when |
 |---|---|---|---|
-| prod | `OPS_ABUSE_ALERT_TENANT_ID` | missing: no abuse, canary or analytics alert reaches anyone | the ops alert tenant exists (below) |
+| prod | `OPS_ABUSE_ALERT_TENANT_ID` | missing: no abuse, canary or analytics alert reaches anyone. The tenant exists (2026-12-09); it has no receiver webhook yet | a receiver webhook is subscribed and the var is set (below) |
 | prod | `CANARY_TENANT_KEY` | missing: the canary does not run | the canary tenant exists (below) |
-| prod | `CF_ANALYTICS_API_TOKEN` | missing: analytics alerts do not run | it is set (below) |
 | prod | `EXA_API_KEY` | missing (account out of credit); search falls through to Brave | the Exa account has credit again |
 | prod | `CONSOLE_SESSION_SECRET` | missing: scan login on this Worker stays off although `SCAN_LOGIN_*` are set | scan login is meant to work |
 
-`GEMINI_API_KEY` was pending although production had it since 2026-12-01, so it is now required.
+`GEMINI_API_KEY` was pending although production had it since 2026-12-01, so it is now required. `CF_ANALYTICS_API_TOKEN`
+was set on 2026-12-09 and is required since.
 
 Production holds these vars as secrets (`deployedAs: "secret"`). They are public or not secret, so a var would do.
 Changing the kind is a production change (delete the secret, then deploy the var), so they stay as they are for now:
@@ -244,6 +244,9 @@ GROUP BY tenant, what ORDER BY n DESC LIMIT 50
 
 ### Set up the ops alert tenant (a human, once)
 
+Production's tenant `camelrun-ops-alerts` was created on 2026-12-09 (step 1). Its tenant id and API key are in AWS
+Secrets Manager `camelrun/v2/production/ops-alerts` (`tenantId`, `apiKey`); use that key for steps 2 and 4.
+
 ```sh
 # 1. A tenant whose only job is to own the alert webhooks.
 curl -fsS -X POST https://run.camelai.com/ops/v2/admin/tenants -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
@@ -279,8 +282,9 @@ receiver, or rely on the webhook path.
 
 ### Analytics alerts
 
-With `CF_ANALYTICS_API_TOKEN` set (Account Analytics: Read; the token in AWS Secrets Manager
-`camel-bots/CF_ANALYTICS_API_TOKEN` has that scope), every tick queries the last 15 minutes of `run_failed` and
+With `CF_ANALYTICS_API_TOKEN` set (an account-owned token with Account Analytics: Read only, named
+"camelrun-v2-prod analytics alerts"; a copy is the `CF_ANALYTICS_API_TOKEN` field of AWS Secrets Manager
+`camelrun/v2/production/worker`), every tick queries the last 15 minutes of `run_failed` and
 `model_stream_error` on platform keys (`blob10 != 'byok'`, the canary tenant excluded), and every critical signal and
 unresolved model cost:
 
@@ -311,8 +315,9 @@ LIMIT 500
 | `stripe_credit_conflict` | An automatic payment's Stripe customer differs from the receiving tenant's saved and attempt customers. Check the tenant and payment receipt in the alert. | 1 |
 | `auth_limiter_fail_open` | a `critical_signal` point: the sign-up/sign-in limiter's storage failed and a request was let through | 1 |
 
-Set it: `aws secretsmanager get-secret-value --region us-west-2 --secret-id camel-bots/CF_ANALYTICS_API_TOKEN
---query SecretString --output text | npx wrangler secret put CF_ANALYTICS_API_TOKEN -c worker/wrangler.production.jsonc`.
+Set it (production has it, and `secrets.required` lists it): `aws secretsmanager get-secret-value --region us-west-2
+--secret-id camelrun/v2/production/worker --query SecretString --output text | jq -r .CF_ANALYTICS_API_TOKEN |
+npx wrangler secret put CF_ANALYTICS_API_TOKEN -c worker/wrangler.production.jsonc`.
 Thresholds live in `ANALYTICS_ALERT_THRESHOLDS` (`worker/src/canary.ts`). The query runs on account `CF_ANALYTICS_ACCOUNT_ID` (default camelRun's, `85bbd288051330fb51ee1c86031a299b`).
 
 ### Critical signals do not depend on log sampling
@@ -322,8 +327,8 @@ Production keeps Workers Logs for 10% of invocations (`head_sampling_rate: 0.1`,
 signals in the table above also write one `critical_signal` Analytics Engine point (`worker/src/critical-signal.ts`,
 `blob7` = the signal, `blob8` = the refs, never a payload), and the 15-minute query pages on the first one. The
 alert's spike carries up to 5 of those summaries in `examples`. They reach someone only when both
-`CF_ANALYTICS_API_TOKEN` and `OPS_ABUSE_ALERT_TENANT_ID` are set; neither was set on `camelrun-v2-prod` on
-2026-12-02. Query them by hand:
+`CF_ANALYTICS_API_TOKEN` and `OPS_ABUSE_ALERT_TENANT_ID` are set; `CF_ANALYTICS_API_TOKEN` is set on
+`camelrun-v2-prod` since 2026-12-09. Query them by hand:
 
 ```sql
 SELECT blob7 AS signal, blob2 AS tenant, blob8 AS detail, SUM(_sample_interval) AS n
