@@ -361,6 +361,7 @@ def system_writes(cmd: str) -> list[str]:
     `-o`/`-C`/`--prefix` targets, the destination of `ln`/`cp`/`mv`/`install`, and what `mkdir`/`touch`/`chmod`/
     `chown`/`sed -i` name. Cleanups (`rm -rf /root/.cache/uv`) do not count: they have nothing to do at build."""
     out = [m.group(1) for m in re.finditer(rf"""(?:\d?>>?|\btee(?:\s+-a)?|\s-o|\s-C|--prefix[= ])\s*['"]?({SYS_TREE})""", cmd)]
+    out += [m.group(1) for m in re.finditer(rf"""\bopen\(\s*\\?['"]({SYS_TREE})\\?['"]\s*,\s*\\?['"][wax]""", cmd)]   # python -c "open('/etc/x', 'w')"
     for seg in re.split(r"&&|\|\||;|\||\n|\$\(|`", cmd):
         w = _shell_words(seg.strip())
         while w and (re.match(r"^[A-Za-z_]\w*=", w[0]) or w[0] in ("sudo", "env", "then", "do", "else", "{", "(", "!", "exec")):
@@ -513,6 +514,7 @@ class Plan:
     # its own /app/data) start fresh for the verifier, as in its own container, with the task's `artifacts` copied in.
     verifier_fresh: list = field(default_factory=list)
     artifacts: list = field(default_factory=list)
+    artifact_excludes: dict = field(default_factory=dict)   # artifact source -> task.toml `exclude` patterns
     # Packages a Dockerfile installs with apt's default (recommends on); camelRun installs `--no-install-recommends`.
     apt_recommends: list = field(default_factory=list)
     verifier_prefix: str = ""   # exports giving a verifier command its image's PATH and ENV
@@ -539,6 +541,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
     if separate:
         plan.verifier_tests = []
         plan.artifacts = [a if isinstance(a, str) else a.get("source", "") for a in cfg.get("artifacts", [])]
+        plan.artifact_excludes = {a["source"]: list(a.get("exclude", [])) for a in cfg.get("artifacts", []) if isinstance(a, dict) and a.get("exclude")}
     plan.instance, warn = pick_size(envc.get("cpus", 1), envc.get("memory_mb", 2048))
     if warn:
         plan.notes.append(warn)
@@ -950,6 +953,11 @@ def _expose_usr_local_bin_cmd(venv_bin: str | None, expose_bun: bool, wrap_usr_b
             '*) [ -e "/usr/local/bin/$_n" ] || { printf \'#!/bin/sh\\nexec %s "$@"\\n\' "$_b" > "/usr/local/bin/$_n" && chmod 755 "/usr/local/bin/$_n"; } ;; '
             'esac; done'
         )
+        # python:<v>'s /usr/local/lib/python<v> (its site-packages, which tasks name: vpp-loss-divergence) is the venv's
+        parts.append(
+            f'for _l in {shlex.quote(venv_bin[:-4])}/lib/python3.*; do [ -d "$_l" ] || continue; _t=/usr/local/lib/$(basename "$_l"); '
+            '{ [ -e "$_t" ] && [ ! -L "$_t" ]; } || { mkdir -p /usr/local/lib && ln -sfn "$_l" "$_t"; }; done'
+        )
         if wrap_usr_bin_python:
             parts.append(
                 f'if [ -x {qv}/python3 ]; then printf \'#!/bin/sh\\nexec %s "$@"\\n\' {qv}/python3 > /usr/bin/python3 && chmod 755 /usr/bin/python3; fi'
@@ -980,6 +988,28 @@ def in_verifier_ns(cmd: str, shadowed: list[str], fresh: list[str] = (), run_tmp
     return f"unshare -Urm --kill-child bash -c {shlex.quote(inner)} _ {shlex.quote(cmd)}"
 
 
+def site_artifact_copies(plan: Plan) -> list[str]:
+    """Artifacts in a python:<v> image's site-packages (vpp-loss-divergence: /usr/local/lib/python3.11/site-packages/
+    nemo/lightning, with `exclude`): here the agent's packages are in its stand-in venv and the verifier's in its own,
+    so the agent's copy goes over the verifier's, as Harbor uploads it into the verifier image, less the excludes."""
+    agent = getattr(plan, "agent_venv_bin", None)
+    verifier = getattr(plan, "verifier_venv_bin", None)
+    if not agent or not verifier or agent == verifier:
+        return []
+    out = []
+    for a in plan.artifacts:
+        m = re.match(r"^/usr/local/lib/(python3\.\d+)/site-packages/(.+?)/?$", a or "")
+        if not m:
+            continue
+        rel = f"lib/{m.group(1)}/site-packages/{m.group(2)}"
+        src = shlex.quote(f"{agent[:-4]}/{rel}")
+        dst = shlex.quote(f"{verifier[:-4]}/{rel}")
+        excl = "".join(f" --exclude={shlex.quote(x)}" for x in getattr(plan, "artifact_excludes", {}).get(a, []))
+        out.append(f"if [ -d {src} ]; then mkdir -p {dst} && tar -C {src}{excl} -cf - . | tar -C {dst} -xf -; "
+                   f"elif [ -e {src} ]; then mkdir -p $(dirname {dst}) && cp -a {src} {dst}; fi")
+    return out
+
+
 def verifier_script(plan: Plan, bundle: bool, root_users: bool = True) -> str:
     """One bash script that does what Harbor's verifier does after the agent: (model runs) unpacks the verifier's
     files, gives a separate-mode verifier its fresh task directories, runs the verifier image's runtime steps, runs
@@ -1003,6 +1033,7 @@ def verifier_script(plan: Plan, bundle: bool, root_users: bool = True) -> str:
                     f"elif [ -e {q} ] || [ -L {q} ]; then mkdir -p {VFRESH_DIR}{parent} && cp -a {q} {VFRESH_DIR}{q}; fi"
                 )
     inner = [f"( cd {shlex.quote(s['cwd'])} && {s['command']} ) || {{ echo \"##CR## verifier step {i + 1} failed: $?\"; exit 98; }}" for i, s in enumerate(plan.verifier_bootstrap)]
+    inner += site_artifact_copies(plan)
     if root_users:
         expose_verifier = _expose_usr_local_bin_cmd(
             getattr(plan, "verifier_venv_bin", None) or getattr(plan, "agent_venv_bin", None),

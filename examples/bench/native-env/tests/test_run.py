@@ -182,6 +182,25 @@ class TestBuildVersusRuntime(unittest.TestCase):
         self.assertEqual(B.venv_on("/opt/v/bin/python -m pip install x", "3.11"), "/opt/v/bin/python -m pip install x")
 
 
+class TestSiteArtifacts(unittest.TestCase):
+    def test_site_packages_artifact_goes_venv_to_venv_less_excludes(self):
+        a = "/usr/local/lib/python3.11/site-packages/nemo/lightning"
+        plan = B.Plan(task="t", sandbox={}, seeds=[], bootstrap=[], workdir="/app", artifacts=[a, "/app/x"],
+                      artifact_excludes={a: ["./megatron_parallel.py", "__pycache__"]},
+                      agent_venv_bin="/opt/cr-usr-local/venv/bin", verifier_venv_bin="/opt/cr-verifier-local/venv/bin")
+        cmds = B.site_artifact_copies(plan)
+        self.assertEqual(len(cmds), 1)
+        self.assertIn("tar -C /opt/cr-usr-local/venv/lib/python3.11/site-packages/nemo/lightning --exclude=./megatron_parallel.py --exclude=__pycache__ -cf - .", cmds[0])
+        self.assertIn("tar -C /opt/cr-verifier-local/venv/lib/python3.11/site-packages/nemo/lightning -xf -", cmds[0])
+        self.assertIn(cmds[0], B.verifier_script(plan, bundle=False))
+        plan.verifier_venv_bin = None
+        self.assertEqual(B.site_artifact_copies(plan), [])
+
+    def test_python_open_for_write_of_a_system_path(self):
+        self.assertEqual(B.system_writes("python3 -c \"open('/etc/pth_manifest.txt', 'w').write('x')\""), ["/etc/pth_manifest.txt"])
+        self.assertEqual(B.system_writes("python3 -c \"open('/etc/os-release').read()\""), [])
+
+
 class TestFlattenStages(unittest.TestCase):
     DF = "\n".join([
         "FROM ubuntu:24.04@sha256:aa AS input-builder",
