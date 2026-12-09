@@ -72,6 +72,7 @@ import {
   objectKey,
   putObjectPrehashed,
   putObjectsParallel,
+  VERIFIED_BLOB_PART_BYTES,
   type CommitObject,
   type GrepMatch,
   type ObjectKind,
@@ -4014,8 +4015,18 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       large.length > 0 ? putObjectsParallel(this.bucket, large, 6) : Promise.resolve(),
       (async () => {
         // DELTA_BLOB_COPIES at a time: at most that many ranges (5 MiB each) of large files are in this isolate at once.
+        // Blobs past one part go one at a time: each is already sent as concurrent parts, and the container DO holds
+        // one part upload at once (a second would be sent whole).
+        let partUploads: Promise<unknown> = Promise.resolve();
         await forEachLimit(blobs, DELTA_BLOB_COPIES, async (b) => {
-          if (await this.uploadDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size, timing)) timing.blobUploads++;
+          const send = () => this.uploadDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size, timing);
+          let uploaded: boolean;
+          if (b.size > VERIFIED_BLOB_PART_BYTES) {
+            const turn = partUploads.then(send);
+            partUploads = turn.catch(() => {});
+            uploaded = await turn;
+          } else uploaded = await send();
+          if (uploaded) timing.blobUploads++;
           else await this.copyDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size);
         });
         if (blobs.length > 0) blobsRead?.();

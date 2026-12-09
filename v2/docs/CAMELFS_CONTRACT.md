@@ -332,14 +332,16 @@ the other side (no protocol change).
   through `/delta_blob` as before.
   A blob over 8 MiB goes as concurrent parts under the same ticket (daemons and Workers from 2026-12-09; the answer
   then carries `parts`): `POST .../uploads/<objectHash>/parts` with `X-Camelfs-Upload-Size` begins it (`201 {
-  partBytes, parts, inFlight }`, or `200 exists` when the object is stored already), up to four `PUT
-  .../parts/<n>` (each exactly `partBytes`, the last shorter) are in flight at once, and `POST .../complete` ends it
-  (`201`). The container DO puts each part to R2 as it arrives but hashes the parts in order, answers a part only once
-  it is hashed, and completes the multipart upload only after the whole object verified (`422` and an abort
-  otherwise). It answers `503` for a part ahead of its turn while it holds 48 MiB of parts (the daemon sends it
-  again), never for the next part. A gateway without the routes answers `404` and the daemon sends the blob whole;
-  after any other failure the daemon abandons the part upload (`DELETE .../parts`) and sends it whole under the same
-  ticket.
+  partBytes, parts, inFlight }`, `200 exists` when the object is stored already, `503` while another part upload is
+  open in that container DO, `409` for a ticket that began one already), up to `inFlight` (4) `PUT .../parts/<n>`
+  (each exactly `partBytes`, the last shorter) go at once, and `POST .../complete` ends it (`201`). The container DO
+  puts each part to R2 as it arrives but hashes the parts in order, answers a part only once it is hashed, holds at
+  most `inFlight` parts (a part past that, outside the window, twice or of the wrong length fails the upload), and
+  completes the multipart upload only after the whole object verified; any failure aborts it (after the part puts in
+  flight settled). The lineage DO sends its blobs over 8 MiB one at a time. A gateway or container DO without part
+  uploads answers `404`, and on that, a `503`, or any failure (after which it sends `DELETE .../parts`) the daemon
+  sends the blob whole under the same ticket. A ticket lives at least 5 min, longer for large files (twice the
+  daemon's upload bound plus a minute); an expired one aborts its open part upload.
 - `/collect_delta` with `"binary": true` (two-phase only; daemons from 2026-12-05) answers `Content-Type:
   application/vnd.camelfs.delta-v1`: a 4-byte big-endian length, that many bytes of the JSON answer whose file puts
   carry `offset` and `length` into the data section instead of `base64`, then the data section (the files' raw bytes,

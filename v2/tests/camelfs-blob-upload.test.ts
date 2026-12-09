@@ -54,7 +54,7 @@ const { CamelfsContainerDO } = await import("../worker/src/camelfs/container-do.
 const objectHash = (data: Uint8Array) => createHash("sha256").update(`blob ${data.byteLength}\0`).update(data).digest("hex");
 
 /** An in-memory R2 bucket with the calls storeVerifiedBlob makes; a multipart object appears only on complete(). */
-function memoryBucket() {
+function memoryBucket(partDelayMs = 0) {
   const objects = new Map<string, Uint8Array>();
   const ops: string[] = [];
   const bucket = {
@@ -64,7 +64,12 @@ function memoryBucket() {
       ops.push(`mpu ${key}`);
       const parts = new Map<number, Uint8Array>();
       return {
-        async uploadPart(n: number, data: Uint8Array) { parts.set(n, new Uint8Array(data)); return { partNumber: n, etag: String(n) }; },
+        async uploadPart(n: number, data: Uint8Array) {
+          await new Promise((r) => setTimeout(r, partDelayMs));
+          parts.set(n, new Uint8Array(data));
+          ops.push(`part ${n}`);
+          return { partNumber: n, etag: String(n) };
+        },
         async complete(list: Array<{ partNumber: number }>) {
           ops.push(`complete ${key}`);
           const chunks = list.map((p) => parts.get(p.partNumber)!);
@@ -279,6 +284,36 @@ describe("camelFS verified part upload", () => {
     await assert.rejects(waiting, /test/);
   });
 
+  it("a failure cancels the readers of parts still arriving and aborts only after the part puts settled", async () => {
+    const { bucket, ops } = memoryBucket(30);
+    const data = bytes(4 * MiB);
+    const hash = objectHash(data);
+    const u = await VerifiedPartUpload.begin(bucket, hash, data.byteLength, MiB);
+    assert.ok(u !== "exists");
+    let cancelled = false;
+    const stalled = new ReadableStream<Uint8Array>({ pull() { return new Promise(() => {}); }, cancel() { cancelled = true; } });
+    const arriving = u.part(3, stalled);
+    const putting = u.part(2, streamOf(data.slice(MiB, 2 * MiB))); // read, put in flight, waiting for part 1
+    await new Promise((r) => setTimeout(r, 5));
+    await assert.rejects(u.part(1, streamOf(data.slice(0, 10))), /not 1048576 bytes/);
+    await assert.rejects(arriving);
+    await assert.rejects(putting);
+    assert.ok(cancelled, "the stalled reader was cancelled");
+    await u.closed();
+    assert.deepEqual(ops.slice(-2), ["part 2", `abort ${objectKey(hash)}`], ops.join(", "));
+  });
+
+  it("refuses a fifth part in flight", async () => {
+    const { bucket } = memoryBucket();
+    const data = bytes(6 * MiB);
+    const u = await VerifiedPartUpload.begin(bucket, objectHash(data), data.byteLength, MiB);
+    assert.ok(u !== "exists");
+    const never = () => new ReadableStream<Uint8Array>({ pull() { return new Promise(() => {}); } });
+    const held = [1, 2, 3, 4].map((n) => u.part(n, never()));
+    await assert.rejects(u.part(5, streamOf(data.slice(4 * MiB, 5 * MiB))), /window/);
+    await Promise.allSettled(held);
+  });
+
   it("answers exists for an object already stored", async () => {
     const { bucket, objects } = memoryBucket();
     const data = bytes(3 * MiB);
@@ -341,20 +376,46 @@ describe("camelFS container DO part uploads", () => {
     assert.equal(await r.text(), "exists");
   });
 
-  it("refuses a part ahead of its turn as busy once it holds too many part bytes, never the next part", async () => {
+  it("holds one part upload at a time and begins once per ticket", async () => {
     const { dobj } = containerDo();
-    const data = bytes(10 * VERIFIED_BLOB_PART_BYTES);
+    const a = bytes(VERIFIED_BLOB_PART_BYTES + 1, 1), b = bytes(VERIFIED_BLOB_PART_BYTES + 1, 2);
+    const ta = (await dobj.takeBlobUpload(objectHash(a), a.byteLength)).ticket;
+    const tb = (await dobj.takeBlobUpload(objectHash(b), b.byteLength)).ticket;
+    assert.equal((await dobj.beginBlobPartUpload(objectHash(a), ta, a.byteLength)).status, 201);
+    assert.equal((await dobj.beginBlobPartUpload(objectHash(b), tb, b.byteLength)).status, 503, "another is open: send it whole");
+    assert.equal((await dobj.abortBlobPartUpload(objectHash(a), ta)).status, 200);
+    assert.equal((await dobj.beginBlobPartUpload(objectHash(a), ta, a.byteLength)).status, 409, "one begin per ticket");
+    assert.equal((await dobj.beginBlobPartUpload(objectHash(b), tb, b.byteLength)).status, 201, "free again");
+  });
+
+  it("an expired ticket aborts its open part upload; DELETE aborts it too", async () => {
+    for (const how of ["expired", "delete"] as const) {
+      const { dobj, ops } = containerDo();
+      const data = bytes(VERIFIED_BLOB_PART_BYTES + 1);
+      const hash = objectHash(data);
+      const { ticket } = await dobj.takeBlobUpload(hash, data.byteLength);
+      assert.equal((await dobj.beginBlobPartUpload(hash, ticket, data.byteLength)).status, 201);
+      if (how === "expired") {
+        (dobj as unknown as { uploadTickets: Map<string, { expiresAt: number }> }).uploadTickets.get(ticket)!.expiresAt = 0;
+        assert.equal((await dobj.receiveBlobPart(hash, ticket, 1, VERIFIED_BLOB_PART_BYTES, streamOf(data.slice(0, VERIFIED_BLOB_PART_BYTES)))).status, 403);
+      } else {
+        assert.equal((await dobj.abortBlobPartUpload(hash, ticket)).status, 200);
+      }
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(ops.includes(`abort ${objectKey(hash)}`), `${how}: ${ops.join(", ")}`);
+    }
+  });
+
+  it("a failed part answers its error and the ticket still stores the file whole", async () => {
+    const { dobj, objects, ops } = containerDo();
+    const data = bytes(2 * VERIFIED_BLOB_PART_BYTES + 5);
     const hash = objectHash(data);
     const { ticket } = await dobj.takeBlobUpload(hash, data.byteLength);
     assert.equal((await dobj.beginBlobPartUpload(hash, ticket, data.byteLength)).status, 201);
-    const part = (n: number) => data.slice((n - 1) * VERIFIED_BLOB_PART_BYTES, n * VERIFIED_BLOB_PART_BYTES);
-    // Parts 2..7 (48 MiB) wait for part 1; part 8 is refused as busy; part 1 is still taken, and then the rest go.
-    const waiting = [2, 3, 4, 5, 6, 7].map((n) => dobj.receiveBlobPart(hash, ticket, n, VERIFIED_BLOB_PART_BYTES, streamOf(part(n))));
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal((await dobj.receiveBlobPart(hash, ticket, 8, VERIFIED_BLOB_PART_BYTES, streamOf(part(8)))).status, 503);
-    assert.equal((await dobj.receiveBlobPart(hash, ticket, 1, VERIFIED_BLOB_PART_BYTES, streamOf(part(1)))).status, 200);
-    assert.deepEqual((await Promise.all(waiting)).map((r) => r.status), [200, 200, 200, 200, 200, 200]);
-    for (const n of [8, 9, 10]) assert.equal((await dobj.receiveBlobPart(hash, ticket, n, VERIFIED_BLOB_PART_BYTES, streamOf(part(n)))).status, 200);
-    assert.equal((await dobj.completeBlobPartUpload(hash, ticket)).status, 201);
+    const short = data.slice(0, VERIFIED_BLOB_PART_BYTES - 1);
+    assert.equal((await dobj.receiveBlobPart(hash, ticket, 1, VERIFIED_BLOB_PART_BYTES, streamOf(short))).status, 422);
+    assert.ok(ops.includes(`abort ${objectKey(hash)}`), ops.join(", "));
+    assert.equal((await dobj.receiveBlobUpload(hash, ticket, data.byteLength, streamOf(data))).status, 201);
+    assert.deepEqual(Buffer.from(objects.get(objectKey(hash))!), Buffer.from(data));
   });
 });

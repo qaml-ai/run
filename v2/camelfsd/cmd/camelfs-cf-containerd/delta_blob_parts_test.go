@@ -13,22 +13,24 @@ import (
 )
 
 // partGateway is the container DO's part-upload protocol in memory: POST .../parts, PUT .../parts/<n>,
-// POST .../complete, DELETE .../parts, and the whole PUT. failPart makes that part answer 500 once.
+// POST .../complete, DELETE .../parts, and the whole PUT. failPart makes that part answer 500 once; beginSt makes
+// the begin answer that status; refuseComplete makes complete answer 422.
 type partGateway struct {
-	t        *testing.T
-	mu       sync.Mutex
-	hash     string
-	size     int64
-	parts    map[int][]byte
-	whole    []byte
-	stored   []byte
-	begun    int
-	aborted  int
-	failPart int
-	inFlight int32
-	maxSeen  int32
-	busyOnce map[int]bool
-	noParts  bool
+	t              *testing.T
+	mu             sync.Mutex
+	hash           string
+	size           int64
+	parts          map[int][]byte
+	whole          []byte
+	stored         []byte
+	begun          int
+	aborted        int
+	failPart       int
+	inFlight       int32
+	maxSeen        int32
+	beginSt        int
+	noParts        bool
+	refuseComplete bool
 }
 
 func (g *partGateway) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -57,6 +59,9 @@ func (g *partGateway) RoundTrip(r *http.Request) (*http.Response, error) {
 		g.begun++
 		g.parts = map[int][]byte{}
 		g.mu.Unlock()
+		if g.beginSt != 0 {
+			return answer(g.beginSt, "busy")
+		}
 		n := (g.size + blobPartBytes - 1) / blobPartBytes
 		return answer(201, `{"partBytes":`+strconv.Itoa(blobPartBytes)+`,"parts":`+strconv.FormatInt(n, 10)+`,"inFlight":4}`)
 	case r.Method == http.MethodPut && strings.HasPrefix(p, base+"/parts/"):
@@ -76,10 +81,6 @@ func (g *partGateway) RoundTrip(r *http.Request) (*http.Response, error) {
 		time.Sleep(5 * time.Millisecond) // let the other parts overlap
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		if g.busyOnce[n] {
-			delete(g.busyOnce, n)
-			return answer(503, "busy")
-		}
 		if n == g.failPart {
 			g.failPart = 0
 			return answer(500, "boom")
@@ -89,6 +90,9 @@ func (g *partGateway) RoundTrip(r *http.Request) (*http.Response, error) {
 	case r.Method == http.MethodPost && p == base+"/complete":
 		g.mu.Lock()
 		defer g.mu.Unlock()
+		if g.refuseComplete {
+			return answer(422, "mismatch")
+		}
 		var all []byte
 		for i := 1; i <= len(g.parts); i++ {
 			all = append(all, g.parts[i]...)
@@ -114,7 +118,7 @@ func bigBlob(n int) []byte {
 
 func TestDeltaBlobUploadSendsLargeFilesAsConcurrentParts(t *testing.T) {
 	data := bigBlob(5*blobPartBytes + 12345)
-	g := &partGateway{t: t, size: int64(len(data)), busyOnce: map[int]bool{3: true}}
+	g := &partGateway{t: t, size: int64(len(data))}
 	d, sess := uploadDaemon(t, g)
 	hash, err := sess.deltaBlobs().put("dlt_1", data)
 	if err != nil {
@@ -170,5 +174,29 @@ func TestDeltaBlobUploadOfAStoredObjectSendsNoParts(t *testing.T) {
 	code, body := rawCall(t, d.handleDeltaBlobUpload, "/delta_blob_upload", map[string]any{"vmId": "vm_up", "deltaId": "dlt_1", "objectHash": hash, "ticket": "tkt"})
 	if code != http.StatusOK || puts != 0 {
 		t.Fatalf("upload: %d %s puts=%d", code, body, puts)
+	}
+}
+
+func TestDeltaBlobUploadSendsWholeWhenAnotherPartUploadIsOpen(t *testing.T) {
+	data := bigBlob(2*blobPartBytes + 1)
+	g := &partGateway{t: t, size: int64(len(data)), beginSt: http.StatusServiceUnavailable}
+	d, sess := uploadDaemon(t, g)
+	hash, _ := sess.deltaBlobs().put("dlt_1", data)
+	g.hash = hash
+	code, body := rawCall(t, d.handleDeltaBlobUpload, "/delta_blob_upload", map[string]any{"vmId": "vm_up", "deltaId": "dlt_1", "objectHash": hash, "ticket": "tkt"})
+	if code != http.StatusOK || !bytes.Equal(g.whole, data) || len(g.parts) != 0 {
+		t.Fatalf("upload: %d %s whole=%d parts=%d", code, body, len(g.whole), len(g.parts))
+	}
+}
+
+func TestDeltaBlobUploadAbandonsWhenCompleteIsRefused(t *testing.T) {
+	data := bigBlob(2*blobPartBytes + 1)
+	g := &partGateway{t: t, size: int64(len(data)), refuseComplete: true}
+	d, sess := uploadDaemon(t, g)
+	hash, _ := sess.deltaBlobs().put("dlt_1", data)
+	g.hash = hash
+	code, body := rawCall(t, d.handleDeltaBlobUpload, "/delta_blob_upload", map[string]any{"vmId": "vm_up", "deltaId": "dlt_1", "objectHash": hash, "ticket": "tkt"})
+	if code != http.StatusOK || g.aborted != 1 || !bytes.Equal(g.whole, data) {
+		t.Fatalf("upload: %d %s aborted=%d whole=%d", code, body, g.aborted, len(g.whole))
 	}
 }

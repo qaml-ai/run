@@ -265,7 +265,7 @@ func (d *daemonServer) handleDeltaBlobUpload(w http.ResponseWriter, r *http.Requ
 		parts, status, perr = d.uploadBlobParts(r.Context(), f, size, req.ObjectHash, req.Ticket)
 		if perr != nil {
 			parts = 0
-			if status != http.StatusNotFound {
+			if status != http.StatusNotFound && status != http.StatusServiceUnavailable { // no part uploads / another is open
 				log.Printf("camelfs: part upload of %s (%d bytes) failed, sending it whole: %v", req.ObjectHash, size, perr)
 			}
 		}
@@ -311,28 +311,27 @@ func (d *daemonServer) uploadBlob(ctx context.Context, body io.Reader, size int6
 	return resp.StatusCode, fmt.Errorf("%s", strings.TrimSpace(string(msg)))
 }
 
-// blobPartBytes is the part size of a part upload (the Worker's VERIFIED_BLOB_PART_BYTES, which it names when the
-// upload begins); blobPartsInFlight how many parts go at once (its PART_UPLOAD_IN_FLIGHT).
+// blobPartBytes is the part size of a part upload (the Worker's VERIFIED_BLOB_PART_BYTES): files past it go as
+// parts. blobPartsInFlight is how many parts go at once (the Worker's PART_UPLOAD_IN_FLIGHT, which bounds it too).
+// The Worker names both when the upload begins; the daemon takes a part size within blobPartMin..blobPartMax.
 const (
 	blobPartBytes     = 8 << 20
 	blobPartsInFlight = 4
-	// blobPartBusyRetries: a part the container DO refused as busy (503: it holds too many parts) is sent again this
-	// many times, blobPartBusyWait apart.
-	blobPartBusyRetries = 100
-	blobPartBusyWait    = 50 * time.Millisecond
+	blobPartMin       = 5 << 20 // R2's smallest part but the last
+	blobPartMax       = 16 << 20
 )
 
 // uploadBlobParts sends size bytes of f as concurrent parts: POST .../parts begins the upload (200: the object is
-// stored already), PUT .../parts/<n> sends part n (answered once the Worker put and hashed it, so at most
-// blobPartsInFlight parts are past the one being hashed), POST .../complete makes the object visible once the
-// Worker verified every byte. It returns the parts sent (1 for an object already stored) and the last HTTP
-// status; on failure it abandons the upload (DELETE .../parts) so the ticket can store the file whole.
+// stored already), PUT .../parts/<n> sends part n (answered once the Worker put and hashed it, so no part is more than
+// the window past the one being hashed), POST .../complete makes the object visible once the Worker verified every
+// byte. It returns the parts sent (1 for an object already stored) and the last HTTP status. Any refusal is final
+// (the caller sends the file whole); after the upload began, a failure abandons it (DELETE .../parts) first.
 func (d *daemonServer) uploadBlobParts(ctx context.Context, f *os.File, size int64, hash, ticket string) (int, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second+time.Duration(size/(1<<20))*time.Second)
 	defer cancel()
 	client := &http.Client{Transport: d.httpCli.Transport, CheckRedirect: d.httpCli.CheckRedirect}
 	base := blobUploadBaseURL + "/" + hash
-	call := func(method, url string, body io.Reader, length int64, header map[string]string) (int, string, error) {
+	call := func(ctx context.Context, method, url string, body io.Reader, length int64, header map[string]string) (int, string, error) {
 		req, err := http.NewRequestWithContext(ctx, method, url, body)
 		if err != nil {
 			return 0, "", err
@@ -353,8 +352,15 @@ func (d *daemonServer) uploadBlobParts(ctx context.Context, f *os.File, size int
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return resp.StatusCode, strings.TrimSpace(string(msg)), nil
 	}
-	status, msg, err := call(http.MethodPost, base+"/parts", nil, 0, map[string]string{"X-Camelfs-Upload-Size": strconv.FormatInt(size, 10)})
+	abandon := func() {
+		// A fresh context: the upload's own may be cancelled or past its deadline.
+		dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer dcancel()
+		_, _, _ = call(dctx, http.MethodDelete, base+"/parts", nil, 0, nil)
+	}
+	status, msg, err := call(ctx, http.MethodPost, base+"/parts", nil, 0, map[string]string{"X-Camelfs-Upload-Size": strconv.FormatInt(size, 10)})
 	if err != nil {
+		abandon() // the begin may have reached the Worker
 		return 0, status, err
 	}
 	if status == http.StatusOK {
@@ -366,10 +372,16 @@ func (d *daemonServer) uploadBlobParts(ctx context.Context, f *os.File, size int
 	var plan struct {
 		PartBytes int64 `json:"partBytes"`
 		Parts     int   `json:"parts"`
+		InFlight  int   `json:"inFlight"`
 	}
-	if err := json.Unmarshal([]byte(msg), &plan); err != nil || plan.PartBytes != blobPartBytes || int64(plan.Parts) != (size+blobPartBytes-1)/blobPartBytes {
-		_, _, _ = call(http.MethodDelete, base+"/parts", nil, 0, nil)
+	if err := json.Unmarshal([]byte(msg), &plan); err != nil || plan.PartBytes < blobPartMin || plan.PartBytes > blobPartMax ||
+		int64(plan.Parts) != (size+plan.PartBytes-1)/plan.PartBytes {
+		abandon()
 		return 0, status, fmt.Errorf("begin answered an unexpected plan: %s", msg)
+	}
+	workers := blobPartsInFlight
+	if plan.InFlight > 0 && plan.InFlight < workers {
+		workers = plan.InFlight
 	}
 	var (
 		mu      sync.Mutex
@@ -378,7 +390,7 @@ func (d *daemonServer) uploadBlobParts(ctx context.Context, f *os.File, size int
 		failSt  int
 		wg      sync.WaitGroup
 	)
-	for i := 0; i < blobPartsInFlight && i < plan.Parts; i++ {
+	for i := 0; i < workers && i < plan.Parts; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -391,25 +403,9 @@ func (d *daemonServer) uploadBlobParts(ctx context.Context, f *os.File, size int
 				n := next
 				next++
 				mu.Unlock()
-				off := int64(n-1) * blobPartBytes
-				length := min(blobPartBytes, size-off)
-				var st int
-				var m string
-				var err error
-				for try := 0; ; try++ {
-					st, m, err = call(http.MethodPut, base+"/parts/"+strconv.Itoa(n), io.NewSectionReader(f, off, length), length, nil)
-					if err != nil || st != http.StatusServiceUnavailable || try >= blobPartBusyRetries {
-						break
-					}
-					select {
-					case <-ctx.Done():
-						err = ctx.Err()
-					case <-time.After(blobPartBusyWait):
-					}
-					if err != nil {
-						break
-					}
-				}
+				off := int64(n-1) * plan.PartBytes
+				length := min(plan.PartBytes, size-off)
+				st, m, err := call(ctx, http.MethodPut, base+"/parts/"+strconv.Itoa(n), io.NewSectionReader(f, off, length), length, nil)
 				if err == nil && st != http.StatusOK {
 					err = fmt.Errorf("part %d answered %d: %s", n, st, m)
 				}
@@ -427,23 +423,16 @@ func (d *daemonServer) uploadBlobParts(ctx context.Context, f *os.File, size int
 	}
 	wg.Wait()
 	if failErr != nil {
-		// A fresh context: the upload's own was cancelled above.
-		dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer dcancel()
-		if req, err := http.NewRequestWithContext(dctx, http.MethodDelete, base+"/parts", nil); err == nil {
-			req.Header.Set("X-Camelfs-Upload-Ticket", ticket)
-			if resp, err := client.Do(req); err == nil {
-				_ = resp.Body.Close()
-			}
-		}
+		abandon()
 		return 0, failSt, failErr
 	}
-	status, msg, err = call(http.MethodPost, base+"/complete", nil, 0, nil)
-	if err != nil {
-		return 0, status, err
+	status, msg, err = call(ctx, http.MethodPost, base+"/complete", nil, 0, nil)
+	if err == nil && status != http.StatusOK && status != http.StatusCreated {
+		err = fmt.Errorf("complete answered %d: %s", status, msg)
 	}
-	if status != http.StatusOK && status != http.StatusCreated {
-		return 0, status, fmt.Errorf("complete answered %d: %s", status, msg)
+	if err != nil {
+		abandon()
+		return 0, status, err
 	}
 	return plan.Parts, status, nil
 }
