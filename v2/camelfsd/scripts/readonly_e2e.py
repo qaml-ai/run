@@ -67,7 +67,8 @@ def manifest_for(root, prefix=""):
                 entries.append({"path": rel, "type": "dir", "mode": 0o755, "size": 0, "hash": ""})
             else:
                 data = open(full, "rb").read()
-                h = hashlib.sha256(data).hexdigest()
+                # The repository's content address (objectHash in the daemon): sha256 of "blob <size>\0" and the bytes.
+                h = hashlib.sha256(b"blob %d\x00" % len(data) + data).hexdigest()
                 with open(os.path.join(BLOBS, h), "wb") as f:
                     f.write(data)
                 entries.append({"path": rel, "type": "file", "mode": st.st_mode & 0o777, "size": len(data), "hash": h})
