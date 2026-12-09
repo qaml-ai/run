@@ -25,12 +25,14 @@ import { arr, bool, num, obj, opt, str, unknown } from "@earendil-works/pi-schem
 import { getAgentStub } from "../agent/shared.ts";
 import { randomId } from "../crypto.ts";
 import { apiError } from "../lib/error-codes.ts";
-import { getTenantStub } from "../tenant-rpc.ts";
+import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import type { AgentConfig, Env } from "../types.ts";
+import { validateSwarmCreateInput } from "./batch-engine.ts";
+import { projectParentConfig } from "./child-runner.ts";
 import {
   SWARM_DEFAULT_CONCURRENCY,
+  SWARM_LEADER_MAX_ITEMS,
   SWARM_MAX_CONCURRENCY,
-  SWARM_MAX_ITEMS,
   SWARM_TOOL_MAX_RESPONSE_CHARS,
   SWARM_TOOL_SUMMARY_MAX_CHARS,
   swarmDoName,
@@ -190,7 +192,24 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
     const cfg = options.getConfig();
     const tenantStub = getTenantStub(options.env, cfg.tenantId);
 
+    if (!Array.isArray(input.items) || input.items.length === 0) {
+      throw apiError("invalid_request", "`items` must be a non-empty array");
+    }
+    if (input.items.length > SWARM_LEADER_MAX_ITEMS) {
+      throw apiError(
+        "swarm_too_many_items",
+        `Leader tool calls support up to ${SWARM_LEADER_MAX_ITEMS} items synchronously (got ${input.items.length}); split into smaller batches or start an async batch via POST /v2/swarms`,
+      );
+    }
     const effectiveBudget = resolveEffectiveBudget(input.spendLimitUsd ?? input.budgetUsd);
+    const runInput: SwarmCreateInput = {
+      ...input,
+      ...(effectiveBudget !== undefined ? { spendLimitUsd: effectiveBudget } : {}),
+      wait: true,
+    };
+    // Validate everything before registering a swarm index row (no phantom rows on invalid tool args).
+    validateSwarmCreateInput(options.env, runInput);
+
     const runId = options.getRunId?.() || "run";
     const memoId = await api.memo<{ swarmId: string }>(
       "swarm.plan",
@@ -200,31 +219,53 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
     const swarmId = memoId.swarmId;
     const idempotencyKey = `leader:${cfg.id}:${runId}:${api.callId}`;
 
-    const { entry } = await tenantStub.registerSwarm({
-      id: swarmId,
-      idempotencyKey,
-      totalItems: input.items.length,
-    });
+    let entry: { id: string };
+    try {
+      const reg = await tenantStub.registerSwarm({
+        id: swarmId,
+        idempotencyKey,
+        totalItems: input.items.length,
+      });
+      entry = reg.entry;
+    } catch (err) {
+      if (isMissingRpcMethod(err, "registerSwarm")) {
+        throw apiError(
+          "do_update_pending",
+          "Swarm service is rolling out on this Durable Object; retry shortly",
+        );
+      }
+      throw err;
+    }
 
     const swarmStub = getAgentStub(options.env, swarmDoName(cfg.tenantId, entry.id));
-    const detail = (await swarmStub.startSwarm({
-      swarmId: entry.id,
-      tenantId: cfg.tenantId,
-      input: {
-        ...input,
-        idempotencyKey,
-        ...(effectiveBudget !== undefined ? { spendLimitUsd: effectiveBudget } : {}),
-        wait: true,
-      },
-      parentContext: {
-        parentAgentId: cfg.id,
-        parentKey: cfg.key,
-        parentConfig: cfg,
-      },
-    })) as SwarmDetail;
-
-    if (detail.costUsd > 0) {
-      options.recordSwarmSpendUsd?.(detail.costUsd, entry.id);
+    let detail: SwarmDetail | null = null;
+    try {
+      detail = (await swarmStub.startSwarm({
+        swarmId: entry.id,
+        tenantId: cfg.tenantId,
+        input: {
+          ...runInput,
+          idempotencyKey,
+        },
+        parentContext: {
+          parentAgentId: cfg.id,
+          parentKey: cfg.key,
+          parentConfig: projectParentConfig(cfg),
+          forbidSelfTarget: true,
+        },
+      })) as SwarmDetail;
+    } finally {
+      // Attribute child spend to the parent run even when startSwarm throws or times out partway through.
+      let costUsd = detail?.costUsd ?? 0;
+      if (detail === null) {
+        const partial = await swarmStub
+          .getSwarm({ tenantId: cfg.tenantId, includeItems: false })
+          .catch(() => null);
+        costUsd = partial?.costUsd ?? 0;
+      }
+      if (costUsd > 0) {
+        options.recordSwarmSpendUsd?.(costUsd, entry.id);
+      }
     }
 
     const allItems = await fetchAllSwarmItems(swarmStub, cfg.tenantId, detail);
@@ -239,7 +280,7 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
           "Target worker: an existing agent key/id string, `{ definition: 'slug', ...overrides }`, or `{ config: { model?, instructions?, builtins?, ... } }`",
       }),
       items: arr(unknown(), {
-        description: `Array of up to ${SWARM_MAX_ITEMS} items (strings or \`{ prompt?, input?, metadata?, outputSchema?, spendLimitUsd?, timeoutSeconds? }\`)`,
+        description: `Array of up to ${SWARM_LEADER_MAX_ITEMS} items (strings or \`{ prompt?, input?, metadata?, outputSchema?, spendLimitUsd?, timeoutSeconds? }\`)`,
       }),
       concurrency: opt(
         num({
@@ -277,7 +318,7 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
           },
           { open: true },
         ),
-        { description: `List of up to ${SWARM_MAX_ITEMS} heterogeneous agent tasks to run in parallel` },
+        { description: `List of up to ${SWARM_LEADER_MAX_ITEMS} heterogeneous agent tasks to run in parallel` },
       ),
       concurrency: opt(
         num({

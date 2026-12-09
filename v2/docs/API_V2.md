@@ -844,12 +844,13 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
 - `POST /v2/agents/:idOrKey/workflows/:workflowId/cancel` -> stops a `running` or `idle` workflow (`status: "stopped"`).
 - `POST /v2/agents/:idOrKey/workflows/:workflowId/resume` -> `{ budgetUsd?: number | null }` resumes an `idle` workflow.
 - **Swarms (Batch / Fan-out API)**: durable parallel fan-out hosted on an unconfigured `AgentDO` (`swarm:<tenantId>:<swarmId>`) sharing the core `executeSwarmChild` engine:
-  - `POST /v2/swarms`: `{ target?, items (or inputs), concurrency?, outputSchema?, spendLimitUsd?, itemSpendLimitUsd?, timeoutSeconds?, branch?, fork?, keepAgents?, idempotencyKey?, metadata?, wait? }` -> `202` (`wait: false`) or `200` (`wait: true`) with `SwarmSummary` / `SwarmDetail`. Up to 2,000 items, concurrency `1–100` (default `25`), total request body <= 16 MiB.
-  - `GET /v2/swarms`: list recent swarms (`?limit=50&status=...`).
-  - `GET /v2/swarms/:swarmId`: progress counts, aggregate `usage` / `costUsd`, and paginated `items` (`?limit=100&cursor=...&status=...&includeItems=true`).
+  - `POST /v2/swarms`: `{ target?, items (or inputs), concurrency?, outputSchema?, spendLimitUsd?, itemSpendLimitUsd?, timeoutSeconds?, branch?, fork?, keepAgents?, idempotencyKey?, metadata?, wait? }` -> `202` (`wait: false`) or `200` (`wait: true`) with `SwarmSummary` / `SwarmDetail`. Up to 2,000 items (chunked 250 items per `AlarmJobs` wave; `wait: true` capped at 250 items), concurrency `1–100` (default `25`), total request body <= 16 MiB. Runs upfront validation and funding (`402 insufficient_credits`) before indexing, seals tool/MCP auth headers in SQLite, and redacts them on reads.
+  - `GET /v2/swarms`: list recent swarms (`?limit=50&status=...`; retains up to 500 newest terminal rows per tenant).
+  - `GET /v2/swarms/:swarmId`: progress counts, aggregate `usage` / `costUsd`, and paginated `items` (`?limit=50&cursor=...&status=...&includeItems=true`).
   - `GET /v2/swarms/:swarmId/items/:index`: read a single item's full output, structured data, branch, and usage.
   - `POST /v2/swarms/:swarmId/cancel`: cancel a running swarm and mark remaining items `cancelled`.
-  - Agents with `builtins: ["swarm"]` get `map_agents`, `run_agents`, and `get_swarm_result` (capped at 24,000 chars per tool response).
+  - `DELETE /v2/swarms/:swarmId`: cancel (if running), wipe Swarm DO storage, and remove from `swarms_index` (terminal swarms also self-clean after 30 days).
+  - Agents with `builtins: ["swarm"]` get `map_agents`, `run_agents`, and `get_swarm_result` (up to 250 items synchronously, capped at 24,000 chars per tool response, self-targeting refused).
 - `POST /v2/agents/:idOrKey/dream`: triggers an immediate or scheduled memory-consolidation pass writing `/workspace/MEMORY.md`.
   A pass folds the history it has not seen yet into the file (compacted turns included), oldest first, in chunks
   sized to the agent's model window: each chunk is one model request with the current file and that part of the

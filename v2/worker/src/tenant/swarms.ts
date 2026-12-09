@@ -100,6 +100,9 @@ export async function getSwarmIndex(t: Tenant, swarmId: string): Promise<SwarmIn
   return row ? toEntry(row) : null;
 }
 
+/** Max terminal rows retained in `TenantDO.swarms_index` (prevents unbounded index growth). */
+export const SWARM_INDEX_MAX_TERMINAL_RETAINED = 500;
+
 export async function updateSwarmIndex(
   t: Tenant,
   patch: {
@@ -127,6 +130,24 @@ export async function updateSwarmIndex(
     patch.endedAt,
     patch.id,
   );
+  if (patch.status !== "running") {
+    t.ctx.storage.sql.exec(
+      `DELETE FROM swarms_index
+        WHERE id IN (
+          SELECT id FROM swarms_index
+           WHERE status != 'running'
+           ORDER BY created_at DESC
+           LIMIT -1 OFFSET ?1
+        )`,
+      SWARM_INDEX_MAX_TERMINAL_RETAINED,
+    );
+  }
+}
+
+export async function deleteSwarmIndex(t: Tenant, swarmId: string): Promise<{ deleted: boolean }> {
+  ensureSwarmsIndexSql(t);
+  const res = t.ctx.storage.sql.exec(`DELETE FROM swarms_index WHERE id = ?1`, swarmId);
+  return { deleted: res.rowsWritten > 0 };
 }
 
 export async function listSwarms(

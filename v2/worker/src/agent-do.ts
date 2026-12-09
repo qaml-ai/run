@@ -197,6 +197,7 @@ export class AgentDO extends DurableObject<Env> {
   getSwarm(opts: Parameters<typeof swarmBatch.getSwarm>[1]): ReturnType<typeof swarmBatch.getSwarm> { return swarmBatch.getSwarm(agent(this), opts); }
   getSwarmItem(tenantId: string, index: number): ReturnType<typeof swarmBatch.getSwarmItem> { return swarmBatch.getSwarmItem(agent(this), tenantId, index); }
   cancelSwarm(tenantId: string): ReturnType<typeof swarmBatch.cancelSwarm> { return swarmBatch.cancelSwarm(agent(this), tenantId); }
+  deleteSwarm(tenantId: string): ReturnType<typeof swarmBatch.deleteSwarm> { return swarmBatch.deleteSwarm(agent(this), tenantId); }
   triggerDream(): ReturnType<typeof maintenance.triggerDream> { return maintenance.triggerDream(agent(this)); }
   enqueueDreamJob(spec: Parameters<typeof dreams.enqueueDreamJob>[1]): ReturnType<typeof dreams.enqueueDreamJob> { return dreams.enqueueDreamJob(agent(this), spec); }
   cancelLocalDreamJob(jobId: string): ReturnType<typeof dreams.cancelLocalDreamJob> { return dreams.cancelLocalDreamJob(agent(this), jobId); }

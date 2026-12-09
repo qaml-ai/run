@@ -282,6 +282,7 @@ export class TenantDO extends DurableObject<Env> {
   getSwarmIndex(swarmId: string): ReturnType<typeof swarms.getSwarmIndex> { return swarms.getSwarmIndex(tenant(this), swarmId); }
   updateSwarmIndex(patch: Parameters<typeof swarms.updateSwarmIndex>[1]): Promise<void> { return swarms.updateSwarmIndex(tenant(this), patch); }
   listSwarms(opts?: Parameters<typeof swarms.listSwarms>[1]): ReturnType<typeof swarms.listSwarms> { return swarms.listSwarms(tenant(this), opts); }
+  deleteSwarmIndex(swarmId: string): ReturnType<typeof swarms.deleteSwarmIndex> { return swarms.deleteSwarmIndex(tenant(this), swarmId); }
   reportRunStates(agentId: string, reports: RunReport[]): Promise<void> { return agents.reportRunStates(tenant(this), agentId, reports); }
 
   async listAgents(): Promise<AgentListEntry[]>;

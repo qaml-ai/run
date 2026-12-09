@@ -54,6 +54,27 @@ export const SWARM_MAX_CONCURRENCY = 100;
  */
 export const SWARM_MAX_ITEMS = 2_000;
 
+/**
+ * Maximum items driven in a single Swarm DO invocation before yielding to an immediate `AlarmJobs` tick.
+ *
+ * Reason: each ephemeral child uses ~7–9 DO subrequests (with definition cache + 2-RPC collapsed cleanup).
+ * 250 items × ~9 subrequests ≈ 2,250 subrequests (<25% of Cloudflare Workers Paid plan's 10,000 subrequest
+ * limit per invocation), so a 2,000-item swarm completes smoothly across 8 waves without ever hitting the
+ * subrequest cap.
+ */
+export const SWARM_WAVE_MAX_ITEMS = 250;
+
+/**
+ * Maximum items allowed for synchronous `wait: true` `POST /v2/swarms` and synchronous leader tool calls
+ * (`map_agents` / `run_agents`). Matches `SWARM_WAVE_MAX_ITEMS` so a waited HTTP request or tool call stays
+ * cleanly inside one invocation's 10,000-subrequest budget; larger swarms use `wait: false` and poll.
+ */
+export const SWARM_SYNC_MAX_ITEMS = SWARM_WAVE_MAX_ITEMS;
+export const SWARM_LEADER_MAX_ITEMS = SWARM_WAVE_MAX_ITEMS;
+
+/** Retention window before a terminal Swarm DO self-cleans its SQLite tables via `AlarmJobs` (30 days). */
+export const SWARM_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
 /** Maximum serialized request body for `POST /v2/swarms` (half of the 32 MiB DO RPC argument limit). */
 export const SWARM_MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 

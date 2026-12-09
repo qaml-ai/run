@@ -16,14 +16,19 @@ import { getAgentStub } from "../agent/shared.ts";
 import { sha256Hex } from "../crypto.ts";
 import type { AlarmJobOutcome } from "../lib/alarm-jobs.ts";
 import { apiError } from "../lib/error-codes.ts";
+import { redactSecretObject } from "../lib/redact.ts";
 import { logEvent } from "../lib/reliable.ts";
+import { openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { extractApiError, type AgentConfig, type RunUsage } from "../types.ts";
+import { extractApiError, type Env, type RunUsage } from "../types.ts";
 import {
   cleanupEphemeralAgent,
   createSwarmBudgetController,
   executeSwarmChild,
+  projectParentConfig,
+  validateSwarmWorkerConfig,
   type SwarmParentContext,
+  type SwarmProjectedParentConfig,
 } from "./child-runner.ts";
 import {
   isTerminalSwarmStatus,
@@ -36,6 +41,9 @@ import {
   SWARM_MAX_WALL_MS,
   SWARM_PAGE_DEFAULT_LIMIT,
   SWARM_PAGE_MAX_LIMIT,
+  SWARM_RETENTION_MS,
+  SWARM_SYNC_MAX_ITEMS,
+  SWARM_WAVE_MAX_ITEMS,
   truncateSummary,
   type SwarmAggregateUsage,
   type SwarmBranchMode,
@@ -47,11 +55,15 @@ import {
   type SwarmStatus,
   type SwarmSummary,
   type SwarmTarget,
+  type SwarmWorkerConfig,
 } from "./types.ts";
 
 export const SWARM_TICK_JOB = "camelrun:swarm_tick";
 export const SWARM_TICK_JOB_FN = "camelrun_swarm_tick";
+export const SWARM_CLEANUP_JOB = "camelrun:swarm_cleanup";
+export const SWARM_CLEANUP_JOB_FN = "camelrun_swarm_cleanup";
 const SWARM_TICK_INTERVAL_MS = 30_000;
+const SWARM_WAVE_RESCHEDULE_MS = 100;
 
 interface SwarmStoredConfig {
   target: SwarmTarget | null;
@@ -65,7 +77,8 @@ interface SwarmStoredConfig {
   parentContext?: {
     parentAgentId: string;
     parentKey: string;
-    parentConfig: AgentConfig;
+    parentConfig: SwarmProjectedParentConfig;
+    forbidSelfTarget?: boolean;
   } | null;
 }
 
@@ -273,6 +286,157 @@ function rowToItemRecord(row: SwarmItemRow): SwarmItemRecord {
   };
 }
 
+async function sealSwarmTarget(env: Env, tenantId: string, target: SwarmTarget | null): Promise<SwarmTarget | null> {
+  if (!target || typeof target !== "object") return target;
+  if ("config" in target && target.config && typeof target.config === "object") {
+    const sealed = await sealConfigHeaders(env, tenantId, target.config);
+    return { ...target, config: sealed };
+  }
+  if ("definition" in target) {
+    const sealed = await sealConfigHeaders(env, tenantId, target as Partial<SwarmWorkerConfig>);
+    return { ...target, ...sealed };
+  }
+  return target;
+}
+
+async function openSwarmTarget(env: Env, tenantId: string, target: SwarmTarget): Promise<SwarmTarget> {
+  if (!target || typeof target !== "object") return target;
+  if ("config" in target && target.config && typeof target.config === "object") {
+    const opened = await openConfigHeaders(env, tenantId, target.config);
+    return { ...target, config: opened };
+  }
+  if ("definition" in target) {
+    const opened = await openConfigHeaders(env, tenantId, target as Partial<SwarmWorkerConfig>);
+    return { ...target, ...opened };
+  }
+  return target;
+}
+
+function redactSwarmTarget(target: SwarmTarget | null): SwarmTarget | null {
+  if (!target || typeof target !== "object") return target;
+  return redactSecretObject(target) as SwarmTarget;
+}
+
+function validateSwarmTargetConfig(env: Env, target: SwarmTarget): void {
+  const norm = normalizeSwarmTarget(target);
+  if (norm.kind === "config") {
+    validateSwarmWorkerConfig(env, norm.config);
+  } else if (norm.kind === "definition") {
+    validateSwarmWorkerConfig(env, norm.overrides);
+  }
+}
+
+/**
+ * Validates every field of a `POST /v2/swarms` (or leader tool) request synchronously before any
+ * `TenantDO.swarms_index` row or Swarm DO storage is written (prevents phantom index rows on 400).
+ */
+export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
+  concurrency: number;
+  spendLimitUsd: number | undefined;
+  itemSpendLimitUsd: number | undefined;
+  timeoutSeconds: number;
+  keepAgents: boolean;
+  defaultTarget: SwarmTarget | null;
+  normalizedItems: Array<{
+    idx: number;
+    prompt: string;
+    target: SwarmTarget | null;
+    metadata: Record<string, unknown> | null;
+    outputSchema: Record<string, unknown> | null;
+    spendLimitUsd: number | null;
+    timeoutSeconds: number | null;
+    branch: string | null;
+    fork: boolean;
+    keepAgent: boolean | null;
+  }>;
+} {
+  if (input.wait !== undefined && typeof input.wait !== "boolean") {
+    throw apiError("invalid_request", "`wait` must be a boolean");
+  }
+  if (!Array.isArray(input.items) || input.items.length === 0) {
+    throw apiError("invalid_request", "`items` must be a non-empty array");
+  }
+  if (input.items.length > SWARM_MAX_ITEMS) {
+    throw apiError(
+      "swarm_too_many_items",
+      `Swarm has ${input.items.length} items; the maximum per swarm is ${SWARM_MAX_ITEMS}`,
+    );
+  }
+  if (input.wait === true && input.items.length > SWARM_SYNC_MAX_ITEMS) {
+    throw apiError(
+      "invalid_request",
+      `Synchronous \`wait: true\` supports up to ${SWARM_SYNC_MAX_ITEMS} items (got ${input.items.length}); omit \`wait\` (or set \`wait: false\`) and poll \`GET /v2/swarms/:id\` for larger swarms`,
+    );
+  }
+
+  const concurrency = normalizeSwarmConcurrency(input.concurrency);
+  const spendLimitUsd = normalizeOptionalSpendLimit(input.spendLimitUsd ?? input.budgetUsd, "spendLimitUsd");
+  const itemSpendLimitUsd = normalizeOptionalSpendLimit(input.itemSpendLimitUsd, "itemSpendLimitUsd");
+  const timeoutSeconds = normalizeItemTimeoutSeconds(input.timeoutSeconds);
+  const keepAgents = Boolean(input.keepAgents ?? input.keepAgent ?? false);
+  const defaultTarget = input.target !== undefined ? input.target : null;
+  if (defaultTarget !== null) {
+    validateSwarmTargetConfig(env, defaultTarget);
+  }
+
+  const normalizedItems = input.items.map((raw, idx) => {
+    if (typeof raw === "string") {
+      if (!defaultTarget) {
+        throw apiError("invalid_request", `Item ${idx} has no \`target\` and swarm has no default \`target\``);
+      }
+      return {
+        idx,
+        prompt: normalizeSwarmPrompt(raw),
+        target: null as SwarmTarget | null,
+        metadata: null as Record<string, unknown> | null,
+        outputSchema: null as Record<string, unknown> | null,
+        spendLimitUsd: null as number | null,
+        timeoutSeconds: null as number | null,
+        branch: null as string | null,
+        fork: false,
+        keepAgent: null as boolean | null,
+      };
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw apiError("invalid_request", `Item ${idx} must be a string or object`);
+    }
+    const itemTarget = raw.target ?? null;
+    if (itemTarget !== null) {
+      validateSwarmTargetConfig(env, itemTarget);
+    } else if (!defaultTarget) {
+      throw apiError("invalid_request", `Item ${idx} requires a \`target\` when top-level \`target\` is omitted`);
+    }
+    const itemSpend = normalizeOptionalSpendLimit(raw.spendLimitUsd, `items[${idx}].spendLimitUsd`);
+    const itemTimeout =
+      raw.timeoutSeconds !== undefined ? normalizeItemTimeoutSeconds(raw.timeoutSeconds) : null;
+    return {
+      idx,
+      prompt: normalizeSwarmPrompt(raw),
+      target: itemTarget,
+      metadata: raw.metadata && typeof raw.metadata === "object" && !Array.isArray(raw.metadata) ? raw.metadata : null,
+      outputSchema:
+        raw.outputSchema && typeof raw.outputSchema === "object" && !Array.isArray(raw.outputSchema)
+          ? raw.outputSchema
+          : null,
+      spendLimitUsd: itemSpend ?? null,
+      timeoutSeconds: itemTimeout,
+      branch: typeof raw.branch === "string" && raw.branch.trim() ? raw.branch.trim() : null,
+      fork: Boolean(raw.fork || raw.forkRepo),
+      keepAgent: typeof raw.keepAgent === "boolean" ? raw.keepAgent : null,
+    };
+  });
+
+  return {
+    concurrency,
+    spendLimitUsd,
+    itemSpendLimitUsd,
+    timeoutSeconds,
+    keepAgents,
+    defaultTarget,
+    normalizedItems,
+  };
+}
+
 function buildSummary(t: Agent, meta: SwarmMetaRow): SwarmSummary {
   const cfg = JSON.parse(meta.config_json) as SwarmStoredConfig;
   const { progress, usage } = readProgressAndUsage(t, meta.total_items);
@@ -280,7 +444,7 @@ function buildSummary(t: Agent, meta: SwarmMetaRow): SwarmSummary {
     id: meta.swarm_id,
     status: meta.status,
     idempotencyKey: meta.idempotency_key,
-    target: cfg.target,
+    target: redactSwarmTarget(cfg.target),
     concurrency: cfg.concurrency,
     progress,
     costUsd: usage.costUsd,
@@ -322,76 +486,25 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
   }
 
   const { input } = params;
-  if (!Array.isArray(input.items) || input.items.length === 0) {
-    throw apiError("invalid_request", "`items` must be a non-empty array");
-  }
-  if (input.items.length > SWARM_MAX_ITEMS) {
-    throw apiError(
-      "swarm_too_many_items",
-      `Swarm has ${input.items.length} items; the maximum per swarm is ${SWARM_MAX_ITEMS}`,
-    );
-  }
+  const {
+    concurrency,
+    spendLimitUsd,
+    itemSpendLimitUsd,
+    timeoutSeconds,
+    keepAgents,
+    defaultTarget,
+    normalizedItems,
+  } = validateSwarmCreateInput(t.env, input);
 
-  const concurrency = normalizeSwarmConcurrency(input.concurrency);
-  const spendLimitUsd = normalizeOptionalSpendLimit(input.spendLimitUsd ?? input.budgetUsd, "spendLimitUsd");
-  const itemSpendLimitUsd = normalizeOptionalSpendLimit(input.itemSpendLimitUsd, "itemSpendLimitUsd");
-  const timeoutSeconds = normalizeItemTimeoutSeconds(input.timeoutSeconds);
-  const keepAgents = Boolean(input.keepAgents ?? input.keepAgent ?? false);
-  const defaultTarget = input.target !== undefined ? input.target : null;
-  if (defaultTarget !== null) {
-    normalizeSwarmTarget(defaultTarget);
-  }
-
-  const normalizedItems = input.items.map((raw, idx) => {
-    if (typeof raw === "string") {
-      if (!defaultTarget) {
-        throw apiError("invalid_request", `Item ${idx} has no \`target\` and swarm has no default \`target\``);
-      }
-      return {
-        idx,
-        prompt: normalizeSwarmPrompt(raw),
-        target: null as SwarmTarget | null,
-        metadata: null as Record<string, unknown> | null,
-        outputSchema: null as Record<string, unknown> | null,
-        spendLimitUsd: null as number | null,
-        timeoutSeconds: null as number | null,
-        branch: null as string | null,
-        fork: false,
-        keepAgent: null as boolean | null,
-      };
-    }
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      throw apiError("invalid_request", `Item ${idx} must be a string or object`);
-    }
-    const itemTarget = raw.target ?? null;
-    if (itemTarget !== null) {
-      normalizeSwarmTarget(itemTarget);
-    } else if (!defaultTarget) {
-      throw apiError("invalid_request", `Item ${idx} requires a \`target\` when top-level \`target\` is omitted`);
-    }
-    const itemSpend = normalizeOptionalSpendLimit(raw.spendLimitUsd, `items[${idx}].spendLimitUsd`);
-    const itemTimeout =
-      raw.timeoutSeconds !== undefined ? normalizeItemTimeoutSeconds(raw.timeoutSeconds) : null;
-    return {
-      idx,
-      prompt: normalizeSwarmPrompt(raw),
-      target: itemTarget,
-      metadata: raw.metadata && typeof raw.metadata === "object" && !Array.isArray(raw.metadata) ? raw.metadata : null,
-      outputSchema:
-        raw.outputSchema && typeof raw.outputSchema === "object" && !Array.isArray(raw.outputSchema)
-          ? raw.outputSchema
-          : null,
-      spendLimitUsd: itemSpend ?? null,
-      timeoutSeconds: itemTimeout,
-      branch: typeof raw.branch === "string" && raw.branch.trim() ? raw.branch.trim() : null,
-      fork: Boolean(raw.fork || raw.forkRepo),
-      keepAgent: typeof raw.keepAgent === "boolean" ? raw.keepAgent : null,
-    };
-  });
+  // Seal tool and MCP auth headers before persisting into Swarm DO SQLite (#1447 invariant).
+  const sealedDefaultTarget = await sealSwarmTarget(t.env, params.tenantId, defaultTarget);
+  const sealedItemTargets = await Promise.all(
+    normalizedItems.map((item) => sealSwarmTarget(t.env, params.tenantId, item.target)),
+  );
 
   const now = Date.now();
   const storedConfig: SwarmStoredConfig = {
-    target: defaultTarget,
+    target: sealedDefaultTarget,
     concurrency,
     outputSchema:
       input.outputSchema && typeof input.outputSchema === "object" && !Array.isArray(input.outputSchema)
@@ -406,7 +519,8 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
       ? {
           parentAgentId: params.parentContext.parentAgentId,
           parentKey: params.parentContext.parentKey,
-          parentConfig: params.parentContext.parentConfig,
+          parentConfig: projectParentConfig(params.parentContext.parentConfig),
+          ...(params.parentContext.forbidSelfTarget ? { forbidSelfTarget: true } : {}),
         }
       : null,
   };
@@ -438,6 +552,7 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
 
     for (let i = 0; i < normalizedItems.length; i++) {
       const item = normalizedItems[i]!;
+      const sealedTarget = sealedItemTargets[i] ?? null;
       t.ctx.storage.sql.exec(
         `INSERT INTO swarm_items (
            idx, status, prompt, target_json, metadata_json, output_schema_json,
@@ -445,7 +560,7 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
          ) VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
         item.idx,
         item.prompt,
-        item.target ? JSON.stringify(item.target) : null,
+        sealedTarget ? JSON.stringify(sealedTarget) : null,
         item.metadata ? JSON.stringify(item.metadata) : null,
         item.outputSchema ? JSON.stringify(item.outputSchema) : null,
         item.spendLimitUsd,
@@ -620,10 +735,13 @@ export async function cancelSwarm(t: Agent, tenantId: string): Promise<SwarmSumm
     );
   });
 
+  const hasActiveLoop = rt.drivePromise !== null;
   // Abort active worker loop immediately.
   rt.abortController?.abort(apiError("swarm_cancelled", "Swarm was cancelled"));
 
-  // Abort running child agents and clean up ephemeral ones.
+  // Abort running child agents. When `driveSwarm` is active in this isolate, its `finally` block owns
+  // ephemeral worker cleanup (avoids concurrent double-cleanup races); when no loop is active (e.g. post-eviction
+  // orphan), clean up orphaned ephemeral workers inline.
   const toAbort = new Map<string, { agentKey: string; ephemeral: boolean; keep: boolean }>();
   for (const row of runningRows) {
     if (row.child_agent_id) {
@@ -642,18 +760,64 @@ export async function cancelSwarm(t: Agent, tenantId: string): Promise<SwarmSumm
   await Promise.all(
     [...toAbort.entries()].map(async ([agentId, info]) => {
       await getAgentStub(t.env, agentId).abortRuns().catch(() => {});
-      if (info.ephemeral && !info.keep) {
+      if (!hasActiveLoop && info.ephemeral && !info.keep) {
         await cleanupEphemeralAgent(t.env, tenantId, agentId, info.agentKey);
       }
     }),
   );
 
   await t.alarmJobs.cancel(SWARM_TICK_JOB).catch(() => {});
+  await scheduleSwarmRetentionCleanup(t);
 
   const updated = readMetaOrNull(t)!;
   const summary = buildSummary(t, updated);
   await syncSwarmIndex(t, summary);
   return summary;
+}
+
+async function scheduleSwarmRetentionCleanup(t: Agent): Promise<void> {
+  try {
+    t.alarmJobs.pushSync({
+      id: SWARM_CLEANUP_JOB,
+      fn: SWARM_CLEANUP_JOB_FN,
+      time: Date.now() + SWARM_RETENTION_MS,
+      retry: "retry",
+    });
+    await t.alarmJobs.rearm();
+  } catch {
+    // Best-effort retention cleanup scheduling.
+  }
+}
+
+export async function deleteSwarm(t: Agent, tenantId: string): Promise<{ deleted: true }> {
+  t.ensureSql();
+  const meta = readMetaOrNull(t);
+  if (!meta || meta.tenant_id !== tenantId) {
+    throw apiError("swarm_not_found", "Swarm not found");
+  }
+  if (!isTerminalSwarmStatus(meta.status)) {
+    await cancelSwarm(t, tenantId);
+  }
+  const rt = getRuntime(t);
+  if (rt.drivePromise) {
+    await rt.drivePromise.catch(() => {});
+  }
+  await t.alarmJobs.cancel(SWARM_TICK_JOB).catch(() => {});
+  await t.alarmJobs.cancel(SWARM_CLEANUP_JOB).catch(() => {});
+  t.ctx.storage.transactionSync(() => {
+    t.ctx.storage.sql.exec(`DROP TABLE IF EXISTS swarm_items`);
+    t.ctx.storage.sql.exec(`DROP TABLE IF EXISTS swarm_meta`);
+  });
+  return { deleted: true };
+}
+
+export async function runSwarmCleanupAlarm(t: Agent): Promise<void> {
+  const meta = readMetaOrNull(t);
+  if (!meta || !isTerminalSwarmStatus(meta.status)) return;
+  t.ctx.storage.transactionSync(() => {
+    t.ctx.storage.sql.exec(`DROP TABLE IF EXISTS swarm_items`);
+    t.ctx.storage.sql.exec(`DROP TABLE IF EXISTS swarm_meta`);
+  });
 }
 
 export async function runSwarmTickAlarm(t: Agent): Promise<AlarmJobOutcome> {
@@ -662,7 +826,11 @@ export async function runSwarmTickAlarm(t: Agent): Promise<AlarmJobOutcome> {
   await driveSwarm(t);
   const after = readMetaOrNull(t);
   if (after && after.status === "running") {
-    return { rescheduleAt: Date.now() + SWARM_TICK_INTERVAL_MS };
+    const remaining =
+      t.ctx.storage.sql
+        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM swarm_items WHERE status IN ('pending', 'running')`)
+        .toArray()[0]?.cnt ?? 0;
+    return { rescheduleAt: Date.now() + (remaining > 0 ? SWARM_WAVE_RESCHEDULE_MS : SWARM_TICK_INTERVAL_MS) };
   }
   return;
 }
@@ -733,6 +901,8 @@ export function driveSwarm(t: Agent): Promise<void> {
         : undefined;
 
     const wallDeadline = meta.started_at + SWARM_MAX_WALL_MS;
+    let timedOut = false;
+    const definitionCache = new Map<string, { slug: string; config: Partial<SwarmWorkerConfig> } | null>();
     const markRemainingSkippedBudget = () => {
       const now = Date.now();
       t.ctx.storage.transactionSync(() => {
@@ -757,6 +927,7 @@ export function driveSwarm(t: Agent): Promise<void> {
       if (!liveMeta || liveMeta.status !== "running" || abortController.signal.aborted) return;
 
       if (Date.now() >= wallDeadline) {
+        timedOut = true;
         abortController.abort(apiError("swarm_timeout", "Swarm exceeded 6-hour wall-clock limit"));
         return;
       }
@@ -774,8 +945,8 @@ export function driveSwarm(t: Agent): Promise<void> {
         row.idx,
       );
 
-      const itemTarget = row.target_json ? (JSON.parse(row.target_json) as SwarmTarget) : cfg.target;
-      if (!itemTarget) {
+      const rawItemTarget = row.target_json ? (JSON.parse(row.target_json) as SwarmTarget) : cfg.target;
+      if (!rawItemTarget) {
         t.ctx.storage.sql.exec(
           `UPDATE swarm_items SET status = 'failed', ended_at = ?1, error_json = ?2 WHERE idx = ?3`,
           Date.now(),
@@ -784,6 +955,7 @@ export function driveSwarm(t: Agent): Promise<void> {
         );
         return;
       }
+      const itemTarget = await openSwarmTarget(t.env, meta.tenant_id, rawItemTarget);
 
       const outputSchema = row.output_schema_json
         ? (JSON.parse(row.output_schema_json) as Record<string, unknown>)
@@ -805,6 +977,7 @@ export function driveSwarm(t: Agent): Promise<void> {
           idempotencyKey: row.idempotency_key,
           ephemeralKey: row.child_agent_key ?? row.idempotency_key,
           cachedDefaultModel,
+          definitionCache,
           budget,
           signal: abortController.signal,
           parentContext: cfg.parentContext ?? undefined,
@@ -816,7 +989,15 @@ export function driveSwarm(t: Agent): Promise<void> {
             fork: row.fork === 1 || cfg.fork === true,
             keepAgent,
           },
+          onWorkerProvisioned: (info) => {
+            if (info.ephemeral && !keepAgent) {
+              ephemeralAgentToCleanup = { agentId: info.agentId, agentKey: info.agentKey };
+            }
+          },
           onChildStarted: (info) => {
+            if (info.ephemeral && !keepAgent) {
+              ephemeralAgentToCleanup = { agentId: info.agentId, agentKey: info.agentKey };
+            }
             rt.runningAgents.set(row.idx, {
               agentId: info.agentId,
               agentKey: info.agentKey,
@@ -911,6 +1092,13 @@ export function driveSwarm(t: Agent): Promise<void> {
             row.idx,
           );
           markRemainingSkippedBudget();
+        } else if (timedOut || code === "swarm_timeout") {
+          t.ctx.storage.sql.exec(
+            `UPDATE swarm_items SET status = 'failed', ended_at = ?1, error_json = ?2 WHERE idx = ?3 AND status IN ('pending', 'running')`,
+            now,
+            JSON.stringify({ code: "swarm_timeout", message: "Swarm exceeded 6-hour wall-clock limit" }),
+            row.idx,
+          );
         } else if (code === "swarm_cancelled" || abortController.signal.aborted) {
           t.ctx.storage.sql.exec(
             `UPDATE swarm_items SET status = 'cancelled', ended_at = ?1, error_json = ?2 WHERE idx = ?3 AND status IN ('pending', 'running')`,
@@ -939,12 +1127,16 @@ export function driveSwarm(t: Agent): Promise<void> {
     };
 
     try {
-      // Pull previously `running` items first (reattach after eviction), then `pending` items in order.
+      // Pull previously `running` items first (reattach after eviction), then `pending` items in order,
+      // capped at SWARM_WAVE_MAX_ITEMS (250) per invocation so large swarms never overrun Cloudflare's
+      // 10,000 paid subrequest limit in a single invocation.
       const workRows = t.ctx.storage.sql
         .exec<SwarmItemRow>(
           `SELECT * FROM swarm_items
             WHERE status IN ('running', 'pending')
-            ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, idx ASC`,
+            ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, idx ASC
+            LIMIT ?1`,
+          SWARM_WAVE_MAX_ITEMS,
         )
         .toArray();
 
@@ -977,7 +1169,7 @@ export function driveSwarm(t: Agent): Promise<void> {
           .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM swarm_items WHERE status IN ('pending', 'running')`)
           .toArray()[0]?.cnt ?? 0;
 
-        if (Date.now() >= wallDeadline && remaining > 0) {
+        if (timedOut || (Date.now() >= wallDeadline && remaining > 0)) {
           const now = Date.now();
           t.ctx.storage.transactionSync(() => {
             t.ctx.storage.sql.exec(
@@ -999,12 +1191,23 @@ export function driveSwarm(t: Agent): Promise<void> {
             finalStatus,
             now,
           );
+        } else {
+          // More waves remain: sync intermediate progress and immediately reschedule next wave via AlarmJobs.
+          await syncSwarmIndex(t, buildSummary(t, finalMeta));
+          t.alarmJobs.pushSync({
+            id: SWARM_TICK_JOB,
+            fn: SWARM_TICK_JOB_FN,
+            time: Date.now() + SWARM_WAVE_RESCHEDULE_MS,
+            retry: "retry",
+          });
+          await t.alarmJobs.rearm().catch(() => {});
         }
       }
 
       const settledMeta = readMetaOrNull(t);
       if (settledMeta && isTerminalSwarmStatus(settledMeta.status)) {
         await t.alarmJobs.cancel(SWARM_TICK_JOB).catch(() => {});
+        await scheduleSwarmRetentionCleanup(t);
         await syncSwarmIndex(t, buildSummary(t, settledMeta));
       }
     } finally {

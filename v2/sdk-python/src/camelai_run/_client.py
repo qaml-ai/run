@@ -330,6 +330,10 @@ class Swarms:
         """``POST /v2/swarms/:swarmId/cancel``: cancel pending and in-flight work."""
         return cast(SwarmSummary, self._client._request("POST", f"/v2/swarms/{b.seg(swarm_id)}/cancel", json={}))
 
+    def delete(self, swarm_id: str) -> Dict[str, Any]:
+        """``DELETE /v2/swarms/:swarmId``: cancel (if running) and delete a swarm's stored results."""
+        return cast(Dict[str, Any], self._client._request("DELETE", f"/v2/swarms/{b.seg(swarm_id)}"))
+
     def wait(
         self,
         swarm_id: str,
@@ -603,14 +607,65 @@ class AgentHandle:
         *,
         idempotency_key: Optional[str] = None,
         wait: bool = True,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        phases: Optional[Sequence[Mapping[str, Any]]] = None,
+        budget_usd: Optional[float] = None,
+        timeout_seconds: Optional[int] = None,
+        max_children: Optional[int] = None,
+        pause_on_budget: Optional[bool] = None,
     ) -> WorkflowRunResult:
         """``POST /v2/agents/:idOrKey/workflows``: execute a deterministic replay-cached workflow script."""
-        body = b.compact({"code": code, "idempotencyKey": idempotency_key, "wait": wait})
+        body = b.compact(
+            {
+                "code": code,
+                "idempotencyKey": idempotency_key,
+                "wait": wait,
+                "name": name,
+                "description": description,
+                "phases": list(phases) if phases is not None else None,
+                "budgetUsd": budget_usd,
+                "timeoutSeconds": timeout_seconds,
+                "maxChildren": max_children,
+                "pauseOnBudget": pause_on_budget,
+            }
+        )
         return cast(WorkflowRunResult, self._client._request("POST", f"{self._path}/workflows", json=body))
 
     def get_workflow(self, workflow_id: str) -> WorkflowRunResult:
         """``GET /v2/agents/:idOrKey/workflows/:workflowId``: read a workflow's status and result."""
         return cast(WorkflowRunResult, self._client._request("GET", f"{self._path}/workflows/{b.seg(workflow_id)}"))
+
+    def list_workflows(
+        self,
+        *,
+        limit: Optional[int] = None,
+        status: Optional[str] = None,
+    ) -> List[WorkflowRunResult]:
+        """``GET /v2/agents/:idOrKey/workflows``: list workflows on this agent."""
+        params = b.compact({"limit": limit, "status": status})
+        res = cast(Dict[str, Any], self._client._request("GET", f"{self._path}/workflows", params=params))
+        return cast(List[WorkflowRunResult], res.get("workflows", []))
+
+    def cancel_workflow(self, workflow_id: str) -> WorkflowRunResult:
+        """``POST /v2/agents/:idOrKey/workflows/:workflowId/cancel``: stop a running or idle workflow."""
+        return cast(
+            WorkflowRunResult,
+            self._client._request("POST", f"{self._path}/workflows/{b.seg(workflow_id)}/cancel", json={}),
+        )
+
+    def resume_workflow(
+        self,
+        workflow_id: str,
+        *,
+        budget_usd: Optional[float] = None,
+    ) -> WorkflowRunResult:
+        """``POST /v2/agents/:idOrKey/workflows/:workflowId/resume``: resume an idle workflow."""
+        body = b.compact({"budgetUsd": budget_usd})
+        return cast(
+            WorkflowRunResult,
+            self._client._request("POST", f"{self._path}/workflows/{b.seg(workflow_id)}/resume", json=body),
+        )
 
     def delete(self, wait: bool = False, timeout: float = 120.0) -> Dict[str, Any]:
         """Starts this agent's deletion (see ``Agents.delete``)."""

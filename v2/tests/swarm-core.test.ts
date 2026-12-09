@@ -350,4 +350,146 @@ describe("Native /v2/swarms API and builtins: ['swarm'] leader tools", () => {
     assert.equal(res.body.progress.completed, 30);
     assert.equal(res.body.progress.failed, 0);
   });
+
+  it("redacts tool/MCP headers on GET /v2/swarms/:id, enforces upfront validation/funding with zero phantom rows, cleans up failed workers, rejects leader self-target, and supports DELETE (review2 #1751)", async () => {
+    // 1. Secret header sealing & redaction (Blocker #1)
+    const secretSwarm = await api<{
+      id: string;
+      status: string;
+      target?: { config?: { tools?: Array<{ headers?: Record<string, string> }>; mcpServers?: Array<{ headers?: Record<string, string> }> } };
+    }>("POST", "/v2/swarms", {
+      target: {
+        config: {
+          model: "mock/echo",
+          builtins: [],
+          tools: [
+            {
+              name: "ext_hook",
+              description: "External hook",
+              url: "https://example.com/hook",
+              headers: { Authorization: "Bearer super-secret-tool-token" },
+              parameters: { type: "object", properties: {} },
+            },
+          ],
+          mcpServers: [
+            {
+              name: "ext_mcp",
+              url: "https://example.com/mcp",
+              headers: { "X-Api-Key": "super-secret-mcp-key" },
+            },
+          ],
+        },
+      },
+      items: ["redact-check"],
+      wait: true,
+    });
+    assert.equal(secretSwarm.status, 200, JSON.stringify(secretSwarm.body));
+    const fetched = await api<Record<string, unknown>>("GET", `/v2/swarms/${secretSwarm.body.id}`);
+    assert.equal(fetched.status, 200);
+    const fetchedJson = JSON.stringify(fetched.body);
+    assert.ok(!fetchedJson.includes("super-secret-tool-token"), "tool auth header must be redacted on GET /v2/swarms/:id");
+    assert.ok(!fetchedJson.includes("super-secret-mcp-key"), "MCP auth header must be redacted on GET /v2/swarms/:id");
+    assert.equal(
+      (fetched.body as { target?: { config?: { tools?: Array<{ headers?: Record<string, string> }> } } }).target?.config?.tools?.[0]?.headers?.Authorization,
+      "***",
+    );
+
+    // 2. Ephemeral worker cleanup on item failure (Blocker #2)
+    const beforeAgents = await api<{ agents: Array<{ key: string }> }>("GET", "/v2/agents?limit=200");
+    const beforeSwm = new Set(beforeAgents.body.agents.map((a) => a.key).filter((k) => k.startsWith("swm_")));
+    const failSwarm = await api<{ id: string; status: string; progress: { failed: number } }>(
+      "POST",
+      "/v2/swarms",
+      {
+        target: { config: { model: "mock/echo", builtins: [] } },
+        items: ["[FAIL:deliberate-worker-crash]"],
+        wait: true,
+      },
+    );
+    assert.equal(failSwarm.status, 200, JSON.stringify(failSwarm.body));
+    assert.equal(failSwarm.body.progress.failed, 1);
+    const afterAgents = await api<{ agents: Array<{ key: string }> }>("GET", "/v2/agents?limit=200");
+    const leaked = afterAgents.body.agents.filter((a) => a.key.startsWith("swm_") && !beforeSwm.has(a.key));
+    assert.equal(leaked.length, 0, `expected 0 leaked ephemeral workers after item failure, got ${leaked.map((a) => a.key).join(", ")}`);
+
+    // 3. Upfront validation & wait:true > 250 cap leave ZERO phantom rows in swarms_index (Blocker #3)
+    const beforeList = await api<{ swarms: Array<{ id: string }> }>("GET", "/v2/swarms?limit=100");
+    const beforeCount = beforeList.body.swarms.length;
+
+    const badConcurrency = await api<{ error?: { code: string } }>("POST", "/v2/swarms", {
+      target: { config: { model: "mock/echo", builtins: [] } },
+      items: ["x"],
+      concurrency: 999,
+      idempotencyKey: "bad-conc-should-not-stick",
+    });
+    assert.equal(badConcurrency.status, 400);
+
+    const badSsrf = await api<{ error?: { code: string } }>("POST", "/v2/swarms", {
+      target: {
+        config: {
+          model: "mock/echo",
+          builtins: [],
+          tools: [{ name: "bad", description: "bad", url: "http://169.254.169.254/latest", parameters: { type: "object", properties: {} } }],
+        },
+      },
+      items: ["x"],
+    });
+    assert.equal(badSsrf.status, 400);
+
+    const tooLargeSync = await api<{ error?: { code: string } }>("POST", "/v2/swarms", {
+      target: { config: { model: "mock/echo", builtins: [] } },
+      items: Array.from({ length: 251 }, (_, i) => `item-${i}`),
+      wait: true,
+    });
+    assert.equal(tooLargeSync.status, 400);
+
+    const afterBadList = await api<{ swarms: Array<{ id: string }> }>("GET", "/v2/swarms?limit=100");
+    assert.equal(afterBadList.body.swarms.length, beforeCount, "invalid POST /v2/swarms must leave zero phantom rows in swarms_index");
+
+    // 4. Upfront funding guard on unfunded tenant returns 402 with zero swarm rows (Blocker #3)
+    const brokeTenantRes = await fetch(`${workerUrl}/v2/tenants`, {
+      method: "POST",
+      headers: { "x-admin-key": ADMIN_SECRET, "content-type": "application/json" },
+      body: JSON.stringify({ name: "broke-swarm-tenant", initialCreditsUsd: 0 }),
+    });
+    assert.equal(brokeTenantRes.status, 201);
+    const { apiKey: brokeKey } = (await brokeTenantRes.json()) as { apiKey: string };
+    const unfunded = await api<{ error?: { code: string } }>(
+      "POST",
+      "/v2/swarms",
+      {
+        target: { config: { model: "openai/gpt-5", builtins: [] } },
+        items: ["should-fail-402"],
+      },
+      brokeKey,
+    );
+    assert.equal(unfunded.status, 402, JSON.stringify(unfunded.body));
+    const brokeSwarms = await api<{ swarms: unknown[] }>("GET", "/v2/swarms", undefined, brokeKey);
+    assert.equal(brokeSwarms.body.swarms.length, 0, "unfunded 402 must not create any swarm index row");
+
+    // 5. Leader map_agents targeting itself is rejected cleanly without deadlocking (Major #4)
+    await api("PUT", "/v2/agents/self-swarm-leader", {
+      model: "mock/default",
+      builtins: ["swarm"],
+    });
+    const selfCall = JSON.stringify({
+      target: "self-swarm-leader",
+      items: ["deadlock-attempt"],
+    });
+    const selfRun = await api<{ status: string; text: string }>(
+      "POST",
+      "/v2/agents/self-swarm-leader/runs",
+      { prompt: `Try self [CALL:map_agents ${selfCall}]`, wait: true },
+    );
+    assert.equal(selfRun.status, 200);
+    assert.equal(selfRun.body.status, "completed");
+    assert.match(selfRun.body.text, /workflow_reentrant_agent|cannot target the same agent|failed/i);
+
+    // 6. DELETE /v2/swarms/:swarmId wipes Swarm DO storage and removes from swarms_index (Major #5)
+    const delRes = await api<{ deleted: boolean; id: string }>("DELETE", `/v2/swarms/${secretSwarm.body.id}`);
+    assert.equal(delRes.status, 200, JSON.stringify(delRes.body));
+    assert.equal(delRes.body.deleted, true);
+    const afterDel = await api("GET", `/v2/swarms/${secretSwarm.body.id}`);
+    assert.equal(afterDel.status, 404);
+  });
 });

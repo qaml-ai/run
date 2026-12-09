@@ -278,6 +278,8 @@ export class CamelRun {
       ),
     cancel: (swarmId: string): Promise<SwarmSummary> =>
       this.requestJson("POST", `/v2/swarms/${encodeURIComponent(swarmId)}/cancel`, {}),
+    delete: (swarmId: string): Promise<{ deleted: true; id: string }> =>
+      this.requestJson("DELETE", `/v2/swarms/${encodeURIComponent(swarmId)}`),
     wait: async <TOutput = unknown>(swarmId: string, options?: SwarmWaitOptions): Promise<SwarmDetail<TOutput>> => {
       const pollMs = Math.max(50, options?.pollIntervalMs ?? 500);
       const deadline = options?.timeoutMs !== undefined ? Date.now() + options.timeoutMs : Number.POSITIVE_INFINITY;
