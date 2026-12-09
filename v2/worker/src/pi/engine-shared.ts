@@ -135,7 +135,19 @@ export interface PiAgentHost {
   ): void;
   clearParked?(taskId: number, answered?: boolean): void;
   flushRunReports?(): Promise<void>;
-  runWorkflow?(body: { code: string; idempotencyKey?: string }): Promise<unknown>;
+  runWorkflow?(body: {
+    code: string;
+    idempotencyKey?: string;
+    wait?: boolean;
+    name?: string;
+    description?: string | null;
+    phases?: Array<{ id?: string; name: string; description?: string | null }>;
+    budgetUsd?: number | null;
+    timeoutSeconds?: number;
+    maxChildren?: number;
+  }): Promise<unknown>;
+  getWorkflow?(workflowId: string): Promise<unknown>;
+  cancelWorkflow?(workflowId: string): Promise<unknown>;
 }
 
 export type RunProgressEvent =

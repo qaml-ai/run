@@ -1,71 +1,143 @@
 # Workflows
 
-A workflow is a JavaScript script that runs an agent's steps in order or in parallel, with every finished step
-cached, so running the same script again under the same `idempotencyKey` replays the finished steps from the cache
-instead of running them again. It runs in the codemode sandbox Worker, so the deployment needs the `CODEMODE_SANDBOX`
-binding.
+A workflow is a JavaScript script that orchestrates agent runs, parallel fan-out, bash commands, and tool calls with
+every finished step cached. Running the same script again under the same `idempotencyKey` replays finished steps from
+the cache without re-running them. Workflows run in the codemode sandbox Worker (`CODEMODE_SANDBOX` binding).
+
+## Example: leader fanning out 100 workers
 
 ```sh
+# 1. Define a minimal worker (no bash/codemode/files overhead for pure LLM work).
+curl -X PUT "$CAMELRUN_URL/v2/definitions/classifier" \
+  -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
+  -d '{ "model": "azure/gpt-6-luna", "instructions": "Classify the ticket and return JSON.", "builtins": [] }'
+
+# 2. Run a 100-item phased workflow on an orchestrator agent.
 curl -X POST "$CAMELRUN_URL/v2/agents/coordinator/workflows" \
   -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
-  -d '{ "idempotencyKey": "nightly-2026-12-02", "code": "const [a, b] = await wf.parallel([() => wf.agent(\"Analyze frontend\"), () => wf.agent(\"Analyze backend\")]); const sh = await wf.bash(\"echo ok > wf.txt && cat wf.txt\"); const c = await wf.commit(\"record workflow output\"); return { a: a.text, b: b.text, out: sh.stdout.trim(), commit: c.commit };" }'
+  -d '{
+    "name": "Classify 100 tickets",
+    "idempotencyKey": "classify-2026-12-09",
+    "phases": [
+      { "id": "wrph_map", "name": "classify", "description": "Parallel worker fan-out" },
+      { "id": "wrph_agg", "name": "summarize", "description": "Count labels" }
+    ],
+    "budgetUsd": 1.00,
+    "code": "const tickets = Array.from({ length: 100 }, (_, i) => `Ticket #${i}`); const results = await wf.phase(\"classify\", () => wf.map(tickets, (t) => wf.run({ definition: \"classifier\" }, t, { outputSchema: { type: \"object\", required: [\"label\"], properties: { label: { type: \"string\" } } } }), { concurrency: 25 })); return await wf.phase(\"summarize\", () => ({ total: results.length, costUsd: results.reduce((s, r) => s + r.costUsd, 0) }));"
+  }'
 ```
 
-With the SDK: `await agent.runWorkflow(code, { idempotencyKey })`.
+With the SDK: `await agent.runWorkflow(code, { idempotencyKey, name, phases, budgetUsd })`.
 
 ## The script
 
-The body of `code` is an async function with `wf` in scope; what it returns is the result.
+The body of `code` is an async function with `wf` in scope; what it returns is the workflow `result`.
 
 | Call | What it does |
 | --- | --- |
-| `wf.agent(prompt, { outputSchema? })` | A run of this same agent with that prompt; returns `{ id, status, text, output }`. Runs of one agent queue, so parallel `wf.agent` calls run one after another. |
-| `wf.bash(command, { timeoutSeconds?, cwd?, retryOnResume? })` | A command in the agent's workspace (needs the `bash` builtin); returns `{ exitCode, stdout, stderr, commit? }`. Default timeout 60 seconds, at most 1,170, as for the `bash` tool. Set `retryOnResume: true` only when the command is idempotent and safe to re-run if the agent restarts mid-command. |
-| `wf.commit(message)` | Points a checkpoint ref named from the message (`refs/checkpoints/record-workflow-output`) at the branch head; returns `{ ref, commit, tree }`. |
-| `wf.tool(name, args)` | One of the agent's enabled tools, called directly. Delegation tools (`delegate`, `spawn_agent`, `wait_agent`, `send_message`) wait for the child result and cache it for replay like other steps. A tool that needs human input, approval, or client execution is refused (`409 tool_requires_input`). |
-| `wf.sleep(ms)` | Waits `ms` milliseconds, at most 10,000 per call; returns `{ sleptMs }`, the time it waited, plus `requestedMs` when `ms` was over the maximum. A replay returns the cached result without waiting. |
-| `wf.step(name, fn)` | Caches what `fn(wf)` returns under `name`; steps inside it are scoped to it. |
-| `wf.parallel(tasks)` | Runs the tasks together: a function `(index, wf) => ...`, a prompt string, or `{ prompt, ...options }` for `wf.agent`. |
+| `wf.run(target, promptOrInput, opts?)` | Runs another agent or an ephemeral worker in parallel with other steps. `target` is an existing agent key/id string, `{ definition, ...overrides }`, or an inline `{ config }` object. Returns `{ id, runId, agentId, agentKey, status, text, output, usage, costUsd, branch, filesChanged, error }`. Automatically retries a failed child once on a fresh ephemeral worker (`retries`, default `1`, `0–3`); if all attempts fail it throws a catchable JS error (or returns the failed record when `throwOnFailure: false`). |
+| `wf.map(items, fn, { concurrency?, settle? })` | Runs `fn(item, index, itemWf)` across `items` with bounded concurrency (`default 25`, `max 100`), preserving input order. With `settle: true`, returns `{ ok: true, value } \| { ok: false, error }` per item instead of failing fast. |
+| `wf.phase(nameOrId, fn)` | Wraps a logical stage of the workflow, emitting `workflow_phase_started` and `workflow_phase_ended` events (even if the stage throws or the workflow is stopped). |
+| `wf.parallel(tasks, { concurrency?, settle? })` | Runs tasks together (`(index, wf) => ...`, prompt string, or `{ prompt, ... }` for `wf.agent`). Optional `concurrency` (`1–100`) bounds in-flight work. |
+| `wf.agent(prompt, { outputSchema? })` | Runs this same agent with that prompt; returns `{ id, status, text, output }`. Runs of one agent serialize, so use `wf.run` / `wf.map` for parallel agent work. |
+| `wf.bash(command, { timeoutSeconds?, cwd?, retryOnResume? })` | Runs a command in the agent's workspace (needs the `bash` builtin); returns `{ exitCode, stdout, stderr, commit? }`. Default timeout 60 s, max 1,170 s. Set `retryOnResume: true` only when the command is idempotent and safe to re-run if the agent restarts mid-command. |
+| `wf.commit(message)` | Points a checkpoint ref (`refs/checkpoints/<slug>`) at the branch head; returns `{ ref, commit, tree }`. |
+| `wf.tool(name, args)` | Calls one of the agent's enabled tools directly. Delegation tools (`delegate`, `spawn_agent`, `wait_agent`, `send_message`) wait for the child result and cache it for replay like other steps. Tools requiring human input, approval, or client execution return `409 tool_requires_input`. |
+| `wf.sleep(ms)` | Waits up to 10,000 ms per call; returns `{ sleptMs, requestedMs? }`. Replays return the cached result without waiting. |
+| `wf.step(name, fn)` | Caches what `fn(wf)` returns under `name`; nested steps are scoped to it. |
 
-A step's cache key is its position in the script (per scope) and its arguments. Change the script and rerun with a
-new `idempotencyKey`, or the replay finds different steps where the cached ones were. Without `idempotencyKey` each
-call gets its own durable scope (`wf:<workflowId>`): separate calls do not replay each other, while an automatic
-resume of that call after an agent restart replays its finished steps from that scope.
+A step's cache key is its position in the script (per scope) and its arguments. Change the script and rerun with a new
+`idempotencyKey`, or replay finds different steps where cached ones were. Without `idempotencyKey`, each call gets its
+own durable scope (`wf:<workflowId>`): separate calls do not replay each other, while an automatic resume after an agent
+restart replays its finished steps from that scope. Deterministic step keys also derive each `wf.run` child's
+`idempotencyKey` (`wfstep:<hash>`) and ephemeral worker key (`wfw_<hash>`), so reruns and restarts reattach to existing
+child runs instead of starting duplicate runs or re-forking repositories.
 
-## Results
+### Ephemeral workers, defaults, and branch isolation
 
-The response is `200` when the script completed and `422` when it failed:
+- **Minimal defaults (no parent bloat):** Ephemeral `{ config }` and `{ definition }` workers receive **only** the
+  `builtins`, `builtinTools`, `tools`, `mcpServers`, `skills`, and `instructions` specified by the step or definition.
+  They default to `builtins: []` and empty `instructions` — never inheriting the leader's `bash`, `files`, `codemode`,
+  `delegate`, or system prompt unless requested. (Parent security policies — `network`, read-only `workspace`, and
+  `webTools` restrictions — are still inherited so a child cannot widen the leader's policy.)
+- **Automatic cleanup:** Ephemeral workers created by `wf.run` (and any forked repos they own) are deleted automatically
+  right after their step result is written to `step_cache`. Pass `{ keepAgent: true }` to keep a worker and inspect its
+  history or branch afterward.
+- **Per-child branch isolation:** When a worker shares a repository (`repoId`), `wf.run` uses the shared
+  `provisionChildWorkspace` helper to create a dedicated branch (`refs/heads/sub/<slug>`) by default (`branch: "new"`)
+  so parallel children using `bash` or file writes never hit `409 ref_leased`. Pass `branch: "inherit"` (or
+  `"shared"`) to share the parent branch or `fork: true` / `forkRepo: true` for a full forked repository. Pure-LLM
+  workers without a repo create zero lineages and boot zero VMs.
+- **Busy-agent backpressure:** If the tenant hits its busy-agents concurrency limit, `wf.run` waits and retries slot
+  acquisition with jittered backoff instead of failing the workflow with `429`.
+
+## Results, lifecycle, and budget pause
+
+The response is `200` for `completed` or `stopped`, `202` for `running` or `idle` (`wait: false`), and `422` for
+`failed`:
 
 ```json
-{ "workflowId": "wf_...", "scope": "wf:nightly-2026-12-02", "status": "completed", "result": {}, "output": {},
-  "logs": [], "stepsExecuted": 4, "cachedSteps": 0, "error": null,
-  "startedAt": 1764700000000, "endedAt": 1764700005000, "resumeCount": 0, "resumedAt": null }
+{
+  "workflowId": "wf_...",
+  "scope": "wf:classify-2026-12-09",
+  "name": "Classify 100 tickets",
+  "phases": [{ "id": "wrph_map", "name": "classify", "description": "Parallel worker fan-out" }],
+  "status": "completed",
+  "result": {},
+  "output": {},
+  "logs": [],
+  "stepsExecuted": 100,
+  "cachedSteps": 0,
+  "costUsd": 0.12,
+  "error": null,
+  "startedAt": 1765240000000,
+  "endedAt": 1765240012000,
+  "resumeCount": 0,
+  "resumedAt": null
+}
 ```
 
-A failure has `error: { code, message }`: `"workflow_failed"` for script or step errors (and the 6-hour limit),
-`"workflow_step_interrupted"` when a `wf.bash` step without `retryOnResume: true` was mid-flight during a restart,
-`"workflow_resume_limit"` when the workflow exhausted its 5 automatic resumes, or `"workflow_interrupted"` for
-legacy rows recorded without a stored script. Every response carries `startedAt`, `endedAt`, `resumeCount` (number
-of automatic resumes after restarts) and `resumedAt` (epoch milliseconds of the last resume, or `null`).
+A failure has `error: { code, message }`: `"workflow_failed"` for script or step errors, `"workflow_timeout"` for time
+limits, `"workflow_budget_exceeded"` for budget caps (and `2×` runaway stops), `"workflow_child_limit_exceeded"` for the
+per-workflow child cap, `"workflow_step_interrupted"` when a `wf.bash` step without `retryOnResume: true` was mid-flight
+during a restart, `"workflow_resume_limit"` when the workflow exhausted its 5 automatic resumes, or
+`"workflow_interrupted"` for legacy rows recorded without a stored script. Every response carries `startedAt`, `endedAt`,
+`resumeCount` (automatic resumes after restarts), and `resumedAt` (epoch milliseconds of the last resume, or `null`).
+
+- **Endpoints:**
+  - `POST /v2/agents/:idOrKey/workflows`: start a workflow (`code`, `idempotencyKey?`, `wait?`, `name?`,
+    `description?`, `phases?`, `budgetUsd?`, `timeoutSeconds?`, `maxChildren?`, `pauseOnBudget?`).
+  - `GET /v2/agents/:idOrKey/workflows`: list workflows on the agent (`limit`, `status`).
+  - `GET /v2/agents/:idOrKey/workflows/:workflowId`: read a workflow record.
+  - `POST /v2/agents/:idOrKey/workflows/:workflowId/cancel`: stop a running or idle workflow (`status: "stopped"`).
+  - `POST /v2/agents/:idOrKey/workflows/:workflowId/resume`: resume an idle workflow (optionally raising `budgetUsd`).
+- **Budget pause & resume:** Spend is tracked against real child spend as it arrives (never reserved up front). On
+  background workflows (`wait: false` or `pauseOnBudget: true`), reaching `budgetUsd` transitions the workflow to
+  `status: "idle"` and emits `workflow_status_idle` instead of failing; raising the budget via `POST .../resume` (or
+  updating the agent's spend limit) resumes it (`workflow_status_running`). Synchronous `wait: true` calls fail with
+  `workflow_budget_exceeded` rather than blocking the HTTP connection. Clear runaway spend (`2× budgetUsd`) aborts
+  in-flight children and stops immediately (not catchable by the script).
+- **Events:** Workflows emit `workflow_created`, `workflow_status_running`, `workflow_status_idle`,
+  `workflow_phase_started`, `workflow_phase_ended`, `workflow_child_started`, `workflow_child_ended`,
+  `workflow_error`, and `workflow_status_ended` on the agent's event stream.
 
 ### Limits
 
-The script itself gets 120 seconds per attempt: the time it spends computing, in `wf.sleep` and waiting outside its
-steps. Time inside `wf.bash`, `wf.agent`, `wf.tool` and `wf.commit` does not count, since each step has its own limit
-(a `wf.bash` call up to 1,170 seconds). A whole workflow, steps and resumes included, ends after 6 hours from its
-original `startedAt`. A workflow resumes automatically at most 5 times after agent restarts before failing with
-`workflow_resume_limit`. The script body (`code`) is at most 512 KiB UTF-8 (`413 payload_too_large`), and the script
-has 32 MiB of memory. Until 2026-12-08 the 120 seconds counted the steps too, so a `wf.bash` call longer than that
-failed with "Execution timed out after 120000 ms" whatever its `timeoutSeconds`.
+See [Limits](../reference/limits.md#workflows-and-fan-out-v2) for all workflow and fan-out bounds and their rationale.
+Key defaults: 120 s script compute time per attempt (steps excluded), 6 h default wall time from `startedAt`
+(configurable up to 24 h via `timeoutSeconds`), 5 automatic resumes (`workflow_resume_limit`), 512 KiB script UTF-8
+maximum (`413 payload_too_large`), 32 MiB sandbox memory, 25 default / 100 max concurrent `wf.map` workers, 1,000 max
+children per workflow invocation (kept inside Cloudflare's 10,000 paid subrequest limit), and 16 open workflows per
+agent.
 
 ### Without waiting and durability across restarts
 
 By default the call waits for the script, and the workflow continues in the agent even if the caller's HTTP connection
 drops (read it later with `GET /v2/agents/:idOrKey/workflows/:workflowId`, or re-POST with the same `idempotencyKey`).
-With `"wait": false` it answers `202` at once with the workflow's record, `status: "running"`, and the script goes on
-in the agent. Read it with `GET /v2/agents/:idOrKey/workflows/:workflowId` until `status` is `completed` or `failed`.
-A call with the `idempotencyKey` of a workflow still running returns that workflow (`wait: false`) or waits for it
-(`wait: true`) instead of starting a second one.
+With `"wait": false` it answers `202` immediately with `status: "running"`, and the script goes on in the agent. Read
+progress with `GET /v2/agents/:idOrKey/workflows/:workflowId` until `status` is `completed`, `stopped`, or `failed`. A
+call with the `idempotencyKey` of a workflow still `running` or `idle` returns that workflow (`wait: false`) or awaits
+it (`wait: true`) instead of starting a second one.
 
 If the agent Durable Object restarts while a workflow runs (deploy, eviction, crash), the agent's durable recovery
 alarm (every 30 seconds, aligned with active runs) wakes it and resumes the script automatically with no caller
@@ -76,6 +148,7 @@ Mid-flight step semantics on an agent restart:
 
 | Step | Semantics on mid-flight restart | Behavior |
 | --- | --- | --- |
+| `wf.run` | **At-most-once (reattach)** | Uses a deterministic step `idempotencyKey` (`wfstep:<hash>`) and ephemeral worker key (`wfw_<hash>`); reattaches to the existing child run instead of creating a second worker or run. |
 | `wf.agent` | **At-most-once (reattach)** | Uses a deterministic step `idempotencyKey`; reattaches to the existing run and waits for it to settle instead of starting a second run. |
 | `wf.tool("spawn_agent")` / `wf.tool("send_message")` / `wf.tool("delegate")` | **At-most-once (reattach)** | Uses a deterministic workflow step `callId` and child run `idempotencyKey`; reattaches to the existing child agent and run instead of starting a second one. |
 | `wf.tool("wait_agent")` | **Idempotent (reattach)** | Reattaches to the same child run. |
@@ -83,17 +156,21 @@ Mid-flight step semantics on an agent restart:
 | `wf.commit` | **Idempotent (at-least-once)** | Re-applies the checkpoint ref to the branch head. |
 | `wf.sleep` | **At-least-once** | Re-runs the wait if interrupted mid-sleep; finished sleeps replay without waiting. |
 | `wf.tool` (other tools) | **At-least-once** | Re-runs if interrupted before returning; finished calls replay from cache. |
-| `wf.step` / `wf.parallel` | **Per-step / per-branch resume** | Finished inner steps and branches replay from cache; unfinished ones resume under their own semantics above. |
+| `wf.step` / `wf.phase` / `wf.map` / `wf.parallel` | **Per-step / per-branch resume** | Finished inner steps and branches replay from cache; unfinished ones resume under their own semantics above. |
 
-A record over 1,000,000 characters as JSON is stored without its `result`, `output` and `logs`, as
-`failed` with `error.code: "workflow_result_too_large"`; a waited call still returns them in its response.
+A record over 1,000,000 characters as JSON is stored without its `result`, `output`, and `logs`, as `failed` with
+`error.code: "workflow_result_too_large"`; a waited call still returns them in its response.
 
-With the SDK: `await agent.runWorkflow(code, { idempotencyKey, wait: false })`, then
-`await agent.getWorkflow(workflowId)`. `GET` works for waited workflows too; `404 workflow_not_found` for an unknown
-id.
+## From the agent: `run_workflow`, `get_workflow`, `stop_workflow`
 
-## From the agent: `run_workflow`
+With `builtins: ["workflows"]` the model gets three tools:
 
-With `builtins: ["workflows"]` the model has `run_workflow` (`{ code, idempotencyKey? }`), which runs a script the
-same way and returns its result. Inside a run, `wf.agent` would wait on the run that is calling it, so it is refused
-(`409 workflow_reentrant_agent`); use `delegate` for sub-agents there (see [multi-agent](multi-agent.md)).
+- `run_workflow`: `{ code, idempotencyKey?, wait?, name?, description?, phases?, budgetUsd?, timeoutSeconds?, maxChildren? }`.
+  Pass `wait: false` to launch a background workflow and continue or finish the turn; when the workflow ends, camelRun
+  automatically queues a follow-up turn on the agent with the workflow's outcome.
+- `get_workflow`: `{ workflowId }` — inspect status, phases, cost, and result.
+- `stop_workflow`: `{ workflowId }` — stop an in-flight or idle workflow.
+
+To restrict which agents a workflow script may invoke via `wf.run`, configure `workflowRoster: { definitions, inline }`
+on the parent agent (`PUT /v2/agents/:key`). Inside an active run, `wf.agent()` is refused (`409 workflow_reentrant_agent`);
+use `wf.run` or `wf.map` to run other or ephemeral agents in parallel.

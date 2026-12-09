@@ -4,6 +4,7 @@ import {
   type CodemodeTool,
 } from "@earendil-works/pi-codemode/portable";
 import { sha256Hex } from "./crypto.ts";
+import { SWARM_DEFAULT_CONCURRENCY, SWARM_MAX_CONCURRENCY } from "./swarm/types.ts";
 import type { Env } from "./types.ts";
 
 export interface WorkflowStepMeta {
@@ -15,6 +16,20 @@ export interface WorkflowStepMeta {
   idempotencyKey: string;
 }
 
+export interface WorkflowPhaseSpec {
+  id?: string;
+  name: string;
+  description?: string | null;
+}
+
+export interface WorkflowPhase {
+  id: string;
+  name: string;
+  description: string | null;
+}
+
+export type WorkflowStatus = "running" | "idle" | "completed" | "stopped" | "failed";
+
 export interface WorkflowHostCallbacks {
   getCachedStep(scope: string, stepKey: string): unknown | undefined;
   putCachedStep(scope: string, stepKey: string, value: unknown): void;
@@ -23,23 +38,38 @@ export interface WorkflowHostCallbacks {
   runBashStep(command: string, opts?: Record<string, unknown>, meta?: WorkflowStepMeta): Promise<unknown>;
   runCommitStep(message: string, meta?: WorkflowStepMeta): Promise<unknown>;
   runToolStep(toolName: string, args: Record<string, unknown>, signal?: AbortSignal, meta?: WorkflowStepMeta): Promise<unknown>;
+  runOtherAgentStep?(req: {
+    scope: string;
+    stepKey: string;
+    idempotencyKey: string;
+    target: unknown;
+    prompt: unknown;
+    opts?: Record<string, unknown>;
+  }): Promise<unknown>;
+  afterRunStepCached?(stepKey: string): Promise<void>;
+  beginPhase?(nameOrId: string, phaseScope?: string): { phaseId: string; startedEventId: string; name: string };
+  endPhase?(phaseId: string, startedEventId: string): void;
 }
 
 export interface WorkflowExecutionSummary {
   workflowId: string;
   scope: string;
-  status: "completed" | "failed";
+  name?: string;
+  description?: string | null;
+  phases?: WorkflowPhase[];
+  status: "completed" | "stopped" | "failed";
   result: unknown;
   output: unknown;
   logs: string[];
   stepsExecuted: number;
   cachedSteps: number;
+  costUsd?: number;
   error: { code: string; message: string } | null;
 }
 
-/** A workflow as `POST`/`GET /v2/agents/:id/workflows` answer it: `running` until the script ends. */
+/** A workflow as `POST`/`GET /v2/agents/:id/workflows` answer it: `running` or `idle` until the script ends. */
 export interface WorkflowRecord extends Omit<WorkflowExecutionSummary, "status"> {
-  status: "running" | "completed" | "failed";
+  status: WorkflowStatus;
   startedAt: number;
   endedAt: number | null;
   /** How many times the agent automatically resumed this workflow after a restart (0 if it never restarted). */
@@ -58,6 +88,8 @@ export interface WorkflowSandboxConfig {
   maxWallMs?: number;
   /** Total wall-clock limit reported in timeout errors when `maxWallMs` is the remaining slice after a resume. */
   reportedMaxWallMs?: number;
+  /** External abort signal (e.g. `stop_workflow` / cancel endpoint). */
+  signal?: AbortSignal;
   interruptBudget?: number;
   memoryLimitBytes?: number;
   /** Tests only: a lower per-call `wf.sleep` maximum than WF_SLEEP_MAX_MS, so the clamp is tested without a 10 s wait. */
@@ -265,6 +297,60 @@ export async function executeAgentWorkflow(
         );
       }
 
+      if (op === "wf:run") {
+        if (!callbacks.runOtherAgentStep) {
+          throw new Error("wf.run() is not configured on this workflow host");
+        }
+        const target = payload.target;
+        const prompt = payload.prompt;
+        const opts =
+          payload.opts && typeof payload.opts === "object" && !Array.isArray(payload.opts)
+            ? (payload.opts as Record<string, unknown>)
+            : {};
+        const { stepKey, idempotencyKey } = await computeStepKey(scopePrefix, "run", {
+          target: target ?? null,
+          prompt: prompt ?? null,
+          opts,
+        });
+        const cached = callbacks.getCachedStep(scope, stepKey);
+        if (cached !== undefined && !isWorkflowInflightEnvelope(cached)) {
+          cachedSteps++;
+          return cached;
+        }
+        const fresh = await clock.step(() =>
+          callbacks.runOtherAgentStep!({ scope, stepKey, idempotencyKey, target, prompt, opts }),
+        );
+        callbacks.putCachedStep(scope, stepKey, fresh);
+        stepsExecuted++;
+        if (callbacks.afterRunStepCached) {
+          await callbacks.afterRunStepCached(stepKey);
+        }
+        return fresh;
+      }
+
+      if (op === "wf:map_begin") {
+        const idx = nextScopeSeq(scopePrefix);
+        const mapScope = scopePrefix ? `${scopePrefix}/m${idx}` : `m${idx}`;
+        return { mapScope };
+      }
+
+      if (op === "wf:phase_begin") {
+        const idx = nextScopeSeq(scopePrefix);
+        const phaseScope = scopePrefix ? `${scopePrefix}/ph${idx}` : `ph${idx}`;
+        const nameOrId = String(payload.name ?? `phase-${idx}`);
+        const started = callbacks.beginPhase
+          ? callbacks.beginPhase(nameOrId, phaseScope)
+          : { phaseId: `wrph_${idx}`, startedEventId: `ph_${idx}`, name: nameOrId };
+        return { ...started, phaseScope };
+      }
+
+      if (op === "wf:phase_end") {
+        const phaseId = String(payload.phaseId ?? "");
+        const startedEventId = String(payload.startedEventId ?? "");
+        callbacks.endPhase?.(phaseId, startedEventId);
+        return { ended: true };
+      }
+
       if (op === "wf:bash") {
         const command = String(payload.command ?? "");
         const opts =
@@ -421,9 +507,54 @@ const __withSyncScope = (scope, fn) => {
   }
 };
 
+const __WF_DEFAULT_CONCURRENCY = ${SWARM_DEFAULT_CONCURRENCY};
+const __WF_MAX_CONCURRENCY = ${SWARM_MAX_CONCURRENCY};
+
+const __normalizeConcurrency = (raw, fallback) => {
+  if (raw === undefined || raw === null) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > __WF_MAX_CONCURRENCY) {
+    throw new Error("concurrency must be an integer between 1 and " + __WF_MAX_CONCURRENCY);
+  }
+  return n;
+};
+
+const __runPool = async (count, concurrency, runAt, settle) => {
+  const results = new Array(count);
+  if (count === 0) return results;
+  const width = Math.max(1, Math.min(concurrency, count));
+  let nextIdx = 0;
+  let firstError = null;
+  let hasError = false;
+  const worker = async () => {
+    while (true) {
+      if (!settle && hasError) return;
+      const idx = nextIdx++;
+      if (idx >= count) return;
+      try {
+        const val = await runAt(idx);
+        results[idx] = settle ? { ok: true, value: val } : val;
+      } catch (err) {
+        if (settle) {
+          results[idx] = { ok: false, error: { message: err instanceof Error ? err.message : String(err) } };
+        } else if (!hasError) {
+          hasError = true;
+          firstError = err;
+          return;
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: width }, () => worker()));
+  if (hasError) throw firstError;
+  return results;
+};
+
 const __makeWf = (boundScope) => ({
   agent: (prompt, opts = {}) =>
     __wfHostCall("wf:agent", { scopePrefix: __resolveScope(boundScope), prompt: String(prompt), opts }),
+  run: (target, input, opts = {}) =>
+    __wfHostCall("wf:run", { scopePrefix: __resolveScope(boundScope), target, prompt: input, opts }),
   bash: (command, opts = {}) =>
     __wfHostCall("wf:bash", { scopePrefix: __resolveScope(boundScope), command: String(command), opts }),
   commit: (message = "workflow checkpoint") =>
@@ -456,14 +587,57 @@ const __makeWf = (boundScope) => ({
       }
     }
   },
-  parallel: async (tasks) => {
+  phase: async (nameOrId, fn) => {
+    if (typeof fn !== "function") throw new Error("wf.phase expects (nameOrId, fn)");
+    const ownerScope = __resolveScope(boundScope);
+    const began = await __wfHostCall("wf:phase_begin", { scopePrefix: ownerScope, name: String(nameOrId) });
+    const phaseScope = began.phaseScope;
+    const phaseWf = __makeWf(phaseScope);
+    const inParallel = __parallelScopeStack.length > 0;
+    if (inParallel) {
+      __activeParallelSteps.add(phaseScope);
+    } else {
+      __stepScopeStack.push(phaseScope);
+    }
+    try {
+      return await __withSyncScope(phaseScope, () => fn(phaseWf));
+    } finally {
+      if (inParallel) {
+        __activeParallelSteps.delete(phaseScope);
+      } else {
+        __stepScopeStack.pop();
+      }
+      await __wfHostCall("wf:phase_end", { phaseId: began.phaseId, startedEventId: began.startedEventId }).catch(() => {});
+    }
+  },
+  map: async (items, fn, opts = {}) => {
+    if (!Array.isArray(items)) throw new Error("wf.map expects an array as its first argument");
+    if (typeof fn !== "function") throw new Error("wf.map expects a mapper function (item, index, wf) => ...");
+    const concurrency = __normalizeConcurrency(opts && opts.concurrency, __WF_DEFAULT_CONCURRENCY);
+    const settle = Boolean(opts && opts.settle === true);
+    const ownerScope = __resolveScope(boundScope);
+    const began = await __wfHostCall("wf:map_begin", { scopePrefix: ownerScope });
+    const mapScope = began.mapScope;
+    __parallelScopeStack.push(mapScope);
+    try {
+      return await __runPool(items.length, concurrency, (idx) => {
+        const itemScope = mapScope + ".i" + idx;
+        const itemWf = __makeWf(itemScope);
+        return Promise.resolve().then(() => __withSyncScope(itemScope, () => fn(items[idx], idx, itemWf)));
+      }, settle);
+    } finally {
+      __parallelScopeStack.pop();
+    }
+  },
+  parallel: async (tasks, opts = {}) => {
     if (!Array.isArray(tasks)) throw new Error("wf.parallel expects an array");
     const ownerScope = __resolveScope(boundScope);
     const began = await __wfHostCall("wf:parallel_begin", { scopePrefix: ownerScope });
     const parallelScope = began.parallelScope;
     __parallelScopeStack.push(parallelScope);
     try {
-      const promises = tasks.map((item, idx) => {
+      const runTask = (idx) => {
+        const item = tasks[idx];
         const branchScope = parallelScope + ".b" + idx;
         const branchWf = __makeWf(branchScope);
         if (typeof item === "function") {
@@ -476,7 +650,13 @@ const __makeWf = (boundScope) => ({
           return branchWf.agent(item.prompt, item);
         }
         return Promise.resolve(item);
-      });
+      };
+      const requested = opts && opts.concurrency !== undefined ? __normalizeConcurrency(opts.concurrency, __WF_DEFAULT_CONCURRENCY) : null;
+      const limit = requested !== null ? requested : (tasks.length > __WF_MAX_CONCURRENCY ? __WF_MAX_CONCURRENCY : tasks.length);
+      if (limit < tasks.length) {
+        return await __runPool(tasks.length, limit, runTask, Boolean(opts && opts.settle === true));
+      }
+      const promises = tasks.map((_, idx) => runTask(idx));
       return await Promise.all(promises);
     } finally {
       __parallelScopeStack.pop();
@@ -494,17 +674,40 @@ ${code}
   const maxWallMs = sandboxConfig.maxWallMs ?? WF_MAX_WALL_MS;
   const reportedMaxWallMs = sandboxConfig.reportedMaxWallMs ?? maxWallMs;
   const deadline = new AbortController();
-  const clock = new ScriptClock(scriptMaxMs, () =>
-    deadline.abort(
-      new Error(
-        `Workflow script time limit: the script ran ${scriptMaxMs / 1000} s outside its steps (time inside wf.bash, wf.agent, wf.tool and wf.commit does not count)`,
-      ),
-    ),
-  );
-  const wallTimer = setTimeout(
-    () => deadline.abort(new Error(`Workflow time limit: the workflow ran ${reportedMaxWallMs / 1000} s, steps included`)),
-    maxWallMs,
-  );
+  let abortReasonCode: "workflow_stopped" | "workflow_budget_exceeded" | "workflow_timeout" | null = null;
+  let abortReasonMessage = "Workflow was stopped";
+  const onExternalAbort = () => {
+    const reason = sandboxConfig.signal?.reason;
+    const reasonCode =
+      reason && typeof reason === "object" && "code" in reason && typeof (reason as { code?: unknown }).code === "string"
+        ? (reason as { code: string }).code
+        : null;
+    const reasonMsg = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "Workflow was stopped";
+    if (reasonCode === "workflow_budget_exceeded" || reasonMsg.includes("workflow_budget_exceeded")) {
+      abortReasonCode = "workflow_budget_exceeded";
+      abortReasonMessage = reasonMsg;
+      deadline.abort(new Error(reasonMsg));
+    } else {
+      abortReasonCode = "workflow_stopped";
+      abortReasonMessage = reasonMsg;
+      deadline.abort(new Error(reasonMsg));
+    }
+  };
+  if (sandboxConfig.signal?.aborted) {
+    onExternalAbort();
+  } else {
+    sandboxConfig.signal?.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const clock = new ScriptClock(scriptMaxMs, () => {
+    abortReasonCode = "workflow_timeout";
+    abortReasonMessage = `Workflow script time limit: the script ran ${scriptMaxMs / 1000} s outside its steps (time inside wf.bash, wf.agent, wf.tool and wf.commit does not count)`;
+    deadline.abort(new Error(abortReasonMessage));
+  });
+  const wallTimer = setTimeout(() => {
+    abortReasonCode = "workflow_timeout";
+    abortReasonMessage = `Workflow time limit: the workflow ran ${reportedMaxWallMs / 1000} s, steps included`;
+    deadline.abort(new Error(abortReasonMessage));
+  }, maxWallMs);
   try {
     const sandbox = new RemoteCodemodeSandbox({
       remote: resolveRemote,
@@ -520,12 +723,50 @@ ${code}
       .filter((item): item is { type: "text"; text: string; console?: true } => item.type === "text")
       .map((item) => item.text);
 
+    if (abortReasonCode === "workflow_budget_exceeded") {
+      return {
+        workflowId,
+        scope,
+        status: "failed",
+        result: null,
+        output: null,
+        logs,
+        stepsExecuted,
+        cachedSteps,
+        error: { code: "workflow_budget_exceeded", message: abortReasonMessage },
+      };
+    }
+
     if (!outcome.ok) {
+      if (abortReasonCode === "workflow_stopped") {
+        return {
+          workflowId,
+          scope,
+          status: "stopped",
+          result: null,
+          output: null,
+          logs,
+          stepsExecuted,
+          cachedSteps,
+          error: null,
+        };
+      }
       const hostError = structuredHostError as { code: string; message: string } | null;
+      const msg = outcome.error.message;
       const error =
-        hostError && outcome.error.message.includes(hostError.message)
+        hostError && msg.includes(hostError.message)
           ? hostError
-          : { code: "workflow_failed", message: outcome.error.message };
+          : {
+              code:
+                abortReasonCode === "workflow_timeout"
+                  ? "workflow_timeout"
+                  : msg.includes("workflow_child_limit_exceeded")
+                    ? "workflow_child_limit_exceeded"
+                    : msg.includes("workflow_budget_exceeded")
+                      ? "workflow_budget_exceeded"
+                      : "workflow_failed",
+              message: msg,
+            };
       return {
         workflowId,
         scope,
@@ -552,6 +793,32 @@ ${code}
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    if (abortReasonCode === "workflow_stopped") {
+      return {
+        workflowId,
+        scope,
+        status: "stopped",
+        result: null,
+        output: null,
+        logs: [],
+        stepsExecuted,
+        cachedSteps,
+        error: null,
+      };
+    }
+    if (abortReasonCode === "workflow_budget_exceeded") {
+      return {
+        workflowId,
+        scope,
+        status: "failed",
+        result: null,
+        output: null,
+        logs: [],
+        stepsExecuted,
+        cachedSteps,
+        error: { code: "workflow_budget_exceeded", message: abortReasonMessage },
+      };
+    }
     return {
       workflowId,
       scope,
@@ -561,9 +828,10 @@ ${code}
       logs: [],
       stepsExecuted,
       cachedSteps,
-      error: { code: "workflow_failed", message },
+      error: { code: abortReasonCode === "workflow_timeout" ? "workflow_timeout" : "workflow_failed", message },
     };
   } finally {
+    sandboxConfig.signal?.removeEventListener("abort", onExternalAbort);
     clock.stop();
     clearTimeout(wallTimer);
   }

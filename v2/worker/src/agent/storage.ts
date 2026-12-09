@@ -201,7 +201,9 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
         // MONEY: the last park of the run waking reopens its agent-time segment.
         if (parkedRunId) t.piEngine?.syncAgentTimeToParks(parkedRunId);
       },
-      runWorkflow: (body) => t.executeWorkflowInternal(body, true),
+      runWorkflow: (body) => t.runWorkflow(body, true),
+      getWorkflow: (workflowId) => t.getWorkflow(workflowId),
+      cancelWorkflow: (workflowId) => t.cancelWorkflow(workflowId),
       failRunsForCrashLoop: (strikes) => failRunsForCrashLoop(t, strikes),
     });
   }
@@ -324,6 +326,14 @@ export function ensureSql(t: Agent): void {
         ended_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_workflow_runs_scope ON workflow_runs(scope, status);
+      CREATE TABLE IF NOT EXISTS workflow_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        workflow_id TEXT,
+        type TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_workflow_events_wf ON workflow_events(workflow_id, seq);
       CREATE TABLE IF NOT EXISTS step_cache (
         scope TEXT NOT NULL,
         step_key TEXT NOT NULL,
@@ -362,6 +372,8 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
 }
 
   ensureColumns(t.ctx.storage.sql, "config", [["headers_sealed_by", "TEXT"]]);
+  ensureColumns(t.ctx.storage.sql, "children", [["workflow_run_id", "TEXT"]]);
+  ensureColumns(t.ctx.storage.sql, "workflow_runs", [["state_json", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "vm_session", [
     ["policy_key", "TEXT NOT NULL DEFAULT ''"],
     ["lineage", "TEXT NOT NULL DEFAULT ''"],

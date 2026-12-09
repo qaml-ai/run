@@ -84,7 +84,7 @@ None.
 
 ### Unsupported
 
-- Dynamic workflow runs (multiagent.workflows) are not supported; the subagents roster is: 1 case: `beta.agents.create`.
+- AWS IAM execution_identity (type 'aws_role') is not supported; camelRun runs on Cloudflare Workers and supports service_account only (multiagent.workflows in this case is now supported): 1 case: `beta.agents.create`.
 - Ruby gem packages: the sandbox image has no Ruby: 1 case: `beta.environments.create`.
 - Self-hosted environments and their work queues: camelRun runs tools in its own containers: 16 cases: `beta.environments.work.retrieve`, `beta.environments.work.update`, `beta.environments.work.list`, `beta.environments.work.ack`, `beta.environments.work.heartbeat`, `beta.environments.work.poll`, `beta.environments.work.stats`, `beta.environments.work.stop`.
 - Redacting a memory version: a memory store's history is camelFS commits, which camelRun cannot rewrite: 2 cases: `beta.memoryStores.memoryVersions.redact`.

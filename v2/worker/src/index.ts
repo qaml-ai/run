@@ -1444,6 +1444,9 @@ export async function upsertKeyedAgent(
   if (input.delegate !== undefined) {
     input.delegate = normalizeDelegateConfig(input.delegate);
   }
+  if (input.workflowRoster !== undefined) {
+    input.workflowRoster = normalizeDelegateRoster(input.workflowRoster);
+  }
   if (input.verify !== undefined) {
     input.verify = normalizeRunVerify(input.verify);
   }
@@ -1692,6 +1695,7 @@ export async function upsertKeyedAgent(
                   : normalizeDelegateConfig(defCfg?.delegate),
             }
           : {}),
+        ...(input.workflowRoster !== undefined ? { workflowRoster: input.workflowRoster } : {}),
         ...(resolvedVerify !== undefined ? { verify: resolvedVerify } : {}),
         ...(opts.egressSecrets !== undefined ? { egressSecrets: opts.egressSecrets } : {}),
       },
@@ -2123,15 +2127,49 @@ app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { stub }) 
     code: string;
     idempotencyKey?: string;
     wait?: boolean;
+    name?: string;
+    description?: string | null;
+    phases?: Array<{ id?: string; name: string; description?: string | null }>;
+    budgetUsd?: number | null;
+    spendLimitUsd?: number | null;
+    timeoutSeconds?: number;
+    maxChildren?: number;
+    pauseOnBudget?: boolean;
   };
   const out = await stub.runWorkflow(body);
   // `wait: false` answers `202` with the `running` record; read it with GET .../workflows/:workflowId.
-  return c.json(out, out.status === "running" ? 202 : out.status === "completed" ? 200 : 422);
+  const statusCode =
+    out.status === "running" || out.status === "idle"
+      ? 202
+      : out.status === "completed" || out.status === "stopped"
+        ? 200
+        : 422;
+  return c.json(out, statusCode);
+}));
+
+app.get("/v2/agents/:idOrKey/workflows", agentRoute("read", async (c, { stub }) => {
+  const limitRaw = c.req.query("limit");
+  const statusRaw = c.req.query("status");
+  const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
+  const status =
+    statusRaw === "running" || statusRaw === "idle" || statusRaw === "completed" || statusRaw === "stopped" || statusRaw === "failed"
+      ? statusRaw
+      : undefined;
+  return c.json(await stub.listWorkflows({ ...(Number.isFinite(limit) ? { limit } : {}), ...(status ? { status } : {}) }));
 }));
 
 app.get("/v2/agents/:idOrKey/workflows/:workflowId", agentRoute("read", async (c, { stub }) =>
   c.json(await stub.getWorkflow(param(c, "workflowId"))),
 ));
+
+app.post("/v2/agents/:idOrKey/workflows/:workflowId/cancel", agentRoute("run", async (c, { stub }) =>
+  c.json(await stub.cancelWorkflow(param(c, "workflowId"))),
+));
+
+app.post("/v2/agents/:idOrKey/workflows/:workflowId/resume", agentRoute("run", async (c, { stub }) => {
+  const body = (await c.req.json().catch(() => ({}))) as { budgetUsd?: number | null };
+  return c.json(await stub.resumeWorkflow(param(c, "workflowId"), body));
+}));
 
 app.post("/v2/agents/:idOrKey/dream", agentRoute("run", async (c, { stub }) => c.json(await stub.triggerDream())));
 

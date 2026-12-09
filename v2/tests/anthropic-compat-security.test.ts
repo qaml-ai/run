@@ -393,8 +393,8 @@ describe("Managed Agents facade security", () => {
       assert.equal(res.headers.get("request-id"), (body as unknown as { request_id: string }).request_id, "the error's header and body agree");
     }
     await assert.rejects(
-      tenantA.client.beta.agents.create({ name: "m", model: "mock/echo", multiagent: { type: "multiagent_20261001", workflows: { type: "enabled" } } as never }),
-      (err: unknown) => err instanceof Anthropic.BadRequestError && /Not supported.*multiagent\.workflows/.test(err.message),
+      tenantA.client.beta.agents.create({ name: "m", model: "mock/echo", multiagent: { type: "multiagent_20261001", advisor: { type: "enabled" } } as never }),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /Not supported.*multiagent\.advisor/.test(err.message),
     );
   });
 

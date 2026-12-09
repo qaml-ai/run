@@ -22,7 +22,7 @@ import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 import { readDefaultMemoryStoreId } from "./workspace.ts";
 
-export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "instanceType" | "vmIdleTimeoutS" | "egressSecrets" | "history" | "memoryStores" | "historyStores" | "verify">> & {
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "workflowRoster" | "instanceType" | "vmIdleTimeoutS" | "egressSecrets" | "history" | "memoryStores" | "historyStores" | "verify">> & {
   /** The runs' default verify step (normalized by the Worker, lib/run-verify.ts); `null` clears it. */
   verify?: AgentConfig["verify"] | null;
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
@@ -43,6 +43,8 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
   delegateRoster?: AgentConfig["delegateRoster"] | null;
   /** `null` clears delegate settings back to defaults. */
   delegate?: AgentConfig["delegate"] | null;
+  /** `null` clears the workflow roster. */
+  workflowRoster?: AgentConfig["workflowRoster"] | null;
   builtinTools?: string[] | null;
   network?: AgentConfig["network"] | null;
   /** `null` clears the per-tool web options. */
@@ -213,6 +215,10 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       const delegate =
         incoming.delegate !== undefined ? normalizeDelegateConfig(incoming.delegate) : existing?.delegate;
       return delegate ? { delegate } : {};
+    })(),
+    ...(() => {
+      const wfRoster = incoming.workflowRoster !== undefined ? incoming.workflowRoster : existing?.workflowRoster;
+      return wfRoster ? { workflowRoster: wfRoster } : {};
     })(),
     ...(() => {
       // Normalized by the Worker (lib/vm-size.ts normalizeInstanceType: the default is null); stored as given. A
@@ -456,6 +462,7 @@ export function updateSpendLimitIfIdle(t: Agent, scope: { tenantId: string; agen
     throw new ApiError(409, "agent_busy", "The agent has work in progress");
   }
   t.writeConfig({ ...cfg, spendLimitUsd });
+  t.resumeIdleWorkflows(spendLimitUsd);
   return { spendLimitUsd, changed: true };
 }
 

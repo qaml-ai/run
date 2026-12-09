@@ -1,18 +1,17 @@
 /**
- * Managed Agents multiagent orchestration on camelRun's `delegate` builtin.
+ * Managed Agents multiagent orchestration on camelRun's native `delegate` and `workflows` builtins.
  *
  * An agent's `multiagent` block (`multiagent_20261001`, or the older `coordinator`) is stored with the vendor's
- * defaults filled in. A session of such an agent gets one camelRun agent definition per roster entry
- * (`<session agent key>_a<i>` for a rostered agent, `_self` for the coordinator's copy, `_inline` for agents the
- * coordinator defines), and its camelRun agent a `delegateRoster` that lets `delegate` / `spawn_agent` start only those.
- * Each child the coordinator starts is a session thread (`sthr_<handle suffix>`); `mapping.ts` turns the delegate tool
- * calls into the thread events of the primary stream, and each child's own history into its thread's events.
+ * defaults filled in. A session of such an agent gets one camelRun agent definition per roster entry:
+ * - subagents: `<session agent key>_a<i>` for a rostered agent, `_self` for the coordinator's copy, `_inline` for
+ *   agents the coordinator defines (`delegateRoster`).
+ * - workflows: `<session agent key>_w<i>`, `_wself`, `_winline` (`workflowRoster`), backed by camelRun's native
+ *   workflow fan-out engine (`run_workflow` / `get_workflow` / `stop_workflow`).
+ * Each child the coordinator or workflow starts is a session thread (`sthr_<handle suffix>`); `mapping.ts` turns the
+ * delegate tool calls and native `workflow_*` events into CMA `session.thread_*` and `workflow_run.*` events.
  *
- * Explicit 400s, never a silent downgrade: dynamic workflows (on by default on `multiagent_20261001`, so the block must
- * say `workflows: {"type": "disabled"}`), the advisor, and any roster member (or, for `self` and inline agents, the
+ * Explicit 400s, never a silent downgrade: the advisor, and any roster member (or, for `self` and inline agents, the
  * coordinator itself) whose tools would need the session's client mid-thread: custom tools and `always_ask` policies.
- * camelRun's child agents cannot hand a custom tool call or a confirmation to the session's client yet, and a child
- * that ran an `always_ask` tool without asking would widen the agent's policy.
  */
 import { DELEGATE_TOOL_NAMES, delegateHandleId, definitionOfChildKey, type DelegateRoster } from "../../lib/delegate-roster.ts";
 import { invalid, notSupported } from "./errors.ts";
@@ -100,50 +99,36 @@ export function normalizeMultiagent(raw: unknown, stored: Json | null): Json | n
     advisor = { type: "disabled" };
   }
 
-  // workflows: enabled by default on this type, and camelRun runs no workflow runs.
-  let workflows: Json | null = (base?.workflows as Json | undefined) ?? null;
-  if (raw.workflows === null) workflows = null;
-  else if (raw.workflows !== undefined) {
-    if (!isObj(raw.workflows)) throw invalid("multiagent.workflows: expected an object");
-    if (raw.workflows.type === "disabled") workflows = { type: "disabled" };
-    else if (raw.workflows.type !== "enabled") throw invalid("multiagent.workflows.type: expected 'enabled' or 'disabled'");
-    else workflows = null;
-  }
-  if (!workflows) {
-    throw notSupported(
-      "multiagent.workflows (dynamic workflow runs). They are on by default on multiagent_20261001, so send " +
-        "\"workflows\": {\"type\": \"disabled\"}; the subagents roster is supported",
-    );
-  }
-
-  // subagents: enabled by default, with inline agents enabled and an empty roster.
-  const storedSub = base?.subagents as Json | undefined;
-  let subagents: Json;
-  const sentSub = raw.subagents;
-  if (sentSub === undefined && storedSub) subagents = storedSub;
-  else if (sentSub === undefined || sentSub === null) subagents = { inline_agents: { type: "enabled" }, predefined_agents: [], type: "enabled" };
-  else {
-    if (!isObj(sentSub)) throw invalid("multiagent.subagents: expected an object");
-    if (sentSub.type === "disabled") {
-      if (Object.keys(sentSub).some((k) => k !== "type")) throw invalid("multiagent.subagents: {type: \"disabled\"} takes no other field");
-      subagents = { type: "disabled" };
-    } else if (sentSub.type === "enabled") {
-      for (const k of Object.keys(sentSub)) {
-        if (!["type", "inline_agents", "predefined_agents"].includes(k)) throw invalid(`Failed to parse request body: unknown field "multiagent.subagents.${k}"`);
+  const parseRosterBlock = (sent: unknown, storedMember: Json | undefined, where: string): Json => {
+    if (sent === undefined && storedMember) return storedMember;
+    if (sent === undefined || sent === null) return { inline_agents: { type: "enabled" }, predefined_agents: [], type: "enabled" };
+    if (!isObj(sent)) throw invalid(`${where}: expected an object`);
+    if (sent.type === "disabled") {
+      if (Object.keys(sent).some((k) => k !== "type")) throw invalid(`${where}: {type: "disabled"} takes no other field`);
+      return { type: "disabled" };
+    }
+    if (sent.type === "enabled") {
+      for (const k of Object.keys(sent)) {
+        if (!["type", "inline_agents", "predefined_agents"].includes(k)) throw invalid(`Failed to parse request body: unknown field "${where}.${k}"`);
       }
-      const prev = storedSub?.type === "enabled" ? storedSub : null;
-      const inline = sentSub.inline_agents === undefined
+      const prev = storedMember?.type === "enabled" ? storedMember : null;
+      const inline = sent.inline_agents === undefined
         ? ((prev?.inline_agents as Json | undefined) ?? { type: "enabled" })
-        : sentSub.inline_agents === null ? { type: "enabled" } : toggle(sentSub.inline_agents, "multiagent.subagents.inline_agents");
-      const predefined = sentSub.predefined_agents === undefined
+        : sent.inline_agents === null ? { type: "enabled" } : toggle(sent.inline_agents, `${where}.inline_agents`);
+      const predefined = sent.predefined_agents === undefined
         ? ((prev?.predefined_agents as Json[] | undefined) ?? [])
-        : sentSub.predefined_agents === null ? [] : parseEntries(sentSub.predefined_agents, "multiagent.subagents.predefined_agents", false);
+        : sent.predefined_agents === null ? [] : parseEntries(sent.predefined_agents, `${where}.predefined_agents`, false);
       if (inline.type === "disabled" && predefined.length === 0) {
-        throw invalid("multiagent.subagents: with inline_agents disabled, list at least one agent in predefined_agents");
+        throw invalid(`${where}: with inline_agents disabled, list at least one agent in predefined_agents`);
       }
-      subagents = { inline_agents: inline, predefined_agents: predefined, type: "enabled" };
-    } else throw invalid("multiagent.subagents.type: expected 'enabled' or 'disabled'");
-  }
+      return { inline_agents: inline, predefined_agents: predefined, type: "enabled" };
+    }
+    throw invalid(`${where}.type: expected 'enabled' or 'disabled'`);
+  };
+
+  // workflows and subagents: both enabled by default on multiagent_20261001 with inline agents enabled.
+  const workflows = parseRosterBlock(raw.workflows, base?.workflows as Json | undefined, "multiagent.workflows");
+  const subagents = parseRosterBlock(raw.subagents, base?.subagents as Json | undefined, "multiagent.subagents");
   return { advisor, subagents, type: MULTIAGENT_TYPE, workflows };
 }
 
@@ -156,9 +141,23 @@ export function rosterOf(block: Json | null | undefined): { entries: Json[]; inl
   return { entries: (sub.predefined_agents as Json[]) ?? [], inline: (sub.inline_agents as Json | undefined)?.type === "enabled" };
 }
 
-/** Whether a session of this agent delegates at all. */
+/** The workflow roster entries of a stored `multiagent_20261001` block, and whether inline workflow agents are enabled. */
+export function workflowRosterOf(block: Json | null | undefined): { entries: Json[]; inline: boolean } {
+  if (!block || block.type !== MULTIAGENT_TYPE) return { entries: [], inline: false };
+  const wf = block.workflows as Json | undefined;
+  if (!wf || wf.type !== "enabled") return { entries: [], inline: false };
+  return { entries: (wf.predefined_agents as Json[]) ?? [], inline: (wf.inline_agents as Json | undefined)?.type === "enabled" };
+}
+
+/** Whether a session of this agent delegates at all (subagents). */
 export function delegates(block: Json | null | undefined): boolean {
   const r = rosterOf(block);
+  return r.entries.length > 0 || r.inline;
+}
+
+/** Whether a session of this agent has dynamic workflows enabled. */
+export function usesWorkflows(block: Json | null | undefined): boolean {
+  const r = workflowRosterOf(block);
   return r.entries.length > 0 || r.inline;
 }
 
@@ -199,39 +198,53 @@ export async function resolveMultiagent(
   lookup: (id: string, version?: number) => Promise<Json | null>,
 ): Promise<Json | null> {
   if (!block) return null;
-  const { entries, inline } = rosterOf(block);
-  const where = block.type === COORDINATOR_TYPE ? "multiagent.agents" : "multiagent.subagents.predefined_agents";
-  const names = new Set<string>();
-  const resolved: Json[] = [];
-  for (const [i, e] of entries.entries()) {
-    if (e.type === "self") {
-      if (names.has(String(agent.name))) throw invalid(`${where}[${i}]: agent names must be unique across the roster ('${String(agent.name)}', the coordinator's name, is listed for {type: "self"})`);
-      names.add(String(agent.name));
-      resolved.push({ type: "self" });
-      continue;
+
+  const resolveList = async (entries: Json[], inline: boolean, where: string): Promise<Json[]> => {
+    const names = new Set<string>();
+    const resolved: Json[] = [];
+    for (const [i, e] of entries.entries()) {
+      if (e.type === "self") {
+        if (names.has(String(agent.name))) throw invalid(`${where}[${i}]: agent names must be unique across the roster ('${String(agent.name)}', the coordinator's name, is listed for {type: "self"})`);
+        names.add(String(agent.name));
+        resolved.push({ type: "self" });
+        continue;
+      }
+      if (agent.id && e.id === agent.id) throw invalid(`${where}[${i}]: list the agent itself as {type: "self"}`);
+      const found = await lookup(e.id as string, e.version as number | undefined);
+      if (!found) throw invalid(`${where}[${i}]: agent '${String(e.id)}'${e.version ? ` version ${String(e.version)}` : ""} not found`);
+      if (found.multiagent) {
+        throw invalid(`${where}[${i}]: agent '${String(e.id)}' has its own multiagent configuration; only one level of delegation is allowed`);
+      }
+      const blocker = delegationBlocker(found);
+      if (blocker) throw notSupported(`${where}[${i}]: agent '${String(e.id)}' has ${blocker}; ${BLOCKER_HINT}`);
+      const name = String(found.name);
+      if (name === "self") throw invalid(`${where}[${i}]: an agent in the roster cannot be named 'self'`);
+      if (names.has(name)) throw invalid(`${where}[${i}]: agent names must be unique across the roster ('${name}')`);
+      names.add(name);
+      resolved.push({ id: found.id, type: "agent", version: found.version });
     }
-    if (agent.id && e.id === agent.id) throw invalid(`${where}[${i}]: list the agent itself as {type: "self"}`);
-    const found = await lookup(e.id as string, e.version as number | undefined);
-    if (!found) throw invalid(`${where}[${i}]: agent '${String(e.id)}'${e.version ? ` version ${String(e.version)}` : ""} not found`);
-    if (found.multiagent) {
-      throw invalid(`${where}[${i}]: agent '${String(e.id)}' has its own multiagent configuration; only one level of delegation is allowed`);
+    if (entries.some((e) => e.type === "self") || inline) {
+      const blocker = delegationBlocker(agent);
+      if (blocker) {
+        throw notSupported(`multiagent: the coordinator has ${blocker}, and its {type: "self"} copies and inline agents run its tools; ${BLOCKER_HINT}`);
+      }
     }
-    const blocker = delegationBlocker(found);
-    if (blocker) throw notSupported(`${where}[${i}]: agent '${String(e.id)}' has ${blocker}; ${BLOCKER_HINT}`);
-    const name = String(found.name);
-    if (name === "self") throw invalid(`${where}[${i}]: an agent in the roster cannot be named 'self'`);
-    if (names.has(name)) throw invalid(`${where}[${i}]: agent names must be unique across the roster ('${name}')`);
-    names.add(name);
-    resolved.push({ id: found.id, type: "agent", version: found.version });
+    return resolved;
+  };
+
+  if (block.type === COORDINATOR_TYPE) {
+    const { entries } = rosterOf(block);
+    return { agents: await resolveList(entries, false, "multiagent.agents"), type: COORDINATOR_TYPE };
   }
-  if (entries.some((e) => e.type === "self") || inline) {
-    const blocker = delegationBlocker(agent);
-    if (blocker) {
-      throw notSupported(`multiagent: the coordinator has ${blocker}, and its {type: "self"} copies and inline agents run its tools; ${BLOCKER_HINT}`);
-    }
-  }
-  if (block.type === COORDINATOR_TYPE) return { agents: resolved, type: COORDINATOR_TYPE };
-  return { ...block, subagents: { ...(block.subagents as Json), predefined_agents: resolved } };
+  const sub = rosterOf(block);
+  const subResolved = (block.subagents as Json | undefined)?.type === "enabled"
+    ? { ...(block.subagents as Json), predefined_agents: await resolveList(sub.entries, sub.inline, "multiagent.subagents.predefined_agents") }
+    : block.subagents;
+  const wf = workflowRosterOf(block);
+  const wfResolved = (block.workflows as Json | undefined)?.type === "enabled"
+    ? { ...(block.workflows as Json), predefined_agents: await resolveList(wf.entries, wf.inline, "multiagent.workflows.predefined_agents") }
+    : block.workflows;
+  return { ...block, subagents: subResolved, workflows: wfResolved };
 }
 
 /** One roster entry of a session: the definition its threads are made from. */
@@ -287,8 +300,56 @@ export function rosterNote(entries: SessionRosterEntry[]): string {
   ].join("\n");
 }
 
+/** The session's workflow roster: definitions to create and the camelRun `workflowRoster`. */
+export function sessionWorkflowRoster(camelKey: string, coordinator: Json, rostered: Json[]): { entries: SessionRosterEntry[]; roster: DelegateRoster } {
+  const { entries, inline } = workflowRosterOf(coordinator.multiagent as Json | null);
+  const self = { ...sessionAgentSnapshot({ ...coordinator, multiagent: null }) };
+  const out: SessionRosterEntry[] = [];
+  let w = 0;
+  for (const e of entries) {
+    if (e.type === "self") {
+      out.push({ slug: `${camelKey}_wself`, kind: "self", name: String(coordinator.name), agent: self, description: (coordinator.description as string | null) ?? null });
+    } else {
+      const found = rostered.find((r) => r.id === e.id && r.version === e.version);
+      if (!found) throw invalid(`multiagent.workflows: agent '${String(e.id)}' version ${String(e.version)} not found`);
+      out.push({ slug: `${camelKey}_w${w++}`, kind: "agent", name: String(found.name), agent: sessionAgentSnapshot(found), description: (found.description as string | null) ?? null });
+    }
+  }
+  const inlineEntry: SessionRosterEntry | null = inline
+    ? { slug: `${camelKey}_winline`, kind: "inline", name: String(coordinator.name), agent: { ...self, type: "inline" }, description: null }
+    : null;
+  if (inlineEntry) out.push(inlineEntry);
+  return {
+    entries: out,
+    roster: { definitions: out.filter((e) => e.kind !== "inline").map((e) => e.slug), inline: inlineEntry?.slug ?? null },
+  };
+}
+
+/** Appended to the coordinator's instructions when dynamic workflows are enabled. */
+export function workflowRosterNote(entries: SessionRosterEntry[]): string {
+  const lines = entries.map((e) => {
+    if (e.kind === "inline") return `- \`${e.slug}\`: an inline workflow agent you define (\`wf.run({ instructions: "..." }, prompt)\` or \`wf.run({ definition: "${e.slug}" }, prompt, { instructions: "..." })\`).`;
+    if (e.kind === "self") return `- \`${e.slug}\`: ${e.name}, a copy of yourself.`;
+    return `- \`${e.slug}\`: ${e.name}${e.description ? ` — ${e.description}` : ""}`;
+  });
+  return [
+    "You can run dynamic multi-agent workflow programs with `run_workflow` (pass `wait: false` to run in the background, `name`, `description`, `phases`; check progress with `get_workflow`; stop with `stop_workflow`). " +
+      "Inside the workflow script, use `wf.run(target, prompt, opts)`, `wf.map(items, fn, { concurrency })`, and `wf.phase(nameOrId, fn)`. " +
+      "Each child runs on its own repository branch by default so parallel children never collide. Allowed workflow agents:",
+    ...lines,
+  ].join("\n");
+}
+
 /** The camelRun builtin tools the coordinator gets for delegation. */
 export const DELEGATE_BUILTIN_TOOLS: readonly string[] = DELEGATE_TOOL_NAMES;
+
+/** The camelRun builtin tools the coordinator gets for dynamic workflows. */
+export const WORKFLOW_BUILTIN_TOOLS: readonly string[] = ["run_workflow", "get_workflow", "stop_workflow"];
+
+/** Maps a native camelRun `wf_...` id to a Managed Agents `wrun_...` workflow run id. */
+export function workflowRunIdFor(workflowId: string): string {
+  return `wrun_${workflowId.replace(/^wf_/, "")}`;
+}
 
 /** A thread id for a child: `sthr_` and its handle's suffix. */
 export function childThreadId(handleId: string): string {
@@ -307,6 +368,7 @@ export interface ChildRow {
   childAgentId: string;
   childAgentKey: string;
   parentRunId: string | null;
+  workflowRunId?: string | null;
   status: string;
   result: unknown;
 }
@@ -330,10 +392,6 @@ export function importMultiagent(raw: unknown): { block: Json | null; dropped: s
   let input: Json = raw;
   if (raw.type === MULTIAGENT_TYPE) {
     input = { ...raw };
-    if (!isObj(raw.workflows) || raw.workflows.type !== "disabled") {
-      dropped.push("dynamic workflows dropped (camelRun runs no workflow runs): imported with workflows disabled");
-      input.workflows = { type: "disabled" };
-    }
     if (isObj(raw.advisor) && raw.advisor.type === "enabled") {
       dropped.push("advisor dropped (camelRun has no advisor thread)");
       input.advisor = { type: "disabled" };

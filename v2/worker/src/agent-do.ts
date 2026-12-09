@@ -164,6 +164,7 @@ export class AgentDO extends DurableObject<Env> {
   getRunsWithPendingInputs(): Promise<RunRecord[]> { return runs.getRunsWithPendingInputs(agent(this)); }
   abortRuns(body?: { keepQueued?: boolean; supersedeInputs?: boolean }): ReturnType<typeof runs.abortRuns> { return runs.abortRuns(agent(this), body ? { keepQueued: body.keepQueued, supersedeInputs: body.supersedeInputs } : undefined); }
   getEvents(opts?: Parameters<typeof events.getEvents>[1]): ReturnType<typeof events.getEvents> { return events.getEvents(agent(this), opts); }
+  getWorkflowEvents(opts?: Parameters<typeof events.getWorkflowEvents>[1]): ReturnType<typeof events.getWorkflowEvents> { return events.getWorkflowEvents(agent(this), opts); }
   getHistory(opts?: { after?: number; before?: number; limit?: number; usage?: boolean }): ReturnType<typeof history.getHistory> { return history.getHistory(agent(this), opts); }
   getOpsRunsOverview(limit = 20): ReturnType<typeof ops.getOpsRunsOverview> { return ops.getOpsRunsOverview(agent(this), limit); }
   getOpsHealthStats(opts: { since: number; sequence?: number }): ReturnType<typeof ops.getOpsHealthStats> { return ops.getOpsHealthStats(agent(this), opts); }
@@ -182,8 +183,14 @@ export class AgentDO extends DurableObject<Env> {
   listSchedules(): Promise<{ schedules: ScheduleRecord[] }> { return schedules.listSchedules(agent(this)); }
   createSchedule(body: Parameters<typeof schedules.createSchedule>[1]): Promise<ScheduleRecord> { return schedules.createSchedule(agent(this), body); }
   deleteSchedule(scheduleId: string): Promise<{ deleted: true }> { return schedules.deleteSchedule(agent(this), scheduleId); }
-  runWorkflow(body: workflows.RunWorkflowBody): Promise<WorkflowRecord> { return workflows.runWorkflow(agent(this), body); }
+  runWorkflow(body: workflows.RunWorkflowBody, insideActiveRun = false): Promise<WorkflowRecord> { return workflows.runWorkflow(agent(this), body, insideActiveRun); }
   getWorkflow(workflowId: string): Promise<WorkflowRecord> { return workflows.getWorkflow(agent(this), workflowId); }
+  listWorkflows(opts?: Parameters<typeof workflows.listWorkflows>[1]): Promise<{ workflows: WorkflowRecord[] }> { return workflows.listWorkflows(agent(this), opts); }
+  cancelWorkflow(workflowId: string): Promise<WorkflowRecord> { return workflows.cancelWorkflow(agent(this), workflowId); }
+  resumeWorkflow(workflowId: string, opts?: { budgetUsd?: number | null }): Promise<WorkflowRecord> { return Promise.resolve(workflows.resumeWorkflow(agent(this), workflowId, opts)); }
+  resumeIdleWorkflows(newBudgetUsd?: number | null): Promise<{ resumed: number }> { return Promise.resolve(workflows.resumeIdleWorkflows(agent(this), newBudgetUsd)); }
+  stopAllWorkflows(): Promise<number> { return Promise.resolve(workflows.stopAllWorkflows(agent(this))); }
+  hasOpenWorkflows(): Promise<boolean> { return Promise.resolve(workflows.hasOpenWorkflows(agent(this))); }
   private executeWorkflowInternal(body: workflows.RunWorkflowBody, insideActiveRun: boolean, onStarted?: (record: WorkflowRecord, alarmArmed?: Promise<void>) => void): Promise<WorkflowRecord> { return workflows.executeWorkflowInternal(agent(this), body, insideActiveRun, onStarted); }
   triggerDream(): ReturnType<typeof maintenance.triggerDream> { return maintenance.triggerDream(agent(this)); }
   enqueueDreamJob(spec: Parameters<typeof dreams.enqueueDreamJob>[1]): ReturnType<typeof dreams.enqueueDreamJob> { return dreams.enqueueDreamJob(agent(this), spec); }
@@ -201,5 +208,6 @@ export class AgentDO extends DurableObject<Env> {
   deletionStopVm(vmId: string): Promise<{ v: 1; vmId: string; state: string }> { return deletion.deletionStopVm(agent(this), vmId); }
   deletionWipe(): Promise<{ v: 1; wipedAt: number }> { return deletion.deletionWipe(agent(this)); }
   deletionFinish(): Promise<{ v: 1; completedAt: number }> { return deletion.deletionFinish(agent(this)); }
+  deleteEphemeralNow(input: Parameters<typeof deletion.deleteEphemeralNow>[1]): Promise<{ handedOff: boolean }> { return deletion.deleteEphemeralNow(agent(this), input); }
   override fetch(request: Request): Promise<Response> { return events.fetch(agent(this), request); }
 }

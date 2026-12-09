@@ -100,6 +100,7 @@ export async function beginDeletion(t: Agent, input: { v: 1; tenantId: string; a
   writeDeletion(t, record);
   t.destroying = true;
   rejectAllWorkflowWaiters(t, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
+  t.stopAllWorkflows();
   // Active runs stop now; the first step cancels again and waits for them.
   t.ctx.waitUntil(t.abortRuns().catch((error) => {
     console.error({ message: "cancelling runs at deletion start failed", agentId: cfg.id, error: error instanceof Error ? error.message : String(error) });
@@ -262,6 +263,30 @@ export async function deletionFinish(t: Agent): Promise<{ v: 1; completedAt: num
   const completedAt = Date.now();
   writeDeletion(t, { ...record, state: "deleted", completedAt });
   return { v: 1, completedAt };
+}
+
+/**
+ * Single-RPC fast-path teardown for ephemeral workflow/swarm workers (collapses 6 DO RPCs into 1).
+ * If VMs are running and a durable deletion engine is configured, stops after `beginDeletion` +
+ * `deletionFlushSettlements` and returns `{ handedOff: true }` so the caller starts `AGENT_DELETION_WORKFLOW`.
+ */
+export async function deleteEphemeralNow(
+  t: Agent,
+  input: { tenantId: string; agentId: string; instanceId: string; keepRepo?: boolean },
+): Promise<{ handedOff: boolean }> {
+  await beginDeletion(t, { v: 1, ...input, requestedAt: Date.now() });
+  await deletionCloseSessions(t);
+  await deletionFlushSettlements(t);
+  const { vmIds } = await deletionListVms(t);
+  if (vmIds.length > 0 && t.env.DURABLE_TASK_ENGINE) {
+    return { handedOff: true };
+  }
+  for (const vmId of vmIds) {
+    await deletionStopVm(t, vmId);
+  }
+  await deletionWipe(t);
+  await deletionFinish(t);
+  return { handedOff: false };
 }
 
 export function resetAfterWipe(t: Agent): void {

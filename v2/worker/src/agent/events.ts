@@ -71,7 +71,8 @@ export function dispatchLiveEvent(t: Agent, record: AgentEventRecord): void {
     },
   });
 
-  for (const ws of t.ctx.getWebSockets()) {
+  const sockets = typeof t.ctx?.getWebSockets === "function" ? t.ctx.getWebSockets() : [];
+  for (const ws of sockets) {
     try {
       ws.send(wsPayload);
     } catch {
@@ -232,7 +233,8 @@ export function raiseCmaSessionWebhooks(t: Agent, runId: string, type: string, d
 }
 
 export function findSocketForTool(t: Agent, toolName: string): WebSocket | null {
-  for (const ws of t.ctx.getWebSockets()) {
+  const sockets = typeof t.ctx?.getWebSockets === "function" ? t.ctx.getWebSockets() : [];
+  for (const ws of sockets) {
     try {
       const attachment = ws.deserializeAttachment() as WsAttachment | null;
       if (attachment?.tools?.includes(toolName)) {
@@ -513,6 +515,45 @@ export async function getEvents(t: Agent, opts?: {
   const events = fetchStoredEvents(t, after, opts?.runId ?? null);
   const nextAfter = events.length > 0 ? events[events.length - 1]!.seq : after;
   return { events, nextAfter };
+}
+
+/**
+ * Durable workflow lifecycle events (`workflow_events` table), isolated from the 200-row `events` ring
+ * buffer so chat/tool bursts never truncate workflow lifecycle history.
+ */
+export async function getWorkflowEvents(
+  t: Agent,
+  opts?: { after?: number; limit?: number },
+): Promise<{
+  events: Array<{ seq: number; workflowId: string | null; type: string; data: Record<string, unknown>; createdAt: number }>;
+  nextAfter: number;
+  hasMore: boolean;
+}> {
+  t.ensureSql();
+  const after = Math.max(0, Number(opts?.after ?? 0));
+  const limit = Math.max(1, Math.min(1000, Math.floor(opts?.limit ?? 500)));
+  const rows = t.ctx.storage.sql
+    .exec<{ seq: number; workflow_id: string | null; type: string; data_json: string; created_at: number }>(
+      `SELECT seq, workflow_id, type, data_json, created_at
+         FROM workflow_events
+        WHERE seq > ?1
+        ORDER BY seq ASC
+        LIMIT ?2`,
+      after,
+      limit + 1,
+    )
+    .toArray();
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const events = page.map((r) => ({
+    seq: r.seq,
+    workflowId: r.workflow_id,
+    type: r.type,
+    data: JSON.parse(r.data_json) as Record<string, unknown>,
+    createdAt: r.created_at,
+  }));
+  const nextAfter = events.length > 0 ? events[events.length - 1]!.seq : after;
+  return { events, nextAfter, hasMore };
 }
 
 // ---- Streaming & WebSocket Upgrade Endpoints ONLY ----

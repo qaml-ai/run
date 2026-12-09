@@ -829,21 +829,20 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   SDK's `answerInput` and the MCP `answer_input` tool take it as `message`.
 - `POST /v2/agents/:idOrKey/schedules` / `GET /v2/agents/:idOrKey/schedules` / `DELETE /v2/agents/:idOrKey/schedules/:scheduleId`
   - Cron schedules accept `timeZone?: string` (IANA, for example `America/Chicago`). Omit it for UTC. Local times skipped by DST do not fire; repeated local times are distinct instants. MCP `add_schedule` accepts `timeZone` and the compatibility alias `timezone`.
-- `POST /v2/agents/:idOrKey/workflows`: `{ code: "const a = await wf.agent(...); return a;", idempotencyKey?: string, wait?: boolean }` -> deterministic replay workflow execution!
-  Answers `{ workflowId, scope, status, result, output, logs, stepsExecuted, cachedSteps, error, startedAt, endedAt, resumeCount, resumedAt }`:
-  `200` completed, `422` failed (`413 payload_too_large` if `code` exceeds 512 KiB UTF-8). `wait` (default `true`; a non-boolean is `400`) `false` answers `202` at once with
-  `status: "running"` and runs the script in the background; a waited (`wait: true`) call also keeps running in the
-  agent if the caller's HTTP connection drops. With the `idempotencyKey` of a workflow still running it returns that
-  workflow (`wait: false`) or awaits it (`wait: true`). Every workflow is stored in the agent (`workflow_runs`) under a
-  durable scope (`wf:<idempotencyKey>` or `wf:<workflowId>`).
+- `POST /v2/agents/:idOrKey/workflows`: `{ code, idempotencyKey?, wait?, name?, description?, phases?, budgetUsd?, spendLimitUsd?, timeoutSeconds?, maxChildren?, pauseOnBudget? }` -> deterministic replay workflow execution with parallel fan-out (`wf.run`, `wf.map`, `wf.phase`, bounded `wf.parallel`).
+  Answers `{ workflowId, scope, name?, description?, phases?, status, result, output, logs, stepsExecuted, cachedSteps, costUsd, error, startedAt, endedAt, resumeCount, resumedAt }`:
+  `200` completed or stopped, `202` running or idle (`wait: false`), `422` failed (`413 payload_too_large` if `code` exceeds 512 KiB UTF-8). `wait` (default `true`; a non-boolean is `400`) `false` answers `202` immediately with `status: "running"` and runs in the background; a waited (`wait: true`) call also keeps running in the agent if the caller's HTTP connection drops. With the `idempotencyKey` of a workflow still `running` or `idle`, returns that workflow (`wait: false`) or awaits it (`wait: true`). Ephemeral `wf.run` workers default to minimal `builtins: []` and empty `instructions` (no parent bloat), isolate writes on per-child branches (`refs/heads/sub/*`) via `provisionChildWorkspace` when sharing a repo, retry once automatically on failure, queue on busy-agent concurrency limits, and are cleaned up after caching unless `keepAgent: true` (caller-supplied `options.key` is never ephemeral and refuses existing keys with `409 agent_exists`). Background workflows pause (`status: "idle"`) when `budgetUsd` is reached and resume on `POST .../resume` or agent spend-limit raise; `2×` runaway spend aborts siblings and fails (`workflow_budget_exceeded`). Emits `workflow_created`, `workflow_status_running`, `workflow_status_idle`, `workflow_phase_started`, `workflow_phase_ended`, `workflow_child_started`, `workflow_child_ended`, `workflow_error`, and `workflow_status_ended` (lifecycle events persisted to `workflow_events`, capped at 2,000 rows). Agents with `builtins: ["workflows"]` receive `run_workflow` (including `wait: false` with completion wake turn), `get_workflow`, and `stop_workflow`, optionally constrained by `workflowRoster: { definitions, inline }`.
+- `GET /v2/agents/:idOrKey/workflows`: list workflows on this agent (`?limit=50&status=...`).
 - `GET /v2/agents/:idOrKey/workflows/:workflowId` -> that record (`404 workflow_not_found`). A `running` workflow whose
   agent restarted (deploy, eviction, crash) resumes automatically via the agent's durable recovery alarm (or on read),
-  replaying finished steps from `step_cache`, reattaching in-flight `wf.agent` and child-agent steps via deterministic
-  step idempotency keys, and incrementing `resumeCount` / updating `resumedAt`. Automatic resumes are capped at 5 per
-  workflow (`workflow_resume_limit`) within the 6-hour total wall limit from `startedAt`. A `wf.bash` step that was
-  mid-flight at the restart fails with `workflow_step_interrupted` unless called with `{ retryOnResume: true }`. Legacy
-  rows without stored code settle `failed` with `workflow_interrupted`. A record over 1,000,000 characters as JSON is
-  stored without `result`, `output` and `logs`, `failed` with `workflow_result_too_large`.
+  replaying finished steps from `step_cache`, reattaching in-flight `wf.run`, `wf.agent`, and child-agent steps via
+  deterministic step idempotency keys (`wfstep:<hash>`), and incrementing `resumeCount` / updating `resumedAt`. Automatic
+  resumes are capped at 5 per workflow (`workflow_resume_limit`) within the workflow's wall limit from `startedAt`. A
+  `wf.bash` step mid-flight at restart fails with `workflow_step_interrupted` unless called with `{ retryOnResume: true }`.
+  Legacy rows without stored code settle `failed` with `workflow_interrupted`. A record over 1,000,000 characters as
+  JSON is stored without `result`, `output`, and `logs`, `failed` with `workflow_result_too_large`.
+- `POST /v2/agents/:idOrKey/workflows/:workflowId/cancel` -> stops a `running` or `idle` workflow (`status: "stopped"`).
+- `POST /v2/agents/:idOrKey/workflows/:workflowId/resume` -> `{ budgetUsd?: number | null }` resumes an `idle` workflow.
 - `POST /v2/agents/:idOrKey/dream`: triggers an immediate or scheduled memory-consolidation pass writing `/workspace/MEMORY.md`.
   A pass folds the history it has not seen yet into the file (compacted turns included), oldest first, in chunks
   sized to the agent's model window: each chunk is one model request with the current file and that part of the

@@ -341,6 +341,7 @@ describe("AgentDO unpinned parks", () => {
       assert.equal(postAlarmState.runs[0]?.agent_seg_started_at, null);
 
       // Pause 1.1s while parked, then evict DO mid-park and verify #1623 reportedActiveRunId stays running
+      const hookPausedAt = Date.now();
       await delay(1_100);
       await w.resetAgent(hookAgent.id);
 
@@ -363,6 +364,7 @@ describe("AgentDO unpinned parks", () => {
       }, "queued run behind evicted park left waitUntil unpinned");
 
       // Deliver webhook callback -> reattachActiveTracker settles hookRun and drains follow-on
+      const hookPausedMs = Date.now() - hookPausedAt;
       const cbPath = new URL(recordedCall.callbackUrl).pathname;
       const cbRes = await fetch(`${w.baseUrl}${cbPath}`, {
         method: "POST",
@@ -379,7 +381,13 @@ describe("AgentDO unpinned parks", () => {
         return r.status === "completed" ? r : false;
       }, "async_webhook run settled after eviction + callback");
       const hookAgentMs = hookDone.usage.agentMs ?? 0;
-      assert.ok(hookAgentMs > 0 && hookAgentMs < 850, `parked webhook wait leaked into agentMs: ${hookAgentMs}`);
+      // Same relative-to-wall-time check as humanAgentMs above (slow CI runners can exceed 850 ms on the
+      // turns + cold start after resetAgent; a leaked park would make agentMs approach hookWallMs).
+      const hookWallMs = Date.now() - hookDone.startedAt;
+      assert.ok(
+        hookAgentMs > 0 && hookAgentMs < hookWallMs - hookPausedMs + 250,
+        `parked webhook wait leaked into agentMs: ${hookAgentMs} (wall ${hookWallMs}, paused >= ${hookPausedMs})`,
+      );
 
       const hookFollowOnDone = await eventually(async () => {
         const r = await hookAgent.getRun(hookQueued.id);

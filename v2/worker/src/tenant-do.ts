@@ -286,6 +286,10 @@ export class TenantDO extends DurableObject<Env> {
   disableAgentChannels(agentId: string): Promise<void> { return agents.disableAgentChannels(tenant(this), agentId); }
   detachAgentHistoryStores(agentId: string): Promise<void> { return agents.detachAgentHistoryStores(tenant(this), agentId); }
   deleteAgentIndex(agentId: string): Promise<void> { return agents.deleteAgentIndex(tenant(this), agentId); }
+  async cleanupEphemeralAgent(agentId: string): Promise<ReturnType<typeof repos.deleteAgentOwnedRepos>> {
+    await agents.deleteAgentIndex(tenant(this), agentId);
+    return repos.deleteAgentOwnedRepos(tenant(this), agentId);
+  }
   createRepo(body?: Parameters<typeof repos.createRepo>[1]): Promise<RepoRecord> { return repos.createRepo(tenant(this), body); }
 
   async listRepos(): Promise<RepoRecord[]>;

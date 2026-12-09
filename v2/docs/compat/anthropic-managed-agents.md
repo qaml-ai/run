@@ -180,7 +180,7 @@ and provider binaries, and with `CAMELRUN_TERRAFORM_RECORD=1` it rewrites the re
 | Files API (`/v1/files`) | bytes in the media R2 bucket, metadata as a `cma.file` facade document (see Files and session resources) |
 | session `resources` (`type: "file"`) | the file written into the session agent's workspace at `mnt/session/uploads/<mount_path>`, plus a session-scoped `cma.file` copy (the resource's `file_id`) |
 | session threads | the primary thread, and in a multiagent session one child thread per agent the coordinator starts (see Multiagent sessions) |
-| `multiagent` (`multiagent_20261001`, `coordinator`) | the `delegate` builtin, restricted to one camelRun definition per roster entry (`delegateRoster`) |
+| `multiagent` (`multiagent_20261001`, `coordinator`) | `delegate` (`delegateRoster`) for `subagents`, plus native `workflows` (`workflowRoster`) for dynamic workflow runs (`multiagent.workflows`) |
 | `user.interrupt` | `POST /v2/agents/:key/abort` |
 | `budget.max_list_cost` | each run (message or outcome) gets `spendLimitUsd` = budget − the cost of every earlier run of the session, computed again when a queued run starts, so a turn queued behind another sees what that one spent; at $0 left the run fails before any model call. A run stopped by it idles with `stop_reason: budget_reached`. The model call in flight when the limit is reached finishes and is billed, so a run can end a little over the budget |
 | events list / stream | rebuilt from camelRun history (durable), recent runs and pending inputs, plus a small log of interrupts and confirmations |
@@ -739,28 +739,63 @@ threads in the order they were started (`statuses` filters; `limit` and `page` p
 
 ## Multiagent sessions
 
-An agent's `multiagent` block is supported for the subagents roster. Its threads run as camelRun child agents on the
-`delegate` builtin. The code is `v2/worker/src/compat/anthropic/multiagent.ts` and `v2/worker/src/lib/delegate-roster.ts`;
-the contract test, with the official SDK, is `v2/tests/anthropic-compat-multiagent.test.ts`.
+An agent's `multiagent` block is supported for **both** the subagents roster (`delegate` builtin) and dynamic workflow
+runs (`multiagent.workflows` on `multiagent_20261001`, backed by camelRun's native workflow fan-out engine). The code is
+`v2/worker/src/compat/anthropic/multiagent.ts`, `v2/worker/src/swarm/workflow-step.ts`, and
+`v2/worker/src/lib/delegate-roster.ts`; the contract test, with the official SDK, is
+`v2/tests/anthropic-compat-multiagent.test.ts`.
 
-**The block.** `multiagent_20261001` is stored with the vendor's defaults filled in (`advisor`, `subagents` with
-`inline_agents` and `predefined_agents`, `workflows`), and the older `{type: "coordinator", agents}` as given. Each
-roster entry is stored as `{id, type: "agent", version}`, with the version pinned when the coordinator is saved: the
-latest version then, whether the entry was an id string or an object without `version` (the vendor documents a bare
-string as "the latest version"; camelRun pins it at save time so a session's roster cannot change under it).
-`{type: "self"}` is stored and returned as `{type: "self"}`. An update that sends the same type merges member by
-member, as documented: a key you leave out keeps its value, `null` takes the default, `predefined_agents` replaces
-the list, and a member of another `type` replaces the stored one. A change of type replaces the block; `null`
-removes it. The vendor's validation is applied: at most 20 entries and one `self`, no agent listed twice, unique names
-(a `self` entry is listed under the coordinator's name), no agent named `self`, the coordinator itself only as
-`self`, and no rostered agent with a `multiagent` of its own (one level of delegation). With `inline_agents` disabled
-the roster needs an agent.
+**The block.** `multiagent_20261001` is stored with the vendor's defaults filled in (`advisor` disabled; `subagents` and
+`workflows` both enabled by default with `inline_agents: {type: "enabled"}` and `predefined_agents: []`), and the older
+`{type: "coordinator", agents}` as given. Each roster entry (in `subagents.predefined_agents` or
+`workflows.predefined_agents`) is stored as `{id, type: "agent", version}`, with the version pinned when the coordinator
+is saved: the latest version then, whether the entry was an id string or an object without `version` (the vendor
+documents a bare string as "the latest version"; camelRun pins it at save time so a session's roster cannot change under
+it). `{type: "self"}` is stored and returned as `{type: "self"}`. An update that sends the same type merges member by
+member, as documented: a key you leave out keeps its value, `null` takes the default, `predefined_agents` replaces the
+list, and a member of another `type` replaces the stored one. A change of type replaces the block; `null` removes it. The
+vendor's validation is applied: at most 20 entries and one `self`, no agent listed twice, unique names (a `self` entry is
+listed under the coordinator's name), no agent named `self`, the coordinator itself only as `self`, and no rostered agent
+with a `multiagent` of its own (one level of delegation). With `inline_agents` disabled the roster needs at least one
+agent.
+
+**Dynamic workflows (`multiagent.workflows`).** When `workflows` is enabled on `multiagent_20261001`, the session creates
+one camelRun definition per workflow roster entry (`<camelrun_agent_key>_w<i>`, `_wself`, `_winline`), equips the session
+agent with `builtins: ["workflows"]` (`run_workflow`, `get_workflow`, `stop_workflow`) and `workflowRoster`, and maps
+native `workflow_*` events to CMA `workflow_run.*` events (`wrun_*`, `wrph_*`) on the session event list and SSE stream:
+
+| Native camelRun event / state | Managed Agents event / field |
+|---|---|
+| `workflow_created` | `workflow_run.created` (`workflow_run_id: wrun_...`, non-null `name`, `description`, `phases`) |
+| `workflow_status_running` | `workflow_run.status_running` |
+| `workflow_status_idle` | `workflow_run.status_idle` (no `stop_reason`, matching the CMA schema) |
+| `workflow_phase_started` / `workflow_phase_ended` | `workflow_run.phase_started` / `workflow_run.phase_ended` (`workflow_run_phase_id: wrph_...`, `phase_started_id`) |
+| `workflow_child_started` (`retained: true`) + `children.workflow_run_id` | `session.thread_created` (`workflow_run_id: wrun_...`), `session.thread_status_running`, `session.thread_status_idle`, and `workflow_run_id` on `GET /v1/sessions/:id/threads` |
+| `workflow_error` | `workflow_run.error` (`timeout_error`, `thread_limit_error`, `max_workflow_runs_error`, `program_error`, `unknown_error`) |
+| `workflow_status_ended` | `workflow_run.status_ended` (`result: { type: "completed" \| "stopped" \| "error" }`) |
+
+A session's `budget` automatically caps workflow runs started during its turns (pausing them to `workflow_run.status_idle`
+at the budget); raising `budget` (`POST /v1/sessions/:id`) resumes idle workflow runs. Updating a session's agent or
+archiving a child thread while a workflow run is open is refused with `400 invalid_request_error`
+(`error_code: "workflow_run_open"`). Archiving the session stops all open workflow runs; deleting the session deletes
+its workflow roster definitions.
+
+**Intentional differences from Anthropic Managed Agents dynamic workflows:**
+
+- **Per-child branch isolation by default:** Unlike CMA (where all workflow threads share one sandbox filesystem),
+  camelRun defaults each child sharing a repo to its own branch (`refs/heads/sub/<slug>`) to prevent `409 ref_leased` and
+  file write races across parallel workers. Children return `{ branch, filesChanged }` so the workflow can inspect or
+  merge outputs.
+- **Native limits chosen for Cloudflare Workers/DO capacity:** up to **16** open workflow runs per agent (vs
+  CMA's 10), up to **100** concurrent workers per workflow (vs CMA's 64), **1,000** children per workflow invocation
+  (matching CMA's 1,000 agents per run while staying inside Cloudflare Paid plan's 10,000 subrequest budget), and **6 h**
+  default / **24 h** max wall time (vs CMA's 24 h default). See `docs/reference/limits.md`.
 
 **Explicit 400s:**
 
-- **Dynamic workflows.** camelRun does not run workflow runs (`workflow_run.*`). On `multiagent_20261001` they are on by
-  default, so a block must say `workflows: {"type": "disabled"}`; leaving it out, `null` or `enabled` is a 400.
 - **The advisor** (`advisor: {type: "enabled"}`, or an advisor entry in a `coordinator` list).
+- **`execution_identity: { type: "aws_role" }`**: camelRun runs on Cloudflare Workers and supports `service_account`
+  only (refused with 400 rather than silently ignoring IAM role assumption).
 - **Members that would need the session's client.** A camelRun child agent cannot hand a custom tool call or a
   confirmation to the session's client yet, so a rostered agent with a `custom` tool or an `always_ask` policy
   (including an MCP toolset left at its `always_ask` default) is refused, and so is a coordinator with one when it has
@@ -1354,7 +1389,7 @@ are `@anthropic-ai/sdk` 1.14.0's (`depl_…`, `drun_…`); the code is `worker/s
 | `/v1/vaults`, `/v1/vaults/:id/credentials` | Partial | `static_bearer` and `mcp_oauth` credentials (refreshed by camelRun) and `mcp_oauth_validate`, injected as the bound MCP server's `Authorization` header; `environment_variable` credentials, substituted at egress (Vaults above) |
 | `POST/GET /v1/skills`, `GET/DELETE /v1/skills/:id` | Supported | Custom skills, the non-beta shapes; camelRun's store limits (512 KiB of UTF-8 text, 50 files). `source=anthropic` and the `skills-2025-10-02` beta shapes are a 400 (see Skills) |
 | `POST/GET /v1/skills/:id/versions`, `GET/DELETE …/versions/:version` | Supported | Newest first; `latest` resolves; the only version cannot be deleted. `…/versions/:version/content` (download) is a zip |
-| `multiagent` | Partial | The subagents roster (`multiagent_20261001` with `workflows` disabled, and `coordinator`). Dynamic workflows and the advisor are a 400 (Multiagent sessions) |
+| `multiagent` | Partial | Subagents roster (`multiagent_20261001` and `coordinator`) and dynamic workflows (`multiagent.workflows`). The advisor is a 400 (Multiagent sessions) |
 | `POST/GET /v1/deployments`, `GET/POST /v1/deployments/:id`, `…/pause`, `…/unpause`, `…/archive`, `…/run` | Supported | Cron schedules (Deployments above). Archiving an agent archives its deployments. `DELETE /v1/deployments/:id` is a camelRun addition |
 | `GET /v1/deployment_runs`, `GET /v1/deployment_runs/:id` | Supported | `deployment_id`, `has_error`, `trigger_type`, `created_at[gt\|gte\|lt\|lte]`, `limit` (up to 1,000), `page`. The newest 1,000 runs of each deployment are kept |
 | Webhooks | Supported | Anthropic's event types and payloads, Standard Webhooks signatures; endpoints registered through `/v1/_camelrun/webhooks` (Webhooks above) |
@@ -1363,8 +1398,8 @@ are `@anthropic-ai/sdk` 1.14.0's (`depl_…`, `drun_…`); the code is `worker/s
 
 ### Known gaps
 
-- **Multiagent: roster only.** No dynamic workflow runs and no advisor; threads that would need the session's client
-  (custom tools, `always_ask`) are refused, and so are environments with packages (Multiagent sessions).
+- **Multiagent: subagents + dynamic workflows (no advisor).** The advisor is refused; threads that would need the
+  session's client (custom tools, `always_ask`) are refused, and so are environments with packages (Multiagent sessions).
 - **GitHub repositories clone in the sandbox.** The environment's networking must reach `github.com`; a repository's
   `.claude/skills` are not loaded; the first turn waits for the clone (GitHub repositories above).
 - **No `gem` packages** (the image has no Ruby; above). `apt` installs from Debian trixie only, not Ubuntu.
