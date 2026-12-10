@@ -117,7 +117,7 @@ test("filterEnabledToolEntries enforces builtins, custom tools, skills, MCP, cod
     if (entry.tool.name === "mcp_confirm") {
       assert.deepEqual(callers, ["model"], "explicit model-only MCP exposure is preserved");
     } else if (entry.tool.name === "ask_human") {
-      assert.deepEqual(callers, ["model"], "ask_human is model-only until codemode can park and resume");
+      assert.deepEqual(callers, ["model"], "ask_human stays model-only until UI/chat flow handles codemode-nested ask_human");
     } else if (DIRECT_MODEL_TOOL_NAMES.has(entry.tool.name) || extraDirect.has(entry.tool.name)) {
       assert.deepEqual(callers, ["model", "tools"], `${entry.tool.name} callable by model and tools`);
     } else {

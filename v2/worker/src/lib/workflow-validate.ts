@@ -5,15 +5,16 @@
  * - **Syntax** is checked by compiling the script in the codemode sandbox Worker it would run in (QuickJS), as the body
  *   of an async function that is never called, so a `SyntaxError` comes back with the line as written.
  * - **Lint** is a regular-expression pass over the source (comments and strings are not understood, so it can be
- *   fooled; it is a convenience, not a guarantee): unknown `wf.*` methods with what to use instead (the same hints the
- *   script's `wf` Proxy throws at run time, workflows.ts WF_METHOD_HINTS), `Date.now()` / `new Date()` /
- *   `Math.random()` (a resumed script replays from its step cache by position and arguments, so a value that differs
- *   on replay re-runs or misses steps), and secret-looking literals.
+ *   fooled; it is a convenience, not a guarantee): unknown `camelrun.*` / `wf.*` methods with what to use instead
+ *   (the same hints the script's Proxy throws at run time, workflows.ts WF_METHOD_HINTS), `Date.now()` /
+ *   `new Date()` / `Math.random()` (a resumed script replays from its step cache by position and arguments, so a
+ *   value that differs on replay re-runs or misses steps), literal/dynamic `model` checks, and secret-looking literals.
  * - **The secret-literal check is a footgun guard, not a security control.** It catches a pasted token by its prefix;
  *   `"gh" + "p_..."` defeats it. Tokens belong in stored credentials (`PUT /v2/credentials/:key`), never in a script.
- * - **The plan** is what can be counted without running it: the `wf.run` call sites (a loop or `wf.map` multiplies
- *   them, so it is not a child count) and the budget rules that will apply. No cost estimate: there is no measured
- *   cost per kind of workflow to base one on, and a wrong estimate is worse than none.
+ * - **The plan** is what can be counted without running it: the `camelrun.run` / `wf.run` call sites (a loop or
+ *   `map` multiplies them, so it is not a child count), referenced definitions/models, and the budget rules that
+ *   will apply. No cost estimate: there is no measured cost per kind of workflow to base one on, and a wrong
+ *   estimate is worse than none.
  *
  * Preflight of the request (the stored credential, the notify webhook, `{ definition }` targets) is the route's.
  */

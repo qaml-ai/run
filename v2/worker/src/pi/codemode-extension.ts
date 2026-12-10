@@ -45,11 +45,12 @@ import {
 } from "../lib/codemode-park-policy.ts";
 import { logEvent } from "../lib/reliable.ts";
 import type { Env } from "../types.ts";
+import { CODEMODE_MAX_TIMEOUT_MS } from "./codemode-attachments.ts";
 
 export const DEFAULT_CODEMODE_INTERRUPT_BUDGET = 500_000;
 export const DEFAULT_CODEMODE_MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
 /** Default active-execution cap (excluding parked waits): 15 min, matching `CODEMODE_MAX_TIMEOUT_MS`. */
-export const DEFAULT_CODEMODE_MAX_ACTIVE_MS = 15 * 60_000;
+export const DEFAULT_CODEMODE_MAX_ACTIVE_MS = CODEMODE_MAX_TIMEOUT_MS;
 /** Fallback poll interval while the VM sits idle with outstanding nested calls. */
 export const DEFAULT_CODEMODE_BARRIER_POLL_MS = 5_000;
 
