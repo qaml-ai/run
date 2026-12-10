@@ -20,18 +20,21 @@ import { ApiError, type AuthContext, type Env } from "./types.ts";
 
 export { assertCanMintScopes, assertScope, canReceiveAgentToken, hasScope, scopeGrants };
 
-function extractRawToken(req: Request, allowQueryToken = false): string | null {
+function extractRawToken(
+  req: Request,
+  allowQueryToken = false,
+): { token: string; source: "header" | "query" } | null {
   const authHeader = req.headers.get("authorization") ?? req.headers.get("Authorization");
   if (authHeader) {
     const match = authHeader.match(/^Bearer\s+(.+)$/i);
     if (match?.[1]) {
-      return match[1].trim();
+      return { token: match[1].trim(), source: "header" };
     }
   }
   if (allowQueryToken) {
     const url = new URL(req.url);
     const q = url.searchParams.get("token");
-    if (q) return q.trim();
+    if (q) return { token: q.trim(), source: "query" };
   }
   return null;
 }
@@ -60,9 +63,14 @@ export async function parseRequestCredentials(
     };
   }
 
-  const token = extractRawToken(req, options?.allowQueryToken ?? false);
-  if (!token) {
+  const extracted = extractRawToken(req, options?.allowQueryToken ?? false);
+  if (!extracted) {
     throw new ApiError(401, "unauthorized", "Missing Bearer token");
+  }
+  const { token, source } = extracted;
+
+  if (source === "query" && token.startsWith(REPO_TOKEN_PREFIX)) {
+    throw new ApiError(401, "unauthorized", "Repository tokens are not accepted in query parameters");
   }
 
   const tokenHash = await sha256Hex(token);
@@ -112,7 +120,7 @@ export async function authenticateRequest(
   options?: { allowQueryToken?: boolean; allowAdmin?: boolean; adminTenantId?: string },
 ): Promise<AuthContext> {
   if (!(options?.allowAdmin && verifyAdminHeader(env, req))) {
-    const raw = extractRawToken(req, options?.allowQueryToken ?? false);
+    const raw = extractRawToken(req, options?.allowQueryToken ?? false)?.token ?? null;
     if (raw?.startsWith(OAUTH_ACCESS_PREFIX)) {
       const oauth = await resolveOAuthAccessToken(env, raw);
       if (!oauth) {

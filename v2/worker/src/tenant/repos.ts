@@ -7,7 +7,7 @@ import { compareSlug, normalizeAndValidateSkill, selectSkillsBySelectors, type S
 import { ApiError, extractApiError } from "../types.ts";
 import { type RepoRecord, parsePaginationCursor } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
-import { deleteRepoTokensForRepoSync } from "./repo-tokens.ts";
+import { recordOpsAuditSync } from "./ops.ts";
 
 // ---- 4b. Tenant-Scoped Skills ----
 
@@ -452,6 +452,29 @@ export async function deleteAgentOwnedRepos(t: Tenant, agentId: string): Promise
     if (!deleted.includes(repo_id)) deleted.push(repo_id);
   }
   return { v: 1, deleted, kept };
+}
+
+/** Deletes all tokens belonging to `repoId` when the repository is deleted (called inside the deletion transaction). */
+export function deleteRepoTokensForRepoSync(t: Tenant, repoId: string, now = Date.now()): number {
+  const sql = t.ctx.storage.sql;
+  const activeCount = Number(
+    sql.exec<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM repo_tokens WHERE repo_id = ?1 AND revoked_at IS NULL AND expires_at > ?2`,
+      repoId,
+      now,
+    ).one().cnt ?? 0,
+  );
+  sql.exec(`DELETE FROM repo_tokens WHERE repo_id = ?1`, repoId);
+  if (activeCount > 0) {
+    recordOpsAuditSync(
+      t,
+      [{ action: "repo_tokens_revoked_on_delete", field: repoId, oldValue: { activeCount }, newValue: null }],
+      "tenant",
+      null,
+      now,
+    );
+  }
+  return activeCount;
 }
 
 export async function deleteRepo(t: Tenant, repoId: string): Promise<{ deleted: true }> {

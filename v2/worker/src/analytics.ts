@@ -240,7 +240,7 @@ function clipUtf8(value: string | undefined, maxBytes: number): string {
 export function redactSecretText(msg: string): string {
   return msg
     .replace(/\bBearer\s+[^\s,;"'<>]+/gi, "Bearer [redacted]")
-    .replace(/\b(?:cr_(?:live|repo)_[A-Za-z0-9_.-]+|agt_tok_[A-Za-z0-9_.-]+)\b/g, "[redacted]")
+    .replace(/\b(?:cr_repo_[A-Za-z0-9_.-]+|agt_tok_[A-Za-z0-9_.-]+)\b/g, "[redacted]")
     .replace(/\bpostgres(?:ql)?:\/\/[^\s"'<>]+/gi, "[redacted]")
     .replace(/\bhttps?:\/\/[^\s/?#]*:[^\s/?#]*@[^\s"'<>]+/gi, "[redacted]")
     .replace(/\bsk-[a-z0-9_-]+/gi, "[redacted]")
@@ -250,6 +250,7 @@ export function redactSecretText(msg: string): string {
 /** Redact before clipping so a truncated credential can never escape redaction. */
 export function sanitizeAnalyticsError(msg: string | undefined): string {
   const redacted = redactSecretText(msg ?? "")
+    .replace(/\bcr_live_[A-Za-z0-9_.-]+\b/g, "[redacted]")
     .replace(/[\u0000-\u001f\u007f]/g, " ");
   let summary = "";
   let characters = 0;

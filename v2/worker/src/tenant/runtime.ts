@@ -17,7 +17,6 @@ import { adoptLegacyAutomationSchedules, fireCompatTimers } from "./compat.ts";
 import { resolvePendingCosts } from "./ledger.ts";
 import { ensureOpsAggregates } from "./ops.ts";
 import { ensureAdmissionQueueSchema, runAdmissionQueueAlarm } from "./admission-queue.ts";
-import { sweepExpiredRepoTokens } from "./repo-tokens.ts";
 import { TENANT_ABUSE_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_REPO_TOKENS_SWEEP_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
 import { isTenantBindingPending } from "./transfer-window.ts";
 
@@ -516,7 +515,7 @@ export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutc
     else if(id===TENANT_COMPAT_TIMERS_JOB) next=await fireCompatTimers(t);
     else if(id===TENANT_WEBHOOK_OUTBOX_JOB) next=await drainTenantWebhookOutbox(t);
     else if(id===TENANT_ADMISSION_QUEUE_JOB) next=await runAdmissionQueueAlarm(t);
-    else if(id===TENANT_REPO_TOKENS_SWEEP_JOB) next=await sweepExpiredRepoTokens(t);
+    else if(id===TENANT_REPO_TOKENS_SWEEP_JOB) next=neverInitialized(t)||!readProfileOrNull(t)?null:(await import("./repo-tokens.ts")).sweepExpiredRepoTokens(t);
     else {
       console.error(JSON.stringify({ event: "tenant_alarm_job_unknown", jobId: job.id, fn: job.fn }));
       next=null;

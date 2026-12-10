@@ -181,11 +181,6 @@ export interface RepoRecord {
   ownerAgentId?: string;
 }
 
-export const REPO_TOKEN_MIN_TTL_SECONDS = 60;
-export const REPO_TOKEN_DEFAULT_TTL_SECONDS = 3_600;
-export const REPO_TOKEN_MAX_TTL_SECONDS = 86_400;
-export const REPO_TOKENS_MAX_ACTIVE = 100;
-
 export interface RepoTokenView {
   id: string;
   repoId: string;

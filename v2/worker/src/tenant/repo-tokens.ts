@@ -1,25 +1,29 @@
 // TenantDO short-lived repository-scoped tokens (`cr_repo_...`).
 // Each token is stored by SHA-256 hash only; raw tokens are returned once at mint and never persisted.
-import { assertNotManuallySuspended } from "../abuse-controls.ts";
+// Leaf module with zero `./tenant/*` runtime imports so dynamic `import()` never splits a shared TenantDO chunk.
 import { ApiError, type RepoTokenMode } from "../types.ts";
-import { readProfileOrNull, requireProfile } from "./accounts.ts";
-import type { Tenant } from "./context.ts";
-import { recordOpsAuditSync } from "./ops.ts";
-import { neverInitialized, scheduleJob } from "./runtime.ts";
 import {
-  REPO_TOKEN_DEFAULT_TTL_SECONDS,
   REPO_TOKEN_MAX_TTL_SECONDS,
   REPO_TOKEN_MIN_TTL_SECONDS,
   REPO_TOKENS_MAX_ACTIVE,
-  TENANT_REPO_TOKENS_SWEEP_JOB,
-  type CreateRepoTokenInput,
-  type RepoTokenView,
-  type RevokeRepoTokenResult,
-  type TenantProfile,
-  type VerifiedRepoToken,
+} from "../lib/repo-token-input.ts";
+import type { Tenant } from "./context.ts";
+import type {
+  CreateRepoTokenInput,
+  RepoTokenView,
+  RevokeRepoTokenResult,
+  TenantProfile,
+  VerifiedRepoToken,
 } from "./shared.ts";
 
-const REPO_TOKEN_MAX_LABEL_LENGTH = 128;
+export type RepoTokenAuditRecorder = (
+  t: Tenant,
+  entries: Array<{ action: string; field: string; oldValue: unknown; newValue: unknown }>,
+  actor: string,
+  reason: string | null,
+  at?: number,
+) => void;
+
 const REPO_TOKEN_RETAINED_REVOKED_PER_REPO = 100;
 const KEY_TOUCH_THROTTLE_MS = 300_000;
 
@@ -58,55 +62,17 @@ function requireRepoSync(t: Tenant, repoId: string): void {
   }
 }
 
-export function parseRepoTokenCreateBody(body: unknown): {
-  mode: RepoTokenMode;
-  ttlSeconds: number;
-  label: string | null;
-} {
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
-  }
-  const input = body as { mode?: unknown; ttlSeconds?: unknown; label?: unknown };
-  if (input.mode !== "read" && input.mode !== "write") {
-    throw new ApiError(400, "invalid_request", "`mode` must be 'read' or 'write'");
-  }
-  let ttlSeconds = REPO_TOKEN_DEFAULT_TTL_SECONDS;
-  if (input.ttlSeconds !== undefined) {
-    if (
-      typeof input.ttlSeconds !== "number" ||
-      !Number.isInteger(input.ttlSeconds) ||
-      input.ttlSeconds < REPO_TOKEN_MIN_TTL_SECONDS ||
-      input.ttlSeconds > REPO_TOKEN_MAX_TTL_SECONDS
-    ) {
-      throw new ApiError(
-        400,
-        "invalid_request",
-        `\`ttlSeconds\` must be an integer between ${REPO_TOKEN_MIN_TTL_SECONDS} and ${REPO_TOKEN_MAX_TTL_SECONDS}`,
-      );
-    }
-    ttlSeconds = input.ttlSeconds;
-  }
-  let label: string | null = null;
-  if (input.label !== undefined && input.label !== null) {
-    if (typeof input.label !== "string") {
-      throw new ApiError(400, "invalid_request", "`label` must be a string");
-    }
-    const trimmed = input.label.trim();
-    if (trimmed.length > REPO_TOKEN_MAX_LABEL_LENGTH) {
-      throw new ApiError(400, "invalid_request", `\`label\` must be at most ${REPO_TOKEN_MAX_LABEL_LENGTH} characters`);
-    }
-    if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
-      throw new ApiError(400, "invalid_request", "`label` must not contain control characters");
-    }
-    label = trimmed || null;
-  }
-  return { mode: input.mode, ttlSeconds, label };
-}
-
-/** Drops expired repo tokens and bounds retained revoked metadata rows per repo. */
+/** Drops expired repo tokens, revokes tokens whose minting API key was removed, and bounds retained revoked rows per repo. */
 export function pruneExpiredRepoTokensSync(t: Tenant, now = Date.now(), repoId?: string): void {
   const sql = t.ctx.storage.sql;
   sql.exec(`DELETE FROM repo_tokens WHERE expires_at <= ?1`, now);
+  sql.exec(
+    `UPDATE repo_tokens SET revoked_at = ?1
+     WHERE revoked_at IS NULL
+       AND created_by_key_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM api_keys k WHERE k.id = repo_tokens.created_by_key_id)`,
+    now,
+  );
   if (repoId) {
     sql.exec(
       `DELETE FROM repo_tokens WHERE id IN (
@@ -121,12 +87,12 @@ export function pruneExpiredRepoTokensSync(t: Tenant, now = Date.now(), repoId?:
   }
 }
 
-export async function createRepoToken(
+export function createRepoToken(
   t: Tenant,
   input: CreateRepoTokenInput,
+  recordAudit?: RepoTokenAuditRecorder,
   now = Date.now(),
-): Promise<RepoTokenView> {
-  requireProfile(t);
+): RepoTokenView {
   if (input.mode !== "read" && input.mode !== "write") {
     throw new ApiError(400, "invalid_request", "`mode` must be 'read' or 'write'");
   }
@@ -142,7 +108,7 @@ export async function createRepoToken(
     );
   }
 
-  const created = t.ctx.storage.transactionSync(() => {
+  return t.ctx.storage.transactionSync(() => {
     requireRepoSync(t, input.repoId);
     pruneExpiredRepoTokensSync(t, now, input.repoId);
     const activeRow = t.ctx.storage.sql
@@ -173,7 +139,7 @@ export async function createRepoToken(
       now,
       expiresAt,
     );
-    recordOpsAuditSync(
+    recordAudit?.(
       t,
       [{
         action: "repo_token_minted",
@@ -197,20 +163,14 @@ export async function createRepoToken(
       lastUsedAt: null,
     } satisfies RepoTokenView;
   });
-
-  if (typeof t.ctx.storage.setAlarm === "function") {
-    await scheduleJob(t, TENANT_REPO_TOKENS_SWEEP_JOB, created.expiresAt);
-  }
-  return created;
 }
 
-export async function listRepoTokens(
+export function listRepoTokens(
   t: Tenant,
   repoId: string,
   opts?: { includeRevoked?: boolean },
   now = Date.now(),
-): Promise<RepoTokenView[]> {
-  requireProfile(t);
+): RepoTokenView[] {
   requireRepoSync(t, repoId);
   pruneExpiredRepoTokensSync(t, now, repoId);
   const includeRevoked = opts?.includeRevoked === true;
@@ -227,14 +187,14 @@ export async function listRepoTokens(
   return rows.map(mapRepoTokenRow);
 }
 
-export async function revokeRepoToken(
+export function revokeRepoToken(
   t: Tenant,
   repoId: string,
   tokenId: string,
   actorKeyId: string | null = null,
+  recordAudit?: RepoTokenAuditRecorder,
   now = Date.now(),
-): Promise<RevokeRepoTokenResult> {
-  requireProfile(t);
+): RevokeRepoTokenResult {
   return t.ctx.storage.transactionSync(() => {
     requireRepoSync(t, repoId);
     pruneExpiredRepoTokensSync(t, now, repoId);
@@ -263,7 +223,7 @@ export async function revokeRepoToken(
       tokenId,
       repoId,
     );
-    recordOpsAuditSync(
+    recordAudit?.(
       t,
       [{
         action: "repo_token_revoked",
@@ -289,12 +249,13 @@ export function verifyRepoTokenSync(
   t: Tenant,
   profile: TenantProfile,
   tokenHash: string,
+  assertActive?: (sql: SqlStorage) => void,
   now = Date.now(),
 ): VerifiedRepoToken | null {
   const sql = t.ctx.storage.sql;
   const row = sql
-    .exec<{ id: string; repo_id: string; mode: string; expires_at: number; revoked_at: number | null; last_used_at: number | null }>(
-      `SELECT id, repo_id, mode, expires_at, revoked_at, last_used_at
+    .exec<{ id: string; repo_id: string; mode: string; created_by_key_id: string | null; expires_at: number; revoked_at: number | null; last_used_at: number | null }>(
+      `SELECT id, repo_id, mode, created_by_key_id, expires_at, revoked_at, last_used_at
        FROM repo_tokens WHERE token_hash = ?1 LIMIT 1`,
       tokenHash,
     )
@@ -305,7 +266,20 @@ export function verifyRepoTokenSync(
     sql.exec(`DELETE FROM repo_tokens WHERE id = ?1`, row.id);
     return null;
   }
-  assertNotManuallySuspended(sql);
+  if (row.created_by_key_id !== null) {
+    const mintingKey = sql
+      .exec<{ id: string }>(`SELECT id FROM api_keys WHERE id = ?1 LIMIT 1`, row.created_by_key_id)
+      .toArray()[0];
+    if (!mintingKey) {
+      sql.exec(
+        `UPDATE repo_tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL`,
+        now,
+        row.id,
+      );
+      return null;
+    }
+  }
+  assertActive?.(sql);
   const repoRow = sql.exec<{ id: string }>(`SELECT id FROM repos WHERE id = ?1 LIMIT 1`, row.repo_id).toArray()[0];
   if (!repoRow) {
     sql.exec(`DELETE FROM repo_tokens WHERE id = ?1`, row.id);
@@ -335,43 +309,8 @@ export function verifyRepoTokenSync(
   };
 }
 
-export async function verifyRepoToken(
-  t: Tenant,
-  tokenHash: string,
-  now = Date.now(),
-): Promise<VerifiedRepoToken | null> {
-  if (neverInitialized(t)) return null;
-  const profile = readProfileOrNull(t);
-  if (!profile) return null;
-  return verifyRepoTokenSync(t, profile, tokenHash, now);
-}
-
-/** Deletes all tokens belonging to `repoId` when the repository is deleted (called inside the deletion transaction). */
-export function deleteRepoTokensForRepoSync(t: Tenant, repoId: string, now = Date.now()): number {
-  const sql = t.ctx.storage.sql;
-  const activeCount = Number(
-    sql.exec<{ cnt: number }>(
-      `SELECT COUNT(*) AS cnt FROM repo_tokens WHERE repo_id = ?1 AND revoked_at IS NULL AND expires_at > ?2`,
-      repoId,
-      now,
-    ).one().cnt ?? 0,
-  );
-  sql.exec(`DELETE FROM repo_tokens WHERE repo_id = ?1`, repoId);
-  if (activeCount > 0) {
-    recordOpsAuditSync(
-      t,
-      [{ action: "repo_tokens_revoked_on_delete", field: repoId, oldValue: { activeCount }, newValue: null }],
-      "tenant",
-      null,
-      now,
-    );
-  }
-  return activeCount;
-}
-
 /** Alarm job: purges expired repository tokens and re-arms at the next stored expiry. */
-export async function sweepExpiredRepoTokens(t: Tenant, now = Date.now()): Promise<number | null> {
-  if (neverInitialized(t) || !readProfileOrNull(t)) return null;
+export function sweepExpiredRepoTokens(t: Tenant, now = Date.now()): number | null {
   const sql = t.ctx.storage.sql;
   sql.exec(`DELETE FROM repo_tokens WHERE expires_at <= ?1`, now);
   const next = sql.exec<{ next_exp: number | null }>(`SELECT MIN(expires_at) AS next_exp FROM repo_tokens`).one();

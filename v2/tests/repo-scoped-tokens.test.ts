@@ -12,6 +12,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,30 +22,49 @@ import { maskSecrets } from "../../shared/ops-types.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 import { sealConsoleSession } from "../ingress/console.ts";
 import ingressWorker from "../ingress/index.ts";
-import { sanitizeAnalyticsError } from "../worker/src/analytics.ts";
-import { assertTenantScope } from "../worker/src/auth.ts";
+import { redactSecretText, sanitizeAnalyticsError } from "../worker/src/analytics.ts";
+import { assertTenantScope, parseRequestCredentials } from "../worker/src/auth.ts";
 import { mintRepoToken, parseRepoTokenTenant, REPO_TOKEN_PREFIX, sha256Hex } from "../worker/src/crypto.ts";
-import type { Tenant } from "../worker/src/tenant/context.ts";
 import {
-  createRepoToken,
-  deleteRepoTokensForRepoSync,
-  listRepoTokens,
   parseRepoTokenCreateBody,
-  revokeRepoToken,
-  sweepExpiredRepoTokens,
-  verifyRepoToken,
-} from "../worker/src/tenant/repo-tokens.ts";
-import { ensureSql } from "../worker/src/tenant/runtime.ts";
-import {
   REPO_TOKEN_DEFAULT_TTL_SECONDS,
   REPO_TOKEN_MAX_TTL_SECONDS,
   REPO_TOKEN_MIN_TTL_SECONDS,
   REPO_TOKENS_MAX_ACTIVE,
-} from "../worker/src/tenant/shared.ts";
-import { ApiError } from "../worker/src/types.ts";
+} from "../worker/src/lib/repo-token-input.ts";
+import { scrubProviderError } from "../worker/src/pi/provider-errors.ts";
+import type { Tenant } from "../worker/src/tenant/context.ts";
+import {
+  createRepoToken,
+  listRepoTokens,
+  revokeRepoToken,
+  sweepExpiredRepoTokens,
+  verifyRepoTokenSync,
+} from "../worker/src/tenant/repo-tokens.ts";
+import { deleteRepoTokensForRepoSync } from "../worker/src/tenant/repos.ts";
+import { ensureSql } from "../worker/src/tenant/runtime.ts";
+import type { TenantProfile } from "../worker/src/tenant/shared.ts";
+import { ApiError, type Env } from "../worker/src/types.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+
+const hooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workflows") {
+      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
+    }
+    if (specifier === "cloudflare:workers") {
+      return {
+        shortCircuit: true,
+        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
+      };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const { registeredAppRoutes } = await import("../worker/src/index.ts");
+hooks.deregister();
 
 const ADMIN_SECRET = "test-admin-secret-repo-tokens";
 const VAULT_SECRET = "test-vault-secret-repo-tokens-32b!";
@@ -66,6 +86,8 @@ function filesUnder(dir: string, out: string[] = []): string[] {
   return out;
 }
 
+const unitProfile = { id: "tnt_unit" } as TenantProfile;
+
 function createUnitTenant(): { tenant: Tenant; db: DatabaseSync } {
   const sql = nodeSqlStorage();
   const storage = {
@@ -84,6 +106,8 @@ function createUnitTenant(): { tenant: Tenant; db: DatabaseSync } {
   } as unknown as Tenant;
   ensureSql(tenant);
   sql.exec(`INSERT INTO tenant_profile (id, tenant_id, name, created_at) VALUES (1, 'tnt_unit', 'unit', 1000)`);
+  sql.exec(`INSERT INTO api_keys (id, name, prefix, key_hash, scopes_json, created_at) VALUES ('key_1', 'k1', 'cr_live_1', 'h_k1', '["*"]', 1000)`);
+  sql.exec(`INSERT INTO api_keys (id, name, prefix, key_hash, scopes_json, created_at) VALUES ('key_2', 'k2', 'cr_live_2', 'h_k2', '["*"]', 1000)`);
   sql.exec(`INSERT INTO repos (id, name, lineage, default_ref, commit_hash, created_at) VALUES ('repo_a', 'repo-a', 'lin_a', 'refs/heads/main', '', 1000)`);
   sql.exec(`INSERT INTO repos (id, name, lineage, default_ref, commit_hash, created_at) VALUES ('repo_b', 'repo-b', 'lin_b', 'refs/heads/main', '', 1000)`);
   return { tenant, db: sql.db };
@@ -161,7 +185,7 @@ describe("repo-scoped tokens unit checks", () => {
     for (let i = 0; i < REPO_TOKENS_MAX_ACTIVE; i++) {
       const m = await mintRepoToken("tnt_unit");
       mintedList.push(m);
-      await createRepoToken(
+      createRepoToken(
         tenant,
         {
           id: m.id,
@@ -172,31 +196,34 @@ describe("repo-scoped tokens unit checks", () => {
           createdByKeyId: "key_1",
           ttlSeconds: i === 0 ? 60 : 120,
         },
+        undefined,
         baseNow,
       );
     }
 
     const extra = await mintRepoToken("tnt_unit");
-    await assert.rejects(
-      createRepoToken(
-        tenant,
-        {
-          id: extra.id,
-          repoId: "repo_a",
-          tokenHash: extra.tokenHash,
-          mode: "read",
-          label: null,
-          createdByKeyId: "key_1",
-          ttlSeconds: 60,
-        },
-        baseNow,
-      ),
+    assert.throws(
+      () =>
+        createRepoToken(
+          tenant,
+          {
+            id: extra.id,
+            repoId: "repo_a",
+            tokenHash: extra.tokenHash,
+            mode: "read",
+            label: null,
+            createdByKeyId: "key_1",
+            ttlSeconds: 60,
+          },
+          undefined,
+          baseNow,
+        ),
       (err: unknown) => err instanceof ApiError && err.status === 409 && err.code === "repo_token_limit",
     );
 
     // Separate repo_b still has full capacity.
     const repoBTok = await mintRepoToken("tnt_unit");
-    await createRepoToken(
+    createRepoToken(
       tenant,
       {
         id: repoBTok.id,
@@ -207,20 +234,21 @@ describe("repo-scoped tokens unit checks", () => {
         createdByKeyId: "key_1",
         ttlSeconds: 120,
       },
+      undefined,
       baseNow,
     );
 
     // Token 0 expires at baseNow + 60_000: valid at -1ms, rejected and lazily deleted at exact boundary.
     const first = mintedList[0]!;
-    assert.ok(await verifyRepoToken(tenant, first.tokenHash, baseNow + 59_999));
-    assert.equal(await verifyRepoToken(tenant, first.tokenHash, baseNow + 60_000), null);
+    assert.ok(verifyRepoTokenSync(tenant, unitProfile, first.tokenHash, undefined, baseNow + 59_999));
+    assert.equal(verifyRepoTokenSync(tenant, unitProfile, first.tokenHash, undefined, baseNow + 60_000), null);
     assert.equal(
       Number((db.prepare(`SELECT COUNT(*) AS cnt FROM repo_tokens WHERE id = ?`).get(first.id) as { cnt: number }).cnt),
       0,
     );
 
     // Since token 0 expired at baseNow + 60_000, repo_a now has 99 active tokens and accepts 1 more.
-    await createRepoToken(
+    createRepoToken(
       tenant,
       {
         id: extra.id,
@@ -231,13 +259,14 @@ describe("repo-scoped tokens unit checks", () => {
         createdByKeyId: "key_1",
         ttlSeconds: 300,
       },
+      undefined,
       baseNow + 60_000,
     );
 
     // Revoking frees capacity too.
-    await revokeRepoToken(tenant, "repo_a", extra.id, "key_1", baseNow + 60_001);
+    revokeRepoToken(tenant, "repo_a", extra.id, "key_1", undefined, baseNow + 60_001);
     const replacement2 = await mintRepoToken("tnt_unit");
-    await createRepoToken(
+    createRepoToken(
       tenant,
       {
         id: replacement2.id,
@@ -248,21 +277,22 @@ describe("repo-scoped tokens unit checks", () => {
         createdByKeyId: "key_1",
         ttlSeconds: 300,
       },
+      undefined,
       baseNow + 60_002,
     );
 
     // Alarm sweep clears all tokens expired at baseNow + 120_000 and returns the next expiry (revoked `extra` at +60_000 + 300_000),
     // then sweeping past `extra`'s expiry yields `replacement2`'s expiry, then `null` once all tokens have expired.
-    const nextDue = await sweepExpiredRepoTokens(tenant, baseNow + 120_000);
+    const nextDue = sweepExpiredRepoTokens(tenant, baseNow + 120_000);
     assert.equal(nextDue, baseNow + 60_000 + 300_000);
-    assert.equal(await sweepExpiredRepoTokens(tenant, baseNow + 60_000 + 300_000), baseNow + 60_002 + 300_000);
-    assert.equal((await listRepoTokens(tenant, "repo_a", { includeRevoked: false }, baseNow + 120_000)).length, 1);
+    assert.equal(sweepExpiredRepoTokens(tenant, baseNow + 60_000 + 300_000), baseNow + 60_002 + 300_000);
+    assert.equal(listRepoTokens(tenant, "repo_a", { includeRevoked: false }, baseNow + 120_000).length, 1);
 
     // Deleting repo_a deletes remaining tokens for repo_a and records ops_audit.
     const removedCount = deleteRepoTokensForRepoSync(tenant, "repo_a", baseNow + 120_001);
     assert.equal(removedCount, 1);
-    assert.equal(await verifyRepoToken(tenant, replacement2.tokenHash, baseNow + 120_002), null);
-    assert.equal(await sweepExpiredRepoTokens(tenant, baseNow + 120_002 + 300_000), null);
+    assert.equal(verifyRepoTokenSync(tenant, unitProfile, replacement2.tokenHash, undefined, baseNow + 120_002), null);
+    assert.equal(sweepExpiredRepoTokens(tenant, baseNow + 120_002 + 300_000), null);
     db.close();
   });
 
@@ -271,6 +301,13 @@ describe("repo-scoped tokens unit checks", () => {
     assert.ok(!maskSecrets(`Authorization: Bearer ${minted.token}`).includes(minted.token));
     assert.ok(!maskSecrets(`token=${minted.token}`).includes(minted.token));
     assert.ok(!sanitizeAnalyticsError(`failed with ${minted.token}`).includes(minted.token));
+    assert.ok(!sanitizeAnalyticsError("failed with cr_live_abcdefghijklmnop1234").includes("cr_live_abcdefghijklmnop1234"));
+    // redactSecretText leaves cr_live_ intact so maskSecrets formats it cleanly for ops transcript reads.
+    assert.equal(maskSecrets(redactSecretText("use key cr_live_abcdefghijklmnop1234")), "use key cr_l…[hidden]");
+    const scrubbedRepo = scrubProviderError(`upstream rejected ${minted.token} and agt_tok_tnt1.agt1.secretvalue123`);
+    assert.ok(!scrubbedRepo.includes(minted.token));
+    assert.ok(!scrubbedRepo.includes("agt_tok_"));
+    assert.ok(scrubbedRepo.includes("[redacted]"));
 
     assert.throws(
       () => assertTenantScope({ kind: "repo", tenantId: "tnt_1", keyId: "rtok_1", repoId: "repo_1", repoMode: "write", scopes: [] }, "repo:read"),
@@ -280,6 +317,72 @@ describe("repo-scoped tokens unit checks", () => {
       () => assertTenantScope({ kind: "oauth", tenantId: "tnt_1", keyId: "gr_1", scopes: ["*", "repo:write", "admin"] }, "repo:write", { disallowOAuth: true }),
       (err: unknown) => err instanceof ApiError && err.status === 403 && err.code === "forbidden",
     );
+  });
+
+  test("BLOCKER-1: deleting minting API key invalidates its repo tokens, hides from list, and frees repo capacity", async () => {
+    const { tenant, db } = createUnitTenant();
+    const now = 1_700_000_000_000;
+    const m = await mintRepoToken("tnt_unit");
+    createRepoToken(
+      tenant,
+      {
+        id: m.id,
+        repoId: "repo_a",
+        tokenHash: m.tokenHash,
+        mode: "write",
+        label: "bound-to-key1",
+        createdByKeyId: "key_1",
+        ttlSeconds: 300,
+      },
+      undefined,
+      now,
+    );
+    assert.ok(verifyRepoTokenSync(tenant, unitProfile, m.tokenHash, undefined, now + 1));
+
+    // Deleting key_1 (covers DELETE /v2/tokens/:id, ops revoke, rotation, and team removal) invalidates the token.
+    db.prepare(`DELETE FROM api_keys WHERE id = ?`).run("key_1");
+    assert.equal(verifyRepoTokenSync(tenant, unitProfile, m.tokenHash, undefined, now + 2), null);
+    assert.deepEqual(listRepoTokens(tenant, "repo_a", { includeRevoked: false }, now + 3), []);
+
+    // Minting a replacement under surviving key_2 succeeds.
+    const m2 = await mintRepoToken("tnt_unit");
+    createRepoToken(
+      tenant,
+      {
+        id: m2.id,
+        repoId: "repo_a",
+        tokenHash: m2.tokenHash,
+        mode: "read",
+        label: "bound-to-key2",
+        createdByKeyId: "key_2",
+        ttlSeconds: 300,
+      },
+      undefined,
+      now + 4,
+    );
+    assert.ok(verifyRepoTokenSync(tenant, unitProfile, m2.tokenHash, undefined, now + 5));
+    db.close();
+  });
+
+  test("NIT-1: parseRequestCredentials rejects ?token=cr_repo_ with 401 before hashing or DO lookup", async () => {
+    const minted = await mintRepoToken("tnt_query");
+    const env = {
+      TENANT_DO: {
+        idFromName() {
+          throw new Error("TENANT_DO must not be contacted for query-string repo tokens");
+        },
+        get() {
+          throw new Error("TENANT_DO must not be contacted for query-string repo tokens");
+        },
+      },
+    } as unknown as Env;
+    for (const candidate of [minted.token, "cr_repo_tnt_query.badformat", "cr_repo_other"]) {
+      const req = new Request(`https://run.camelai.com/v2/agents/a1/events?token=${encodeURIComponent(candidate)}`);
+      await assert.rejects(
+        parseRequestCredentials(env, req, { allowQueryToken: true }),
+        (err: unknown) => err instanceof ApiError && err.status === 401 && err.code === "unauthorized",
+      );
+    }
   });
 });
 
@@ -462,8 +565,30 @@ describe("repo-scoped tokens E2E on Cloudflare camelFS backend", () => {
     assert.equal(listed.body!.tokens[0].tokenHash, undefined);
     assert.ok(!listed.text.includes(readTok));
 
-    // 4. Read token succeeds on all 7 single-repo read routes of repo A
-    assert.equal((await req("GET", `/v2/repos/${repoA}`, readTok)).status, 200);
+    // 4. Read token succeeds on all 7 single-repo read routes of repo A, omitting lineage and ownerAgentId (NIT-4)
+    const repoAReadByTenant = await req("GET", `/v2/repos/${repoA}`, key1);
+    assert.equal(repoAReadByTenant.status, 200);
+    assert.ok(typeof repoAReadByTenant.body!.lineage === "string" && repoAReadByTenant.body!.lineage.length > 0);
+    const repoAReadByToken = await req("GET", `/v2/repos/${repoA}`, readTok);
+    assert.equal(repoAReadByToken.status, 200);
+    assert.equal("lineage" in repoAReadByToken.body!, false);
+    assert.equal("ownerAgentId" in repoAReadByToken.body!, false);
+
+    // Also verify ownerAgentId is stripped on an agent-owned repository (NIT-4)
+    const ownedProvision = await req("PUT", `/v2/agents/${agentId}/repo`, key1);
+    assert.equal(ownedProvision.status, 200, ownedProvision.text);
+    const ownedRepoId = String(ownedProvision.body!.repoId);
+    const ownedTenantMeta = await req("GET", `/v2/repos/${ownedRepoId}`, key1);
+    assert.equal(ownedTenantMeta.body!.ownerAgentId, agentId);
+    const mintOwnedRead = await req("POST", `/v2/repos/${ownedRepoId}/tokens`, key1, { mode: "read" });
+    assert.equal(mintOwnedRead.status, 201);
+    const ownedReadTok = String(mintOwnedRead.body!.token);
+    recordSecret(ownedReadTok);
+    const ownedTokenMeta = await req("GET", `/v2/repos/${ownedRepoId}`, ownedReadTok);
+    assert.equal(ownedTokenMeta.status, 200);
+    assert.equal("lineage" in ownedTokenMeta.body!, false);
+    assert.equal("ownerAgentId" in ownedTokenMeta.body!, false);
+
     assert.equal((await req("GET", `/v2/repos/${repoA}/files?path=hello.txt`, readTok)).body!.content, "v2\n");
     assert.equal((await req("GET", `/v2/repos/${repoA}/read-all`, readTok)).body!.files.length, 2);
     assert.equal((await req("GET", `/v2/repos/${repoA}/ls`, readTok)).status, 200);
@@ -505,31 +630,55 @@ describe("repo-scoped tokens E2E on Cloudflare camelFS backend", () => {
     assert.equal(putBlob.status, 201, putBlob.text);
     const w3 = await req("POST", `/v2/repos/${repoA}/write`, writeTok, {
       puts: [{ path: "blob.txt", blob: sampleHash }],
-      message: "write via repo token",
+      author: "tenant:spoofed-author",
+      message: "write via repo token (caller note)",
     });
     assert.equal(w3.status, 200, w3.text);
     const commit3 = String(w3.body!.commit);
 
+    // SHOULD-FIX-1: commit author is forced to repo-token:<rtok id>; caller cannot forge tenant: or agent:
     const hist = await req("GET", `/v2/repos/${repoA}/history`, writeTok);
     assert.equal(hist.status, 200);
     assert.equal(hist.body!.commits[0].author, `repo-token:${writeTokId}`);
+    assert.equal(hist.body!.commits[0].message, "write via repo token (caller note)");
 
     const refRes = await req("POST", `/v2/repos/${repoA}/refs`, writeTok, { ref: "refs/heads/ci-branch", commit: commit3 });
     assert.equal(refRes.status, 200, refRes.text);
+
+    // NIT-5: lease holders supplied by a repo token are prefixed with repo-token:<id>: so it cannot release or hijack another principal's lease
+    const agentLeaseAcq = await req("POST", `/v2/repos/${repoA}/lease`, key1, { ref: "refs/heads/ci-branch", holder: "agent-lease", ttlMs: 30_000 });
+    assert.equal(agentLeaseAcq.status, 200, agentLeaseAcq.text);
+    const hijackRelease = await req("POST", `/v2/repos/${repoA}/lease`, writeTok, { ref: "refs/heads/ci-branch", holder: "agent-lease", release: true });
+    assert.equal(hijackRelease.status, 409, hijackRelease.text);
+    assert.equal(hijackRelease.body?.error?.code, "ref_leased");
+    const hijackWrite = await req("POST", `/v2/repos/${repoA}/write`, writeTok, { ref: "refs/heads/ci-branch", holder: "agent-lease", puts: [{ path: "hijack.txt", content: "no" }] });
+    assert.equal(hijackWrite.status, 409, hijackWrite.text);
+    assert.equal(hijackWrite.body?.error?.code, "ref_leased");
+    const agentLeaseRel = await req("POST", `/v2/repos/${repoA}/lease`, key1, { ref: "refs/heads/ci-branch", holder: "agent-lease", release: true });
+    assert.equal(agentLeaseRel.status, 200, agentLeaseRel.text);
+
     const leaseAcq = await req("POST", `/v2/repos/${repoA}/lease`, writeTok, { ref: "refs/heads/ci-branch", holder: "h1", ttlMs: 10_000 });
     assert.equal(leaseAcq.status, 200, leaseAcq.text);
+    assert.equal(leaseAcq.body!.holder, `repo-token:${writeTokId}:h1`);
+    const leaseWrite = await req("POST", `/v2/repos/${repoA}/write`, writeTok, { ref: "refs/heads/ci-branch", holder: "h1", puts: [{ path: "leased.txt", content: "ok" }] });
+    assert.equal(leaseWrite.status, 200, leaseWrite.text);
     const leaseRel = await req("POST", `/v2/repos/${repoA}/lease`, writeTok, { ref: "refs/heads/ci-branch", holder: "h1", release: true });
     assert.equal(leaseRel.status, 200, leaseRel.text);
     const restoreRes = await req("POST", `/v2/repos/${repoA}/restore`, writeTok, { ref: "refs/heads/ci-branch", targetCommit: commit1 });
     assert.equal(restoreRes.status, 200, restoreRes.text);
 
-    // 7. Cross-repo & anti-leak: repo A write token against repo B, nonexistent repo, and Tenant 2 repo C
+    // 7. Cross-repo, anti-leak, swapped-tenant, and case/percent-encoding bypass checks
     const nonexistentRepo = "repo_nonexistent_999";
     for (const [m, p, b] of [
       ["GET", `/v2/repos/${repoB}`, undefined],
       ["GET", `/v2/repos/${repoB}/files?path=hello.txt`, undefined],
       ["POST", `/v2/repos/${repoB}/write`, { puts: [{ path: "x", content: "y" }] }],
       ["GET", `/v2/repos/${repoC}`, undefined],
+      ["GET", `/v2/repos/${repoA.toUpperCase()}`, undefined],
+      ["GET", `/v2/repos/%72${repoA.slice(1)}`, undefined],
+      ["POST", `/v2/repos/%72${repoA.slice(1)}/write`, { puts: [{ path: "x", content: "y" }] }],
+      ["GET", `/v2/repos/%72${repoB.slice(1)}`, undefined],
+      ["GET", `/v2/repos/${repoA}%2F..%2F${repoB}`, undefined],
     ] as const) {
       const otherRes = await req(m, p, writeTok, b);
       assert.equal(otherRes.status, 403, `${m} ${p} should be 403, got ${otherRes.status}`);
@@ -541,7 +690,17 @@ describe("repo-scoped tokens E2E on Cloudflare camelFS backend", () => {
     assert.equal(resMissing.status, 403);
     assert.equal(resRepoB.text, resMissing.text, "other existing repo and nonexistent repo must return identical 403");
 
-    // 8. Default-deny on all non-single-repo routes (fork, list, create, delete, tokens, agents, MCP, billing, media, voice)
+    const tenant1Id = String(t1.body!.tenantId);
+    const tenant2Id = String(t2.body!.tenantId);
+    const dotIdx = readTok.indexOf(".");
+    assert.ok(dotIdx > REPO_TOKEN_PREFIX.length);
+    for (const fakeTenant of [tenant2Id, "tnt_nonexistent_999"]) {
+      const swapped = `${REPO_TOKEN_PREFIX}${fakeTenant}${readTok.slice(dotIdx)}`;
+      assert.equal((await req("GET", `/v2/repos/${repoA}`, swapped)).status, 401);
+      assert.equal((await req("GET", `/v2/repos/${repoC}`, swapped)).status, 401);
+    }
+
+    // 8. Default-deny: targeted checks + NIT-1 query rejection + NIT-3 voice oracle + exhaustive app.routes & compat sweep
     const forbiddenChecks: Array<[string, string, unknown?]> = [
       ["POST", "/v2/repos", { name: "x" }],
       ["GET", "/v2/repos"],
@@ -558,8 +717,6 @@ describe("repo-scoped tokens E2E on Cloudflare camelFS backend", () => {
       ["GET", `/v2/agents/${agentId}`],
       ["GET", `/v2/agents/${agentId}/deletion`],
       ["POST", `/v2/agents/${agentId}/runs`, { prompt: "hi" }],
-      ["GET", `/v2/agents/${agentId}/events?token=${encodeURIComponent(writeTok)}`],
-      ["GET", `/v2/agents/${agentId}/ws?token=${encodeURIComponent(writeTok)}`],
       ["POST", "/v2/mcp", { jsonrpc: "2.0", id: 1, method: "initialize" }],
       ["POST", "/mcp", { jsonrpc: "2.0", id: 1, method: "initialize" }],
       ["POST", `/v2/agents/${agentId}/mcp`, { jsonrpc: "2.0", id: 1, method: "initialize" }],
@@ -568,13 +725,161 @@ describe("repo-scoped tokens E2E on Cloudflare camelFS backend", () => {
       ["GET", "/v2/voice/calls"],
     ];
     for (const [m, p, b] of forbiddenChecks) {
-      const tok = p.includes("?token=") ? null : writeTok;
-      const res = await req(m, p, tok, b);
+      const res = await req(m, p, writeTok, b);
       assert.equal(res.status, 403, `${m} ${p} expected 403, got ${res.status}: ${res.text}`);
     }
 
-    // Query token on repo route without Authorization header must return 401
-    assert.equal((await req("GET", `/v2/repos/${repoA}?token=${encodeURIComponent(writeTok)}`, null)).status, 401);
+    // NIT-1: query ?token=cr_repo_ is rejected with 401 before any DO lookup (same answer for real & bogus tokens)
+    const bogusQueryTok = `${REPO_TOKEN_PREFIX}tnt_bogus_000.id_secret000`;
+    for (const p of [
+      `/v2/repos/${repoA}?token=${encodeURIComponent(writeTok)}`,
+      `/v2/agents/${agentId}/events?token=${encodeURIComponent(writeTok)}`,
+      `/v2/agents/${agentId}/ws?token=${encodeURIComponent(writeTok)}`,
+      `/v2/agents/${agentId}/events?token=${encodeURIComponent(bogusQueryTok)}`,
+      `/v2/agents/${agentId}/ws?token=${encodeURIComponent(bogusQueryTok)}`,
+    ]) {
+      assert.equal((await req("GET", p, null)).status, 401, `expected 401 on query token path ${p}`);
+    }
+
+    // NIT-3: voice create rejects repo tokens with 403 before resolveAgent (no agent-existence oracle)
+    const voiceKnown = await req("POST", "/v2/voice/calls", writeTok, { agent: agentId, subject: "s", provider: "openai" });
+    const voiceUnknown = await req("POST", "/v2/voice/calls", writeTok, { agent: "nonexistent-agent-999", subject: "s", provider: "openai" });
+    assert.equal(voiceKnown.status, 403);
+    assert.equal(voiceUnknown.status, 403);
+    assert.equal(voiceKnown.text, voiceUnknown.text);
+
+    // SHOULD-FIX-2: exhaustive app.routes + compat dispatcher default-deny sweep
+    const EXPECTED_REPO_TOKEN_ROUTES = new Set([
+      "GET /v2/repos/:repoId",
+      "GET /v2/repos/:repoId/files",
+      "GET /v2/repos/:repoId/read-all",
+      "GET /v2/repos/:repoId/ls",
+      "POST /v2/repos/:repoId/grep",
+      "GET /v2/repos/:repoId/history",
+      "GET /v2/repos/:repoId/diff",
+      "PUT /v2/repos/:repoId/blobs/:hash",
+      "POST /v2/repos/:repoId/write",
+      "POST /v2/repos/:repoId/refs",
+      "POST /v2/repos/:repoId/lease",
+      "POST /v2/repos/:repoId/restore",
+    ]);
+    const appRoutes = registeredAppRoutes();
+    const allowFlagged = new Set(appRoutes.filter((r) => r.allowRepoToken).map((r) => `${r.method} ${r.path}`));
+    assert.deepEqual(allowFlagged, EXPECTED_REPO_TOKEN_ROUTES, "allowRepoToken route set drifted from expected 12 repo routes");
+
+    const PUBLIC_METADATA_ROUTES = new Set([
+      "GET /healthz",
+      "GET /v2",
+      "GET /v2/health",
+      "GET /v2/version",
+      "GET /v2/.well-known/jwks.json",
+      "GET /.well-known/oauth-authorization-server",
+      "GET /.well-known/oauth-protected-resource",
+      "GET /.well-known/oauth-protected-resource/mcp",
+      "GET /.well-known/oauth-protected-resource/ops/mcp",
+      "GET /.well-known/oauth-protected-resource/v2/mcp",
+      "GET /v2/.well-known/oauth-protected-resource/mcp",
+      "GET /.well-known/oauth-protected-resource/v2/agents/:idOrKey/mcp",
+      "GET /v2/.well-known/oauth-protected-resource/agents/:idOrKey/mcp",
+      "GET /v2/issuers/:id/.well-known/openid-configuration",
+      "GET /.well-known/openid-configuration/v2/issuers/:id",
+      "GET /.well-known/oauth-authorization-server/v2/issuers/:id",
+      "GET /v2/issuers/:id/jwks.json",
+      "GET /oauth/authorize",
+      "POST /oauth/register",
+      "POST /oauth/revoke",
+    ]);
+    const MIDDLEWARE_OR_LAZY_PREFIXES = new Set([
+      "ALL *",
+      "ALL /oauth/authorize",
+      "ALL /v2/admin/ops/*",
+      "ALL /anthropic",
+      "ALL /anthropic/*",
+      "ALL /openai/v1",
+      "ALL /openai/v1/*",
+    ]);
+    const materializeRoute = (routePath: string): string =>
+      routePath
+        .replace(":repoId", repoA)
+        .replace(":idOrKey", agentId)
+        .replace(":agentId", agentId)
+        .replace(":tokenId", readTokId)
+        .replace(":hash", sampleHash)
+        .replace(":tenant", tenant1Id)
+        .replace(":provider", "openai")
+        .replace(":slug{.+}", "test-skill")
+        .replace(/:([A-Za-z0-9_]+)(\{[^}]+\})?/g, "test_id")
+        .replace(/\/\*$/, "/probe");
+
+    const seenTargets = new Set<string>();
+    const probes: Array<{ method: string; path: string; routeKey: string; extraHeaders?: Record<string, string> }> = [];
+    for (const r of appRoutes) {
+      const key = `${r.method} ${r.path}`;
+      if (MIDDLEWARE_OR_LAZY_PREFIXES.has(key) || EXPECTED_REPO_TOKEN_ROUTES.has(key)) continue;
+      if (r.method === "ALL") {
+        for (const m of ["GET", "POST"]) {
+          const mat = `${m} ${materializeRoute(r.path)}`;
+          if (!seenTargets.has(mat)) {
+            seenTargets.add(mat);
+            probes.push({ method: m, path: materializeRoute(r.path), routeKey: key });
+          }
+        }
+        continue;
+      }
+      const mat = `${r.method} ${materializeRoute(r.path)}`;
+      if (!seenTargets.has(mat)) {
+        seenTargets.add(mat);
+        probes.push({ method: r.method, path: materializeRoute(r.path), routeKey: key });
+      }
+    }
+    for (const [m, p, extraHeaders] of [
+      ["GET", "/anthropic/v1/agents"],
+      ["POST", "/anthropic/v1/agents", { "x-api-key": writeTok }],
+      ["GET", "/anthropic/v1/environments"],
+      ["POST", "/anthropic/v1/environments", { "x-api-key": writeTok }],
+      ["GET", "/anthropic/v1/sessions"],
+      ["POST", "/anthropic/v1/sessions", { "x-api-key": writeTok }],
+      ["GET", "/anthropic/v1/memory_stores"],
+      ["GET", "/anthropic/v1/vaults"],
+      ["GET", "/anthropic/v1/organizations/me"],
+      ["GET", "/anthropic/v1/models"],
+      ["POST", "/anthropic/v1/_camelrun/import"],
+      ["GET", "/openai/v1/agents"],
+      ["POST", "/openai/v1/agents"],
+      ["GET", "/openai/v1/agents/environments"],
+      ["GET", "/openai/v1/agents/sessions"],
+      ["POST", "/openai/v1/agents/sessions"],
+      ["GET", "/openai/v1/agents/automations"],
+      ["POST", "/agentcore/control/v20250415/memories"],
+      ["POST", "/agentcore/v20250415/memories/mem_1/events"],
+      ["GET", "/v2/agentcore/access-keys"],
+      ["POST", "/v2/agentcore/access-keys"],
+      ["POST", "/v2/import/agentcore"],
+      ["POST", "/v2/import/langgraph"],
+    ] as Array<[string, string, Record<string, string>?]>) {
+      probes.push({ method: m, path: p, routeKey: `COMPAT ${m} ${p}`, extraHeaders });
+    }
+
+    assert.ok(probes.length >= 100, `expected >= 100 default-deny probes, got ${probes.length}`);
+    for (const probe of probes) {
+      const hasBody = probe.method === "POST" || probe.method === "PUT" || probe.method === "PATCH";
+      const useHeader = !(probe.extraHeaders && "x-api-key" in probe.extraHeaders);
+      const authed = await req(probe.method, probe.path, useHeader ? writeTok : null, hasBody ? {} : undefined, probe.extraHeaders ?? {});
+      if (probe.method === "OPTIONS" || PUBLIC_METADATA_ROUTES.has(probe.routeKey)) {
+        const unauthed = await req(probe.method, probe.path, null, hasBody ? {} : undefined);
+        assert.equal(authed.status, unauthed.status, `${probe.routeKey}: repo token changed status (${authed.status} vs ${unauthed.status})`);
+        continue;
+      }
+      assert.ok(
+        authed.status < 200 || authed.status >= 300,
+        `default-deny violated on ${probe.routeKey} (${probe.method} ${probe.path}): got ${authed.status}: ${authed.text}`,
+      );
+      assert.notEqual(
+        authed.status,
+        500,
+        `unexpected 500 on ${probe.routeKey} (${probe.method} ${probe.path}): ${authed.text}`,
+      );
+    }
 
     // 9. Management endpoint auth: repo:read key, agent token, and OAuth aro_ token all get 403; repo:write key succeeds
     const readOnlyKeyRes = await req("POST", "/v2/tokens", key1, { name: "repo-reader-key", scopes: ["repo:read"] });
@@ -610,7 +915,6 @@ describe("repo-scoped tokens E2E on Cloudflare camelFS backend", () => {
     });
     assert.equal(reg.status, 201);
     const clientId = String(((await reg.json()) as { client_id: string }).client_id);
-    const tenant1Id = String(t1.body!.tenantId);
     const sessionCookie = await sealConsoleSession(
       { tenantId: tenant1Id, apiKey: key1, email: "repotok@example.com", login: "repotok@example.com", name: "RepoTok", provider: "google", identityVerified: true, exp: Date.now() + 3_600_000 },
       CONSOLE_SESSION_SECRET,
@@ -682,6 +986,66 @@ describe("repo-scoped tokens E2E on Cloudflare camelFS backend", () => {
     const listWithRevoked = await req("GET", `/v2/repos/${repoA}/tokens?includeRevoked=1`, key1);
     const revRow = listWithRevoked.body!.tokens.find((t: { id: string }) => t.id === tempTokId);
     assert.ok(revRow && typeof revRow.revokedAt === "number");
+
+    // 11b. BLOCKER-1: revoking/deleting the minting tenant key immediately invalidates its repo tokens (DELETE /v2/tokens/:id and ops revoke)
+    const delKeyRes = await req("POST", "/v2/tokens", key1, { name: "minting-del-key", scopes: ["repo:write"] });
+    assert.equal(delKeyRes.status, 201, delKeyRes.text);
+    const delKey = String(delKeyRes.body!.token);
+    const delKeyId = String(delKeyRes.body!.id);
+    const mintedFromDel = await req("POST", `/v2/repos/${repoA}/tokens`, delKey, { mode: "read" });
+    assert.equal(mintedFromDel.status, 201, mintedFromDel.text);
+    const tokFromDel = String(mintedFromDel.body!.token);
+    const tokFromDelId = String(mintedFromDel.body!.id);
+    recordSecret(tokFromDel);
+    assert.equal((await req("GET", `/v2/repos/${repoA}`, tokFromDel)).status, 200);
+    assert.equal((await req("DELETE", `/v2/tokens/${delKeyId}`, key1)).status, 200);
+    assert.equal((await req("GET", `/v2/repos/${repoA}`, tokFromDel)).status, 401);
+    const listAfterDelKey = await req("GET", `/v2/repos/${repoA}/tokens`, key1);
+    assert.ok(!listAfterDelKey.body!.tokens.some((t: { id: string }) => t.id === tokFromDelId));
+
+    const opsKeyRes = await req("POST", "/v2/tokens", key1, { name: "minting-ops-key", scopes: ["repo:write"] });
+    assert.equal(opsKeyRes.status, 201, opsKeyRes.text);
+    const opsKey = String(opsKeyRes.body!.token);
+    const opsKeyId = String(opsKeyRes.body!.id);
+    const mintedFromOps = await req("POST", `/v2/repos/${repoA}/tokens`, opsKey, { mode: "write" });
+    assert.equal(mintedFromOps.status, 201, mintedFromOps.text);
+    const tokFromOps = String(mintedFromOps.body!.token);
+    recordSecret(tokFromOps);
+    assert.equal((await req("GET", `/v2/repos/${repoA}`, tokFromOps)).status, 200);
+    const opsRevokeRes = await req(
+      "POST",
+      `/v2/admin/ops/tenants/${tenant1Id}/api-keys/${opsKeyId}/revoke`,
+      null,
+      { reason: "key compromised" },
+      { "x-admin-key": ADMIN_SECRET, "x-internal-ops-door": "access", "x-ops-viewer": "ops@camelai.com" },
+    );
+    assert.equal(opsRevokeRes.status, 200, opsRevokeRes.text);
+    assert.equal((await req("GET", `/v2/repos/${repoA}`, tokFromOps)).status, 401);
+
+    // 11c. SHOULD-FIX-2: manually suspended tenant returns 403 tenant_suspended for repo tokens
+    const suspRes = await req(
+      "POST",
+      "/v2/admin/ops/account/suspend",
+      null,
+      { tenantId: tenant1Id, reason: "abuse hold" },
+      { "x-admin-key": ADMIN_SECRET, "x-ops-viewer": "ops@camelai.com" },
+    );
+    assert.equal(suspRes.status, 200, suspRes.text);
+    const suspRead = await req("GET", `/v2/repos/${repoA}`, readTok);
+    assert.equal(suspRead.status, 403, suspRead.text);
+    assert.equal(suspRead.body?.error?.code, "tenant_suspended");
+    const suspWrite = await req("POST", `/v2/repos/${repoA}/write`, writeTok, { puts: [{ path: "susp.txt", content: "no" }] });
+    assert.equal(suspWrite.status, 403, suspWrite.text);
+    assert.equal(suspWrite.body?.error?.code, "tenant_suspended");
+    const unsuspRes = await req(
+      "POST",
+      "/v2/admin/ops/account/unsuspend",
+      null,
+      { tenantId: tenant1Id, reason: "hold lifted" },
+      { "x-admin-key": ADMIN_SECRET, "x-ops-viewer": "ops@camelai.com" },
+    );
+    assert.equal(unsuspRes.status, 200, unsuspRes.text);
+    assert.equal((await req("GET", `/v2/repos/${repoA}`, readTok)).status, 200);
 
     // 12. Repo deletion immediately revokes tokens on that repo
     const mintD = await req("POST", `/v2/repos/${repoD}/tokens`, key1, { mode: "write", ttlSeconds: 300 });
