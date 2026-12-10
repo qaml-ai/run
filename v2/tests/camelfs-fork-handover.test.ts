@@ -64,6 +64,27 @@ export class CamelfsLineageDO extends Base {
     if (blocked) this.ctx.storage.kv.put("__test_block_r2_put", true);
     else this.ctx.storage.kv.delete("__test_block_r2_put");
   }
+  async setPauseImport(paused: boolean): Promise<void> {
+    if (paused) this.ctx.storage.kv.put("__test_pause_import", true);
+    else this.ctx.storage.kv.delete("__test_pause_import");
+  }
+  async isImportPaused(): Promise<boolean> {
+    return Boolean(this.ctx.storage.kv.get("__test_import_paused"));
+  }
+  async importPendingObjects(req: any): Promise<{ imported: number }> {
+    if (Array.isArray(req?.objects) && req.objects.length > 1 && this.ctx.storage.kv.get("__test_pause_import")) {
+      this.ctx.storage.kv.put("__test_import_paused", true);
+      const deadline = Date.now() + 15_000;
+      try {
+        while (this.ctx.storage.kv.get("__test_pause_import") && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      } finally {
+        this.ctx.storage.kv.delete("__test_import_paused");
+      }
+    }
+    return super.importPendingObjects(req);
+  }
   async finishForkImport(from: string): Promise<void> {
     this.r2PutsAtFinish = this.r2Puts;
     return super.finishForkImport(from);
@@ -113,7 +134,8 @@ export default {
       });
       case "/_t/queue": return wrap(() => lin(env, q("lineage")).queue(Number(q("n")), q("tag")));
       case "/_t/fork": return wrap(() => lin(env, q("lineage")).forkLineage({ tenantId: q("tenant"), targetLineage: q("target"), ...(q("shallow") === "1" ? { shallow: true } : {}) }));
-      case "/_t/hold": return wrap(() => lin(env, q("lineage")).setTestHook("fork_import_page", Number(q("ms"))));
+      case "/_t/pause-import": return wrap(() => lin(env, q("lineage")).setPauseImport(q("paused") !== "0"));
+      case "/_t/is-import-paused": return wrap(() => lin(env, q("lineage")).isImportPaused());
       case "/_t/block-r2-puts": return wrap(() => lin(env, q("lineage")).setBlockR2Puts(q("blocked") !== "0"));
       case "/_t/delete": return wrap(() => lin(env, q("lineage")).deleteLineage());
       case "/_t/outbox": return wrap(() => lin(env, q("lineage")).outboxCount());
@@ -165,6 +187,15 @@ export default {
     return { status: res.status, body: (await res.json()) as T };
   };
   type Err = { error?: { code: string } };
+  const waitImportPaused = async (lineage: string, timeoutMs = 10_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const state = await call<boolean>(`/_t/is-import-paused?lineage=${lineage}`);
+      if (state.status === 200 && state.body === true) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error(`timed out waiting for paused import on ${lineage}`);
+  };
 
   // 1. A fork with 5,000 objects not yet in R2 answers at once, and the new lineage holds them.
   assert.equal((await call("/_t/init?lineage=lin_src&tenant=tnt_a")).status, 200);
@@ -191,28 +222,40 @@ export default {
   assert.equal(closed.status, 403, "the handover closes when the fork finishes");
   assert.equal(closed.body.error?.code, "fork_import_refused");
   assert.equal((await call<boolean>(`/_t/has-hot?lineage=lin_fork1&hash=${objectHash(data)}`)).body, false);
-  // An open handover (a fork in flight, held between pages) refuses another lineage, another tenant and bad hashes.
+  // Stop finished 5k/4.5k background drains before the next section so multiple DO flush loops do not
+  // overlap yields on local workerd's single KJ thread and starve later sections.
+  assert.equal((await call("/_t/delete?lineage=lin_fork1")).status, 200);
+  // An open handover (paused deterministically on the target's KV-gated import page) refuses another lineage, another tenant and bad hashes.
   assert.equal((await call("/_t/init?lineage=lin_src2&tenant=tnt_a")).status, 200);
   assert.equal((await call("/_t/queue?lineage=lin_src2&n=4500&tag=b")).status, 200);
-  assert.equal((await call("/_t/hold?lineage=lin_src2&ms=4000")).status, 200);
+  assert.equal((await call("/_t/pause-import?lineage=lin_fork2&paused=1")).status, 200);
   const slow = call<Err>("/_t/fork?lineage=lin_src2&tenant=tnt_a&target=lin_fork2");
-  await new Promise((r) => setTimeout(r, 1500));
-  for (const [from, tenantId] of [["lin_other", "tnt_a"], ["lin_src2", "tnt_b"]]) {
-    const refused = await call<Err>("/_t/import?lineage=lin_fork2", { from, tenantId, objects: [obj(objectHash(data))] });
-    assert.equal(refused.status, 403, `${from}/${tenantId}: ${JSON.stringify(refused.body)}`);
+  try {
+    await waitImportPaused("lin_fork2");
+    for (const [from, tenantId] of [["lin_other", "tnt_a"], ["lin_src2", "tnt_b"]]) {
+      const refused = await call<Err>("/_t/import?lineage=lin_fork2", { from, tenantId, objects: [obj(objectHash(data))] });
+      assert.equal(refused.status, 403, `${from}/${tenantId}: ${JSON.stringify(refused.body)}`);
+    }
+    const badHash = await call<Err>("/_t/import?lineage=lin_fork2", { from: "lin_src2", tenantId: "tnt_a", objects: [obj("0".repeat(64))] });
+    assert.equal(badHash.status, 400, "an object must hash to its name");
+    assert.equal((await call<boolean>(`/_t/has-hot?lineage=lin_fork2&hash=${"0".repeat(64)}`)).body, false, "nothing unverified is kept");
+  } finally {
+    await call("/_t/pause-import?lineage=lin_fork2&paused=0");
   }
-  const badHash = await call<Err>("/_t/import?lineage=lin_fork2", { from: "lin_src2", tenantId: "tnt_a", objects: [obj("0".repeat(64))] });
-  assert.equal(badHash.status, 400, "an object must hash to its name");
-  assert.equal((await call<boolean>(`/_t/has-hot?lineage=lin_fork2&hash=${"0".repeat(64)}`)).body, false, "nothing unverified is kept");
   assert.equal((await slow).status, 200);
+  assert.equal((await call("/_t/delete?lineage=lin_fork2")).status, 200);
 
   // 3. The source deleted mid-handover: the fork fails and the new lineage is removed, never handed out half-filled.
   assert.equal((await call("/_t/init?lineage=lin_src3&tenant=tnt_a")).status, 200);
   assert.equal((await call("/_t/queue?lineage=lin_src3&n=4500&tag=c")).status, 200);
-  assert.equal((await call("/_t/hold?lineage=lin_src3&ms=4000")).status, 200);
+  assert.equal((await call("/_t/pause-import?lineage=lin_fork3&paused=1")).status, 200);
   const doomed = call<Err>("/_t/fork?lineage=lin_src3&tenant=tnt_a&target=lin_fork3");
-  await new Promise((r) => setTimeout(r, 1500));
-  assert.equal((await call("/_t/delete?lineage=lin_src3")).status, 200);
+  try {
+    await waitImportPaused("lin_fork3");
+    assert.equal((await call("/_t/delete?lineage=lin_src3")).status, 200);
+  } finally {
+    await call("/_t/pause-import?lineage=lin_fork3&paused=0");
+  }
   const res = await doomed;
   assert.equal(res.status, 409, JSON.stringify(res.body));
   assert.equal(res.body.error?.code, "fork_source_deleted");
