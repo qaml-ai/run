@@ -20,6 +20,7 @@ import { withTimeout } from "../lib/reliable.ts";
 import { ApiError, DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS, extractApiError, type AgentConfig } from "../types.ts";
 import { INDEX_MODEL_SYNC_FN, MEMORY_SYNC_JOB, PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, RUN_WATCH_INTERVAL_MS } from "./shared.ts";
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist } from "./delegation.ts";
+import { nextAsyncDeliveryDueAt, settleAsyncDeliveries } from "./async-tools.ts";
 import { deliverDueAppWebhooks } from "./delivery.ts";
 import { syncIndexedModel } from "./lifecycle.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, nextEnqueuingRecoveryAt, notifyRunWaiters, queuedRunSupersedingInput, recoverEnqueuingRuns, reportStalledRuns, unstickRunQueue, watchableRuns } from "./runs.ts";
@@ -129,6 +130,14 @@ export async function nextPeriodicWorkAt(
   if (due.unreconciledRuns) candidates.push(now + 1_000);
   if (due.scheduleDue) candidates.push(due.scheduleDue);
   if (due.vmLeaseDue) candidates.push(due.vmLeaseDue);
+
+  // Async tool results a delivery claimed and has not delivered (agent/async-tools.ts), whatever the flag says now
+  // (turning it off must not strand a batch in flight). An agent that never had an async call reads nothing here.
+  const asyncDue = nextAsyncDeliveryDueAt(t);
+  if (asyncDue !== null) {
+    if (forDueCheck && asyncDue <= now) return now;
+    candidates.push(asyncDue);
+  }
 
   const parentNotifyDue = parentNotificationsExist(t) ? parentNotificationDueAt(sql) : null;
   if (parentNotifyDue !== null) candidates.push(parentNotifyDue);
@@ -821,6 +830,8 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
     await t.flushRunReports();
     if (stopping()) return;
     await drainParentNotifications(t, now);
+    if (stopping()) return;
+    await settleAsyncDeliveries(t, { sweep: true, now });
     if (stopping()) return;
     t.reconcilePendingChannelReplies(false, now);
     await deliverDueAppWebhooks(t, now, stopping);

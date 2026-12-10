@@ -162,6 +162,8 @@ export class AgentDO extends DurableObject<Env> {
    */
   private mayHaveParkedWaits = true;
   private mayHaveParentNotifications = true;
+  /** Async tool call rows (agent/async-tools.ts asyncCallsExist): same pattern. */
+  private mayHaveAsyncToolCalls = true;
   listChildAgents(limit = 1000): ReturnType<typeof delegation.listChildAgents> { return delegation.listChildAgents(agent(this), limit); }
   archiveChildAgent(handleId: string): ReturnType<typeof delegation.archiveChildAgent> { return delegation.archiveChildAgent(agent(this), handleId); }
   deliverChildRunSettled(msg: Parameters<typeof delegation.deliverChildRunSettled>[1]): ReturnType<typeof delegation.deliverChildRunSettled> { return delegation.deliverChildRunSettled(agent(this), msg); }
