@@ -53,7 +53,7 @@ export class AgentDO extends RuntimeAgentDO {
       workflows: hasTable("workflow_runs")
         ? rows(
             `SELECT id, scope, status, started_at, ended_at, resume_count, resumed_at,
-                    CASE WHEN code IS NULL THEN 0 ELSE 1 END AS has_code, record_json${wfExtra}
+                    CASE WHEN code IS NULL THEN 0 ELSE 1 END AS has_code, record_json, state_json${wfExtra}
                FROM workflow_runs ORDER BY started_at ASC`,
           )
         : [],

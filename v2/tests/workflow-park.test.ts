@@ -2015,7 +2015,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     assert.equal(victimDone.result, "victim-safe");
   });
 
-  await t.test("22. agent-token workflow re-verifies token on wake and fails with workflow_auth_revoked after token rotation", async () => {
+  await t.test("22. agent-token workflow re-verifies hashed tokens on wake, allows legacy rows without hash to resume, and fails revoked tokens", async () => {
     const ag = await upsertAgent("wf-agent-tok-wake", { builtins: ["human"] });
     assert.ok(ag.agentToken, "agentToken must be returned on upsertAgent");
 
@@ -2036,7 +2036,50 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     assert.equal(dOk.status, "completed", JSON.stringify(dOk));
     assert.equal(dOk.result, "agent-ok");
 
-    // 2) Rotate/revoke agent token hash while parked -> wake must fail closed with workflow_auth_revoked.
+    // 2) Legacy pre-PR-1b runnerAuth (kind: "agent", no agentTokenHash) survives crash/deploy-restart resume and park wake.
+    const sLeg = await api(
+      "POST",
+      "/v2/agents/wf-agent-tok-wake/workflows",
+      {
+        wait: false,
+        code: `const r = await wf.tool("ask_human", { question: "Legacy agent token?" }); return r.answer;`,
+      },
+      ag.agentToken,
+    );
+    assert.equal(sLeg.status, 202, sLeg.text);
+    const legWfId = sLeg.json.workflowId as string;
+    const wLeg = (await waitParked("wf-agent-tok-wake", legWfId)).waiting[0].waitId as string;
+
+    const peekLeg = await api("GET", `/test-wf/${ag.id}/peek`);
+    assert.equal(peekLeg.status, 200, peekLeg.text);
+    const legRow = (peekLeg.json.workflows as Array<{ id: string; state_json?: string }>).find((w) => w.id === legWfId);
+    assert.ok(legRow?.state_json, "expected state_json on workflow row");
+    const legState = JSON.parse(legRow.state_json!) as { runnerAuth?: { kind?: string; agentId?: string; agentTokenHash?: string } };
+    assert.equal(legState.runnerAuth?.kind, "agent");
+    assert.ok(legState.runnerAuth?.agentTokenHash, "new workflow persists agentTokenHash");
+    delete legState.runnerAuth!.agentTokenHash;
+
+    const rewriteRes = await api("POST", `/test-wf/${ag.id}/corrupt-state`, {
+      workflowId: legWfId,
+      stateJson: JSON.stringify(legState),
+    });
+    assert.equal(rewriteRes.status, 204);
+    assert.equal((await api("POST", `/test-wf/${ag.id}/force-running`, { workflowId: legWfId })).status, 204);
+    await api("POST", `/test-wf/${ag.id}/reset`);
+    assert.equal((await api("POST", `/test-wf/${ag.id}/wake`)).status, 204);
+
+    await until(
+      async () => (await api("GET", `/v2/agents/wf-agent-tok-wake/workflows/${legWfId}`)).json,
+      (rec) => rec?.status === "parked" && Number(rec?.resumeCount ?? 0) >= 1,
+      "legacy agent-token workflow crash-resume re-park",
+    );
+    await api("POST", `/v2/agents/wf-agent-tok-wake/waits/${wLeg}`, { answer: "legacy-ok" }, ag.agentToken);
+    const dLeg = await waitTerminal("wf-agent-tok-wake", legWfId);
+    assert.equal(dLeg.status, "completed", JSON.stringify(dLeg));
+    assert.equal(dLeg.result, "legacy-ok");
+    assert.ok(Number(dLeg.resumeCount ?? 0) >= 1);
+
+    // 3) Rotate/revoke agent token hash while parked -> wake must fail closed with workflow_auth_revoked.
     const sRev = await api(
       "POST",
       "/v2/agents/wf-agent-tok-wake/workflows",

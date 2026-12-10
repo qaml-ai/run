@@ -740,36 +740,40 @@ async function runWakePreflight(
     currentScopes = info.scopes ?? [];
     currentMemberGrant = undefined;
   } else if (startAuth.kind === "agent") {
-    if (!startAuth.agentId || !startAuth.agentTokenHash) {
-      return {
-        ok: false,
-        retryable: false,
-        error: apiError("workflow_auth_revoked", "Agent token that started this workflow cannot be verified"),
-      };
-    }
-    try {
-      const verified = await getTenantStub(t.env, startAuth.tenantId).verifyAgentToken(
-        startAuth.agentId,
-        startAuth.agentTokenHash,
-      );
-      if (!verified) {
+    if (startAuth.agentTokenHash) {
+      if (!startAuth.agentId) {
         return {
           ok: false,
           retryable: false,
-          error: apiError("workflow_auth_revoked", "Agent token that started this workflow was rotated or revoked"),
+          error: apiError("workflow_auth_revoked", "Agent token that started this workflow cannot be verified"),
         };
       }
-    } catch (err) {
-      const apiErr = extractApiError(err);
-      if (apiErr?.code === "account_suspended" || apiErr?.code === "tenant_suspended") {
-        return {
-          ok: false,
-          retryable: false,
-          error: apiError("workflow_auth_revoked", apiErr.message),
-        };
+      try {
+        const verified = await getTenantStub(t.env, startAuth.tenantId).verifyAgentToken(
+          startAuth.agentId,
+          startAuth.agentTokenHash,
+        );
+        if (!verified) {
+          return {
+            ok: false,
+            retryable: false,
+            error: apiError("workflow_auth_revoked", "Agent token that started this workflow was rotated or revoked"),
+          };
+        }
+      } catch (err) {
+        const apiErr = extractApiError(err);
+        if (apiErr?.code === "account_suspended" || apiErr?.code === "tenant_suspended") {
+          return {
+            ok: false,
+            retryable: false,
+            error: apiError("workflow_auth_revoked", apiErr.message),
+          };
+        }
+        throw err;
       }
-      throw err;
     }
+    // Legacy pre-PR-1b rows persisted runnerAuth { kind: "agent", agentId } without agentTokenHash:
+    // skip token-hash verification so deploy restarts do not kill in-flight agent-token workflows.
   }
 
   const intersected = intersectScopes(
