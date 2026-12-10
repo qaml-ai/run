@@ -783,12 +783,13 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       kind: "slack", definition: "streamer", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "workspace" },
     }, auth), 201);
     const C = "C30";
-    const atC = () => calls.filter(call => call.body.channel === C || call.body.channel_id === C);
+    /** Every Slack call since `t0` (name lookups included): subtests run one at a time, so all are this channel's. */
+    const slackSince = (t0: number) => calls.filter(call => call.path.startsWith("slack:") && call.at >= t0);
     const path = `/v2/channels/${off.id}`;
     assert.equal((await json(await request(path, "PATCH", { status: "disabled" }, auth))).status, "disabled");
 
     // Signed events and button presses: 200 to Slack (never a 4xx that would turn its subscriptions off), no work.
-    const before = calls.length;
+    const offAt = Date.now();
     const mention = await slackEvent(off.id, { type: "app_mention", channel: C, user: "U1", ts: "1700000090.000100", text: "<@UBOT> are you there" });
     assert.equal(mention.status, 200);
     const payload = JSON.stringify({
@@ -803,7 +804,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     await new Promise(resolve => setTimeout(resolve, 1_000));
     const log = (await events(off.id)).events as any[];
     assert.ok(!log.some(e => e.outcome === "run_started" || e.outcome === "received"), "no turn while disabled");
-    assert.deepEqual(calls.slice(before).filter(call => call.body.channel === C || call.body.channel_id === C), [], "no reactions, status or streams");
+    assert.deepEqual(slackSince(offAt).map(call => call.path), [], "no reactions, status, streams or name lookups");
     assert.equal((await request(`${path}/inbound`, "POST", { type: "event_callback", event: {} })).status, 401, "verification still applies");
 
     // Turned back on: normal processing.
@@ -814,12 +815,12 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     const started = await waitFor("stream started", () => callsOf("slack:chat.startStream").find(call => call.body.channel === C && call.body.thread_ts === thread), 20_000);
 
     // Turned off mid-stream: the run finishes but makes no more platform calls; its reply waits in the outbox.
+    await waitFor(":eyes: off as the reply starts", () => callsOf("slack:reactions.remove").some(call => call.body.channel === C && call.body.timestamp === thread));
     await json(await request(path, "PATCH", { status: "disabled" }, auth));
-    await new Promise(resolve => setTimeout(resolve, 300));
-    const frozen = atC().length;
+    const frozenAt = Date.now();
     await waitFor("run completed", async () => (await events(off.id)).events.some((e: any) => e.type === "turn" && e.outcome === "completed"), 30_000);
     await new Promise(resolve => setTimeout(resolve, 1_000));
-    assert.equal(atC().length, frozen, `platform calls after disable: ${atC().slice(frozen).map(call => call.path).join(", ")}`);
+    assert.deepEqual(slackSince(frozenAt).map(call => call.path), [], "no platform calls after disable");
     assert.ok(!callsOf("slack:chat.stopStream").some(call => call.body.ts === started.ts));
 
     // On again: the held reply goes out, finishing the stream with the whole text.
@@ -828,6 +829,51 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     const streamed = [...callsOf("slack:chat.startStream"), ...callsOf("slack:chat.appendStream"), ...callsOf("slack:chat.stopStream")]
       .filter(call => call.body.channel === C && (call.ts === started.ts || call.body.ts === started.ts)).map(call => call.body.markdown_text ?? "").join("");
     assert.equal(streamed, "Part one. Part two. Part three. Part four. Part five.");
+  });
+
+  await t.test("turned off before the reply starts: no status clear, reaction change or Stop; the reply waits", async () => {
+    heldToolResponse = undefined;
+    const early = await json(await request("/v2/channels", "POST", {
+      kind: "slack", definition: "asker", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "workspace" },
+      agentConfig: { tools: [{ name: "hold_for_reply", url: `http://127.0.0.1:${port}/hold-for-reply` }] },
+    }, auth), 201);
+    const C = "C31";
+    const thread = "1700000095.000100";
+    const path = `/v2/channels/${early.id}`;
+    await slackEvent(early.id, { type: "app_mention", channel: C, user: "U1", ts: thread, text: '<@UBOT> [CALL:codemode {"code":"return await tools.hold_for_reply({});"}]' });
+    const held = await waitFor("tool call held", () => heldToolResponse, 20_000);
+    let offAt = 0;
+    let runPath = "";
+    try {
+      await waitFor(":eyes:", () => callsOf("slack:reactions.add").some(call => call.body.channel === C && call.body.timestamp === thread));
+      await waitFor("status", () => callsOf("slack:assistant.threads.setStatus").some(call => call.body.channel_id === C && call.body.thread_ts === thread));
+      const runStarted = await waitFor("run", async () => (await events(early.id)).events.find((e: any) => e.outcome === "run_started"));
+      const runId = String(runStarted.detail).split(":")[0];
+      const { agents } = await json(await request(`/v2/agents?limit=200&prefix=ch_${early.id.replace(/[^a-zA-Z0-9_-]/g, "_")}_`, "GET", undefined, auth));
+      runPath = `/v2/agents/${agents[0].key}/runs/${runId}`;
+
+      await json(await request(path, "PATCH", { status: "disabled" }, auth));
+      offAt = Date.now();
+      // The asker presses Stop on their real, running turn: acknowledged, dropped, and the run goes on.
+      const payload = JSON.stringify({
+        type: "block_actions", trigger_id: `tr${++updateId}`, user: { id: "U1", team_id: "T1" }, channel: { id: C },
+        message: { ts: "1700000095.000200", thread_ts: thread }, actions: [{ action_id: "stop", value: `stop:${runId}` }],
+      });
+      const form = `payload=${encodeURIComponent(payload)}`;
+      assert.equal((await request(`${path}/inbound`, "POST", form, slackSign(form, "application/x-www-form-urlencoded"))).status, 200);
+      await waitFor("stop dropped", async () => (await events(early.id)).events.some((e: any) => e.type === "inbound" && e.outcome === "dropped" && e.detail === "channel_disabled"));
+      assert.equal((await json(await request(runPath, "GET", undefined, auth))).status, "running");
+    } finally {
+      send(held, 200, { ok: true });
+    }
+    await waitFor("run completed", async () => (await json(await request(runPath, "GET", undefined, auth))).status === "completed", 20_000);
+    await waitFor("turn completed", async () => (await events(early.id)).events.some((e: any) => e.type === "turn" && e.outcome === "completed"));
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+    assert.deepEqual(calls.filter(call => call.path.startsWith("slack:") && call.at >= offAt).map(call => call.path), [],
+      "no reactions.remove, status clear, reply or Stop control while off");
+
+    await json(await request(path, "PATCH", { status: "active" }, auth));
+    await waitFor("held reply sent", () => posts(C).some(call => call.body.thread_ts === thread && call.at >= offAt && !call.body.blocks), 20_000);
   });
 
   await t.test("slack: trigger modes (mention, thread, all), [quiet] replies, no bot loops", async () => {

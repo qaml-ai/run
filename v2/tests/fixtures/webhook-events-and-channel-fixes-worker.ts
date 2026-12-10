@@ -46,6 +46,28 @@ export class ChannelDO extends RuntimeChannelDO {
     };
   }
 
+  /** An inbound message whose turn failed transiently: pending, waiting out its backoff until `nextAt`. */
+  async seedRetryingInbox(nextAt: number) {
+    const event = {
+      id: "tg:retry_fixture", kind: "message", conversation: { id: "42", type: "dm" }, sender: { id: "42", verified: true },
+      text: "retry me", files: [], mentionsBot: true,
+    };
+    this.ctx.storage.sql.exec(
+      "INSERT INTO inbox (event_id, event_json, attempts, next_at, created_at) VALUES (?1, ?2, 2, ?3, ?4)",
+      event.id, JSON.stringify(event), nextAt, Date.now(),
+    );
+    await this.ctx.storage.setAlarm(nextAt);
+  }
+
+  async inboxState() {
+    const sql = this.ctx.storage.sql;
+    return {
+      rows: sql.exec<{ state: string; attempts: number }>("SELECT state, attempts FROM inbox ORDER BY id").toArray(),
+      dropped: sql.exec<{ n: number }>("SELECT count(*) AS n FROM events WHERE type = 'inbound' AND outcome = 'dropped' AND detail = 'channel_disabled'").one().n,
+      alarm: await this.ctx.storage.getAlarm(),
+    };
+  }
+
   async seedQuiet(seed: QuietState) {
     await this.ctx.storage.deleteAlarm();
     const sql = this.ctx.storage.sql;
@@ -121,6 +143,8 @@ export default {
         case "finish-run": await channel().finishRunWithPendingReply(tenantId, body.id, body.nextAt); break;
         case "outbox": return Response.json(await channel().outboxState());
         case "seed": await channel().seedQuiet(body.seed); break;
+        case "retrying-inbox": await channel().seedRetryingInbox(body.nextAt); break;
+        case "inbox": return Response.json(await channel().inboxState());
         case "state": return Response.json(await channel().retentionState());
         case "record-test": await channel().recordTest({ runId: "run_fixture", status: "completed", ms: 1 }); break;
         case "age": await channel().ageRemainingRows(); break;
