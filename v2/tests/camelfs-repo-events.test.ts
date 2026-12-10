@@ -1069,7 +1069,7 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
 
     const repo = await t.req<{ repoId: string; lineage: string; commit: string }>("/v2/repos", "POST", { name: "fork-src" }, 201);
     const w1 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "v1.txt", content: "v1" }] });
-    await t.req(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "v2.txt", content: "v2" }] });
+    const w2 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "v2.txt", content: "v2" }] });
 
     const forkedAtW1 = await t.req<{ repoId: string }>(`/v2/repos/${repo.repoId}/fork`, "POST", {
       name: "fork-at-v1",
@@ -1080,6 +1080,18 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     const verified = await verifySignedDelivery(dFork, hook.secret);
     assert.equal(verified.data.repoId, forkedAtW1.repoId);
     assert.equal(verified.data.atCommit, w1.commit);
+
+    const shallowFork = await t.req<{ repoId: string; commit: string }>(`/v2/repos/${repo.repoId}/fork`, "POST", {
+      name: "fork-shallow",
+      shallow: true,
+    }, 201);
+    assert.notEqual(shallowFork.commit, w2.commit);
+
+    const dShallow = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[1], 15_000, "repo.forked shallow fork");
+    const verifiedShallow = await verifySignedDelivery(dShallow, hook.secret);
+    assert.equal(verifiedShallow.data.repoId, shallowFork.repoId);
+    assert.equal(verifiedShallow.data.commit, shallowFork.commit);
+    assert.equal(verifiedShallow.data.atCommit, w2.commit);
 
     // Direct check of shallow-fork resolution where new fork head differs from source commit (#1823).
     const mockCfs = {
