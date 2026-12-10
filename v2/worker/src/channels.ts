@@ -290,6 +290,13 @@ function emailAddress(env: Env, requested: unknown): string {
   return `${value}@${domain}`;
 }
 
+/** `conversation: "channel"` picks the agent the way a per-thread scope would not; other scopes already say it. */
+function checkConversationScope(scope: ChannelScope, settings: Record<string, unknown>): void {
+  if (settings.conversation === "channel" && scope !== "thread") {
+    throw new ApiError(400, "invalid_request", `settings.conversation "channel" applies to scope "thread" (the default); scope "${scope}" already decides which agent answers`);
+  }
+}
+
 function normalizeSettings(adapter: AdapterId, env: Env, input: Record<string, unknown> | undefined, current?: Record<string, unknown>): Record<string, unknown> {
   if (input !== undefined && (!input || typeof input !== "object" || Array.isArray(input))) throw new ApiError(400, "invalid_request", "settings must be an object");
   if (adapter !== "email") {
@@ -552,6 +559,7 @@ export async function createChannelRecord(
   const access = normalizeAccess(adapter, input.access);
   const limits = normalizeLimits(adapter, input.limits);
   const settings = normalizeSettings(adapter, env, input.settings);
+  checkConversationScope(scope, settings);
   checkSharedAgentField(input.access, input.agent != null);
   const channelId = mintChannelId(tenantId);
   const answeringAs = input.agent != null ? await channelAgentFor(env, tenantId, adapter, access, input) : null;
@@ -671,6 +679,7 @@ export async function updateChannelRecord(
   const access = normalizeAccess(adapter, input.access, runtime.access);
   const limits = normalizeLimits(adapter, input.limits, runtime.limits);
   const settings = normalizeSettings(adapter, env, input.settings, runtime.settings);
+  checkConversationScope(scope, settings);
   let account = runtime.account;
   let status = runtime.status;
   let statusReason = runtime.statusReason;

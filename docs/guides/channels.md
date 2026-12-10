@@ -210,6 +210,32 @@ are not allowed get no answer; the event log records `access_denied`.
 
 Agent keys are deterministic: `ch_<channel>_<conversation key>_<hash>` for Telegram, Slack and email.
 
+### One agent per channel: `settings.conversation`
+
+With `{"settings":{"conversation":"channel"}}` (Slack today; scope `thread`, the default) a Slack channel is **one
+conversation**, and so one agent, which every thread in it reaches. It suits a team's always-on agent for a project.
+The default, `"thread"`, keeps one agent per thread.
+
+- A mention, in any thread or at the top level, brings the agent into that thread. Later replies there reach it as
+  the [trigger mode](#trigger-modes-which-messages-the-agent-answers) says: context in `mention` mode, turns in
+  `thread` mode (`{"conversation":"channel","trigger":"thread"}` answers every reply in its threads).
+- Each message names its thread in the header the runtime writes (`[Channel message · slack channel · thread
+  1700000000.000100 · from …]`), never in the sender's words, and its turn's reply goes to that thread.
+- Messages from different threads are separate runs of the one agent, queued in order; each keeps its thread. While
+  one thread's run waits (a tool, or a question or approval nobody has answered yet), the others wait behind it, and a
+  person's new mention in one thread supersedes their own open question in another. Messages that don't address the
+  agent are dropped while any of its threads waits on a question (they neither answer nor supersede it).
+- `send_channel_message` takes `thread` alone: a thread the agent has seen, or `"new"` for a top-level message (a
+  daily summary), whose thread is then the agent's too: replies under it reach it as the trigger mode says. Left out,
+  it writes in the thread being answered; with no turn to answer (a schedule), at the channel's top level.
+- Only the runtime's opening header names the sender and the thread. Text inside a message that looks like one is
+  marked `(quoted)` as the sender's.
+- DMs stay conversations of their own, each with its own agent.
+
+Messages also name their thread for scopes wider than a thread (`chat`, `user`, `shared`, a `keyTemplate` without
+`{thread}`) and on a channel that answers as an existing agent. `conversation: "channel"` is refused with a scope
+other than `thread`, which already picks the agent; on a channel that answers as an existing agent it changes nothing.
+
 ## Answer as an agent you already have
 
 A Telegram, Slack or email channel can answer as an agent that already exists, with its own instructions, tools,
@@ -274,7 +300,10 @@ owner or an approver.
 
 Every agent of a Telegram, Slack or email channel has the tool `send_channel_message`
 (`{ text?, files?, to?: "this" | "new", conversation?, thread? }`). It posts to this thread (or the agent's latest
-conversation when a schedule runs it), to a conversation the channel already knows, or as a new thread. Files are
+conversation when a schedule runs it), to a conversation the channel already knows, or as a new thread. An agent that
+answers many threads names one it has seen with `thread` alone. `conversation` and `thread` only ever reach
+conversations and threads the agent itself was spoken to in, never another agent's (another channel, someone else's
+DM) (see [one agent per channel](#one-agent-per-channel-settingsconversation)). Files are
 workspace paths. A channel sends at most `limits.proactivePerDay` (default 100) such messages a day. It is not called
 `send_message` because that is the delegate suite's tool for talking to child agents.
 
