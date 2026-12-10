@@ -23,13 +23,12 @@ import {
   delegateBudget,
   DELEGATE_DEFAULT_BUDGET_USD,
   DELEGATE_MAX_BUDGET_USD,
-  DIFF_MAX_BYTES,
   getPreset,
   githubCredentialCandidates,
   parseRepoRef,
-  readTaskDiff,
   taskBranch,
 } from "./lib/coding-task.ts";
+import { ARTIFACT_MAX_PAGE_BYTES, ARTIFACT_PAGE_BYTES, readRunArtifact } from "./lib/run-artifacts.ts";
 import {
   assertAgentSupportsGitHubRepos,
   githubCredentialHint,
@@ -48,13 +47,12 @@ import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, typ
 
 type TenantStub = ReturnType<typeof getTenantStub>;
 
-/** A diff's default size over MCP: about 15,000 tokens, under clients' default output limits; up to `DIFF_MAX_BYTES`. */
-export const MCP_DIFF_DEFAULT_BYTES = 60_000;
 const POLL_MS = 2_000;
 
 /** The server instructions' line about coding handoff (appended to hosted-mcp.ts's). */
 export const CODING_MCP_INSTRUCTIONS =
-  "- Coding handoff: delegate_task({ repo: \"owner/name\", task, budgetUsd }) has a cloud agent fix it on a branch and open a pull request (the repository's GitHub token must be stored by a person as a credential first; never pass a token to a tool). Poll task_status({ taskId, cursor }) until it is done (prUrl, summary, testsPassed in output); task_artifacts({ taskId }) returns the diff.";
+  "- Coding handoff: delegate_task({ repo: \"owner/name\", task, budgetUsd }) has a cloud agent fix it on a branch and open a pull request (the repository's GitHub token must be stored by a person as a credential first; never pass a token to a tool). Poll task_status({ taskId, cursor }) until it is done (prUrl, summary, testsPassed in output); task_artifacts({ taskId }) returns the diff.\n" +
+  "- Getting changes back from any cloud run (no push needed): give the agent a repository (upsert_agent githubRepos, or let it clone under /workspace), send_message the work, then task_artifacts({ taskId: \"run:<agentKey>:<runId>\", kind: \"diff\" | \"patch\" }). kind patch is a git format-patch mbox of its commits for git am; diff also covers uncommitted files for git apply. Fetch every page: while truncated, call again with offset: nextOffset and append.";
 
 const TOKEN_REFUSED =
   "githubRepos entries take url, credential, checkout, branch and mountPath. A GitHub token is never accepted over MCP " +
@@ -265,32 +263,30 @@ export function registerCodingTools(d: CodingToolDeps): void {
     },
     { scope: "agent:admin" });
 
-  d.register("task_artifacts", "Get a task's artifacts",
-    `A finished coding task's changes (kind "diff"): git diff <base>...<branch> from the agent's clone, the branch from the task's output, the base the repository's default branch. Returns filesChanged (status and path), the diff capped at maxBytes (default ${MCP_DIFF_DEFAULT_BYTES}, at most ${DIFF_MAX_BYTES}) with truncated, and the base and head commits. Runs one git command in the agent's sandbox.`,
+  d.register("task_artifacts", "Get a run's diff or patch",
+    "The changes a finished run made in its agent's git working copy (the agent's githubRepos repository, or the one git clone under /workspace), for any run:<agentKey>:<runId> (send_message, start_agent or delegate_task). " +
+    "kind \"diff\" (default): the unified diff of the commits since base plus uncommitted and untracked files (git apply). kind \"patch\": a git format-patch mbox of the commits since base (git am); with only uncommitted changes it says so, use diff. " +
+    `Returns filesChanged (status and path, at most 200, node_modules and package stores excluded and counted), base, baseCommit, head, and one page of at most maxBytes (default ${ARTIFACT_PAGE_BYTES}, at most ${ARTIFACT_MAX_PAGE_BYTES}); while truncated is true, call again with offset: nextOffset and append the pages in order. ` +
+    "A delegate_task run defaults to its branch. An agent with no git working copy gets no_git_workspace: give it githubRepos. Runs one read-only git command in the agent's sandbox.",
     {
-      taskId: z.string().min(1).describe("run:<agentKey>:<runId>, as delegate_task returns"),
-      kind: z.enum(["diff"]).optional().describe("Artifact kind (diff, the default)"),
-      branch: z.string().min(1).optional().describe("Branch to diff (default: the task's reported branch)"),
-      base: z.string().min(1).optional().describe("Base to diff against (default: the remote's default branch)"),
-      mountPath: z.string().min(1).optional().describe("The repository's mount path when the agent has several"),
-      maxBytes: z.number().int().min(1).max(DIFF_MAX_BYTES).optional()
-        .describe(`Diff size limit in bytes (default ${MCP_DIFF_DEFAULT_BYTES}, at most ${DIFF_MAX_BYTES})`),
+      taskId: z.string().min(1).describe("run:<agentKey>:<runId>, as send_message, start_agent, get_run or delegate_task return"),
+      kind: z.enum(["diff", "patch"]).optional().describe("diff (default: commits since base plus uncommitted files) or patch (git format-patch of the commits since base)"),
+      branch: z.string().min(1).optional().describe("Read this branch's commits instead of the working copy (default: the working copy, or a delegate_task's branch)"),
+      base: z.string().min(1).optional().describe("Base branch, tag or commit (default: the remote's default branch)"),
+      mountPath: z.string().min(1).optional().describe("The working copy's path under /workspace when the agent has several"),
+      offset: z.number().int().min(0).optional().describe("Byte offset of the page: 0 (default), then the previous reply's nextOffset"),
+      maxBytes: z.number().int().min(1).max(ARTIFACT_MAX_PAGE_BYTES).optional()
+        .describe(`Page size in bytes (default ${ARTIFACT_PAGE_BYTES}, at most ${ARTIFACT_MAX_PAGE_BYTES})`),
     },
     { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    async ({ taskId, branch, base, mountPath, maxBytes }) => {
+    async ({ taskId, kind, branch, base, mountPath, offset, maxBytes }) => {
       const id = parseTaskId(taskId);
-      if (id.kind !== "run") throw new ApiError(400, "invalid_task_id", "task_artifacts takes a coding task's run:<agentKey>:<runId>");
+      if (id.kind !== "run") throw new ApiError(400, "invalid_task_id", "task_artifacts takes a run's task id, run:<agentKey>:<runId>");
       const entry = await d.tenantStub.resolveAgent(id.agentKey);
       if (!entry) throw new ApiError(404, "agent_not_found", `Agent '${id.agentKey}' not found`);
-      const diff = await readTaskDiff(getAgentStub(d.env, entry.id), id.runId, {
-        ...(branch !== undefined ? { branch } : {}),
-        ...(base !== undefined ? { base } : {}),
-        ...(mountPath !== undefined ? { mountPath } : {}),
-        maxBytes: maxBytes ?? MCP_DIFF_DEFAULT_BYTES,
-      });
-      const { files, ...rest } = diff;
-      return { taskId: taskId.trim(), kind: "diff", filesChanged: files, ...rest };
+      const artifact = await readRunArtifact(getAgentStub(d.env, entry.id), id.runId, { kind, branch, base, mountPath, offset, limit: maxBytes });
+      return { taskId: taskId.trim(), ...artifact };
     },
-    // Up to DIFF_MAX_BYTES of diff: not cut at the generic result cap (the diff carries its own `truncated`).
+    // A page is bounded by maxBytes: not cut at the generic result cap (it carries its own `truncated` and `nextOffset`).
     { scope: "agent:read", skipCap: true });
 }

@@ -307,6 +307,34 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     assert.match(foreign.text, /not found/);
   });
 
+  it("task_artifacts and GET .../artifacts take any run; an agent without a git working copy gets no_git_workspace", async () => {
+    const list = await rpc("tools/list", {});
+    const tool = (list.result.tools as Array<{ name: string; description: string; inputSchema: Record<string, any> }>).find((t) => t.name === "task_artifacts")!;
+    assert.deepEqual(tool.inputSchema.properties.kind.enum, ["diff", "patch"]);
+    assert.ok(tool.inputSchema.properties.offset, "offset");
+    assert.match(tool.description, /any run:<agentKey>:<runId>/);
+    assert.match(tool.description, /nextOffset/);
+    const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+    assert.match(init.result.instructions, /task_artifacts\(\{ taskId: "run:<agentKey>:<runId>", kind: "diff" \| "patch" \}\)/);
+
+    assert.equal((await api("PUT", "/v2/agents/plain-notes", { model: "mock/echo", builtins: ["files"] })).status, 200);
+    const run = await api("POST", "/v2/agents/plain-notes/runs", { prompt: "hello", wait: true });
+    assert.equal(run.status, 200, run.text);
+    const viaMcp = await call("task_artifacts", { taskId: `run:plain-notes:${run.json.id}`, kind: "patch" });
+    assert.ok(viaMcp.isError, viaMcp.text);
+    assert.match(viaMcp.text, /no_git_workspace|no git working copy/);
+    assert.match(viaMcp.text, /githubRepos/);
+    const viaRest = await api("GET", `/v2/agents/plain-notes/runs/${run.json.id}/artifacts?kind=patch&offset=0`);
+    assert.equal(viaRest.status, 409, viaRest.text);
+    assert.equal(viaRest.json.error?.code ?? viaRest.json.code, "no_git_workspace");
+    // Input is validated before the agent is asked anything.
+    for (const q of ["kind=zip", "offset=-1", "limit=999999999", "branch=$(id)", "mountPath=/etc"]) {
+      const bad = await api("GET", `/v2/agents/plain-notes/runs/${run.json.id}/artifacts?${q}`);
+      assert.equal(bad.status, 400, `${q}: ${bad.text}`);
+    }
+    assert.equal((await api("GET", `/v2/agents/plain-notes/runs/${run.json.id}/artifacts`, undefined, otherKey)).status, 404, "another account");
+  });
+
   it("delegate_task: notify POSTs one signed task event for the task when it settles", async () => {
     const hits: Array<{ path: string; event: string; body: string }> = [];
     const srv = createServer((req, res) => {

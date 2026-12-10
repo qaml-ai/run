@@ -134,9 +134,27 @@ repository task to the cloud and get a pull request back. Nothing runs on your l
 
 3. **Check later**: `task_status { taskId, cursor }` (or `get_run`) until it is `completed`; its `output` is
    `{ prUrl, branch, summary, testsPassed }`. `task_artifacts { taskId }` returns the diff
-   (`git diff <default branch>...<branch>` from the agent's clone): `filesChanged`, the diff capped at 60 KB by
-   default (`maxBytes` up to 200 KB) with `truncated`, and the base and head commits. Locally:
+   (`git diff <default branch>...<branch>` from the agent's clone): `filesChanged`, one page of the diff (48 KB by
+   default, `maxBytes` up to 200 KB; while `truncated`, call again with `offset: nextOffset`), and the base and head
+   commits; `kind: "patch"` gives the branch's commits as a `git format-patch` mbox. Locally:
    `git fetch origin && git checkout <branch>`.
+
+### Getting changes back from any run, without a push
+
+`task_artifacts` (and `GET /v2/agents/:key/runs/:runId/artifacts`) work for any run of an agent with a git working copy,
+not only `delegate_task`: give the agent the repository with `githubRepos` (a public repository needs no credential;
+it is cloned read-only) or let it clone one under `/workspace`, send it the work with `send_message`, then:
+
+```
+task_artifacts { taskId: "run:<agentKey>:<runId>", kind: "patch" }   # the commits, for `git am`
+task_artifacts { taskId: "run:<agentKey>:<runId>" }                  # kind "diff": commits + uncommitted files, for `git apply`
+```
+
+Each reply holds one page (48 KB by default, sized to stay under MCP clients' tool-output limits once JSON-escaped):
+while `truncated` is true, call again with `offset: nextOffset` and append; the pages join to exactly the whole patch.
+`filesChanged` lists up to 200 files and leaves out `node_modules`, package-manager stores and caches (counted in
+`noiseFilesExcluded`). A patch with no commits says how many uncommitted changes there are; ask for `kind: "diff"` or
+have the agent commit. An agent with no git working copy answers `no_git_workspace`, which says how to give it one.
 
 What `delegate_task` does:
 
