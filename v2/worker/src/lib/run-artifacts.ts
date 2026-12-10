@@ -24,7 +24,12 @@ export type ArtifactKind = "diff" | "patch";
  */
 export const ARTIFACT_PAGE_BYTES = 48_000;
 /**
- * Largest page (bytes). The sandbox prints at most this (+4 bytes to find a character boundary) per call, base64 in
+ * Smallest page (bytes): one page must hold the widest UTF-8 character (4 bytes), or a page cut back to a character
+ * boundary could be empty and never advance.
+ */
+export const ARTIFACT_MIN_PAGE_BYTES = 4;
+/**
+ * Largest page (bytes). The sandbox prints at most this (+1 byte to see whether more follows) per call, base64 in
  * transit, so one call moves at most about 270 KB from the VM through the Durable Object and the Worker. Larger
  * artifacts are paged.
  */
@@ -78,7 +83,7 @@ const bad = (message: string) => new ApiError(400, "invalid_request", message);
 
 function isSafeMountPath(p: string): boolean {
   return p.length <= 1024 && (p === ARTIFACT_DISCOVERY_ROOT || p.startsWith(`${ARTIFACT_DISCOVERY_ROOT}/`)) && /^[A-Za-z0-9._/+@=,-]+$/.test(p) &&
-    !p.split("/").some((s) => s === "." || s === ".." || s.startsWith("-"));
+    !p.includes("//") && !p.split("/").some((s) => s === "." || s === ".." || s.startsWith("-"));
 }
 
 /**
@@ -98,7 +103,9 @@ export function normalizeArtifactInput(opts: RunArtifactOptions): Omit<GitArtifa
   const offset = opts.offset ?? 0;
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > MAX_OFFSET) throw bad(`offset: must be an integer from 0 to ${MAX_OFFSET}`);
   const limit = opts.limit ?? ARTIFACT_PAGE_BYTES;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > ARTIFACT_MAX_PAGE_BYTES) throw bad(`limit: must be an integer from 1 to ${ARTIFACT_MAX_PAGE_BYTES}`);
+  if (!Number.isSafeInteger(limit) || limit < ARTIFACT_MIN_PAGE_BYTES || limit > ARTIFACT_MAX_PAGE_BYTES) {
+    throw bad(`limit: must be an integer from ${ARTIFACT_MIN_PAGE_BYTES} to ${ARTIFACT_MAX_PAGE_BYTES}`);
+  }
   return {
     kind,
     ...(opts.mountPath !== undefined ? { mountPath: opts.mountPath.replace(/\/+$/, "") } : {}),
@@ -111,9 +118,21 @@ export function normalizeArtifactInput(opts: RunArtifactOptions): Omit<GitArtifa
 
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
+/** Every command name the sandbox command runs: a shell function by one of these names is dropped first. */
+const SHELL_NAMES = "builtin command declare typeset echo printf read cd test [ shopt set unset export exit return env git head tail base64 wc sed";
+/** git's environment: nothing inherited (`env -i`), no user or system config, no optional locks, no lazy fetch. */
+const GIT_ENV = "PATH=/usr/local/bin:/usr/bin:/bin HOME=/nonexistent LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null " +
+  "GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat GIT_NO_REPLACE_OBJECTS=1";
+/** Settings that would run a configured command, reach a remote, or change which paths the output covers. */
+const GIT_CONFIG = [
+  "core.fsmonitor=false", "core.quotepath=off", "core.hooksPath=/dev/null", "diff.external=", "protocol.allow=never",
+  "diff.relative=false",
+].map((c) => `-c ${c}`).join(" ");
+
 /**
  * The read-only bash command that prints a working copy's changes: a header (working copy, base, merge base, head,
- * counts, the changed files), the marker, then one page of the diff or patch in base64 (so byte offsets are exact).
+ * counts, and on the first page the changed files), the marker, then one page of the diff or patch in base64 (so byte
+ * offsets are exact).
  *
  * - Working copy: `mountPath`, else the single one of /workspace and /workspace/* that has a `.git`.
  * - Head: `branch` (local, else `origin/<branch>`; only its commits), else the working copy (HEAD's commits plus
@@ -121,52 +140,65 @@ const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
  *   `origin/main`, `origin/master`); changes are counted from the merge base of the two.
  *
  * It runs in the agent's own shell, which the agent (and the repository) can shape, so it is hardened:
- * - a subshell, with every shell function dropped, a fixed PATH and `command git`: nothing it sets touches the
- *   agent's shell, and nothing the agent defined replaces a command it runs;
+ * - a subshell; shell functions named like any command it runs are dropped (in POSIX mode, where the special builtin
+ *   `unset` cannot itself be a function), and IFS, `set` and glob options are reset, so nothing the agent's shell set
+ *   or defined changes what runs or how names expand, and nothing here touches the agent's shell;
+ * - git runs under `env -i` with a fixed environment: no inherited GIT_* variable (GIT_EXEC_PATH, GIT_DIR, traces), no
+ *   user or system config;
  * - read-only and offline: no command that writes (`GIT_OPTIONAL_LOCKS=0`, so not even an index refresh), no remote
- *   transport (`protocol.allow=never`, `GIT_NO_LAZY_FETCH`), no command the repository configures (no fsmonitor,
- *   hooks, external diff or textconv);
+ *   transport (`protocol.allow=never`, `GIT_NO_LAZY_FETCH`), and no command the repository configures: no fsmonitor,
+ *   hooks, external diff or textconv, and every `filter.*.clean/smudge/process` of its config emptied;
  * - bounded in the sandbox: `tail -c`/`head -c` cut the page there (git stops on SIGPIPE), the file list at
- *   `ARTIFACT_MAX_FILES` lines;
- * - git's exit status is checked: a failure is exit 23 with git's error, never an empty page.
+ *   `ARTIFACT_MAX_FILES` lines, printed on the first page only;
+ * - every git exit status is checked: a failure is exit 23 with git's error, never an empty or partial page.
  */
 export function gitArtifactCommand(raw: GitArtifactInput): string {
   const input = normalizeArtifactInput(raw);
   const wt = input.branch === undefined;
+  const first = input.offset === 0;
   const spec = ["--", ".", ...ARTIFACT_NOISE_DIRS.map((d) => shq(`:(exclude,glob)**/${d}/**`))].join(" ");
-  const diffOpts = "--no-color --no-ext-diff --no-textconv";
+  // `--src-prefix`/`--dst-prefix` on the command line beat any noprefix or mnemonicPrefix config (git apply and git am
+  // need a/ b/); a `format.noprefix=false` override is not used, because git 2.43 reads any value of it as true.
+  const diffOpts = "--no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/";
   const ok = (v: string) => `{ [ "${v}" = 0 ] || [ "${v}" = 141 ]; }`;
   // The changed files (status TAB path), given a pathspec: for a diff of the working copy, against the merge base
-  // plus untracked files ("?"); otherwise the commits since the merge base.
+  // plus untracked files ("?"); otherwise the commits since the merge base. A git failure is the function's status.
   const names = wt && input.kind === "diff"
-    ? `names() { g diff ${diffOpts} --name-status "$mb" "$@"; g ls-files --others --exclude-standard "$@" | sed 's/^/?\t/'; }`
-    : `names() { g diff ${diffOpts} --name-status "$mb" "$head" "$@"; }`;
+    ? `names() { g diff ${diffOpts} --name-status "$mb" "$@" || return ${EXIT_GIT}; g ls-files --others --exclude-standard "$@" | sed 's/^/?\t/'; [ "\${PIPESTATUS[0]}" = 0 ] || return ${EXIT_GIT}; }`
+    : `names() { g diff ${diffOpts} --name-status "$mb" "$head" "$@" || return ${EXIT_GIT}; }`;
   const body = input.kind === "patch"
     ? `body() { g format-patch --stdout ${diffOpts} "$mb..$head" ${spec}; }`
     : wt
       ? [
         "body() {",
         `  g diff ${diffOpts} "$mb" ${spec}; s=$?; ${ok("$s")} || return ${EXIT_GIT}; [ "$s" = 0 ] || return 141`,
-        // Untracked files as additions; `diff --no-index` exits 1 when the files differ, which they do.
-        `  g ls-files -z --others --exclude-standard ${spec} | while IFS= read -r -d '' f; do g diff ${diffOpts} --no-index -- /dev/null "$f"; s=$?; [ "$s" -le 1 ] || exit "$s"; done`,
-        `  s=\${PIPESTATUS[1]}; [ "$s" = 0 ] && return 0; [ "$s" = 141 ] && return 141; return ${EXIT_GIT}`,
+        // Untracked files as additions (`diff --no-index` exits 1 when they differ, which they do). An untracked
+        // nested repository is listed as a directory: it is skipped, as git skips it.
+        `  g ls-files -z --others --exclude-standard ${spec} | while IFS= read -r -d '' f; do [ -d "$f" ] && [ ! -L "$f" ] && continue; g diff ${diffOpts} --no-index -- /dev/null "$f"; s=$?; [ "$s" -le 1 ] || exit "$s"; done`,
+        `  l=("\${PIPESTATUS[@]}"); ${ok("${l[0]}")} || return ${EXIT_GIT}; [ "\${l[1]}" = 0 ] && return 0; [ "\${l[1]}" = 141 ] && return 141; return ${EXIT_GIT}`,
         "}",
       ].join("\n")
       : `body() { g diff ${diffOpts} "$mb" "$head" ${spec}; }`;
   const candidates = input.mountPath !== undefined ? shq(input.mountPath) : `${ARTIFACT_DISCOVERY_ROOT} ${ARTIFACT_DISCOVERY_ROOT}/*/`;
   return [
     "(",
-    // First, as builtins: the agent's shell may define functions named like any command used here (even `set`).
-    "while builtin read -r _ _ f; do builtin unset -f \"$f\"; done <<< \"$(builtin declare -F)\"",
-    "builtin set +e +u +o pipefail 2>/dev/null",
-    "unalias -a 2>/dev/null",
-    "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 LC_ALL=C",
-    "unset GIT_EXTERNAL_DIFF GIT_DIFF_OPTS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CEILING_DIRECTORIES",
-    "g() { command git -c core.fsmonitor=false -c core.quotepath=off -c core.hooksPath=/dev/null -c diff.external= -c protocol.allow=never \"$@\"; }",
+    // POSIX mode first (an assignment, not a command): there the special builtin `unset` wins over a function, so
+    // the functions that could stand in for what runs below are dropped whatever the agent's shell defined.
+    "POSIXLY_CORRECT=1",
+    `unset -f ${SHELL_NAMES.split(" ").map((n) => (n === "[" ? "'['" : n)).join(" ")} 2>/dev/null`,
+    "unset POSIXLY_CORRECT",
+    "IFS=$' \\t\\n'",
+    "set +e +u +f +x +v +o pipefail +o posix 2>/dev/null",
+    "shopt -u failglob nullglob dotglob nocaseglob globstar 2>/dev/null",
+    "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C 2>/dev/null",
+    "fk=()",
+    `g() { command -p env -i ${GIT_ENV} git ${GIT_CONFIG} "\${fk[@]}" "$@"; }`,
     `found=(); for d in ${candidates}; do d="\${d%/}"; [ -e "$d/.git" ] && found+=("$d"); done`,
     `[ \${#found[@]} -gt 0 ] || { echo "no git working copy at ${input.mountPath ?? `${ARTIFACT_DISCOVERY_ROOT} or ${ARTIFACT_DISCOVERY_ROOT}/*`}" >&2; exit ${EXIT_NO_CLONE}; }`,
     `[ \${#found[@]} = 1 ] || { printf '%s\\n' "\${found[@]}" >&2; exit ${EXIT_SEVERAL}; }`,
     `cd "\${found[0]}" || exit ${EXIT_NO_CLONE}`,
+    // The repository's own content filters are commands: each one configured is emptied for every git call below.
+    `while IFS= read -r k; do [ -n "$k" ] && fk+=(-c "$k="); done <<< "$(g config --name-only --get-regexp '^filter\\..*\\.(clean|smudge|process)$' 2>/dev/null)"`,
     wt
       ? `head=HEAD; g rev-parse --verify -q "HEAD^{commit}" >/dev/null || { echo "the working copy has no commit yet" >&2; exit ${EXIT_NO_REF}; }`
       : `head=${shq(input.branch!)}; g rev-parse --verify -q "refs/heads/$head^{commit}" >/dev/null || { g rev-parse --verify -q "refs/remotes/origin/$head^{commit}" >/dev/null && head="origin/$head"; } || { echo "branch $head not found in the working copy" >&2; exit ${EXIT_NO_REF}; }`,
@@ -181,16 +213,23 @@ export function gitArtifactCommand(raw: GitArtifactInput): string {
     `echo "base $base"`,
     `echo "baseCommit $mb"`,
     `echo "head $(g rev-parse "$head")"`,
-    `echo "commits $(g rev-list --count "$mb..$head")"`,
-    ...(wt ? [`echo "uncommitted $( { g diff --name-only HEAD ${spec}; g ls-files --others --exclude-standard ${spec}; } | wc -l)"`] : []),
-    `all=$(names -- . | wc -l); kept=$(names ${spec} | wc -l)`,
-    `echo "files $kept"; echo "noise $((all - kept))"`,
-    `names ${spec} | head -n ${ARTIFACT_MAX_FILES}`,
+    `n="$(g rev-list --count "$mb..$head")" || exit ${EXIT_GIT}; echo "commits $n"`,
+    ...(wt ? [`n="$( { g diff --name-only HEAD ${spec} && g ls-files --others --exclude-standard ${spec}; } | wc -l; exit "\${PIPESTATUS[0]}")" || exit ${EXIT_GIT}; echo "uncommitted $n"`] : []),
+    // The file list and its counts, on the first page only (later pages omit them): one pass with the noise
+    // excluded (the list), one without (to count the noise).
+    ...(first
+      ? [
+        `kl="$(names ${spec})" || exit ${EXIT_GIT}; kept=0; [ -z "$kl" ] || kept="$(printf '%s\\n' "$kl" | wc -l)"`,
+        `all="$(names -- . | wc -l; exit "\${PIPESTATUS[0]}")" || exit ${EXIT_GIT}`,
+        `echo "files $kept"; echo "noise $((all - kept))"`,
+        `[ -z "$kl" ] || printf '%s\\n' "$kl" | head -n ${ARTIFACT_MAX_FILES}`,
+      ]
+      : []),
     `echo ${MARKER}`,
-    // One page, base64 so the Worker counts exact bytes: `limit` + up to 3 more to end on a character boundary.
-    `body | tail -c +${input.offset + 1} | head -c ${input.limit + 4} | base64; p=("\${PIPESTATUS[@]}")`,
+    // One page, base64 so the Worker counts exact bytes: `limit` + 1 to see whether more follows.
+    `body | tail -c +${input.offset + 1} | head -c ${input.limit + 1} | base64; p=("\${PIPESTATUS[@]}")`,
     `${ok("${p[0]}")} || { echo "git failed (exit \${p[0]})" >&2; exit ${EXIT_GIT}; }`,
-    `[ "\${p[2]}" = 0 ] && [ "\${p[3]}" = 0 ] || { echo "reading the output failed (\${p[*]})" >&2; exit ${EXIT_GIT}; }`,
+    `${ok("${p[1]}")} && [ "\${p[2]}" = 0 ] && [ "\${p[3]}" = 0 ] || { echo "reading the output failed (\${p[*]})" >&2; exit ${EXIT_GIT}; }`,
     "exit 0",
     ")",
   ].join("\n");
@@ -214,11 +253,12 @@ export interface GitArtifactPage {
   commits: number;
   /** Working copy only: uncommitted and untracked files (noise excluded). */
   uncommitted?: number;
-  files: ArtifactFile[];
-  /** Changed files in all, noise excluded (`files` holds at most `ARTIFACT_MAX_FILES`). */
-  filesCount: number;
-  filesTruncated: boolean;
-  noiseFilesExcluded: number;
+  /** The first page only (offset 0): the changed files, at most `ARTIFACT_MAX_FILES`. */
+  files?: ArtifactFile[];
+  /** First page only: changed files in all, noise excluded. */
+  filesCount?: number;
+  filesTruncated?: boolean;
+  noiseFilesExcluded?: number;
   content: string;
   offset: number;
   /** Bytes of `content` (UTF-8). */
@@ -228,14 +268,17 @@ export interface GitArtifactPage {
   nextOffset?: number;
 }
 
-/** Reads `gitArtifactCommand`'s output; its exit codes become readable errors. `discovery`: no working copy was named. */
+/**
+ * Reads `gitArtifactCommand`'s output; its exit codes become readable errors. `configuredRepo`: the working copy read
+ * is a `githubRepos` repository (one not cloned yet is `diff_no_clone`; any other missing one is `no_git_workspace`).
+ */
 export function parseGitArtifactOutput(
   out: { exitCode: number | null; stdout: string; stderr: string },
-  input: { offset: number; limit: number; discovery?: boolean },
+  input: { offset: number; limit: number; configuredRepo?: boolean },
 ): GitArtifactPage {
   const detail = out.stderr.trim().split("\n").filter(Boolean).slice(-3).join("; ").slice(0, 500);
   if (out.exitCode === EXIT_NO_CLONE) {
-    if (input.discovery) throw noGitWorkspace(`no git working copy in /workspace or a directory directly under it`);
+    if (!input.configuredRepo) throw noGitWorkspace(detail || "no git working copy in /workspace or a directory directly under it");
     throw new ApiError(409, "diff_no_clone", `The agent's workspace has no clone of the repository (${detail}); a githubRepos repository is cloned when the agent's next run starts`);
   }
   if (out.exitCode === EXIT_SEVERAL) {
@@ -244,7 +287,8 @@ export function parseGitArtifactOutput(
   if (out.exitCode === EXIT_NO_REF) throw new ApiError(404, "diff_ref_not_found", `${detail}; pass branch if the run worked on another one`);
   if (out.exitCode === EXIT_NO_BASE) throw new ApiError(404, "diff_ref_not_found", `The base is not usable (${detail}); pass base (a branch, tag or commit in the working copy)`);
   if (out.exitCode !== 0) throw new ApiError(502, "diff_failed", `git failed (exit ${out.exitCode ?? "none"})${detail ? `: ${detail}` : ""}`);
-  const at = out.stdout.indexOf(`\n${MARKER}\n`);
+  // The last marker: a file name in the header may hold one, base64 never does.
+  const at = out.stdout.lastIndexOf(`\n${MARKER}\n`);
   if (at < 0) throw new ApiError(502, "diff_failed", "git printed no result");
   const header = out.stdout.slice(0, at).split("\n");
   const field = (name: string) => header.find((l) => l.startsWith(`${name} `))?.slice(name.length + 1) ?? "";
@@ -253,16 +297,24 @@ export function parseGitArtifactOutput(
     const [status, a, b] = l.split("\t");
     return b !== undefined ? { status: status!, path: b, from: a! } : { status: status!, path: a! };
   });
-  const raw = base64Bytes(out.stdout.slice(at + MARKER.length + 2));
+  let raw: Uint8Array;
+  try {
+    raw = base64Bytes(out.stdout.slice(at + MARKER.length + 2));
+  } catch {
+    throw new ApiError(502, "diff_failed", "The sandbox's git output was cut or malformed; retry with a smaller limit");
+  }
   const truncated = raw.length > input.limit;
   // Cut at `limit`, moved back to the start of a UTF-8 character (never more than 3 bytes): pages join exactly.
   let end = raw.length;
   if (truncated) {
     end = input.limit;
     for (let back = 0; back < 3 && end > 0 && (raw[end]! & 0xc0) === 0x80; back++) end--;
+    // Bytes that are not UTF-8 (a run of continuation bytes): cut at `limit` anyway, so the next page always advances.
+    if (end === 0) end = input.limit;
   }
   const page = raw.subarray(0, end);
   const uncommitted = header.some((l) => l.startsWith("uncommitted ")) ? count("uncommitted") : undefined;
+  const listed = header.some((l) => l.startsWith("files "));
   const filesCount = count("files");
   return {
     mountPath: field("mount"),
@@ -271,10 +323,7 @@ export function parseGitArtifactOutput(
     head: field("head"),
     commits: count("commits"),
     ...(uncommitted !== undefined ? { uncommitted } : {}),
-    files,
-    filesCount,
-    filesTruncated: filesCount > files.length,
-    noiseFilesExcluded: count("noise"),
+    ...(listed ? { files, filesCount, filesTruncated: filesCount > files.length, noiseFilesExcluded: count("noise") } : {}),
     content: new TextDecoder().decode(page),
     offset: input.offset,
     bytes: page.length,
@@ -301,7 +350,8 @@ function noGitWorkspace(why: string): ApiError {
 
 const ACTIVE = new Set<RunRecord["status"]>(["queued", "running", "input_required"]);
 
-interface ArtifactStub {
+/** What `readRunArtifact` needs of an agent (its Durable Object stub). */
+export interface ArtifactStub {
   getRun(runId: string, byIdempotencyKey?: boolean): Promise<RunRecord>;
   getState(): Promise<{ githubRepos?: Array<{ mountPath: string; url: string }>; builtins?: readonly string[] }>;
   workspaceGitArtifact(input: GitArtifactInput): Promise<{ version: 1; exitCode: number | null; stdout: string; stderr: string }>;
@@ -332,7 +382,7 @@ export async function readRunArtifact(stub: ArtifactStub, runId: string, opts: R
   const input = normalizeArtifactInput(opts);
   const run = await stub.getRun(runId);
   if (ACTIVE.has(run.status)) throw new ApiError(409, "task_running", `The run is ${run.status}; its changes are available once it settles`);
-  const branch = input.branch ?? coderOutput(run.output).branch;
+  const branch = input.branch ?? coderOutput(run.output).branch?.replace(/^origin\//, "");
   const state = await stub.getState();
   const repos = state.githubRepos ?? [];
   let mountPath = input.mountPath;
@@ -340,9 +390,12 @@ export async function readRunArtifact(stub: ArtifactStub, runId: string, opts: R
     throw bad(`mountPath: the agent has ${repos.length} repositories; pass one of ${repos.map((r) => r.mountPath).join(", ")}`);
   }
   if (mountPath === undefined && repos.length === 1) mountPath = repos[0]!.mountPath;
-  // Without a repository and without a shell the agent cannot have cloned one: no sandbox is started to find out.
-  if (mountPath === undefined && !(state.builtins ?? []).includes("bash")) {
-    throw noGitWorkspace("it has no githubRepos repository and no bash tool to clone one");
+  const configuredRepo = mountPath !== undefined && repos.some((r) => r.mountPath === mountPath);
+  // Not a githubRepos repository and no shell: the agent cannot have cloned one, so no sandbox is started to look.
+  if (!configuredRepo && !(state.builtins ?? []).includes("bash")) {
+    throw noGitWorkspace(mountPath !== undefined
+      ? `${mountPath} is not one of its githubRepos repositories, and it has no bash tool to clone one`
+      : "it has no githubRepos repository and no bash tool to clone one");
   }
   const request: GitArtifactInput = { ...input, ...(mountPath !== undefined ? { mountPath } : {}), ...(branch !== undefined ? { branch } : {}) };
   let raw: Awaited<ReturnType<ArtifactStub["workspaceGitArtifact"]>>;
@@ -355,11 +408,14 @@ export async function readRunArtifact(stub: ArtifactStub, runId: string, opts: R
     }
     throw err;
   }
-  const { content, files, ...page } = parseGitArtifactOutput(raw, { offset: input.offset, limit: input.limit, discovery: mountPath === undefined });
+  const { content, files, ...page } = parseGitArtifactOutput(raw, { offset: input.offset, limit: input.limit, configuredRepo });
   if (input.kind === "patch" && page.commits === 0) {
-    const pending = page.uncommitted
-      ? `; the working copy has ${page.uncommitted} uncommitted file change(s): use kind "diff" (it includes them), or have the agent commit them`
-      : "; the working copy has no changes either";
+    // Branch mode never looked at the working copy, so it says nothing about uncommitted changes there.
+    const pending = page.uncommitted === undefined
+      ? `; branch ${branch} has none of its own: omit branch to read the working copy, or have the agent commit on it`
+      : page.uncommitted > 0
+        ? `; the working copy has ${page.uncommitted} uncommitted file change(s): use kind "diff" (it includes them), or have the agent commit them`
+        : "; the working copy has no changes either";
     throw new ApiError(409, "patch_no_commits", `No commits since ${page.base} (${page.baseCommit.slice(0, 12)}) in ${page.mountPath}${pending}`);
   }
   const repo = repos.find((r) => r.mountPath === page.mountPath)?.url;
@@ -369,7 +425,7 @@ export async function readRunArtifact(stub: ArtifactStub, runId: string, opts: R
     ...(branch !== undefined ? { branch } : {}),
     ...(repo ? { repo } : {}),
     ...page,
-    ...(input.offset === 0 ? { filesChanged: files } : {}),
+    ...(files ? { filesChanged: files } : {}),
     ...(input.kind === "patch" ? { patch: content } : { diff: content }),
   };
 }

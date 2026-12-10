@@ -2194,7 +2194,8 @@ app.get("/v2/agents/:idOrKey/runs/:runId", agentRoute("read", async (c, { stub }
 // A settled run's changes in the agent's git working copy: a diff or a format-patch mbox, paged (lib/run-artifacts.ts).
 app.get("/v2/agents/:idOrKey/runs/:runId/artifacts", agentRoute("read", async (c, { stub }) => {
   const q = (name: string) => c.req.query(name) || undefined;
-  const num = (name: string) => (q(name) !== undefined ? Number(q(name)) : undefined);
+  // Digits only: Number() would read "" or " " as 0.
+  const num = (name: string) => { const v = q(name); return v === undefined ? undefined : /^\d+$/.test(v) ? Number(v) : Number.NaN; };
   return c.json(await readRunArtifact(stub, param(c, "runId"), {
     kind: q("kind"), branch: q("branch"), base: q("base"), mountPath: q("mountPath"), offset: num("offset"), limit: num("limit"),
   }));

@@ -5,7 +5,7 @@ now get the changes back without a push: `task_artifacts { taskId: "run:<agentKe
 `GET /v2/agents/:key/runs/:runId/artifacts` take any settled run of an agent with a git working copy (its `githubRepos`
 repository, or the one clone under `/workspace`), not only `delegate_task` runs. `kind: "diff"` (default) is the commits
 since the base plus uncommitted and untracked files; the new `kind: "patch"` is a `git format-patch` mbox of the commits
-for `git am`. Replies are pages of 48 KB by default (`maxBytes`/`limit` up to 200 KB; `offset` and `nextOffset`) that
+for `git am`. Replies are pages of 48 KB by default (`maxBytes`/`limit` 4 bytes to 200 KB; `offset` and `nextOffset`) that
 join to exactly the whole artifact, and the file list (at most 200) leaves out `node_modules`, package-manager stores
 and caches, counted in `noiseFilesExcluded`. In the dogfood trial all three local agents worked around the missing
 return path (a diff pasted into the reply, a patch file read back in 4 to 14 `read_file` calls).

@@ -295,7 +295,7 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
   it("task_artifacts: a malformed task id and a task still going are refused readably", async () => {
     const bad = await call("task_artifacts", { taskId: "swarm:sw_1" });
     assert.ok(bad.isError);
-    assert.match(bad.text, /task_artifacts takes a coding task's run:<agentKey>:<runId>|invalid_task_id/);
+    assert.match(bad.text, /task_artifacts takes a run's task id, run:<agentKey>:<runId>|invalid_task_id/);
     const missing = await call("task_artifacts", { taskId: "run:nobody:run_x" });
     assert.ok(missing.isError);
     assert.match(missing.text, /not found/);

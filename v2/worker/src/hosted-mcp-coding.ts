@@ -28,7 +28,7 @@ import {
   parseRepoRef,
   taskBranch,
 } from "./lib/coding-task.ts";
-import { ARTIFACT_MAX_PAGE_BYTES, ARTIFACT_PAGE_BYTES, readRunArtifact } from "./lib/run-artifacts.ts";
+import { ARTIFACT_MAX_PAGE_BYTES, ARTIFACT_MIN_PAGE_BYTES, ARTIFACT_PAGE_BYTES, readRunArtifact } from "./lib/run-artifacts.ts";
 import {
   assertAgentSupportsGitHubRepos,
   githubCredentialHint,
@@ -275,8 +275,8 @@ export function registerCodingTools(d: CodingToolDeps): void {
       base: z.string().min(1).optional().describe("Base branch, tag or commit (default: the remote's default branch)"),
       mountPath: z.string().min(1).optional().describe("The working copy's path under /workspace when the agent has several"),
       offset: z.number().int().min(0).optional().describe("Byte offset of the page: 0 (default), then the previous reply's nextOffset"),
-      maxBytes: z.number().int().min(1).max(ARTIFACT_MAX_PAGE_BYTES).optional()
-        .describe(`Page size in bytes (default ${ARTIFACT_PAGE_BYTES}, at most ${ARTIFACT_MAX_PAGE_BYTES})`),
+      maxBytes: z.number().int().min(ARTIFACT_MIN_PAGE_BYTES).max(ARTIFACT_MAX_PAGE_BYTES).optional()
+        .describe(`Page size in bytes (default ${ARTIFACT_PAGE_BYTES}, ${ARTIFACT_MIN_PAGE_BYTES} to ${ARTIFACT_MAX_PAGE_BYTES})`),
     },
     { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     async ({ taskId, kind, branch, base, mountPath, offset, maxBytes }) => {

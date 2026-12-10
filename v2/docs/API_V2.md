@@ -994,11 +994,12 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   base (`git am`). `branch` reads that branch's commits instead of the working copy (a `delegate_task` run defaults to
   the branch in its output); `base` defaults to the remote's default branch (`origin/HEAD`, `origin/main`,
   `origin/master`), and changes count from the merge base. Answers `{ runId, kind, mountPath, repo?, branch?, base,
-  baseCommit, head, commits, uncommitted?, filesChanged?, filesCount, filesTruncated, noiseFilesExcluded, diff | patch,
-  offset, bytes, truncated, nextOffset? }`. `filesChanged` (first page only) is `{ status, path, from? }` (git's
-  status letter, or `?` for an untracked file), at most 200; `node_modules`, `.pnpm-store`, `.local/share/pnpm`,
+  baseCommit, head, commits, uncommitted?, filesChanged?, filesCount?, filesTruncated?, noiseFilesExcluded?, diff | patch,
+  offset, bytes, truncated, nextOffset? }`; the file fields come with the first page only (`offset` 0), and later
+  pages skip the file walk. `filesChanged` is `{ status, path, from? }` (git's status letter, or `?` for an untracked
+  file), at most 200; `node_modules`, `.pnpm-store`, `.local/share/pnpm`,
   `.yarn/cache`, `.npm`, `.cache`, `.venv` and `__pycache__` at any depth are left out of the list and the content and
-  counted in `noiseFilesExcluded`. The content is paged by UTF-8 bytes: `limit` defaults to 48,000 (at most 200,000);
+  counted in `noiseFilesExcluded`. The content is paged by UTF-8 bytes: `limit` defaults to 48,000 (4 to 200,000);
   while `truncated`, request `offset=<nextOffset>` and append, and the pages join to exactly the whole artifact (pages
   end on a character boundary). This is the working copy as it is now: a later run on the agent changes it (compare
   `head`). It runs one read-only, offline git command in the agent's sandbox (starting it if it is idle). Errors:
