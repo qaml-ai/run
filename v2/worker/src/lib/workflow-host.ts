@@ -240,6 +240,8 @@ function workflowEventText(type: string, data: Record<string, unknown>): string 
       return [str(data.agentKey) ?? "agent", str(data.model)].filter(Boolean).join(" ");
     case "workflow_status_idle":
       return `paused at budget${typeof data.budgetUsd === "number" ? ` $${data.budgetUsd}` : ""}`;
+    case "workflow_status_parked":
+      return "waiting for input";
     case "workflow_status_ended":
       return str(data.status);
     default:
@@ -269,6 +271,10 @@ export function workflowEntryView(
         }
       : record.status === "idle"
         ? { hint: `Paused at its budget. POST /v2/agents/${encodeURIComponent(agentKey)}/workflows/${encodeURIComponent(record.workflowId)}/resume with a higher budgetUsd continues it.` }
-        : {}),
+        : record.status === "parked"
+          ? {
+              hint: `Waiting for input. POST /v2/agents/${encodeURIComponent(agentKey)}/waits/<waitId> (or /inputs/<waitId>) answers the pending wait and resumes it.`,
+            }
+          : {}),
   };
 }

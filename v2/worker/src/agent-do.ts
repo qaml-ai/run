@@ -212,6 +212,8 @@ export class AgentDO extends DurableObject<Env> {
   cancelOpenWorkflows(): Promise<string[]> { return workflows.cancelOpenWorkflows(agent(this)); }
   stopAllWorkflows(): Promise<number> { return Promise.resolve(workflows.stopAllWorkflows(agent(this))); }
   hasOpenWorkflows(): Promise<boolean> { return Promise.resolve(workflows.hasOpenWorkflows(agent(this))); }
+  getWorkflowWaits(opts?: Parameters<typeof workflows.getWorkflowWaits>[1]): ReturnType<typeof workflows.getWorkflowWaits> { return workflows.getWorkflowWaits(agent(this), opts); }
+  respondToWorkflowWait(waitId: string, body?: Parameters<typeof workflows.respondToWorkflowWait>[2], trustedResponder = false, onBehalfOf?: string): ReturnType<typeof workflows.respondToWorkflowWait> { return workflows.respondToWorkflowWait(agent(this), waitId, body, trustedResponder, onBehalfOf); }
   private executeWorkflowInternal(body: workflows.RunWorkflowBody, insideActiveRun: boolean, onStarted?: (record: WorkflowRecord, alarmArmed?: Promise<void>) => void): Promise<WorkflowRecord> { return workflows.executeWorkflowInternal(agent(this), body, insideActiveRun, onStarted); }
   startSwarm(params: Parameters<typeof swarmBatch.startSwarm>[1]): ReturnType<typeof swarmBatch.startSwarm> { return swarmBatch.startSwarm(agent(this), params); }
   getSwarm(opts: Parameters<typeof swarmBatch.getSwarm>[1]): ReturnType<typeof swarmBatch.getSwarm> { return swarmBatch.getSwarm(agent(this), opts); }

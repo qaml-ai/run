@@ -42,7 +42,7 @@ import {
 } from "./run-poll.ts";
 import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
-import { getTenantStub } from "./tenant-rpc.ts";
+import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import type { RepoRecord } from "./tenant/shared.ts";
 import {
   ApiError,
@@ -1695,11 +1695,17 @@ function createTenantMcpServer(
     }, "agent:read");
 
   registerAgent("list_inputs", "List pending inputs",
-    "List pending approvals and human questions waiting for an answer on an agent.",
+    "List pending approvals and human questions waiting for an answer on an agent (including parked workflow waits).",
     {}, readAnn, async (_args, { entry, stub }) => {
-      const runs = await stub.getRunsWithPendingInputs();
+      const [runs, workflowWaits] = await Promise.all([
+        stub.getRunsWithPendingInputs(),
+        stub.getWorkflowWaits({ status: "waiting" }).catch((err) => {
+          if (isMissingRpcMethod(err, "getWorkflowWaits")) return [];
+          throw err;
+        }),
+      ]);
       const inputs = runs.flatMap((r) => (r.inputs ?? []).filter((inp) => inp.status === "pending").map((inp) => ({ ...inp, runId: r.id })));
-      return { agentId: entry.id, agentKey: entry.key, inputs, runs: runs.map((r) => summarizeRun(entry, r)) };
+      return { agentId: entry.id, agentKey: entry.key, inputs, workflowWaits, runs: runs.map((r) => summarizeRun(entry, r)) };
     }, "agent:read");
 
   registerAgent("answer_input", "Answer pending input",
@@ -1727,11 +1733,38 @@ function createTenantMcpServer(
         else if (value === "decline") resolvedApproved = false;
         else resolvedAnswer = value;
       }
+      const followMs = resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS);
       // Answer without waiting in the agent, then follow the resumed run here under the same 45 s cap as send_message.
-      const run = await stub.respondToInput(
-        resolvedInputId, pickDefined({ approved: resolvedApproved, answer: resolvedAnswer, wait: false, message }), true,
-      );
-      return followAndSummarizeRun(stub, entry, run, resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS), extra);
+      try {
+        const run = await stub.respondToInput(
+          resolvedInputId, pickDefined({ approved: resolvedApproved, answer: resolvedAnswer, wait: false, message }), true,
+        );
+        return followAndSummarizeRun(stub, entry, run, followMs, extra);
+      } catch (err) {
+        if (extractApiError(err)?.code !== "input_not_found") throw err;
+        let waitRes: Awaited<ReturnType<typeof stub.respondToWorkflowWait>>;
+        try {
+          waitRes = await stub.respondToWorkflowWait(
+            resolvedInputId,
+            pickDefined({ approved: resolvedApproved, answer: resolvedAnswer, wait: false, message }),
+            true,
+          );
+        } catch (waitErr) {
+          if (extractApiError(waitErr)?.code === "workflow_wait_not_found") throw err;
+          throw waitErr;
+        }
+        let workflow = waitRes.workflow;
+        if (followMs > 0 && workflow.status === "running") {
+          workflow = await stub.waitWorkflow(waitRes.workflowId, Math.min(followMs, MAX_WAIT_SECONDS * 1000)).catch(() => workflow);
+        }
+        return {
+          agentId: entry.id,
+          agentKey: entry.key,
+          taskId: `workflow:${entry.key}:${waitRes.workflowId}`,
+          ...waitRes,
+          workflow,
+        };
+      }
     }, "agent:input");
 
   registerAgent("abort_agent", "Abort agent run",
