@@ -473,7 +473,9 @@ function isNonRetryableRunErrorCode(code: string | undefined): boolean {
     code === "insufficient_credits" ||
     code === "spend_limit_exceeded" ||
     code === "run_spend_limit_exceeded" ||
-    code === "monthly_spend_limit_exceeded"
+    code === "monthly_spend_limit_exceeded" ||
+    code === "cancelled" ||
+    code === "superseded"
   );
 }
 
@@ -1534,7 +1536,7 @@ export function createWorkflowExecutionController(
 
             // Failed child run: clean up failed ephemeral immediately and retry if attempts remain.
             if (res.ephemeral && !keepAgent) await dropEphemeral(req.stepKey, res.agentId, res.agentKey);
-            if (attempt < retries && !isNonRetryableRunErrorCode(res.error?.code)) {
+            if (!abortController.signal.aborted && res.status !== "cancelled" && attempt < retries && !isNonRetryableRunErrorCode(res.error?.code)) {
               continue;
             }
 

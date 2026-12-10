@@ -330,6 +330,7 @@ function abortLiveWorkflowAttempt(t: Agent, live: LiveWorkflowAttempt, message: 
   live.liveWaitResolvers.clear();
   live.pendingParks.clear();
   live.parkAbortController.abort(new Error(message));
+  abortWorkflowController(t, live.workflowId, message);
   live.releaseControllerIfCurrent?.();
 }
 
@@ -412,11 +413,11 @@ async function stopWorkflows(t: Agent, ids: readonly string[]): Promise<Array<{ 
       continue;
     }
 
+    abortWorkflowController(t, workflowId, "Workflow stopped by caller");
     const live = getLiveAttempt(t, workflowId);
     if (live) {
       abortLiveWorkflowAttempt(t, live, "Workflow stopped by caller");
     }
-    abortWorkflowController(t, workflowId, "Workflow stopped by caller");
     notifyWorkflowWaiters(t, workflowId, storedRecord!);
     out.push({ record: storedRecord!, cancelled: true });
   }
