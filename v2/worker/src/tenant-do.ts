@@ -126,6 +126,7 @@ export class TenantDO extends DurableObject<Env> {
   markAbuseOperator(kind:"operator"|"operator_made", operator?:string): Promise<AbuseStatus> { return abuse.markAbuseOperator(tenant(this), kind, operator); }
   assertAbuseAdmission(): Promise<void> { return abuse.assertAbuseAdmission(tenant(this)); }
   async checkOAuthAccess(input: OAuthAccess) { return abuse.checkOAuthAccess(tenant(this), input); }
+  oauthGrantMayUseCredentials(accountId: string | null) { return abuse.oauthGrantMayUseCredentials(tenant(this), accountId); }
   assertAccountAccess(): Promise<void> { return abuse.assertAccountAccess(tenant(this)); }
   admitAbuseRun(id: string): Promise<void> { return abuse.admitAbuseRun(tenant(this), id); }
   admitAbuseStorage(objects: Array<{key:string;bytes:number}>): Promise<void> { return abuse.admitAbuseStorage(tenant(this), objects); }

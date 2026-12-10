@@ -25,6 +25,7 @@
 import { openSecretBound, sealSecretBound, vaultKeys } from "../crypto.ts";
 import { ApiError, type Env } from "../types.ts";
 import {
+  CREDENTIAL_KEY_RE,
   GITHUB_TOKEN_ENV_PREFIX,
   GITHUB_TOKEN_HOSTS,
   newEgressPlaceholder,
@@ -33,6 +34,8 @@ import {
 } from "./egress-secrets.ts";
 import { hostAllowed, hostMatches, isDenylist, sandboxAllowedHosts, type NetworkPolicy } from "./network-policy.ts";
 import type { getTenantStub } from "../tenant-do.ts";
+import { NS_CREDENTIAL, NS_CREDENTIAL_KEY as NS_CREDENTIAL_KEY_NS, type NativeCredentialRecord } from "../credentials/native.ts";
+import { openCredentialValue } from "../credentials/store.ts";
 
 type Json = Record<string, unknown>;
 type TenantStub = ReturnType<typeof getTenantStub>;
@@ -222,7 +225,15 @@ const tokenAad = (tenantId: string, resourceId: string) => `github-token:${tenan
  * Seals and stores a repo's token (null: none, so a push fails until one is set). `parent` is the CMA session or the
  * native agent; the document keeps its historical `session_id` field name for either.
  */
-export async function storeGitHubToken(env: Env, tenant: TenantStub, tenantId: string, parent: string, resourceId: string, token: string | null): Promise<void> {
+export async function storeGitHubToken(
+  env: Env, tenant: TenantStub, tenantId: string, parent: string, resourceId: string, token: string | null, credential?: GitHubCredentialRef,
+): Promise<void> {
+  if (credential) {
+    // A reference to a stored credential (`githubRepos[].credential`): no copy of the value, so a rotation or a delete
+    // of the credential reaches the gateway at its next request.
+    await tenant.compatPut(NS_GITHUB_TOKEN, resourceId, { token: { resource_id: resourceId, session_id: parent, sealed: null, credential_id: credential.id, credential_key: credential.key, updated_at: new Date().toISOString() } }, parent);
+    return;
+  }
   const sealed = token === null ? null : await sealSecretBound(token, vaultKeys(env), tokenAad(tenantId, resourceId));
   await tenant.compatPut(NS_GITHUB_TOKEN, resourceId, { token: { resource_id: resourceId, session_id: parent, sealed, updated_at: new Date().toISOString() } }, parent);
 }
@@ -240,9 +251,27 @@ export async function resolveGitHubTokens(
 ): Promise<void> {
   if (bindings.length === 0) return;
   const docs = await tenant.compatGetMany(NS_GITHUB_TOKEN, bindings.map((b) => b.credentialId));
+  const tokenDocs = docs.map((d) => (d?.token ?? null) as { sealed?: string | null; credential_id?: string; credential_key?: string } | null);
+  // Repos that reference a stored credential (`githubRepos[].credential`): its current record, read in one batch.
+  const refIds = [...new Set(tokenDocs.map((t) => t?.credential_id).filter((id): id is string => typeof id === "string"))];
+  const refDocs = refIds.length ? await tenant.compatGetMany(NS_CREDENTIAL, refIds) : [];
+  const refs = new Map(refIds.map((id, i) => [id, (refDocs[i]?.credential ?? null) as NativeCredentialRecord | null]));
   bindings.forEach((b, i) => {
-    const t = (docs[i]?.token ?? null) as { sealed?: string | null } | null;
+    const t = tokenDocs[i] ?? null;
     if (!t) return out.set(b.placeholder, { ok: false, reason: "the GitHub repository was detached (its github_repository resource was deleted, or its githubRepos entry removed)" });
+    if (typeof t.credential_id === "string") {
+      const c = refs.get(t.credential_id) ?? null;
+      if (!c || c.id !== t.credential_id) return out.set(b.placeholder, { ok: false, reason: `credential '${t.credential_key ?? t.credential_id}' was deleted` });
+      // Only github.com and api.github.com, in the Authorization header, and only those of them the credential allows.
+      const hosts = GITHUB_TOKEN_HOSTS.filter((h) => hostMatches(h, c.allowed_hosts));
+      const sealedRef = c.sealed;
+      return out.set(b.placeholder, {
+        ok: true,
+        networking: { type: "limited", allowed_hosts: hosts },
+        injection: { header: true, body: false },
+        open: () => openCredentialValue(env, tenantId, "v2", c.id, sealedRef),
+      });
+    }
     if (!t.sealed) return out.set(b.placeholder, { ok: false, reason: "the GitHub repository has no token (no authorization_token on the resource, or no token in githubRepos)" });
     const sealed = t.sealed;
     out.set(b.placeholder, {
@@ -370,12 +399,26 @@ export function githubNote(mounts: GitHubMount[], where = "this session"): strin
 export interface AgentGitHubRepoInput {
   url: string;
   token?: string | null;
+  /**
+   * The key of a stored credential (`PUT /v2/credentials/:key`) that holds the repository's token, in place of
+   * `token`: the only way over Hosted MCP, where a token would land in the model's transcript.
+   */
+  credential?: string | null;
   mountPath?: string | null;
   checkout?: Checkout | null;
 }
 
-/** A validated `githubRepos` entry: `keepToken` when the request left `token` out. */
-export type AgentGitHubRepoUpsert = GitHubRepoInput & { keepToken?: boolean };
+/** A stored credential a repo's token document points at (`githubRepos[].credential`). */
+export interface GitHubCredentialRef {
+  id: string;
+  key: string;
+}
+
+/**
+ * A validated `githubRepos` entry: `keepToken` when the request left `token` out; `credential` the key it references,
+ * and `credentialRef` that key resolved by the Worker (`resolveGitHubRepoCredentials`) before it reaches the agent.
+ */
+export type AgentGitHubRepoUpsert = GitHubRepoInput & { keepToken?: boolean; credential?: string; credentialRef?: GitHubCredentialRef };
 
 /** One repo as an agent's config keeps it (no token, no placeholder: its binding is in `egressSecrets`). */
 export interface AgentGitHubRepo {
@@ -385,6 +428,8 @@ export interface AgentGitHubRepo {
   mountPath: string;
   checkout: Checkout | null;
   hasToken: boolean;
+  /** The stored credential (its key) the token comes from, when `githubRepos[].credential` named one. */
+  credential?: string;
   /** Its placeholder is also in GH_TOKEN and GITHUB_TOKEN (the binding's `ghEnv`). */
   ghEnv?: true;
 }
@@ -410,6 +455,13 @@ export function normalizeGitHubReposInput(raw: unknown): AgentGitHubRepoUpsert[]
     const o = r as Json;
     const fields = { url: `githubRepos[${i}].url`, token: `githubRepos[${i}].token`, mountPath: `githubRepos[${i}].mountPath`, checkout: `githubRepos[${i}].checkout` };
     const parsed = parseGitHubRepo({ url: o.url, token: o.token, mountPath: o.mountPath, checkout: o.checkout }, fields);
+    if (o.credential !== undefined && o.credential !== null) {
+      if (typeof o.credential !== "string" || !CREDENTIAL_KEY_RE.test(o.credential)) {
+        throw v2Invalid(`githubRepos[${i}].credential: must be a stored credential's key (1 to 128 letters, digits, '_' and '-')`);
+      }
+      if (o.token !== undefined && o.token !== null) throw v2Invalid(`githubRepos[${i}]: give either token or credential, not both`);
+      return { ...parsed, keepToken: false, credential: o.credential };
+    }
     // `token` omitted keeps the stored one; `null` clears it.
     return { ...parsed, keepToken: o.token === undefined };
   });
@@ -426,12 +478,18 @@ export function planAgentGitHubRepos(
   incoming: AgentGitHubRepoUpsert[] | null,
   existing: readonly AgentGitHubRepo[] | undefined,
   existingSecrets: readonly EgressSecretBinding[] | undefined,
-): { repos: AgentGitHubRepo[]; bindings: EgressSecretBinding[]; tokens: Array<{ id: string; token: string | null }>; removed: string[] } {
+): { repos: AgentGitHubRepo[]; bindings: EgressSecretBinding[]; tokens: Array<{ id: string; token: string | null; credential?: GitHubCredentialRef }>; removed: string[] } {
   const repos: AgentGitHubRepo[] = [];
   const bindings: EgressSecretBinding[] = [];
-  const tokens: Array<{ id: string; token: string | null }> = [];
+  const tokens: Array<{ id: string; token: string | null; credential?: GitHubCredentialRef }> = [];
   const kept = new Set<string>();
   for (const r of incoming ?? []) {
+    // A credential that was not resolved would be stored as no token: refused, never a repo that cannot push.
+    if (r.credential !== undefined && (!r.credentialRef || r.credentialRef.key !== r.credential)) {
+      throw v2Invalid(`githubRepos: credential '${r.credential}' was not resolved`);
+    }
+    const ref = r.credentialRef;
+    const credentialView = ref ? { credential: ref.key } : {};
     const prev = existing?.find((e) => e.url === r.url && e.mountPath === r.mountPath && !kept.has(e.id));
     const prevBinding = prev && existingSecrets?.find((b) => b.kind === "github" && b.credentialId === prev.id);
     if (prev && prevBinding) {
@@ -440,20 +498,21 @@ export function planAgentGitHubRepos(
         throw v2Invalid(`githubRepos: the checkout of ${r.url} at ${r.mountPath} cannot change once attached; switch branches with git in the workspace, or attach it at another mountPath`);
       }
       kept.add(prev.id);
-      const keep = r.token === null && r.keepToken === true;
-      const hasToken = keep ? prev.hasToken : r.token !== null;
+      const keep = !ref && r.token === null && r.keepToken === true;
+      const hasToken = keep ? prev.hasToken : ref !== undefined || r.token !== null;
       // A repo without a token cannot authenticate gh: it loses `ghEnv` (another one with a token takes it, below).
       const ghEnv = prevBinding.ghEnv === true && hasToken;
       const { ghEnv: _gh, ...plain } = prevBinding;
-      repos.push({ id: prev.id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken, ...(ghEnv ? { ghEnv: true as const } : {}) });
+      const keptView = keep && prev.credential !== undefined ? { credential: prev.credential } : credentialView;
+      repos.push({ id: prev.id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken, ...keptView, ...(ghEnv ? { ghEnv: true as const } : {}) });
       bindings.push(ghEnv ? prevBinding : plain);
-      if (!keep) tokens.push({ id: prev.id, token: r.token });
+      if (!keep) tokens.push({ id: prev.id, token: r.token, ...(ref ? { credential: ref } : {}) });
       continue;
     }
     const id = newGitHubRepoId();
-    repos.push({ id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken: r.token !== null });
+    repos.push({ id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken: ref !== undefined || r.token !== null, ...credentialView });
     bindings.push(githubBinding(id));
-    tokens.push({ id, token: r.token });
+    tokens.push({ id, token: r.token, ...(ref ? { credential: ref } : {}) });
   }
   // `ghEnv` (GH_TOKEN/GITHUB_TOKEN) stays on the kept binding that has it while it has a token, never moved (that
   // would replace the VM); when none has it (cleared, detached, or no token until now) the first repo with a token,
@@ -494,16 +553,82 @@ export function agentInstructionsWithRepos(instructions: string, repos: readonly
 /**
  * `AgentDO.githubReposVersion` answers 1 from the code that takes `githubRepos`; an object still on older code
  * (deferred updates during a rollout) has no such method: `503 github_repos_unavailable`, before anything changes.
+ * `credentials`: the repos reference stored credentials, which needs `githubRepoCredentialsVersion` (1) as well.
  */
-export async function assertAgentSupportsGitHubRepos(stub: { githubReposVersion(): Promise<number> | number }): Promise<void> {
-  let v: number | null = null;
-  try {
-    v = await stub.githubReposVersion();
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (!/githubReposVersion|not a function|does not exist|no such method/i.test(msg)) throw err;
-  }
-  if (v !== 1) {
+export async function assertAgentSupportsGitHubRepos(
+  stub: { githubReposVersion(): Promise<number> | number; githubRepoCredentialsVersion?(): Promise<number> | number },
+  credentials = false,
+): Promise<void> {
+  const probe = async (call: () => Promise<number> | number, method: string): Promise<number | null> => {
+    try {
+      return await call();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!new RegExp(`${method}|not a function|does not exist|no such method`, "i").test(msg)) throw err;
+      return null;
+    }
+  };
+  if ((await probe(() => stub.githubReposVersion(), "githubReposVersion")) !== 1) {
     throw new ApiError(503, "github_repos_unavailable", "This agent runs code from before githubRepos (a rollout is in progress); nothing was changed. Retry shortly.");
   }
+  if (credentials) {
+    const v = stub.githubRepoCredentialsVersion ? await probe(() => stub.githubRepoCredentialsVersion!(), "githubRepoCredentialsVersion") : null;
+    if (v !== 1) {
+      throw new ApiError(503, "github_repos_unavailable", "This agent runs code from before githubRepos credential references (a rollout is in progress); nothing was changed. Retry shortly.");
+    }
+  }
+}
+
+// ---- Stored credentials as repository tokens (`githubRepos[].credential`) ----
+
+/** Some entry of a raw `githubRepos` names a stored credential: using one needs what attaching one needs. */
+export function referencesGitHubCredential(raw: unknown): boolean {
+  return Array.isArray(raw) && raw.some((r) => r && typeof r === "object" && typeof (r as Json).credential === "string");
+}
+
+/**
+ * What a person runs to store a repository's token as a credential: the hint every "no credential" error carries.
+ * The value never goes through an agent or an MCP tool call (it would land in the model's transcript).
+ */
+export function githubCredentialHint(key: string, repoUrl?: string): string {
+  const repo = repoUrl ? ` for ${repoUrl}` : "";
+  return `Store a fine-grained GitHub personal access token${repo} (Contents and Pull requests: Read and write) yourself, outside the agent's chat, with an account API key (connected apps cannot manage credentials): ` +
+    `curl -X PUT {{BASE_URL}}/v2/credentials/${key} -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" ` +
+    `-d '{"value":"<token>","envName":"GITHUB_PAT","allowedHosts":["github.com","api.github.com"]}'`;
+}
+
+/**
+ * Resolves each `credential` of validated `githubRepos` to the stored credential it names (`credentialRef`), so the
+ * agent stores a reference to it, never a copy of its value. A key with no credential is `404
+ * github_credential_not_found` with how to store one; a credential whose `allowedHosts` do not cover github.com is
+ * `400 github_credential_hosts` (it was stored for something else). `baseUrl` fills the hint's URL.
+ */
+export async function resolveGitHubRepoCredentials(
+  tenant: Pick<TenantStub, "compatGetMany">,
+  repos: AgentGitHubRepoUpsert[] | null,
+  baseUrl = "https://run.camelai.com",
+): Promise<AgentGitHubRepoUpsert[] | null> {
+  if (!repos?.some((r) => r.credential !== undefined)) return repos;
+  const keys = [...new Set(repos.flatMap((r) => (r.credential !== undefined ? [r.credential] : [])))];
+  const claims = await tenant.compatGetMany(NS_CREDENTIAL_KEY_NS, keys);
+  const ids = claims.map((c) => (c && typeof c.credential_id === "string" ? c.credential_id : null));
+  const present = ids.filter((id): id is string => id !== null);
+  const docs = present.length ? await tenant.compatGetMany(NS_CREDENTIAL, present) : [];
+  const byId = new Map(present.map((id, i) => [id, (docs[i]?.credential ?? null) as NativeCredentialRecord | null]));
+  const found = new Map<string, NativeCredentialRecord>();
+  keys.forEach((key, i) => {
+    const rec = ids[i] ? byId.get(ids[i]!) ?? null : null;
+    if (rec && rec.key === key) found.set(key, rec);
+  });
+  return repos.map((r) => {
+    if (r.credential === undefined) return r;
+    const rec = found.get(r.credential);
+    if (!rec) {
+      throw new ApiError(404, "github_credential_not_found", `No stored credential '${r.credential}' holds a GitHub token for ${r.url}. ${githubCredentialHint(r.credential, r.url).replaceAll("{{BASE_URL}}", baseUrl)}`);
+    }
+    if (!hostMatches("github.com", rec.allowed_hosts)) {
+      throw new ApiError(400, "github_credential_hosts", `Credential '${r.credential}' is not for GitHub: its allowedHosts (${rec.allowed_hosts.join(", ")}) do not include github.com. Add github.com and api.github.com to it (PUT /v2/credentials/${r.credential} with allowedHosts), or name another credential.`);
+    }
+    return { ...r, credentialRef: { id: rec.id, key: rec.key } };
+  });
 }

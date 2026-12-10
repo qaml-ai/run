@@ -1,0 +1,271 @@
+/**
+ * Coding handoff over Hosted MCP (hosted-mcp-coding.ts) through the real Worker, TenantDO and AgentDO (the proxied
+ * credentials fixture, with the internet faked): `githubRepos` on upsert_agent/start_agent names a stored credential
+ * and never takes a token; a key without a credential scope cannot use one; delegate_task applies the coder preset,
+ * a $1 default budget and a per-repo agent, and refuses what it cannot do yet (notify) before starting anything.
+ * No response ever holds the token.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import { CamelRun } from "../sdk/src/index.ts";
+
+const ADMIN_SECRET = "test-admin-secret-mcp-coding";
+const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
+const PAT = `github_pat_${crypto.randomUUID().replaceAll("-", "")}`;
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createNetServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task)", () => {
+  let tempDir: string;
+  let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
+  let base: string;
+  let tenantId: string;
+  let key: string;
+  const texts: string[] = [];
+  let rpcId = 1;
+
+  async function api(method: string, path: string, body?: unknown, auth: string = key): Promise<{ status: number; json: Record<string, any>; text: string }> {
+    const res = await fetch(`${base}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${auth}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await res.text();
+    texts.push(text);
+    let json: Record<string, any> = {};
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { status: res.status, json, text };
+  }
+
+  async function rpc(method: string, params: Record<string, unknown>, auth: string = key): Promise<Record<string, any>> {
+    const res = await fetch(`${base}/v2/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${auth}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: rpcId++, method, params }),
+    });
+    const raw = await res.text();
+    texts.push(raw);
+    const line = raw.includes("data:") ? raw.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).find((l) => l.includes("\"result\"") || l.includes("\"error\"")) ?? "{}" : raw;
+    return JSON.parse(line);
+  }
+
+  async function call(name: string, args: Record<string, unknown>, auth: string = key): Promise<{ isError: boolean; text: string; json: Record<string, any> }> {
+    const msg = await rpc("tools/call", { name, arguments: args }, auth);
+    const text = msg.result?.content?.[0]?.text ?? JSON.stringify(msg.error ?? msg);
+    let json: Record<string, any> = {};
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { isError: Boolean(msg.result?.isError) || Boolean(msg.error), text, json };
+  }
+
+  before(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "camelrun-mcp-coding-"));
+    const configPath = join(tempDir, "wrangler.json");
+    writeFileSync(configPath, JSON.stringify({
+      name: "camelrun-mcp-coding-test",
+      main: fileURLToPath(new URL("./fixtures/proxied-credentials-worker.ts", import.meta.url)),
+      compatibility_date: "2026-11-05",
+      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+      vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default", DURABLE_TASK_ENGINE: "durable_object" },
+      durable_objects: {
+        bindings: [
+          { name: "TENANT_DO", class_name: "TenantDO" },
+          { name: "AGENT_DO", class_name: "AgentDO" },
+          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+          { name: "DURABLE_TASK_DO", class_name: "DurableTaskDO" },
+        ],
+      },
+      migrations: [
+        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+        { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
+        { tag: "v3", new_sqlite_classes: ["DurableTaskDO"] },
+      ],
+    }));
+    const port = await getFreePort();
+    worker = await unstable_startWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none" } });
+    base = `http://127.0.0.1:${port}`;
+    for (let i = 0; i < 150; i++) {
+      if ((await fetch(`${base}/healthz`).catch(() => null))?.ok) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const a = await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "mcp-coding", initialCreditsUsd: 5 });
+    tenantId = a.tenantId;
+    key = a.apiKey;
+  });
+
+  after(async () => {
+    await worker?.dispose();
+    rmSync(tempDir, { recursive: true, force: true });
+    // Nothing the API or MCP answered holds the token.
+    for (const t of texts) assert.ok(!t.includes(PAT), "a response held the token");
+  });
+
+  it("lists delegate_task and task_artifacts, and githubRepos without a token field", async () => {
+    const list = await rpc("tools/list", {});
+    const tools = list.result.tools as Array<{ name: string; inputSchema: Record<string, any>; description: string }>;
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    for (const name of ["delegate_task", "task_artifacts", "upsert_agent", "start_agent"]) assert.ok(byName.has(name), name);
+    for (const name of ["upsert_agent", "start_agent"]) {
+      const props = byName.get(name)!.inputSchema.properties;
+      assert.ok(props.githubRepos && props.sandbox && props.network, `${name} has the coding fields`);
+      const item = props.githubRepos.anyOf?.find((s: any) => s.type === "array")?.items ?? props.githubRepos.items;
+      assert.ok(item.properties.credential, `${name}.githubRepos[].credential`);
+      assert.equal(item.properties.token, undefined, `${name}.githubRepos[] has no token`);
+      assert.equal(item.additionalProperties, false);
+    }
+    const delegate = byName.get("delegate_task")!;
+    assert.match(delegate.description, /never pass a token/);
+    assert.deepEqual(delegate.inputSchema.required, ["repo"]);
+  });
+
+  it("refuses a token in githubRepos over MCP, before anything is created", async () => {
+    const res = await call("upsert_agent", { key: "inline-token", githubRepos: [{ url: "https://github.com/acme/app", token: PAT }] });
+    assert.ok(res.isError, res.text);
+    assert.match(res.text, /never accepted over MCP/);
+    assert.equal((await api("GET", "/v2/agents/inline-token")).status, 404);
+    const viaStart = await call("start_agent", { key: "inline-token", message: "hi", githubRepos: [{ url: "https://github.com/acme/app", token: PAT }] });
+    assert.ok(viaStart.isError);
+    assert.match(viaStart.text, /never accepted over MCP/);
+  });
+
+  it("refuses a credential that is not stored, saying how to store one", async () => {
+    const res = await call("upsert_agent", { key: "no-cred", githubRepos: [{ url: "https://github.com/acme/app", credential: "github-acme-app" }] });
+    assert.ok(res.isError, res.text);
+    assert.match(res.text, /github_credential_not_found|No stored credential 'github-acme-app'/);
+    assert.match(res.text, /PUT .*\/v2\/credentials\/github-acme-app/);
+    assert.equal((await api("GET", "/v2/agents/no-cred")).status, 404, "nothing was created");
+  });
+
+  it("attaches a repository whose token is a stored credential, and reads it back without the token", async () => {
+    const put = await api("PUT", "/v2/credentials/github-acme-app", { value: PAT, envName: "GITHUB_PAT", allowedHosts: ["github.com", "api.github.com"] });
+    assert.equal(put.status, 201, put.text);
+    const res = await call("upsert_agent", {
+      key: "mcp-coder",
+      builtins: ["files", "bash"],
+      githubRepos: [{ url: "https://github.com/acme/app", credential: "github-acme-app", branch: "main" }],
+      network: { allowedHosts: ["github.com", "api.github.com", "registry.npmjs.org"] },
+    });
+    assert.ok(!res.isError, res.text);
+    const read = await api("GET", "/v2/agents/mcp-coder");
+    assert.equal(read.status, 200, read.text);
+    const repos = read.json.githubRepos as Array<Record<string, unknown>>;
+    assert.equal(repos.length, 1);
+    assert.equal(repos[0]!.url, "https://github.com/acme/app");
+    assert.equal(repos[0]!.credential, "github-acme-app");
+    assert.equal(repos[0]!.hasToken, true);
+    assert.deepEqual(repos[0]!.checkout, { type: "branch", name: "main" });
+    for (const h of ["github.com", "api.github.com", "registry.npmjs.org"]) assert.ok((read.json.network?.allowedHosts ?? []).includes(h), `network has ${h}: ${JSON.stringify(read.json.network)}`);
+    // The binding points at the repo's token document, which references the credential (operator read).
+    const op = await fetch(`${base}/v2/agents/mcp-coder`, { headers: { "x-admin-key": ADMIN_SECRET, "x-tenant-id": tenantId } });
+    const bindings = ((await op.json()) as { egressSecrets?: Array<{ kind?: string; ghEnv?: boolean }> }).egressSecrets ?? [];
+    assert.ok(bindings.some((b) => b.kind === "github" && b.ghEnv), "a github binding with GH_TOKEN");
+  });
+
+  it("refuses an API key without a credential scope (as attaching a credential does)", async () => {
+    const minted = await api("POST", "/v2/tokens", { name: "mcp-no-cred", scopes: ["mcp", "agent:admin", "agent:read", "agent:run"] });
+    assert.equal(minted.status, 201, minted.text);
+    const scoped = String(minted.json.token ?? minted.json.apiKey ?? minted.json.key ?? "");
+    const res = await call("upsert_agent", { key: "scoped-coder", githubRepos: [{ url: "https://github.com/acme/app", credential: "github-acme-app" }] }, scoped);
+    assert.ok(res.isError, res.text);
+    assert.match(res.text, /credential:read or credential:write/);
+    // The same key may attach a public repository (no credential).
+    const pub = await call("upsert_agent", { key: "scoped-coder", githubRepos: [{ url: "https://github.com/acme/public" }] }, scoped);
+    assert.ok(!pub.isError, pub.text);
+  });
+
+  it("REST: githubRepos[].credential works the same, and a token with it is refused", async () => {
+    const ok = await api("PUT", "/v2/agents/rest-coder", { githubRepos: [{ url: "https://github.com/acme/app", credential: "github-acme-app" }] });
+    assert.ok([200, 201].includes(ok.status), ok.text);
+    assert.equal((ok.json.githubRepos as Array<Record<string, unknown>>)?.[0]?.credential ?? (await api("GET", "/v2/agents/rest-coder")).json.githubRepos[0].credential, "github-acme-app");
+    const both = await api("PUT", "/v2/agents/rest-coder", { githubRepos: [{ url: "https://github.com/acme/app", credential: "github-acme-app", token: PAT }] });
+    assert.equal(both.status, 400, both.text);
+    const missing = await api("PUT", "/v2/agents/rest-coder-2", { githubRepos: [{ url: "https://github.com/acme/app", credential: "nope" }] });
+    assert.equal(missing.status, 404, missing.text);
+    assert.equal(missing.json.error?.code ?? missing.json.code, "github_credential_not_found");
+    const presets = await api("GET", "/v2/presets/camelrun/coder");
+    assert.equal(presets.status, 200, presets.text);
+    assert.equal(presets.json.model, "azure/gpt-6.2-sol");
+    assert.deepEqual(presets.json.builtins, ["files", "bash"]);
+  });
+
+  it("delegate_task: refuses notify and a repository without a stored token before starting anything", async () => {
+    const notify = await call("delegate_task", { repo: "acme/app", task: "Fix it", notify: { webhook: "https://hooks.example.com/x" } });
+    assert.ok(notify.isError);
+    assert.match(notify.text, /notify is not supported yet/);
+    const none = await call("delegate_task", { repo: "other/thing", task: "Fix it" });
+    assert.ok(none.isError);
+    assert.match(none.text, /github-other-thing, github-other, github/);
+    assert.match(none.text, /\/v2\/credentials\/github-other-thing/);
+    for (const k of ["coder-acme--app", "coder-other--thing"]) assert.equal((await api("GET", `/v2/agents/${k}`)).status, 404, `${k} was not created`);
+    const tooMuch = await call("delegate_task", { repo: "acme/app", task: "Fix it", budgetUsd: 1000 });
+    assert.ok(tooMuch.isError);
+  });
+
+  it("delegate_task: upserts the repo's coder agent with the preset and a $1 budget, and starts the task", async () => {
+    const res = await call("delegate_task", { repo: "https://github.com/acme/app", task: "Fix issue #42: the install link is broken", model: "mock/default", requestId: "task-42" });
+    assert.ok(!res.isError, res.text);
+    const out = res.json;
+    assert.equal(out.agentKey, "coder-acme--app");
+    assert.match(out.taskId, /^run:coder-acme--app:run_/);
+    assert.equal(out.taskId, `run:coder-acme--app:${out.runId}`);
+    assert.equal(out.budgetUsd, 1);
+    assert.equal(out.preset, "camelrun/coder");
+    assert.equal(out.credential, "github-acme-app");
+    assert.equal(out.repo, "https://github.com/acme/app");
+    assert.match(out.branch, /^camelrun\/fix-issue-42-the-install-link-[a-z0-9]{4}$/);
+    assert.equal(typeof out.done, "boolean");
+    const agent = await api("GET", "/v2/agents/coder-acme--app");
+    assert.equal(agent.status, 200, agent.text);
+    assert.equal(agent.json.spendLimitUsd, 1);
+    assert.deepEqual(agent.json.builtins, ["files", "bash"]);
+    assert.match(agent.json.instructions, /gh pr create/);
+    assert.equal(agent.json.githubRepos[0].credential, "github-acme-app");
+    const run = await api("GET", `/v2/agents/coder-acme--app/runs/${out.runId}`);
+    assert.equal(run.status, 200, run.text);
+    // The task as the agent received it: the repository, the branch to create, then the task.
+    let history = "";
+    for (let i = 0; i < 50 && !history.includes("Branch to create for this task"); i++) {
+      history = (await api("GET", "/v2/agents/coder-acme--app/history?limit=20")).text;
+      if (!history.includes("Branch to create for this task")) await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(history.includes(`Branch to create for this task: ${out.branch}`), history.slice(0, 2000));
+    assert.ok(history.includes("Fix issue #42"));
+    assert.ok(history.includes("https://github.com/acme/app (cloned at /workspace/app)"));
+    // The same requestId is the same task.
+    const again = await call("delegate_task", { repo: "acme/app", task: "Fix issue #42: the install link is broken", model: "mock/default", requestId: "task-42" });
+    assert.equal(again.json.runId, out.runId, again.text);
+    // A budget and the preset's default model when none is given.
+    const second = await call("delegate_task", { repo: "acme/app", task: "Another", budgetUsd: 2.5, requestId: "task-43" });
+    const after2 = await api("GET", "/v2/agents/coder-acme--app");
+    assert.equal(after2.json.spendLimitUsd, 2.5, second.text);
+    assert.equal(after2.json.model, "azure/gpt-6.2-sol");
+  });
+
+  it("task_artifacts: a malformed task id and a task still going are refused readably", async () => {
+    const bad = await call("task_artifacts", { taskId: "swarm:sw_1" });
+    assert.ok(bad.isError);
+    assert.match(bad.text, /run:<agentKey>:<runId>/);
+    const missing = await call("task_artifacts", { taskId: "run:nobody:run_x" });
+    assert.ok(missing.isError);
+    assert.match(missing.text, /not found/);
+  });
+});

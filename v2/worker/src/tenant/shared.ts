@@ -125,6 +125,8 @@ export interface PreparedAgent {
    * scope. Absent from code before that check, so the Worker refuses the attachment (503) rather than skip it.
    */
   credentialScopeChecked?: true;
+  /** True: this object also checked the scope for `githubRepos[].credential` references (absent before: 503). */
+  githubCredentialScopeChecked?: true;
 }
 
 export interface AgentListEntry {

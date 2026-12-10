@@ -275,6 +275,13 @@ older grants and unused codes that predate the change and have no account ID.
     `If-None-Match` value is `400 invalid_request` (there are no ETags). Without the header the `PUT` upserts, as
     before. For up to a day after a deploy, an account whose data still runs older code answers a create-only `PUT`
     with `503 create_only_unavailable` and saves nothing.
+- `GET /v2/presets` -> `{ presets: [...] }`; `GET /v2/presets/camelrun/coder` -> one preset (`404 preset_not_found`
+  otherwise). Built-in agent configurations, the same on every account and not editable (unlike definitions):
+  `{ slug, title, description, model, builtins, instructions, outputSchema }`. `camelrun/coder` (default model
+  `azure/gpt-6.2-sol`, builtins `files` and `bash`) works on a new branch `camelrun/<task>`, follows the repository's
+  `AGENTS.md`/`CLAUDE.md`, runs its tests, commits, pushes, opens a pull request with `gh`, and answers
+  `{ prUrl, branch, summary, testsPassed }`. Hosted MCP's `delegate_task` uses it; through the API, put its fields on
+  `PUT /v2/agents/:key` (with `githubRepos`) and send each task with its `outputSchema`. Needs `agent:read`.
 
 ### Domain Skills (`/v2/skills`)
 Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs follow `^[a-z0-9][a-z0-9/_-]{0,127}$` (supports flat slugs like `sql-storage` and slash-namespaced slugs like `camel-bots/sql-storage`; no `..`, no leading/trailing `/`). Each skill is capped at 512 KiB total across `markdown` (`SKILL.md`) and up to 50 relative reference files in `files`.
@@ -352,6 +359,7 @@ credential's `allowedHosts`, and only in the parts of the request its `inject` a
 - A full-access key (a team admin's) holds both. A team member's session key holds neither and cannot mint them.
 - A scoped key holds them only when it was minted with them.
 - Attaching a credential (`credentials` on `PUT /v2/agents/:key` or `PUT /v2/definitions/:slug`) needs one of them too, besides `agent:admin`. An agent made from a definition inherits its credentials without one. Hosted MCP's OAuth sessions cannot create an agent from a definition that attaches credentials (403).
+- Using a credential as a GitHub repository's token (`githubRepos[].credential`) needs one of them as well. Over Hosted MCP an OAuth session (a connected app) may do it only on a team admin's grant (or on an account without teams); a member's gets a 403.
 
 **Routes**
 
@@ -494,7 +502,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     browser_session_limit`, naming the limit. A session's engine is fixed when it
     opens; what Kitesurf cannot do is `browser_engine_unsupported`, never a switch to Chromium. Kitesurf sessions need
     the deployment's `BROWSER_RUN_ACCOUNT_ID` and secret `BROWSER_RUN_API_TOKEN`.
-  - `githubRepos: [{ url, token?, mountPath?, checkout? }]` (at most 16; `null` or `[]` detaches them all; omitted:
+  - `githubRepos: [{ url, token?, credential?, mountPath?, checkout? }]` (at most 16; `null` or `[]` detaches them all; omitted:
     unchanged) clones GitHub repositories into the agent's workspace, as Claude Managed Agents' `github_repository`
     session resources do (one implementation, `lib/github-repos.ts`). `url` is `https://github.com/<owner>/<repo>`
     without `.git`; `mountPath` is a directory under `/workspace` (default `/workspace/<repo>`), and mount paths may not
@@ -518,7 +526,16 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     is a `github_clone_failed` warning. The clone runs after `run_started`, under the run's concurrency lease, and a
     run cancelled meanwhile sends nothing to the model. Definitions and channels' `agentConfig` refuse `githubRepos`
     (`400 invalid_request`: they cannot seal a token), and `POST /v2/agents/:idOrKey/fork` does not copy it (the fork
-    attaches its own). Read back as `githubRepos: [{ id, url, mountPath, checkout, hasToken, ghEnv? }]` (`ghEnv`: the repo whose
+    attaches its own). **`credential`** names a stored credential (`PUT /v2/credentials/:key`) that holds the token, in
+    place of `token` (both together are `400`): the repository's token document then references the credential instead
+    of holding a copy, so the gateway reads the credential's current value on every request (a rotation reaches the
+    next `git push`; a deleted credential fails it). The credential's `allowedHosts` must include `github.com`
+    (`400 github_credential_hosts` otherwise), and only `github.com`/`api.github.com` among them get it, in the
+    `Authorization` header as above; its own `inject` and other hosts do not apply here. An unknown key is
+    `404 github_credential_not_found` with how to store one. Using one needs a credential scope (`credential:read` or
+    `credential:write`), like attaching a credential. This is how Hosted MCP clients attach private repositories:
+    MCP never accepts a `token`, which would land in the model's transcript.
+    Read back as `githubRepos: [{ id, url, mountPath, checkout, hasToken, credential?, ghEnv? }]` (`credential`: the key the token comes from; `ghEnv`: the repo whose
     placeholder is also in `GH_TOKEN`/`GITHUB_TOKEN`; it moves only when that repo loses its token or is detached),
     never the token. Deleting the
     agent deletes its tokens; detaching a repository deletes its token and leaves its files in the workspace. For up

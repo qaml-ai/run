@@ -11,7 +11,7 @@ import { assertModelNotRetired, concreteModelId, getProviderLookupCandidates } f
 import { foldAgentKey, prefixRangeEnd } from "../lib/agent-key-prefix.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../browser.ts";
 import { ApiError, extractApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput, type AuthContext, type ProviderCredentials } from "../types.ts";
-import { refuseGitHubRepos } from "../lib/github-repos.ts";
+import { referencesGitHubCredential, refuseGitHubRepos } from "../lib/github-repos.ts";
 import { type AgentIndexEntry, type AgentListEntry, type AgentListOptions, type AgentListPage, type PrepareAgentParams, type PreparedAgent, type SealedProviderRow, type TenantProfile, type VerifiedApiKey, extractAgentFeatureKeys, parsePaginationCursor } from "./shared.ts";
 import { ensureAbuseIdentity } from "./abuse.ts";
 import { readProfileOrNull, recordFirstApiKeyRun, requireProfile } from "./accounts.ts";
@@ -499,6 +499,10 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     if (attachesCredential(params.input.credentials as CredentialAttachment[] | null | undefined)) {
       assertScope(callerAuth, CREDENTIAL_SCOPES, "Attaching credentials needs the credential:read or credential:write scope");
     }
+    // A repository whose token is a stored credential (`githubRepos[].credential`) wields it the same way.
+    if (referencesGitHubCredential(params.input.githubRepos)) {
+      assertScope(callerAuth, CREDENTIAL_SCOPES, "Using a stored credential as a GitHub token needs the credential:read or credential:write scope");
+    }
     allowAgentToken = canReceiveAgentToken(callerAuth);
   }
 
@@ -693,6 +697,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     prefetchedProvider,
     ...(verifiedKey ? { keyId: verifiedKey.auth.keyId } : {}),
     credentialScopeChecked: true,
+    githubCredentialScopeChecked: true,
   };
 }
 
