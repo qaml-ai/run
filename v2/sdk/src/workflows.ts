@@ -27,6 +27,7 @@ export interface WfRunResult<TOutput = unknown> {
   runId: string;
   agentId: string;
   agentKey: string;
+  model?: string;
   status: string;
   text: string;
   output: TOutput;
@@ -42,6 +43,7 @@ export interface WfAgentResult<TOutput = unknown> {
   status: string;
   text: string;
   output: TOutput;
+  model?: string;
 }
 
 export interface WfMapOptions {
@@ -70,12 +72,12 @@ export type WfSettled<T> = WfSettledOk<T> | WfSettledErr;
 
 /** Runtime `wf` object injected into every camelRun workflow script. */
 export interface WfContext {
-  agent<TOutput = unknown>(prompt: string, opts?: { outputSchema?: Record<string, unknown> }): Promise<WfAgentResult<TOutput>>;
+  agent<TOutput = unknown>(prompt: string, opts?: { outputSchema?: Record<string, unknown>; model?: string }): Promise<WfAgentResult<TOutput>>;
   run<TOutput = unknown>(target: SwarmTarget, promptOrInput: unknown, opts?: WfRunOptions): Promise<WfRunResult<TOutput>>;
   map<TItem, TOut>(items: readonly TItem[], fn: (item: TItem, index: number, wf: WfContext) => Promise<TOut> | TOut, opts?: WfMapOptions & { settle?: false }): Promise<TOut[]>;
   map<TItem, TOut>(items: readonly TItem[], fn: (item: TItem, index: number, wf: WfContext) => Promise<TOut> | TOut, opts: WfMapOptions & { settle: true }): Promise<Array<WfSettled<TOut>>>;
   parallel<T = unknown>(
-    tasks: ReadonlyArray<((index: number, wf: WfContext) => Promise<T> | T) | string | { prompt: string; outputSchema?: Record<string, unknown> }>,
+    tasks: ReadonlyArray<((index: number, wf: WfContext) => Promise<T> | T) | string | { prompt: string; outputSchema?: Record<string, unknown>; model?: string }>,
     opts?: WfParallelOptions,
   ): Promise<T[]>;
   bash(command: string, opts?: { timeoutSeconds?: number; cwd?: string }): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string }>;
@@ -120,6 +122,7 @@ export interface WorkflowMapScriptOptions {
   fork?: boolean;
   keepAgent?: boolean;
   maxSteps?: number;
+  model?: string;
 }
 
 /**
@@ -134,6 +137,7 @@ export function workflowMapScript(options: WorkflowMapScriptOptions): string {
   if (options.fork !== undefined) runOpts.fork = options.fork;
   if (options.keepAgent !== undefined) runOpts.keepAgent = options.keepAgent;
   if (options.maxSteps !== undefined) runOpts.maxSteps = options.maxSteps;
+  if (options.model !== undefined) runOpts.model = options.model;
   const mapOpts: Record<string, unknown> = {};
   if (options.concurrency !== undefined) mapOpts.concurrency = options.concurrency;
   if (options.settle !== undefined) mapOpts.settle = options.settle;

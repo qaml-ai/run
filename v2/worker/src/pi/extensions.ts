@@ -1689,7 +1689,11 @@ async function discoverStandardMcpTools(
           ...(deferred ? { deferred: true as const } : {}),
           async execute(args, _api, context) {
             const callUrl = assertSafeWebhookUrl(server.url, options.env).toString();
-            const callClient = new McpClient({ name: "camelrun-v2", version: "2.0.0" });
+            const callClient = new McpClient({
+              name: "camelrun-v2",
+              version: "2.0.0",
+              requestTimeoutMs: EGRESS_DEADLINES.mcpCallMs,
+            });
             const callTransport = new StreamableHttpTransport({
               url: callUrl,
               headers: transportHeaders(await openToolHeaders(options.env, options.agent.tenantId, { kind: "mcp", name: server.name }, server.headers)),

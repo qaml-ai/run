@@ -129,7 +129,14 @@ export interface InjectionLocation {
 
 /** A bound credential as the gateway finds it now: usable, or why it is not. */
 export type EgressCredentialState =
-  | { ok: true; networking: CredentialNetworking; injection: InjectionLocation; open(): Promise<string> }
+  | {
+      ok: true;
+      networking: CredentialNetworking;
+      injection: InjectionLocation;
+      open(): Promise<string>;
+      /** Optional per-request check (e.g. read-only GitHub clones refusing push/API writes); returns reason to deny or null. */
+      requestAllowed?: (request: Request, url: URL) => string | null;
+    }
   | {
       ok: false;
       reason: string;
@@ -728,6 +735,8 @@ export async function substituteEgressRequest(
           continue;
         }
         if (!s.ok) throw new EgressSubstitutionError(b, s.reason);
+        const denied = s.requestAllowed?.(request, url);
+        if (denied) throw new EgressSubstitutionError(b, denied);
         if (raw) {
           if (!s.injection.header) {
             used(b, "header", "location_not_allowed");
@@ -759,6 +768,8 @@ export async function substituteEgressRequest(
         continue;
       }
       if (!s.ok) throw new EgressSubstitutionError(b, s.reason);
+      const denied = s.requestAllowed?.(request, url);
+      if (denied) throw new EgressSubstitutionError(b, denied);
       if (!s.injection.query) {
         used(b, "query", "location_not_allowed");
         continue;
@@ -797,6 +808,11 @@ export async function substituteEgressRequest(
     const s = stateOf(b);
     if (!s.ok) {
       replacements.set(b.placeholder, new EgressSubstitutionError(b, s.reason));
+      continue;
+    }
+    const denied = s.requestAllowed?.(request, url);
+    if (denied) {
+      replacements.set(b.placeholder, new EgressSubstitutionError(b, denied));
       continue;
     }
     try {

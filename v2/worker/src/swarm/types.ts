@@ -306,6 +306,7 @@ export interface SwarmChildResult {
   agentId: string;
   agentKey: string;
   runId: string;
+  model: string;
   status: string;
   text: string;
   output: unknown;
