@@ -60,6 +60,11 @@ export interface Card {
   fields?: [string, string][];
   imageUrl?: string;
   actions?: { id: string; label: string; value: string; style?: "primary" | "danger" }[];
+  /**
+   * A button that opens a URL in the person's browser (no postback). Adapters without link buttons show it as text.
+   * The core only puts one on a card that goes privately to one person (see `capabilities.privateSend`).
+   */
+  link?: { label: string; url: string };
 }
 
 /** Bytes the core already holds for an outbound file. */
@@ -176,6 +181,13 @@ export interface AdapterManifest {
      * `delete`. An adapter whose stream ends with `sendFinal` would see that reply queued behind the deletion.
      */
     stopControl?: boolean;
+    /**
+     * How the adapter delivers a part only one person may see (`sendPrivate`): `ephemeral` shows it in place, to them
+     * alone (Slack chat.postEphemeral); `dm` sends it in a direct conversation with them. Absent or `none`: it can't,
+     * and the core never sends private content (a sign-in link) there, not even in a DM: an ordinary send goes to
+     * whoever the conversation names, which can be someone else (an email thread's latest sender).
+     */
+    privateSend?: "ephemeral" | "dm" | "none";
   };
   /** Outbound token buckets. `scope` picks the key: the conversation (`chat`/`channel`) or the whole bot. */
   rateLimits: { scope: "chat" | "channel" | "bot" | "route"; perSecond: number; burst?: number }[];
@@ -268,6 +280,13 @@ export interface ChannelAdapter {
   fetchFile(ctx: Ctx, ref: Ref): Promise<Response>;
   send(ctx: Ctx, to: Target, part: OutboundPart): Promise<SendResult>;
   edit?(ctx: Ctx, to: Target, ref: Ref, part: OutboundPart): Promise<void>;
+  /**
+   * Send a part that only `userId` (an `InboundSender.id`) sees, in or next to `to` (`capabilities.privateSend`).
+   * It must be addressed to `userId` itself, never to whoever `to` (or its mutable `meta`) names: the core sends a
+   * sign-in page only this way. Not edited later by the core: a press on it is acknowledged with `ackAction` and
+   * `replace`.
+   */
+  sendPrivate?(ctx: Ctx, to: Target, userId: string, part: OutboundPart): Promise<SendResult>;
   delete?(ctx: Ctx, to: Target, ref: Ref): Promise<void>;
   /** Show progress: a typing indicator, or a status line where the platform has one. `""` clears a status line. */
   typing?(ctx: Ctx, to: Target, status?: string): Promise<void>;
@@ -279,8 +298,12 @@ export interface ChannelAdapter {
   react?(ctx: Ctx, to: Target, messageRef: Ref, emoji: string, on: boolean): Promise<void>;
   /** Native streaming. Absent (or `start` answering null for this target): post-and-edit when `edit` exists. */
   stream?: NativeStream;
-  /** Answer a button press so the platform stops its spinner (Telegram answerCallbackQuery). */
-  ackAction?(ctx: Ctx, event: InboundEvent, text?: string): Promise<void>;
+  /**
+   * Answer a button press so the platform stops its spinner (Telegram answerCallbackQuery). With `replace`, `text`
+   * also replaces the message the button was on and its buttons go, where the platform can (a private card the core
+   * can't edit: Slack's response_url, Telegram's editMessageText).
+   */
+  ackAction?(ctx: Ctx, event: InboundEvent, text?: string, options?: { replace?: boolean }): Promise<void>;
   /** A link that opens a DM with the bot and pairs the sender, when the platform has one. */
   pairLink?(account: Record<string, string>, code: string): string | null;
   /** Where the user sets the platform up (Slack's "create app from manifest" link), given the channel's inbound URL. */

@@ -10,6 +10,7 @@ import { adapterAgentKey, ensureChannelAgent } from "./agents.ts";
 import { processHttpInbound } from "./http-inbound.ts";
 import {
   isSendError,
+  type Card,
   type ChannelAdapter,
   type Ctx,
   type InboundEvent,
@@ -25,7 +26,7 @@ import { cardToMarkdown, splitMarkdown } from "./render.ts";
 import type { ChannelOrigin, ChannelRunEvent, ChannelRuntimeConfig } from "./types.ts";
 
 export { getChannelStub } from "./stub.ts";
-import { approvalVerdict, configChanges, framePrompt, mayAnswer, pairingCodeIn, readInboundFile, replyBody, sharedBeyondOwner } from "./channel-do-pure.ts";
+import { approvalVerdict, configChanges, framePrompt, mayAnswer, pairingCodeIn, readInboundFile, replyBody, sharedBeyondOwner, signInUrl, URL_INPUT } from "./channel-do-pure.ts";
 import { conversationMode, headerField, isQuietReply, quoteRuntimeMarkers, mayBecomeQuiet, quietAllowed, spansThreads, triggerMode, triggers } from "./channel-do-pure.ts";
 import { outboxBackoffMs } from "../lib/retry-schedules.ts";
 import { createKeyedSerializer } from "../lib/reliable.ts";
@@ -136,7 +137,11 @@ interface ThreadRow {
 }
 
 interface OutboxPartJson {
-  op: "send" | "edit" | "stream_end" | "delete";
+  /** `send_private`: only `userId` sees it (`ChannelAdapter.sendPrivate`); its part is blanked once it went out. */
+  op: "send" | "edit" | "stream_end" | "delete" | "send_private";
+  userId?: string;
+  /** A sign-in's private card or thread line: not sent once that input is no longer pending. */
+  forInput?: string;
   part?: OutboundPart | { type: "file"; r2Key: string; name: string; contentType: string; caption?: string };
   ref?: string;
   /** stream_end: what to finish the stream with. */
@@ -295,6 +300,7 @@ export class ChannelDO extends DurableObject<Env> {
     this.cfg = cfg;
     this.secretsCache = null;
     this.kvSet("config", JSON.stringify(cfg));
+    if (cfg.status === "disabled") this.privatesOff();
     // New credentials or scopes may allow reactions again.
     this.kvDelete("reactions_off");
     const changes = previous ? configChanges(previous, cfg) : undefined;
@@ -958,7 +964,8 @@ export class ChannelDO extends DurableObject<Env> {
       "SELECT input_id, asker, kind, agent_id, options_json FROM pending_inputs WHERE target_key = ?1 AND state = 'pending' ORDER BY created_at DESC LIMIT 1", tkey,
     ).toArray()[0];
     const reply = replyBody(event.text);
-    if (pending && reply) {
+    // A sign-in is finished with its card's Done or Cancel, never by text: "done" in the thread is a message to the agent.
+    if (pending && reply && pending.kind !== URL_INPUT) {
       this.throwIfOff();
       const allowed = mayAnswer(cfg.access, pending, event.sender);
       if (pending.kind === "approval") {
@@ -1016,6 +1023,12 @@ export class ChannelDO extends DurableObject<Env> {
          WHERE p.agent_id = ?1 AND p.asker = ?2 AND p.kind = 'approval' AND p.state = 'pending' AND t.status = 'input'`,
         agentId, event.sender.id,
       ).toArray().some(input => !mayAnswer(cfg.access, input, event.sender));
+      // Nor does it end their own open sign-in ("@bot done" after signing in): it waits behind the parked run, and the
+      // agent reads it once the sign-in is finished (Done) or cancelled.
+      const signInOpen = this.sql().exec(
+        "SELECT 1 FROM pending_inputs WHERE (agent_id = ?1 OR target_key = ?4) AND asker = ?2 AND kind = ?3 AND state = 'pending' LIMIT 1",
+        agentId, event.sender.id, URL_INPUT, tkey,
+      ).toArray().length > 0;
       const origin: ChannelOrigin = {
         channel: { id: cfg.id, kind: cfg.adapter! },
         conversation: { id: target.conversation, type: event.conversation.type, ...(typeof target.thread === "string" ? { thread: target.thread } : {}) },
@@ -1035,7 +1048,7 @@ export class ChannelDO extends DurableObject<Env> {
         channelWatch: { channelId: cfg.id, tenantId: cfg.tenantId, stream: adapter.manifest.capabilities.streaming !== "none" },
         ...(files.length ? { files } : {}),
         // Nor may an unaddressed turn, queued before a run asks something, supersede that question.
-        ...(waitsOnOthers || !event.mentionsBot ? { supersedeInputs: false } : {}),
+        ...(waitsOnOthers || signInOpen || !event.mentionsBot ? { supersedeInputs: false } : {}),
       });
       const now = Date.now();
       const inserted = this.sql().exec(
@@ -1146,9 +1159,9 @@ export class ChannelDO extends DurableObject<Env> {
 
   // ---- Human input: buttons and text answers ----
 
-  private async ack(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, message?: string, ctx?: Ctx): Promise<void> {
+  private async ack(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, message?: string, ctx?: Ctx, replace = false): Promise<void> {
     if (!adapter.ackAction || this.turnedOff()) return;
-    await adapter.ackAction(ctx ?? (await this.ctxFor(cfg)), event, message).catch(() => {});
+    await adapter.ackAction(ctx ?? (await this.ctxFor(cfg)), event, message, replace ? { replace: true } : undefined).catch(() => {});
   }
 
   private async handleAction(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, who: Who): Promise<void> {
@@ -1166,24 +1179,44 @@ export class ChannelDO extends DurableObject<Env> {
       return;
     }
     const [, inputId, choice] = match;
-    const row = this.sql().exec<{ asker: string; kind: string; options_json: string; state: string; target_key: string }>(
-      "SELECT asker, kind, options_json, state, target_key FROM pending_inputs WHERE input_id = ?1", inputId!,
+    const row = this.sql().exec<{ asker: string; kind: string; options_json: string; state: string; target_key: string; message_ref: string | null }>(
+      "SELECT asker, kind, options_json, state, target_key, message_ref FROM pending_inputs WHERE input_id = ?1", inputId!,
     ).toArray()[0];
     if (!row || row.state !== "pending") {
       this.log("action", "ignored", { eventId: event.id, detail: "input_not_pending", who });
-      await this.ack(cfg, adapter, event, "This request is no longer open.", ctx);
+      // A sign-in card is private, so nothing edits it: the press replaces it.
+      await this.ack(cfg, adapter, event, "This request is no longer open.", ctx, row?.kind === URL_INPUT);
       return;
     }
+    const signIn = row.kind === URL_INPUT;
     if (!mayAnswer(cfg.access, row, event.sender)) {
       const approval = row.kind === "approval" && sharedBeyondOwner(cfg.access);
-      this.log("action", "denied", { eventId: event.id, detail: approval ? "not_owner_or_approver" : "not_asker_or_approver", who });
-      await this.ack(cfg, adapter, event, approval
-        ? "Only the owner or an approver can approve this."
-        : "Only the person who asked, the owner or an approver can answer this.", ctx);
+      this.log("action", "denied", { eventId: event.id, detail: signIn ? "not_asker" : approval ? "not_owner_or_approver" : "not_asker_or_approver", who });
+      await this.ack(cfg, adapter, event, signIn
+        ? "Only the person who asked can finish this sign-in."
+        : approval
+          ? "Only the owner or an approver can approve this."
+          : "Only the person who asked, the owner or an approver can answer this.", ctx);
+      return;
+    }
+    if (signIn && choice !== "y" && choice !== "n") {
+      this.log("action", "ignored", { eventId: event.id, detail: "unknown_action", who });
+      await this.ack(cfg, adapter, event, undefined, ctx);
       return;
     }
     const options = JSON.parse(row.options_json) as string[];
+    // A sign-in's Done and Cancel answer it as hosted MCP does: accept is `approved: true`, decline `approved: false`.
     const body = choice === "y" ? { approved: true } : choice === "n" ? { approved: false } : { answer: options[Number(choice!.slice(1))] ?? "" };
+    if (signIn) {
+      // Answered first: the private card is replaced by what actually happened, and nothing more goes in public.
+      const outcome = await this.answerInput(cfg, inputId!, body, event, row.target_key, who, false);
+      await this.ack(cfg, adapter, event, outcome === "closed" ? "This request is no longer open."
+        : outcome === "failed" ? "That request could not be answered. Finish it in the camelRun console."
+        : choice === "y" ? "Thanks, continuing." : "Sign-in cancelled.", ctx,
+        // The public card the core records (a link-free notice) is edited by answerInput; only a private one is replaced.
+        !(row.message_ref && event.action?.messageRef === row.message_ref));
+      return;
+    }
     await this.ack(cfg, adapter, event, "Got it.", ctx);
     if (await this.answerInput(cfg, inputId!, body, event, row.target_key, who) === "closed") {
       this.enqueue(row.target_key, null, { op: "send", part: { type: "text", markdown: "This request is no longer open." } });
@@ -1226,9 +1259,11 @@ export class ChannelDO extends DurableObject<Env> {
     event: InboundEvent,
     tkey: string,
     who: Who,
+    /** Post "could not be answered" in the conversation on failure (a sign-in says so on its private card instead). */
+    notify = true,
   ): Promise<"answered" | "closed" | "failed"> {
-    const row = this.sql().exec<{ agent_id: string; run_id: string; message_ref: string | null; asker: string }>(
-      "SELECT agent_id, run_id, message_ref, asker FROM pending_inputs WHERE input_id = ?1", inputId,
+    const row = this.sql().exec<{ agent_id: string; run_id: string; message_ref: string | null; asker: string; kind: string }>(
+      "SELECT agent_id, run_id, message_ref, asker, kind FROM pending_inputs WHERE input_id = ?1", inputId,
     ).toArray()[0];
     if (!row) return "closed";
     try {
@@ -1240,23 +1275,27 @@ export class ChannelDO extends DurableObject<Env> {
     } catch (error) {
       const code = extractApiError(error)?.code ?? "error";
       this.sql().exec("UPDATE pending_inputs SET state = 'closed' WHERE input_id = ?1", inputId);
+      this.dropClosedPrivates();
       if (code === "input_already_resolved" || code === "input_expired" || code === "input_not_found") {
         this.log("input", "closed", { eventId: event.id, detail: code, who });
         return "closed";
       }
       this.log("input", "failed", { eventId: event.id, detail: code, who });
-      this.enqueue(tkey, null, { op: "send", part: { type: "text", markdown: `That request could not be answered (${code}).` } });
+      if (notify) this.enqueue(tkey, null, { op: "send", part: { type: "text", markdown: `That request could not be answered (${code}).` } });
       return "failed";
     }
     this.sql().exec("UPDATE pending_inputs SET state = 'answered' WHERE input_id = ?1", inputId);
+    this.dropClosedPrivates();
     // A resumed turn starts its Stop clock again unless it already has a control: no card right behind the answer.
     this.sql().exec(
       "UPDATE turns SET status = 'running', typing_at = 0, started_at = CASE WHEN stop_ref IS NULL THEN ?2 ELSE started_at END WHERE run_id = ?1",
       row.run_id, Date.now(),
     );
     this.log("input", "answered", { eventId: event.id, detail: body.approved === undefined ? "answer" : body.approved ? "approved" : "denied", who });
-    const senderLabel = event.sender.name ?? event.sender.handle ?? event.sender.id;
-    const verdict = body.approved === true ? "Approved" : body.approved === false ? "Denied" : `Answered: ${body.answer}`;
+    const senderLabel = who.sender?.name ?? event.sender.name ?? event.sender.handle ?? event.sender.id;
+    const verdict = row.kind === URL_INPUT
+      ? (body.approved ? "Account connected" : "Sign-in cancelled")
+      : body.approved === true ? "Approved" : body.approved === false ? "Denied" : `Answered: ${body.answer}`;
     // Email can't edit what it sent: its card stays as it was.
     if (row.message_ref && getAdapter(cfg.adapter!).manifest.capabilities.edit) {
       this.enqueue(tkey, row.run_id, { op: "edit", ref: row.message_ref, part: { type: "text", markdown: `${verdict} by ${senderLabel}.` } });
@@ -1294,6 +1333,11 @@ export class ChannelDO extends DurableObject<Env> {
     if (message.type === "input_required" && message.input) {
       const input = message.input;
       const prompt = input.prompt ?? {};
+      const signIn = signInUrl(input);
+      if (signIn) {
+        this.requestSignIn(cfg, adapter, turn, message, signIn);
+        return;
+      }
       const question = typeof prompt.question === "string" ? prompt.question
         : typeof prompt.tool === "string" ? `Approve the call to ${prompt.tool}?`
         : input.kind === "approval" ? "The agent asks for approval." : "The agent has a question.";
@@ -1336,6 +1380,7 @@ export class ChannelDO extends DurableObject<Env> {
     }
     // Close any inputs answered elsewhere, expired or superseded that a channel reply hasn't already closed.
     this.sql().exec("UPDATE pending_inputs SET state = 'closed' WHERE run_id = ?1 AND state = 'pending'", message.runId);
+    this.dropClosedPrivates();
     if (message.type === "completed") {
       await this.finishTurn(cfg, adapter, turn, message.text ?? "");
       // Behind the reply, in the same queue: the Stop control goes once the answer is there.
@@ -1372,6 +1417,111 @@ export class ChannelDO extends DurableObject<Env> {
         await adapter.typing!(active.ctx, this.threadTarget(thread), "").catch(() => {});
       }
       this.log("turn", "cancelled", { detail: message.runId });
+    }
+  }
+
+  /**
+   * A URL-mode request (an MCP server asking the person to open a page, usually to connect an account). The page goes
+   * only to the person whose message started the turn, and only through the adapter's `sendPrivate`, which addresses
+   * them directly: never by an ordinary send, whose recipient can be someone else (an email thread's latest sender).
+   * A group conversation sees a neutral line without it. An adapter that can't send privately (email) shows a notice
+   * without it, with Cancel where it has buttons: finish it in the console or the API. Done and Cancel answer it; a
+   * text reply never does. The URL is never logged.
+   */
+  private requestSignIn(
+    cfg: ChannelRuntimeConfig,
+    adapter: ChannelAdapter,
+    turn: TurnRow,
+    message: ChannelRunEvent,
+    signIn: { url: string | null; message: string },
+  ): void {
+    const input = message.input!;
+    this.sql().exec(
+      `INSERT INTO pending_inputs (input_id, run_id, agent_id, target_key, asker, kind, options_json, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', ?7) ON CONFLICT DO NOTHING`,
+      input.id, message.runId, message.agentId, turn.target_key, turn.asker, URL_INPUT, Date.now(),
+    );
+    this.sql().exec("UPDATE turns SET status = 'input' WHERE run_id = ?1", message.runId);
+    const thread = this.readThread(turn.target_key);
+    const meta = thread ? JSON.parse(thread.meta_json) as Record<string, string> : {};
+    const inDm = meta.chatType === "dm";
+    const buttons = adapter.manifest.capabilities.buttons;
+    const name = this.freshName(`u:${turn.asker}`)?.name ?? turn.asker_handle ?? "Someone";
+    // A turned-off channel queues no page either (see privatesOff).
+    const privately = Boolean(signIn.url) && cfg.status !== "disabled"
+      && (adapter.manifest.capabilities.privateSend ?? "none") !== "none" && Boolean(adapter.sendPrivate);
+    if (privately) {
+      const card: Card = {
+        title: "Sign-in needed",
+        text: buttons
+          ? `${signIn.message}\n\nOpen the page, finish there, then press Done. Only you can see this.`
+          : `${signIn.message}\n\nOpen the page and finish there, then answer this request in the camelRun console: a reply here doesn't.`,
+        link: { label: "Open sign-in page", url: signIn.url! },
+        actions: buttons ? [this.signInAction(input.id, "done"), this.signInAction(input.id, "cancel")] : [],
+      };
+      const part: OutboundPart = buttons ? { type: "card", card } : { type: "text", markdown: cardToMarkdown(card) };
+      this.enqueue(turn.target_key, message.runId, { op: "send_private", userId: turn.asker, part, forInput: input.id });
+      // A DM is the person's own: the card says it all.
+      if (!inDm) {
+        this.enqueue(turn.target_key, message.runId, {
+          op: "send", part: { type: "text", markdown: `${name} needs to connect an account to continue; check your private message.` },
+          recordFor: { inputId: input.id }, forInput: input.id,
+        });
+      }
+    } else {
+      this.enqueue(turn.target_key, message.runId, {
+        op: "send", part: this.signInNotice(adapter, input.id, `${name} needs to connect an account to continue. The sign-in page can't be shown here`),
+        recordFor: { inputId: input.id }, forInput: input.id,
+      });
+    }
+    this.log("turn", "input_required", { detail: `${message.runId}:url:${privately ? "private" : signIn.url ? "no_private" : "invalid_url"}` });
+  }
+
+  private signInAction(inputId: string, which: "done" | "cancel"): NonNullable<Card["actions"]>[number] {
+    return which === "done"
+      ? { id: "done", label: "Done", value: `inp:${inputId}:y`, style: "primary" }
+      : { id: "cancel", label: "Cancel", value: `inp:${inputId}:n` };
+  }
+
+  /** A sign-in notice for everyone in the conversation: never the page; Cancel where there are buttons. */
+  private signInNotice(adapter: ChannelAdapter, inputId: string, lead: string): OutboundPart {
+    const buttons = adapter.manifest.capabilities.buttons;
+    const card: Card = {
+      title: "Sign-in needed",
+      text: `${lead}: finish it in the camelRun console${buttons ? ", or cancel" : ""}.`,
+      actions: buttons ? [this.signInAction(inputId, "cancel")] : [],
+    };
+    return buttons ? { type: "card", card } : { type: "text", markdown: cardToMarkdown(card) };
+  }
+
+  /**
+   * A sign-in's private part didn't (or may not have) reached its person: forget the page and say so, without it, in
+   * one public message. The thread's "check your private message" line becomes that notice: rewritten while it still
+   * waits behind the private part (it always does: one queue per conversation), edited if it went out already, and
+   * posted only where there is none (a DM).
+   */
+  private privateUndelivered(row: { id: number; target_key: string; run_id: string | null }, body: OutboxPartJson, sure: boolean): void {
+    this.blankPrivate(row.id);
+    const cfg = this.cfg ?? this.readConfig();
+    if (!cfg?.adapter || !body.forInput) return;
+    const input = this.sql().exec<{ message_ref: string | null }>(
+      "SELECT message_ref FROM pending_inputs WHERE input_id = ?1 AND state = 'pending'", body.forInput,
+    ).toArray()[0];
+    if (!input) return;
+    const adapter = getAdapter(cfg.adapter);
+    const part = this.signInNotice(adapter, body.forInput, sure ? "The sign-in page couldn't be sent privately" : "The sign-in page may not have been sent privately");
+    const notice: OutboxPartJson = { op: "send", part, recordFor: { inputId: body.forInput }, forInput: body.forInput };
+    const queued = this.sql().exec<{ id: number }>(
+      `SELECT id FROM outbox WHERE target_key = ?1 AND state = 'pending' AND json_extract(body_json, '$.op') = 'send'
+       AND json_extract(body_json, '$.forInput') = ?2 ORDER BY id LIMIT 1`,
+      row.target_key, body.forInput,
+    ).toArray()[0];
+    if (queued) {
+      this.sql().exec("UPDATE outbox SET body_json = ?2 WHERE id = ?1", queued.id, JSON.stringify(notice));
+    } else if (input.message_ref && adapter.manifest.capabilities.edit) {
+      this.enqueue(row.target_key, row.run_id, { op: "edit", ref: input.message_ref, part, forInput: body.forInput });
+    } else {
+      this.enqueue(row.target_key, row.run_id, notice);
     }
   }
 
@@ -1716,10 +1866,12 @@ export class ChannelDO extends DurableObject<Env> {
     for (const row of sql.exec<{ id: number; target_key: string; body_json: string }>("SELECT id, target_key, body_json FROM outbox WHERE state = 'sending'").toArray()) {
       if (this.inFlight.has(row.id)) continue;
       // Edits (and stream ends) are idempotent: they go again. A send goes again only where the platform dedupes.
-      if (adapter.manifest.capabilities.idempotentSend || (JSON.parse(row.body_json) as OutboxPartJson).op !== "send") {
+      const op = (JSON.parse(row.body_json) as OutboxPartJson).op;
+      if (adapter.manifest.capabilities.idempotentSend || (op !== "send" && op !== "send_private")) {
         sql.exec("UPDATE outbox SET state = 'pending' WHERE id = ?1", row.id);
       } else {
         sql.exec("UPDATE outbox SET state = 'uncertain', error = 'interrupted while sending' WHERE id = ?1", row.id);
+        if (op === "send_private") this.privateUndelivered({ id: row.id, target_key: row.target_key, run_id: null }, JSON.parse(row.body_json) as OutboxPartJson, false);
         this.log("outbound", "uncertain", { conversation: row.target_key.split("|")[0], detail: "interrupted while sending" });
       }
     }
@@ -1739,6 +1891,7 @@ export class ChannelDO extends DurableObject<Env> {
         const thread = this.readThread(row.target_key);
         if (!thread) {
           sql.exec("UPDATE outbox SET state = 'failed', error = 'unknown conversation' WHERE id = ?1", row.id);
+          if ((JSON.parse(row.body_json) as OutboxPartJson).op === "send_private") this.blankPrivate(row.id);
           continue;
         }
         const target = this.threadTarget(thread);
@@ -1790,6 +1943,12 @@ export class ChannelDO extends DurableObject<Env> {
         }
         body.ref = ref;
       }
+      if (body.forInput && this.sql().exec("SELECT 1 FROM pending_inputs WHERE input_id = ?1 AND state = 'pending'", body.forInput).toArray().length === 0) {
+        // Answered, cancelled or ended while it waited (a backoff, a turned-off channel): never a stale sign-in card.
+        sql.exec("UPDATE outbox SET state = 'sent', attempts = attempts + 1 WHERE id = ?1", row.id);
+        if (body.op === "send_private") this.blankPrivate(row.id);
+        return;
+      }
       const stopTurn = body.recordFor?.stopFor ? this.readTurn(body.recordFor.stopFor) : null;
       if (stopTurn && stopTurn.status !== "running") {
         // The run ended (or paused for input) while its Stop control waited in the queue: never post it late. A
@@ -1803,6 +1962,9 @@ export class ChannelDO extends DurableObject<Env> {
         await adapter.delete(ctx, target, body.ref!);
       } else if (body.op === "send") {
         result = await adapter.send(ctx, target, await this.resolvePart(body.part));
+      } else if (body.op === "send_private") {
+        if (!adapter.sendPrivate || !body.userId) throw Object.assign(new Error("adapter cannot send privately"), { permanent: true });
+        await adapter.sendPrivate(ctx, target, body.userId, await this.resolvePart(body.part));
       } else if (body.op === "edit") {
         if (!adapter.edit) throw Object.assign(new Error("adapter cannot edit"), { permanent: true });
         await adapter.edit(ctx, target, body.ref!, await this.resolvePart(body.part));
@@ -1816,6 +1978,8 @@ export class ChannelDO extends DurableObject<Env> {
         }
       }
       sql.exec("UPDATE outbox SET state = 'sent', ref = ?2, attempts = attempts + 1 WHERE id = ?1", row.id, result?.ref ?? body.ref ?? null);
+      // What only one person may see (a sign-in page) is not kept once it is out.
+      if (body.op === "send_private") this.blankPrivate(row.id);
       if (result?.meta) this.upsertThread(row.target_key, this.threadTarget(thread), result.meta);
       // An agent's own top-level message (a daily summary) opens a thread that is the agent's: replies to it reach it.
       if (body.recordFor?.opensThreadFor && result?.thread) {
@@ -1839,12 +2003,17 @@ export class ChannelDO extends DurableObject<Env> {
       const message = (error as Error)?.message?.slice(0, 300) ?? "error";
       const settleError = async (state: "failed" | "uncertain", disableReason?: string) => {
         sql.exec("UPDATE outbox SET state = ?2, attempts = ?3, error = ?4 WHERE id = ?1", row.id, state, attempts, message);
+        if (body.op === "send_private") {
+          // The thread was told to check a private message that never came: say so, still without the page.
+          if (disableReason) this.blankPrivate(row.id);
+          else this.privateUndelivered(row, body, state === "failed");
+        }
         if (disableReason) await this.disable(cfg, disableReason);
         else this.log("outbound", state, { conversation: target.conversation, detail: message });
       };
       if (send?.code === "credential_revoked") return settleError("failed", "credential_revoked");
       // It may have been delivered. Re-sending could duplicate it, and the turn is never re-run: surface it.
-      if (send?.uncertain && !adapter.manifest.capabilities.idempotentSend && body.op === "send") return settleError("uncertain");
+      if (send?.uncertain && !adapter.manifest.capabilities.idempotentSend && (body.op === "send" || body.op === "send_private")) return settleError("uncertain");
       if (permanent || attempts >= OUTBOX_MAX_ATTEMPTS) return settleError("failed");
       const retryAfter = send?.retryAfterMs;
       if (retryAfter) this.blockBuckets(adapter, target, Date.now() + retryAfter);
@@ -1852,6 +2021,36 @@ export class ChannelDO extends DurableObject<Env> {
       sql.exec("UPDATE outbox SET state = 'pending', attempts = ?2, next_at = ?3, error = ?4 WHERE id = ?1", row.id, attempts, Date.now() + delay, message);
       this.log("outbound", "retry", { conversation: target.conversation, detail: `${delay}ms: ${message}` });
     }
+  }
+
+  /**
+   * The channel is off: a queued sign-in page waits for nobody (it might never go out, and would sit in storage), so
+   * each becomes the link-free notice, which goes out with the rest if the channel comes back on.
+   */
+  private privatesOff(): void {
+    const rows = this.sql().exec<{ id: number; target_key: string; run_id: string | null; body_json: string }>(
+      "SELECT id, target_key, run_id, body_json FROM outbox WHERE state = 'pending' AND json_extract(body_json, '$.op') = 'send_private'",
+    ).toArray();
+    for (const row of rows) {
+      this.sql().exec("UPDATE outbox SET state = 'failed', error = 'channel turned off' WHERE id = ?1", row.id);
+      this.privateUndelivered(row, JSON.parse(row.body_json) as OutboxPartJson, true);
+    }
+  }
+
+  /**
+   * Private parts still queued for sign-ins that are no longer pending: never sent, and their page not kept (a channel
+   * turned off and never back on would otherwise hold it).
+   */
+  private dropClosedPrivates(): void {
+    this.sql().exec(
+      `UPDATE outbox SET state = 'sent', body_json = ?1 WHERE state = 'pending' AND json_extract(body_json, '$.op') = 'send_private'
+       AND json_extract(body_json, '$.forInput') IN (SELECT input_id FROM pending_inputs WHERE state != 'pending')`,
+      JSON.stringify({ op: "send_private" }),
+    );
+  }
+
+  private blankPrivate(id: number): void {
+    this.sql().exec("UPDATE outbox SET body_json = ?2 WHERE id = ?1", id, JSON.stringify({ op: "send_private" }));
   }
 
   /** Parts that must follow `row` in its conversation: queued right behind it (before later rows). */
@@ -1865,6 +2064,7 @@ export class ChannelDO extends DurableObject<Env> {
     const updated: ChannelRuntimeConfig = { ...cfg, status: "disabled", statusReason: reason };
     this.cfg = updated;
     this.kvSet("config", JSON.stringify(updated));
+    this.privatesOff();
     this.log("channel", "disabled", { detail: reason });
     this.dropPendingInbox();
     await getTenantStub(this.env, cfg.tenantId).setChannelStatus(cfg.id, "disabled", reason).catch(error => {

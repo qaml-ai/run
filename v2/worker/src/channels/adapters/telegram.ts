@@ -3,6 +3,7 @@ import {
   CHANNEL_CONTRACT,
   CredentialRevokedError,
   SendError,
+  type Card,
   type ChannelAdapter,
   type Ctx,
   type InboundEvent,
@@ -48,6 +49,8 @@ export const TELEGRAM_MANIFEST = {
     proactive: "any",
     idempotentSend: false,
     typingIntervalMs: 4_000,
+    // A user's id is their private chat with the bot (once they have started it).
+    privateSend: "dm",
   },
   // About one message a second per chat and 20 a minute per group; 30 a second across the bot.
   rateLimits: [
@@ -105,9 +108,23 @@ function chatTarget(to: Target): { chat_id: string; message_thread_id?: number }
   return { chat_id: to.conversation, ...(thread && Number.isSafeInteger(thread) ? { message_thread_id: thread } : {}) };
 }
 
-function inlineKeyboard(actions: { label: string; value: string }[]) {
-  // Telegram's callback_data is at most 64 bytes.
-  return { inline_keyboard: actions.map(action => [{ text: action.label.slice(0, 64), callback_data: action.value.slice(0, 64) }]) };
+function inlineKeyboard(actions: { label: string; value: string }[], link?: { label: string; url: string }) {
+  // Telegram's callback_data is at most 64 bytes. A link is a URL button: verbatim, never through the HTML text.
+  return {
+    inline_keyboard: [
+      ...(link ? [[{ text: link.label.slice(0, 64), url: link.url }]] : []),
+      ...actions.map(action => [{ text: action.label.slice(0, 64), callback_data: action.value.slice(0, 64) }]),
+    ],
+  };
+}
+
+/** A card as Telegram text and keyboard: its link a URL button, so the HTML rendering can't touch it (`a_b_c`). */
+function cardMessage(card: Card): { markdown: string; extra: Record<string, unknown> } {
+  const actions = card.actions ?? [];
+  return {
+    markdown: cardToMarkdown({ ...card, actions: [], link: undefined }),
+    extra: actions.length || card.link ? { reply_markup: inlineKeyboard(actions, card.link) } : {},
+  };
 }
 
 /** Send HTML; if Telegram rejects the entities, send the same text plain, and log that it did. */
@@ -249,8 +266,8 @@ export const telegramAdapter: ChannelAdapter = {
       return { ref: `${to.conversation}:${sent.message_id}` };
     }
     if (part.type === "card") {
-      const actions = part.card.actions ?? [];
-      const sent = await sendText(ctx, to, cardToMarkdown({ ...part.card, actions: [] }), actions.length ? { reply_markup: inlineKeyboard(actions) } : {});
+      const { markdown, extra } = cardMessage(part.card);
+      const sent = await sendText(ctx, to, markdown, extra);
       return { ref: `${to.conversation}:${sent.message_id}` };
     }
     const file = part.file;
@@ -282,8 +299,9 @@ export const telegramAdapter: ChannelAdapter = {
 
   async edit(ctx, to, ref, part) {
     const messageId = Number(ref.slice(ref.lastIndexOf(":") + 1));
-    const markdown = part.type === "text" ? part.markdown : part.type === "card" ? cardToMarkdown({ ...part.card, actions: [] }) : part.caption ?? "";
-    const replyMarkup = part.type === "card" && part.card.actions?.length ? { reply_markup: inlineKeyboard(part.card.actions) } : {};
+    const card = part.type === "card" ? cardMessage(part.card) : null;
+    const markdown = part.type === "text" ? part.markdown : part.type === "card" ? card!.markdown : part.caption ?? "";
+    const replyMarkup = card?.extra ?? {};
     try {
       await call(ctx, "editMessageText", {
         chat_id: to.conversation, message_id: messageId, text: markdownToTelegramHtml(markdown), parse_mode: "HTML",
@@ -328,9 +346,29 @@ export const telegramAdapter: ChannelAdapter = {
     },
   },
 
-  async ackAction(ctx, event, text) {
+  async sendPrivate(ctx, _to, userId, part) {
+    if (part.type === "file") throw new SendError("Telegram can't send a file privately here", { permanent: true });
+    // Never `to`: a private part goes to the user's own chat, whatever conversation it was asked in.
+    if (!/^\d{1,20}$/.test(userId)) throw new SendError("Not a Telegram user id", { permanent: true });
+    const to: Target = { conversation: userId };
+    if (part.type === "text") return { ref: `${userId}:${(await sendText(ctx, to, part.markdown)).message_id}` };
+    const { markdown, extra } = cardMessage(part.card);
+    const sent = await sendText(ctx, to, markdown, extra);
+    return { ref: `${userId}:${sent.message_id}` };
+  },
+
+  async ackAction(ctx, event, text, options) {
     if (!event.action) return;
-    await call(ctx, "answerCallbackQuery", { callback_query_id: event.action.id, ...(text ? { text: text.slice(0, 200) } : {}) });
+    const answered = call(ctx, "answerCallbackQuery", { callback_query_id: event.action.id, ...(text ? { text: text.slice(0, 200) } : {}) });
+    if (!options?.replace || !text) return void await answered;
+    // A query too old to answer (the answer took a while) must not keep the card and its link: replace it anyway.
+    await answered.catch(() => {});
+    // The card the button was on: its text replaced and its buttons gone.
+    const ref = event.action.messageRef;
+    const at = ref.lastIndexOf(":");
+    await call(ctx, "editMessageText", {
+      chat_id: ref.slice(0, at), message_id: Number(ref.slice(at + 1)), text: markdownToTelegramHtml(text), parse_mode: "HTML",
+    });
   },
 
   pairLink(account, code) {

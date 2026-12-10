@@ -5,7 +5,7 @@ import { verifyChannelSignature, parseHttpInbound } from "../worker/src/channels
 import { createEgressFetch, EgressBlockedError } from "../worker/src/channels/egress.ts";
 import { splitMarkdown, markdownToTelegramHtml, markdownToSlackMrkdwn } from "../worker/src/channels/render.ts";
 import { CHANNEL_CONTRACT, type ChannelAdapter, type Ctx } from "../worker/src/channels/contract.ts";
-import { approvalVerdict, configChanges, framePrompt, mayAnswer, replyBody, sharedBeyondOwner } from "../worker/src/channels/channel-do-pure.ts";
+import { approvalVerdict, configChanges, framePrompt, mayAnswer, replyBody, sharedBeyondOwner, signInUrl, URL_INPUT } from "../worker/src/channels/channel-do-pure.ts";
 import { isQuietReply, mayBecomeQuiet, normalizeDeclaredSettings, quietAllowed, triggerMode, triggers } from "../worker/src/channels/channel-do-pure.ts";
 import { conversationMode, headerField, quoteRuntimeMarkers, spansThreads } from "../worker/src/channels/channel-do-pure.ts";
 import { slackAdapter } from "../worker/src/channels/adapters/slack.ts";
@@ -324,5 +324,27 @@ describe("who may answer an agent's question or approval", () => {
     }
     // A turn started before the owner re-paired stays its asker's to answer, as before.
     assert.equal(mayAnswer({ ...only, owner: "3" }, approval("1"), sender("1")), true);
+  });
+});
+
+describe("sign-in requests (URL-mode inputs)", () => {
+  const ask = (url: unknown, kind = "question") => ({ kind, prompt: { question: "Connect Acme", elicitation: { mode: "url", url, message: "m", elicitationId: "e" } } });
+
+  it("takes only an https URL without credentials, of at most 3000 characters, as a link", () => {
+    assert.deepEqual(signInUrl(ask("https://auth.example/a?b=1")), { url: "https://auth.example/a?b=1", message: "Connect Acme" });
+    for (const bad of ["http://auth.example/a", "javascript:alert(1)", "https://user:pw@auth.example/", `https://auth.example/${"a".repeat(3000)}`, "not a url", 42]) {
+      assert.equal(signInUrl(ask(bad))?.url, null, String(bad).slice(0, 40));
+    }
+    assert.equal(signInUrl(ask("https://auth.example/", "approval")), null, "an approval is not a sign-in");
+    assert.equal(signInUrl({ kind: "question", prompt: { question: "Which?" } }), null, "an ordinary question is not");
+    assert.equal(signInUrl({ kind: "question", prompt: { elicitation: { mode: "form" } } }), null);
+  });
+
+  it("only the asker may finish or cancel it: not the owner, not an approver", () => {
+    const access: ChannelAccess = { mode: "workspace", owner: "1", allow: [], approvers: ["9"] };
+    const input = { asker: "5", kind: URL_INPUT };
+    assert.equal(mayAnswer(access, input, { id: "5", verified: true }), true);
+    for (const id of ["1", "9", "6"]) assert.equal(mayAnswer(access, input, { id, verified: true }), false, id);
+    assert.equal(mayAnswer(access, input, { id: "5", verified: false }), false, "an unverified sender is nobody's sign-in");
   });
 });

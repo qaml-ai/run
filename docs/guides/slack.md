@@ -175,12 +175,25 @@ couldn't be read" (`setup.permissionsUnknown`).
   `send_channel_message`: up to 5 per message and 50 MB each (`413 file_too_large` above that).
 - **Questions and approvals.** Tools that need approval (MCP tool approvals included) show **Approve** / **Deny**
   Block Kit buttons. `ask_human` with options shows one button per option (up to 10); a question without options, and
-  an MCP elicitation, is posted as text with no buttons (a URL elicitation's link shows only if the server put it in
-  its message). A reply in the thread that mentions the bot (`yes`, `no`, or
-  the answer) works too, except for an MCP form elicitation, which needs an object: answer it in the console or with
+  an MCP form elicitation, is posted as text with no buttons. A reply in the thread that mentions the bot (`yes`, `no`,
+  or the answer) works too, except for an MCP form elicitation, which needs an object: answer it in the console or with
   `POST /v2/agents/:id/inputs/:inputId` (a text reply gets "That request could not be answered (invalid_approval)").
   The message is edited to say who answered. Who may answer: [Approvals and
   questions](channels.md#approvals-and-questions).
+- **Sign-in requests (connect card).** When an MCP server asks the person to open a page (a URL elicitation, usually
+  "connect your account"), the page goes only to the person whose message started the turn: a card only they can see
+  (`chat.postEphemeral`, covered by `chat:write`) with a link button and **Done** / **Cancel**. In a channel the thread
+  also gets "<name> needs to connect an account to continue; check your private message.", never the link; in a DM
+  the card is all there is. **Done** continues the tool call (the elicitation's accept), **Cancel** declines it; once
+  the answer is in, the card is replaced by the outcome ("Thanks, continuing.", "Sign-in cancelled.", or "This request
+  is no longer open." when it expired or was answered elsewhere) and the thread line edited ("Account connected by
+  <name>."). Only that person may press them, not the owner or an approver. A reply never answers it, and a message
+  from them while it waits doesn't cancel it either: the agent reads that message once the sign-in is finished or
+  cancelled. If Slack can't show the card there (the person or the bot isn't in the channel), it goes to their DM with
+  the bot; if that fails too, the thread is told so, with a **Cancel** button and still without the link. Ephemeral
+  cards are not saved by Slack: they disappear on reload and don't show on the person's other devices; if it is gone,
+  answer in the console or with `POST /v2/agents/:id/inputs/:inputId`. Only an `https` page is shown; the link is
+  never written to the event log, nor kept in the channel's delivery queue once sent.
 - **Proactive messages.** The agent posts to a thread, a known conversation or a new thread with
   `send_channel_message` (default 100 a day).
 - **What it ignores.** Messages from bots (its own, other apps, Slackbot reminders), edits, deletions and joins.
@@ -271,7 +284,8 @@ for the other scopes.
   Slack sent and does nothing else.
 - **Sealed credentials.** The bot token and signing secret are sealed with the deployment's vault key and only ever
   shown masked. The signing secret is never sent anywhere. The bot token goes only to `slack.com` and
-  `files.slack.com`, through an egress gateway that follows no redirects. Pasting new keys replaces the old ones.
+  `files.slack.com`, through an egress gateway that follows no redirects. Replacing a pressed sign-in card uses the
+  press's own `response_url` on `hooks.slack.com`, without the token. Pasting new keys replaces the old ones.
 - **Acknowledge, then run.** Each event is recorded and deduplicated (seven days) before Slack gets its `200`, well
   inside Slack's 3-second limit; the turn runs after. A retried event starts no second turn.
 - **Who may press Stop:** the person whose message started the run, the channel's owner, or an `access.approvers`
