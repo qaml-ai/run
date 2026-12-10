@@ -25,6 +25,8 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
   const calls: PlatformCall[] = [];
   const toggles = { tgRateLimitNext: 0, tgDropText: "" as string, slackNoReactionScope: false, slackDeleteGone: false };
   let heldToolResponse: ServerResponse | undefined;
+  /** While set, Slack's users.info waits for it (the name lookup an inbound turn makes first); `seen` fires on arrival. */
+  let usersInfoGate: { release: Promise<void>; seen: () => void } | undefined;
   let draftCalls = 0;
   let messageId = 100;
   let slackTs = 1700000100;
@@ -115,6 +117,10 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
       if (req.headers.authorization !== `Bearer ${SLACK_TOKEN}`) return send(res, 200, { ok: false, error: "invalid_auth" });
       const call: PlatformCall = { path: `slack:${method}`, method: req.method ?? "", body, at: Date.now() };
       calls.push(call);
+      if (method === "users.info" && usersInfoGate) {
+        usersInfoGate.seen();
+        await usersInfoGate.release;
+      }
       switch (method) {
         case "auth.test":
           return send(
@@ -874,6 +880,73 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
 
     await json(await request(path, "PATCH", { status: "active" }, auth));
     await waitFor("held reply sent", () => posts(C).some(call => call.body.thread_ts === thread && call.at >= offAt && !call.body.blocks), 20_000);
+  });
+
+  await t.test("turned off while an inbound turn is being prepared: dropped once, never run, never re-enabled", async () => {
+    const dropsOf = async (channelId: string) => (await events(channelId)).events
+      .filter((e: any) => e.type === "inbound" && e.outcome === "dropped" && e.detail === "channel_disabled");
+    /** Sends one event and holds its name lookup while `during` runs; returns that event's id. */
+    const holdingLookup = async (channelId: string, event: Record<string, unknown>, during: () => Promise<void>) => {
+      const release = Promise.withResolvers<void>();
+      const seen = Promise.withResolvers<void>();
+      usersInfoGate = { release: release.promise, seen: seen.resolve };
+      try {
+        assert.equal((await slackEvent(channelId, event)).status, 200);
+        await seen.promise;
+        await during();
+      } finally {
+        usersInfoGate = undefined;
+        release.resolve();
+      }
+      const received = await waitFor("received", async () => (await events(channelId)).events.find((e: any) => e.outcome === "received" && e.conversation === event.channel));
+      return String(received.eventId);
+    };
+    const patch = (channelId: string, body: unknown) => request(`/v2/channels/${channelId}`, "PATCH", body, auth).then(response => json(response));
+
+    // Turned off, and off and on again, while the name lookup is in flight: one drop each, no run, no reaction.
+    for (const [C, during] of [
+      ["C40", (id: string) => patch(id, { status: "disabled" })],
+      ["C41", async (id: string) => { await patch(id, { status: "disabled" }); await patch(id, { status: "active" }); }],
+    ] as const) {
+      const ch = await json(await request("/v2/channels", "POST", {
+        kind: "slack", definition: "asker", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "workspace" },
+      }, auth), 201);
+      const eventId = await holdingLookup(ch.id, { type: "app_mention", channel: C, user: "U40", ts: "1700000100.000100", text: "<@UBOT> hello" }, () => during(ch.id).then(() => {}));
+      await waitFor("dropped", async () => (await dropsOf(ch.id)).length > 0);
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+      assert.deepEqual((await dropsOf(ch.id)).map((e: any) => e.eventId), [eventId], `${C}: dropped exactly once`);
+      const log = (await events(ch.id)).events as any[];
+      assert.ok(!log.some(e => e.outcome === "run_started" || (e.type === "turn" && e.outcome === "failed")), `${C}: no run, no failure`);
+      assert.ok(!calls.some(call => (call.body.channel === C || call.body.channel_id === C) && call.path !== "slack:conversations.info"), `${C}: no reaction or status`);
+    }
+
+    // A pairing message whose lookup outlives the turn-off: not paired, and the channel stays off inside too.
+    const pairing = await json(await request("/v2/channels", "POST", {
+      kind: "slack", definition: "asker", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "owner" },
+    }, auth), 201);
+    assert.ok(pairing.pairingCode);
+    await holdingLookup(pairing.id, { type: "message", channel_type: "im", channel: "D42", user: "U42", ts: "1700000101.000100", text: `pair ${pairing.pairingCode}` },
+      () => patch(pairing.id, { status: "disabled" }).then(() => {}));
+    await waitFor("pairing dropped", async () => (await dropsOf(pairing.id)).length === 1);
+    await new Promise(resolve => setTimeout(resolve, 500));
+    const after = await json(await request(`/v2/channels/${pairing.id}`, "GET", undefined, auth));
+    assert.equal(after.status, "disabled");
+    assert.ok(!after.access.owner, "the pairing code was not applied");
+    assert.ok(!posts("D42").some(call => String(call.body.text).includes("Paired")));
+    assert.ok(!(await events(pairing.id)).events.some((e: any) => e.type === "pairing" && e.outcome === "paired"));
+    // Still off inside the channel object: the next message is dropped at the door, not taken in.
+    await slackEvent(pairing.id, { type: "message", channel_type: "im", channel: "D42", user: "U42", ts: "1700000102.000100", text: "still there?" });
+    await waitFor("second drop", async () => (await dropsOf(pairing.id)).length === 2);
+    assert.equal((await events(pairing.id)).events.filter((e: any) => e.outcome === "received").length, 1);
+
+    // An uninstall turns the channel off without logging its own event as dropped.
+    const gone = await json(await request("/v2/channels", "POST", {
+      kind: "slack", definition: "asker", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "workspace" },
+    }, auth), 201);
+    assert.equal((await slackEvent(gone.id, { type: "app_uninstalled" })).status, 200);
+    await waitFor("uninstalled", async () => (await json(await request(`/v2/channels/${gone.id}`, "GET", undefined, auth))).status === "disabled");
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.deepEqual(await dropsOf(gone.id), [], "the uninstall is not a dropped message");
   });
 
   await t.test("slack: trigger modes (mention, thread, all), [quiet] replies, no bot loops", async () => {

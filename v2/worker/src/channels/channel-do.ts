@@ -165,6 +165,13 @@ export class ChannelDO extends DurableObject<Env> {
   private cfg: ChannelRuntimeConfig | null = null;
   private secretsCache: { key: string; credentials: Record<string, string>; webhookSecret: string } | null = null;
   private draining: Promise<void> | null = null;
+  /**
+   * The inbox row drainInbox is handling now (still `pending` in storage until it finishes), and whether the channel
+   * was turned off since it began. That row is left to drainInbox: it settles it once, as dropped if turned off before
+   * the run started, and a quick turn-off-and-on never lets it start a run afterwards.
+   */
+  private drainingInboxId: number | null = null;
+  private drainingInboxAborted = false;
   /** An alarm is known to be armed, so a logged row needs no retention check until the next one is scheduled (V2-L20). */
   private retentionArmed = false;
   private readonly turnChains = createKeyedSerializer();
@@ -318,7 +325,7 @@ export class ChannelDO extends DurableObject<Env> {
   }
 
   private throwIfOff(): void {
-    if (this.turnedOff()) throw new ChannelOffError();
+    if (this.turnedOff() || this.drainingInboxAborted) throw new ChannelOffError();
   }
 
   /**
@@ -339,8 +346,11 @@ export class ChannelDO extends DurableObject<Env> {
    */
   private dropPendingInbox(): void {
     const sql = this.sql();
+    // The row being handled now is drainInbox's to settle (once): it only learns that the channel went off.
+    if (this.drainingInboxId !== null) this.drainingInboxAborted = true;
     const rows = sql.exec<{ id: number; event_id: string; event_json: string }>(
-      "SELECT id, event_id, event_json FROM inbox WHERE state = 'pending' ORDER BY id",
+      "SELECT id, event_id, event_json FROM inbox WHERE state = 'pending' AND (?1 IS NULL OR id != ?1) ORDER BY id",
+      this.drainingInboxId,
     ).toArray();
     for (const row of rows) {
       sql.exec("UPDATE inbox SET state = 'done' WHERE id = ?1", row.id);
@@ -696,15 +706,18 @@ export class ChannelDO extends DurableObject<Env> {
         this.dropPendingInbox();
         return;
       }
-      const who = await this.whoFor(cfg, event);
+      this.drainingInboxId = row.id;
+      this.drainingInboxAborted = false;
+      let who: Who | undefined;
       try {
+        who = await this.whoFor(cfg, event);
         // Checked again after every await that can take a while (name lookups here; agent resolution, file downloads,
         // answering an input or starting the run in processInbound): a channel turned off meanwhile starts nothing.
         this.throwIfOff();
         await this.processInbound(cfg, event, who);
         sql.exec("UPDATE inbox SET state = 'done' WHERE id = ?1", row.id);
       } catch (error) {
-        if (error instanceof ChannelOffError) {
+        if (error instanceof ChannelOffError || this.drainingInboxAborted || this.turnedOff()) {
           sql.exec("UPDATE inbox SET state = 'done' WHERE id = ?1", row.id);
           this.log("inbound", "dropped", { eventId: row.event_id, conversation: event.conversation.id, detail: "channel_disabled", who });
           continue;
@@ -721,6 +734,9 @@ export class ChannelDO extends DurableObject<Env> {
           this.log("turn", "retry", { eventId: row.event_id, detail: code, who });
           return;
         }
+      } finally {
+        this.drainingInboxId = null;
+        this.drainingInboxAborted = false;
       }
     }
   }
