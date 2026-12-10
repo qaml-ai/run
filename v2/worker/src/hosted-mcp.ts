@@ -23,7 +23,7 @@ import { resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
 import { DeadlineError, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
-import { listV2Models } from "./models.ts";
+import { listV2ModelsPage, MODELS_PAGE_DEFAULT, MODELS_PAGE_MAX } from "./models.ts";
 import {
   OAUTH_ACCESS_PREFIX,
   oauthIssuerFor,
@@ -1225,14 +1225,19 @@ function createTenantMcpServer(
     { scope: "billing:read", disallowOAuth: true, skipCap: true });
 
   register("list_models", "List models",
-    "List available LLM models with provider, reasoning support, max tokens, pricing, and availability for this account. Note: on platform keys, starter credit on new accounts covers only starterCreditModel from whoami (with the account's own provider key it covers agent time and VM for any model); omit model in upsert_agent to use the account default.",
+    `List LLM models available to this account, ${MODELS_PAGE_DEFAULT} per page by default, with the account's defaultModel and the total that match. Each model is compact (id, provider, modelId, reasoning, contextWindow, cost in USD per million input/output tokens, available); pass detail: true for maxTokens, input types, cache and tiered prices. The same model can be listed under several providers (e.g. azure/, openai/, openrouter/openai/): filter with provider or query. You rarely need this: omit model in upsert_agent, fan_out or delegate_task to use the account default. Note: on platform keys, starter credit on new accounts covers only starterCreditModel from whoami (with the account's own provider key it covers agent time and VM for any model).`,
     {
       available: z.boolean().optional()
         .describe("Only models available to this account (default true); false adds the rest, each with its unavailableReason"),
-      provider: z.string().min(1).optional().describe("Filter by provider, e.g. openai, anthropic, openrouter"),
+      provider: z.string().min(1).optional().describe("Filter by provider, e.g. azure, openai, gemini, openrouter"),
+      query: z.string().min(1).optional().describe("Case-insensitive text the model id must contain, e.g. 'luna' or 'gpt-6'"),
+      reasoning: z.boolean().optional().describe("Only models with (true) or without (false) reasoning support"),
+      limit: z.number().int().min(1).max(MODELS_PAGE_MAX).optional().describe(`Models per page, 1-${MODELS_PAGE_MAX} (default ${MODELS_PAGE_DEFAULT})`),
+      cursor: z.string().min(1).optional().describe("nextCursor from the previous call, for the next page"),
+      detail: z.boolean().optional().describe("Full model objects instead of the compact view (default false)"),
       keyScope: z.string().min(1).optional().describe("Optional BYOK key scope"),
-    }, readAnn, ({ available, provider, keyScope }) =>
-      listV2Models(env, tenantId, { provider: provider ?? null, availableOnly: available !== false, keyScope: keyScope ?? null }),
+    }, readAnn, ({ available, keyScope, ...page }) =>
+      listV2ModelsPage(env, tenantId, { ...page, availableOnly: available !== false, keyScope: keyScope ?? null }),
     { scope: ["models:read", "agent:read", "mcp"], skipCap: true });
 
   register("read_docs", "Read CamelRun docs",
