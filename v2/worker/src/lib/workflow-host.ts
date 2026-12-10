@@ -31,6 +31,7 @@ import {
 import { githubCredentialHint, GITHUB_TOKEN_AS_KEY, looksLikeGitHubToken } from "./github-repos.ts";
 import { CREDENTIAL_KEY_RE } from "./egress-secrets.ts";
 import { hasScope } from "./scopes.ts";
+import { hasInteractiveWait } from "./codemode-park-policy.ts";
 import { workflowTaskId } from "./workflow-notify.ts";
 
 /** The account's host agent for workflows without a repository. */
@@ -264,7 +265,7 @@ export function workflowEntryView(
     ...record,
     ...(page ?? {}),
     ...extra,
-    ...(record.status === "running"
+    ...(record.status === "running" || (record.status === "parked" && !hasInteractiveWait(record.waiting))
       ? {
           nextPollSeconds: waitedMs > 0 ? 0 : 5,
           hint: `Still running. GET /v2/workflows/${encodeURIComponent(taskId)}?cursor=<cursor>&waitSeconds=${MAX_WAIT_SECONDS} returns new events and waits up to ${MAX_WAIT_SECONDS} s.`,

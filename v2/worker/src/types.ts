@@ -348,6 +348,11 @@ export interface CustomToolSpec {
    * `{ is_error: true, error }` makes `error` the result text, `{ is_error: true, content }` keeps its content.
    */
   client?: boolean;
+  /**
+   * Owner-asserted mutating marker for `wf.tool`: marks this tool as non-idempotent so a mid-call
+   * Durable Object restart fails closed with `workflow_step_interrupted` rather than re-running it.
+   */
+  mutating?: boolean;
 }
 
 export interface McpServerSpec {
@@ -360,6 +365,11 @@ export interface McpServerSpec {
   allowTools?: string[];
   /** Remote tool names never registered (applied after `allowTools`); every other tool the server reports is. */
   denyTools?: string[];
+  /**
+   * Owner override of untrusted MCP `ToolAnnotations`: remote tool names (bare, qualified `server__tool`,
+   * or `"*"`) treated as mutating so `wf.tool` fails closed on mid-call crash rather than retrying.
+   */
+  mutatingTools?: string[];
   deferred?: boolean;
   /**
    * Set by the compatibility facades on a server whose `Authorization` is a vault `mcp_oauth` credential's access token

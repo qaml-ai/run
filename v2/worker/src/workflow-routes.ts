@@ -33,6 +33,7 @@ import {
 import { compileWorkflowCode, lintWorkflowCode, workflowBudgetPlan, type WorkflowIssue } from "./lib/workflow-validate.ts";
 import { checkWorkflowModel, createWorkflowModelLookup } from "./lib/workflow-models.ts";
 import { MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs } from "./run-poll.ts";
+import { hasInteractiveWait } from "./lib/codemode-park-policy.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RpcStub } from "./types.ts";
 import type { WorkflowPhaseSpec, WorkflowRecord } from "./workflows.ts";
@@ -335,7 +336,7 @@ export async function startWorkflowEntry(
     ...(body.maxChildren !== undefined ? { maxChildren: body.maxChildren } : {}),
     ...(notify ? { notify } : {}),
   });
-  if (waitMs > 0 && record.status === "running") {
+  if (waitMs > 0 && (record.status === "running" || (record.status === "parked" && !hasInteractiveWait(record.waiting)))) {
     const id = record.workflowId;
     record = wait
       ? await wait(stub, id, waitMs, record)

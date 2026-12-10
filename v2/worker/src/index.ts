@@ -68,6 +68,7 @@ import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
 import { registerWorkflowRoutes, workflowStatusCode } from "./workflow-routes.ts";
 import { workflowBudgetRequired } from "./lib/workflow-host.ts";
+import { isInteractiveWorkflowWait } from "./lib/codemode-park-policy.ts";
 import { workflowRunnerAuth } from "./swarm/workflow-step.ts";
 import { registerEvalRoutes } from "./evals/routes.ts";
 import { cancelAllTasks } from "./task-control.ts";
@@ -1711,13 +1712,14 @@ app.post("/v2/agents/:idOrKey/inputs/:inputId", agentRoute("input", async (c, { 
 }));
 
 app.get("/v2/agents/:idOrKey/inputs", agentRoute("read", async (c, { stub }) => {
-  const [runs, workflowWaits] = await Promise.all([
+  const [runs, rawWorkflowWaits] = await Promise.all([
     stub.getRunsWithPendingInputs(),
-    stub.getWorkflowWaits({ status: "waiting" }).catch((err) => {
+    stub.getWorkflowWaits({ status: "waiting", interactiveOnly: true }).catch((err) => {
       if (isMissingRpcMethod(err, "getWorkflowWaits")) return [];
       throw err;
     }),
   ]);
+  const workflowWaits = rawWorkflowWaits.filter(isInteractiveWorkflowWait);
   return c.json({ runs: runs.map(publicRunRecord), workflowWaits });
 }));
 

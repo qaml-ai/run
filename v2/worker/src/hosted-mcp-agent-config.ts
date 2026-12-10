@@ -161,6 +161,7 @@ const mcpCustomToolRuntimeSchema = z.object({
   async: z.boolean().optional(),
   callbackTimeoutMs: z.number().int().min(1_000).max(86_400_000).optional(),
   client: z.boolean().optional(),
+  mutating: z.boolean().optional(),
 });
 
 // Strips internal vaultOAuth/vaultWag keys so an MCP caller cannot forge vault credential bindings.
@@ -173,6 +174,7 @@ const mcpServerRuntimeSchema = z.object({
   audience: z.string().optional(),
   allowTools: z.array(z.string()).optional(),
   denyTools: z.array(z.string()).optional(),
+  mutatingTools: z.array(z.string()).optional(),
 });
 
 const queueRuntimeSchema = z.object({

@@ -23,6 +23,7 @@ import { logEvent } from "../lib/reliable.ts";
 import { trackAuxiliaryWork } from "./maintenance.ts";
 import { gitArtifactCommand, type GitArtifactInput } from "../lib/run-artifacts.ts";
 import { recordAndBroadcastEvent } from "./events.ts";
+import { stageWorkflowLocalSqlWrite } from "./workflow-class-a.ts";
 import { agentRepoMount, classifyCloneFailure, cloneStep, cloneStepId, GITHUB_REUSED_KV, githubUnreachable, readReusedGitHubRepos, REUSED_CLONE_MARKER, scrub } from "../lib/github-repos.ts";
 
 /**
@@ -159,7 +160,12 @@ export async function applyMemoryMountMutation(t: Agent, mutation: MemoryMountMu
       mutation.storeId === readDefaultMemoryStoreId(t) &&
       !t.destroying
     ) {
-      t.ctx.storage.sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('memory_file_written', '1')`);
+      const writeMarker = (sql: SqlStorage) => {
+        sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('memory_file_written', '1')`);
+      };
+      if (!stageWorkflowLocalSqlWrite(writeMarker)) {
+        writeMarker(t.ctx.storage.sql);
+      }
     }
     if (!state) return;
     if (!state.mounts.some((m) => m.storeId === mutation.storeId && !m.gone && !m.readOnly)) return;

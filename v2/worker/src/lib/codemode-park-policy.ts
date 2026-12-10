@@ -6,7 +6,7 @@
  * constants here so `v2/config/settings.json` stays synced only with real env bindings/vars.
  */
 import type { TaskId, TaskRecord } from "@earendil-works/pi-durable";
-import { ApiError } from "../types.ts";
+import { ApiError, type AgentConfig } from "../types.ts";
 
 /** Task statuses reported by `pi-durable` `TaskRecord.state.status`. */
 export type CodemodeNestedTaskStatus =
@@ -45,6 +45,53 @@ export const WF_MAX_PARKS = 200;
 
 export const WF_PRELOAD_INLINE_MAX_BYTES = 16 * 1024;
 export const WF_PRELOAD_TOTAL_MAX_BYTES = 4 * 1024 * 1024;
+
+export const WF_SLEEP_PARK_THRESHOLD_MS = 2_000;
+export const WF_SLEEP_PARK_MAX_MS = WF_HUMAN_MAX_TTL_MS;
+
+export function shouldParkSleep(ms: number): boolean {
+  return Number.isFinite(ms) && ms > WF_SLEEP_PARK_THRESHOLD_MS;
+}
+
+export function isInteractiveWaitKind(kind: WorkflowWaitKind): boolean {
+  return kind === "human" || kind === "approval" || kind === "client_tool";
+}
+
+export function isInteractiveWorkflowWait(wait: { kind: WorkflowWaitKind; prompt?: Record<string, unknown> }): boolean {
+  return isInteractiveWaitKind(wait.kind) && !(wait.kind === "client_tool" && wait.prompt?.wsTool === true);
+}
+
+export function hasInteractiveWait(waits?: ReadonlyArray<{ kind: WorkflowWaitKind; prompt?: Record<string, unknown> }>): boolean {
+  return Boolean(waits?.some(isInteractiveWorkflowWait));
+}
+
+/**
+ * Owner-declared mutating classification for `wf.tool`: checks `tools[].mutating` and
+ * `mcpServers[].mutatingTools` (overriding untrusted MCP `ToolAnnotations`).
+ */
+export function isOwnerMutatingTool(
+  toolName: string,
+  cfg?: Pick<AgentConfig, "tools" | "mcpServers"> | null,
+): boolean {
+  if (!cfg) return false;
+  if (cfg.tools?.some((t) => t.name === toolName && t.mutating === true)) {
+    return true;
+  }
+  for (const server of cfg.mcpServers ?? []) {
+    if (!server.mutatingTools?.length) continue;
+    const prefix = `${server.name}__`;
+    if (!toolName.startsWith(prefix)) continue;
+    const bare = toolName.slice(prefix.length);
+    if (
+      server.mutatingTools.includes("*") ||
+      server.mutatingTools.includes(toolName) ||
+      server.mutatingTools.includes(bare)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export type WorkflowWaitKind =
   | "human"
