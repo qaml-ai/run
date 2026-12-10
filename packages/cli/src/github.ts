@@ -8,10 +8,11 @@ const NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$/;
 
 /** `owner/repo` or `https://github.com/owner/repo[.git]`. */
 export function parseRepo(input: string): RepoRef {
-  const text = input.trim().replace(/\.git$/, "").replace(/\/+$/, "");
+  const text = input.trim().replace(/\/+$/, "").replace(/\.git$/, "");
   const m = /^(?:https:\/\/github\.com\/)?([^/\s]+)\/([^/\s]+)$/.exec(text);
   if (!m || !NAME.test(m[1]!) || !NAME.test(m[2]!) || m[2] === "." || m[2] === "..") {
-    throw new Error(`Expected owner/repo or https://github.com/owner/repo (got '${input}')`);
+    // Not echoed: a mistaken argument can be a token or a URL with credentials in it.
+    throw new Error("Expected owner/repo or https://github.com/owner/repo");
   }
   const [owner, name] = [m[1]!, m[2]!];
   return { owner, name, url: `https://github.com/${owner}/${name}`, slug: `${owner}/${name}` };

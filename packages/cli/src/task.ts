@@ -27,10 +27,20 @@ export function parseTaskId(raw: string | undefined): TaskRef {
   return { kind: "run", agentKey: m[1]!, runId: m[2]! };
 }
 
-const TERMINAL_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "run_input_required", "run.completed", "run.failed", "run.cancelled", "run.input_required"]);
+// The agent event names that end a run's turn (v2/worker/src/agent/events.ts: `input_required` has no `run_` prefix;
+// the dotted forms are the webhook names, accepted in case a proxy rewrites them).
+const TERMINAL_EVENTS = new Set([
+  "run_completed", "run_failed", "run_cancelled", "run_aborted", "input_required",
+  "run.completed", "run.failed", "run.cancelled", "run.aborted", "run.input_required", "run_input_required",
+]);
 
 export function isTerminalEvent(event: AgentEvent) {
   return TERMINAL_EVENTS.has(event.type);
+}
+
+/** Lifecycle events worth a line in human output (`[run_started]`, `[input_required]`, …). */
+export function isLifecycleEvent(event: AgentEvent) {
+  return event.type !== "run_queued" && (/^run[_.]/.test(event.type) || TERMINAL_EVENTS.has(event.type));
 }
 
 function isAbort(error: unknown) {
@@ -38,48 +48,94 @@ function isAbort(error: unknown) {
   return name === "AbortError" || name === "TimeoutError";
 }
 
+/** An API answer (it has an HTTP status) is final; a dropped socket (`TypeError: terminated`, a reset) is not. */
+function isApiError(error: unknown) {
+  return typeof (error as { status?: unknown } | undefined)?.status === "number";
+}
+
 export interface FollowResult { run: RunRecord; cursor: number; timedOut: boolean }
+
+export interface FollowHandle {
+  eventStream: AgentHandle["eventStream"];
+  events: AgentHandle["events"];
+  getRun: AgentHandle["getRun"];
+}
+
+/** Consecutive transport failures (no event in between) before `followRun` gives up. */
+export const MAX_STREAM_FAILURES = 5;
+/** After a terminal event, how long to re-read the run (it can lag its last event) before streaming again. */
+export const SETTLE_POLL_MS = 10_000;
 
 /**
  * Follow a run's events from `after` until it settles (or `deadline`, epoch ms), in chunks of at most 45 s: each
- * chunk reads the events SSE (`GET /events?after=<seq>&runId=`) and then the run itself. A stream that closes early
- * (a deploy, an evicted object) resumes from the last seq, so no event is printed twice.
+ * chunk reads the events SSE (`GET /events?after=<seq>&runId=`) and then the run itself. A stream that closes or
+ * drops early (a deploy, an evicted object, a reset socket) resumes from the last seq; events at or before the
+ * cursor, or of another run, are skipped, so none is shown twice.
  */
-export async function followRun(handle: AgentHandle, runId: string, options: {
+export async function followRun(handle: FollowHandle, runId: string, options: {
   after?: number; deadline?: number; onEvent?: (event: AgentEvent) => void; onChunk?: (run: RunRecord) => void;
-  sleep?: (ms: number) => Promise<void>; now?: () => number;
+  sleep?: (ms: number) => Promise<void>; now?: () => number; chunkMs?: number;
 }): Promise<FollowResult> {
   const now = options.now ?? Date.now;
   const sleep = options.sleep ?? (ms => new Promise<void>(r => setTimeout(r, ms)));
+  const chunkMs = Math.min(options.chunkMs ?? WAIT_CHUNK_MS, WAIT_CHUNK_MS);
+  const remaining = () => options.deadline === undefined ? Infinity : options.deadline - now();
+  const pause = async (ms: number) => { const left = Math.min(ms, remaining()); if (left > 0) await sleep(left); };
   let cursor = options.after ?? 0;
+  let failures = 0;
+  const deliver = (event: AgentEvent) => {
+    if (event.runId && event.runId !== runId) return false;
+    if (typeof event.seq === "number" && event.seq > 0) {
+      if (event.seq <= cursor) return false;
+      cursor = event.seq;
+    }
+    options.onEvent?.(event);
+    return true;
+  };
   for (;;) {
-    const left = options.deadline === undefined ? WAIT_CHUNK_MS : Math.min(WAIT_CHUNK_MS, options.deadline - now());
+    const left = Math.min(chunkMs, remaining());
     if (left <= 0) return { run: await handle.getRun(runId), cursor, timedOut: true };
     const started = now();
-    const signal = AbortSignal.timeout(left);
     let sawEnd = false;
+    let dropped = false;
     try {
-      for await (const event of handle.eventStream({ after: cursor, runId, signal })) {
-        if (typeof event.seq === "number" && event.seq > cursor) cursor = event.seq;
-        options.onEvent?.(event);
+      for await (const event of handle.eventStream({ after: cursor, runId, signal: AbortSignal.timeout(left) })) {
+        if (!deliver(event)) continue;
+        failures = 0;
         if (isTerminalEvent(event)) { sawEnd = true; break; }
       }
     } catch (error) {
-      if (!isAbort(error)) throw error;
+      if (isApiError(error)) throw error;
+      if (!isAbort(error)) {
+        // The socket dropped mid-stream: reconnect from the cursor, a bounded number of times in a row.
+        if (++failures >= MAX_STREAM_FAILURES) throw error;
+        dropped = true;
+      }
     }
-    const run = await handle.getRun(runId);
+    let run = await handle.getRun(runId);
+    // The terminal event can land before the run record flips: re-read it briefly instead of a new 45 s stream.
+    if (sawEnd) {
+      const until = now() + Math.min(SETTLE_POLL_MS, remaining());
+      while (!TERMINAL.has(run.status) && now() < until) {
+        await pause(500);
+        run = await handle.getRun(runId);
+      }
+    }
     if (TERMINAL.has(run.status)) {
-      // The run settled after the stream closed: read the events it wrote meanwhile, so logs end complete.
+      // The run settled after the stream closed: read the events it wrote meanwhile (every page), so logs end complete.
       if (!sawEnd && options.onEvent) {
-        for (const event of await handle.events({ after: cursor, runId })) {
-          if (typeof event.seq === "number" && event.seq > cursor) cursor = event.seq;
-          options.onEvent(event);
+        for (let page = 0; page < 100; page++) {
+          const events = await handle.events({ after: cursor, runId });
+          const before = cursor;
+          for (const event of events) deliver(event);
+          if (!events.length || cursor === before) break;
         }
       }
       return { run, cursor, timedOut: false };
     }
     options.onChunk?.(run);
-    // A stream that ended at once (not at the chunk's end) must not spin: wait a little before the next one.
-    if (now() - started < 1_000) await sleep(1_000);
+    // A stream that ended at once (not at the chunk's end) must not spin: back off, never past the deadline.
+    if (dropped) await pause(Math.min(1_000 * 2 ** (failures - 1), 8_000));
+    else if (now() - started < 1_000) await pause(1_000);
   }
 }

@@ -3,10 +3,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { main, type Io } from "../src/cli.ts";
+import type { AgentEvent, RunRecord } from "@camelai/run";
+import { errorHint, main, secretReader, type Io } from "../src/cli.ts";
 import { credentialBody, credentialKey, parseRepo, tokenWarning } from "../src/github.ts";
-import { codexBlock, installPlan, mergeCodexConfig, shellLine } from "../src/install.ts";
-import { formatTaskId, parseTaskId } from "../src/task.ts";
+import { codexBlock, hasCodexSection, installPlan, mergeCodexConfig, shellLine } from "../src/install.ts";
+import { WAIT_CHUNK_MS, followRun, formatTaskId, parseTaskId, type FollowHandle } from "../src/task.ts";
 import { startStub, type StubServer } from "../../../v2/sdk/test/stub-server.mjs";
 
 const PAT = "github_pat_11TESTONLY0000000000_abcdefghijklmnopqrstuvwxyz0123456789";
@@ -39,17 +40,25 @@ describe("install snippets", () => {
     assert.equal(mergeCodexConfig(merged, "https://x/mcp", true), merged, "idempotent");
     const appended = mergeCodexConfig('model = "o5"\n', "https://x/mcp", false);
     assert.match(appended, /^model = "o5"\n\n\[mcp_servers\.camelrun\]\n/);
+    // A header spaced, quoted or commented is the same table: never a second one (invalid TOML).
+    for (const header of ['[ mcp_servers.camelrun ]', '[mcp_servers."camelrun"]', "[mcp_servers.'camelrun'] # mine"]) {
+      const config = `${header}\nurl = "https://old/mcp"\n`;
+      assert.ok(hasCodexSection(config), header);
+      assert.equal(mergeCodexConfig(config, "https://x/mcp", false), `${header}\nurl = "https://x/mcp"\ntool_timeout_sec = 120\n`);
+    }
+    assert.ok(!hasCodexSection("[mcp_servers.camelrun2]\n"));
   });
 
-  it("opencode: mcp add for OAuth; the API-key variant is a config block with {env:…}", () => {
+  it("opencode: mcp add for OAuth; the API-key variant is a config block with {env:…} and OAuth off", () => {
     const oauth = installPlan("opencode", { baseUrl: "https://run.camelai.com", home: "/h" });
     assert.deepEqual(oauth.commands, [["opencode", "mcp", "add", "camelrun", "--global", "--url", "https://run.camelai.com/mcp"]]);
+    assert.equal(oauth.config, undefined, "no manual config step for OAuth");
     assert.match(oauth.next[0]!, /opencode mcp auth camelrun/);
     const key = installPlan("opencode", { baseUrl: "https://run.camelai.com", home: "/h", apiKey: true });
     assert.deepEqual(key.commands, []);
     assert.equal(key.config!.path, "/h/.config/opencode/opencode.jsonc");
     assert.deepEqual(JSON.parse(key.config!.text), { mcp: { servers: { camelrun: {
-      type: "remote", url: "https://run.camelai.com/mcp", headers: { Authorization: "Bearer {env:CAMELRUN_API_KEY}" }, timeout: { execution: 600000 },
+      type: "remote", url: "https://run.camelai.com/mcp", headers: { Authorization: "Bearer {env:CAMELRUN_API_KEY}" }, oauth: false,
     } } } });
   });
 });
@@ -58,7 +67,10 @@ describe("arg parsing", () => {
   it("parses repositories and their credential key", () => {
     assert.deepEqual(parseRepo("Acme/App"), { owner: "Acme", name: "App", url: "https://github.com/Acme/App", slug: "Acme/App" });
     assert.equal(parseRepo("https://github.com/acme/app.git").slug, "acme/app");
+    assert.equal(parseRepo("https://github.com/acme/app.git/").slug, "acme/app");
     for (const bad of ["acme", "acme/app/x", "https://gitlab.com/a/b", "a b/c", "acme/.."]) assert.throws(() => parseRepo(bad), /owner\/repo/);
+    // A mistaken argument may hold a token: the error never repeats it.
+    assert.throws(() => parseRepo("https://x:ghp_secret123@github.com/a/b"), (e: Error) => !e.message.includes("ghp_secret123"));
     assert.equal(credentialKey(parseRepo("Acme/my.app")), "github-acme-my_app");
     assert.deepEqual(credentialBody(parseRepo("acme/app"), "tok_12345678").allowedHosts, ["github.com", "api.github.com"]);
     assert.match(tokenWarning("ghp_abcdefgh")!, /fine-grained/);
@@ -209,14 +221,74 @@ describe("camelrun install, github connect and task against the stub", () => {
     assert.equal(cancelled.status, "cancelled");
     const again = await cli(["task", "cancel", third.taskId], { tty: true });
     assert.equal(again.code, 0, again.err);
-    assert.match(again.out, /already finished: cancelled/);
+    assert.equal(again.out, `${third.taskId}: cancelled`, "cancelling twice answers the cancelled run");
+    const done = await cli(["task", "cancel", task.taskId], { tty: true });
+    assert.equal(done.code, 0, done.err);
+    assert.match(done.out, /already finished: completed/, "a 409 on a finished task is not an error");
     assert.equal((await cli(["task", "wait", third.taskId])).code, 1, "a cancelled task exits 1");
 
     const runs = stub.requests.filter(r => r.method === "POST" && /^\/v2\/agents\/[^/]+\/runs$/.test(r.path));
     assert.equal(runs.length, 3, "one run per task start, nothing else");
+    assert.deepEqual([runs[0]!.body!.spendLimitUsd, runs[0]!.body!.admission, runs[1]!.body!.spendLimitUsd], [2, "queue", 1]);
+  });
+
+  it("task logs -f resumes a dropped stream from the last seq, printing nothing twice", async () => {
+    const started = JSON.parse((await cli(["task", "start", "worker", "[drop] go"])).out) as { taskId: string };
+    const followed = await cli(["task", "logs", "-f", started.taskId], { tty: true });
+    assert.equal(followed.code, 1, followed.err);
+    assert.equal(followed.written, "partial more\n");
+    assert.match(followed.err, /\[run_failed\]/);
+    const streams = stub.requests.filter(r => r.path.endsWith("/events") && r.search.includes("runId="));
+    assert.match(streams.at(-1)!.search, /after=[1-9]/, "the second connection starts after the last seq");
+  });
+
+  it("a task waiting on a person: wait, result and logs exit 2 and show input_required", async () => {
+    const started = JSON.parse((await cli(["task", "start", "worker", "[input] deploy"])).out) as { taskId: string };
+    const waited = await cli(["task", "wait", started.taskId], { tty: true });
+    assert.equal(waited.code, 2, waited.err);
+    assert.match(waited.out, /waits on a person/);
+    assert.equal((await cli(["task", "result", started.taskId])).code, 2);
+    const logs = await cli(["task", "logs", started.taskId], { tty: true });
+    assert.match(logs.err, /\[input_required\]/);
+    const followed = await cli(["task", "logs", "-f", started.taskId], { tty: true });
+    assert.equal(followed.code, 2);
+  });
+
+  it("task wait --timeout exits 3 with the task's state", async () => {
+    const started = JSON.parse((await cli(["task", "start", "worker", "later"])).out) as { taskId: string };
+    const waited = await cli(["task", "wait", started.taskId, "--timeout", "0"]);
+    assert.equal(waited.code, 3, waited.err);
+    assert.deepEqual([JSON.parse(waited.out).status, JSON.parse(waited.out).done], ["running", false]);
+    assert.match(waited.err, /still running after 0 s/);
+  });
+
+  it("API errors come with what to do (401, 402, 403, 429 with Retry-After)", async () => {
+    const unauthorized = await cli(["task", "status", "run:worker:run_1", "--api-key", "cr_live_wrong"]);
+    assert.match(unauthorized.err, /401[\s\S]*camelrun login/);
+    const capped = await cli(["task", "start", "worker", "[402] go"]);
+    assert.equal(capped.code, 1);
+    assert.match(capped.err, /402 monthly_cap_exceeded[\s\S]*monthly spend cap/);
+    const busy = await cli(["task", "start", "worker", "[429] go"]);
+    assert.match(busy.err, /429 concurrency_limit_exceeded[\s\S]*busy-agents limit/);
+    const forbidden = await cli(["github", "connect", "acme/forbidden", "--token-stdin"], { readStdin: async () => PAT });
+    assert.equal(forbidden.code, 1);
+    assert.match(forbidden.err, /team admin.s API key \(credential:write\)[\s\S]*\(403 forbidden\)/);
+    const limited = await cli(["github", "connect", "acme/ratelimited", "--token-stdin"], { readStdin: async () => PAT });
+    assert.match(limited.err, /Too many requests\. Try again in 7 s\. \(429 rate_limited\)/);
+    assert.ok(![forbidden, limited].some(r => r.all.includes(PAT)));
+    assert.match(errorHint(402, "insufficient_credits")!, /camelrun whoami/);
+    assert.match(errorHint(429, "admission_queue_full")!, /queue is full/);
+    assert.equal(errorHint(404, "agent_not_found"), undefined);
   });
 
   it("task refuses bad usage", async () => {
+    for (const bad of [["--budget", "Infinity"], ["--budget", ""], ["--budget=-1"], ["--spend-limit", "Infinity"], ["--spend-limit", ""]]) {
+      const result = await cli(["task", "start", "worker", "x", ...bad]);
+      assert.equal(result.code, 1, bad.join(" "));
+      assert.match(result.err, /takes a number of USD/);
+    }
+    for (const bad of ["", "Infinity", "-1"]) assert.match((await cli(["task", "wait", "run:worker:run_1", `--timeout=${bad}`])).err, /--timeout takes/);
+    assert.match((await cli(["task", "logs", "run:worker:run_1", "--after", ""])).err, /--after takes a whole number/);
     assert.equal((await cli(["task"])).code, 1);
     assert.match((await cli(["task", "status", "run_123"])).err, /run:<agentKey>:<runId>/);
     assert.match((await cli(["task", "status", "swarm:swm_1"])).err, /not supported/);
@@ -234,3 +306,79 @@ describe("help", () => {
   });
 });
 
+
+describe("followRun", () => {
+  const run = (status: string) => ({ id: "run_1", status }) as unknown as RunRecord;
+  const ev = (seq: number, type: string, extra: Record<string, unknown> = {}) => ({ seq, type, runId: "run_1", ...extra }) as AgentEvent;
+
+  /** A handle whose streams are scripted: each entry is the events of one connection, or an error it ends with. */
+  function fake(streams: (AgentEvent[] | { events: AgentEvent[]; error: Error })[], statuses: string[]) {
+    const calls = { streams: [] as number[], getRun: 0, events: 0 };
+    const handle: FollowHandle = {
+      eventStream: (async function* (options?: { after?: number }) {
+        calls.streams.push(options?.after ?? 0);
+        const next = streams.shift() ?? [];
+        const list = Array.isArray(next) ? next : next.events;
+        for (const e of list) yield e;
+        if (!Array.isArray(next)) throw next.error;
+      }) as FollowHandle["eventStream"],
+      events: (async () => { calls.events++; return []; }) as FollowHandle["events"],
+      getRun: (async () => run(statuses[Math.min(calls.getRun++, statuses.length - 1)]!)) as FollowHandle["getRun"],
+    };
+    return { handle, calls };
+  }
+  const clock = () => { let t = 1_000_000; return { now: () => t, sleep: async (ms: number) => { t += ms; } }; };
+
+  it("waits in chunks of at most 45 s", () => assert.equal(WAIT_CHUNK_MS, 45_000));
+
+  it("skips events at or before the cursor and of other runs, and resumes after a dropped socket", async () => {
+    const terminated = Object.assign(new TypeError("terminated"), { cause: { code: "UND_ERR_SOCKET" } });
+    const { handle, calls } = fake([
+      { events: [ev(1, "run_started"), ev(2, "text_delta", { delta: "a" })], error: terminated },
+      [ev(2, "text_delta", { delta: "a" }), ev(3, "text_delta", { delta: "x", runId: "run_other" }), ev(4, "text_delta", { delta: "b" }), ev(5, "run_completed")],
+    ], ["running", "completed"]);
+    const seen: number[] = [];
+    const result = await followRun(handle, "run_1", { onEvent: e => seen.push(e.seq), ...clock() });
+    assert.deepEqual(seen, [1, 2, 4, 5]);
+    assert.deepEqual(calls.streams, [0, 2], "the reconnect starts after seq 2");
+    assert.equal(result.run.status, "completed");
+    assert.equal(result.cursor, 5);
+  });
+
+  it("gives up after repeated transport failures, and never retries an API error", async () => {
+    const drop = () => ({ events: [], error: new TypeError("terminated") });
+    const { handle } = fake([drop(), drop(), drop(), drop(), drop()], ["running"]);
+    await assert.rejects(followRun(handle, "run_1", clock()), /terminated/);
+    const apiError = Object.assign(new Error("Agent not found"), { status: 404 });
+    const { handle: h2, calls } = fake([{ events: [], error: apiError }], ["running"]);
+    await assert.rejects(followRun(h2, "run_1", clock()), /Agent not found/);
+    assert.equal(calls.streams.length, 1);
+  });
+
+  it("after the terminal event, re-reads a lagging run instead of opening another stream", async () => {
+    const { handle, calls } = fake([[ev(1, "input_required")]], ["running", "running", "input_required"]);
+    const result = await followRun(handle, "run_1", clock());
+    assert.equal(result.run.status, "input_required");
+    assert.equal(calls.streams.length, 1, "input_required ends the stream; no second connection");
+    assert.equal(calls.getRun, 3);
+  });
+
+  it("stops at the deadline without sleeping past it", async () => {
+    const c = clock();
+    const start = c.now();
+    const { handle } = fake([], ["running"]);
+    const result = await followRun(handle, "run_1", { deadline: start + 2_500, ...c });
+    assert.equal(result.timedOut, true);
+    assert.equal(c.now(), start + 2_500);
+  });
+});
+
+describe("hidden token prompt", () => {
+  it("drops escape sequences and bracketed-paste markers, handles backspace, Enter and Ctrl-C", () => {
+    const read = secretReader();
+    assert.deepEqual(read("\u001b[200~github_pat_x\u001b[201~"), { value: "github_pat_x", done: false, cancelled: false });
+    assert.deepEqual(read("y\u007f\u001b[Dz\u001bOA\r"), { value: "github_pat_xz", done: true, cancelled: false });
+    assert.equal(secretReader()("ab\u0003").cancelled, true);
+    assert.equal(secretReader()("abc\u0004").done, true);
+  });
+});

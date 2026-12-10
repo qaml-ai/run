@@ -2,7 +2,7 @@ export declare const STUB_KEY: string;
 export interface StubServer {
   url: string;
   key: string;
-  requests: { method: string; path: string; search: string; ifNoneMatch?: string }[];
+  requests: { method: string; path: string; search: string; ifNoneMatch?: string; body?: Record<string, unknown> }[];
   /** Stored credentials by key; `value` is kept only so tests can check what arrived. */
   credentials: Map<string, { record: Record<string, unknown>; value?: string }>;
   close(): Promise<void>;

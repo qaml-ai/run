@@ -7,8 +7,8 @@ import { parseArgs } from "node:util";
 import { CamelRun, CamelRunError, type AgentConfig, type AgentEvent, type RunOptions, type RunRecord } from "@camelai/run";
 import { DEFAULT_URL, forget, readSaved, resolve, save } from "./config.ts";
 import { checkToken, credentialBody, credentialKey, parseRepo, scrub, tokenWarning } from "./github.ts";
-import { API_KEY_ENV, CLIENTS, installPlan, isClient, mergeCodexConfig, renderPlan, shellLine } from "./install.ts";
-import { TERMINAL, followRun, formatTaskId, parseTaskId } from "./task.ts";
+import { API_KEY_ENV, CLIENTS, hasCodexSection, installPlan, isClient, mergeCodexConfig, renderPlan, shellLine } from "./install.ts";
+import { TERMINAL, followRun, formatTaskId, isLifecycleEvent, parseTaskId } from "./task.ts";
 import { VERSION } from "./version.ts";
 
 const HELP = `camelrun: manage agents on camelRun v2 from a terminal
@@ -203,7 +203,8 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
     if (error instanceof StillRunning) { io.err(error.message); return 3; }
     if (error instanceof CamelRunError) {
       io.err(`${error.message}${error.status ? ` (${error.status}${error.code ? ` ${error.code}` : ""})` : ""}`);
-      if (error.status === 401) io.err("Check your API key: camelrun login");
+      const hint = errorHint(error.status, error.code);
+      if (hint) io.err(hint);
       return 1;
     }
     io.err((error as Error).message ?? String(error));
@@ -311,20 +312,20 @@ async function install(args: string[], flags: Flags, io: Io, print: Print) {
     return 0;
   }
   if (!plan.commands.length) {
-    print({ ...plan, commands: [], ran: false }, () => `${renderPlan(plan)}\n\nNothing to run: OpenCode's mcp add takes no header, so the API-key variant is the config block above.`);
+    print({ ...plan, commands: [], ran: false }, () => `${renderPlan(plan)}\n\nNothing to run: OpenCode's mcp add cannot turn OAuth off ("oauth": false), so the API-key variant is the config block above.`);
     return 0;
   }
   const exec = io.exec ?? defaultExec;
   let key: string | undefined;
   if (apiKey && plan.commands.some(c => c.some(a => a.includes(`$${API_KEY_ENV}`)))) {
-    key = io.env[API_KEY_ENV] || readSaved(io.env).apiKey;
-    if (!key) throw new UsageError(`--with-api-key needs a key: set ${API_KEY_ENV} or run camelrun login first`);
+    try { key = resolve({ apiKey: flags["api-key"] }, io.env).apiKey; }
+    catch { throw new UsageError(`--with-api-key needs a key: set ${API_KEY_ENV}, pass --api-key, or run camelrun login first`); }
   }
   const ran: string[] = [];
   let configWritten: string | undefined;
   // Codex: a camelrun section already in config.toml means `codex mcp add` would only repeat it; we patch it instead.
   const codexConfig = client === "codex" ? plan.config!.path : undefined;
-  const codexHas = codexConfig && existsSync(codexConfig) && readFileSync(codexConfig, "utf8").split("\n").some(l => l.trim() === "[mcp_servers.camelrun]");
+  const codexHas = codexConfig && existsSync(codexConfig) && hasCodexSection(readFileSync(codexConfig, "utf8"));
   for (const argv of plan.commands) {
     if (codexHas) break;
     const [command, ...rest] = argv as [string, ...string[]];
@@ -399,10 +400,17 @@ async function github(args: string[], flags: Flags, io: Io, print: Print) {
   });
   const text = await res.text();
   if (!res.ok) {
-    let code: string | undefined, message = text.slice(0, 500);
-    try { const body = JSON.parse(text) as { error?: { code?: string; message?: string } }; code = body.error?.code; message = body.error?.message ?? message; } catch {}
-    const hint = res.status === 403 ? " This needs a team admin's API key (credential:write); OAuth and member keys cannot store credentials." : "";
-    throw new CamelRunError(`Storing the token failed: ${scrub(message, token)}.${hint}`, { status: res.status, code });
+    let code: string | undefined, message = text.slice(0, 300) || `HTTP ${res.status}`;
+    try {
+      const body = JSON.parse(text) as { error?: { code?: string; message?: string } | string; message?: string };
+      if (body.error && typeof body.error === "object") { code = body.error.code; message = body.error.message ?? message; }
+      else if (typeof body.error === "string") message = body.error;
+      else if (typeof body.message === "string") message = body.message;
+    } catch {}
+    const retryAfter = res.status === 429 ? res.headers.get("retry-after") : null;
+    const hint = res.status === 403 ? " This needs a team admin's API key (credential:write); OAuth and member keys cannot store credentials."
+      : retryAfter ? ` Try again in ${retryAfter} s.` : "";
+    throw new CamelRunError(`Storing the token failed: ${scrub(message, token).replace(/\.$/, "")}.${hint}`, { status: res.status, code });
   }
   const record = (text ? JSON.parse(text) : {}) as { id?: string; envName?: string; allowedHosts?: string[] };
   print({ repo: repo.slug, url: repo.url, credential: key, id: record.id ?? null, created: res.status === 201, envName: record.envName ?? "GITHUB_PAT", allowedHosts: record.allowedHosts ?? ["github.com", "api.github.com"] }, () => [
@@ -418,8 +426,7 @@ async function task(args: string[], flags: Flags, io: Io, api: () => CamelRun, p
   const usage = "Usage: camelrun task start|status|wait|logs|result|cancel (camelrun --help)";
   if (sub === "start") {
     if (!target || !rest.length) throw new UsageError("Usage: camelrun task start <agent> <prompt…> [--budget usd]");
-    const budget = Number(flags.budget ?? flags["spend-limit"] ?? 1);
-    if (!(budget > 0)) throw new UsageError("--budget takes a number of USD, more than 0");
+    const budget = flags.budget !== undefined ? usd(flags.budget, "--budget", { positive: true })! : usd(flags["spend-limit"], "--spend-limit", { positive: true }) ?? 1;
     const handle = await api().agents.get(target);
     // A handed-off task queues behind the account's busy-agents limit instead of failing with 429.
     const run = await handle.submit(rest.join(" "), { ...runOptions(flags), spendLimitUsd: budget, admission: "queue" });
@@ -460,8 +467,7 @@ async function task(args: string[], flags: Flags, io: Io, api: () => CamelRun, p
       return printResult(taskId, run, print);
     }
     case "wait": {
-      const timeout = flags.timeout === undefined ? undefined : Number(flags.timeout);
-      if (timeout !== undefined && !(timeout >= 0)) throw new UsageError("--timeout takes a number of seconds");
+      const timeout = seconds(flags.timeout, "--timeout");
       const started = Date.now();
       const { run, timedOut } = await followRun(handle, ref.runId, {
         deadline: timeout === undefined ? undefined : started + timeout * 1000,
@@ -480,15 +486,24 @@ async function task(args: string[], flags: Flags, io: Io, api: () => CamelRun, p
         const delta = textDelta(event);
         if (delta) io.write(delta);
         else if (event.type === "tool_call_start") io.err(`[${String(field(event, "name") ?? "tool")}]`);
-        else if (/^run[_.]/.test(event.type) && event.type !== "run_queued") io.err(`[${event.type}]`);
+        else if (isLifecycleEvent(event)) io.err(`[${event.type}]`);
       };
+      let wrote = false;
+      const showOnce = (event: AgentEvent) => { if (event.runId && event.runId !== ref.runId) return; if (!json && textDelta(event)) wrote = true; show(event); };
       if (!flags.follow) {
-        for (const event of await handle.events({ after, runId: ref.runId })) show(event);
-        if (!json) io.write("\n");
+        // Every page (the API answers at most 500 events per page).
+        let cursor = after;
+        for (let page = 0; page < 1000; page++) {
+          const events = await handle.events({ after: cursor, runId: ref.runId });
+          const before = cursor;
+          for (const event of events) if (typeof event.seq === "number" && event.seq > cursor) { cursor = event.seq; showOnce(event); }
+          if (!events.length || cursor === before) break;
+        }
+        if (wrote) io.write("\n");
         return 0;
       }
-      const { run } = await followRun(handle, ref.runId, { after, onEvent: show });
-      if (!json) io.write("\n");
+      const { run } = await followRun(handle, ref.runId, { after, onEvent: showOnce });
+      if (wrote) io.write("\n");
       return exitCode(run);
     }
   }
@@ -547,29 +562,35 @@ function defaultReadSecret(prompt: string) {
     stdin.setRawMode(true);
     stdin.resume();
     stdin.setEncoding("utf8");
+    let settled = false;
     const done = (error?: Error) => {
-      stdin.setRawMode(false);
+      if (settled) return;
+      settled = true;
+      try { stdin.setRawMode(false); } catch {}
       stdin.pause();
       stdin.off("data", onData);
+      stdin.off("end", onEnd);
+      stdin.off("error", onError);
       process.stderr.write("\n");
       if (error) reject(error); else resolvePromise(value);
     };
+    const reader = secretReader();
     const onData = (chunk: string) => {
-      for (const ch of chunk) {
-        if (ch === "\r" || ch === "\n") return done();
-        if (ch === "\u0003") return done(new UsageError("Cancelled"));
-        if (ch === "\u0004") return done();
-        if (ch === "\u007f" || ch === "\b") value = value.slice(0, -1);
-        else if (ch >= " ") value += ch;
-      }
+      const result = reader(chunk);
+      value = result.value;
+      if (result.cancelled) done(new UsageError("Cancelled"));
+      else if (result.done) done();
     };
+    const onEnd = () => done();
+    const onError = (error: Error) => done(error);
     stdin.on("data", onData);
+    stdin.on("end", onEnd);
+    stdin.on("error", onError);
   });
 }
 
 function runOptions(flags: Flags): RunOptions {
-  const spend = flags["spend-limit"] === undefined ? undefined : Number(flags["spend-limit"]);
-  if (spend !== undefined && !(spend >= 0)) throw new UsageError("--spend-limit takes a number of USD, 0 or more");
+  const spend = usd(flags["spend-limit"], "--spend-limit");
   return {
     ...(flags["idempotency-key"] ? { idempotencyKey: flags["idempotency-key"] } : {}),
     ...(flags["max-steps"] ? { maxSteps: num(flags["max-steps"], "--max-steps") } : {}),
@@ -577,9 +598,63 @@ function runOptions(flags: Flags): RunOptions {
   };
 }
 
+/** A finite number of USD: more than 0 with `positive`, else 0 or more. `Infinity` and "" are refused. */
+function usd(value: string | undefined, name: string, options?: { positive?: boolean }): number | undefined {
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (value.trim() === "" || !Number.isFinite(n) || (options?.positive ? !(n > 0) : n < 0)) {
+    throw new UsageError(`${name} takes a number of USD, ${options?.positive ? "more than 0" : "0 or more"}`);
+  }
+  return n;
+}
+
+function seconds(value: string | undefined, name: string): number | undefined {
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (value.trim() === "" || !Number.isFinite(n) || n < 0) throw new UsageError(`${name} takes a number of seconds, 0 or more`);
+  return n;
+}
+
+/** What to do about an API error, for the statuses a person can act on. */
+export function errorHint(status: number | undefined, code: string | undefined): string | undefined {
+  if (status === 401) return "Check your API key: camelrun login";
+  if (status === 402) {
+    if (code === "monthly_cap_exceeded") return "The account reached its monthly spend cap: raise it in the console (https://run.camelai.com/console) or wait for next month.";
+    return "The account has no credit left: check it with camelrun whoami and add credit in the console (https://run.camelai.com/console).";
+  }
+  if (status === 429) {
+    if (code === "admission_queue_full") return "The account's run queue is full (2,000 runs): wait for some to finish, or cancel some (camelrun task cancel).";
+    if (code === "concurrency_limit_exceeded") return "The account is at its busy-agents limit: wait for a run to finish and try again (camelrun task start queues instead).";
+    return "Too many requests: wait a little and try again.";
+  }
+  return undefined;
+}
+
+/**
+ * The keystroke reader behind the hidden token prompt: Enter or end-of-input finishes, Ctrl-C cancels, Backspace
+ * deletes, and escape sequences (arrow keys, bracketed paste markers \x1b[200~ … \x1b[201~) are dropped whole.
+ */
+export function secretReader() {
+  let value = "";
+  let esc: "" | "esc" | "csi" = "";
+  return (chunk: string): { value: string; done: boolean; cancelled: boolean } => {
+    for (const ch of chunk) {
+      if (esc === "esc") { esc = ch === "[" || ch === "O" ? "csi" : ""; continue; }
+      if (esc === "csi") { if (ch >= "@" && ch <= "~") esc = ""; continue; }
+      if (ch === "\u001b") { esc = "esc"; continue; }
+      if (ch === "\r" || ch === "\n" || ch === "\u0004") return { value, done: true, cancelled: false };
+      if (ch === "\u0003") return { value, done: true, cancelled: true };
+      if (ch === "\u007f" || ch === "\b") value = value.slice(0, -1);
+      else if (ch >= " ") value += ch;
+    }
+    return { value, done: false, cancelled: false };
+  };
+}
+
 function num(value: string | undefined, name: string): number | undefined {
   if (value === undefined) return undefined;
   const n = Number(value);
+  if (value.trim() === "") throw new UsageError(`${name} takes a whole number`);
   if (!Number.isSafeInteger(n) || n < 0) throw new UsageError(`${name} takes a whole number`);
   return n;
 }

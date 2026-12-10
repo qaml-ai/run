@@ -34,7 +34,8 @@ npx @camelai/camelrun install codex --run # run it (Codex: also writes the confi
 
 Then sign in from the client: `/mcp` in Claude Code, `codex mcp login camelrun`, `opencode mcp auth camelrun`.
 `--with-api-key` uses `$CAMELRUN_API_KEY` instead (a `--header` for Claude Code, `bearer_token_env_var` for Codex,
-`{env:CAMELRUN_API_KEY}` in `opencode.jsonc`); the key's value is never printed. Codex's default tool timeout is 60 s,
+`{env:CAMELRUN_API_KEY}` with `"oauth": false` in `opencode.jsonc`, which `opencode mcp add` cannot set, so for
+OpenCode it is a block to paste); the key's value is never printed. Codex's default tool timeout is 60 s,
 so its block sets `tool_timeout_sec = 120`; camelRun's waits stop at 45 s and say "still running".
 
 Use the scoped name, `npx @camelai/camelrun`: the unscoped `camelrun` package on npm is not ours.
@@ -67,7 +68,9 @@ camelrun task cancel run:fix-bot:run_…
 ```
 
 `task start` sets the run's spend limit (`--budget`, default $1) and queues the run when the account is at its
-busy-agents limit. Not here yet: `task start --repo` (one coder agent per repository, as `delegate_task` does),
+busy-agents limit. `wait` and `logs -f` reconnect after a dropped stream from the last event they showed (nothing
+twice), and stop on `input_required` with exit 2. A 402 or 429 says what to do (credit, monthly cap, busy agents).
+Not here yet: `task start --repo` (one coder agent per repository, as `delegate_task` does),
 `swarm:` task ids, and `task pull` for diffs.
 
 > 2.x is for the v2 API. 0.x (`@camelai/camelrun@legacy-v1`) was the v1 CLI; the v1 API was retired on 2026-11-21.

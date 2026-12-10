@@ -64,17 +64,17 @@ export function installPlan(client: Client, options: { baseUrl: string; apiKey?:
     }
     case "opencode": {
       const dir = env.XDG_CONFIG_HOME ? `${env.XDG_CONFIG_HOME}/opencode` : `${home}/.config/opencode`;
-      const server: Record<string, unknown> = { type: "remote", url: mcpUrl };
-      if (options.apiKey) server.headers = { Authorization: `Bearer {env:${API_KEY_ENV}}` };
-      server.timeout = { execution: 600000 };
+      // OAuth: `opencode mcp add` is all it takes (OpenCode's default execution timeout, 12 h, is fine as it is).
+      // API key: OpenCode tries OAuth on a remote server unless `"oauth": false`, and `mcp add` has no flag for that
+      // (it does take --header), so that variant is the config block, with the header and OAuth off.
+      const server = { type: "remote", url: mcpUrl, headers: { Authorization: `Bearer {env:${API_KEY_ENV}}` }, oauth: false };
       return {
         client, mcpUrl,
-        // OpenCode's `mcp add` takes no header, so the API-key variant is the config block alone.
         commands: options.apiKey ? [] : [["opencode", "mcp", "add", "camelrun", "--global", "--url", mcpUrl]],
-        config: {
-          path: `${dir}/opencode.jsonc`, format: "jsonc",
+        ...(options.apiKey ? { config: {
+          path: `${dir}/opencode.jsonc`, format: "jsonc" as const,
           text: JSON.stringify({ mcp: { servers: { camelrun: server } } }, null, 2),
-        },
+        } } : {}),
         next: [
           options.apiKey ? `Add the block to ${dir}/opencode.jsonc; OpenCode reads ${API_KEY_ENV} when it starts.`
             : "Sign in: opencode mcp auth camelrun   (over SSH, paste the post-login URL back)",
@@ -94,13 +94,20 @@ export function codexBlock(mcpUrl: string, apiKey: boolean) {
   ].join("\n");
 }
 
+/** `[mcp_servers.camelrun]`, also spaced, quoted (`"camelrun"`, `'camelrun'`) or followed by a comment. */
+const CODEX_HEADER = /^\s*\[\s*mcp_servers\s*\.\s*(?:camelrun|"camelrun"|'camelrun')\s*\]\s*(?:#.*)?$/;
+
+export function hasCodexSection(config: string) {
+  return config.split("\n").some(line => CODEX_HEADER.test(line));
+}
+
 /**
  * Bring `[mcp_servers.camelrun]` in a Codex config.toml to our block: add the section when it is missing, otherwise
  * set `url` and `tool_timeout_sec` (and `bearer_token_env_var` for the API-key variant) and keep the person's other keys.
  */
 export function mergeCodexConfig(existing: string, mcpUrl: string, apiKey: boolean): string {
   const lines = existing.split("\n");
-  const start = lines.findIndex(line => line.trim() === "[mcp_servers.camelrun]");
+  const start = lines.findIndex(line => CODEX_HEADER.test(line));
   if (start < 0) {
     const base = existing.replace(/\s*$/, "");
     return `${base ? `${base}\n\n` : ""}${codexBlock(mcpUrl, apiKey)}\n`;
