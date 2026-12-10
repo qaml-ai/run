@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Response as MiniflareResponse } from "miniflare";
 import { unstable_startWorker } from "wrangler";
 import type { AbuseStatus } from "../worker/src/abuse-controls.ts";
 
@@ -45,15 +46,26 @@ test("real HTTP routes enforce durable abuse admission and retain suspended acco
     dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false },
   });
   t.after(() => worker.dispose());
-  const raw = (path: string, method = "GET", body?: unknown, apiKey?: string) => worker.fetch(`https://abuse-admission.test${path}`, {
-    method,
-    headers: {
-      "Content-Type": "application/json",
-      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : { "X-Admin-Key": ADMIN_KEY, "X-Ops-Viewer": "reviewer@example.com" }),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    signal: AbortSignal.timeout(20_000),
-  });
+  // Each body is read as soon as it arrives. Miniflare's dispatchFetch answers `new Response(inner.body, inner)` and drops
+  // `inner`; undici cancels an unread body when the Response it was registered with is garbage collected, so a body
+  // held across later requests (the 20 parallel uploads below) became "Body is unusable" whenever a GC ran in between.
+  const raw = async (path: string, method = "GET", body?: unknown, apiKey?: string) => {
+    const response = await worker.fetch(`https://abuse-admission.test${path}`, {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : { "X-Admin-Key": ADMIN_KEY, "X-Ops-Viewer": "reviewer@example.com" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    // A 101 (WebSocket upgrade) has no body to lose, and a Response cannot be constructed with that status.
+    if (response.status === 101) return response;
+    const bytes = await response.arrayBuffer();
+    // miniflare's Response: the class worker.fetch returns, so callers keep its type. Null-body statuses take no body.
+    const nullBody = [204, 205, 304].includes(response.status);
+    return new MiniflareResponse(nullBody ? null : bytes, { status: response.status, statusText: response.statusText, headers: [...response.headers] });
+  };
   const expectStatus = async (response: Awaited<ReturnType<typeof worker.fetch>>, status: number) => {
     assert.equal(response.status, status, await response.clone().text());
     return response;

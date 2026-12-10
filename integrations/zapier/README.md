@@ -80,10 +80,13 @@ value don't collide. Without a key, a retried step can send the message twice.
   webhook's secret). A Zapier REST hook cannot verify a signature, so the app drops the secret `POST /v2/webhooks`
   returns and never stores it. Anyone who learns a Zap's hook URL could post a fake `run.completed` to it. Zapier's
   hook URLs are unguessable; a Zap that acts on the reply in a way that matters can confirm it with Find Run.
-- **Webhook endpoints per account.** The v2 API has no cap on webhook endpoints per account (v1 had 16;
-  `createWebhook` in `v2/worker/src/tenant/channels.ts` inserts without a limit). Each live Run Completed Zap is one
-  endpoint, and every endpoint gets every `run.completed` of the account, so many Zaps mean many deliveries per run.
-  A refused subscribe shows the API's own message.
+- **Webhook endpoints per account.** An account has at most 12 webhooks, enabled or paused. Each live Run Completed
+  Zap is one endpoint, and every endpoint gets every `run.completed` of the account, so many Zaps mean many deliveries
+  per run. Turning on a Zap past the limit is refused with the API's own message (`409 webhook_limit_reached`): delete
+  an unused webhook or turn off another Zap.
+- **Retried subscribes.** `POST /v2/webhooks` is idempotent on URL and event set. If Zapier retries a subscribe whose
+  first answer was lost, the API returns the same webhook (`200`, without the secret the app drops anyway), so a Zap
+  never ends up with two endpoints or each run twice.
 - **Key scope.** Use a full-access API key. `POST /v2/webhooks` needs the `*` scope, and `GET /v2/me` needs
   `tenant:read`; a narrower key connects only if it has `tenant:read`, and then Run Completed fails to turn on.
 - The agent dropdown lists the 200 most recently active agents; any other agent can be entered by key or id.

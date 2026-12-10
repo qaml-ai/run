@@ -6,6 +6,9 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getAgentStub } from "./agent/shared.ts";
+import { ensureSandboxEnvironment } from "./camelfs/environments.ts";
+import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
+import { assertMcpCodingFieldsSupported, CODING_MCP_INSTRUCTIONS, codingAgentFieldsSchema, prepareMcpCodingFields, registerCodingTools, type McpCodingFields } from "./hosted-mcp-coding.ts";
 import type { AgentDO } from "./agent-do.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
 import { startPreparedRun, type RunCredentials } from "./agent-run-start.ts";
@@ -430,7 +433,7 @@ async function authenticateMcpRequest(
       );
       if (!oauth) return unauthorized();
       const tenantStub = getTenantStub(env, oauth.tenantId);
-      auth = { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes };
+      auth = { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes, ...(oauth.accountId ? { accountId: oauth.accountId } : {}) };
       if (!hasScope(auth, agentIdOrKey !== undefined ? "agent:run" : ["mcp", "agents"])) {
         return forbidden(
           `OAuth token lacks required scope for ${agentIdOrKey !== undefined ? "agent" : "tenant"} MCP access`,
@@ -1023,7 +1026,7 @@ function createTenantMcpServer(
 
   const server = new McpServer(
     { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
-    { instructions: withBaseUrl(HOSTED_MCP_INSTRUCTIONS, publicOrigin) },
+    { instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}`, publicOrigin) },
   );
 
   const readAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
@@ -1390,6 +1393,7 @@ function createTenantMcpServer(
       key: z.string().min(1).max(80).describe("Durable key for the agent"),
       definition: z.string().optional().describe("Definition slug to inherit configuration from"),
       ...agentConfigFieldsSchema,
+      ...codingAgentFieldsSchema,
     }, { ...addAnn, idempotentHint: true }, async (args) => upsertAgent(args), { scope: "agent:admin" });
 
   register("start_agent", "Start an agent",
@@ -1401,10 +1405,11 @@ function createTenantMcpServer(
       model: agentConfigFieldsSchema.model,
       wait: z.boolean().optional().describe(`Wait for the reply (default true, at most ${MAX_WAIT_SECONDS} s)`),
       waitSeconds: waitSecondsSchema.optional(),
-    }, { ...addAnn, openWorldHint: true }, async ({ key, message, instructions, model, wait, waitSeconds }, extra) => {
+      ...codingAgentFieldsSchema,
+    }, { ...addAnn, openWorldHint: true }, async ({ key, message, instructions, model, wait, waitSeconds, githubRepos, sandbox, network }, extra) => {
       // Creating needs agent:admin (checked by register) and the first message agent:run; OAuth sessions hold both.
       if (auth.kind !== "oauth") assertTenantScope(auth, "agent:run");
-      const agent = await upsertAgent({ key, ...pickDefined({ instructions, model }) });
+      const agent = await upsertAgent({ key, ...pickDefined({ instructions, model, githubRepos, sandbox, network }) });
       const run = await startPreparedRun(env, ctx, runCreds, agent.id, { prompt: message, wait: false });
       const waitMs = resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS);
       return { agent, run: await followAndSummarizeRun(getAgentStub(env, agent.id), { id: agent.id, key: agent.key }, run, waitMs, extra) };
@@ -1417,6 +1422,8 @@ function createTenantMcpServer(
     if (input.skills !== undefined) input.skills = normalizeSkillSelectors(input.skills);
     const normalizedInputLanguage = input.language !== undefined ? languageInput(input.language) : undefined;
     if (normalizedInputLanguage !== undefined) input.language = normalizedInputLanguage;
+    // Coding fields (hosted-mcp-coding.ts): validated and their credentials resolved before anything is claimed.
+    const coding: McpCodingFields = await prepareMcpCodingFields(env, tenantStub, auth, publicOrigin, input);
 
     const candidateAgentId = randomId("agt", 8);
     const minted = await mintAgentToken(tenantId, candidateAgentId);
@@ -1437,15 +1444,24 @@ function createTenantMcpServer(
 
     const defCfg = prep.definitionConfig;
     const agentStub = getAgentStub(env, prep.agentId);
+    // A TenantDO on code from before the githubRepos credential check did not check the caller's credential scope.
+    if (coding.credentialRefs && runCreds.kind !== "oauth" && !("githubCredentialScopeChecked" in prep && prep.githubCredentialScopeChecked === true)) {
+      throw credentialsUnconfirmed("The account's object");
+    }
+    await assertMcpCodingFieldsSupported(agentStub, coding);
     const policy = resolveAgentPolicy(env, defCfg, input);
-    // A definition's native credentials, resolved as `PUT /v2/agents/:key` does (credentials/native.ts).
+    // A definition's native credentials, resolved as `PUT /v2/agents/:key` does (credentials/native.ts); also when
+    // `network` or `sandbox` changes, so the agent's own and its definition's credentials are checked against them
+    // again (hosts reachable, no variable sandbox.env also sets).
     let bindings: EgressSecretBinding[] | undefined;
-    if (defCfg) {
+    if (defCfg || input.network !== undefined || input.sandbox !== undefined) {
       const state = prep.created ? null : await agentStub.getState().catch((err: unknown) => {
         if (extractApiError(err)?.code === "agent_not_initialized") return null;
         throw err;
       });
-      bindings = await definitionAgentBindings({ env, tenantId: prep.tenantId, tenant: tenantStub }, defCfg.credentials, state, policy);
+      let definitionCredentials = defCfg?.credentials;
+      if (!defCfg && state?.definition) definitionCredentials = (await tenantStub.getDefinition(state.definition))?.config.credentials;
+      bindings = await definitionAgentBindings({ env, tenantId: prep.tenantId, tenant: tenantStub }, definitionCredentials, state, policy);
     }
     let initResult: Awaited<ReturnType<typeof agentStub.initAgent>>;
     try {
@@ -1462,12 +1478,16 @@ function createTenantMcpServer(
       ...policy,
       ...buildAgentInitFields(input, defCfg, { created: prep.created, inputLanguage: normalizedInputLanguage }),
       ...(bindings !== undefined ? { egressSecrets: bindings.length ? bindings : null } : {}),
+      ...(coding.githubRepos !== undefined ? { githubRepos: coding.githubRepos } : {}),
       });
     } catch (err) {
       if (bindings !== undefined && isPreNativeBindingRejection(err)) throw credentialsUnconfirmed();
       throw err;
     }
     if (bindings !== undefined) assertCredentialsConfirmed(initResult.config, bindings, undefined);
+    // A sandbox environment that builds starts (or retries) its build now, as `PUT /v2/agents/:key` does.
+    const buildSpec = sandboxBuildSpec(initResult.config.sandbox);
+    if (buildSpec) await ensureSandboxEnvironment(env, initResult.config.tenantId, buildSpec, initResult.config.network, { retry: input.sandbox !== undefined });
 
     return {
       id: prep.agentId, key: trimmedKey, repoId: prep.repoId, branch: prep.branch,
@@ -1594,6 +1614,9 @@ function createTenantMcpServer(
           throw new ApiError(400, "unsupported_task", "swarm: task handles are not available on Hosted MCP yet");
       }
     }, { scope: "agent:read" });
+
+  // ---- Coding handoff (hosted-mcp-coding.ts) ----
+  registerCodingTools({ env, ctx, auth, runCreds, tenantStub, publicOrigin, register: register as never, upsertAgent, followRun: followAndSummarizeRun as never });
 
   registerAgent("get_history", "Get agent history",
     "Read an agent's conversation messages (role, text, tool calls, tool results).",

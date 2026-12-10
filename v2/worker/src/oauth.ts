@@ -178,6 +178,8 @@ export interface OAuthUserSession {
 
 export interface ResolvedOAuthToken {
   tenantId: string;
+  /** The team member who granted it (teams); absent on a grant from before teams, which is the account founder's. */
+  accountId?: string;
   grantId: string;
   clientId: string;
   clientName: string;
@@ -925,6 +927,7 @@ export async function resolveOAuthAccessToken(
 
   return {
     tenantId: grant.tenantId,
+    ...(grant.accountId ? { accountId: grant.accountId } : {}),
     grantId: grant.grantId,
     clientId: grant.clientId,
     clientName: grant.clientName,

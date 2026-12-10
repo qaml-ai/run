@@ -123,9 +123,15 @@ func TestWorkspaceGitRepositorySurvivesRemount(t *testing.T) {
 	}
 	store := newFakeBlobStore()
 	home := t.TempDir()
+	// git must change into the mount itself (-C), never through cmd.Dir. This process serves the mount, and Go starts
+	// a child with vfork: the forking thread stays in clone, where the runtime cannot stop it, until the child execs.
+	// With cmd.Dir on the mount the child's chdir waits for a FUSE request this process answers; a garbage
+	// collection starting in that window waits for the forking thread while the FUSE worker waits for the collection,
+	// and the whole test binary freezes (guardFuse's timer included) until go test kills it. The daemon's tenant shell
+	// avoids the same deadlock by starting at / (camelfs-cf-containerd/main.go, TestTenantShellStartsOutsideItsFuseMountUnderGC).
 	git := func(dir string, args ...string) (string, error) {
-		cmd := exec.Command(gitBin, append([]string{"-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "safe.directory=*"}, args...)...)
-		cmd.Dir = dir
+		cmd := exec.Command(gitBin, append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "safe.directory=*"}, args...)...)
+		cmd.Dir = home
 		cmd.Env = append(os.Environ(), "HOME="+home, "GIT_CONFIG_NOSYSTEM=1")
 		out, err := cmd.CombinedOutput()
 		return string(out), err

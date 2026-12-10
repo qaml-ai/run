@@ -107,7 +107,10 @@ export class AgentDO extends DurableObject<Env> {
   private memorySync: Promise<unknown> = Promise.resolve();
   /** 1: this code takes `githubRepos` in `initAgent` (the Worker checks before sending it). */
   githubReposVersion(): 1 { return 1; }
+  /** 1: this code takes `githubRepos[].credential` references (older code would store such a repo without a token). */
+  githubRepoCredentialsVersion(): 1 { return 1; }
   runWorkspaceSetup(steps: WorkspaceSetupStep[]): Promise<{ version: 1; results: WorkspaceSetupResult[] }> { return workspace.runWorkspaceSetup(agent(this), steps); }
+  workspaceGitDiff(input: { mountPath: string; branch: string; base?: string; maxBytes?: number }): Promise<{ version: 1; exitCode: number | null; stdout: string; stderr: string }> { return workspace.workspaceGitDiff(agent(this), input); }
 
   private setupChain: Promise<unknown> = Promise.resolve();
   ensureAgentRepository(): ReturnType<typeof workspace.ensureAgentRepository> { return workspace.ensureAgentRepository(agent(this)); }

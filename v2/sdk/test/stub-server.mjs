@@ -3,7 +3,9 @@
 // routes the clients call with the shapes v2/docs/API_V2.md and the Worker give (RunRecord, SSE frames
 // `id/event/data`, history pages, the error envelope), with no model behind it: a run's reply is
 // "echo: <prompt>". A prompt that starts with "[drop]" is a run whose first event stream closes cleanly while the run
-// is still running (as a deploy or an evicted Durable Object does); it fails on the next connection. Plain JavaScript so it runs under any Node 22, with no build and no dependencies.
+// is still running (as a deploy or an evicted Durable Object does); it fails on the next connection. A prompt that
+// starts with "[input]" ends waiting on a person (`input_required`); "[402]" and "[429]" are refused with that status.
+// A credential key holding "forbidden" answers 403, one holding "ratelimited" 429 with `Retry-After: 7`. Plain JavaScript so it runs under any Node 22, with no build and no dependencies.
 //
 //   node v2/sdk/test/stub-server.mjs        # prints STUB_URL=http://127.0.0.1:<port> and STUB_KEY=<key>
 //   import { startStub } from "./stub-server.mjs"; const stub = await startStub(); … await stub.close();
@@ -32,6 +34,7 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
   const definitions = new Map();
   const tokens = new Map();
   const webhooks = new Map();
+  const credentials = new Map(); // key -> { record, value } (the value only so tests can check what arrived)
   let counter = 0;
   const id = (prefix) => `${prefix}_${(++counter).toString(16).padStart(8, "0")}`;
   const requests = [];
@@ -50,8 +53,17 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
   };
   /** Finish a run: its events (start, two text deltas, completion) and its two history messages. */
   const settle = (agent, run) => {
-    if (run.status === "completed") return;
+    if (run.status === "completed" || run.status === "cancelled" || run.status === "input_required") return;
     const reply = `echo: ${run.prompt}`;
+    if (run.prompt.startsWith("[input]")) {
+      pushEvent(agent, run.id, "run_started", { runId: run.id });
+      pushEvent(agent, run.id, "text_delta", { delta: "need you" });
+      run.status = "input_required";
+      run.text = "need you";
+      run.inputs = [{ id: "inp_1", kind: "question", prompt: "Which branch?" }];
+      pushEvent(agent, run.id, "input_required", { status: "input_required", inputs: run.inputs });
+      return;
+    }
     pushEvent(agent, run.id, "run_started", { runId: run.id });
     const half = Math.ceil(reply.length / 2);
     pushEvent(agent, run.id, "text_delta", { delta: reply.slice(0, half) });
@@ -77,6 +89,7 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
     const parts = path.split("/").slice(2).map(decodeURIComponent); // after "/v2"
     const body = method === "GET" || method === "DELETE" ? {} : await readJson(req);
     if (body === undefined) return error(res, 400, "invalid_json", "Request body must be JSON");
+    if (method !== "GET" && method !== "DELETE") requests.at(-1).body = body;
 
     if (method === "GET" && path === "/v2/me") {
       return json(res, 200, { tenantId: "tnt_stub", name: "Stub tenant", balanceUsd: 5, tier: "free", busyAgents: { active: 0, limit: 5 } });
@@ -123,6 +136,26 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
           status: 200, error: null, attempt: 1, durationMs: 3,
         } });
       }
+    }
+    if (parts[0] === "credentials" && method === "PUT" && parts.length === 2) {
+      const key = parts[1];
+      if (key.includes("forbidden")) return error(res, 403, "forbidden", "This key cannot write credentials");
+      if (key.includes("ratelimited")) {
+        res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "7" });
+        return res.end(JSON.stringify({ error: { code: "rate_limited", message: "Too many requests." } }));
+      }
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(key)) return error(res, 400, "invalid_request", "Invalid credential key");
+      const existing = credentials.get(key);
+      if (!existing && typeof body.value !== "string") return error(res, 400, "credential_value_required", "A new credential needs a value");
+      if (typeof body.value === "string" && (body.value.length < 8 || /[\r\n\0]/.test(body.value))) return error(res, 400, "invalid_request", "value: 8 to 8192 characters, no line break");
+      const now = Date.now();
+      const record = {
+        key, id: existing?.record.id ?? id("crd"), envName: body.envName ?? existing?.record.envName, allowedHosts: body.allowedHosts ?? existing?.record.allowedHosts,
+        inject: body.inject ?? existing?.record.inject ?? ["header"], description: body.description ?? existing?.record.description ?? null, metadata: {},
+        createdAt: existing?.record.createdAt ?? now, updatedAt: now, rotatedAt: body.value ? now : existing?.record.rotatedAt,
+      };
+      credentials.set(key, { record, value: body.value ?? existing?.value });
+      return json(res, existing ? 200 : 201, record);
     }
     if (method === "POST" && path === "/v2/runs") {
       if (typeof body.input !== "string" && !Array.isArray(body.input)) return error(res, 400, "invalid_request", "input is required");
@@ -180,11 +213,13 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
       const sub = parts[2];
       if (sub === "runs" && method === "POST" && parts.length === 3) {
         if (typeof body.prompt !== "string" || !body.prompt) return error(res, 400, "invalid_request", "prompt is required");
+        if (body.prompt.startsWith("[402]")) return error(res, 402, "monthly_cap_exceeded", "The account's monthly cap is reached");
+        if (body.prompt.startsWith("[429]")) return error(res, 429, "concurrency_limit_exceeded", "Too many busy agents");
         if (body.idempotencyKey) for (const run of agent.runs.values()) if (run.idempotencyKey === body.idempotencyKey) return json(res, 200, run.record());
         const run = {
           id: id("run"), prompt: body.prompt, idempotencyKey: body.idempotencyKey, outputSchema: body.outputSchema, status: "queued", text: "", output: null, usage: null, polls: 0,
           drop: body.prompt.startsWith("[drop]"), connections: 0, error: null,
-          record() { return { id: this.id, agentId: agent.summary.id, status: this.status, text: this.text, output: this.output, batchedInto: null, inputs: [], toolCalls: [], filesChanged: [], usage: this.usage ?? { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0, agentMs: 0 }, error: this.error }; },
+          record() { return { id: this.id, agentId: agent.summary.id, status: this.status, text: this.text, output: this.output, batchedInto: null, inputs: this.inputs ?? [], toolCalls: [], filesChanged: [], usage: this.usage ?? { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0, agentMs: 0 }, error: this.error }; },
         };
         agent.runs.set(run.id, run);
         pushEvent(agent, run.id, "run_queued", { runId: run.id });
@@ -197,9 +232,19 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
         run.polls++;
         if (run.drop) {
           if (run.status === "queued") run.status = "running";
-        } else if (run.status !== "completed") {
+        } else if (!["completed", "cancelled", "input_required"].includes(run.status)) {
           if (run.polls >= 2) settle(agent, run); else run.status = "running";
         }
+        return json(res, 200, run.record());
+      }
+      if (sub === "runs" && method === "POST" && parts.length === 5 && parts[4] === "cancel") {
+        const run = agent.runs.get(parts[3]);
+        if (!run) return error(res, 404, "run_not_found", `Run '${parts[3]}' not found`);
+        // As the Worker does: cancelling a cancelled run answers it again; a completed or failed one is a 409.
+        if (run.status === "cancelled") return json(res, 200, run.record());
+        if (run.status === "completed" || run.status === "failed") return error(res, 409, "run_changed", `Run '${run.id}' is already ${run.status}`);
+        run.status = "cancelled";
+        pushEvent(agent, run.id, "run_cancelled", { status: "cancelled" });
         return json(res, 200, run.record());
       }
       if (sub === "events" && method === "GET") {
@@ -250,6 +295,7 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
     url,
     key: STUB_KEY,
     requests,
+    credentials,
     close: () => new Promise((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); }),
   };
 }

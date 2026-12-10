@@ -12,6 +12,7 @@ import { advanceTail, buildSessionEvents, camelModelFor, modelRouteFor, sumUsage
 import type { RunRecord } from "../worker/src/types.ts";
 import { eventsToMessages } from "../worker/src/compat/anthropic/importer.ts";
 import { CamelRun } from "../sdk/src/index.ts";
+import { assertSameThreadReads } from "./helpers/thread-duration.ts";
 
 const ADMIN_SECRET = "test-admin-secret-anthropic-compat";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -953,6 +954,7 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     await client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "thread" }] }] });
     await readUntilIdle(stream as never);
     const threads: Anthropic.Beta.Sessions.BetaManagedAgentsSessionThread[] = [];
+    const beforeList = Date.now();
     for await (const t of client.beta.sessions.threads.list(session.id)) threads.push(t);
     assert.equal(threads.length, 1);
     const thread = threads[0]!;
@@ -962,7 +964,8 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.equal(thread.session_id, session.id);
     assert.equal(thread.status, "idle");
     assert.equal((thread.agent as { name?: string }).name, "Order helper");
-    assert.deepEqual(await client.beta.sessions.threads.retrieve(thread.id, { session_id: session.id }), thread);
+    // duration_seconds is read-time dependent (now - created_at): equal otherwise, each duration bounded by the clock.
+    assertSameThreadReads([thread, await client.beta.sessions.threads.retrieve(thread.id, { session_id: session.id })], beforeList, Date.now());
     const none: unknown[] = [];
     for await (const t of client.beta.sessions.threads.list(session.id, { statuses: ["running"] })) none.push(t);
     assert.equal(none.length, 0);

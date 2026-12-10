@@ -10,7 +10,7 @@
  */
 import { ApiError, type AgentConfig, type AgentHistoryStoreBinding, type AgentMemoryStoreBinding, type AgentUpsertInput, type DelegateConfig, type Env } from "../types.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "./network-policy.ts";
-import { normalizeSandboxEnvironment, type SandboxEnvironment } from "./sandbox-env.ts";
+import { normalizeSandboxEnvironment, sandboxBuildSpec, type SandboxEnvironment } from "./sandbox-env.ts";
 import { normalizeVmIdleTimeout } from "./vm-idle.ts";
 import { normalizeVmPrewarm, type VmPrewarmMode } from "./vm-prewarm.ts";
 import { effectiveVmSize, isVmSize, normalizeInstanceType, VM_SIZES, type VmSize } from "./vm-size.ts";
@@ -58,6 +58,30 @@ export function splitSandboxInput(
     idleTimeoutSeconds: idleTimeoutSeconds ?? null,
     prewarm: normalizedPrewarm,
   };
+}
+
+/**
+ * A request's `sandbox` as an agent stores it (`PUT /v2/agents/:key` and Hosted MCP alike): the environment, the VM's
+ * instance type, its idle window, and its prewarm mode, set together (`splitSandboxInput`); `null` when it names none
+ * of them. An environment that builds (packages, setup) needs the Cloudflare Containers backend: `501` otherwise.
+ */
+export function normalizeSandboxInput(env: Env, raw: unknown): NonNullable<AgentUpsertInput["sandbox"]> | null {
+  const split = splitSandboxInput(raw);
+  const environment = normalizeSandboxEnvironment(split.environment);
+  const instanceType = normalizeInstanceType(split.instanceType, env);
+  const idleTimeoutSeconds = normalizeVmIdleTimeout(split.idleTimeoutSeconds, effectiveVmSize(instanceType, env));
+  const prewarm = split.prewarm;
+  if (sandboxBuildSpec(environment) && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
+    throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
+  }
+  return environment || instanceType || idleTimeoutSeconds || prewarm
+    ? ({
+        ...environment,
+        ...(instanceType ? { instanceType } : {}),
+        ...(idleTimeoutSeconds ? { idleTimeoutSeconds } : {}),
+        ...(prewarm ? { prewarm } : {}),
+      } as NonNullable<AgentUpsertInput["sandbox"]>)
+    : null;
 }
 
 /**

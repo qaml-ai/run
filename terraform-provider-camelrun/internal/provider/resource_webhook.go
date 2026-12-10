@@ -140,11 +140,19 @@ func (r *webhookResource) Create(ctx context.Context, req resource.CreateRequest
 		body["secret"] = strOf(config["secret_wo"])
 	}
 	var out map[string]any
-	if _, err := r.client.Do(ctx, client.Request{Method: http.MethodPost, Path: "/v2/webhooks", Body: body}, &out); err != nil {
+	status, err := r.client.Do(ctx, client.Request{Method: http.MethodPost, Path: "/v2/webhooks", Body: body}, &out)
+	if err != nil {
 		apiError(&resp.Diagnostics, "Creating webhook", err)
 		return
 	}
 	id, _ := out["id"].(string)
+	if status == http.StatusOK {
+		// POST /v2/webhooks returns an enabled webhook with the same URL and events (200) instead of adding one. The
+		// client never retries a create that timed out, so this webhook was made outside this resource: adopting it
+		// would pause it (enabled = false) or delete it on destroy without saying so.
+		resp.Diagnostics.AddError("Creating webhook", webhookExistsMessage(id))
+		return
+	}
 	if !boolOf(plan["enabled"]) {
 		if _, err := r.client.Do(ctx, client.Request{Method: http.MethodPatch, Path: "/v2/webhooks/" + client.Seg(id), Body: map[string]any{"enabled": false}}, &out); err != nil {
 			apiError(&resp.Diagnostics, "Pausing webhook "+id, err)
@@ -228,4 +236,9 @@ func (r *webhookResource) ImportState(ctx context.Context, req resource.ImportSt
 		return
 	}
 	r.store(ctx, s, webhookState(s, api, nil), &resp.State.Raw, &resp.Diagnostics)
+}
+
+func webhookExistsMessage(id string) string {
+	return "webhook " + id + " already sends these events to this URL. To manage it here, import it: " +
+		"terraform import <resource address> " + id + ". Otherwise change url or events."
 }

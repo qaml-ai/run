@@ -91,16 +91,29 @@ export function abuseConfig(env: Env) {
   };
 }
 
+const DAY_MS = 86_400_000;
+
+export interface AbuseControlsOptions {
+  /**
+   * Daily quotas (runs, VM minutes) reset at UTC midnight. A test seam: shifts that boundary by this many ms so a
+   * suite that backdates VM time by minutes cannot straddle a quota day because it happened to run near 00:00 UTC.
+   * Production never sets it.
+   */
+  quotaDayShiftMs?: number;
+}
+
 /** Synchronous SQL decisions keep admissions atomic across every Worker isolate. */
 export class TenantAbuseControls {
   private storage:DurableObjectStorage;
   private env:Env;
   private profile:()=>Profile;
+  private readonly dayShiftMs:number;
 
-  constructor(storage: DurableObjectStorage, env: Env, profile: () => Profile) {
+  constructor(storage: DurableObjectStorage, env: Env, profile: () => Profile, options: AbuseControlsOptions = {}) {
     this.storage=storage;
     this.env=env;
     this.profile=profile;
+    this.dayShiftMs=options.quotaDayShiftMs ?? 0;
     storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS abuse_state (id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT, overrides TEXT, reason TEXT, suspended_at INTEGER);
       INSERT OR IGNORE INTO abuse_state(id) VALUES(1);
@@ -188,13 +201,19 @@ export class TenantAbuseControls {
     return this.status();
   }
 
+  /** The quota day `ms` falls in (its `abuse_daily` key) and the instant that day ends. */
+  private quotaDay(ms:number):{day:string;end:number} {
+    const day=new Date(ms+this.dayShiftMs).toISOString().slice(0,10);
+    return {day,end:Date.parse(`${day}T00:00:00Z`)+DAY_MS-this.dayShiftMs};
+  }
+
   private accountVmTime(now: number,id:string): void {
     const rows = this.storage.sql.exec<{ id: string; accounted_at: number }>("SELECT id, accounted_at FROM abuse_vms WHERE id=?",id).toArray();
     for (const row of rows) {
       let start = row.accounted_at;
       while (start < now) {
-        const day = new Date(start).toISOString().slice(0, 10);
-        const end = Math.min(now, Date.parse(`${day}T00:00:00Z`) + 86_400_000);
+        const {day,end:dayEnd} = this.quotaDay(start);
+        const end = Math.min(now, dayEnd);
         this.storage.sql.exec("INSERT INTO abuse_daily(day,vm_ms) VALUES (?,?) ON CONFLICT(day) DO UPDATE SET vm_ms=vm_ms+excluded.vm_ms", day, end-start);
         start = end;
       }
@@ -226,11 +245,11 @@ export class TenantAbuseControls {
       cached={key:cacheKey,exemption};
       this.storage.sql.exec("UPDATE abuse_state SET eligibility=? WHERE id=1",JSON.stringify(cached));
     }
-    const exemption=!config.enabled?"disabled":cached.exemption??(now-profile.createdAt>=config.days*86_400_000?"account_age":null);
+    const exemption=!config.enabled?"disabled":cached.exemption??(now-profile.createdAt>=config.days*DAY_MS?"account_age":null);
     if(exemption===null) {
       this.expireStorageReservations(now);
     }
-    const day = new Date(now).toISOString().slice(0,10);
+    const {day} = this.quotaDay(now);
     const daily = this.storage.sql.exec<{ runs: number; vm_ms: number }>("SELECT runs,vm_ms FROM abuse_daily WHERE day=?", day).toArray()[0];
     const bytes = this.storage.sql.exec<{bytes:number}>("SELECT bytes FROM abuse_storage_totals WHERE id=1").one().bytes;
     const suspended=row.reason !== null;
@@ -274,7 +293,7 @@ export class TenantAbuseControls {
       if(!status.eligible) return;
       if(this.storage.sql.exec("SELECT 1 FROM abuse_runs WHERE id=?",id).toArray().length) return;
       if(status.eligible && status.usage.runs >= status.quotas.runsPerDay) throw new ApiError(429,"new_tenant_run_quota",`New-account daily run quota reached (${status.quotas.runsPerDay}). Purchase credits or contact support.`);
-      this.storage.sql.exec("DELETE FROM abuse_runs WHERE day<?",new Date(Date.now()-8*86_400_000).toISOString().slice(0,10));
+      this.storage.sql.exec("DELETE FROM abuse_runs WHERE day<?",this.quotaDay(Date.now()-8*DAY_MS).day);
       this.storage.sql.exec("INSERT INTO abuse_runs(id,day) VALUES(?,?)",id,status.usage.day);
       this.storage.sql.exec("INSERT INTO abuse_daily(day,runs) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET runs=runs+1",status.usage.day);
     });
@@ -511,7 +530,7 @@ export class TenantAbuseControls {
     return this.status();
   }
   private resetUsageState():void {
-    const now=Date.now(); const day=new Date(now).toISOString().slice(0,10);
+    const now=Date.now(); const {day}=this.quotaDay(now);
     this.storage.sql.exec("DELETE FROM abuse_daily WHERE day=?",day);
     this.storage.sql.exec("DELETE FROM abuse_runs WHERE day=?",day);
     this.storage.sql.exec("UPDATE abuse_vms SET accounted_at=?,reserved_until=0,high_minutes=0,egress_at=0,egress_bytes=0",now);

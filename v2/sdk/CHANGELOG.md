@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 2.1.0 (unreleased)
+
+Released together with `@camelai/camelrun` 2.1.0 (the publish workflow keeps the two at one version).
+
+- `RunOptions.admission` (`"reject"`, the default, or `"queue"`): over the account's busy-agents limit, `"queue"` gets a
+  `202` and a `queued` run (with `queuePosition`) instead of a `429`. `camelrun task start` uses it.
 
 - `agent.stream()` no longer resolves `result` while the run is still active when the event stream closes cleanly
   (a deploy or an evicted Durable Object ends it). It reads the run and, while it is `queued` or `running`, reconnects

@@ -388,6 +388,22 @@ resource "camelrun_webhook" "w" {
 	)
 }
 
+// POST /v2/webhooks returns an existing webhook with the same URL and events (200); the provider refuses to adopt it.
+func TestAccWebhookExistingIsRefused(t *testing.T) {
+	cfg := `
+resource "camelrun_webhook" "a" {
+  url    = "https://hooks.example.com/tf-dup"
+  events = ["run.completed"]
+}
+resource "camelrun_webhook" "b" {
+  url     = camelrun_webhook.a.url
+  events  = ["run.completed"]
+  enabled = false
+}
+`
+	accTest(t, resource.TestStep{Config: cfg, ExpectError: regexp.MustCompile(`already sends these events to this URL`)})
+}
+
 func TestAccWebhookGeneratedSecret(t *testing.T) {
 	cfg := `
 resource "camelrun_webhook" "w" {

@@ -95,6 +95,11 @@ export interface PrepareAgentParams {
    * resolved agent id at `agentIdField`. Refused (409) unless the agent is new.
    */
   compatPut?: { namespace: string; id: string; parent?: string | null; doc: Record<string, unknown>; agentIdField: string };
+  /**
+   * Some `githubRepos` entry names a stored credential (`githubRepos[].credential`). Sent apart because the Worker
+   * leaves `githubRepos` (and its tokens) out of `input`; the credential scope is checked on it.
+   */
+  githubCredentialRefs?: boolean;
 }
 
 export interface PreparedAgent {
@@ -125,6 +130,8 @@ export interface PreparedAgent {
    * scope. Absent from code before that check, so the Worker refuses the attachment (503) rather than skip it.
    */
   credentialScopeChecked?: true;
+  /** True: this object also checked the scope for `githubRepos[].credential` references (absent before: 503). */
+  githubCredentialScopeChecked?: true;
 }
 
 export interface AgentListEntry {
@@ -184,6 +191,15 @@ export interface WebhookView {
   lastSuccessAt?: number | null;
   consecutiveFailures?: number;
 }
+
+/**
+ * What TenantDO.createWebhook returns: the endpoint, `created: false` when an identical earlier create made it (the
+ * route answers 200 instead of 201), and its `secret` unless it is an old endpoint matched without one (see createWebhook).
+ */
+export type WebhookCreateResult = Omit<WebhookView, "lastDelivery" | "lastSuccessAt" | "consecutiveFailures"> & {
+  secret?: string;
+  created: boolean;
+};
 
 /** A webhook's latest delivery attempt as `GET /v2/webhooks` reports it (V2-L12). `error` is a fixed code, never text. */
 export interface WebhookDelivery {

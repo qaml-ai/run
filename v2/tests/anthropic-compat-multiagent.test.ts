@@ -18,6 +18,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
 import { assertDelegateAllowed, definitionOfChildKey, delegateHandleId, rosterChildKey } from "../worker/src/lib/delegate-roster.ts";
 import { CamelRun } from "../sdk/src/index.ts";
+import { assertSameThreadReads } from "./helpers/thread-duration.ts";
 
 const ADMIN_SECRET = "test-admin-secret-anthropic-multiagent";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -320,6 +321,7 @@ describe("Claude Managed Agents compatibility: multiagent", () => {
 
     // The threads: the primary and the child.
     const threads: Array<Record<string, unknown>> = [];
+    const beforeList = Date.now();
     for await (const t of client.beta.sessions.threads.list(session.id) as AsyncIterable<Record<string, unknown>>) threads.push(t);
     assert.deepEqual(threads.map((t) => t.id), [primary, tid]);
     const child = threads[1]!;
@@ -330,7 +332,9 @@ describe("Claude Managed Agents compatibility: multiagent", () => {
     assert.equal(child.workflow_run_id, null);
     assert.equal((child.agent as { id: string }).id, researcher.id);
     assert.equal((child.agent as { name: string }).name, "Researcher");
-    assert.deepEqual(await client.beta.sessions.threads.retrieve(tid, { session_id: session.id }), child);
+    // A live thread's duration_seconds is read-time dependent: equal otherwise, each duration bounded by the clock.
+    const retrieved = (await client.beta.sessions.threads.retrieve(tid, { session_id: session.id })) as unknown as Record<string, unknown>;
+    assertSameThreadReads([child, retrieved], beforeList, Date.now());
 
     // The child thread's own events: the coordinator's task received, the child's answer, the thread idle.
     const own: Ev[] = [];
