@@ -91,7 +91,7 @@ that isn't active.
 | Slack's request URL check | `409 channel_pending_credentials` (event log: `inbound` `rejected`, `pending_credentials`) | an event other than the URL challenge arrived before the keys were pasted | Paste the keys; Slack retries events |
 | Slack's request URL check | `404 channel_not_found` | the request URL points at a deleted channel, or the wrong id | Make a new channel and a new app from its link, or fix the URL in **Event Subscriptions** and **Interactivity** |
 | Every request | `401 invalid_signature` (event log: `inbound` `rejected`, `invalid_signature`) | the signing secret pasted doesn't match the app's, or the request is over 5 minutes old | Paste the keys again with the app's **Signing Secret**; the console warns "their signature doesn't match" |
-| Every request | (none: `200`) | the channel is `disabled` | Its request URL is not refused: requests are still verified and acknowledged. What happens next depends on why it is off: see [Security](#security) |
+| Every request | (none: `200`) | the channel is `disabled` | Its request URL is not refused: requests are still verified and acknowledged, but nothing is taken in (event log: `inbound` `dropped`, `channel_disabled`). See [Security](#security) |
 
 ## The manifest: scopes and events
 
@@ -287,16 +287,13 @@ for the other scopes.
 - **Turning off.** Uninstalling the app, or Slack revoking its token, turns the channel off (`status: "disabled"`,
   `statusReason` `app_uninstalled` or `credential_revoked`); so does `PATCH /v2/channels/:id` with
   `{"status":"disabled"}` (`disabled_by_owner`). A turned-off channel's request URL is not refused: requests are still
-  verified and acknowledged. Queued deliveries (posted replies, the end of a streamed reply, question and approval
-  cards, failure notices) wait, unsent, until the channel is turned back on, then go out in order;
+  verified and acknowledged with `200` (a refusal would make Slack turn the app's events off), but whatever reason it is
+  off, it takes in no work: messages and button presses are dropped (event log: `inbound` `dropped`,
+  `channel_disabled`), start no runs and spend no credit, and messages taken in just before it was turned off are
+  dropped the same way. A run already working when it was turned off finishes but makes no more calls to Slack: no
+  streamed text, status line or reaction changes. Its reply, like other queued deliveries (question and approval
+  cards, failure notices), waits unsent until the channel is turned back on, then goes out in order;
   `send_channel_message`, the Stop control and the 90-second status refresh are off.
-  - **Uninstalled or token revoked:** Slack refuses the token, so nothing reaches Slack until you reinstall and turn
-    the channel back on.
-  - **Turned off by you (`disabled_by_owner`):** the token still works, and turning the channel off does not stop it
-    (as of this writing; a fix is in progress). Messages Slack still sends start runs (and spend credit), and the live parts of a turn still reach Slack:
-    the :eyes: reaction, status lines, and a streamed reply as it grows (in a top-level DM, the posted and
-    edited reply). To stop the bot answering, remove it from the channels (or uninstall the app), or delete the
-    channel.
 
 ## Troubleshooting
 

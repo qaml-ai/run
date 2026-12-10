@@ -193,3 +193,26 @@ test("a due follower leaves the alarm at the head retry deadline", { timeout: 30
   assert.deepEqual(after.rows, before.rows);
   assert.equal(calls.filter(c => c.method === "sendMessage").length, 0);
 });
+
+test("turning a channel off drops inbound waiting out a retry, and turning it back on never runs it", { timeout: 30_000 }, async t => {
+  const { calls, fixture, disable, activate } = await disabledChannel(t);
+  assert.equal((await activate()).status, "active");
+  const nextAt = Date.now() + 60_000;
+  await fixture("retrying-inbox", { nextAt });
+  const inbox = () => fixture("inbox") as Promise<{ rows: { state: string; attempts: number }[]; dropped: number; alarm: number | null }>;
+  const before = await inbox();
+  assert.deepEqual(before.rows, [{ state: "pending", attempts: 2 }]);
+  assert.equal(before.alarm, nextAt);
+
+  assert.equal((await disable()).status, "disabled");
+  const off = await inbox();
+  assert.deepEqual(off.rows, [{ state: "done", attempts: 2 }], "dropped though its retry was not yet due");
+  assert.equal(off.dropped, 1);
+  assert.ok(off.alarm === null || off.alarm > Date.now() + DAY / 2, `no wake-up for the dropped retry (alarm in ${Number(off.alarm) - Date.now()}ms)`);
+
+  assert.equal((await activate()).status, "active");
+  await fixture("alarm");
+  await delay(500);
+  assert.deepEqual((await inbox()).rows, [{ state: "done", attempts: 2 }]);
+  assert.equal(calls.filter(c => c.method === "sendMessage").length, 0, "no stale reply after re-enable");
+});

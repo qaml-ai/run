@@ -75,6 +75,10 @@ How it behaves:
   it. The person who asked, the owner and the approvers can press it; anyone else is refused.
 - Files people share are downloaded with the bot token, only from `files.slack.com`.
 - Uninstalling the app, or a revoked token, disables the channel (`status: "disabled"`, `statusReason` says why).
+- A disabled channel (whatever the reason, including `PATCH {"status": "disabled"}`) takes in no work: Slack's requests are
+  still verified and answered `200`, but messages and button presses are dropped (the event log shows `inbound`
+  `dropped`, `channel_disabled`) and start no runs. A run already working when it was turned off finishes, but stops
+  posting progress (no stream, status line or reaction); its reply waits and goes out when the channel is turned back on.
 
 The scopes: `app_mentions:read`, `chat:write`, `im:history`, `im:read`, `im:write`, `mpim:history`, `mpim:read`,
 `channels:history`, `channels:read`, `groups:history`, `groups:read`, `files:read`, `files:write`, `reactions:write`,
